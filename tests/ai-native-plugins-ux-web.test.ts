@@ -444,6 +444,57 @@ test(
       `Expected native composer recovery to query /api/operations/${recoveredDraft.requestId}, got ${JSON.stringify(simulatedOperationLookups)}`,
     );
 
+    // P1-4 (R2): Async direct-send ownership guard — if another tab writes a brand-new draft & requestId
+    // while api.send is in flight, direct send completion MUST NOT wipe the other tab's draft/requestId!
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.locator('[data-workspace-view-tab="automations"]').click();
+    await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    const otherTabReqId = randomUUID();
+    allowSimulated502 = true;
+    let interceptedSendCount = 0;
+    await page.route(
+      `**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`,
+      async (route) => {
+        interceptedSendCount += 1;
+        // Verify placeholder requestId was already persisted before network I/O settled!
+        const inFlightDraft = await page.evaluate((sid) => {
+          const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+          return raw ? JSON.parse(raw) : null;
+        }, matterLeadId);
+        assert.ok(
+          typeof inFlightDraft?.requestId === 'string' && inFlightDraft.requestId.length >= 16,
+          'Expected persistent requestId placeholder before api.send settles',
+        );
+        // Simulate another browser tab overwriting the draft with a new user message + requestId mid-flight.
+        await page.evaluate(
+          ({ sid, reqId }) => {
+            localStorage.setItem(
+              `ai-pier.draft.${sid}`,
+              JSON.stringify({ text: '另一标签页正在编辑的新草稿', requestId: reqId }),
+            );
+          },
+          { sid: matterLeadId, reqId: otherTabReqId },
+        );
+        await route.continue();
+      },
+    );
+    await page
+      .getByTestId('cron-assist-bar')
+      .getByRole('button', { name: '帮我梳理当前定时任务' })
+      .click();
+    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.waitForTimeout(150);
+    assert.equal(interceptedSendCount, 1);
+    const draftAfterRace = await page.evaluate((sid) => {
+      const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+      return raw ? JSON.parse(raw) : null;
+    }, matterLeadId);
+    assert.equal(draftAfterRace?.requestId, otherTabReqId);
+    assert.equal(draftAfterRace?.text, '另一标签页正在编辑的新草稿');
+    await page.unroute(`**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`);
+    await page.evaluate((sid) => localStorage.removeItem(`ai-pier.draft.${sid}`), matterLeadId);
+    allowSimulated502 = false;
+
     // P1-08: Stale localStorage pointing to Matter A must NOT hijack URL deep-link to Matter B's coordinator!
     await page.evaluate(
       ({ staleMatterId }) => {
@@ -684,24 +735,79 @@ test(
     await pluginsBar.waitFor({ state: 'visible', timeout: 10_000 });
     await assertCleanViewport(page, 'plugins-manager-cold-start');
 
-    // Seed an existing Home draft to prove P2-08 appends safely instead of overwriting user's draft.
-    await page.evaluate(() => {
-      localStorage.setItem(
-        'ai-pier.draft.home-composer',
-        JSON.stringify({ text: '我原本写了一半的首页草稿' }),
-      );
-    });
+    // Seed an existing Home draft WITH a pure image attachment (even with empty text!) to prove
+    // P1-3 (R2) never discards the user's IndexedDB image attachments during cold start!
+    const pureImageDraft = {
+      text: '',
+      images: [
+        {
+          key: 'img-keep-safe-1',
+          name: 'screenshot.png',
+          type: 'image/png',
+          size: 128,
+        },
+      ],
+    };
+    await page.evaluate((draft) => {
+      localStorage.setItem('ai-pier.draft.home-composer', JSON.stringify(draft));
+    }, pureImageDraft);
 
-    // Click plugin-agnostic preset with 0 sessions -> opens Hub-local new-session home composer preserving prior draft!
+    // Click plugin-agnostic preset with 0 sessions -> opens Hub-local new-session home composer preserving prior image!
     await pluginsBar.getByRole('button', { name: '帮我安装或更新指定插件' }).click();
     await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
     await page.waitForTimeout(150);
     const prefilled = await readEditorText(page, 'home-prompt');
-    assert.match(prefilled, /我原本写了一半的首页草稿/);
     assert.match(prefilled, /pier plugin/);
+    const persistedHome = await page.evaluate(() => {
+      const raw = localStorage.getItem('ai-pier.draft.home-composer');
+      return raw ? JSON.parse(raw) : null;
+    });
+    assert.equal(persistedHome?.images?.length, 1);
+    assert.equal(persistedHome?.images?.[0]?.key, 'img-keep-safe-1');
     const toast = page.getByTestId('coordinator-assist-toast');
     await toast.waitFor({ state: 'visible' });
     assert.match((await toast.textContent()) ?? '', /Hub 本机/);
+
+    // P2-9 (R2): When initial /api/sessions fails (catalog.data === undefined), MUST NOT enter
+    // 0-session cold start and MUST NOT modify existing Home draft!
+    const failedCatalogPage = await browser.newPage({
+      viewport: { width: 1280, height: 860 },
+      locale: 'zh-CN',
+    });
+    t.after(() => failedCatalogPage.close());
+    await failedCatalogPage.route('**/api/sessions', async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'unavailable', message: 'catalog unavailable' }),
+      });
+    });
+    await failedCatalogPage.goto(
+      `${baseUrl}/?view=plugins#token=${encodeURIComponent(journal.token)}`,
+    );
+    await failedCatalogPage.evaluate(() => {
+      localStorage.setItem(
+        'ai-pier.draft.home-composer',
+        JSON.stringify({ text: '切勿被失败目录覆盖的首页草稿' }),
+      );
+    });
+    const failedPluginsBar = failedCatalogPage.getByTestId('plugins-assist-bar');
+    await failedPluginsBar.waitFor({ state: 'visible', timeout: 10_000 });
+    await failedCatalogPage.waitForTimeout(200);
+    await failedPluginsBar.getByRole('button', { name: '帮我安装或更新指定插件' }).click();
+    await failedCatalogPage.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
+    assert.match(
+      (await failedCatalogPage.getByTestId('coordinator-assist-toast').textContent()) ?? '',
+      /正在加载会话列表/,
+    );
+    // Home composer stays hidden inside <Activity mode="hidden"> — view remains on ?view=plugins!
+    assert.equal(await failedCatalogPage.getByTestId('home-composer').isVisible(), false);
+    assert.ok(failedCatalogPage.url().includes('view=plugins'));
+    const untouchedHomeDraft = await failedCatalogPage.evaluate(() => {
+      const raw = localStorage.getItem('ai-pier.draft.home-composer');
+      return raw ? JSON.parse(raw) : null;
+    });
+    assert.equal(untouchedHomeDraft?.text, '切勿被失败目录覆盖的首页草稿');
 
     assert.deepEqual(errors, []);
   },

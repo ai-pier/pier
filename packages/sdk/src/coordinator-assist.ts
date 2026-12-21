@@ -85,11 +85,17 @@ const SECRET_TOKEN_PATTERNS: ReadonlyArray<{ kind: string; regex: RegExp }> = [
   },
 ];
 
+export const ADMIN_ONLY_COORDINATOR_CAPABILITIES: ReadonlySet<string> = new Set([
+  'workspace.settings',
+  'plugins',
+  'providers',
+]);
+
 const SECRET_ASSIGNMENT_PATTERN =
-  /(?:^|[\s,{;"'])(?:app[_-]?secret|api[_-]?key|access[_-]?token|client[_-]?secret|secret[_-]?key|bot[_-]?token|private[_-]?key|auth[_-]?token|feishu[_-]?app[_-]?secret|webhook[_-]?secret)\s*(?:=|:)\s*["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
+  /(?:^|[\s,{;"'])(?:["'])?(?:feishu[\s_-]?app[\s_-]?secret|app[\s_-]?secret|api[\s_-]?key|access[\s_-]?token|client[\s_-]?secret|secret[\s_-]?key|bot[\s_-]?token|private[\s_-]?key|auth[\s_-]?token|refresh[\s_-]?token|bearer[\s_-]?token|webhook[\s_-]?secret|signing[\s_-]?secret|session[\s_-]?token|personal[\s_-]?access[\s_-]?token)(?:["'])?\s*(?:=|:|：)\s*["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
 
 const SECRET_CLI_FLAG_PATTERN =
-  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token)(?:=|\s+)["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
+  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token|private-key|webhook-secret)(?:=|\s+)["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
 
 const PLACEHOLDER_SECRET_PATTERN =
   /^(?:x{4,}|\*{4,}|0{4,}|your[_-]?.*|example[_-]?.*|placeholder|redacted|changeme|dummy|test[_-]?only|disabled|required|optional|configured|unset|null|none|true|false)$/i;
@@ -129,6 +135,30 @@ export function detectSensitiveSecret(text: string): SensitiveSecretMatch {
     }
   }
 
+  return { matched: false };
+}
+
+/**
+ * Scan every user/plugin-supplied text field of an assist request plus an
+ * optional assembled final prompt so secrets cannot bypass blocking via
+ * `stateSummary`, `skillHint`, or `title`.
+ */
+export function detectSensitiveSecretInRequest(
+  request: Pick<PierCoordinatorAssistRequest, 'intent' | 'stateSummary' | 'skillHint' | 'title'>,
+  formattedPrompt?: string,
+): SensitiveSecretMatch {
+  const fields = [
+    request.intent,
+    request.stateSummary,
+    request.skillHint,
+    request.title,
+    formattedPrompt,
+  ];
+  for (const field of fields) {
+    if (!field) continue;
+    const hit = detectSensitiveSecret(field);
+    if (hit.matched) return hit;
+  }
   return { matched: false };
 }
 
@@ -312,6 +342,7 @@ export interface DefaultCoordinatorAssistDeps {
   selectedSessionId?: string;
   resolverCandidates: readonly string[];
   candidateFilters?: readonly PierCoordinatorCandidateFilter[];
+  principalRole?: 'admin' | 'user';
   locale?: 'zh' | 'en';
   targetLabel?: string;
   selectSession?: (sessionId: string) => void;
@@ -331,8 +362,15 @@ export async function executeDefaultCoordinatorAssist(
   const trimmedIntent = request.intent.trim();
   if (!trimmedIntent) return { outcome: 'cancelled' };
 
-  if (detectSensitiveSecret(trimmedIntent).matched) {
+  if (detectSensitiveSecretInRequest({ ...request, intent: trimmedIntent }).matched) {
     return { outcome: 'cancelled', reason: 'secret-blocked' };
+  }
+
+  if (
+    deps.principalRole === 'user' &&
+    ADMIN_ONLY_COORDINATOR_CAPABILITIES.has(request.capability.trim())
+  ) {
+    return { outcome: 'cancelled', reason: 'restricted' };
   }
 
   // Host locks delivery before consulting resolver/candidate state.
@@ -344,6 +382,9 @@ export async function executeDefaultCoordinatorAssist(
     { locale: deps.locale, targetLabel: deps.targetLabel },
   );
   if (!promptText) return { outcome: 'cancelled' };
+  if (detectSensitiveSecretInRequest({ ...request, intent: trimmedIntent }, promptText).matched) {
+    return { outcome: 'cancelled', reason: 'secret-blocked' };
+  }
 
   const resolved = resolveCoordinatorSession({
     sessions: deps.sessions,
@@ -361,6 +402,7 @@ export async function executeDefaultCoordinatorAssist(
     deps.openNewSession({
       enableMcp: true,
       ...(request.title?.trim() ? { titleHint: request.title.trim() } : {}),
+      ...(request.targetScope === 'hub-local' ? { deviceId: '' } : {}),
       initialText: promptText,
     });
     return { outcome: 'opened-new-session', delivery: 'draft' };
@@ -369,7 +411,11 @@ export async function executeDefaultCoordinatorAssist(
   const { session, tier } = resolved;
   const sessionTitle = sessionDisplayTitle(session);
   const effectiveDelivery =
-    requestedDelivery === 'send-if-ready' && canDirectSendForTier(tier) ? 'send-if-ready' : 'draft';
+    requestedDelivery === 'send-if-ready' &&
+    canDirectSendForTier(tier) &&
+    deps.principalRole !== 'user'
+      ? 'send-if-ready'
+      : 'draft';
 
   if (
     effectiveDelivery === 'send-if-ready' &&

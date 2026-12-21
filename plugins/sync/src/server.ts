@@ -569,17 +569,22 @@ export function registerSyncServer(
           throw new PierError('device_not_found', '设备不存在或无权访问。', 404);
         }
         const existing = store.getDeviceState(ownerId, deviceId);
+        const prevEnabled = existing?.enabled !== false;
+        const nextEnabled = body.enabled ?? prevEnabled;
         store.upsertDeviceState({
           ownerId,
           deviceId,
           name: dev.name,
           os: existing?.os,
-          enabled: body.enabled ?? existing?.enabled ?? true,
+          enabled: nextEnabled,
           deviceTags:
             body.deviceTags !== undefined
               ? [...new Set(body.deviceTags)].sort()
               : (existing?.deviceTags ?? []),
         });
+        if (body.enabled !== undefined && nextEnabled !== prevEnabled) {
+          store.invalidatePendingPlansForDevice(ownerId, deviceId);
+        }
         return { state: store.getDeviceState(ownerId, deviceId) };
       });
 
@@ -1020,8 +1025,21 @@ export function registerSyncServer(
 
         const createdSnapshots = [];
         const createdConflicts: SyncConflict[] = [];
+        const appliedDevices: string[] = [];
+        const skippedDisabledDevices: string[] = [];
 
         for (const dev of readyDevices) {
+          // Real-time re-check right before writing to each device so pausing device B
+          // while device A is applying NEVER writes to device B.
+          const livePlan = store.getPlan(plan.id);
+          const liveDeviceState = store.getDeviceState(plan.ownerId, dev.deviceId);
+          if (liveDeviceState?.enabled === false || livePlan?.status === 'stale') {
+            store.updatePlanStatus(plan.id, 'stale');
+            baselineUpdatesByDevice.delete(dev.deviceId);
+            skippedDisabledDevices.push(dev.deviceId);
+            continue;
+          }
+
           const devItems = itemsByDevice.get(dev.deviceId) ?? [];
           const expectedHashes = plan.expectedDeviceFileHashes[dev.deviceId] ?? {};
           const expectedConfigHash = plan.expectedDeviceConfigHashes?.[dev.deviceId];
@@ -1034,6 +1052,7 @@ export function registerSyncServer(
               expectedDeviceConfigHash: expectedConfigHash,
               items: devItems,
             });
+            appliedDevices.push(dev.deviceId);
             for (const snap of applied.snapshots) {
               const hubSnap = {
                 id: snap.id,
@@ -1086,6 +1105,31 @@ export function registerSyncServer(
             }
             throw err;
           }
+        }
+
+        if (skippedDisabledDevices.length > 0) {
+          for (const [devId, updates] of baselineUpdatesByDevice.entries()) {
+            if (!appliedDevices.includes(devId)) continue;
+            await callDevice(req, devId, 'commitBaselines', {
+              workspaceId,
+              ownerKey: plan.ownerId,
+              updates,
+            });
+          }
+          store.updatePlanStatus(plan.id, 'stale');
+          throw new PierError(
+            'plan_stale',
+            `部分设备（${skippedDisabledDevices.join(', ')}）在应用期间被暂停或计划已失效，已跳过写入，请重新生成同步计划。`,
+            409,
+            undefined,
+            {
+              partial: appliedDevices.length > 0,
+              appliedDevices,
+              skippedDevices: skippedDisabledDevices,
+              snapshotsCount: createdSnapshots.length,
+              conflictsCount: createdConflicts.length,
+            },
+          );
         }
 
         for (const [devId, updates] of baselineUpdatesByDevice.entries()) {

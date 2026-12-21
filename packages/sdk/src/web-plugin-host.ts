@@ -10,7 +10,10 @@ import type {
   PierWebState,
 } from '@ai-pier/core/plugin';
 import type { PierClient, SharedEventStream } from './index.ts';
-import { detectSensitiveSecret, executeDefaultCoordinatorAssist } from './coordinator-assist.ts';
+import {
+  detectSensitiveSecretInRequest,
+  executeDefaultCoordinatorAssist,
+} from './coordinator-assist.ts';
 import {
   createPluginRegistry,
   type PierWebPluginFailure,
@@ -213,8 +216,8 @@ export function createPierWebPluginHost(
       delivery: request.delivery === 'send-if-ready' ? 'send-if-ready' : 'draft',
     };
     if (!normalized.intent) return { outcome: 'cancelled' };
-    // Hard-block secrets BEFORE invoking any resolver, host handler, draft writer, or sender.
-    if (detectSensitiveSecret(normalized.intent).matched) {
+    // Hard-block secrets across ALL request fields BEFORE invoking any resolver, host handler, draft writer, or sender.
+    if (detectSensitiveSecretInRequest(normalized).matched) {
       return { outcome: 'cancelled', reason: 'secret-blocked' };
     }
     if (actions.configureWithCoordinator) {
@@ -231,6 +234,7 @@ export function createPierWebPluginHost(
       selectedSessionId: current.selectedSessionId,
       resolverCandidates: registry.methods.resolveCoordinatorCandidates(normalized),
       candidateFilters: [registry.methods.filterCoordinatorCandidate],
+      principalRole: current.principalRole,
       locale: sidePaneContext?.locale,
       targetLabel: current.workspaceName || current.workspaceId,
       selectSession: select ? (id) => select(id) : undefined,

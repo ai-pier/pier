@@ -4,7 +4,7 @@ import type {
   PierCoordinatorAssistResult,
   PierWebPluginHost,
 } from '@ai-pier/core/plugin';
-import { detectSensitiveSecret } from '@ai-pier/sdk';
+import { detectSensitiveSecretInRequest } from '@ai-pier/sdk';
 import type { PierLocale, PierTheme } from './shared.ts';
 
 export type PierAssistPresetIcon =
@@ -311,7 +311,7 @@ export function PierAssistBar({
     if (controlsDisabled || !invokeAssist) return;
     const trimmedIntent = request.intent.trim();
     if (!trimmedIntent) return;
-    if (detectSensitiveSecret(trimmedIntent).matched) {
+    if (detectSensitiveSecretInRequest({ ...request, intent: trimmedIntent }).matched) {
       setError(secretBlockedMessage);
       return;
     }

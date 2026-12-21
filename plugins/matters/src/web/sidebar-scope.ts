@@ -451,18 +451,34 @@ export function createSidebarScope(
     }
   });
 
+  const excludedSessionCache = new WeakMap<MatterWorkspaceSnapshot, ReadonlySet<string>>();
+
+  function getExcludedCandidateSessionIds(workspace: MatterWorkspaceSnapshot): ReadonlySet<string> {
+    const cached = excludedSessionCache.get(workspace);
+    if (cached) return cached;
+    const excluded = new Set<string>();
+    const inactiveMatterIds = new Set<string>();
+    for (const matter of workspace.matters ?? []) {
+      if (matter.status !== 'active') inactiveMatterIds.add(matter.id);
+    }
+    for (const binding of workspace.bindings ?? []) {
+      if (binding.workState === 'archived' || inactiveMatterIds.has(binding.matterId)) {
+        excluded.add(binding.sessionId);
+      }
+    }
+    for (const delegation of workspace.delegations ?? []) {
+      if (isLiveDelegation(delegation)) {
+        excluded.add(delegation.childSessionId);
+      }
+    }
+    excludedSessionCache.set(workspace, excluded);
+    return excluded;
+  }
+
   function isCoordinatorCandidateAllowed(session: Session): boolean {
     const workspace = getWorkspace();
     if (!workspace) return true;
-    const rawBinding = (workspace.bindings ?? []).find((b) => b.sessionId === session.id);
-    if (rawBinding) {
-      if (rawBinding.workState === 'archived') return false;
-      const boundMatter = (workspace.matters ?? []).find((item) => item.id === rawBinding.matterId);
-      if (boundMatter && boundMatter.status !== 'active') return false;
-    }
-    const m = model(workspace);
-    if (isLiveDelegation(m.delegationByChild.get(session.id))) return false;
-    return true;
+    return !getExcludedCandidateSessionIds(workspace).has(session.id);
   }
 
   function resolveActiveCoordinator(context?: PierCoordinatorResolverContext): string | undefined {
@@ -527,8 +543,9 @@ export function createSidebarScope(
       return undefined;
     };
 
-    // Always prefer the active matter of the currently selected session over any
-    // stale localStorage focusedScope/drillMatterId (e.g. URL deep-linked session).
+    // Always lock resolution to the active matter of the currently selected session.
+    // If that matter has no eligible coordinator, return undefined directly rather than
+    // falling back to a stale localStorage scope belonging to a different matter.
     if (state.selectedSessionId) {
       const selectedBinding = m.bindingBySession.get(state.selectedSessionId);
       if (
@@ -536,8 +553,7 @@ export function createSidebarScope(
         selectedBinding.workState !== 'archived' &&
         m.matterById.has(selectedBinding.matterId)
       ) {
-        const fromSelectedMatter = pickForMatter(selectedBinding.matterId);
-        if (fromSelectedMatter) return fromSelectedMatter;
+        return pickForMatter(selectedBinding.matterId);
       }
     }
 

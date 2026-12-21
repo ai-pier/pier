@@ -14,8 +14,10 @@ export type {
   RegisteredWorkspaceView,
 } from './web-plugin-registry.ts';
 export {
+  ADMIN_ONLY_COORDINATOR_CAPABILITIES,
   canDirectSendForTier,
   detectSensitiveSecret,
+  detectSensitiveSecretInRequest,
   executeDefaultCoordinatorAssist,
   formatCoordinatorAssistPrompt,
   isEligibleCoordinatorSession,

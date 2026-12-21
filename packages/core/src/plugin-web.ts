@@ -314,6 +314,7 @@ export interface PierWebPluginHost {
     initialText?: string;
     enableMcp?: boolean;
     sourceSessionId?: string;
+    deviceId?: string;
   }): void;
   refreshCatalog(): void;
   invalidate(): void;

@@ -166,7 +166,7 @@ async function writeCanonicalExportTree(
 }
 
 const SENSITIVE_REMOTE_QUERY_PARAM =
-  /^(?:token|access_token|private_token|auth|auth_token|api_key|apikey|key|secret|password|passwd|pwd|client_secret|sig|signature)$/i;
+  /^(?:token|access[_-]?token|private[_-]?token|auth|auth[_-]?token|api[_-]?key|apikey|key|secret|password|passwd|pwd|client[_-]?secret|sig|signature)$/i;
 
 export function validateGitRemoteUrl(remoteUrl: string): void {
   const trimmed = remoteUrl.trim();
@@ -286,11 +286,69 @@ export function sanitizeGitRemoteUrl(remoteUrl: string): string {
   return redactSecretsFromText(trimmed.replace(/^([^/\s:@]+):[^/\s@]+@/, '$1@'));
 }
 
+function sanitizeEmbeddedUrlForError(rawUrl: string): string {
+  const trailingPunctMatch = /[.,;:)>"'\]]+$/.exec(rawUrl);
+  const trailing = trailingPunctMatch ? trailingPunctMatch[0] : '';
+  const core = trailing ? rawUrl.slice(0, -trailing.length) : rawUrl;
+  try {
+    const parsed = new URL(core);
+    const protocol = parsed.protocol.toLowerCase();
+    let hadCreds = false;
+    if (parsed.password) {
+      hadCreds = true;
+      parsed.password = '';
+    }
+    if (protocol !== 'ssh:') {
+      if (parsed.username) {
+        hadCreds = true;
+        parsed.username = '';
+      }
+    } else if (
+      parsed.username &&
+      (detectKnownSecretPattern(parsed.username) || isHighEntropySecret(parsed.username))
+    ) {
+      hadCreds = true;
+      parsed.username = '';
+    }
+    for (const [param, value] of [...parsed.searchParams.entries()]) {
+      if (
+        SENSITIVE_REMOTE_QUERY_PARAM.test(param) ||
+        detectKnownSecretPattern(value) ||
+        isHighEntropySecret(value)
+      ) {
+        parsed.searchParams.set(param, '[REDACTED]');
+      }
+    }
+    if (parsed.hash && /(?:token|secret|password|key)=/i.test(parsed.hash)) {
+      parsed.hash = '';
+    }
+    let formatted = parsed.toString();
+    if (hadCreds) {
+      formatted = formatted.replace(/^([a-z][a-z0-9+.-]*:\/\/)/i, '$1***@');
+    }
+    return redactSecretsFromText(formatted) + trailing;
+  } catch {
+    return redactSecretsFromText(core.replace(/:\/\/[^/\s@]+@/, '://***@')) + trailing;
+  }
+}
+
+export function sanitizeGitErrorText(rawText: string): string {
+  if (!rawText) return '';
+  const withSanitizedUrls = rawText.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, (match) =>
+    sanitizeEmbeddedUrlForError(match),
+  );
+  const withSanitizedScp = withSanitizedUrls.replace(
+    /\b([^/\s:@]+):[^/\s@]+@([^/\s:]+:[^\s"'<>]+)/g,
+    '$1:***@$2',
+  );
+  return redactSecretsFromText(withSanitizedScp);
+}
+
 export function sanitizeGitBackupConfig(config: GitBackupConfig): GitBackupConfig {
   return {
     ...config,
     remoteUrl: sanitizeGitRemoteUrl(config.remoteUrl),
-    ...(config.lastError ? { lastError: redactSecretsFromText(config.lastError) } : {}),
+    ...(config.lastError ? { lastError: sanitizeGitErrorText(config.lastError) } : {}),
   };
 }
 
@@ -367,7 +425,7 @@ export async function runGitOneWayBackup(input: {
       err instanceof Error
         ? [err.message, (err as { stderr?: string }).stderr ?? ''].filter(Boolean).join(' ')
         : String(err);
-    const safeError = redactSecretsFromText(rawMsg).slice(0, 500);
+    const safeError = sanitizeGitErrorText(rawMsg).slice(0, 500);
     store.recordGitBackupRun(ownerId, { status: 'failed', error: safeError });
     return { status: 'failed', error: safeError, exportedAssets: 0 };
   }

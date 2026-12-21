@@ -223,7 +223,7 @@ export function Workspace({
     });
   };
 
-  const catalogLoaded = catalogData !== undefined || !catalog.isPending;
+  const catalogLoaded = catalog.data !== undefined;
   const coordinatorAssist = useCoordinatorAssist({
     api,
     cache,

@@ -28,6 +28,8 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { createNotifyPlugin } from '../plugins/notify/src/index.ts';
 import { createSyncPlugin } from '../plugins/sync/src/index.ts';
+import { createSidebarScope } from '../plugins/matters/src/web/sidebar-scope.ts';
+import type { MatterWorkspaceSnapshot } from '../plugins/matters/src/model.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -503,8 +505,18 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
   );
   assert.equal(detectSensitiveSecret('-----BEGIN PRIVATE KEY-----\nMIIE').matched, true);
   assert.equal(detectSensitiveSecret('app_secret=myRealFeishuSecret123').matched, true);
+  assert.equal(detectSensitiveSecret('{"appSecret":"abcdef123456"}').matched, true);
+  assert.equal(detectSensitiveSecret('{"apiKey": "myRealApiKey9999"}').matched, true);
+  assert.equal(detectSensitiveSecret('App Secret: abcdef123456').matched, true);
+  assert.equal(detectSensitiveSecret('access-token=tok_real_12345678').matched, true);
+  assert.equal(detectSensitiveSecret('api key: secretVal9999').matched, true);
   assert.equal(
     detectSensitiveSecret('注意：API Key 和 App Secret 我会直接在本地页面表单填写，不发进聊天框')
+      .matched,
+    false,
+  );
+  assert.equal(
+    detectSensitiveSecret('安全提示：飞书 App Secret 仅保存于本机 0600 权限文件，不进入聊天上下文')
       .matched,
     false,
   );
@@ -607,12 +619,30 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
   try {
     await host.ready;
 
-    // Secret hard-blocked BEFORE resolver or draft writer is touched.
+    // Secret hard-blocked BEFORE resolver or draft writer is touched (including stateSummary & skillHint!).
     const blocked = await host.configureWithCoordinator({
       capability: 'providers',
       intent: 'Use key sk-ant-api03-1234567890abcdef please',
     });
     assert.deepEqual(blocked, { outcome: 'cancelled', reason: 'secret-blocked' });
+    assert.equal(resolverCalls, 0);
+    assert.equal(drafts.length, 0);
+
+    const blockedViaSummary = await host.configureWithCoordinator({
+      capability: 'notify',
+      intent: '帮我检查通知状态',
+      stateSummary: '{"appSecret":"abcdef123456"}',
+    });
+    assert.deepEqual(blockedViaSummary, { outcome: 'cancelled', reason: 'secret-blocked' });
+    assert.equal(resolverCalls, 0);
+    assert.equal(drafts.length, 0);
+
+    const blockedViaHint = await host.configureWithCoordinator({
+      capability: 'notify',
+      intent: '帮我检查通知状态',
+      skillHint: 'App Secret: abcdef123456',
+    });
+    assert.deepEqual(blockedViaHint, { outcome: 'cancelled', reason: 'secret-blocked' });
     assert.equal(resolverCalls, 0);
     assert.equal(drafts.length, 0);
 
@@ -683,6 +713,277 @@ test('Coordinator assist security & boundary invariants: hub-local scope, secret
     );
   } finally {
     hostWithoutComposer.dispose();
+  }
+
+  // 5. SDK default execution enforces principalRole ('user' blocked on admin capability & forced draft)
+  // and passes Hub-local deviceId: '' on hub-local cold start.
+  const openedOpts: Array<Record<string, unknown>> = [];
+  const sentForNonAdmin: string[] = [];
+  const draftsForNonAdmin: PierComposerContextPayload[] = [];
+  const nonAdminHost = createPierWebPluginHost(client, {
+    actions: {
+      getState: () => ({
+        sessions: [hubLocal],
+        selectedSessionId: hubLocal.id,
+        principalRole: 'user',
+        devices: [],
+        runtimes: [],
+      }),
+      selectSession: () => {},
+      appendComposerContext: (payload) => {
+        draftsForNonAdmin.push(payload);
+      },
+      openNewSession: (opts) => {
+        openedOpts.push((opts ?? {}) as Record<string, unknown>);
+      },
+    },
+  });
+  try {
+    await nonAdminHost.ready;
+    assert.deepEqual(
+      await nonAdminHost.configureWithCoordinator({
+        capability: 'workspace.settings',
+        intent: '修改全局默认权限',
+      }),
+      { outcome: 'cancelled', reason: 'restricted' },
+    );
+    assert.deepEqual(
+      await nonAdminHost.configureWithCoordinator({
+        capability: 'providers',
+        intent: '检查全局通道',
+      }),
+      { outcome: 'cancelled', reason: 'restricted' },
+    );
+    // Personal capability works but is forced to draft even with explicit target + send-if-ready.
+    const nonAdminDraftRes = await executeDefaultCoordinatorAssist(
+      {
+        capability: 'notify',
+        targetSessionId: hubLocal.id,
+        delivery: 'send-if-ready',
+        intent: '检查我的通知偏好',
+      },
+      {
+        sessions: [hubLocal],
+        resolverCandidates: [],
+        principalRole: 'user',
+        sendMessage: async (sid) => {
+          sentForNonAdmin.push(sid);
+        },
+        appendComposerContext: (payload) => {
+          draftsForNonAdmin.push(payload);
+        },
+      },
+    );
+    assert.equal(nonAdminDraftRes.outcome, 'routed');
+    assert.equal(nonAdminDraftRes.delivery, 'draft');
+    assert.equal(sentForNonAdmin.length, 0);
+  } finally {
+    nonAdminHost.dispose();
+  }
+
+  // Hub-local cold start explicitly passes deviceId: '' so custom hosts lock onto local Hub.
+  const coldStartCalls: Array<Record<string, unknown>> = [];
+  const hubLocalColdRes = await executeDefaultCoordinatorAssist(
+    {
+      capability: 'sync',
+      targetScope: 'hub-local',
+      intent: '同步本机配置',
+    },
+    {
+      sessions: [remoteOnline],
+      resolverCandidates: [remoteOnline.id],
+      openNewSession: (opts) => {
+        coldStartCalls.push((opts ?? {}) as Record<string, unknown>);
+      },
+    },
+  );
+  assert.deepEqual(hubLocalColdRes, { outcome: 'opened-new-session', delivery: 'draft' });
+  assert.equal(coldStartCalls.length, 1);
+  assert.equal(coldStartCalls[0]?.deviceId, '');
+});
+
+test('Matters sidebar-scope: never falls back to stale localStorage matter when selected matter lacks eligible coordinator, and filters 5000 sessions in O(N)', () => {
+  const storage = new Map<string, string>([
+    ['pier.matters.sidebar.scope.v1', 'matter-b'],
+    ['pier.matters.sidebar.drill.v1', 'matter-b'],
+  ]);
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+    innerWidth: 1280,
+  };
+
+  try {
+    const memberA = makeSession({ id: 'sess-member-a', title: 'Member A' });
+    const offlineCoordA = makeSession({
+      id: 'sess-coord-a-offline',
+      title: 'Offline Coord A',
+      device: { id: 'node-a', name: 'Node A', online: false },
+    });
+    const onlineCoordB = makeSession({ id: 'sess-coord-b', title: 'Coord B' });
+
+    const nowIso = '2026-12-21T10:00:00.000Z';
+    const baseSnapshot: MatterWorkspaceSnapshot = {
+      enabled: true,
+      revision: 1,
+      memoryCounts: {},
+      matters: [
+        {
+          id: 'matter-a',
+          title: 'Matter A',
+          summary: '',
+          parentId: null,
+          status: 'active',
+          policy: { defaultMaxAutoRounds: 3, autoWakeSupervisors: true },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'matter-b',
+          title: 'Matter B',
+          summary: '',
+          parentId: null,
+          status: 'active',
+          policy: { defaultMaxAutoRounds: 3, autoWakeSupervisors: true },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      bindings: [
+        {
+          matterId: 'matter-a',
+          sessionId: memberA.id,
+          role: 'member',
+          workState: 'active',
+          contextMode: 'collaborate',
+          joinedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          matterId: 'matter-a',
+          sessionId: offlineCoordA.id,
+          role: 'coordinator',
+          workState: 'active',
+          contextMode: 'collaborate',
+          joinedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          matterId: 'matter-b',
+          sessionId: onlineCoordB.id,
+          role: 'coordinator',
+          workState: 'active',
+          contextMode: 'collaborate',
+          joinedAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      delegations: [],
+    };
+
+    let currentWorkspace: MatterWorkspaceSnapshot = baseSnapshot;
+    const mockHost = {
+      getState: (): PierWebState => ({
+        sessions: [memberA, offlineCoordA, onlineCoordB],
+        selectedSessionId: memberA.id,
+        devices: [],
+        runtimes: [],
+      }),
+      subscribe: () => () => {},
+      invalidate: () => {},
+      selectSession: () => {},
+    } as unknown as PierWebPluginHost;
+
+    const scope = createSidebarScope(
+      mockHost,
+      () => currentWorkspace,
+      () => {},
+    );
+    try {
+      // Selected session belongs to Matter A whose only coordinator is offline -> MUST return undefined,
+      // NOT fall back to stale localStorage Matter B's online coordinator!
+      assert.equal(
+        scope.resolveActiveCoordinator({ capability: 'cron', targetScope: 'hub-local' }),
+        undefined,
+      );
+
+      // Performance benchmark: 5,000 sessions + 5,000 bindings + 1,000 delegations must filter in O(N) (< 100ms).
+      const bigSessions: Session[] = [];
+      const bigBindings: MatterWorkspaceSnapshot['bindings'] = [];
+      const bigDelegations: MatterWorkspaceSnapshot['delegations'] = [];
+      for (let i = 0; i < 5000; i++) {
+        const sid = `perf-sess-${i}`;
+        bigSessions.push(makeSession({ id: sid, title: `Session ${i}` }));
+        bigBindings.push({
+          matterId: i % 10 === 0 ? 'matter-archived' : 'matter-a',
+          sessionId: sid,
+          role: 'member',
+          workState: i % 7 === 0 ? 'archived' : 'active',
+          contextMode: 'collaborate',
+          joinedAt: nowIso,
+          updatedAt: nowIso,
+        });
+        if (i < 1000) {
+          bigDelegations.push({
+            id: `del-${i}`,
+            matterId: 'matter-a',
+            supervisorSessionId: onlineCoordB.id,
+            childSessionId: sid,
+            goal: `Task ${i}`,
+            status: 'active',
+            autoRounds: 1,
+            maxAutoRounds: 3,
+            escalationRevision: 0,
+            pendingCallback: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      }
+      currentWorkspace = {
+        ...baseSnapshot,
+        matters: [
+          ...baseSnapshot.matters,
+          {
+            id: 'matter-archived',
+            title: 'Archived Matter',
+            summary: '',
+            parentId: null,
+            status: 'archived',
+            policy: { defaultMaxAutoRounds: 3, autoWakeSupervisors: true },
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+        ],
+        bindings: bigBindings,
+        delegations: bigDelegations,
+      };
+
+      const start = performance.now();
+      let allowedCount = 0;
+      for (const s of bigSessions) {
+        if (scope.isCoordinatorCandidateAllowed(s)) allowedCount += 1;
+      }
+      const elapsedMs = performance.now() - start;
+      assert.ok(allowedCount > 0 && allowedCount < 5000);
+      assert.equal(scope.isCoordinatorCandidateAllowed(bigSessions[0]!), false);
+      assert.ok(
+        elapsedMs < 150,
+        `5,000-session candidate filtering must be O(1)/lookup (<150ms), took ${elapsedMs.toFixed(1)}ms`,
+      );
+    } finally {
+      scope.dispose();
+    }
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
   }
 });
 
@@ -1128,17 +1429,20 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
     true,
   );
 
-  // Disabling a device after generating a plan MUST invalidate that plan with 409 plan_stale on apply!
+  // Disabling AND even re-enabling a device after generating a plan MUST permanently invalidate that plan (409 plan_stale)!
   const { data: freshPlan } = await runJson<{ plan: { id: string; status: string } }>([
     'sync',
     'plan',
   ]);
   assert.equal(freshPlan.plan.status, 'pending');
   await runJson(['sync', 'device', localDeviceId, '--disable']);
-  const staleApply = await runPierCli(['sync', 'apply', freshPlan.plan.id], cliEnv);
-  assert.notEqual(staleApply.exitCode, 0);
-  assert.match(staleApply.stderr + staleApply.stdout, /plan_stale|已变更|已停用/);
   await runJson(['sync', 'device', localDeviceId, '--enable']);
+  const staleApplyAfterToggle = await runPierCli(['sync', 'apply', freshPlan.plan.id], cliEnv);
+  assert.notEqual(staleApplyAfterToggle.exitCode, 0);
+  assert.match(
+    staleApplyAfterToggle.stderr + staleApplyAfterToggle.stdout,
+    /plan_stale|已过期|已变更|已停用/,
+  );
 
   const badSyncDevice = await runPierCli(
     ['sync', 'device', localDeviceId, '--enable', '--disable'],
@@ -1177,12 +1481,16 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
     'https://token-only@example.com/repo.git',
     'https://example.com/repo.git?token=secret-query-token-123',
     'https://example.com/repo.git?access_token=secret-access-token-456',
+    'https://example.com/repo.git?access-token=hyphen-token-789',
+    'https://example.com/repo.git?api-key=hyphen-apikey-101',
+    'https://example.com/repo.git?private-token=hyphen-priv-202',
   ]) {
     const badRemoteUrl = await runPierCli(['sync', 'backup-config', '--remote', unsafeUrl], cliEnv);
     assert.notEqual(badRemoteUrl.exitCode, 0, `Expected unsafe URL to be rejected: ${unsafeUrl}`);
     assert.equal(badRemoteUrl.stderr.includes('secret-pass'), false);
     assert.equal(badRemoteUrl.stderr.includes('secret-query-token-123'), false);
     assert.equal(badRemoteUrl.stderr.includes('secret-access-token-456'), false);
+    assert.equal(badRemoteUrl.stderr.includes('hyphen-token-789'), false);
   }
 
   const badBackupToggle = await runPierCli(
