@@ -1,4 +1,4 @@
-import { validateReplyImages } from '../reply-images.ts';
+import { prepareReplyImages } from '../reply-images.ts';
 import { createNativeSession } from '../create-session.ts';
 import { newSessionStream } from '../stream-callback.ts';
 import {
@@ -462,14 +462,15 @@ export function registerForkRoutes(
       }
       if (await hub?.store.operationRoute(requestId))
         throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+      const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
       const prepared = await service.prepareFork(sourceId, {
         text,
-        images,
+        images: preparedImages?.images,
         settings: effectiveSettings,
         pierMcp,
         requestId,
       });
-      const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
+      const fingerprints = preparedImages?.fingerprints;
       const forkLineageMeta = {
         agent: prepared.agent,
         cwd: prepared.cwd,

@@ -14,7 +14,7 @@ import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { inheritedSendMode } from './federated-send.ts';
-import { validateReplyImages } from './reply-images.ts';
+import { prepareReplyImages } from './reply-images.ts';
 import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
 import { newSessionStream, sessionStream } from './stream-callback.ts';
 import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
@@ -247,14 +247,15 @@ export function registerDeviceSessionHandlers(
           effectiveSettings = { ...p.settings, permissionMode: childCeiling };
         }
       }
+      const preparedImages = p.images?.length ? await prepareReplyImages(p.images) : undefined;
       const prepared = await node.service.prepareFork(p.id, {
         text: p.text,
-        images: p.images,
+        images: preparedImages?.images,
         settings: effectiveSettings,
         pierMcp: p.pierMcp,
         requestId: p.requestId,
       });
-      const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
+      const fingerprints = preparedImages?.fingerprints;
       const events = node.events;
       if (!events) throw new Error('The node event store is required');
       return node.journal.dispatch(
@@ -353,15 +354,16 @@ export function registerDeviceSessionHandlers(
         !p.delivery && effectivePermission
           ? { ...p.settings, permissionMode: effectivePermission }
           : p.settings;
+      const preparedImages = p.images?.length ? await prepareReplyImages(p.images) : undefined;
       const prepared = await node.service.prepareSend(
         p.id,
         p.text,
-        p.images,
+        preparedImages?.images,
         effectiveSettings,
         p.requestId,
         p.delivery,
       );
-      const images = p.images?.length ? await validateReplyImages(p.images) : undefined;
+      const images = preparedImages?.fingerprints;
       if (!node.events) throw new Error('The node event store is required');
       const events = node.events;
       // The dispatch callback runs only for the durable claim owner. A

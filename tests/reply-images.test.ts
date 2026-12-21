@@ -1,15 +1,121 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { EventStore } from '../apps/daemon/src/event-store.ts';
+import { asEventStorage, asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
+import {
+  prepareReplyImages,
+  replyImageMaxDimension,
+  validateReplyImages,
+} from '../apps/daemon/src/reply-images.ts';
+import {
+  registerDeviceSessionHandlers,
+  type DeviceRequestHandler,
+} from '../apps/daemon/src/device-node-requests.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import type { Adapter, ReplyImage } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
+
+interface SharpMetadata {
+  width?: number;
+  height?: number;
+  format?: string;
+  orientation?: number;
+  pages?: number;
+}
+
+interface SharpInstance {
+  png(options?: { compressionLevel?: number }): SharpInstance;
+  jpeg(options?: { quality?: number }): SharpInstance;
+  webp(options?: { quality?: number; delay?: number[] }): SharpInstance;
+  gif(options?: { delay?: number[] }): SharpInstance;
+  withMetadata(options: { orientation: number }): SharpInstance;
+  metadata(): Promise<SharpMetadata>;
+  toBuffer(): Promise<Buffer>;
+}
+
+type SharpFactory = (
+  input:
+    | Buffer
+    | Buffer[]
+    | {
+        create: {
+          width: number;
+          height: number;
+          channels: 3 | 4;
+          background: { r: number; g: number; b: number; alpha?: number };
+        };
+      },
+  options?: { animated?: boolean; join?: { animated?: boolean } },
+) => SharpInstance;
+
+const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
+const sharp = daemonRequire('sharp') as SharpFactory;
+
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+async function makePng(width: number, height: number): Promise<ReplyImage> {
+  const bytes = await sharp({
+    create: { width, height, channels: 4, background: { r: 24, g: 120, b: 220, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+  return { mediaType: 'image/png', data: bytes.toString('base64') };
+}
+
+async function makeJpeg(width: number, height: number, orientation?: number): Promise<ReplyImage> {
+  let pipeline = sharp({
+    create: { width, height, channels: 3, background: { r: 220, g: 80, b: 40 } },
+  }).jpeg({ quality: 92 });
+  if (orientation !== undefined) {
+    pipeline = pipeline.withMetadata({ orientation });
+  }
+  const bytes = await pipeline.toBuffer();
+  return { mediaType: 'image/jpeg', data: bytes.toString('base64') };
+}
+
+async function makeStaticGif(width: number, height: number): Promise<ReplyImage> {
+  const bytes = await sharp({
+    create: { width, height, channels: 4, background: { r: 60, g: 180, b: 90, alpha: 1 } },
+  })
+    .gif()
+    .toBuffer();
+  return { mediaType: 'image/gif', data: bytes.toString('base64') };
+}
+
+async function makeAnimatedImage(
+  format: 'gif' | 'webp',
+  width: number,
+  height: number,
+): Promise<ReplyImage> {
+  const frame1 = await sharp({
+    create: { width, height, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+  const frame2 = await sharp({
+    create: { width, height, channels: 4, background: { r: 0, g: 0, b: 255, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+  const pipeline = sharp([frame1, frame2], { join: { animated: true } });
+  const bytes =
+    format === 'gif'
+      ? await pipeline.gif({ delay: [100, 100] }).toBuffer()
+      : await pipeline.webp({ delay: [100, 100] }).toBuffer();
+  return {
+    mediaType: format === 'gif' ? 'image/gif' : 'image/webp',
+    data: bytes.toString('base64'),
+  };
+}
+
 const photo: ReplyImage = {
   mediaType: 'image/png',
   data: 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGMQa3KGIwbiOABhUw2xXNfuuQAAAABJRU5ErkJggg==',
@@ -121,4 +227,277 @@ test('picture-only replies are validated, byte-scoped and journaled across daemo
   });
   assert.equal(writes.length, 1);
   assert.deepEqual((await second.operation(k)).receipt, receipt);
+});
+
+test('prepareReplyImages downscales oversized 2400x1600 PNG to 2000x1333 and fingerprints raw bytes', async () => {
+  const oversized = await makePng(2400, 1600);
+  const rawBytes = Buffer.from(oversized.data, 'base64');
+
+  const prepared = await prepareReplyImages([oversized]);
+  assert.equal(prepared.images.length, 1);
+  assert.equal(prepared.images[0].mediaType, 'image/png');
+  assert.notEqual(prepared.images[0].data, oversized.data);
+
+  const outBytes = Buffer.from(prepared.images[0].data, 'base64');
+  const meta = await sharp(outBytes).metadata();
+  assert.equal(meta.format, 'png');
+  assert.equal(meta.width, 2000);
+  assert.equal(meta.height, 1333);
+  assert.ok((meta.width ?? 0) <= replyImageMaxDimension);
+  assert.ok((meta.height ?? 0) <= replyImageMaxDimension);
+
+  assert.deepEqual(prepared.fingerprints, [{ mediaType: 'image/png', sha256: sha256(rawBytes) }]);
+  assert.deepEqual(await validateReplyImages([oversized]), prepared.fingerprints);
+});
+
+test('prepareReplyImages downscales oversized 3000x2400 JPEG to 2000x1600', async () => {
+  const oversized = await makeJpeg(3000, 2400);
+  const rawBytes = Buffer.from(oversized.data, 'base64');
+
+  const prepared = await prepareReplyImages([oversized]);
+  assert.equal(prepared.images.length, 1);
+  assert.equal(prepared.images[0].mediaType, 'image/jpeg');
+
+  const meta = await sharp(Buffer.from(prepared.images[0].data, 'base64')).metadata();
+  assert.equal(meta.format, 'jpeg');
+  assert.equal(meta.width, 2000);
+  assert.equal(meta.height, 1600);
+  assert.deepEqual(prepared.fingerprints, [{ mediaType: 'image/jpeg', sha256: sha256(rawBytes) }]);
+});
+
+test('prepareReplyImages respects EXIF orientation 6 visual dimensions when resizing or passing through', async () => {
+  // Raw 2400x1200 rotated 90deg -> visual 1200x2400 -> downscaled to 1000x2000.
+  const tallRotated = await makeJpeg(2400, 1200, 6);
+  const tallPrepared = await prepareReplyImages([tallRotated]);
+  const tallMeta = await sharp(Buffer.from(tallPrepared.images[0].data, 'base64')).metadata();
+  assert.equal(tallMeta.format, 'jpeg');
+  assert.equal(tallMeta.width, 1000);
+  assert.equal(tallMeta.height, 2000);
+  assert.equal(tallMeta.orientation, undefined);
+
+  // Raw 1200x2400 rotated 90deg -> visual 2400x1200 -> downscaled to 2000x1000.
+  const wideRotated = await makeJpeg(1200, 2400, 6);
+  const widePrepared = await prepareReplyImages([wideRotated]);
+  const wideMeta = await sharp(Buffer.from(widePrepared.images[0].data, 'base64')).metadata();
+  assert.equal(wideMeta.format, 'jpeg');
+  assert.equal(wideMeta.width, 2000);
+  assert.equal(wideMeta.height, 1000);
+  assert.equal(wideMeta.orientation, undefined);
+
+  // Raw 1800x1200 rotated 90deg -> visual 1200x1800 (within 2000x2000) -> untouched passthrough.
+  const withinRotated = await makeJpeg(1800, 1200, 6);
+  const withinPrepared = await prepareReplyImages([withinRotated]);
+  assert.strictEqual(withinPrepared.images[0], withinRotated);
+  assert.equal(withinPrepared.images[0].data, withinRotated.data);
+});
+
+test('prepareReplyImages passes through <= 2000x2000 PNG byte-for-byte without re-encoding', async () => {
+  const boundaryPng = await makePng(2000, 2000);
+  const smallPng = await makePng(640, 480);
+
+  const prepared = await prepareReplyImages([boundaryPng, smallPng]);
+  assert.strictEqual(prepared.images[0], boundaryPng);
+  assert.strictEqual(prepared.images[1], smallPng);
+  assert.equal(prepared.images[0].data, boundaryPng.data);
+  assert.equal(prepared.images[1].data, smallPng.data);
+});
+
+test('prepareReplyImages preserves multi-frame animated GIF/WebP while resizing static oversized GIF', async () => {
+  const animGif = await makeAnimatedImage('gif', 2200, 100);
+  const animWebp = await makeAnimatedImage('webp', 2200, 100);
+  const staticGif = await makeStaticGif(2400, 1600);
+
+  const prepared = await prepareReplyImages([animGif, animWebp, staticGif]);
+
+  assert.strictEqual(prepared.images[0], animGif);
+  assert.equal(prepared.images[0].data, animGif.data);
+  const gifMeta = await sharp(Buffer.from(prepared.images[0].data, 'base64'), {
+    animated: true,
+  }).metadata();
+  assert.equal(gifMeta.pages, 2);
+
+  assert.strictEqual(prepared.images[1], animWebp);
+  assert.equal(prepared.images[1].data, animWebp.data);
+  const webpMeta = await sharp(Buffer.from(prepared.images[1].data, 'base64'), {
+    animated: true,
+  }).metadata();
+  assert.equal(webpMeta.pages, 2);
+
+  const staticMeta = await sharp(Buffer.from(prepared.images[2].data, 'base64')).metadata();
+  assert.equal(staticMeta.width, 2000);
+  assert.equal(staticMeta.height, 1333);
+});
+
+test('HTTP send, create, fork and node RPC deliver <= 2000px normalized images with stable idempotency', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-image-resize-e2e-'));
+  const nativeId = randomUUID();
+  const session = {
+    nativeId,
+    title: 'retina screenshots',
+    cwd: dir,
+    updatedAt: new Date().toISOString(),
+  };
+  const sendWrites: { text: string; images?: readonly ReplyImage[] }[] = [];
+  const createWrites: { text: string; images?: readonly ReplyImage[] }[] = [];
+  const forkWrites: { text?: string; images?: readonly ReplyImage[] }[] = [];
+
+  const adapter: Adapter = {
+    agent: 'claude',
+    supportsImageInput: true,
+    async list() {
+      return [session];
+    },
+    async lookup() {
+      return session;
+    },
+    async read() {
+      return { session, access: { mode: 'reply' }, canFork: true, messages: [] };
+    },
+    async send(target, text, images) {
+      assert.equal(target, nativeId);
+      sendWrites.push({ text, images });
+      return { nativeId, turnId: 'resized-turn' };
+    },
+    async create(_cwd, text, images) {
+      createWrites.push({ text, images });
+      return { nativeId: randomUUID(), turnId: 'created-turn' };
+    },
+    async fork(_sourceNativeId, options) {
+      forkWrites.push({ text: options.text, images: options.images });
+      return { nativeId: randomUUID(), turnId: 'forked-turn' };
+    },
+  };
+
+  let app: ReturnType<typeof buildServer> | undefined;
+  t.after(async () => {
+    await app?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  async function boot() {
+    const journal = new SendJournal(dir);
+    app = buildServer({
+      journal,
+      service: new PierService([{ source: 'retina', adapter }], () => true),
+    });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    return new PierClient({ baseUrl, token: journal.token });
+  }
+
+  const bigPng = await makePng(2400, 1600);
+  const anotherPng = await makePng(2400, 1200);
+
+  const client = await boot();
+  const sessionId = (await client.list()).sessions[0]!.id;
+
+  // 1. HTTP POST /api/sessions/:id/messages delivers resized image and replays idempotently.
+  const sendReqId = randomUUID();
+  const receipt = await client.send(sessionId, 'check screenshot', sendReqId, {
+    images: [bigPng],
+  });
+  assert.equal(sendWrites.length, 1);
+  assert.equal(sendWrites[0]!.images?.length, 1);
+  const deliveredSendMeta = await sharp(
+    Buffer.from(sendWrites[0]!.images![0]!.data, 'base64'),
+  ).metadata();
+  assert.equal(deliveredSendMeta.format, 'png');
+  assert.equal(deliveredSendMeta.width, 2000);
+  assert.equal(deliveredSendMeta.height, 1333);
+
+  // Idempotent replay with the same raw oversized image across daemon restart hits the cached receipt.
+  await app!.close();
+  app = undefined;
+  const restarted = await boot();
+  assert.deepEqual(
+    await restarted.send(sessionId, 'check screenshot', sendReqId, { images: [bigPng] }),
+    receipt,
+  );
+  assert.equal(sendWrites.length, 1);
+  await assert.rejects(
+    restarted.send(sessionId, 'check screenshot', sendReqId, { images: [anotherPng] }),
+    { code: 'request_conflict' },
+  );
+
+  // 2. HTTP POST /api/sessions (create) delivers resized image.
+  await restarted.create('claude', dir, 'start with screenshot', randomUUID(), {
+    images: [bigPng],
+  });
+  assert.equal(createWrites.length, 1);
+  const deliveredCreateMeta = await sharp(
+    Buffer.from(createWrites[0]!.images![0]!.data, 'base64'),
+  ).metadata();
+  assert.equal(deliveredCreateMeta.width, 2000);
+  assert.equal(deliveredCreateMeta.height, 1333);
+
+  // 3. HTTP POST /api/sessions/:id/fork delivers resized image.
+  await restarted.fork(sessionId, randomUUID(), {
+    text: 'fork with screenshot',
+    images: [bigPng],
+  });
+  assert.equal(forkWrites.length, 1);
+  const deliveredForkMeta = await sharp(
+    Buffer.from(forkWrites[0]!.images![0]!.data, 'base64'),
+  ).metadata();
+  assert.equal(deliveredForkMeta.width, 2000);
+  assert.equal(deliveredForkMeta.height, 1333);
+
+  // 4. Device-node RPC send & fork handlers also deliver resized images.
+  const nodeDir = await mkdtemp(join(tmpdir(), 'pier-node-image-resize-'));
+  const nodeJournal = new SendJournal(nodeDir);
+  const nodeEvents = new EventStore(nodeDir);
+  t.after(async () => {
+    nodeEvents.close();
+    nodeJournal.close();
+    await rm(nodeDir, { recursive: true, force: true });
+  });
+  const handlers = new Map<
+    string,
+    { schema: { parse(input: unknown): unknown }; handler: (args: unknown) => Promise<unknown> }
+  >();
+  const serve = ((
+    name: string,
+    schema: { parse(input: unknown): unknown },
+    handler: (args: unknown) => Promise<unknown>,
+  ) => {
+    handlers.set(name, { schema, handler });
+  }) as unknown as DeviceRequestHandler;
+  const nodeService = new PierService([{ source: 'retina', adapter }], () => true);
+  registerDeviceSessionHandlers(serve, {
+    service: nodeService,
+    journal: asJournalStorage(nodeJournal),
+    events: asEventStorage(nodeEvents),
+  });
+
+  const sendHandler = handlers.get('send')!;
+  const nodeSendReqId = randomUUID();
+  await sendHandler.handler(
+    sendHandler.schema.parse({
+      id: sessionId,
+      text: 'remote send',
+      requestId: nodeSendReqId,
+      images: [bigPng],
+    }),
+  );
+  assert.equal(sendWrites.length, 2);
+  const nodeSendMeta = await sharp(
+    Buffer.from(sendWrites[1]!.images![0]!.data, 'base64'),
+  ).metadata();
+  assert.equal(nodeSendMeta.width, 2000);
+  assert.equal(nodeSendMeta.height, 1333);
+
+  const forkHandler = handlers.get('fork')!;
+  await forkHandler.handler(
+    forkHandler.schema.parse({
+      id: sessionId,
+      text: 'remote fork',
+      requestId: randomUUID(),
+      images: [bigPng],
+    }),
+  );
+  assert.equal(forkWrites.length, 2);
+  const nodeForkMeta = await sharp(
+    Buffer.from(forkWrites[1]!.images![0]!.data, 'base64'),
+  ).metadata();
+  assert.equal(nodeForkMeta.width, 2000);
+  assert.equal(nodeForkMeta.height, 1333);
 });

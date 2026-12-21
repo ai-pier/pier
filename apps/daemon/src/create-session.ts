@@ -8,7 +8,7 @@ import { newSessionStream } from './stream-callback.ts';
 import type { JournalStoreInput, SetSessionIsolationInput } from './storage/types.ts';
 import { normalizeSessionTitleInput } from './storage/journal-logic.ts';
 import type { ProviderStore } from './provider-store.ts';
-import { validateReplyImages } from './reply-images.ts';
+import { prepareReplyImages } from './reply-images.ts';
 import { settingsSchema } from './device-wire.ts';
 
 export const collaborativeCreationSchema = z.strictObject({
@@ -75,12 +75,13 @@ export async function createNativeSession(
       effectiveSettings = { ...effectiveSettings, provider: defaultProvider };
     }
   }
+  const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
   const prepared = await service.prepareCreate(
     agent,
     cwd,
     requestId,
     text,
-    images,
+    preparedImages?.images,
     effectiveSettings,
     pierMcp,
   );
@@ -120,7 +121,7 @@ export async function createNativeSession(
     {
       cwd: prepared.cwd,
       kind: 'message',
-      images: images?.length ? await validateReplyImages(images) : undefined,
+      images: preparedImages?.fingerprints,
       settings: effectiveSettings,
       creation: true,
       pierMcp,

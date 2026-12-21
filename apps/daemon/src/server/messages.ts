@@ -1,4 +1,4 @@
-import { validateReplyImages } from '../reply-images.ts';
+import { prepareReplyImages } from '../reply-images.ts';
 import { sessionStream } from '../stream-callback.ts';
 import { BrokerDetachedError } from '../runtime-broker-protocol.ts';
 import {
@@ -257,16 +257,17 @@ export function registerMessageRoutes(
       }
       if (await hub?.store.operationRoute(requestId))
         throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+      const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
       // Authorize before serving a retained receipt, including after a change of project scope.
       const { cwd, agent, deliver } = await service.prepareSend(
         req.params.id,
         text,
-        images,
+        preparedImages?.images,
         effectiveSettings,
         requestId,
         delivery,
       );
-      const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
+      const fingerprints = preparedImages?.fingerprints;
       const receipt = await dispatch((begin) =>
         journal.dispatch(
           req.params.id,
