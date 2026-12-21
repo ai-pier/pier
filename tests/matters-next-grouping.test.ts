@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
+import type { Operation, PierEvent } from '../packages/core/src/index.ts';
 import { matterTools } from '../plugins/matters-next/src/tools.ts';
 import type { WorkspaceSnapshot } from '../plugins/matters-next/src/web/api.ts';
 import { groupingFixture } from './matters-next-grouping-fixture.ts';
@@ -783,36 +784,72 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   assert.equal(f.detail(s4).messages.length, beforeDismissCount + 2);
 
   // 6. Running session persists pendingWakeup and auto-flushes when idle event fires.
+  // Let the daemon publish the initial completion first. Reusing that turn ID would
+  // be deduplicated, leaving no new idle signal to release the pending wakeup.
+  let initialCompletion: Promise<PierEvent> | undefined;
+  f.beforeReceipt(async (_, id) => {
+    const first = f.detail(id).turns?.at(-1);
+    assert.ok(first);
+    initialCompletion = f.waitForEvent(
+      id,
+      (e) => e.type === 'turn.completed' && e.turnId === first.id,
+    );
+  });
   const s5 = await f.create();
+  f.beforeReceipt();
+  assert.ok(initialCompletion);
+  const initialEvent = await initialCompletion;
   await f.tool(s5, 'matter_route', { decision: 'suggest_only', matterId });
-  f.detail(s5).session.activity = { state: 'running' };
+  const busyTurn = f.startTurn(s5);
+  assert.notEqual(busyTurn, initialEvent.turnId);
   const beforeRunningCount = f.detail(s5).messages.length;
   await f.call('POST', intake(s5) + 'apply', lead(matterId));
   // Binding committed immediately, wakeup deferred while running.
   assert.equal(f.detail(s5).messages.length, beforeRunningCount);
-  assert.ok(
-    (await snapshot(f)).bindings.some((b) => b.sessionId === s5 && b.matterId === matterId),
-  );
-  f.finishIdle(s5);
-  await waitUntil(
-    () => f.detail(s5).messages.length === beforeRunningCount + 2,
-    'pending wakeup should flush once running session turns idle',
-  );
-  assert.match(
-    f.detail(s5).messages[beforeRunningCount].text,
-    /<pier-intake-wakeup kind="coordinator">/,
-  );
+  async function pendingRequest(id: string) {
+    const state = await snapshot(f);
+    assert.ok(state.bindings.some((b) => b.sessionId === id && b.matterId === matterId));
+    const pending = state.intakes.find((r) => r.sessionId === id)?.pendingWakeup;
+    assert.ok(pending?.requestId);
+    assert.equal(pending.failed, undefined);
+    return pending.requestId;
+  }
+  async function checkWakeup(id: string, before: number, requestId: string) {
+    const messages = f.detail(id).messages;
+    assert.equal(messages.length, before + 2);
+    assert.match(messages[before].text, /<pier-intake-wakeup kind="coordinator">/);
+    assert.equal(messages[before].sourceMessageId, requestId);
+    const op: Operation = await f.call('GET', '/api/operations/' + requestId);
+    assert.equal(op.sessionId, id);
+    assert.equal(op.state, 'completed');
+    assert.ok(op.receipt?.turnId);
+    assert.equal(op.receipt.turnId, messages[before].turnId);
+    const row = (await snapshot(f)).intakes.find((r) => r.sessionId === id);
+    assert.ok(row);
+    assert.equal(row.pendingWakeup, undefined);
+  }
+  const wakeRequest = await pendingRequest(s5);
+  const [idleEvent] = await Promise.all([
+    f.finishIdle(s5),
+    waitUntil(
+      () => f.detail(s5).messages.length === beforeRunningCount + 2,
+      'pending wakeup should flush once running session turns idle',
+    ),
+  ]);
+  assert.equal(idleEvent.turnId, busyTurn);
+  await checkWakeup(s5, beforeRunningCount, wakeRequest);
 
   // 7. Persisted pendingWakeup recovers across daemon restart when session is idle after restart.
   const sRestart = await f.create();
   await f.tool(sRestart, 'matter_route', { decision: 'suggest_only', matterId });
-  f.detail(sRestart).session.activity = { state: 'running' };
+  f.startTurn(sRestart);
   const beforeRestartCount = f.detail(sRestart).messages.length;
   await f.call('POST', intake(sRestart) + 'apply', lead(matterId));
   assert.equal(f.detail(sRestart).messages.length, beforeRestartCount);
-  f.detail(sRestart).session.activity = { state: 'idle' };
-  await f.restart();
-  assert.equal(f.detail(sRestart).messages.length, beforeRestartCount + 2);
+  const restartRequest = await pendingRequest(sRestart);
+  await f.restart({ completeWhileStopped: sRestart });
+  await checkWakeup(sRestart, beforeRestartCount, restartRequest);
+  await checkWakeup(s5, beforeRunningCount, wakeRequest);
 
   // 8. Human message sent while pendingWakeup is waiting cancels pendingWakeup cleanly.
   const sCancelWake = await f.create();
@@ -821,7 +858,7 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
     matterId,
     targetSupervisorId: leadId,
   });
-  f.detail(sCancelWake).session.activity = { state: 'running' };
+  f.startTurn(sCancelWake);
   const cancelDel = (await f.call('POST', intake(sCancelWake) + 'apply', {
     decision: 'delegate_to_coordinator',
     matterId,
@@ -830,7 +867,7 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   })) as { delegationId: string };
   await f.send(sCancelWake, '我直接补充新指令，不用系统唤醒了');
   const countAfterHuman = f.detail(sCancelWake).messages.length;
-  f.finishIdle(sCancelWake);
+  await f.finishIdle(sCancelWake);
   await delay(60);
   assert.equal(f.detail(sCancelWake).messages.length, countAfterHuman);
   assert.ok(!f.detail(sCancelWake).messages.some((m) => m.text.includes('<pier-intake-wakeup')));
@@ -839,23 +876,25 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   // 8b. Human send with delivery_unknown pauses/cancels deferred wakeup (no duplicate instruction on idle).
   const sUnknownHuman = await f.create();
   await f.tool(sUnknownHuman, 'matter_route', { decision: 'suggest_only', matterId });
-  f.detail(sUnknownHuman).session.activity = { state: 'running' };
+  f.startTurn(sUnknownHuman);
   await f.call('POST', intake(sUnknownHuman) + 'apply', lead(matterId));
   const beforeUnknownHuman = f.detail(sUnknownHuman).messages.length;
   f.failNextSend(sUnknownHuman, 'delivery_unknown');
   await assert.rejects(() => f.send(sUnknownHuman, '送达结果不明的新消息'));
-  f.finishIdle(sUnknownHuman);
+  await f.finishIdle(sUnknownHuman);
+  const unknown = (await snapshot(f)).intakes.find((r) => r.sessionId === sUnknownHuman);
+  assert.equal(unknown?.pendingWakeup?.failed?.deliveryUnknown, true);
   await delay(60);
   assert.equal(f.detail(sUnknownHuman).messages.length, beforeUnknownHuman);
 
   // 8c. Marking a coordinator session done while busy discards deferred wakeup instead of waking an inactive lead.
   const sDoneWake = await f.create();
   await f.tool(sDoneWake, 'matter_route', { decision: 'suggest_only', matterId });
-  f.detail(sDoneWake).session.activity = { state: 'running' };
+  f.startTurn(sDoneWake);
   const beforeDoneWake = f.detail(sDoneWake).messages.length;
   await f.call('POST', intake(sDoneWake) + 'apply', lead(matterId));
   await f.call('PATCH', `/sessions/${sDoneWake}/note`, { workState: 'done' });
-  f.finishIdle(sDoneWake);
+  await f.finishIdle(sDoneWake);
   await delay(60);
   assert.equal(f.detail(sDoneWake).messages.length, beforeDoneWake);
 
@@ -877,7 +916,7 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
     goal: 'busy delegation baseline',
   })) as { delegationId: string };
   // A pre-confirmation reply completes just before deferred wakeup fires, and wakeup send fails.
-  const preTurnId = randomUUID();
+  const preTurnId = f.startTurn(sBusyDel);
   busyDetail.messages.push({
     id: randomUUID(),
     role: 'assistant',
@@ -885,15 +924,16 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
     text: 'clarifying answer finished while busy',
     at: new Date().toISOString(),
   });
-  busyDetail.turns.push({ id: preTurnId, status: 'completed' });
   f.failNextSend(sBusyDel);
-  f.finishIdle(sBusyDel);
-  await waitUntil(
-    async () =>
-      (await snapshot(f)).delegations.find((d) => d.id === busyDelRes.delegationId)?.status ===
-      'needs-human',
-    'busy delegation wakeup failure should transition to needs-human',
-  );
+  await Promise.all([
+    f.finishIdle(sBusyDel),
+    waitUntil(
+      async () =>
+        (await snapshot(f)).delegations.find((d) => d.id === busyDelRes.delegationId)?.status ===
+        'needs-human',
+      'busy delegation wakeup failure should transition to needs-human',
+    ),
+  ]);
   const leadMsgsBeforeBusyResume = f.detail(leadId).messages.length;
   const busyResumed = (await f.call(
     'POST',
@@ -911,18 +951,11 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   //     is NOT lost: wakeupRecheck re-reads and delivers the wakeup once idle.
   const sIdleRace = await f.create();
   await f.tool(sIdleRace, 'matter_route', { decision: 'suggest_only', matterId });
-  const runningTurnId = randomUUID();
-  const raceDetail = f.detail(sIdleRace);
-  raceDetail.session.activity = { state: 'running' };
-  raceDetail.turns!.push({ id: runningTurnId, status: 'running' });
-  const beforeRaceCount = raceDetail.messages.length;
-  const idleDelivered = f.waitForEvent(
-    sIdleRace,
-    (e) => e.type === 'turn.completed' && e.turnId === runningTurnId,
-  );
+  const runningTurnId = f.startTurn(sIdleRace);
+  const beforeRaceCount = f.detail(sIdleRace).messages.length;
   f.onNextRead(sIdleRace, async () => {
-    f.finishIdle(sIdleRace);
-    await idleDelivered;
+    const completed = await f.finishIdle(sIdleRace);
+    assert.equal(completed.turnId, runningTurnId);
   });
   await f.call('POST', intake(sIdleRace) + 'apply', lead(matterId));
   assert.equal(f.detail(sIdleRace).messages.length, beforeRaceCount + 2);
@@ -939,7 +972,7 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
     matterId,
     targetSupervisorId: leadId,
   });
-  f.detail(sManualPromote).session.activity = { state: 'running' };
+  f.startTurn(sManualPromote);
   const promotedDel = (await f.call('POST', intake(sManualPromote) + 'apply', {
     decision: 'delegate_to_coordinator',
     matterId,
@@ -949,6 +982,10 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   await f.call('POST', `/sessions/${sManualPromote}/assign`, { matterId, role: 'coordinator' });
   const db = new DatabaseSync(join(f.state, 'matters-next.sqlite'), { readOnly: true });
   try {
+    const promoted = db
+      .prepare('SELECT pending_wakeup_json FROM matter_intake_records WHERE session_id=?')
+      .get(sManualPromote);
+    assert.equal(promoted?.pending_wakeup_json, null);
     const stuck = db
       .prepare(
         "SELECT state FROM matter_delegation_inputs WHERE delegation_id=? AND state='dispatching'",
@@ -958,6 +995,9 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   } finally {
     db.close();
   }
+  const beforePromotedIdle = f.detail(sManualPromote).messages.length;
+  await f.finishIdle(sManualPromote);
+  assert.equal(f.detail(sManualPromote).messages.length, beforePromotedIdle);
   await f.call('POST', `/delegations/${promotedDel.delegationId}/cancel`);
 
   // 8g. Delayed wakeup receipt after manual switch from Matter A to Matter B must NOT mark Matter B's
@@ -1017,15 +1057,13 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   });
   await f.send(sPreDel, '确认前发出的澄清提问');
   assert.ok(preDelApplied?.delegationId);
-  for (let i = 0; i < 100; i++) {
-    const delRow = (await snapshot(f)).delegations.find(
-      (d) => d.id === preDelApplied!.delegationId,
+  const preDelId = preDelApplied.delegationId;
+  await waitUntil(async () => {
+    const delRow = (await snapshot(f)).delegations.find((d) => d.id === preDelId);
+    return (
+      delRow?.status === 'reviewing' && f.detail(leadId).messages.length > leadMsgsBeforePreDel
     );
-    if (delRow?.status === 'reviewing' && f.detail(leadId).messages.length > leadMsgsBeforePreDel) {
-      break;
-    }
-    await delay(20);
-  }
+  }, 'the confirmed delegation must deliver its supervisor review');
   assert.ok(
     f
       .detail(sPreDel)
@@ -1036,16 +1074,17 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   try {
     const rows = preDelDb
       .prepare('SELECT state, text_preview FROM matter_delegation_inputs WHERE delegation_id=?')
-      .all(preDelApplied!.delegationId) as Array<{ state: string; text_preview: string | null }>;
+      .all(preDelId);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].state, 'consumed');
     assert.equal(rows[0].text_preview, null);
   } finally {
     preDelDb.close();
   }
-  const preDelReviewPrompt = f.detail(leadId).messages[leadMsgsBeforePreDel]?.text ?? '';
+  const preDelReviewPrompt = f.detail(leadId).messages[leadMsgsBeforePreDel].text;
+  assert.match(preDelReviewPrompt, /<pier-matter-events>/);
   assert.doesNotMatch(preDelReviewPrompt, /确认前发出的澄清提问|用户补充/);
-  await f.call('POST', `/delegations/${preDelApplied!.delegationId}/cancel`);
+  await f.call('POST', `/delegations/${preDelId}/cancel`);
 
   // 8j. In-flight human send that was already counted at dispatching before suggest_only must NOT
   //     double-increment inputRev on delivered and allow same-turn self-resolution.
@@ -1067,10 +1106,8 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   //     until the queued message appears as a non-provisional user message in native history (including across restart).
   const sQueued = await f.create();
   await f.tool(sQueued, 'matter_route', { decision: 'suggest_only', matterId });
-  const queuedTurnId = randomUUID();
+  const queuedTurnId = f.startTurn(sQueued);
   const queuedDetail = f.detail(sQueued);
-  queuedDetail.session.activity = { state: 'running' };
-  queuedDetail.turns!.push({ id: queuedTurnId, status: 'running' });
   queuedDetail.queueableTurnId = queuedTurnId;
   const queuedReqId = randomUUID();
   await f.queueSend(sQueued, '同意加入这个事项', queuedTurnId, queuedReqId);
@@ -1087,10 +1124,8 @@ test('dual-path resolution (standalone/re-route), persisted auto-wakeup, and gro
   //     never resuming on subsequent idle events or after restart, and emits delegation.escalated for delegations.
   const sIntApply = await f.create();
   await f.tool(sIntApply, 'matter_route', { decision: 'suggest_only', matterId });
-  const intTurnId = randomUUID();
+  const intTurnId = f.startTurn(sIntApply);
   const intDetail = f.detail(sIntApply);
-  intDetail.session.activity = { state: 'running' };
-  intDetail.turns!.push({ id: intTurnId, status: 'running' });
   const intMsgCount = intDetail.messages.length;
   await f.call('POST', intake(sIntApply) + 'apply', lead(matterId));
   const intSeen = f.waitForEvent(

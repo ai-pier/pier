@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
+import { openMobileMore, openSessionMenu } from './helpers/mobile-nav.ts';
 import { groupingFixture } from './matters-next-grouping-fixture.ts';
 
 export async function groupingWeb(t: TestContext) {
@@ -62,6 +63,7 @@ export async function groupingWeb(t: TestContext) {
 
   // Non-delegated matter sessions show compact identity in session.header.actions (no top banner);
   // undo card lives in composer.top.
+  await page.locator('html[data-theme="light"]').waitFor();
   await headerMatter.getByText('报表项目', { exact: true }).waitFor();
   await headerMatter.getByText('主控', { exact: true }).waitFor();
   assert.equal(await banner.count(), 0);
@@ -247,6 +249,7 @@ export async function groupingWeb(t: TestContext) {
 
   // Verify desktop dark theme + 390px mobile (light & dark) layout on confirmation card & undo bar.
   await page.getByRole('button', { name: '切换到深色模式' }).click();
+  await page.locator('html[data-theme="dark"]').waitFor();
   assert.ok(
     await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'desktop dark composer intake card has zero horizontal overflow',
@@ -260,7 +263,9 @@ export async function groupingWeb(t: TestContext) {
   t.after(() => mobile.close());
   mobile.on('pageerror', (err) => errors.push(err.message));
   await mobile.goto(`${f.baseUrl}/#token=${encodeURIComponent(f.token)}`);
-  await mobile.goto(`${f.baseUrl}/#session=${encodeURIComponent(otherCreate)}`);
+  const mobileSessionUrl = `${f.baseUrl}/#session=${encodeURIComponent(otherCreate)}`;
+  await mobile.goto(mobileSessionUrl);
+  await mobile.locator('html[data-theme="light"]').waitFor();
   await mobile.locator('.composer').getByTestId('mn-intake').waitFor();
   assert.ok(
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
@@ -268,12 +273,10 @@ export async function groupingWeb(t: TestContext) {
   );
   // The theme switch is in the More layer; the detail layer hides the Tab Bar,
   // so return to the list, open More, then re-enter the session.
-  await mobile.locator('.thread-head .back').click();
-  await mobile.locator('.app-frame[data-mobile-layer="list"]').waitFor();
-  await mobile.getByTestId('mobile-tab-more').click();
-  await mobile.getByTestId('mobile-more-page').waitFor();
+  await openMobileMore(mobile);
   await mobile.getByRole('button', { name: '切换到深色模式' }).click();
-  await mobile.goto(`${f.baseUrl}/#session=${encodeURIComponent(otherCreate)}`);
+  await mobile.locator('html[data-theme="dark"]').waitFor();
+  await mobile.goto(mobileSessionUrl);
   await mobile.locator('.composer').getByTestId('mn-intake').waitFor();
   assert.ok(
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
@@ -288,24 +291,52 @@ export async function groupingWeb(t: TestContext) {
   assert.equal(await banner.count(), 0);
   await undoBar.getByText('已新建事项「缓存改造项目」').waitFor();
 
-  await mobile.locator('.composer').getByTestId('mn-intake-undo').waitFor();
-  const mobileHeaderMatter = mobile.getByTestId('mn-header-matter');
-  await mobileHeaderMatter.waitFor();
-  assert.equal(await mobile.getByTestId('mn-thread-banner').count(), 0);
-  await mobileHeaderMatter.click();
-  const mobileHeaderMenu = mobile.getByTestId('mn-header-matter-menu');
-  await mobileHeaderMenu.getByTestId('mn-header-new-chat').waitFor();
-  await mobileHeaderMenu.getByTestId('mn-header-matter-detail').waitFor();
-  assert.ok(
-    await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-    'mobile dark header matter menu and undo card have zero horizontal overflow',
-  );
-  await mobile.keyboard.press('Escape');
-  await mobileHeaderMenu.waitFor({ state: 'hidden' });
+  async function checkMatterDetails(client: Page) {
+    await client.getByTestId('mn-header-matter-detail').click();
+    const details = client.getByTestId('mn-drawer');
+    await details.getByRole('heading', { name: '缓存改造项目', exact: true }).waitFor();
+    await details.getByRole('button', { name: '关闭', exact: true }).click();
+    await details.waitFor({ state: 'detached' });
+  }
+  await headerMatter.click();
+  await checkMatterDetails(page);
+
+  // Mobile mounts session.header.actions inside the session menu sheet.
+  const mobileUndo = mobile.locator('.composer').getByTestId('mn-intake-undo');
+  const sessionMenu = mobile.getByTestId('session-menu');
+  const mobileHeaderMatter = sessionMenu.getByTestId('mn-header-matter');
+  const mobileHeaderMenu = sessionMenu.getByTestId('mn-header-matter-menu');
+  async function checkMobileMenu(theme: 'light' | 'dark') {
+    await mobile.locator(`html[data-theme="${theme}"]`).waitFor();
+    await mobileUndo.getByText('已新建事项「缓存改造项目」').waitFor();
+    assert.equal(await mobile.getByTestId('mn-thread-banner').count(), 0);
+    await openSessionMenu(mobile);
+    await mobileHeaderMatter.getByText('缓存改造项目', { exact: true }).waitFor();
+    await mobileHeaderMatter.getByText('主控', { exact: true }).waitFor();
+    await mobileHeaderMatter.click();
+    await mobileHeaderMenu.getByTestId('mn-header-new-chat').waitFor();
+    await mobileHeaderMenu.getByTestId('mn-header-matter-detail').waitFor();
+    assert.ok(
+      await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      `mobile ${theme} header matter menu and undo card have zero horizontal overflow`,
+    );
+    await mobile.keyboard.press('Escape');
+    await mobileHeaderMenu.waitFor({ state: 'hidden' });
+    await mobileHeaderMatter.waitFor();
+    await mobileHeaderMatter.click();
+    await checkMatterDetails(mobile);
+    await sessionMenu.waitFor({ state: 'hidden' });
+  }
+  await checkMobileMenu('dark');
+  await openMobileMore(mobile);
+  await mobile.getByRole('button', { name: '切换到浅色模式' }).click();
+  await mobile.goto(mobileSessionUrl);
+  await checkMobileMenu('light');
 
   // Dismiss button on undo bar hides the notice without unbinding the session.
   await undoBar.getByTestId('mn-intake-undo-dismiss').click();
   await undoBar.waitFor({ state: 'detached' });
+  await mobileUndo.waitFor({ state: 'detached' });
   await headerMatter.getByText('缓存改造项目', { exact: true }).waitFor();
 
   // Auto-disappear when canUndo flips to false (e.g. coordinator writes shared memory).

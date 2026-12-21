@@ -57,15 +57,43 @@ export async function groupingFixture(
   const failingSends = new Map<string, string>();
   const readHooks = new Map<string, () => Promise<void> | void>();
   const sendHooks = new Map<string, () => Promise<void> | void>();
-  const eventWaiters: Array<{
-    sessionId: string;
-    match: (event: PierEvent) => boolean;
-    resolve: (event: PierEvent) => void;
-  }> = [];
+  const eventWaiters = new Set<(event: PierEvent) => void>();
   function detail(id: string) {
     const record = details.get(id.split('.').at(-1)!);
     if (!record) throw new PierError('session_not_found', 'Missing', 404);
     return record;
+  }
+  function waitForEvent(sessionId: string, match: (event: PierEvent) => boolean) {
+    return new Promise<PierEvent>((resolve, reject) => {
+      const receive = (event: PierEvent) => {
+        if (event.sessionId !== sessionId || !match(event)) return;
+        clearTimeout(timer);
+        eventWaiters.delete(receive);
+        resolve(event);
+      };
+      const timer = setTimeout(() => {
+        eventWaiters.delete(receive);
+        reject(new Error(`Missing expected event for ${sessionId}`));
+      }, 2_000);
+      eventWaiters.add(receive);
+    });
+  }
+  function startTurn(id: string) {
+    const record = detail(id);
+    assert.ok(record.turns);
+    assert.ok(!record.turns.some((turn) => turn.status === 'running'));
+    const turnId = randomUUID();
+    record.turns.push({ id: turnId, status: 'running' });
+    record.session.activity = { state: 'running' };
+    return turnId;
+  }
+  function endTurn(id: string, status: 'completed' | 'interrupted') {
+    const record = detail(id);
+    const running = record.turns?.find((turn) => turn.status === 'running');
+    assert.ok(running, 'A native terminal event must identify a running turn');
+    running.status = status;
+    record.session.activity = { state: 'idle' };
+    return { nativeId: record.session.nativeId, turnId: running.id };
   }
   function turn(nativeId: string, text: string, requestId?: string) {
     const record = detail(nativeId);
@@ -228,13 +256,7 @@ export async function groupingFixture(
           protocolVersion: 1,
           server(host) {
             const notifyWaiters = (event: PierEvent) => {
-              for (let idx = eventWaiters.length - 1; idx >= 0; idx--) {
-                const waiter = eventWaiters[idx];
-                if (waiter.sessionId === event.sessionId && waiter.match(event)) {
-                  eventWaiters.splice(idx, 1);
-                  waiter.resolve(event);
-                }
-              }
+              for (const receive of eventWaiters) receive(event);
             };
             host.onEvent(notifyWaiters);
             host.onPluginEvent?.(notifyWaiters);
@@ -309,8 +331,12 @@ export async function groupingFixture(
     credential,
     call,
     create,
-    async restart() {
+    async restart(options?: { completeWhileStopped: string }) {
       await server.close();
+      if (options) {
+        assert.equal(publish, undefined);
+        endTurn(options.completeWhileStopped, 'completed');
+      }
       await open();
     },
     resumed(id: string) {
@@ -329,35 +355,24 @@ export async function groupingFixture(
     onNextSend(id: string, fn: () => Promise<void> | void) {
       sendHooks.set(detail(id).session.nativeId, fn);
     },
-    waitForEvent(sessionId: string, match: (event: PierEvent) => boolean) {
-      return new Promise<PierEvent>((resolve) => {
-        eventWaiters.push({ sessionId, match, resolve });
-      });
-    },
+    waitForEvent,
+    startTurn,
     finishIdle(id: string) {
-      const record = detail(id);
-      record.session.activity = { state: 'idle' };
-      const last = record.turns?.at(-1);
-      if (last && last.status === 'running') last.status = 'completed';
-      const turnId = last?.id ?? randomUUID();
-      publish?.({
-        scope: 'messages',
-        nativeId: record.session.nativeId,
-        transition: { type: 'turn.completed', turnId },
-      });
+      assert.ok(publish);
+      const { nativeId, turnId } = endTurn(id, 'completed');
+      const delivered = waitForEvent(id, (e) => e.type === 'turn.completed' && e.turnId === turnId);
+      publish({ scope: 'messages', nativeId, transition: { type: 'turn.completed', turnId } });
+      return delivered;
     },
     interruptTurn(id: string) {
-      const record = detail(id);
-      record.session.activity = { state: 'idle' };
-      const last = record.turns?.at(-1);
-      if (last) last.status = 'interrupted';
-      const turnId = last?.id ?? randomUUID();
-      publish?.({
+      assert.ok(publish);
+      const { nativeId, turnId } = endTurn(id, 'interrupted');
+      publish({
         scope: 'messages',
-        nativeId: record.session.nativeId,
+        nativeId,
         transition: { type: 'turn.interrupted', turnId },
       });
-      publish?.({ scope: 'session', nativeId: record.session.nativeId });
+      publish({ scope: 'session', nativeId });
     },
     send(id: string, text: string) {
       return call('POST', '/api/sessions/' + id + '/messages', { text, requestId: randomUUID() });
