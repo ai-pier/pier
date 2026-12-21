@@ -54,17 +54,32 @@ const render=id=>r.render(React.createElement(React.Fragment,null,React.createEl
 render('old');window.changeRevision=()=>render('new');window.resolveOld=()=>resolveOld(native);window.dispose=()=>r.unmount();
 };
 window.mountVisibility=()=>{
-let resolvePending;
+let resolvePending, refreshKey=0;
 window.visibilityCalls=[];
 const visibilityClient={requestJson:async(path)=>{
 window.visibilityCalls.push(path);
+if(refreshKey && path.includes('/sessions/failing/quota')){
+  return new Promise((resolve,reject)=>{
+    window.completeRead=outcome=>{
+      if(outcome==='error')reject(new Error('Quota endpoint failed'));
+      else {
+        const response=outcome==='provider'?proxy:missingProvenance;
+        resolve({...response,attribution:{...response.attribution,sessionId:'failing'}});
+      }
+    };
+  });
+}
 if(path.includes('/sessions/pending/quota'))return new Promise(resolve=>{resolvePending=resolve;});
 return client.requestJson(path);
 }};
 const r=createRoot(document.getElementById('badge'));
-const render=id=>r.render(React.createElement(PierSessionQuotaBadge,{client:visibilityClient,sessionId:id}));
+const render=id=>r.render(React.createElement(PierSessionQuotaBadge,{client:visibilityClient,sessionId:id,refreshKey}));
 render('pending');
 window.changeVisibility=render;
+window.refreshVisibility=()=>{
+  window.completeRead=undefined;
+  refreshKey++;render('failing');
+};
 window.resolvePendingMissing=()=>resolvePending(missingProvenance);
 window.disposeVisibility=()=>r.unmount();
 };
@@ -383,6 +398,40 @@ test(
       );
       await badge.waitFor();
       assert.match(await badge.innerText(), /通道待确认 · 陈旧/);
+
+      // Catalog/detail invalidation is not a new session. Check every pending frame
+      // and commit the actual failure, recovery and loss of provenance in turn.
+      type VisibilityHarness = {
+        refreshVisibility(): void;
+        completeRead?(outcome: 'error' | 'provider' | 'missing'): void;
+      };
+      for (const [before, outcome, after] of [
+        ['通道待确认 · 陈旧', 'error', '通道待确认 · 陈旧'],
+        ['通道待确认 · 陈旧', 'provider', 'Custom gateway'],
+        ['Custom gateway', 'error', '通道待确认 · 陈旧'],
+        ['通道待确认 · 陈旧', 'missing', null],
+      ] as const) {
+        await page.evaluate(() => (window as unknown as VisibilityHarness).refreshVisibility());
+        await page.waitForFunction(
+          () => typeof (window as unknown as VisibilityHarness).completeRead === 'function',
+        );
+        const samples = await page.evaluate(async () => {
+          const frames: (string | null)[] = [];
+          for (let i = 0; i < 4; i++) {
+            await new Promise(requestAnimationFrame);
+            frames.push(document.querySelector('.pier-quota-badge')?.textContent ?? null);
+          }
+          return frames;
+        });
+        assert.deepEqual(samples, [before, before, before, before]);
+        await page.evaluate((result) => {
+          (window as unknown as VisibilityHarness).completeRead!(result);
+        }, outcome);
+        await page.waitForFunction(
+          (text) => (document.querySelector('.pier-quota-badge')?.textContent ?? null) === text,
+          after,
+        );
+      }
 
       await page.evaluate(() =>
         (window as unknown as { disposeVisibility(): void }).disposeVisibility(),

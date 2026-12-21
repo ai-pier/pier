@@ -43,8 +43,9 @@ export function PierSessionQuotaBadge({
   );
   const { data, error, replace } = useQuotaSnapshot<QuotaSessionResponse>(
     (signal) => api.session(sessionId, signal),
-    `session:${sessionId}:${refreshKey ?? ''}:${hubOrigin ?? ''}:${token ?? ''}`,
+    `session:${sessionId}`,
     api,
+    refreshKey,
   );
   const refreshController = useRef<AbortController | undefined>(undefined);
   useEffect(() => {
