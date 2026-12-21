@@ -9,7 +9,6 @@ import {
   submissionProgress,
   type Agent,
   type ReplySettings,
-  type Receipt,
   type Detail,
   type ProviderProfile,
   type Session,
@@ -19,12 +18,13 @@ import {
 import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { loadDraft, navigate, problem, readToken, saveDraft, sentDraftId } from './environment.ts';
+import { loadDraft, navigate, problem, readToken } from './environment.ts';
 import {
   composerFocusEvent,
   subscribeComposerDraft,
   writeComposerDraft,
 } from './composer-draft.ts';
+import { settleDraft } from './draft-settlement.ts';
 
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
@@ -48,24 +48,6 @@ import {
 
 const subscribe = subscribeComposerDraft;
 const write = writeComposerDraft;
-function settleDraft(id: string, requestId: string, receipt?: Receipt, submittedAt?: number) {
-  const current = loadDraft(id);
-  if (current.requestId !== requestId) return;
-  // Transfer the references before clearing the editable draft. The transcript
-  // owns them until the exact native input and its thumbnails are ready.
-  if (current.requestDelivery?.mode !== 'queue') {
-    const { text, mentions, images } = current;
-    saveDraft(sentDraftId(id, requestId), {
-      requestId,
-      text,
-      mentions,
-      images,
-      receiptClientId: receipt?.clientMessageId,
-      submittedAt,
-    });
-  } else if (current.images?.length) void discardImages(current.images);
-  write(id, { text: '', settings: current.settings });
-}
 
 export interface ComposerProps {
   id: string;
