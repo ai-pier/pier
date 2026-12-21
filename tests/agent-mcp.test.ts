@@ -449,9 +449,25 @@ test(
       text: '[Lead-1] 负责网关与契约校验',
       pierMcp: 'read-write',
       requestId,
+      title: '  MCP 创建标题  ',
     });
     assert.equal(spawned.isError, undefined);
     assert.equal(typeof spawned.structuredContent?.sessionId, 'string');
+    assert.equal(createdCount, 1);
+    assert.equal(
+      journal.allSessionTitles().get(spawned.structuredContent?.sessionId as string),
+      'MCP 创建标题',
+    );
+
+    const tooLong = await call('workspace_session_create', {
+      deviceId: centerId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'too long MCP title',
+      requestId: randomUUID(),
+      title: 'z'.repeat(161),
+    });
+    assert.equal(tooLong.isError, true);
     assert.equal(createdCount, 1);
 
     const replay = await call('workspace_session_create', {

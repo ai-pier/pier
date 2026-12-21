@@ -15,7 +15,7 @@ import {
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { type createPierLifecycle, isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
-import { useSubmissionPreviews } from './useSessionSend.ts';
+import { SubmissionHandoff } from './SubmissionHandoff.tsx';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
@@ -24,6 +24,7 @@ import type { CreatedSessionHandoff } from './NewSession.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
+import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.tsx';
 import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import {
@@ -32,16 +33,6 @@ import {
   type ThemeMode,
 } from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
-
-function SubmissionHandoff({
-  detail,
-  children,
-}: {
-  detail: Detail;
-  children(view: ReturnType<typeof useSubmissionPreviews>): ReactNode;
-}) {
-  return children(useSubmissionPreviews(detail));
-}
 
 export type DemoSource = ReturnType<typeof import('./examples-source.ts').createExampleSource>;
 export type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, SessionList>>;
@@ -227,6 +218,7 @@ export function SessionThreadPane({
     }
   }, [activeHandoff, transcript, onClearHandoff]);
   const session = current?.session ?? listed ?? handoffSession;
+  const renameDialog = useSessionRenameDialog(api, locale, theme, session);
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
   const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
   const directSend = useMutation({
@@ -284,6 +276,7 @@ export function SessionThreadPane({
         onJump={jumpTo}
         showDevice={catalogSessions.some((item) => item.device)}
         onShare={onShare}
+        onRename={demo ? undefined : renameDialog.openRename}
         onCommands={onCommands}
         onNewChat={onNewChat}
         sidePaneTriggers={sidePaneTriggers}
@@ -412,6 +405,7 @@ export function SessionThreadPane({
             : '选择一段会话，查看历史和最新进展。'}
         </div>
       )}
+      {renameDialog.dialog}
     </main>
   );
 }

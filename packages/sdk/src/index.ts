@@ -150,6 +150,7 @@ export type {
   ConversationRead,
   WorkspaceAccessInfo,
 } from './workspace-client.ts';
+export type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 
 export * from './quota-attribution.ts';
 export type { SessionQuotaAttribution, SessionModelAttribution } from '@ai-pier/core';

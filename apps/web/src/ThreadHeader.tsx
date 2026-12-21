@@ -22,6 +22,7 @@ type HeaderProps = OutlineProps &
     onJumpToPending(): void;
     showDevice: boolean;
     onShare?(session: Session): void;
+    onRename?(): void;
     onCommands?(): void;
     onNewChat?(): void;
     sidePaneTriggers?: ReactNode;
@@ -43,6 +44,7 @@ export function ThreadHeader({
   onJumpToPending,
   showDevice,
   onShare,
+  onRename,
   onCommands,
   onNewChat,
   onManageProviders,
@@ -178,6 +180,7 @@ export function ThreadHeader({
                 context={inline ? undefined : mobile ? 'sheet' : 'menu'}
                 onOutline={() => setSurface({ ...surface, view: 'outline' })}
                 onShare={onShare && (() => onShare(session))}
+                onRename={onRename}
                 onManageProviders={onManageProviders}
                 onDismiss={
                   failure && onDismissAttention ? () => onDismissAttention(session) : undefined

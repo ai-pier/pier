@@ -39,6 +39,8 @@ import type { PeerMessageReplyMode } from '@ai-pier/core';
 import { WorkspaceClient, type ConversationRead } from './workspace-client.ts';
 import { PierClientError } from './transport.ts';
 export interface CreateSessionOptions {
+  /** Optional short custom title; same 160-char rule as renaming. Blank restores the runtime title. */
+  title?: string;
   images?: readonly ReplyImage[];
   settings?: ReplySettings;
   mentions?: readonly SessionMention[];
@@ -336,6 +338,7 @@ export class PierClient extends WorkspaceClient {
         ? (options as CreateSessionOptions)
         : { images: options as readonly ReplyImage[] | undefined, settings: legacySettings };
     const {
+      title,
       images,
       settings,
       mentions,
@@ -358,6 +361,7 @@ export class PierClient extends WorkspaceClient {
         cwd,
         text,
         requestId,
+        ...(title !== undefined && { title }),
         ...(images?.length && { images }),
         ...(settings && { settings }),
         ...(mentions?.length && { mentions }),
