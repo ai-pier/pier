@@ -512,7 +512,7 @@ test(
       assert.equal(await replyGuestPage.getByRole('searchbox', { name: '搜索会话' }).count(), 0);
       await replyGuestPage.getByRole('textbox').fill('来自访客的续聊问题');
       await replyGuestPage.getByRole('button', { name: '发送' }).click();
-      await replyGuestPage.getByText('来自访客的续聊问题').waitFor();
+      await replyGuestPage.getByTestId('transcript').getByText('来自访客的续聊问题').waitFor();
       assert.ok(fixture.sent.some((item) => item.text === '来自访客的续聊问题'));
     } finally {
       await browser?.close();

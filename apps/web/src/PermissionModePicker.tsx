@@ -5,7 +5,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import { problem } from './environment.ts';
-import { pierKeys } from './pier-cache.ts';
+import { usePierKeys } from './pier-cache.ts';
 
 export const knownPermissionLabelsEn: Record<string, string> = {
   dontAsk: 'Auto Deny',
@@ -219,13 +219,14 @@ export function LivePermissionModeBar({
 }) {
   const { isEn } = useLocale();
   const cache = useQueryClient();
+  const keys = usePierKeys();
   const [error, setError] = useState('');
   const modesQuery = usePermissionModesQuery({ client, sessionId, agent, deviceId });
   const mutation = useMutation({
     mutationFn: (mode: string) => client.setSessionPermissionMode(sessionId, mode),
     onSuccess: () => {
       setError('');
-      void cache.invalidateQueries({ queryKey: pierKeys.session(sessionId) });
+      void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
     },
     onError: (cause) => setError(problem(cause)),
   });

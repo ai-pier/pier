@@ -204,7 +204,7 @@ test(
         { nativeId: WAIT_ID, key: 'approval-bridge-1', decision: 'always' },
       ]);
       assert.deepEqual(ctx.modeCalls, ['accept-edits']);
-      assert.equal(await page.getByTestId('approval-card').count(), 0);
+      await page.getByTestId('approval-card').waitFor({ state: 'detached' });
 
       await assertNoHorizontalOverflow(page, 'desktop-light-approval');
     }

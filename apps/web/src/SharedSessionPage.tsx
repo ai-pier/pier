@@ -19,6 +19,7 @@ import { SessionCards } from './SessionCards.tsx';
 import { Transcript, userPrompts } from './Thread.tsx';
 import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useTheme } from './orchestration.ts';
+import { PierKeysContext } from './pier-cache.ts';
 import { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import {
@@ -323,156 +324,161 @@ function SharedSessionReader({
   const jumpTo = (messageId: string) => setJump({ sessionId: grant.sessionId, messageId });
 
   return (
-    <div className="shared-shell">
-      <header className="shared-topbar">
-        <div className="shared-topbar-left">
-          <BrandMark size={22} />
-          <span className="shared-topbar-sep" aria-hidden="true" />
-          {session && <AgentLogo agent={session.agent} label={session.agentLabel} size="sm" />}
-          <h1 data-testid="thread-title" title={session?.title}>
-            {session?.title || '分享会话'}
-          </h1>
-          <span className="tier-tag" data-testid="share-mode-tag">
-            {grant.mode === 'reply' ? '可续聊分享' : '只读分享'}
-          </span>
-          {disconnected && session ? (
-            <span
-              className="activity activity-disconnected"
-              data-activity="disconnected"
-              data-testid="connection-status"
-              title={isEn ? 'Status sync paused' : '状态待同步'}
-            >
-              <i aria-hidden="true" />
-              {isEn ? 'Disconnected' : '连接已断开'}
+    <PierKeysContext.Provider value={lifecycle.keys}>
+      <div className="shared-shell">
+        <header className="shared-topbar">
+          <div className="shared-topbar-left">
+            <BrandMark size={22} />
+            <span className="shared-topbar-sep" aria-hidden="true" />
+            {session && <AgentLogo agent={session.agent} label={session.agentLabel} size="sm" />}
+            <h1 data-testid="thread-title" title={session?.title}>
+              {session?.title || '分享会话'}
+            </h1>
+            <span className="tier-tag" data-testid="share-mode-tag">
+              {grant.mode === 'reply' ? '可续聊分享' : '只读分享'}
             </span>
-          ) : (
-            hasStatus && session && <ActivityBadge activity={session.activity} compact />
-          )}
-        </div>
+            {disconnected && session ? (
+              <span
+                className="activity activity-disconnected"
+                data-activity="disconnected"
+                data-testid="connection-status"
+                title={isEn ? 'Status sync paused' : '状态待同步'}
+              >
+                <i aria-hidden="true" />
+                {isEn ? 'Disconnected' : '连接已断开'}
+              </span>
+            ) : (
+              hasStatus && session && <ActivityBadge activity={session.activity} compact />
+            )}
+          </div>
 
-        <div className="shared-topbar-right">
-          {prompts.length > 0 && (
-            <details className="head-menu" ref={directory}>
-              <summary className="icon-button" aria-label="对话目录" title="对话目录">
-                <Icon name="list" size={15} />
-              </summary>
-              <nav aria-label="对话目录">
-                {prompts.map((m, i) => (
-                  <button
-                    type="button"
-                    key={m.id}
-                    onClick={() => {
-                      directory.current!.open = false;
-                      jumpTo(m.id);
-                    }}
-                  >
-                    <small>{i + 1}</small>
-                    <span>{m.text}</span>
-                  </button>
-                ))}
-              </nav>
-            </details>
-          )}
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-            onClick={onToggleTheme}
-          >
-            <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
-          </button>
-          <button type="button" className="btn" onClick={onSignOut}>
-            退出访问
-          </button>
-        </div>
-      </header>
-
-      {disconnected && (
-        <ConnectionBanner
-          kind={connectionStatus === 'offline' ? 'offline' : 'reconnecting'}
-          onRetry={retryConnection}
-        />
-      )}
-
-      <main className="thread shared-thread" aria-label="分享会话">
-        {transportError && !suppressNetworkError && (
-          <div role="alert" className="detail-error problem">
-            {problem(transportError, isEn ? 'en' : 'zh')}{' '}
+          <div className="shared-topbar-right">
+            {prompts.length > 0 && (
+              <details className="head-menu" ref={directory}>
+                <summary className="icon-button" aria-label="对话目录" title="对话目录">
+                  <Icon name="list" size={15} />
+                </summary>
+                <nav aria-label="对话目录">
+                  {prompts.map((m, i) => (
+                    <button
+                      type="button"
+                      key={m.id}
+                      onClick={() => {
+                        directory.current!.open = false;
+                        jumpTo(m.id);
+                      }}
+                    >
+                      <small>{i + 1}</small>
+                      <span>{m.text}</span>
+                    </button>
+                  ))}
+                </nav>
+              </details>
+            )}
             <button
               type="button"
-              className="text-button"
-              onClick={() =>
-                void queries.invalidateQueries({
-                  queryKey: lifecycle.keys.session(grant.sessionId),
-                })
-              }
+              className="icon-button"
+              aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+              title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+              onClick={onToggleTheme}
             >
-              {isEn ? 'Refresh' : '刷新'}
+              <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
+            </button>
+            <button type="button" className="btn" onClick={onSignOut}>
+              退出访问
             </button>
           </div>
+        </header>
+
+        {disconnected && (
+          <ConnectionBanner
+            kind={connectionStatus === 'offline' ? 'offline' : 'reconnecting'}
+            onRetry={retryConnection}
+          />
         )}
-        {head && transcript ? (
-          <SubmissionHandoff detail={transcript} key={'shared-submission-' + grant.sessionId}>
-            {(submissionView) => (
-              <>
-                <SessionCards
-                  detail={transcript}
-                  client={client}
-                  canReply={grant.mode === 'reply' && head.access.mode === 'reply' && !stale}
-                >
-                  <Transcript
-                    prompts={prompts}
+
+        <main className="thread shared-thread" aria-label="分享会话">
+          {transportError && !suppressNetworkError && (
+            <div role="alert" className="detail-error problem">
+              {problem(transportError, isEn ? 'en' : 'zh')}{' '}
+              <button
+                type="button"
+                className="text-button"
+                onClick={() =>
+                  void queries.invalidateQueries({
+                    queryKey: lifecycle.keys.session(grant.sessionId),
+                  })
+                }
+              >
+                {isEn ? 'Refresh' : '刷新'}
+              </button>
+            </div>
+          )}
+          {head && transcript ? (
+            <SubmissionHandoff detail={transcript} key={'shared-submission-' + grant.sessionId}>
+              {(submissionView) => (
+                <>
+                  <SessionCards
                     detail={transcript}
-                    submissionView={submissionView}
-                    earlier={earlier}
-                    toolBodyLoader={toolBodyLoader}
                     client={client}
-                    jump={jump?.sessionId === grant.sessionId ? jump : undefined}
-                    onJump={jumpTo}
-                  />
-                </SessionCards>
-                {grant.mode === 'reply' ? (
-                  <Composer
-                    id={grant.sessionId}
-                    editorMarkdown={editorMarkdown}
-                    detail={transcript}
-                    photosInThread={submissionView.photosInThread}
-                    canReview={false}
-                    stale={stale}
-                    offline={false}
-                    connectionDisconnected={disconnected}
-                    operationOptions={lifecycle.operationOptions}
-                    client={client}
-                  />
-                ) : (
-                  <div className="composer">
-                    <div className="reading">
-                      <PlanDock
-                        sessionId={grant.sessionId}
-                        messages={transcript.messages}
-                        latestPlan={transcript.latestPlan}
-                        turns={transcript.turns}
-                        active={transcript.session.activity.state === 'running'}
-                      />
-                      <RunningBar activity={transcript.session.activity} turns={transcript.turns} />
-                      <div className="readonly" data-testid="read-only">
-                        <strong>仅可查看</strong>
-                        <span>此会话为密码保护的只读分享，无法发送消息或访问其他会话。</span>
+                    canReply={grant.mode === 'reply' && head.access.mode === 'reply' && !stale}
+                  >
+                    <Transcript
+                      prompts={prompts}
+                      detail={transcript}
+                      submissionView={submissionView}
+                      earlier={earlier}
+                      toolBodyLoader={toolBodyLoader}
+                      client={client}
+                      jump={jump?.sessionId === grant.sessionId ? jump : undefined}
+                      onJump={jumpTo}
+                    />
+                  </SessionCards>
+                  {grant.mode === 'reply' ? (
+                    <Composer
+                      id={grant.sessionId}
+                      editorMarkdown={editorMarkdown}
+                      detail={transcript}
+                      photosInThread={submissionView.photosInThread}
+                      canReview={false}
+                      stale={stale}
+                      offline={false}
+                      connectionDisconnected={disconnected}
+                      operationOptions={lifecycle.operationOptions}
+                      client={client}
+                    />
+                  ) : (
+                    <div className="composer">
+                      <div className="reading">
+                        <PlanDock
+                          sessionId={grant.sessionId}
+                          messages={transcript.messages}
+                          latestPlan={transcript.latestPlan}
+                          turns={transcript.turns}
+                          active={transcript.session.activity.state === 'running'}
+                        />
+                        <RunningBar
+                          activity={transcript.session.activity}
+                          turns={transcript.turns}
+                        />
+                        <div className="readonly" data-testid="read-only">
+                          <strong>仅可查看</strong>
+                          <span>此会话为密码保护的只读分享，无法发送消息或访问其他会话。</span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
-              </>
-            )}
-          </SubmissionHandoff>
-        ) : (
-          <div className="standby" role="status">
-            {detail.isPending ? '正在读取分享会话…' : '暂时无法加载该分享会话。'}
-          </div>
-        )}
-      </main>
-    </div>
+                  )}
+                </>
+              )}
+            </SubmissionHandoff>
+          ) : (
+            <div className="standby" role="status">
+              {detail.isPending ? '正在读取分享会话…' : '暂时无法加载该分享会话。'}
+            </div>
+          )}
+        </main>
+      </div>
+    </PierKeysContext.Provider>
   );
 }
 

@@ -5,7 +5,7 @@ import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 import { problem } from './environment.ts';
 import { Icon } from './Icon.tsx';
-import { pierKeys } from './pier-cache.ts';
+import { usePierKeys } from './pier-cache.ts';
 
 function storageKey(id: string, request: PendingQuestion) {
   return 'ai-pier.question.' + JSON.stringify([id, request.key]);
@@ -88,6 +88,7 @@ function QuestionCard({
       ? !last || drafts.some((draft) => draft.selected.length || draft.text.trim())
       : !!selected.length || !!text.trim();
   const cache = useQueryClient();
+  const keys = usePierKeys();
   const storage = storageKey(id, request);
   // Only the operation ID survives a reload. Never replay an answer after losing its receipt.
   const [checking, setChecking] = useState(() => sessionStorage.getItem(storage));
@@ -132,8 +133,8 @@ function QuestionCard({
       else resetAttempt(problem(error), error.code);
     },
     onSettled: () => {
-      void cache.invalidateQueries({ queryKey: pierKeys.session(id) });
-      void cache.invalidateQueries({ queryKey: pierKeys.catalog });
+      void cache.invalidateQueries({ queryKey: keys.session(id) });
+      void cache.invalidateQueries({ queryKey: keys.catalog });
     },
   });
   const locked = stale || send.isPending || !!checking;

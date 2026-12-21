@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Approval, Decision, Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { pierKeys } from './pier-cache.ts';
+import { usePierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 
@@ -37,6 +37,7 @@ export function Approvals({
   const { isEn } = useLocale();
   const decisionNames = isEn ? decisionNamesEn : decisionNamesZh;
   const cache = useQueryClient();
+  const keys = usePierKeys();
   const mutationKey = ['review', session.id];
   const busy = useIsMutating({ mutationKey }) > 0;
   const [inspectedCards, setInspectedCards] = useState<Approval[]>([]);
@@ -58,7 +59,7 @@ export function Approvals({
     // The native request may already have been cleared by another client.
     setInspectedCards([]);
     setFailure(problem(err));
-    void cache.invalidateQueries({ queryKey: pierKeys.session(session.id) });
+    void cache.invalidateQueries({ queryKey: keys.session(session.id) });
   }
   const inspect = useMutation({
     mutationKey,
@@ -86,7 +87,7 @@ export function Approvals({
           ? `Sent "${decisionNames[choice]}" back to the session. Check the transcript for progress.`
           : '已将“' + decisionNames[choice] + '”的决定发回原会话。执行结果请看后续对话记录。',
       );
-      void cache.invalidateQueries({ queryKey: pierKeys.session(session.id) });
+      void cache.invalidateQueries({ queryKey: keys.session(session.id) });
     },
     onError,
   });

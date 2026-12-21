@@ -10,7 +10,7 @@ import {
 } from '@ai-pier/core';
 import type { LocalImagePreview } from '@ai-pier/react';
 
-import { pierKeys } from './pier-cache.ts';
+import { usePierKeys } from './pier-cache.ts';
 import { subscribeComposerDraft, writeComposerDraft } from './composer-draft.ts';
 import { loadDraft, sentDraftId, sentDrafts } from './environment.ts';
 import {
@@ -165,6 +165,7 @@ export function useSessionSend(
 ) {
   const { id } = detail.session;
   const cache = useQueryClient();
+  const keys = usePierKeys();
   return useMutation({
     mutationKey: ['reply', id],
     mutationFn: async ({
@@ -200,8 +201,8 @@ export function useSessionSend(
       // Refresh after the outcome. A slow inventory read must not hold the
       // send in the pending state after the native result has arrived.
       void Promise.all([
-        cache.invalidateQueries({ queryKey: pierKeys.session(id) }),
-        cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+        cache.invalidateQueries({ queryKey: keys.session(id) }),
+        cache.invalidateQueries({ queryKey: keys.catalog }),
       ]);
     },
   });

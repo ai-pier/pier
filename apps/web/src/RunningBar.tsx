@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Detail } from '@ai-pier/core';
 import { RunningBar as StatusBar, type RunningBarProps } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
-import { pierKeys } from './pier-cache.ts';
+import { usePierKeys } from './pier-cache.ts';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 
@@ -22,6 +22,7 @@ function Interrupt({
   questionOpen: boolean;
 }) {
   const cache = useQueryClient();
+  const keys = usePierKeys();
   const { pick } = useLocale();
   const request = useRef<string>(undefined);
   const busy = useRef(false);
@@ -31,8 +32,8 @@ function Interrupt({
     mutationFn: (requestId: string) => client.interrupt(sessionId, turnId, requestId),
     onSettled: () => {
       busy.current = false;
-      void cache.invalidateQueries({ queryKey: pierKeys.session(sessionId) });
-      void cache.invalidateQueries({ queryKey: pierKeys.catalog });
+      void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
+      void cache.invalidateQueries({ queryKey: keys.catalog });
     },
   });
   useEffect(() => {

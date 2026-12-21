@@ -18,7 +18,7 @@ import { findReplyModel, nativeProviderId, type Agent, type ReplySettings } from
 import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
-import { pierKeys } from './pier-cache.ts';
+import { usePierKeys } from './pier-cache.ts';
 import { problem } from './environment.ts';
 
 const effortNames: Record<string, string> = {
@@ -68,6 +68,7 @@ export function ReplyModelPicker({
   onChange(value?: ReplySettings): void;
 }) {
   const cache = useQueryClient();
+  const keys = usePierKeys();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
@@ -77,7 +78,7 @@ export function ReplyModelPicker({
     queryKey: useProviderCatalog
       ? ['provider-models', deviceId ?? '', providerId]
       : id
-        ? [...pierKeys.session(id), 'models']
+        ? [...keys.session(id), 'models']
         : ['create-models', deviceId ?? '', agent, cwd],
     queryFn: ({ signal }) =>
       useProviderCatalog
