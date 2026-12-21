@@ -132,7 +132,7 @@ export function Approvals({
               {agentName(session.agent, session.agentLabel)} · {session.cwd}
             </div>
             <h3>{card.title}</h3>
-            <pre>{card.description}</pre>
+            {card.description && <pre>{card.description}</pre>}
             <div className="decision-actions">
               {card.choices.map((choice) => (
                 <button

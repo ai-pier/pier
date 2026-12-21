@@ -221,7 +221,10 @@
 /* Approvals */
 .approvals {
   flex-shrink: 0;
-  padding: 6px clamp(16px, 4vw, 44px) 0;
+  max-height: min(calc(var(--pier-vv-height, 100dvh) * 0.5), 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px clamp(16px, 4vw, 44px) 6px;
 }
 
 .approvals .reading {
@@ -258,6 +261,9 @@
 }
 
 .approval-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   padding: 12px 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
@@ -270,12 +276,14 @@
   font-family: var(--font-mono);
   color: var(--ink-muted);
   margin-bottom: 4px;
+  overflow-wrap: anywhere;
 }
 
 .approval-card h3 {
   margin: 0 0 6px;
   font-size: 13.5px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .approval-card pre {
@@ -284,13 +292,19 @@
   border-radius: var(--radius-xs);
   background: var(--bg-code);
   font-size: 12px;
+  line-height: 1.45;
   white-space: pre-wrap;
-  overflow-x: auto;
+  overflow-wrap: anywhere;
+  max-height: min(calc(var(--pier-vv-height, 100dvh) * 0.28), 240px);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .decision-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .decision-actions button {
@@ -307,4 +321,19 @@
   background: var(--accent);
   border-color: var(--accent);
   color: var(--ink-inverse);
+}
+
+@media (max-width: 760px) {
+  .approvals {
+    max-height: min(calc(var(--pier-vv-height, 100dvh) * 0.48), 360px);
+    padding: 6px 12px 8px;
+  }
+
+  .approval-card {
+    padding: 10px 12px;
+  }
+
+  .approval-card pre {
+    max-height: min(calc(var(--pier-vv-height, 100dvh) * 0.19), 150px);
+  }
 }
