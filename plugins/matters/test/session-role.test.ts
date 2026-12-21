@@ -62,4 +62,33 @@ test('session role honors matter ownership through requestAs and scopes matter g
   const unbound = await hub.app.inject({ method: 'GET', url: path('codex.src.unbound'), headers });
   assert.equal(unbound.statusCode, 403);
   assert.equal(unbound.json().error.code, 'matter_grant_denied');
+
+  const listed = (await caller.requestAs(
+    { id: 'admin', role: 'admin' },
+    { method: 'GET', origin: 'human', url: '/api/matters' },
+  )) as { matters: Array<{ id: string; title: string }> };
+  assert.ok(listed.matters.some((m) => m.id === matter.id && m.title === 'Private matter'));
+
+  const detail = (await caller.requestAs(
+    { id: 'admin', role: 'admin' },
+    { method: 'GET', origin: 'automation', url: `/api/matters/${matter.id}` },
+  )) as { matter: { id: string }; members: Array<{ sessionId: string; role: string }> };
+  assert.equal(detail.matter.id, matter.id);
+  assert.ok(
+    detail.members.some((m) => m.sessionId === 'codex.src.coordinator' && m.role === 'coordinator'),
+  );
+  await assert.rejects(
+    caller.requestAs(
+      { id: 'bob', role: 'user' },
+      { method: 'GET', origin: 'automation', url: `/api/matters/${matter.id}` },
+    ),
+    { status: 403, code: 'matter_access_denied' },
+  );
+  await assert.rejects(
+    caller.requestAs(
+      { id: 'admin', role: 'admin' },
+      { method: 'POST', origin: 'automation', url: '/api/matters', payload: { title: 'Blocked' } },
+    ),
+    { status: 403 },
+  );
 });

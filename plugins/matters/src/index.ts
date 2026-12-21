@@ -305,6 +305,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         {
           allowUserPrincipals: true,
           allowRequestAs: [
+            { method: 'GET', path: '/matters' },
+            { method: 'GET', path: '/matters/:matterId' },
             { method: 'GET', path: '/matters/sessions/:sessionId/role' },
             { method: 'POST', path: '/matters/dispatch' },
             { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
