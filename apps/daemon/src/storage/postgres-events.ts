@@ -409,14 +409,23 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
   async publishNative(): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
       await this.lockEventSequenceInTx(tx);
+      const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
+      // Share one snapshot of the queue and observed sessions. A separate DELETE
+      // at READ COMMITTED could consume transitions the INSERT never saw.
       const inserted = await tx.query<EventRow>(
-        `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+        `WITH dequeued AS (
+           DELETE FROM ${this.tables.nativeQueue}
+            WHERE session IN (SELECT id FROM ${this.tables.observed}) OR at < $1
+           RETURNING seq, session, at, payload
+         )
+         INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
          SELECT q.session, s.agent, s.cwd, q.at, q.payload::jsonb
-           FROM ${this.tables.nativeQueue} q
+           FROM dequeued q
            JOIN ${this.tables.observed} s ON s.id = q.session
           ORDER BY q.seq ASC
          ON CONFLICT DO NOTHING
          RETURNING id, session, agent, cwd, at, payload`,
+        [oneHourAgo],
       );
       let maxId = 0;
       for (const row of inserted.rows) {
@@ -425,12 +434,6 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         batch.rows.push(formatted);
       }
       if (maxId > 0) await this.recordLastEventCursor(tx, maxId);
-      const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
-      await tx.query(
-        `DELETE FROM ${this.tables.nativeQueue}
-          WHERE session IN (SELECT id FROM ${this.tables.observed}) OR at < $1`,
-        [oneHourAgo],
-      );
     });
   }
 
