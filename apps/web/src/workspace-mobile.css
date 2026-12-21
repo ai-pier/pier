@@ -2,6 +2,7 @@
    exactly: frame + tab bar/more -> home -> thread head. */
 @import './mobile/tab-bar.css';
 @import './mobile/mobile-more.css';
+@import './mobile/mobile-pull-refresh.css';
 @import './mobile/home-mobile.css';
 @import './mobile/thread-head-mobile.css';
 

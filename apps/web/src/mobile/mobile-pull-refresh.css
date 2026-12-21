@@ -1,0 +1,120 @@
+/* ==========================================================================
+   Mobile Session-List Pull-to-Refresh (<= 760px)
+   Quiet, tactile indicator mounted between sidebar tools and `.side-scroll`.
+   ========================================================================== */
+.mobile-ptr {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .mobile-ptr {
+    flex: 0 0 auto;
+    width: 100%;
+    height: var(--ptr-height, 0px);
+    opacity: var(--ptr-opacity, 0);
+    overflow: hidden;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    background: var(--bg-rail);
+    transition:
+      height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+    user-select: none;
+    pointer-events: none;
+    contain: layout style;
+  }
+
+  .mobile-ptr.is-dragging {
+    transition: none;
+  }
+
+  .mobile-ptr-inner {
+    height: 32px;
+    margin-bottom: 6px;
+    padding: 0 12px;
+    max-width: calc(100% - 24px);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: var(--radius-pill);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-muted);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      box-shadow 140ms ease;
+  }
+
+  .mobile-ptr:is(.is-ready, .is-refreshing, .is-done, .is-reloading) .mobile-ptr-inner {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    box-shadow: var(--shadow-xs);
+    color: var(--ink-primary);
+  }
+
+  .mobile-ptr-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--ink-muted);
+    transform: rotate(var(--ptr-rotate, 0deg));
+    transition: color 140ms ease;
+  }
+
+  .mobile-ptr.is-ready .mobile-ptr-icon {
+    color: var(--ink-primary);
+  }
+
+  .mobile-ptr:is(.is-refreshing, .is-reloading) .mobile-ptr-icon {
+    color: var(--ink-primary);
+    transform: none;
+    animation: mobile-ptr-spin 760ms linear infinite;
+  }
+
+  .mobile-ptr.is-done .mobile-ptr-icon {
+    color: var(--tone-running);
+    transform: none;
+  }
+
+  .mobile-ptr-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .app-frame[data-mobile-layer='list'] .sidebar .side-scroll {
+    overscroll-behavior-y: contain;
+  }
+
+  @keyframes mobile-ptr-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mobile-ptr,
+    .mobile-ptr-inner,
+    .mobile-ptr-icon {
+      transition: none;
+    }
+
+    .mobile-ptr:is(.is-refreshing, .is-reloading) .mobile-ptr-icon {
+      animation: none;
+    }
+  }
+}

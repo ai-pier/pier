@@ -68,6 +68,12 @@ export interface WorkspaceAccessInfo {
   isAdmin: boolean;
 }
 
+export interface PierHealth {
+  ok: boolean;
+  status: string;
+  version?: string;
+}
+
 export interface DeviceInvitation {
   link: string;
   expiresIn: number;
@@ -140,6 +146,10 @@ export class WorkspaceClient extends PierTransport {
   private catalogWithHiddenReceived = 0;
   plugins(options: { signal?: AbortSignal } = {}) {
     return this.request<PierPluginSummary[]>('/api/plugins', options);
+  }
+  /** Lightweight unauthenticated liveness and server version probe (`GET /healthz`). */
+  health(options: { signal?: AbortSignal } = {}) {
+    return this.request<PierHealth>('/healthz', options, true);
   }
   pluginAgentTools(access: PierMcpAccess) {
     return this.request<PluginAgentToolDescriptor[]>(

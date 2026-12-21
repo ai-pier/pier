@@ -1218,6 +1218,7 @@ export function createExampleSource(
         }
         return json({ dismissals: { ...demoDismissals } });
       }
+      if (path === '/healthz') return json({ ok: true, status: 'alive', version: 'showcase' });
       if (path === '/api/sessions' && method === 'POST') return json(create(data()));
       if (path === '/api/sessions' || path === '/api/sessions/refresh')
         return json({
