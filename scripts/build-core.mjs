@@ -29,6 +29,7 @@ export async function buildCorePackage(root, output, version) {
     format: 'esm',
     platform: 'node',
     target: 'node24',
+    external: ['zod'],
   });
   const types = join(output, 'types');
   const result = spawnSync(
@@ -84,6 +85,7 @@ export async function buildCorePackage(root, output, version) {
             { types: './types/' + entry + '.d.ts', import: './dist/' + entry + '.js' },
           ]),
         ),
+        dependencies: { zod: manifest.dependencies.zod },
         engines: { node: '>=24.12' },
       },
       null,

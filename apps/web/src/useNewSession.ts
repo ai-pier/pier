@@ -1,3 +1,5 @@
+import { useCreationExecutionPresets } from './useCreationExecutionPresets.ts';
+import { presetModelSettings } from './execution-preset-selection.ts';
 import { useNewSessionRuntime } from './useNewSessionRuntime.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
@@ -171,6 +173,38 @@ export function useNewSession({
     pluginData,
   });
   const [busy, setBusy] = useState(false);
+  const presets = useCreationExecutionPresets({
+    client,
+    runtime,
+    deviceId: deviceId || undefined,
+    cwd,
+    busy,
+    demo,
+    isEn,
+    settings: {
+      ...(usingProxy
+        ? { model: proxyModel.trim() || undefined, effort: modelSettings?.effort }
+        : modelSettings),
+      permissionMode: effectivePermissionMode,
+    },
+    apply(preset) {
+      const proxy = preset.providerId !== nativeProviderId;
+      setAgent(preset.agent);
+      setProviderId(preset.providerId ?? nativeProviderId);
+      setProviderTouched(true);
+      setModelSettings(
+        proxy
+          ? preset.effort
+            ? { effort: preset.effort }
+            : undefined
+          : presetModelSettings(preset),
+      );
+      setProxyModel(proxy ? (preset.model ?? '') : '');
+      setPermissionMode(preset.permissionMode);
+      setPermissionTouched(true);
+      changed();
+    },
+  });
   const [error, setError] = useState('');
   const request = useRef(pending.current?.requestId ?? crypto.randomUUID());
   const pendingFiles = useRef(false);
@@ -343,6 +377,7 @@ export function useNewSession({
     if (
       voice.active ||
       busy ||
+      presets.applying ||
       !canCreate ||
       pendingFiles.current ||
       !cwd.trim() ||
@@ -381,6 +416,7 @@ export function useNewSession({
         ? {
             provider: activeProviderId,
             ...(proxyModel.trim() && { model: proxyModel.trim() }),
+            ...(modelSettings?.effort && { effort: modelSettings.effort }),
             ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
           }
         : explicitNative || effectivePermissionMode || modelSettings
@@ -425,6 +461,7 @@ export function useNewSession({
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
       if (!demo) {
+        presets.state.record({ ...presets.current, requestId: submitRequestId });
         saveLastUsedAgent(agent);
         saveLastUsedCwd(deviceId, submitCwd);
         if (effectivePermissionMode) saveLastUsedPermission(agent, effectivePermissionMode);
@@ -493,6 +530,7 @@ export function useNewSession({
     pierMcp,
     setPierMcp,
     runtime,
+    presets,
     photos,
     setPhotos,
     mentions,

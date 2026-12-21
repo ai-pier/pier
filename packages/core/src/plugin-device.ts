@@ -21,6 +21,7 @@ export interface PierDeviceCapabilities {
   historyWindows?: boolean;
   lazyToolBodies?: boolean;
   creationControls?: boolean;
+  modelCatalogRefresh?: boolean;
   artifacts?: boolean;
 }
 export interface PierPluginDeviceInfo {

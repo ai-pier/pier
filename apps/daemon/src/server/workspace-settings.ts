@@ -6,15 +6,15 @@ import {
   workspaceDispatchPermissionModeOptions,
 } from '../permission-defaults.ts';
 import type { ServerContext } from '../server.ts';
+import { registerExecutionPresetRoutes } from './execution-presets.ts';
 
 export interface WorkspacePermissionDefaultResponse {
   defaultDispatchPermissionMode: WorkspaceDispatchPermissionMode | null;
 }
 
-export function registerWorkspaceSettingsRoutes(
-  api: FastifyInstance,
-  { requireAdmin, workspacePermissionSettings }: ServerContext,
-) {
+export function registerWorkspaceSettingsRoutes(api: FastifyInstance, context: ServerContext) {
+  const { requireAdmin, workspacePermissionSettings } = context;
+  registerExecutionPresetRoutes(api, context);
   api.get(
     '/workspace/permission-default',
     async (req): Promise<WorkspacePermissionDefaultResponse> => {

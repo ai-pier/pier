@@ -7,7 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { defaultModelDiscoveryDirectory } from './model-discovery-directory.ts';
 import { isAbsolute } from 'node:path';
 import type {
   Adapter,
@@ -30,6 +30,7 @@ import type {
   TurnDelivery,
   ReplyImage,
   ReplySettings,
+  ModelCatalogOptions,
   Session,
   SessionArtifact,
   SessionList,
@@ -521,11 +522,17 @@ export class PierService {
     return readSessionArtifactFile(filePath, referencedPaths);
   }
 
-  async replyModels(id: string) {
-    const { adapter, nativeId } = await this.authorize(id, true);
-    if (!adapter.replyModels)
+  async replyModels(id: string, options: ModelCatalogOptions = {}) {
+    const { adapter, nativeId, session } = await this.authorize(id, true);
+    const list = adapter.replyModels?.bind(adapter);
+    if (!list)
       throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
-    return adapter.replyModels(nativeId);
+    const load = () => list(nativeId, { refresh: options.refresh });
+    if (!options.catalog) return load();
+    const revision =
+      'updatedAt' in session && typeof session.updatedAt === 'string' ? session.updatedAt : '';
+    const providerId = adapter.sessionProvider?.(nativeId) ?? nativeProviderId;
+    return options.catalog([adapter.agent, providerId, id], load, revision);
   }
 
   async permissionModes(agent: Agent) {
@@ -569,34 +576,24 @@ export class PierService {
     return directory;
   }
 
-  private async defaultModelDiscoveryDirectory() {
-    const candidates = [...new Set([...this.discoveryRoots, homedir(), process.cwd()])];
-    for (const candidate of candidates) {
-      if (!candidate || !isAbsolute(candidate)) continue;
-      try {
-        const directory = await realpath(candidate);
-        if ((await stat(directory)).isDirectory() && this.visible({ cwd: directory }))
-          return directory;
-      } catch {
-        /* Try next fallback directory. */
-      }
-    }
-    throw new PierError('invalid_directory', '请提供可访问的工作目录以查询可用模型。', 400);
-  }
-
-  async createModels(agent: Agent, cwd?: string) {
-    const sources = [...this.bindings.values()].filter(
-      (adapter) => adapter.agent === agent && adapter.create,
+  async createModels(agent: Agent, cwd?: string, options: ModelCatalogOptions = {}) {
+    const sources = [...this.bindings].filter(
+      ([, adapter]) => adapter.agent === agent && adapter.create,
     );
     if (sources.length !== 1)
       throw new PierError('create_unavailable', '当前来源无法确定新会话的创建位置。', 409);
-    if (!sources[0].createModels)
+    const [source, adapter] = sources[0];
+    const list = adapter.createModels?.bind(adapter);
+    if (!list)
       throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
     const directory =
       cwd !== undefined
         ? await this.creationDirectory(cwd)
-        : await this.defaultModelDiscoveryDirectory();
-    return sources[0].createModels(directory);
+        : await defaultModelDiscoveryDirectory(this.discoveryRoots, (directory) =>
+            this.visible({ cwd: directory }),
+          );
+    const load = () => list(directory, { refresh: options.refresh });
+    return options.catalog ? options.catalog([source, directory], load) : load();
   }
 
   async prepareCreate(

@@ -22,6 +22,7 @@ import {
   type Receipt,
   type ReplyImage,
   type ReplyModels,
+  type ModelCatalogOptions,
   type ReplySettings,
   type RuntimeSource,
   type Session,
@@ -37,6 +38,11 @@ import type {
 } from '@ai-pier/core/plugin';
 import { z } from 'zod';
 import { DeviceHub, parseRemote, remoteSession } from './device-hub.ts';
+import {
+  fetchRemoteCreateModels,
+  fetchRemoteProviderModels,
+  fetchRemoteReplyModels,
+} from './federated-model-catalog.ts';
 import {
   historyMetadata,
   historyPageSchema,
@@ -234,12 +240,10 @@ export class FederatedService extends PierService {
       throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
     return { ...data, sessionId: id };
   }
-  override async replyModels(id: string) {
-    if (!parseRemote(id)) return super.replyModels(id);
-    const ref = await this.device(id);
-    return this.hub.call<Awaited<ReturnType<PierService['replyModels']>>>(ref.device, 'models', {
-      id: ref.session,
-    });
+  override async replyModels(id: string, options: ModelCatalogOptions = {}) {
+    if (!parseRemote(id)) return super.replyModels(id, options);
+    const { device, session } = await this.device(id);
+    return fetchRemoteReplyModels(this.hub, device, session, options.refresh);
   }
   override async sessionPermissionModes(id: string) {
     if (!parseRemote(id)) return super.sessionPermissionModes(id);
@@ -286,33 +290,9 @@ export class FederatedService extends PierService {
     agent: Agent,
     cwd?: string,
     provider?: string,
+    options: ModelCatalogOptions = {},
   ): Promise<ReplyModels> {
-    const info = await this.hub.store.get(deviceId);
-    if (!info) throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
-    if (!this.hub.online(deviceId))
-      throw new PierError('device_offline', '设备未连接，无法读取可用模型。', 503);
-    if (this.hub.supportsCreationControls(deviceId)) {
-      return this.hub.call<ReplyModels>(deviceId, 'createModels', {
-        agent,
-        ...(cwd !== undefined && { cwd }),
-        ...(provider && { provider }),
-      });
-    }
-    if (provider && provider !== nativeProviderId) {
-      throw new PierError(
-        'node_upgrade_required',
-        '目标远程节点版本较低，升级该设备上的 Pier 后即可使用代理模型通道。',
-        409,
-      );
-    }
-    // Graceful fallback for older nodes (e.g. 0.1.x): reuse an existing session's models RPC.
-    const sample = info.sessions.find((s) => s.agent === agent);
-    if (!sample) return { controls: { model: false, effort: false }, models: [] };
-    try {
-      return await this.hub.call<ReplyModels>(deviceId, 'models', { id: sample.id });
-    } catch {
-      return { controls: { model: false, effort: false }, models: [] };
-    }
+    return fetchRemoteCreateModels(this.hub, deviceId, agent, cwd, provider, options);
   }
   async remotePermissionModes(deviceId: string, agent: Agent): Promise<PermissionMode[]> {
     const info = await this.hub.store.get(deviceId);
@@ -381,21 +361,7 @@ export class FederatedService extends PierService {
     providerId: string,
     refresh = false,
   ): Promise<ReplyModels> {
-    if (!(await this.hub.store.get(deviceId)))
-      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
-    if (!this.hub.online(deviceId))
-      throw new PierError('device_offline', '设备未连接，无法读取模型列表。', 503);
-    if (!this.hub.supportsCreationControls(deviceId)) {
-      throw new PierError(
-        'node_upgrade_required',
-        '目标远程节点版本较低，升级该设备上的 Pier 后即可读取代理通道模型列表。',
-        409,
-      );
-    }
-    return this.hub.call<ReplyModels>(deviceId, 'providerModels', {
-      providerId,
-      ...(refresh && { refresh: true }),
-    });
+    return fetchRemoteProviderModels(this.hub, deviceId, providerId, refresh);
   }
   async remoteFork(
     id: string,

@@ -225,6 +225,15 @@ export interface ReplyModels {
   controls?: ReplyControls;
   models: ReplyModel[];
 }
+export type ModelCatalogRead = (
+  scope: readonly string[],
+  load: () => Promise<ReplyModels>,
+  currentRevision?: string,
+) => Promise<ReplyModels>;
+export interface ModelCatalogOptions {
+  refresh?: boolean;
+  catalog?: ModelCatalogRead;
+}
 export function findReplyModel(models: readonly ReplyModel[], id?: string): ReplyModel | undefined {
   if (!id) return;
   return (

@@ -1,0 +1,190 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { rename, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { nativeProviderId, type ModelCatalogRead, type ReplyModels } from '@ai-pier/core';
+import { LRUCache } from 'lru-cache';
+import { z } from 'zod';
+
+export const modelCatalogFreshMs = 10 * 60_000;
+export const modelCatalogMaxAgeMs = 24 * 60 * 60_000;
+const maxEntries = 256;
+const maxBytes = 8 * 1024 * 1024;
+const text = z.string();
+const catalogSchema = z.object({
+  models: z.array(
+    z.object({
+      id: text,
+      name: text,
+      description: text.optional(),
+      aliases: z.array(text).optional(),
+      isDefault: z.boolean().optional(),
+      defaultEffort: text.optional(),
+      acceptsImages: z.boolean().optional(),
+      efforts: z.array(z.object({ id: text, description: text })),
+    }),
+  ),
+  controls: z.object({ model: z.boolean(), effort: z.boolean() }).optional(),
+});
+const snapshotSchema = z.object({
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  updatedAt: z.number().nonnegative(),
+  catalog: catalogSchema,
+});
+type Snapshot = z.infer<typeof snapshotSchema>;
+type Entry = Snapshot & { revision?: string; current?: ReplyModels['current'] };
+type Issue = 'snapshot_read_failed' | 'snapshot_write_failed' | 'refresh_failed';
+
+function digest(parts: readonly string[]) {
+  // Scope may contain a local path or public session ID. Keep scope text off disk.
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+export class ModelCatalogCache {
+  private readonly file: string;
+  private readonly entries = new LRUCache<string, Entry>({ max: maxEntries, maxSize: maxBytes });
+  private readonly inFlight = new Map<string, { revision?: string; task: Promise<ReplyModels> }>();
+  private write: Promise<void> = Promise.resolve();
+  private timer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+  private readonly issue: (code: Issue) => void;
+  private readonly clock: () => number;
+
+  constructor(directory: string, issue: (code: Issue) => void, clock: () => number = Date.now) {
+    this.file = join(directory, 'model-catalog-cache.json');
+    this.issue = issue;
+    this.clock = clock;
+    try {
+      const snapshots = z
+        .array(snapshotSchema)
+        .max(maxEntries)
+        .parse(JSON.parse(readFileSync(this.file, 'utf8')));
+      for (const snapshot of snapshots.reverse()) {
+        if (this.age(snapshot) < modelCatalogMaxAgeMs) this.store(snapshot);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.issue('snapshot_read_failed');
+    }
+  }
+
+  private age(entry: Snapshot) {
+    return Math.max(0, this.clock() - entry.updatedAt);
+  }
+
+  private store(entry: Entry) {
+    const size = Buffer.byteLength(JSON.stringify(entry.catalog)) + 256;
+    this.entries.set(entry.key, entry, { size });
+  }
+
+  createReader(refresh?: boolean) {
+    return this.reader(['local', 'create', nativeProviderId], refresh);
+  }
+
+  providerReader(id: string, refresh?: boolean) {
+    return this.reader(['local', 'provider', id], refresh);
+  }
+
+  sessionReader(refresh?: boolean) {
+    return this.reader(['reply'], refresh);
+  }
+
+  private reader(prefix: readonly string[], refresh = false): ModelCatalogRead {
+    return (scope, load, revision) => this.read([...prefix, ...scope], load, refresh, revision);
+  }
+
+  async read(
+    scope: readonly string[],
+    load: () => Promise<ReplyModels>,
+    refresh = false,
+    revision?: string,
+  ): Promise<ReplyModels> {
+    const key = digest(scope);
+    const entry = this.entries.get(key);
+    if (!refresh && entry && this.age(entry) < modelCatalogMaxAgeMs) {
+      const currentMatches = revision === entry.revision && entry.current !== undefined;
+      if (
+        this.age(entry) >= modelCatalogFreshMs ||
+        (revision !== undefined && entry.revision !== revision)
+      ) {
+        void this.refresh(key, load, revision).catch(() => undefined);
+      }
+      return { ...entry.catalog, ...(currentMatches && { current: entry.current }) };
+    }
+    return this.refresh(key, load, revision);
+  }
+
+  private refresh(
+    key: string,
+    load: () => Promise<ReplyModels>,
+    revision?: string,
+  ): Promise<ReplyModels> {
+    const active = this.inFlight.get(key);
+    if (active) {
+      // A changed selection must be read after the request for the earlier revision settles.
+      if (active.revision === revision) return active.task;
+      return active.task.then(
+        () => this.refresh(key, load, revision),
+        () => this.refresh(key, load, revision),
+      );
+    }
+    const task = Promise.resolve()
+      .then(load)
+      .then((result) => {
+        if (!this.closed) {
+          this.store({
+            key,
+            revision,
+            updatedAt: this.clock(),
+            catalog: catalogSchema.parse(result),
+            ...(result.current && { current: result.current }),
+          });
+          this.scheduleWrite();
+        }
+        return result;
+      })
+      .catch((error: unknown) => {
+        this.issue('refresh_failed');
+        throw error;
+      })
+      .finally(() => {
+        this.inFlight.delete(key);
+      });
+    this.inFlight.set(key, { revision, task });
+    return task;
+  }
+
+  private scheduleWrite() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.flush();
+    }, 100);
+    this.timer.unref();
+  }
+
+  private flush() {
+    this.write = this.write.then(async () => {
+      const temporary = this.file + '.' + randomUUID() + '.tmp';
+      try {
+        const snapshots: Snapshot[] = [...this.entries.values()]
+          .filter((entry) => this.age(entry) < modelCatalogMaxAgeMs)
+          .map(({ key, updatedAt, catalog }) => ({ key, updatedAt, catalog }));
+        await writeFile(temporary, JSON.stringify(snapshots), { mode: 0o600 });
+        await rename(temporary, this.file);
+      } catch {
+        this.issue('snapshot_write_failed');
+        await rm(temporary, { force: true }).catch(() => undefined);
+      }
+    });
+  }
+
+  async close() {
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.flush();
+    }
+    await this.write;
+  }
+}

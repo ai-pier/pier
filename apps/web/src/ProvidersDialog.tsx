@@ -12,6 +12,7 @@ import { Icon } from './Icon.tsx';
 import { SelectMenu } from './SelectMenu.tsx';
 import { useLocale } from './i18n.tsx';
 import { problem } from './environment.ts';
+import { forgetProviderModelCatalog } from './model-catalog-cache.ts';
 
 const wireApiLabelsZh: Record<ProviderWireApi, string> = {
   'openai-responses': 'OpenAI Responses（Codex CLI）',
@@ -377,7 +378,7 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
       );
       resetForm();
       void cache.invalidateQueries({ queryKey: ['providers'] });
-      void cache.invalidateQueries({ queryKey: ['provider-models', saved.id] });
+      forgetProviderModelCatalog(cache, client, saved.id);
     },
     onError: (cause) => {
       setFormError(problem(cause));
@@ -479,8 +480,7 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
       );
       void cache.invalidateQueries({ queryKey: ['providers'] });
       void cache.invalidateQueries({ queryKey: ['provider-defaults'] });
-      void cache.invalidateQueries({ queryKey: ['provider-models', codexSaved.id] });
-      void cache.invalidateQueries({ queryKey: ['provider-models', claudeSaved.id] });
+      forgetProviderModelCatalog(cache, client, codexSaved.id, claudeSaved.id);
     },
     onError: (cause) => {
       setFormError(problem(cause));
@@ -535,6 +535,7 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
         return next;
       });
       setStatusMessage(pick('已移除该自定义通道。', 'Removed custom gateway.'));
+      forgetProviderModelCatalog(cache, client, providerId);
       void cache.invalidateQueries({ queryKey: ['providers'] });
       void cache.invalidateQueries({ queryKey: ['provider-defaults'] });
     },
@@ -551,9 +552,7 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
     },
     onSuccess: (result, providerId) => {
       setProbes((prev) => ({ ...prev, [providerId]: result }));
-      if (result.ok) {
-        void cache.invalidateQueries({ queryKey: ['provider-models', providerId] });
-      }
+      if (result.ok) forgetProviderModelCatalog(cache, client, providerId);
     },
   });
 

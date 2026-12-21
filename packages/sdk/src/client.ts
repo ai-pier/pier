@@ -17,6 +17,9 @@ import type {
   QuestionResponse,
   Receipt,
   ReplyModels,
+  ExecutionPresetsResponse,
+  PatchExecutionPreset,
+  RecordExecutionPreset,
   ReplySettings,
   TurnDelivery,
   PermissionMode,
@@ -482,10 +485,36 @@ export class PierClient extends WorkspaceClient {
       options,
     );
   }
-  replyModels(id: string, options: { signal?: AbortSignal } = {}) {
+  executionPresets(options: { signal?: AbortSignal } = {}) {
+    return this.request<ExecutionPresetsResponse>('/api/workspace/execution-presets', options);
+  }
+  recordExecutionPreset(input: RecordExecutionPreset) {
+    return this.request<ExecutionPresetsResponse>('/api/workspace/execution-presets/record', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  }
+  patchExecutionPreset(id: string, input: PatchExecutionPreset) {
+    return this.request<ExecutionPresetsResponse>(
+      '/api/workspace/execution-presets/' + encodeURIComponent(id),
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+  deleteExecutionPreset(id: string) {
+    return this.request<ExecutionPresetsResponse>(
+      '/api/workspace/execution-presets/' + encodeURIComponent(id),
+      { method: 'DELETE' },
+    );
+  }
+  replyModels(id: string, options: { refresh?: boolean; signal?: AbortSignal } = {}) {
     return this.request<ReplyModels>(
-      '/api/sessions/' + encodeURIComponent(id) + '/models',
-      options,
+      '/api/sessions/' + encodeURIComponent(id) + '/models' + (options.refresh ? '?refresh=1' : ''),
+      { signal: options.signal },
     );
   }
   approvals(id: string, options: { signal?: AbortSignal } = {}) {

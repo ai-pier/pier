@@ -140,6 +140,12 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     get directory() {
       return journal.directory;
     },
+    async readSetting(key) {
+      return journal.readSetting(key);
+    },
+    async updateSetting(key, update) {
+      return journal.updateSetting(key, update);
+    },
     async generatedPassword() {
       return journal.generatedPassword();
     },

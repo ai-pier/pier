@@ -300,9 +300,6 @@ export function registerCatalogRoutes(
     await service.authorize(id);
     return await events.readLive(id);
   });
-  api.get<{ Params: { id: string } }>('/sessions/:id/models', { schema: { params } }, async (req) =>
-    service.replyModels(req.params.id),
-  );
   api.get<{ Params: { id: string } }>(
     '/sessions/:id/permission-modes',
     { schema: { params } },

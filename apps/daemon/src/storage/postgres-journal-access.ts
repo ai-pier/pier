@@ -42,6 +42,34 @@ export abstract class PostgresJournalAccess {
 
   abstract get token(): string;
 
+  async readSetting(key: string): Promise<string | undefined> {
+    const row = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
+      [key],
+    );
+    return row.rows[0]?.value;
+  }
+
+  async updateSetting(key: string, update: (value?: string) => string): Promise<string> {
+    return this.runner.transaction(async (tx) => {
+      // The lock also serializes the first write, when the setting has no row yet.
+      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
+        advisoryLockKey(this.tables.journalSettings, key),
+      ]);
+      const row = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
+        [key],
+      );
+      const value = update(row.rows[0]?.value);
+      await tx.query(
+        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [key, value],
+      );
+      return value;
+    });
+  }
+
   protected async initializePassword(): Promise<void> {
     if (await this.passwordVerifier()) return;
     const verifier = createPasswordVerifier(deriveGeneratedPassword(this.token));

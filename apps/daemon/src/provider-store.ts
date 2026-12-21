@@ -1,3 +1,4 @@
+import { assembleProviderModels, providerCatalogScope } from './provider-models.ts';
 import { createProviderQuotaReader } from './provider-quota.ts';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -19,8 +20,8 @@ import {
   type ProviderProfile,
   type ProviderTranslator,
   type ProviderWireApi,
-  type ReplyModel,
   type ReplyModels,
+  type ModelCatalogRead,
   type ResolvedProvider,
   type SessionProviderResolver,
   type UpsertProviderInput,
@@ -831,24 +832,45 @@ export class ProviderStore {
 
   async replyModels(
     id: string,
-    options: { refresh?: boolean; currentModel?: string } = {},
+    options: { refresh?: boolean; currentModel?: string; catalog?: ModelCatalogRead } = {},
   ): Promise<ReplyModels> {
-    if (id === nativeProviderId) {
+    if (id === nativeProviderId)
       throw new PierError('reply_settings_unavailable', '原生模型列表请从对应运行时读取。', 409);
-    }
-    const { entry: found, apiKey, extension } = await this.resolveStoredOrExtension(id);
+    const load = async () => {
+      const { entry, apiKey, extension } = await this.resolveStoredOrExtension(id);
+      return this.discoverReplyModels(entry, apiKey, extension, options);
+    };
+    if (!options.catalog) return load();
+    const found = this.findProxyEntry(id);
+    if (!found) throw new PierError('provider_not_found', '模型通道不存在。', 404);
+    const data = await options.catalog(
+      providerCatalogScope(found, this.file, this.extensionProviders.get(id)?.extensionId),
+      load,
+    );
+    const activeModel = options.currentModel ?? found.defaultModel;
+    return { ...data, current: activeModel ? { model: activeModel } : undefined };
+  }
+
+  private async discoverReplyModels(
+    found: StoredProvider,
+    apiKey: string | undefined,
+    extension: RegisteredExtensionProvider | undefined,
+    options: { refresh?: boolean; currentModel?: string; catalog?: ModelCatalogRead },
+  ): Promise<ReplyModels> {
+    const id = found.id;
+    const refresh = options.refresh || !!options.catalog;
     const fingerprint = this.cacheFingerprint(found, apiKey);
     const cached = this.modelCache.get(id);
     let upstream: DiscoveredModel[];
     if (
-      !options.refresh &&
+      !refresh &&
       cached &&
       cached.fingerprint === fingerprint &&
       Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS
     ) {
       upstream = cached.models;
     } else if (extension?.definition.listModels) {
-      const customList = await extension.definition.listModels({ refresh: options.refresh });
+      const customList = await extension.definition.listModels({ refresh });
       upstream = customList
         .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
         .map((item) => ({ id: item.id.trim(), name: item.name?.trim() || item.id.trim() }));
@@ -860,42 +882,14 @@ export class ProviderStore {
         publicHeaders: found.publicHeaders,
         apiKey,
       });
+      if (!probed.ok && options.catalog)
+        throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
       upstream = probed.discovered;
-      if (probed.ok) {
-        this.modelCache.set(id, {
-          fingerprint,
-          fetchedAt: Date.now(),
-          models: upstream,
-        });
-      }
+      if (probed.ok)
+        this.modelCache.set(id, { fingerprint, fetchedAt: Date.now(), models: upstream });
     }
 
-    const merged = new Map<string, ReplyModel>();
-    const addModel = (modelId: string, name = modelId) => {
-      if (!modelId || merged.has(modelId)) return;
-      merged.set(modelId, {
-        id: modelId,
-        name,
-        efforts: [],
-        acceptsImages: true,
-        ...(found.defaultModel === modelId && { isDefault: true }),
-      });
-    };
-    for (const item of upstream) addModel(item.id, item.name);
-    if (found.defaultModel) addModel(found.defaultModel);
-    for (const fallback of found.models ?? []) addModel(fallback);
-    if (options.currentModel) addModel(options.currentModel);
-
-    const list = [...merged.values()];
-    if (list.length > 0 && !list.some((m) => m.isDefault)) {
-      list[0] = { ...list[0], isDefault: true };
-    }
-    const activeModel = options.currentModel ?? found.defaultModel;
-    return {
-      controls: { model: true, effort: false },
-      ...(activeModel && { current: { model: activeModel } }),
-      models: list,
-    };
+    return assembleProviderModels(found, upstream, options.currentModel);
   }
 
   quotaReader() {

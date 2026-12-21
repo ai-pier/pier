@@ -1,8 +1,24 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { nativeProviderId, type Detail, type ProviderProfile } from '@ai-pier/core';
+import {
+  isPermissionModeWithinCeiling,
+  nativeProviderId,
+  type Detail,
+  type ExecutionPreset,
+  type ProviderProfile,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
+import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
+import {
+  confirmPresetPermission,
+  presetSelection,
+  supportsPresetProvider,
+} from './execution-preset-selection.ts';
+import type { ComposerForkPlan } from './useComposerFork.ts';
+import { useExecutionPresets } from './useExecutionPresets.ts';
+import { useLocale } from './i18n.tsx';
+import type { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
 import { navigate, problem } from './environment.ts';
 import { pierKeys } from './pier-cache.ts';
@@ -13,7 +29,8 @@ export function ForkProviderDialog({
   detail,
   deviceId,
   fromProvider,
-  targetProvider,
+  targetProvider: initialProvider,
+  choices,
   initialPrompt = '',
   close,
   onArmComposer,
@@ -23,11 +40,21 @@ export function ForkProviderDialog({
   deviceId?: string;
   fromProvider: ProviderProfile;
   targetProvider: ProviderProfile;
+  choices: ReturnType<typeof useReplyRuntimes>;
   initialPrompt?: string;
   close(): void;
-  onArmComposer?(plan: { provider: ProviderProfile; model?: string }): void;
+  onArmComposer?(plan: ComposerForkPlan): void;
 }) {
   const cache = useQueryClient();
+  const { isEn } = useLocale();
+  const presets = useExecutionPresets(client);
+  const [applyingPreset, setApplyingPreset] = useState(false);
+  const [targetProvider, setTargetProvider] = useState(initialProvider);
+  const [agent, setAgent] = useState(detail.session.agent);
+  const [effort, setEffort] = useState<string>();
+  const [permissionMode, setPermissionMode] = useState<string>();
+  const agentLabel = choices.availableRuntimes.find((runtime) => runtime.id === agent)?.label;
+
   const isTargetProxy = targetProvider.id !== nativeProviderId;
   const [model, setModel] = useState(
     targetProvider.mode === 'proxy' ? (targetProvider.defaultModel ?? '') : '',
@@ -39,17 +66,87 @@ export function ForkProviderDialog({
   const requiresPrompt = detail.forkRequiresPrompt === true;
   const trimmedText = text.trim();
   const trimmedModel = model.trim();
+  const selection = presetSelection(client, deviceId, { agent, agentLabel }, targetProvider, {
+    model: trimmedModel || undefined,
+    effort,
+    permissionMode,
+  });
+  const plan: ComposerForkPlan = {
+    provider: targetProvider,
+    agent,
+    agentLabel,
+    model: trimmedModel || undefined,
+    effort,
+    permissionMode,
+  };
+  const providerFor = (preset: ExecutionPreset) =>
+    [initialProvider, ...choices.deviceProviders, ...choices.compatibleProviders].find(
+      ({ id }) => id === (preset.providerId || nativeProviderId),
+    );
+  function unavailable(preset: ExecutionPreset) {
+    if (forkMutation.isPending) return isEn ? 'Fork in progress' : '正在 Fork';
+    const target = choices.availableRuntimes.find(
+      (runtime) =>
+        runtime.id === preset.agent && (runtime.id === detail.session.agent || runtime.canCreate),
+    );
+    if (!target) return isEn ? 'Runtime unavailable on this device' : '此设备不支持该运行时';
+    if (!providerFor(preset) || !supportsPresetProvider(preset, target, [providerFor(preset)!]))
+      return isEn ? 'Provider unavailable for this runtime' : '该运行时不支持此模型通道';
+    if (
+      preset.permissionMode &&
+      detail.session.maxPermissionMode &&
+      !isPermissionModeWithinCeiling(preset.permissionMode, detail.session.maxPermissionMode)
+    )
+      return isEn ? 'Above the session permission ceiling' : '超出会话权限上限';
+  }
+  async function apply(preset: ExecutionPreset) {
+    if (applyingPreset || unavailable(preset)) return false;
+    setApplyingPreset(true);
+    try {
+      const provider = providerFor(preset)!;
+      if (preset.permissionMode) {
+        const modes =
+          preset.agent === detail.session.agent
+            ? await client.sessionPermissionModes(detail.session.id)
+            : await client.permissionModes(preset.agent, { deviceId });
+        const mode = modes.find(({ id }) => id === preset.permissionMode);
+        if (!mode)
+          throw new Error(isEn ? 'Permission mode unavailable' : '该运行时不支持此权限模式');
+        if (
+          !confirmPresetPermission(
+            mode,
+            permissionMode ?? detail.replySelection?.permissionMode,
+            isEn,
+          )
+        )
+          return false;
+      }
+      setAgent(preset.agent);
+      setTargetProvider(provider);
+      setModel(preset.model ?? '');
+      setEffort(preset.effort);
+      setPermissionMode(preset.permissionMode);
+      rotateRequestId();
+      return true;
+    } finally {
+      setApplyingPreset(false);
+    }
+  }
 
   const forkMutation = useMutation({
     mutationFn: () =>
       client.fork(detail.session.id, requestId, {
         ...(trimmedText ? { text: trimmedText } : {}),
+        agent: agent !== detail.session.agent ? agent : undefined,
         settings: {
           provider: targetProvider.id,
-          ...(trimmedModel && { model: trimmedModel }),
+          model: plan.model,
+          effort,
+          permissionMode,
         },
       }),
     onSuccess: (receipt) => {
+      presets.record({ ...selection, requestId });
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
       if (receipt.sessionId) navigate(receipt.sessionId);
       close();
@@ -73,7 +170,8 @@ export function ForkProviderDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [close, forkMutation.isPending]);
 
-  const canForkNow = !forkMutation.isPending && (!requiresPrompt || trimmedText.length > 0);
+  const canForkNow =
+    !applyingPreset && !forkMutation.isPending && (!requiresPrompt || trimmedText.length > 0);
 
   return (
     <div
@@ -106,7 +204,10 @@ export function ForkProviderDialog({
           <div className="fork-route-row">
             <span className="fork-node">{fromProvider.label}</span>
             <Icon name="arrowRight" size={14} />
-            <span className="fork-node is-target">{targetProvider.label}</span>
+            <span className="fork-node is-target">
+              {agent !== detail.session.agent && `${agentLabel ?? agent} · `}
+              {targetProvider.label}
+            </span>
           </div>
           <p className="fork-explain">
             原会话「{detail.session.title || '未命名会话'}」将继续保持在{' '}
@@ -122,12 +223,19 @@ export function ForkProviderDialog({
             if (canForkNow) forkMutation.mutate();
           }}
         >
-          {isTargetProxy && (
+          <ExecutionPresetsBar
+            state={presets}
+            current={selection}
+            unavailable={unavailable}
+            apply={apply}
+          />
+          {(isTargetProxy || agent !== detail.session.agent || trimmedModel || effort) && (
             <div className="fork-model-row">
               <span className="launch-label">目标模型</span>
               <div data-testid="fork-model-picker">
                 <ReplyModelPicker
-                  agent={detail.session.agent}
+                  agent={agent}
+                  cwd={detail.session.cwd}
                   client={client}
                   deviceId={deviceId}
                   providerId={targetProvider.id}
@@ -135,11 +243,16 @@ export function ForkProviderDialog({
                   hideAgentLogo
                   allowManualModel
                   placement="bottom-start"
-                  value={trimmedModel ? { model: trimmedModel } : undefined}
+                  value={
+                    trimmedModel || effort
+                      ? { model: trimmedModel || undefined, effort }
+                      : undefined
+                  }
                   configurable={true}
                   disabled={forkMutation.isPending}
                   onChange={(settings) => {
                     setModel(settings?.model ?? '');
+                    setEffort(settings?.effort);
                     // Content changed: the previous id now names a different request.
                     rotateRequestId();
                   }}
@@ -183,13 +296,10 @@ export function ForkProviderDialog({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={forkMutation.isPending}
+                disabled={applyingPreset || forkMutation.isPending}
                 data-testid="fork-arm-btn"
                 onClick={() => {
-                  onArmComposer({
-                    provider: targetProvider,
-                    ...(trimmedModel && { model: trimmedModel }),
-                  });
+                  onArmComposer(plan);
                   close();
                 }}
               >

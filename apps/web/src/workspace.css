@@ -10,6 +10,7 @@
 @import './workspace/mentions.css';
 @import './workspace/control-chips.css';
 @import './workspace/execution-panel.css';
+@import './workspace/execution-presets.css';
 @import './workspace/reply-menus.css';
 @import './workspace/hierarchy.css';
 @import './workspace/mesh.css';

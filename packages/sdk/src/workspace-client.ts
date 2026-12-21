@@ -524,11 +524,12 @@ export class WorkspaceClient extends PierTransport {
   createModels(
     agent: Agent,
     cwd?: string,
-    options: { provider?: string; deviceId?: string; signal?: AbortSignal } = {},
+    options: { provider?: string; deviceId?: string; refresh?: boolean; signal?: AbortSignal } = {},
   ) {
     const params = new URLSearchParams();
     if (cwd !== undefined) params.set('cwd', cwd);
     if (options.provider) params.set('provider', options.provider);
+    if (options.refresh) params.set('refresh', '1');
     if (options.deviceId) params.set('deviceId', options.deviceId);
     const query = params.toString();
     return this.request<ReplyModels>(

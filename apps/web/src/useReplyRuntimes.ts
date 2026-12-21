@@ -115,6 +115,7 @@ export function useReplyRuntimes(client: PierClient, detail: Detail, offline: bo
     availableRuntimes,
     currentProviderId,
     compatibleProviders,
+    deviceProviders: providersQuery.data ?? [],
     currentProvider,
   };
 }

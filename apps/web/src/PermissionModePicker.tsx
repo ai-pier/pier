@@ -16,6 +16,7 @@ export const knownPermissionLabelsEn: Record<string, string> = {
   plan: 'Plan Mode',
   bypassPermissions: 'Full Access',
   'full-access': 'Full Access',
+  'read-only': 'Read Only',
   'ask-user': 'Ask Approval',
   'auto-review': 'Auto Review',
 };
@@ -29,6 +30,7 @@ export const knownPermissionLabels: Record<string, string> = {
   plan: '计划模式',
   bypassPermissions: '完全访问',
   'full-access': '完全访问',
+  'read-only': '只读',
   'ask-user': '请求批准',
   'auto-review': '帮我批准',
 };

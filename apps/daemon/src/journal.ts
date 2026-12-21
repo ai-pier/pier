@@ -274,18 +274,6 @@ export class SendJournal extends SqliteJournalAccess {
     };
   }
 
-  private transaction<T>(work: () => T) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = work();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
   /** A permission ceiling can only be kept or tightened. */
   lockSessionPermissionMode(sessionId: string, maxPermissionMode: string): SessionPermissionLock {
     return this.transaction(() => this.lockPermission(sessionId, maxPermissionMode));

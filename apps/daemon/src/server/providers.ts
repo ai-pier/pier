@@ -2,8 +2,6 @@ import { listLocalDirectories } from '../directories.ts';
 import {
   PierError,
   agentIdPattern,
-  nativeProviderId,
-  providerIdPattern,
   providerWireApis,
   type Agent,
   type ProbeProviderDraftInput,
@@ -176,36 +174,6 @@ export function registerProviderRoutes(
       return providerStore.probeDraft(req.body);
     },
   );
-  api.get<{
-    Params: { providerId: string };
-    Querystring: { refresh?: string; deviceId?: string };
-  }>(
-    '/providers/:providerId/models',
-    {
-      schema: {
-        params: providerIdParams,
-        querystring: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            refresh: { enum: ['1', 'true'] },
-            deviceId: { type: 'string', minLength: 1, maxLength: 128 },
-          },
-        },
-      },
-    },
-    async (req) => {
-      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
-      if (isRemoteDevice(req.query.deviceId)) {
-        await assertDeviceOwner(req, req.query.deviceId!);
-        if (!(service instanceof FederatedService))
-          throw new PierError('device_not_found', '设备不存在。', 404);
-        return service.remoteProviderModels(req.query.deviceId!, req.params.providerId, refresh);
-      }
-      requireAdmin(req);
-      return providerStore.replyModels(req.params.providerId, { refresh });
-    },
-  );
   api.put<{ Params: { providerId: string }; Body: Omit<UpsertProviderInput, 'id'> }>(
     '/providers/:providerId',
     {
@@ -254,47 +222,6 @@ export function registerProviderRoutes(
     async (req) => {
       requireAdmin(req);
       return service.creationCapabilities(req.params.agent);
-    },
-  );
-  api.get<{
-    Params: { agent: Agent };
-    Querystring: { cwd?: string; provider?: string; deviceId?: string };
-  }>(
-    '/sources/:agent/create-models',
-    {
-      schema: {
-        params: {
-          type: 'object',
-          required: ['agent'],
-          properties: { agent: { type: 'string', pattern: agentIdPattern.source } },
-        },
-        querystring: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            cwd: { type: 'string', minLength: 1, maxLength: 4096 },
-            provider: { type: 'string', pattern: providerIdPattern.source },
-            deviceId: { type: 'string', minLength: 1, maxLength: 128 },
-          },
-        },
-      },
-    },
-    async (req) => {
-      if (isRemoteDevice(req.query.deviceId)) {
-        await assertDeviceOwner(req, req.query.deviceId!);
-        if (!(service instanceof FederatedService))
-          throw new PierError('device_not_found', '设备不存在。', 404);
-        return service.remoteCreateModels(
-          req.query.deviceId!,
-          req.params.agent,
-          req.query.cwd,
-          req.query.provider,
-        );
-      }
-      requireAdmin(req);
-      return req.query.provider && req.query.provider !== nativeProviderId
-        ? providerStore.replyModels(req.query.provider)
-        : service.createModels(req.params.agent, req.query.cwd);
     },
   );
   api.get<{ Params: { agent: Agent }; Querystring: { deviceId?: string } }>(

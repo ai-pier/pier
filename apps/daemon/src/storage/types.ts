@@ -237,6 +237,8 @@ export interface JournalStorage {
   >;
   readonly token: string;
   readonly directory: string;
+  readSetting(key: string): Promise<string | undefined>;
+  updateSetting(key: string, update: (value?: string) => string): Promise<string>;
   generatedPassword(): Promise<string | undefined>;
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
   runtimeBindings(): Promise<RuntimeBindings>;

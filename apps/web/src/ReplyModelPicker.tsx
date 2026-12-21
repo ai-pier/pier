@@ -13,12 +13,12 @@ import {
   useInteractions,
   useRole,
 } from '@floating-ui/react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { findReplyModel, nativeProviderId, type Agent, type ReplySettings } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
-import { usePierKeys } from './pier-cache.ts';
+import { useModelCatalog } from './model-catalog-cache.ts';
+import { ModelCatalogRefresh } from './ModelCatalogRefresh.tsx';
 import { problem } from './environment.ts';
 
 const effortNames: Record<string, string> = {
@@ -67,37 +67,25 @@ export function ReplyModelPicker({
   disabled: boolean;
   onChange(value?: ReplySettings): void;
 }) {
-  const cache = useQueryClient();
-  const keys = usePierKeys();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const modelList = useRef<HTMLDivElement>(null);
   const useProviderCatalog = !!providerId && providerId !== nativeProviderId;
-  const catalog = useQuery({
-    queryKey: useProviderCatalog
-      ? ['provider-models', deviceId ?? '', providerId]
-      : id
-        ? [...keys.session(id), 'models']
-        : ['create-models', deviceId ?? '', agent, cwd],
-    queryFn: ({ signal }) =>
-      useProviderCatalog
-        ? client.providerModels(providerId, { deviceId, signal })
-        : id
-          ? client.replyModels(id, { signal })
-          : client.createModels(agent, cwd ?? '', { deviceId, signal }),
-    enabled: open && configurable,
-    staleTime: 30_000,
-    retry: false,
-  });
+  const catalog = useModelCatalog(
+    { client, deviceId, agent, providerId, sessionId: id, cwd, proxy: useProviderCatalog },
+    configurable && !disabled,
+    open,
+  );
   const data = catalog.data;
   const canSelectModel = configurable && data?.controls?.model !== false;
   const canSelectEffort = configurable && !useProviderCatalog && data?.controls?.effort !== false;
   const interactive = canSelectModel || canSelectEffort || (useProviderCatalog && allowManualModel);
   const canOpen = interactive || (configurable && !!value);
   const models = data?.models ?? [];
-  const nativeModel = current?.model ?? data?.current?.model ?? providerDefaultModel;
-  const nativeEffort = current?.effort ?? data?.current?.effort;
+  const selection = current ?? data?.current;
+  const nativeModel = selection?.model ?? providerDefaultModel;
+  const nativeEffort = selection?.effort;
   const modelId = value?.model ?? nativeModel;
   const selected = findReplyModel(models, modelId);
   const showLastUsed = !value && !current?.model && !providerDefaultModel && !!lastReplyModel;
@@ -174,7 +162,12 @@ export function ReplyModelPicker({
         type="button"
         className={'ctrl-chip reply-model-trigger' + (panelOpen ? ' is-open' : '')}
         disabled={disabled}
-        {...getReferenceProps({ 'aria-label': '模型与思考深度', title: tooltip })}
+        {...getReferenceProps({
+          'aria-label': '模型与思考深度',
+          title: tooltip,
+          onFocus: catalog.prefetch,
+          onMouseEnter: catalog.prefetch,
+        })}
       >
         {chip}
       </button>
@@ -207,20 +200,11 @@ export function ReplyModelPicker({
                   {showLastUsed && <div className="reply-model-origin">{tooltip}</div>}
                 </div>
                 <div className="reply-model-head-actions">
-                  {useProviderCatalog && (
-                    <button
-                      type="button"
-                      disabled={catalog.isFetching}
-                      onClick={() => {
-                        void cache.fetchQuery({
-                          queryKey: ['provider-models', deviceId ?? '', providerId],
-                          queryFn: ({ signal }) =>
-                            client.providerModels(providerId, { deviceId, refresh: true, signal }),
-                        });
-                      }}
-                    >
-                      刷新列表
-                    </button>
+                  {catalog.enabled && (
+                    <ModelCatalogRefresh
+                      refresh={catalog.refresh}
+                      refreshing={catalog.refreshing}
+                    />
                   )}
                   {value && (
                     <button type="button" onClick={() => onChange()}>
@@ -233,6 +217,11 @@ export function ReplyModelPicker({
                   )}
                 </div>
               </div>
+              {!!catalog.refreshError && (
+                <p className="reply-model-state" role="alert">
+                  {problem(catalog.refreshError)}
+                </p>
+              )}
               {canSelectModel && (
                 <label className="reply-model-search">
                   <Icon name="search" size={15} />

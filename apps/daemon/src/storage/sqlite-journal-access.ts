@@ -50,6 +50,31 @@ export abstract class SqliteJournalAccess {
   readonly token: string;
   readonly directory: string;
 
+  protected transaction<T>(work: () => T) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  readSetting(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+    return row?.value as string | undefined;
+  }
+
+  updateSetting(key: string, update: (value?: string) => string): string {
+    return this.transaction(() => {
+      const value = update(this.readSetting(key));
+      this.db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)').run(key, value);
+      return value;
+    });
+  }
+
   constructor(dir: string) {
     this.directory = dir;
     this.locks = join(dir, 'locks');

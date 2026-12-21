@@ -1,0 +1,204 @@
+import { queryOptions, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { nativeProviderId, type Agent, type ReplyModels } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+
+type Catalog = Pick<ReplyModels, 'models' | 'controls'>;
+interface Scope {
+  client: PierClient;
+  deviceId?: string;
+  agent: Agent;
+  providerId?: string;
+  sessionId?: string;
+  cwd?: string;
+  proxy?: boolean;
+}
+interface Snapshot extends Catalog {
+  updatedAt: number;
+}
+const maxEntries = 32;
+const maxAge = 24 * 60 * 60_000;
+const prefix = 'pier:model-catalog:v1:';
+
+function catalogKey({ client, deviceId, agent, providerId }: Scope) {
+  return ['model-catalog', client.baseUrl, deviceId ?? '', agent, providerId || nativeProviderId];
+}
+
+function storageKey(scope: Scope) {
+  return prefix + JSON.stringify(catalogKey(scope).slice(1));
+}
+
+function recent(snapshot?: Snapshot) {
+  return snapshot && Date.now() - snapshot.updatedAt < maxAge ? snapshot : undefined;
+}
+
+export function readModelCatalog(scope: Scope): Snapshot | undefined {
+  try {
+    const text = localStorage.getItem(storageKey(scope));
+    if (!text) return;
+    const { models, controls, updatedAt }: Snapshot = JSON.parse(text);
+    if (Array.isArray(models) && Number.isFinite(updatedAt) && Date.now() - updatedAt < maxAge)
+      return { models, controls, updatedAt };
+  } catch {
+    // Storage may be blocked, full, or contain data written by an older client.
+  }
+}
+
+function saveModelCatalog(scope: Scope, { models, controls }: Catalog) {
+  try {
+    const key = storageKey(scope);
+    const keys = Object.keys(localStorage).filter(
+      (item) => item.startsWith(prefix) && item !== key,
+    );
+    if (keys.length >= maxEntries) {
+      const oldest = keys
+        .map((item) => ({
+          item,
+          at:
+            Number(
+              (JSON.parse(localStorage.getItem(item) ?? '{}') as Partial<Snapshot>).updatedAt,
+            ) || 0,
+        }))
+        .sort((a, b) => a.at - b.at);
+      for (const { item } of oldest.slice(0, keys.length - maxEntries + 1))
+        localStorage.removeItem(item);
+    }
+    localStorage.setItem(key, JSON.stringify({ models, controls, updatedAt: Date.now() }));
+  } catch {
+    // A write to storage is optional. The query still owns the live result.
+  }
+}
+
+function modelCatalogOptions(scope: Scope, cache: QueryClient) {
+  const { client, deviceId, agent, providerId, sessionId, cwd, proxy } = scope;
+  const provider = providerId || nativeProviderId;
+  const shared = [...catalogKey(scope), 'metadata'];
+  const known = () => recent(cache.getQueryData<Snapshot>(shared)) ?? readModelCatalog(scope);
+  const load = async (signal: AbortSignal, refresh = false) => {
+    const data = proxy
+      ? await client.providerModels(provider, { deviceId, signal, refresh })
+      : sessionId
+        ? await client.replyModels(sessionId, { signal, refresh })
+        : await client.createModels(agent, cwd || undefined, { deviceId, signal, refresh });
+    if (!signal.aborted) {
+      const { models, controls } = data;
+      cache.setQueryDefaults(['model-catalog'], { gcTime: 30 * 60_000 });
+      cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
+      saveModelCatalog(scope, data);
+    }
+    return data;
+  };
+  return {
+    load,
+    known,
+    options: queryOptions<ReplyModels>({
+      // Only the transport result is scoped. A warm catalog is usable immediately across scopes.
+      queryKey: [
+        ...catalogKey(scope),
+        proxy ? 'provider' : sessionId ? 'reply' : 'create',
+        proxy ? '' : (sessionId ?? cwd ?? ''),
+      ],
+      queryFn: ({ signal }) => load(signal),
+      placeholderData: known,
+      staleTime: 5 * 60_000,
+      gcTime: 30 * 60_000,
+      retry: false,
+    }),
+  };
+}
+
+export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
+  const cache = useQueryClient();
+  const { options, load, known } = modelCatalogOptions(scope, cache);
+  const query = useQuery({ ...options, enabled: enabled && open });
+  const [refreshError, setRefreshError] = useState<{ key: string; cause: unknown }>();
+  const [refreshing, setRefreshing] = useState(false);
+  const key = JSON.stringify(options.queryKey);
+  function prefetch() {
+    if (enabled) void cache.prefetchQuery(options);
+  }
+  async function refresh() {
+    if (!enabled || refreshing) return;
+    setRefreshing(true);
+    setRefreshError(undefined);
+    try {
+      await cache.cancelQueries({ queryKey: options.queryKey, exact: true });
+      // Fetch the explicit refresh separately so normal observers keep their successful result.
+      const data = await cache.fetchQuery({
+        ...options,
+        queryKey: [...options.queryKey, 'refresh'],
+        staleTime: 0,
+        gcTime: 0,
+        queryFn: ({ signal }) => load(signal, true),
+      });
+      await cache.cancelQueries({ queryKey: options.queryKey, exact: true });
+      cache.setQueryData(options.queryKey, data);
+    } catch (cause) {
+      setRefreshError({ key, cause });
+    } finally {
+      setRefreshing(false);
+    }
+  }
+  const data: ReplyModels | undefined = query.data ?? known();
+  return {
+    ...query,
+    data,
+    isPending: query.isPending && !data,
+    enabled,
+    prefetch,
+    refresh,
+    refreshing,
+    refreshError: refreshError?.key === key ? refreshError.cause : undefined,
+  };
+}
+
+export function useWarmModelCatalog(scope: Scope, enabled: boolean) {
+  const cache = useQueryClient();
+  const { client, deviceId, agent, providerId, cwd, proxy } = scope;
+  useEffect(() => {
+    if (!enabled) return;
+    const run = () => {
+      const { options } = modelCatalogOptions(
+        { client, deviceId, agent, providerId, cwd, proxy },
+        cache,
+      );
+      void cache.prefetchQuery(options);
+    };
+    let idle: number | undefined;
+    const debounce = setTimeout(() => {
+      if (typeof requestIdleCallback === 'function')
+        idle = requestIdleCallback(run, { timeout: 1500 });
+      else run();
+    }, 200);
+    return () => {
+      clearTimeout(debounce);
+      if (idle !== undefined) cancelIdleCallback(idle);
+    };
+  }, [cache, enabled, client, deviceId, agent, providerId, cwd, proxy]);
+}
+
+export function forgetProviderModelCatalog(
+  cache: QueryClient,
+  client: PierClient,
+  ...ids: string[]
+) {
+  const matches = (key: readonly unknown[]) =>
+    key[0] === 'model-catalog' &&
+    key[1] === client.baseUrl &&
+    key[2] === '' &&
+    typeof key[4] === 'string' &&
+    ids.includes(key[4]);
+  cache.removeQueries({ predicate: (query) => matches(query.queryKey) && !query.isActive() });
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (
+        key.startsWith(prefix) &&
+        matches(['model-catalog', ...JSON.parse(key.slice(prefix.length))])
+      )
+        localStorage.removeItem(key);
+    }
+  } catch {
+    // The active cache still invalidates when storage is inaccessible.
+  }
+  void cache.invalidateQueries({ predicate: (query) => matches(query.queryKey) });
+}

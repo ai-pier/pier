@@ -154,3 +154,11 @@ export type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 
 export * from './quota-attribution.ts';
 export type { SessionQuotaAttribution, SessionModelAttribution } from '@ai-pier/core';
+
+export type {
+  ExecutionPreset,
+  ExecutionPresetSelection,
+  ExecutionPresetsResponse,
+  PatchExecutionPreset,
+  RecordExecutionPreset,
+} from '@ai-pier/core';

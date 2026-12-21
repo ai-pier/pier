@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -13,7 +13,6 @@ import {
   useInteractions,
   useRole,
 } from '@floating-ui/react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   findReplyModel,
   nativeProviderId,
@@ -25,7 +24,6 @@ import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
-import { pierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
 import {
   isElevatedPermissionId,
@@ -34,53 +32,18 @@ import {
   usePermissionModesQuery,
 } from './PermissionModePicker.tsx';
 
-export interface RuntimeChoice {
-  id: Agent;
-  label: string;
-  canCreate?: boolean;
-  supportedWireApis?: readonly string[];
-}
+import { useModelCatalog } from './model-catalog-cache.ts';
+import { effortNames, effortNamesEn } from './execution-labels.ts';
+import { type RuntimeChoice } from './execution-preset-selection.ts';
+import { ExecutionPresetsBar, type PresetControls } from './ExecutionPresetsBar.tsx';
+import { ExecutionPanelPresets } from './ExecutionPanelPresets.tsx';
+import { ExecutionPanelModels } from './ExecutionPanelModels.tsx';
+import { ExecutionPanelProviders } from './ExecutionPanelProviders.tsx';
+import { ExecutionPanelHeader } from './ExecutionPanelHeader.tsx';
 
-const effortNamesEn: Record<string, string> = {
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'X-High',
-  max: 'Max',
-  ultra: 'Ultra',
-};
+export type { RuntimeChoice } from './execution-preset-selection.ts';
 
-const effortNames: Record<string, string> = {
-  none: '无',
-  minimal: '极低',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '很高',
-  max: '最高',
-  ultra: '超高',
-};
-
-function wireLabel(wireApi?: string) {
-  if (wireApi === 'openai-responses') return 'Responses';
-  if (wireApi === 'anthropic-messages') return 'Messages';
-  if (wireApi === 'openai-chat' || wireApi === 'openai-chat-completions') return 'Chat';
-  return wireApi ?? '';
-}
-
-function hostFromUrl(baseUrl?: string) {
-  if (!baseUrl) return '';
-  try {
-    const parsed = new URL(baseUrl);
-    return parsed.host + (parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '');
-  } catch {
-    return baseUrl;
-  }
-}
-
-type MobileTab = 'runtime' | 'model' | 'permission';
+import { ExecutionPanelTabs, type MobileTab } from './ExecutionPanelTabs.tsx';
 
 export function ExecutionPanel({
   mode,
@@ -113,6 +76,7 @@ export function ExecutionPanel({
   disabled = false,
   placement = 'top-start',
   testId = 'execution-panel-trigger',
+  presets,
 }: {
   mode: 'session' | 'create';
   client: PierClient;
@@ -144,13 +108,11 @@ export function ExecutionPanel({
   disabled?: boolean;
   placement?: 'top-start' | 'bottom-start';
   testId?: string;
+  presets?: PresetControls;
 }) {
-  const cache = useQueryClient();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [mobileTab, setMobileTab] = useState<MobileTab>('model');
-  const searchInput = useRef<HTMLInputElement>(null);
-  const modelList = useRef<HTMLDivElement>(null);
 
   const runtimeChoices = mode === 'session' ? runtimes.filter((rt) => rt.canCreate) : runtimes;
   const showRuntimeCol =
@@ -170,29 +132,16 @@ export function ExecutionPanel({
   const proxyActive = useProviderModels && providerId !== nativeProviderId;
 
   const canQueryModels =
-    open &&
     !disabled &&
     !modelDisabled &&
     modelConfigurable &&
     !!agent &&
     (proxyActive || !!sessionId || !!cwd?.trim());
-
-  const modelCatalog = useQuery({
-    queryKey: proxyActive
-      ? ['provider-models', deviceId ?? '', providerId]
-      : sessionId
-        ? [...pierKeys.session(sessionId), 'models']
-        : ['create-models', deviceId ?? '', agent, cwd ?? ''],
-    queryFn: ({ signal }) =>
-      proxyActive
-        ? client.providerModels(providerId, { deviceId, signal })
-        : sessionId
-          ? client.replyModels(sessionId, { signal })
-          : client.createModels(agent, cwd ?? '', { deviceId, signal }),
-    enabled: canQueryModels,
-    staleTime: 30_000,
-    retry: false,
-  });
+  const modelCatalog = useModelCatalog(
+    { client, deviceId, agent, providerId, sessionId, cwd, proxy: proxyActive },
+    canQueryModels,
+    open,
+  );
 
   const permissionsQuery = usePermissionModesQuery({
     client,
@@ -208,8 +157,9 @@ export function ExecutionPanel({
   const canSelectEffort =
     modelConfigurable && !modelDisabled && !proxyActive && catalogData?.controls?.effort !== false;
   const models = catalogData?.models ?? [];
-  const nativeModel = modelCurrent?.model ?? catalogData?.current?.model ?? providerDefaultModel;
-  const nativeEffort = modelCurrent?.effort ?? catalogData?.current?.effort;
+  const selection = modelCurrent ?? catalogData?.current;
+  const nativeModel = selection?.model ?? providerDefaultModel;
+  const nativeEffort = selection?.effort;
   const modelId = modelValue?.model ?? nativeModel;
   const selectedModel = findReplyModel(models, modelId);
   const showLastUsed =
@@ -217,9 +167,10 @@ export function ExecutionPanel({
   const visibleModelId = showLastUsed ? lastReplyModel : modelId;
   const modelLabel =
     findReplyModel(models, visibleModelId)?.name ??
+    (presets?.current.model === visibleModelId ? presets?.current.modelLabel : undefined) ??
     (visibleModelId === 'default' ? '默认模型' : visibleModelId);
   const inheritedEffort = modelValue?.model ? selectedModel?.defaultEffort : nativeEffort;
-  const effort = showLastUsed || proxyActive ? undefined : (modelValue?.effort ?? inheritedEffort);
+  const effort = showLastUsed ? undefined : (modelValue?.effort ?? inheritedEffort);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
@@ -274,16 +225,6 @@ export function ExecutionPanel({
     useRole(context, { role: 'dialog' }),
   ]);
 
-  const filter = search.trim().toLocaleLowerCase();
-  const matchedModels = models.filter((model) =>
-    [model.name, model.id, ...(model.aliases ?? [])].some((part) =>
-      part.toLocaleLowerCase().includes(filter),
-    ),
-  );
-  const exactManualMatch =
-    !!search.trim() &&
-    models.some((model) => model.id.toLocaleLowerCase() === search.trim().toLocaleLowerCase());
-
   const runtimeLabel = agent ? agentName(agent, agentLabel) : isEn ? 'Runtime' : '选择运行时';
   const providerShort =
     activeProvider.mode === 'native' ? (isEn ? 'Native' : '原生') : activeProvider.label;
@@ -320,6 +261,8 @@ export function ExecutionPanel({
         disabled={!canOpen}
         {...getReferenceProps({
           'aria-label': '运行配置',
+          onMouseEnter: modelCatalog.prefetch,
+          onFocus: modelCatalog.prefetch,
           title: summaryTooltipParts.join(' · '),
         })}
       >
@@ -392,86 +335,68 @@ export function ExecutionPanel({
               data-testid="execution-panel"
               {...getFloatingProps({ 'aria-label': '运行配置' })}
             >
-              <div className="exec-panel-head">
-                <div className="exec-panel-head-copy">
-                  <strong>{isEn ? 'Execution Settings' : '运行配置'}</strong>
-                  {showLastUsed && (
-                    <span className="exec-panel-sub">
-                      {isEn
-                        ? `Last used · ${lastReplyModel}`
-                        : `上次使用的模型 · ${lastReplyModel}`}
-                    </span>
-                  )}
-                  {!showLastUsed && folderName && (
-                    <span className="exec-panel-sub">
-                      <Icon name="folder" size={11} />
-                      <span>{folderName}</span>
-                    </span>
-                  )}
-                </div>
-                <div className="exec-panel-head-actions">
-                  {hasAnyOverride && (
-                    <button
-                      type="button"
-                      className="exec-reset-btn"
-                      onClick={() => {
-                        if (modelValue) onChangeModel?.(undefined);
-                        if (permissionMode) onChangePermission?.(undefined);
-                      }}
-                    >
-                      {mode === 'session'
-                        ? isEn
-                          ? 'Reset to session defaults'
-                          : '恢复沿用会话设置'
-                        : isEn
-                          ? 'Reset to native defaults'
-                          : '恢复沿用原生设置'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="exec-done-btn"
-                    aria-label={isEn ? 'Done' : '完成配置'}
-                    onClick={() => setOpen(false)}
-                  >
-                    {isEn ? 'Done' : '完成'}
-                  </button>
-                </div>
-              </div>
+              <ExecutionPanelHeader
+                isEn={isEn}
+                mode={mode}
+                showLastUsed={showLastUsed}
+                lastReplyModel={lastReplyModel}
+                folderName={folderName}
+                hasAnyOverride={hasAnyOverride}
+                catalog={modelCatalog}
+                reset={() => {
+                  if (modelValue) onChangeModel?.(undefined);
+                  if (permissionMode) onChangePermission?.(undefined);
+                }}
+                close={() => setOpen(false)}
+              />
+              {!!modelCatalog.refreshError && (
+                <p className="exec-state is-error" role="alert">
+                  {problem(modelCatalog.refreshError)}
+                </p>
+              )}
+              {mode === 'create' && presets && (
+                <ExecutionPresetsBar
+                  {...presets}
+                  apply={async (preset) => {
+                    const applied = await presets.apply(preset);
+                    if (applied) setOpen(false);
+                    return applied;
+                  }}
+                />
+              )}
+              {mode === 'session' && (
+                <ExecutionPanelPresets
+                  client={client}
+                  current={{
+                    agent,
+                    agentLabel,
+                    providerId,
+                    providerLabel: providerShort,
+                    model: modelId,
+                    modelLabel: selectedModel?.name,
+                    effort,
+                    permissionMode: effectivePermissionId,
+                  }}
+                  configurable={modelConfigurable && !modelDisabled && !forkArmed}
+                  canModel={canSelectModel}
+                  canEffort={canSelectEffort}
+                  modes={permissionsQuery.data}
+                  changeModel={onChangeModel}
+                  changePermission={onChangePermission}
+                  close={() => setOpen(false)}
+                />
+              )}
 
               {columnCount > 1 && (
-                <div className="exec-mobile-tabs" role="tablist" aria-label="配置分区">
-                  {showRuntimeCol && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mobileTab === 'runtime'}
-                      onClick={() => setMobileTab('runtime')}
-                    >
-                      运行时
-                    </button>
-                  )}
-                  {showMiddleCol && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mobileTab === 'model'}
-                      onClick={() => setMobileTab('model')}
-                    >
-                      {showProviderSection ? '通道与模型' : '模型'}
-                    </button>
-                  )}
-                  {showRightCol && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mobileTab === 'permission'}
-                      onClick={() => setMobileTab('permission')}
-                    >
-                      {canSelectEffort ? '深度与权限' : '权限模式'}
-                    </button>
-                  )}
-                </div>
+                <ExecutionPanelTabs
+                  selected={mobileTab}
+                  select={setMobileTab}
+                  runtime={showRuntimeCol}
+                  model={showMiddleCol}
+                  permission={showRightCol}
+                  provider={showProviderSection}
+                  effort={canSelectEffort}
+                />
               )}
 
               <div className={`exec-panel-grid cols-${columnCount}`}>
@@ -535,260 +460,37 @@ export function ExecutionPanel({
                     aria-label="模型通道与模型"
                   >
                     {showProviderSection && (
-                      <div className="exec-block">
-                        <div className="exec-col-title">
-                          <span>模型通道</span>
-                          {mode === 'session' && <small>切换会 Fork 新会话</small>}
-                          {onManageProviders && !deviceId && (
-                            <button
-                              type="button"
-                              className="exec-inline-action"
-                              data-testid="exec-manage-providers"
-                              onClick={() => {
-                                setOpen(false);
-                                onManageProviders();
-                              }}
-                            >
-                              管理
-                            </button>
-                          )}
-                        </div>
-                        <div
-                          className="exec-provider-list"
-                          role="radiogroup"
-                          aria-label="模型通道选项"
-                        >
-                          {(() => {
-                            const hasProxyDefault = providers.some(
-                              (p) => p.mode === 'proxy' && p.isDefault,
-                            );
-                            const orderedProviders = hasProxyDefault
-                              ? [
-                                  ...providers.filter((p) => p.mode === 'proxy' && p.isDefault),
-                                  ...providers.filter((p) => p.mode === 'native'),
-                                  ...providers.filter((p) => p.mode === 'proxy' && !p.isDefault),
-                                ]
-                              : providers;
-                            return orderedProviders.map((profile) => {
-                              const checked = providerId === profile.id;
-                              const isCurrent = currentProviderId === profile.id;
-                              const isProxyProfile = profile.mode === 'proxy';
-                              return (
-                                <button
-                                  key={profile.id}
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={checked}
-                                  data-testid={`provider-option-${profile.id}`}
-                                  className={'exec-item is-compact' + (checked ? ' is-active' : '')}
-                                  onClick={() => {
-                                    if (mode === 'session') setOpen(false);
-                                    onSelectProvider?.(profile);
-                                  }}
-                                >
-                                  <span className="exec-item-copy">
-                                    <span className="exec-item-row">
-                                      {isProxyProfile && (
-                                        <span className="ctrl-dot is-proxy" aria-hidden="true" />
-                                      )}
-                                      <strong>
-                                        {isProxyProfile
-                                          ? profile.label
-                                          : hasProxyDefault
-                                            ? isEn
-                                              ? 'Native'
-                                              : '原生'
-                                            : isEn
-                                              ? 'Native (Default)'
-                                              : '原生（默认）'}
-                                      </strong>
-                                      {isProxyProfile && profile.isDefault && (
-                                        <span
-                                          className="ctrl-micro-tag is-default"
-                                          data-testid={`exec-provider-default-${profile.id}`}
-                                        >
-                                          {isEn ? 'Default' : '默认'}
-                                        </span>
-                                      )}
-                                      {profile.wireApi && (
-                                        <span className="ctrl-micro-tag">
-                                          {wireLabel(profile.wireApi)}
-                                        </span>
-                                      )}
-                                      {isCurrent && forkArmed && (
-                                        <span className="ctrl-micro-tag">原会话</span>
-                                      )}
-                                    </span>
-                                    {isProxyProfile && profile.baseUrl && (
-                                      <small className="ctrl-mono-sub">
-                                        {hostFromUrl(profile.baseUrl)}
-                                      </small>
-                                    )}
-                                  </span>
-                                  {checked && <Icon name="check" size={14} />}
-                                </button>
-                              );
-                            });
-                          })()}
-                        </div>
-                      </div>
+                      <ExecutionPanelProviders
+                        mode={mode}
+                        providers={providers}
+                        providerId={providerId}
+                        currentProviderId={currentProviderId}
+                        forkArmed={forkArmed}
+                        isEn={isEn}
+                        onSelectProvider={onSelectProvider}
+                        onManageProviders={deviceId ? undefined : onManageProviders}
+                        close={() => setOpen(false)}
+                      />
                     )}
 
                     {showModelSection && (
-                      <div
-                        className={
-                          'exec-block exec-block-grow' + (showProviderSection ? ' has-divider' : '')
-                        }
-                      >
-                        <div className="exec-col-title">
-                          <span>
-                            {proxyActive
-                              ? `上游模型${modelCatalog.isFetching ? '…' : models.length ? ` (${models.length})` : ''}`
-                              : '模型'}
-                          </span>
-                          <span className="exec-col-actions">
-                            {proxyActive && (
-                              <button
-                                type="button"
-                                className="exec-inline-action"
-                                disabled={modelCatalog.isFetching}
-                                onClick={() => {
-                                  void cache.fetchQuery({
-                                    queryKey: ['provider-models', deviceId ?? '', providerId],
-                                    queryFn: ({ signal }) =>
-                                      client.providerModels(providerId, {
-                                        deviceId,
-                                        refresh: true,
-                                        signal,
-                                      }),
-                                  });
-                                }}
-                              >
-                                刷新
-                              </button>
-                            )}
-                            {modelValue && (
-                              <button
-                                type="button"
-                                className="exec-inline-action"
-                                onClick={() => onChangeModel?.(undefined)}
-                              >
-                                还原
-                              </button>
-                            )}
-                          </span>
-                        </div>
-
-                        {modelDisabled ? (
-                          <p className="exec-state">会话使用中，恢复后可切换模型。</p>
-                        ) : !modelConfigurable ? (
-                          <p className="exec-state">
-                            {lastReplyModel
-                              ? `由原生客户端管理（上次使用 ${lastReplyModel}）`
-                              : '由原生客户端管理模型。'}
-                          </p>
-                        ) : mode === 'create' && !proxyActive && !cwd?.trim() ? (
-                          <p className="exec-state">填写工作目录后读取可用模型。</p>
-                        ) : (
-                          <>
-                            {canSelectModel && (
-                              <label className="reply-model-search exec-search">
-                                <Icon name="search" size={14} />
-                                <input
-                                  ref={searchInput}
-                                  type="search"
-                                  aria-label="搜索模型"
-                                  placeholder={proxyActive ? '搜索或输入模型 ID…' : '搜索模型…'}
-                                  value={search}
-                                  onChange={(event) => setSearch(event.target.value)}
-                                  onKeyDown={(event) => {
-                                    if (event.key === 'ArrowDown') {
-                                      const row = modelList.current?.querySelector('button');
-                                      if (row) {
-                                        event.preventDefault();
-                                        row.focus();
-                                      }
-                                    } else if (
-                                      event.key === 'Enter' &&
-                                      proxyActive &&
-                                      search.trim() &&
-                                      !exactManualMatch
-                                    ) {
-                                      event.preventDefault();
-                                      onChangeModel?.({ model: search.trim() });
-                                    }
-                                  }}
-                                />
-                              </label>
-                            )}
-
-                            {modelCatalog.isPending ? (
-                              <p className="exec-state" role="status">
-                                正在读取可用模型…
-                              </p>
-                            ) : modelCatalog.error && !proxyActive ? (
-                              <p className="exec-state is-error" role="alert">
-                                {problem(modelCatalog.error)}
-                              </p>
-                            ) : !canSelectModel ? (
-                              <p className="exec-state">由原生客户端管理模型。</p>
-                            ) : (
-                              <div
-                                className="exec-col-scroll"
-                                role="group"
-                                aria-label="可用模型"
-                                ref={modelList}
-                              >
-                                {proxyActive && search.trim() && !exactManualMatch && (
-                                  <button
-                                    type="button"
-                                    className="exec-item is-compact is-manual"
-                                    onClick={() => onChangeModel?.({ model: search.trim() })}
-                                  >
-                                    <span>使用自定义模型：{search.trim()}</span>
-                                    <Icon name="arrowRight" size={13} />
-                                  </button>
-                                )}
-                                {matchedModels.length === 0 && !proxyActive && (
-                                  <p className="exec-state">
-                                    {filter ? '没有匹配的模型' : '原生客户端没有返回可选模型'}
-                                  </p>
-                                )}
-                                {matchedModels.length === 0 && proxyActive && !search.trim() && (
-                                  <p className="exec-state">
-                                    {modelCatalog.error
-                                      ? problem(modelCatalog.error)
-                                      : '上游未返回模型，可输入模型 ID 回车'}
-                                  </p>
-                                )}
-                                {matchedModels.map((model) => {
-                                  const pressed =
-                                    selectedModel?.id === model.id ||
-                                    (!selectedModel && modelValue?.model === model.id);
-                                  return (
-                                    <button
-                                      key={model.id}
-                                      type="button"
-                                      aria-pressed={pressed}
-                                      className={
-                                        'exec-item is-compact' + (pressed ? ' is-active' : '')
-                                      }
-                                      title={model.id}
-                                      onClick={() => {
-                                        if (modelValue?.model === model.id) return;
-                                        onChangeModel?.({ model: model.id });
-                                      }}
-                                    >
-                                      <span className="exec-item-name">{model.name}</span>
-                                      {pressed && <Icon name="check" size={14} />}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </div>
+                      <ExecutionPanelModels
+                        mode={mode}
+                        cwd={cwd}
+                        showProviderSection={showProviderSection}
+                        proxyActive={proxyActive}
+                        modelDisabled={modelDisabled}
+                        modelConfigurable={modelConfigurable}
+                        canSelectModel={canSelectModel}
+                        lastReplyModel={lastReplyModel}
+                        modelCatalog={modelCatalog}
+                        models={models}
+                        modelValue={modelValue}
+                        selectedModel={selectedModel}
+                        search={search}
+                        setSearch={setSearch}
+                        onChangeModel={onChangeModel}
+                      />
                     )}
                   </section>
                 )}

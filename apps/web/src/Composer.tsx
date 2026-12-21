@@ -501,9 +501,7 @@ export function Composer(props: ComposerProps) {
                     providerDefaultModel={pendingFork?.provider.defaultModel}
                     modelValue={
                       pendingFork
-                        ? pendingFork.model
-                          ? { model: pendingFork.model }
-                          : undefined
+                        ? { model: pendingFork.model, effort: pendingFork.effort }
                         : draft.settings?.model || draft.settings?.effort
                           ? { model: draft.settings.model, effort: draft.settings.effort }
                           : undefined
@@ -512,7 +510,7 @@ export function Composer(props: ComposerProps) {
                     lastReplyModel={pendingFork ? undefined : detail.lastReplyModel}
                     onChangeModel={changeModel}
                     showPermissions
-                    permissionMode={draft.settings?.permissionMode}
+                    permissionMode={pendingFork?.permissionMode ?? draft.settings?.permissionMode}
                     onChangePermission={changePermission}
                     disabled={busy || locked || stale}
                     testId="composer-exec-trigger"
@@ -579,6 +577,7 @@ export function Composer(props: ComposerProps) {
           deviceId={remoteDeviceId}
           fromProvider={currentProvider}
           targetProvider={forkTarget}
+          choices={runtimes}
           initialPrompt={draft.text}
           close={() => setForkTarget(null)}
           onArmComposer={

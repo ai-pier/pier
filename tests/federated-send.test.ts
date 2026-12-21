@@ -41,6 +41,8 @@ async function pair(t: TestContext) {
     endAtSend: false,
     duringSend: undefined as (() => void) | undefined,
     visible: true,
+    modelReads: 0,
+    modelRefresh: false,
   };
   const session = (): NativeSession => ({
     nativeId,
@@ -70,8 +72,18 @@ async function pair(t: TestContext) {
         ...(state.running ? { steerableTurnId: activeTurn } : { canConfigureReply: true }),
       };
     },
-    async replyModels() {
-      return { models: [] };
+    async replyModels(_id, options) {
+      state.modelReads++;
+      state.modelRefresh = options?.refresh === true;
+      return { models: [], current: { model: 'native-' + state.modelReads } };
+    },
+    async create() {
+      return { nativeId };
+    },
+    async createModels(_cwd, options) {
+      state.modelReads++;
+      state.modelRefresh = options?.refresh === true;
+      return { models: [{ id: 'available', name: 'Available', efforts: [] }] };
     },
     async permissionModes() {
       return ['default', 'plan', 'full-access'].map((id) => ({ id, label: id, description: '' }));
@@ -490,4 +502,27 @@ test('a legacy permission route alone cannot authorize either interpretation of 
   assert.equal(p.calls.length, 0);
   assert.deepEqual(p.preferences(), both('default', 1));
   await assert.rejects(p.center.client.operation(id), { code: 'delivery_unknown', status: 409 });
+});
+
+test('federated model requests cache on the owning node and authorize every reply catalog read', async (t) => {
+  const p = await pair(t);
+  assert.equal((await p.center.client.replyModels(p.id)).current?.model, 'native-1');
+  assert.equal((await p.center.client.replyModels(p.id)).current?.model, 'native-1');
+  assert.equal(
+    (await p.center.client.replyModels(p.id, { refresh: true })).current?.model,
+    'native-2',
+  );
+  assert.equal(p.state.modelRefresh, true);
+
+  const deviceId = p.remote.store.id;
+  const listing = await p.center.client.createModels('codexlike', undefined, { deviceId });
+  assert.equal(listing.models[0].id, 'available');
+  await p.center.client.createModels('codexlike', undefined, { deviceId });
+  assert.equal(p.state.modelReads, 3);
+  await p.center.client.createModels('codexlike', undefined, { deviceId, refresh: true });
+  assert.equal(p.state.modelReads, 4);
+  assert.equal(p.state.modelRefresh, true);
+
+  p.state.visible = false;
+  await assert.rejects(p.center.client.replyModels(p.id), { code: 'session_not_found' });
 });

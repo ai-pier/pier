@@ -1,3 +1,5 @@
+import type { ModelCatalogCache } from './model-catalog-cache.ts';
+import { deviceNodeIdentity } from './device-node-identity.ts';
 import { registerDeviceQuotaHandler } from './device-node-quota.ts';
 import type { LocalQuotaService } from '@ai-pier/core';
 import { localNotice } from './upgrade-state.ts';
@@ -170,6 +172,14 @@ export class DeviceNode {
       this.ownsNodePlugins = true;
     }
   }
+  private modelCatalog?: ModelCatalogCache;
+
+  bindModelCatalog(cache: ModelCatalogCache) {
+    if (this.started || this.modelCatalog)
+      throw new Error('Model catalog owner must be bound before the device starts');
+    this.modelCatalog = cache;
+  }
+
   bindQuota(quota: LocalQuotaService): void {
     if (this.started) throw new Error('Quota dependency must be bound before the device starts');
     if (this.quota && this.quota !== quota)
@@ -537,37 +547,14 @@ export class DeviceNode {
       await this.ensureNodePlugins();
       const notice = localNotice(this.journal.directory, true);
       handshakeNotice = notice;
-      return {
-        ...(notice && { maintenance: notice }),
-        deviceId: this.store.id,
+      return deviceNodeIdentity(
+        this.store.id,
         hubId,
-        version: 1,
-        platform: `${process.platform}/${process.arch}`,
-        nodeVersion: process.version,
-        historyWindows: true,
-        lazyToolBodies: true,
-        creationControls: true,
-        artifacts: true,
-        creationSources: this.service
-          .pierCreationSources()
-          .map(({ agent, source }) => ({ agent, source })),
-        runtimeLabels: Object.fromEntries(
-          this.service.runtimeSources().map(({ id, label }) => [id, label]),
-        ),
-        runtimeWireApis: Object.fromEntries(
-          this.service
-            .runtimeSources()
-            .filter((rt) => rt.supportedWireApis?.length)
-            .map(({ id, supportedWireApis }) => [id, [...supportedWireApis!]]),
-        ),
-        plugins: this.nodePlugins?.descriptors() ?? [],
-        capabilities: {
-          chunkedRpc: true,
-          sendPermissionPolicy: true,
-          pluginCall: true,
-          deviceStream: true,
-        },
-      };
+        this.service,
+        this.nodePlugins?.descriptors() ?? [],
+        !!this.modelCatalog,
+        notice,
+      );
     });
 
     registerDevicePluginHandlers(serve, {
@@ -590,6 +577,9 @@ export class DeviceNode {
       service: this.service,
       journal: this.journal,
       providers: this.providers,
+      get modelCatalog() {
+        return node.modelCatalog;
+      },
       get events() {
         return node.events;
       },

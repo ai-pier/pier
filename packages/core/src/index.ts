@@ -7,6 +7,7 @@ export * from './issues.ts';
 export * from './maintenance.ts';
 export * from './peer-message.ts';
 export * from './replies.ts';
+export * from './execution-presets.ts';
 export * from './waiting.ts';
 export * from './adapter.ts';
 export * from './providers.ts';
@@ -15,7 +16,7 @@ export * from './quota.ts';
 export * from './quota-attribution.ts';
 export * from './quota-binding.ts';
 export type Agent = string;
-export const agentIdPattern = /^[a-z][a-z0-9-]{0,23}$/;
+export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
 export const localSessionIdPattern =
   /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}\.[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;

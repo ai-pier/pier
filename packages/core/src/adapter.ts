@@ -235,7 +235,7 @@ export interface Adapter {
    * explicitly instead of pretending the live session escalated.
    */
   setPermissionMode?(nativeId: string, mode: string): Promise<{ permissionMode: string }>;
-  createModels?(cwd: string): Promise<ReplyModels>;
+  createModels?(cwd: string, options?: { refresh?: boolean }): Promise<ReplyModels>;
   observe?(listener: (hint: NativeChange) => void): Promise<() => void>;
   readHtml?(nativeId: string, key: string): Promise<string>;
   readImage?(nativeId: string, key: string): Promise<Uint8Array>;
@@ -251,7 +251,7 @@ export interface Adapter {
   readObserved?(nativeId: string, request: HistoryObservationRequest): Promise<NativeObservation>;
   readHistory?(nativeId: string, options: HistoryRequest): Promise<NativeHistoryPage>;
   readToolBody?(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody>;
-  replyModels?(nativeId: string): Promise<ReplyModels>;
+  replyModels?(nativeId: string, options?: { refresh?: boolean }): Promise<ReplyModels>;
   send(
     nativeId: string,
     text: string,

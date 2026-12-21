@@ -59,6 +59,7 @@ import { registerPublicRoutes } from './server/public.ts';
 import { registerAuthentication } from './server/authentication.ts';
 import { registerAttentionRoutes } from './server/attention.ts';
 import { registerProviderRoutes } from './server/providers.ts';
+import { registerModelCatalogRoutes } from './server/model-catalog.ts';
 import { registerDeviceRoutes } from './server/devices.ts';
 import { registerWorkspaceRoutes } from './server/workspace.ts';
 import { registerWorkspaceSettingsRoutes } from './server/workspace-settings.ts';
@@ -533,14 +534,13 @@ export function buildServer(dependencies: ServerDependencies) {
     onPluginsReady,
     closeSessionHooks,
   } = context;
-  app.addHook('onReady', async () => {
-    await onPluginsReady();
-  });
+  app.addHook('onReady', onPluginsReady);
   app.register(
     async (api) => {
       registerAuthentication(api, context);
       registerAttentionRoutes(api, context);
       registerProviderRoutes(api, context);
+      registerModelCatalogRoutes(api, context);
       await api.register(fastifySSE.default);
       registerDeviceRoutes(api, context);
       registerWorkspaceRoutes(api, context);

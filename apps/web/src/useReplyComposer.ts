@@ -1,8 +1,11 @@
+import { useComposerFork, type ComposerForkPlan } from './useComposerFork.ts';
+import { useExecutionPresets } from './useExecutionPresets.ts';
+import { presetSelection } from './execution-preset-selection.ts';
 import { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   sessionMentionLimits,
   submissionObserved,
@@ -18,7 +21,7 @@ import {
 import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { loadDraft, navigate, problem, readToken } from './environment.ts';
+import { loadDraft, problem, readToken } from './environment.ts';
 import {
   composerFocusEvent,
   subscribeComposerDraft,
@@ -32,9 +35,8 @@ import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
 
-import { discardImages, encodeImages, storeImages, validateImages } from './draft-images.ts';
+import { discardImages, storeImages, validateImages } from './draft-images.ts';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
-import { pierKeys } from './pier-cache.ts';
 import { deriveComposerRecovery } from './composer-recovery.ts';
 import { deriveComposerSendDisabled } from './composer-send-state.ts';
 import { deriveSettingsConflict, type SettingsConflictErrorFact } from './composer-conflict.ts';
@@ -113,10 +115,7 @@ export function useReplyComposer({
   const [choosing, setChoosing] = useState(false);
   const [fileError, setFileError] = useState('');
   const [forkTarget, setForkTarget] = useState<ProviderProfile | null>(null);
-  const [pendingFork, setPendingFork] = useState<{
-    provider: ProviderProfile;
-    model?: string;
-  } | null>(null);
+  const [pendingFork, setPendingFork] = useState<ComposerForkPlan | null>(null);
   const [forkError, setForkError] = useState('');
   const picker = useMentionPicker({
     sessions,
@@ -159,40 +158,17 @@ export function useReplyComposer({
   }, [id]);
 
   const runtimes = useReplyRuntimes(client, detail, offline);
-  const forkSendMutation = useMutation({
-    mutationFn: async (plan: {
-      provider: ProviderProfile;
-      model?: string;
-      text: string;
-      images?: ReturnType<typeof loadDraft>['images'];
-      mentions?: SessionMention[];
-      permissionMode?: string;
-      requestId: string;
-    }) => {
-      const encoded = plan.images?.length ? await encodeImages(plan.images) : undefined;
-      return client.fork(id, plan.requestId, {
-        text: plan.text,
-        ...(encoded?.length && { images: encoded }),
-        ...(plan.mentions?.length && { mentions: plan.mentions }),
-        settings: {
-          provider: plan.provider.id,
-          ...(plan.model && { model: plan.model }),
-          ...(plan.permissionMode && { permissionMode: plan.permissionMode }),
-        },
-      });
-    },
-    onSuccess: (receipt) => {
-      const current = loadDraft(id);
-      write(id, { text: '', settings: current.settings });
-      if (current.images?.length) void discardImages(current.images);
+  const presets = useExecutionPresets(client, detail.access.mode === 'reply');
+  const forkSendMutation = useComposerFork({
+    detail,
+    client,
+    deviceId: runtimes.remoteDeviceId,
+    record: presets.record,
+    complete: () => {
       setPendingFork(null);
       setForkError('');
-      void cache.invalidateQueries({ queryKey: pierKeys.catalog });
-      if (receipt.sessionId) navigate(receipt.sessionId);
     },
-    onError: (cause) => {
-      setForkError(problem(cause));
-    },
+    onError: setForkError,
   });
   const key = ['reply', id];
   const states = useMutationState({
@@ -215,9 +191,21 @@ export function useReplyComposer({
       : undefined;
   const delivered = !!draft.requestId && submissionObserved(detail.messages, draft.requestId);
   const awaitingDelivery = sendBusy && draft.requestId === latest.outgoing.requestId && !progress;
-  const mutation = useSessionSend(detail, client, ({ requestId }, receipt, at) =>
-    settleDraft(id, requestId, receipt, at),
-  );
+  const mutation = useSessionSend(detail, client, ({ requestId, settings }, receipt, at) => {
+    if (settings) {
+      presets.record({
+        ...presetSelection(
+          client,
+          runtimes.remoteDeviceId,
+          detail.session,
+          runtimes.currentProvider,
+          { ...detail.replySelection, ...settings },
+        ),
+        requestId,
+      });
+    }
+    settleDraft(id, requestId, receipt, at);
+  });
   const local = latest?.outgoing.requestId === draft.requestId ? latest : undefined;
   const localError = local?.status === 'error' ? local.error : undefined;
   const localUnknown =
@@ -432,12 +420,11 @@ export function useReplyComposer({
     if (pendingFork) {
       setForkError('');
       forkSendMutation.mutate({
-        provider: pendingFork.provider,
-        model: pendingFork.model,
+        ...pendingFork,
         text: draft.text,
         images: draft.images,
         mentions: draft.mentions,
-        permissionMode: draft.settings?.permissionMode,
+        permissionMode: pendingFork.permissionMode ?? draft.settings?.permissionMode,
         requestId: draft.requestId || crypto.randomUUID(),
       });
       return;
@@ -501,7 +488,7 @@ export function useReplyComposer({
 
   function changeModel(settings?: ReplySettings) {
     if (pendingFork) {
-      setPendingFork({ ...pendingFork, model: settings?.model });
+      setPendingFork({ ...pendingFork, model: settings?.model, effort: settings?.effort });
       return;
     }
     const current = loadDraft(id);
@@ -523,6 +510,7 @@ export function useReplyComposer({
     });
   }
   function changePermission(permissionMode?: string) {
+    if (pendingFork) setPendingFork({ ...pendingFork, permissionMode });
     const current = loadDraft(id);
     const { permissionMode: _previous, ...other } = current.settings ?? {};
     const settings = { ...other, ...(permissionMode && { permissionMode }) };

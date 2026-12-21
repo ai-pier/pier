@@ -1,0 +1,41 @@
+import type { PierDevicePluginDescriptor } from '@ai-pier/core/plugin';
+import type { PierService } from '@ai-pier/core/service';
+import type { DeviceMaintenance } from '@ai-pier/core';
+
+export function deviceNodeIdentity(
+  deviceId: string,
+  hubId: string,
+  service: PierService,
+  plugins: readonly PierDevicePluginDescriptor[],
+  modelCatalogRefresh: boolean,
+  notice?: DeviceMaintenance,
+) {
+  const runtimes = service.runtimeSources();
+  return {
+    ...(notice && { maintenance: notice }),
+    deviceId,
+    hubId,
+    version: 1,
+    platform: `${process.platform}/${process.arch}`,
+    nodeVersion: process.version,
+    historyWindows: true,
+    lazyToolBodies: true,
+    creationControls: true,
+    artifacts: true,
+    creationSources: service.pierCreationSources().map(({ agent, source }) => ({ agent, source })),
+    runtimeLabels: Object.fromEntries(runtimes.map(({ id, label }) => [id, label])),
+    runtimeWireApis: Object.fromEntries(
+      runtimes.flatMap(({ id, supportedWireApis }) =>
+        supportedWireApis?.length ? [[id, supportedWireApis]] : [],
+      ),
+    ),
+    plugins,
+    capabilities: {
+      chunkedRpc: true,
+      sendPermissionPolicy: true,
+      pluginCall: true,
+      deviceStream: true,
+      modelCatalogRefresh,
+    },
+  };
+}

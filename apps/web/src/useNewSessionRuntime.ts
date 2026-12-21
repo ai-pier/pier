@@ -108,9 +108,11 @@ export function useNewSessionRuntime({
   const preferredProviderId = providerTouched
     ? providerId
     : (defaultCompatibleProvider?.id ?? nativeProviderId);
-  const activeProviderId = compatibleProviders.some((p) => p.id === preferredProviderId)
-    ? preferredProviderId
-    : (defaultCompatibleProvider?.id ?? nativeProviderId);
+  const activeProviderId =
+    preferredProviderId === nativeProviderId ||
+    compatibleProviders.some((p) => p.id === preferredProviderId)
+      ? preferredProviderId
+      : (defaultCompatibleProvider?.id ?? nativeProviderId);
   const activeProvider = compatibleProviders.find((p) => p.id === activeProviderId);
   const usingProxy = activeProvider?.mode === 'proxy';
   const runtimeOptions: RuntimeChoice[] = activeRuntimes.length
@@ -166,6 +168,7 @@ export function useNewSessionRuntime({
     selectedRuntime,
     supportedWireApis,
     compatibleProviders,
+    deviceProviders: providersQuery.data ?? [],
     activeProviderId,
     activeProvider,
     usingProxy,

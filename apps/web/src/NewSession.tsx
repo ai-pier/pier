@@ -2,6 +2,7 @@ import { PluginSlot } from './plugin-host.ts';
 import { nativeProviderId } from '@ai-pier/core';
 import { Icon } from './Icon.tsx';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
+import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { DirectoryPicker } from './DirectoryPicker.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
@@ -49,6 +50,7 @@ export function NewSession(props: NewSessionProps) {
     pierMcp,
     setPierMcp,
     runtime,
+    presets,
     photos,
     setPhotos,
     mentions,
@@ -245,6 +247,7 @@ export function NewSession(props: NewSessionProps) {
 
                 <ExecutionPanel
                   mode="create"
+                  presets={presets}
                   client={client}
                   deviceId={deviceId || undefined}
                   deviceLabel={remote?.name}
@@ -277,6 +280,7 @@ export function NewSession(props: NewSessionProps) {
                       ? (profile) => {
                           setProviderId(profile.id);
                           setProviderTouched(true);
+                          setModelSettings(undefined);
                           setProxyModel(
                             profile.mode === 'proxy' ? (profile.defaultModel ?? '') : '',
                           );
@@ -289,14 +293,15 @@ export function NewSession(props: NewSessionProps) {
                   providerDefaultModel={usingProxy ? activeProvider?.defaultModel : undefined}
                   modelValue={
                     usingProxy
-                      ? proxyModel.trim()
-                        ? { model: proxyModel.trim() }
+                      ? proxyModel.trim() || modelSettings?.effort
+                        ? { model: proxyModel.trim() || undefined, effort: modelSettings?.effort }
                         : undefined
                       : modelSettings
                   }
                   onChangeModel={(settings) => {
                     if (usingProxy) {
                       setProxyModel(settings?.model ?? '');
+                      setModelSettings(settings?.effort ? { effort: settings.effort } : undefined);
                     } else {
                       setModelSettings(settings);
                     }
@@ -325,6 +330,7 @@ export function NewSession(props: NewSessionProps) {
                   disabled={
                     voice.active ||
                     busy ||
+                    presets.applying ||
                     !canCreate ||
                     !cwd.trim() ||
                     (!text.trim() && !photos.length) ||
@@ -336,6 +342,8 @@ export function NewSession(props: NewSessionProps) {
               )}
             </div>
           </div>
+
+          <ExecutionPresetsBar {...presets} />
 
           <div className="home-context-row" data-testid="home-context-row">
             <div className="home-context-dir">

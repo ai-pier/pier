@@ -1,3 +1,4 @@
+import type { ModelCatalogCache } from './model-catalog-cache.ts';
 import {
   agentIdPattern,
   isPermissionModeWithinCeiling,
@@ -59,6 +60,7 @@ export function registerDeviceSessionHandlers(
     service: PierService;
     journal: JournalStorage;
     providers?: ProviderStore;
+    readonly modelCatalog?: ModelCatalogCache;
     readonly events?: EventStorage;
     readonly sendPermissionPolicy?: boolean;
   },
@@ -133,7 +135,12 @@ export function registerDeviceSessionHandlers(
     await node.service.authorize(p.id);
     return await node.events.readLive(p.id);
   });
-  serve('models', session, async (p) => node.service.replyModels(p.id));
+  serve('models', session.extend({ refresh: z.boolean().optional() }), (p) =>
+    node.service.replyModels(p.id, {
+      refresh: p.refresh,
+      catalog: node.modelCatalog?.sessionReader(p.refresh),
+    }),
+  );
   serve('permissions', session, async (p) => node.service.sessionPermissionModes(p.id));
   serve(
     'createModels',
@@ -142,6 +149,7 @@ export function registerDeviceSessionHandlers(
         agent: z.string().regex(agentIdPattern),
         cwd: z.string().min(1).max(4096).optional(),
         provider: z.string().regex(providerIdPattern).optional(),
+        refresh: z.boolean().optional(),
       })
       .strict(),
     async (p) => {
@@ -149,9 +157,15 @@ export function registerDeviceSessionHandlers(
         if (!node.providers) {
           throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
         }
-        return node.providers.replyModels(p.provider);
+        return node.providers.replyModels(p.provider, {
+          refresh: p.refresh,
+          catalog: node.modelCatalog?.providerReader(p.provider, p.refresh),
+        });
       }
-      return node.service.createModels(p.agent, p.cwd);
+      return node.service.createModels(p.agent, p.cwd, {
+        refresh: p.refresh,
+        catalog: node.modelCatalog?.createReader(p.refresh),
+      });
     },
   );
   serve(
@@ -204,7 +218,10 @@ export function registerDeviceSessionHandlers(
       if (!node.providers) {
         throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
       }
-      return node.providers.replyModels(p.providerId, { refresh: p.refresh === true });
+      return node.providers.replyModels(p.providerId, {
+        refresh: p.refresh,
+        catalog: node.modelCatalog?.providerReader(p.providerId, p.refresh),
+      });
     },
   );
   serve(
