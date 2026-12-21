@@ -7,7 +7,7 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 28px 24px 10vh;
+  padding: 28px 24px 15vh;
   overflow-y: auto;
   background: var(--bg-canvas);
   position: relative;
@@ -41,6 +41,11 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+.home-form:has(.home-env-panel.is-desktop.is-open) > :is(.home-composer-box, .execution-presets) {
+  opacity: 0.42;
+  transition: opacity 160ms ease;
 }
 
 .home-composer-box {

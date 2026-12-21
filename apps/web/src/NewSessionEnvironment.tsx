@@ -105,7 +105,12 @@ export function NewSessionEnvironment({
       <button
         ref={setSummaryRef}
         type="button"
-        className={'home-env-summary' + (open ? ' is-open' : '')}
+        className={
+          'home-env-summary' +
+          (open ? ' is-open' : '') +
+          (matterSummary.tone === 'bound' ? ' has-bound-matter' : '') +
+          (showMcpRow && pierMcp ? ' has-mcp' : '')
+        }
         data-testid="home-env-summary"
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -138,7 +143,7 @@ export function NewSessionEnvironment({
 
           {matterSummary.hasPlugin && matterSummary.label && (
             <>
-              <span className="home-env-dot" aria-hidden="true">
+              <span className="home-env-dot home-env-matter-dot" aria-hidden="true">
                 ·
               </span>
               <span
@@ -232,6 +237,7 @@ export function NewSessionEnvironment({
                 ariaLabel={deviceId ? '所选设备的工作目录' : '本机工作目录'}
                 placeholder={deviceId ? '选择或输入该设备工作目录…' : '选择或探测本机项目目录…'}
                 disabled={busy}
+                compactDisplay
               />
             </div>
           </section>

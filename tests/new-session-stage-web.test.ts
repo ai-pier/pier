@@ -292,7 +292,7 @@ test(
   'NewSession redesigned stage: denoised presets, fade mask, compact cwd summary, desktop popover & mobile sheet',
   { timeout: 90_000 },
   async (t) => {
-    const { base, token, matterId, altCwd, createdPayloads } = await createFixture(t);
+    const { base, token, matterId, projectCwd, altCwd, createdPayloads } = await createFixture(t);
     const qaDir = process.env.PIER_NEW_SESSION_QA_DIR;
     if (qaDir) await mkdir(qaDir, { recursive: true });
 
@@ -358,12 +358,29 @@ test(
           JSON.stringify(presetTexts),
         );
 
-        // Mobile narrow viewport enables right edge fade mask when track overflows
+        // Mobile narrow viewport enables right edge fade mask and avoids stray "..." button next to pin dot
         if (vp.mobile) {
           const fadeRight = await page
             .locator('.home-form > .execution-presets')
             .getAttribute('data-fade-right');
           assert.equal(fadeRight, 'true', 'mobile preset track must apply right fade mask');
+          const moreVisibleCount = await page
+            .locator('[data-testid="execution-presets"] .execution-preset-more:visible')
+            .count();
+          assert.equal(
+            moreVisibleCount,
+            0,
+            'mobile touch preset chips must not show inline "..." action icon by default',
+          );
+          const firstChipOverflow = await page
+            .locator('[data-testid="execution-presets"] .execution-preset-select > span')
+            .first()
+            .evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+          assert.equal(
+            firstChipOverflow,
+            false,
+            'first mobile preset chip label must not be truncated with ellipsis',
+          );
         }
 
         // 2. Default collapsed environment summary: trailing folder name, device name, matter status, no MCP noise
@@ -388,6 +405,16 @@ test(
         await panel.waitFor({ state: 'visible' });
         await panel.getByText('运行环境与归属', { exact: true }).waitFor();
         await assertZeroOverflow(page, `${vp.kind}-${theme}-open`);
+
+        // Panel directory field displays trailing project name when unfocused while keeping full path value/title
+        const compactDirDisplay = panel.getByTestId('dir-picker-compact-display');
+        await compactDirDisplay.waitFor({ state: 'visible' });
+        assert.equal((await compactDirDisplay.textContent())?.trim(), '…/agent-dialogue-github');
+        assert.equal(await panel.getByTestId('new-session-cwd-input').inputValue(), projectCwd);
+        assert.equal(
+          await panel.getByTestId('new-session-cwd-input').getAttribute('title'),
+          projectCwd,
+        );
 
         if (vp.mobile) {
           // Bottom sheet chrome + >=16px input font-size guard
@@ -424,15 +451,56 @@ test(
         assert.equal(await mcpSwitch.getAttribute('aria-checked'), 'true');
         await home.getByTestId('home-env-mcp-badge').waitFor();
 
-        // Matter row uses distinct icon and updates summary live
+        // Matter row uses distinct icon and summary omits redundant "事项：" prefix
         const matterSelect = panel.getByLabel('所属事项');
         await matterSelect.selectOption(matterId);
-        await summary.getByText('事项：Design System Polish').waitFor();
+        await summary.getByText('Design System Polish', { exact: true }).waitFor();
+        assert.doesNotMatch((await summary.textContent()) ?? '', /事项[：:]/);
 
-        // Capture open screenshots for desktop-dark, mobile-light, mobile-dark
-        if (qaDir && (vp.mobile || theme === 'dark')) {
+        // Capture open screenshots for all 4 viewports (desktop-light, desktop-dark, mobile-light, mobile-dark)
+        if (qaDir) {
           const shotName = `${vp.kind}-${theme}-open.png`;
           await page.screenshot({ path: join(qaDir, shotName), animations: 'disabled' });
+        }
+
+        // Mobile selected-matter + MCP collapsed state: verify clean 2-line legibility and capture QA shot
+        if (vp.mobile && theme === 'light') {
+          await panel.getByRole('button', { name: '完成', exact: true }).click();
+          await panel.waitFor({ state: 'hidden' });
+          await assertZeroOverflow(page, 'mobile-light-closed-selected');
+          const summaryMetrics = await summary.evaluate((el) => {
+            const cwdEl = el.querySelector<HTMLElement>('.home-env-cwd-text')!;
+            const devEl = el.querySelector<HTMLElement>('.home-env-device > span')!;
+            const matterEl = el.querySelector<HTMLElement>('.home-env-matter > span')!;
+            return {
+              cwdTruncated: cwdEl.scrollWidth > cwdEl.clientWidth + 1,
+              devTruncated: devEl.scrollWidth > devEl.clientWidth + 1,
+              matterTruncated: matterEl.scrollWidth > matterEl.clientWidth + 1,
+              cwdWidth: cwdEl.getBoundingClientRect().width,
+              matterWidth: matterEl.getBoundingClientRect().width,
+            };
+          });
+          assert.equal(
+            summaryMetrics.cwdTruncated,
+            false,
+            `mobile selected summary cwd truncated: ${JSON.stringify(summaryMetrics)}`,
+          );
+          assert.equal(
+            summaryMetrics.devTruncated,
+            false,
+            `mobile selected summary device truncated: ${JSON.stringify(summaryMetrics)}`,
+          );
+          assert.equal(
+            summaryMetrics.matterTruncated,
+            false,
+            `mobile selected summary matter truncated: ${JSON.stringify(summaryMetrics)}`,
+          );
+          if (qaDir) {
+            await page.screenshot({
+              path: join(qaDir, 'mobile-light-closed-selected.png'),
+              animations: 'disabled',
+            });
+          }
         }
 
         // Exercise device switch -> remote -> back to local, edit cwd, and submit once on mobile-dark

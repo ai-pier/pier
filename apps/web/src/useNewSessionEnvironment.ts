@@ -9,6 +9,7 @@ import {
   useFloating,
   useInteractions,
 } from '@floating-ui/react';
+import { formatMatterSummaryLabel } from './home-env-format.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 
@@ -57,12 +58,13 @@ function readMatterSummary(container: HTMLElement | null, isEn: boolean): Matter
     '[data-testid="new-session-matter-row"] select[aria-label="所属事项"]',
   );
   if (matterSelect) {
-    const label =
+    const rawLabel =
       matterSelect.selectedOptions[0]?.textContent?.trim() || (isEn ? 'Standalone' : '独立会话');
+    const isBound = Boolean(matterSelect.value);
     return {
       hasPlugin: true,
-      label,
-      tone: matterSelect.value ? 'bound' : 'standalone',
+      label: isBound ? formatMatterSummaryLabel(rawLabel) : rawLabel,
+      tone: isBound ? 'bound' : 'standalone',
     };
   }
 

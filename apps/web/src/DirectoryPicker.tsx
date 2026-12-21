@@ -12,6 +12,7 @@ import {
 } from '@floating-ui/react';
 import { useQuery } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
+import { formatCompactCwd } from './home-env-format.ts';
 import { Icon } from './Icon.tsx';
 
 export interface RecentDirectory {
@@ -41,6 +42,7 @@ export function DirectoryPicker({
   ariaLabel,
   placeholder,
   disabled = false,
+  compactDisplay = false,
 }: {
   client: PierClient;
   value: string;
@@ -50,8 +52,10 @@ export function DirectoryPicker({
   ariaLabel: string;
   placeholder?: string;
   disabled?: boolean;
+  compactDisplay?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [filtering, setFiltering] = useState(false);
   const [browsePath, setBrowsePath] = useState<string | undefined>(undefined);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -152,6 +156,9 @@ export function DirectoryPicker({
     setOpen(false);
   }
 
+  const compactLabel = compactDisplay && value.trim() ? formatCompactCwd(value, home) : '';
+  const showCompactOverlay = Boolean(compactLabel && !focused);
+
   return (
     <>
       <div
@@ -160,36 +167,51 @@ export function DirectoryPicker({
         {...getReferenceProps()}
       >
         <Icon name="folder" size={14} />
-        <input
-          ref={inputRef}
-          type="text"
-          aria-label={ariaLabel}
-          data-testid="new-session-cwd-input"
-          value={value}
-          disabled={disabled}
-          placeholder={placeholder ?? '选择或输入项目目录…'}
-          onFocus={() => {
-            if (!disabled) setOpen(true);
-          }}
-          onClick={() => {
-            if (!disabled) setOpen(true);
-          }}
-          onChange={(event) => {
-            setBrowsePath(undefined);
-            setFiltering(true);
-            onChange(event.target.value);
-            if (!open && !disabled) setOpen(true);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape' && open) {
-              event.preventDefault();
-              event.stopPropagation();
-              setOpen(false);
-            } else if (event.key === 'ArrowDown' && !open && !disabled) {
-              setOpen(true);
-            }
-          }}
-        />
+        <div className="dir-picker-input-wrap" title={value.trim() || undefined}>
+          <input
+            ref={inputRef}
+            type="text"
+            aria-label={ariaLabel}
+            data-testid="new-session-cwd-input"
+            className={showCompactOverlay ? 'is-compact-masked' : undefined}
+            title={value.trim() || undefined}
+            value={value}
+            disabled={disabled}
+            placeholder={placeholder ?? '选择或输入项目目录…'}
+            onFocus={() => {
+              setFocused(true);
+              if (!disabled) setOpen(true);
+            }}
+            onBlur={() => setFocused(false)}
+            onClick={() => {
+              if (!disabled) setOpen(true);
+            }}
+            onChange={(event) => {
+              setBrowsePath(undefined);
+              setFiltering(true);
+              onChange(event.target.value);
+              if (!open && !disabled) setOpen(true);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && open) {
+                event.preventDefault();
+                event.stopPropagation();
+                setOpen(false);
+              } else if (event.key === 'ArrowDown' && !open && !disabled) {
+                setOpen(true);
+              }
+            }}
+          />
+          {showCompactOverlay && (
+            <span
+              className="dir-picker-compact-display"
+              data-testid="dir-picker-compact-display"
+              aria-hidden="true"
+            >
+              {compactLabel}
+            </span>
+          )}
+        </div>
         <button
           type="button"
           className="dir-picker-toggle"

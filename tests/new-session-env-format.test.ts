@@ -4,6 +4,7 @@ import { nativeProviderId } from '../packages/core/src/index.ts';
 import {
   formatCompactCwd,
   formatExecutionPresetDisplay,
+  formatMatterSummaryLabel,
   isNativePresetProvider,
 } from '../apps/web/src/home-env-format.ts';
 
@@ -50,6 +51,15 @@ test('formatCompactCwd renders trailing project folder names without blind prefi
   // Relative paths
   assert.equal(formatCompactCwd('my-app'), 'my-app');
   assert.equal(formatCompactCwd('a/b/my-app'), '…/my-app');
+});
+
+test('formatMatterSummaryLabel strips redundant prefix next to matter icon', () => {
+  assert.equal(formatMatterSummaryLabel('事项：Design System Polish'), 'Design System Polish');
+  assert.equal(formatMatterSummaryLabel('事项: AI Pier'), 'AI Pier');
+  assert.equal(formatMatterSummaryLabel('Matter: Design System Polish'), 'Design System Polish');
+  assert.equal(formatMatterSummaryLabel('独立会话'), '独立会话');
+  assert.equal(formatMatterSummaryLabel('AI Pier · 主控'), 'AI Pier · 主控');
+  assert.equal(formatMatterSummaryLabel('   '), '');
 });
 
 test('formatExecutionPresetDisplay omits redundant native provider labels and keeps proxy channel names', () => {

@@ -66,8 +66,17 @@
   background: var(--bg-canvas);
 }
 
+.dir-picker-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
 .dir-picker-field input {
   flex: 1;
+  width: 100%;
   min-width: 0;
   border: 0 !important;
   background: transparent !important;
@@ -76,6 +85,26 @@
   font-family: var(--font-mono);
   font-size: 12px !important;
   color: var(--ink-primary) !important;
+}
+
+.dir-picker-field input.is-compact-masked {
+  color: transparent !important;
+  caret-color: var(--ink-primary);
+}
+
+.dir-picker-compact-display {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
 }
 
 .dir-picker-field input:focus {
