@@ -275,6 +275,41 @@ test('daemon static serving supports preCompressed br/gzip negotiation, per-asse
   assert.equal(mainPreferGzip.headers['content-encoding'], 'gzip');
   assert.deepEqual(gunzipSync(mainPreferGzip.rawPayload), mainRaw);
 
+  // RFC 9110 §12.5.3: explicit rejection of all codings including identity (*;q=0 / identity;q=0) returns 406
+  for (const rejectHeader of ['*;q=0', 'br;q=0, gzip;q=0, identity;q=0', 'identity;q=0']) {
+    const rejectedRes: Awaited<ReturnType<typeof server.inject>> = await server.inject({
+      url: mainAssetUrl,
+      headers: { 'accept-encoding': rejectHeader },
+    });
+    assert.equal(rejectedRes.statusCode, 406, `expected 406 for Accept-Encoding: ${rejectHeader}`);
+    assert.equal(rejectedRes.headers['cache-control'], 'no-store');
+    assert.match(String(rejectedRes.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  }
+  const allowIdentityExplicit = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': '*;q=0, identity;q=1' },
+  });
+  assert.equal(allowIdentityExplicit.statusCode, 200);
+  assert.equal(allowIdentityExplicit.headers['content-encoding'], undefined);
+  assert.deepEqual(allowIdentityExplicit.rawPayload, mainRaw);
+
+  // *;q=0, br;q=1 succeeds with br when .br exists, and returns 406 when only uncompressed identity exists
+  const brOnlyJs = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': '*;q=0, br;q=1' },
+  });
+  assert.equal(brOnlyJs.statusCode, 200);
+  assert.equal(brOnlyJs.headers['content-encoding'], 'br');
+  const brOnlyPng = await server.inject({
+    url: '/icons/icon-192.png',
+    headers: { 'accept-encoding': '*;q=0, br;q=1' },
+  });
+  assert.equal(
+    brOnlyPng.statusCode,
+    406,
+    'uncompressed icon must return 406 when identity is excluded',
+  );
+
   // 2. Unhashed icons use public, no-cache (with ETag 304 validation) so icon updates take effect immediately
   for (const iconPath of ['/icons/icon-192.png', '/icons/icon.svg']) {
     const iconRes = await server.inject({ url: iconPath });
@@ -372,6 +407,12 @@ test('daemon static serving supports preCompressed br/gzip negotiation, per-asse
   assert.equal(pluginJsPlain.headers['cache-control'], 'no-store');
   assert.equal(pluginJsPlain.headers['content-encoding'], undefined);
   assert.equal(pluginJsPlain.payload, pluginJsSource);
+
+  const pluginRejectAll = await server.inject({
+    url: '/api/plugins/perf-sample/web/entry.js',
+    headers: { ...auth, 'accept-encoding': '*;q=0' },
+  });
+  assert.equal(pluginRejectAll.statusCode, 406);
 });
 
 test('precompressed static serving never returns gzip when Accept-Encoding has gzip;q=0, *;q=1 even if only .gz exists', async (t) => {

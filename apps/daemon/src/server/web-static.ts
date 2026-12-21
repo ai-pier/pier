@@ -4,11 +4,7 @@ import { promisify } from 'node:util';
 import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import serveStatic from '@fastify/static';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import {
-  negotiateAcceptedEncodings,
-  negotiateEncoding,
-  type SupportedEncoding,
-} from './compression.ts';
+import { negotiateEncoding, parseAcceptEncoding, type SupportedEncoding } from './compression.ts';
 
 const brotliAsync = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
@@ -104,8 +100,7 @@ export function negotiateCompressionEncoding(
   return negotiateEncoding(acceptEncodingHeader) ?? undefined;
 }
 
-function normalizeStaticAcceptEncoding(header: string | string[] | undefined): string {
-  const accepted = negotiateAcceptedEncodings(header);
+function formatStaticAcceptEncoding(accepted: readonly SupportedEncoding[]): string {
   if (accepted.length === 0) return 'identity';
   if (accepted.length === 1) return accepted[0]!;
   return `${accepted[0]};q=1, ${accepted[1]};q=0.5`;
@@ -133,11 +128,16 @@ export async function sendCompressedPluginAsset(
 ): Promise<FastifyReply> {
   const [fileStat, raw] = await Promise.all([stat(file), readFile(file)]);
   reply.type(contentType).header('Cache-Control', 'no-store');
-  if (raw.byteLength < MIN_PLUGIN_COMPRESS_BYTES) {
+  const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
+  if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
+    appendVaryHeader(reply, 'Accept-Encoding');
+    return reply.code(406).send();
+  }
+  if (raw.byteLength < MIN_PLUGIN_COMPRESS_BYTES && prefs.identityAcceptable) {
     return reply.send(raw);
   }
   appendVaryHeader(reply, 'Accept-Encoding');
-  const encoding = negotiateCompressionEncoding(req.headers['accept-encoding']);
+  const encoding = prefs.accepted[0];
   if (!encoding) {
     return reply.send(raw);
   }
@@ -156,7 +156,7 @@ export async function sendCompressedPluginAsset(
         : await gzipAsync(raw, { level: 6 });
     cacheCompressedBuffer(cacheKey, compressed);
   }
-  if (compressed.byteLength < raw.byteLength) {
+  if (compressed.byteLength < raw.byteLength || !prefs.identityAcceptable) {
     reply.header('Content-Encoding', encoding);
     return reply.send(compressed);
   }
@@ -172,14 +172,35 @@ export function registerWebStatic(app: FastifyInstance, webRoot: string): void {
   const resolvedRoot = resolve(webRoot);
   app.register(async (staticScope) => {
     const headerPlans = new WeakMap<object, StaticHeaderPlan>();
-    staticScope.addHook('onRequest', async (req) => {
+    const rejectIdentity = new WeakSet<object>();
+    staticScope.addHook('onRequest', async (req, reply) => {
       if (req.headers['accept-encoding'] !== undefined) {
-        req.headers['accept-encoding'] = normalizeStaticAcceptEncoding(
-          req.headers['accept-encoding'],
-        );
+        const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
+        if (!prefs.identityAcceptable) rejectIdentity.add(reply.raw);
+        req.headers['accept-encoding'] = formatStaticAcceptEncoding(prefs.accepted);
       }
     });
     staticScope.addHook('onSend', async (_req, reply, payload) => {
+      if (
+        rejectIdentity.has(reply.raw) &&
+        reply.statusCode >= 200 &&
+        reply.statusCode < 300 &&
+        reply.statusCode !== 204 &&
+        reply.statusCode !== 206 &&
+        !reply.getHeader('content-encoding')
+      ) {
+        if (payload && typeof (payload as { destroy?: () => void }).destroy === 'function') {
+          (payload as { destroy: () => void }).destroy();
+        }
+        reply.removeHeader('content-length');
+        reply.removeHeader('content-type');
+        reply.removeHeader('etag');
+        reply.removeHeader('last-modified');
+        reply.header('Cache-Control', 'no-store');
+        appendVaryHeader(reply, 'Accept-Encoding');
+        reply.code(406);
+        return '';
+      }
       const plan = headerPlans.get(reply.raw);
       if (!plan || reply.statusCode >= 400) return payload;
       reply.header('Cache-Control', plan.cacheControl);

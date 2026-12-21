@@ -13,23 +13,30 @@ import {
   type Session,
   type SessionMention,
 } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
-import { loadDraft, navigate, problem, saveDraft, type FailedSendRecord } from './environment.ts';
+import {
+  getDraftAccountScope,
+  loadDraft,
+  navigate,
+  problem,
+  saveDraft,
+  type FailedSendRecord,
+} from './environment.ts';
 import { buildFailedSendRecord, shouldKeepRequestIdOnFailure } from './composer-failed-send.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
-import { storeImages, validateImages, type DraftImage } from './draft-images.ts';
+import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
 import { pierKeys } from './pier-cache.ts';
+import { updatePluginDataRecord } from './new-session-submission.ts';
 import {
   draftKey,
-  type CreatedSessionHandoff,
-  type CreationPreset,
+  type NewSessionProps,
   readLastUsedCwd,
   saveLastUsedAgent,
   type PendingCreation,
   pendingCreation,
+  resolveInitialHomeCreationState,
   savePendingCreationIfOwned,
   clearPendingCreationIfOwned,
   dispatchNewSessionCreation,
@@ -41,31 +48,7 @@ import {
   aggregateRecentDirs,
 } from './new-session-draft.ts';
 
-export interface NewSessionProps {
-  mode?: 'home';
-  seedNonce?: number;
-  client: PierClient;
-  sessions?: readonly Session[];
-  editorMarkdown?: boolean;
-  deferRichEditor?: boolean;
-  initialCwd?: string;
-  initialDeviceId?: string;
-  initialAgent?: Agent;
-  preferredAgent?: Agent;
-  preferredPermissionMode?: string;
-  initialText?: string;
-  close?(): void;
-  demo?: boolean;
-  initialPreset?: CreationPreset;
-  initialPluginData?: Record<string, unknown>;
-  /** Fork/runtime-switch lineage source; passed through to creation so generic lifecycle hooks can inherit lineage. */
-  sourceSessionId?: string;
-  lineageKind?: 'fork' | 'switch-runtime';
-  preserveForm?: boolean;
-  onCreated?(handoff: CreatedSessionHandoff): void;
-  onManageProviders?(): void;
-  onOpenSidebar?(): void;
-}
+export type { NewSessionProps } from './new-session-draft.ts';
 export function useNewSession({
   seedNonce = 0,
   client,
@@ -89,8 +72,15 @@ export function useNewSession({
   const cache = useQueryClient();
   const key = demo ? draftKey + '.demo' : draftKey;
   const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
-  const pending = useRef(pendingCreation(key));
-  const savedHomeDraft = useRef(initialText === undefined ? loadDraft(homeDraftId) : undefined);
+  const mountedAccountScope = useRef(getDraftAccountScope());
+  const initialState = useRef(
+    resolveInitialHomeCreationState(
+      pendingCreation(key),
+      initialText === undefined ? loadDraft(homeDraftId) : undefined,
+    ),
+  );
+  const pending = useRef(initialState.current.pending);
+  const savedHomeDraft = useRef(initialState.current.homeDraft);
   const skipInitialDraftSync = useRef(initialText !== undefined);
   const [deviceId, setDeviceId] = useState(initialDeviceId ?? pending.current?.deviceId ?? '');
   const [selectedAgent, setAgent] = useState<Agent>(initialAgent ?? pending.current?.agent ?? '');
@@ -110,9 +100,7 @@ export function useNewSession({
     );
   });
   useEffect(() => {
-    if (!cwdTouched && !cwd && fallbackSessionCwd) {
-      setCwd(fallbackSessionCwd);
-    }
+    if (!cwdTouched && !cwd && fallbackSessionCwd) setCwd(fallbackSessionCwd);
   }, [cwdTouched, cwd, fallbackSessionCwd]);
   const [text, setText] = useState(
     initialText ?? pending.current?.text ?? savedHomeDraft.current?.text ?? '',
@@ -267,6 +255,7 @@ export function useNewSession({
       clearPendingCreationIfOwned(key, {
         requestId: ownedPending.requestId,
         draftVersion: ownedPending.draftVersion,
+        accountScope: mountedAccountScope.current,
       });
     }
     setFailedSend(undefined);
@@ -280,6 +269,7 @@ export function useNewSession({
       savePendingCreationIfOwned(key, pending.current, {
         requestId: owned.requestId,
         draftVersion: owned.draftVersion,
+        accountScope: mountedAccountScope.current,
       });
     }
   }, [key]);
@@ -289,6 +279,7 @@ export function useNewSession({
       skipInitialDraftSync.current = false;
       return;
     }
+    if (getDraftAccountScope() !== mountedAccountScope.current) return;
     try {
       saveDraft(homeDraftId, {
         text,
@@ -306,30 +297,17 @@ export function useNewSession({
     (id: string, value: unknown) => {
       let updated = false;
       setData((prev) => {
-        const had = Object.prototype.hasOwnProperty.call(prev, id);
-        if (value === undefined) {
-          if (!had) return prev;
-          updated = true;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        }
-        if (had && JSON.stringify(prev[id]) === JSON.stringify(value)) return prev;
-        updated = true;
-        return { ...prev, [id]: value };
+        const result = updatePluginDataRecord(prev, id, value);
+        updated = result.updated;
+        return result.next;
       });
       if (updated) changed();
     },
     [changed],
   );
 
-  const enableMcp = useCallback(() => {
-    setPierMcp(true);
-  }, []);
-
-  const disableMcp = useCallback(() => {
-    setPierMcp(false);
-  }, []);
+  const enableMcp = useCallback(() => setPierMcp(true), []);
+  const disableMcp = useCallback(() => setPierMcp(false), []);
 
   // Apply subsequent openNewSession / runtime-switch seeds in place without unmounting
   // so uncommitted draft text, photos, and @mentions survive plugin context attachment from Home.
@@ -394,10 +372,15 @@ export function useNewSession({
 
   async function add(files: File[]) {
     if (deviceId || !files.length || pendingFiles.current || busy) return;
+    const attachAccountScope = getDraftAccountScope();
     pendingFiles.current = true;
     try {
       validateImages(photos, files);
       const added = await storeImages(files);
+      if (getDraftAccountScope() !== attachAccountScope) {
+        await discardImages(added);
+        return;
+      }
       setPhotos([...photos, ...added]);
       setError('');
       changed();
@@ -421,9 +404,14 @@ export function useNewSession({
       return;
     if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
     const effectivePierMcp = !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp);
+    const submitAccountScope = getDraftAccountScope();
     const submitRequestId = request.current;
     const submitDraftVersion = draftVersion.current;
-    const submitOwnership = { requestId: submitRequestId, draftVersion: submitDraftVersion };
+    const submitOwnership = {
+      requestId: submitRequestId,
+      draftVersion: submitDraftVersion,
+      accountScope: submitAccountScope,
+    };
     const submitText = text;
     const submitCwd = cwd.trim();
     const submitMentions = mentions.length ? mentions.slice() : undefined;
@@ -475,6 +463,7 @@ export function useNewSession({
         sourceSessionId,
         lineageKind,
       });
+      if (getDraftAccountScope() !== submitAccountScope) return;
       if (!demo) {
         presets.state.record({ ...presets.current, requestId: submitRequestId });
       }
@@ -484,6 +473,7 @@ export function useNewSession({
         submitOwnership,
         photos,
       );
+      if (getDraftAccountScope() !== submitAccountScope) return;
       pending.current = undefined;
       setFailedSend(undefined);
       if (!clearedHome) skipInitialDraftSync.current = true;
@@ -520,6 +510,7 @@ export function useNewSession({
       close?.();
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
     } catch (cause) {
+      if (getDraftAccountScope() !== submitAccountScope) return;
       const failed = buildFailedSendRecord(cause, locale, submitRequestId);
       if (!shouldKeepRequestIdOnFailure(cause)) {
         request.current = crypto.randomUUID();

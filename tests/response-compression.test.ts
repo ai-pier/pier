@@ -10,6 +10,7 @@ import {
   MIN_COMPRESS_BYTES,
   isCompressibleContentType,
   negotiateEncoding,
+  parseAcceptEncoding,
 } from '../apps/daemon/src/server/compression.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import type { Adapter, Message, NativeChange, NativeSession } from '../packages/core/src/index.ts';
@@ -160,6 +161,25 @@ test('negotiateEncoding and isCompressibleContentType enforce RFC 9110 weights a
   assert.equal(negotiateEncoding(undefined), null);
   assert.equal(negotiateEncoding(''), null);
 
+  assert.deepEqual(parseAcceptEncoding('*;q=0'), { accepted: [], identityAcceptable: false });
+  assert.deepEqual(parseAcceptEncoding('br;q=0, gzip;q=0, identity;q=0'), {
+    accepted: [],
+    identityAcceptable: false,
+  });
+  assert.deepEqual(parseAcceptEncoding('*;q=0, identity;q=1'), {
+    accepted: [],
+    identityAcceptable: true,
+  });
+  assert.deepEqual(parseAcceptEncoding('*;q=0, br;q=1'), {
+    accepted: ['br'],
+    identityAcceptable: false,
+  });
+  assert.deepEqual(parseAcceptEncoding('br;q=0, gzip;q=0'), {
+    accepted: [],
+    identityAcceptable: true,
+  });
+  assert.deepEqual(parseAcceptEncoding(undefined), { accepted: [], identityAcceptable: true });
+
   assert.equal(isCompressibleContentType('application/json; charset=utf-8'), true);
   assert.equal(isCompressibleContentType('text/javascript; charset=utf-8'), true);
   assert.equal(isCompressibleContentType('application/javascript'), true);
@@ -220,13 +240,22 @@ test('large JSON responses compress with br and gzip, set Vary, and preserve ETa
   assert.ok(gzipRes.body.byteLength < identityRes.body.byteLength * 0.4);
   assert.equal(gunzipSync(gzipRes.body).toString('utf8'), rawJsonText);
 
-  // Explicit q=0 disables compression
+  // Explicit q=0 disables compression while keeping identity acceptable
   const disabledRes = await rawRequest(baseUrl, '/api/sessions', {
     headers: { ...auth, 'accept-encoding': 'br;q=0, gzip;q=0' },
   });
   assert.equal(disabledRes.status, 200);
   assert.equal(disabledRes.headers['content-encoding'], undefined);
   assert.equal(disabledRes.body.toString('utf8'), rawJsonText);
+
+  // Explicit exclusion of all encodings including identity (*;q=0 / identity;q=0) returns 406
+  for (const rejectHeader of ['*;q=0', 'br;q=0, gzip;q=0, identity;q=0']) {
+    const rejected = await rawRequest(baseUrl, '/api/sessions', {
+      headers: { ...auth, 'accept-encoding': rejectHeader },
+    });
+    assert.equal(rejected.status, 406, `expected 406 for ${rejectHeader}`);
+    assert.match(String(rejected.headers.vary ?? ''), /Accept-Encoding/i);
+  }
 
   // Existing Vary: Origin header is preserved alongside Accept-Encoding
   const corsRes = await rawRequest(baseUrl, '/api/sessions', {

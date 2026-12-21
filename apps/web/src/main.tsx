@@ -12,12 +12,12 @@ import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { useTheme, type ThemeMode } from './orchestration.ts';
 import {
-  formatDraftAccountScope,
   isStandaloneShowcase,
   onNavigate,
   problem,
   readToken,
   redeemAccessLink,
+  resolveAuthenticatedDraftScope,
   setDraftAccountScope,
   shareInUrl,
   storeToken,
@@ -39,6 +39,7 @@ function AuthenticatedWorkspace({
 }) {
   const cache = useQueryClient();
   const [roleSettled, setRoleSettled] = useState(false);
+  const [unverifiedScopeId] = useState(() => crypto.randomUUID());
   const devicesQuery = useQuery({
     queryKey: ['devices'],
     queryFn: ({ signal }) => api.devices({ signal }),
@@ -49,6 +50,8 @@ function AuthenticatedWorkspace({
     queryKey: ['access'],
     queryFn: ({ signal }) => api.access({ signal }),
     retry: false,
+    refetchOnWindowFocus: (query) => query.state.status === 'error',
+    refetchOnReconnect: (query) => query.state.status === 'error',
   });
 
   const authUnauthorized =
@@ -74,10 +77,10 @@ function AuthenticatedWorkspace({
     return <div className="node-redirect-shell" aria-busy="true" />;
   }
 
-  const draftAccountScope = formatDraftAccountScope({
+  const draftAccountScope = resolveAuthenticatedDraftScope({
+    access: accessQuery.data,
     workspaceId: devicesQuery.data?.id,
-    principalId: accessQuery.data?.id,
-    role: accessQuery.data?.role,
+    unverifiedScopeId,
   });
   setDraftAccountScope(draftAccountScope);
 

@@ -5,7 +5,9 @@ export {
   DRAFT_PREFIX,
   formatDraftAccountScope,
   getDraftAccountScope,
+  isEphemeralDraftAccountScope,
   loadDraft,
+  resolveAuthenticatedDraftScope,
   saveDraft,
   sentDraftId,
   sentDrafts,
@@ -13,6 +15,7 @@ export {
   type Draft,
   type DraftAccountIdentity,
   type FailedSendRecord,
+  type ResolveDraftScopeInput,
 } from './draft-persistence.ts';
 
 const TOKEN_KEY = 'ai-pier.token';

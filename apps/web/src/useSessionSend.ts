@@ -20,6 +20,7 @@ import {
   type DraftImage,
 } from './draft-images.ts';
 export interface Outgoing {
+  accountScope?: string;
   delivery?: TurnDelivery;
   images?: DraftImage[];
   mentions?: SessionMention[];

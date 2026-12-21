@@ -5,6 +5,7 @@ import type { DraftImage } from './draft-images.ts';
 export const DRAFT_PREFIX = 'ai-pier.draft.';
 export const SHARE_PREFIX = 'share:';
 export const ACCOUNT_PREFIX = 'acct:';
+export const EPHEMERAL_ACCOUNT_PREFIX = 'unverified:';
 export const SENT_PREFIX = 'sent:';
 export const NEW_SESSION_PREFIX = 'new-session';
 
@@ -12,6 +13,16 @@ export interface DraftAccountIdentity {
   workspaceId?: string;
   principalId?: string;
   role?: 'admin' | 'user';
+}
+
+export interface ResolveDraftScopeInput {
+  access?: { id?: string; role?: 'admin' | 'user' };
+  workspaceId?: string;
+  unverifiedScopeId: string;
+}
+
+export function isEphemeralDraftAccountScope(scope: string): boolean {
+  return scope.trim().startsWith(EPHEMERAL_ACCOUNT_PREFIX);
 }
 
 /**
@@ -32,6 +43,24 @@ export function formatDraftAccountScope(identity?: DraftAccountIdentity | null):
   return workspaceId
     ? `${workspaceId}/${effectiveRole}:${effectivePrincipal}`
     : `${effectiveRole}:${effectivePrincipal}`;
+}
+
+/**
+ * Fail-closed authenticated draft scope resolution. Only an authoritative
+ * `/api/access` response with a concrete principal ID and role enters a
+ * persistent account namespace; any failure (5xx/network/missing principal)
+ * isolates drafts into a per-session ephemeral memory-only namespace instead
+ * of falling back to the default `admin` scope.
+ */
+export function resolveAuthenticatedDraftScope(input: ResolveDraftScopeInput): string {
+  const { access, workspaceId, unverifiedScopeId } = input;
+  const principalId = access?.id?.trim();
+  const role = access?.role;
+  if (principalId && (role === 'admin' || role === 'user')) {
+    return formatDraftAccountScope({ workspaceId, principalId, role });
+  }
+  const safeId = unverifiedScopeId.trim() || 'ephemeral';
+  return EPHEMERAL_ACCOUNT_PREFIX + safeId;
 }
 
 export interface FailedSendRecord {

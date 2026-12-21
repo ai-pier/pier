@@ -19,29 +19,36 @@ import {
   extractStoredMeta,
   formatDraftAccountScope,
   hasDraftContent,
+  isEphemeralDraftAccountScope,
   isKeyInDraftScope,
   isNewSessionStorageKey,
   isQuotaExceededError,
   isSentStorageKey,
   parseDraftRecord,
+  resolveAuthenticatedDraftScope,
   sentDraftId,
   type Draft,
   type DraftAccountIdentity,
   type FailedSendRecord,
+  type ResolveDraftScopeInput,
 } from './draft-schema.ts';
 
 export type { StorageLike } from './draft-storage.ts';
 export {
   ACCOUNT_PREFIX,
   DRAFT_PREFIX,
+  EPHEMERAL_ACCOUNT_PREFIX,
   formatDraftAccountScope,
+  isEphemeralDraftAccountScope,
   isQuotaExceededError,
   parseDraftImages,
   parseFailedSend,
+  resolveAuthenticatedDraftScope,
   sentDraftId,
   type Draft,
   type DraftAccountIdentity,
   type FailedSendRecord,
+  type ResolveDraftScopeInput,
 } from './draft-schema.ts';
 
 export const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -99,7 +106,12 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   let memoryFallback = false;
   const memoryStorage = createMapStorage(memory);
 
+  function isEphemeralScope(): boolean {
+    return !getScope().trim() && isEphemeralDraftAccountScope(getAccountScope());
+  }
+
   function primary(): StorageLike {
+    if (isEphemeralScope()) return memoryStorage;
     if (memoryFallback) return memoryStorage;
     const candidate = resolveStorage(options.storage, browserLocalStorage);
     if (!candidate) {
@@ -110,6 +122,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   }
 
   function legacy(): StorageLike | null {
+    if (isEphemeralScope()) return null;
     return resolveStorage(options.legacyStorage, browserSessionStorage);
   }
 
@@ -168,10 +181,16 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   function discardOrphanImages(store: StorageLike, candidates: readonly DraftImage[]): void {
     if (!candidates.length) return;
     const activeKeys = new Set<string>();
-    for (const key of safeListDraftKeys(store)) {
-      const raw = safeGetItem(store, key);
-      if (!raw) continue;
-      for (const image of extractStoredMeta(raw).images) activeKeys.add(image.key);
+    const scanStore = (target: StorageLike | null) => {
+      for (const key of safeListDraftKeys(target)) {
+        const raw = safeGetItem(target, key);
+        if (!raw) continue;
+        for (const image of extractStoredMeta(raw).images) activeKeys.add(image.key);
+      }
+    };
+    scanStore(store);
+    if (store === memoryStorage) {
+      scanStore(resolveStorage(options.storage, browserLocalStorage));
     }
     for (const raw of volatileMemory.values()) {
       for (const image of extractStoredMeta(raw).images) activeKeys.add(image.key);
@@ -192,6 +211,14 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
       const meta = extractStoredMeta(raw);
       if (isExpired(meta.updatedAt, currentNow)) {
         safeRemoveItem(store, key);
+        removed++;
+        if (meta.images.length) evictedImages.push(...meta.images);
+      }
+    }
+    for (const [key, raw] of volatileMemory) {
+      if (key === protectedKey || !isKeyInDraftScope(key, prefix)) continue;
+      const meta = extractStoredMeta(raw);
+      if (isExpired(meta.updatedAt, currentNow)) {
         volatileMemory.delete(key);
         removed++;
         if (meta.images.length) evictedImages.push(...meta.images);

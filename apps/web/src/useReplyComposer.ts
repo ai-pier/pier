@@ -20,7 +20,7 @@ import {
 import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { loadDraft, problem } from './environment.ts';
+import { getDraftAccountScope, loadDraft, problem } from './environment.ts';
 import {
   applyDraftMention,
   attachDraftImages,
@@ -117,6 +117,7 @@ export function useReplyComposer({
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
+  const mountedAccountScope = useRef(getDraftAccountScope());
   const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
   const draft: ReturnType<typeof loadDraft> = useMemo(() => JSON.parse(snapshot), [snapshot]);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -190,7 +191,8 @@ export function useReplyComposer({
   const mutation = useSessionSend(
     detail,
     client,
-    ({ requestId, settings }, receipt, at) => {
+    ({ requestId, settings, accountScope }, receipt, at) => {
+      if (accountScope !== undefined && getDraftAccountScope() !== accountScope) return;
       if (settings) {
         presets.record({
           ...presetSelection(
@@ -203,10 +205,10 @@ export function useReplyComposer({
           requestId,
         });
       }
-      settleDraft(id, requestId, receipt, at);
+      settleDraft(id, requestId, receipt, at, accountScope);
     },
-    ({ requestId }, error) => {
-      recordDraftSendFailure(id, requestId, error, locale);
+    ({ requestId, accountScope }, error) => {
+      recordDraftSendFailure(id, requestId, error, locale, accountScope);
     },
   );
   const local = latest?.outgoing.requestId === draft.requestId ? latest : undefined;
@@ -263,14 +265,16 @@ export function useReplyComposer({
     dismissDraftFailedSend(id);
   }
   useEffect(() => {
+    const scope = mountedAccountScope.current;
+    if (getDraftAccountScope() !== scope) return;
     if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
-      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt);
+      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt, scope);
     } else if (deliveredFailedRequestId) {
-      clearDeliveredFailedDraft(id, deliveredFailedRequestId);
+      clearDeliveredFailedDraft(id, deliveredFailedRequestId, scope);
     } else if (draft.requestId && recorded?.state === 'failed') {
-      recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale);
+      recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale, scope);
     } else if (draft.requestId && lookupCode === 'operation_not_found' && draft.failedSend) {
-      releaseMissingOperationLock(id, draft.requestId);
+      releaseMissingOperationLock(id, draft.requestId, scope);
     }
   }, [
     id,
@@ -436,6 +440,7 @@ export function useReplyComposer({
       newRequestId: crypto.randomUUID(),
     });
     const outgoing: Outgoing = {
+      accountScope: getDraftAccountScope(),
       text: current.text,
       images: current.images,
       mentions: current.mentions,
