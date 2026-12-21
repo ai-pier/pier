@@ -32,7 +32,7 @@ import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 const execFile = promisify(execFileCallback);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 
-function createAdapterFixture() {
+function createAdapterFixture(now = Date.now()) {
   const alpha: NativeSession = {
     nativeId: 'alpha-rename',
     title: 'Original Alpha Title',
@@ -44,10 +44,23 @@ function createAdapterFixture() {
     nativeId: 'beta-rename',
     title: 'Original Beta Title',
     cwd: '/workspace/beta',
-    updatedAt: '2026-12-17T07:55:00.000Z',
+    updatedAt: new Date(now).toISOString(),
     activity: { state: 'failed' },
   };
-  const all = [alpha, beta];
+  // Without activity.since, the 72-hour failure window starts at updatedAt.
+  const expired: NativeSession = {
+    ...beta,
+    nativeId: 'expired-rename',
+    title: 'Previous Build Failure',
+    updatedAt: new Date(now - 96 * 60 * 60 * 1000).toISOString(),
+  };
+  const waiting: NativeSession = {
+    ...expired,
+    nativeId: 'waiting-rename',
+    title: 'Build Target Needed',
+    activity: { state: 'waiting-input' },
+  };
+  const all = [alpha, beta, expired, waiting];
   const messagesById = new Map<string, Message[]>([
     [
       alpha.nativeId,
@@ -63,7 +76,7 @@ function createAdapterFixture() {
     ],
     [
       beta.nativeId,
-      [{ id: 'u2', role: 'user', text: 'Investigate build error', at: '2026-12-17T07:55:00.000Z' }],
+      [{ id: 'u2', role: 'user', text: 'Investigate build error', at: beta.updatedAt }],
     ],
   ]);
 
@@ -96,7 +109,7 @@ function createAdapterFixture() {
     },
   };
 
-  return { alpha, beta, adapter };
+  return { alpha, beta, expired, waiting, adapter };
 }
 
 test(
@@ -106,7 +119,8 @@ test(
     const stateDir = await mkdtemp(join(tmpdir(), 'pier-rename-api-'));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
 
-    const fixture = createAdapterFixture();
+    const now = Date.now();
+    const fixture = createAdapterFixture(now);
     const service = new PierService(
       [{ adapter: fixture.adapter, source: 'rename-fixture-source' }],
       () => true,
@@ -119,34 +133,43 @@ test(
 
     const plugin = createMattersNextPlugin({ worktreeBase: join(stateDir, 'worktrees') });
     let server = buildServer({ service, journal, eventBus, plugins: [plugin] });
-    t.after(async () => {
-      await server.close().catch(() => {});
-    });
+    t.after(() => server.close());
     const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
     const port = new URL(baseUrl).port;
     const client = new PierClient({ baseUrl, token: journal.token });
 
     const initialList = await client.list();
-    const alpha = initialList.sessions.find((s) => s.nativeId === fixture.alpha.nativeId)!;
-    const beta = initialList.sessions.find((s) => s.nativeId === fixture.beta.nativeId)!;
+    function listed(native: NativeSession) {
+      const session = initialList.sessions.find((s) => s.nativeId === native.nativeId);
+      assert.ok(session, `Missing session ${native.nativeId}`);
+      return session;
+    }
+    const alpha = listed(fixture.alpha);
+    const beta = listed(fixture.beta);
+    const expired = listed(fixture.expired);
+    const waiting = listed(fixture.waiting);
     assert.equal(alpha.title, 'Original Alpha Title');
     assert.equal(alpha.customTitle, undefined);
 
     // Subscribe to SSE catalog notifications before renaming.
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
     let catalogEvents = 0;
     let resolveCatalogEvent!: () => void;
     const waitCatalogEvent = new Promise<void>((resolve) => {
       resolveCatalogEvent = resolve;
     });
     const stopStream = client.subscribe(() => {}, {
+      onReady: () => resolveReady(),
       onCatalog() {
         catalogEvents++;
         resolveCatalogEvent();
       },
     });
     t.after(() => stopStream());
-    // Allow SSE connection to complete initial ready handshake.
-    await new Promise((r) => setTimeout(r, 120));
+    await ready;
     busMessages.length = 0;
 
     // 1. Rename with whitespace/newline/control-char normalization.
@@ -202,11 +225,44 @@ test(
     })) as { conversation: { session: Session } };
     assert.equal(mcpRead.conversation.session.title, 'CoDev Main Controller');
 
-    // Also rename beta (failed state -> appears in /api/attention) and confirm attention reflects custom title.
+    // Only the failure ages out. A request for input of the same age is still actionable.
+    const beforeRename = await client.attention();
+    assert.deepEqual(
+      beforeRename.items.map(({ sessionId, reason, title }) => [sessionId, reason, title]),
+      [
+        [waiting.id, 'waiting-input', fixture.waiting.title],
+        [beta.id, 'failed', fixture.beta.title],
+      ],
+    );
     await client.renameSession(beta.id, 'Urgent Build Triage');
-    const attention = await client.attention();
-    const betaAttention = attention.items.find((item) => item.sessionId === beta.id);
-    assert.equal(betaAttention?.title, 'Urgent Build Triage');
+    await client.renameSession(waiting.id, 'Choose Build Target');
+    await client.renameSession(expired.id, 'Past Build Triage');
+
+    async function assertRenamedAttention(api: PierClient) {
+      const attention = await api.attention();
+      const betaAttention = attention.items.find((item) => item.sessionId === beta.id);
+      assert.ok(betaAttention);
+      assert.equal(betaAttention.title, 'Urgent Build Triage');
+      assert.equal(betaAttention.source, 'core');
+      assert.equal(betaAttention.reason, 'failed');
+      assert.equal(betaAttention.at, fixture.beta.updatedAt);
+      const pending = attention.items.find((item) => item.sessionId === waiting.id);
+      assert.ok(pending);
+      assert.equal(pending.title, 'Choose Build Target');
+      assert.equal(pending.source, 'core');
+      assert.equal(pending.reason, 'waiting-input');
+      assert.equal(pending.at, fixture.waiting.updatedAt);
+
+      const { session: past } = await api.read(expired.id);
+      assert.equal(past.title, 'Past Build Triage');
+      assert.equal(past.activity.state, 'failed');
+      assert.equal(past.updatedAt, fixture.expired.updatedAt);
+      assert.equal(
+        attention.items.some((item) => item.sessionId === expired.id),
+        false,
+      );
+    }
+    await assertRenamedAttention(client);
 
     // 3. Validation: max length boundary (160 allowed with outer padding, 161 rejected 400), 404 on unknown session.
     const maxAllowed = 'x'.repeat(sessionTitleLimits.maxChars);
@@ -261,7 +317,7 @@ test(
 
     const journal2 = new SendJournal(stateDir);
     const service2 = new PierService(
-      [{ adapter: fixture.adapter, source: 'rename-fixture-source' }],
+      [{ adapter: createAdapterFixture(now).adapter, source: 'rename-fixture-source' }],
       () => true,
     );
     server = buildServer({ service: service2, journal: journal2 });
@@ -269,6 +325,7 @@ test(
     const port2 = new URL(baseUrl2).port;
     const client2 = new PierClient({ baseUrl: baseUrl2, token: journal2.token });
 
+    await assertRenamedAttention(client2);
     const persistedList = await client2.list();
     assert.equal(
       persistedList.sessions.find((s) => s.id === alpha.id)?.title,
