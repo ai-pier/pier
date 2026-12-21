@@ -43,6 +43,7 @@
   min-width: 0;
 }
 
+.home-col:has(.home-env-panel.is-desktop.is-open) > .home-title,
 .home-form:has(.home-env-panel.is-desktop.is-open) > :is(.home-composer-box, .execution-presets) {
   opacity: 0.42;
   transition: opacity 160ms ease;

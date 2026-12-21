@@ -103,11 +103,11 @@ export function useNewSessionEnvironment({
     open: open && !mobile,
     onOpenChange: setOpen,
     strategy: 'fixed',
-    placement: 'bottom-start',
+    placement: 'top-start',
     whileElementsMounted: open && !mobile ? autoUpdate : undefined,
     middleware: [
       offset(8),
-      flip({ padding: 12 }),
+      flip({ padding: 12, fallbackStrategy: 'bestFit' }),
       shift({ padding: 12 }),
       size({
         padding: 12,

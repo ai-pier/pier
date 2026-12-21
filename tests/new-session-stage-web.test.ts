@@ -458,6 +458,28 @@ test(
         assert.doesNotMatch((await summary.textContent()) ?? '', /事项[：:]/);
 
         // Capture open screenshots for all 4 viewports (desktop-light, desktop-dark, mobile-light, mobile-dark)
+        if (!vp.mobile) {
+          const panelGeometry = await panel.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            const body = el.querySelector<HTMLElement>('.home-env-panel-body')!;
+            return {
+              top: rect.top,
+              bottom: rect.bottom,
+              viewportHeight: window.innerHeight,
+              bodyScrollHeight: body.scrollHeight,
+              bodyClientHeight: body.clientHeight,
+            };
+          });
+          assert.ok(
+            panelGeometry.top >= 0 && panelGeometry.bottom <= panelGeometry.viewportHeight,
+            `desktop ${theme} env panel must stay inside viewport: ${JSON.stringify(panelGeometry)}`,
+          );
+          assert.ok(
+            panelGeometry.bodyScrollHeight <= panelGeometry.bodyClientHeight + 1,
+            `desktop ${theme} env panel body must not clip or scroll vertically: ${JSON.stringify(panelGeometry)}`,
+          );
+        }
+
         if (qaDir) {
           const shotName = `${vp.kind}-${theme}-open.png`;
           await page.screenshot({ path: join(qaDir, shotName), animations: 'disabled' });
