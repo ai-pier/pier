@@ -229,10 +229,10 @@ export interface Adapter {
   ): Promise<Receipt>;
   permissionModes?(nativeId?: string): Promise<PermissionMode[]>;
   /**
-   * Apply a permission tier to a live session without sending a prompt.
-   * Implementations must use the source's real session mode protocol; modes that
-   * require a different process/transport (e.g. bypass/full-access) must fail
-   * explicitly instead of pretending the live session escalated.
+   * Apply a permission tier to a session without sending a prompt.
+   * Implementations must use the source's real session mode protocol or live
+   * approval controls; when an underlying protocol cannot apply a tier live,
+   * fail explicitly instead of pretending the live session switched.
    */
   setPermissionMode?(nativeId: string, mode: string): Promise<{ permissionMode: string }>;
   createModels?(cwd: string, options?: { refresh?: boolean }): Promise<ReplyModels>;

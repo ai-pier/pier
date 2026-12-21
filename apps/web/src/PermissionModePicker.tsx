@@ -7,6 +7,7 @@ import { elevatedPermissionConfirmOptions, useConfirm } from './ConfirmDialog.ts
 import { useLocale } from './i18n.tsx';
 import { problem } from './environment.ts';
 import { usePierKeys } from './pier-cache.ts';
+import { clearDraftPermissionMode } from './useLivePermissionSwitch.ts';
 
 export const knownPermissionLabelsEn: Record<string, string> = {
   dontAsk: 'Auto Deny',
@@ -228,6 +229,7 @@ export function LivePermissionModeBar({
   deviceId,
   currentMode,
   disabled = false,
+  showNativeGuidance = true,
 }: {
   client: PierClient;
   sessionId: string;
@@ -235,6 +237,7 @@ export function LivePermissionModeBar({
   deviceId?: string;
   currentMode?: string;
   disabled?: boolean;
+  showNativeGuidance?: boolean;
 }) {
   const { isEn } = useLocale();
   const confirm = useConfirm();
@@ -247,7 +250,9 @@ export function LivePermissionModeBar({
     mutationFn: (mode: string) => client.setSessionPermissionMode(sessionId, mode),
     onSuccess: () => {
       setError('');
+      clearDraftPermissionMode(sessionId);
       void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
+      void cache.invalidateQueries({ queryKey: keys.catalog });
     },
     onError: (cause) => setError(problem(cause)),
   });
@@ -268,6 +273,7 @@ export function LivePermissionModeBar({
   }
   const modes = modesQuery.data ?? [];
   if (modes.length === 0) {
+    if (!showNativeGuidance) return null;
     return (
       <div className="readonly-permission-guidance" data-testid="app-permission-guidance">
         <strong>

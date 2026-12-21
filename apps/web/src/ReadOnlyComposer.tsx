@@ -43,6 +43,11 @@ export function ReadOnlyComposer({
     currentProviderId,
     availableRuntimes,
   } = runtimes;
+  const waitingApproval =
+    detail.session.activity.state === 'waiting-approval' || !!detail.approvals?.length;
+  const showLivePermission =
+    waitingApproval ||
+    (detail.session.activity.state === 'running' && !!detail.interruptibleTurnId);
   return (
     <div className="readonly" data-testid="read-only">
       {!explained && detail.access.mode === 'read-only' && (
@@ -59,7 +64,7 @@ export function ReadOnlyComposer({
           <span>{readOnlyReason(detail.access, isEn)}</span>
         </>
       )}
-      {(detail.session.activity.state === 'waiting-approval' || !!detail.approvals?.length) && (
+      {showLivePermission && (
         <LivePermissionModeBar
           client={client}
           sessionId={id}
@@ -67,6 +72,7 @@ export function ReadOnlyComposer({
           deviceId={remoteDeviceId}
           currentMode={permissionMode}
           disabled={connectionDisconnected || stale}
+          showNativeGuidance={waitingApproval}
         />
       )}
       {detail.lastReplyModel && (

@@ -467,7 +467,9 @@ export function registerDeviceSessionHandlers(
         403,
       );
     }
-    return node.service.setSessionPermissionMode(p.id, p.mode);
+    const result = await node.service.setSessionPermissionMode(p.id, p.mode);
+    await node.journal.rememberSessionPermissionMode(p.id, result.permissionMode);
+    return result;
   });
   serve('operation', z.object({ requestId }).strict(), async (p) =>
     node.journal.operation(p.requestId, (id, cwd) => node.service.authorizeRecord(id, cwd)),

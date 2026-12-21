@@ -90,6 +90,7 @@ const sessionReplyRoutes = new Set([
   '/api/sessions/:id/interrupt',
   '/api/sessions/:id/approvals/inspect',
   '/api/sessions/:id/approvals/decision',
+  '/api/sessions/:id/permission-mode',
   '/api/sessions/:id/questions/answer',
 ]);
 const sessionManageRoutes = new Set([

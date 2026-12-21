@@ -154,7 +154,20 @@ export function registerTurnRoutes(
           403,
         );
       }
-      return service.setSessionPermissionMode(req.params.id, mode);
+      const result = await service.setSessionPermissionMode(req.params.id, mode);
+      await journal.rememberSessionPermissionMode(req.params.id, result.permissionMode);
+      try {
+        await events.publishHints(new Map([[req.params.id, 'session']]));
+      } catch (err) {
+        req.log.warn(
+          {
+            session: req.params.id,
+            code: err instanceof PierError ? err.code : 'hint_publish_failed',
+          },
+          'pier.permission_mode.hint_failed',
+        );
+      }
+      return result;
     },
   );
   function matchesWaitEvent(until: SessionWaitUntil, event: PierEvent): string | undefined {

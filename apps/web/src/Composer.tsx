@@ -67,6 +67,7 @@ export function Composer(props: ComposerProps) {
     receiptStatus,
     changeModel,
     changePermission,
+    livePermission,
     choosing,
     setFileError,
     settingsPending,
@@ -111,16 +112,20 @@ export function Composer(props: ComposerProps) {
           ? receiptStatus
           : stale
             ? '暂时无法确认会话状态'
-            : occupied && !(showConflict && conflictDecision.blocked)
+            : livePermission.isPending
               ? isEn
-                ? 'Session in use. You can edit your draft and settings, then send manually when available.'
-                : '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
-              : settingsPending &&
-                  !(showConflict && (conflictDecision.holdsSettings || conflictDecision.blocked))
+                ? 'Switching permission…'
+                : '正在切换权限…'
+              : occupied && !(showConflict && conflictDecision.blocked)
                 ? isEn
-                  ? 'Settings apply next turn'
-                  : '设置将在下一轮生效'
-                : '';
+                  ? 'Session in use. You can edit your draft and settings, then send manually when available.'
+                  : '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
+                : settingsPending &&
+                    !(showConflict && (conflictDecision.holdsSettings || conflictDecision.blocked))
+                  ? isEn
+                    ? 'Settings apply next turn'
+                    : '设置将在下一轮生效'
+                  : '';
   return (
     <>
       <div className="composer">
@@ -162,9 +167,9 @@ export function Composer(props: ComposerProps) {
                 {example.label}
               </button>
             )}
-          {(fileError || forkError) && (
+          {(fileError || forkError || livePermission.error) && (
             <p role="alert" className="problem">
-              {fileError || forkError}
+              {fileError || forkError || livePermission.error}
             </p>
           )}
           {showConflict ? (
