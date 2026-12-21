@@ -424,10 +424,12 @@ test(
       await dialog.getByTestId('permission-confirm-dialog-cancel').click();
       await dialog.waitFor({ state: 'detached' });
 
-      // Switch runtime to Agy App (modes.length === 0) and inspect readonly card in Permission tab.
+      // Switch runtime to Agy App (modes.length === 0): hide misleading trigger permission pill,
+      // narrow mobile tab to "思考深度", and still render the native readonly explanation card.
       await panel.getByRole('tab', { name: /Runtime|运行时/ }).click();
       await panel.getByTestId('exec-runtime-agy-app').click();
-      await panel.getByRole('tab', { name: /权限/ }).click();
+      await page.locator('.exec-seg-perm').waitFor({ state: 'detached' });
+      await panel.getByRole('tab', { name: '思考深度' }).click();
       const readonlyCard = panel.getByTestId('permission-native-readonly');
       await readonlyCard.waitFor();
       await readonlyCard.getByText('由原生客户端管理权限').waitFor();
