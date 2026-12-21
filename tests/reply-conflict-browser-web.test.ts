@@ -180,6 +180,7 @@ import { createElement, useMemo, useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { LocaleProvider } from './src/i18n.tsx';
+import { ConfirmDialogProvider } from './src/ConfirmDialog.tsx';
 import { Composer } from './src/Composer.tsx';
 import { PierClientError } from '@ai-pier/sdk';
 import './src/app.css';
@@ -314,34 +315,38 @@ function Harness() {
     createElement(
       LocaleProvider,
       null,
-      new URLSearchParams(location.search).has('switch') && createElement(
-        'div',
-        { id: 'harness-chrome' },
-        createElement(
-          'button',
-          { id: 'harness-other', type: 'button', onClick: () => setSid(OTHER) },
-          'switch-other',
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        new URLSearchParams(location.search).has('switch') && createElement(
+          'div',
+          { id: 'harness-chrome' },
+          createElement(
+            'button',
+            { id: 'harness-other', type: 'button', onClick: () => setSid(OTHER) },
+            'switch-other',
+          ),
+          createElement(
+            'button',
+            { id: 'harness-primary', type: 'button', onClick: () => setSid(PRIMARY) },
+            'switch-primary',
+          ),
         ),
-        createElement(
-          'button',
-          { id: 'harness-primary', type: 'button', onClick: () => setSid(PRIMARY) },
-          'switch-primary',
-        ),
-      ),
-      createElement(Composer, {
-        id: sid,
-        detail,
-        client: fakeClient,
-        stale: false,
-        offline: false,
-        connectionDisconnected: disconnected,
-        editorMarkdown: false,
-        operationOptions: () => ({
-          queryKey: ['operation', sid],
-          queryFn: async () => ({ state: 'unknown' }),
+        createElement(Composer, {
+          id: sid,
+          detail,
+          client: fakeClient,
+          stale: false,
+          offline: false,
+          connectionDisconnected: disconnected,
+          editorMarkdown: false,
+          operationOptions: () => ({
+            queryKey: ['operation', sid],
+            queryFn: async () => ({ state: 'unknown' }),
+          }),
+          photosInThread: new Set(),
         }),
-        photosInThread: new Set(),
-      }),
+      ),
     ),
   );
 }
