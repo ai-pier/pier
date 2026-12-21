@@ -28,7 +28,8 @@ const TRANSIENT_WAKE_MAX_DELAY_MS = 3000;
 const TRANSIENT_WAKE_STEP_MS = 250;
 
 function isTransientSupervisorBusyError(error: unknown): boolean {
-  return error instanceof PierError && (error.code === 'send_in_progress' || error.status === 409);
+  // A journal lock conflict precedes submission. Other 409s include unconfirmed delivery.
+  return error instanceof PierError && error.code === 'send_in_progress';
 }
 
 function isCallbackPendingStatus(status: MatterDelegation['status']): boolean {
@@ -785,14 +786,14 @@ export class RecursiveDelegationEngine {
 
   async flushSupervisor(supervisorSessionId: string): Promise<void> {
     if (this.closed || this.flushing.has(supervisorSessionId)) return;
-    const pending = await this.store.listDelegations({
-      supervisorSessionId,
-      onlyPendingCallbacks: true,
-    });
-    if (!pending.length) return;
-
     this.flushing.add(supervisorSessionId);
     try {
+      const pending = await this.store.listDelegations({
+        supervisorSessionId,
+        onlyPendingCallbacks: true,
+      });
+      if (this.closed || !pending.length) return;
+
       const seqBeforeList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
       let sessionsById: Map<string, Session>;
       try {
@@ -881,8 +882,9 @@ export class RecursiveDelegationEngine {
       if (!items.length) return;
 
       const callbackText = formatMatterCallbackEnvelope(items);
+      const requestId = randomUUID();
       try {
-        await this.host.sendSystemMessage(supervisorSessionId, callbackText, randomUUID());
+        await this.host.sendSystemMessage(supervisorSessionId, callbackText, requestId);
         this.transientWakeFailures.delete(supervisorSessionId);
         this.activityBySession.set(supervisorSessionId, 'running');
         this.bumpSessionEventSeq(supervisorSessionId);
@@ -943,6 +945,7 @@ export class RecursiveDelegationEngine {
         }
         this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
           supervisorSessionId,
+          requestId,
           code,
         });
         for (const item of items) {
@@ -958,7 +961,10 @@ export class RecursiveDelegationEngine {
             status: 'needs-human',
             pendingCallback: false,
             escalation: {
-              reason: `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`,
+              reason:
+                code === 'delivery_unknown'
+                  ? `主控验收消息送达状态未知（${code}），请先核对主控会话，再人工查看子会话结果。`
+                  : `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`,
               raisedBy: 'system',
               raisedAt: new Date().toISOString(),
             },
