@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 interface SharedRead {
   promise: Promise<unknown>;
@@ -45,76 +45,71 @@ function acquire<T>(
   };
 }
 
-/** One request per revision. Cancellation prevents old session results from replacing new facts. */
+/** The API owner scopes credentials. A refresh invalidates a read, not the resource identity. */
 export function useQuotaSnapshot<T>(
   load: (signal: AbortSignal) => Promise<T>,
-  revision: string,
+  resource: string,
   owner?: object,
+  refreshKey?: string | number,
 ) {
-  const [state, setState] = useState<{
+  // A catalog tick can schedule a read but cannot report a channel change or clear a failure.
+  // Only a settled request for this session and authenticated client owns that verdict.
+  const [reloadCount, setReloadCount] = useState(0);
+  const scope = useMemo(() => ({ resource, owner }), [resource, owner]);
+  const request = useMemo(
+    () => ({ scope, key: JSON.stringify([scope.resource, refreshKey, reloadCount]) }),
+    [scope, refreshKey, reloadCount],
+  );
+  const [result, setResult] = useState<{
     data?: T;
     error?: string;
-    loading: boolean;
-    revision: string;
-    owner?: object;
-  }>({ loading: true, revision, owner });
-  const active = useRef({ revision, owner });
-  active.current = { revision, owner };
+    request: typeof request;
+  }>();
+  const active = useRef(request);
+  active.current = request;
   const loader = useRef(load);
   loader.current = load;
-  const [refreshKey, setRefreshKey] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    setState((old) => ({
-      ...old,
-      data: old.revision === revision && old.owner === owner ? old.data : undefined,
-      error: undefined,
-      loading: true,
-      revision,
-      owner,
-    }));
-    const read = acquire(owner, revision, loader.current);
+    const read = acquire(request.scope.owner, request.key, loader.current);
     void read.promise
       .then((data) => {
-        if (!controller.signal.aborted) setState({ data, loading: false, revision, owner });
+        if (!controller.signal.aborted) setResult({ data, request });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted)
-          setState((old) => ({
-            ...old,
+          setResult({
             error: error instanceof Error ? error.message : 'Quota request failed',
-            loading: false,
-            revision,
-            owner,
-          }));
+            request,
+          });
       });
     return () => {
       controller.abort();
       read.release();
     };
-  }, [revision, refreshKey, owner]);
-  const reload = useCallback(() => setRefreshKey((value) => value + 1), []);
+  }, [request]);
+  const reload = useCallback(() => setReloadCount((value) => value + 1), []);
   const replace = useCallback(
     (value: T | ((previous: T | undefined) => T)) => {
-      if (active.current.revision === revision && active.current.owner === owner)
-        setState((previous) => ({
+      if (active.current === request)
+        setResult((previous) => ({
           data:
             typeof value === 'function'
-              ? (value as (previous: T | undefined) => T)(previous.data)
+              ? (value as (previous: T | undefined) => T)(
+                  previous?.request.scope === request.scope ? previous.data : undefined,
+                )
               : value,
-          loading: false,
-          revision,
-          owner,
+          request,
         }));
     },
-    [revision, owner],
+    [request],
   );
   // Never render the previous session even in the render before the cleanup effect runs.
-  const sameRevision = state.revision === revision && state.owner === owner;
+  const current = result?.request.scope === scope ? result : undefined;
   return {
-    ...state,
-    data: sameRevision ? state.data : undefined,
-    error: sameRevision ? state.error : undefined,
+    data: current?.data,
+    error: current?.error,
+    loading: current?.request !== request,
     reload,
     replace,
   };
