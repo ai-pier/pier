@@ -173,3 +173,5 @@ export { PierSheet, type PierSheetProps, type PierSheetSnap } from './PierSheet.
 export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';
 export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';
 export type { PierSessionSidebarClient, PierSessionSidebarProps } from './sidebar/types.ts';
+export { SessionRenameDialog } from './sidebar/SessionRenameDialog.tsx';
+export type { SessionRenameDialogProps } from './sidebar/SessionRenameDialog.tsx';

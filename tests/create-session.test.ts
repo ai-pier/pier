@@ -1,22 +1,29 @@
 import assert from 'node:assert/strict';
+import { execFile as execFileCallback } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import type {
-  Adapter,
-  PierMcpAccess,
-  NativeSession,
-  ReplyImage,
+import {
+  sessionTitleLimits,
+  type Adapter,
+  type PierMcpAccess,
+  type NativeSession,
+  type ReplyImage,
+  type Session,
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
-import { PierClient } from '../packages/sdk/src/index.ts';
+import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { openMobileCompose } from './helpers/mobile-nav.ts';
+
+const execFile = promisify(execFileCallback);
+const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 
 test(
   'new session preserves origin and first text with image through the Web and fresh API',
@@ -617,3 +624,131 @@ test('create-models supports omitting cwd with roots fallback while still enforc
       typeof err === 'object' && err !== null && (err as { status?: number }).status === 400,
   );
 });
+
+test(
+  'create with title reuses the rename title rule, persists across restart, and works via CLI --title',
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-create-title-'));
+    const stateDir = join(root, 'state');
+    const sessions = new Map<string, NativeSession>();
+    const adapter: Adapter = {
+      agent: 'workflow',
+      async create(cwd) {
+        const nativeId = randomUUID();
+        const session: NativeSession = {
+          nativeId,
+          title: 'Runtime Generated Title',
+          cwd,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'idle' },
+        };
+        sessions.set(nativeId, session);
+        return { nativeId };
+      },
+      async list() {
+        return [...sessions.values()];
+      },
+      async lookup(id) {
+        const found = sessions.get(id);
+        if (!found) throw new Error('not found');
+        return found;
+      },
+      async read(id) {
+        const found = sessions.get(id);
+        if (!found) throw new Error('not found');
+        return { session: found, access: { mode: 'reply' as const }, messages: [] };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const makeService = () =>
+      new PierService([{ adapter, source: 'create-title-fixture' }], ({ cwd }) => cwd === root);
+    const journal = new SendJournal(stateDir);
+    let app = buildServer({ service: makeService(), journal });
+    t.after(async () => {
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    let baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    let client = new PierClient({ baseUrl, token: journal.token });
+
+    // 1. Title is normalized with the shared rule and effective immediately.
+    const created = await client.create('workflow', root, 'first prompt', randomUUID(), {
+      title: '  我的短标题  ',
+    });
+    assert.ok(created.sessionId);
+    const detail = await client.read(created.sessionId);
+    assert.equal(detail.session.title, '我的短标题');
+    assert.equal(detail.session.customTitle, '我的短标题');
+    // The catalog directory refreshes asynchronously after creation; wait for convergence.
+    let listed: Session | undefined;
+    for (let attempt = 0; attempt < 50 && !listed; attempt += 1) {
+      const sessions = (await client.list()).sessions;
+      listed = sessions.find((s) => s.id === created.sessionId);
+      if (!listed) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(listed, 'created session should appear in catalog');
+    assert.equal(listed?.title, '我的短标题');
+
+    // 2. The exact 160-char boundary is accepted; 161 is rejected with the rename error.
+    const maxTitle = 'x'.repeat(sessionTitleLimits.maxChars);
+    const maxReceipt = await client.create('workflow', root, 'max title prompt', randomUUID(), {
+      title: maxTitle,
+    });
+    assert.equal((await client.read(maxReceipt.sessionId!)).session.customTitle, maxTitle);
+    const beforeTooLong = sessions.size;
+    await assert.rejects(
+      () =>
+        client.create('workflow', root, 'too long prompt', randomUUID(), {
+          title: 'y'.repeat(sessionTitleLimits.maxChars + 1),
+        }),
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 400 && err.code === 'invalid_request',
+    );
+    assert.equal(sessions.size, beforeTooLong, 'over-long title must fail before native creation');
+
+    // 3. Blank title falls back to the runtime title instead of storing an override.
+    const blankReceipt = await client.create('workflow', root, 'blank title prompt', randomUUID(), {
+      title: '   \n\t  ',
+    });
+    const blankDetail = await client.read(blankReceipt.sessionId!);
+    assert.equal(blankDetail.session.title, 'Runtime Generated Title');
+    assert.equal(blankDetail.session.customTitle, undefined);
+
+    // 4. Restart with a brand-new journal/service instance keeps the create title.
+    await app.close();
+    const journal2 = new SendJournal(stateDir);
+    app = buildServer({ service: makeService(), journal: journal2 });
+    baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    client = new PierClient({ baseUrl, token: journal2.token });
+    const afterRestart = await client.read(created.sessionId!);
+    assert.equal(afterRestart.session.title, '我的短标题');
+    assert.equal(afterRestart.session.customTitle, '我的短标题');
+
+    // 5. CLI `pier create --title` persists through the same chain.
+    const port = new URL(baseUrl).port;
+    const cli = await execFile(
+      process.execPath,
+      [
+        cliEntry,
+        'create',
+        '--agent',
+        'workflow',
+        '--cwd',
+        root,
+        '--text',
+        'cli prompt',
+        '--title',
+        'CLI 创建标题',
+      ],
+      { env: { ...process.env, PIER_PORT: port, PIER_STATE_DIR: stateDir } },
+    );
+    const cliReceipt = JSON.parse(cli.stdout) as { sessionId?: string };
+    assert.ok(cliReceipt.sessionId);
+    const cliDetail = await client.read(cliReceipt.sessionId);
+    assert.equal(cliDetail.session.title, 'CLI 创建标题');
+    assert.equal(cliDetail.session.customTitle, 'CLI 创建标题');
+  },
+);

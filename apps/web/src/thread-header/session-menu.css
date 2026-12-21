@@ -29,6 +29,19 @@
   font-size: 15px;
   line-height: 1.35;
 }
+.session-menu-heading > :first-child {
+  flex: 0 0 auto;
+}
+.session-menu-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .session-summary {
   color: var(--ink-secondary);
   margin: 4px 0 14px 32px;
@@ -116,6 +129,11 @@
 }
 .thread-sheet :is(.session-command, .session-info button, .thread-outline button, .session-info a) {
   min-height: 44px;
+}
+@media (max-width: 640px) {
+  .pier-rename-dialog .pier-btn {
+    min-height: 44px;
+  }
 }
 .thread-sheet .session-info a {
   display: inline-flex;

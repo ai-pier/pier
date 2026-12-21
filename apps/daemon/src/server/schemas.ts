@@ -251,6 +251,9 @@ export const batchSessionStatusSchema = {
     },
   },
 };
+// Transport bound only; the authoritative 160-char rule lives in
+// normalizeSessionTitleInput and is shared by rename and create.
+export const sessionTitleSchema = { type: 'string', maxLength: 2000 };
 export const patchSessionSchema = {
   oneOf: [
     {
@@ -258,7 +261,7 @@ export const patchSessionSchema = {
       additionalProperties: false,
       required: ['title'],
       properties: {
-        title: { anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }] },
+        title: { anyOf: [{ type: 'null' }, sessionTitleSchema] },
       },
     },
     {

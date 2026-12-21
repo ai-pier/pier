@@ -16,6 +16,7 @@ interface SessionMenuProps extends SessionInfoProps {
   status: ReactNode;
   onOutline(): void;
   onShare?(): void;
+  onRename?(): void;
   onDismiss?(): void;
   onNewChat?(): void;
   onCommands?(): void;
@@ -30,6 +31,7 @@ export function SessionMenu({
   status,
   onOutline,
   onShare,
+  onRename,
   onDismiss,
   onNewChat,
   onCommands,
@@ -61,7 +63,9 @@ export function SessionMenu({
     <div className="session-menu" data-testid="session-menu">
       <div className="session-menu-heading">
         <AgentLogo agent={session.agent} label={session.agentLabel} size="md" />
-        <strong>{title}</strong>
+        <strong className="session-menu-title" title={title}>
+          {title}
+        </strong>
       </div>
       <div className="session-summary">
         {disconnected ? (isEn ? 'Disconnected' : '连接已断开') : status}
@@ -96,6 +100,17 @@ export function SessionMenu({
             ? 'Copy failed. Select the session ID below.'
             : '复制失败，请选中下方会话 ID 手动复制。'}
         </p>
+      )}
+      {onRename && (
+        <button
+          type="button"
+          className="session-command"
+          data-testid="session-menu-rename"
+          onClick={() => run(onRename)}
+        >
+          <Icon name="pencil" />
+          {isEn ? 'Rename session' : '重命名会话'}
+        </button>
       )}
       {context && (
         <section className="session-context">

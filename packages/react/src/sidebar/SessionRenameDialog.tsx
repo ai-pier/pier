@@ -9,19 +9,21 @@ const normalizeDraft = (value: string) =>
     .replace(/\s+/g, ' ')
     .trim();
 
+export interface SessionRenameDialogProps {
+  session: Session;
+  locale: PierLocale;
+  theme?: PierTheme;
+  rename(id: string, title: string | null): Promise<void>;
+  close(): void;
+}
+
 export function SessionRenameDialog({
   session,
   locale,
   theme,
   rename,
   close,
-}: {
-  session: Session;
-  locale: PierLocale;
-  theme?: PierTheme;
-  rename(id: string, title: string | null): Promise<void>;
-  close(): void;
-}) {
+}: SessionRenameDialogProps) {
   const isEn = locale === 'en';
   const pick = (zh: string, en: string) => (isEn ? en : zh);
   const id = useId();

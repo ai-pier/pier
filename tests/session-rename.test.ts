@@ -16,12 +16,18 @@ import {
   type Session,
   type SessionList,
 } from '../packages/core/src/index.ts';
-import { PierService } from '../packages/core/src/service.ts';
+import { PierService, runtimeSourcePrefix } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { DeviceHub, remoteSession } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { EventStore } from '../apps/daemon/src/event-store.ts';
+import {
+  collaborativeCreationSchema,
+  createNativeSession,
+} from '../apps/daemon/src/create-session.ts';
+import { localSessionId } from '../apps/daemon/src/device-wire.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createMemoryHubEventBus,
@@ -506,5 +512,119 @@ test(
       title: 'Remote Native Title',
       customTitle: null,
     });
+  },
+);
+
+test(
+  'create title is forwarded through FederatedService to the node create RPC and persisted by the node funnel',
+  { timeout: 30_000 },
+  async (t) => {
+    const hubDir = await mkdtemp(join(tmpdir(), 'pier-create-title-hub-'));
+    const nodeDir = await mkdtemp(join(tmpdir(), 'pier-create-title-node-'));
+    t.after(() =>
+      Promise.all([
+        rm(hubDir, { recursive: true, force: true }),
+        rm(nodeDir, { recursive: true, force: true }),
+      ]),
+    );
+
+    // Node side: a real funnel backed by a create-capable adapter and persistent journal.
+    let nodeNativeId: string | undefined;
+    const nodeSessions = new Map<string, NativeSession>();
+    const nodeAdapter: Adapter = {
+      agent: 'codex',
+      async create(cwd, text) {
+        nodeNativeId = randomUUID();
+        const session: NativeSession = {
+          nativeId: nodeNativeId,
+          title: text.slice(0, 60),
+          cwd,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'idle' },
+        };
+        nodeSessions.set(nodeNativeId, session);
+        return { nativeId: nodeNativeId };
+      },
+      async list() {
+        return [...nodeSessions.values()];
+      },
+      async lookup(id) {
+        const found = nodeSessions.get(id);
+        if (!found) throw new PierError('session_not_found', '会话不存在。', 404);
+        return found;
+      },
+      async read(id) {
+        const found = nodeSessions.get(id);
+        if (!found) throw new PierError('session_not_found', '会话不存在。', 404);
+        return { session: found, access: { mode: 'reply' as const }, messages: [] };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const nodeSource = runtimeSourcePrefix('codex', nodeDir);
+    const nodeService = new PierService([{ adapter: nodeAdapter, source: nodeDir }], () => true);
+    const nodeJournal = new SendJournal(nodeDir);
+    const nodeEvents = new EventStore(nodeDir);
+    t.after(() => {
+      nodeEvents.close();
+      nodeJournal.close();
+    });
+
+    // Hub side: real store/hub, with the RPC transport replaced by the real node boundary.
+    const devices = new DevicesStore(hubDir, 'title-hub');
+    const hub = new DeviceHub(devices);
+    const hubJournal = new SendJournal(hubDir);
+    t.after(() => {
+      devices.close();
+      hubJournal.close();
+    });
+    const deviceId = randomUUID();
+    devices.enroll(deviceId, 'Title Node', randomBytes(32).toString('base64url'), 'alice');
+    hub.online = () => true;
+    hub.pierCreationSources = () => [{ agent: 'codex', source: nodeSource }];
+    const nodeCreateSchema = collaborativeCreationSchema.extend({ session: localSessionId });
+    hub.call = (async (id: string, method: string, params: unknown) => {
+      assert.equal(id, deviceId);
+      assert.equal(method, 'create');
+      const parsed = nodeCreateSchema.safeParse(params);
+      if (!parsed.success) assert.fail(JSON.stringify(parsed.error.issues));
+      const { session: expectedSession, ...creation } = parsed.data;
+      return createNativeSession(nodeService, nodeJournal, nodeEvents, creation, expectedSession);
+    }) as unknown as DeviceHub['call'];
+
+    const federated = new FederatedService(
+      [{ adapter: nodeAdapter, source: nodeDir }],
+      () => true,
+      hub,
+      hubJournal,
+    );
+
+    const requestId = randomUUID();
+    const receipt = await federated.createRemoteSession(deviceId, {
+      agent: 'codex',
+      cwd: nodeDir,
+      text: 'remote creation prompt',
+      requestId,
+      title: '远端转发短标题',
+    });
+    assert.ok(nodeNativeId);
+    const localId = `${nodeSource}.${nodeNativeId}`;
+    assert.equal(receipt.sessionId, remoteSession(deviceId, localId));
+    assert.equal(nodeJournal.allSessionTitles().get(localId), '远端转发短标题');
+
+    // Over-long titles are rejected at the node boundary with the shared validation code.
+    await assert.rejects(
+      () =>
+        federated.createRemoteSession(deviceId, {
+          agent: 'codex',
+          cwd: nodeDir,
+          text: 'too long remote',
+          requestId: randomUUID(),
+          title: 'z'.repeat(sessionTitleLimits.maxChars + 1),
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_request',
+    );
+    assert.equal(nodeSessions.size, 1, 'rejected remote create must not reach the node adapter');
   },
 );

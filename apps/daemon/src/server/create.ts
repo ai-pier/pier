@@ -19,7 +19,7 @@ import {
 import { resolveAndFormatMentions } from '../mentions.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
-import { replySettingsSchema, sessionMentionsSchema } from './schemas.ts';
+import { replySettingsSchema, sessionMentionsSchema, sessionTitleSchema } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
 export function registerCreateRoutes(
@@ -54,6 +54,7 @@ export function registerCreateRoutes(
       cwd: string;
       text: string;
       requestId: string;
+      title?: string;
       images?: ReplyImage[];
       settings?: ReplySettings;
       mentions?: SessionMention[];
@@ -81,6 +82,7 @@ export function registerCreateRoutes(
             cwd: { type: 'string', minLength: 1, maxLength: 4096 },
             text: { type: 'string', maxLength: 64000 },
             requestId: { type: 'string', format: 'uuid' },
+            title: sessionTitleSchema,
             images: replyImageSchema,
             settings: replySettingsSchema,
             mentions: sessionMentionsSchema,

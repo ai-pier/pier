@@ -141,6 +141,7 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--text <text>', '首条消息文本（省略时从标准输入读取）')
     .option('--stdin', '强制从标准输入读取首条消息')
     .option('--request-id <uuid>', '调用者生成的幂等操作标识')
+    .option('--title <title>', '可选短标题（最多 160 个字符；留空则使用运行时原始标题）')
     .action(
       async (options: {
         agent: string;
@@ -155,6 +156,7 @@ export function registerSessionsCommands(cli: CliContext) {
         text?: string;
         stdin?: boolean;
         requestId?: string;
+        title?: string;
       }) => {
         if (options.provider && !providerIdPattern.test(options.provider))
           throw new InvalidArgumentError('无效的通道 ID');
@@ -185,6 +187,7 @@ export function registerSessionsCommands(cli: CliContext) {
               cwd,
               text,
               requestId,
+              ...(options.title !== undefined && { title: options.title }),
               pierMcp: options.mcp ?? 'read-write',
               ...(settings && { settings }),
               ...(options.mention.length && { mentions: options.mention }),
@@ -195,6 +198,7 @@ export function registerSessionsCommands(cli: CliContext) {
         }
         output(
           await client().create(options.agent, cwd, text, requestId, {
+            ...(options.title !== undefined && { title: options.title }),
             ...(settings && { settings }),
             ...(options.mention.length && { mentions: options.mention }),
             ...(options.mcp && { pierMcp: options.mcp }),

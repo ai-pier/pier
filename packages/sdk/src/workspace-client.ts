@@ -32,6 +32,7 @@ import type {
   UpsertProviderInput,
 } from '@ai-pier/core';
 import { PierTransport, PierClientError } from './transport.ts';
+import type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 export type ConversationRead =
   | { changed: true; revision: string; conversation: Conversation }
   | { changed: false; revision: string };
@@ -551,21 +552,7 @@ export class WorkspaceClient extends PierTransport {
     );
   }
 
-  createWorkspaceSession(input: {
-    deviceId: string;
-    agent: Agent;
-    cwd: string;
-    text: string;
-    requestId: string;
-    pierMcp?: PierMcpAccess;
-    settings?: ReplySettings;
-    mentions?: readonly SessionMention[];
-    pluginData?: Record<string, unknown>;
-    callerSessionId?: string;
-    supervisorSessionId?: string;
-    sourceSessionId?: string;
-    lineageKind?: 'fork' | 'switch-runtime';
-  }) {
+  createWorkspaceSession(input: CreateWorkspaceSessionInput) {
     return this.workspaceTool<Receipt>('workspace_session_create', {
       ...input,
       pierMcp: input.pierMcp ?? 'read-write',
