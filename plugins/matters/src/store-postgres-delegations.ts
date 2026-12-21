@@ -1,3 +1,4 @@
+import { callbackAfterEdit, claimable, transition, type CallbackBatch } from './callback-state.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
@@ -217,6 +218,11 @@ export abstract class PostgresMattersDelegationsBase {
     }
     if (filter?.onlyOpen) {
       clauses.push(`status NOT IN ('completed','cancelled')`);
+    }
+    if (filter?.onlyCallbacks) {
+      clauses.push(
+        "status IN ('reviewing','waiting-approval') AND (pending_callback OR callback_json IS NOT NULL)",
+      );
     }
     if (filter?.onlyPendingCallbacks) {
       clauses.push('pending_callback = TRUE');
@@ -454,8 +460,9 @@ export abstract class PostgresMattersDelegationsBase {
       const now = new Date().toISOString();
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+      const edited = callbackAfterEdit(current, input);
       const pendingCallback =
-        isTerminal || status === 'paused-by-human' ? false : current.pendingCallback;
+        (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback;
 
       await tx.query(
         `UPDATE ${this.tables.delegations}
@@ -463,8 +470,8 @@ export abstract class PostgresMattersDelegationsBase {
                 auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
                 escalation_revision = $9,
                 escalation_claim_request_id = CASE WHEN $10 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $11, updated_at = $12, completed_at = $13
-          WHERE id = $14`,
+                pending_callback = $11, updated_at = $12, completed_at = $13, callback_revision = $14, callback_json = $15
+          WHERE id = $16`,
         [
           supervisor,
           goal,
@@ -479,6 +486,8 @@ export abstract class PostgresMattersDelegationsBase {
           pendingCallback,
           now,
           completedAt,
+          edited.revision,
+          edited.json,
           id,
         ],
       );
@@ -514,13 +523,13 @@ export abstract class PostgresMattersDelegationsBase {
     return this.db.transaction(async (tx) => {
       const supervisor = await tx.query(
         `UPDATE ${this.tables.delegations}
-            SET supervisor_session_id = $1, updated_at = $2
+            SET supervisor_session_id = $1, updated_at = $2, callback_revision = callback_revision + 1, callback_json = NULL
           WHERE supervisor_session_id = $3 AND status NOT IN ('completed', 'cancelled')`,
         [newSessionId, now, oldSessionId],
       );
       const child = await tx.query(
         `UPDATE ${this.tables.delegations}
-            SET child_session_id = $1, updated_at = $2
+            SET child_session_id = $1, updated_at = $2, callback_revision = callback_revision + 1, callback_json = NULL
           WHERE child_session_id = $3 AND status NOT IN ('completed', 'cancelled')`,
         [newSessionId, now, oldSessionId],
       );
@@ -532,62 +541,97 @@ export abstract class PostgresMattersDelegationsBase {
     });
   }
 
+  async claimCallbacks(batch: CallbackBatch): Promise<MatterDelegation[]> {
+    this.ensureOpen();
+    const result = await this.db.transaction(async (tx) => {
+      // Serialize even disjoint snapshots of the same supervisor. Do not hold
+      // a transaction during native I/O.
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        this.tables.delegations + ':' + batch.supervisor,
+      ]);
+      const { rows } = await tx.query<DelegationRow>(
+        `SELECT * FROM ${this.tables.delegations}
+        WHERE supervisor_session_id=$1 AND status IN ('reviewing','waiting-approval')
+        AND (pending_callback OR callback_json IS NOT NULL) ORDER BY id FOR UPDATE`,
+        [batch.supervisor],
+      );
+      const claims = claimable(batch, rows.map(mapDelegation));
+      if (!claims.length) return [];
+      const now = new Date().toISOString();
+      const updated = await tx.query<DelegationRow>(
+        `UPDATE ${this.tables.delegations} d SET
+          pending_callback=FALSE, callback_json=c.json,
+          last_summary=COALESCE(c.digest,d.last_summary), updated_at=$2
+          FROM jsonb_to_recordset($1::jsonb) AS c(id text, digest text, json text)
+          WHERE d.id=c.id RETURNING d.*`,
+        [JSON.stringify(claims), now],
+      );
+      await tx.query(
+        `UPDATE ${this.tables.sessions} s SET last_digest=c.digest, updated_at=$2
+          FROM jsonb_to_recordset($1::jsonb) AS c(child text, digest text)
+          WHERE s.session_id=c.child AND c.digest IS NOT NULL`,
+        [
+          JSON.stringify(
+            claims.map((c) => ({
+              child: c.child,
+              digest: c.digest?.slice(0, matterLimits.sessionDigestChars),
+            })),
+          ),
+          now,
+        ],
+      );
+      return updated.rows.map(mapDelegation);
+    });
+    if (result.length) this.touch();
+    return result;
+  }
+
   async transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,
   ): Promise<MatterDelegation | undefined> {
     this.ensureOpen();
     const updated = await this.db.transaction(async (tx) => {
-      const rowRes = await tx.query<DelegationRow>(
+      const { rows } = await tx.query<DelegationRow>(
         `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
         [id],
       );
-      const row = rowRes.rows[0];
-      if (!row) return undefined;
-      const current = mapDelegation(row);
-      const status = patch.status ?? current.status;
-      const autoRounds = patch.autoRounds ?? current.autoRounds;
-      const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
-      const lastSummary =
-        patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
-      let escalation = current.escalation;
-      if (patch.escalation === null) escalation = undefined;
-      else if (patch.escalation !== undefined) escalation = patch.escalation;
-      const escalationRevision = patch.bumpEscalationRevision
-        ? current.escalationRevision + 1
-        : current.escalationRevision;
-      if (patch.bumpEscalationRevision && escalation) {
-        escalation = { ...escalation, escalationRevision };
-      }
-      const clearClaim = Boolean(patch.bumpEscalationRevision) || status !== 'needs-human';
-      const pendingCallback =
-        patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
-      const now = new Date().toISOString();
-      const isTerminal = status === 'completed' || status === 'cancelled';
-      const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+      const v = rows[0] && transition(mapDelegation(rows[0]), patch);
+      if (!v) return;
       const res = await tx.query<DelegationRow>(
         `UPDATE ${this.tables.delegations}
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $8, updated_at = $9, completed_at = $10
-          WHERE id = $11
+                pending_callback = $8, updated_at = $9, completed_at = $10, callback_revision = $11, callback_json = $12
+          WHERE id = $13
          RETURNING *`,
         [
-          status,
-          autoRounds,
-          lastChildActivity,
-          lastSummary,
-          escalation ? JSON.stringify(escalation) : null,
-          escalationRevision,
-          clearClaim,
-          pendingCallback,
-          now,
-          completedAt,
+          v.status,
+          v.autoRounds,
+          v.activity,
+          v.summary,
+          v.escalation,
+          v.escalationRevision,
+          v.clearClaim,
+          v.pending,
+          v.now,
+          v.completedAt,
+          v.revision,
+          v.json,
           id,
         ],
       );
-      return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+      const result = mapDelegation(res.rows[0]);
+      if (patch.observation && result.status === 'completed') {
+        await tx.query(
+          `UPDATE ${this.tables.sessions} SET work_state='done',updated_at=$1
+          WHERE session_id=$2 AND role='member' AND work_state='active'
+          AND NOT EXISTS(SELECT 1 FROM ${this.tables.delegations} WHERE child_session_id=$2 AND status NOT IN ('completed','cancelled'))`,
+          [v.now, result.childSessionId],
+        );
+      }
+      return result;
     });
     if (updated) this.touch();
     return updated;
@@ -804,7 +848,7 @@ export abstract class PostgresMattersDelegationsBase {
         `UPDATE ${this.tables.delegations}
             SET status = 'active',
                 auto_rounds = 0,
-                pending_callback = FALSE,
+                pending_callback = FALSE, callback_revision = callback_revision + 1, callback_json = NULL,
                 last_summary = $1,
                 escalation_json = $2,
                 escalation_claim_request_id = NULL,
@@ -862,7 +906,7 @@ export abstract class PostgresMattersDelegationsBase {
         const openRes = await tx.query<{ id: string }>(
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
-                  pending_callback = FALSE,
+                  pending_callback = FALSE, callback_revision = callback_revision + 1, callback_json = NULL,
                   escalation_claim_request_id = NULL,
                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                   updated_at = $1,

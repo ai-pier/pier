@@ -1,3 +1,4 @@
+import { storedDelegation } from './callback-state.ts';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import {
@@ -380,7 +381,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     typeof row.pending_callback === 'boolean'
       ? row.pending_callback
       : Number(row.pending_callback) === 1;
-  return {
+  return storedDelegation(row, {
     id: row.id,
     matterId: row.matter_id,
     supervisorSessionId: row.supervisor_session_id,
@@ -401,7 +402,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.completed_at && { completedAt: row.completed_at }),
-  };
+  });
 }
 
 export function hasDelegationCycleFromEdges(

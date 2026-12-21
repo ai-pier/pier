@@ -220,6 +220,12 @@ export function registerDelegationRoutes(
       if (previous.status !== 'active' && delegation.status === 'active') {
         delegation = await engine.observeDelegationResumed(previous, delegation);
       }
+      if (
+        delegation.pendingCallback &&
+        delegation.supervisorSessionId !== previous.supervisorSessionId
+      ) {
+        engine.scheduleFlush(delegation.supervisorSessionId);
+      }
       const escalationRevisionChanged =
         delegation.status === 'needs-human' &&
         (delegation.escalation?.escalationRevision ?? 0) !==

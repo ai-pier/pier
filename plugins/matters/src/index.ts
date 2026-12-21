@@ -51,6 +51,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       cssFile: fileURLToPath(new URL('style.css', webRoot)),
     },
     async server(host) {
+      if (typeof host.readOperation !== 'function')
+        throw new Error('Matters requires host.readOperation');
       const unsubscribes: Array<() => void> = [];
       for (const tool of matterTools) host.registerAgentTool(tool);
       const coalesceMs = options.coalesceMs ?? host.options.coalesceMs;
@@ -320,6 +322,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           },
         },
       );
+      await engine.recoverCallbacks();
       return {
         async close() {
           pendingClaimSeqBeforeSend.clear();

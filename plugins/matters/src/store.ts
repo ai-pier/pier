@@ -1,3 +1,9 @@
+import { callbackAfterEdit, claimable, transition, type CallbackBatch } from './callback-state.ts';
+import type {
+  DelegationRow,
+  DelegationTransitionPatch,
+  MatterDelegationFilter,
+} from './store-types.ts';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -43,6 +49,7 @@ import {
 } from './model.ts';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
+  mapDelegation,
   buildEscalationClaimToken,
   isSameEscalationDecision,
   parseEscalationClaimToken,
@@ -120,27 +127,6 @@ interface MemoryRow {
   content: string;
   updated_by: string | null;
   updated_at: string;
-}
-
-interface DelegationRow {
-  id: string;
-  matter_id: string;
-  supervisor_session_id: string;
-  child_session_id: string;
-  goal: string;
-  acceptance_criteria: string | null;
-  status: string;
-  auto_rounds: number;
-  max_auto_rounds: number;
-  last_child_activity: string | null;
-  last_summary: string | null;
-  escalation_json: string | null;
-  escalation_revision: number;
-  escalation_claim_request_id: string | null;
-  pending_callback: number;
-  created_at: string;
-  updated_at: string;
-  completed_at: string | null;
 }
 
 function clampRounds(value: number | undefined, fallback: number): number {
@@ -279,62 +265,6 @@ function mapMemory(row: MemoryRow): MatterMemoryEntry {
     content: row.content,
     ...(row.updated_by && { updatedBy: row.updated_by }),
     updatedAt: row.updated_at,
-  };
-}
-
-function parseEscalation(raw: string | null): MatterEscalation | undefined {
-  if (!raw) return undefined;
-  try {
-    return JSON.parse(raw) as MatterEscalation;
-  } catch {
-    return undefined;
-  }
-}
-
-function mapDelegation(row: DelegationRow): MatterDelegation {
-  const rawEscalation = parseEscalation(row.escalation_json);
-  const escalationRevision = Number(row.escalation_revision ?? 0);
-  const escalation =
-    rawEscalation && rawEscalation.escalationRevision === undefined && escalationRevision > 0
-      ? { ...rawEscalation, escalationRevision }
-      : rawEscalation;
-  const status = (
-    delegationStatuses.includes(row.status as DelegationStatus) ? row.status : 'active'
-  ) as DelegationStatus;
-  let pendingEscalationClaim: MatterDelegation['pendingEscalationClaim'];
-  if (status === 'needs-human' && row.escalation_claim_request_id) {
-    const token = parseEscalationClaimToken(row.escalation_claim_request_id);
-    if (token && (token.optionIndex !== undefined || token.customText !== undefined)) {
-      pendingEscalationClaim = {
-        requestId: token.requestId,
-        escalationRevision,
-        target: token.target,
-        ...(token.optionIndex !== undefined && { optionIndex: token.optionIndex }),
-        ...(token.customText !== undefined && { customText: token.customText }),
-      };
-    }
-  }
-  return {
-    id: row.id,
-    matterId: row.matter_id,
-    supervisorSessionId: row.supervisor_session_id,
-    childSessionId: row.child_session_id,
-    goal: row.goal,
-    ...(row.acceptance_criteria && { acceptanceCriteria: row.acceptance_criteria }),
-    status,
-    autoRounds: row.auto_rounds,
-    maxAutoRounds: row.max_auto_rounds,
-    ...(row.last_child_activity && {
-      lastChildActivity: row.last_child_activity as MatterDelegation['lastChildActivity'],
-    }),
-    ...(row.last_summary && { lastSummary: row.last_summary }),
-    ...(escalation && { escalation }),
-    escalationRevision,
-    ...(pendingEscalationClaim && { pendingEscalationClaim }),
-    pendingCallback: row.pending_callback === 1,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    ...(row.completed_at && { completedAt: row.completed_at }),
   };
 }
 
@@ -559,6 +489,21 @@ export class MattersStore {
       `UPDATE matter_delegations SET escalation_revision = 1
         WHERE escalation_revision = 0 AND status = 'needs-human'`,
     );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const columns = this.db.prepare("PRAGMA table_info('matter_delegations')").all();
+      if (!columns.some((c) => c.name === 'callback_revision')) {
+        this.db
+          .exec(`ALTER TABLE matter_delegations ADD COLUMN callback_revision INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE matter_delegations ADD COLUMN callback_json TEXT;
+          CREATE INDEX matter_callbacks ON matter_delegations(supervisor_session_id)
+          WHERE status IN ('reviewing','waiting-approval') AND (pending_callback = 1 OR callback_json IS NOT NULL);`);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
     this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
   }
 
@@ -1091,7 +1036,7 @@ export class MattersStore {
             .prepare(
               `UPDATE matter_delegations
                SET status = 'cancelled',
-                   pending_callback = 0,
+                   pending_callback = 0, callback_revision = callback_revision + 1, callback_json = NULL,
                    escalation_claim_request_id = NULL,
                    last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                    updated_at = ?,
@@ -1160,14 +1105,7 @@ export class MattersStore {
     return removed;
   }
 
-  listDelegations(filter?: {
-    matterId?: string;
-    supervisorSessionId?: string;
-    childSessionId?: string;
-    statuses?: readonly DelegationStatus[];
-    onlyOpen?: boolean;
-    onlyPendingCallbacks?: boolean;
-  }): MatterDelegation[] {
+  listDelegations(filter?: MatterDelegationFilter): MatterDelegation[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filter?.matterId) {
@@ -1190,6 +1128,11 @@ export class MattersStore {
     }
     if (filter?.onlyOpen) {
       clauses.push("status NOT IN ('completed','cancelled')");
+    }
+    if (filter?.onlyCallbacks) {
+      clauses.push(
+        "status IN ('reviewing','waiting-approval') AND (pending_callback = 1 OR callback_json IS NOT NULL)",
+      );
     }
     if (filter?.onlyPendingCallbacks) {
       clauses.push('pending_callback = 1');
@@ -1440,15 +1383,18 @@ export class MattersStore {
       const now = new Date().toISOString();
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+      const edited = callbackAfterEdit(current, input);
       const pendingCallback =
-        isTerminal || status === 'paused-by-human' ? 0 : current.pendingCallback ? 1 : 0;
+        (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback
+          ? 1
+          : 0;
       this.db
         .prepare(
           `UPDATE matter_delegations
          SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?
+             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
          WHERE id = ?`,
         )
         .run(
@@ -1465,6 +1411,8 @@ export class MattersStore {
           pendingCallback,
           now,
           completedAt,
+          edited.revision,
+          edited.json,
           id,
         );
       if (status === 'completed' && current.status !== 'completed') {
@@ -1501,7 +1449,7 @@ export class MattersStore {
         this.db
           .prepare(
             `UPDATE matter_delegations
-               SET supervisor_session_id = ?, updated_at = ?
+               SET supervisor_session_id = ?, updated_at = ?, callback_revision = callback_revision + 1, callback_json = NULL
              WHERE supervisor_session_id = ? AND status NOT IN ('completed', 'cancelled')`,
           )
           .run(newSessionId, now, oldSessionId).changes,
@@ -1510,7 +1458,7 @@ export class MattersStore {
         this.db
           .prepare(
             `UPDATE matter_delegations
-               SET child_session_id = ?, updated_at = ?
+               SET child_session_id = ?, updated_at = ?, callback_revision = callback_revision + 1, callback_json = NULL
              WHERE child_session_id = ? AND status NOT IN ('completed', 'cancelled')`,
           )
           .run(newSessionId, now, oldSessionId).changes,
@@ -1524,65 +1472,86 @@ export class MattersStore {
     return { supervisorDelegations, childDelegations };
   }
 
-  /** Internal engine transition update (keeps pendingCallback & lastChildActivity exact). */
-  transitionDelegation(
-    id: string,
-    patch: {
-      status?: DelegationStatus;
-      autoRounds?: number;
-      lastChildActivity?: MatterDelegation['lastChildActivity'];
-      lastSummary?: string;
-      escalation?: MatterEscalation | null;
-      bumpEscalationRevision?: boolean;
-      pendingCallback?: boolean;
-    },
-  ): MatterDelegation | undefined {
-    const current = this.getDelegation(id);
-    if (!current) return undefined;
-    const status = patch.status ?? current.status;
-    const autoRounds = patch.autoRounds ?? current.autoRounds;
-    const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
-    const lastSummary =
-      patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
-    let escalation = current.escalation;
-    if (patch.escalation === null) escalation = undefined;
-    else if (patch.escalation !== undefined) escalation = patch.escalation;
-    const escalationRevision = patch.bumpEscalationRevision
-      ? current.escalationRevision + 1
-      : current.escalationRevision;
-    if (patch.bumpEscalationRevision && escalation) {
-      escalation = { ...escalation, escalationRevision };
+  claimCallbacks(batch: CallbackBatch): MatterDelegation[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.listDelegations({
+        supervisorSessionId: batch.supervisor,
+        onlyCallbacks: true,
+      });
+      const claims = claimable(batch, current);
+      const update = this.db.prepare(`UPDATE matter_delegations SET
+          pending_callback=0, callback_json=?,
+          last_summary=COALESCE(?,last_summary), updated_at=? WHERE id=? RETURNING *`);
+      const result = claims.map((c) => {
+        const row = update.get(
+          c.json,
+          c.digest ?? null,
+          new Date().toISOString(),
+          c.id,
+        ) as unknown as DelegationRow;
+        if (c.digest) this.recordSessionDigest(c.child, c.digest);
+        return mapDelegation(row);
+      });
+      this.db.exec('COMMIT');
+      if (result.length) this.touch();
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
-    const clearClaim = Boolean(patch.bumpEscalationRevision) || status !== 'needs-human';
-    const pendingCallback =
-      patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
-    const now = new Date().toISOString();
-    const isTerminal = status === 'completed' || status === 'cancelled';
-    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
-    this.db
-      .prepare(
-        `UPDATE matter_delegations
+  }
+
+  transitionDelegation(id: string, patch: DelegationTransitionPatch): MatterDelegation | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.getDelegation(id);
+      const v = current && transition(current, patch);
+      if (!v) {
+        this.db.exec('COMMIT');
+        return;
+      }
+      const row = this.db
+        .prepare(
+          `UPDATE matter_delegations
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        status,
-        autoRounds,
-        lastChildActivity,
-        lastSummary,
-        escalation ? JSON.stringify(escalation) : null,
-        escalationRevision,
-        clearClaim ? 1 : 0,
-        pendingCallback ? 1 : 0,
-        now,
-        completedAt,
-        id,
-      );
-    this.touch();
-    return this.getDelegation(id);
+             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+         WHERE id = ? RETURNING *`,
+        )
+        .get(
+          v.status,
+          v.autoRounds,
+          v.activity,
+          v.summary,
+          v.escalation,
+          v.escalationRevision,
+          Number(v.clearClaim),
+          Number(v.pending),
+          v.now,
+          v.completedAt,
+          v.revision,
+          v.json,
+          id,
+        ) as unknown as DelegationRow;
+      const result = mapDelegation(row);
+      if (patch.observation && result.status === 'completed') {
+        this.db
+          .prepare(
+            `UPDATE matter_sessions SET work_state='done',updated_at=?
+          WHERE session_id=? AND role='member' AND work_state='active'
+          AND NOT EXISTS(SELECT 1 FROM matter_delegations WHERE child_session_id=? AND status NOT IN ('completed','cancelled'))`,
+          )
+          .run(v.now, result.childSessionId, result.childSessionId);
+      }
+      this.db.exec('COMMIT');
+      this.touch();
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   claimEscalationResolution(
@@ -1825,7 +1794,7 @@ export class MattersStore {
           `UPDATE matter_delegations
            SET status = 'active',
                auto_rounds = 0,
-               pending_callback = 0,
+               pending_callback = 0, callback_revision = callback_revision + 1, callback_json = NULL,
                last_summary = ?,
                escalation_json = ?,
                escalation_claim_request_id = NULL,

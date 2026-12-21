@@ -224,6 +224,18 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV4 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 4`,
+    );
+    if (!appliedV4.rows.length) {
+      await tx.query(`ALTER TABLE ${tables.delegations}
+        ADD COLUMN callback_revision BIGINT NOT NULL DEFAULT 0,
+        ADD COLUMN callback_json TEXT`);
+      await tx.query(`CREATE INDEX idx_pier_matters_callbacks ON ${tables.delegations}(supervisor_session_id)
+        WHERE status IN ('reviewing','waiting-approval') AND (pending_callback OR callback_json IS NOT NULL)`);
+      await tx.query(`INSERT INTO ${tables.migrations} (plugin_id, version, name)
+        VALUES ('matters', 4, '004_matters_callback_delivery')`);
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

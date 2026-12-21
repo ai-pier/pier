@@ -1,0 +1,181 @@
+import { randomUUID } from 'node:crypto';
+import { PierError, type Receipt, type Session } from '@ai-pier/core';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import {
+  callback,
+  type CallbackCandidate,
+  type CallbackSignal,
+  type ReviewTerminal,
+} from './callback-state.ts';
+import { emitTransition } from './events.ts';
+import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
+import type { MattersStoreLike } from './store-types.ts';
+
+interface Options {
+  stopped(): boolean;
+  blocked(child: string): boolean;
+  schedule(supervisor: string, attempt: number): void;
+  retryLimit: number;
+}
+
+export class CallbackDelivery {
+  private readonly store: MattersStoreLike;
+  private readonly host: PierPluginServerHost;
+  private readonly options: Options;
+
+  constructor(store: MattersStoreLike, host: PierPluginServerHost, options: Options) {
+    this.store = store;
+    this.host = host;
+    this.options = options;
+  }
+
+  private async record(d: MatterDelegation, observation: CallbackSignal) {
+    if (this.options.stopped()) return;
+    const updated = await this.store.transitionDelegation(d.id, { expected: d, observation });
+    if (!updated) return;
+    if (updated.status === 'completed') {
+      await emitTransition(
+        this.host,
+        this.store,
+        'delegation.completed',
+        updated,
+        'supervisor_review_turn_idle',
+      );
+    } else if (updated.status === 'needs-human') {
+      await emitTransition(this.host, this.store, 'delegation.escalated', updated);
+    }
+    this.host.notifyWorkspaceChange();
+    return updated;
+  }
+
+  private async lookup(supervisor: string, requestId: string): Promise<CallbackSignal> {
+    try {
+      const op = await this.host.readOperation(requestId);
+      if (!op) return { kind: 'unconfirmed', code: 'operation_not_found' };
+      if (op.requestId !== requestId || op.sessionId !== supervisor)
+        return { kind: 'unconfirmed', code: 'operation_mismatch' };
+      if (op.state === 'completed' && op.receipt) return { kind: 'ack', receipt: op.receipt };
+      if (op.state === 'failed') return { kind: 'failure', code: op.error?.code ?? 'send_failed' };
+      return { kind: 'unconfirmed', code: op.state === 'completed' ? 'receipt_missing' : op.state };
+    } catch (error) {
+      const code = error instanceof PierError ? error.code : 'operation_lookup_failed';
+      this.host.log('warn', 'pier.matters.callback_lookup_failed', {
+        supervisorSessionId: supervisor,
+        requestId,
+        code,
+      });
+      return { kind: 'unconfirmed', code };
+    }
+  }
+
+  // Reconcile one native operation per batch. Absence is never proof of non-delivery.
+  async reconcile(delegations: MatterDelegation[]) {
+    const operations = new Map<string, CallbackSignal>();
+    for (const d of delegations) {
+      if (this.options.stopped()) return;
+      const state = callback(d).delivery;
+      if (!state || (state.phase !== 'sending' && state.phase !== 'unconfirmed')) continue;
+      const key = d.supervisorSessionId + ':' + state.requestId;
+      const signal =
+        operations.get(key) ?? (await this.lookup(d.supervisorSessionId, state.requestId));
+      operations.set(key, signal);
+      await this.record(d, signal);
+    }
+  }
+
+  async terminal(supervisor: string, event: ReviewTerminal) {
+    if (!event.requestId && !event.turnId) return;
+    const list = await this.store.listDelegations({
+      supervisorSessionId: supervisor,
+      onlyCallbacks: true,
+    });
+    const pending: MatterDelegation[] = [];
+    for (const d of list) {
+      const delivery = callback(d).delivery;
+      if (!delivery || d.status !== 'reviewing' || this.options.blocked(d.childSessionId)) continue;
+      await this.record(d, { kind: 'terminal', event });
+      if (delivery.phase === 'unconfirmed' || delivery.phase === 'sending') pending.push(d);
+    }
+    await this.reconcile(pending);
+  }
+
+  async send(
+    supervisor: string,
+    candidates: CallbackCandidate[],
+    sessions: Map<string, Session>,
+    titles: Map<string, string>,
+  ) {
+    const busy = candidates.find((c) => callback(c.delegation).delivery?.phase === 'busy');
+    const deferred = busy && callback(busy.delegation).delivery;
+    const requestId = deferred?.requestId ?? randomUUID();
+    // A lock denial may only defer its own batch. Never attach newly pending
+    // work to that operation or reuse an ID after an ambiguous outcome.
+    const selected = candidates.filter(
+      (c) => callback(c.delegation).delivery?.requestId === deferred?.requestId,
+    );
+    const claimed = await this.store.claimCallbacks({
+      supervisor,
+      requestId,
+      candidates: selected,
+    });
+    if (!claimed.length || this.options.stopped()) return false;
+    const digests = new Map(selected.map((c) => [c.delegation.id, c.digest]));
+    const text = formatMatterCallbackEnvelope(
+      claimed.map((d) => ({
+        delegationId: d.id,
+        childSessionId: d.childSessionId,
+        childTitle: sessions.get(d.childSessionId)?.title || d.childSessionId,
+        matterId: d.matterId,
+        matterTitle: titles.get(d.matterId)!,
+        goal: d.goal,
+        status: d.status,
+        autoRounds: d.autoRounds,
+        maxAutoRounds: d.maxAutoRounds,
+        digest: digests.get(d.id) ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
+        escalationReason: d.escalation?.reason,
+        escalationOptions: d.escalation?.options,
+      })),
+    );
+    let receipt: Receipt;
+    try {
+      receipt = await this.host.sendSystemMessage(supervisor, text, requestId);
+    } catch (error) {
+      const code = error instanceof PierError ? error.code : 'send_failed';
+      let attempt = 0;
+      for (const d of claimed) {
+        const updated = await this.record(d, {
+          kind: 'failure',
+          code,
+          busyLimit: this.options.retryLimit,
+        });
+        if (updated?.pendingCallback) attempt = callback(updated).delivery!.attempt;
+      }
+      if (attempt) {
+        this.host.log('warn', 'pier.matters.supervisor_wake_deferred', {
+          supervisorSessionId: supervisor,
+          requestId,
+          code,
+          attempt,
+          delegationCount: claimed.length,
+        });
+        this.options.schedule(supervisor, attempt);
+      } else {
+        this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
+          supervisorSessionId: supervisor,
+          requestId,
+          code,
+        });
+      }
+      return false;
+    }
+    // A storage failure after acknowledgement must leave the original claim
+    // reconcilable, never enter the native send error path.
+    for (const d of claimed) await this.record(d, { kind: 'ack', receipt });
+    this.host.log('info', 'pier.matters.supervisor_woken', {
+      supervisorSessionId: supervisor,
+      requestId,
+      delegationCount: claimed.length,
+    });
+    return true;
+  }
+}
