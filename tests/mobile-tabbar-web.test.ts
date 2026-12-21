@@ -236,6 +236,29 @@ test('WP2 FAB is a 56px thumb-zone action and the bar hides on compose/detail', 
       false,
       'duplicate top sidebar new-chat button is hidden on mobile list',
     );
+    // Under coarse touch pointer (real phone), search input and filter button stay equal height and square.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'pointer', value: 'coarse' },
+        { name: 'hover', value: 'none' },
+      ],
+    });
+    const searchBox = await page.locator('.pier-session-sidebar .search input').boundingBox();
+    const filterBox = await page.getByTestId('sidebar-filter-toggle').boundingBox();
+    assert.ok(searchBox && filterBox, 'search input and filter button boxes exist');
+    assert.ok(
+      Math.abs(searchBox!.height - filterBox!.height) <= 1,
+      `touch search input (${searchBox!.height}) and filter button (${filterBox!.height}) must match height`,
+    );
+    assert.ok(
+      Math.abs(filterBox!.width - filterBox!.height) <= 1,
+      `touch filter button must stay square (${filterBox!.width}x${filterBox!.height})`,
+    );
+    assert.ok(
+      filterBox!.height >= 44,
+      `touch filter button preserves 44px target (${filterBox!.height})`,
+    );
     const fabBox = await fab.boundingBox();
     assert.ok(fabBox, 'FAB box');
     assert.equal(Math.round(fabBox!.height), 56, 'FAB height is 56px');
