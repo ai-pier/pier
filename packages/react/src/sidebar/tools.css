@@ -254,16 +254,18 @@
   }
 
   .triage-tabs {
+    width: 100%;
     min-width: 0;
     max-width: 100%;
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
   }
 
   .triage-tab {
+    flex: 1 1 0;
     min-width: 0;
-    height: 24px;
+    height: 26px;
     padding: 0 5px;
     border: 0;
     border-radius: var(--radius-xs);
@@ -273,6 +275,7 @@
     font-weight: 500;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 4px;
     white-space: nowrap;
   }

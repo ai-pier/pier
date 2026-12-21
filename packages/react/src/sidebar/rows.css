@@ -391,6 +391,10 @@
     font-size: 12.5px;
   }
 
+  .empty:has(+ .triage-restored-foot) {
+    margin-bottom: 4px;
+  }
+
   .more {
     width: 100%;
     padding: 7px 10px;

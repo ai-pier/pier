@@ -39,7 +39,7 @@ export async function openMobileCompose(page: Page): Promise<void> {
     return;
   }
   await openMobileSessionList(page);
-  await page.getByTestId('sidebar-new-chat').click();
+  await page.getByTestId('mobile-new-chat-fab').click();
   await waitForMobileLayer(page, 'compose');
   await page.getByTestId('home-composer').waitFor();
 }

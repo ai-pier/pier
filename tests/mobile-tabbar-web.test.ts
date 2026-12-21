@@ -231,6 +231,11 @@ test('WP2 FAB is a 56px thumb-zone action and the bar hides on compose/detail', 
     await openMatrixPage(page, 1);
     const fab = page.getByTestId('mobile-new-chat-fab');
     await fab.waitFor();
+    assert.equal(
+      await page.getByTestId('sidebar-new-chat').isVisible(),
+      false,
+      'duplicate top sidebar new-chat button is hidden on mobile list',
+    );
     const fabBox = await fab.boundingBox();
     assert.ok(fabBox, 'FAB box');
     assert.equal(Math.round(fabBox!.height), 56, 'FAB height is 56px');
