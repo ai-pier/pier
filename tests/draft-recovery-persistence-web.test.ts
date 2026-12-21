@@ -1830,3 +1830,47 @@ test(
     await page.close();
   },
 );
+
+test('R4 P2 regressions: clearing ephemeral draft notifies subscribers and ephemeral images are isolated per unverified scope', async () => {
+  const { createDraftStore, setDraftAccountScope, hasUnsavedEphemeralDrafts } =
+    await import('../apps/web/src/draft-persistence.ts');
+  const { storeImages, clearEphemeralImages, hasEphemeralImages } =
+    await import('../apps/web/src/draft-images.ts');
+
+  try {
+    setDraftAccountScope('unverified:scope-a');
+    let notifications = 0;
+    const store = createDraftStore();
+    const unsub = store.subscribeEphemeralChange(() => {
+      notifications++;
+    });
+
+    store.saveDraft('sess-ephem', { text: '临时内容' });
+    const afterSave = notifications;
+    assert.ok(afterSave >= 1);
+    store.saveDraft('sess-ephem', { text: '' });
+    assert.ok(
+      notifications > afterSave,
+      'clearing ephemeral draft via saveDraft must notify subscribers even when primary === memory',
+    );
+
+    store.writeScopedRaw('raw-ephem', JSON.stringify({ text: 'raw', updatedAt: Date.now() }));
+    const afterRaw = notifications;
+    store.removeScopedRaw('raw-ephem');
+    assert.ok(
+      notifications > afterRaw,
+      'removeScopedRaw on ephemeral scope must notify subscribers',
+    );
+    unsub();
+
+    // Ephemeral images stored under unverified:scope-a must not leak into unverified:scope-b
+    await storeImages([new File([ONE_PIXEL_PNG], 'a.png', { type: 'image/png' })]);
+    assert.equal(hasEphemeralImages('unverified:scope-a'), true);
+    assert.equal(hasEphemeralImages('unverified:scope-b'), false);
+    assert.equal(hasUnsavedEphemeralDrafts('unverified:scope-a'), true);
+    assert.equal(hasUnsavedEphemeralDrafts('unverified:scope-b'), false);
+  } finally {
+    clearEphemeralImages();
+    setDraftAccountScope('');
+  }
+});

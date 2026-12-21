@@ -273,10 +273,15 @@ test('406 for unacceptable Accept-Encoding rejects in onRequest before POST /api
     'content-type': 'application/json',
   };
 
-  for (const rejectHeader of ['*;q=0', 'br;q=0, gzip;q=0, identity;q=0']) {
+  const rejectCases: Array<Record<string, string>> = [
+    { 'accept-encoding': '*;q=0' },
+    { 'accept-encoding': 'br;q=0, gzip;q=0, identity;q=0' },
+    { 'accept-encoding': '*;q=0', upgrade: 'h2c', connection: 'close' },
+  ];
+  for (const extraHeaders of rejectCases) {
     const res = await rawRequest(baseUrl, '/api/sessions', {
       method: 'POST',
-      headers: { ...auth, 'accept-encoding': rejectHeader },
+      headers: { ...auth, ...extraHeaders },
       body: JSON.stringify({
         agent: 'codex',
         cwd: dir,
@@ -284,7 +289,11 @@ test('406 for unacceptable Accept-Encoding rejects in onRequest before POST /api
         requestId: '33333333-3333-4333-8333-333333333333',
       }),
     });
-    assert.equal(res.status, 406, `POST /api/sessions must reject with 406 for ${rejectHeader}`);
+    assert.equal(
+      res.status,
+      406,
+      `POST /api/sessions must reject with 406 for ${JSON.stringify(extraHeaders)}`,
+    );
     assert.equal(
       getCreateCalls(),
       0,

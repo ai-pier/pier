@@ -423,11 +423,12 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     const store = primary();
     const legacyStore = legacy();
     if (!hasDraftContent(draft)) {
-      volatileMemory.delete(key);
+      const hadMem = memory.has(key);
+      const hadVolatile = volatileMemory.delete(key);
       safeRemoveItem(store, key);
       safeRemoveItem(legacyStore, key);
       const deletedMem = memory.delete(key);
-      if (deletedMem && isEphemeralScope()) notifyEphemeralChange();
+      if ((hadMem || hadVolatile || deletedMem) && isEphemeralScope()) notifyEphemeralChange();
       return;
     }
     writeSerialized(key, JSON.stringify({ ...draft, updatedAt: now() } satisfies Draft));
@@ -515,11 +516,12 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
 
   function removeScopedRaw(logicalId: string): void {
     const key = storageKey(logicalId);
-    volatileMemory.delete(key);
+    const hadMem = memory.has(key);
+    const hadVolatile = volatileMemory.delete(key);
     safeRemoveItem(primary(), key);
     safeRemoveItem(legacy(), key);
     const deletedMem = memory.delete(key);
-    if (deletedMem && isEphemeralScope()) notifyEphemeralChange();
+    if ((hadMem || hadVolatile || deletedMem) && isEphemeralScope()) notifyEphemeralChange();
   }
 
   function hasInMemoryDrafts(targetAccountScope?: string): boolean {
@@ -532,7 +534,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     for (const key of volatileMemory.keys()) {
       if (key.startsWith(prefix)) return true;
     }
-    return isEphemeralDraftAccountScope(scope) && hasEphemeralImages();
+    return isEphemeralDraftAccountScope(scope) && hasEphemeralImages(scope);
   }
 
   function subscribeEphemeralChange(listener: () => void): () => void {

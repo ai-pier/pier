@@ -179,7 +179,11 @@ async function compressBuffer(raw: Buffer, encoding: SupportedEncoding): Promise
  */
 export function registerResponseCompression(app: FastifyInstance): void {
   app.addHook('onRequest', async (req, reply) => {
-    if (req.method === 'OPTIONS' || req.headers.upgrade) return;
+    const isWebSocketUpgrade =
+      req.method === 'GET' &&
+      /\bwebsocket\b/i.test(String(req.headers.upgrade ?? '')) &&
+      /\bupgrade\b/i.test(String(req.headers.connection ?? ''));
+    if (req.method === 'OPTIONS' || isWebSocketUpgrade) return;
     if (req.headers['accept-encoding'] === undefined) return;
     const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
     if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
