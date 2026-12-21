@@ -64,6 +64,7 @@ export interface ComposerProps {
   id: string;
   sendMode?: TurnDelivery['mode'];
   editorMarkdown?: boolean;
+  deferRichEditor?: boolean;
   detail: Detail;
   sessions?: readonly Session[];
   client: PierClient;

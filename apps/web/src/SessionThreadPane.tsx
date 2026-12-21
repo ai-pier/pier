@@ -20,6 +20,7 @@ import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
 import { Composer } from './Composer.tsx';
+import { preloadMarkdownEditor } from './MarkdownEditor.tsx';
 import type { CreatedSessionHandoff } from './NewSession.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
@@ -41,6 +42,7 @@ export function SessionThreadPane({
   api,
   sendMode,
   editorMarkdown,
+  deferRichEditor = false,
   theme,
   lifecycle,
   toolBodyLoader,
@@ -72,6 +74,7 @@ export function SessionThreadPane({
   api: PierClient;
   sendMode: TurnDelivery['mode'];
   editorMarkdown: boolean;
+  deferRichEditor?: boolean;
   theme: ThemeMode;
   lifecycle: WorkspaceLifecycle;
   toolBodyLoader: PierToolBodyLoader;
@@ -111,6 +114,9 @@ export function SessionThreadPane({
   const cache = useQueryClient();
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
   const jumpTo = (messageId: string) => setJump({ sessionId: selected, messageId });
+  useEffect(() => {
+    if (editorMarkdown && !deferRichEditor) void preloadMarkdownEditor();
+  }, [editorMarkdown, deferRichEditor]);
 
   const detail = useQuery({
     ...lifecycle.detailOptions(selected, {
@@ -345,6 +351,7 @@ export function SessionThreadPane({
                 id={selected}
                 sendMode={sendMode}
                 editorMarkdown={editorMarkdown}
+                deferRichEditor={deferRichEditor}
                 detail={transcript}
                 sessions={catalogSessions}
                 photosInThread={submissionView.photosInThread}

@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { agentName, type RuntimeSource } from '@ai-pier/core';
 import type { PierClient, PierWorkspace } from '@ai-pier/sdk';
 import { AgentLogo, BrandMark } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
-import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { parseSafeHubOrigin, problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode } from './orchestration.ts';
+
+const ProvidersDialog = lazy(() =>
+  import('./ProvidersDialog.tsx').then((mod) => ({ default: mod.ProvidersDialog })),
+);
 
 export { parseSafeHubOrigin };
 
@@ -461,7 +464,11 @@ export function NodeRedirectView({
         )}
       </main>
 
-      {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
+      {showProviders && (
+        <Suspense fallback={null}>
+          <ProvidersDialog client={api} close={() => setShowProviders(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

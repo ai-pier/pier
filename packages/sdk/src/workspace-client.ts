@@ -260,8 +260,9 @@ export class WorkspaceClient extends PierTransport {
       !!previous,
     );
     const etag = response.headers.get('etag');
+    const normalizeEtag = (value: string | null | undefined) => value?.replace(/^W\//, '');
     if (response.status === 304) {
-      if (!previous || etag !== previous.etag)
+      if (!previous || normalizeEtag(etag) !== normalizeEtag(previous.etag))
         throw new PierClientError('invalid_revision', '会话目录版本与缓存不一致。', 502);
       if (withHidden) {
         this.catalogWithHiddenReceived = Math.max(this.catalogWithHiddenReceived, request);

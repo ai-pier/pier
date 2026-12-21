@@ -56,6 +56,7 @@ import { createSessionHooks } from './server/session-hooks.ts';
 import { createPluginHost } from './server/plugin-host.ts';
 import { createPluginBindings } from './server/plugin-bindings.ts';
 import { registerPublicRoutes } from './server/public.ts';
+import { registerResponseCompression } from './server/compression.ts';
 import { registerAuthentication } from './server/authentication.ts';
 import { registerAttentionRoutes } from './server/attention.ts';
 import { registerProviderRoutes } from './server/providers.ts';
@@ -509,6 +510,7 @@ export function buildServer(dependencies: ServerDependencies) {
   const hooks = { ...streams, ...createSessionHooks(streams) };
   const host = { ...hooks, ...createPluginHost(hooks) };
   const context = { ...host, ...createPluginBindings(host) };
+  registerResponseCompression(context.app);
   registerPublicRoutes(context);
 
   const { webRoot, app, onPluginsReady } = context;

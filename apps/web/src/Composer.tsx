@@ -27,6 +27,7 @@ export function Composer(props: ComposerProps) {
   const {
     id,
     editorMarkdown = true,
+    deferRichEditor = false,
     detail,
     client,
     stale,
@@ -360,6 +361,7 @@ export function Composer(props: ComposerProps) {
               <MarkdownEditor
                 ref={editorRef}
                 markdown={editorMarkdown}
+                deferLoad={deferRichEditor}
                 variant="composer"
                 resetKey={id}
                 id="reply"

@@ -552,7 +552,7 @@ export function createAgentToolExecutor(
         call.tool === 'sessions_find' ||
         call.tool === 'workspace_devices'
       ) {
-        const rev = /^"([a-f0-9]{64})"$/.exec(String(res.headers.etag))?.[1];
+        const rev = /^(?:W\/)?"([a-f0-9]{64})"$/.exec(String(res.headers.etag))?.[1];
         if (!rev) throw new PierError('invalid_revision', '读取回执缺少版本标识。', 502);
         if (res.statusCode === 304) return { changed: false, revision: rev };
         return {

@@ -115,6 +115,11 @@
   min-width: 0;
 }
 
+.md-editor-shell textarea.md-editor-fallback {
+  display: block;
+  width: 100%;
+}
+
 .md-editor-host {
   width: 100%;
   min-width: 0;
