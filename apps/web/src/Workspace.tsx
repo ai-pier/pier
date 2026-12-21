@@ -11,6 +11,7 @@ import { AccessGate } from './AccessGate.tsx';
 import { SettingsPage } from './SettingsPage.tsx';
 import { PluginManager, type ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
+import { useWorkspacePalette } from './CommandPalette.tsx';
 import { NewSession } from './NewSession.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
@@ -91,6 +92,7 @@ export function Workspace({
     Boolean(demo),
   );
   const [shareTarget, setShareTarget] = useState<Session | null>(null);
+  const palette = useWorkspacePalette();
   const {
     sidePaneEntries,
     activeSideTabId,
@@ -129,6 +131,7 @@ export function Workspace({
     openInConsole,
     onSessionCreated,
   } = useWorkspaceNavigation({ demo, sessions, lifecycle, closeSidePane, closeSideTab });
+  const newChat = () => openNewSessionHome(sessionCreationContext());
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
@@ -228,6 +231,7 @@ export function Workspace({
           onRefresh={refresh}
           demo={demo}
           onShare={demo ? undefined : setShareTarget}
+          onCommands={palette.open}
           onManageProviders={() => setShowProviders(true)}
           onPreviewSession={openSessionSideTab}
           onOpenFile={openArtifactTab}
@@ -275,6 +279,7 @@ export function Workspace({
         <div className="app-frame" data-mobile-layer={mobileLayer}>
           {!isMobileViewport && view !== 'settings' && (
             <CommandBar
+              palette={palette}
               view={view}
               onChangeView={navigateView}
               sessions={sessions}
@@ -347,7 +352,7 @@ export function Workspace({
                   notice={sidebarNotice}
                   onRefresh={refresh}
                   refreshing={refreshCatalog.isPending}
-                  onNewSession={() => openNewSessionHome(sessionCreationContext())}
+                  onNewSession={newChat}
                   providerLabels={providerLabels}
                   dismissals={dismissals}
                   attentionError={attentionError}
@@ -380,6 +385,8 @@ export function Workspace({
                       onRefresh={refresh}
                       demo={demo}
                       onShare={demo ? undefined : setShareTarget}
+                      onCommands={palette.open}
+                      onNewChat={newChat}
                       onManageProviders={() => setShowProviders(true)}
                       onPreviewSession={openSessionSideTab}
                       onOpenFile={openArtifactTab}
@@ -444,6 +451,7 @@ export function Workspace({
           </div>
 
           <MobileChrome
+            palette={palette}
             view={view}
             sessions={sessions}
             dismissals={dismissals}
@@ -454,7 +462,7 @@ export function Workspace({
             onConsoleAttention={attentionTriage.jumpToAttention}
             onConsoleHome={openMobileConsole}
             onMoreTap={openMobileMore}
-            onNewChat={() => openNewSessionHome(sessionCreationContext())}
+            onNewChat={newChat}
             onOpenSession={openInConsole}
             onOpenOverlay={openMobileOverlay}
           />

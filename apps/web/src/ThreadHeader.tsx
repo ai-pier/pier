@@ -22,6 +22,8 @@ type HeaderProps = OutlineProps &
     onJumpToPending(): void;
     showDevice: boolean;
     onShare?(session: Session): void;
+    onCommands?(): void;
+    onNewChat?(): void;
     sidePaneTriggers?: ReactNode;
     onOpenSidebar?(): void;
     connectionDegraded: boolean;
@@ -41,6 +43,8 @@ export function ThreadHeader({
   onJumpToPending,
   showDevice,
   onShare,
+  onCommands,
+  onNewChat,
   onManageProviders,
   sidePaneTriggers,
   onOpenSidebar,
@@ -91,15 +95,6 @@ export function ThreadHeader({
   const failure = !!session && !attentionDismissed && isDismissibleAttention(session);
   const alert = pending || failure || connectionDegraded;
   const inline = useInlinePlugins(header, density, alert, !!session);
-
-  // Only the workspace owns these actions. Resolve the mounted controls when the menu opens.
-  const workspace = menuOpen ? surface.anchor.closest('.app-frame') : null;
-  const commands = workspace?.querySelector<HTMLButtonElement>(
-    '[data-testid="command-palette-trigger"]',
-  );
-  const newChat =
-    onOpenSidebar &&
-    workspace?.querySelector<HTMLButtonElement>('[data-testid="sidebar-new-chat"]');
 
   return (
     <>
@@ -187,8 +182,8 @@ export function ThreadHeader({
                 onDismiss={
                   failure && onDismissAttention ? () => onDismissAttention(session) : undefined
                 }
-                onNewChat={newChat ? () => newChat.click() : undefined}
-                onCommands={commands ? () => commands.click() : undefined}
+                onNewChat={onNewChat}
+                onCommands={onCommands}
                 onClose={close}
               />
             ))}

@@ -12,7 +12,9 @@ import {
   mobileLayer,
   openMobileCompose,
   openMobileSessionList,
+  openSessionMenu,
   waitForMobileLayer,
+  waitForOverlayHistorySettled,
 } from './helpers/mobile-nav.ts';
 
 interface Manifest {
@@ -219,6 +221,15 @@ async function historyFacts(page: Page) {
   }));
 }
 
+async function openShare(page: Page, expectedLength: number) {
+  await openSessionMenu(page);
+  assert.equal((await historyFacts(page)).length, expectedLength);
+  const menu = page.getByTestId('session-menu');
+  await menu.getByRole('button', { name: '分享会话' }).click();
+  await menu.waitFor({ state: 'detached' });
+  await page.locator('.share-panel').waitFor();
+}
+
 test('390px system back walks the URL-derived navigation stack and 1440 history is unchanged', async (t) => {
   const { browser, thread, id } = await fixture(t);
   await t.test('390 deep link, overlays, compose and reload', async () => {
@@ -255,10 +266,10 @@ test('390px system back walks the URL-derived navigation stack and 1440 history 
     assert.equal(await mobileLayer(page), 'detail');
     assert.equal((await historyFacts(page)).length, deep.length);
 
-    // Overlay: back closes only the dialog and stays on the detail layer.
-    await page.getByRole('button', { name: '分享会话' }).click();
+    // The share dialog replaces the menu's step. Back closes only the dialog.
+    await openShare(page, deep.length + 1);
     const share = page.locator('.share-panel');
-    await share.waitFor();
+    await page.waitForFunction(() => history.state?.pierOverlay === 'share');
     assert.equal((await historyFacts(page)).length, deep.length + 1);
     await page.goBack();
     await share.waitFor({ state: 'detached' });
@@ -266,11 +277,11 @@ test('390px system back walks the URL-derived navigation stack and 1440 history 
     assert.equal((await historyFacts(page)).session, id);
 
     // Closing in code pops its history step: the next back goes to the list, not a stale step.
-    await page.getByRole('button', { name: '分享会话' }).click();
-    await share.waitFor();
+    await openShare(page, deep.length + 1);
+    await page.waitForFunction(() => history.state?.pierOverlay === 'share');
     await page.keyboard.press('Escape');
     await share.waitFor({ state: 'detached' });
-    await page.waitForFunction(() => !(history.state && 'pierOverlayKey' in history.state));
+    await waitForOverlayHistorySettled(page);
     assert.equal(await mobileLayer(page), 'detail');
     await page.goBack();
     await waitForMobileLayer(page, 'list');
@@ -310,8 +321,7 @@ test('390px system back walks the URL-derived navigation stack and 1440 history 
     assert.equal(await page.locator('.app-frame').getAttribute('data-mobile-layer'), null);
     // about:blank + the deep link: desktop never synthesizes a list root.
     assert.equal((await historyFacts(page)).length, 2);
-    await page.getByRole('button', { name: '分享会话' }).click();
-    await page.locator('.share-panel').waitFor();
+    await openShare(page, 2);
     assert.equal((await historyFacts(page)).length, 2);
     await page.keyboard.press('Escape');
     await page.locator('.share-panel').waitFor({ state: 'detached' });
