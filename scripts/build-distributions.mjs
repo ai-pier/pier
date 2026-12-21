@@ -346,7 +346,7 @@ const [pluginTypes, pluginUiTypes] = generateDtsBundle(
       filePath: pluginEntry,
       libraries: {
         inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['node:sqlite'],
+        importedLibraries: ['node:sqlite', 'zod', 'node:events'],
         allowedTypesLibraries: [],
       },
       output: { exportReferencedTypes: false },
@@ -387,6 +387,7 @@ await writeFile(
       },
       peerDependencies: { react: '^19.0.0' },
       peerDependenciesMeta: { react: { optional: true } },
+      dependencies: { zod: pluginManifest.dependencies.zod },
       engines: { node: '>=24.12' },
     },
     null,
@@ -619,7 +620,7 @@ const [usageTypes, usageUiTypes, usageVueTypes] = generateDtsBundle(
       filePath: usageEntry,
       libraries: {
         inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['node:sqlite'],
+        importedLibraries: ['node:sqlite', 'zod'],
         allowedTypesLibraries: [],
       },
       output: { exportReferencedTypes: false },
@@ -670,6 +671,7 @@ await writeFile(
       },
       peerDependencies: usageManifest.peerDependencies,
       peerDependenciesMeta: usageManifest.peerDependenciesMeta,
+      dependencies: { zod: usageManifest.dependencies.zod },
       engines: { node: '>=24.12' },
     },
     null,

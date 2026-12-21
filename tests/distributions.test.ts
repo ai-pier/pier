@@ -31,7 +31,7 @@ test(
   'installed CLI and an independent typed SDK consumer share the device registration flow',
   {
     skip: process.env.PIER_TEST_DISTRIBUTION !== '1',
-    timeout: 120_000,
+    timeout: 300_000,
   },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'pier-consumer-'));
@@ -47,8 +47,8 @@ test(
       }
       await rm(directory, { recursive: true, force: true });
     });
-    function command(program: string, args: string[], env = process.env) {
-      const child = spawn(program, args, { cwd: directory, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    function command(program: string, args: string[], env = process.env, cwd = directory) {
+      const child = spawn(program, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
       const closed = once(child, 'close') as Promise<[number | null, string | null]>;
       children.push({ child, closed });
       let stdout = '',
@@ -61,8 +61,14 @@ test(
       });
       return { child, closed, stdout: () => stdout, stderr: () => stderr };
     }
-    async function exec(program: string, args: string[], env = process.env, stdin = '') {
-      const process = command(program, args, env);
+    async function exec(
+      program: string,
+      args: string[],
+      env = process.env,
+      stdin = '',
+      cwd = directory,
+    ) {
+      const process = command(program, args, env, cwd);
       process.child.stdin.end(stdin);
       const code = (await process.closed)[0];
       const diagnostics = args[0]?.endsWith('/typescript/bin/tsc')
@@ -509,6 +515,78 @@ test(
       join(root, 'node_modules/@types'),
       'consumer.mts',
     ]);
+
+    const standalonePlugins = [
+      {
+        id: 'usage',
+        packageName: '@ai-pier/plugin-usage',
+        artifact: `ai-pier-plugin-usage-${version}.tgz`,
+        manifest: 'plugins/usage/package.json',
+        source:
+          "import type * as Plugin from '@ai-pier/plugin-usage';\nexport type PluginModule = typeof Plugin;\n",
+      },
+      {
+        id: 'matters',
+        packageName: '@ai-pier/plugin-matters',
+        artifact: `ai-pier-plugin-matters-${version}.tgz`,
+        manifest: 'plugins/matters/package.json',
+        source:
+          "import type * as Plugin from '@ai-pier/plugin-matters';\nexport type PluginModule = typeof Plugin;\n",
+      },
+    ];
+    for (const plugin of standalonePlugins) {
+      const standalone = join(directory, `standalone-${plugin.id}`);
+      await mkdir(standalone);
+      await writeFile(
+        join(standalone, 'package.json'),
+        '{"name":"pier-standalone-plugin-consumer","private":true,"type":"module"}\n',
+      );
+      await exec(
+        'npm',
+        ['install', '--no-audit', '--no-fund', join(root, 'dist/packages', plugin.artifact)],
+        process.env,
+        '',
+        standalone,
+      );
+      const installedManifest = JSON.parse(
+        await readFile(
+          join(standalone, 'node_modules', plugin.packageName, 'package.json'),
+          'utf8',
+        ),
+      ) as { dependencies?: Record<string, string> };
+      const sourceManifest = JSON.parse(await readFile(join(root, plugin.manifest), 'utf8')) as {
+        dependencies: Record<string, string>;
+      };
+      assert.equal(
+        installedManifest.dependencies?.zod,
+        sourceManifest.dependencies.zod,
+        `${plugin.packageName} must declare the zod version required by its bundled declarations`,
+      );
+      assert.equal(
+        existsSync(join(standalone, 'node_modules/zod/package.json')),
+        true,
+        `${plugin.packageName} standalone install must resolve zod`,
+      );
+      await writeFile(join(standalone, 'consumer.mts'), plugin.source);
+      await exec(
+        process.execPath,
+        [
+          join(root, 'node_modules/typescript/bin/tsc'),
+          '--strict',
+          '--noEmit',
+          '--target',
+          'es2022',
+          '--module',
+          'nodenext',
+          '--typeRoots',
+          join(root, 'node_modules/@types'),
+          'consumer.mts',
+        ],
+        process.env,
+        '',
+        standalone,
+      );
+    }
 
     async function profile(name: string) {
       const base = join(directory, name);
