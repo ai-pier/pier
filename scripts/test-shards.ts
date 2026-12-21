@@ -98,6 +98,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/multi-tenant-runtime-access-web.test.ts': 30,
     'tests/embed-single-flight-storm.test.ts': 25,
     'tests/header-action-contrast-web.test.ts': 8,
+    'tests/docs-architecture-web.test.ts': 10,
     'tests/plugin-isolation-guard.test.ts': 1,
     'tests/pier-sheet-web.test.ts': 9,
     'tests/mobile-touch-and-drawer-web.test.ts': 14,

@@ -1,0 +1,413 @@
+/* Interactive Architecture Explorer — Harmonized with AI Pier Design System */
+
+.arch-shell {
+  max-width: 1220px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 14px 24px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.arch-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.arch-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.arch-kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.arch-kbd-hint kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.arch-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.arch-hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  width: fit-content;
+  padding: 2px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--ink-secondary);
+}
+
+.arch-hero h1 {
+  margin: 0;
+  font-size: clamp(21px, 2.5vw, 27px);
+  line-height: 1.24;
+  letter-spacing: -0.025em;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.arch-hero p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+  max-width: 780px;
+}
+
+/* 4-View Horizontal Tabs */
+.arch-tabs-rail {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.arch-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 0 auto;
+  justify-content: center;
+  min-height: 38px;
+  padding: 7px 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.arch-tab-btn:hover {
+  color: var(--ink-primary);
+  background: color-mix(in srgb, var(--bg-canvas) 55%, transparent);
+}
+
+.arch-tab-btn.is-active {
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  border-color: var(--border-default);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.arch-tab-idx {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.arch-tab-btn.is-active .arch-tab-idx {
+  color: var(--ink-primary);
+}
+
+/* Main Dual-Column Interactive Stage */
+.arch-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(320px, 0.92fr);
+  gap: 18px;
+  align-items: start;
+  min-width: 0;
+}
+
+.arch-canvas-col,
+.arch-inspector-col {
+  min-width: 0;
+}
+
+.arch-canvas-card,
+.arch-inspector-col {
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.arch-canvas-card {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.arch-inspector-col {
+  position: sticky;
+  top: 72px;
+  padding: 18px;
+}
+
+.arch-canvas-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.arch-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.arch-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.arch-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.arch-badge.tone-running {
+  background: var(--tone-running-bg);
+  color: var(--tone-running);
+  border-color: color-mix(in srgb, var(--dot-running) 30%, transparent);
+}
+
+.arch-badge.tone-mesh {
+  background: color-mix(in srgb, var(--dot-mesh) 12%, transparent);
+  color: var(--link-color);
+  border-color: color-mix(in srgb, var(--dot-mesh) 28%, transparent);
+}
+
+.arch-badge.tone-attention {
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  border-color: var(--tone-attention-border);
+}
+
+.arch-badge.tone-danger {
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  border-color: var(--tone-danger-border);
+}
+
+.arch-tier-badge,
+.arch-step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.arch-node-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+/* Stepper Footer & Docs Callout */
+.arch-stepper-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.arch-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.arch-step-indicator {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.arch-step-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.arch-step-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.arch-step-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 99px;
+  background: var(--border-strong);
+  cursor: pointer;
+  transition:
+    width 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.arch-step-dot.is-active {
+  width: 22px;
+  background: var(--ink-primary);
+}
+
+.docs-arch-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.docs-arch-callout strong {
+  color: var(--ink-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arch-topo-edge.is-current .arch-edge-line,
+  .arch-live-dot {
+    animation: none;
+  }
+}
+
+@media (max-width: 960px) {
+  .arch-stage {
+    grid-template-columns: 1fr;
+  }
+  .arch-inspector-col {
+    position: static;
+  }
+}
+
+@media (max-width: 640px) {
+  .arch-shell {
+    padding: 14px 12px 44px;
+    gap: 14px;
+  }
+  .arch-kbd-hint {
+    display: none;
+  }
+  .arch-canvas-card,
+  .arch-inspector-col {
+    padding: 14px 12px;
+  }
+  .arch-mode-toggle,
+  .arch-metric-grid,
+  .arch-stage-grid,
+  .arch-sub-grid,
+  .arch-plugin-grid {
+    grid-template-columns: 1fr;
+  }
+  .arch-mini-layers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .arch-down-label {
+    white-space: normal;
+    text-align: center;
+  }
+  .arch-stepper-bar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .arch-step-btn {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .arch-step-dots {
+    display: none;
+  }
+}
