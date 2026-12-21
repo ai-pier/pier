@@ -60,7 +60,10 @@ export function ArchitectureInteractive({
 
   useEffect(() => {
     const activeTabEl = tabRefs.current[currentView.id];
-    activeTabEl?.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'center' });
+    const rail = activeTabEl?.parentElement;
+    if (rail && rail.scrollWidth > rail.clientWidth) {
+      activeTabEl.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'center' });
+    }
   }, [currentView.id]);
 
   const stepView = useCallback(

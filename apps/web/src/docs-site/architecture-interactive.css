@@ -381,9 +381,42 @@
   .arch-kbd-hint {
     display: none;
   }
+  .arch-tabs-rail {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    overflow-x: visible;
+  }
+  .arch-tab-btn {
+    justify-content: flex-start;
+    align-items: flex-start;
+    text-align: left;
+    white-space: normal;
+    line-height: 1.32;
+    min-height: 44px;
+    padding: 8px 9px;
+    font-size: 12px;
+    gap: 5px;
+    min-width: 0;
+  }
+  .arch-tab-btn > svg {
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .arch-tab-idx {
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .arch-tab-label {
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
   .arch-canvas-card,
   .arch-inspector-col {
     padding: 14px 12px;
+  }
+  .arch-hop-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .arch-mode-toggle,
   .arch-metric-grid,
@@ -409,5 +442,11 @@
   }
   .arch-step-dots {
     display: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .arch-pkg-row {
+    grid-template-columns: 1fr;
   }
 }

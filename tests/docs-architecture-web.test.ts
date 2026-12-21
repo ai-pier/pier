@@ -178,6 +178,20 @@ test(
     // Keyboard ArrowRight -> View 02 Topology
     await desktop.keyboard.press('ArrowRight');
     await desktop.locator('[data-testid="arch-view-topology"]').waitFor();
+    const hopsFullyVisible = await desktop.evaluate(() => {
+      const strip = document.querySelector('.arch-hop-strip');
+      if (!strip) return false;
+      const stripRect = strip.getBoundingClientRect();
+      if (strip.scrollWidth > strip.clientWidth + 1) return false;
+      for (let i = 1; i <= 6; i++) {
+        const el = document.querySelector(`[data-testid="arch-hop-${i}"]`);
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        if (r.left < stripRect.left - 1 || r.right > stripRect.right + 1) return false;
+      }
+      return true;
+    });
+    assert.equal(hopsFullyVisible, true, 'all 6 topology hop buttons must be unclipped at 1280px');
     await desktop.locator('[data-testid="arch-topo-node-runtime-broker"]').click();
     const brokerInspectorText = await desktop.locator('[data-testid="arch-inspector"]').innerText();
     assert.ok(brokerInspectorText.includes('runtime-broker.sock'));
@@ -261,7 +275,48 @@ test(
       }
     }
 
-    // Direct deep-link to a later tab on mobile must scroll the active tab into view
+    // Verify mobile layout guards: 2x2 unclipped tab grid & 1-column layer package chips
+    await mobile.locator('[data-testid="arch-tab-layers"]').click();
+    await mobile.locator('[data-testid="arch-view-layers"]').waitFor();
+    const mobileLayersAudit = await mobile.evaluate(() => {
+      const rail = document.querySelector('.arch-tabs-rail');
+      if (!rail) return { ok: false, reason: 'missing rail' };
+      const railRect = rail.getBoundingClientRect();
+      const tabTops = new Set<number>();
+      for (const id of ['layers', 'topology', 'intrusion', 'invariants']) {
+        const el = document.querySelector(`[data-testid="arch-tab-${id}"]`);
+        if (!el) return { ok: false, reason: `missing tab ${id}` };
+        const r = el.getBoundingClientRect();
+        if (r.left < railRect.left - 1 || r.right > railRect.right + 1) {
+          return { ok: false, reason: `clipped tab ${id}` };
+        }
+        tabTops.add(Math.round(r.top));
+      }
+      const daemonChip = document
+        .querySelector('[data-testid="arch-pkg-apps-daemon"]')
+        ?.getBoundingClientRect();
+      const hubChip = document
+        .querySelector('[data-testid="arch-pkg-pkg-hub"]')
+        ?.getBoundingClientRect();
+      const stackedSingleCol = Boolean(
+        daemonChip &&
+        hubChip &&
+        Math.abs(daemonChip.left - hubChip.left) <= 2 &&
+        hubChip.top >= daemonChip.bottom - 1,
+      );
+      return {
+        ok: rail.scrollWidth <= rail.clientWidth + 1 && tabTops.size === 2 && stackedSingleCol,
+        rows: tabTops.size,
+        stackedSingleCol,
+      };
+    });
+    assert.equal(
+      mobileLayersAudit.ok,
+      true,
+      `mobile 390px layout must use unclipped 2x2 tabs and 1-col pkg chips: ${JSON.stringify(mobileLayersAudit)}`,
+    );
+
+    // Direct deep-link to a later tab on mobile must keep all 4 tabs visible without clipping
     await mobile.goto(`${site.origin}${BASE_PREFIX}?lang=zh#architecture/intrusion`, {
       waitUntil: 'networkidle',
     });
@@ -274,7 +329,7 @@ test(
       if (!rail || !tab) return false;
       return tab.left >= rail.left - 2 && tab.right <= rail.right + 2;
     });
-    assert.equal(tabInView, true, 'deep-linked mobile tab must be scrolled into rail viewport');
+    assert.equal(tabInView, true, 'deep-linked mobile tab must be visible without clipping');
 
     await mobile.close();
     assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`);
