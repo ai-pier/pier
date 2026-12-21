@@ -28,6 +28,7 @@ import { runRuntimeBrokerHandoff } from './runtime-broker-server.ts';
 import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { buildServer } from './server.ts';
+import { ShutdownPhases } from './shutdown-phases.ts';
 import { configuration, projectPolicy } from './config.ts';
 import { createHubStorage } from './storage/factory.ts';
 import { ProviderStore } from './provider-store.ts';
@@ -245,6 +246,7 @@ program
         webhookSecret: config.webhooks.webhookSecret,
       });
       let shuttingDown = false;
+      const shutdownPhases = new ShutdownPhases();
       const app = buildServer({
         quota,
         plugins,
@@ -265,6 +267,7 @@ program
         node,
         version: cliVersion,
         isShuttingDown: () => shuttingDown,
+        shutdownPhases,
         onPreClose: () => brokerClient?.detachForShutdown(),
         publicBasePath: config.publicBasePath,
         trustForwardedPrefix: config.trustForwardedPrefix,
@@ -274,14 +277,27 @@ program
         ...(onEvent && { onEvent }),
         webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
       });
-      app.addHook('onClose', async () => {
-        await ownership?.close();
-        quotaStore.close();
-      });
+      shutdownPhases.register(
+        'afterTransport',
+        'cli-ownership',
+        async () => {
+          await ownership?.close();
+        },
+        110,
+      );
+      shutdownPhases.register(
+        'afterTransport',
+        'cli-quota-store',
+        () => {
+          quotaStore.close();
+        },
+        120,
+      );
       let control: Awaited<ReturnType<typeof listenForWindowsShutdown>> | undefined;
       const gracefulShutdown = (signal: NodeJS.Signals | 'shutdown') => {
         if (shuttingDown) return;
         shuttingDown = true;
+        shutdownPhases.runBegin();
         control?.close();
         const timeout = setTimeout(() => {
           app.log.error({ signal }, 'pier.shutdown.timeout');

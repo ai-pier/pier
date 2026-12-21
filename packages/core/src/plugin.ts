@@ -20,6 +20,7 @@ import type {
   PierNodePluginHost,
   PierNodePluginCleanup,
   PluginRuntimeRoot,
+  PluginScope,
   PluginWorkspaceRole,
 } from './plugin-device.ts';
 import type {
@@ -36,7 +37,9 @@ import type {
 } from './plugin-access.ts';
 export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
+export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
+export * from './plugin-cli-error.ts';
 export const pluginProtocolVersion = 1;
 export const pluginIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const pluginToolNamePattern = /^[a-z][a-z0-9_]{1,63}$/;
@@ -57,58 +60,6 @@ export interface PierPluginSkillBundle {
   references?: Readonly<Record<string, string | (() => string | Promise<string>)>>;
 }
 
-const pierPluginCliError = Symbol.for('ai-pier.plugin-cli-error.v1');
-
-export interface PierPluginCliErrorOptions {
-  exitCode?: number;
-  recoverable?: boolean;
-  hint?: string;
-  details?: unknown;
-  cause?: unknown;
-}
-
-export interface PierPluginCliErrorLike {
-  code: string;
-  message: string;
-  exitCode?: number;
-  recoverable?: boolean;
-  hint?: string;
-  details?: unknown;
-}
-
-/** Structured CLI error allowing plugins to preserve semantic exit codes and machine-readable diagnostics. */
-export class PierPluginCliError extends Error implements PierPluginCliErrorLike {
-  readonly [pierPluginCliError] = true;
-  static [Symbol.hasInstance](value: unknown): boolean {
-    return value instanceof Error && (value as PierPluginCliError)[pierPluginCliError] === true;
-  }
-  readonly code: string;
-  readonly exitCode?: number;
-  readonly recoverable?: boolean;
-  readonly hint?: string;
-  readonly details?: unknown;
-
-  constructor(code: string, message: string, options?: PierPluginCliErrorOptions) {
-    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
-    this.name = 'PierPluginCliError';
-    this.code = code;
-    if (options?.exitCode !== undefined) this.exitCode = options.exitCode;
-    if (options?.recoverable !== undefined) this.recoverable = options.recoverable;
-    if (options?.hint !== undefined) this.hint = options.hint;
-    if (options?.details !== undefined) this.details = options.details;
-  }
-}
-
-export function isPierPluginCliError(value: unknown): value is PierPluginCliErrorLike {
-  if (value instanceof PierPluginCliError) return true;
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.code === 'string' &&
-    candidate.code.length > 0 &&
-    typeof candidate.exitCode === 'number'
-  );
-}
 /** Completion metadata only. Access is the tool's declared permission requirement. */
 export interface AgentToolCallEvent {
   readonly toolName: string;
@@ -156,6 +107,12 @@ export interface PierPlugin {
   name: string;
   version?: string;
   description?: string;
+  /**
+   * Optional deployment topology scope (defaults to `'any'`).
+   * Declaring `'hub-only'` instructs `NodePluginRuntime` to skip this plugin without
+   * executing its `node()` hook while keeping Hub `server()` loading unchanged.
+   */
+  readonly scope?: PluginScope;
   /** Plugin IDs that cannot be active alongside this plugin. */
   readonly conflicts?: readonly string[];
   /** Capability names for which only one plugin can be active. */
@@ -178,7 +135,7 @@ export interface PierPlugin {
 }
 export interface PierPluginSummary extends Pick<
   PierPlugin,
-  'id' | 'name' | 'version' | 'description'
+  'id' | 'name' | 'version' | 'description' | 'scope'
 > {
   capabilities: {
     routes: boolean;

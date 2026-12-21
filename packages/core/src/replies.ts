@@ -1,4 +1,5 @@
 import { PierError } from './error.ts';
+import type { ApprovalOutcome } from './approval-display.ts';
 export type Decision = 'accept' | 'always' | 'decline';
 export interface Approval {
   key: string;
@@ -10,6 +11,11 @@ export interface Approval {
    * `decline` rejects. The source owns which choices are actually available.
    */
   choices: Decision[];
+  /**
+   * Optional terminal outcome once resolved, cleanly distinguishing user decline
+   * (`denied`), expiration (`timeout`), and turn/session cancel (`interrupted`).
+   */
+  outcome?: ApprovalOutcome;
 }
 export interface Question {
   id: string;

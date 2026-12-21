@@ -16,6 +16,7 @@ const registryUrlSchema = z.string().refine((value) => {
 
 export const conflictIds = z.array(z.string().regex(pluginIdPattern));
 export const capabilityNames = z.array(z.string().trim().min(1));
+export const pluginScopeSchema = z.enum(['any', 'hub-only']);
 const entrySchema = z.strictObject({
   id: z.string().regex(pluginIdPattern).optional(),
   module: z.string().refine(isAbsolute),
@@ -34,6 +35,7 @@ const entrySchema = z.strictObject({
   commands: z.array(z.string().min(1).max(64)).max(64).optional(),
   conflicts: conflictIds.optional(),
   exclusiveCapabilities: capabilityNames.optional(),
+  scope: pluginScopeSchema.optional(),
   hasServer: z.boolean().optional(),
   hasWeb: z.boolean().optional(),
   hasNode: z.boolean().optional(),

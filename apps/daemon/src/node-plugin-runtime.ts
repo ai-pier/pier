@@ -32,6 +32,14 @@ interface RegisteredNodePlugin {
   closer?: () => void | Promise<void>;
 }
 
+export interface NodePluginSkippedEntry {
+  readonly id: string;
+  readonly module: string;
+  readonly scope: 'hub-only';
+  readonly reason: 'hub_only_skipped';
+  readonly stage: 'node';
+}
+
 export interface NodePluginRuntimeOptions {
   quota?: LocalQuotaService;
   deviceId: string;
@@ -139,6 +147,7 @@ export class NodePluginRuntime {
   private readonly logFn?: NodePluginRuntimeOptions['log'];
   private readonly registry = new Map<string, RegisteredNodePlugin>();
   private readonly failuresList: PluginLoadFailure[] = [];
+  private readonly skippedList: NodePluginSkippedEntry[] = [];
   private readonly activeStreams = new Set<PierDeviceStream>();
   private initPromise?: Promise<void>;
   private closed = false;
@@ -164,6 +173,10 @@ export class NodePluginRuntime {
     return [...this.failuresList];
   }
 
+  skipped(): readonly NodePluginSkippedEntry[] {
+    return [...this.skippedList];
+  }
+
   private async initializeAll(): Promise<void> {
     const { options: manifestOptions, modules: manifestModules } = readConfiguredPluginMetadata(
       this.stateDir,
@@ -180,6 +193,27 @@ export class NodePluginRuntime {
           !pluginIdPattern.test(plugin.id)
         ) {
           throw new Error('Invalid PierPlugin v1 export');
+        }
+        if (plugin.scope === 'hub-only') {
+          const moduleRef = manifestModules.get(plugin.id) ?? '<inline>';
+          this.skippedList.push({
+            id: plugin.id,
+            module: moduleRef,
+            scope: 'hub-only',
+            reason: 'hub_only_skipped',
+            stage: 'node',
+          });
+          this.logFn?.('info', 'pier.node_plugin.hub_only_skipped', {
+            pluginId: plugin.id,
+            module: moduleRef,
+            scope: 'hub-only',
+            reason: 'hub_only_skipped',
+            stage: 'node',
+          });
+          continue;
+        }
+        if (plugin.scope !== undefined && plugin.scope !== 'any') {
+          throw new Error(`Invalid PierPlugin scope for ${plugin.id}`);
         }
         if (plugin.node === undefined) continue;
         if (typeof plugin.node !== 'function') {

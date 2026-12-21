@@ -18,7 +18,7 @@ import { type PierLocale, type PierTheme } from './primitives/shared.ts';
 import { useEmbedSession } from './useEmbedSession.ts';
 import { useEmbedActions } from './useEmbedActions.ts';
 import { EmbedComposer } from './EmbedComposer.tsx';
-import { parsePromptEnvelopes } from '@ai-pier/core';
+import { formatApprovalTitle, parsePromptEnvelopes } from '@ai-pier/core';
 import type { ReadOnlyRecoveryRuntimeRequest } from './ReadOnlyRecoveryActions.tsx';
 
 export type PierSessionEmbedClient = Pick<
@@ -410,7 +410,7 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
           {approvals.map((approval) => (
             <div key={approval.key} className="dlg-approval-card">
               <div className="dlg-approval-text">
-                <strong>{approval.title}</strong>
+                <strong>{formatApprovalTitle(approval, isEn ? 'en' : 'zh')}</strong>
                 {approval.description && <p>{approval.description}</p>}
               </div>
               <div className="dlg-approval-actions">

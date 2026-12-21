@@ -7,6 +7,7 @@ export * from './issues.ts';
 export * from './maintenance.ts';
 export * from './peer-message.ts';
 export * from './replies.ts';
+export * from './approval-display.ts';
 export * from './execution-presets.ts';
 export * from './waiting.ts';
 export * from './adapter.ts';

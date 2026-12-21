@@ -17,14 +17,13 @@ export function registerPublicRoutes({
   hub,
   localBrowserApproval,
   policy,
-  isShuttingDown,
+  isDraining,
   journal,
   serverVersion,
   allowedOrigins,
   serviceTokens,
   app,
   events,
-  shutdown,
   expected,
   executeAgentTool,
   authenticateSessionMcp,
@@ -81,6 +80,15 @@ export function registerPublicRoutes({
         .header('Access-Control-Max-Age', '600');
       return reply.code(204).send();
     }
+    if (
+      isDraining() &&
+      (req.method === 'POST' ||
+        req.method === 'PUT' ||
+        req.method === 'PATCH' ||
+        req.method === 'DELETE')
+    ) {
+      throw new PierError('server_shutting_down', '服务正在关闭，暂不接受新的写入请求。', 503);
+    }
   });
   app.setErrorHandler((error, req, reply) => {
     const native = error instanceof PierError;
@@ -120,8 +128,7 @@ export function registerPublicRoutes({
     version: serverVersion,
   }));
   app.get('/readyz', async (_req, reply) => {
-    const draining = shutdown.signal.aborted || Boolean(isShuttingDown?.());
-    if (draining) {
+    if (isDraining()) {
       return reply.code(503).send({ ok: false, status: 'shutting_down' });
     }
     const storageReady = storage

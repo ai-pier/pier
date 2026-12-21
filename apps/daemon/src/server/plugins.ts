@@ -58,9 +58,11 @@ export async function registerPluginRoutes(
   await registry.register(api, extensionHost, pluginBindings, requireAdmin, dispatchCore);
   api.get('/plugins/diagnostics', async (req) => {
     requireAdmin(req);
+    const failures = await collectPluginFailures();
     return {
       loaded: registry.loadedIds(),
-      failures: await collectPluginFailures(),
+      failures,
+      skipped: localNodeRuntime.skipped(),
     };
   });
   for (const reg of extensionRouteRegistrations) {

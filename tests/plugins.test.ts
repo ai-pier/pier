@@ -25,6 +25,8 @@ import {
 } from '../apps/daemon/src/plugins.ts';
 import { NodePluginRuntime } from '../apps/daemon/src/node-plugin-runtime.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { PierService } from '../packages/core/src/service.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 
@@ -1408,4 +1410,173 @@ test('real subpath reverse proxy + Chromium browser end-to-end loads plugin JS/C
       await context.close();
     }
   }
+});
+
+test('PierPlugin v1 scope: hub-only is hard-skipped by NodePluginRuntime while loading normally on Hub', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-hub-only-scope-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+
+  let hubOnlyNodeCalled = false;
+  let hubOnlyServerCalled = false;
+  let anyNodeCalled = false;
+
+  const hubOnlyPlugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'hub-only-notifier',
+    name: 'Hub Only Notifier',
+    version: '1.2.0',
+    scope: 'hub-only',
+    server(host) {
+      hubOnlyServerCalled = true;
+      host.registerRoutes((api) => {
+        (api as { get: (path: string, handler: () => Promise<object>) => void }).get(
+          '/hub-only-notifier/ping',
+          async () => ({
+            ok: true,
+            scope: 'hub-only',
+          }),
+        );
+      });
+    },
+    node(host) {
+      hubOnlyNodeCalled = true;
+      host.registerMethod('shouldNeverRun', () => ({ leaked: true }));
+    },
+  };
+
+  const anyScopePlugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'anywhere-worker',
+    name: 'Anywhere Worker',
+    version: '1.0.0',
+    scope: 'any',
+    node(host) {
+      anyNodeCalled = true;
+      host.registerMethod('ping', () => ({ pong: true }));
+    },
+  };
+
+  // 1. NodePluginRuntime hard-skips scope: 'hub-only' before calling node(), logs & records hub_only_skipped.
+  const nodeLogs: Array<{ level: string; msg: string; fields?: Record<string, unknown> }> = [];
+  const nodeRuntime = new NodePluginRuntime({
+    deviceId: 'node-dev-1',
+    deviceName: 'Collector Node',
+    stateDir,
+    plugins: [hubOnlyPlugin, anyScopePlugin],
+    log(level, msg, fields) {
+      nodeLogs.push({ level, msg, fields });
+    },
+  });
+  t.after(() => nodeRuntime.close());
+
+  await nodeRuntime.init();
+  assert.equal(hubOnlyNodeCalled, false, 'hub-only plugin node() must never execute');
+  assert.equal(anyNodeCalled, true, 'scope: any plugin node() must execute normally');
+  assert.deepEqual(nodeRuntime.descriptors(), [
+    { id: 'anywhere-worker', version: '1.0.0', methods: ['ping'], streams: [] },
+  ]);
+  assert.deepEqual(nodeRuntime.failures(), []);
+  assert.deepEqual(nodeRuntime.skipped(), [
+    {
+      id: 'hub-only-notifier',
+      module: '<inline>',
+      scope: 'hub-only',
+      reason: 'hub_only_skipped',
+      stage: 'node',
+    },
+  ]);
+  assert.ok(
+    nodeLogs.some(
+      (entry) =>
+        entry.level === 'info' &&
+        entry.msg === 'pier.node_plugin.hub_only_skipped' &&
+        entry.fields?.pluginId === 'hub-only-notifier' &&
+        entry.fields?.reason === 'hub_only_skipped',
+    ),
+  );
+  await assert.rejects(
+    () =>
+      nodeRuntime.callMethod({
+        pluginId: 'hub-only-notifier',
+        callerPluginId: 'hub-only-notifier',
+        method: 'shouldNeverRun',
+      }),
+    { code: 'plugin_unavailable_on_device' },
+  );
+
+  // 2. Hub server loads scope: 'hub-only' normally, exposes scope in summaries and skipped diagnostics.
+  const journal = new SendJournal(stateDir);
+  const service = new PierService([], () => true);
+  const app = buildServer({
+    service,
+    journal,
+    plugins: [hubOnlyPlugin, anyScopePlugin],
+  });
+  t.after(() => app.close());
+
+  const pingRes = await app.inject({
+    method: 'GET',
+    url: '/api/hub-only-notifier/ping',
+    headers: { authorization: 'Bearer ' + journal.token },
+  });
+  assert.equal(pingRes.statusCode, 200);
+  assert.deepEqual(pingRes.json(), { ok: true, scope: 'hub-only' });
+  assert.equal(hubOnlyServerCalled, true);
+  assert.equal(hubOnlyNodeCalled, false, 'localNodeRuntime on Hub must also honor hub-only');
+
+  const pluginsRes = await app.inject({
+    method: 'GET',
+    url: '/api/plugins',
+    headers: { authorization: 'Bearer ' + journal.token },
+  });
+  assert.equal(pluginsRes.statusCode, 200);
+  const summaries = pluginsRes.json() as Array<{ id: string; scope?: string }>;
+  assert.equal(summaries.find((p) => p.id === 'hub-only-notifier')?.scope, 'hub-only');
+  assert.equal(summaries.find((p) => p.id === 'anywhere-worker')?.scope, 'any');
+
+  const diagRes = await app.inject({
+    method: 'GET',
+    url: '/api/plugins/diagnostics',
+    headers: { authorization: 'Bearer ' + journal.token },
+  });
+  assert.equal(diagRes.statusCode, 200);
+  const diag = diagRes.json() as {
+    loaded: string[];
+    failures: unknown[];
+    skipped: Array<{ id: string; scope: string; reason: string; stage: string }>;
+  };
+  assert.ok(diag.loaded.includes('hub-only-notifier'));
+  assert.deepEqual(diag.failures, []);
+  assert.deepEqual(diag.skipped, [
+    {
+      id: 'hub-only-notifier',
+      module: '<inline>',
+      scope: 'hub-only',
+      reason: 'hub_only_skipped',
+      stage: 'node',
+    },
+  ]);
+
+  // 3. Manifest persistence and validation preserve scope and reject invalid values.
+  const modDir = await mkdtemp(join(tmpdir(), 'pier-hub-only-mod-'));
+  t.after(() => rm(modDir, { recursive: true, force: true }));
+  const validMod = join(modDir, 'valid-hub-only.mjs');
+  await writeFile(
+    validMod,
+    `export default { protocolVersion: 1, id: 'manifest-hub-only', name: 'Manifest Hub Only', scope: 'hub-only', server() {} };\n`,
+  );
+  const added = await addPluginEntries(stateDir, [validMod]);
+  assert.equal(added.added[0].id, 'manifest-hub-only');
+  const savedManifest = JSON.parse(await readFile(added.file, 'utf8')) as Array<{
+    id?: string;
+    scope?: string;
+  }>;
+  assert.equal(savedManifest.find((e) => e.id === 'manifest-hub-only')?.scope, 'hub-only');
+
+  const invalidMod = join(modDir, 'invalid-scope.mjs');
+  await writeFile(
+    invalidMod,
+    `export default { protocolVersion: 1, id: 'bad-scope', name: 'Bad Scope', scope: 'node-only' };\n`,
+  );
+  await assert.rejects(() => addPluginEntries(stateDir, [invalidMod]), /Invalid PierPlugin v1/);
 });

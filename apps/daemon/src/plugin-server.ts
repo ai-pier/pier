@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Ajv } from 'ajv';
 import { Ajv2020 } from 'ajv/dist/2020.js';
@@ -38,6 +37,15 @@ import {
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
+import {
+  authorizedAsset,
+  isSecureAssetRequest,
+  pluginAssetRoot as assetRoot,
+  pluginAssetRoutes as assetRoutes,
+  resolveCookieBasePath,
+  signAssetExpiry,
+  type PluginAssetScope,
+} from './plugin-asset-auth.ts';
 import { agentToolCalls, pluginSubscriptions } from './plugin-observers.ts';
 import {
   formatPluginRemediationHint,
@@ -47,61 +55,11 @@ import {
   type PluginLoadFailure,
 } from './plugins.ts';
 
-export { normalizePublicBasePath };
+export { authorizedAsset, normalizePublicBasePath, type PluginAssetScope };
 
-const assetRoot = '/api/plugins/';
-const assetRoutes = ['/plugins/:id/web/entry.js', '/plugins/:id/web/style.css'];
-export type PluginAssetScope = 'admin' | 'user';
 export interface PluginServerOptions {
   publicBasePath?: string;
   trustForwardedPrefix?: boolean;
-}
-function firstHeaderValue(value: string | string[] | undefined): string | undefined {
-  const raw = Array.isArray(value) ? value[0] : value;
-  if (typeof raw !== 'string') return undefined;
-  return raw.split(',', 1)[0].replace(/^[ \t]+|[ \t]+$/g, '');
-}
-function resolveCookieBasePath(
-  req: FastifyRequest,
-  staticBasePath: string,
-  trustForwardedPrefix: boolean,
-): string {
-  if (!trustForwardedPrefix) return staticBasePath;
-  const candidate = firstHeaderValue(req.headers['x-forwarded-prefix']);
-  if (!candidate) return staticBasePath;
-  try {
-    return normalizePublicBasePath(candidate);
-  } catch {
-    return staticBasePath;
-  }
-}
-function isSecureAssetRequest(req: FastifyRequest, trustForwardedPrefix: boolean): boolean {
-  if (req.protocol === 'https') return true;
-  if (!trustForwardedPrefix) return false;
-  return firstHeaderValue(req.headers['x-forwarded-proto'])?.toLowerCase() === 'https';
-}
-function signAssetExpiry(key: string, scope: PluginAssetScope, expires: string) {
-  return createHmac('sha256', key).update(`plugin-assets:${scope}:${expires}`).digest('hex');
-}
-export function authorizedAsset(req: FastifyRequest, key: string): PluginAssetScope | undefined {
-  if (req.method !== 'GET' || !assetRoutes.some((route) => req.routeOptions.url === '/api' + route))
-    return undefined;
-  const match = /(?:^|;\s*)pier_assets=(admin|user)\.(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(
-    req.headers.cookie ?? '',
-  );
-  if (!match) return undefined;
-  const scope = match[1] as PluginAssetScope;
-  const expires = match[2];
-  const signature = Buffer.from(match[3]);
-  const expected = Buffer.from(signAssetExpiry(key, scope, expires));
-  if (
-    !Number.isFinite(Number(expires)) ||
-    Number(expires) <= Date.now() ||
-    signature.length !== expected.length ||
-    !timingSafeEqual(signature, expected)
-  )
-    return undefined;
-  return scope;
 }
 function mode(access: unknown): PierMcpAccess {
   if (access === undefined) return 'read-write';
@@ -276,7 +234,7 @@ export function pluginServer(
           if (plugin.node !== undefined && typeof plugin.node !== 'function') {
             throw new Error('Invalid PierPlugin v1 node hook: ' + plugin.id);
           }
-          const { id, name, version, description, web } = plugin;
+          const { id, name, version, description, scope, web } = plugin;
           if (summaries.some((s) => s.id === id)) throw new Error('Duplicate plugin: ' + id);
           registeredId = id;
           hadUserEnabled = userEnabledPlugins.has(id);
@@ -401,6 +359,7 @@ export function pluginServer(
             name,
             version,
             description,
+            ...(scope && { scope }),
             capabilities,
             ...(web && {
               web: {

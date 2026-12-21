@@ -36,10 +36,11 @@ export function isCliOnly(flags: Pick<PluginManifestEntry, 'hasServer' | 'hasWeb
 }
 
 export function pluginMetadata(plugin: PierPlugin, catalog?: Partial<PluginExclusivity>) {
-  const { id, name, description, version } = plugin;
+  const { id, name, description, version, scope } = plugin;
   return {
     id,
     details: { name, description, version },
+    ...(scope && { scope }),
     ...features(plugin),
     ...pluginDeclarations(plugin, catalog),
   };
@@ -57,8 +58,9 @@ export function daemonManifestFingerprint(
       const plugin = byModule.get(entry.module);
       const normalized = plugin ? { ...entry, ...pluginMetadata(plugin) } : entry;
       if (isCliOnly(normalized)) return [];
-      const { module, id, source, options, registry, hasServer, hasWeb, hasNode } = normalized;
-      return [{ module, id, source, options, registry, hasServer, hasWeb, hasNode }];
+      const { module, id, source, options, registry, scope, hasServer, hasWeb, hasNode } =
+        normalized;
+      return [{ module, id, source, options, registry, scope, hasServer, hasWeb, hasNode }];
     }),
   );
 }

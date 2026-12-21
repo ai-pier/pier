@@ -1,6 +1,10 @@
 import type { LocalQuotaService } from './quota-binding.ts';
 import type { Agent } from './index.ts';
 
+export const pluginScopes = ['any', 'hub-only'] as const;
+/** Deployment topology scope declared by a PierPlugin v1 package (defaults to `'any'`). */
+export type PluginScope = (typeof pluginScopes)[number];
+
 export interface PluginRuntimeRoot {
   agent: Agent;
   label: string;

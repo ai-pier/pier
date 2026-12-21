@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PierError } from '@ai-pier/core';
-import type { PierPlugin } from '@ai-pier/core/plugin';
+import type { PierPlugin, PluginScope } from '@ai-pier/core/plugin';
 import { bundledPluginDisplay } from '../../../plugins/catalog.ts';
 import {
   pluginCatalog,
@@ -62,6 +62,7 @@ export interface PluginManagementEntry extends PluginExclusivity {
   hasServer?: boolean;
   hasWeb?: boolean;
   hasNode?: boolean;
+  scope?: PluginScope;
   cliOnly?: boolean;
   commands?: readonly string[];
   issue?: PluginManagementIssue;
@@ -370,11 +371,13 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
       if (!entry && !official && !running && !issue) continue;
       const catalogSource = source?.catalogSource;
       const details = plugin ?? source?.details;
+      const scope = plugin?.scope ?? source?.scope;
       plugins.push({
         id,
         name: details?.name ?? id,
         version: details?.version,
         description: details?.description,
+        ...(scope && { scope }),
         ...(source ? declarations(source) : pluginDeclarations(plugin)),
         ...(knownId(id) && official && { display: bundledPluginDisplay[id] }),
         installed: !!entry,

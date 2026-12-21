@@ -71,6 +71,8 @@ import { registerTurnRoutes } from './server/turns.ts';
 import { registerShareRoutes } from './server/shares.ts';
 import { registerPluginRoutes } from './server/plugins.ts';
 import { registerDoctorRoutes } from './server/doctor.ts';
+import { registerServerShutdown } from './server/shutdown.ts';
+import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 export interface ServerDependencies {
   quota?: LocalQuotaService;
@@ -113,6 +115,8 @@ export interface ServerDependencies {
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
   isShuttingDown?: () => boolean;
   onPreClose?: () => Promise<void> | void;
+  /** Optional three-phase shutdown orchestrator shared with the host process. */
+  shutdownPhases?: ShutdownPhases;
   /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
   publicBasePath?: string;
   /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */
@@ -161,6 +165,7 @@ function createRuntime({
   version,
   isShuttingDown,
   onPreClose,
+  shutdownPhases: shutdownPhasesInput,
   publicBasePath,
   trustForwardedPrefix,
 }: ServerDependencies) {
@@ -179,6 +184,9 @@ function createRuntime({
     // Emit one combined access line (method/route/status/responseTime) instead of
     // Fastify's default "incoming request" + "request completed" pair.
     disableRequestLogging: true,
+    // Keep /healthz alive and let our own draining guard return structured 503 server_shutting_down
+    // for new writes and 503 shutting_down for /readyz during graceful shutdown.
+    return503OnClosing: false,
     bodyLimit: 512 * 1024,
     routerOptions: { maxParamLength: 256 },
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
@@ -257,6 +265,18 @@ function createRuntime({
   const ownsEventBus = !eventBusInput && !storage?.eventBus;
   const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
   const shutdown = new AbortController();
+  const shutdownPhases =
+    shutdownPhasesInput ??
+    new ShutdownPhases({
+      onError({ phase, name, error }) {
+        app.log.warn(
+          { phase, hook: name, error: error instanceof Error ? error.message : String(error) },
+          'pier.shutdown.hook_failed',
+        );
+      },
+    });
+  const isDraining = () =>
+    shutdownPhases.draining || shutdown.signal.aborted || Boolean(isShuttingDown?.());
   async function annotateCatalog<T extends SessionList>(list: T): Promise<T> {
     const [isolations, locks, titles] = await Promise.all([
       journal.allSessionIsolations(),
@@ -288,10 +308,6 @@ function createRuntime({
       diagnostic(fields) {
         app.log.warn(fields, 'pier.quota.read_failed');
       },
-    });
-  if (quotaStore)
-    app.addHook('onClose', async () => {
-      quotaStore.close();
     });
   const localNodeRuntime = new NodePluginRuntime({
     quota,
@@ -374,21 +390,6 @@ function createRuntime({
       },
     );
   });
-  app.addHook('preClose', async () => {
-    events.stopStreams?.();
-    shutdown.abort();
-    // Terminate long-lived WebSocket upgrades and detach broker RPCs immediately,
-    // while sweeping only idle keep-alive sockets so in-process writes can settle.
-    for (const socket of app.websocketServer.clients) socket.terminate();
-    await onPreClose?.();
-    if (app.server.listening) {
-      app.server.closeIdleConnections();
-      const closeIdle = setInterval(() => {
-        app.server.closeIdleConnections();
-      }, 50).unref();
-      app.server.once('close', () => clearInterval(closeIdle));
-    }
-  });
   const expected = Buffer.from('Bearer ' + journal.token);
   const workspaceRestart = createWorkspaceRestart({
     stateDir: journal.directory,
@@ -453,6 +454,10 @@ function createRuntime({
     runtimeManagement,
     workspaceRestart,
     isShuttingDown,
+    isDraining,
+    onPreClose,
+    shutdownPhases,
+    quotaStore,
     journal,
     serverVersion,
     maintenanceListeners: new Set<
@@ -506,34 +511,7 @@ export function buildServer(dependencies: ServerDependencies) {
   const context = { ...host, ...createPluginBindings(host) };
   registerPublicRoutes(context);
 
-  const {
-    service,
-    storage,
-    webRoot,
-    hub,
-    node,
-    journal,
-    providerStore,
-    app,
-    nativeDiagnostics,
-    ownsEvents,
-    events,
-    ownsEventBus,
-    eventBus,
-    localNodeRuntime,
-    unsubscribeBusEvents,
-    unsubscribeBusDirectory,
-    unsubscribeBusDeviceStatus,
-    observer,
-    registry,
-    unsubscribeOnEvent,
-    activePluginWsConnections,
-    pluginStreamTickets,
-    unsubscribeDeviceDisconnect,
-    closePluginSubscriptions,
-    onPluginsReady,
-    closeSessionHooks,
-  } = context;
+  const { webRoot, app, onPluginsReady } = context;
   app.addHook('onReady', onPluginsReady);
   app.register(
     async (api) => {
@@ -563,38 +541,6 @@ export function buildServer(dependencies: ServerDependencies) {
       throw new Error('缺少 Web 构建产物，请先运行 pnpm build');
     app.register(serveStatic, { root: webRoot });
   }
-  app.addHook('onClose', async () => {
-    try {
-      closePluginSubscriptions();
-      unsubscribeDeviceDisconnect?.();
-      for (const entry of [...activePluginWsConnections]) {
-        entry.revoke(1001, 'server stopping');
-      }
-      activePluginWsConnections.clear();
-      pluginStreamTickets.clear();
-      await registry.close(app);
-      await node?.close();
-      await localNodeRuntime.close();
-      await observer.close();
-      await service.close();
-      await hub?.close();
-      await providerStore.close();
-    } finally {
-      unsubscribeOnEvent?.();
-      closeSessionHooks();
-      unsubscribeBusEvents();
-      unsubscribeBusDirectory?.();
-      unsubscribeBusDeviceStatus?.();
-      for (const unsubscribe of nativeDiagnostics) unsubscribe();
-      if (ownsEventBus) await eventBus.close();
-      if (ownsEvents) await events.close();
-      if (storage) {
-        await storage.close();
-      } else {
-        await journal.close();
-        await hub?.store.close();
-      }
-    }
-  });
+  registerServerShutdown(context);
   return app;
 }

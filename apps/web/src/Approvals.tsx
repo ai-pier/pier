@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query';
-import type { Approval, Decision, Session } from '@ai-pier/core';
+import { formatApprovalTitle, type Approval, type Decision, type Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { usePierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
@@ -131,7 +131,7 @@ export function Approvals({
             <div className="review-origin">
               {agentName(session.agent, session.agentLabel)} · {session.cwd}
             </div>
-            <h3>{card.title}</h3>
+            <h3>{formatApprovalTitle(card, isEn ? 'en' : 'zh')}</h3>
             {card.description && <pre>{card.description}</pre>}
             <div className="decision-actions">
               {card.choices.map((choice) => (

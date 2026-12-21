@@ -16,7 +16,12 @@ import {
   skillText,
   validateSkillReferencePath,
 } from './skill-disk.ts';
-import { conflictIds, capabilityNames, type PluginManifestEntry } from './plugin-manifest.ts';
+import {
+  conflictIds,
+  capabilityNames,
+  pluginScopeSchema,
+  type PluginManifestEntry,
+} from './plugin-manifest.ts';
 
 export { validateSkillReferencePath };
 
@@ -198,6 +203,7 @@ export async function validatePlugin(plugin: PierPlugin) {
     (plugin.conflicts !== undefined && !conflictIds.safeParse(plugin.conflicts).success) ||
     (plugin.exclusiveCapabilities !== undefined &&
       !capabilityNames.safeParse(plugin.exclusiveCapabilities).success) ||
+    (plugin.scope !== undefined && !pluginScopeSchema.safeParse(plugin.scope).success) ||
     (plugin.web !== undefined && (!plugin.web || typeof plugin.web !== 'object')) ||
     (plugin.server !== undefined && typeof plugin.server !== 'function') ||
     (plugin.node !== undefined && typeof plugin.node !== 'function') ||
