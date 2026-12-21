@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { PierError, agentIdPattern, pierMcpAccessModes, providerIdPattern } from '@ai-pier/core';
 import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier/core/plugin';
 import { coldStartLocales } from './cold-start.ts';
+import { matterHandoverTool } from './tools-handover.ts';
 import {
   delegationStatuses,
   matterDefaultPermissionModes,
@@ -534,8 +535,8 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
   }
   return request;
 }
-export const matterTools: PluginAgentToolDefinition[] = (Object.keys(inputs) as Name[]).map(
-  (name) => {
+export const matterTools: PluginAgentToolDefinition[] = [
+  ...(Object.keys(inputs) as Name[]).map<PluginAgentToolDefinition>((name) => {
     const schema = inputs[name];
     const info = metadata[name];
     return {
@@ -549,5 +550,6 @@ export const matterTools: PluginAgentToolDefinition[] = (Object.keys(inputs) as 
         return ctx.request(route({ tool: name, args: result.data } as Call));
       },
     };
-  },
-);
+  }),
+  matterHandoverTool,
+];

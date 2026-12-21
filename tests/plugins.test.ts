@@ -172,7 +172,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 11);
+  assert.equal(summary.capabilities.mcpTools, 12);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },
@@ -249,7 +249,7 @@ test('plugin management persists module options, survives missing modules and in
     assert.match(await command('matter', '--help'), /dispatch/);
     assert.match(await command('skill', 'print'), /pier matter note/);
     const embedded = await fixture(t, plugins);
-    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 11);
+    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 12);
     const client = new MattersClient(embedded.api);
     const root = await client.createMatter({ title: 'Root' });
     assert.equal((await client.getMatter(root.id)).matter.id, root.id);

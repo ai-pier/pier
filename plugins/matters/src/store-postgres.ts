@@ -37,6 +37,11 @@ import {
   migrateMattersPostgresSchema,
   PostgresMatterMemoryStore,
 } from './store-postgres-schema.ts';
+import { handoverCoordinatorPostgres } from './store-handover.ts';
+import type {
+  StoreHandoverCoordinatorInput,
+  StoreHandoverCoordinatorResult,
+} from './handover-types.ts';
 import type {
   BindingRow,
   MatterMemoryStoreLike,
@@ -334,18 +339,23 @@ export class PostgresMattersStore
       contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
     const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
     const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+    const handedOverTo =
+      role === 'coordinator' || existing?.matterId !== matterId
+        ? null
+        : (prevRow?.handed_over_to ?? null);
     const saved = await this.db.transaction(async (tx) => {
       const res = await tx.query<BindingRow>(
         `INSERT INTO ${this.tables.sessions} (
            session_id, matter_id, role, context_mode, introduced_signature,
-           introduced_request_id, joined_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           introduced_request_id, handed_over_to, joined_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (session_id) DO UPDATE SET
            matter_id = EXCLUDED.matter_id,
            role = EXCLUDED.role,
            context_mode = EXCLUDED.context_mode,
            introduced_signature = EXCLUDED.introduced_signature,
            introduced_request_id = EXCLUDED.introduced_request_id,
+           handed_over_to = EXCLUDED.handed_over_to,
            joined_at = EXCLUDED.joined_at,
            updated_at = EXCLUDED.updated_at
          RETURNING *`,
@@ -356,6 +366,7 @@ export class PostgresMattersStore
           contextMode,
           introducedSignature,
           introducedRequestId,
+          handedOverTo,
           joinedAt,
           now,
         ],
@@ -545,5 +556,18 @@ export class PostgresMattersStore
       delegations: await this.listDelegations(),
       memoryCounts: await this.memory.countByMatter(),
     };
+  }
+
+  async handoverCoordinator(
+    matterId: string,
+    input: StoreHandoverCoordinatorInput,
+  ): Promise<StoreHandoverCoordinatorResult> {
+    this.ensureOpen();
+    const result = await handoverCoordinatorPostgres(this.db, this.tables, matterId, input);
+    if (!result.alreadySoleCoordinator) this.touch();
+    for (const supervisor of result.releasedSupervisors) {
+      this.callbackReleases.committed(supervisor);
+    }
+    return result;
   }
 }

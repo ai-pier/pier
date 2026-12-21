@@ -23,6 +23,7 @@ import { registerBootstrapRoute } from './routes/bootstrap.ts';
 import { registerSessionRoutes } from './routes/sessions.ts';
 import { registerDelegationRoutes } from './routes/delegations.ts';
 import { registerDispatchRoute } from './routes/dispatch.ts';
+import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
 
 export { dispatchTarget } from './routes/dispatch.ts';
@@ -300,6 +301,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerSessionRoutes(api, context);
           registerDelegationRoutes(api, context);
           registerDispatchRoute(api, context);
+          registerHandoverRoute(api, context);
           registerResolveRoute(api, context);
         },
         {
@@ -338,6 +340,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 }
 export * from './cold-start.ts';
 export * from './model.ts';
+export * from './handover-types.ts';
+export { executeCoordinatorHandover, assertNotDemotedCoordinator } from './handover.ts';
 export * from './client.ts';
 export * from './tools.ts';
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));

@@ -1176,8 +1176,9 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 27);
+  assert.equal(tools.length, 28);
   assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_handover'));
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],

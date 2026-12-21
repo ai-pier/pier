@@ -204,6 +204,7 @@ export interface MatterSessionBinding extends MatterSessionIndex {
   role: MatterSessionRole;
   contextMode: MatterContextMode;
   introducedSignature?: string;
+  handedOverTo?: string;
   lastReplyAt?: string;
   lastReplyPreview?: string;
   joinedAt: string;

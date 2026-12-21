@@ -10,6 +10,7 @@ import {
 import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { MattersClient } from './client.ts';
+import { registerHandoverCli } from './cli-handover.ts';
 import {
   defaultMaxRoundsHint,
   maxRoundsRange,
@@ -374,9 +375,8 @@ export function registerCli(ctx: PierPluginCliContext) {
         const requestId = opts.requestId ?? randomUUID();
         const text = opts.stdin ? await readText(process.stdin) : (opts.text ?? opts.goal);
         const noDelegate = opts.delegate === false;
-        const supervisorSessionId = noDelegate
-          ? undefined
-          : (opts.supervisor ?? (process.env.PIER_SESSION_ID?.trim() || undefined));
+        const callerSessionId = process.env.PIER_SESSION_ID?.trim() || undefined;
+        const supervisorSessionId = noDelegate ? undefined : (opts.supervisor ?? callerSessionId);
         console.error('operationId=' + requestId);
         const { receipt } = await client().dispatchMatterSession({
           matterId,
@@ -385,6 +385,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           cwd: opts.cwd ?? (noDelegate ? process.cwd() : undefined),
           text,
           ...(supervisorSessionId && { supervisorSessionId }),
+          ...(callerSessionId && { callerSessionId }),
           ...(noDelegate && { delegate: false }),
           childRole: opts.role,
           deviceId: opts.device,
@@ -457,4 +458,5 @@ export function registerCli(ctx: PierPluginCliContext) {
       },
     );
   registerDelegationCli(matterCommand, client, output);
+  registerHandoverCli(matterCommand, client, output);
 }

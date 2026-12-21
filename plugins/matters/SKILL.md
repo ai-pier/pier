@@ -66,13 +66,27 @@ pier matter memory "$MATTER_ID"
 pier matter memory "$MATTER_ID" --set architecture --title "Architecture" --content "Key invariants..."
 pier matter memory "$MATTER_ID" --delete architecture
 
-# 6. Recursive delegation, inspection, lifecycle closure & human escalation
+# 6. Recursive delegation, inspection, lifecycle closure, handover & human escalation
 pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "Ship feature" --acceptance "Tests green"
 pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect delegations (omit matterId for all, or add --open)
 pier matter delegation "$DELEGATION_ID" --status completed --summary "Verified and accepted"
 pier matter delegation "$DELEGATION_ID" --status cancelled
 pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
+pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" [--from "$OLD_LEAD_ID"] [--note "Quota switched"] [--ask-brief] [--no-notify]
 ```
+
+### Atomic Coordinator Handover
+
+When an active coordinator hits a quota limit, switches models, or steps away temporarily, hand over the Matter atomically instead of manually editing roles and delegations one by one:
+
+- **MCP**: `matter_handover({ matterId, toSessionId, fromSessionId?, note?, notify?, askBrief? })`
+- **CLI**: `pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" --note "Context summary"`
+- **Atomicity & Safety**:
+  - In a single database transaction, demotes the outgoing coordinator (or all other active coordinators when `fromSessionId` is omitted) to `role: "member", workState: "done"`, promotes `toSessionId` to active `coordinator`, and rebinds every open delegation (`active`, `reviewing`, `waiting-approval`, `needs-human`, `paused-by-human`) to `toSessionId` while preserving rounds and history.
+  - Immediately wakes `toSessionId` for any transferred `reviewing` / pending-callback delegations.
+  - Sends a fail-open stop notice to outgoing leads and a structured `<pier-matter-handover>` card to the incoming lead (notification failures never roll back the committed handover).
+  - Dispatch guardrail: once demoted, any stale dispatch attempt by an outgoing coordinator returns `409 coordinator_handed_over` with the active coordinator ID.
+  - Replaying the same `toSessionId` without `fromSessionId` is idempotent (`alreadySoleCoordinator: true`).
 
 ### Fork / Runtime-Switch Lineage Inheritance
 
@@ -109,4 +123,4 @@ When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI
 7. **Steward shared memory**: Record settled constraints, architecture choices, and milestones with `matter_memory_upsert` (`pier matter memory --set`).
 8. **Review & escalate**: Review completed child sessions via `session_read` (`pier read`), send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
 
-- If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_bootstrap`, `matter_context`, `matter_session_note`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_bootstrap`, `matter_dispatch`, and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).
+- If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_bootstrap`, `matter_context`, `matter_session_note`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_bootstrap`, `matter_dispatch`, `matter_handover`, and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).

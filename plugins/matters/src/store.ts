@@ -61,6 +61,11 @@ import {
   parseEscalationClaimToken,
   resolveEscalationDecision,
 } from './store-logic.ts';
+import { handoverCoordinatorSqlite } from './store-handover.ts';
+import type {
+  StoreHandoverCoordinatorInput,
+  StoreHandoverCoordinatorResult,
+} from './handover-types.ts';
 
 export const mattersDatabase = 'matters.sqlite';
 
@@ -121,6 +126,7 @@ interface BindingRow {
   indexed_by: string | null;
   introduced_signature: string | null;
   introduced_request_id: string | null;
+  handed_over_to?: string | null;
   joined_at: string;
   updated_at: string;
 }
@@ -246,6 +252,7 @@ function mapBinding(row: BindingRow): MatterSessionBinding {
       ? row.context_mode
       : 'organize') as MatterContextMode,
     ...(row.introduced_signature && { introducedSignature: row.introduced_signature }),
+    ...(row.handed_over_to && { handedOverTo: row.handed_over_to }),
     workState: row.work_state,
     ...(row.summary && { summary: row.summary }),
     ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
@@ -467,6 +474,7 @@ export class MattersStore {
       indexed_session_updated_at: 'TEXT',
       indexed_at: 'TEXT',
       indexed_by: 'TEXT',
+      handed_over_to: 'TEXT',
     };
     for (const [name, type] of Object.entries(columns)) {
       if (!bindingCols.has(name))
@@ -772,16 +780,21 @@ export class MattersStore {
       contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
     const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
     const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+    const handedOverTo =
+      role === 'coordinator' || existing?.matterId !== matterId
+        ? null
+        : (prevRow?.handed_over_to ?? null);
     this.db
       .prepare(
-        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, joined_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            matter_id = excluded.matter_id,
            role = excluded.role,
            context_mode = excluded.context_mode,
            introduced_signature = excluded.introduced_signature,
            introduced_request_id = excluded.introduced_request_id,
+           handed_over_to = excluded.handed_over_to,
            joined_at = excluded.joined_at,
            updated_at = excluded.updated_at`,
       )
@@ -792,6 +805,7 @@ export class MattersStore {
         contextMode,
         introducedSignature,
         introducedRequestId,
+        handedOverTo,
         joinedAt,
         now,
       );
@@ -1480,6 +1494,18 @@ export class MattersStore {
     }
     this.touch();
     return { supervisorDelegations, childDelegations };
+  }
+
+  handoverCoordinator(
+    matterId: string,
+    input: StoreHandoverCoordinatorInput,
+  ): StoreHandoverCoordinatorResult {
+    const result = handoverCoordinatorSqlite(this.db, matterId, input);
+    if (!result.alreadySoleCoordinator) this.touch();
+    for (const supervisor of result.releasedSupervisors) {
+      this.callbackReleases.committed(supervisor);
+    }
+    return result;
   }
 
   claimCallbacks(batch: CallbackBatch): MatterDelegation[] {

@@ -2,7 +2,7 @@
 
 [English](./matters.en.md) · **简体中文** · [文档中心](./README.md) · [CLI、MCP 与 HTTP 参考](./api.md)
 
-Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 9 个、读写 26 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
+Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 9 个、读写 28 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
 
 ### 最省心正确姿势（0 手动建事项、0 手动建主控）
 
@@ -372,6 +372,15 @@ git branch -d feat/api-cache
 
 ## 5. 托管生命周期、待介入与待验收治理
 
+### 一键主控交接（Matter Handover）
+
+当事项原主控额度耗尽、需要切换模型或临时离开时，不再需要手工逐条改角色、改托管单与反复贴背景——可通过 Web 事项抽屉 **「交接主控」** 按钮、CLI `pier matter handover` 或 MCP `matter_handover` 一键完成原子交接：
+
+- **单事务原子切换（SQLite / PostgreSQL 对称）**：在一个数据库事务内将原主控（未传 `--from` 时收敛除目标外的全部现有主控）降级为 `member / done`（保留全部摘要、历史与加入时间）、将目标会话升格为唯一活跃 `coordinator`，并将归属旧主控的全部非终态托管单（`active` / `reviewing` / `waiting-approval` / `needs-human` / `paused-by-human`）批量改绑给新主控，完整保留轮次与历史；重复提交同一 `--to` 天然幂等。
+- **在途回调即时重绑**：交接提交后立即为新主控唤醒所有处于 `reviewing` / `pendingCallback` 的被接管托管单，确保在途验收回调第一时间送达新主控，既不丢失也不再重复发给旧主控。
+- **防双主控撞车硬护栏**：旧主控被降级后，若恢复并尝试调用 `POST /api/matters/dispatch`、`matter_dispatch` 或 `pier matter dispatch`，服务端直接返回 **`409 coordinator_handed_over`** 并明确指明当前活跃主控 ID，杜绝盲派改脏工作树。
+- **容错交接通知与结构化交接卡（fail-open）**：默认向旧主控发送简洁停手通知（加 `--ask-brief` 可提示其仅补记共享记忆），并向新主控推送结构化 `<pier-matter-handover>` 交接卡（含事项背景、共享记忆 key 列表、本次接管的在途托管单与近期已完成子会话摘要）；即便旧主控离线或通知失败，也不会回滚已提交的交接。
+
 ### Fork 或切换运行时后继续工作
 
 用 `pier fork <session>` 在原运行时分叉。跨运行时接续时，使用 `pier fork <session> --agent <id>` 指定不同的目标。HTTP 工具 `session_fork` 通过 `agent` 指定目标，stdio MCP 同名工具仅提供原运行时分叉。切换时新会话收到源 ID、标题和最近一条助手回复的短摘录。关键指令可通过 `--text` 补充。
@@ -511,16 +520,22 @@ pier matter delegation "$DELEGATION_ID" \
 pier matter escalate "$DELEGATION_ID" \
   --reason "需拍板旧版接口是否保留兼容层" \
   --option "保留一版兼容层" --option "直接移除"
+
+# 10. 一键原子交接事项主控（支持 --from、--note、--ask-brief、--no-notify）
+pier matter handover "$MATTER_ID" \
+  --to "$NEW_LEAD_ID" \
+  --note "原主控额度耗尽，请接手剩余 PR 验收" \
+  --ask-brief
 ```
 
-### MCP 工具（10 个）与 HTTP 端点
+### MCP 工具（12 个）与 HTTP 端点
 
-安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 10 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
+安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 12 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
 
 - **只读（`read` / `read-write`）**：`matters_list`、`matter_context`
-- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
+- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`
 
-所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（包含统一自举端点 `POST /api/matters/bootstrap`，受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
+所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（包含统一自举端点 `POST /api/matters/bootstrap` 与原子主控交接端点 `POST /api/matters/:matterId/handover`，受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
 
 ### 卸载插件与自定义记忆后端（嵌入式 Hub）
 

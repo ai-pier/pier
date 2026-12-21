@@ -236,6 +236,20 @@ export async function migrateMattersPostgresSchema(
       await tx.query(`INSERT INTO ${tables.migrations} (plugin_id, version, name)
         VALUES ('matters', 4, '004_matters_callback_delivery')`);
     }
+    const appliedV5 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 5`,
+    );
+    if (!appliedV5.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.sessions}
+           ADD COLUMN IF NOT EXISTS handed_over_to TEXT`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 5, '005_matters_coordinator_handover')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

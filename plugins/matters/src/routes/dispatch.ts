@@ -12,6 +12,7 @@ import { matterLimits, matterSessionRoles, type MatterDelegation } from '../mode
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
+import { assertNotDemotedCoordinator } from '../handover.ts';
 
 type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
@@ -55,6 +56,7 @@ export function registerDispatchRoute(
     Body: {
       matterId: string;
       supervisorSessionId?: string;
+      callerSessionId?: string;
       delegate?: boolean;
       agent?: Agent;
       cwd?: string;
@@ -79,6 +81,7 @@ export function registerDispatchRoute(
           properties: {
             matterId: uuidParam,
             supervisorSessionId: sessionIdParam,
+            callerSessionId: sessionIdParam,
             delegate: { type: 'boolean' },
             agent: { type: 'string', pattern: agentIdPattern.source },
             cwd: { type: 'string', minLength: 1, maxLength: 4096 },
@@ -116,6 +119,7 @@ export function registerDispatchRoute(
       const {
         matterId,
         supervisorSessionId,
+        callerSessionId,
         delegate = true,
         text,
         goal,
@@ -129,9 +133,17 @@ export function registerDispatchRoute(
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
         throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
+      const bindings = await store.listBindings(matterId);
+      const trustedCallerId = host.getTrustedCallerSession?.(req)?.sessionId;
+      const candidateCallerIds = [trustedCallerId, callerSessionId, supervisorSessionId].filter(
+        (id): id is string => Boolean(id),
+      );
+      if (candidateCallerIds.length > 0) {
+        assertNotDemotedCoordinator(bindings, candidateCallerIds);
+      }
       let effectiveSupervisorId = delegate ? supervisorSessionId : undefined;
       if (delegate && !effectiveSupervisorId) {
-        const coordinators = (await store.listBindings(matterId)).filter(
+        const coordinators = bindings.filter(
           (b) => b.role === 'coordinator' && b.workState !== 'archived',
         );
         if (coordinators.length === 1) {
