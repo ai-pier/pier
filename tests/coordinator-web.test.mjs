@@ -14,6 +14,7 @@ import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { openSessionMenu } from './helpers/mobile-nav.ts';
 
 test(
   'the workbench shows persisted MCP access and creates an original collaboration session on a selected device',
@@ -162,7 +163,10 @@ test(
     const row = list.getByTestId('session-row').filter({ hasText: '验收协作会话' });
     await row.getByText('可协作', { exact: true }).waitFor();
     await row.click();
-    await page.locator('.thread-head').getByText('可协作', { exact: true }).waitFor();
+    await openSessionMenu(page);
+    const menu = page.getByTestId('session-menu');
+    assert.ok(await menu.getByText('可协作', { exact: true }).isVisible());
+    await page.keyboard.press('Escape');
     await page.getByTestId('reply-input').fill(input);
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await page.getByText('已汇总两个设备的结果。', { exact: true }).waitFor();
@@ -195,7 +199,10 @@ test(
     );
     await home.getByRole('button', { name: '创建并发送' }).click();
     const submission = (await post).postDataJSON().args;
+    assert.equal(submission.deviceId, node.store.id);
     assert.equal(submission.agent, 'claude');
+    assert.equal(submission.pierMcp, 'read-write');
+    assert.equal(submission.text, first);
     await page.getByRole('heading', { name: first }).waitFor();
     await list.getByTestId('session-row').filter({ hasText: first }).getByText('可协作').waitFor();
     assert.equal(creations.length, 1);
@@ -203,6 +210,7 @@ test(
     assert.equal(originals.get(creations[0].nativeId)[0].text, first);
     const operation = await center.client.operation(submission.requestId);
     assert.ok(operation.receipt.sessionId.startsWith(`device.${node.store.id}.`));
+    assert.equal(operation.receipt.nativeId, creations[0].nativeId);
     const repeated = await node.client.createWorkspaceSession(submission);
     assert.equal(repeated.sessionId, operation.receipt.sessionId);
     assert.equal(creations.length, 1);
