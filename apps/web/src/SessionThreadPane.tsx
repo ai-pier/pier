@@ -63,6 +63,8 @@ export function SessionThreadPane({
   onRefresh,
   demo,
   onShare,
+  onCommands,
+  onNewChat,
   onManageProviders,
   onSwitchRuntime,
   onPreviewSession,
@@ -92,6 +94,8 @@ export function SessionThreadPane({
   onRefresh(): void;
   demo?: DemoSource;
   onShare?(session: Session): void;
+  onCommands?(): void;
+  onNewChat?(): void;
   onManageProviders?(): void;
   onSwitchRuntime?(seed: {
     sourceSessionId?: string;
@@ -280,6 +284,8 @@ export function SessionThreadPane({
         onJump={jumpTo}
         showDevice={catalogSessions.some((item) => item.device)}
         onShare={onShare}
+        onCommands={onCommands}
+        onNewChat={onNewChat}
         sidePaneTriggers={sidePaneTriggers}
         onOpenSidebar={onOpenSidebar}
         connectionDegraded={disconnected}

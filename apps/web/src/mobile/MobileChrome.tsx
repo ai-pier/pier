@@ -1,11 +1,11 @@
-import { useMemo, useRef } from 'react';
+import { useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import {
   CommandPalette,
   usePaletteCommands,
   useSessionCommands,
-  type CommandPaletteHandle,
+  type WorkspacePalette,
 } from '../CommandPalette.tsx';
 import { useLocale } from '../i18n.tsx';
 import type { ThemeMode } from '../orchestration.ts';
@@ -16,6 +16,7 @@ import { NewChatFab } from './NewChatFab.tsx';
 import { useMobileNavStack } from './useMobileNavStack.ts';
 
 export interface MobileChromeProps {
+  palette: WorkspacePalette;
   view: string;
   sessions: readonly Session[];
   dismissals?: Readonly<Record<string, string>>;
@@ -37,6 +38,7 @@ export interface MobileChromeProps {
  * desktop Rail; Workspace itself stays free of plugin-context hooks.
  */
 export function MobileChrome({
+  palette,
   view,
   sessions,
   dismissals,
@@ -54,7 +56,6 @@ export function MobileChrome({
   const { isEn } = useLocale();
   const { isMobile, mobileLayer: layer } = useMobileNavStack();
   const { primaryPluginViews, secondaryPluginViews } = useWorkspaceViewPartition(view);
-  const palette = useRef<CommandPaletteHandle>(null);
   const viewCommands = usePaletteCommands(secondaryPluginViews, onViewTap);
   const sessionCommands = useSessionCommands(sessions, onOpenSession);
   const paletteCommands = useMemo(
@@ -95,14 +96,14 @@ export function MobileChrome({
         dismissals={dismissals}
         onConsoleTap={handleConsoleTap}
         onViewTap={onViewTap}
-        onSearchTap={() => palette.current?.open()}
+        onSearchTap={() => palette.open?.()}
         onMoreTap={onMoreTap}
       />
 
       {layer === 'list' && <NewChatFab onClick={onNewChat} />}
 
       <CommandPalette
-        ref={palette}
+        ref={palette.register}
         commands={paletteCommands}
         allowEmpty
         placeholder={isEn ? 'Search sessions, views, commands…' : '搜索会话、视图或命令…'}

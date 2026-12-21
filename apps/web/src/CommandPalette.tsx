@@ -13,12 +13,25 @@ import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
+import { afterMobileTraversal, pushOverlay } from './mobile/useMobileNavStack.ts';
 import { usePlugins } from './plugin-host.ts';
 import { localizedText } from './useWorkspaceViewPartition.ts';
 
 /** Imperative open control so any navigation surface can launch the palette. */
 export interface CommandPaletteHandle {
   open(): void;
+}
+
+// Only the current navigation surface mounts a palette. Publish its action to
+// the workspace while the dialog exists, including mobile's empty search.
+export function useWorkspacePalette(): WorkspacePalette {
+  const [handle, register] = useState<CommandPaletteHandle | null>(null);
+  return { register, open: handle?.open };
+}
+
+export interface WorkspacePalette {
+  register: Ref<CommandPaletteHandle>;
+  open?: () => void;
 }
 
 /**
@@ -96,6 +109,7 @@ export function CommandPalette({
 }) {
   const { isEn } = useLocale();
   const palette = useRef<HTMLDialogElement>(null);
+  const releaseOverlay = useRef<() => void>(undefined);
   const paletteInput = useRef<HTMLInputElement>(null);
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
@@ -119,21 +133,29 @@ export function CommandPalette({
     );
   }, [commands, paletteQuery]);
 
+  const closePalette = useCallback(() => {
+    palette.current?.close();
+    releaseOverlay.current?.();
+    releaseOverlay.current = undefined;
+  }, []);
+  useLayoutEffect(() => closePalette, [dialogMounted, closePalette]);
+
   const openPalette = useCallback(() => {
     beforeOpen.current?.();
     setPaletteQuery('');
     setPaletteIndex(0);
     if (palette.current && !palette.current.open) {
       palette.current.showModal();
+      releaseOverlay.current = pushOverlay('command-palette', closePalette);
     }
     requestAnimationFrame(() => paletteInput.current?.focus());
-  }, []);
-  useImperativeHandle(ref, () => ({ open: openPalette }), [openPalette]);
+  }, [closePalette]);
+  useImperativeHandle(dialogMounted ? ref : null, () => ({ open: openPalette }), [openPalette]);
 
   const runCommand = (cmd: PierRegisteredCommand) => {
-    palette.current?.close();
+    closePalette();
     setPaletteQuery('');
-    void cmd.run();
+    afterMobileTraversal(() => void cmd.run());
   };
 
   useEffect(() => {
@@ -148,7 +170,7 @@ export function CommandPalette({
       if (isPaletteShortcut) {
         event.preventDefault();
         if (palette.current?.open) {
-          palette.current.close();
+          closePalette();
         } else {
           openPalette();
         }
@@ -156,7 +178,7 @@ export function CommandPalette({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [dialogMounted, openPalette]);
+  }, [dialogMounted, openPalette, closePalette]);
 
   if (!dialogMounted) return null;
   return (
@@ -165,8 +187,12 @@ export function CommandPalette({
       aria-label={isEn ? 'Workspace Commands' : '工作区命令面板'}
       data-testid="command-palette-dialog"
       ref={palette}
+      onCancel={(e) => {
+        e.preventDefault();
+        closePalette();
+      }}
       onClick={(e) => {
-        if (e.target === palette.current) palette.current.close();
+        if (e.target === palette.current) closePalette();
       }}
     >
       <header>
@@ -174,7 +200,7 @@ export function CommandPalette({
         <button
           type="button"
           aria-label={isEn ? 'Close commands' : '关闭命令面板'}
-          onClick={() => palette.current?.close()}
+          onClick={closePalette}
         >
           <Icon name="close" size={16} />
         </button>

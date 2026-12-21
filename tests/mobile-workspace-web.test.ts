@@ -28,6 +28,7 @@ import {
   openMobileCompose,
   openMobileSessionList,
   openSessionMenu,
+  waitForMobileLayer,
   waitForOverlayHistorySettled,
 } from './helpers/mobile-nav.ts';
 
@@ -237,7 +238,20 @@ async function checkTabBar(page: Page, name: string) {
   await more.getByText('用量 & 额度', { exact: true }).waitFor();
   await checkBounds(page, name + 'more');
   await page.getByTestId('mobile-tab-console').click();
-  await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+  await waitForMobileLayer(page, 'list');
+
+  // One Back from a secondary view should restore the list with search closed.
+  const root = page.url();
+  await page.getByTestId('mobile-tab-search').click();
+  const palette = page.getByTestId('command-palette-dialog');
+  await palette.getByRole('option').filter({ hasText: '用量 & 额度' }).click();
+  await palette.waitFor({ state: 'hidden' });
+  await waitForMobileLayer(page, 'view');
+  await page.getByTestId('pier-usage-dashboard').waitFor();
+  await page.goBack();
+  await waitForMobileLayer(page, 'list');
+  assert.equal(page.url(), root);
+  await waitForOverlayHistorySettled(page);
 }
 
 async function checkHome(page: Page, mobile: boolean, name: string, matterId: string) {
@@ -525,17 +539,37 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
   await surface.getByRole('button', { name: '复制 ID' }).waitFor();
   await surface.getByTestId('thread-provider-badge').waitFor();
   const outline = surface.getByRole('button', { name: '对话目录 16' });
+  const commands = surface.getByRole('button', { name: '搜索与命令' });
   await outline.waitFor();
   if (mobile) {
     await checkContext('sheet');
     await shot(name + 'menu');
+    await commands.scrollIntoViewIfNeeded();
+    await shot(name + 'menu-actions');
   }
   await checkPopup('thread-surface');
-  await openSessionMenu(page);
-  await surface.getByRole('button', { name: '搜索与命令' }).click();
-  await page.getByTestId('command-palette-dialog').waitFor();
+  const palette = page.getByTestId('command-palette-dialog');
+  const historyLength = await page.evaluate(() => history.length);
+  async function openCommands() {
+    await openSessionMenu(page);
+    await commands.click();
+    await surface.waitFor({ state: 'hidden' });
+    await palette.waitFor();
+    await palette.getByRole('option').filter({ hasText: '用量 & 额度' }).waitFor();
+    if (mobile) await page.waitForFunction(() => history.state?.pierOverlay === 'command-palette');
+  }
+  await openCommands();
+  if (mobile) {
+    await palette.getByRole('option').filter({ hasText: '项目计划与交付评审' }).waitFor();
+    await shot(name + 'commands');
+    await checkPopup('command-palette-dialog');
+    await openCommands();
+  }
   await page.keyboard.press('Escape');
+  await palette.waitFor({ state: 'hidden' });
   await waitForOverlayHistorySettled(page);
+  assert.equal(page.url(), session);
+  assert.equal(await page.evaluate(() => history.length), historyLength);
   await title.click();
   await outline.click();
   await page.locator('.thread-outline').waitFor();
@@ -609,7 +643,7 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     await surface.getByRole('button', { name: '基于此会话新建' }).click();
     await page.getByTestId('home-composer').waitFor();
     await page.goBack();
-    await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+    await waitForMobileLayer(page, 'list');
   } else {
     // Extra legacy controls must move the group together, without duplicating slots.
     await head.locator('.thread-head-plugins').evaluate((el) => {

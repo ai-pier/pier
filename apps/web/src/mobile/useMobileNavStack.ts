@@ -90,14 +90,18 @@ function traverse(delta: number) {
   history.go(-delta);
 }
 
-const whenSettled = (run: () => void) => (pendingTraversals > 0 ? deferred.push(run) : run());
+/** Navigation actions must run on the entry revealed by closing an overlay. */
+export function afterMobileTraversal(run: () => void): void {
+  if (pendingTraversals > 0) deferred.push(run);
+  else run();
+}
 
 /**
  * Write a workspace hash. On mobile, swapping between non-root layers replaces
  * the entry so the list root always stays exactly one back step away.
  */
 export function commitNavigation(hash: string, replace: boolean, search?: string): void {
-  whenSettled(() => {
+  afterMobileTraversal(() => {
     const url = new URL(location.href);
     url.hash = hash;
     if (search !== undefined) url.search = search;
@@ -141,7 +145,7 @@ export function pushOverlay(id: string, onClose: () => void): () => void {
   const key = `${performance.timeOrigin}:${(overlaySeq += 1)}`;
   overlays.push({ id, key, onClose });
   emitOverlayChange();
-  whenSettled(() => {
+  afterMobileTraversal(() => {
     if (!overlays.some((entry) => entry.key === key)) return;
     history.pushState({ ...baseState(), pierOverlay: id, pierOverlayKey: key }, '');
   });

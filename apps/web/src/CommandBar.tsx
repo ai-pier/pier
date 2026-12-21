@@ -1,11 +1,7 @@
-import { useMemo, useRef } from 'react';
+import { useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
 import { BrandMark } from './AgentLogo.tsx';
-import {
-  CommandPalette,
-  usePaletteCommands,
-  type CommandPaletteHandle,
-} from './CommandPalette.tsx';
+import { CommandPalette, usePaletteCommands, type WorkspacePalette } from './CommandPalette.tsx';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
@@ -15,6 +11,7 @@ import { useRailMoreViewsMenu } from './useRailMoreViewsMenu.ts';
 import { localizedText, useWorkspaceViewPartition } from './useWorkspaceViewPartition.ts';
 
 export function CommandBar({
+  palette,
   view,
   onChangeView,
   sessions,
@@ -25,6 +22,7 @@ export function CommandBar({
   onOpenDevices,
   onOpenProviders,
 }: {
+  palette: WorkspacePalette;
   view: string;
   onChangeView(view: string): void;
   sessions: readonly Session[];
@@ -45,9 +43,7 @@ export function CommandBar({
   const { primaryPluginViews, secondaryPluginViews, isSecondaryViewActive } =
     useWorkspaceViewPartition(view);
   const more = useRailMoreViewsMenu(secondaryPluginViews.length);
-  const palette = useRef<CommandPaletteHandle>(null);
   const paletteCommands = usePaletteCommands(secondaryPluginViews, onChangeView);
-  const hasCommands = paletteCommands.length > 0;
   const settingsLabel = isEn ? 'Settings' : '设置';
 
   return (
@@ -122,17 +118,17 @@ export function CommandBar({
       <div className="nav-rail-spacer" />
 
       <CommandPalette
-        ref={palette}
+        ref={palette.register}
         commands={paletteCommands}
         onBeforeOpen={() => more.setOpen(false)}
       />
 
       <div className="nav-rail-group nav-rail-utilities">
-        {hasCommands && (
+        {palette.open && (
           <button
             type="button"
             className="rail-btn"
-            onClick={() => palette.current?.open()}
+            onClick={palette.open}
             aria-label={isEn ? 'Command Palette' : '命令面板'}
             aria-haspopup="dialog"
             title={isEn ? 'Commands (⌘K / Mod+Shift+P)' : '命令面板（⌘K / Mod+Shift+P）'}
