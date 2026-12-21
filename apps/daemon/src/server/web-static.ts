@@ -4,6 +4,11 @@ import { promisify } from 'node:util';
 import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import serveStatic from '@fastify/static';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  negotiateAcceptedEncodings,
+  negotiateEncoding,
+  type SupportedEncoding,
+} from './compression.ts';
 
 const brotliAsync = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
@@ -23,7 +28,7 @@ const COMPRESSIBLE_STATIC_EXTENSIONS = new Set([
 const MIN_PLUGIN_COMPRESS_BYTES = 1024;
 const MAX_PLUGIN_COMPRESSED_CACHE_ENTRIES = 64;
 
-export type SupportedCompressionEncoding = 'br' | 'gzip';
+export type SupportedCompressionEncoding = SupportedEncoding;
 
 interface StaticHeaderPlan {
   cacheControl: string;
@@ -51,7 +56,7 @@ export function resolveStaticCacheControl(canonicalRelPath: string): string {
     return 'public, max-age=31536000, immutable';
   }
   if (ICON_ASSET_PATTERN.test(canonicalRelPath)) {
-    return 'public, max-age=86400';
+    return 'public, no-cache';
   }
   return 'no-cache';
 }
@@ -93,49 +98,17 @@ export function appendVaryHeader(reply: FastifyReply, token: string): void {
   reply.header('Vary', [...entries, token].join(', '));
 }
 
-function parseQuality(rawParams: readonly string[]): number | undefined {
-  for (const param of rawParams) {
-    const trimmed = param.trim().toLowerCase();
-    if (!trimmed.startsWith('q=')) continue;
-    const parsed = Number(trimmed.slice(2));
-    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) return undefined;
-    return parsed;
-  }
-  return 1;
-}
-
 export function negotiateCompressionEncoding(
   acceptEncodingHeader: string | string[] | undefined,
 ): SupportedCompressionEncoding | undefined {
-  const raw = Array.isArray(acceptEncodingHeader)
-    ? acceptEncodingHeader.join(',')
-    : (acceptEncodingHeader ?? '');
-  if (!raw.trim()) return undefined;
+  return negotiateEncoding(acceptEncodingHeader) ?? undefined;
+}
 
-  let brQ: number | undefined;
-  let gzipQ: number | undefined;
-  let wildcardQ: number | undefined;
-
-  for (const part of raw.split(',')) {
-    const segments = part.split(';');
-    const coding = segments[0]?.trim().toLowerCase();
-    if (!coding) continue;
-    const q = parseQuality(segments.slice(1));
-    if (q === undefined) continue;
-    if (coding === 'br') {
-      brQ = brQ === undefined ? q : Math.max(brQ, q);
-    } else if (coding === 'gzip') {
-      gzipQ = gzipQ === undefined ? q : Math.max(gzipQ, q);
-    } else if (coding === '*') {
-      wildcardQ = wildcardQ === undefined ? q : Math.max(wildcardQ, q);
-    }
-  }
-
-  const effectiveBr = brQ ?? 0;
-  const effectiveGzip = gzipQ ?? (wildcardQ !== undefined ? wildcardQ : 0);
-
-  if (effectiveBr <= 0 && effectiveGzip <= 0) return undefined;
-  return effectiveBr >= effectiveGzip ? 'br' : 'gzip';
+function normalizeStaticAcceptEncoding(header: string | string[] | undefined): string {
+  const accepted = negotiateAcceptedEncodings(header);
+  if (accepted.length === 0) return 'identity';
+  if (accepted.length === 1) return accepted[0]!;
+  return `${accepted[0]};q=1, ${accepted[1]};q=0.5`;
 }
 
 function cacheCompressedBuffer(key: string, value: Buffer): void {
@@ -199,6 +172,13 @@ export function registerWebStatic(app: FastifyInstance, webRoot: string): void {
   const resolvedRoot = resolve(webRoot);
   app.register(async (staticScope) => {
     const headerPlans = new WeakMap<object, StaticHeaderPlan>();
+    staticScope.addHook('onRequest', async (req) => {
+      if (req.headers['accept-encoding'] !== undefined) {
+        req.headers['accept-encoding'] = normalizeStaticAcceptEncoding(
+          req.headers['accept-encoding'],
+        );
+      }
+    });
     staticScope.addHook('onSend', async (_req, reply, payload) => {
       const plan = headerPlans.get(reply.raw);
       if (!plan || reply.statusCode >= 400) return payload;

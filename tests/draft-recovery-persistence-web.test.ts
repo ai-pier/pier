@@ -17,10 +17,31 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createDraftStore,
+  formatDraftAccountScope,
   MAX_DRAFT_AGE_MS,
   MAX_DRAFT_SESSIONS,
+  setDraftAccountScope,
   type StorageLike,
 } from '../apps/web/src/draft-persistence.ts';
+import {
+  buildFailedSendRecord,
+  DELIVERY_UNKNOWN_CODE,
+  isDeliveryUnknownError,
+  recordDraftSendFailure,
+  shouldKeepRequestIdOnFailure,
+} from '../apps/web/src/composer-failed-send.ts';
+import {
+  clearHomeDraftIfOwned,
+  clearPendingCreationIfOwned,
+  draftKey,
+  filterUnreferencedHomeImages,
+  pendingCreation,
+  persistHomeCreationFailure,
+  savePendingCreation,
+  stageHomeCreationSubmission,
+  type PendingCreation,
+} from '../apps/web/src/new-session-draft.ts';
+import { PierClientError } from '../packages/sdk/src/index.ts';
 import type { DraftImage } from '../apps/web/src/draft-images.ts';
 import { editorValue } from './fixtures/editor.ts';
 import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
@@ -205,7 +226,7 @@ test('draft persistence enforces 50-session LRU cap and discards evicted orphan 
   assert.equal(remainingDraftKeys.length, MAX_DRAFT_SESSIONS);
 });
 
-test('draft persistence evicts oldest LRU drafts on QuotaExceededError and rethrows only oversized single drafts', () => {
+test('draft persistence evicts only eligible current-scope ordinary drafts on QuotaExceededError and falls back to memory without harming other records', () => {
   let clock = 1_700_000_000_000;
   const discarded: string[] = [];
   const tightStorage = createMemoryStorage({ maxBytes: 520 });
@@ -229,20 +250,359 @@ test('draft persistence evicts oldest LRU drafts on QuotaExceededError and rethr
   assert.equal(store.loadDraft('sess-c').text, 'C'.repeat(140));
   assert.deepEqual(discarded, ['img-a']);
 
-  // Single oversized draft when storage itself is writable (probe succeeds) still throws QuotaExceededError.
-  const valueLimitedStorage = createMemoryStorage({ rejectValueLargerThan: 80 });
+  // Oversized single draft (> storage per-item quota or > maxSingleDraftChars) must fall back
+  // to memory without destroying any persisted drafts or discarding IndexedDB images.
+  const valueLimitedStorage = createMemoryStorage({ rejectValueLargerThan: 180 });
+  const limitedDiscarded: string[] = [];
   const limitedStore = createDraftStore({
     storage: valueLimitedStorage,
     legacyStorage: createMemoryStorage(),
     now: () => clock,
-    onDiscardImages: () => {},
+    maxSingleDraftChars: 140,
+    onDiscardImages: (images) => {
+      limitedDiscarded.push(...images.map((i) => i.key));
+    },
   });
+  limitedStore.saveDraft('sess-keep', { text: '保留草稿', images: [makeImage('img-keep')] });
   limitedStore.saveDraft('sess-x', { text: '短草稿' });
-  assert.throws(
-    () => limitedStore.saveDraft('sess-x', { text: '超长'.repeat(60) }),
-    (error: unknown) => error instanceof DOMException && error.name === 'QuotaExceededError',
+  // Case 1: exceeds maxSingleDraftChars directly
+  limitedStore.saveDraft('sess-x', { text: '超长'.repeat(80) });
+  assert.equal(limitedStore.isUsingMemoryFallback(), true);
+  assert.equal(limitedStore.loadDraft('sess-x').text, '超长'.repeat(80));
+  assert.equal(limitedStore.loadDraft('sess-keep').text, '保留草稿');
+  assert.ok(valueLimitedStorage.getItem('ai-pier.draft.sess-keep')?.includes('保留草稿'));
+  assert.deepEqual(limitedDiscarded, [], 'oversized draft must never discard other images');
+
+  // Case 2: below maxSingleDraftChars, but exceeds storage item limit -> rollback & memory fallback
+  const itemLimitedStorage = createMemoryStorage({ rejectValueLargerThan: 150 });
+  const itemDiscarded: string[] = [];
+  const itemStore = createDraftStore({
+    storage: itemLimitedStorage,
+    legacyStorage: createMemoryStorage(),
+    now: () => clock,
+    onDiscardImages: (images) => {
+      itemDiscarded.push(...images.map((i) => i.key));
+    },
+  });
+  itemStore.saveDraft('sess-other', { text: '其他会话', images: [makeImage('img-other')] });
+  itemStore.saveDraft('sess-big', { text: 'Z'.repeat(160) });
+  assert.equal(itemStore.loadDraft('sess-big').text, 'Z'.repeat(160));
+  assert.equal(itemStore.loadDraft('sess-other').text, '其他会话');
+  assert.ok(itemLimitedStorage.getItem('ai-pier.draft.sess-other')?.includes('其他会话'));
+  assert.deepEqual(itemDiscarded, [], 'failed eviction rollback must never discard images');
+});
+
+test('QuotaExceededError eviction never deletes other share/account scopes, in-flight requestId drafts, sent records, or pending creations', () => {
+  let clock = 1_700_000_000_000;
+  let shareScope = '';
+  let accountScope = 'ws-1/user:alice';
+  const discarded: string[] = [];
+  const tight = createMemoryStorage({ maxBytes: 1400 });
+  const store = createDraftStore({
+    storage: tight,
+    legacyStorage: createMemoryStorage(),
+    getScope: () => shareScope,
+    getAccountScope: () => accountScope,
+    now: () => clock,
+    onDiscardImages: (images) => {
+      discarded.push(...images.map((i) => i.key));
+    },
+  });
+
+  // Seed protected records in other scopes & current scope
+  shareScope = 'share-other';
+  store.saveDraft('sess-share', { text: '分享域草稿', images: [makeImage('img-share')] });
+  shareScope = '';
+  accountScope = 'ws-1/user:bob';
+  store.saveDraft('sess-bob', { text: 'Bob 草稿', images: [makeImage('img-bob')] });
+  accountScope = 'ws-1/user:alice';
+  clock += 100;
+  store.saveDraft('sess-inflight', {
+    text: '在途待确认',
+    requestId: 'req-inflight-1',
+    images: [makeImage('img-inflight')],
+  });
+  clock += 100;
+  store.saveDraft(store.sentDraftId('sess-inflight', 'req-sent-1'), {
+    text: '已发恢复副本',
+    requestId: 'req-sent-1',
+    images: [makeImage('img-sent')],
+  });
+  clock += 100;
+  store.writeScopedRaw(
+    'new-session',
+    JSON.stringify({ text: '待创建任务', requestId: 'req-create-1', updatedAt: clock }),
   );
-  assert.equal(limitedStore.loadDraft('sess-x').text, '短草稿');
+  clock += 100;
+  store.saveDraft('sess-ordinary', { text: '普通可淘汰草稿', images: [makeImage('img-ordinary')] });
+
+  // Attempt to write a huge draft that cannot fit even after removing sess-ordinary
+  clock += 100;
+  store.saveDraft('sess-huge', { text: 'X'.repeat(900) });
+
+  // Rollback preserved every single persisted record and discarded 0 images!
+  assert.equal(
+    store.loadDraft('sess-huge').text,
+    'X'.repeat(900),
+    'huge draft falls back to memory',
+  );
+  assert.equal(
+    store.loadDraft('sess-ordinary').text,
+    '普通可淘汰草稿',
+    'ordinary draft rolled back',
+  );
+  assert.equal(store.loadDraft('sess-inflight').requestId, 'req-inflight-1');
+  assert.deepEqual(store.sentDrafts('sess-inflight'), ['sent:sess-inflight:req-sent-1']);
+  assert.ok(store.readScopedRaw('new-session')?.includes('待创建任务'));
+  accountScope = 'ws-1/user:bob';
+  assert.equal(store.loadDraft('sess-bob').text, 'Bob 草稿');
+  shareScope = 'share-other';
+  assert.equal(store.loadDraft('sess-share').text, '分享域草稿');
+  assert.deepEqual(discarded, [], 'no attachments discarded when write fell back to memory');
+});
+
+test('draft persistence isolates ordinary drafts, attachments, and pending creations across accounts while preserving same-account token rotation', async () => {
+  let clock = 1_700_000_000_000;
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  try {
+    const env = await import('../apps/web/src/environment.ts');
+    // Default local admin without workspace keeps legacy default key compatibility
+    assert.equal(formatDraftAccountScope({ principalId: 'admin', role: 'admin' }), '');
+    const aliceScope = formatDraftAccountScope({
+      workspaceId: 'hub-1',
+      principalId: 'alice',
+      role: 'user',
+    });
+    const bobScope = formatDraftAccountScope({
+      workspaceId: 'hub-1',
+      principalId: 'bob',
+      role: 'user',
+    });
+    assert.notEqual(aliceScope, bobScope);
+    assert.notEqual(aliceScope, '');
+
+    // Alice writes session draft, home draft, attachment ref, and PendingCreation
+    setDraftAccountScope({ workspaceId: 'hub-1', principalId: 'alice', role: 'user' });
+    env.storeToken('alice-token-1');
+    env.saveDraft('home-composer', {
+      text: 'Alice 首页草稿',
+      images: [makeImage('img-alice')],
+    });
+    env.saveDraft('sess-shared-id', { text: 'Alice 会话回复' });
+    savePendingCreation(draftKey, {
+      agent: 'codex',
+      cwd: '/work/alice',
+      text: 'Alice 待创建',
+      images: [makeImage('img-alice-pending')],
+      requestId: 'req-alice-1',
+      draftVersion: 'ver-alice-1',
+    });
+
+    // Same account Alice rotates token (e.g. daemon restart / re-login): everything preserved!
+    env.storeToken('alice-token-2');
+    setDraftAccountScope({ workspaceId: 'hub-1', principalId: 'alice', role: 'user' });
+    assert.equal(env.loadDraft('home-composer').text, 'Alice 首页草稿');
+    assert.equal(env.loadDraft('home-composer').images?.[0]?.key, 'img-alice');
+    assert.equal(env.loadDraft('sess-shared-id').text, 'Alice 会话回复');
+    assert.equal(pendingCreation(draftKey)?.requestId, 'req-alice-1');
+
+    // Switch to Bob on the same browser & Hub: completely isolated!
+    env.storeToken('bob-token-1');
+    setDraftAccountScope({ workspaceId: 'hub-1', principalId: 'bob', role: 'user' });
+    assert.equal(env.loadDraft('home-composer').text, '');
+    assert.equal(env.loadDraft('home-composer').images, undefined);
+    assert.equal(env.loadDraft('sess-shared-id').text, '');
+    assert.equal(pendingCreation(draftKey), undefined);
+
+    // Bob writes his own draft, then switching back to Alice restores Alice untouched
+    env.saveDraft('home-composer', { text: 'Bob 首页草稿' });
+    setDraftAccountScope({ workspaceId: 'hub-1', principalId: 'alice', role: 'user' });
+    assert.equal(env.loadDraft('home-composer').text, 'Alice 首页草稿');
+    assert.equal(pendingCreation(draftKey)?.text, 'Alice 待创建');
+    clock += 1000;
+  } finally {
+    setDraftAccountScope('');
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+  }
+});
+
+test('send & create failure classification keeps original requestId on gateway 502/504 http_error and network TypeError/AbortError', () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  const prevWindow = globalThis.window;
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  Object.defineProperty(globalThis, 'window', {
+    value: { dispatchEvent: () => true },
+    configurable: true,
+  });
+  setDraftAccountScope('');
+  try {
+    // Non-JSON gateway errors & transport exceptions are all delivery_unknown -> MUST keep requestId
+    const uncertainErrors: unknown[] = [
+      new PierClientError('http_error', 'Bad Gateway', 502),
+      new PierClientError('http_error', 'Gateway Timeout', 504),
+      new PierClientError('http_error', 'Service Unavailable', 503),
+      new PierClientError('http_error', 'Internal Server Error', 500),
+      new PierClientError('http_error', '', 0),
+      new PierClientError('delivery_unknown', 'unknown', 502),
+      new TypeError('Failed to fetch'),
+      new DOMException('The operation was aborted.', 'AbortError'),
+      new DOMException('Signal timed out', 'TimeoutError'),
+      Object.assign(new Error('offline'), { name: 'NetworkError' }),
+    ];
+    for (const err of uncertainErrors) {
+      assert.equal(isDeliveryUnknownError(err), true, `expected uncertain for ${String(err)}`);
+      assert.equal(shouldKeepRequestIdOnFailure(err), true);
+      const rec = buildFailedSendRecord(err, 'zh', 'req-keep-1');
+      assert.equal(rec.code, DELIVERY_UNKNOWN_CODE);
+      assert.ok(rec.message.trim().length > 0, 'failedSend message must never be empty');
+
+      local.setItem(
+        'ai-pier.draft.sess-lock',
+        JSON.stringify({ text: '幂等消息', requestId: 'req-keep-1', updatedAt: Date.now() }),
+      );
+      recordDraftSendFailure('sess-lock', 'req-keep-1', err, 'zh');
+      const after = JSON.parse(local.getItem('ai-pier.draft.sess-lock')!) as {
+        requestId?: string;
+        failedSend?: { code?: string; requestId?: string };
+      };
+      assert.equal(after.requestId, 'req-keep-1', 'requestId must stay locked on uncertain error');
+      assert.equal(after.failedSend?.code, DELIVERY_UNKNOWN_CODE);
+    }
+
+    // Definite client rejections release requestId so retry uses a fresh UUID
+    const definiteRejections = [
+      new PierClientError('http_error', 'Bad Request', 400),
+      new PierClientError('http_error', 'Unauthorized', 401),
+      new PierClientError('http_error', 'Forbidden', 403),
+      new PierClientError('http_error', 'Not Found', 404),
+      new PierClientError('http_error', 'Payload Too Large', 413),
+      new PierClientError('http_error', 'Unprocessable Entity', 422),
+      new PierClientError('validation_failed', '参数无效', 422),
+    ];
+    for (const err of definiteRejections) {
+      assert.equal(isDeliveryUnknownError(err), false);
+      assert.equal(shouldKeepRequestIdOnFailure(err), false);
+      local.setItem(
+        'ai-pier.draft.sess-rel',
+        JSON.stringify({ text: '可重试消息', requestId: 'req-rel-1', updatedAt: Date.now() }),
+      );
+      recordDraftSendFailure('sess-rel', 'req-rel-1', err, 'zh');
+      const after = JSON.parse(local.getItem('ai-pier.draft.sess-rel')!) as {
+        requestId?: string;
+        failedSend?: { requestId?: string };
+      };
+      assert.equal(after.requestId, undefined, 'definite rejection releases requestId');
+      assert.equal(after.failedSend?.requestId, 'req-rel-1');
+    }
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+    Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+  }
+});
+
+test('new-session cross-tab ownership prevents Tab B edits from clearing Tab A PendingCreation and prevents Tab A completion from wiping Tab B draft', async () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  setDraftAccountScope('');
+  try {
+    const env = await import('../apps/web/src/environment.ts');
+    const imgA = makeImage('img-tab-a');
+    const imgB = makeImage('img-tab-b');
+    const tabASnapshot: PendingCreation = {
+      agent: 'codex',
+      cwd: '/work/project',
+      text: 'Tab A 正在创建的任务',
+      images: [imgA],
+      requestId: 'req-tab-a',
+      draftVersion: 'ver-tab-a',
+    };
+    stageHomeCreationSubmission(draftKey, 'home-composer', tabASnapshot);
+
+    // Tab B (which owns a different draftVersion/requestId) types new content:
+    // attempting owned clear with Tab B's identity must NOT clear Tab A's PendingCreation.
+    assert.equal(
+      clearPendingCreationIfOwned(draftKey, {
+        requestId: 'req-tab-b',
+        draftVersion: 'ver-tab-b',
+      }),
+      false,
+    );
+    assert.equal(pendingCreation(draftKey)?.requestId, 'req-tab-a');
+
+    // Tab B saves its brand-new home draft with ver-tab-b (and its own image + shared imgA)
+    env.saveDraft('home-composer', {
+      text: 'Tab B 新输入的草稿',
+      draftVersion: 'ver-tab-b',
+      images: [imgA, imgB],
+    });
+
+    // Tab A finishes creation: clears its own PendingCreation, but MUST NOT wipe Tab B's home draft
+    assert.equal(
+      clearPendingCreationIfOwned(draftKey, {
+        requestId: 'req-tab-a',
+        draftVersion: 'ver-tab-a',
+      }),
+      true,
+    );
+    assert.equal(
+      clearHomeDraftIfOwned('home-composer', {
+        requestId: 'req-tab-a',
+        draftVersion: 'ver-tab-a',
+      }),
+      false,
+    );
+    assert.equal(env.loadDraft('home-composer').text, 'Tab B 新输入的草稿');
+    // Shared image referenced by Tab B is not treated as orphaned
+    assert.deepEqual(
+      filterUnreferencedHomeImages('home-composer', draftKey, [imgA, makeImage('img-only-a')]).map(
+        (i) => i.key,
+      ),
+      ['img-only-a'],
+    );
+
+    // Tab A failure arriving late also must NOT overwrite Tab B's newer home draft
+    assert.equal(
+      persistHomeCreationFailure(
+        draftKey,
+        'home-composer',
+        {
+          ...tabASnapshot,
+          failedSend: { message: 'timeout', code: DELIVERY_UNKNOWN_CODE, at: Date.now() },
+        },
+        { requestId: 'req-tab-a', draftVersion: 'ver-tab-a' },
+      ),
+      false,
+    );
+    assert.equal(env.loadDraft('home-composer').text, 'Tab B 新输入的草稿');
+
+    // When Tab B itself completes with matching ver-tab-b, home draft clears cleanly
+    assert.equal(
+      clearHomeDraftIfOwned('home-composer', {
+        requestId: 'req-tab-b',
+        draftVersion: 'ver-tab-b',
+      }),
+      true,
+    );
+    assert.equal(env.loadDraft('home-composer').text, '');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+  }
 });
 
 test('draft persistence falls back to in-memory Map in restricted privacy modes without throwing', () => {
@@ -830,5 +1190,113 @@ test(
       assert.deepEqual(pageErrors, []);
       await page.close();
     }
+  },
+);
+
+test(
+  'Chromium E2E: authenticated principal isolation preserves drafts across same-account token rotation and isolates drafts/attachments across accounts',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-draft-account-iso-'));
+    const project = join(root, 'workspace');
+    await mkdir(project, { recursive: true });
+    const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportsImageInput: true,
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new Error('not found');
+      },
+      async read() {
+        throw new Error('not found');
+      },
+      async create(cwd, text) {
+        return { nativeId: randomUUID(), cwd, title: text } as unknown as { nativeId: string };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const journal = new SendJournal(root);
+    const server = buildServer({
+      journal,
+      service: new PierService([{ adapter, source: 'account-iso-e2e' }], () => true),
+      webRoot,
+      policy: {
+        resolvePrincipal(req) {
+          const auth = req.headers.authorization;
+          if (auth === 'Bearer alice-tok-1' || auth === 'Bearer alice-tok-2') {
+            return { id: 'alice', role: 'admin' };
+          }
+          if (auth === 'Bearer bob-tok-1') {
+            return { id: 'bob', role: 'admin' };
+          }
+          return undefined;
+        },
+      },
+    });
+    const address = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+      locale: 'zh-CN',
+    });
+    page.setDefaultTimeout(12_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // 1. Alice signs in and writes a home draft + attaches an image
+    await page.goto(`${address}/#token=alice-tok-1`);
+    const home = page.getByTestId('home-composer');
+    const prompt = home.getByTestId('home-prompt');
+    await prompt.waitFor();
+    await prompt.fill('Alice 专属首页草稿内容');
+    await home.locator('input[type="file"]').setInputFiles({
+      name: 'alice-secret.png',
+      mimeType: 'image/png',
+      buffer: ONE_PIXEL_PNG,
+    });
+    await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
+
+    // 2. Alice rotates token (same account) -> draft and attachment are 100% preserved
+    await page.goto(`${address}/#token=alice-tok-2`);
+    await page.reload();
+    await prompt.waitFor();
+    assert.equal(await editorValue(prompt), 'Alice 专属首页草稿内容');
+    await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
+
+    // 3. Switch to Bob on the exact same origin -> Bob sees zero drafts or attachments from Alice
+    await page.goto(`${address}/#token=bob-tok-1`);
+    await page.reload();
+    await prompt.waitFor();
+    assert.equal(await editorValue(prompt), '', 'Bob must never receive Alice home draft');
+    assert.equal(
+      await home.locator('.new-session-photos').getByText('alice-secret.png').count(),
+      0,
+      'Bob must never receive Alice attachments',
+    );
+
+    // 4. Switch back to Alice -> Alice's draft and attachment are still intact
+    await page.goto(`${address}/#token=alice-tok-2`);
+    await page.reload();
+    await prompt.waitFor();
+    assert.equal(await editorValue(prompt), 'Alice 专属首页草稿内容');
+    await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
+
+    assert.deepEqual(pageErrors, []);
+    await page.close();
   },
 );

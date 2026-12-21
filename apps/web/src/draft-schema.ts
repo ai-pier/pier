@@ -4,8 +4,35 @@ import type { DraftImage } from './draft-images.ts';
 
 export const DRAFT_PREFIX = 'ai-pier.draft.';
 export const SHARE_PREFIX = 'share:';
+export const ACCOUNT_PREFIX = 'acct:';
 export const SENT_PREFIX = 'sent:';
 export const NEW_SESSION_PREFIX = 'new-session';
+
+export interface DraftAccountIdentity {
+  workspaceId?: string;
+  principalId?: string;
+  role?: 'admin' | 'user';
+}
+
+/**
+ * Format a stable namespace key for the authenticated workspace + principal.
+ * Never uses short-lived session tokens so same-account token rotation and
+ * daemon restarts preserve drafts, while switching accounts isolates them.
+ */
+export function formatDraftAccountScope(identity?: DraftAccountIdentity | null): string {
+  if (!identity) return '';
+  const workspaceId = identity.workspaceId?.trim() ?? '';
+  const principalId = identity.principalId?.trim() ?? '';
+  const role = identity.role === 'user' || identity.role === 'admin' ? identity.role : undefined;
+  const isDefaultLocalAdmin =
+    !workspaceId && (!principalId || (principalId === 'admin' && role !== 'user'));
+  if (isDefaultLocalAdmin) return '';
+  const effectiveRole = role ?? (principalId && principalId !== 'admin' ? 'user' : 'admin');
+  const effectivePrincipal = principalId || effectiveRole;
+  return workspaceId
+    ? `${workspaceId}/${effectiveRole}:${effectivePrincipal}`
+    : `${effectiveRole}:${effectivePrincipal}`;
+}
 
 export interface FailedSendRecord {
   message: string;
@@ -25,6 +52,7 @@ export interface Draft {
   requestDelivery?: TurnDelivery;
   settings?: ReplySettings;
   failedSend?: FailedSendRecord;
+  draftVersion?: string;
   updatedAt?: number;
 }
 
@@ -124,6 +152,10 @@ export function parseDraftRecord(raw: string): Draft | undefined {
         parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),
       settings: draftSettings(parsed.settings),
       failedSend: parseFailedSend(parsed.failedSend),
+      draftVersion:
+        typeof parsed.draftVersion === 'string' && parsed.draftVersion.trim()
+          ? parsed.draftVersion
+          : undefined,
       updatedAt:
         typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
           ? parsed.updatedAt
@@ -134,19 +166,24 @@ export function parseDraftRecord(raw: string): Draft | undefined {
   }
 }
 
-export function extractStoredMeta(raw: string): { updatedAt?: number; images: DraftImage[] } {
+export function extractStoredMeta(raw: string): {
+  updatedAt?: number;
+  images: DraftImage[];
+  hasRequestId: boolean;
+} {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return { images: [] };
+    if (!parsed || typeof parsed !== 'object') return { images: [], hasRequestId: false };
     const updatedAt =
       typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
         ? parsed.updatedAt
         : typeof parsed.submittedAt === 'number' && Number.isFinite(parsed.submittedAt)
           ? parsed.submittedAt
           : undefined;
-    return { updatedAt, images: parseDraftImages(parsed.images) ?? [] };
+    const hasRequestId = typeof parsed.requestId === 'string' && parsed.requestId.trim().length > 0;
+    return { updatedAt, images: parseDraftImages(parsed.images) ?? [], hasRequestId };
   } catch {
-    return { images: [] };
+    return { images: [], hasRequestId: false };
   }
 }
 
@@ -162,9 +199,22 @@ export function hasDraftContent(draft: Draft): boolean {
 
 export function stripScopePrefix(storageKey: string): string {
   const rest = storageKey.slice(DRAFT_PREFIX.length);
-  if (!rest.startsWith(SHARE_PREFIX)) return rest;
-  const secondColon = rest.indexOf(':', SHARE_PREFIX.length);
-  return secondColon >= 0 ? rest.slice(secondColon + 1) : rest;
+  if (rest.startsWith(SHARE_PREFIX)) {
+    const secondColon = rest.indexOf(':', SHARE_PREFIX.length);
+    return secondColon >= 0 ? rest.slice(secondColon + 1) : rest;
+  }
+  if (rest.startsWith(ACCOUNT_PREFIX)) {
+    const secondColon = rest.indexOf(':', ACCOUNT_PREFIX.length);
+    return secondColon >= 0 ? rest.slice(secondColon + 1) : rest;
+  }
+  return rest;
+}
+
+export function isKeyInDraftScope(storageKey: string, scopePrefix: string): boolean {
+  if (!storageKey.startsWith(scopePrefix)) return false;
+  if (scopePrefix !== DRAFT_PREFIX) return true;
+  const rest = storageKey.slice(DRAFT_PREFIX.length);
+  return !rest.startsWith(SHARE_PREFIX) && !rest.startsWith(ACCOUNT_PREFIX);
 }
 
 export function isSentStorageKey(storageKey: string): boolean {

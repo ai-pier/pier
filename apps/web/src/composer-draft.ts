@@ -2,12 +2,18 @@ import type { Session } from '@ai-pier/core';
 import { sessionMentionLimits } from '@ai-pier/core';
 import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-pier/core/plugin';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
-import { DRAFT_PREFIX, loadDraft, readToken, saveDraft, type Draft } from './environment.ts';
+import {
+  DRAFT_PREFIX,
+  getDraftAccountScope,
+  loadDraft,
+  readToken,
+  type Draft,
+} from './environment.ts';
+import { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 
-export const draftEvent = 'pier-draft';
-export const composerFocusEvent = 'pier-composer-focus';
+export { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
 
 const MAX_CONTEXT_TEXT_LENGTH = 64_000;
 const supportedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -35,16 +41,12 @@ export function subscribeComposerDraft(listener: () => void) {
   };
 }
 
-export function writeComposerDraft(id: string, draft: Draft) {
-  saveDraft(id, draft);
-  window.dispatchEvent(new Event(draftEvent));
-}
-
 export async function attachDraftImages(id: string, files: readonly File[]): Promise<void> {
   const initialCredential = readToken();
+  const initialScope = getDraftAccountScope();
   validateImages(loadDraft(id).images ?? [], files);
   const added = await storeImages(files);
-  if (readToken() !== initialCredential) {
+  if (readToken() !== initialCredential || getDraftAccountScope() !== initialScope) {
     await discardImages(added);
     return;
   }

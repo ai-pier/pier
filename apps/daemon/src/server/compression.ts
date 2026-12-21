@@ -24,13 +24,15 @@ const Q_VALUE_PATTERN = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 export type SupportedEncoding = 'br' | 'gzip';
 
 /**
- * Parse `Accept-Encoding` per RFC 9110 §12.5.3 and pick `'br'`, `'gzip'`, or `null`.
- * Respects explicit `q=0` exclusions, relative weights, `x-gzip` alias, and `*` wildcards,
- * preferring `'br'` over `'gzip'` on equal positive weights.
+ * Parse `Accept-Encoding` per RFC 9110 §12.5.3 and return all acceptable
+ * supported encodings ordered by descending preference (`'br'` preferred over
+ * `'gzip'` on equal weights). Explicit `q=0` exclusions are never returned.
  */
-export function negotiateEncoding(header: string | string[] | undefined): SupportedEncoding | null {
+export function negotiateAcceptedEncodings(
+  header: string | string[] | undefined,
+): SupportedEncoding[] {
   const raw = Array.isArray(header) ? header.join(',') : header;
-  if (!raw || !raw.trim()) return null;
+  if (!raw || !raw.trim()) return [];
 
   let brQ: number | undefined;
   let gzipQ: number | undefined;
@@ -71,8 +73,20 @@ export function negotiateEncoding(header: string | string[] | undefined): Suppor
   const effectiveBr = brQ !== undefined ? brQ : (wildcardQ ?? 0);
   const effectiveGzip = gzipQ !== undefined ? gzipQ : (wildcardQ ?? 0);
 
-  if (effectiveBr <= 0 && effectiveGzip <= 0) return null;
-  return effectiveBr >= effectiveGzip ? 'br' : 'gzip';
+  const accepted: Array<{ encoding: SupportedEncoding; q: number }> = [];
+  if (effectiveBr > 0) accepted.push({ encoding: 'br', q: effectiveBr });
+  if (effectiveGzip > 0) accepted.push({ encoding: 'gzip', q: effectiveGzip });
+  accepted.sort((a, b) => b.q - a.q);
+  return accepted.map((entry) => entry.encoding);
+}
+
+/**
+ * Parse `Accept-Encoding` per RFC 9110 §12.5.3 and pick `'br'`, `'gzip'`, or `null`.
+ * Respects explicit `q=0` exclusions, relative weights, `x-gzip` alias, and `*` wildcards,
+ * preferring `'br'` over `'gzip'` on equal positive weights.
+ */
+export function negotiateEncoding(header: string | string[] | undefined): SupportedEncoding | null {
+  return negotiateAcceptedEncodings(header)[0] ?? null;
 }
 
 /** Check whether a `Content-Type` header names a compressible text/JSON media type. */

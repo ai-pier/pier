@@ -1581,30 +1581,92 @@ test('DeviceQuotaService emits sanitized errorCode/stage diagnostics without lea
     await quota.attribution(source + '.session-1');
 
     assert.equal(diagnostics.length, 4);
+    assert.equal(diagnostics[0].source, 'codex');
     assert.equal(diagnostics[0].stage, 'passive');
     assert.equal(diagnostics[0].code, 'upstream-error');
     assert.equal(diagnostics[0].errorName, 'TypeError');
     assert.equal(diagnostics[0].errorCode, 'ECONNREFUSED');
 
+    assert.equal(diagnostics[1].source, 'codex');
     assert.equal(diagnostics[1].stage, 'refresh');
     assert.equal(diagnostics[1].code, 'upstream-error');
     assert.equal(diagnostics[1].errorName, 'TypeError');
     assert.equal(diagnostics[1].errorCode, 'ECONNREFUSED');
 
+    assert.equal(diagnostics[2].source, 'codex');
     assert.equal(diagnostics[2].stage, 'refresh');
     assert.equal(diagnostics[2].code, 'protocol-error');
     assert.equal(diagnostics[2].errorCode, 'schema_validation_failed');
 
+    assert.equal(diagnostics[3].source, 'codex');
     assert.equal(diagnostics[3].stage, 'attribution');
     assert.equal(diagnostics[3].code, 'attribution-source-unavailable');
     assert.equal(diagnostics[3].errorCode, 'SQLITE_5');
 
     const serialized = JSON.stringify(diagnostics);
-    assert.doesNotMatch(serialized, /secret-tok-123|sk-secret-9999|user@example\.test|https:\/\//);
+    assert.doesNotMatch(
+      serialized,
+      /secret-tok-123|sk-secret-9999|user@example\.test|https:\/\/|isolated\/profile/,
+    );
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('diagnostics closed-set allowlist maps arbitrary usernames and key-like tokens to unknown in both quota-service and runtime-broker', async () => {
+  const { extractSafeQuotaError } = await import('../apps/daemon/src/quota-service.ts');
+
+  const leakyError = Object.assign(new Error('sensitive'), {
+    name: 'alice.smith',
+    code: 'sk-test-only-0123456789',
+  });
+  assert.deepEqual(extractSafeQuotaError(leakyError), {
+    errorName: 'unknown',
+    errorCode: 'unknown',
+  });
+
+  const leakyBrokerEvent = sanitizeBrokerDiagnosticEvent({
+    stage: 'alice.smith',
+    code: 'sk-test-only-0123456789',
+    errorName: 'alice.smith',
+    errorCode: 'sk-test-only-0123456789',
+    reason: 'alice.smith',
+    source: 'alice.smith',
+    agent: 'sk-test-only-0123456789',
+    method: 'alice.smith',
+    event: 'sk-test-only-0123456789',
+    status: 502,
+  });
+  assert.deepEqual(leakyBrokerEvent, {
+    stage: 'unknown',
+    code: 'unknown',
+    errorName: 'unknown',
+    errorCode: 'unknown',
+    reason: 'unknown',
+    source: 'unknown',
+    agent: 'unknown',
+    method: 'unknown',
+    event: 'unknown',
+    status: 502,
+  });
+  assert.doesNotMatch(JSON.stringify(leakyBrokerEvent), /alice\.smith|sk-test-only-0123456789/);
+
+  // sourceBindingId carrying a known agent prefix is stripped to the allowlisted agent name only
+  assert.deepEqual(
+    sanitizeBrokerDiagnosticEvent({
+      source: 'codex.secret-profile-hash',
+      stage: 'refresh',
+      code: 'upstream_timeout',
+    }),
+    {
+      source: 'codex',
+      stage: 'refresh',
+      code: 'upstream_timeout',
+    },
+  );
+  assert.deepEqual(sanitizeBrokerDiagnosticEvent('alice.smith'), { code: 'unknown' });
+  assert.deepEqual(sanitizeBrokerDiagnosticEvent('sk-test-only-0123456789'), { code: 'unknown' });
 });
 
 test('runtime-broker diagnostic channel subscription captures ai-pier.codex.quota with strict sanitization', () => {
@@ -1644,7 +1706,7 @@ test('runtime-broker diagnostic channel subscription captures ai-pier.codex.quot
   assert.doesNotMatch(serialized, /topsecret|eyJhbGciOi|private@example\.test|Should never/);
 
   assert.deepEqual(sanitizeBrokerDiagnosticEvent('contains spaces & secret=1'), {
-    code: 'diagnostic_event',
+    code: 'unknown',
   });
   assert.deepEqual(sanitizeBrokerDiagnosticEvent('upstream_timeout'), {
     code: 'upstream_timeout',

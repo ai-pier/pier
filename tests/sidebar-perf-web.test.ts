@@ -15,6 +15,7 @@ import {
 import {
   catalogDeviceSignature,
   createCatalogDeviceRefreshController,
+  createCatalogDeviceRefreshScheduler,
 } from '../apps/web/src/workspace/device-queries.ts';
 import { createSidebarScope } from '../plugins/matters/src/web/sidebar-scope.ts';
 
@@ -105,6 +106,62 @@ test('catalog device refresh controller skips unchanged churn within 15s and ref
   assert.equal(controller.shouldRefresh(7, [sOffline, sNewDevice]), true);
   clock += 1_000;
   assert.equal(controller.shouldRefresh(8, [sOffline, sNewDevice]), false);
+});
+
+test('catalog device refresh scheduler schedules a single trailing refresh inside cooldown and cancels on immediate refresh or dispose', async () => {
+  const s1 = makeSession({ id: 's1', device: { id: 'd1', name: 'Node A', online: true } });
+  const s2 = makeSession({ id: 's2', device: { id: 'd1', name: 'Node A', online: true } });
+  const sOffline = makeSession({ id: 's1', device: { id: 'd1', name: 'Node A', online: false } });
+
+  let refreshes = 0;
+  const scheduler = createCatalogDeviceRefreshScheduler({
+    minIntervalMs: 80,
+    onRefresh: () => {
+      refreshes += 1;
+    },
+  });
+  try {
+    // Baseline capture triggers neither immediate nor trailing refresh
+    scheduler.observe(1, [s1]);
+    assert.equal(refreshes, 0);
+    assert.equal(scheduler.hasPendingTrailing(), false);
+
+    // Unchanged signature revisions within cooldown coalesce into a single trailing refresh
+    scheduler.observe(2, [s2]);
+    scheduler.observe(3, [s2]);
+    scheduler.observe(4, [s2]);
+    assert.equal(refreshes, 0, 'inside cooldown must defer instead of immediately refetching');
+    assert.equal(scheduler.hasPendingTrailing(), true);
+
+    await delay(110);
+    assert.equal(
+      refreshes,
+      1,
+      'trailing timer must fire once to capture sessionless device updates',
+    );
+    assert.equal(scheduler.hasPendingTrailing(), false);
+
+    // Signature change while a trailing timer is armed fires immediately and cancels redundant trailing refresh
+    scheduler.observe(5, [s2]);
+    assert.equal(scheduler.hasPendingTrailing(), true);
+    scheduler.observe(6, [sOffline]);
+    assert.equal(refreshes, 2, 'device signature change fires immediately');
+    assert.equal(scheduler.hasPendingTrailing(), false, 'immediate refresh cancels trailing timer');
+    await delay(110);
+    assert.equal(refreshes, 2, 'no duplicate trailing refresh after immediate refresh');
+
+    // dispose() cleans up any armed trailing timer
+    scheduler.observe(7, [sOffline]);
+    assert.equal(refreshes, 3, 'revision after cooldown elapsed fires immediately');
+    scheduler.observe(8, [sOffline]);
+    assert.equal(scheduler.hasPendingTrailing(), true);
+    scheduler.dispose();
+    assert.equal(scheduler.hasPendingTrailing(), false);
+    await delay(110);
+    assert.equal(refreshes, 3, 'disposed scheduler must not fire trailing refresh');
+  } finally {
+    scheduler.dispose();
+  }
 });
 
 test('matters sidebar-scope coalesces passive catalogRevision bursts and fires immediately on manualRefreshEpoch', async () => {
@@ -470,6 +527,164 @@ test(
     }
 
     assert.deepEqual(pageErrors, []);
+    await page.close();
+  },
+);
+
+test(
+  'SessionRow still exposes host sessionMenuItems when a plugin row passes menuItems: []',
+  { timeout: 60_000 },
+  async (t) => {
+    const pluginMenuHarness = `
+import { createElement, useMemo, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { PierPluginHost } from './src/PierPluginHost.tsx';
+import { PierSessionSidebar } from './src/sidebar/PierSessionSidebar.tsx';
+import './src/sidebar/sidebar.css';
+import './src/primitives-theme.css';
+
+const sessions = [{
+  id: 'sess-plugin-row',
+  nativeId: 'native-plugin-row',
+  title: 'Plugin Rendered Session',
+  cwd: '/projects/plugin-row',
+  agent: 'codex',
+  updatedAt: '2026-12-21T12:00:00.000Z',
+  activity: { state: 'idle' },
+}];
+
+const client = {
+  baseUrl: '',
+  withBaseUrl() { return this; },
+  async plugins() { return []; },
+  async requestJson() { return {}; },
+  async readArtifact() { return {}; },
+  async list() { return { sessions, issues: [] }; },
+};
+
+const builtinPlugins = [{
+  id: 'empty-menu-plugin',
+  register(host) {
+    host.registerSidebarView({
+      id: 'plugin-view',
+      label: 'Plugin View',
+      render(container, ctx) {
+        const list = document.createElement('ul');
+        container.appendChild(list);
+        const li = document.createElement('li');
+        list.appendChild(li);
+        ctx.renderSessionRow(li, { session: sessions[0], menuItems: [] });
+        return { update() {}, dispose() { container.innerHTML = ''; } };
+      },
+    });
+  },
+}];
+
+window.__hostMenuClicked = false;
+
+function App() {
+  const [selected, setSelected] = useState('sess-plugin-row');
+  const actions = useMemo(() => ({
+    getState: () => ({ sessions, selectedSessionId: selected, devices: [], runtimes: [], dismissals: {}, catalogRevision: 1 }),
+    selectSession: setSelected,
+  }), [selected]);
+  return createElement(
+    PierPluginHost,
+    { client, builtinPlugins, actions, theme: 'light' },
+    createElement(PierSessionSidebar, {
+      client,
+      sessions,
+      devices: [],
+      dismissals: {},
+      selectedSessionId: selected,
+      theme: 'light',
+      locale: 'zh',
+      onSelectSession: setSelected,
+      sessionMenuItems: (s) => [{
+        id: 'host-custom-action',
+        label: '宿主自定义菜单项',
+        onSelect: () => { window.__hostMenuClicked = s.id; },
+      }],
+    }),
+  );
+}
+
+createRoot(document.getElementById('root')).render(createElement(App));
+`;
+
+    const bundle = await build({
+      stdin: {
+        contents: pluginMenuHarness,
+        sourcefile: 'session-row-menu-harness.tsx',
+        resolveDir: reactDir,
+        loader: 'tsx',
+      },
+      outdir: 'out',
+      entryNames: 'session-row-menu-harness',
+      format: 'esm',
+      jsx: 'automatic',
+      define: { 'process.env.NODE_ENV': '"production"' },
+      write: false,
+      bundle: true,
+      logLevel: 'silent',
+    });
+    const assets = new Map(bundle.outputFiles.map((f) => ['/' + basename(f.path), f.contents]));
+    const server = createServer((req, res) => {
+      if (req.url === '/') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(
+          '<!doctype html><html><head><meta charset="utf-8">' +
+            '<link rel="stylesheet" href="/session-row-menu-harness.css">' +
+            '<style>body{margin:0}#root{display:flex;height:100dvh}</style>' +
+            '</head><body><div id="root"></div>' +
+            '<script type="module" src="/session-row-menu-harness.js"></script></body></html>',
+        );
+        return;
+      }
+      const file = assets.get(req.url ?? '');
+      if (!file) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.setHeader(
+        'Content-Type',
+        req.url?.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8',
+      );
+      res.end(file);
+    });
+    await new Promise<void>((resolveListen, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolveListen);
+    });
+    t.after(() => server.close());
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1024, height: 720 } });
+    page.setDefaultTimeout(10_000);
+    await page.goto(`http://127.0.0.1:${address.port}/`);
+    await page.locator('[data-session-id="sess-plugin-row"]').waitFor();
+    const item = page.locator('.session-item', {
+      has: page.locator('[data-session-id="sess-plugin-row"]'),
+    });
+    await item.hover();
+    const menuBtn = item.getByTestId('session-menu-btn');
+    await menuBtn.waitFor();
+    await menuBtn.click();
+    const menu = page.getByTestId('session-context-menu');
+    await menu.waitFor();
+    await menu.getByText('宿主自定义菜单项').click();
+    assert.equal(
+      await page.evaluate(
+        () => (window as unknown as { __hostMenuClicked: unknown }).__hostMenuClicked,
+      ),
+      'sess-plugin-row',
+    );
     await page.close();
   },
 );

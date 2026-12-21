@@ -12,11 +12,13 @@ import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { useTheme, type ThemeMode } from './orchestration.ts';
 import {
+  formatDraftAccountScope,
   isStandaloneShowcase,
   onNavigate,
   problem,
   readToken,
   redeemAccessLink,
+  setDraftAccountScope,
   shareInUrl,
   storeToken,
   takeAccessLink,
@@ -43,25 +45,41 @@ function AuthenticatedWorkspace({
     refetchInterval: (query) => (query.state.data?.role === 'node' ? 3000 : false),
     retry: false,
   });
+  const accessQuery = useQuery({
+    queryKey: ['access'],
+    queryFn: ({ signal }) => api.access({ signal }),
+    retry: false,
+  });
 
-  if (!roleSettled && !devicesQuery.isPending) {
+  const authUnauthorized =
+    (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) ||
+    (accessQuery.error instanceof PierClientError && accessQuery.error.status === 401);
+
+  if (!roleSettled && !devicesQuery.isPending && !accessQuery.isPending) {
     setRoleSettled(true);
   }
 
   useEffect(() => {
-    if (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) {
+    if (authUnauthorized) {
       const token = readToken();
       if (token) forgetPasswordSession(token);
     }
-  }, [devicesQuery.error]);
+  }, [authUnauthorized]);
 
-  if (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) {
+  if (authUnauthorized) {
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
   }
 
-  if (!roleSettled && devicesQuery.isPending) {
+  if (!roleSettled && (devicesQuery.isPending || accessQuery.isPending)) {
     return <div className="node-redirect-shell" aria-busy="true" />;
   }
+
+  const draftAccountScope = formatDraftAccountScope({
+    workspaceId: devicesQuery.data?.id,
+    principalId: accessQuery.data?.id,
+    role: accessQuery.data?.role,
+  });
+  setDraftAccountScope(draftAccountScope);
 
   if (devicesQuery.data?.role === 'node') {
     return (
@@ -81,7 +99,15 @@ function AuthenticatedWorkspace({
     );
   }
 
-  return <Workspace api={api} onGranted={onGranted} theme={theme} onToggleTheme={onToggleTheme} />;
+  return (
+    <Workspace
+      key={draftAccountScope}
+      api={api}
+      onGranted={onGranted}
+      theme={theme}
+      onToggleTheme={onToggleTheme}
+    />
+  );
 }
 
 function App() {

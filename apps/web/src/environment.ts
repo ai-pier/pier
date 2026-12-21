@@ -1,12 +1,17 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { commitNavigation } from './mobile/useMobileNavStack.ts';
+import { setDraftAccountScope } from './draft-persistence.ts';
 export {
   DRAFT_PREFIX,
+  formatDraftAccountScope,
+  getDraftAccountScope,
   loadDraft,
   saveDraft,
   sentDraftId,
   sentDrafts,
+  setDraftAccountScope,
   type Draft,
+  type DraftAccountIdentity,
   type FailedSendRecord,
 } from './draft-persistence.ts';
 
@@ -55,6 +60,9 @@ export function forgetPasswordSession(token: string) {
   if (localStorage.getItem(PASSWORD_SESSION_KEY) === token)
     localStorage.removeItem(PASSWORD_SESSION_KEY);
   if (sessionStorage.getItem(TOKEN_KEY) === token) sessionStorage.removeItem(TOKEN_KEY);
+  if (!sessionStorage.getItem(TOKEN_KEY) && !localStorage.getItem(PASSWORD_SESSION_KEY)) {
+    setDraftAccountScope('');
+  }
 }
 export function securePasswordPage() {
   return (

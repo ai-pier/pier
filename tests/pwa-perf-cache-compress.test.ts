@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -17,9 +17,22 @@ interface MockResponse {
   ok: boolean;
   status: number;
   type: string;
+  url: string;
+  redirected: boolean;
   body: string;
   headers: Headers;
   clone(): MockResponse;
+}
+
+function defaultContentTypeForUrl(url: string): string {
+  const lower = url.toLowerCase();
+  if (lower.endsWith('.js')) return 'text/javascript; charset=utf-8';
+  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.woff2')) return 'font/woff2';
+  if (lower.endsWith('.woff')) return 'font/woff';
+  return 'application/octet-stream';
 }
 
 function makeResponse(
@@ -27,20 +40,32 @@ function makeResponse(
   {
     status = 200,
     type = 'basic',
+    url = 'https://pier.example.com/assets/main-J3YNEOLK.js',
+    redirected = false,
     headers = {},
-  }: { status?: number; type?: string; headers?: Record<string, string> } = {},
+  }: {
+    status?: number;
+    type?: string;
+    url?: string;
+    redirected?: boolean;
+    headers?: Record<string, string>;
+  } = {},
 ): MockResponse {
   const headerBag = new Headers(headers);
   const res: MockResponse = {
     ok: status >= 200 && status < 300,
     status,
     type,
+    url,
+    redirected,
     body,
     headers: headerBag,
     clone() {
       return makeResponse(body, {
         status,
         type,
+        url,
+        redirected,
         headers: Object.fromEntries(headerBag.entries()),
       });
     },
@@ -81,7 +106,13 @@ function createSwHarness(swSource: string, scope = 'https://pier.example.com/') 
   };
 
   let fetchHandler: (request: { url: string }) => Promise<MockResponse> = async (req) =>
-    makeResponse(`network:${req.url}`);
+    makeResponse(`network:${req.url}`, {
+      url: req.url,
+      headers: {
+        'content-type': defaultContentTypeForUrl(req.url),
+        'cache-control': 'public, max-age=31536000, immutable',
+      },
+    });
 
   const sandbox = {
     URL,
@@ -218,11 +249,45 @@ test('daemon static serving supports preCompressed br/gzip negotiation, per-asse
   assert.equal(fontRes.headers['content-encoding'], undefined);
   assert.equal(fontRes.headers['cache-control'], 'public, max-age=31536000, immutable');
 
-  // 2. Icons get 1-day public cache
+  // RFC 9110 q=0 exclusion on precompressed static assets: gzip;q=0, *;q=1 must NEVER return gzip
+  const mainNoGzipWildcard = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': 'gzip;q=0, *;q=1' },
+  });
+  assert.equal(mainNoGzipWildcard.statusCode, 200);
+  assert.notEqual(mainNoGzipWildcard.headers['content-encoding'], 'gzip');
+  assert.equal(mainNoGzipWildcard.headers['content-encoding'], 'br');
+  assert.deepEqual(brotliDecompressSync(mainNoGzipWildcard.rawPayload), mainRaw);
+
+  const mainExcludeBoth = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': 'br;q=0, gzip;q=0, *;q=1' },
+  });
+  assert.equal(mainExcludeBoth.statusCode, 200);
+  assert.equal(mainExcludeBoth.headers['content-encoding'], undefined);
+  assert.deepEqual(mainExcludeBoth.rawPayload, mainRaw);
+
+  const mainPreferGzip = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': 'br;q=0.5, gzip;q=0.9' },
+  });
+  assert.equal(mainPreferGzip.statusCode, 200);
+  assert.equal(mainPreferGzip.headers['content-encoding'], 'gzip');
+  assert.deepEqual(gunzipSync(mainPreferGzip.rawPayload), mainRaw);
+
+  // 2. Unhashed icons use public, no-cache (with ETag 304 validation) so icon updates take effect immediately
   for (const iconPath of ['/icons/icon-192.png', '/icons/icon.svg']) {
     const iconRes = await server.inject({ url: iconPath });
     assert.equal(iconRes.statusCode, 200);
-    assert.equal(iconRes.headers['cache-control'], 'public, max-age=86400');
+    assert.equal(iconRes.headers['cache-control'], 'public, no-cache');
+    const iconEtag = String(iconRes.headers['etag'] ?? '');
+    assert.ok(iconEtag.length > 0, `${iconPath} must emit ETag`);
+    const icon304 = await server.inject({
+      url: iconPath,
+      headers: { 'if-none-match': iconEtag },
+    });
+    assert.equal(icon304.statusCode, 304);
+    assert.equal(icon304.headers['cache-control'], 'public, no-cache');
   }
 
   // 3. Entry shell, SW, manifest, and unhashed runtime assets must use no-cache
@@ -309,10 +374,47 @@ test('daemon static serving supports preCompressed br/gzip negotiation, per-asse
   assert.equal(pluginJsPlain.payload, pluginJsSource);
 });
 
+test('precompressed static serving never returns gzip when Accept-Encoding has gzip;q=0, *;q=1 even if only .gz exists', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-static-gz-only-'));
+  const webRoot = join(dir, 'web');
+  const assetsDir = join(webRoot, 'assets');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(assetsDir, { recursive: true });
+  await writeFile(join(webRoot, 'index.html'), '<!doctype html><html></html>\n', 'utf8');
+  const jsBody = Buffer.from(`export const value = ${JSON.stringify('x'.repeat(4096))};\n`, 'utf8');
+  await writeFile(join(assetsDir, 'onlygz-12345678.js'), jsBody);
+  await writeFile(join(assetsDir, 'onlygz-12345678.js.gz'), gzipSync(jsBody));
+
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    service: new PierService([], () => true),
+    journal,
+    webRoot,
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const excluded = await server.inject({
+    url: '/assets/onlygz-12345678.js',
+    headers: { 'accept-encoding': 'gzip;q=0, *;q=1' },
+  });
+  assert.equal(excluded.statusCode, 200);
+  assert.equal(
+    excluded.headers['content-encoding'],
+    undefined,
+    'gzip;q=0 must fall back to identity',
+  );
+  assert.deepEqual(excluded.rawPayload, jsBody);
+});
+
 test('compression negotiation and static cache-control helpers handle edge cases cleanly', () => {
   assert.equal(negotiateCompressionEncoding(undefined), undefined);
   assert.equal(negotiateCompressionEncoding('identity'), undefined);
   assert.equal(negotiateCompressionEncoding('br;q=0, gzip;q=0'), undefined);
+  assert.equal(negotiateCompressionEncoding('br;q=0, gzip;q=0, *;q=1'), undefined);
+  assert.equal(negotiateCompressionEncoding('gzip;q=0, *;q=1'), 'br');
   assert.equal(negotiateCompressionEncoding('gzip, br'), 'br');
   assert.equal(negotiateCompressionEncoding('br;q=0.5, gzip;q=0.9'), 'gzip');
   assert.equal(negotiateCompressionEncoding('br;q=0, *'), 'gzip');
@@ -323,7 +425,7 @@ test('compression negotiation and static cache-control helpers handle edge cases
   );
   assert.equal(resolveStaticCacheControl('assets/pier-artifact-sandbox.html'), 'no-cache');
   assert.equal(resolveStaticCacheControl('assets/pier-html/worker.js'), 'no-cache');
-  assert.equal(resolveStaticCacheControl('icons/icon-192.png'), 'public, max-age=86400');
+  assert.equal(resolveStaticCacheControl('icons/icon-192.png'), 'public, no-cache');
   assert.equal(resolveStaticCacheControl('index.html'), 'no-cache');
   assert.equal(resolveStaticCacheControl('sw.js'), 'no-cache');
   assert.equal(resolveStaticCacheControl('manifest.webmanifest'), 'no-cache');
@@ -416,12 +518,20 @@ test('built sw.js enforces strict static-asset allowlist, Cache-First hits, resp
     { url: 'https://pier.example.com/assets/main-J3YNEOLK.js?token=secret' },
     { url: 'https://other-origin.example/assets/main-J3YNEOLK.js' },
     { url: 'https://pier.example.com/assets/foo%2f..%2fapi-12345678.js' },
+    { url: 'https://pier.example.com/icons/icon-192.png' },
+    { url: 'https://pier.example.com/icons/icon.svg' },
   ];
 
   let networkCalls = 0;
   harness.setFetchHandler(async (req) => {
     networkCalls += 1;
-    return makeResponse(`net#${networkCalls}:${req.url}`);
+    return makeResponse(`net#${networkCalls}:${req.url}`, {
+      url: req.url,
+      headers: {
+        'content-type': defaultContentTypeForUrl(req.url),
+        'cache-control': 'public, max-age=31536000, immutable',
+      },
+    });
   });
 
   for (const req of forbiddenRequests) {
@@ -431,12 +541,13 @@ test('built sw.js enforces strict static-asset allowlist, Cache-First hits, resp
   assert.equal(networkCalls, 0);
   assert.equal(harness.cacheBuckets.get(activeCacheName)!.size, 0);
 
-  // Allowlisted hashed assets and icons use Cache-First
+  // Allowlisted hashed immutable assets use Cache-First (never unhashed /icons/*)
   for (const url of [
     'https://pier.example.com/assets/main-J3YNEOLK.js',
     'https://pier.example.com/assets/app-MGQC6LG4.css',
     'https://pier.example.com/assets/inter-latin-NRMW37G5.woff2',
-    'https://pier.example.com/icons/icon-192.png',
+    'https://pier.example.com/assets/logo-ABCDEF12.svg',
+    'https://pier.example.com/assets/preview-ABCDEF12.png',
   ]) {
     const before: number = networkCalls;
     const first = await dispatchFetch({ url });
@@ -448,22 +559,91 @@ test('built sw.js enforces strict static-asset allowlist, Cache-First hits, resp
     assert.equal(second.response.body, first.response.body);
   }
 
-  // Non-200, non-basic, and Cache-Control: no-store responses must never be cached
-  const uncacheableCases = [
-    { url: 'https://pier.example.com/assets/chunk-ERR40400.js', status: 404, type: 'basic' },
-    { url: 'https://pier.example.com/assets/chunk-OPAQUE00.js', status: 200, type: 'opaque' },
+  // Non-200, non-basic, redirected, URL-mismatched, private/no-cache/no-store, and
+  // wrong Content-Type (e.g. text/html login page) responses must NEVER be cached.
+  const uncacheableCases: Array<{
+    url: string;
+    status: number;
+    type: string;
+    responseUrl?: string;
+    redirected?: boolean;
+    headers?: Record<string, string>;
+  }> = [
+    {
+      url: 'https://pier.example.com/assets/chunk-ERR40400.js',
+      status: 404,
+      type: 'basic',
+      headers: { 'content-type': 'text/javascript' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-OPAQUE00.js',
+      status: 200,
+      type: 'opaque',
+      headers: { 'content-type': 'text/javascript' },
+    },
     {
       url: 'https://pier.example.com/assets/chunk-NOSTORE0.js',
       status: 200,
       type: 'basic',
-      headers: { 'cache-control': 'no-store' },
+      headers: { 'content-type': 'text/javascript', 'cache-control': 'no-store' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-PRIVATE0.js',
+      status: 200,
+      type: 'basic',
+      headers: { 'content-type': 'text/javascript', 'cache-control': 'private, max-age=3600' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-NOCACHE0.js',
+      status: 200,
+      type: 'basic',
+      headers: { 'content-type': 'text/javascript', 'cache-control': 'no-cache' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-REDIRECT.js',
+      status: 200,
+      type: 'basic',
+      redirected: true,
+      responseUrl: 'https://pier.example.com/login',
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-LOGINHTM.js',
+      status: 200,
+      type: 'basic',
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'public, max-age=3600',
+      },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-URLMISMA.js',
+      status: 200,
+      type: 'basic',
+      redirected: false,
+      responseUrl: 'https://pier.example.com/assets/other-12345678.js',
+      headers: { 'content-type': 'text/javascript' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-WRONGMIM.css',
+      status: 200,
+      type: 'basic',
+      headers: { 'content-type': 'text/javascript' },
+    },
+    {
+      url: 'https://pier.example.com/assets/chunk-NOMIME00.js',
+      status: 200,
+      type: 'basic',
+      headers: {},
     },
   ];
   for (const scenario of uncacheableCases) {
     harness.setFetchHandler(async () =>
-      makeResponse('no-cache-me', {
+      makeResponse('<html>login</html>', {
         status: scenario.status,
         type: scenario.type,
+        url: scenario.responseUrl ?? scenario.url,
+        redirected: scenario.redirected ?? false,
         headers: scenario.headers,
       }),
     );

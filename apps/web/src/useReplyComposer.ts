@@ -35,6 +35,7 @@ import {
   clearDeliveredFailedDraft,
   deriveComposerErrorFacts,
   dismissDraftFailedSend,
+  isDeliveryUnknownError,
   recordDraftSendFailure,
   recordRecoveredOperationFailure,
   releaseMissingOperationLock,
@@ -215,8 +216,7 @@ export function useReplyComposer({
     draft.failedSend?.code === DELIVERY_UNKNOWN_CODE &&
     draft.failedSend.requestId === draft.requestId;
   const localUnknown =
-    (localError instanceof PierClientError && localError.code === DELIVERY_UNKNOWN_CODE) ||
-    persistedUnknown;
+    (localError !== undefined && isDeliveryUnknownError(localError)) || persistedUnknown;
   const recovering = !!draft.requestId && !delivered && (!local || localUnknown);
   const recovery = useQuery({
     ...operationOptions(id, draft.requestId ?? ''),
