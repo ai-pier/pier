@@ -1,6 +1,10 @@
 import type { ChildRound } from './child-round.ts';
 import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
 import type {
+  StoreHandoverCoordinatorInput,
+  StoreHandoverCoordinatorResult,
+} from './handover-types.ts';
+import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
   CreateMatterInput,
@@ -64,6 +68,7 @@ export type BindingRow = {
   indexed_by: string | null;
   introduced_signature: string | null;
   introduced_request_id: string | null;
+  handed_over_to?: string | null;
   joined_at: string;
   updated_at: string;
 };
@@ -235,6 +240,10 @@ export interface MattersStoreLike {
     oldSessionId: string,
     newSessionId: string,
   ): MaybePromise<{ supervisorDelegations: number; childDelegations: number }>;
+  handoverCoordinator(
+    matterId: string,
+    input: StoreHandoverCoordinatorInput,
+  ): MaybePromise<StoreHandoverCoordinatorResult>;
   claimCallbacks(batch: CallbackBatch): MaybePromise<MatterDelegation[]>;
   transitionDelegation(
     id: string,

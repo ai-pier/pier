@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./matters.md) · [Docs Home](./README.md) · [CLI, MCP & HTTP Reference](./api.en.md)
 
-Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (9 read or 26 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
+Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (9 read or 28 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
 
 ### Zero-Friction Start (No Manual Matter or Coordinator Setup)
 
@@ -379,6 +379,15 @@ With parallel coding agents shipping multiple tracks simultaneously, halting eve
 
 ## 5. Delegation Lifecycle, Attention & Acceptance Governance
 
+### One-Click Coordinator Handover (Matter Handover)
+
+When a Matter's Coordinator runs out of quota, needs a model switch, or steps away temporarily, hand over ownership atomically via the Matter Drawer **Hand over** button, `pier matter handover`, or MCP `matter_handover`:
+
+- **Single-Transaction Atomicity (SQLite & PostgreSQL)**: Demotes the outgoing Coordinator (or consolidates all other active Coordinators when `--from` is omitted) to `member / done` while preserving history, promotes the target session to active `coordinator`, and rebinds every open delegation (`active`, `reviewing`, `waiting-approval`, `needs-human`, `paused-by-human`) to the incoming Coordinator with rounds and summaries intact. Replaying the same `--to` is naturally idempotent.
+- **Immediate Callback Rebinding**: Wakes the incoming Coordinator right away for any transferred `reviewing` or pending-callback delegations so in-flight reviews never drop or double-deliver to the demoted lead.
+- **Stale-Coordinator Dispatch Guardrail**: Once demoted, any dispatch attempt by a former Coordinator via `POST /api/matters/dispatch`, `matter_dispatch`, or `pier matter dispatch` is rejected with **`409 coordinator_handed_over`** naming the active Coordinator ID.
+- **Fail-Open Notifications & Structured Handover Card**: Sends a concise stop notice to outgoing leads (with optional `--ask-brief` reminder to log unsettled notes into shared memory) and delivers a `<pier-matter-handover>` card (goal, shared memory keys, transferred open delegations, and recent completed child summaries) to the incoming lead. Delivery failures are reported in `notifications` without rolling back the committed handover.
+
 ### Continue work after a fork or runtime switch
 
 Use `pier fork <session>` for a native fork. To change runtimes, run `pier fork <session> --agent <id>` with a different target. The HTTP agent tool `session_fork` accepts the same target in `agent`. The stdio MCP tool only exposes the native fork. A switch starts a session with the source ID, title and a short excerpt from the latest assistant reply. Add essential instructions with `--text`.
@@ -518,16 +527,22 @@ pier matter delegation "$DELEGATION_ID" \
 pier matter escalate "$DELEGATION_ID" \
   --reason "Confirm whether to keep legacy compatibility shim" \
   --option "Keep for one minor release" --option "Remove now"
+
+# 10. Atomically hand over coordinator ownership (--from, --note, --ask-brief, --no-notify)
+pier matter handover "$MATTER_ID" \
+  --to "$NEW_LEAD_ID" \
+  --note "Previous lead hit quota; please finish remaining reviews" \
+  --ask-brief
 ```
 
-### MCP Tools (10) & HTTP Endpoints
+### MCP Tools (12) & HTTP Endpoints
 
-With `@ai-pier/plugin-matters` installed, the MCP server registers 10 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
+With `@ai-pier/plugin-matters` installed, the MCP server registers 12 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
 
 - **Read (`read` / `read-write`)**: `matters_list`, `matter_context`
-- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`
+- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`
 
-All REST routes mount under authenticated `/api/matters/*` (including the unified bootstrap endpoint `POST /api/matters/bootstrap`, enforcing admin / multi-tenant resource ACLs; single-session share guests receive `403`), and `needs-human` delegations surface automatically in `GET /api/attention`. `POST /api/sessions` and `POST /api/workspace/sessions` also accept an optional `pluginData.matters` payload to bind new sessions on creation.
+All REST routes mount under authenticated `/api/matters/*` (including unified bootstrap `POST /api/matters/bootstrap` and atomic coordinator handover `POST /api/matters/:matterId/handover`, enforcing admin / multi-tenant resource ACLs; single-session share guests receive `403`), and `needs-human` delegations surface automatically in `GET /api/attention`. `POST /api/sessions` and `POST /api/workspace/sessions` also accept an optional `pluginData.matters` payload to bind new sessions on creation.
 
 ### Disabling the Plugin & Custom Memory Store (Embedded Hub)
 

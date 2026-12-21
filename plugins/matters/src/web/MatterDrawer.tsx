@@ -22,6 +22,7 @@ import {
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { MatterBootstrapSection } from './MatterBootstrapSection.tsx';
+import { MatterHandoverModal } from './handover-modal.tsx';
 import { mc, formatCopy } from './i18n.ts';
 import {
   MemberBindActions,
@@ -177,6 +178,7 @@ export function MatterDrawer({
   const [notice, setNotice] = useState('');
   const [quickBindKey, setQuickBindKey] = useState('');
   const [bindAllBusy, setBindAllBusy] = useState(false);
+  const [handoverModal, setHandoverModal] = useState<{ fromSessionId?: string } | null>(null);
 
   const currentSession = useMemo(
     () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0],
@@ -295,6 +297,7 @@ export function MatterDrawer({
     setOnlyActive(false);
     setQuery('');
     setEditingSession('');
+    setHandoverModal(null);
     setError('');
   }, [matterId]);
 
@@ -310,11 +313,11 @@ export function MatterDrawer({
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape' && !handoverModal) onClose();
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, handoverModal]);
 
   const invalidate = () => {
     void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
@@ -875,6 +878,20 @@ export function MatterDrawer({
                 >
                   <Icon name="plus" size={13} />
                   <span>新建子会话</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="matter-handover-open"
+                  title={mc(isEn).handover.buttonTitle}
+                  onClick={() => {
+                    setError('');
+                    setNotice('');
+                    setHandoverModal({});
+                  }}
+                >
+                  <Icon name="swap" size={13} />
+                  <span>{mc(isEn).handover.button}</span>
                 </button>
                 <button
                   type="button"
@@ -1574,6 +1591,20 @@ export function MatterDrawer({
                               >
                                 备注
                               </button>
+                              {member.role === 'coordinator' && (
+                                <button
+                                  type="button"
+                                  className="quiet-link-btn"
+                                  data-testid="matter-member-handover"
+                                  onClick={() => {
+                                    setError('');
+                                    setNotice('');
+                                    setHandoverModal({ fromSessionId: member.sessionId });
+                                  }}
+                                >
+                                  {mc(isEn).handover.button}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="quiet-link-btn"
@@ -1687,6 +1718,38 @@ export function MatterDrawer({
           )}
         </div>
       </div>
+      {handoverModal && !isCreateMode && detailQuery.data && (
+        <MatterHandoverModal
+          matterId={matterId}
+          matterTitle={detailQuery.data.matter.title}
+          coordinators={coordinators}
+          initialFromSessionId={handoverModal.fromSessionId}
+          members={detailMembers}
+          delegations={detailDelegations}
+          sessions={sessions}
+          workspace={workspace}
+          client={client}
+          isEn={isEn}
+          onClose={() => setHandoverModal(null)}
+          onCompleted={(result) => {
+            const copy = mc(isEn).handover;
+            const failedCount = result.notifications.filter((n) => n.status === 'failed').length;
+            setHandoverModal(null);
+            setError('');
+            setNotice(
+              result.alreadySoleCoordinator
+                ? copy.doneAlreadySole
+                : failedCount > 0
+                  ? formatCopy(copy.doneNotifyPartial, {
+                      n: result.transferredDelegations.length,
+                      failed: failedCount,
+                    })
+                  : formatCopy(copy.done, { n: result.transferredDelegations.length }),
+            );
+            invalidate();
+          }}
+        />
+      )}
     </div>
   );
 }

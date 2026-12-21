@@ -66,20 +66,17 @@ export async function inheritSessionLineage(
 
   const contextMode = sourceBinding.contextMode;
   let role: 'coordinator' | 'member';
+  let handoverSupervisorDelegations = 0;
   if (sourceBinding.role === 'coordinator') {
     role = 'coordinator';
-    await store.assignSession(sourceBinding.matterId, {
-      sessionId: newSessionId,
-      role: 'coordinator',
+    // Reuse the single-transaction coordinator handover primitive so role swap
+    // and open delegation rebinding in the source matter stay atomic.
+    const handover = await store.handoverCoordinator(sourceBinding.matterId, {
+      toSessionId: newSessionId,
+      fromSessionId: sourceSessionId,
       contextMode,
     });
-    // The predecessor stays in the matter with its history, but steps down so
-    // the successor owns coordinator duties.
-    await store.assignSession(sourceBinding.matterId, {
-      sessionId: sourceSessionId,
-      role: 'member',
-      contextMode,
-    });
+    handoverSupervisorDelegations = handover.transferredDelegations.length;
   } else {
     role = 'member';
     await store.assignSession(sourceBinding.matterId, {
@@ -89,7 +86,11 @@ export async function inheritSessionLineage(
     });
   }
 
-  const counts = await store.reassignSessionLineage(sourceSessionId, newSessionId);
+  const lineageCounts = await store.reassignSessionLineage(sourceSessionId, newSessionId);
+  const counts = {
+    supervisorDelegations: handoverSupervisorDelegations + lineageCounts.supervisorDelegations,
+    childDelegations: lineageCounts.childDelegations,
+  };
   await wakeOpenSupervisors(store, wake, newSessionId);
 
   host.emitPluginEvent({

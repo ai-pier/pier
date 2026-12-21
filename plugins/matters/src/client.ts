@@ -24,6 +24,7 @@ import type {
   UpdateMatterSessionIndexInput,
   UpsertMatterMemoryInput,
 } from './model.ts';
+import type { HandoverCoordinatorInput, HandoverCoordinatorResult } from './handover-types.ts';
 interface JsonClient {
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
 }
@@ -239,6 +240,7 @@ export class MattersClient {
     input: {
       matterId: string;
       supervisorSessionId?: string;
+      callerSessionId?: string;
       delegate?: boolean;
       agent?: Agent;
       cwd?: string;
@@ -314,6 +316,21 @@ export class MattersClient {
     return this.api.requestJson<{ deleted: boolean; delegationId: string }>(
       '/api/matters/delegations/' + encodeURIComponent(delegationId),
       { signal: options.signal, method: 'DELETE' },
+    );
+  }
+  handoverCoordinator(
+    matterId: string,
+    input: HandoverCoordinatorInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<HandoverCoordinatorResult>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/handover',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
     );
   }
 }

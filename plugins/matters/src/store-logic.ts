@@ -209,6 +209,7 @@ export function mapBinding(row: BindingRow): MatterSessionBinding {
       ? row.context_mode
       : 'organize') as MatterContextMode,
     ...(row.introduced_signature && { introducedSignature: row.introduced_signature }),
+    ...(row.handed_over_to && { handedOverTo: row.handed_over_to }),
     workState: row.work_state,
     ...(row.summary && { summary: row.summary }),
     ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
