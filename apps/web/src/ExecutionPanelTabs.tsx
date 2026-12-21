@@ -6,6 +6,7 @@ export function ExecutionPanelTabs({
   runtime,
   model,
   permission,
+  switchablePermission = true,
   provider,
   effort,
 }: {
@@ -14,13 +15,18 @@ export function ExecutionPanelTabs({
   runtime: boolean;
   model: boolean;
   permission: boolean;
+  switchablePermission?: boolean;
   provider: boolean;
   effort: boolean;
 }) {
   const tabs = [
     { id: 'runtime', label: '运行时', visible: runtime },
     { id: 'model', label: provider ? '通道与模型' : '模型', visible: model },
-    { id: 'permission', label: effort ? '深度与权限' : '权限模式', visible: permission },
+    {
+      id: 'permission',
+      label: effort ? (switchablePermission ? '深度与权限' : '思考深度') : '权限模式',
+      visible: permission,
+    },
   ] as const;
   return (
     <div className="exec-mobile-tabs" role="tablist" aria-label="配置分区">

@@ -177,9 +177,12 @@ export function ExecutionPanel({
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
 
   const effectivePermissionId = permissionMode ?? modelCurrent?.permissionMode;
-  const permissionLabel = showPermissions
-    ? permissionDisplayName(effectivePermissionId, permissionsQuery.data, isEn, agent)
-    : undefined;
+  const hasSwitchablePermissions =
+    !permissionsQuery.isSuccess || (permissionsQuery.data?.length ?? 0) > 0;
+  const permissionLabel =
+    showPermissions && hasSwitchablePermissions
+      ? permissionDisplayName(effectivePermissionId, permissionsQuery.data, isEn, agent)
+      : undefined;
   const isElevatedPermission = isElevatedPermissionId(effectivePermissionId, permissionsQuery.data);
 
   const showModelSection =
@@ -395,6 +398,7 @@ export function ExecutionPanel({
                   runtime={showRuntimeCol}
                   model={showMiddleCol}
                   permission={showRightCol}
+                  switchablePermission={hasSwitchablePermissions}
                   provider={showProviderSection}
                   effort={canSelectEffort}
                 />
