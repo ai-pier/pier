@@ -1,0 +1,834 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { chromium, type Page } from 'playwright';
+import {
+  PierError,
+  type Adapter,
+  type Message,
+  type NativeSession,
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  createDraftStore,
+  MAX_DRAFT_AGE_MS,
+  MAX_DRAFT_SESSIONS,
+  type StorageLike,
+} from '../apps/web/src/draft-persistence.ts';
+import type { DraftImage } from '../apps/web/src/draft-images.ts';
+import { editorValue } from './fixtures/editor.ts';
+import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
+
+const ONE_PIXEL_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGN49fo/AAWXAtVD+Hx3AAAAAElFTkSuQmCC',
+  'base64',
+);
+
+function createMemoryStorage(options?: {
+  maxBytes?: number;
+  rejectAll?: 'security' | 'quota';
+  rejectValueLargerThan?: number;
+}): StorageLike & { dump(): Record<string, string> } {
+  const map = new Map<string, string>();
+  const totalBytes = () => {
+    let bytes = 0;
+    for (const [k, v] of map) bytes += k.length + v.length;
+    return bytes;
+  };
+  return {
+    get length() {
+      return map.size;
+    },
+    key(index: number) {
+      return [...map.keys()][index] ?? null;
+    },
+    getItem(key: string) {
+      if (options?.rejectAll === 'security') {
+        throw new DOMException('Blocked by privacy policy', 'SecurityError');
+      }
+      return map.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      if (options?.rejectAll === 'security') {
+        throw new DOMException('Blocked by privacy policy', 'SecurityError');
+      }
+      if (options?.rejectAll === 'quota') {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      if (
+        options?.rejectValueLargerThan !== undefined &&
+        value.length > options.rejectValueLargerThan
+      ) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      if (options?.maxBytes !== undefined) {
+        const prev = map.get(key);
+        const delta =
+          key.length + value.length - (prev === undefined ? 0 : key.length + prev.length);
+        if (totalBytes() + delta > options.maxBytes) {
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        }
+      }
+      map.set(key, value);
+    },
+    removeItem(key: string) {
+      if (options?.rejectAll === 'security') {
+        throw new DOMException('Blocked by privacy policy', 'SecurityError');
+      }
+      map.delete(key);
+    },
+    dump() {
+      return Object.fromEntries(map);
+    },
+  };
+}
+
+function makeImage(key: string): DraftImage {
+  return { key, name: `${key}.png`, size: 128 };
+}
+
+test('draft persistence migrates legacy sessionStorage drafts into localStorage and clears legacy on empty write', () => {
+  let clock = 1_700_000_000_000;
+  const local = createMemoryStorage();
+  const legacy = createMemoryStorage();
+  legacy.setItem(
+    'ai-pier.draft.sess-legacy',
+    JSON.stringify({ text: '旧会话草稿', images: [makeImage('img-legacy')] }),
+  );
+  legacy.setItem(
+    'ai-pier.draft.sent:sess-legacy:req-1',
+    JSON.stringify({ text: '已发副本', requestId: 'req-1' }),
+  );
+  const store = createDraftStore({
+    storage: local,
+    legacyStorage: legacy,
+    now: () => clock,
+    onDiscardImages: () => {},
+  });
+
+  const loaded = store.loadDraft('sess-legacy');
+  assert.equal(loaded.text, '旧会话草稿');
+  assert.equal(loaded.images?.length, 1);
+  assert.equal(loaded.updatedAt, clock);
+  assert.equal(
+    legacy.getItem('ai-pier.draft.sess-legacy'),
+    null,
+    'legacy entry is removed after migration',
+  );
+  assert.ok(local.getItem('ai-pier.draft.sess-legacy')?.includes('旧会话草稿'));
+
+  const sent = store.sentDrafts('sess-legacy');
+  assert.deepEqual(sent, ['sent:sess-legacy:req-1']);
+  assert.equal(legacy.getItem('ai-pier.draft.sent:sess-legacy:req-1'), null);
+
+  // Clearing a draft that only exists in legacy storage must also purge legacy to prevent resurrection.
+  legacy.setItem('ai-pier.draft.sess-clear', JSON.stringify({ text: '待清空' }));
+  store.saveDraft('sess-clear', { text: '' });
+  assert.equal(store.loadDraft('sess-clear').text, '');
+  assert.equal(legacy.getItem('ai-pier.draft.sess-clear'), null);
+  clock += 1000;
+});
+
+test('draft persistence enforces 7-day TTL and discards only orphaned images', () => {
+  let clock = 1_700_000_000_000;
+  const local = createMemoryStorage();
+  const discarded: string[] = [];
+  const store = createDraftStore({
+    storage: local,
+    legacyStorage: createMemoryStorage(),
+    now: () => clock,
+    onDiscardImages: (images) => {
+      discarded.push(...images.map((i) => i.key));
+    },
+  });
+
+  const shared = makeImage('img-shared');
+  const staleOnly = makeImage('img-stale');
+  store.saveDraft('sess-old', { text: '老草稿', images: [staleOnly, shared] });
+
+  clock += MAX_DRAFT_AGE_MS - 10_000;
+  store.saveDraft('sess-fresh', { text: '新草稿', images: [shared] });
+  assert.equal(store.loadDraft('sess-old').text, '老草稿');
+
+  // Advance past 7 days for sess-old while sess-fresh stays within TTL.
+  clock += 20_000;
+  assert.equal(store.loadDraft('sess-old').text, '');
+  assert.deepEqual(
+    discarded,
+    ['img-stale'],
+    'shared image still referenced by fresh draft is kept',
+  );
+  assert.equal(store.loadDraft('sess-fresh').text, '新草稿');
+});
+
+test('draft persistence enforces 50-session LRU cap and discards evicted orphan images', () => {
+  let clock = 1_700_000_000_000;
+  const local = createMemoryStorage();
+  const discarded: string[] = [];
+  const store = createDraftStore({
+    storage: local,
+    legacyStorage: createMemoryStorage(),
+    now: () => clock,
+    onDiscardImages: (images) => {
+      discarded.push(...images.map((i) => i.key));
+    },
+  });
+
+  for (let i = 0; i < MAX_DRAFT_SESSIONS; i++) {
+    clock += 100;
+    store.saveDraft(`sess-${i}`, { text: `draft-${i}`, images: [makeImage(`img-${i}`)] });
+  }
+  // Touch sess-0 so sess-1 becomes the oldest LRU entry.
+  clock += 100;
+  store.saveDraft('sess-0', { text: 'draft-0-refreshed', images: [makeImage('img-0')] });
+
+  clock += 100;
+  store.saveDraft('sess-50', { text: 'draft-50', images: [makeImage('img-50')] });
+
+  assert.equal(store.loadDraft('sess-1').text, '', 'oldest untouched session is evicted');
+  assert.deepEqual(discarded, ['img-1']);
+  assert.equal(
+    store.loadDraft('sess-0').text,
+    'draft-0-refreshed',
+    'recently touched session survives',
+  );
+  assert.equal(store.loadDraft('sess-50').text, 'draft-50');
+  const remainingDraftKeys = Object.keys(local.dump()).filter((k) =>
+    k.startsWith('ai-pier.draft.'),
+  );
+  assert.equal(remainingDraftKeys.length, MAX_DRAFT_SESSIONS);
+});
+
+test('draft persistence evicts oldest LRU drafts on QuotaExceededError and rethrows only oversized single drafts', () => {
+  let clock = 1_700_000_000_000;
+  const discarded: string[] = [];
+  const tightStorage = createMemoryStorage({ maxBytes: 520 });
+  const store = createDraftStore({
+    storage: tightStorage,
+    legacyStorage: createMemoryStorage(),
+    now: () => clock,
+    onDiscardImages: (images) => {
+      discarded.push(...images.map((i) => i.key));
+    },
+  });
+
+  store.saveDraft('sess-a', { text: 'A'.repeat(120), images: [makeImage('img-a')] });
+  clock += 1000;
+  store.saveDraft('sess-b', { text: 'B'.repeat(120), images: [makeImage('img-b')] });
+  clock += 1000;
+  // Writing sess-c exceeds 520 bytes and must evict sess-a to succeed.
+  store.saveDraft('sess-c', { text: 'C'.repeat(140) });
+
+  assert.equal(store.loadDraft('sess-a').text, '');
+  assert.equal(store.loadDraft('sess-c').text, 'C'.repeat(140));
+  assert.deepEqual(discarded, ['img-a']);
+
+  // Single oversized draft when storage itself is writable (probe succeeds) still throws QuotaExceededError.
+  const valueLimitedStorage = createMemoryStorage({ rejectValueLargerThan: 80 });
+  const limitedStore = createDraftStore({
+    storage: valueLimitedStorage,
+    legacyStorage: createMemoryStorage(),
+    now: () => clock,
+    onDiscardImages: () => {},
+  });
+  limitedStore.saveDraft('sess-x', { text: '短草稿' });
+  assert.throws(
+    () => limitedStore.saveDraft('sess-x', { text: '超长'.repeat(60) }),
+    (error: unknown) => error instanceof DOMException && error.name === 'QuotaExceededError',
+  );
+  assert.equal(limitedStore.loadDraft('sess-x').text, '短草稿');
+});
+
+test('draft persistence falls back to in-memory Map in restricted privacy modes without throwing', () => {
+  for (const mode of ['null', 'security', 'quota'] as const) {
+    const storage =
+      mode === 'null'
+        ? null
+        : createMemoryStorage({ rejectAll: mode === 'security' ? 'security' : 'quota' });
+    const store = createDraftStore({
+      storage,
+      legacyStorage: null,
+      onDiscardImages: () => {},
+    });
+    store.saveDraft('sess-private', {
+      text: '隐私模式草稿',
+      failedSend: { message: '网络中断', at: Date.now() },
+    });
+    assert.equal(store.isUsingMemoryFallback(), true, `mode=${mode} must enter memory fallback`);
+    const restored = store.loadDraft('sess-private');
+    assert.equal(restored.text, '隐私模式草稿');
+    assert.equal(restored.failedSend?.message, '网络中断');
+  }
+});
+
+test('draft persistence isolates share-scoped drafts from workspace drafts', () => {
+  let shareScope = '';
+  const local = createMemoryStorage();
+  const store = createDraftStore({
+    storage: local,
+    legacyStorage: createMemoryStorage(),
+    getScope: () => shareScope,
+    onDiscardImages: () => {},
+  });
+
+  store.saveDraft('sess-1', { text: '主工作区草稿' });
+  shareScope = 'share-token-abc';
+  assert.equal(store.loadDraft('sess-1').text, '', 'share page never reads workspace draft');
+  store.saveDraft('sess-1', { text: '分享页草稿' });
+  assert.ok(local.getItem('ai-pier.draft.share:share-token-abc:sess-1')?.includes('分享页草稿'));
+
+  shareScope = 'share-token-xyz';
+  assert.equal(store.loadDraft('sess-1').text, '', 'different shares stay isolated');
+
+  shareScope = '';
+  assert.equal(store.loadDraft('sess-1').text, '主工作区草稿');
+});
+
+test('storeToken rotation preserves drafts and clears only ephemeral card/question keys', async () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  try {
+    const env = await import('../apps/web/src/environment.ts');
+    session.setItem('ai-pier.token', 'token-old');
+    session.setItem('ai-pier.card.c1', '{"a":1}');
+    session.setItem('ai-pier.question.q1', 'req-q1');
+    env.saveDraft('sess-rotate', {
+      text: '重启后不能丢的消息',
+      images: [makeImage('img-keep')],
+      failedSend: { message: '服务暂不可用', code: 'server_error', at: Date.now() },
+    });
+
+    env.storeToken('token-new');
+
+    assert.equal(session.getItem('ai-pier.token'), 'token-new');
+    assert.equal(session.getItem('ai-pier.card.c1'), null);
+    assert.equal(session.getItem('ai-pier.question.q1'), null);
+    const after = env.loadDraft('sess-rotate');
+    assert.equal(after.text, '重启后不能丢的消息');
+    assert.equal(after.images?.[0]?.key, 'img-keep');
+    assert.equal(after.failedSend?.message, '服务暂不可用');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+  }
+});
+
+async function assertBannerLayoutClean(page: Page, label: string) {
+  const issues = await page.evaluate(() => {
+    const out: string[] = [];
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+      out.push(`scrollWidth ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+    }
+    const banner = document.querySelector<HTMLElement>('[data-testid="failed-send-banner"]');
+    if (!banner) {
+      out.push('missing failed-send-banner');
+    } else {
+      const rect = banner.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) out.push('banner has zero size');
+      if (rect.left < -1 || rect.right > window.innerWidth + 1) {
+        out.push(`banner horizontal overflow ${Math.round(rect.left)}..${Math.round(rect.right)}`);
+      }
+      const retry = banner.querySelector<HTMLElement>('[data-testid="failed-send-retry"]');
+      const dismiss = banner.querySelector<HTMLElement>('[data-testid="failed-send-dismiss"]');
+      for (const [name, btn] of [
+        ['retry', retry],
+        ['dismiss', dismiss],
+      ] as const) {
+        if (!btn) {
+          out.push(`missing ${name} button`);
+          continue;
+        }
+        const b = btn.getBoundingClientRect();
+        if (b.left < -1 || b.right > window.innerWidth + 1) {
+          out.push(`${name} button overflow ${Math.round(b.left)}..${Math.round(b.right)}`);
+        }
+      }
+    }
+    return out;
+  });
+  assert.deepEqual(issues, [], `${label}: ${issues.join('; ')}`);
+}
+
+test(
+  'Chromium E2E: failed sends survive reload & daemon restart token rotation, isolate per session, handle delivery_unknown, reconcile delivered requestId, and cover new-session creation',
+  { timeout: 120_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-draft-recovery-'));
+    const project = join(root, 'workspace');
+    await mkdir(project, { recursive: true });
+    const stateA = join(root, 'state-1');
+    const stateB = join(root, 'state-2');
+    const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
+
+    const nativeA = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const nativeB = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const createdSessions: NativeSession[] = [];
+    const histories = new Map<string, Message[]>([
+      [nativeA, [{ id: 'a-init', role: 'assistant', text: '会话 A 已就绪。' }]],
+      [nativeB, [{ id: 'b-init', role: 'assistant', text: '会话 B 已就绪。' }]],
+    ]);
+    const sessions: NativeSession[] = [
+      {
+        nativeId: nativeA,
+        cwd: project,
+        title: '会话 A 持久化验证',
+        updatedAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        nativeId: nativeB,
+        cwd: project,
+        title: '会话 B 隔离验证',
+        updatedAt: '2026-12-20T09:00:00Z',
+      },
+    ];
+
+    let sendBehavior: 'ok' | 'fail-500' | 'fail-422' | 'delivery-unknown' = 'ok';
+    let createShouldFail = false;
+    const deliveredSends: Array<{
+      nativeId: string;
+      text: string;
+      images: number;
+      requestId?: string;
+    }> = [];
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportsImageInput: true,
+      async list() {
+        return [...sessions, ...createdSessions];
+      },
+      async lookup(id) {
+        const found = [...sessions, ...createdSessions].find((s) => s.nativeId === id);
+        if (!found) throw new Error('not found');
+        return found;
+      },
+      async read(id) {
+        const session = await this.lookup(id);
+        return {
+          session,
+          access: { mode: 'reply' },
+          canConfigureReply: true,
+          messages: (histories.get(id) ?? []).slice(),
+        };
+      },
+      async create(cwd, text, images = []) {
+        if (createShouldFail) {
+          throw new PierError('create_rejected', '创建网关临时不可用', 500);
+        }
+        const nativeId = randomUUID();
+        const created: NativeSession = {
+          nativeId,
+          cwd,
+          title: text.slice(0, 24) || '新建会话',
+          updatedAt: new Date().toISOString(),
+        };
+        createdSessions.push(created);
+        histories.set(nativeId, [{ id: 'new-1', role: 'user', text }]);
+        deliveredSends.push({ nativeId, text, images: images.length });
+        return { nativeId };
+      },
+      async send(id, text, images, _settings, context) {
+        if (sendBehavior === 'fail-500') {
+          throw new PierError('upstream_error', '上游模型服务繁忙，请稍后重试', 500);
+        }
+        if (sendBehavior === 'fail-422') {
+          throw new PierError('validation_failed', '参数校验未通过', 422);
+        }
+        if (sendBehavior === 'delivery-unknown') {
+          throw new PierError('delivery_unknown', '未收到原生回执', 502);
+        }
+        deliveredSends.push({
+          nativeId: id,
+          text,
+          images: images?.length ?? 0,
+          requestId: context?.requestId,
+        });
+        const list = histories.get(id) ?? [];
+        list.push({
+          id: 'u-' + randomUUID(),
+          role: 'user',
+          text,
+          sourceMessageId: context?.requestId,
+        });
+        histories.set(id, list);
+        return { nativeId: id, turnId: 'turn-' + randomUUID() };
+      },
+    };
+
+    const startServer = async (stateDir: string, port = 0) => {
+      const journal = new SendJournal(stateDir);
+      const service = new PierService([{ adapter, source: 'draft-e2e' }], () => true);
+      const server = buildServer({ journal, service, webRoot });
+      const address = await server.listen({ host: '127.0.0.1', port });
+      return { journal, server, address, port: Number(new URL(address).port) };
+    };
+
+    let daemon = await startServer(stateA);
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+    });
+    t.after(async () => {
+      await browser.close();
+      await daemon.server.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // ---- 1. Desktop (dark): failed send (500/422) -> reload + daemon restart token rotation -> session isolation -> 1-click retry ----
+    {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 860 },
+        locale: 'zh-CN',
+      });
+      page.setDefaultTimeout(12_000);
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      await page.addInitScript(() => {
+        localStorage.setItem('ai-pier.theme', 'dark');
+      });
+      await page.goto(`${daemon.address}/#token=${encodeURIComponent(daemon.journal.token)}`);
+      await page.locator('html[data-theme="dark"]').waitFor();
+
+      const rowA = page.getByTestId('session-row').filter({ hasText: '会话 A 持久化验证' });
+      const rowB = page.getByTestId('session-row').filter({ hasText: '会话 B 隔离验证' });
+      await rowA.click();
+      await page.getByText('会话 A 已就绪。', { exact: true }).waitFor();
+      const sessionAId = new URLSearchParams(new URL(page.url()).hash.slice(1)).get('session')!;
+      assert.ok(sessionAId);
+
+      const longText =
+        '这是一段非常长的重要排查结论与修复要求，用户花费了很长时间输入，发送失败后刷新或重启绝对不能丢失。';
+      const input = page.getByTestId('reply-input');
+      await input.fill(longText);
+      await page.getByLabel('选择回复图片').setInputFiles({
+        name: 'evidence-a.png',
+        mimeType: 'image/png',
+        buffer: ONE_PIXEL_PNG,
+      });
+      await page.getByAltText('evidence-a.png', { exact: true }).waitFor();
+
+      // Trigger HTTP 500 failure
+      sendBehavior = 'fail-500';
+      await page.getByTestId('send').click();
+      const banner = page.getByTestId('failed-send-banner');
+      await banner.waitFor();
+      assert.match(await banner.innerText(), /上游模型服务繁忙，请稍后重试/);
+      assert.match(await banner.innerText(), /内容已自动暂存/);
+      assert.equal(await editorValue(input), longText);
+      await page.getByAltText('evidence-a.png', { exact: true }).waitFor();
+      await assertBannerLayoutClean(page, 'desktop-dark-500');
+
+      // Reload page directly
+      await page.reload();
+      await banner.waitFor();
+      assert.equal(await editorValue(input), longText);
+      await page.getByAltText('evidence-a.png', { exact: true }).waitFor();
+      assert.match(await banner.innerText(), /上游模型服务繁忙，请稍后重试/);
+
+      // Simulate daemon restart on the same port with a brand-new token (storeToken rotation)
+      const oldToken = daemon.journal.token;
+      const port = daemon.port;
+      await daemon.server.close();
+      daemon = await startServer(stateB, port);
+      assert.notEqual(daemon.journal.token, oldToken);
+      await page.goto(
+        `${daemon.address}/#token=${encodeURIComponent(daemon.journal.token)}&session=${encodeURIComponent(sessionAId)}`,
+      );
+      await banner.waitFor();
+      assert.equal(
+        await page.evaluate(() => sessionStorage.getItem('ai-pier.token')),
+        daemon.journal.token,
+        'token rotated via storeToken',
+      );
+      assert.equal(
+        await editorValue(input),
+        longText,
+        'draft text survives daemon restart token rotation',
+      );
+      await page.getByAltText('evidence-a.png', { exact: true }).waitFor();
+      assert.match(await banner.innerText(), /上游模型服务繁忙，请稍后重试/);
+
+      // Switch to session B, simulate network abort failure (SDK maps transport abort to delivery_unknown),
+      // reload (operation_not_found on server), verify persistedUnknown keeps draft & recovery alert intact
+      await rowB.click();
+      await page.getByText('会话 B 隔离验证').first().waitFor();
+      await page.getByText('会话 B 已就绪。', { exact: true }).waitFor();
+      assert.equal(await banner.count(), 0, 'session B starts clean without session A banner');
+      assert.equal(await editorValue(input), '');
+      await input.fill('会话 B 的独立草稿（断网发送失败）');
+      await page.route('**/api/sessions/*/messages', (route) => route.abort('failed'), {
+        times: 1,
+      });
+      await page.getByTestId('send').click();
+      const recoveryB = page.getByTestId('recovery-alert');
+      await recoveryB.waitFor();
+      assert.match(await recoveryB.innerText(), /未收到投递回执/);
+      await page.reload();
+      await recoveryB.waitFor();
+      assert.equal(await editorValue(input), '会话 B 的独立草稿（断网发送失败）');
+      await recoveryB.getByRole('button', { name: '已核对未送达，重新编辑' }).click();
+      await recoveryB.waitFor({ state: 'detached' });
+      assert.equal(await editorValue(input), '会话 B 的独立草稿（断网发送失败）');
+
+      // Switch back to session A -> session A draft, image, and 500 failure banner are untouched
+      await rowA.click();
+      await banner.waitFor();
+      assert.equal(await editorValue(input), longText);
+      await page.getByAltText('evidence-a.png', { exact: true }).waitFor();
+      assert.match(await banner.innerText(), /上游模型服务繁忙，请稍后重试/);
+
+      // Switch back to session B once more to confirm session B draft stayed isolated from session A
+      await rowB.click();
+      await page.getByText('会话 B 已就绪。', { exact: true }).waitFor();
+      assert.equal(await editorValue(input), '会话 B 的独立草稿（断网发送失败）');
+      assert.equal(await banner.count(), 0);
+      await rowA.click();
+      await banner.waitFor();
+
+      // Also verify 422 failure updates the persisted reason cleanly
+      sendBehavior = 'fail-422';
+      await page.getByTestId('failed-send-retry').click();
+      await page.waitForFunction(() =>
+        document
+          .querySelector('[data-testid="failed-send-banner"]')
+          ?.textContent?.includes('参数校验未通过'),
+      );
+
+      // Click 1-click retry with server healthy -> delivers message and clears draft cache
+      sendBehavior = 'ok';
+      await page.getByTestId('failed-send-retry').click();
+      await page.getByTestId('transcript').getByText(longText, { exact: true }).waitFor();
+      await banner.waitFor({ state: 'detached' });
+      assert.equal(await editorValue(input), '');
+      assert.equal(
+        await page.evaluate((id) => localStorage.getItem('ai-pier.draft.' + id), sessionAId),
+        null,
+        'settled draft is removed from localStorage',
+      );
+      assert.equal(deliveredSends.at(-1)?.images, 1);
+
+      // Cross-tab storage event syncs draft updates immediately
+      await page.evaluate((id) => {
+        const key = 'ai-pier.draft.' + id;
+        const val = JSON.stringify({ text: '来自另一标签页的实时草稿', updatedAt: Date.now() });
+        localStorage.setItem(key, val);
+        window.dispatchEvent(
+          new StorageEvent('storage', { key, newValue: val, storageArea: localStorage }),
+        );
+      }, sessionAId);
+      await page.waitForFunction(() =>
+        document
+          .querySelector('[data-testid="reply-input"]')
+          ?.textContent?.includes('来自另一标签页的实时草稿'),
+      );
+      // Clear synced draft before next tests
+      await input.fill('');
+
+      assert.deepEqual(pageErrors, []);
+      await page.close();
+    }
+
+    // ---- 2. Mobile 390x844 (light & dark): failed-send layout + 502 delivery_unknown -> reload -> unlock & resend ----
+    {
+      const page = await browser.newPage({
+        viewport: { width: 390, height: 844 },
+        locale: 'zh-CN',
+      });
+      page.setDefaultTimeout(12_000);
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      await page.addInitScript(() => {
+        localStorage.setItem('ai-pier.theme', 'light');
+      });
+      await page.goto(`${daemon.address}/#token=${encodeURIComponent(daemon.journal.token)}`);
+      await openMobileSessionList(page);
+      await page.getByTestId('session-row').filter({ hasText: '会话 A 持久化验证' }).click();
+      const input = page.getByTestId('reply-input');
+      await input.waitFor();
+
+      // Verify mobile light/dark banner layout with no horizontal overflow + dismiss keeps draft
+      sendBehavior = 'fail-500';
+      await input.fill('移动端窄屏失败恢复验证消息');
+      await page.getByTestId('send').click();
+      await page.getByTestId('failed-send-banner').waitFor();
+      await assertBannerLayoutClean(page, 'mobile-390-light');
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = 'dark';
+      });
+      await assertBannerLayoutClean(page, 'mobile-390-dark');
+      await page.getByTestId('failed-send-dismiss').click();
+      await page.getByTestId('failed-send-banner').waitFor({ state: 'detached' });
+      assert.equal(
+        await editorValue(input),
+        '移动端窄屏失败恢复验证消息',
+        'dismiss keeps draft text',
+      );
+
+      // Now test 502 delivery_unknown with text + image across reload
+      sendBehavior = 'delivery-unknown';
+      const unknownText = '待核对送达结果的重要消息';
+      await input.fill(unknownText);
+      await page.getByLabel('选择回复图片').setInputFiles({
+        name: 'unknown-photo.png',
+        mimeType: 'image/png',
+        buffer: ONE_PIXEL_PNG,
+      });
+      await page.getByAltText('unknown-photo.png', { exact: true }).waitFor();
+      const countBeforeUnknown = deliveredSends.length;
+      await page.getByTestId('send').click();
+      const recoveryAlert = page.getByTestId('recovery-alert');
+      await recoveryAlert.waitFor();
+      assert.match(await recoveryAlert.innerText(), /未收到原生回执/);
+
+      await page.reload();
+      await recoveryAlert.waitFor();
+      assert.equal(await editorValue(input), unknownText);
+      await page.getByAltText('unknown-photo.png', { exact: true }).waitFor();
+      const confirmUndelivered = recoveryAlert.getByRole('button', {
+        name: '已核对未送达，重新编辑',
+      });
+      await confirmUndelivered.waitFor();
+      await confirmUndelivered.click();
+      await recoveryAlert.waitFor({ state: 'detached' });
+      assert.equal(await editorValue(input), unknownText);
+      await page.getByAltText('unknown-photo.png', { exact: true }).waitFor();
+      assert.equal(deliveredSends.length, countBeforeUnknown, 'unlocking must not auto-resend');
+
+      // Resend after unlocking succeeds cleanly
+      sendBehavior = 'ok';
+      await page.getByTestId('send').click();
+      await page.getByTestId('transcript').getByText(unknownText, { exact: true }).waitFor();
+      assert.equal(await editorValue(input), '');
+      assert.equal(deliveredSends.length, countBeforeUnknown + 1);
+      assert.equal(deliveredSends.at(-1)?.images, 1);
+
+      // ---- 3. Reconcile delivered requestId after reload (both pending requestId and failedSend.requestId) ----
+      const sessionAId = new URLSearchParams(new URL(page.url()).hash.slice(1)).get('session')!;
+      const deliveredReq1 = 'req-already-on-server-1';
+      const deliveredReq2 = 'req-already-on-server-2';
+      histories.get(nativeA)!.push(
+        {
+          id: 'srv-u1',
+          role: 'user',
+          text: '服务端已送达消息 1',
+          sourceMessageId: deliveredReq1,
+        },
+        {
+          id: 'srv-u2',
+          role: 'user',
+          text: '服务端已送达消息 2',
+          sourceMessageId: deliveredReq2,
+        },
+      );
+
+      // 3a: pending draft with requestId already in transcript
+      await page.evaluate(
+        ({ id, reqId }) => {
+          localStorage.setItem(
+            'ai-pier.draft.' + id,
+            JSON.stringify({
+              text: '服务端已送达消息 1',
+              requestId: reqId,
+              updatedAt: Date.now(),
+            }),
+          );
+        },
+        { id: sessionAId, reqId: deliveredReq1 },
+      );
+      await page.reload();
+      await page
+        .getByTestId('transcript')
+        .getByText('服务端已送达消息 1', { exact: true })
+        .waitFor();
+      await page.waitForFunction(
+        (id) => localStorage.getItem('ai-pier.draft.' + id) === null,
+        sessionAId,
+      );
+      assert.equal(await editorValue(input), '');
+      assert.equal(await page.getByTestId('failed-send-banner').count(), 0);
+      assert.equal(await page.getByTestId('recovery-alert').count(), 0);
+
+      // 3b: draft with failedSend.requestId already in transcript
+      await page.evaluate(
+        ({ id, reqId }) => {
+          localStorage.setItem(
+            'ai-pier.draft.' + id,
+            JSON.stringify({
+              text: '服务端已送达消息 2',
+              failedSend: {
+                message: '网络连接中断，请检查网络后重试',
+                at: Date.now(),
+                requestId: reqId,
+              },
+              updatedAt: Date.now(),
+            }),
+          );
+        },
+        { id: sessionAId, reqId: deliveredReq2 },
+      );
+      await page.reload();
+      await page
+        .getByTestId('transcript')
+        .getByText('服务端已送达消息 2', { exact: true })
+        .waitFor();
+      await page.waitForFunction(
+        (id) => localStorage.getItem('ai-pier.draft.' + id) === null,
+        sessionAId,
+      );
+      assert.equal(await editorValue(input), '');
+      assert.equal(await page.getByTestId('failed-send-banner').count(), 0);
+
+      // ---- 4. New-session creation failure persists across reload & token rotation, then 1-click retry succeeds ----
+      await openMobileCompose(page);
+      const home = page.getByTestId('home-composer');
+      const homePrompt = home.getByTestId('home-prompt');
+      await homePrompt.fill('新建会话失败后需要跨刷新保留的首条任务');
+      await home.locator('input[type="file"]').setInputFiles({
+        name: 'new-session-pic.png',
+        mimeType: 'image/png',
+        buffer: ONE_PIXEL_PNG,
+      });
+      await home.locator('.new-session-photos').getByText('new-session-pic.png').waitFor();
+
+      createShouldFail = true;
+      await home.getByTestId('home-send').click();
+      const homeBanner = home.getByTestId('failed-send-banner');
+      await homeBanner.waitFor();
+      assert.match(await homeBanner.innerText(), /创建网关临时不可用/);
+      await assertBannerLayoutClean(page, 'mobile-home-failed-create');
+
+      await page.reload();
+      await home.waitFor();
+      await homeBanner.waitFor();
+      assert.equal(await editorValue(homePrompt), '新建会话失败后需要跨刷新保留的首条任务');
+      await home.locator('.new-session-photos').getByText('new-session-pic.png').waitFor();
+
+      createShouldFail = false;
+      await homeBanner.getByTestId('failed-send-retry').click();
+      await page
+        .getByTestId('transcript')
+        .getByText('新建会话失败后需要跨刷新保留的首条任务', { exact: true })
+        .waitFor();
+
+      // Returning to new session confirms draft and failure state are cleared
+      await openMobileCompose(page);
+      assert.equal(await editorValue(home.getByTestId('home-prompt')), '');
+      assert.equal(await home.getByTestId('failed-send-banner').count(), 0);
+
+      assert.deepEqual(pageErrors, []);
+      await page.close();
+    }
+  },
+);

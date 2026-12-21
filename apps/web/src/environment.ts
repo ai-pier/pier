@@ -1,13 +1,19 @@
-import type { TurnDelivery } from '@ai-pier/core';
-import { discardImages, type DraftImage } from './draft-images.ts';
-import { PierClientError, type ReplySettings, type SessionMention } from '@ai-pier/sdk';
+import { PierClientError } from '@ai-pier/sdk';
 import { commitNavigation } from './mobile/useMobileNavStack.ts';
+export {
+  DRAFT_PREFIX,
+  loadDraft,
+  saveDraft,
+  sentDraftId,
+  sentDrafts,
+  type Draft,
+  type FailedSendRecord,
+} from './draft-persistence.ts';
 
 const TOKEN_KEY = 'ai-pier.token';
 const LOCAL_BROWSER_GRANT_KEY = 'ai-pier.local-browser-grant';
 const PASSWORD_SESSION_KEY = 'ai-pier.password-session';
 const SHARE_TOKEN_PREFIX = 'ai-pier.share-token.';
-const DRAFT_PREFIX = 'ai-pier.draft.';
 
 function takeFragmentParameter(name: string, navigationMarker?: string) {
   const url = new URL(location.href);
@@ -23,14 +29,14 @@ function takeFragmentParameter(name: string, navigationMarker?: string) {
 
 export function storeToken(token: string) {
   if (sessionStorage.getItem(TOKEN_KEY) === token) return;
-  for (const key of Object.keys(sessionStorage)) {
-    if (key.startsWith(DRAFT_PREFIX)) {
-      const images = loadDraft(key.slice(DRAFT_PREFIX.length)).images;
-      if (images?.length) void discardImages(images);
-      sessionStorage.removeItem(key);
-    } else if (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))
-      sessionStorage.removeItem(key);
+  const ephemeralKeys: string[] = [];
+  for (let index = 0; index < sessionStorage.length; index++) {
+    const key = sessionStorage.key(index);
+    if (key && (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))) {
+      ephemeralKeys.push(key);
+    }
   }
+  for (const key of ephemeralKeys) sessionStorage.removeItem(key);
   sessionStorage.setItem(TOKEN_KEY, token);
 }
 
@@ -223,91 +229,4 @@ export function problem(error: unknown, locale: 'zh' | 'en' = 'zh') {
 
 export function isDeviceOffline(error: unknown) {
   return error instanceof PierClientError && error.code === 'device_offline';
-}
-
-/** Accepted copies share the draft lifetime, including credential rotation. */
-export function sentDrafts(id: string) {
-  const prefix = 'sent:' + encodeURIComponent(id) + ':';
-  return Object.keys(sessionStorage)
-    .filter((key) => key.startsWith(DRAFT_PREFIX + prefix))
-    .map((key) => key.slice(DRAFT_PREFIX.length));
-}
-export function sentDraftId(id: string, requestId: string) {
-  return 'sent:' + encodeURIComponent(id) + ':' + encodeURIComponent(requestId);
-}
-export interface Draft {
-  receiptClientId?: string;
-  submittedAt?: number;
-  images?: DraftImage[];
-  mentions?: SessionMention[];
-  text: string;
-  requestId?: string;
-  requestSettings?: ReplySettings | null;
-  requestDelivery?: TurnDelivery;
-  settings?: ReplySettings;
-}
-function draftMentions(input: unknown): SessionMention[] | undefined {
-  if (!Array.isArray(input)) return;
-  const list = input.filter(
-    (item): item is SessionMention =>
-      !!item && typeof item === 'object' && typeof (item as SessionMention).sessionId === 'string',
-  );
-  return list.length ? list : undefined;
-}
-function draftSettings(input: unknown): ReplySettings | undefined {
-  if (!input || typeof input !== 'object') return;
-  const { model, effort, permissionMode, provider } = input as Record<string, unknown>;
-  const settings = {
-    ...(typeof model === 'string' && model.trim() && { model }),
-    ...(typeof effort === 'string' && effort.trim() && { effort }),
-    ...(typeof permissionMode === 'string' && permissionMode.trim() && { permissionMode }),
-    ...(typeof provider === 'string' && provider.trim() && { provider }),
-  };
-  return settings.model || settings.effort || settings.permissionMode || settings.provider
-    ? settings
-    : undefined;
-}
-export function loadDraft(id: string): Draft {
-  const raw = sessionStorage.getItem(DRAFT_PREFIX + id);
-  if (raw) {
-    try {
-      const v = JSON.parse(raw);
-      if (typeof v.text === 'string')
-        return {
-          text: v.text,
-          receiptClientId: typeof v.receiptClientId === 'string' ? v.receiptClientId : undefined,
-          submittedAt:
-            typeof v.submittedAt === 'number' && Number.isFinite(new Date(v.submittedAt).getTime())
-              ? v.submittedAt
-              : undefined,
-          images: Array.isArray(v.images)
-            ? v.images.filter(
-                (i: DraftImage) =>
-                  i &&
-                  typeof i.key === 'string' &&
-                  typeof i.name === 'string' &&
-                  typeof i.size === 'number',
-              )
-            : undefined,
-          mentions: draftMentions(v.mentions),
-          requestId: typeof v.requestId === 'string' ? v.requestId : undefined,
-          requestDelivery:
-            v.requestId &&
-            (v.requestDelivery?.mode === 'queue' || v.requestDelivery?.mode === 'steer') &&
-            typeof v.requestDelivery.turnId === 'string'
-              ? v.requestDelivery
-              : undefined,
-          requestSettings: v.requestSettings === null ? null : draftSettings(v.requestSettings),
-          settings: draftSettings(v.settings),
-        };
-    } catch {
-      /* A draft is local to this tab and can be discarded if corrupt. */
-    }
-  }
-  return { text: '' };
-}
-export function saveDraft(id: string, draft: Draft) {
-  if (draft.text || draft.images?.length || draft.mentions?.length || draft.settings)
-    sessionStorage.setItem(DRAFT_PREFIX + id, JSON.stringify(draft));
-  else sessionStorage.removeItem(DRAFT_PREFIX + id);
 }

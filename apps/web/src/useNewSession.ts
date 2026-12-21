@@ -6,7 +6,6 @@ import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  isReadOnlyPermissionMode,
   nativeProviderId,
   sessionMentionLimits,
   type Agent,
@@ -15,7 +14,8 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { loadDraft, navigate, problem, saveDraft } from './environment.ts';
+import { loadDraft, navigate, problem, saveDraft, type FailedSendRecord } from './environment.ts';
+import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
@@ -33,11 +33,13 @@ import {
   type CreatedSessionHandoff,
   type CreationPreset,
   readLastUsedCwd,
-  saveLastUsedCwd,
   saveLastUsedAgent,
-  saveLastUsedPermission,
   type PendingCreation,
   pendingCreation,
+  savePendingCreation,
+  clearPendingCreation,
+  resolveCreationExecutionOptions,
+  rememberCreatedSessionDefaults,
   aggregateRecentDirs,
 } from './new-session-draft.ts';
 
@@ -206,6 +208,11 @@ export function useNewSession({
     },
   });
   const [error, setError] = useState('');
+  const [failedSend, setFailedSend] = useState<FailedSendRecord | undefined>(() =>
+    initialText === undefined
+      ? (pending.current?.failedSend ?? savedHomeDraft.current?.failedSend)
+      : undefined,
+  );
   const request = useRef(pending.current?.requestId ?? crypto.randomUUID());
   const pendingFiles = useRef(false);
   const promptRef = useRef<EditorHandle>(null);
@@ -252,7 +259,16 @@ export function useNewSession({
   const changed = useCallback(() => {
     request.current = crypto.randomUUID();
     pending.current = undefined;
-    sessionStorage.removeItem(key);
+    clearPendingCreation(key);
+    setFailedSend(undefined);
+  }, [key]);
+
+  const dismissFailedSend = useCallback(() => {
+    setFailedSend(undefined);
+    if (pending.current) {
+      pending.current = { ...pending.current, failedSend: undefined };
+      savePendingCreation(key, pending.current);
+    }
   }, [key]);
 
   useEffect(() => {
@@ -260,12 +276,17 @@ export function useNewSession({
       skipInitialDraftSync.current = false;
       return;
     }
-    saveDraft(homeDraftId, {
-      text,
-      ...(photos.length ? { images: photos } : {}),
-      ...(mentions.length ? { mentions } : {}),
-    });
-  }, [homeDraftId, text, photos, mentions]);
+    try {
+      saveDraft(homeDraftId, {
+        text,
+        ...(photos.length ? { images: photos } : {}),
+        ...(mentions.length ? { mentions } : {}),
+        ...(failedSend ? { failedSend } : {}),
+      });
+    } catch (storageError) {
+      console.warn('[ai-pier] Failed to persist home composer draft:', storageError);
+    }
+  }, [homeDraftId, text, photos, mentions, failedSend]);
 
   const setScopedPluginData = useCallback(
     (id: string, value: unknown) => {
@@ -392,49 +413,35 @@ export function useNewSession({
     const submitMentions = mentions.length ? mentions.slice() : undefined;
     setBusy(true);
     setError('');
+    setFailedSend(undefined);
+    const creationSnapshot: PendingCreation = {
+      deviceId,
+      agent,
+      cwd: submitCwd,
+      text: submitText,
+      images: photos,
+      requestId: submitRequestId,
+      permissionMode: effectivePermissionMode,
+      modelSettings,
+      providerId: activeProviderId,
+      proxyModel,
+      pierMcp: effectivePierMcp,
+      mentions,
+      pluginData,
+    };
     try {
-      sessionStorage.setItem(
-        key,
-        JSON.stringify({
-          deviceId,
-          agent,
-          cwd: submitCwd,
-          text: submitText,
-          images: photos,
-          requestId: submitRequestId,
-          permissionMode: effectivePermissionMode,
-          modelSettings,
-          providerId: activeProviderId,
+      pending.current = creationSnapshot;
+      savePendingCreation(key, creationSnapshot);
+      const { effectiveSettings, localMcpAccess, remoteMcpAccess } =
+        resolveCreationExecutionOptions({
+          usingProxy,
+          defaultCompatibleProvider: Boolean(defaultCompatibleProvider),
+          activeProviderId,
           proxyModel,
-          pierMcp: effectivePierMcp,
-          mentions,
-          pluginData,
-        } satisfies PendingCreation),
-      );
-      const explicitNative = !usingProxy && Boolean(defaultCompatibleProvider);
-      const effectiveSettings: ReplySettings | undefined = usingProxy
-        ? {
-            provider: activeProviderId,
-            ...(proxyModel.trim() && { model: proxyModel.trim() }),
-            ...(modelSettings?.effort && { effort: modelSettings.effort }),
-            ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
-          }
-        : explicitNative || effectivePermissionMode || modelSettings
-          ? {
-              ...modelSettings,
-              ...(explicitNative && { provider: nativeProviderId }),
-              ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
-            }
-          : undefined;
-      const readOnlyPermission = isReadOnlyPermissionMode(effectivePermissionMode);
-      const localMcpAccess = effectivePierMcp
-        ? readOnlyPermission
-          ? ('read' as const)
-          : ('read-write' as const)
-        : undefined;
-      const remoteMcpAccess = readOnlyPermission
-        ? ('read' as const)
-        : (localMcpAccess ?? ('read-write' as const));
+          modelSettings,
+          effectivePermissionMode,
+          effectivePierMcp,
+        });
       const receipt = deviceId
         ? await client.createWorkspaceSession({
             deviceId,
@@ -462,12 +469,10 @@ export function useNewSession({
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
       if (!demo) {
         presets.state.record({ ...presets.current, requestId: submitRequestId });
-        saveLastUsedAgent(agent);
-        saveLastUsedCwd(deviceId, submitCwd);
-        if (effectivePermissionMode) saveLastUsedPermission(agent, effectivePermissionMode);
-        else if (permissionTouched) saveLastUsedPermission(agent, undefined);
       }
-      sessionStorage.removeItem(key);
+      clearPendingCreation(key);
+      pending.current = undefined;
+      setFailedSend(undefined);
       saveDraft(homeDraftId, { text: '' });
       await discardImages(photos);
       setText('');
@@ -475,15 +480,17 @@ export function useNewSession({
       setMentions([]);
       picker.close();
       setPierMcp(false);
-      if (effectiveSettings && !usingProxy) {
-        const { provider: _omitProvider, ...replyDraftSettings } = effectiveSettings;
-        if (Object.keys(replyDraftSettings).length > 0) {
-          saveDraft(receipt.sessionId, {
-            text: '',
-            settings: replyDraftSettings,
-          });
-        }
-      }
+      rememberCreatedSessionDefaults({
+        demo,
+        agent,
+        deviceId,
+        cwd: submitCwd,
+        effectivePermissionMode,
+        permissionTouched,
+        sessionId: receipt.sessionId,
+        effectiveSettings,
+        usingProxy,
+      });
       onCreated?.({
         sessionId: receipt.sessionId,
         nativeId: receipt.nativeId,
@@ -500,7 +507,28 @@ export function useNewSession({
       close?.();
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
     } catch (cause) {
-      setError(problem(cause));
+      const failed = buildFailedSendRecord(cause, locale, submitRequestId);
+      if (failed.code !== DELIVERY_UNKNOWN_CODE) {
+        request.current = crypto.randomUUID();
+      }
+      const persistedFailure: PendingCreation = {
+        ...creationSnapshot,
+        requestId: request.current,
+        failedSend: failed,
+      };
+      pending.current = persistedFailure;
+      savePendingCreation(key, persistedFailure);
+      try {
+        saveDraft(homeDraftId, {
+          text: submitText,
+          ...(photos.length ? { images: photos } : {}),
+          ...(mentions.length ? { mentions } : {}),
+          failedSend: failed,
+        });
+      } catch (storageError) {
+        console.warn('[ai-pier] Failed to persist home composer failure state:', storageError);
+      }
+      setFailedSend(failed);
     } finally {
       setBusy(false);
     }
@@ -537,6 +565,8 @@ export function useNewSession({
     picker,
     busy,
     error,
+    failedSend,
+    dismissFailedSend,
     promptRef,
     composerBoxRef,
     voice,

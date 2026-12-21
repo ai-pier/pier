@@ -1,0 +1,181 @@
+import type { TurnDelivery } from '@ai-pier/core';
+import type { ReplySettings, SessionMention } from '@ai-pier/sdk';
+import type { DraftImage } from './draft-images.ts';
+
+export const DRAFT_PREFIX = 'ai-pier.draft.';
+export const SHARE_PREFIX = 'share:';
+export const SENT_PREFIX = 'sent:';
+export const NEW_SESSION_PREFIX = 'new-session';
+
+export interface FailedSendRecord {
+  message: string;
+  code?: string;
+  at: number;
+  requestId?: string;
+}
+
+export interface Draft {
+  receiptClientId?: string;
+  submittedAt?: number;
+  images?: DraftImage[];
+  mentions?: SessionMention[];
+  text: string;
+  requestId?: string;
+  requestSettings?: ReplySettings | null;
+  requestDelivery?: TurnDelivery;
+  settings?: ReplySettings;
+  failedSend?: FailedSendRecord;
+  updatedAt?: number;
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown; code?: unknown };
+  return (
+    candidate.name === 'QuotaExceededError' ||
+    candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    candidate.code === 22 ||
+    candidate.code === 1014
+  );
+}
+
+function draftMentions(input: unknown): SessionMention[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  const list = input.filter(
+    (item): item is SessionMention =>
+      !!item && typeof item === 'object' && typeof (item as SessionMention).sessionId === 'string',
+  );
+  return list.length ? list : undefined;
+}
+
+function draftSettings(input: unknown): ReplySettings | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const { model, effort, permissionMode, provider } = input as Record<string, unknown>;
+  const settings = {
+    ...(typeof model === 'string' && model.trim() && { model }),
+    ...(typeof effort === 'string' && effort.trim() && { effort }),
+    ...(typeof permissionMode === 'string' && permissionMode.trim() && { permissionMode }),
+    ...(typeof provider === 'string' && provider.trim() && { provider }),
+  };
+  return settings.model || settings.effort || settings.permissionMode || settings.provider
+    ? settings
+    : undefined;
+}
+
+export function parseDraftImages(input: unknown): DraftImage[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  const images = input.filter(
+    (item): item is DraftImage =>
+      !!item &&
+      typeof item === 'object' &&
+      typeof (item as DraftImage).key === 'string' &&
+      typeof (item as DraftImage).name === 'string' &&
+      typeof (item as DraftImage).size === 'number',
+  );
+  return images.length ? images : undefined;
+}
+
+export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const candidate = input as Record<string, unknown>;
+  if (typeof candidate.message !== 'string' || !candidate.message.trim()) return undefined;
+  const at =
+    typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : undefined;
+  if (at === undefined) return undefined;
+  return {
+    message: candidate.message,
+    ...(typeof candidate.code === 'string' && candidate.code.trim()
+      ? { code: candidate.code }
+      : {}),
+    at,
+    ...(typeof candidate.requestId === 'string' && candidate.requestId.trim()
+      ? { requestId: candidate.requestId }
+      : {}),
+  };
+}
+
+export function parseDraftRecord(raw: string): Draft | undefined {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.text !== 'string') return undefined;
+    const rawDelivery = parsed.requestDelivery as Record<string, unknown> | undefined;
+    const requestId = typeof parsed.requestId === 'string' ? parsed.requestId : undefined;
+    const requestDelivery: TurnDelivery | undefined =
+      requestId &&
+      rawDelivery &&
+      (rawDelivery.mode === 'queue' || rawDelivery.mode === 'steer') &&
+      typeof rawDelivery.turnId === 'string'
+        ? { mode: rawDelivery.mode, turnId: rawDelivery.turnId }
+        : undefined;
+    return {
+      text: parsed.text,
+      receiptClientId:
+        typeof parsed.receiptClientId === 'string' ? parsed.receiptClientId : undefined,
+      submittedAt:
+        typeof parsed.submittedAt === 'number' &&
+        Number.isFinite(new Date(parsed.submittedAt).getTime())
+          ? parsed.submittedAt
+          : undefined,
+      images: parseDraftImages(parsed.images),
+      mentions: draftMentions(parsed.mentions),
+      requestId,
+      requestDelivery,
+      requestSettings:
+        parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),
+      settings: draftSettings(parsed.settings),
+      failedSend: parseFailedSend(parsed.failedSend),
+      updatedAt:
+        typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+          ? parsed.updatedAt
+          : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractStoredMeta(raw: string): { updatedAt?: number; images: DraftImage[] } {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return { images: [] };
+    const updatedAt =
+      typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+        ? parsed.updatedAt
+        : typeof parsed.submittedAt === 'number' && Number.isFinite(parsed.submittedAt)
+          ? parsed.submittedAt
+          : undefined;
+    return { updatedAt, images: parseDraftImages(parsed.images) ?? [] };
+  } catch {
+    return { images: [] };
+  }
+}
+
+export function hasDraftContent(draft: Draft): boolean {
+  return Boolean(
+    draft.text ||
+    draft.images?.length ||
+    draft.mentions?.length ||
+    draft.settings ||
+    draft.failedSend,
+  );
+}
+
+export function stripScopePrefix(storageKey: string): string {
+  const rest = storageKey.slice(DRAFT_PREFIX.length);
+  if (!rest.startsWith(SHARE_PREFIX)) return rest;
+  const secondColon = rest.indexOf(':', SHARE_PREFIX.length);
+  return secondColon >= 0 ? rest.slice(secondColon + 1) : rest;
+}
+
+export function isSentStorageKey(storageKey: string): boolean {
+  return stripScopePrefix(storageKey).startsWith(SENT_PREFIX);
+}
+
+export function isNewSessionStorageKey(storageKey: string): boolean {
+  const logical = stripScopePrefix(storageKey);
+  return logical === NEW_SESSION_PREFIX || logical.startsWith(NEW_SESSION_PREFIX + '.');
+}
+
+export function sentDraftId(id: string, requestId: string): string {
+  return SENT_PREFIX + encodeURIComponent(id) + ':' + encodeURIComponent(requestId);
+}

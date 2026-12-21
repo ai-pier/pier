@@ -162,6 +162,7 @@ export function useSessionSend(
   detail: Detail,
   client: PierClient,
   acknowledged?: (outgoing: Outgoing, receipt: Receipt, submittedAt?: number) => void,
+  failed?: (outgoing: Outgoing, error: unknown) => void,
 ) {
   const { id } = detail.session;
   const cache = useQueryClient();
@@ -196,6 +197,9 @@ export function useSessionSend(
         });
         acknowledged(outgoing, receipt, mutation?.state.submittedAt);
       }
+    },
+    onError: (error, outgoing) => {
+      failed?.(outgoing, error);
     },
     onSettled: () => {
       // Refresh after the outcome. A slow inventory read must not hold the

@@ -1,0 +1,506 @@
+import { discardImages, type DraftImage } from './draft-images.ts';
+import {
+  DRAFT_PREFIX,
+  SENT_PREFIX,
+  SHARE_PREFIX,
+  extractStoredMeta,
+  hasDraftContent,
+  isNewSessionStorageKey,
+  isQuotaExceededError,
+  isSentStorageKey,
+  parseDraftRecord,
+  sentDraftId,
+  type Draft,
+  type FailedSendRecord,
+} from './draft-schema.ts';
+
+export {
+  DRAFT_PREFIX,
+  isQuotaExceededError,
+  parseDraftImages,
+  parseFailedSend,
+  sentDraftId,
+  type Draft,
+  type FailedSendRecord,
+} from './draft-schema.ts';
+
+export const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_DRAFT_SESSIONS = 50;
+
+const PROBE_KEY = 'ai-pier.draft.__probe__';
+
+export interface StorageLike {
+  readonly length: number;
+  key(index: number): string | null;
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface DraftStoreOptions {
+  storage?: StorageLike | null | (() => StorageLike | null);
+  legacyStorage?: StorageLike | null | (() => StorageLike | null);
+  getScope?: () => string;
+  now?: () => number;
+  maxAgeMs?: number;
+  maxSessions?: number;
+  onDiscardImages?: (images: readonly DraftImage[]) => Promise<void> | void;
+}
+
+export interface DraftStore {
+  loadDraft(id: string): Draft;
+  saveDraft(id: string, draft: Draft): void;
+  sentDrafts(id: string): string[];
+  sentDraftId(id: string, requestId: string): string;
+  storageKey(id: string): string;
+  pruneExpired(): number;
+  isUsingMemoryFallback(): boolean;
+  readScopedRaw(logicalId: string): string | null;
+  writeScopedRaw(logicalId: string, raw: string): void;
+  removeScopedRaw(logicalId: string): void;
+}
+
+function browserLocalStorage(): StorageLike | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function browserSessionStorage(): StorageLike | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function browserShareScope(): string {
+  if (typeof location === 'undefined') return '';
+  return new URLSearchParams(location.hash.slice(1)).get('share') || '';
+}
+
+function defaultDiscardImages(images: readonly DraftImage[]): void {
+  if (!images.length || typeof indexedDB === 'undefined') return;
+  void discardImages(images).catch((error: unknown) => {
+    console.warn('[ai-pier] Failed to discard evicted draft images:', error);
+  });
+}
+
+function resolveStorage(
+  source: StorageLike | null | (() => StorageLike | null) | undefined,
+  fallback: () => StorageLike | null,
+): StorageLike | null {
+  if (source === undefined) return fallback();
+  if (typeof source === 'function') {
+    try {
+      return source();
+    } catch {
+      return null;
+    }
+  }
+  return source;
+}
+
+function listStorageKeys(storage: StorageLike): string[] {
+  const keys: string[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const key = storage.key(index);
+    if (key !== null) keys.push(key);
+  }
+  return keys;
+}
+
+function canWriteTinyProbe(storage: StorageLike): boolean {
+  try {
+    storage.setItem(PROBE_KEY, '1');
+    storage.removeItem(PROBE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
+  const getScope = options.getScope ?? browserShareScope;
+  const now = options.now ?? (() => Date.now());
+  const maxAgeMs = options.maxAgeMs ?? MAX_DRAFT_AGE_MS;
+  const maxSessions = options.maxSessions ?? MAX_DRAFT_SESSIONS;
+  const onDiscardImages = options.onDiscardImages ?? defaultDiscardImages;
+  const memory = new Map<string, string>();
+  let memoryFallback = false;
+
+  const memoryStorage: StorageLike = {
+    get length() {
+      return memory.size;
+    },
+    key(index: number) {
+      let current = 0;
+      for (const k of memory.keys()) {
+        if (current === index) return k;
+        current++;
+      }
+      return null;
+    },
+    getItem(key: string) {
+      return memory.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      memory.set(key, value);
+    },
+    removeItem(key: string) {
+      memory.delete(key);
+    },
+  };
+
+  function primary(): StorageLike {
+    if (memoryFallback) return memoryStorage;
+    const candidate = resolveStorage(options.storage, browserLocalStorage);
+    if (!candidate) {
+      memoryFallback = true;
+      return memoryStorage;
+    }
+    return candidate;
+  }
+
+  function legacy(): StorageLike | null {
+    return resolveStorage(options.legacyStorage, browserSessionStorage);
+  }
+
+  function scopePrefix(): string {
+    const shareId = getScope().trim();
+    return shareId ? DRAFT_PREFIX + SHARE_PREFIX + encodeURIComponent(shareId) + ':' : DRAFT_PREFIX;
+  }
+
+  function storageKey(id: string): string {
+    return scopePrefix() + id;
+  }
+
+  function safeGetItem(store: StorageLike | null, key: string): string | null {
+    if (!store) return null;
+    try {
+      return store.getItem(key);
+    } catch {
+      if (store !== memoryStorage) memoryFallback = true;
+      return memory.get(key) ?? null;
+    }
+  }
+
+  function safeRemoveItem(store: StorageLike | null, key: string): void {
+    if (!store) return;
+    try {
+      store.removeItem(key);
+    } catch {
+      if (store !== memoryStorage) memoryFallback = true;
+    }
+  }
+
+  function safeListDraftKeys(store: StorageLike | null): string[] {
+    if (!store) return [];
+    try {
+      return listStorageKeys(store).filter(
+        (key) => key.startsWith(DRAFT_PREFIX) && key !== PROBE_KEY,
+      );
+    } catch {
+      if (store !== memoryStorage) memoryFallback = true;
+      return [...memory.keys()].filter((key) => key.startsWith(DRAFT_PREFIX) && key !== PROBE_KEY);
+    }
+  }
+
+  function isExpired(updatedAt: number | undefined, currentNow: number): boolean {
+    return updatedAt !== undefined && currentNow - updatedAt > maxAgeMs;
+  }
+
+  function discardOrphanImages(store: StorageLike, candidates: readonly DraftImage[]): void {
+    if (!candidates.length) return;
+    const activeKeys = new Set<string>();
+    for (const key of safeListDraftKeys(store)) {
+      const raw = safeGetItem(store, key);
+      if (!raw) continue;
+      for (const image of extractStoredMeta(raw).images) activeKeys.add(image.key);
+    }
+    const orphans = candidates.filter((image) => !activeKeys.has(image.key));
+    if (orphans.length) void onDiscardImages(orphans);
+  }
+
+  function pruneExpiredOn(store: StorageLike, protectedKey?: string): number {
+    const currentNow = now();
+    const evictedImages: DraftImage[] = [];
+    let removed = 0;
+    for (const key of safeListDraftKeys(store)) {
+      if (key === protectedKey) continue;
+      const raw = safeGetItem(store, key);
+      if (!raw) continue;
+      const meta = extractStoredMeta(raw);
+      if (isExpired(meta.updatedAt, currentNow)) {
+        safeRemoveItem(store, key);
+        removed++;
+        if (meta.images.length) evictedImages.push(...meta.images);
+      }
+    }
+    if (evictedImages.length) discardOrphanImages(store, evictedImages);
+    return removed;
+  }
+
+  function rankedEvictionCandidates(
+    store: StorageLike,
+    protectedKey: string,
+    includeSpecial: boolean,
+  ): Array<{ key: string; updatedAt: number; images: DraftImage[] }> {
+    const entries: Array<{ key: string; updatedAt: number; images: DraftImage[] }> = [];
+    for (const key of safeListDraftKeys(store)) {
+      if (key === protectedKey) continue;
+      if (!includeSpecial && (isSentStorageKey(key) || isNewSessionStorageKey(key))) continue;
+      const raw = safeGetItem(store, key);
+      if (!raw) continue;
+      const meta = extractStoredMeta(raw);
+      entries.push({ key, updatedAt: meta.updatedAt ?? 0, images: meta.images });
+    }
+    entries.sort((a, b) => a.updatedAt - b.updatedAt || (a.key < b.key ? -1 : 1));
+    return entries;
+  }
+
+  function enforceSessionLimit(store: StorageLike, protectedKey: string): void {
+    const sessionEntries = rankedEvictionCandidates(store, protectedKey, false);
+    const totalCount =
+      sessionEntries.length +
+      (!isSentStorageKey(protectedKey) &&
+      !isNewSessionStorageKey(protectedKey) &&
+      safeGetItem(store, protectedKey) !== null
+        ? 1
+        : 0);
+    const overflow = totalCount - maxSessions;
+    if (overflow <= 0) return;
+    const evictedImages: DraftImage[] = [];
+    for (let index = 0; index < overflow && index < sessionEntries.length; index++) {
+      const target = sessionEntries[index]!;
+      safeRemoveItem(store, target.key);
+      if (target.images.length) evictedImages.push(...target.images);
+    }
+    if (evictedImages.length) discardOrphanImages(store, evictedImages);
+  }
+
+  function writeSerialized(key: string, serialized: string): void {
+    const store = primary();
+    const legacyStore = legacy();
+    if (store === memoryStorage) {
+      memory.set(key, serialized);
+      pruneExpiredOn(memoryStorage, key);
+      enforceSessionLimit(memoryStorage, key);
+      return;
+    }
+
+    const attempt = (): boolean => {
+      try {
+        store.setItem(key, serialized);
+        return true;
+      } catch (error) {
+        if (!isQuotaExceededError(error)) {
+          memoryFallback = true;
+          memory.set(key, serialized);
+          return true;
+        }
+        return false;
+      }
+    };
+
+    if (attempt()) {
+      safeRemoveItem(legacyStore, key);
+      pruneExpiredOn(store, key);
+      enforceSessionLimit(store, key);
+      return;
+    }
+
+    // QuotaExceededError: prune expired entries first, then evict oldest LRU drafts and retry.
+    pruneExpiredOn(store, key);
+    if (attempt()) {
+      safeRemoveItem(legacyStore, key);
+      enforceSessionLimit(store, key);
+      return;
+    }
+
+    const candidates = rankedEvictionCandidates(store, key, true);
+    const evictedImages: DraftImage[] = [];
+    for (const candidate of candidates) {
+      safeRemoveItem(store, candidate.key);
+      if (candidate.images.length) evictedImages.push(...candidate.images);
+      if (attempt()) {
+        safeRemoveItem(legacyStore, key);
+        if (evictedImages.length) discardOrphanImages(store, evictedImages);
+        enforceSessionLimit(store, key);
+        return;
+      }
+    }
+    if (evictedImages.length) discardOrphanImages(store, evictedImages);
+
+    if (!canWriteTinyProbe(store)) {
+      memoryFallback = true;
+      memory.set(key, serialized);
+      return;
+    }
+
+    store.setItem(key, serialized);
+  }
+
+  function migrateFromLegacy(key: string): string | null {
+    const legacyStore = legacy();
+    if (!legacyStore) return null;
+    const raw = safeGetItem(legacyStore, key);
+    if (raw === null) return null;
+    const currentNow = now();
+    const parsed = parseDraftRecord(raw);
+    if (parsed) {
+      if (isExpired(parsed.updatedAt, currentNow)) {
+        safeRemoveItem(legacyStore, key);
+        if (parsed.images?.length) discardOrphanImages(primary(), parsed.images);
+        return null;
+      }
+      const migrated = JSON.stringify({ ...parsed, updatedAt: parsed.updatedAt ?? currentNow });
+      try {
+        writeSerialized(key, migrated);
+        safeRemoveItem(legacyStore, key);
+        return migrated;
+      } catch {
+        return raw;
+      }
+    }
+    return raw;
+  }
+
+  function loadDraft(id: string): Draft {
+    const key = storageKey(id);
+    const store = primary();
+    let raw = safeGetItem(store, key);
+    if (raw === null) raw = migrateFromLegacy(key);
+    if (!raw) return { text: '' };
+    const parsed = parseDraftRecord(raw);
+    if (!parsed) {
+      safeRemoveItem(store, key);
+      return { text: '' };
+    }
+    if (isExpired(parsed.updatedAt, now())) {
+      safeRemoveItem(store, key);
+      if (parsed.images?.length) discardOrphanImages(store, parsed.images);
+      return { text: '' };
+    }
+    return parsed;
+  }
+
+  function saveDraft(id: string, draft: Draft): void {
+    const key = storageKey(id);
+    const store = primary();
+    const legacyStore = legacy();
+    if (!hasDraftContent(draft)) {
+      safeRemoveItem(store, key);
+      safeRemoveItem(legacyStore, key);
+      memory.delete(key);
+      return;
+    }
+    writeSerialized(key, JSON.stringify({ ...draft, updatedAt: now() } satisfies Draft));
+  }
+
+  function sentDrafts(id: string): string[] {
+    const prefix = scopePrefix();
+    const sentPrefix = prefix + SENT_PREFIX + encodeURIComponent(id) + ':';
+    const store = primary();
+    const legacyStore = legacy();
+    const currentNow = now();
+    const found = new Set<string>();
+
+    const collect = (source: StorageLike | null, migrate: boolean) => {
+      for (const key of safeListDraftKeys(source)) {
+        if (!key.startsWith(sentPrefix)) continue;
+        const raw = safeGetItem(source, key);
+        if (!raw) continue;
+        const parsed = parseDraftRecord(raw);
+        if (!parsed || isExpired(parsed.updatedAt, currentNow)) {
+          safeRemoveItem(source, key);
+          if (parsed?.images?.length) discardOrphanImages(store, parsed.images);
+          continue;
+        }
+        if (migrate && safeGetItem(store, key) === null) migrateFromLegacy(key);
+        found.add(key.slice(prefix.length));
+      }
+    };
+
+    collect(store, false);
+    if (legacyStore && legacyStore !== store) collect(legacyStore, true);
+    return [...found];
+  }
+
+  function readScopedRaw(logicalId: string): string | null {
+    const key = storageKey(logicalId);
+    const store = primary();
+    const currentNow = now();
+    const existing = safeGetItem(store, key);
+    if (existing !== null) {
+      const meta = extractStoredMeta(existing);
+      if (isExpired(meta.updatedAt, currentNow)) {
+        safeRemoveItem(store, key);
+        if (meta.images.length) discardOrphanImages(store, meta.images);
+        return null;
+      }
+      return existing;
+    }
+    const legacyStore = legacy();
+    const legacyRaw = safeGetItem(legacyStore, key);
+    if (legacyRaw === null) return null;
+    const meta = extractStoredMeta(legacyRaw);
+    if (isExpired(meta.updatedAt, currentNow)) {
+      safeRemoveItem(legacyStore, key);
+      if (meta.images.length) discardOrphanImages(store, meta.images);
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+      const stamped = JSON.stringify({
+        ...parsed,
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : currentNow,
+      });
+      writeSerialized(key, stamped);
+      safeRemoveItem(legacyStore, key);
+      return stamped;
+    } catch {
+      return legacyRaw;
+    }
+  }
+
+  function writeScopedRaw(logicalId: string, raw: string): void {
+    writeSerialized(storageKey(logicalId), raw);
+  }
+
+  function removeScopedRaw(logicalId: string): void {
+    const key = storageKey(logicalId);
+    safeRemoveItem(primary(), key);
+    safeRemoveItem(legacy(), key);
+    memory.delete(key);
+  }
+
+  return {
+    loadDraft,
+    saveDraft,
+    sentDrafts,
+    sentDraftId,
+    storageKey,
+    pruneExpired: () => pruneExpiredOn(primary()),
+    isUsingMemoryFallback: () => memoryFallback,
+    readScopedRaw,
+    writeScopedRaw,
+    removeScopedRaw,
+  };
+}
+
+export const defaultDraftStore = createDraftStore();
+
+export function loadDraft(id: string): Draft {
+  return defaultDraftStore.loadDraft(id);
+}
+
+export function saveDraft(id: string, draft: Draft): void {
+  defaultDraftStore.saveDraft(id, draft);
+}
+
+export function sentDrafts(id: string): string[] {
+  return defaultDraftStore.sentDrafts(id);
+}

@@ -1,6 +1,10 @@
+import type { Session } from '@ai-pier/core';
+import { sessionMentionLimits } from '@ai-pier/core';
 import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-pier/core/plugin';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
-import { loadDraft, saveDraft, type Draft } from './environment.ts';
+import { DRAFT_PREFIX, loadDraft, readToken, saveDraft, type Draft } from './environment.ts';
+import type { ActiveMentionRange } from './mention-candidates.ts';
+import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 
 export const draftEvent = 'pier-draft';
 export const composerFocusEvent = 'pier-composer-focus';
@@ -9,14 +13,130 @@ const MAX_CONTEXT_TEXT_LENGTH = 64_000;
 const supportedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const dataUrlPattern = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
 
+let storageListeners = 0;
+
+function onWindowStorage(event: StorageEvent) {
+  if (event.key !== null && !event.key.startsWith(DRAFT_PREFIX)) return;
+  window.dispatchEvent(new Event(draftEvent));
+}
+
 export function subscribeComposerDraft(listener: () => void) {
+  if (storageListeners === 0) {
+    window.addEventListener('storage', onWindowStorage);
+  }
+  storageListeners += 1;
   window.addEventListener(draftEvent, listener);
-  return () => window.removeEventListener(draftEvent, listener);
+  return () => {
+    window.removeEventListener(draftEvent, listener);
+    storageListeners = Math.max(0, storageListeners - 1);
+    if (storageListeners === 0) {
+      window.removeEventListener('storage', onWindowStorage);
+    }
+  };
 }
 
 export function writeComposerDraft(id: string, draft: Draft) {
   saveDraft(id, draft);
   window.dispatchEvent(new Event(draftEvent));
+}
+
+export async function attachDraftImages(id: string, files: readonly File[]): Promise<void> {
+  const initialCredential = readToken();
+  validateImages(loadDraft(id).images ?? [], files);
+  const added = await storeImages(files);
+  if (readToken() !== initialCredential) {
+    await discardImages(added);
+    return;
+  }
+  const current = loadDraft(id);
+  try {
+    writeComposerDraft(id, {
+      ...current,
+      images: [...(current.images ?? []), ...added],
+      requestId: undefined,
+      requestSettings: undefined,
+      requestDelivery: undefined,
+      failedSend: undefined,
+    });
+  } catch (err) {
+    await discardImages(added);
+    throw err;
+  }
+}
+
+export function applyDraftMention(
+  id: string,
+  target: Session,
+  mentionRange: ActiveMentionRange | null,
+  caret: number,
+): number {
+  const current = loadDraft(id);
+  const { nextText, nextCaret } = insertMentionIntoText(
+    current.text,
+    mentionRange,
+    caret,
+    target.title || target.id,
+  );
+  const existing = current.mentions ?? [];
+  const nextMentions = existing.some((m) => m.sessionId === target.id)
+    ? existing
+    : [...existing, sessionToMention(target)].slice(0, sessionMentionLimits.count);
+  writeComposerDraft(id, {
+    ...current,
+    text: nextText,
+    mentions: nextMentions,
+    requestId: undefined,
+    requestSettings: undefined,
+    requestDelivery: undefined,
+    failedSend: undefined,
+  });
+  return nextCaret;
+}
+
+export function removeDraftMention(id: string, targetSessionId: string): void {
+  const current = loadDraft(id);
+  const next = (current.mentions ?? []).filter((m) => m.sessionId !== targetSessionId);
+  writeComposerDraft(id, {
+    ...current,
+    mentions: next.length ? next : undefined,
+    requestId: undefined,
+    requestSettings: undefined,
+    requestDelivery: undefined,
+    failedSend: undefined,
+  });
+}
+
+export function subscribeComposerFocus(
+  id: string,
+  getEditor: () => {
+    getElement(): HTMLElement | null;
+    focus(): void;
+    getValue(): string;
+    setCaret(pos: number): void;
+    scrollToBottom(): void;
+  } | null,
+): () => void {
+  const onFocusRequest = (event: Event) => {
+    const targetId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+    if (targetId && targetId !== id) return;
+    requestAnimationFrame(() => {
+      const editor = getEditor();
+      const el = editor?.getElement();
+      if (!editor || !el) return;
+      if (
+        el instanceof HTMLTextAreaElement
+          ? el.disabled
+          : el.getAttribute('aria-disabled') === 'true'
+      ) {
+        return;
+      }
+      editor.focus();
+      editor.setCaret(editor.getValue().length);
+      editor.scrollToBottom();
+    });
+  };
+  window.addEventListener(composerFocusEvent, onFocusRequest);
+  return () => window.removeEventListener(composerFocusEvent, onFocusRequest);
 }
 
 function decodeContextImage(image: PierComposerContextImage, index: number): File {
@@ -102,6 +222,8 @@ export async function appendComposerDraft(
         ...(nextImages?.length ? { images: nextImages } : {}),
         requestId: undefined,
         requestSettings: undefined,
+        requestDelivery: undefined,
+        failedSend: undefined,
       });
     }
   } catch (err) {
