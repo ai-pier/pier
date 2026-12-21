@@ -13,8 +13,21 @@ export type {
   RegisteredWebSlot,
   RegisteredWorkspaceView,
 } from './web-plugin-registry.ts';
+export {
+  executeDefaultCoordinatorAssist,
+  formatCoordinatorAssistPrompt,
+  isSessionIdleForDirectSend,
+  resolveCoordinatorSession,
+  sessionDisplayTitle,
+  type CoordinatorResolution,
+  type CoordinatorResolutionTier,
+  type DefaultCoordinatorAssistDeps,
+} from './coordinator-assist.ts';
 export type {
   PierComposerContextPayload,
+  PierCoordinatorAssistRequest,
+  PierCoordinatorAssistResult,
+  PierCoordinatorResolver,
   PierSidePaneContext,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,

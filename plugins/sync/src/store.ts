@@ -167,6 +167,7 @@ interface DeviceStateRow {
   device_id: string;
   name: string | null;
   os: SyncDeviceOs | null;
+  enabled: number;
   device_tags_json: string;
   last_scan_at: string | null;
   last_sync_at: string | null;
@@ -328,6 +329,7 @@ export class HubSyncStore {
         device_id TEXT NOT NULL,
         name TEXT,
         os TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
         device_tags_json TEXT NOT NULL DEFAULT '[]',
         last_scan_at TEXT,
         last_sync_at TEXT,
@@ -351,6 +353,12 @@ export class HubSyncStore {
         updated_at TEXT NOT NULL
       );
     `);
+    const deviceColumns = this.db.prepare('PRAGMA table_info(device_states)').all() as Array<{
+      name?: string;
+    }>;
+    if (!deviceColumns.some((col) => col.name === 'enabled')) {
+      this.db.exec('ALTER TABLE device_states ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;');
+    }
   }
 
   close(): void {
@@ -763,14 +771,17 @@ export class HubSyncStore {
   }
 
   upsertDeviceState(state: SyncDeviceState): void {
+    const existing = this.getDeviceState(state.ownerId, state.deviceId);
+    const enabled = (state.enabled ?? existing?.enabled ?? true) ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO device_states
-         (owner_id, device_id, name, os, device_tags_json, last_scan_at, last_sync_at, last_plan_id, last_status, last_error, targets_count, unsupported_sources_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (owner_id, device_id, name, os, enabled, device_tags_json, last_scan_at, last_sync_at, last_plan_id, last_status, last_error, targets_count, unsupported_sources_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(owner_id, device_id) DO UPDATE SET
            name = COALESCE(excluded.name, device_states.name),
            os = COALESCE(excluded.os, device_states.os),
+           enabled = excluded.enabled,
            device_tags_json = excluded.device_tags_json,
            last_scan_at = COALESCE(excluded.last_scan_at, device_states.last_scan_at),
            last_sync_at = COALESCE(excluded.last_sync_at, device_states.last_sync_at),
@@ -785,6 +796,7 @@ export class HubSyncStore {
         state.deviceId,
         state.name ?? null,
         state.os ?? null,
+        enabled,
         JSON.stringify(state.deviceTags ?? []),
         state.lastScanAt ?? null,
         state.lastSyncAt ?? null,
@@ -805,6 +817,7 @@ export class HubSyncStore {
       deviceId: row.device_id,
       ...(row.name ? { name: row.name } : {}),
       ...(row.os ? { os: row.os } : {}),
+      enabled: row.enabled !== 0,
       deviceTags: JSON.parse(row.device_tags_json) as string[],
       ...(row.last_scan_at ? { lastScanAt: row.last_scan_at } : {}),
       ...(row.last_sync_at ? { lastSyncAt: row.last_sync_at } : {}),
@@ -830,6 +843,7 @@ export class HubSyncStore {
       deviceId: row.device_id,
       ...(row.name ? { name: row.name } : {}),
       ...(row.os ? { os: row.os } : {}),
+      enabled: row.enabled !== 0,
       deviceTags: JSON.parse(row.device_tags_json) as string[],
       ...(row.last_scan_at ? { lastScanAt: row.last_scan_at } : {}),
       ...(row.last_sync_at ? { lastSyncAt: row.last_sync_at } : {}),

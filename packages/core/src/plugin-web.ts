@@ -90,6 +90,23 @@ export interface PierComposerContextPayload {
   focus?: boolean;
   sessionId?: string;
 }
+export interface PierCoordinatorAssistRequest {
+  capability: string;
+  pluginId?: string;
+  title?: string;
+  intent: string;
+  stateSummary?: string;
+  targetSessionId?: string;
+  skillHint?: string;
+  /** 'draft' (default): 切换/定位主控并预填输入框+聚焦；'send-if-ready': 若目标主控空闲且可写且意图完整，支持用户明确提交后直接发送（否则安全退回预填草稿，绝不丢文案）。 */
+  delivery?: 'draft' | 'send-if-ready';
+}
+export interface PierCoordinatorAssistResult {
+  outcome: 'routed' | 'opened-new-session' | 'cancelled';
+  sessionId?: string;
+  sessionTitle?: string;
+}
+export type PierCoordinatorResolver = (request: PierCoordinatorAssistRequest) => string | undefined;
 export interface PierWebCommand {
   id: string;
   title: string;
@@ -262,6 +279,7 @@ export interface PierWebPluginHost {
   openNewSession(opts?: {
     pluginData?: Record<string, unknown>;
     titleHint?: string;
+    initialText?: string;
     enableMcp?: boolean;
     sourceSessionId?: string;
   }): void;
@@ -279,6 +297,12 @@ export interface PierWebPluginHost {
   openWorkspaceView(viewId: string): void;
   /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
   appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
+  /** Route a configuration or assist intent to the best available coordinator session (or open a new MCP-enabled session). */
+  configureWithCoordinator(
+    request: PierCoordinatorAssistRequest,
+  ): Promise<PierCoordinatorAssistResult>;
+  /** Register a priority coordinator session resolver (e.g. active orchestration session). Returns a disposer. */
+  registerCoordinatorResolver(resolver: PierCoordinatorResolver): () => void;
   /** Register a global workspace command available to the CommandBar palette and shortcut dispatcher. */
   registerCommand(command: PierWebCommand): () => void;
   /** Return currently registered global workspace commands (filtered by `when()` unless `includeUnavailable` is true). */

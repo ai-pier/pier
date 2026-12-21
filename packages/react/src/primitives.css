@@ -4,6 +4,7 @@
 @import './turn-images.css';
 @import './pier-sheet.css';
 @import './primitives/pier-select.css';
+@import './primitives/pier-assist-bar.css';
 
 /* ==========================================================================
    AI Pier SDK Primitives & Progressive Composer Styles

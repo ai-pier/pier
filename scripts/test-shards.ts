@@ -120,6 +120,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/approval-display.test.ts': 1,
     'tests/shutdown-phases.test.ts': 1,
     'tests/response-compression.test.ts': 2,
+    'tests/coordinator-assist-protocol.test.ts': 8,
   }),
 );
 

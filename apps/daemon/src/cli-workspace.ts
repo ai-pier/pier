@@ -25,6 +25,7 @@ import {
 
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
+import { registerSettingsCommands } from './cli-settings.ts';
 import {
   parseWorkspaceDispatchPermissionModeOption,
   workspaceDispatchPermissionModeOptions,
@@ -377,6 +378,12 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .action(async () => {
       if (!(await reportOfflineMaintenance(cli))) output(await client().devices());
     });
+  registerSettingsCommands({
+    program,
+    client,
+    output,
+    beforeRequest: () => reportOfflineMaintenance(cli),
+  });
   program
     .command('permission-default')
     .description(

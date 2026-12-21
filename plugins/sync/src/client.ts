@@ -87,6 +87,22 @@ export class SyncClient {
     );
   }
 
+  updateDevice(
+    deviceId: string,
+    input: { enabled?: boolean; deviceTags?: string[] },
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<{ state: Record<string, unknown> }>(
+      '/api/sync/devices/' + encodeURIComponent(deviceId),
+      {
+        signal: options.signal,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
   createPlan(input: { deviceIds?: string[] } = {}, options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<{ plan: SyncPlan }>('/api/sync/plans', {
       signal: options.signal,

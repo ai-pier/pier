@@ -223,7 +223,13 @@ export interface SyncPlanDeviceReport {
   online: boolean;
   os?: SyncDeviceOs;
   deviceTags?: string[];
-  status: 'ready' | 'offline' | 'node_upgrade_required' | 'plugin_unavailable' | 'error';
+  status:
+    | 'ready'
+    | 'offline'
+    | 'disabled'
+    | 'node_upgrade_required'
+    | 'plugin_unavailable'
+    | 'error';
   errorCode?: string;
   errorMessage?: string;
   unsupportedSources?: UnsupportedSourceInfo[];
@@ -314,6 +320,7 @@ export interface SyncDeviceState {
   ownerId: string;
   name?: string;
   os?: SyncDeviceOs;
+  enabled?: boolean;
   deviceTags: string[];
   lastScanAt?: string;
   lastSyncAt?: string;

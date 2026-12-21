@@ -1,5 +1,7 @@
 import type {
   PierComposerContextPayload,
+  PierCoordinatorAssistRequest,
+  PierCoordinatorAssistResult,
   PierRegisteredCommand,
   PierSidePaneClient,
   PierSidePaneVisibilityContext,
@@ -7,6 +9,7 @@ import type {
   PierWebState,
 } from '@ai-pier/core/plugin';
 import type { PierClient, SharedEventStream } from './index.ts';
+import { executeDefaultCoordinatorAssist } from './coordinator-assist.ts';
 import {
   createPluginRegistry,
   type PierWebPluginFailure,
@@ -34,6 +37,12 @@ export type PierWebPluginActions = Partial<
   >
 > & {
   appendComposerContext?(payload: PierComposerContextPayload): void | Promise<void>;
+  configureWithCoordinator?(
+    request: PierCoordinatorAssistRequest,
+    context: {
+      resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): readonly string[];
+    },
+  ): PierCoordinatorAssistResult | Promise<PierCoordinatorAssistResult>;
 };
 type Registration = (() => void) | void;
 export interface BuiltinWebPlugin {
@@ -181,6 +190,37 @@ export function createPierWebPluginHost(
     if (!target) throw new Error('A target session is required');
     await actions.appendComposerContext({ ...payload, sessionId: target });
   }
+  async function configureWithCoordinator(
+    request: PierCoordinatorAssistRequest,
+  ): Promise<PierCoordinatorAssistResult> {
+    if (!controller) throw new Error('Coordinator assist bridge unavailable');
+    if (!request || typeof request !== 'object' || typeof request.intent !== 'string') {
+      return { outcome: 'cancelled' };
+    }
+    const normalized: PierCoordinatorAssistRequest = {
+      ...request,
+      capability: typeof request.capability === 'string' ? request.capability.trim() : '',
+      intent: request.intent.trim(),
+    };
+    if (!normalized.intent) return { outcome: 'cancelled' };
+    if (actions.configureWithCoordinator) {
+      return await actions.configureWithCoordinator(normalized, {
+        resolveCoordinatorCandidates: registry.methods.resolveCoordinatorCandidates,
+      });
+    }
+    const current = getState();
+    return executeDefaultCoordinatorAssist(normalized, {
+      sessions: current.sessions,
+      selectedSessionId: current.selectedSessionId,
+      resolverCandidates: registry.methods.resolveCoordinatorCandidates(normalized),
+      locale: sidePaneContext?.locale,
+      selectSession: (id) => (actions.selectSession ?? sidebar?.current.selectSession)?.(id),
+      openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
+      appendComposerContext: actions.appendComposerContext
+        ? (payload) => appendComposerContext(payload, payload.sessionId)
+        : undefined,
+    });
+  }
   const registry = createPluginRegistry(
     {
       request: paneClient.request,
@@ -188,6 +228,7 @@ export function createPierWebPluginHost(
       invalidate,
       openSidePaneTab,
       appendComposerContext,
+      configureWithCoordinator,
       selectSession: (id) => (actions.selectSession ?? sidebar?.current.selectSession)?.(id),
       openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
       refreshCatalog: () => (actions.refreshCatalog ?? sidebar?.current.refreshCatalog)?.(),
@@ -363,6 +404,7 @@ export function createPierWebPluginHost(
     invalidateSidePaneTabs: invalidate,
     getSidePaneClient: () => paneClient,
     appendComposerContext,
+    configureWithCoordinator,
     openSidePaneTab,
     closeSidePaneTab,
     closeSidePane() {

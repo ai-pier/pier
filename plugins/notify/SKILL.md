@@ -5,19 +5,41 @@
 ### Common `pier notify` Commands
 
 ```sh
-# Inspect notification preferences, Web Push count, and Feishu connection/binding status
+# Inspect sanitized preferences, Web Push subscriptions, and Feishu app/binding status
+pier notify config get
 pier notify status
+
+# Update notification switches, event categories, and channels
+pier notify config set --enabled true
+pier notify config set --events approval,question,escalation
+pier notify config set --turn-terminal false --web-push-enabled true --feishu-enabled true
+
+# Configure Feishu workspace app credentials (admin only; write-only, never echoed) or default target
+pier notify config set --feishu-domain feishu --feishu-app-id "cli_xxx" --feishu-app-secret "$FEISHU_SECRET"
+pier notify config set --clear-feishu-default-target
 
 # Send a test notification across configured channels
 pier notify test
 pier notify test --channel feishu --session "$SESSION_ID"
 
-# Generate a one-time pair code to bind your Feishu account
+# Generate a one-time pair code to bind your Feishu account, or unbind
 pier notify pair
-
-# Remove your Feishu binding
 pier notify unpair
 ```
+
+### Conversational Setup Guide (For Coordinators)
+
+When a user asks you to set up or adjust notifications in natural language:
+
+1. **Inspect current state first**: Run `pier notify config get` before proposing changes so you know which channels are active, how many Web Push subscriptions exist, and whether Feishu is configured/bound.
+2. **Ask 1–2 plain-language questions only if ambiguous**:
+   - Which situations should trigger alerts? (`approval` approvals, `question` multiple-choice prompts, `escalation` human decisions, `turn_terminal` final replies/failures)
+   - Which channels should be enabled? (Browser PWA Web Push, Feishu cards, or both)
+3. **Apply cleanly & safely**:
+   - Apply routine preference changes directly with `pier notify config set ...`.
+   - Ask for one-sentence confirmation before modifying workspace-wide Feishu app credentials or unbinding an account, and **never** repeat secrets (`appSecret`) back in chat.
+   - If the user wants to bind Feishu for the first time after the app is configured, run `pier notify pair` and share the one-time code for them to send to the Feishu bot.
+4. **Report outcome + revert path**: Reply with a concise plain-language summary of what is active now and how to turn it off or roll back (e.g. `pier notify config set --enabled false` or "tell me to pause notifications").
 
 ### Notification behavior
 

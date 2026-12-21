@@ -1,22 +1,38 @@
 # Pier Cross-Device Sync Plugin (`@ai-pier/plugin-sync`)
 
-Use this plugin to inspect cross-device configuration sync status and dry-run sync plans.
+Use this plugin to inspect cross-device configuration sync status, manage participating devices and automatic Git backup policy, and preview/apply dry-run sync plans.
 
 ## Safety Boundaries
 
 - MCP tools are strictly read-only and redacted (`sync_status`, `sync_plan_get`).
 - Applying plans, resolving conflicts, rolling back snapshots, and modifying native configs must be performed explicitly by the user via Pier Web Settings or `pier sync` CLI.
-- Never place plaintext API keys, Bearer tokens, or URL-embedded credentials into synced assets; always use `${ENV_VAR}` references.
+- Never place plaintext API keys, Bearer tokens, or URL-embedded credentials into synced assets or Git remotes; always use `${ENV_VAR}` references or local SSH Agent / credential helpers.
 
 ## Read-Only Agent Tools
 
 - `sync_status`: Inspect Hub role, managed asset counts, open conflict counts, device matrix, and backup status.
 - `sync_plan_get`: Inspect a dry-run sync plan summary and affected target paths by `planId`.
 
+## Conversational Configuration Guide (For Coordinators)
+
+When a user asks you to set up or adjust cross-device sync in natural language:
+
+1. **Inspect current state first**: Run `pier sync status` (or call `sync_status`) to see Hub role, managed asset counts, participating devices (`enabled` / `online` / `deviceTags`), open conflicts, and Git backup status.
+2. **Clarify only what is missing (1–2 plain questions)**:
+   - Which devices should join or pause sync, and whether any device needs tags (e.g. `work`, `macbook`) for scoped assets?
+   - Whether they want private Git one-way backup enabled (`--remote`, `--branch`, `--auto-backup`)?
+3. **Apply cleanly & safely**:
+   - Device participation & tags (`pier sync device <deviceId> --enable|--disable [--tags ...]`) and backup policy (`pier sync backup-config ...`) can be updated directly once intent is clear.
+   - Always preview file writes with `pier sync plan` and ask for one-sentence confirmation before running `pier sync apply <planId>` or resolving conflicts.
+4. **Report outcome + revert path**: Give a concise plain-language summary of what changed and how to undo it (e.g. `pier sync device <id> --disable`, `pier sync backup-config --disable`, or `pier sync rollback <snapshotId>`).
+
 ## CLI Reference (User-Facing)
 
 ```bash
+pier sync status
 pier sync list [--kind memory|skill|rule|mcp] [--devices]
+pier sync device <deviceId> [--enable|--disable] [--tags <csv>]
+pier sync backup-config [--remote <url>] [--branch main] [--enable|--disable] [--auto|--no-auto] [--auto-backup true|false]
 pier sync plan [--device <id>...]
 pier sync apply <planId>
 pier sync conflicts [--resolve <id> --resolution keep_hub|keep_device|adopt_device|dismiss]
