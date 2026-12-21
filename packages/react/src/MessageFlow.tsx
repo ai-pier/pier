@@ -1,4 +1,4 @@
-import { useState, createContext, useContext, type ReactNode, memo, useMemo } from 'react';
+import { createContext, useContext, type ReactNode, memo, useMemo } from 'react';
 import type {
   Agent,
   LiveMessage,
@@ -17,6 +17,7 @@ import { FileLinkHandler, RichText } from './flow/RichText.tsx';
 import { parseFileLink, type FileLinkRef } from './flow/file-link.ts';
 import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 import { UserBubble } from './flow/UserBubble.tsx';
+import { UnlinkedOutputs } from './flow/UnlinkedOutputs.tsx';
 import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
 import { sectionDuration } from './flow/run-presentation.ts';
@@ -350,36 +351,18 @@ function Exchange() {
               ),
             )}
             {m.provisional && (
-              <span className="flow-submission-status">
+              <span className="flow-output-status">
                 {m.streamInterrupted || turn?.status === 'failed' || turn?.status === 'interrupted'
-                  ? '输出已中断，仅显示已收到的片段'
+                  ? '输出已中断，仅保留已收到的内容'
                   : m.provisionalFrom === 'mid-message'
-                    ? '显示接入后收到的片段'
-                    : '输出尚待原生记录确认'}
+                    ? '正在接收回复，仅显示已收到的内容'
+                    : '正在同步记录…'}
               </span>
             )}
           </article>
         );
       })}
     </section>
-  );
-}
-
-function UnlinkedOutputs({ outputs }: { outputs: readonly LiveMessage[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <details className="flow-unlinked" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>
-        <span role="status">已收到 {outputs.length} 条输出，待原生记录确认顺序</span>
-      </summary>
-      {open &&
-        outputs.map((output) => (
-          <div key={output.id}>
-            {output.streamInterrupted && <small>流已中断</small>}
-            <p>{output.text}</p>
-          </div>
-        ))}
-    </details>
   );
 }
 

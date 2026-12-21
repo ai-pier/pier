@@ -1,27 +1,85 @@
 import type { Detail, LiveConversation, LiveMessage, Message, TurnSummary } from './index.ts';
 
-/** Only the originating message can supersede a provisional item. */
+function nativeAssistantId(message: Message) {
+  return !message.provisional && message.role === 'assistant' ? message.sourceMessageId : undefined;
+}
+
+/** Match the original assistant message by its source identity. */
 export function canonicalMessage(messages: readonly Message[], preview: LiveMessage) {
   return (
     !!preview.sourceMessageId &&
     messages.some(
       (message) =>
-        !message.provisional &&
-        message.sourceMessageId === preview.sourceMessageId &&
-        message.role === 'assistant' &&
+        nativeAssistantId(message) === preview.sourceMessageId &&
         (preview.anchor === 'submission' || message.turnId === preview.turnId),
     )
   );
 }
 
-function previewPosition(
-  messages: readonly Message[],
-  preview: LiveMessage,
-  turns?: readonly TurnSummary[],
-) {
+/** The same native snapshot decides what can be shown and what can be retired from storage. */
+export function liveHistory({ messages, turns }: Pick<Detail, 'messages' | 'turns'>) {
+  const turnById = new Map(turns?.map((turn) => [turn.id, turn]));
+  const assistantTurns = new Map<string, Set<string | undefined>>();
+  const turnStarts = new Map<string, number>();
+  const firstNativeTimes = new Map<string, number>();
+  for (const { id, startedAt } of turnById.values()) {
+    const time = Date.parse(startedAt ?? '');
+    if (Number.isFinite(time)) turnStarts.set(id, time);
+  }
+  let latestMessageAt = -Infinity;
+  for (const message of messages) {
+    if (message.provisional) continue;
+    const at = Date.parse(message.at ?? '');
+    if (at > latestMessageAt) latestMessageAt = at;
+    if (message.turnId && at < (firstNativeTimes.get(message.turnId) ?? Infinity))
+      firstNativeTimes.set(message.turnId, at);
+    const sourceId = nativeAssistantId(message);
+    if (!sourceId) continue;
+    let ids = assistantTurns.get(sourceId);
+    if (!ids) assistantTurns.set(sourceId, (ids = new Set()));
+    ids.add(message.turnId);
+  }
+  let latestTurn: string | undefined;
+  let latestAt = -Infinity;
+  let previousAt = -Infinity;
+  for (const [turnId, at] of turnStarts) firstNativeTimes.set(turnId, at);
+  // Compare turn starts when available. A delayed item in an earlier turn
+  // can have a later timestamp than the first fragment of a new turn.
+  for (const [turnId, at] of firstNativeTimes) {
+    if (at > latestAt) {
+      previousAt = latestAt;
+      latestAt = at;
+      latestTurn = turnId;
+    } else if (at > previousAt) {
+      previousAt = at;
+    }
+  }
+  return {
+    turnById,
+    latestMessageAt,
+    supersedes({
+      anchor,
+      sourceMessageId,
+      turnId,
+      at,
+    }: Pick<LiveMessage, 'anchor' | 'sourceMessageId' | 'turnId' | 'at'>) {
+      const canonical = sourceMessageId ? assistantTurns.get(sourceMessageId) : undefined;
+      if (anchor === 'submission') return !!canonical;
+      if (canonical?.has(turnId)) return true;
+      const status = turnById.get(turnId)?.status;
+      if (status === 'completed' || status === 'failed' || status === 'interrupted') return true;
+      // A steer or another item in this turn can reach history before the
+      // input boundary of the preview. Only another turn can advance past it.
+      if (status === 'running') return false;
+      return (latestTurn === turnId ? previousAt : latestAt) > Date.parse(at);
+    },
+  };
+}
+
+function previewPosition(messages: readonly Message[], preview: LiveMessage, turn?: TurnSummary) {
   const submission = preview.anchor === 'submission';
   let input = submission ? preview.turnId : preview.inputId;
-  const links = !submission && turns?.find((turn) => turn.id === preview.turnId)?.liveInputs;
+  const links = !submission && turn?.liveInputs;
   if (links) {
     for (const { itemId, inputId } of links) {
       if (itemId !== preview.sourceMessageId) continue;
@@ -118,20 +176,14 @@ export function projectLiveTranscript(
       if (preview && updates.delete(preview.id)) ordered.push(preview);
     }
   }
-  let latestNativeAt: number | undefined;
+  const history = liveHistory({ messages, turns });
   for (const preview of [...ordered, ...updates.values()]) {
-    if (canonicalMessage(messages, preview)) continue;
-    const position = previewPosition(projected, preview, turns);
+    if (history.supersedes(preview)) continue;
+    const position = previewPosition(projected, preview, history.turnById.get(preview.turnId));
     if (!position) {
-      if (preview.anchor === 'submission') {
-        // An input can vanish from the visible branch or fall outside a
-        // history window. An older unbound preview cannot be its latest output.
-        latestNativeAt ??= messages.reduce((latest, message) => {
-          const at = Date.parse(message.at ?? '');
-          return !message.provisional && at > latest ? at : latest;
-        }, -Infinity);
-        if (latestNativeAt > Date.parse(preview.at)) continue;
-      }
+      // An older submission with no input on this branch has no place in it.
+      if (preview.anchor === 'submission' && history.latestMessageAt > Date.parse(preview.at))
+        continue;
       pendingOutputs.push(preview);
       continue;
     }

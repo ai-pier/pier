@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import type { Adapter, Message, NativeChange, NativeSession } from '../packages/
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { checkSyncCard } from './fixtures/sync-card.ts';
 
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGN49fo/AAWXAtVD+Hx3AAAAAElFTkSuQmCC',
@@ -59,8 +60,6 @@ test(
     let publish!: (change: NativeChange) => void;
     const requests: string[] = [];
     const liveInputs: { itemId: string; inputId: string }[] = [];
-    const evidence = process.env.PIER_SCREENSHOT_DIR;
-    if (evidence) await mkdir(evidence, { recursive: true });
     const adapter: Adapter = {
       agent: 'codex',
       supportsImageInput: true,
@@ -136,7 +135,7 @@ test(
       await page.getByTestId('send').click();
     }
     await sendPhotos();
-    await thread.getByText('已发送，正在同步会话记录').waitFor();
+    await thread.getByText('已发送，同步中…').waitFor();
     const [inputId] = requests;
     assert.ok(inputId);
     assert.equal(journal.operation(inputId).state, 'completed');
@@ -146,7 +145,21 @@ test(
       itemId: 'a',
       observerId: 'first',
       fromStart: true,
-      text: '新的回答',
+      text: [
+        '## 整体进度',
+        '',
+        '**新的回答** 已收到。',
+        '',
+        '| 能力 | 当前状态 |',
+        '| --- | --- |',
+        '| 记录同步 | 进行中 |',
+        '',
+        '- 检查消息顺序',
+        '',
+        '```text',
+        'status: syncing',
+        '```',
+      ].join('\n'),
     };
     const live = page.waitForResponse(
       (r) =>
@@ -166,27 +179,20 @@ test(
         ),
     );
     assert.equal(await thread.getByText('新的回答').count(), 0);
-    const pending = thread.locator('.flow-unlinked');
+    const pending = thread.getByTestId('unlinked-outputs');
     const preview = thread.getByTestId('submission-preview');
-    await pending.getByText('已收到 1 条输出，待原生记录确认顺序').waitFor();
-    await pending.locator('summary').click();
+    await pending.getByText('有 1 条新回复正在同步').waitFor();
+    await pending.locator('.flow-sync-toggle').click();
     await pending.getByText('新的回答').waitFor();
     assert.equal(await thread.locator('.flow-exchange').getByText('新的回答').count(), 0);
-    await pending.locator('summary').click();
-    async function capture(name: string, theme: string, width: number) {
-      if (evidence)
-        await page.screenshot({
-          path: join(evidence, name + '-' + theme + '-' + width + '.png'),
-          animations: 'disabled',
-        });
-    }
+    await pending.locator('.flow-sync-toggle').click();
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => localStorage.setItem('ai-pier.theme', value), theme);
       await page.reload();
       await page.locator('html[data-theme="' + theme + '"]').waitFor();
       for (const width of [360, 390, 1440]) {
-        await page.setViewportSize({ width, height: 850 });
-        await preview.getByText('已发送，正在同步会话记录').waitFor();
+        await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+        await preview.getByText('已发送，同步中…').waitFor();
         await pending.waitFor();
         await preview.getByAltText('two.png').waitFor();
         const photos = preview.locator('img');
@@ -195,9 +201,16 @@ test(
           Promise.all(nodes.map((node) => (node as HTMLImageElement).decode())),
         );
         assert.equal(await thread.getByText('新的回答').count(), 0);
-        await preview.scrollIntoViewIfNeeded();
-        await preview.locator('.flow-user').hover();
-        await capture('pending', theme, width);
+        await checkSyncCard(page, pending, 'unlinked-outputs', async () => {
+          await pending.getByRole('heading', { name: '整体进度' }).waitFor();
+          await pending.getByRole('table').getByText('记录同步').waitFor();
+          assert.equal(await pending.locator('strong').textContent(), '新的回答');
+          assert.equal(await pending.getByRole('listitem').textContent(), '检查消息顺序');
+          assert.equal(
+            (await pending.locator('pre code').textContent())?.trim(),
+            'status: syncing',
+          );
+        });
       }
     }
     const input: Message = {
@@ -212,6 +225,7 @@ test(
     publish({ nativeId, scope: 'messages', changedTurn: turnId });
     const partial = thread.getByTestId('submission-attachments');
     await partial.getByAltText('two.png').waitFor();
+    await partial.getByText('图片已发送，同步中…').waitFor();
     assert.equal(await partial.locator('img').count(), 2);
     assert.equal(await preview.count(), 0);
     await page.reload();
@@ -231,7 +245,7 @@ test(
       });
     publish({ nativeId, scope: 'messages', changedTurn: turnId });
     const group = thread.locator('[data-exchange="second"]');
-    await group.getByText('输出尚待原生记录确认').waitFor();
+    await group.getByText('正在同步记录…').waitFor();
     await partial.waitFor({ state: 'detached' });
     await pending.waitFor({ state: 'detached' });
     await thread.getByTestId('submission-preview').waitFor({ state: 'detached' });
@@ -249,7 +263,7 @@ test(
     });
     publish({ nativeId, scope: 'messages', changedTurn: turnId });
     await group.locator('[data-message-id="answer"]').waitFor();
-    await group.getByText('输出尚待原生记录确认').waitFor({ state: 'detached' });
+    await group.getByText('正在同步记录…').waitFor({ state: 'detached' });
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => localStorage.setItem('ai-pier.theme', value), theme);
       await page.reload();
@@ -307,7 +321,6 @@ test(
             answer = el.getBoundingClientRect();
           return answer.top >= frame.top && answer.bottom <= frame.bottom;
         });
-        await capture('confirmed', theme, width);
         assert.equal(inView, true);
       }
     }
@@ -345,12 +358,12 @@ test(
     // An old device acknowledges an explicit steer only by its existing turn.
     // Even identical text and file count cannot take ownership of these photos.
     await sendPhotos();
-    await preview.getByText('已发送，回执未能关联原生消息').waitFor();
+    await preview.getByText('已发送，暂未同步到对话记录').waitFor();
     const nextId = requests[1];
     assert.ok(nextId && nextId !== inputId);
     assert.equal(journal.operation(nextId).state, 'completed');
     await page.reload();
-    await preview.getByText('已发送，回执未能关联原生消息').waitFor();
+    await preview.getByText('已发送，暂未同步到对话记录').waitFor();
     await preview.getByAltText('two.png').waitFor();
     assert.equal(await preview.locator('img').count(), 2);
     assert.equal(await group.locator('img[data-image-source="local"]').count(), 0);

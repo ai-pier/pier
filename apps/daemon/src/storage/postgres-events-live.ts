@@ -7,11 +7,14 @@ import type {
   PierEvent,
   Session,
 } from '@ai-pier/core';
-import { canonicalMessage, projectLiveTranscript } from '@ai-pier/core/live';
+import { projectLiveTranscript } from '@ai-pier/core/live';
 import {
   buildLiveRows,
   evaluateNativeTextUpdate,
+  reconciledLiveRows,
+  retiredLiveItems,
   type EventEmission,
+  type LiveItemKey,
   type LiveRow,
   type StoredLiveItem,
   type StoredLiveSubmission,
@@ -379,36 +382,70 @@ export abstract class PostgresEventLiveStorage {
     return this.overlayWithLive(detail, live);
   }
 
+  private async deleteLiveItems(tx: SqlExecutor, session: string, items: readonly LiveItemKey[]) {
+    if (!items.length) return 0;
+    // The first observation timestamp is immutable for the lifetime of a row.
+    const result = await tx.query(
+      `DELETE FROM ${this.tables.liveItems} AS live
+        USING unnest($2::text[], $3::text[], $4::text[]) AS retired(turn, item, at)
+        WHERE live.session = $1 AND live.turn = retired.turn AND live.item = retired.item
+          AND live.at = retired.at`,
+      [
+        session,
+        items.map(({ turn }) => turn),
+        items.map(({ item }) => item),
+        items.map(({ at }) => at),
+      ],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  protected async reconcileObservedItems(detail: Detail) {
+    if (detail.session.device) return;
+    const session = detail.session.id;
+    const { rows } = await this.runner.query<LiveItemKey>(
+      `SELECT turn, item, at FROM ${this.tables.liveItems} WHERE session = $1 ORDER BY seq`,
+      [session],
+    );
+    const retired = retiredLiveItems(detail, rows);
+    if (!retired.length) return;
+    await this.runner.transaction(async (tx) => {
+      if (await this.deleteLiveItems(tx, session, retired)) await this.advanceLiveInTx(tx, session);
+    });
+  }
+
   private async overlayWithLive(
     detail: Detail,
     live: { sessionId: string; version: { epoch: string; sequence: number }; messages: LiveRow[] },
   ): Promise<Detail> {
     if (detail.session.device) return detail;
-    const reconciled = live.messages.filter((row) => canonicalMessage(detail.messages, row));
+    const reconciled = reconciledLiveRows(detail, live.messages);
     if (reconciled.length) {
       await this.runner.transaction(async (tx) => {
-        let removed = 0;
+        const session = detail.session.id;
+        let removed = await this.deleteLiveItems(
+          tx,
+          session,
+          reconciled.flatMap(({ anchor, turnId, item, at }) =>
+            anchor === 'turn' ? [{ turn: turnId, item, at }] : [],
+          ),
+        );
         for (const row of reconciled) {
-          const res =
-            row.anchor === 'turn'
-              ? await tx.query(
-                  `DELETE FROM ${this.tables.liveItems} WHERE session = $1 AND turn = $2 AND item = $3`,
-                  [detail.session.id, row.turnId, row.item],
-                )
-              : await tx.query(
-                  `DELETE FROM ${this.tables.liveMessages}
+          if (row.anchor !== 'submission') continue;
+          const res = await tx.query(
+            `DELETE FROM ${this.tables.liveMessages}
                     WHERE session = $1 AND request = $2 AND message = $3 AND source = $4`,
-                  [detail.session.id, row.turnId, row.item, row.sourceMessageId!],
-                );
-          if (res.rowCount && row.anchor === 'submission') {
+            [session, row.turnId, row.item, row.sourceMessageId!],
+          );
+          if (res.rowCount) {
             await tx.query(
               `INSERT INTO ${this.tables.streamEnds}(session,request,slot,outcome) VALUES($1,$2,$3,'completed')`,
-              [detail.session.id, row.turnId, messageSlot(row.item)],
+              [session, row.turnId, messageSlot(row.item)],
             );
           }
           removed += res.rowCount ?? 0;
         }
-        if (removed) await this.advanceLiveInTx(tx, detail.session.id);
+        if (removed) await this.advanceLiveInTx(tx, session);
       });
     }
     return {

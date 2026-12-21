@@ -1,0 +1,527 @@
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import {
+  normalizeSourceIssueSeverity,
+  waitingSignature,
+  type Activity,
+  type Agent,
+  type CatalogScan,
+  type Detail,
+  type HistoryObservation,
+  type NativeTransition,
+  type PierEvent,
+  type Session,
+  type SessionList,
+} from '@ai-pier/core';
+import {
+  digestMessage,
+  type MarkBaselineCache,
+  markInHistoryScope,
+  type StoredMarkRow,
+  MARK_MAINTENANCE_INTERVAL_MS,
+  pruneMarksChunked,
+  type MarkPruneResult,
+} from '../mark-baseline-cache.ts';
+import {
+  detailCapabilitiesHash,
+  isWorkingActivityState as working,
+  sessionSummaryHash as summaryHash,
+  TOOL_STATUS_EVENTS as toolEvent,
+  validateHistoryCoverage,
+} from './event-logic.ts';
+import type { EventStoreListener, ObservationWork } from './event-types.ts';
+import type { SqliteEventContext } from './sqlite-event-context.ts';
+
+type StoredSession = {
+  id: string;
+  cwd: string;
+  agent: Agent;
+  summary: string;
+  state: string;
+  wait_signature?: string;
+  seen: number;
+  pending: number;
+  fresh: number;
+  marks_resync?: number;
+};
+
+export class SqliteEventObservations {
+  private readonly db: DatabaseSync;
+  private readonly context: SqliteEventContext;
+  private readonly markBaselines: MarkBaselineCache;
+  private readonly bumpDirectory: () => number;
+  private readonly reconcileLiveItems: (detail: Detail) => void;
+  private closed = false;
+  private maintainingMarks = false;
+  private markMaintenanceTimer?: ReturnType<typeof setInterval>;
+  private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
+  // These statements are reused across catalog scans and detail writes.
+  private catalogPayloadStmt?: StatementSync;
+  private observedUpsertStmt?: StatementSync;
+
+  constructor(
+    db: DatabaseSync,
+    context: SqliteEventContext,
+    markBaselines: MarkBaselineCache,
+    bumpDirectory: () => number,
+    reconcileLiveItems: (detail: Detail) => void,
+  ) {
+    this.db = db;
+    this.context = context;
+    this.markBaselines = markBaselines;
+    this.bumpDirectory = bumpDirectory;
+    this.reconcileLiveItems = reconcileLiveItems;
+    // Reap stale baselines after startup and periodically. Both timers are unref'd so
+    // test/short-lived stores never keep the process alive.
+    this.markInitialPruneTimer = setTimeout(() => {
+      void this.maintainMarks();
+    }, 10_000);
+    this.markInitialPruneTimer.unref?.();
+    this.markMaintenanceTimer = setInterval(() => {
+      void this.maintainMarks();
+    }, MARK_MAINTENANCE_INTERVAL_MS);
+    this.markMaintenanceTimer.unref?.();
+  }
+
+  /**
+   * Bounded retention sweep for the reconstructible marks baseline. Safe to call
+   * directly from tests and the catalog reconcile path. Never throws into the
+   * caller: retention is best-effort background maintenance.
+   */
+  async maintainMarks(): Promise<MarkPruneResult | undefined> {
+    if (this.closed || this.maintainingMarks) return undefined;
+    this.maintainingMarks = true;
+    try {
+      const result = await pruneMarksChunked(this.db, {
+        onSessionPruned: (sessionId) => this.markBaselines.delete(sessionId),
+        shouldStop: () => this.closed,
+      });
+      if (result.deletedMarks > 0) {
+        console.warn(
+          'pier.marks.prune',
+          JSON.stringify({
+            deletedMarks: result.deletedMarks,
+            sessions: result.prunedSessions.length,
+            orphanSessions: result.orphanSessions,
+          }),
+        );
+      }
+      return result;
+    } catch (error) {
+      console.warn('pier.marks.prune.failed', error instanceof Error ? error.name : 'unknown');
+      return undefined;
+    } finally {
+      this.maintainingMarks = false;
+    }
+  }
+  close() {
+    this.closed = true;
+    if (this.markInitialPruneTimer) clearTimeout(this.markInitialPruneTimer);
+    if (this.markMaintenanceTimer) clearInterval(this.markMaintenanceTimer);
+  }
+
+  queueNative(id: string, fact: NativeTransition) {
+    const key = JSON.stringify([id, fact.type, fact.turnId, fact.itemId]);
+    this.db
+      .prepare('INSERT OR IGNORE INTO native_queue VALUES(?,?,?,?)')
+      .run(key, id, new Date().toISOString(), JSON.stringify({ ...fact, source: 'native' }));
+  }
+  publishNative(enqueue: EventStoreListener) {
+    // Two daemon readers can hear the same native frame. Only the owning session scope
+    // can publish it, and its native turn/item identity deduplicates the transition.
+    this.context.transaction(() => {
+      this.context.assertPublication();
+      const queued = this.db
+        .prepare(
+          `SELECT q.session,s.agent,s.cwd,q.at,q.payload
+        FROM native_queue q JOIN observed s ON s.id=q.session ORDER BY q.rowid`,
+        )
+        .all();
+      const insert = this.db.prepare(`INSERT OR IGNORE INTO events(session,agent,cwd,at,payload)
+        VALUES(?,?,?,?,?) RETURNING id,session,agent,cwd,at,payload`);
+      for (const queuedRow of queued) {
+        if (!this.context.visible(String(queuedRow.session), String(queuedRow.cwd))) continue;
+        const row = insert.get(
+          queuedRow.session,
+          queuedRow.agent,
+          queuedRow.cwd,
+          queuedRow.at,
+          queuedRow.payload,
+        );
+        if (!row) continue;
+        enqueue({
+          cwd: String(row.cwd),
+          event: {
+            ...JSON.parse(String(row.payload)),
+            cursor: Number(row.id),
+            sessionId: String(row.session),
+            agent: row.agent as Agent,
+            observedAt: String(row.at),
+          } as PierEvent,
+        });
+      }
+      this.db.exec(`DELETE FROM native_queue WHERE session IN (SELECT id FROM observed)
+          OR at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour');`);
+    });
+  }
+  requestCatalog() {
+    const row = this.db
+      .prepare(
+        `INSERT INTO event_settings VALUES('catalog_requested','1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1 RETURNING value`,
+      )
+      .get();
+    return Number(row?.value);
+  }
+  catalogWork() {
+    const row = this.db
+      .prepare(
+        `SELECT
+      (SELECT value FROM event_settings WHERE key='catalog_requested') AS requested,
+      (SELECT value FROM event_settings WHERE key='catalog_completed') AS completed,
+      (SELECT value FROM event_settings WHERE key='catalog_reconciled_at') AS reconciledAt`,
+      )
+      .get();
+    return {
+      requested: Number(row?.requested ?? 0),
+      completed: Number(row?.completed ?? 0),
+      reconciledAt: Number(row?.reconciledAt ?? 0),
+    };
+  }
+  catalogNeedsScan() {
+    const { requested, completed } = this.catalogWork();
+    return requested > completed;
+  }
+  catalogAfter(revision: number) {
+    const row = this.db
+      .prepare(
+        `SELECT value AS revision,
+      (SELECT value FROM event_settings WHERE key='directory_revision') AS directoryRevision,
+      COALESCE((SELECT value FROM event_settings WHERE key='catalog_completed'),'0') AS completed,
+      (SELECT value FROM event_settings WHERE key='catalog_observed_at') AS observedAt,
+      (SELECT value FROM event_settings WHERE key='catalog_reconciled_at') AS reconciledAt,
+      COALESCE((SELECT value FROM event_settings WHERE key='catalog_issues'),'[]') AS issues,
+      (SELECT json_group_array(json(payload)) FROM local_catalog) AS sessions
+      FROM event_settings WHERE key='catalog_revision' AND CAST(value AS INTEGER)>?`,
+      )
+      .get(revision);
+    if (!row) return;
+    return {
+      revision: Number(row.revision),
+      directoryRevision: Number(row.directoryRevision),
+      completed: Number(row.completed),
+      observedAt: typeof row.observedAt === 'string' ? row.observedAt : undefined,
+      reconciledAt:
+        row.reconciledAt == null ? undefined : new Date(Number(row.reconciledAt)).toISOString(),
+      list: {
+        sessions: JSON.parse(String(row.sessions)),
+        issues: JSON.parse(String(row.issues)),
+      } as SessionList,
+    };
+  }
+  private saveSummary(session: Session) {
+    this.context.assertPublication(session.id);
+    if (!this.context.visible(session.id, session.cwd)) return 0;
+    const stmt =
+      this.catalogPayloadStmt ??
+      (this.catalogPayloadStmt = this.db.prepare(
+        `INSERT INTO local_catalog VALUES(?,?)
+      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload`,
+      ));
+    return stmt.run(session.id, JSON.stringify(session)).changes;
+  }
+  bumpCatalog() {
+    this.db.exec(`INSERT INTO event_settings VALUES('catalog_revision','1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
+    this.bumpDirectory();
+  }
+  catalog(
+    list: SessionList,
+    visible: (id: string, cwd: string) => boolean,
+    agents: Agent[],
+    scan?: { mode: CatalogScan; request: number },
+  ) {
+    this.context.transaction(() => {
+      this.context.assertPublication();
+      let changed = Number(
+        this.db
+          .prepare(
+            `INSERT INTO event_settings VALUES('catalog_issues',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value`,
+          )
+          .run(JSON.stringify(list.issues)).changes,
+      );
+      const previous = new Map(
+        (
+          this.db
+            .prepare("SELECT * FROM observed WHERE id NOT LIKE 'device.%'")
+            .all() as unknown as StoredSession[]
+        ).map((s) => [s.id, s]),
+      );
+      const known = new Set(
+        this.db
+          .prepare('SELECT agent FROM sources')
+          .all()
+          .map((r) => r.agent),
+      );
+      const healthy = agents.filter(
+        (a) =>
+          !list.issues.some(
+            (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
+          ),
+      );
+      for (const s of list.sessions) {
+        if (!visible(s.id, s.cwd)) continue;
+        changed += Number(this.saveSummary(s));
+        const old = previous.get(s.id);
+        previous.delete(s.id);
+        const signature = summaryHash(s);
+        const activity = s.activity;
+        const waitSig = waitingSignature(activity.waiting);
+        const fresh = !old && known.has(s.agent);
+        this.announceSummary(s, old, signature, waitSig);
+        const pending = !!(
+          fresh ||
+          working(activity.state) ||
+          (old &&
+            (old.summary !== signature ||
+              old.state !== activity.state ||
+              (old.wait_signature ?? '') !== waitSig))
+        );
+        const observedStmt =
+          this.observedUpsertStmt ??
+          (this.observedUpsertStmt = this.db.prepare(
+            `INSERT INTO observed(id,cwd,agent,summary,state,wait_signature,pending,fresh) VALUES(?,?,?,?,?,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,state=excluded.state,
+          wait_signature=excluded.wait_signature,
+          pending=max(observed.pending,excluded.pending)
+          WHERE observed.cwd IS NOT excluded.cwd
+             OR observed.summary IS NOT excluded.summary
+             OR observed.state IS NOT excluded.state
+             OR observed.wait_signature IS NOT excluded.wait_signature
+             OR excluded.pending > observed.pending`,
+          ));
+        observedStmt.run(
+          s.id,
+          s.cwd,
+          s.agent,
+          signature,
+          activity.state,
+          waitSig,
+          +pending,
+          +fresh,
+        );
+      }
+      for (const s of previous.values()) {
+        if (!visible(s.id, s.cwd)) {
+          changed += Number(
+            this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
+          );
+          for (const table of [
+            'marks',
+            'history_checkpoints',
+            'history_work',
+            'capabilities',
+            'live_items',
+            'live_messages',
+            'stream_ends',
+            'live_versions',
+            'native_queue',
+          ])
+            this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(s.id);
+          this.markBaselines.delete(s.id);
+          this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
+          continue;
+        }
+        if (!healthy.includes(s.agent)) continue;
+        this.context.emit(s, { type: 'session.removed' });
+        this.db.prepare('DELETE FROM marks WHERE session=?').run(s.id);
+        this.markBaselines.delete(s.id);
+        this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM history_work WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM capabilities WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
+        this.db.prepare('DELETE FROM live_items WHERE session=?').run(s.id);
+        changed += Number(
+          this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
+        );
+      }
+      for (const agent of healthy)
+        this.db.prepare('INSERT OR IGNORE INTO sources VALUES (?)').run(agent);
+      const publish = this.db.prepare(
+        `INSERT INTO event_settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      );
+      const publishedAt = new Date();
+      publish.run('catalog_observed_at', publishedAt.toISOString());
+      if (scan?.mode === 'reconcile') {
+        publish.run('catalog_completed', String(scan.request));
+        publish.run('catalog_reconciled_at', String(publishedAt.getTime()));
+      }
+      if (changed) this.bumpCatalog();
+      this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
+    });
+  }
+  private announceSummary(
+    s: Session,
+    old: StoredSession | undefined,
+    signature: string,
+    waitSig: string,
+  ) {
+    const activity = s.activity;
+    if (!old) {
+      this.context.emit(s, { type: 'session.discovered', activity });
+      return;
+    }
+    const waitChanged = (old.wait_signature ?? '') !== waitSig;
+    if (old.state !== activity.state || waitChanged)
+      this.context.emit(s, {
+        type: 'session.activity',
+        activity,
+        previousState: old.state as Activity['state'],
+      });
+    if (old.summary !== signature) this.context.emit(s, { type: 'session.updated' });
+  }
+  known(id: string) {
+    return !!this.db.prepare('SELECT 1 FROM observed WHERE id=?').get(id);
+  }
+  pending(): string[] {
+    return this.db
+      .prepare(
+        `SELECT id FROM observed WHERE pending=1
+        UNION SELECT session FROM history_work JOIN observed ON session=id ORDER BY id`,
+      )
+      .all()
+      .map((s) => String(s.id));
+  }
+  private loadMarkBaseline(sessionId: string): Map<string, StoredMarkRow> {
+    const cached = this.markBaselines.get(sessionId);
+    if (cached) return cached;
+    const rows = this.db
+      .prepare('SELECT id,digest,status,turn_id FROM marks WHERE session=?')
+      .all(sessionId) as unknown as StoredMarkRow[];
+    const marks = new Map<string, StoredMarkRow>(rows.map((row) => [String(row.id), row]));
+    this.markBaselines.set(sessionId, marks);
+    return marks;
+  }
+  detail(detail: Detail, history?: HistoryObservation, work?: ObservationWork) {
+    const { session, messages, pendingQuestions } = detail;
+    const recorded = this.context.transaction(() => {
+      this.context.assertPublication(session.id);
+      const observed = this.db
+        .prepare('SELECT * FROM observed WHERE id=?')
+        .get(session.id) as unknown as StoredSession | undefined;
+      if (!observed) return false;
+      // A retention sweep dropped this session's baseline while it was idle.
+      // Rebuild silently and emit one coarse reload instead of replaying every
+      // message as synthetic `message.added` events.
+      const coarseResync = Number(observed.marks_resync ?? 0) === 1;
+      const activity = session.activity;
+      if (!session.device && this.saveSummary(session)) this.bumpCatalog();
+      const signature = summaryHash(session);
+      const waitSig = waitingSignature(activity.waiting);
+      this.announceSummary(session, observed, signature, waitSig);
+      const caps = detailCapabilitiesHash(detail);
+      const priorCaps = this.db
+        .prepare('SELECT digest FROM capabilities WHERE session=?')
+        .get(session.id);
+      if (priorCaps?.digest !== caps) {
+        if (priorCaps || pendingQuestions?.length)
+          this.context.emit(session, { type: 'session.capabilities' });
+        this.db.prepare('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
+      }
+      const baseline = this.loadMarkBaseline(session.id);
+      let readTurnIds: ReadonlySet<string> | null = null;
+      let coverageTurnIds: ReadonlySet<string> | null = null;
+      if (history) {
+        const ids = validateHistoryCoverage(messages, history, work);
+        readTurnIds = new Set(history.readTurns.map((id) => String(id)));
+        coverageTurnIds = new Set(ids.map((id) => String(id)));
+        this.db
+          .prepare(
+            `INSERT INTO history_checkpoints VALUES(?,?) ON CONFLICT(session) DO UPDATE SET turns=excluded.turns
+          WHERE turns<>excluded.turns`,
+          )
+          .run(session.id, JSON.stringify(history.turns));
+      } else {
+        this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(session.id);
+      }
+      const inHistoryScope = (row: StoredMarkRow): boolean =>
+        !history || markInHistoryScope(row, readTurnIds!, coverageTurnIds!);
+      const announce = !!(observed.seen || observed.fresh);
+      const save = this.db.prepare(
+        'INSERT OR REPLACE INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)',
+      );
+      const deleteMark = this.db.prepare('DELETE FROM marks WHERE session=? AND id=?');
+      // Consumed ids mirror the old `old.delete(m.id)` pass so duplicate ids in
+      // one observation keep the prior first-seen semantics.
+      const consumedMessageIds = new Set<string>();
+      const persistMark = (
+        id: string,
+        digest: string,
+        status: string | null,
+        turnId: string | null,
+      ) => {
+        save.run(session.id, id, digest, status, turnId);
+        baseline.set(id, { id, digest, status, turn_id: turnId });
+      };
+      for (const m of messages) {
+        const id = String(m.id);
+        const duplicate = consumedMessageIds.has(id);
+        consumedMessageIds.add(id);
+        const cached = duplicate ? undefined : baseline.get(id);
+        const before = cached && inHistoryScope(cached) ? cached : undefined;
+        const digest = digestMessage(m);
+        const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
+        const turnId = m.turnId ?? null;
+        if (before?.digest === digest) {
+          if (before.turn_id !== turnId) persistMark(id, digest, tool?.status ?? null, turnId);
+          continue;
+        }
+        if (!coarseResync && (announce || tool?.status === 'running')) {
+          const type = tool
+            ? before?.status === tool.status
+              ? 'tool.updated'
+              : (toolEvent[tool.status] ?? 'tool.updated')
+            : before
+              ? 'message.updated'
+              : 'message.added';
+          this.context.emit(session, {
+            type,
+            messageId: m.id,
+            nativeType: m.nativeType,
+            turnId: m.turnId,
+            ...(tool && { tool: { name: tool.name, callId: tool.callId, status: tool.status } }),
+          });
+        }
+        persistMark(id, digest, tool?.status ?? null, turnId);
+      }
+      for (const [id, row] of baseline) {
+        if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
+        if (!coarseResync)
+          this.context.emit(session, {
+            type: 'message.removed',
+            messageId: id,
+            ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+          });
+        deleteMark.run(session.id, id);
+        baseline.delete(id);
+      }
+      const orderChanged = history?.turns.some(
+        ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
+      );
+      if (coarseResync || !observed.seen || work?.rewritten || orderChanged)
+        this.context.emit(session, { type: 'transcript.changed' });
+      const consumed = this.db.prepare(
+        'DELETE FROM history_work WHERE session=? AND turn_id=? AND revision=?',
+      );
+      for (const { turnId, revision } of work?.pending ?? [])
+        consumed.run(session.id, turnId, revision);
+      this.db
+        .prepare(
+          'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0 WHERE id=?',
+        )
+        .run(activity.state, waitSig, session.cwd, signature, session.id);
+      return true;
+    });
+    if (recorded) this.reconcileLiveItems(detail);
+  }
+}

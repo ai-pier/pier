@@ -10,6 +10,7 @@ import type {
   PierEvent,
   Session,
 } from '@ai-pier/core';
+import { liveHistory } from '@ai-pier/core/live';
 import type { ObservationWork, PluginEventPublishInput, StoredEventRow } from './event-types.ts';
 
 export type StoredObservedSession = {
@@ -50,6 +51,21 @@ export type StoredLiveSubmission = {
 };
 
 export type LiveRow = LiveMessage & { item: string };
+export type LiveItemKey = Pick<StoredLiveItem, 'turn' | 'item' | 'at'>;
+
+export function retiredLiveItems(detail: Detail, items: readonly LiveItemKey[]) {
+  if (!items.length) return [];
+  const history = liveHistory(detail);
+  return items.filter(({ turn, item, at }) =>
+    history.supersedes({ anchor: 'turn', turnId: turn, sourceMessageId: item, at }),
+  );
+}
+
+export function reconciledLiveRows(detail: Detail, rows: readonly LiveRow[]) {
+  if (!rows.length) return [];
+  const history = liveHistory(detail);
+  return rows.filter(history.supersedes);
+}
 
 export const EVENT_RETENTION_LIMIT = 20_000;
 export const MAX_LIVE_MESSAGE_BYTES = 4_000_000;

@@ -316,7 +316,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     work?: ObservationWork,
   ): Promise<void> {
     const { session, messages } = detail;
-    await this.txWithNotifications(async (tx, batch) => {
+    const recorded = await this.txWithNotifications(async (tx, batch) => {
       const obsRes = await tx.query<ObservedRow>(
         `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh, marks_resync
            FROM ${this.tables.observed}
@@ -324,7 +324,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           FOR UPDATE`,
         [session.id],
       );
-      if (!obsRes.rows[0]) return;
+      if (!obsRes.rows[0]) return false;
       const observed = mapObserved(obsRes.rows[0]);
       // A retention sweep dropped this session's baseline while it was idle.
       // Rebuild silently and emit one coarse reload instead of replaying every
@@ -463,6 +463,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           WHERE id = $5`,
         [activity.state, waitSig, session.cwd, signature, session.id],
       );
+      return true;
     });
+    // Native text writes lock the item before the event sequence.
+    // Reconcile after publishing history to keep that lock order.
+    if (recorded) await this.reconcileObservedItems(detail);
   }
 }

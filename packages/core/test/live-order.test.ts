@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { type Detail, type LiveMessage, type Message, submissionObserved } from '../src/index.ts';
-import { applyLiveConversation, projectLiveMessages } from '../src/live.ts';
+import { applyLiveConversation, projectLiveMessages, projectLiveTranscript } from '../src/live.ts';
 import { selectExchanges } from '../src/timeline.ts';
 
 function prompt(id: string, turnId = 't'): Message {
@@ -286,4 +286,72 @@ test('an obsolete missing submission stays out of pending outputs on a newer his
   });
   assert.equal(projected.messages, history);
   assert.deepEqual(projected.pendingOutputs, [active]);
+});
+
+test('terminal turns retire ambiguous multi-input fragments even without the original answer', () => {
+  const messages = [prompt('first'), prompt('second')];
+  const unlinked = { ...preview, inputId: undefined };
+  const running = { id: 't', status: 'running' as const, liveInputs: [] };
+  assert.deepEqual(projectLiveTranscript({ messages, turns: [running] }, [unlinked]), {
+    messages,
+    pendingOutputs: [unlinked],
+  });
+  for (const status of ['completed', 'failed', 'interrupted'] as const) {
+    const detail = { messages, turns: [{ ...running, status }] };
+    assert.deepEqual(projectLiveTranscript(detail, [unlinked, preview]), { messages });
+  }
+});
+
+test('native history advances past missing turns without dropping a reply ahead of its input', () => {
+  const later = '2026-01-01T00:16:00.000Z';
+  const newPage = [prompt('new-input', 'new-turn')];
+  const next = { ...preview, id: 'live:next:b', turnId: 'next', at: '2026-01-01T00:17:00.000Z' };
+  const earlier = { ...preview, inputId: undefined };
+  const sameTurnProgress: Message = { ...prompt('another'), at: later };
+  const synthetic: Message = { ...newPage[0], at: later, provisional: true };
+  assert.deepEqual(
+    projectLiveTranscript({ messages: [sameTurnProgress, synthetic] }, [earlier]).pendingOutputs,
+    undefined,
+  );
+  // Multiple distinct inputs leave the same-turn stream unlinked. A later
+  // same-turn record or a provisional row cannot retire it.
+  const activePage = [prompt('first'), sameTurnProgress, synthetic];
+  assert.deepEqual(projectLiveTranscript({ messages: activePage }, [earlier]).pendingOutputs, [
+    earlier,
+  ]);
+  const prior = [{ ...prompt('previous', 'prior'), at: next.at }];
+  assert.deepEqual(
+    projectLiveTranscript(
+      {
+        messages: prior,
+        turns: [{ id: 'prior', status: 'completed', startedAt: '2026-01-01T00:00:00.000Z' }],
+      },
+      [earlier],
+    ).pendingOutputs,
+    [earlier],
+  );
+  for (const detail of [
+    { messages: [{ ...newPage[0], at: later }] },
+    {
+      messages: newPage,
+      turns: [{ id: 'new-turn', status: 'completed' as const, startedAt: later }],
+    },
+  ]) {
+    assert.deepEqual(projectLiveTranscript(detail, [earlier, next]), {
+      messages: detail.messages,
+      pendingOutputs: [next],
+    });
+  }
+  const messages = [...newPage, prompt('first', 'next'), prompt('second', 'next')];
+  const turns = [
+    {
+      id: 'next',
+      status: 'running' as const,
+      startedAt: later,
+      liveInputs: [{ itemId: next.sourceMessageId, inputId: 'second' }],
+    },
+  ];
+  const bound = projectLiveTranscript({ messages, turns }, [earlier, next]);
+  assert.equal(bound.messages.at(-1)?.id, next.id);
+  assert.equal(bound.pendingOutputs, undefined);
 });

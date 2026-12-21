@@ -18,6 +18,7 @@ export {
   type PierSessionEmbedProps,
 } from './SessionEmbed.tsx';
 export { SubmissionPreview, type SubmissionPreviewProps } from './SubmissionPreview.tsx';
+export { SyncDisclosure } from './flow/SyncDisclosure.tsx';
 export type { FlowContext, MessageFlowProps, MessageRenderers, Renderer } from './MessageFlow.tsx';
 export type { ParsedSessionMention } from '@ai-pier/core';
 export type { PierHtmlLoader } from './flow/Visualization.tsx';

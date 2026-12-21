@@ -45,7 +45,7 @@ flowchart LR
 - **目录采集**。Codex 平时从原生状态索引读取已登记的会话。首次采集、手动刷新和约每两分钟的完整扫描会检查并纳入未登记的历史文件。`catalog.reconciledAt` 记录最近一次完整扫描的发布时间，同一响应的 `issues` 报告来源是否可用。Adapter 可按 `CatalogScan` 提供原生索引读取和完整扫描，只有一种读取方式的来源可以直接沿用 `list`。
 - **会话增量采集**。分页模式的 Codex 使用原生轮次清单和持久化检查点。采集器读取新增、变化、正在执行及最后一个轮次，原生撤回会重新校验受影响的历史。只有已读取的轮次或原生清单明确移除的轮次才会产生对应的消息删除事件。Adapter 可实现 `readObserved`，回传完整的轮次清单、已读取的轮次 ID 和这些轮次的消息。详情读取继续遵循调用方请求的历史范围。
 - **订阅**。SSE 通知携带会话、轮次、消息或工具等标识，消费者收到变化后读取正文。`after` 使用同一 daemon 的事件游标，遇到 `reset` 就重新读取快照。业务流中的临时帧可以保留 `eventId`，`cursor` 留给可重放的持久事件。
-- **实时正文**。Codex 共享 app-server 提供原生消息增量，Claude Code 等运行时 的续聊也能提供实时片段。使用 `readLive(id)` 可单独读取正文片段和来源版本。详情中的 `provisional` 表示内容仍在生成或待原生记录确认，`provisionalFrom: 'mid-message'` 表示订阅开始前的正文尚未取得。最终按同一来源、轮次和消息身份替换。独立运行且没有共享 app-server 的 Codex 会话通过原生历史更新展示。
+- **实时正文**。Codex 共享 app-server 提供原生消息增量，Claude Code 等运行时 的续聊也能提供实时片段。使用 `readLive(id)` 可单独读取正文片段和来源版本。详情中的 `provisional` 表示内容仍在生成或等待对话记录同步，`provisionalFrom: 'mid-message'` 表示订阅开始前的正文尚未取得。最终按同一来源、轮次和消息身份替换。独立运行且没有共享 app-server 的 Codex 会话通过原生历史更新展示。
 - **历史分页**。`read(id, { recentTurns: 4 })` 请求最近窗口。详情返回 `history.before` 时，可用 `readHistory(id, { before, turns: 4 })` 继续加载。游标属于同一会话，取到的旧页按时间从早到晚排列。支持当前 Codex app-server 的两种历史模式，以及 Claude Code 等运行时。早期未声明历史模式的 Codex app-server 提供完整读取。省略 `recentTurns` 获取完整详情。
 - **工具详情**。图形界面可在 `read` 和 `readHistory` 传入 `toolBodies: 'on-demand'`。支持的来源会随历史返回工具摘要和 `presentation.bodyRef`。React 和 Vue 的 `MessageFlow` 支持传入 `toolBodyLoader`，展开对应步骤时调用 `readToolBody(sessionId, ref)`。同一来源、会话、原生轮次和条目版本共同定位详情，读取会重新验证访问范围。轻量调用和仍在执行的工具保留内联详情。
 - **续聊**。根据当前会话的 `access` 提交。每次逻辑发送由调用方生成一个 UUID 用作 `requestId`，回执不明确时用它查操作记录，再结合原会话历史核对。`sourceMessageId` 与 `requestId` 相同时，原生记录已确认这条消息。回执若带 `turnStatus: 'failed'`，表示消息已确认送达、本轮执行失败。保留原消息并展示轮次结果，避免重复提交。

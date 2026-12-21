@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { Adapter, Message, NativeSession } from '@ai-pier/core';
+import type { Adapter, Detail, Message, NativeSession } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { PierService } from '@ai-pier/core/service';
 import { PierClient } from '@ai-pier/sdk';
@@ -157,4 +157,76 @@ test('cold Web and agent reads preserve current progress after a branch and comp
     await server.close();
     events.close();
   }
+});
+
+test('a cold SQLite read retires completed and compacted turn fragments without touching the next steer', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'pier-turn-history-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const at = (hour: number) => new Date(Date.UTC(2026, 0, 1, hour)).toISOString();
+  const session = {
+    id: 'fixture.session',
+    nativeId: 'session',
+    cwd: directory,
+    agent: 'fixture',
+    title: 'Turn history',
+    updatedAt: at(3),
+    activity: { state: 'running' as const },
+  };
+  const sample = { observerId: 'late', fromStart: false, text: 'partial' };
+  const seed = new EventStore(directory);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(at(1)) });
+  seed.nativeText(session, { ...sample, turnId: 'compacted', itemId: 'gone' });
+  t.mock.timers.setTime(Date.parse(at(2)));
+  seed.nativeText(session, { ...sample, turnId: 'finished', itemId: 'old' });
+  t.mock.timers.setTime(Date.parse(at(4)));
+  seed.nativeText(session, { ...sample, turnId: 'active', itemId: 'new', inputId: 'second' });
+  t.mock.timers.reset();
+  seed.close();
+
+  const events = new EventStore(directory);
+  t.after(() => events.close());
+  const prompt = (turnId: string, id: string): Message => ({
+    turnId,
+    id,
+    sourceMessageId: id,
+    role: 'user',
+    text: 'same',
+  });
+  const history: Detail = {
+    session,
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    messages: [
+      prompt('finished', 'original'),
+      prompt('finished', 'steer'),
+      prompt('active', 'first'),
+    ],
+    turns: [
+      { id: 'finished', status: 'completed', liveInputs: [] },
+      { id: 'active', status: 'running', startedAt: at(3), liveInputs: [] },
+    ],
+    history: { before: 'previous-page' },
+  };
+  const first = await events.read(session.id, async () => history);
+  assert.deepEqual(first.messages, history.messages);
+  assert.deepEqual(
+    first.pendingOutputs?.map(({ sourceMessageId }) => sourceMessageId),
+    ['new'],
+  );
+  const remaining = events.readLive(session.id);
+  assert.deepEqual(
+    remaining.messages.map(({ sourceMessageId }) => sourceMessageId),
+    ['new'],
+  );
+  assert.equal(first.liveVersion!.sequence + 1, remaining.version.sequence);
+
+  history.messages.push(prompt('active', 'second'), prompt('active', 'third'));
+  history.turns![1].liveInputs = [{ itemId: 'new', inputId: 'second' }];
+  const bound = await events.read(session.id, async () => history);
+  assert.deepEqual(
+    bound.messages.map(({ id }) => id),
+    ['original', 'steer', 'first', 'second', 'live:active:new', 'third'],
+  );
+  assert.equal(bound.pendingOutputs, undefined);
+  assert.deepEqual(events.readLive(session.id), remaining);
 });

@@ -1,6 +1,5 @@
-import { useState } from 'react';
 import { type ParsedSessionMention } from '@ai-pier/core';
-import { SubmissionPreview } from '@ai-pier/react';
+import { SubmissionPreview, SyncDisclosure } from '@ai-pier/react';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 
@@ -8,26 +7,18 @@ type SubmissionView = ReturnType<typeof useSubmissionPreviews>;
 type Copy = SubmissionView['copies'][number];
 
 function SentCopies({ copies }: { copies: Copy[] }) {
-  const [open, setOpen] = useState(false);
   return (
-    <div data-pier-ui="">
-      <details
-        data-testid="unlinked-copies"
-        className="flow-unlinked"
-        onToggle={(e) => setOpen(e.currentTarget.open)}
-      >
-        <summary>{copies.length} 条已发送记录缺少消息标识，查看本地副本</summary>
-        {open &&
-          copies.map(({ outgoing, removeCopy }) => (
-            <div key={outgoing.requestId}>
-              <p>{outgoing.text}</p>
-              <button type="button" onClick={removeCopy}>
-                移除本地副本
-              </button>
-            </div>
-          ))}
-      </details>
-    </div>
+    <SyncDisclosure label={`${copies.length} 条已发消息暂存本地`} testId="unlinked-copies">
+      <p className="flow-sync-help">这些消息暂未出现在对话记录里，可查看或清除暂存。</p>
+      {copies.map(({ outgoing, removeCopy }) => (
+        <div className="flow-sync-item flow-sync-copy" key={outgoing.requestId}>
+          <p>{outgoing.text}</p>
+          <button className="flow-sync-action" type="button" onClick={removeCopy}>
+            清除暂存
+          </button>
+        </div>
+      ))}
+    </SyncDisclosure>
   );
 }
 
@@ -63,7 +54,7 @@ export function TranscriptSubmissions({
             <div data-pier-ui="" key={outgoing.requestId} data-testid="submission-attachments">
               {attachments}
               <div role="status" className="flow-submission-status">
-                本地图片，待原生附件记录确认
+                图片已发送，同步中…
               </div>
             </div>
           );

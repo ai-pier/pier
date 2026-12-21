@@ -1,0 +1,44 @@
+import type { DatabaseSync } from 'node:sqlite';
+
+export function initializeEventSchema(db: DatabaseSync) {
+  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
+      CREATE TABLE IF NOT EXISTS sources (agent TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, cwd TEXT, agent TEXT, summary TEXT,
+        state TEXT, wait_signature TEXT, seen INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS capabilities (session TEXT PRIMARY KEY, digest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS marks (session TEXT, id TEXT, digest TEXT, status TEXT, turn_id TEXT, PRIMARY KEY(session,id));
+      CREATE TABLE IF NOT EXISTS history_checkpoints (session TEXT PRIMARY KEY, turns TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS history_work (session TEXT NOT NULL, turn_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(session,turn_id));
+      CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, agent TEXT, cwd TEXT, at TEXT, payload TEXT);
+      CREATE TABLE IF NOT EXISTS native_queue (key TEXT PRIMARY KEY, session TEXT, at TEXT, payload TEXT);
+      CREATE TABLE IF NOT EXISTS event_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS local_catalog (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS remote_cursors (device TEXT NOT NULL, epoch TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(device,epoch));
+      CREATE TABLE IF NOT EXISTS live_messages (session TEXT NOT NULL, request TEXT NOT NULL, message TEXT NOT NULL, source TEXT, text TEXT NOT NULL, at TEXT NOT NULL, interrupted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,request,message));
+      CREATE TABLE IF NOT EXISTS stream_ends (session TEXT NOT NULL, request TEXT NOT NULL, slot TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('failed','completed','interrupted')), PRIMARY KEY(session,request,slot));
+      CREATE TABLE IF NOT EXISTS live_items (session TEXT NOT NULL, turn TEXT NOT NULL, item TEXT NOT NULL, observer TEXT NOT NULL,
+        from_start INTEGER NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, phase TEXT, PRIMARY KEY(session,turn,item));
+      CREATE TABLE IF NOT EXISTS live_versions (session TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS native_lifecycle_unique ON events(session,json_extract(payload,'$.type'),json_extract(payload,'$.turnId'),ifnull(json_extract(payload,'$.itemId'),''))
+        WHERE json_extract(payload,'$.source')='native' AND json_extract(payload,'$.type') IN
+        ('turn.started','turn.completed','turn.failed','turn.interrupted','item.started','item.completed');
+      DROP INDEX IF EXISTS native_transitions;
+      CREATE INDEX IF NOT EXISTS session_events ON events(session,id);`);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('live_items') WHERE name='input_id'").get())
+      db.exec('ALTER TABLE live_items ADD COLUMN input_id TEXT');
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('marks') WHERE name='turn_id'").get())
+      db.exec('ALTER TABLE marks ADD COLUMN turn_id TEXT');
+    if (
+      !db.prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='wait_signature'").get()
+    )
+      db.exec('ALTER TABLE observed ADD COLUMN wait_signature TEXT');
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='marks_resync'").get())
+      db.exec('ALTER TABLE observed ADD COLUMN marks_resync INTEGER NOT NULL DEFAULT 0');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}

@@ -38,15 +38,13 @@ export function SubmissionPreview({
         onPreviewSession={onPreviewSession}
         onOpenMention={onOpenMention}
       />
-      <div className="flow-submission-status" role="status">
-        {unlinked
-          ? '已发送，回执未能关联原生消息'
-          : accepted
-            ? '已发送，正在同步会话记录'
-            : '正在提交，等待原生会话确认'}
+      <div className="flow-submission-status">
+        <span role="status">
+          {unlinked ? '已发送，暂未同步到对话记录' : accepted ? '已发送，同步中…' : '发送中…'}
+        </span>
         {onRemoveCopy && (
-          <button type="button" onClick={onRemoveCopy}>
-            移除本地副本
+          <button className="flow-sync-action" type="button" onClick={onRemoveCopy}>
+            清除暂存
           </button>
         )}
       </div>
