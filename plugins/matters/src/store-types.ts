@@ -1,3 +1,4 @@
+import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
 import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
@@ -92,6 +93,8 @@ export type DelegationRow = {
   escalation_revision?: number | string;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
+  callback_revision: number | string;
+  callback_json: string | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -104,9 +107,12 @@ export interface MatterDelegationFilter {
   statuses?: readonly DelegationStatus[];
   onlyOpen?: boolean;
   onlyPendingCallbacks?: boolean;
+  onlyCallbacks?: boolean;
 }
 
 export interface DelegationTransitionPatch {
+  expected?: MatterDelegation;
+  observation?: CallbackSignal;
   status?: DelegationStatus;
   autoRounds?: number;
   lastChildActivity?: MatterDelegation['lastChildActivity'];
@@ -150,6 +156,7 @@ export interface MatterMemoryStoreLike {
 }
 
 export interface MattersStoreLike {
+  readonly callbackReleases: CallbackReleases;
   readonly memory: MatterMemoryStoreLike;
   readonly revision: number;
   init?(): MaybePromise<void>;
@@ -225,6 +232,7 @@ export interface MattersStoreLike {
     oldSessionId: string,
     newSessionId: string,
   ): MaybePromise<{ supervisorDelegations: number; childDelegations: number }>;
+  claimCallbacks(batch: CallbackBatch): MaybePromise<MatterDelegation[]>;
   transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,

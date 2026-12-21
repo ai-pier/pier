@@ -117,6 +117,7 @@ function createReactiveMockAdapter(cwd: string) {
     string,
     NativeSession & { activity: Activity; messages: Message[]; received: string[] }
   >();
+  const pendingTurns = new Map<string, string>();
   let observerCallback: ((hint: NativeChange) => void) | undefined;
 
   function addSession(
@@ -164,7 +165,9 @@ function createReactiveMockAdapter(cwd: string) {
         at: rec.updatedAt,
       });
     }
-    const turnId = options?.turnId ?? `turn-${randomUUID().slice(0, 8)}`;
+    const turnId =
+      options?.turnId ?? pendingTurns.get(nativeId) ?? `turn-${randomUUID().slice(0, 8)}`;
+    if (state === 'idle' || state === 'failed') pendingTurns.delete(nativeId);
     if (observerCallback) {
       if (state === 'running') {
         observerCallback({
@@ -232,12 +235,14 @@ function createReactiveMockAdapter(cwd: string) {
         at: rec.updatedAt,
       });
       rec.activity = { state: 'running' };
+      const turnId = `t-${randomUUID().slice(0, 8)}`;
+      pendingTurns.set(id, turnId);
       observerCallback?.({
         nativeId: id,
         scope: 'session',
-        transition: { type: 'turn.started', turnId: `t-${randomUUID().slice(0, 8)}` },
+        transition: { type: 'turn.started', turnId },
       });
-      return { nativeId: id };
+      return { nativeId: id, turnId };
     },
     create: async (dir, text, _images, settings) => {
       const nativeId = randomUUID();

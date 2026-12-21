@@ -1095,6 +1095,7 @@ test(
         { plugin_id: 'matters', version: 1 },
         { plugin_id: 'matters', version: 2 },
         { plugin_id: 'matters', version: 3 },
+        { plugin_id: 'matters', version: 4 },
         { plugin_id: 'usage', version: 1 },
       ],
     );
@@ -1119,6 +1120,9 @@ test(
       stateDir: failFastDir,
       options: {},
       database: brokenDb,
+      async readOperation() {
+        assert.fail('No operation reads before database initialization');
+      },
       registerAgentTool() {},
       registerRoutes() {},
       registerAttentionProvider() {},

@@ -1,0 +1,279 @@
+import { EventEmitter } from 'node:events';
+import { z } from 'zod';
+import type { Receipt } from '@ai-pier/core';
+import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
+import type { DelegationRow, DelegationTransitionPatch } from './store-types.ts';
+
+const terminal = z.object({
+  type: z.enum(['turn.completed', 'turn.failed', 'turn.interrupted']),
+  requestId: z.string().min(1).optional(),
+  turnId: z.string().min(1).optional(),
+});
+export type ReviewTerminal = z.infer<typeof terminal>;
+
+const deliverySchema = z.object({
+  requestId: z.uuid(),
+  attempt: z.int().nonnegative(),
+  phase: z.enum(['sending', 'busy', 'unconfirmed', 'delivered', 'stopped']),
+  turnId: z.string().min(1).optional(),
+  early: terminal.optional(),
+});
+type Delivery = z.infer<typeof deliverySchema>;
+
+// Store metadata is intentionally absent from the wire representation of a delegation.
+const metadata = Symbol('callback');
+type Callback = { revision: number; delivery?: Delivery };
+export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
+  const revision = z.int().nonnegative().parse(Number(row.callback_revision));
+  const delivery =
+    row.callback_json === null ? undefined : deliverySchema.parse(JSON.parse(row.callback_json));
+  return Object.defineProperty(delegation, metadata, { value: { revision, delivery } });
+}
+
+export function callback(d: MatterDelegation): Callback {
+  if (!(metadata in d)) throw new Error('Missing delegation callback revision');
+  return (d as MatterDelegation & { [metadata]: Callback })[metadata];
+}
+
+// A claim blocks its original supervisor until an explicit change removes it.
+// Read the owner under the write lock, then notify only after commit. Pending
+// rows remain the source of work, including when another process restarts.
+function blockingSupervisor(d: MatterDelegation) {
+  const phase = callback(d).delivery?.phase;
+  return phase === 'sending' || phase === 'unconfirmed' ? d.supervisorSessionId : undefined;
+}
+
+export class CallbackReleases extends EventEmitter<{ released: [supervisor: string] }> {
+  committed(supervisor: string | undefined) {
+    if (supervisor !== undefined) this.emit('released', supervisor);
+  }
+}
+
+// Progress notes and limit edits do not reassign the work or invalidate
+// evidence. Resetting the round counter is a new generation even at zero.
+export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
+  const { revision, delivery } = callback(current);
+  const changed =
+    (input.supervisorSessionId !== undefined &&
+      input.supervisorSessionId.trim() !== current.supervisorSessionId) ||
+    (input.status !== undefined && input.status !== current.status) ||
+    (input.goal !== undefined && input.goal.trim() !== current.goal) ||
+    (input.acceptanceCriteria !== undefined &&
+      input.acceptanceCriteria.trim() !== (current.acceptanceCriteria ?? '')) ||
+    input.resetAutoRounds ||
+    input.escalation !== undefined;
+  return {
+    released: changed ? blockingSupervisor(current) : undefined,
+    revision: changed ? revision + 1 : revision,
+    json: !changed && delivery ? JSON.stringify(delivery) : null,
+  };
+}
+
+export interface CallbackCandidate {
+  delegation: MatterDelegation;
+  digest?: string;
+}
+export interface CallbackBatch {
+  supervisor: string;
+  requestId: string;
+  candidates: CallbackCandidate[];
+}
+
+export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
+  const candidates = new Map(batch.candidates.map((c) => [c.delegation.id, c]));
+  const claims: { id: string; digest?: string; child: string; json: string }[] = [];
+  for (const d of current) {
+    const { delivery, revision } = callback(d);
+    if (blockingSupervisor(d) !== undefined) return [];
+    const candidate = candidates.get(d.id);
+    if (
+      !candidate ||
+      d.supervisorSessionId !== batch.supervisor ||
+      !d.pendingCallback ||
+      (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
+      callback(candidate.delegation).revision !== revision
+    )
+      continue;
+    if (
+      delivery &&
+      (delivery.phase !== 'busy' ||
+        delivery.requestId !== batch.requestId ||
+        callback(candidate.delegation).delivery?.attempt !== delivery.attempt)
+    )
+      continue;
+    const state: Delivery = {
+      phase: 'sending',
+      requestId: batch.requestId,
+      attempt: delivery?.attempt ?? 0,
+    };
+    claims.push({
+      id: d.id,
+      digest: candidate.digest,
+      child: d.childSessionId,
+      json: JSON.stringify(state),
+    });
+  }
+  return claims;
+}
+
+export type CallbackSignal =
+  | { kind: 'ack'; receipt: Receipt }
+  | { kind: 'terminal'; event: ReviewTerminal }
+  | { kind: 'unconfirmed'; code: string }
+  | { kind: 'failure'; code: string; busyLimit?: number };
+
+function matches(delivery: Delivery, event: ReviewTerminal) {
+  if (event.requestId && event.requestId !== delivery.requestId) return false;
+  if (event.turnId && delivery.turnId && event.turnId !== delivery.turnId) return false;
+  return (
+    event.requestId === delivery.requestId ||
+    Boolean(event.turnId && event.turnId === delivery.turnId)
+  );
+}
+
+type Change = { patch: DelegationTransitionPatch; delivery?: Delivery };
+function finish(delivery: Delivery, event: ReviewTerminal): Change {
+  const review = { ...delivery, turnId: delivery.turnId ?? event.turnId };
+  if (event.type === 'turn.completed') {
+    return { delivery: review, patch: { status: 'completed', pendingCallback: false } };
+  }
+  return {
+    delivery: { ...review, phase: 'stopped' },
+    patch: {
+      lastSummary: `主控验收轮次未成功结束（${event.type}），请人工核对。请求 ${delivery.requestId}`,
+    },
+  };
+}
+
+function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefined {
+  const { delivery } = callback(d);
+  if (
+    !delivery ||
+    d.pendingCallback ||
+    (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
+    delivery.phase === 'busy' ||
+    delivery.phase === 'stopped'
+  )
+    return;
+  const { requestId, attempt } = delivery;
+  if (signal.kind === 'terminal') {
+    const { event } = signal;
+    if (
+      d.status !== 'reviewing' ||
+      (!event.requestId && !event.turnId) ||
+      (event.requestId && event.requestId !== requestId)
+    )
+      return;
+    if (delivery.phase === 'delivered') {
+      return matches(delivery, event) ? finish(delivery, event) : undefined;
+    }
+    // Native completion can precede the journal acknowledgement. Never infer
+    // acceptance from the event alone or replace a request-scoped observation.
+    if (
+      delivery.early &&
+      (delivery.early.requestId || (!event.requestId && delivery.early.turnId === event.turnId))
+    )
+      return;
+    return { delivery: { ...delivery, early: event }, patch: {} };
+  }
+  if (delivery.phase === 'delivered') return;
+  if (
+    signal.kind === 'ack' &&
+    (!signal.receipt.sessionId || signal.receipt.sessionId === d.supervisorSessionId)
+  ) {
+    const { turnStatus } = signal.receipt;
+    const turnId = signal.receipt.queuedId ? undefined : signal.receipt.turnId;
+    const ack: Delivery = { requestId, attempt, phase: 'delivered', ...(turnId && { turnId }) };
+    if (turnStatus === 'failed') return finish(ack, { type: 'turn.failed', requestId });
+    if (delivery.early && matches(ack, delivery.early)) return finish(ack, delivery.early);
+    return {
+      delivery: ack,
+      patch:
+        !turnId && d.status === 'reviewing'
+          ? { lastSummary: `主控已接收验收消息，尚无关联轮次，请核对请求 ${requestId}。` }
+          : delivery.phase === 'unconfirmed'
+            ? { lastSummary: `主控已接收消息，等待关联轮次结束。请求 ${requestId}` }
+            : {},
+    };
+  }
+  if (signal.kind !== 'failure') {
+    const code = signal.kind === 'ack' ? 'session_mismatch' : signal.code;
+    const lastSummary = `主控验收消息送达待核（${code}），请核对请求 ${requestId}，系统不会自动重发。`;
+    if (delivery.phase === 'unconfirmed' && d.lastSummary === lastSummary) return;
+    return { delivery: { ...delivery, phase: 'unconfirmed' }, patch: { lastSummary } };
+  }
+  const { code, busyLimit } = signal;
+  if (code === 'send_in_progress' && busyLimit !== undefined && attempt < busyLimit) {
+    return {
+      delivery: { phase: 'busy', requestId, attempt: attempt + 1 },
+      patch: { pendingCallback: true },
+    };
+  }
+  const reason =
+    code === 'delivery_unknown'
+      ? `主控验收消息送达状态未知（${code}），请先核对主控会话，再人工查看子会话结果。`
+      : `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`;
+  return {
+    delivery: { ...delivery, phase: 'stopped' },
+    patch: {
+      status: 'needs-human',
+      pendingCallback: false,
+      escalation: {
+        reason: reason + ' 请求 ' + requestId,
+        raisedBy: 'system',
+        raisedAt: new Date().toISOString(),
+      },
+      bumpEscalationRevision: true,
+    },
+  };
+}
+
+// Called under the delegation write lock. A normal state transition starts a new
+// generation. An observation belongs only to the exact claimed generation.
+export function transition(current: MatterDelegation, input: DelegationTransitionPatch) {
+  const { revision } = callback(current);
+  if (
+    input.expected &&
+    (input.expected.id !== current.id || callback(input.expected).revision !== revision)
+  )
+    return;
+  if (input.observation) {
+    const expected = input.expected && callback(input.expected).delivery;
+    const currentDelivery = callback(current).delivery;
+    if (
+      !expected ||
+      expected.requestId !== currentDelivery?.requestId ||
+      expected.attempt !== currentDelivery.attempt
+    )
+      return;
+  }
+  const change: Change | undefined = input.observation
+    ? observe(current, input.observation)
+    : { patch: input };
+  if (!change) return;
+  const { patch, delivery } = change;
+  const status = patch.status ?? current.status;
+  const escalationRevision = current.escalationRevision + (patch.bumpEscalationRevision ? 1 : 0);
+  let escalation = patch.escalation === undefined ? current.escalation : patch.escalation;
+  if (patch.bumpEscalationRevision && escalation)
+    escalation = { ...escalation, escalationRevision };
+  const now = new Date().toISOString();
+  return {
+    status,
+    autoRounds: patch.autoRounds ?? current.autoRounds,
+    activity: patch.lastChildActivity ?? current.lastChildActivity ?? null,
+    summary: patch.lastSummary ?? current.lastSummary ?? null,
+    escalation: escalation ? JSON.stringify(escalation) : null,
+    escalationRevision,
+    clearClaim: Boolean(patch.bumpEscalationRevision) || status !== 'needs-human',
+    pending:
+      (status === 'reviewing' || status === 'waiting-approval') &&
+      (patch.pendingCallback ?? current.pendingCallback),
+    now,
+    completedAt:
+      status === 'completed' || status === 'cancelled' ? (current.completedAt ?? now) : null,
+    released: input.observation ? undefined : blockingSupervisor(current),
+    revision: input.observation && current.status === status ? revision : revision + 1,
+    json: delivery ? JSON.stringify(delivery) : null,
+  };
+}

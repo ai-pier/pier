@@ -93,6 +93,7 @@ export function registerSessionRoutes(
         });
         for (const del of reviewingDelegations) {
           const completed = await store.transitionDelegation(del.id, {
+            expected: del,
             status: 'completed',
             pendingCallback: false,
             lastSummary:
