@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
+import { ImageLightboxDialog } from './ImageLightbox.tsx';
 import { ImageViewport } from './ImageViewport.tsx';
+import { stepLightboxIndex } from './image-lightbox-helpers.ts';
 import type { PierImageLoader, TurnImage } from './image-loader.ts';
 
 export interface TurnImagesProps {
@@ -107,16 +109,11 @@ function NativeImage({
 
 export function TurnImages({ client, sessionId, images }: TurnImagesProps) {
   const [open, setOpen] = useState<number | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
   const visible = open !== null && !!images[open];
-  useEffect(() => {
-    if (visible && !dialog.current?.open) dialog.current?.showModal();
-  }, [visible]);
   if (!images.length) return null;
   const index = open ?? 0;
   const item = images[index];
   function close() {
-    dialog.current?.close();
     setOpen(null);
   }
   return (
@@ -134,75 +131,25 @@ export function TurnImages({ client, sessionId, images }: TurnImagesProps) {
           </button>
         ))}
       </div>
-      {visible && (
-        <dialog
-          className="turn-image-dialog"
-          ref={dialog}
-          aria-label="图片预览"
-          onClose={() => setOpen(null)}
-          onClick={(e) => {
-            if (e.target === dialog.current) close();
+      <ImageLightboxDialog
+        open={visible}
+        title={item.name || '图片'}
+        index={index}
+        total={images.length}
+        onNavigate={(nextIndex) => setOpen(nextIndex)}
+        onClose={close}
+      >
+        <NativeImage
+          key={item.imageKey}
+          client={client}
+          sessionId={sessionId}
+          picture={item}
+          gallery={{
+            page: (delta) => setOpen((i) => stepLightboxIndex(i ?? 0, delta, images.length)),
+            close,
           }}
-          onCancel={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            close();
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              close();
-              return;
-            }
-            if (e.key === 'ArrowLeft' && index > 0) {
-              e.preventDefault();
-              setOpen(index - 1);
-            }
-            if (e.key === 'ArrowRight' && index < images.length - 1) {
-              e.preventDefault();
-              setOpen(index + 1);
-            }
-          }}
-        >
-          <div className="turn-image-panel">
-            <div className="turn-image-bar">
-              <strong>{item.name || '图片'}</strong>
-              <span>
-                {index + 1} / {images.length}
-              </span>
-              <button type="button" onClick={close} aria-label="关闭图片预览" autoFocus>
-                关闭
-              </button>
-            </div>
-            <NativeImage
-              key={item.imageKey}
-              client={client}
-              sessionId={sessionId}
-              picture={item}
-              gallery={{
-                page: (delta) =>
-                  setOpen((i) => Math.min(images.length - 1, Math.max(0, (i ?? 0) + delta))),
-                close,
-              }}
-            />
-            {images.length > 1 && (
-              <div className="turn-image-nav">
-                <button type="button" disabled={index === 0} onClick={() => setOpen(index - 1)}>
-                  上一张
-                </button>
-                <button
-                  type="button"
-                  disabled={index === images.length - 1}
-                  onClick={() => setOpen(index + 1)}
-                >
-                  下一张
-                </button>
-              </div>
-            )}
-          </div>
-        </dialog>
-      )}
+        />
+      </ImageLightboxDialog>
     </div>
   );
 }

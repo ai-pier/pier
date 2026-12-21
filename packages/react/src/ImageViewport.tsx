@@ -13,11 +13,14 @@ import {
   type Size,
   type View,
 } from './flow/rich-content/image-zoom.ts';
+import { formatImageDownloadName, imageViewportCopy } from './image-lightbox-helpers.ts';
+import type { PierLocale } from './primitives/shared.ts';
 
 interface Props {
   src: string;
   mime: string;
   name: string;
+  locale?: PierLocale;
   page: (delta: number) => void;
   close: () => void;
 }
@@ -31,7 +34,8 @@ interface Gesture {
 const canCopy = () =>
   window.isSecureContext && 'ClipboardItem' in window && Boolean(navigator.clipboard?.write);
 
-export function ImageViewport({ src, mime, name, page, close }: Props) {
+export function ImageViewport({ src, mime, name, locale = 'zh', page, close }: Props) {
+  const copyText = imageViewportCopy(locale);
   const area = useRef<HTMLDivElement>(null),
     picture = useRef<HTMLImageElement>(null);
   const [room, setRoom] = useState<Size>({ width: 0, height: 0 }),
@@ -203,21 +207,21 @@ export function ImageViewport({ src, mime, name, page, close }: Props) {
         canvas.toBlob((b) => (b ? ok(b) : reject(Error())), 'image/png'),
       );
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
-      setCopyStatus('图片已复制');
+      setCopyStatus(copyText.copiedStatus);
     } catch {
-      setCopyStatus('未能复制图片');
+      setCopyStatus(copyText.copyFailedStatus);
     }
   }
   const zoomed = isZoomed(shown);
-  const extension = mime === 'image/jpeg' ? 'jpg' : mime.slice(6);
-  const downloadName = name.replace(/\.[a-z0-9]{2,5}$/i, '') + '.' + extension;
+  const downloadName = formatImageDownloadName(name, mime);
+  const canOpenInNewTab = !src.startsWith('data:');
   return (
     <div className="turn-image-viewer-content">
       <div
         ref={area}
         className="turn-image-viewport"
         data-zoom={shown.scale}
-        aria-label="图片查看区域"
+        aria-label={copyText.viewportLabel}
         onPointerDown={down}
         onPointerMove={move}
         onPointerUp={up}
@@ -236,7 +240,7 @@ export function ImageViewport({ src, mime, name, page, close }: Props) {
         }}
       >
         {error ? (
-          <span role="status">图片不可用</span>
+          <span role="status">{copyText.unavailableLabel}</span>
         ) : (
           <img
             ref={picture}
@@ -271,15 +275,17 @@ export function ImageViewport({ src, mime, name, page, close }: Props) {
         <div className="turn-image-actions">
           {canCopy() && (
             <button type="button" onClick={() => void copy()}>
-              复制图片
+              {copyText.copyLabel}
             </button>
           )}
           <a href={src} download={downloadName}>
-            下载图片
+            {copyText.downloadLabel}
           </a>
-          <a href={src} target="_blank" rel="noopener noreferrer">
-            新标签页打开
-          </a>
+          {canOpenInNewTab && (
+            <a href={src} target="_blank" rel="noopener noreferrer">
+              {copyText.openNewTabLabel}
+            </a>
+          )}
           {copyStatus && <span role="status">{copyStatus}</span>}
         </div>
       )}

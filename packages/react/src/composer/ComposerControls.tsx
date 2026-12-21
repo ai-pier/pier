@@ -1,19 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   findReplyModel,
   type ParsedSessionMention,
   type PermissionMode,
   type ReplyModels,
   type ReplySettings,
-  type Session,
   type SessionMention,
 } from '@ai-pier/core';
-import {
-  formatFileSize,
-  formatRuntimeLabel,
-  shortPath,
-  type PierLocale,
-} from '../primitives/shared.ts';
+import { ImageLightbox, type ImageLightboxItem } from '../ImageLightbox.tsx';
+import { formatFileSize, type PierLocale } from '../primitives/shared.ts';
 import {
   formatEffortLabel,
   formatPermissionLabel,
@@ -156,36 +151,78 @@ export function ComposerImageStrip({
   disabled?: boolean;
   onRemove: (id: string) => void;
 }) {
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    setPreviewIndex((current) => {
+      if (current === null) return null;
+      if (images.length === 0) return null;
+      return current >= images.length ? images.length - 1 : current;
+    });
+  }, [images.length]);
+
+  const lightboxItems = useMemo<ImageLightboxItem[]>(
+    () =>
+      images.map((img) => ({
+        key: img.id,
+        src: img.previewUrl,
+        name: img.name,
+        mime: img.mediaType,
+      })),
+    [images],
+  );
+
   if (!images.length) return null;
   const isEn = locale === 'en';
   return (
-    <div
-      className="pier-composer-images"
-      role="list"
-      aria-label={isEn ? 'Attached images' : '已添加图片'}
-      data-testid="pier-embed-image-strip"
-    >
-      {images.map((img) => (
-        <div key={img.id} role="listitem" className="pier-image-thumb">
-          <img src={img.previewUrl} alt={img.name} />
-          <div className="pier-image-thumb-meta">
-            <span className="pier-image-thumb-name" title={img.name}>
-              {img.name}
-            </span>
-            <small>{formatFileSize(img.size)}</small>
+    <>
+      <div
+        className="pier-composer-images"
+        role="list"
+        aria-label={isEn ? 'Attached images' : '已添加图片'}
+        data-testid="pier-embed-image-strip"
+      >
+        {images.map((img, index) => (
+          <div key={img.id} role="listitem" className="pier-image-thumb">
+            <button
+              type="button"
+              className="pier-image-thumb-preview"
+              aria-label={isEn ? `Preview ${img.name}` : `查看 ${img.name}`}
+              title={isEn ? `Click to zoom: ${img.name}` : `点击放大查看 ${img.name}`}
+              onClick={() => setPreviewIndex(index)}
+            >
+              <img src={img.previewUrl} alt={img.name} />
+              <div className="pier-image-thumb-meta">
+                <span className="pier-image-thumb-name" title={img.name}>
+                  {img.name}
+                </span>
+                <small>{formatFileSize(img.size)}</small>
+              </div>
+            </button>
+            <button
+              type="button"
+              className="pier-image-thumb-rm"
+              disabled={disabled}
+              aria-label={isEn ? `Remove ${img.name}` : `移除 ${img.name}`}
+              title={isEn ? 'Remove image' : '移除图片'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemove(img.id);
+              }}
+            >
+              ×
+            </button>
           </div>
-          <button
-            type="button"
-            className="pier-image-thumb-rm"
-            disabled={disabled}
-            aria-label={isEn ? `Remove ${img.name}` : `移除 ${img.name}`}
-            onClick={() => onRemove(img.id)}
-          >
-            ×
-          </button>
-        </div>
-      ))}
-    </div>
+        ))}
+      </div>
+      <ImageLightbox
+        images={lightboxItems}
+        index={previewIndex}
+        onIndexChange={setPreviewIndex}
+        onClose={() => setPreviewIndex(null)}
+        locale={locale}
+      />
+    </>
   );
 }
 

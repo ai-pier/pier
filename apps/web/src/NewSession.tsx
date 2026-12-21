@@ -8,6 +8,7 @@ import { DirectoryPicker } from './DirectoryPicker.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
+import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import {
   readLastUsedCwd,
   saveLastUsedPermission,
@@ -185,25 +186,17 @@ export function NewSession(props: NewSessionProps) {
               <SessionMentionPopover picker={picker.popover} anchorRef={composerBoxRef} />
             )}
             {!!photos.length && (
-              <ul className="new-session-photos">
-                {photos.map((photo) => (
-                  <li key={photo.key}>
-                    {photo.name}
-                    <button
-                      type="button"
-                      disabled={busy}
-                      aria-label={'移除 ' + photo.name}
-                      onClick={() => {
-                        setPhotos(photos.filter((item) => item.key !== photo.key));
-                        void discardImages([photo]);
-                        changed();
-                      }}
-                    >
-                      ×
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              <DraftPhotoStrip
+                images={photos}
+                className="new-session-photos"
+                variant="chip"
+                disabled={busy}
+                onRemove={(photo) => {
+                  setPhotos(photos.filter((item) => item.key !== photo.key));
+                  void discardImages([photo]);
+                  changed();
+                }}
+              />
             )}
 
             {voice.notice}

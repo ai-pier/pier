@@ -25,6 +25,11 @@ export type { PierHtmlLoader } from './flow/Visualization.tsx';
 export { TurnImages } from './TurnImages.tsx';
 export type { PierImageLoader, LocalImagePreview, TurnImage } from './image-loader.ts';
 export type { TurnImagesProps } from './TurnImages.tsx';
+export {
+  ImageLightbox,
+  type ImageLightboxItem,
+  type ImageLightboxProps,
+} from './ImageLightbox.tsx';
 
 export { elapsed as formatWorkDuration } from './flow/duration.ts';
 export {

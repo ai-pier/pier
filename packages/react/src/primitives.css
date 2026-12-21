@@ -1,6 +1,7 @@
 @import './sidebar/sidebar.css';
 @import './plugin-tools.css';
 @import './primitives-theme.css';
+@import './turn-images.css';
 @import './pier-sheet.css';
 
 /* ==========================================================================
@@ -751,12 +752,33 @@
 :where([data-pier-ui]) .pier-image-thumb {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 4px 6px 4px 4px;
   border-radius: var(--pier-radius-sm);
   border: 1px solid var(--pier-border);
   background: var(--pier-subtle-fill);
   max-width: 210px;
+  transition: border-color 140ms ease;
+}
+
+:where([data-pier-ui]) .pier-image-thumb:hover {
+  border-color: var(--pier-border-strong);
+}
+
+:where([data-pier-ui]) .pier-image-thumb-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: zoom-in;
+  border-radius: calc(var(--pier-radius-sm) - 2px);
 }
 
 :where([data-pier-ui]) .pier-image-thumb img {
@@ -765,6 +787,19 @@
   object-fit: cover;
   border-radius: 5px;
   flex-shrink: 0;
+  transition:
+    transform 160ms ease,
+    filter 160ms ease;
+}
+
+:where([data-pier-ui]) .pier-image-thumb-preview:hover img {
+  transform: scale(1.04);
+  filter: brightness(0.95);
+}
+
+:where([data-pier-ui]) .pier-image-thumb-preview:focus-visible {
+  outline: 2px solid var(--pier-focus);
+  outline-offset: 2px;
 }
 
 :where([data-pier-ui]) .pier-image-thumb-meta {
@@ -792,8 +827,26 @@
   background: transparent;
   color: var(--pier-muted);
   font-size: 15px;
+  line-height: 1;
   padding: 2px 4px;
+  border-radius: 4px;
   cursor: pointer;
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+
+:where([data-pier-ui]) .pier-image-thumb-rm:hover:not(:disabled) {
+  color: var(--pier-danger);
+}
+
+:where([data-pier-ui]) .pier-image-thumb-rm:focus-visible {
+  outline: 2px solid var(--pier-focus);
+  outline-offset: 1px;
+}
+
+:where([data-pier-ui]) .pier-image-thumb-rm:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 :where([data-pier-ui]) .pier-mention-popover {

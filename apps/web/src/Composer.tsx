@@ -9,7 +9,7 @@ import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
 
 import { acceptImages, discardImages } from './draft-images.ts';
-import { DraftPhoto } from './DraftPhoto.tsx';
+import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
@@ -323,24 +323,19 @@ export function Composer(props: ComposerProps) {
                 </div>
               )}
               {!delivered && !!draftPhotos?.length && (
-                <div className="draft-photos">
-                  {draftPhotos.map((photo) => (
-                    <DraftPhoto
-                      key={photo.key}
-                      image={photo}
-                      disabled={locked || choosing}
-                      remove={() => {
-                        write(id, {
-                          text: draft.text,
-                          settings: draft.settings,
-                          images: draft.images?.filter((i) => i.key !== photo.key),
-                        });
-                        void discardImages([photo]);
-                        setFileError('');
-                      }}
-                    />
-                  ))}
-                </div>
+                <DraftPhotoStrip
+                  images={draftPhotos}
+                  disabled={locked || choosing}
+                  onRemove={(photo) => {
+                    write(id, {
+                      text: draft.text,
+                      settings: draft.settings,
+                      images: draft.images?.filter((i) => i.key !== photo.key),
+                    });
+                    void discardImages([photo]);
+                    setFileError('');
+                  }}
+                />
               )}
               {!delivered && !!draft.mentions?.length && (
                 <SessionMentionChips
