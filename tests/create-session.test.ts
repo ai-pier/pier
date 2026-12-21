@@ -144,7 +144,19 @@ test(
     await page.goto(baseUrl);
     const home = page.getByTestId('home-composer');
     await home.waitFor();
-    await home.getByLabel('本机工作目录').fill(root);
+    await home.getByTestId('home-env-summary').click();
+    const envPanel = home.getByTestId('home-env-panel');
+    await envPanel.waitFor({ state: 'visible' });
+    const dirInput = envPanel.getByLabel('本机工作目录');
+    await dirInput.fill(root);
+    await dirInput.press('Escape');
+    const mcp = envPanel.getByRole('switch', { name: /接入跨设备会话/ });
+    await mcp.waitFor();
+    assert.equal(await mcp.getAttribute('aria-checked'), 'false');
+    await mcp.click();
+    assert.equal(await mcp.getAttribute('aria-checked'), 'true');
+    await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
+    await envPanel.waitFor({ state: 'hidden' });
     await home.getByTestId('new-session-exec-trigger').click();
     const execPanel = page.getByTestId('execution-panel');
     await execPanel.getByTestId('exec-runtime-workflow').click();
@@ -156,11 +168,6 @@ test(
     await execPanel.getByRole('button', { name: 'Fixture Model' }).click();
     await execPanel.getByRole('button', { name: '高', exact: true }).click();
     await page.keyboard.press('Escape');
-    const mcp = home.getByRole('switch', { name: /接入跨设备会话/ });
-    await mcp.waitFor();
-    assert.equal(await mcp.getAttribute('aria-checked'), 'false');
-    await mcp.click();
-    assert.equal(await mcp.getAttribute('aria-checked'), 'true');
     await home.getByLabel('首条消息').fill('Please inspect this screenshot.');
     await home.locator('input[type=file]').setInputFiles({
       name: 'screen.png',

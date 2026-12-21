@@ -27,10 +27,10 @@
 }
 
 .home-title {
-  margin: 0 0 22px;
-  font-size: clamp(22px, 3vw, 27px);
+  margin: 0 0 24px;
+  font-size: clamp(23px, 2.8vw, 28px);
   font-weight: 550;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.028em;
   color: var(--ink-primary);
   text-align: center;
   line-height: 1.25;
@@ -45,27 +45,29 @@
 
 .home-composer-box {
   width: 100%;
-  border-radius: var(--radius-xl);
+  border-radius: 20px;
   border: 1px solid var(--border-default);
   background: var(--bg-elevated);
   box-shadow: var(--shadow-md);
-  padding: 14px 16px 10px;
+  padding: 16px 16px 11px;
 }
 
 .home-composer-box:focus-within {
   border-color: var(--border-strong);
-  box-shadow: var(--shadow-md);
+  box-shadow:
+    var(--shadow-md),
+    0 0 0 3px color-mix(in srgb, var(--ink-primary) 4.5%, transparent);
 }
 
 .home-composer-box textarea {
   font-size: 14.5px;
   line-height: 1.6;
-  min-height: 60px;
+  min-height: 64px;
   max-height: var(--pier-editor-max-height);
 }
 
 .home-composer-box .md-editor-shell.is-modal .cm-scroller {
-  min-height: 60px;
+  min-height: 64px;
   max-height: var(--pier-editor-max-height);
   font-size: 14.5px;
   line-height: 1.6;
@@ -74,78 +76,6 @@
 .home-composer-box .md-editor-placeholder {
   font-size: 14.5px;
   line-height: 1.6;
-}
-
-.home-context-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 10px 0 8px;
-  min-width: 0;
-}
-
-.home-context-dir {
-  flex: 1 1 200px;
-  max-width: 300px;
-  min-width: 0;
-}
-
-.home-context-dir .dir-picker-field {
-  height: 30px;
-  border-radius: var(--radius-pill);
-  border-color: var(--border-subtle);
-  background: var(--bg-subtle);
-  padding: 0 4px 0 10px;
-}
-
-.home-context-dir .dir-picker-field:hover {
-  border-color: var(--border-default);
-  background: var(--bg-hover);
-}
-
-.home-context-dir .dir-picker-field:focus-within,
-.home-context-dir .dir-picker-field.is-open {
-  border-color: var(--border-strong);
-  background: var(--bg-elevated);
-}
-
-.home-mcp-pill {
-  height: 30px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-  color: var(--ink-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background 120ms ease,
-    border-color 120ms ease,
-    color 120ms ease;
-}
-
-.home-mcp-pill:hover:not(:disabled) {
-  border-color: var(--border-default);
-  background: var(--bg-hover);
-  color: var(--ink-primary);
-}
-
-.home-mcp-pill.is-active {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-default));
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg-subtle));
-  color: var(--accent);
-}
-
-.home-mcp-pill:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 
 .home-error {

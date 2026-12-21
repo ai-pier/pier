@@ -275,7 +275,7 @@ export function ExecutionPanel({
           <span>{runtimeLabel}</span>
         </span>
 
-        {showProviderSection && (
+        {showProviderSection && (mode !== 'create' || isProxy || forkArmed) && (
           <>
             <span className="exec-dot-sep" aria-hidden="true">
               ·
@@ -375,7 +375,7 @@ export function ExecutionPanel({
                     agent,
                     agentLabel,
                     providerId,
-                    providerLabel: providerShort,
+                    providerLabel: providerId === nativeProviderId ? undefined : providerShort,
                     model: modelId,
                     modelLabel: selectedModel?.name,
                     effort,

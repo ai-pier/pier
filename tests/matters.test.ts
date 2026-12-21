@@ -1837,6 +1837,8 @@ test(
     await page.getByTestId('matter-picker-btn').click();
     await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${root.id}"]`).click();
     await page.locator(`[data-matter-id="${sub.id}"] .matter-node-add`).first().click();
+    await page.getByTestId('home-env-summary').click();
+    await page.getByTestId('home-env-panel').waitFor({ state: 'visible' });
     await page.getByTestId('new-session-matter-row').waitFor();
     const matterRowIconBox = await page
       .locator('[data-testid="new-session-matter-row"] svg')

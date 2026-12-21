@@ -1,26 +1,27 @@
-import { PluginSlot } from './plugin-host.ts';
 import { nativeProviderId } from '@ai-pier/core';
+import { DraftPhotoStrip } from './DraftPhoto.tsx';
+import { acceptImages, discardImages } from './draft-images.ts';
+import { ExecutionPanel } from './ExecutionPanel.tsx';
+import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
 import { Icon } from './Icon.tsx';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
-import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
-import { ExecutionPanel } from './ExecutionPanel.tsx';
-import { DirectoryPicker } from './DirectoryPicker.tsx';
-import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
-import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
-import { acceptImages, discardImages } from './draft-images.ts';
-import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import {
+  aggregateRecentDirs,
   readLastUsedCwd,
   saveLastUsedPermission,
-  aggregateRecentDirs,
 } from './new-session-draft.ts';
-
+import { NewSessionEnvironment } from './NewSessionEnvironment.tsx';
+import { PluginSlot } from './plugin-host.ts';
+import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 import { useNewSession, type NewSessionProps } from './useNewSession.ts';
+
 export { type CreatedSessionHandoff, hasPendingCreation } from './new-session-draft.ts';
+
 export function NewSession(props: NewSessionProps) {
   const {
     client,
     mode = 'home',
+    seedNonce = 0,
     editorMarkdown = true,
     sessions = [],
     demo = false,
@@ -88,6 +89,7 @@ export function NewSession(props: NewSessionProps) {
     capabilities,
     effectivePermissionMode,
   } = runtime;
+
   return (
     <main
       className="home-stage"
@@ -302,10 +304,10 @@ export function NewSession(props: NewSessionProps) {
                   }}
                   showPermissions={canCreate}
                   permissionMode={effectivePermissionMode}
-                  onChangePermission={(mode) => {
-                    setPermissionMode(mode);
+                  onChangePermission={(nextMode) => {
+                    setPermissionMode(nextMode);
                     setPermissionTouched(true);
-                    if (!demo && agent) saveLastUsedPermission(agent, mode);
+                    if (!demo && agent) saveLastUsedPermission(agent, nextMode);
                     changed();
                   }}
                   disabled={busy || !choices.length}
@@ -338,126 +340,53 @@ export function NewSession(props: NewSessionProps) {
 
           <ExecutionPresetsBar {...presets} />
 
-          <div className="home-context-row" data-testid="home-context-row">
-            <div className="home-context-dir">
-              <DirectoryPicker
-                client={client}
-                value={cwd}
-                onChange={(nextCwd) => {
-                  setCwdTouched(true);
-                  setCwd(nextCwd);
-                  setModelSettings(undefined);
-                  changed();
-                }}
-                recent={recentDirs}
-                isRemote={!!deviceId}
-                ariaLabel={deviceId ? '所选设备的工作目录' : '本机工作目录'}
-                placeholder={deviceId ? '选择或输入该设备工作目录…' : '选择或探测本机项目目录…'}
-                disabled={busy}
-              />
-            </div>
-
-            <PluginSlot
-              name="home.context-pills"
-              context={{
-                pluginData,
-                busy,
-                isEn,
-                locale,
-                cwd: cwd.trim() || undefined,
-                agent: agent || undefined,
-                supportsPierMcp: capabilities.data?.pierMcp,
-                deviceId: deviceId || undefined,
-                text,
-                enableMcp,
-                disableMcp,
-                setPluginData: setScopedPluginData,
-              }}
-            />
-
-            {!deviceId && capabilities.data?.pierMcp && (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={pierMcp}
-                aria-label={isEn ? 'Cross-device Pier MCP' : '接入跨设备会话（Pier MCP）'}
-                title={
-                  isEn
-                    ? 'Allow this session to read and collaborate with sessions across devices via Pier MCP'
-                    : '允许此会话通过 Pier MCP 读写其他设备上的会话'
-                }
-                className={'home-mcp-pill' + (pierMcp ? ' is-active' : '')}
-                data-testid="home-mcp-toggle"
-                disabled={busy}
-                onClick={() => {
-                  setPierMcp((prev) => !prev);
-                  changed();
-                }}
-              >
-                <Icon name="network" size={13} />
-                <span>{isEn ? 'Cross-device MCP' : '跨设备 MCP'}</span>
-              </button>
-            )}
-
-            {(remoteDevices.length > 0 || deviceId) && (
-              <SelectMenu
-                variant="pill"
-                leadingIcon="device"
-                ariaLabel={isEn ? 'Device' : '设备'}
-                testId="new-session-device-select"
-                value={deviceId}
-                disabled={busy || !!photos.length}
-                minMenuWidth={172}
-                options={
-                  [
-                    { value: '', label: isEn ? 'Local' : '本机', dot: 'online' },
-                    ...remoteDevices.map(
-                      ({ id, name }) =>
-                        ({
-                          value: id,
-                          label: name,
-                          dot: 'online',
-                        }) satisfies SelectMenuOption,
-                    ),
-                    ...(deviceId && !remoteAgents
-                      ? [
-                          {
-                            value: deviceId,
-                            label: isEn ? 'Device unavailable' : '原设备不可用',
-                            dot: 'offline' as const,
-                          },
-                        ]
-                      : []),
-                  ] satisfies SelectMenuOption[]
-                }
-                onChange={(nextId) => {
-                  setDeviceId(nextId);
-                  setCwdTouched(false);
-                  const nextRecent = aggregateRecentDirs(sessions, nextId);
-                  const remembered = !demo ? readLastUsedCwd(nextId) : undefined;
-                  setCwd(remembered ?? nextRecent[0]?.path ?? '');
-                  setPermissionMode(undefined);
-                  setPermissionTouched(false);
-                  setModelSettings(undefined);
-                  if (!providerTouched) {
-                    setProviderId(nativeProviderId);
-                  }
-                  setProxyModel('');
-                  setAgent('');
-                  changed();
-                }}
-              />
-            )}
-          </div>
-
-          <PluginSlot
-            name="new-session.fields"
-            context={{
-              pluginData,
-              busy,
-              enableMcp,
-              setPluginData: setScopedPluginData,
+          <NewSessionEnvironment
+            client={client}
+            isEn={isEn}
+            locale={locale}
+            busy={busy}
+            seedNonce={seedNonce}
+            deviceId={deviceId}
+            remote={remote}
+            remoteDevices={remoteDevices}
+            remoteAgents={remoteAgents}
+            cwd={cwd}
+            recentDirs={recentDirs}
+            agent={agent}
+            supportsPierMcp={capabilities.data?.pierMcp}
+            pierMcp={pierMcp}
+            text={text}
+            photosCount={photos.length}
+            pluginData={pluginData}
+            onChangeCwd={(nextCwd) => {
+              setCwdTouched(true);
+              setCwd(nextCwd);
+              setModelSettings(undefined);
+              changed();
             }}
+            onChangeDevice={(nextId) => {
+              setDeviceId(nextId);
+              setCwdTouched(false);
+              const nextRecent = aggregateRecentDirs(sessions, nextId);
+              const remembered = !demo ? readLastUsedCwd(nextId) : undefined;
+              setCwd(remembered ?? nextRecent[0]?.path ?? '');
+              setPermissionMode(undefined);
+              setPermissionTouched(false);
+              setModelSettings(undefined);
+              if (!providerTouched) {
+                setProviderId(nativeProviderId);
+              }
+              setProxyModel('');
+              setAgent('');
+              changed();
+            }}
+            onToggleMcp={() => {
+              setPierMcp((prev) => !prev);
+              changed();
+            }}
+            enableMcp={enableMcp}
+            disableMcp={disableMcp}
+            setPluginData={setScopedPluginData}
           />
 
           {error && (

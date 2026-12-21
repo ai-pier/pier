@@ -307,7 +307,12 @@ test(
       await page.getByTestId('readonly-runtime-select').selectOption('alt-runtime');
       const home = page.getByTestId('home-composer');
       await home.waitFor();
-      assert.equal(await page.getByTestId('new-session-cwd-input').inputValue(), env.root);
+      await home.getByTestId('home-env-summary').click();
+      const envPanel = home.getByTestId('home-env-panel');
+      await envPanel.waitFor({ state: 'visible' });
+      assert.equal(await envPanel.getByTestId('new-session-cwd-input').inputValue(), env.root);
+      await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
+      await envPanel.waitFor({ state: 'hidden' });
       await page.getByTestId('new-session-exec-trigger').click();
       const runtimeOption = page.getByTestId('exec-runtime-alt-runtime');
       await runtimeOption.waitFor();

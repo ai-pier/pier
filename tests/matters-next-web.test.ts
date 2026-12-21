@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { chromium } from 'playwright';
+import { chromium, type Locator } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -23,6 +23,31 @@ import { PierService } from '../packages/core/src/service.ts';
 import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 import { editorValue } from './fixtures/editor.ts';
 import { openMobileCompose, openMobileSessionList, openSessionMenu } from './helpers/mobile-nav.ts';
+
+async function openEnvPanel(home: Locator) {
+  const panel = home.getByTestId('home-env-panel');
+  if (!(await panel.isVisible())) {
+    await home.getByTestId('home-env-summary').click();
+    await panel.waitFor({ state: 'visible' });
+  }
+  return panel;
+}
+
+async function closeEnvPanel(home: Locator) {
+  const panel = home.getByTestId('home-env-panel');
+  if (await panel.isVisible()) {
+    await panel.getByRole('button', { name: '关闭', exact: true }).click();
+    await panel.waitFor({ state: 'hidden' });
+  }
+}
+
+async function setHomeCwd(home: Locator, cwd: string) {
+  const panel = await openEnvPanel(home);
+  const input = panel.getByTestId('new-session-cwd-input');
+  await input.fill(cwd);
+  await input.press('Escape');
+  await closeEnvPanel(home);
+}
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, {
@@ -267,8 +292,8 @@ test(
     assert.equal(await page.getByTestId('new-session-device-select').count(), 0);
     // Pure whitespace above title when no urgent items exist
     assert.equal(await page.getByTestId('mn-home-attention').count(), 0);
-    // Default home context pill shows 自动归组
-    await home.getByTestId('mn-home-scope-pill').getByText('自动归组', { exact: true }).waitFor();
+    // Default home environment summary shows 自动归组
+    await home.getByTestId('home-env-summary').getByText('自动归组', { exact: true }).waitFor();
 
     // 2. PR #3 MarkdownEditor works smoothly in Home Composer (live preview + smart list Enter does not submit)
     await home.locator('[data-markdown-editor="true"]').waitFor();
@@ -292,7 +317,7 @@ test(
     await page.getByTestId('sidebar-new-chat').click();
     await home.waitFor();
     fake.setFailNextCreatedDetail(true);
-    await home.getByTestId('new-session-cwd-input').fill(projectDir);
+    await setHomeCwd(home, projectDir);
     await promptInput.click();
     await promptInput.fill('验证首句平滑过渡且详情失败绝不重发');
     await home.getByTestId('home-send').click();
@@ -665,18 +690,20 @@ test(
     const home = page.getByTestId('home-composer');
     await home.waitFor();
     assert.match(
-      (await home.getByTestId('mn-home-scope-pill').textContent()) ?? '',
+      (await home.getByTestId('home-env-summary').textContent()) ?? '',
       /AI Pier · 由「主控 · 核心体验」托管/,
     );
-    await home.getByTestId('new-session-cwd-input').fill(repoDir);
+    await setHomeCwd(home, repoDir);
     const promptInput = home.getByLabel('首条消息');
     await promptInput.click();
     await promptInput.fill('修补移动端导航抽屉滚动穿透\n补充 Playwright 回归断言');
     // Auto-extracted editable goal matches first sentence!
+    const workerEnvPanel = await openEnvPanel(home);
     assert.equal(
-      await home.getByTestId('mn-home-goal-input').inputValue(),
+      await workerEnvPanel.getByTestId('mn-home-goal-input').inputValue(),
       '修补移动端导航抽屉滚动穿透',
     );
+    await closeEnvPanel(home);
     await home.getByTestId('home-send').click();
 
     // Lands directly in the new delegated thread with active/reviewing delegation banner!
@@ -1190,10 +1217,14 @@ test(
     // 1. Selecting a matter enables MCP, then switching back to Standalone revokes pierMcp before submit
     const home = page.getByTestId('home-composer');
     await home.waitFor();
-    await home.getByTestId('mn-home-scope-pill').click();
+    const scopeEnvPanel = await openEnvPanel(home);
+    await scopeEnvPanel.getByTestId('mn-home-scope-pill').click();
     await page.getByTestId(`mn-scope-matter-${matter.id}`).click();
     await page.getByTestId('mn-scope-standalone').click();
-    await home.getByTestId('new-session-cwd-input').fill(projectDir);
+    const scopeCwdInput = scopeEnvPanel.getByTestId('new-session-cwd-input');
+    await scopeCwdInput.fill(projectDir);
+    await scopeCwdInput.press('Escape');
+    await closeEnvPanel(home);
     const promptInput = home.getByLabel('首条消息');
     await promptInput.click();
     await promptInput.fill('独立对话不应获得 MCP 权限');
@@ -1213,7 +1244,8 @@ test(
     await home.waitFor();
     await promptInput.click();
     await promptInput.fill('尚未提交的首页草稿');
-    await home.getByTestId('mn-home-scope-pill').click();
+    const createEnvPanel = await openEnvPanel(home);
+    await createEnvPanel.getByTestId('mn-home-scope-pill').click();
     await page.getByRole('button', { name: '＋ 新建事项…' }).click();
     const drawer = page.getByTestId('mn-drawer');
     await drawer.waitFor();
@@ -1251,7 +1283,7 @@ test(
     await drawer.getByTestId('mn-start-session-btn').click();
     await home.waitFor();
     assert.match(
-      (await home.getByTestId('mn-home-scope-pill').textContent()) ?? '',
+      (await home.getByTestId('home-env-summary').textContent()) ?? '',
       /Guard Matter · 由「主控 B」托管/,
     );
 
@@ -1267,7 +1299,7 @@ test(
     //    and switching supervisor in Home popover preserves both goal & acceptanceCriteria
     await page.getByTestId('sidebar-new-chat').click();
     await home.waitFor();
-    await home.getByTestId('new-session-cwd-input').fill(projectDir);
+    await setHomeCwd(home, projectDir);
     await promptInput.click();
     await promptInput.fill('核对登录流程');
     await page.getByTestId(`mn-matter-new-${matter.id}`).click();
@@ -1289,15 +1321,17 @@ test(
     await drawer.getByTestId('mn-start-session-btn').click();
     await drawer.waitFor({ state: 'detached' });
     assert.equal(await editorValue(promptInput), '核对登录流程');
+    const goalEnvPanel = await openEnvPanel(home);
     assert.equal(
-      await home.getByTestId('mn-home-goal-input').inputValue(),
+      await goalEnvPanel.getByTestId('mn-home-goal-input').inputValue(),
       '提交回归报告',
       'explicit drawer goal must not be overwritten by pre-existing Home prompt',
     );
     assert.equal((await firstGoal.jsonValue()).value, '提交回归报告', 'first visible goal');
     await firstGoal.dispose();
-    await home.getByTestId('mn-home-scope-pill').click();
-    await home.getByTestId('mn-home-scope-popover').locator('select').selectOption(leadBId);
+    await goalEnvPanel.getByTestId('mn-home-scope-pill').click();
+    await goalEnvPanel.getByTestId('mn-home-scope-popover').locator('select').selectOption(leadBId);
+    await closeEnvPanel(home);
     const delegatedCreateRes = page.waitForResponse(
       (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions') && res.ok(),
     );
@@ -1333,11 +1367,15 @@ test(
     await home.getByTestId('new-session-exec-trigger').getByText('只读模式').waitFor();
     await promptInput.click();
     await promptInput.fill('只读审查任务');
-    await home.getByTestId('mn-home-goal-input').waitFor();
-    assert.equal(await home.getByTestId('mn-home-goal-input').inputValue(), '只读审查任务');
+    const roEnvPanel = await openEnvPanel(home);
+    await roEnvPanel.getByTestId('mn-home-goal-input').waitFor();
+    assert.equal(await roEnvPanel.getByTestId('mn-home-goal-input').inputValue(), '只读审查任务');
+    await closeEnvPanel(home);
     // Clearing prompt also clears auto-extracted goal instead of leaving stale text
     await promptInput.fill('');
-    assert.equal(await home.getByTestId('mn-home-goal-input').inputValue(), '');
+    await openEnvPanel(home);
+    assert.equal(await roEnvPanel.getByTestId('mn-home-goal-input').inputValue(), '');
+    await closeEnvPanel(home);
     await promptInput.fill('只读审查任务');
     const readOnlyRes = page.waitForResponse(
       (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions') && res.ok(),
@@ -1394,7 +1432,12 @@ test(
     await drawer.waitFor();
     await drawer.getByTestId('mn-start-session-btn').click();
     await home.waitFor();
-    assert.equal(await home.getByTestId('new-session-cwd-input').inputValue(), projectDirB);
+    const previewEnvPanel = await openEnvPanel(home);
+    assert.equal(
+      await previewEnvPanel.getByTestId('new-session-cwd-input').inputValue(),
+      projectDirB,
+    );
+    await closeEnvPanel(home);
     await home.getByTestId('new-session-exec-trigger').getByText('只读模式').waitFor();
     await promptInput.click();
     await promptInput.fill('右栏预览发起只读任务');
@@ -1472,7 +1515,7 @@ test(
     //    editing after a failed submit invalidates the stale snapshot, and submitting clears the draft cleanly
     await page.getByTestId('sidebar-new-chat').click();
     await home.waitFor();
-    await home.getByTestId('new-session-cwd-input').fill(projectDir);
+    await setHomeCwd(home, projectDir);
     await promptInput.click();
     await promptInput.fill('首次提交会失败的旧草稿');
     fake.setFailNextCreate(true);

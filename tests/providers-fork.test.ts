@@ -1709,9 +1709,14 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
 
       // Close execution panel and create Claude session using auto-selected default magpie-claude
       await page.getByRole('button', { name: '完成配置' }).click();
-      const dirInput = homeComposer.locator('input[aria-label="本机工作目录"]');
+      await homeComposer.getByTestId('home-env-summary').click();
+      const envPanel1 = homeComposer.getByTestId('home-env-panel');
+      await envPanel1.waitFor({ state: 'visible' });
+      const dirInput = envPanel1.locator('input[aria-label="本机工作目录"]');
       await dirInput.fill(projectDir);
       await dirInput.press('Escape');
+      await envPanel1.getByRole('button', { name: '关闭', exact: true }).click();
+      await envPanel1.waitFor({ state: 'hidden' });
       await homeComposer.getByLabel('首条消息').fill('UI 默认双协议网关新建 Claude 会话验证');
       await homeComposer.getByRole('button', { name: '创建并发送' }).click();
       await openSessionMenu(page);
@@ -1732,9 +1737,14 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
         'true',
       );
       await page.getByRole('button', { name: '完成配置' }).click();
-      const dirInput2 = homeComposer.locator('input[aria-label="本机工作目录"]');
+      await homeComposer.getByTestId('home-env-summary').click();
+      const envPanel2 = homeComposer.getByTestId('home-env-panel');
+      await envPanel2.waitFor({ state: 'visible' });
+      const dirInput2 = envPanel2.locator('input[aria-label="本机工作目录"]');
       await dirInput2.fill(projectDir);
       await dirInput2.press('Escape');
+      await envPanel2.getByRole('button', { name: '关闭', exact: true }).click();
+      await envPanel2.waitFor({ state: 'hidden' });
       await homeComposer.getByLabel('首条消息').fill('UI 手动切回原生新建 Codex 会话');
       await homeComposer.getByRole('button', { name: '创建并发送' }).click();
 

@@ -180,10 +180,15 @@ async function launchpad(page: Page, base: string, cwd: string) {
     );
     return trigger && !trigger.disabled;
   });
-  const directory = home.getByLabel('本机工作目录');
+  await home.getByTestId('home-env-summary').click();
+  const envPanel = home.getByTestId('home-env-panel');
+  await envPanel.waitFor({ state: 'visible' });
+  const directory = envPanel.getByLabel('本机工作目录');
   await directory.fill(cwd);
   await directory.press('Escape');
   assert.equal(await directory.inputValue(), cwd);
+  await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
+  await envPanel.waitFor({ state: 'hidden' });
   return home;
 }
 

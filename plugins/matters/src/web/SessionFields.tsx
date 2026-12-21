@@ -145,7 +145,7 @@ export function Fields({
       {activeMatters.length > 0 && (
         <div className="launch-matter-row" data-testid="new-session-matter-row">
           <label className="launch-matter-select">
-            <Icon name="folder" size={14} />
+            <Icon name="layers" size={14} />
             <select
               aria-label="所属事项"
               value={matterId}
