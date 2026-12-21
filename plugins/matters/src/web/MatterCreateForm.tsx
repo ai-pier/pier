@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { RuntimeSource, Session } from '@ai-pier/core';
-import type { BootstrapMatterResult, Matter, MatterDefaultPermissionMode } from '../model.ts';
+import {
+  matterLimits,
+  type BootstrapMatterResult,
+  type Matter,
+  type MatterDefaultPermissionMode,
+} from '../model.ts';
 import {
   COORDINATOR_COLDSTART_PREVIEW_EN,
   COORDINATOR_COLDSTART_PREVIEW_ZH,
@@ -51,7 +56,7 @@ export function MatterCreateForm({
   const [newTitle, setNewTitle] = useState('');
   const [newSummary, setNewSummary] = useState('');
   const [newParentId, setNewParentId] = useState<string>(createParentId ?? '');
-  const [newMaxRounds, setNewMaxRounds] = useState(3);
+  const [newMaxRounds, setNewMaxRounds] = useState<number>(matterLimits.defaultMaxAutoRounds);
   const [newAutoWake, setNewAutoWake] = useState(true);
   const [newPermissionMode, setNewPermissionMode] = useState<MatterDefaultPermissionMode | ''>('');
   const [launchCoordinator, setLaunchCoordinator] = useState(false);

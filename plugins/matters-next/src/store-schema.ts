@@ -1,4 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { matterLimits } from './schemas.ts';
 
 export const OPEN_DELEGATION_SQL = "status NOT IN ('completed','cancelled')";
 
@@ -54,7 +55,7 @@ export function initializeMattersSchema(db: DatabaseSync) {
       id TEXT PRIMARY KEY, matter_id TEXT NOT NULL REFERENCES matters(id),
       supervisor_session_id TEXT NOT NULL, child_session_id TEXT NOT NULL, goal TEXT NOT NULL,
       acceptance_criteria TEXT, status TEXT NOT NULL DEFAULT 'active',
-      auto_rounds INTEGER NOT NULL DEFAULT 0, max_auto_rounds INTEGER NOT NULL DEFAULT 3,
+      auto_rounds INTEGER NOT NULL DEFAULT 0, max_auto_rounds INTEGER NOT NULL DEFAULT ${matterLimits.defaultMaxAutoRounds},
       input_rev INTEGER NOT NULL DEFAULT 1, result_rev INTEGER NOT NULL DEFAULT 0, result_turn_id TEXT,
       review_rev INTEGER NOT NULL DEFAULT 0, reviewed_result_rev INTEGER NOT NULL DEFAULT 0,
       reviewed_result_turn_id TEXT,

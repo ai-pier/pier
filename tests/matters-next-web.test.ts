@@ -609,7 +609,7 @@ test(
     await banner.waitFor();
     assert.match(
       (await banner.getByTestId('mn-delegation-status').textContent()) ?? '',
-      /第 1\/3 轮/,
+      /第 1\/20 轮/,
     );
     await banner.getByTestId('mn-blocking-toggle').click();
     const blockingList = banner.getByTestId('mn-blocking-list');

@@ -6,9 +6,12 @@ import {
   createDelegationSchema,
   createMatterSchema,
   idSchema,
+  matterLimits,
   type noteSchema,
   type reviewSchema,
 } from './schemas.ts';
+
+export { matterLimits };
 
 const profile = z.strictObject({
   agent: z.string().regex(agentIdPattern).optional(),

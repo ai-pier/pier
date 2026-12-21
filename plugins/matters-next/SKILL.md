@@ -46,7 +46,7 @@ pier matter delegations "$MATTER_ID" --open
 
 - 每条发现写明 `level`、`title`、`triggerPath` 和 `fix`。可用 `location` 标注文件行、章节或流程环节。只有可复现、阻碍本次交付的问题才列为 `blocking`，风格偏好和范围外旧问题归入 `suggestion`。
 - `accept` 通过并留存可选建议，禁止夹带必改项。无需给执行者发消息。
-- `revise` 至少需要一条完整的必改项，可用 `revisionMessage` 补充要求。由服务端发送返工清单，不另行发送。默认最多打回 3 次，第 3 次改完仍可通过，第 4 次要求打回时携剩余必改项转入 `needs-human`。
+- `revise` 至少需要一条完整的必改项，可用 `revisionMessage` 补充要求。由服务端发送返工清单，不另行发送。默认最多打回 20 次（可配 0..100），第 20 次改完仍可通过，第 21 次要求打回时携剩余必改项转入 `needs-human`。
 - `escalate` 在 `summary` 里写明原因，保留未解决项及 `options`，等待用户拍板。不要给执行者另发指令。
 
 ```sh

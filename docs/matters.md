@@ -123,7 +123,7 @@ pier skill install --target all
 # 1. 创建根事项（记录返回 JSON 中的 id 作为 ROOT_ID）
 pier matter create "Web Platform" \
   --summary "Web Platform 核心研发与版本统筹" \
-  --max-auto-rounds 3
+  --max-auto-rounds 20
 
 # 2. 嵌套子事项（自动继承根事项全部共享记忆，记录返回 id 作为 RELEASE_ID）
 pier matter create "Release v1.0" \
@@ -415,7 +415,7 @@ flowchart TB
 - **不打断正在对话的主控（合并回调）**：主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会静默排队；等主控回到 `idle` 后，引擎在去抖窗口（默认 `800 ms`，可通过插件选项 `coalesceMs` 配置）内合并为**一条** `<pier-matter-events>` 唤醒主控，绝不抢断你正在和主控的对话。
 - **中层防提前冒泡**：递归派发的中层主控（`childRole: "coordinator"`）在自身还有未完结的下级托管单时，其阶段性空闲**不会**提前惊动上级主控；待所有下级托管完结并完成总结后，才向上汇报。
 - **原生审批透传（`waiting-approval`）**：子会话触发原生审批时，托管状态同步变为 `waiting-approval` 并浮出到工作台等待人工审批；开启自动唤醒时会同步知会主控（不消耗自动验收轮次），审批决定权始终归用户。
-- **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 3`，可配 `0..10`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。此外，用户直接向该子会话发任意消息会自动解除 `needs-human` 告警并切入 `paused-by-human`，也可在侧栏行尾点 `×` 一键解除待拍板告警。
+- **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 20`，可配 `0..100`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。此外，用户直接向该子会话发任意消息会自动解除 `needs-human` 告警并切入 `paused-by-human`，也可在侧栏行尾点 `×` 一键解除待拍板告警。
 - **人工接管保护（`paused-by-human`）**：用户亲自向被托管子会话发消息时，自动暂停该托管单的自动回调，避免主控「抢话」；而主控通过 MCP `session_send` 或 CLI `pier send --as-agent` 发送指令不会触发暂停。人工处理完后随时可在 `MatterDrawer` 点「恢复自动回调」或运行 `pier matter delegation <id> --status active` 恢复。
 
 ![会话顶部待介入拍板行动卡与右侧 PierSidePane 并排工作台实景](./images/matters-action-card-sidepane.png)
@@ -463,11 +463,12 @@ pier matter list
 pier matter list --parent root
 pier matter list --all
 
-# 2. 创建根事项与子事项（支持轮次上限、--no-auto-wake 与默认权限）
+# 2. 创建或更新根事项与子事项（支持轮次上限 0..100 默认 20、--no-auto-wake 与默认权限）
 pier matter create "Web Platform" \
-  --summary "核心平台研发统筹" --max-auto-rounds 3
+  --summary "核心平台研发统筹" --max-auto-rounds 20
 pier matter create "Release v1.0" \
   --parent "$ROOT_ID" --permission-mode auto
+pier matter update "$ROOT_ID" --max-auto-rounds 20
 
 # 3. 检索事项上下文、祖先继承记忆、会话花名册与托管进度
 pier matter show "$MATTER_ID" --only-active --query sidebar --descendants

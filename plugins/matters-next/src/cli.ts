@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { type Command, InvalidArgumentError, Option } from 'commander';
 import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
-import { memoryKeySchema } from './schemas.ts';
+import { matterLimits, memoryKeySchema } from './schemas.ts';
 import { matterApi, queryString } from './tools.ts';
 
 function json(value: string): unknown {
@@ -60,11 +60,26 @@ function target(opts: LaunchCliOptions) {
   };
 }
 
+function parseMaxAutoRounds(value: string) {
+  const trimmed = value.trim();
+  const rounds = /^-?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(rounds) || rounds < 0 || rounds > matterLimits.maxAutoRounds) {
+    throw new InvalidArgumentError(
+      `打回次数上限必须是 0 到 ${matterLimits.maxAutoRounds} 的整数。`,
+    );
+  }
+  return rounds;
+}
+
 function task(command: Command) {
   return command
     .requiredOption('--goal <text>', '任务目标')
     .option('--acceptance <text>', '验收标准')
-    .option('--max-auto-rounds <n>', '打回次数上限（默认 3）', integer);
+    .option(
+      '--max-auto-rounds <n>',
+      `打回次数上限（0-${matterLimits.maxAutoRounds}，默认 ${matterLimits.defaultMaxAutoRounds}）`,
+      parseMaxAutoRounds,
+    );
 }
 
 export function registerCli(ctx: PierPluginCliContext) {

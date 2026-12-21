@@ -180,7 +180,7 @@ export function MatterDrawer({
   const [editTitle, setEditTitle] = useState('');
   const [editSummary, setEditSummary] = useState('');
   const [editParentId, setEditParentId] = useState('');
-  const [editMaxRounds, setEditMaxRounds] = useState(3);
+  const [editMaxRounds, setEditMaxRounds] = useState<number>(matterLimits.defaultMaxAutoRounds);
   const [editAutoWake, setEditAutoWake] = useState(true);
   const [editPermissionMode, setEditPermissionMode] = useState<MatterDefaultPermissionMode | ''>(
     '',
@@ -751,9 +751,16 @@ export function MatterDrawer({
                               <input
                                 type="number"
                                 min={0}
-                                max={10}
+                                max={matterLimits.maxAutoRounds}
                                 value={editMaxRounds}
-                                onChange={(e) => setEditMaxRounds(Number(e.target.value))}
+                                onChange={(e) => {
+                                  const parsed = Number.parseInt(e.target.value, 10);
+                                  setEditMaxRounds(
+                                    Number.isNaN(parsed)
+                                      ? 0
+                                      : Math.min(matterLimits.maxAutoRounds, Math.max(0, parsed)),
+                                  );
+                                }}
                               />
                             </label>
                             <label className="matter-checkbox">

@@ -569,6 +569,10 @@ test(
     assert.equal(await drawer.getByTestId('matter-bootstrap-env').count(), 0);
     assert.equal(await drawer.getByTestId('matter-bootstrap-prompt').count(), 0);
     assert.equal(await drawer.getByTestId('matter-create-advanced').getAttribute('open'), null);
+    await drawer.getByTestId('matter-create-advanced').locator('summary').click();
+    assert.equal(await drawer.getByTestId('matter-create-max-rounds').inputValue(), '20');
+    assert.equal(await drawer.getByTestId('matter-create-max-rounds').getAttribute('max'), '100');
+    await drawer.getByTestId('matter-create-advanced').locator('summary').click();
     await drawer.getByTestId('matter-create-title').fill('冷启动测试事项');
     await drawer.getByTestId('matter-bootstrap-launch-toggle').check();
     await drawer.getByTestId('matter-bootstrap-env').waitFor();

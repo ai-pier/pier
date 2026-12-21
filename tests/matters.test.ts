@@ -1341,11 +1341,29 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     );
   assert.equal((await cli('show', cliMatter.id)).members[0].contextMode, 'collaborate');
 
-  // `pier matter update --permission-mode` persists the tier and `--clear-permission-mode` clears it.
+  // New matter defaults to matterLimits.defaultMaxAutoRounds (20), and `pier matter update` supports
+  // `--max-auto-rounds <0..100>` alongside `--permission-mode` / `--clear-permission-mode`.
+  assert.equal(
+    (await cli('show', cliMatter.id)).matter.policy.defaultMaxAutoRounds,
+    matterLimits.defaultMaxAutoRounds,
+  );
   const updatedCli = await cli('update', cliMatter.id, '--permission-mode', 'read-only');
   assert.equal(updatedCli.policy.defaultPermissionMode, 'read-only');
   const clearedCli = await cli('update', cliMatter.id, '--clear-permission-mode');
   assert.equal(clearedCli.policy.defaultPermissionMode, undefined);
+  const updatedRounds100 = await cli('update', cliMatter.id, '--max-auto-rounds', '100');
+  assert.equal(updatedRounds100.policy.defaultMaxAutoRounds, 100);
+  const updatedRounds20 = await cli('update', cliMatter.id, '--max-auto-rounds', '20');
+  assert.equal(updatedRounds20.policy.defaultMaxAutoRounds, 20);
+  for (const badRounds of ['101', '-1']) {
+    await assert.rejects(() =>
+      execFileAsync(
+        process.execPath,
+        [cliEntry, 'matter', 'update', cliMatter.id, `--max-auto-rounds=${badRounds}`],
+        { env },
+      ),
+    );
+  }
   await assert.rejects(
     () =>
       execFileAsync(
@@ -2211,9 +2229,11 @@ test(
     const client = new PierClient({ baseUrl: base, token: journal.token });
     const matters = new MattersClient(client);
 
-    // Migrated legacy matter loads cleanly with undefined defaultPermissionMode and can be updated & cleared
+    // Migrated legacy matter loads cleanly with undefined defaultPermissionMode, preserves its
+    // stored defaultMaxAutoRounds (3), and can be updated & cleared.
     const migrated = await matters.getMatter('legacy-matter');
     assert.equal(migrated.matter.policy.defaultPermissionMode, undefined);
+    assert.equal(migrated.matter.policy.defaultMaxAutoRounds, 3);
     const updatedPolicy = await matters.updateMatter('legacy-matter', {
       policy: { defaultPermissionMode: 'full-access' },
     });
@@ -2236,6 +2256,7 @@ test(
       policy: { defaultPermissionMode: 'full-access' },
     });
     assert.equal(matter.policy.defaultPermissionMode, 'full-access');
+    assert.equal(matter.policy.defaultMaxAutoRounds, matterLimits.defaultMaxAutoRounds);
 
     // 2. codex(full-access) -> claude(bypassPermissions)
     const d1 = await matters.dispatchMatterSession({

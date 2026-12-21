@@ -11,12 +11,16 @@ import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { MattersClient } from './client.ts';
 import {
-  delegationStatuses,
+  defaultMaxRoundsHint,
+  maxRoundsRange,
+  parseMaxAutoRounds,
+  registerDelegationCli,
+} from './cli-delegations.ts';
+import {
   matterDefaultPermissionModes,
   matterMemoryKeyPattern,
   matterSessionRoles,
   matterSessionWorkStates,
-  type DelegationStatus,
   type MatterDefaultPermissionMode,
   type MatterPolicyInput,
   type MatterSessionRole,
@@ -83,11 +87,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--memory <text>', '一步写入新事项初始共享记忆正文')
     .option('--memory-key <slug>', '初始共享记忆主题键（默认 context，配合 --memory）')
     .option('--memory-title <title>', '初始共享记忆标题（配合 --memory）')
-    .option('--max-auto-rounds <n>', '默认自动推进打回上限（0-10）', (value) => {
-      const rounds = Number(value);
-      if (!Number.isInteger(rounds)) throw new InvalidArgumentError('自动推进轮次必须为整数');
-      return rounds;
-    })
+    .option('--max-auto-rounds <n>', defaultMaxRoundsHint, parseMaxAutoRounds)
     .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
     .option('--request-id <uuid>', '幂等操作标识（配合 --prompt）')
     .action(
@@ -189,7 +189,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     .description('创建事项或子事项分组')
     .option('--parent <matterId>', '上级事项 ID（支持多级嵌套）')
     .option('--summary <text>', '事项背景与目标说明')
-    .option('--max-auto-rounds <n>', '默认自动推进打回上限（0-10）')
+    .option('--max-auto-rounds <n>', defaultMaxRoundsHint, parseMaxAutoRounds)
     .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
     .addOption(
       new Option(
@@ -203,7 +203,7 @@ export function registerCli(ctx: PierPluginCliContext) {
         opts: {
           parent?: string;
           summary?: string;
-          maxAutoRounds?: string;
+          maxAutoRounds?: number;
           autoWake?: boolean;
           permissionMode?: MatterDefaultPermissionMode;
         },
@@ -215,7 +215,7 @@ export function registerCli(ctx: PierPluginCliContext) {
             ...(opts.summary && { summary: opts.summary }),
             policy: {
               ...(opts.maxAutoRounds !== undefined && {
-                defaultMaxAutoRounds: Number(opts.maxAutoRounds),
+                defaultMaxAutoRounds: opts.maxAutoRounds,
               }),
               ...(opts.autoWake === false && { autoWakeSupervisors: false }),
               ...(opts.permissionMode && { defaultPermissionMode: opts.permissionMode }),
@@ -225,7 +225,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('update <matterId>')
-    .description('更新已有事项的默认权限策略等字段')
+    .description('更新已有事项的默认权限策略、自动推进轮次等字段')
     .addOption(
       new Option(
         '--permission-mode <mode>',
@@ -233,6 +233,7 @@ export function registerCli(ctx: PierPluginCliContext) {
       ).choices([...matterDefaultPermissionModes]),
     )
     .option('--clear-permission-mode', '清除事项默认权限档位，改为继承父事项或工作区默认')
+    .option('--max-auto-rounds <n>', defaultMaxRoundsHint, parseMaxAutoRounds)
     .option('--summary <text>', '更新事项背景与目标说明')
     .action(
       async (
@@ -240,6 +241,7 @@ export function registerCli(ctx: PierPluginCliContext) {
         opts: {
           permissionMode?: MatterDefaultPermissionMode;
           clearPermissionMode?: boolean;
+          maxAutoRounds?: number;
           summary?: string;
         },
       ) => {
@@ -251,8 +253,11 @@ export function registerCli(ctx: PierPluginCliContext) {
         const policy: MatterPolicyInput = {};
         if (opts.permissionMode) policy.defaultPermissionMode = opts.permissionMode;
         if (opts.clearPermissionMode) policy.defaultPermissionMode = null;
+        if (opts.maxAutoRounds !== undefined) policy.defaultMaxAutoRounds = opts.maxAutoRounds;
         if (opts.summary === undefined && Object.keys(policy).length === 0) {
-          throw new InvalidArgumentError('请至少指定一个更新项，例如 --permission-mode <mode>。');
+          throw new InvalidArgumentError(
+            '请至少指定一个更新项，例如 --permission-mode <mode> 或 --max-auto-rounds <n>。',
+          );
         }
         output(
           await client().updateMatter(matterId, {
@@ -338,11 +343,11 @@ export function registerCli(ctx: PierPluginCliContext) {
         ...pierMcpAccessModes,
       ]),
     )
-    .option('--max-auto-rounds <n>', '自动推进轮次上限', (value) => {
-      const rounds = Number(value);
-      if (!Number.isInteger(rounds)) throw new InvalidArgumentError('自动推进轮次必须为整数');
-      return rounds;
-    })
+    .option(
+      '--max-auto-rounds <n>',
+      `自动推进轮次上限（${maxRoundsRange}，默认继承事项配置）`,
+      parseMaxAutoRounds,
+    )
     .option('--request-id <uuid>', '幂等操作标识')
     .action(
       async (
@@ -451,142 +456,5 @@ export function registerCli(ctx: PierPluginCliContext) {
         return output(await client().getMatterMemory(matterId));
       },
     );
-  matterCommand
-    .command('delegate <matterId> <supervisorSessionId> <childSessionId>')
-    .description('建立递归托管关系（支持多主会话与多层主控托管主控）')
-    .requiredOption('--goal <text>', '子任务目标')
-    .option('--acceptance <text>', '验收标准')
-    .option('--max-auto-rounds <n>', '自动推进轮次上限')
-    .action(
-      async (
-        matterId: string,
-        supervisorSessionId: string,
-        childSessionId: string,
-        opts: { goal: string; acceptance?: string; maxAutoRounds?: string },
-      ) =>
-        output(
-          await client().createDelegation({
-            matterId,
-            supervisorSessionId,
-            childSessionId,
-            goal: opts.goal,
-            ...(opts.acceptance && { acceptanceCriteria: opts.acceptance }),
-            ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: Number(opts.maxAutoRounds) }),
-          }),
-        ),
-    );
-  matterCommand
-    .command('delegations [matterId]')
-    .description('列出事项托管单详情（可按事项 ID、状态、主控/子会话或仅未完结筛选）')
-    .option(
-      '--status <statuses>',
-      `按状态筛选（逗号分隔，可选值：${delegationStatuses.join(', ')}）`,
-    )
-    .option('--supervisor <sessionId>', '按主控会话 ID 筛选')
-    .option('--child <sessionId>', '按子会话 ID 筛选')
-    .option('--open', '仅列出未完结（非 completed / cancelled）的托管单')
-    .action(
-      async (
-        matterId: string | undefined,
-        opts: { status?: string; supervisor?: string; child?: string; open?: boolean },
-      ) => {
-        const statuses = opts.status
-          ? opts.status
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : undefined;
-        if (statuses?.some((s) => !delegationStatuses.includes(s as DelegationStatus))) {
-          throw new InvalidArgumentError(
-            `无效的托管状态，可选值：${delegationStatuses.join(', ')}`,
-          );
-        }
-        output(
-          await client().listDelegations({
-            ...(matterId && { matterId }),
-            ...(statuses?.length && { status: statuses as DelegationStatus[] }),
-            ...(opts.supervisor && { supervisorSessionId: opts.supervisor }),
-            ...(opts.child && { childSessionId: opts.child }),
-            ...(opts.open && { onlyOpen: true }),
-          }),
-        );
-      },
-    );
-  matterCommand
-    .command('delegation <delegationId> [nestedId]')
-    .description(
-      '查询/更新/收口指定托管单（支持 `pier matter delegation <id> --status completed|cancelled|active` 或 `delegation update <id> ...`）',
-    )
-    .addOption(
-      new Option(
-        '--status <status>',
-        '目标托管状态（验收通过用 completed，取消用 cancelled，恢复用 active）',
-      ).choices([...delegationStatuses]),
-    )
-    .option('--summary <text>', '更新结论或进展摘要')
-    .option('--supervisor <sessionId>', '转交主控会话 ID')
-    .option('--goal <text>', '更新任务目标')
-    .option('--acceptance <text>', '更新验收标准')
-    .option('--max-auto-rounds <n>', '更新自动推进轮次上限', (value) => {
-      const rounds = Number(value);
-      if (!Number.isInteger(rounds)) throw new InvalidArgumentError('自动推进轮次必须为整数');
-      return rounds;
-    })
-    .option('--reset-auto-rounds', '重置自动推进计数')
-    .option('--clear-escalation', '清除当前人工升级记录')
-    .action(
-      async (
-        first: string,
-        second: string | undefined,
-        opts: {
-          status?: DelegationStatus;
-          summary?: string;
-          supervisor?: string;
-          goal?: string;
-          acceptance?: string;
-          maxAutoRounds?: number;
-          resetAutoRounds?: boolean;
-          clearEscalation?: boolean;
-        },
-      ) => {
-        const isUpdateAlias = first === 'update' && Boolean(second);
-        const isDeleteAlias = first === 'delete' && Boolean(second);
-        const delegationId = isUpdateAlias || isDeleteAlias ? second! : first;
-        if (isDeleteAlias) {
-          output(await client().deleteDelegation(delegationId));
-          return;
-        }
-        const patch = {
-          ...(opts.status !== undefined && { status: opts.status }),
-          ...(opts.summary !== undefined && { lastSummary: opts.summary }),
-          ...(opts.supervisor !== undefined && { supervisorSessionId: opts.supervisor }),
-          ...(opts.goal !== undefined && { goal: opts.goal }),
-          ...(opts.acceptance !== undefined && { acceptanceCriteria: opts.acceptance }),
-          ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: opts.maxAutoRounds }),
-          ...(opts.resetAutoRounds && { resetAutoRounds: true }),
-          ...(opts.clearEscalation && { escalation: null }),
-        };
-        if (Object.keys(patch).length === 0) {
-          throw new InvalidArgumentError(
-            '请至少指定一个更新项，例如 `--status completed`、`--status cancelled`、`--status active` 或 `--summary "..."`。',
-          );
-        }
-        output(await client().updateDelegation(delegationId, patch));
-      },
-    );
-  matterCommand
-    .command('escalate <delegationId>')
-    .description('将托管任务升级至工作台「待介入」')
-    .requiredOption('--reason <text>', '升级原因')
-    .option('--option <text...>', '可选建议方案（可重复传多次）')
-    .action(async (delegationId: string, opts: { reason: string; option?: string[] }) =>
-      output(
-        await client().escalateDelegation(delegationId, {
-          reason: opts.reason,
-          ...(opts.option?.length && { options: opts.option }),
-          raisedBy: 'cli',
-          toHuman: true,
-        }),
-      ),
-    );
+  registerDelegationCli(matterCommand, client, output);
 }

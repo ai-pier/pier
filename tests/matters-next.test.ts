@@ -35,7 +35,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createPierHub } from '../packages/hub/src/index.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { createMattersNextPlugin, matterLimits } from '../plugins/matters-next/src/index.ts';
 
 // Real plugin registration, Fastify routing and SQLite. Only the native source is controlled here.
 async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
@@ -506,12 +506,37 @@ test('graded review rejects invalid decisions, records suggestions and never acc
   );
 });
 
+test('default maxAutoRounds is 20 and accepts 0..100 while rejecting -1 and 101', async (t) => {
+  assert.equal(matterLimits.defaultMaxAutoRounds, 20);
+  assert.equal(matterLimits.maxAutoRounds, 100);
+  const f = await fixture(t);
+  const { delegation: defaulted } = await f.dispatch();
+  assert.equal(defaulted.maxAutoRounds, 20);
+  for (const valid of [0, 20, 100]) {
+    const { delegation } = await f.dispatch({ maxAutoRounds: valid });
+    assert.equal(delegation.maxAutoRounds, valid);
+  }
+  for (const invalid of [-1, 101]) {
+    await f.api(
+      'POST',
+      '/dispatch',
+      {
+        matterId: f.matterId,
+        supervisorSessionId: f.supervisorSessionId,
+        goal: 'Invalid rounds',
+        maxAutoRounds: invalid,
+      },
+      400,
+    );
+  }
+});
+
 test('three requested revisions can pass, a fourth or explicit escalation keeps unresolved findings without another send', async (t) => {
   const f = await fixture(t);
   for (const decision of ['accept', 'revise', 'escalate']) {
     const {
       delegation: { id, childSessionId },
-    } = await f.dispatch();
+    } = await f.dispatch({ maxAutoRounds: 3 });
     const path = '/delegations/' + id;
     await f.finish(childSessionId);
     if (decision !== 'escalate')

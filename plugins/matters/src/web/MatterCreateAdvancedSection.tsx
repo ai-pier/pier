@@ -1,4 +1,4 @@
-import type { Matter, MatterDefaultPermissionMode } from '../model.ts';
+import { matterLimits, type Matter, type MatterDefaultPermissionMode } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import { formatAdvancedSummary, matterTitlePath } from './matter-create-helpers.ts';
 
@@ -98,21 +98,25 @@ export function MatterCreateAdvancedSection({
             <input
               type="number"
               min={0}
-              max={10}
+              max={matterLimits.maxAutoRounds}
               aria-label={isEn ? 'Auto-review limit' : '自动推进上限'}
               data-testid="matter-create-max-rounds"
               value={maxRounds}
               onChange={(e) => {
                 const parsed = Number.parseInt(e.target.value, 10);
-                onMaxRoundsChange(Number.isNaN(parsed) ? 0 : Math.min(10, Math.max(0, parsed)));
+                onMaxRoundsChange(
+                  Number.isNaN(parsed)
+                    ? 0
+                    : Math.min(matterLimits.maxAutoRounds, Math.max(0, parsed)),
+                );
               }}
             />
             <button
               type="button"
               className="matter-stepper-btn"
               aria-label={isEn ? 'Increase auto-review rounds' : '增加自动推进轮次'}
-              disabled={maxRounds >= 10}
-              onClick={() => onMaxRoundsChange(Math.min(10, maxRounds + 1))}
+              disabled={maxRounds >= matterLimits.maxAutoRounds}
+              onClick={() => onMaxRoundsChange(Math.min(matterLimits.maxAutoRounds, maxRounds + 1))}
             >
               +
             </button>
