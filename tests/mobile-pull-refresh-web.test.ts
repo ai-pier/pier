@@ -239,10 +239,19 @@ for (const theme of ['light', 'dark'] as const) {
         }
       });
 
+      const sseOpened = page
+        .waitForResponse(
+          (res) => new URL(res.url()).pathname === '/api/events' && res.status() === 200,
+          { timeout: 5000 },
+        )
+        .catch(() => null);
       await page.goto(fx.home);
       await waitForMobileLayer(page, 'list');
       await page.locator(`html[data-theme="${theme}"]`).waitFor();
       await page.getByTestId('session-row').first().waitFor();
+      // Wait for initial SSE ready resync to settle before snapshotting /api/sessions count.
+      await sseOpened;
+      await page.waitForTimeout(200);
       await assertZeroHorizontalOverflow(page, `${theme}:initial`);
 
       const scrollBox = await page.locator('.side-scroll').boundingBox();

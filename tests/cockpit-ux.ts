@@ -75,11 +75,35 @@ async function checkControlHeights(page: Page, layout: HeaderLayout) {
       ? []
       : [page.getByTestId('plugin-sidepane-tools-trigger')]),
   ];
-  const boxes = [];
   for (const control of controls) {
     await control.waitFor();
-    boxes.push(
-      await control.evaluate((el) => {
+  }
+  await page.evaluate(async () => {
+    const slots = Array.from(
+      document.querySelectorAll('[data-pier-slot="session.header.actions"]'),
+    );
+    const animated = [
+      ...slots,
+      ...slots.flatMap((slotEl) => Array.from(slotEl.querySelectorAll('*'))),
+      ...Array.from(document.querySelectorAll('[data-testid="session-menu"]')),
+    ];
+    await Promise.all(
+      animated.flatMap((node) => node.getAnimations().map((animation) => animation.finished)),
+    );
+  });
+  const boxes = await page.evaluate(
+    ({ includeTools }) => {
+      const targets = [
+        document.querySelector('[data-pier-slot="session.header.actions"] .matter-entry-trigger'),
+        document.querySelector('[data-pier-slot="session.header.actions"] .pier-usage-badge'),
+        ...(includeTools
+          ? [document.querySelector('[data-testid="plugin-sidepane-tools-trigger"]')]
+          : []),
+      ];
+      return targets.map((el) => {
+        if (!(el instanceof HTMLElement)) {
+          throw new Error('Missing header control element during atomic geometry check');
+        }
         const rect = el.getBoundingClientRect();
         return {
           name: el.className,
@@ -89,9 +113,10 @@ async function checkControlHeights(page: Page, layout: HeaderLayout) {
           clipped: el.scrollWidth > el.clientWidth + 1,
           wrap: getComputedStyle(el).whiteSpace,
         };
-      }),
-    );
-  }
+      });
+    },
+    { includeTools: !(layout === 'standalone' || vertical) },
+  );
   const detail = JSON.stringify(boxes);
   const heights = boxes.map((box) => box.height);
   const centers = boxes.map((box) => box.top + box.height / 2);

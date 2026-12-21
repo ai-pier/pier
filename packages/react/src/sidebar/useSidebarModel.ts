@@ -67,7 +67,8 @@ export function useSidebarModel(
   const [agent, setAgent] = useState<Agent>('');
   const [device, setDevice] = useState('all');
   const [search, setSearch] = useState('');
-  const deferredSearch = useDeferredValue(search);
+  const deferredSearchRaw = useDeferredValue(search);
+  const deferredSearch = search.trim() ? deferredSearchRaw : '';
   const [triage, setTriage] = useState<TriageFilter>('all');
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
   const [shown, setShown] = useState(100);
@@ -99,7 +100,7 @@ export function useSidebarModel(
 
   const activeAgent = sourceNames.has(agent) ? agent : '';
   const hasActiveFilter =
-    !!deferredSearch.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
+    !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
 
   const version = host?.getSnapshot().version;
   const partition = useMemo(

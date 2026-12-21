@@ -256,7 +256,7 @@ test(
     await input.pressSequentially('const y = 2;');
     assert.ok((await editorValue(input)).includes('const y = 2;'));
 
-    // Regression guard: sessionStorage QuotaExceededError shows error and reverts CM6 to persisted draft
+    // Regression guard: storage QuotaExceededError gracefully falls back to memory without losing user typing
     await input.fill('短草稿A');
     await page.evaluate(() => {
       const orig = Storage.prototype.setItem;
@@ -268,13 +268,14 @@ test(
         return orig.call(this, key, val);
       };
     });
-    await input.fill('超大文本'.repeat(40));
-    await page.locator('.composer [role="alert"]').waitFor();
+    const largeDraft = '超大文本'.repeat(40);
+    await input.fill(largeDraft);
     assert.equal(
       await editorValue(input),
-      '短草稿A',
-      'failed draft persistence reverts editor to the persisted draft',
+      largeDraft,
+      'QuotaExceededError gracefully preserves large draft in memory instead of wiping user input',
     );
+    assert.equal(await page.locator('.composer [role="alert"]').count(), 0);
     await page.evaluate(() => {
       const orig = Reflect.get(window, '__origSetItem') as typeof Storage.prototype.setItem;
       if (orig) Storage.prototype.setItem = orig;
