@@ -352,6 +352,17 @@ export function useEmbedSession({
           session: sessionId,
           onCatalog: enableMentions ? () => void loadWorkspaceSessions() : undefined,
           onError: handleStreamError,
+          onTokenExpired: onTokenExpiredRef.current
+            ? async () => {
+                const nextToken = await onTokenExpiredRef.current?.();
+                if (typeof nextToken === 'string' && nextToken.trim()) {
+                  refreshedFromToken.current = activeToken;
+                  setOverrideToken(nextToken.trim());
+                  return nextToken.trim();
+                }
+                return undefined;
+              }
+            : undefined,
         });
     return () => {
       if (detailTimer) clearTimeout(detailTimer);

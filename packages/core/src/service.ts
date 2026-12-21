@@ -50,6 +50,7 @@ import {
 import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
 import { ServiceOwnership } from './session-ownership-service.ts';
+import { ObserveScopeCache, type ObservedScope } from './observe-scope-cache.ts';
 import { localSessionCatalog } from './session-catalog.ts';
 import type { SessionOwnershipStore } from './session-ownership.ts';
 
@@ -123,6 +124,7 @@ export class PierService {
   private readonly labels = new Map<Agent, string>();
   private readonly visible: Scope;
   private readonly ownership: ServiceOwnership;
+  private readonly observeScopes = new ObserveScopeCache();
   private ownershipInitialization?: Promise<void>;
   readonly ownershipEnabled: boolean;
   // Facts that failed before any adapter binding existed (e.g. a broken
@@ -325,6 +327,13 @@ export class PierService {
       this.catalogSourceTimeoutMs,
     );
     if (this.startupIssues.length) list.issues.push(...this.startupIssues);
+    const generation = this.ownership.generation;
+    for (const session of list.sessions) {
+      this.observeScopes.remember(
+        { id: session.id, cwd: session.cwd, agent: session.agent },
+        generation,
+      );
+    }
     this.catalogIssueCache = list.issues;
     this.catalogScanCompleted = true;
     return list;
@@ -340,7 +349,23 @@ export class PierService {
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(session)) return notFound();
     await this.ownership.authorize(id, adapter, session, write);
+    this.observeScopes.remember(
+      { id, cwd: session.cwd, agent: adapter.agent },
+      this.ownership.generation,
+    );
     return { ...target, session };
+  }
+
+  /** Resolve `{ id, cwd, agent }` for high-frequency read-only streaming updates without per-delta lookup storms. */
+  resolveObservedScope(id: string): Promise<ObservedScope> {
+    return this.observeScopes.resolve(
+      id,
+      () => this.ownership.generation,
+      async () => {
+        const { session, adapter } = await this.authorize(id);
+        return { id, cwd: session.cwd, agent: adapter.agent };
+      },
+    );
   }
 
   visibleRecord(id: string, cwd: string) {
@@ -366,11 +391,18 @@ export class PierService {
               onChange(id, change);
               return;
             }
-            void this.authorize(id)
-              .then(() => {
-                if (this.ownership.visible(id)) onChange(id, change);
-              })
-              .catch((error: unknown) => onError(adapter.agent, error));
+            this.observeScopes.dispatchChange({
+              id,
+              change,
+              generation: () => this.ownership.generation,
+              isVisible: (scope) => this.visibleRecord(scope.id, scope.cwd),
+              authorize: async () => {
+                const { session } = await this.authorize(id);
+                return { id, cwd: session.cwd, agent: adapter.agent };
+              },
+              onVisible: onChange,
+              onError: (error) => onError(adapter.agent, error),
+            });
           });
         } catch (error) {
           onError(adapter.agent, error);

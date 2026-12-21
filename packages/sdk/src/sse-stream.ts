@@ -1,0 +1,111 @@
+import { EventSource } from 'eventsource';
+import type { DeviceMaintenance, PierEvent } from '@ai-pier/core';
+import type { PierSubscriptionOptions } from './workspace-client.ts';
+
+const RAW_NON_200_PATTERN = /^Non-200 status code \((\d+)\)/i;
+
+/**
+ * Normalize EventSource transport errors so raw English library diagnostics
+ * like `Non-200 status code (401)` are never surfaced directly to users.
+ */
+export function normalizeStreamErrorMessage(
+  message: string | undefined,
+  status: number | undefined,
+): string {
+  const raw = typeof message === 'string' ? message.trim() : '';
+  const match = RAW_NON_200_PATTERN.exec(raw);
+  const code = status ?? (match ? Number(match[1]) : undefined);
+  if (code === 401 || code === 403) {
+    return `授权已失效，请刷新或重新登录（HTTP ${code}）`;
+  }
+  if (code === 502 || code === 503 || code === 504) {
+    return `事件服务暂时不可用（HTTP ${code}）`;
+  }
+  if (match && code) {
+    return `事件连接异常（HTTP ${code}）`;
+  }
+  return raw || '事件连接中断';
+}
+
+export function openPierEventStream(params: {
+  base: string;
+  token: string;
+  transport: typeof fetch;
+  onEvent: (event: PierEvent) => void;
+  options: PierSubscriptionOptions;
+}): () => void {
+  const { base, transport, onEvent, options } = params;
+  const url = new URL(base + '/api/events', globalThis.location?.href);
+  if (options.after !== undefined) url.searchParams.set('after', String(options.after));
+  if (options.session) url.searchParams.set('session', options.session);
+
+  let activeToken = params.token;
+  let refreshInFlight: Promise<string | undefined> | undefined;
+
+  async function refreshTokenOnce(): Promise<string | undefined> {
+    if (!options.onTokenExpired) return undefined;
+    if (!refreshInFlight) {
+      refreshInFlight = Promise.resolve(options.onTokenExpired())
+        .then((next) => (typeof next === 'string' && next.trim() ? next.trim() : undefined))
+        .catch(() => undefined)
+        .finally(() => {
+          refreshInFlight = undefined;
+        });
+    }
+    return refreshInFlight;
+  }
+
+  const stream = new EventSource(url, {
+    fetch: async (input, init) => {
+      const send = (token: string) => {
+        const headers = new Headers(init?.headers);
+        if (token) headers.set('Authorization', 'Bearer ' + token);
+        return transport(input, { ...init, headers, redirect: 'error' });
+      };
+      let response = await send(activeToken);
+      if (response.status === 401 && options.onTokenExpired) {
+        await response.body?.cancel();
+        const refreshed = await refreshTokenOnce();
+        if (refreshed && refreshed !== activeToken) {
+          activeToken = refreshed;
+          response = await send(activeToken);
+        } else {
+          return new Response(null, { status: 401, statusText: 'Unauthorized' });
+        }
+      }
+      // A temporary gateway outage interrupts this read-only subscription. Use EventSource's
+      // own reconnect timer and Last-Event-ID; other HTTP errors retain its terminal semantics.
+      if (response.status === 502 || response.status === 503 || response.status === 504) {
+        await response.body?.cancel();
+        throw new Error(`事件服务暂时不可用（HTTP ${response.status}）`);
+      }
+      return response;
+    },
+  });
+
+  stream.addEventListener('pier', (e) => onEvent(JSON.parse(e.data) as PierEvent));
+  stream.addEventListener('plugin', (e) =>
+    options.onPluginEvent?.(JSON.parse(e.data) as PierEvent),
+  );
+  stream.addEventListener('maintenance', (e) => {
+    const { notice } = JSON.parse(e.data) as { notice: DeviceMaintenance | null };
+    options.onMaintenance?.(notice ?? undefined);
+  });
+  stream.addEventListener('catalog', (e) => {
+    const { revision } = JSON.parse(e.data) as { revision: number };
+    if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);
+  });
+  stream.addEventListener('heartbeat', () => options.onHeartbeat?.());
+  for (const type of ['ready', 'reset']) {
+    stream.addEventListener(type, (e) =>
+      options.onReady?.(Number(e.lastEventId), type === 'reset'),
+    );
+  }
+  stream.onerror = (e) =>
+    options.onError?.(
+      normalizeStreamErrorMessage(e.message, e.code),
+      stream.readyState === EventSource.CLOSED,
+      e.code,
+    );
+  return () => stream.close();
+}

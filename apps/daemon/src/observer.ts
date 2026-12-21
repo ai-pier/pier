@@ -11,7 +11,6 @@ const catalogReconciliationInterval = 120_000;
 export class NativeObserver {
   private readonly hints = new Set<string>();
   private readonly liveHints = new Map<string, 'session' | 'messages'>();
-  private readonly scopeReads = new Map<string, Promise<Pick<Session, 'id' | 'cwd' | 'agent'>>>();
   private hintTimer?: NodeJS.Timeout;
   private timer?: NodeJS.Timeout;
   private scheduledFor = 0;
@@ -100,18 +99,7 @@ export class NativeObserver {
   }
   private async recordText(id: string, sample: NativeLiveText) {
     try {
-      let source: Pick<Session, 'id' | 'cwd' | 'agent'> | undefined;
-      {
-        let read = this.scopeReads.get(id);
-        if (!read) {
-          read = this.service
-            .authorize(id)
-            .then(({ session, adapter }) => ({ id, cwd: session.cwd, agent: adapter.agent }))
-            .finally(() => this.scopeReads.delete(id));
-          this.scopeReads.set(id, read);
-        }
-        source = await read;
-      }
+      const source = await this.service.resolveObservedScope(id);
       if (!this.closed && this.service.visibleRecord(id, source.cwd))
         await this.store.nativeText(source, sample);
     } catch (error) {

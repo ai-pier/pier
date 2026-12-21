@@ -30,6 +30,8 @@ export interface SharedEventStreamOptions {
   closeGraceMs?: number;
   /** Predicate deciding whether a failed stream should auto-reconnect (default: skip 401/403). */
   shouldReconnect?: (status?: number, closed?: boolean) => boolean;
+  /** Optional async hook returning a refreshed Bearer token on SSE handshake HTTP 401. */
+  onTokenExpired?: PierSubscriptionOptions['onTokenExpired'];
   /** Random source in [0, 1) for deterministic jitter in tests (default: Math.random). */
   random?: () => number;
   /** Timer factory override for deterministic tests. */
@@ -120,6 +122,7 @@ export class SharedEventStream {
   private readonly jitterRatio: number;
   private readonly closeGraceMs: number;
   private readonly shouldReconnect: (status?: number, closed?: boolean) => boolean;
+  private readonly onTokenExpired?: PierSubscriptionOptions['onTokenExpired'];
   private readonly random: () => number;
   private readonly scheduleTimeout: SharedStreamSetTimeout;
   private readonly cancelTimeout: SharedStreamClearTimeout;
@@ -156,6 +159,7 @@ export class SharedEventStream {
     this.jitterRatio = clamp(options.jitterRatio ?? DEFAULT_JITTER_RATIO, 0, 1);
     this.closeGraceMs = Math.max(0, options.closeGraceMs ?? 0);
     this.shouldReconnect = options.shouldReconnect ?? defaultShouldReconnect;
+    this.onTokenExpired = options.onTokenExpired;
     this.random = options.random ?? Math.random;
     this.scheduleTimeout =
       options.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms));
@@ -414,6 +418,7 @@ export class SharedEventStream {
         },
         {
           ...(this._lastCursor !== undefined && { after: this._lastCursor }),
+          ...(this.onTokenExpired && { onTokenExpired: this.onTokenExpired }),
           onReady: (cursor, reset) => {
             if (gen !== this.generation || this.disposed) return;
             this.lastFrameAt = this.now();

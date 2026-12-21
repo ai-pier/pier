@@ -1,5 +1,5 @@
 import type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
-import { EventSource } from 'eventsource';
+import { openPierEventStream } from './sse-stream.ts';
 import type {
   CollaborationFilter,
   Conversation,
@@ -117,6 +117,17 @@ export interface PierSubscriptionOptions {
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
+  /**
+   * Optional async hook invoked once on an SSE handshake HTTP 401 before the
+   * stream surfaces a terminal auth error. Returning a fresh token retries the
+   * handshake transparently with the new Bearer credential.
+   */
+  onTokenExpired?: () =>
+    | Promise<string | null | undefined | void>
+    | string
+    | null
+    | undefined
+    | void;
   /** A daemon liveness frame, independent of conversation events and replay cursors. */
   onHeartbeat?: () => void;
 }
@@ -217,50 +228,13 @@ export class WorkspaceClient extends PierTransport {
     });
   }
   subscribe(onEvent: (event: PierEvent) => void, options: PierSubscriptionOptions = {}) {
-    const url = new URL(this.base + '/api/events', globalThis.location?.href);
-    if (options.after !== undefined) url.searchParams.set('after', String(options.after));
-    if (options.session) url.searchParams.set('session', options.session);
-    const stream = new EventSource(url, {
-      fetch: async (input, init) => {
-        const headers = new Headers(init?.headers);
-        if (this.token) headers.set('Authorization', 'Bearer ' + this.token);
-        const response = await this.transport(input, { ...init, headers, redirect: 'error' });
-        // A temporary gateway outage interrupts this read-only subscription. Use EventSource's
-        // own reconnect timer and Last-Event-ID; other HTTP errors retain its terminal semantics.
-        if (response.status === 502 || response.status === 503 || response.status === 504) {
-          await response.body?.cancel();
-          throw new Error(`事件服务暂时不可用（HTTP ${response.status}）`);
-        }
-        return response;
-      },
+    return openPierEventStream({
+      base: this.base,
+      token: this.token,
+      transport: this.transport,
+      onEvent,
+      options,
     });
-    stream.addEventListener('pier', (e) => onEvent(JSON.parse(e.data) as PierEvent));
-    stream.addEventListener('plugin', (e) =>
-      options.onPluginEvent?.(JSON.parse(e.data) as PierEvent),
-    );
-    stream.addEventListener('maintenance', (e) => {
-      const { notice } = JSON.parse(e.data) as {
-        notice: import('@ai-pier/core').DeviceMaintenance | null;
-      };
-      options.onMaintenance?.(notice ?? undefined);
-    });
-    stream.addEventListener('catalog', (e) => {
-      const { revision } = JSON.parse(e.data) as { revision: number };
-      if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);
-    });
-    stream.addEventListener('heartbeat', () => options.onHeartbeat?.());
-    for (const type of ['ready', 'reset']) {
-      stream.addEventListener(type, (e) =>
-        options.onReady?.(Number(e.lastEventId), type === 'reset'),
-      );
-    }
-    stream.onerror = (e) =>
-      options.onError?.(
-        e.message ?? '事件连接中断',
-        stream.readyState === EventSource.CLOSED,
-        e.code,
-      );
-    return () => stream.close();
   }
   async list({
     signal,
