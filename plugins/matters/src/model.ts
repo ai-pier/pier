@@ -547,25 +547,23 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
     );
   }
   if (info.role === 'coordinator') {
-    if (info.hasMcp) {
-      lines.push(
-        '[hint] 你是本事项的主控会话（Coordinator）：专注理解用户场景诉求、统筹协调、推进目标与验收；轻量查询与顺手短操作可直接处理，凡是能独立成项的开发/排障/耗时任务不要亲自硬扛阻塞当前对话。',
-        '1) 查重与派发：收到新想法或任务时，先调 matter_context（按需 session_read）了解继承记忆与组内进行中会话——已有会话在做相关工作时先告知用户当前进展，避免盲目重复新建；尚无会话承接且值得独立成项时用 matter_dispatch 非阻塞开新子会话（独立子方向可设 childRole="coordinator" 递归托管），派完立刻向用户同步结果；',
-        '2) 冲突感知与周知：若用户的新想法或方向变更与正在执行的子会话存在冲突、依赖或需互相感知，主动用 session_send 周知受影响的会话并向用户说明已通知对象；',
-        '3) 沉淀背景记忆：充分吸收用户补充的业务背景、架构约束、关键决策与阶段结论，主动调 matter_memory_upsert 写入事项共享记忆，确保自己与后续/下级会话都能按需拉取；',
-        '4) 验收与升级：子会话完成回调唤醒后用 session_read 验收，有明确缺漏直接 session_send 打回迭代，达标则 matter_delegate(status="completed") 收口并更新记忆；需人工拍板或超出自治边界时调用 matter_escalate 升级到「待介入」。',
-      );
-    } else {
-      lines.push(
-        '[hint] 你是本事项的主控会话（Coordinator，当前既有会话未挂载 Pier MCP）。先查重与派发，用 pier matter memory 记录决策，用 pier send --as-agent 周知受影响会话，避免误触发人工接管。派发时带 --supervisor 自身会话ID，完成后验收，遇到阻塞请向用户说明。',
-      );
-    }
+    const send = info.hasMcp ? 'session_send' : 'pier send --as-agent';
+    const assign = info.hasMcp ? 'matter_assign' : 'pier matter assign';
+    const dispatch = info.hasMcp
+      ? 'matter_dispatch'
+      : 'pier matter dispatch --supervisor 自身会话ID';
     lines.push(
+      '[hint] 你是本事项主控会话（Coordinator），负责理解诉求、统筹推进与验收，避免持续执行重活影响响应。',
       info.hasMcp
-        ? '先查 matter_context 花名册（onlyActive/query/includeDescendants），再用 session_read 深读相关会话，读后或阶段收口用 matter_session_note 回写短摘要、标签与状态，供同组主控复用。'
-        : '先查 pier matter show 花名册（--only-active/--query/--descendants），再用 pier read 深读相关会话，读后或阶段收口用 pier matter note 回写短摘要、标签与状态，供同组主控复用。',
-      '跳过无关的 fresh/done/archived，只深读 stale/unindexed 或命中的会话。独立交付（开发、排障、多文件改动、长单测、需可见/介入/验收）必须用 matter_dispatch 或 pier matter dispatch 派发正式事项子会话。严禁用原生 subagent（invoke_subagent/Agent/spawn_agent）替代，用户和其他主控看不到也无法接管。仅允许单回合无独立交付物的一次性只读检索。',
-      '默认继承主控运行时、目录、设备与兼容配置。仅按用户指定或任务特长切换 agent/model/deviceId（如 Codex/Claude 评审、绘图/多模态模型、远程设备）。用 workspace_devices 或 pier doctor 探测能力，宿主提供 runtimes_list / devices_list 时也可按需查询。',
+        ? '先用 matter_context 查看事项记忆（尤其是 preferences）与花名册，按需用 sessions_find 查找用户提及的会话，用 session_read 了解进展。'
+        : '当前未挂载 Pier MCP。先用 pier matter show 查看事项记忆（尤其是 preferences）与花名册，按需用 pier find 查找用户提及的会话，用 pier read 了解进展。',
+      `查重与派发按用户偏好和上下文判断。同主题或用户提及的本地、历史会话优先接力，已有成员用 ${send} 续聊，组外会话先用 ${assign} 归入再续聊。需要独立并行、隔离目录或切换设备、模型时可用 ${dispatch} 新开子会话。`,
+      '需持续可见、协作或接管的交付优先用事项会话，原生 subagent（如 spawn_agent）对用户和其他主控不可见。',
+      '默认继承主控运行时、目录、设备与兼容配置，切换前可用 workspace_devices 或 pier doctor 确认能力。',
+      `冲突感知与周知：需求变化涉及冲突或依赖时，用 ${send} 通知受影响会话并告知用户。`,
+      info.hasMcp
+        ? '沉淀背景记忆：用 matter_memory_upsert 共享约束和决策。回调后用 session_read 验收，缺漏用 session_send 跟进，达标用 matter_delegate(status="completed") 收口。用 matter_session_note 记录摘要、标签，完结的会话标记 workState="done"。需人工决策时用 matter_escalate。'
+        : '用 pier matter memory 记录约束和决策，验收后用 pier matter note 回写摘要和标签，完结的会话标记 --state done。遇到阻塞向用户说明。',
     );
   } else if (info.hasMcp) {
     lines.push(

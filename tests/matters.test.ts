@@ -1149,6 +1149,7 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
 test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-matters-mcp-cli-'));
   const mock = createReactiveMockAdapter(dir);
+  const existing = mock.addSession('Existing thread', { activity: 'idle' });
   const leadRec = mock.addSession('CLI Lead Session', { activity: 'idle' });
   const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
   const journal = new SendJournal(dir);
@@ -1174,7 +1175,9 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     await rm(dir, { recursive: true, force: true });
   });
   await mcp.connect(transport);
-  assert.equal((await mcp.listTools()).tools.length, 26);
+  const tools = (await mcp.listTools()).tools;
+  assert.equal(tools.length, 27);
+  assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
@@ -1210,6 +1213,13 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     title: 'Rules',
     content: 'Always verify builds.',
   });
+
+  const sessionId = listed.find((session) => session.nativeId === existing.nativeId)!.id;
+  const assigned = await call('matter_assign', { matterId: rootId, sessionId });
+  assert.equal(assigned.isError, undefined);
+  assert.equal(assigned.structuredContent?.sessionId, sessionId);
+  assert.equal(assigned.structuredContent?.role, 'member');
+  assert.equal(mock.creations.size, 0);
 
   const selection = {
     provider: 'gateway',

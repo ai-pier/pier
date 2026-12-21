@@ -178,6 +178,7 @@ const inputs = {
     matterId: z.string().min(1).max(128).describe('事项 ID。'),
     key: z.string().regex(matterMemoryKeyPattern).describe('要删除的记忆主题键。'),
   }),
+  matter_assign: z.strictObject({ matterId: z.string().min(1).max(128), sessionId }),
   matter_dispatch: z.strictObject({
     matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
     supervisorSessionId: z
@@ -278,7 +279,7 @@ const metadata = {
   matter_context: {
     title: '按需拉取事项上下文、继承记忆与托管进度',
     description:
-      '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、会话花名册与托管任务。先用 onlyActive、query、includeDescendants 筛选，再深读相关或有新进展的会话。',
+      '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、会话花名册与托管任务。按需用 query、includeDescendants 筛选。查历史会话时不要限定 onlyActive。',
 
     annotations: readOnly,
   },
@@ -341,10 +342,21 @@ const metadata = {
       openWorldHint: false,
     },
   },
+  matter_assign: {
+    title: '归入已有会话',
+    description:
+      '将用户指定的外部会话归入事项，若已绑定其他事项会改变归属。续聊另用 session_send。',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
   matter_dispatch: {
     title: '非阻塞派发事项子会话（支持多层递归托管）',
     description:
-      '独立交付必须派发正式事项子会话，禁止用原生 subagent 替代。默认继承主控运行时、设备、工作目录及兼容配置，仅按用户要求或任务特长切换。childRole 可设 coordinator。完成后回调主控验收。',
+      '按用户偏好和上下文选择。同线可用 session_send 接力（组外先 matter_assign），独立并行或隔离时可新开。默认继承主控配置，childRole 可设 coordinator，完成后回调验收。',
 
     annotations: {
       readOnlyHint: false,
@@ -470,6 +482,13 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
           encodeURIComponent(call.args.matterId) +
           '/memory/' +
           encodeURIComponent(call.args.key),
+      };
+      break;
+    case 'matter_assign':
+      request = {
+        method: 'POST',
+        url: '/api/matters/' + encodeURIComponent(call.args.matterId) + '/sessions',
+        payload: { sessionId: call.args.sessionId },
       };
       break;
     case 'matter_dispatch':
