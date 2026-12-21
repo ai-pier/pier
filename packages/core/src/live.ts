@@ -14,7 +14,7 @@ export function canonicalMessage(messages: readonly Message[], preview: LiveMess
   );
 }
 
-function anchorIndex(
+function previewPosition(
   messages: readonly Message[],
   preview: LiveMessage,
   turns?: readonly TurnSummary[],
@@ -25,50 +25,61 @@ function anchorIndex(
   if (links) {
     for (const { itemId, inputId } of links) {
       if (itemId !== preview.sourceMessageId) continue;
-      if (input !== undefined && input !== inputId) return -1;
+      if (input !== undefined && input !== inputId) return;
       input = inputId;
     }
-    if (!input) return -1;
+    if (!input) return;
   }
+  let start = -1;
+  let end = -1;
+  let turnId: Message['turnId'] = preview.turnId;
   if (input === undefined) {
     // Turn-scoped producers can identify a single exchange. A legacy turn
     // with several distinct prompts cannot identify which one was answered.
     let user: string | undefined;
-    let end = -1;
     for (const [index, message] of messages.entries()) {
       if (message.turnId !== preview.turnId) continue;
-      end = index;
+      if (start < 0) start = index;
+      end = index + 1;
       if (message.role !== 'user') continue;
       const id = message.sourceMessageId ?? message.id;
-      if (user !== undefined && user !== id) return -1;
+      if (user !== undefined && user !== id) return;
       user = id;
+      start = index + 1;
     }
-    return end;
-  }
-  let index = messages.findIndex(
-    (message) =>
-      message.role === 'user' &&
-      message.sourceMessageId === input &&
-      (submission || message.turnId === preview.turnId),
-  );
-  if (index < 0) return index;
-  if (
-    submission &&
-    messages.some(
-      (message) =>
-        message.role === 'user' &&
-        message.sourceMessageId === input &&
-        message.turnId !== messages[index].turnId,
+  } else {
+    const sameInput = (message: Message) =>
+      message.role === 'user' && message.sourceMessageId === input;
+    const index = messages.findIndex(
+      (message) => sameInput(message) && (submission || message.turnId === preview.turnId),
+    );
+    if (index < 0) return;
+    turnId = messages[index].turnId;
+    if (submission && messages.some((message) => sameInput(message) && message.turnId !== turnId))
+      return;
+    start = index + 1;
+    while (
+      start < messages.length &&
+      messages[start].turnId === turnId &&
+      sameInput(messages[start])
     )
-  )
-    return -1;
-  const turnId = messages[index].turnId;
-  while (index + 1 < messages.length) {
-    const next = messages[index + 1];
-    if (next.turnId !== turnId || (next.role === 'user' && next.sourceMessageId !== input)) break;
-    index++;
+      start++;
+    for (end = start; end < messages.length; end++) {
+      const next = messages[end];
+      if (next.turnId !== turnId || (next.role === 'user' && !sameInput(next))) break;
+    }
   }
-  return index;
+  if (start < 0) return;
+  // A native item list proves placement across previews. For submission and
+  // legacy streams, the first later row bounds placement within the input.
+  if (!links) {
+    const at = Date.parse(preview.at);
+    for (let index = start; index < end; index++) {
+      const message = messages[index];
+      if (message.turnId === turnId && Date.parse(message.at ?? '') > at) return { index, turnId };
+    }
+  }
+  return { index: end, turnId };
 }
 
 export function projectLiveTranscript(
@@ -107,10 +118,20 @@ export function projectLiveTranscript(
       if (preview && updates.delete(preview.id)) ordered.push(preview);
     }
   }
+  let latestNativeAt: number | undefined;
   for (const preview of [...ordered, ...updates.values()]) {
     if (canonicalMessage(messages, preview)) continue;
-    const index = anchorIndex(projected, preview, turns);
-    if (index < 0) {
+    const position = previewPosition(projected, preview, turns);
+    if (!position) {
+      if (preview.anchor === 'submission') {
+        // An input can vanish from the visible branch or fall outside a
+        // history window. An older unbound preview cannot be its latest output.
+        latestNativeAt ??= messages.reduce((latest, message) => {
+          const at = Date.parse(message.at ?? '');
+          return !message.provisional && at > latest ? at : latest;
+        }, -Infinity);
+        if (latestNativeAt > Date.parse(preview.at)) continue;
+      }
       pendingOutputs.push(preview);
       continue;
     }
@@ -118,7 +139,7 @@ export function projectLiveTranscript(
     if (projected === messages) projected = [...messages];
     const output: Message = {
       id,
-      turnId: projected[index].turnId,
+      turnId: position.turnId,
       text,
       at,
       phase,
@@ -127,7 +148,7 @@ export function projectLiveTranscript(
       role: 'assistant',
       provisional: true,
     };
-    projected.splice(index + 1, 0, output);
+    projected.splice(position.index, 0, output);
   }
   return { messages: projected, ...(pendingOutputs.length && { pendingOutputs }) };
 }

@@ -228,11 +228,10 @@ function visible(m: Message) {
   return !!(p || m.role === 'tool' || m.text.trim());
 }
 
-function compactExchange({
-  rows,
-  turn,
-  terminalNotice,
-}: ReturnType<typeof summaryExchange>): ConversationExchange | undefined {
+function compactExchange(
+  { rows, turn, terminalNotice }: ReturnType<typeof summaryExchange>,
+  active: boolean,
+): ConversationExchange | undefined {
   const candidates = rows.filter(visible);
   if (!candidates.length) return;
   const answer = visibleAnswer(candidates);
@@ -244,14 +243,18 @@ function compactExchange({
     answer.findLast((m) => !m.presentation && m.phase === 'final_answer') ??
     answer.findLast((m) => !m.presentation) ??
     answer.findLast((m) => m.presentation?.kind !== 'notice');
+  const preferRecent = active && (!turn || turn.status === 'running' || turn.status === 'unknown');
+  const latestProgress = preferRecent ? candidates.at(-1) : undefined;
   // Two 1,400-unit messages and one 320-unit notice fit before any optional progress.
   // Allocate once per source row, then emit in transcript order.
   const primary: Message[] = [],
+    recent: Message[] = [],
     otherWords: Message[] = [],
     failures: Message[] = [],
     steps: Message[] = [];
   for (const m of candidates) {
     if (m === firstUser || m === primaryAnswer || m === terminalNotice) primary.push(m);
+    else if (m === latestProgress) recent.push(m);
     else if (m.role === 'user' || answerSet.has(m) || m.phase === 'final_answer')
       otherWords.push(m);
     else if (m.presentation?.kind === 'tool' && m.presentation.status === 'failed')
@@ -260,7 +263,13 @@ function compactExchange({
   }
   const selected = new Map<Message, ConversationMessage>();
   let remaining: number = conversationLimits.charactersPerExchange;
-  for (const bucket of [primary, otherWords, failures.reverse(), steps.reverse()]) {
+  for (const bucket of [
+    primary,
+    recent,
+    preferRecent ? otherWords.reverse() : otherWords,
+    failures.reverse(),
+    steps.reverse(),
+  ]) {
     for (const m of bucket) {
       if (selected.size >= conversationLimits.messagesPerExchange || remaining === 0) break;
       const p = m.presentation;
@@ -309,10 +318,12 @@ export function selectConversation(
 ): Conversation {
   const limit = bounded(turns, conversationLimits.defaultTurns, conversationLimits.maxTurns);
   const exchanges: ConversationExchange[] = [];
+  const state = detail.session.activity.state;
+  const active = state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
   let end = detail.messages.length;
   while (end > 0 && exchanges.length < limit) {
     const segment = summaryExchange(detail, end);
-    const exchange = compactExchange(segment);
+    const exchange = compactExchange(segment, active && end === detail.messages.length);
     if (exchange) exchanges.push(exchange);
     end = segment.start;
   }

@@ -182,6 +182,28 @@ test('budgets retain user and answer, bound each exchange and preserve Unicode c
   assert.ok(e.omittedMessages > 0);
 });
 
+test('a long running exchange retains its latest progress under the summary budget', () => {
+  const d = detail([
+    message('q', 'user', 'Run the job', { turnId: 'same' }),
+    ...Array.from({ length: 750 }, (_, index) =>
+      message('old-' + index, 'assistant', 'x'.repeat(1400), {
+        turnId: 'same',
+        phase: 'commentary',
+      }),
+    ),
+    message('latest-comment', 'assistant', 'Download finished', { turnId: 'same' }),
+    message('latest-step', 'tool', '', {
+      turnId: 'same',
+      presentation: { kind: 'tool', name: 'Verify download', status: 'running' },
+    }),
+  ]);
+  d.session = { ...d.session, activity: { state: 'running' } };
+  const [exchange] = selectConversation(d).exchanges;
+  assert.equal(exchange.messages.at(-2)?.id, 'latest-comment');
+  assert.equal(exchange.messages.at(-1)?.text, 'Verify download');
+  assert.ok(exchange.omittedMessages > 700);
+});
+
 test('redacted-only history does not produce a visible exchange, count, identifier or earlier hint', () => {
   const hidden = message('private-id', 'assistant', 'private', {
     turnId: 'first',

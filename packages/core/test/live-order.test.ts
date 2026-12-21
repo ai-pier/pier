@@ -216,3 +216,74 @@ test('late unbound stream is kept apart until the ordered snapshot proves its in
   const legacy = projectLiveMessages([history[1], history[2], history[3]], [late]);
   assert.equal(legacy.at(-1)?.id, preview.id);
 });
+
+test('submission previews stay before newer native records in the same exchange', () => {
+  const old: LiveMessage = {
+    ...preview,
+    id: 'live:second:old',
+    anchor: 'submission',
+    turnId: 'second',
+    sourceMessageId: 'abandoned-branch',
+    streamInterrupted: true,
+  };
+  const active: LiveMessage = {
+    ...old,
+    id: 'live:second:active',
+    at: '2026-01-01T00:16:00.000Z',
+    sourceMessageId: undefined,
+    streamInterrupted: undefined,
+  };
+  const latest: Message = {
+    id: 'latest',
+    turnId: 't',
+    role: 'assistant',
+    text: 'new branch progress',
+    at: '2026-01-01T00:15:00.000Z',
+  };
+  const messages = [prompt('second'), photo('left'), latest];
+  const projected = projectLiveMessages(messages, [active, old]);
+  assert.deepEqual(
+    projected.map(({ id }) => id),
+    ['second', 'left', old.id, 'latest', active.id],
+  );
+  assert.equal(projected[2].streamInterrupted, true);
+  assert.deepEqual(projectLiveMessages(projected, [old, active]), projected);
+});
+
+test('an obsolete missing submission stays out of pending outputs on a newer history window', () => {
+  const history = [
+    {
+      ...prompt('new-branch'),
+      at: '2026-01-01T00:15:00.000Z',
+    },
+  ];
+  const detail: Detail = {
+    session: {
+      id: 'session',
+      nativeId: 'native',
+      agent: 'fixture',
+      title: 'fixture',
+      cwd: '/sample',
+      updatedAt: history[0].at,
+      activity: { state: 'running' },
+    },
+    acceptsImages: false,
+    access: { mode: 'reply' },
+    messages: history,
+    liveVersion: { epoch: 'current', sequence: 1 },
+  };
+  const obsolete: LiveMessage = { ...preview, anchor: 'submission', turnId: 'old-input' };
+  const active: LiveMessage = {
+    ...obsolete,
+    id: 'live:pending:active',
+    turnId: 'pending',
+    at: '2026-01-01T00:16:00.000Z',
+  };
+  const projected = applyLiveConversation(detail, {
+    sessionId: 'session',
+    version: { epoch: 'current', sequence: 2 },
+    messages: [obsolete, active],
+  });
+  assert.equal(projected.messages, history);
+  assert.deepEqual(projected.pendingOutputs, [active]);
+});
