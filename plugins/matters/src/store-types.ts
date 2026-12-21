@@ -1,3 +1,4 @@
+import type { ChildRound } from './child-round.ts';
 import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
 import type {
   AssignMatterSessionInput,
@@ -113,6 +114,8 @@ export interface MatterDelegationFilter {
 export interface DelegationTransitionPatch {
   expected?: MatterDelegation;
   observation?: CallbackSignal;
+  child?: ChildRound;
+  progressOnly?: boolean;
   status?: DelegationStatus;
   autoRounds?: number;
   lastChildActivity?: MatterDelegation['lastChildActivity'];

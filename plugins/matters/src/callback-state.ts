@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import type { Receipt } from '@ai-pier/core';
+import { childRound, type ChildRound } from './child-round.ts';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
 import type { DelegationRow, DelegationTransitionPatch } from './store-types.ts';
 
@@ -22,12 +23,26 @@ type Delivery = z.infer<typeof deliverySchema>;
 
 // Store metadata is intentionally absent from the wire representation of a delegation.
 const metadata = Symbol('callback');
-type Callback = { revision: number; delivery?: Delivery };
+type Callback = { revision: number; delivery?: Delivery; child?: ChildRound };
+// Both stores write the child checkpoint and the callback in one locked update.
+// Existing delivery records predate child checkpoints and remain readable.
+const stored = z.union([
+  deliverySchema
+    .extend({ child: childRound.optional() })
+    .transform(({ child, ...delivery }) => ({ child, delivery })),
+  z.strictObject({ child: childRound }),
+]);
+function encode(delivery?: Delivery, child?: ChildRound) {
+  return delivery || child ? JSON.stringify({ ...delivery, child }) : null;
+}
+
 export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
   const revision = z.int().nonnegative().parse(Number(row.callback_revision));
-  const delivery =
-    row.callback_json === null ? undefined : deliverySchema.parse(JSON.parse(row.callback_json));
-  return Object.defineProperty(delegation, metadata, { value: { revision, delivery } });
+  const record =
+    row.callback_json === null ? undefined : stored.parse(JSON.parse(row.callback_json));
+  return Object.defineProperty(delegation, metadata, {
+    value: { revision, ...record },
+  });
 }
 
 export function callback(d: MatterDelegation): Callback {
@@ -52,7 +67,7 @@ export class CallbackReleases extends EventEmitter<{ released: [supervisor: stri
 // Progress notes and limit edits do not reassign the work or invalidate
 // evidence. Resetting the round counter is a new generation even at zero.
 export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
-  const { revision, delivery } = callback(current);
+  const { revision, delivery, child } = callback(current);
   const changed =
     (input.supervisorSessionId !== undefined &&
       input.supervisorSessionId.trim() !== current.supervisorSessionId) ||
@@ -65,7 +80,7 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
   return {
     released: changed ? blockingSupervisor(current) : undefined,
     revision: changed ? revision + 1 : revision,
-    json: !changed && delivery ? JSON.stringify(delivery) : null,
+    json: encode(changed ? undefined : delivery, input.resetAutoRounds ? undefined : child),
   };
 }
 
@@ -79,6 +94,12 @@ export interface CallbackBatch {
   candidates: CallbackCandidate[];
 }
 
+export function childBusy(d: MatterDelegation) {
+  return (
+    d.status === 'reviewing' && (callback(d).child?.waiting || d.lastChildActivity === 'running')
+  );
+}
+
 export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
   const candidates = new Map(batch.candidates.map((c) => [c.delegation.id, c]));
   const claims: { id: string; digest?: string; child: string; json: string }[] = [];
@@ -90,6 +111,7 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
       !candidate ||
       d.supervisorSessionId !== batch.supervisor ||
       !d.pendingCallback ||
+      childBusy(d) ||
       (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
       callback(candidate.delegation).revision !== revision
     )
@@ -110,7 +132,7 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
       id: d.id,
       digest: candidate.digest,
       child: d.childSessionId,
-      json: JSON.stringify(state),
+      json: encode(state, callback(d).child)!,
     });
   }
   return claims;
@@ -132,8 +154,13 @@ function matches(delivery: Delivery, event: ReviewTerminal) {
 }
 
 type Change = { patch: DelegationTransitionPatch; delivery?: Delivery };
-function finish(delivery: Delivery, event: ReviewTerminal): Change {
-  const review = { ...delivery, turnId: delivery.turnId ?? event.turnId };
+function finish(d: MatterDelegation, delivery: Delivery, event: ReviewTerminal): Change {
+  // Keep the correlated terminal until the child is known to be quiescent.
+  // A genuine new child round replaces this generation and its evidence.
+  if (event.type === 'turn.completed' && childBusy(d)) {
+    return { delivery: { ...delivery, early: event }, patch: {} };
+  }
+  const review = { ...delivery, early: undefined, turnId: delivery.turnId ?? event.turnId };
   if (event.type === 'turn.completed') {
     return { delivery: review, patch: { status: 'completed', pendingCallback: false } };
   }
@@ -165,7 +192,7 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     )
       return;
     if (delivery.phase === 'delivered') {
-      return matches(delivery, event) ? finish(delivery, event) : undefined;
+      return matches(delivery, event) ? finish(d, delivery, event) : undefined;
     }
     // Native completion can precede the journal acknowledgement. Never infer
     // acceptance from the event alone or replace a request-scoped observation.
@@ -184,8 +211,8 @@ function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefine
     const { turnStatus } = signal.receipt;
     const turnId = signal.receipt.queuedId ? undefined : signal.receipt.turnId;
     const ack: Delivery = { requestId, attempt, phase: 'delivered', ...(turnId && { turnId }) };
-    if (turnStatus === 'failed') return finish(ack, { type: 'turn.failed', requestId });
-    if (delivery.early && matches(ack, delivery.early)) return finish(ack, delivery.early);
+    if (turnStatus === 'failed') return finish(d, ack, { type: 'turn.failed', requestId });
+    if (delivery.early && matches(ack, delivery.early)) return finish(d, ack, delivery.early);
     return {
       delivery: ack,
       patch:
@@ -251,7 +278,11 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     ? observe(current, input.observation)
     : { patch: input };
   if (!change) return;
-  const { patch, delivery } = change;
+  const { patch } = change;
+  // A transient activity observation cannot drop an outstanding claim,
+  // invalidate its receipt or release the supervisor queue.
+  const delivery = input.progressOnly ? callback(current).delivery : change.delivery;
+  const child = patch.child ?? callback(current).child;
   const status = patch.status ?? current.status;
   const escalationRevision = current.escalationRevision + (patch.bumpEscalationRevision ? 1 : 0);
   let escalation = patch.escalation === undefined ? current.escalation : patch.escalation;
@@ -272,8 +303,11 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     now,
     completedAt:
       status === 'completed' || status === 'cancelled' ? (current.completedAt ?? now) : null,
-    released: input.observation ? undefined : blockingSupervisor(current),
-    revision: input.observation && current.status === status ? revision : revision + 1,
-    json: delivery ? JSON.stringify(delivery) : null,
+    released: input.observation || input.progressOnly ? undefined : blockingSupervisor(current),
+    revision:
+      (input.observation || input.progressOnly) && current.status === status
+        ? revision
+        : revision + 1,
+    json: encode(delivery, child),
   };
 }

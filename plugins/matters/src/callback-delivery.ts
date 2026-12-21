@@ -3,6 +3,7 @@ import { PierError, type Receipt, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   callback,
+  childBusy,
   type CallbackCandidate,
   type CallbackSignal,
   type ReviewTerminal,
@@ -74,6 +75,15 @@ export class CallbackDelivery {
     for (const d of delegations) {
       if (this.options.stopped()) return;
       const state = callback(d).delivery;
+      if (
+        state?.phase === 'delivered' &&
+        state.early &&
+        !childBusy(d) &&
+        !this.options.blocked(d.childSessionId)
+      ) {
+        await this.record(d, { kind: 'terminal', event: state.early });
+        continue;
+      }
       if (!state || (state.phase !== 'sending' && state.phase !== 'unconfirmed')) continue;
       const key = d.supervisorSessionId + ':' + state.requestId;
       const signal =
@@ -92,7 +102,8 @@ export class CallbackDelivery {
     const pending: MatterDelegation[] = [];
     for (const d of list) {
       const delivery = callback(d).delivery;
-      if (!delivery || d.status !== 'reviewing' || this.options.blocked(d.childSessionId)) continue;
+      if (!delivery || d.status !== 'reviewing') continue;
+      if (this.options.blocked(d.childSessionId) && !childBusy(d)) continue;
       await this.record(d, { kind: 'terminal', event });
       if (delivery.phase === 'unconfirmed' || delivery.phase === 'sending') pending.push(d);
     }

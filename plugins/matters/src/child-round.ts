@@ -1,0 +1,113 @@
+import { z } from 'zod';
+import { hasWaiting, type Activity, type Detail, type PierEvent } from '@ai-pier/core';
+
+const identity = z.string().min(1).optional();
+const dispatch = z.object({ turnId: identity, requestId: identity });
+const reviewed = dispatch.extend({
+  state: z.enum(['idle', 'failed', 'interrupted']),
+  reply: identity,
+  input: identity,
+  historyTurn: identity,
+  updatedAt: z.string(),
+});
+
+// The last reviewed output and the current dispatch are distinct facts.
+// Neither the catalog observation clock nor the callback clock identifies a reply.
+export const childRound = z.object({
+  last: reviewed.optional(),
+  start: dispatch.optional(),
+  waiting: z.boolean().optional(),
+});
+export type ChildRound = z.infer<typeof childRound>;
+export type TerminalState = z.infer<typeof reviewed>['state'];
+
+export function isTerminalActivityState(
+  state: Activity['state'] | undefined,
+): state is TerminalState {
+  return state === 'idle' || state === 'failed' || state === 'interrupted';
+}
+
+export function eventActivityState(event: PierEvent): Activity['state'] | undefined {
+  if (
+    (event.type === 'session.activity' || event.type === 'session.discovered') &&
+    event.activity
+  ) {
+    return event.activity.state;
+  }
+  if (event.type === 'turn.started') return 'running';
+  if (event.type === 'turn.completed') return 'idle';
+  if (event.type === 'turn.failed') return 'failed';
+  if (event.type === 'turn.interrupted') return 'interrupted';
+  return undefined;
+}
+
+export function waitingOnActors(activity?: Activity) {
+  return activity?.state === 'idle' && hasWaiting(activity);
+}
+
+export function blocksReview(activity?: Activity, outcome?: Activity['state']) {
+  return (
+    activity?.state === 'running' ||
+    activity?.state === 'waiting-approval' ||
+    (outcome !== 'failed' && outcome !== 'interrupted' && waitingOnActors(activity))
+  );
+}
+
+export function newDispatch(event: PierEvent, child?: ChildRound) {
+  if (event.type !== 'turn.started' || (!event.turnId && !event.requestId)) return;
+  for (const known of [child?.start, child?.last]) {
+    if (event.turnId && event.turnId === known?.turnId) return;
+    if (event.requestId && event.requestId === known?.requestId) return;
+  }
+  return { turnId: event.turnId, requestId: event.requestId };
+}
+
+export function reviewOutput(
+  state: TerminalState,
+  detail: Detail | undefined,
+  child?: ChildRound,
+  event?: PierEvent,
+) {
+  const reply = detail?.messages.findLast(
+    (m) => m.role === 'assistant' && !m.provisional && !m.presentation && m.text.trim(),
+  );
+  const input = detail?.messages.findLast((m) => m.role === 'user');
+  const historyTurn = detail?.turns?.at(-1)?.id ?? reply?.turnId ?? input?.turnId;
+  const last = child?.last;
+  const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
+  const next = {
+    state,
+    reply: reply?.id,
+    input: input?.id,
+    historyTurn,
+    updatedAt: detail?.session.updatedAt ?? '',
+    turnId:
+      event?.turnId ??
+      child?.start?.turnId ??
+      historyTurn ??
+      (sameInput ? last?.turnId : undefined),
+    requestId:
+      event?.requestId ??
+      child?.start?.requestId ??
+      (sameInput && !child?.start ? last?.requestId : undefined),
+  };
+  if (!last || child.start) return next;
+  // Only compare native identifiers when both observations carry them. A
+  // snapshot and its native terminal may arrive in either order.
+  if (state !== 'idle' && last.state !== state) return next;
+  if (next.reply && next.reply !== last.reply) return next;
+  if (next.input && next.input !== last.input) return next;
+  if (historyTurn && last.historyTurn && historyTurn !== last.historyTurn) return next;
+  if (event?.turnId && last.turnId && event.turnId !== last.turnId) return next;
+  if (event?.requestId && last.requestId && event.requestId !== last.requestId) return next;
+  if (
+    !next.reply &&
+    !last.reply &&
+    !historyTurn &&
+    !last.historyTurn &&
+    next.updatedAt &&
+    last.updatedAt &&
+    next.updatedAt !== last.updatedAt
+  )
+    return next;
+}
