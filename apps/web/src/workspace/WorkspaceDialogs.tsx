@@ -1,12 +1,20 @@
+import { lazy, Suspense } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import type { Session } from '@ai-pier/core';
 import { PluginSlot } from '../plugin-host.ts';
-import { Devices } from '../Devices.tsx';
-import { ProvidersDialog } from '../ProvidersDialog.tsx';
-import { ProtocolDrawer } from '../ProtocolDrawer.tsx';
-import { ShareDialog } from '../ShareDialog.tsx';
 import { invalidateDeviceQueries } from './device-queries.ts';
+
+const Devices = lazy(() => import('../Devices.tsx').then((mod) => ({ default: mod.Devices })));
+const ProvidersDialog = lazy(() =>
+  import('../ProvidersDialog.tsx').then((mod) => ({ default: mod.ProvidersDialog })),
+);
+const ProtocolDrawer = lazy(() =>
+  import('../ProtocolDrawer.tsx').then((mod) => ({ default: mod.ProtocolDrawer })),
+);
+const ShareDialog = lazy(() =>
+  import('../ShareDialog.tsx').then((mod) => ({ default: mod.ShareDialog })),
+);
 
 /** Workspace-level modal surfaces; open state stays owned by `Workspace`. */
 export function WorkspaceDialogs({
@@ -33,21 +41,23 @@ export function WorkspaceDialogs({
   const cache = useQueryClient();
   return (
     <>
-      {shareTarget && <ShareDialog client={api} session={shareTarget} close={onCloseShare} />}
+      <Suspense fallback={null}>
+        {shareTarget && <ShareDialog client={api} session={shareTarget} close={onCloseShare} />}
 
-      {showProtocol && <ProtocolDrawer onClose={onCloseProtocol} />}
+        {showProtocol && <ProtocolDrawer onClose={onCloseProtocol} />}
 
-      {showDevices && (
-        <Devices
-          client={api}
-          close={() => {
-            onCloseDevices();
-            invalidateDeviceQueries(cache);
-          }}
-        />
-      )}
+        {showDevices && (
+          <Devices
+            client={api}
+            close={() => {
+              onCloseDevices();
+              invalidateDeviceQueries(cache);
+            }}
+          />
+        )}
 
-      {showProviders && <ProvidersDialog client={api} close={onCloseProviders} />}
+        {showProviders && <ProvidersDialog client={api} close={onCloseProviders} />}
+      </Suspense>
 
       <PluginSlot name="overlay" context={{}} />
     </>

@@ -49,6 +49,7 @@ export interface NewSessionProps {
   client: PierClient;
   sessions?: readonly Session[];
   editorMarkdown?: boolean;
+  deferRichEditor?: boolean;
   initialCwd?: string;
   initialDeviceId?: string;
   initialAgent?: Agent;

@@ -64,8 +64,16 @@ export function writeDiscovery(
   const payload = JSON.stringify(value);
   const revision = hash(key + '/' + payload);
   const etag = '"' + revision + '"';
+  const rawMatch = req.headers['if-none-match'];
+  const matchedToken = rawMatch
+    ?.split(',')
+    .map((entry) => entry.trim())
+    .find((entry) => entry === '*' || entry === etag || entry === `W/${etag}`);
+  if (matchedToken) {
+    reply.header('ETag', matchedToken === `W/${etag}` ? matchedToken : etag);
+    return reply.code(304).send();
+  }
   reply.header('ETag', etag);
-  if (req.headers['if-none-match'] === etag) return reply.code(304).send();
   return reply.type('application/json; charset=utf-8').send(payload);
 }
 

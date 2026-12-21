@@ -433,7 +433,7 @@ export class PierClient extends WorkspaceClient {
       },
       ifRevision !== undefined,
     );
-    const revision = /^"([0-9a-f]{64})"$/.exec(res.headers.get('etag') ?? '')?.[1];
+    const revision = /^(?:W\/)?"([0-9a-f]{64})"$/.exec(res.headers.get('etag') ?? '')?.[1];
     if (!revision || (res.status === 304 && revision !== ifRevision))
       throw new PierClientError(
         'invalid_revision',

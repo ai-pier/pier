@@ -24,6 +24,7 @@ export function NewSession(props: NewSessionProps) {
     mode = 'home',
     seedNonce = 0,
     editorMarkdown = true,
+    deferRichEditor = false,
     sessions = [],
     demo = false,
     onManageProviders,
@@ -178,6 +179,7 @@ export function NewSession(props: NewSessionProps) {
             <MarkdownEditor
               ref={promptRef}
               markdown={editorMarkdown}
+              deferLoad={deferRichEditor}
               variant="modal"
               id="new-session-prompt"
               ariaLabel="首条消息"

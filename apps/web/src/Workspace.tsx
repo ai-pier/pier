@@ -1,5 +1,5 @@
 import { PluginProvider } from './plugin-host.ts';
-import { Activity, useEffect, useMemo, useState } from 'react';
+import { Activity, lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown } from '@ai-pier/react';
@@ -9,13 +9,17 @@ import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
 import { SettingsPage } from './SettingsPage.tsx';
-import { PluginManager, type ManagerTab } from './PluginManager.tsx';
+import type { ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
 import { NewSession } from './NewSession.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
 import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
+
+const PluginManager = lazy(() =>
+  import('./PluginManager.tsx').then((mod) => ({ default: mod.PluginManager })),
+);
 import { PluginSidePaneTriggers, SidePaneHost } from './SidePaneHost.tsx';
 import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.ts';
@@ -332,7 +336,9 @@ export function Workspace({
               <main className="workspace-page" aria-label={isEn ? 'Plugins' : '插件管理'}>
                 <div className="page-content">
                   <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
-                  <PluginManager api={api} initialTab={managerTab} />
+                  <Suspense fallback={null}>
+                    <PluginManager api={api} initialTab={managerTab} />
+                  </Suspense>
                 </div>
               </main>
             )}
@@ -397,6 +403,7 @@ export function Workspace({
                       api={api}
                       sendMode={sendMode.mode}
                       editorMarkdown={editorMarkdown.enabled}
+                      deferRichEditor={!workspaceVisible}
                       theme={theme}
                       lifecycle={lifecycle}
                       toolBodyLoader={toolBodyLoader}
@@ -440,6 +447,7 @@ export function Workspace({
                       client={api}
                       sessions={sessions}
                       editorMarkdown={editorMarkdown.enabled}
+                      deferRichEditor={!workspaceVisible}
                       demo={!!demo}
                       initialPreset={creationPreset}
                       initialDeviceId={creationSeed?.deviceId}
