@@ -1,3 +1,5 @@
+@import '../../../../packages/react/src/primitives/pier-assist-bar.css';
+
 /* ==========================================================================
    AI Pier Cron Plugin — Semantic Token Styling (Zero Hardcoded Colors)
    Strictly derives every surface, ink, border & status color from Pier's

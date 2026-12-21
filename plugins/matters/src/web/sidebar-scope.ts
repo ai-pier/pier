@@ -434,6 +434,74 @@ export function createSidebarScope(
     }
   });
 
+  function resolveActiveCoordinator(): string | undefined {
+    const workspace = getWorkspace();
+    if (!workspace) return undefined;
+    const state = host.getState();
+    const onlineById = new Map<string, Session>();
+    for (const s of state.sessions) {
+      if (!s.archived && s.visibility !== 'hidden' && s.device?.online !== false) {
+        onlineById.set(s.id, s);
+      }
+    }
+    if (onlineById.size === 0) return undefined;
+
+    const m = model(workspace);
+    const pickBestCoordinator = (matterIds: Iterable<string>): string | undefined => {
+      const candidates: Array<{ binding: MatterSessionBinding; session: Session }> = [];
+      for (const mid of matterIds) {
+        for (const binding of m.bindingsByMatter.get(mid) ?? []) {
+          if (binding.role !== 'coordinator' || binding.workState === 'archived') continue;
+          const session = onlineById.get(binding.sessionId);
+          if (session) candidates.push({ binding, session });
+        }
+      }
+      if (candidates.length === 0) return undefined;
+      if (state.selectedSessionId) {
+        const selectedCoord = candidates.find((c) => c.session.id === state.selectedSessionId);
+        if (selectedCoord) return selectedCoord.session.id;
+      }
+      candidates.sort((a, b) => {
+        const aActive = a.binding.workState === 'active' ? 1 : 0;
+        const bActive = b.binding.workState === 'active' ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        return (
+          compareMatterTimestamps(
+            b.binding.lastReplyAt || b.session.updatedAt || '',
+            a.binding.lastReplyAt || a.session.updatedAt || '',
+          ) || a.session.id.localeCompare(b.session.id)
+        );
+      });
+      return candidates[0]?.session.id;
+    };
+
+    const effective = resolveEffectiveScope(
+      m,
+      state.sessions,
+      state.selectedSessionId,
+      state.dismissals,
+    );
+    if (effective === STANDALONE_SCOPE) return undefined;
+    if (effective === COORDINATORS_SCOPE) {
+      return pickBestCoordinator(m.matterById.keys());
+    }
+
+    const targetMatterId =
+      drillMatterId && m.matterById.has(drillMatterId) ? drillMatterId : effective;
+    if (!m.matterById.has(targetMatterId)) return undefined;
+
+    const inSubtree = pickBestCoordinator(collectActiveSubtreeIds(m, targetMatterId));
+    if (inSubtree) return inSubtree;
+
+    const ancestors = getMatterAncestors(m, targetMatterId).reverse();
+    for (const anc of ancestors) {
+      if (anc.id === targetMatterId) continue;
+      const inAnc = pickBestCoordinator([anc.id]);
+      if (inAnc) return inAnc;
+    }
+    return undefined;
+  }
+
   return {
     setScope,
     focusCreated,
@@ -441,6 +509,7 @@ export function createSidebarScope(
     markCoordinatorRead,
     recordSessionForScope,
     resolveEffectiveScope,
+    resolveActiveCoordinator,
     markRefreshed,
     dispose() {
       disposed = true;

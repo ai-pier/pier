@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { RuntimeSource, Session } from '@ai-pier/core';
+import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import {
   type BootstrapMatterResult,
   type DelegationStatus,
@@ -156,6 +157,7 @@ export function MatterDrawer({
   onPickSession,
   onCreateSessionInMatter,
   onBootstrapped,
+  onAssist,
 }: {
   client: MattersClient;
   workspace: MatterWorkspaceSnapshot;
@@ -170,6 +172,7 @@ export function MatterDrawer({
   onPickSession(sessionId: string): void;
   onCreateSessionInMatter(matterId: string, role: MatterSessionRole): void;
   onBootstrapped?(result: BootstrapMatterResult): void | Promise<void>;
+  onAssist?: PierWebPluginHost['configureWithCoordinator'];
 }) {
   const cache = useQueryClient();
   const isCreateMode = matterId === '__create__';
@@ -563,6 +566,7 @@ export function MatterDrawer({
             onClose={onClose}
             onCreated={onSelectMatter}
             onBootstrapped={onBootstrapped}
+            onAssist={onAssist}
             onInvalidate={invalidate}
           />
         ) : (

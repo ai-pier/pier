@@ -5,7 +5,7 @@
   overflow-wrap: anywhere;
 }
 
-.plugin-manager h2,
+.plugin-manager h2:not([class^='pier-assist-']),
 .plugin-config-heading h2 {
   margin: 0;
   font-size: 15px;
@@ -63,12 +63,12 @@
 }
 
 .plugin-summary small,
-.plugin-manager p {
+.plugin-manager p:not([class^='pier-assist-']) {
   font-size: 12px;
   color: var(--ink-muted);
 }
 
-.plugin-manager p {
+.plugin-manager p:not([class^='pier-assist-']) {
   margin: 3px 0 0;
 }
 

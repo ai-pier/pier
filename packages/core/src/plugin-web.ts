@@ -106,6 +106,7 @@ export interface PierCoordinatorAssistRequest {
 }
 export interface PierCoordinatorAssistResult {
   outcome: 'routed' | 'opened-new-session' | 'cancelled';
+  delivery?: 'draft' | 'sent';
   sessionId?: string;
   sessionTitle?: string;
 }

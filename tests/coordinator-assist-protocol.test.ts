@@ -294,6 +294,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     });
     assert.deepEqual(r1, {
       outcome: 'routed',
+      delivery: 'draft',
       sessionId: explicitTarget.id,
       sessionTitle: explicitTarget.title,
     });
@@ -309,6 +310,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     });
     assert.deepEqual(r2, {
       outcome: 'routed',
+      delivery: 'draft',
       sessionId: olderRw.id,
       sessionTitle: olderRw.title,
     });
@@ -326,6 +328,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     });
     assert.deepEqual(r3, {
       outcome: 'routed',
+      delivery: 'draft',
       sessionId: newerRw.id,
       sessionTitle: 'Active Lead',
     });
@@ -338,7 +341,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
       intent: '帮我开启 Mac 和 Linux 之间的记忆同步',
       stateSummary: '尚未添加同步资产',
     });
-    assert.deepEqual(r4, { outcome: 'opened-new-session' });
+    assert.deepEqual(r4, { outcome: 'opened-new-session', delivery: 'draft' });
     assert.equal(openedNew.length, 1);
     assert.equal(openedNew[0]?.enableMcp, true);
     assert.equal(openedNew[0]?.titleHint, '配置跨设备同步');
@@ -387,12 +390,13 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     },
   );
   assert.equal(directRes.outcome, 'routed');
+  assert.equal(directRes.delivery, 'sent');
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0]?.sessionId, 'sess-idle');
   assert.equal(fallbackDrafts.length, 0);
 
   // Busy target falls back to draft without losing text.
-  await executeDefaultCoordinatorAssist(
+  const busyRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
       intent: '忙碌时不要丢文案',
@@ -409,12 +413,14 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
       },
     },
   );
+  assert.equal(busyRes.outcome, 'routed');
+  assert.equal(busyRes.delivery, 'draft');
   assert.equal(fallbackDrafts.length, 1);
   assert.equal(fallbackDrafts[0]?.sessionId, 'sess-busy');
   assert.equal(fallbackDrafts[0]?.text, '忙碌时不要丢文案');
 
   // Send failure also falls back safely to composer draft.
-  await executeDefaultCoordinatorAssist(
+  const failFallbackRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
       intent: '发送失败回退草稿',
@@ -431,6 +437,8 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
       },
     },
   );
+  assert.equal(failFallbackRes.outcome, 'routed');
+  assert.equal(failFallbackRes.delivery, 'draft');
   assert.equal(fallbackDrafts.length, 2);
   assert.equal(fallbackDrafts[1]?.text, '发送失败回退草稿');
 });

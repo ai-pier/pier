@@ -1,4 +1,5 @@
 /* Keep standalone slot styles below the host's own header rules. */
 @import '../../../../packages/react/src/plugin-header.css' layer(pier-header);
+@import '../../../../packages/react/src/primitives/pier-assist-bar.css';
 @import './style.css';
 @import './session-fields.css';

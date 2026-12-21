@@ -237,6 +237,9 @@ export function register(host: PierWebPluginHost) {
   const getWorkspace = () => workspace;
   const scope = createSidebarScope(host, getWorkspace, refresh);
   const { syncCoordReadCursors, recordSessionForScope, resolveEffectiveScope } = scope;
+  const unregisterCoordinatorResolver = host.registerCoordinatorResolver(() =>
+    scope.resolveActiveCoordinator(),
+  );
   const actions = createSessionActions({
     client,
     getWorkspace,
@@ -442,6 +445,7 @@ export function register(host: PierWebPluginHost) {
             }}
             onCreateSessionInMatter={createSession}
             onBootstrapped={focusBootstrappedMatter}
+            onAssist={host.configureWithCoordinator}
           />
         )}
         {promoteTarget && workspace && (
@@ -568,6 +572,7 @@ export function register(host: PierWebPluginHost) {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     }
+    unregisterCoordinatorResolver();
     unsubscribeHostState();
     scope.dispose();
     unsubscribe();

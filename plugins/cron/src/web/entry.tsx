@@ -34,6 +34,7 @@ export function register(host: PierWebPluginHost) {
             devices={currentState.devices}
             runtimes={currentState.runtimes}
             onSelectSession={(sessionId) => currentCtx.selectSession(sessionId)}
+            onAssist={host.configureWithCoordinator}
           />,
         );
       };

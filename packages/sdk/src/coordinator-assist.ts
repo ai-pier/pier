@@ -194,7 +194,7 @@ export async function executeDefaultCoordinatorAssist(
       ...(request.title?.trim() ? { titleHint: request.title.trim() } : {}),
       initialText: promptText,
     });
-    return { outcome: 'opened-new-session' };
+    return { outcome: 'opened-new-session', delivery: 'draft' };
   }
 
   const { session } = resolved;
@@ -208,7 +208,7 @@ export async function executeDefaultCoordinatorAssist(
   ) {
     try {
       await deps.sendMessage(session.id, promptText);
-      return { outcome: 'routed', sessionId: session.id, sessionTitle };
+      return { outcome: 'routed', delivery: 'sent', sessionId: session.id, sessionTitle };
     } catch {
       // Never lose user intent: fall back to draft injection below.
     }
@@ -219,5 +219,5 @@ export async function executeDefaultCoordinatorAssist(
     text: promptText,
     focus: true,
   });
-  return { outcome: 'routed', sessionId: session.id, sessionTitle };
+  return { outcome: 'routed', delivery: 'draft', sessionId: session.id, sessionTitle };
 }

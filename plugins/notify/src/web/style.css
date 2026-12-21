@@ -1,7 +1,11 @@
+@import '../../../../packages/react/src/primitives/pier-assist-bar.css';
+
 .notify-settings {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--ink-primary, #111827);
   font-family: var(--font-sans, sans-serif);
 }
@@ -14,6 +18,8 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .notify-card-header {
@@ -123,6 +129,8 @@
 
 .notify-input,
 .notify-select {
+  width: 100%;
+  min-width: 0;
   height: 34px;
   padding: 0 10px;
   border-radius: var(--radius-sm, 7px);
@@ -131,6 +139,56 @@
   color: var(--ink-primary, #111827);
   font-size: 13px;
   font-family: inherit;
+}
+
+.notify-inline-check {
+  font-size: 12px;
+}
+
+.notify-security-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.08));
+  background: var(--bg-subtle, #f3f4f6);
+  color: var(--ink-secondary, #4b5563);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.notify-manual-fold {
+  border: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.1));
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-subtle, #f3f4f6);
+  min-width: 0;
+}
+
+.notify-manual-fold-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-primary, #111827);
+  cursor: pointer;
+  list-style: none;
+}
+
+.notify-manual-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.notify-manual-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--border-subtle, rgba(17, 24, 39, 0.08));
+  padding-top: 12px;
 }
 
 .notify-actions {

@@ -13,6 +13,8 @@ import { SelectMenu } from './SelectMenu.tsx';
 import { useLocale } from './i18n.tsx';
 import { problem } from './environment.ts';
 import { forgetProviderModelCatalog } from './model-catalog-cache.ts';
+import { useCoordinatorAssistBridge, type CoordinatorAssistHandler } from './plugin-host.ts';
+import { ProvidersAssistHeader } from './workspace/ProvidersAssistHeader.tsx';
 
 const wireApiLabelsZh: Record<ProviderWireApi, string> = {
   'openai-responses': 'OpenAI Responses（Codex CLI）',
@@ -137,8 +139,18 @@ function formatPublicHeadersText(headers?: Readonly<Record<string, string>>) {
     .join('\n');
 }
 
-export function ProvidersDialog({ client, close }: { client: PierClient; close(): void }) {
+export function ProvidersDialog({
+  client,
+  close,
+  onAssist,
+}: {
+  client: PierClient;
+  close(): void;
+  onAssist?: CoordinatorAssistHandler;
+}) {
   const { isEn, pick } = useLocale();
+  const bridgeAssist = useCoordinatorAssistBridge();
+  const handleAssist = onAssist ?? bridgeAssist;
   const wireApiLabels = isEn ? wireApiLabelsEn : wireApiLabelsZh;
   const cache = useQueryClient();
   const providersQuery = useQuery({
@@ -579,7 +591,8 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
   const discoveredModels = draftProbe?.ok ? draftProbe.models : [];
 
   const list = providersQuery.data ?? [];
-  const defaultProxies = list.filter((p) => p.mode === 'proxy' && p.isDefault);
+  const customProxies = list.filter((p) => p.mode === 'proxy');
+  const defaultProxies = customProxies.filter((p) => p.isDefault);
 
   return (
     <div
@@ -617,6 +630,14 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
             ×
           </button>
         </header>
+
+        {handleAssist && (
+          <ProvidersAssistHeader
+            customCount={customProxies.length}
+            defaultCount={defaultProxies.length}
+            onAssist={handleAssist}
+          />
+        )}
 
         {errorText && (
           <p role="alert" className="problem">

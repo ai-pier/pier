@@ -139,7 +139,7 @@ export function useCoordinatorAssist({
             ? 'No active session yet. Opened a new coordinator chat with your request prefilled — press Send to start.'
             : '尚未创建会话，已为你打开支持主控的新对话并预填需求，确认后点发送即可开始。',
         );
-        return { outcome: 'opened-new-session' };
+        return { outcome: 'opened-new-session', delivery: 'draft' };
       }
 
       const { session } = resolved;
@@ -162,7 +162,7 @@ export function useCoordinatorAssist({
                 ? `Sent to coordinator “${sessionTitle}”. It is handling your request now.`
                 : `已发送给「${sessionTitle}」主控，正在为你处理配置。`,
             );
-            return { outcome: 'routed', sessionId: session.id, sessionTitle };
+            return { outcome: 'routed', delivery: 'sent', sessionId: session.id, sessionTitle };
           } catch {
             fellBackFromDirectSend = true;
           }
@@ -192,7 +192,7 @@ export function useCoordinatorAssist({
             : `已为你切换到「${sessionTitle}」主控，补充细节后点发送即可完成配置。`,
       );
 
-      return { outcome: 'routed', sessionId: session.id, sessionTitle };
+      return { outcome: 'routed', delivery: 'draft', sessionId: session.id, sessionTitle };
     },
     [
       api,

@@ -22,6 +22,8 @@ import {
   mcpPayloadToFormState,
   type McpFormState,
 } from './mcp-form.ts';
+import { SyncAssetEditor } from './SyncAssetEditor.tsx';
+import { SyncAssistHeader } from './SyncAssistHeader.tsx';
 
 type TabKey = 'assets' | 'devices' | 'plan' | 'conflicts' | 'snapshots' | 'backup';
 
@@ -30,6 +32,7 @@ interface SyncDeviceRow {
   name: string;
   role: 'center' | 'node';
   online: boolean;
+  enabled?: boolean;
   os?: string;
   deviceTags: string[];
   lastScanAt?: string;
@@ -70,7 +73,8 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Asset editor state
+  // Asset editor state (collapsed by default so users start with health overview + coordinator assist)
+  const [editorOpen, setEditorOpen] = useState(false);
   const [kindFilter, setKindFilter] = useState<SyncAssetKind | 'all'>('all');
   const [editingRevision, setEditingRevision] = useState<number | undefined>(undefined);
   const [editingExtraSkillFiles, setEditingExtraSkillFiles] = useState<SkillFile[]>([]);
@@ -99,9 +103,11 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
     setNewScopeTags('');
     setNewScopeRuntimes('');
     setMcpForm(emptyMcpFormState());
+    setEditorOpen(false);
   };
 
   const loadAssetForEdit = (asset: SyncAsset) => {
+    setEditorOpen(true);
     setEditingRevision(asset.revision);
     setNewKind(asset.kind);
     setNewKey(asset.key);
@@ -351,6 +357,30 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
     }
   };
 
+  const handleToggleDeviceEnabled = async (dev: SyncDeviceRow) => {
+    const nextEnabled = dev.enabled === false;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await host.request(`/api/sync/devices/${encodeURIComponent(dev.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      setNotice(
+        nextEnabled
+          ? t(`已恢复设备「${dev.name}」的同步。`, `Resumed sync for device "${dev.name}".`)
+          : t(`已暂停设备「${dev.name}」的同步。`, `Paused sync for device "${dev.name}".`),
+      );
+      await loadAll();
+    } catch (err) {
+      setError(formatError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveBackup = async (runAfter: boolean) => {
     setBusy(true);
     setError(null);
@@ -416,7 +446,26 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
   };
 
   return (
-    <div className="sync-panel">
+    <div className="sync-panel" data-testid="sync-panel">
+      <SyncAssistHeader
+        host={host}
+        isEn={isEn}
+        assetsCount={assets.length}
+        devices={devices}
+        openConflictsCount={openConflicts.length}
+        canManageBackup={status?.canManageBackup}
+        backup={backup}
+        editorOpen={editorOpen}
+        onToggleEditor={() => {
+          if (editorOpen) {
+            resetEditor();
+          } else {
+            setTab('assets');
+            setEditorOpen(true);
+          }
+        }}
+      />
+
       <div className="sync-header">
         <div className="sync-badges">
           <span className="sync-badge ok">Hub</span>
@@ -489,205 +538,32 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
 
       {tab === 'assets' && (
         <>
-          <form className="sync-card" onSubmit={(e) => void handleSaveAsset(e)}>
-            <strong>{t('新增或更新标准同步资产', 'Add or Update Canonical Asset')}</strong>
-            <div className="sync-form-grid">
-              <label className="sync-field">
-                {t('资产类型', 'Kind')}
-                <PierSelect
-                  ariaLabel={t('资产类型', 'Kind')}
-                  title={t('选择资产类型', 'Select asset kind')}
-                  value={newKind}
-                  disabled={editingRevision !== undefined}
-                  options={[
-                    { value: 'rule', label: 'rule' },
-                    { value: 'memory', label: 'memory' },
-                    { value: 'skill', label: 'skill' },
-                    { value: 'mcp', label: 'mcp' },
-                  ]}
-                  onChange={(next) => setNewKind(next as SyncAssetKind)}
-                />
-              </label>
-              <label className="sync-field">
-                {t('资产标识 (key)', 'Asset Key')}
-                <input
-                  required
-                  disabled={editingRevision !== undefined}
-                  placeholder="coding-style"
-                  value={newKey}
-                  onChange={(e) => setNewKey(e.target.value)}
-                />
-              </label>
-              <label className="sync-field">
-                {t('标题 / 说明', 'Title / Description')}
-                <input
-                  placeholder={t('可选标题', 'Optional title')}
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                />
-              </label>
-            </div>
-
-            {newKind !== 'mcp' ? (
-              <label className="sync-field">
-                {newKind === 'skill' ? 'SKILL.md' : t('Markdown 正文', 'Markdown Content')}
-                <textarea
-                  required
-                  value={newContent}
-                  onChange={(e) => setNewContent(e.target.value)}
-                />
-              </label>
-            ) : (
-              <div className="sync-form-grid">
-                <label className="sync-field">
-                  {t('传输类型', 'Transport')}
-                  <PierSelect
-                    ariaLabel={t('传输类型', 'Transport')}
-                    title={t('选择传输类型', 'Select transport')}
-                    value={mcpForm.transport}
-                    options={[
-                      { value: 'stdio', label: 'stdio' },
-                      { value: 'http', label: 'http' },
-                      { value: 'sse', label: 'sse' },
-                    ]}
-                    onChange={(next) =>
-                      setMcpForm((prev) => ({
-                        ...prev,
-                        transport: next as 'stdio' | 'http' | 'sse',
-                      }))
-                    }
-                  />
-                </label>
-                <label className="sync-field">
-                  {mcpForm.transport === 'stdio' ? 'Command' : 'URL'}
-                  <input
-                    required
-                    placeholder={
-                      mcpForm.transport === 'stdio'
-                        ? '$HOME/.local/bin/my-mcp'
-                        : 'https://mcp.example.com'
-                    }
-                    value={mcpForm.commandOrUrl}
-                    onChange={(e) =>
-                      setMcpForm((prev) => ({ ...prev, commandOrUrl: e.target.value }))
-                    }
-                  />
-                </label>
-                <label className="sync-field">
-                  <span>
-                    <input
-                      type="checkbox"
-                      checked={mcpForm.enabled}
-                      onChange={(e) =>
-                        setMcpForm((prev) => ({ ...prev, enabled: e.target.checked }))
-                      }
-                    />{' '}
-                    {t('启用此 MCP', 'Enabled')}
-                  </span>
-                </label>
-                {mcpForm.transport === 'stdio' ? (
-                  <>
-                    <label className="sync-field">
-                      {t('工作目录 (cwd，可空)', 'Working Dir (cwd, optional)')}
-                      <input
-                        placeholder="$HOME/workspace"
-                        value={mcpForm.cwd}
-                        onChange={(e) => setMcpForm((prev) => ({ ...prev, cwd: e.target.value }))}
-                      />
-                    </label>
-                    <label className="sync-field">
-                      {t(
-                        '参数（每行一项或 JSON 数组，保留空格）',
-                        'Args (one per line or JSON array)',
-                      )}
-                      <textarea
-                        placeholder={'--config\n$HOME/my folder/config.json'}
-                        value={mcpForm.argsText}
-                        onChange={(e) =>
-                          setMcpForm((prev) => ({ ...prev, argsText: e.target.value }))
-                        }
-                      />
-                    </label>
-                  </>
-                ) : (
-                  <label className="sync-field">
-                    {t('Bearer 环境变量名', 'Bearer Env Var Name')}
-                    <input
-                      placeholder="MY_API_TOKEN"
-                      value={mcpForm.bearerTokenEnvVar}
-                      onChange={(e) =>
-                        setMcpForm((prev) => ({ ...prev, bearerTokenEnvVar: e.target.value }))
-                      }
-                    />
-                  </label>
-                )}
-                <label className="sync-field">
-                  {mcpForm.transport === 'stdio'
-                    ? t(
-                        '环境变量 JSON（敏感项必须用 ${ENV_VAR}）',
-                        'Env JSON (secrets must use ${ENV_VAR})',
-                      )
-                    : t(
-                        '自定义 Headers JSON（认证头必须用 ${ENV_VAR}）',
-                        'Headers JSON (auth must use ${ENV_VAR})',
-                      )}
-                  <textarea
-                    placeholder='{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}'
-                    value={mcpForm.envOrHeadersJson}
-                    onChange={(e) =>
-                      setMcpForm((prev) => ({ ...prev, envOrHeadersJson: e.target.value }))
-                    }
-                  />
-                </label>
-              </div>
-            )}
-
-            <div className="sync-form-grid">
-              <label className="sync-field">
-                {t('限定 OS（逗号分隔，可空）', 'OS Scope (optional)')}
-                <input
-                  placeholder="darwin,linux"
-                  value={newScopeOs}
-                  onChange={(e) => setNewScopeOs(e.target.value)}
-                />
-              </label>
-              <label className="sync-field">
-                {t('限定设备标签（可空）', 'Device Tags (optional)')}
-                <input
-                  placeholder="work,macbook"
-                  value={newScopeTags}
-                  onChange={(e) => setNewScopeTags(e.target.value)}
-                />
-              </label>
-              <label className="sync-field">
-                {t('限定引擎（可空）', 'Runtimes (optional)')}
-                <input
-                  placeholder="codex,claude,agy"
-                  value={newScopeRuntimes}
-                  onChange={(e) => setNewScopeRuntimes(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <div className="sync-actions">
-              <button type="submit" className="btn" disabled={busy}>
-                {editingRevision !== undefined
-                  ? t(`保存更新（rev ${editingRevision}）`, `Save Update (rev ${editingRevision})`)
-                  : t('保存到 Hub 标准库', 'Save to Hub')}
-              </button>
-              {editingRevision !== undefined && (
-                <button type="button" className="btn" disabled={busy} onClick={resetEditor}>
-                  {t('取消编辑', 'Cancel Edit')}
-                </button>
-              )}
-            </div>
-            {editingExtraSkillFiles.length > 0 && (
-              <div className="sync-path">
-                {t('自动保留附属文件：', 'Preserving extra skill files: ')}
-                {editingExtraSkillFiles.map((f) => f.path).join(', ')}
-              </div>
-            )}
-          </form>
+          {editorOpen && (
+            <SyncAssetEditor
+              isEn={isEn}
+              busy={busy}
+              editingRevision={editingRevision}
+              editingExtraSkillFiles={editingExtraSkillFiles}
+              newKind={newKind}
+              setNewKind={setNewKind}
+              newKey={newKey}
+              setNewKey={setNewKey}
+              newTitle={newTitle}
+              setNewTitle={setNewTitle}
+              newContent={newContent}
+              setNewContent={setNewContent}
+              newScopeOs={newScopeOs}
+              setNewScopeOs={setNewScopeOs}
+              newScopeTags={newScopeTags}
+              setNewScopeTags={setNewScopeTags}
+              newScopeRuntimes={newScopeRuntimes}
+              setNewScopeRuntimes={setNewScopeRuntimes}
+              mcpForm={mcpForm}
+              setMcpForm={setMcpForm}
+              onSubmit={(e) => void handleSaveAsset(e)}
+              onCancel={resetEditor}
+            />
+          )}
 
           <div className="sync-card">
             <div className="sync-header">
@@ -696,6 +572,7 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
                 variant="compact"
                 ariaLabel={t('按资产类型筛选', 'Filter by kind')}
                 title={t('按资产类型筛选', 'Filter by kind')}
+                locale={isEn ? 'en' : 'zh'}
                 value={kindFilter}
                 options={[
                   { value: 'all', label: t('全部类型', 'All kinds') },
@@ -709,7 +586,12 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
             </div>
             <div className="sync-list">
               {filteredAssets.length === 0 && (
-                <div>{t('暂无纳管资产。', 'No managed assets yet.')}</div>
+                <div>
+                  {t(
+                    '暂无纳管资产。可以在上方直接让主控帮你扫描并同步本机配置，或点右上角「手动新增资产」。',
+                    'No managed assets yet. Ask your coordinator above to scan and sync local configs, or click "Manual Add Asset".',
+                  )}
+                </div>
               )}
               {filteredAssets.map((asset) => (
                 <div key={asset.id} className="sync-row">
@@ -751,25 +633,44 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
           <strong>{t('设备同步矩阵', 'Device Sync Matrix')}</strong>
           <div className="sync-list">
             {devices.length === 0 && <div>{t('暂无可见设备。', 'No visible devices.')}</div>}
-            {devices.map((dev) => (
-              <div key={dev.id} className="sync-row">
-                <div className="sync-meta">
-                  <div className="sync-badges">
-                    <strong>{dev.name}</strong>
-                    <span className={`sync-badge ${dev.online ? 'ok' : 'warn'}`}>
-                      {dev.online ? t('在线', 'Online') : t('离线', 'Offline')}
-                    </span>
-                    {dev.os && <span className="sync-badge">{dev.os}</span>}
-                    {dev.lastStatus && <span className="sync-badge">{dev.lastStatus}</span>}
+            {devices.map((dev) => {
+              const isEnabled = dev.enabled !== false;
+              return (
+                <div key={dev.id} className="sync-row">
+                  <div className="sync-meta">
+                    <div className="sync-badges">
+                      <strong>{dev.name}</strong>
+                      <span className={`sync-badge ${dev.online ? 'ok' : 'warn'}`}>
+                        {dev.online ? t('在线', 'Online') : t('离线', 'Offline')}
+                      </span>
+                      <span className={`sync-badge ${isEnabled ? 'ok' : 'warn'}`}>
+                        {isEnabled
+                          ? t('同步已启用', 'Sync Enabled')
+                          : t('已暂停同步', 'Sync Paused')}
+                      </span>
+                      {dev.os && <span className="sync-badge">{dev.os}</span>}
+                      {dev.lastStatus && <span className="sync-badge">{dev.lastStatus}</span>}
+                    </div>
+                    <div className="sync-path">
+                      ID: {dev.id}
+                      {dev.deviceTags.length > 0 ? ` · tags: ${dev.deviceTags.join(', ')}` : ''}
+                    </div>
+                    {dev.lastError && <div className="sync-banner error">{dev.lastError}</div>}
                   </div>
-                  <div className="sync-path">
-                    ID: {dev.id}
-                    {dev.deviceTags.length > 0 ? ` · tags: ${dev.deviceTags.join(', ')}` : ''}
+                  <div className="sync-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      data-testid={`sync-device-toggle-${dev.id}`}
+                      onClick={() => void handleToggleDeviceEnabled(dev)}
+                    >
+                      {isEnabled ? t('暂停同步', 'Pause Sync') : t('恢复同步', 'Resume Sync')}
+                    </button>
                   </div>
-                  {dev.lastError && <div className="sync-banner error">{dev.lastError}</div>}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
