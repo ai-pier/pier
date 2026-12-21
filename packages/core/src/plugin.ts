@@ -8,6 +8,7 @@ import type {
   PierEvent,
   PierMcpAccess,
   Receipt,
+  ReplyImage,
   ReplySettings,
   SessionList,
 } from './index.ts';
@@ -589,7 +590,12 @@ export interface PierPluginServerHost {
     deviceId?: string,
   ): Promise<readonly PermissionMode[]> | readonly PermissionMode[];
   /** Dispatch a system-originated callback message to a local or remote session without triggering human takeover. */
-  sendSystemMessage(sessionId: string, text: string, requestId: string): Promise<Receipt>;
+  sendSystemMessage(
+    sessionId: string,
+    text: string,
+    requestId: string,
+    options?: { images?: readonly ReplyImage[] },
+  ): Promise<Receipt>;
   /** Create a local or remote native session via Pier's standard creation pipeline. */
   createSession(input: {
     deviceId?: string;

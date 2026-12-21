@@ -1,8 +1,10 @@
 import {
   PierError,
   isPermissionModeWithinCeiling,
+  replyImageLimits,
   type Detail,
   type Receipt,
+  type ReplyImage,
   type ReplySettings,
   type TurnDelivery,
   type Session,
@@ -10,6 +12,7 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
+import { prepareReplyImages } from '../reply-images.ts';
 import { annotateSession } from '../session-annotations.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
@@ -157,7 +160,12 @@ export function createSessionState({ service, hub, journal, events, directory }:
     sessionId: string,
     text: string,
     requestId: string,
+    options?: { images?: readonly ReplyImage[] },
   ): Promise<Receipt> {
+    const images = options?.images;
+    if (images && images.length > replyImageLimits.count) {
+      throw new PierError('invalid_image', `一次最多发送 ${replyImageLimits.count} 张图片。`, 400);
+    }
     const policy = await resolvePermissionPolicy(sessionId, undefined);
     const effectiveSettings = policy.settings;
     if (service instanceof FederatedService && parseRemote(sessionId)) {
@@ -165,7 +173,7 @@ export function createSessionState({ service, hub, journal, events, directory }:
         service,
         sessionId,
         requestId,
-        { text },
+        { text, ...(images?.length && { images: [...images] }) },
         effectiveSettings?.permissionMode,
       );
       return result.receipt;
@@ -173,10 +181,11 @@ export function createSessionState({ service, hub, journal, events, directory }:
     if (await hub?.store.operationRoute(requestId)) {
       throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
     }
+    const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
     const { cwd, agent, deliver } = await service.prepareSend(
       sessionId,
       text,
-      undefined,
+      preparedImages?.images,
       effectiveSettings,
       requestId,
     );
@@ -188,6 +197,7 @@ export function createSessionState({ service, hub, journal, events, directory }:
       {
         cwd,
         kind: 'message',
+        ...(preparedImages?.fingerprints && { images: preparedImages.fingerprints }),
         identitySettings: null,
         ...(effectiveSettings && { settings: effectiveSettings }),
         ...(policy.settings?.permissionMode && { permissionRevision: policy.permissionRevision }),

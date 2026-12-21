@@ -158,8 +158,8 @@ export function createPluginHost(context: HookContext) {
       }
       return service.permissionModes(agent);
     },
-    sendSystemMessage(sessionId, text, requestId) {
-      return sendSystemCallbackMessage(sessionId, text, requestId);
+    sendSystemMessage(sessionId, text, requestId, options) {
+      return sendSystemCallbackMessage(sessionId, text, requestId, options);
     },
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);

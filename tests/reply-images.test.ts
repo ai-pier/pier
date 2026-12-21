@@ -21,6 +21,7 @@ import {
 } from '../apps/daemon/src/device-node-requests.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import type { Adapter, ReplyImage } from '../packages/core/src/index.ts';
+import type { PierPlugin, PierPluginServerHost } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
 
 interface SharpMetadata {
@@ -374,11 +375,22 @@ test('HTTP send, create, fork and node RPC deliver <= 2000px normalized images w
     await rm(dir, { recursive: true, force: true });
   });
 
+  let pluginHost: PierPluginServerHost | undefined;
+  const captureHostPlugin: PierPlugin = {
+    id: 'test-system-images',
+    name: 'Test System Images',
+    protocolVersion: 1,
+    server(host) {
+      pluginHost = host;
+    },
+  };
+
   async function boot() {
     const journal = new SendJournal(dir);
     app = buildServer({
       journal,
       service: new PierService([{ source: 'retina', adapter }], () => true),
+      plugins: [captureHostPlugin],
     });
     const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
     return new PierClient({ baseUrl, token: journal.token });
@@ -404,6 +416,18 @@ test('HTTP send, create, fork and node RPC deliver <= 2000px normalized images w
   assert.equal(deliveredSendMeta.width, 2000);
   assert.equal(deliveredSendMeta.height, 1333);
 
+  // 1b. Plugin host.sendSystemMessage forwards normalized <= 2000px images cleanly.
+  assert.ok(pluginHost);
+  await pluginHost.sendSystemMessage(sessionId, 'system screenshot', randomUUID(), {
+    images: [bigPng],
+  });
+  assert.equal(sendWrites.length, 2);
+  const sysSendMeta = await sharp(
+    Buffer.from(sendWrites[1]!.images![0]!.data, 'base64'),
+  ).metadata();
+  assert.equal(sysSendMeta.width, 2000);
+  assert.equal(sysSendMeta.height, 1333);
+
   // Idempotent replay with the same raw oversized image across daemon restart hits the cached receipt.
   await app!.close();
   app = undefined;
@@ -412,7 +436,7 @@ test('HTTP send, create, fork and node RPC deliver <= 2000px normalized images w
     await restarted.send(sessionId, 'check screenshot', sendReqId, { images: [bigPng] }),
     receipt,
   );
-  assert.equal(sendWrites.length, 1);
+  assert.equal(sendWrites.length, 2);
   await assert.rejects(
     restarted.send(sessionId, 'check screenshot', sendReqId, { images: [anotherPng] }),
     { code: 'request_conflict' },
@@ -478,9 +502,9 @@ test('HTTP send, create, fork and node RPC deliver <= 2000px normalized images w
       images: [bigPng],
     }),
   );
-  assert.equal(sendWrites.length, 2);
+  assert.equal(sendWrites.length, 3);
   const nodeSendMeta = await sharp(
-    Buffer.from(sendWrites[1]!.images![0]!.data, 'base64'),
+    Buffer.from(sendWrites[2]!.images![0]!.data, 'base64'),
   ).metadata();
   assert.equal(nodeSendMeta.width, 2000);
   assert.equal(nodeSendMeta.height, 1333);
