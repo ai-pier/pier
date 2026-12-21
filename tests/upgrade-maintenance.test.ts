@@ -107,7 +107,14 @@ test(
       await stream;
       await page.locator('.app-frame').waitFor();
       assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
-      await page.locator('button[aria-label="设备"],button[aria-label="Devices"]').first().click();
+      // 390px uses the mobile tab bar: Devices lives under More → Workspace.
+      await page.getByTestId('mobile-tab-more').click();
+      await page.getByTestId('mobile-more-page').waitFor();
+      await page
+        .locator('.mobile-more-row')
+        .filter({ hasText: /设备|Devices/ })
+        .first()
+        .click();
       const label = page.locator('.paired-device-name');
       await label.waitFor();
       if (process.env.PIER_SAVE_SCREENSHOTS_DIR)
@@ -127,6 +134,10 @@ test(
         .locator('.devices-panel header button, .devices-panel button[aria-label="关闭"]')
         .first()
         .click();
+      // Closing the overlay returns to More, which hides app-main; return to
+      // the console layer so the global reconnect banner stays on screen.
+      await page.getByTestId('mobile-tab-console').click();
+      await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
     }
     saveUpgrade(dir, { ...state(), phase: 'restarting' });
     const response = await fetch(origin + '/api/devices/maintenance', {
