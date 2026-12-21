@@ -1,8 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { withDaemonControl } from './daemon-control.ts';
-import { managedOwner } from './daemon-owner.ts';
-import { windowsDaemon } from './windows-shutdown.ts';
+import { existsSync } from 'node:fs';
+import { currentManagedDaemon, withDaemonControl } from './daemon-control.ts';
 
 export const WORKSPACE_RESTART_EXPECTED_RETURN_SEC = 30;
 
@@ -35,33 +32,17 @@ export interface CreateWorkspaceRestartDeps {
   stateDir: string;
   /** Explicit capability override; embedders and tests use this to state the fact. */
   canSelfRestart?: boolean;
-  /** Safe executor seam; production wires restartBackgroundDaemon, tests inject a spy. */
+  /** Executor for hosts that provide their own restart capability. */
   triggerRestart?: () => Promise<void> | void;
+  /** Executor for the entry verified from the daemon's persisted ownership. */
+  restartManagedDaemon?: (entryScript: string) => Promise<void> | void;
   expectedReturnSec?: number;
 }
 
-function readPidShutdownKey(stateDir: string): string | undefined {
-  try {
-    const raw = readFileSync(join(stateDir, 'daemon.pid'), 'utf8').trim();
-    if (/^\d+$/.test(raw)) return undefined;
-    return windowsDaemon.parse(JSON.parse(raw)).shutdownKey;
-  } catch {
-    return undefined;
-  }
-}
-
-// Confirm THIS process is the managed background daemon named in
-// daemon-owner.json and that its entry script still exists. Foreground
-// `pier serve`, container-owned or unverifiable processes must answer false:
-// never guess ownership or kill a process we cannot prove.
 export function detectSelfRestart(stateDir: string): SelfRestartEvidence {
-  try {
-    const owner = managedOwner(stateDir, process.pid, readPidShutdownKey(stateDir));
-    if (!owner || !existsSync(owner.entry)) return { canSelfRestart: false };
-    return { canSelfRestart: true, entryScript: owner.entry };
-  } catch {
-    return { canSelfRestart: false };
-  }
+  const owner = currentManagedDaemon(stateDir);
+  if (!owner || !existsSync(owner.entry)) return { canSelfRestart: false };
+  return { canSelfRestart: true, entryScript: owner.entry };
 }
 
 function lockIsBusy(error: unknown): boolean {
@@ -74,24 +55,32 @@ function lockIsBusy(error: unknown): boolean {
 }
 
 export function createWorkspaceRestart(deps: CreateWorkspaceRestartDeps): WorkspaceRestartManager {
-  const evidence = detectSelfRestart(deps.stateDir);
-  const canSelfRestart =
-    deps.canSelfRestart ?? (deps.triggerRestart ? true : evidence.canSelfRestart);
+  const { restartManagedDaemon, triggerRestart } = deps;
   const expectedReturnSec = deps.expectedReturnSec ?? WORKSPACE_RESTART_EXPECTED_RETURN_SEC;
-  const trigger = deps.triggerRestart;
+  let claimedTrigger: typeof triggerRestart;
   let inFlight = false;
+
+  function resolveTrigger() {
+    if (!restartManagedDaemon) return triggerRestart;
+    // The launcher publishes ownership after HTTP readiness. Read it when
+    // reporting or claiming the capability so an early read cannot freeze it.
+    const { entryScript } = detectSelfRestart(deps.stateDir);
+    if (entryScript) return () => restartManagedDaemon(entryScript);
+  }
 
   async function guardLockHeld(): Promise<boolean> {
     try {
       await withDaemonControl(deps.stateDir, async () => undefined);
       return false;
     } catch (error) {
-      return lockIsBusy(error);
+      if (lockIsBusy(error)) return true;
+      throw error;
     }
   }
 
   async function claim(): Promise<RestartClaim> {
-    if (!canSelfRestart) {
+    const trigger = resolveTrigger();
+    if (!(deps.canSelfRestart ?? Boolean(trigger))) {
       return {
         ok: false,
         status: 409,
@@ -108,7 +97,7 @@ export function createWorkspaceRestart(deps: CreateWorkspaceRestartDeps): Worksp
         message: '重启正在进行中，请等待服务恢复。',
       };
     }
-    if (await guardLockHeld()) {
+    if ((await guardLockHeld()) || inFlight) {
       return {
         ok: false,
         status: 409,
@@ -116,19 +105,28 @@ export function createWorkspaceRestart(deps: CreateWorkspaceRestartDeps): Worksp
         message: '已有重启或升级操作正在执行，请等待其完成。',
       };
     }
+    claimedTrigger = trigger;
     inFlight = true;
     return { ok: true };
   }
 
   async function runTrigger(): Promise<void> {
     try {
-      if (trigger) await trigger();
+      await claimedTrigger?.();
     } catch (error) {
       // The 202 was already sent; release the slot so the administrator can retry.
+      claimedTrigger = undefined;
       inFlight = false;
       throw error;
     }
   }
 
-  return { canSelfRestart, expectedReturnSec, claim, runTrigger };
+  return {
+    get canSelfRestart() {
+      return deps.canSelfRestart ?? Boolean(resolveTrigger());
+    },
+    expectedReturnSec,
+    claim,
+    runTrigger,
+  };
 }

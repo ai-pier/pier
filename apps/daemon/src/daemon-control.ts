@@ -75,7 +75,10 @@ export function isProcessAlive(pid: number): boolean {
   return true;
 }
 
-function daemonRecord(stateDir: string): { pid: number; shutdownKey?: string } | undefined {
+function daemonRecord(
+  stateDir: string,
+  allowSelf = false,
+): { pid: number; shutdownKey?: string } | undefined {
   const { pidFile } = daemonPaths(stateDir);
   let raw: string;
   try {
@@ -87,7 +90,12 @@ function daemonRecord(stateDir: string): { pid: number; shutdownKey?: string } |
   const record =
     process.platform === 'win32' ? windowsDaemon.parse(JSON.parse(raw)) : { pid: Number(raw) };
   const { pid } = record;
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid)
+  if (
+    !Number.isSafeInteger(pid) ||
+    pid <= 1 ||
+    pid > 0x7fffffff ||
+    (!allowSelf && pid === process.pid)
+  )
     throw new Error(`无效的 Pier 后台进程 PID 文件：${pidFile}`);
   return record;
 }
@@ -103,6 +111,12 @@ export function managedDaemon(stateDir: string) {
   const owner = managedOwner(stateDir, record.pid, record.shutdownKey);
   if (!owner) throw new Error('无法确认托管身份，拒绝替换进程 ' + record.pid);
   return owner;
+}
+
+export function currentManagedDaemon(stateDir: string) {
+  const record = daemonRecord(stateDir, true);
+  if (record?.pid !== process.pid) return;
+  return managedOwner(stateDir, record.pid, record.shutdownKey, { adoptLegacy: false });
 }
 
 export function readLiveDaemonPid(stateDir: string): number | undefined {

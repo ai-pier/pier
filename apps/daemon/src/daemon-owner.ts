@@ -83,6 +83,13 @@ function identity(pid: number) {
   };
 }
 
+let currentIdentity: ReturnType<typeof identity> | undefined;
+
+function inspectIdentity(pid: number) {
+  // The running process keeps its start time and launch arguments for its lifetime.
+  return pid === process.pid ? (currentIdentity ??= identity(pid)) : identity(pid);
+}
+
 export function recordDaemonOwner(
   stateDir: string,
   pid: number,
@@ -109,6 +116,7 @@ export function managedOwner(
   stateDir: string,
   pid: number,
   shutdownKey?: string,
+  { adoptLegacy = true }: { adoptLegacy?: boolean } = {},
 ): DaemonOwner | undefined {
   let owner: DaemonOwner | undefined;
   try {
@@ -116,16 +124,17 @@ export function managedOwner(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  if (owner ? owner.pid !== pid : !adoptLegacy) return;
   if (process.platform === 'win32') {
     if (!owner) return;
     if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
-    const started = windowsProcessStartTicks(pid);
-    if (owner.pid === pid && started !== undefined && owner.started === started) return owner;
+    const { started } = inspectIdentity(pid);
+    if (owner.started === started) return owner;
     return;
   }
   let current;
   try {
-    current = identity(pid);
+    current = inspectIdentity(pid);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT' && process.platform === 'linux') return;
     throw error;
@@ -147,6 +156,5 @@ export function managedOwner(
     return owner;
   }
   if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
-  if (owner.pid === pid && owner.started === current.started && owner.entry === current.entry)
-    return owner;
+  if (owner.started === current.started && owner.entry === current.entry) return owner;
 }

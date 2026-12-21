@@ -590,6 +590,7 @@ test(
 
     async function profile(name: string) {
       const base = join(directory, name);
+      const stateDir = join(base, 'state');
       await mkdir(base);
       const profiles = Object.fromEntries(
         ['PIER_CLAUDE_HOME', 'CODEX_HOME'].map((key) => [key, join(base, key)]),
@@ -607,13 +608,13 @@ test(
         ...profiles,
         HOME: base,
         PIER_PORT: String(addr.port),
-        PIER_STATE_DIR: join(base, 'state'),
+        PIER_STATE_DIR: stateDir,
         PIER_PROJECTS: JSON.stringify([base]),
         PIER_LOG_LEVEL: 'warn',
       };
       // This test exercises installed device tooling without launching the host's native Codex.
       env.PIER_CODEX_ENDPOINT = 'unix://' + join(base, 'inactive-codex.sock');
-      return { env, url: `http://127.0.0.1:${addr.port}` };
+      return { env, stateDir, url: `http://127.0.0.1:${addr.port}` };
     }
     async function start(env: NodeJS.ProcessEnv, closeInput: boolean) {
       const instance = command(bin, ['start', '--no-open'], env);
@@ -672,6 +673,10 @@ test(
     const plugins = async (action?: 'install' | 'remove') =>
       JSON.parse(await consumer(node.env, action ? ['plugins', action] : ['plugins']));
     const available = await plugins();
+    assert.equal(available.canSelfRestart, false);
+    for (const filename of ['daemon.pid', 'daemon-owner.json']) {
+      assert.equal(existsSync(join(node.stateDir, filename)), false, filename);
+    }
     assert.deepEqual(
       available.plugins.map((p: { id: string }) => p.id),
       officialPluginIds,
@@ -695,7 +700,25 @@ test(
     assert.ok((await plugins('remove')).restartRequired);
     restarted.child.kill('SIGINT');
     assert.equal((await restarted.closed)[0], 0);
-    await start(node.env, false);
+    const restored = await start(node.env, false);
     assert.deepEqual(await plugins(), available);
+    restored.child.kill('SIGINT');
+    assert.equal((await restored.closed)[0], 0);
+
+    async function connect(...args: string[]) {
+      const result = JSON.parse(await exec(bin, ['connect', ...args], node.env)) as {
+        daemon: { pid: number };
+      };
+      return result.daemon.pid;
+    }
+    try {
+      const first = await connect();
+      const managed = { ...available, canSelfRestart: true };
+      assert.deepEqual(await plugins(), managed);
+      assert.notEqual(await connect('--restart'), first);
+      assert.deepEqual(await plugins(), managed);
+    } finally {
+      await exec(bin, ['disconnect', '--stop'], node.env);
+    }
   },
 );

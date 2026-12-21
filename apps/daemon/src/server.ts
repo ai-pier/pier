@@ -103,10 +103,10 @@ export interface ServerDependencies {
   pluginManagement?: PluginManagement;
   /** Optional runtime inventory/mutation manager owned by the standalone CLI host. */
   runtimeManagement?: RuntimeManagement;
-  /** Explicit fact for whether this host can detach a self-restart (defaults to owner detection). */
+  /** Explicit self-restart capability for embedders. */
   canSelfRestart?: boolean;
-  /** Safe restart executor seam; the CLI wires daemon-restart.ts, tests inject a spy. */
   triggerRestart?: () => Promise<void> | void;
+  restartManagedDaemon?: (entryScript: string) => Promise<void> | void;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -156,6 +156,7 @@ function createRuntime({
   runtimeManagement,
   canSelfRestart,
   triggerRestart,
+  restartManagedDaemon,
   version,
   isShuttingDown,
   onPreClose,
@@ -390,8 +391,9 @@ function createRuntime({
   const expected = Buffer.from('Bearer ' + journal.token);
   const workspaceRestart = createWorkspaceRestart({
     stateDir: journal.directory,
-    ...(canSelfRestart !== undefined && { canSelfRestart }),
-    ...(triggerRestart && { triggerRestart }),
+    canSelfRestart,
+    triggerRestart,
+    restartManagedDaemon,
   });
   const internalAuth = createInternalAuth();
   const executeAgentTool = createAgentToolExecutor(app, journal.token, (context) => {
