@@ -65,6 +65,17 @@ function readContextSummary(container: HTMLElement | null, isEn: boolean): Conte
     };
   }
 
+  const slotCombobox = container.querySelector<HTMLElement>('[role="combobox"][data-value]');
+  if (slotCombobox) {
+    const rawLabel = slotCombobox.textContent?.trim() || (isEn ? 'Standalone' : '独立会话');
+    const isBound = Boolean(slotCombobox.dataset.value);
+    return {
+      hasPlugin: true,
+      label: rawLabel,
+      tone: isBound ? 'bound' : 'standalone',
+    };
+  }
+
   return container.querySelector('button, select, input, a')
     ? { hasPlugin: true, label: '', tone: 'standalone' }
     : EMPTY_CONTEXT_SUMMARY;

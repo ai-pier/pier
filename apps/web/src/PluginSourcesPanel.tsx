@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PierSelect } from '@ai-pier/react';
 import type { PluginSource } from '../../daemon/src/plugin-catalog.ts';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
@@ -20,8 +21,9 @@ export function PluginSourcesPanel({
   busy,
   submit,
 }: Controls & { sources: PluginSource[] }) {
-  const { pick, locale } = useLocale();
+  const { pick, locale, isEn } = useLocale();
   const [adding, setAdding] = useState(false);
+  const [sourceKind, setSourceKind] = useState<PluginSource['kind']>('community');
   const [removing, setRemoving] = useState('');
   return (
     <section className="plugin-sources">
@@ -76,11 +78,20 @@ export function PluginSourcesPanel({
             aria-label={pick('源名称', 'Source name')}
             placeholder={pick('名称（可选）', 'Optional label')}
           />
-          <select name="kind" aria-label={pick('来源类型', 'Source type')}>
-            <option value="community">{pick('社区', 'Community')}</option>
-            <option value="internal">{pick('内网', 'Internal')}</option>
-            <option value="official">{pick('官方', 'Official')}</option>
-          </select>
+          <PierSelect
+            name="kind"
+            ariaLabel={pick('来源类型', 'Source type')}
+            title={pick('选择来源类型', 'Select source type')}
+            locale={isEn ? 'en' : 'zh'}
+            value={sourceKind}
+            disabled={busy}
+            options={[
+              { value: 'community', label: pick('社区', 'Community') },
+              { value: 'internal', label: pick('内网', 'Internal') },
+              { value: 'official', label: pick('官方', 'Official') },
+            ]}
+            onChange={(next) => setSourceKind(next as PluginSource['kind'])}
+          />
           <button className="btn btn-primary" type="submit" disabled={busy}>
             {pick('订阅', 'Subscribe')}
           </button>

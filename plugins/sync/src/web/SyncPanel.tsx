@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type {
   GitBackupConfig,
   McpPayload,
@@ -493,16 +494,19 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
             <div className="sync-form-grid">
               <label className="sync-field">
                 {t('资产类型', 'Kind')}
-                <select
+                <PierSelect
+                  ariaLabel={t('资产类型', 'Kind')}
+                  title={t('选择资产类型', 'Select asset kind')}
                   value={newKind}
                   disabled={editingRevision !== undefined}
-                  onChange={(e) => setNewKind(e.target.value as SyncAssetKind)}
-                >
-                  <option value="rule">rule</option>
-                  <option value="memory">memory</option>
-                  <option value="skill">skill</option>
-                  <option value="mcp">mcp</option>
-                </select>
+                  options={[
+                    { value: 'rule', label: 'rule' },
+                    { value: 'memory', label: 'memory' },
+                    { value: 'skill', label: 'skill' },
+                    { value: 'mcp', label: 'mcp' },
+                  ]}
+                  onChange={(next) => setNewKind(next as SyncAssetKind)}
+                />
               </label>
               <label className="sync-field">
                 {t('资产标识 (key)', 'Asset Key')}
@@ -537,19 +541,22 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
               <div className="sync-form-grid">
                 <label className="sync-field">
                   {t('传输类型', 'Transport')}
-                  <select
+                  <PierSelect
+                    ariaLabel={t('传输类型', 'Transport')}
+                    title={t('选择传输类型', 'Select transport')}
                     value={mcpForm.transport}
-                    onChange={(e) =>
+                    options={[
+                      { value: 'stdio', label: 'stdio' },
+                      { value: 'http', label: 'http' },
+                      { value: 'sse', label: 'sse' },
+                    ]}
+                    onChange={(next) =>
                       setMcpForm((prev) => ({
                         ...prev,
-                        transport: e.target.value as 'stdio' | 'http' | 'sse',
+                        transport: next as 'stdio' | 'http' | 'sse',
                       }))
                     }
-                  >
-                    <option value="stdio">stdio</option>
-                    <option value="http">http</option>
-                    <option value="sse">sse</option>
-                  </select>
+                  />
                 </label>
                 <label className="sync-field">
                   {mcpForm.transport === 'stdio' ? 'Command' : 'URL'}
@@ -685,16 +692,20 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
           <div className="sync-card">
             <div className="sync-header">
               <strong>{t('已纳管资产列表', 'Managed Assets')}</strong>
-              <select
+              <PierSelect
+                variant="compact"
+                ariaLabel={t('按资产类型筛选', 'Filter by kind')}
+                title={t('按资产类型筛选', 'Filter by kind')}
                 value={kindFilter}
-                onChange={(e) => setKindFilter(e.target.value as SyncAssetKind | 'all')}
-              >
-                <option value="all">{t('全部类型', 'All kinds')}</option>
-                <option value="memory">memory</option>
-                <option value="skill">skill</option>
-                <option value="rule">rule</option>
-                <option value="mcp">mcp</option>
-              </select>
+                options={[
+                  { value: 'all', label: t('全部类型', 'All kinds') },
+                  { value: 'memory', label: 'memory' },
+                  { value: 'skill', label: 'skill' },
+                  { value: 'rule', label: 'rule' },
+                  { value: 'mcp', label: 'mcp' },
+                ]}
+                onChange={(next) => setKindFilter(next as SyncAssetKind | 'all')}
+              />
             </div>
             <div className="sync-list">
               {filteredAssets.length === 0 && (

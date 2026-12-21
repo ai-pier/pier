@@ -1,3 +1,5 @@
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
+
 export interface MatterBootstrapSectionProps {
   isEn: boolean;
   launchCoordinator: boolean;
@@ -104,22 +106,20 @@ export function MatterBootstrapSection({
             <div className="matter-bootstrap-env-grid">
               <label className="matter-create-field">
                 <span className="matter-create-label">{isEn ? 'Runtime' : '运行时'}</span>
-                <select
-                  aria-label={isEn ? 'Coordinator runtime' : '主控运行时'}
-                  data-testid="matter-bootstrap-agent"
+                <PierSelect
+                  ariaLabel={isEn ? 'Coordinator runtime' : '主控运行时'}
+                  title={isEn ? 'Coordinator runtime' : '选择主控运行时'}
+                  testId="matter-bootstrap-agent"
+                  locale={isEn ? 'en' : 'zh'}
                   value={launchAgent}
-                  onChange={(e) => onAgentChange(e.target.value)}
-                >
-                  {agentOptions.length === 0 ? (
-                    <option value="">{isEn ? 'Default runtime' : '默认运行时'}</option>
-                  ) : (
-                    agentOptions.map((rt) => (
-                      <option key={rt.id} value={rt.id}>
-                        {rt.label}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  placeholder={isEn ? 'Default runtime' : '默认运行时'}
+                  options={
+                    agentOptions.length === 0
+                      ? [{ value: '', label: isEn ? 'Default runtime' : '默认运行时' }]
+                      : agentOptions.map((rt) => ({ value: rt.id, label: rt.label }))
+                  }
+                  onChange={onAgentChange}
+                />
               </label>
               <label className="matter-create-field">
                 <span className="matter-create-label">

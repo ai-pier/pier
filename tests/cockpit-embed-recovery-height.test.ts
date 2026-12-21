@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
+import { listPierSelectOptions, pickPierSelectOption } from './helpers/pier-select.ts';
 
 const SHOT_DIR = '/tmp/pier-cockpit-shots';
 const PHONE = { width: 390, height: 844 };
@@ -351,11 +352,15 @@ test(
     const runtimeSelect = page.getByTestId('readonly-runtime-select');
     await providerSelect.waitFor();
     await runtimeSelect.waitFor();
-    assert.ok(await providerSelect.locator('option[value="proxy-a"]').count());
-    assert.ok(await runtimeSelect.locator('option[value="claude"]').count());
+    assert.ok(
+      (await listPierSelectOptions(page, providerSelect)).some((opt) => opt.value === 'proxy-a'),
+    );
+    assert.ok(
+      (await listPierSelectOptions(page, runtimeSelect)).some((opt) => opt.value === 'claude'),
+    );
 
     // Provider switch opens the inline fork dialog; prompt is required for codex.
-    await providerSelect.selectOption('proxy-a');
+    await pickPierSelectOption(page, providerSelect, 'proxy-a');
     const prompt = page.getByTestId('pier-fork-prompt');
     await prompt.waitFor();
     const submit = page.getByTestId('pier-fork-submit');
@@ -374,7 +379,7 @@ test(
     // Runtime switch uses client.create and navigates inside the embed.
     const runtimeSelectAfterFork = page.getByTestId('readonly-runtime-select');
     await runtimeSelectAfterFork.waitFor();
-    await runtimeSelectAfterFork.selectOption('claude');
+    await pickPierSelectOption(page, runtimeSelectAfterFork, 'claude');
     await page.waitForFunction(
       () => (window as unknown as { __calls: { create: unknown[] } }).__calls.create.length === 1,
     );
@@ -519,7 +524,7 @@ test(
       `unexpected inline style: ${bridgeStyle.inlineStyle}`,
     );
 
-    await page.getByTestId('readonly-provider-select').selectOption('proxy-a');
+    await pickPierSelectOption(page, page.getByTestId('readonly-provider-select'), 'proxy-a');
     await page.waitForFunction(
       () => (window as unknown as { __calls: { hostFork: unknown } }).__calls.hostFork !== null,
     );
@@ -542,7 +547,7 @@ test(
       0,
     );
 
-    await page.getByTestId('readonly-runtime-select').selectOption('claude');
+    await pickPierSelectOption(page, page.getByTestId('readonly-runtime-select'), 'claude');
     await page.waitForFunction(
       () =>
         (window as unknown as { __calls: { hostRuntime: unknown } }).__calls.hostRuntime !== null,

@@ -16,6 +16,8 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import type { MattersClient } from '../client.ts';
+import { PierConfirmDialog } from '../../../../packages/react/src/primitives/PierConfirmDialog.tsx';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { MatterCreateForm } from './MatterCreateForm.tsx';
 import { MatterHandoverModal } from './handover-modal.tsx';
@@ -112,15 +114,17 @@ function MemberNote({
           value={tags}
           onChange={(e) => setTags(e.target.value)}
         />
-        <select
-          aria-label="工作状态"
+        <PierSelect
+          ariaLabel="工作状态"
+          title="选择工作状态"
           value={workState}
-          onChange={(e) => setWorkState(e.target.value as MatterSessionWorkState)}
-        >
-          <option value="active">活跃</option>
-          <option value="done">已完成</option>
-          <option value="archived">已归档</option>
-        </select>
+          options={[
+            { value: 'active', label: '活跃' },
+            { value: 'done', label: '已完成' },
+            { value: 'archived', label: '已归档' },
+          ]}
+          onChange={(next) => setWorkState(next as MatterSessionWorkState)}
+        />
       </div>
       <div className="matter-member-actions">
         <button
@@ -205,6 +209,7 @@ export function MatterDrawer({
   const [delChildId, setDelChildId] = useState('');
   const [delGoal, setDelGoal] = useState('');
   const [delAcceptance, setDelAcceptance] = useState('');
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['matter-detail', matterId],
@@ -221,6 +226,7 @@ export function MatterDrawer({
     setQuery('');
     setEditingSession('');
     setHandoverModal(null);
+    setConfirmDeleteOpen(false);
     setError('');
     if (matterId !== '__create__') setPendingCreateParentId(null);
   }, [matterId]);
@@ -241,11 +247,17 @@ export function MatterDrawer({
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !handoverModal) onClose();
+      if (
+        event.key === 'Escape' &&
+        !handoverModal &&
+        !confirmDeleteOpen &&
+        !document.querySelector('[data-pier-floating-overlay]')
+      )
+        onClose();
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, handoverModal]);
+  }, [onClose, handoverModal, confirmDeleteOpen]);
 
   const invalidate = () => {
     void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
@@ -688,15 +700,7 @@ export function MatterDrawer({
                           <button
                             type="button"
                             className="quiet-link-btn is-danger"
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `确定删除事项「${detailQuery.data.matter.title}」吗？子事项会自动上移，成员会话会恢复为普通独立会话，不会删除原生会话内容。`,
-                                )
-                              ) {
-                                deleteMutation.mutate();
-                              }
-                            }}
+                            onClick={() => setConfirmDeleteOpen(true)}
                           >
                             删除事项
                           </button>
@@ -722,19 +726,18 @@ export function MatterDrawer({
                           </label>
                           <label className="matter-field">
                             <span>上级事项</span>
-                            <select
+                            <PierSelect
+                              ariaLabel="上级事项"
+                              title="选择上级事项"
                               value={editParentId}
-                              onChange={(e) => setEditParentId(e.target.value)}
-                            >
-                              <option value="">根级事项</option>
-                              {activeMatters
-                                .filter((m) => m.id !== matterId)
-                                .map((m) => (
-                                  <option key={m.id} value={m.id}>
-                                    {matterTitlePath(m)}
-                                  </option>
-                                ))}
-                            </select>
+                              options={[
+                                { value: '', label: '根级事项' },
+                                ...activeMatters
+                                  .filter((m) => m.id !== matterId)
+                                  .map((m) => ({ value: m.id, label: matterTitlePath(m) })),
+                              ]}
+                              onChange={setEditParentId}
+                            />
                           </label>
                           <label className="matter-field">
                             <span>说明</span>
@@ -746,21 +749,21 @@ export function MatterDrawer({
                           </label>
                           <label className="matter-field">
                             <span>默认权限</span>
-                            <select
-                              aria-label="默认权限"
+                            <PierSelect
+                              ariaLabel="默认权限"
+                              title="选择默认权限"
                               value={editPermissionMode}
-                              onChange={(e) =>
-                                setEditPermissionMode(
-                                  e.target.value as MatterDefaultPermissionMode | '',
-                                )
+                              options={[
+                                { value: '', label: '跟随主控/运行时默认' },
+                                { value: 'full-access', label: '完全访问' },
+                                { value: 'auto', label: '自动模式' },
+                                { value: 'ask', label: '请求批准' },
+                                { value: 'read-only', label: '只读' },
+                              ]}
+                              onChange={(next) =>
+                                setEditPermissionMode(next as MatterDefaultPermissionMode | '')
                               }
-                            >
-                              <option value="">跟随主控/运行时默认</option>
-                              <option value="full-access">完全访问</option>
-                              <option value="auto">自动模式</option>
-                              <option value="ask">请求批准</option>
-                              <option value="read-only">只读</option>
-                            </select>
+                            />
                           </label>
                           <div className="matter-policy-row">
                             <label className="matter-field matter-field-inline">
@@ -1009,39 +1012,45 @@ export function MatterDrawer({
                       >
                         <h4>{mc(isEn).members.manualTitle}</h4>
                         <div className="matter-inline-grid">
-                          <select
+                          <PierSelect
                             value={delSupervisorId}
-                            onChange={(e) => setDelSupervisorId(e.target.value)}
-                            aria-label={isEn ? 'Supervisor session' : '主控会话'}
-                            data-testid="matter-manual-supervisor"
-                          >
-                            <option value="">
-                              {isEn ? 'Select supervisor…' : '选择主控会话…'}
-                            </option>
-                            {sessions.slice(0, 80).map((s) => (
-                              <option key={s.id} value={s.id}>
-                                {s.title || s.nativeId}
-                              </option>
-                            ))}
-                          </select>
-                          <select
+                            onChange={setDelSupervisorId}
+                            locale={isEn ? 'en' : 'zh'}
+                            ariaLabel={isEn ? 'Supervisor session' : '主控会话'}
+                            title={isEn ? 'Supervisor session' : '选择主控会话'}
+                            testId="matter-manual-supervisor"
+                            options={[
+                              {
+                                value: '',
+                                label: isEn ? 'Select supervisor…' : '选择主控会话…',
+                              },
+                              ...sessions.slice(0, 80).map((s) => ({
+                                value: s.id,
+                                label: s.title || s.nativeId,
+                              })),
+                            ]}
+                          />
+                          <PierSelect
                             value={delChildId}
-                            onChange={(e) => setDelChildId(e.target.value)}
-                            aria-label={isEn ? 'Child session' : '被托管会话'}
-                            data-testid="matter-manual-child"
-                          >
-                            <option value="">
-                              {isEn ? 'Select child session…' : '选择被托管子会话…'}
-                            </option>
-                            {sessions
-                              .filter((s) => s.id !== delSupervisorId)
-                              .slice(0, 80)
-                              .map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.title || s.nativeId}
-                                </option>
-                              ))}
-                          </select>
+                            onChange={setDelChildId}
+                            locale={isEn ? 'en' : 'zh'}
+                            ariaLabel={isEn ? 'Child session' : '被托管会话'}
+                            title={isEn ? 'Child session' : '选择被托管子会话'}
+                            testId="matter-manual-child"
+                            options={[
+                              {
+                                value: '',
+                                label: isEn ? 'Select child session…' : '选择被托管子会话…',
+                              },
+                              ...sessions
+                                .filter((s) => s.id !== delSupervisorId)
+                                .slice(0, 80)
+                                .map((s) => ({
+                                  value: s.id,
+                                  label: s.title || s.nativeId,
+                                })),
+                            ]}
+                          />
                         </div>
                         <input
                           type="text"
@@ -1418,33 +1427,41 @@ export function MatterDrawer({
                         }}
                       >
                         <h4>将已有会话归入此事项</h4>
-                        <select
+                        <PierSelect
+                          ariaLabel="选择已有会话"
+                          title="选择要归入的会话"
                           value={addSessionId}
-                          onChange={(e) => setAddSessionId(e.target.value)}
-                        >
-                          <option value="">选择已有会话…</option>
-                          {unassignedOrOther.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.title || s.nativeId}
-                            </option>
-                          ))}
-                        </select>
+                          options={[
+                            { value: '', label: '选择已有会话…' },
+                            ...unassignedOrOther.map((s) => ({
+                              value: s.id,
+                              label: s.title || s.nativeId,
+                            })),
+                          ]}
+                          onChange={setAddSessionId}
+                        />
                         <div className="matter-inline-grid">
-                          <select
+                          <PierSelect
+                            ariaLabel="会话角色"
+                            title="选择会话角色"
                             value={addRole}
-                            onChange={(e) => setAddRole(e.target.value as MatterSessionRole)}
-                          >
-                            <option value="member">普通成员</option>
-                            <option value="coordinator">主控会话（Leader）</option>
-                          </select>
-                          <select
+                            options={[
+                              { value: 'member', label: '普通成员' },
+                              { value: 'coordinator', label: '主控会话（Leader）' },
+                            ]}
+                            onChange={(next) => setAddRole(next as MatterSessionRole)}
+                          />
+                          <PierSelect
+                            ariaLabel="上下文模式"
+                            title="选择上下文模式"
                             disabled={addRole === 'coordinator'}
                             value={addRole === 'coordinator' ? 'collaborate' : addMode}
-                            onChange={(e) => setAddMode(e.target.value as MatterContextMode)}
-                          >
-                            <option value="organize">仅归类（零注入）</option>
-                            <option value="collaborate">参与协作（下次发消息自动告知角色）</option>
-                          </select>
+                            options={[
+                              { value: 'organize', label: '仅归类（零注入）' },
+                              { value: 'collaborate', label: '参与协作（下次发消息自动告知角色）' },
+                            ]}
+                            onChange={(next) => setAddMode(next as MatterContextMode)}
+                          />
                         </div>
                         <button
                           type="submit"
@@ -1464,6 +1481,23 @@ export function MatterDrawer({
           </div>
         )}
       </div>
+      {!isCreateMode && detailQuery.data && (
+        <PierConfirmDialog
+          open={confirmDeleteOpen}
+          title={`删除事项「${detailQuery.data.matter.title}」？`}
+          description="子事项会自动上移，成员会话会恢复为普通独立会话，不会删除原生会话内容。"
+          confirmLabel="确认删除"
+          cancelLabel="取消"
+          tone="danger"
+          busy={deleteMutation.isPending}
+          testId="matter-delete-confirm-dialog"
+          onCancel={() => setConfirmDeleteOpen(false)}
+          onConfirm={() => {
+            setConfirmDeleteOpen(false);
+            deleteMutation.mutate();
+          }}
+        />
+      )}
       {handoverModal && !isCreateMode && detailQuery.data && (
         <MatterHandoverModal
           matterId={matterId}

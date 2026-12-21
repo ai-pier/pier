@@ -1,3 +1,5 @@
+@import '../../../../packages/react/src/primitives/pier-select.css';
+
 /* ==========================================================================
    @ai-pier/plugin-matters/ui — PierMatterPanel Styles
    Strictly isolated in plugin package; driven by unified --pier-* tokens.

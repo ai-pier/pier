@@ -1,5 +1,6 @@
 import { PierQuotaOverview } from './PierQuotaOverview.tsx';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { formatSummaryCsv } from '../export-format.ts';
 import type {
   UsageChannelsResponse,
@@ -309,68 +310,87 @@ export function PierUsageDashboard({
 
           <div className="pier-usage-filters">
             {isMultiDevice && (
-              <select
+              <PierSelect
                 className="pier-usage-select"
-                aria-label={isEn ? 'Filter by device' : '按设备筛选'}
+                variant="compact"
+                locale={locale}
+                theme={theme === 'dark' || theme === 'light' ? theme : undefined}
+                ariaLabel={isEn ? 'Filter by device' : '按设备筛选'}
+                title={isEn ? 'Filter by device' : '按设备筛选'}
                 value={device}
-                onChange={(e) => setDevice(e.target.value)}
-                data-testid="usage-filter-device"
-              >
-                <option value="">
-                  {isEn ? `All Devices (${devices.length})` : `全部设备 (${devices.length})`}
-                </option>
-                {devices.map((d) => (
-                  <option key={d.deviceId} value={d.deviceId}>
-                    {`${d.name} · ${formatDeviceSyncStatus(d.syncStatus, locale)}`}
-                  </option>
-                ))}
-              </select>
+                onChange={setDevice}
+                testId="usage-filter-device"
+                options={[
+                  {
+                    value: '',
+                    label: isEn
+                      ? `All Devices (${devices.length})`
+                      : `全部设备 (${devices.length})`,
+                  },
+                  ...devices.map((d) => ({
+                    value: d.deviceId,
+                    label: `${d.name} · ${formatDeviceSyncStatus(d.syncStatus, locale)}`,
+                  })),
+                ]}
+              />
             )}
 
-            <select
+            <PierSelect
               className="pier-usage-select"
-              aria-label={isEn ? 'Filter by channel' : '按通道筛选'}
+              variant="compact"
+              locale={locale}
+              theme={theme === 'dark' || theme === 'light' ? theme : undefined}
+              ariaLabel={isEn ? 'Filter by channel' : '按通道筛选'}
+              title={isEn ? 'Filter by channel' : '按通道筛选'}
               value={channel}
-              onChange={(e) => setChannel(e.target.value)}
-              data-testid="usage-filter-channel"
-            >
-              <option value="">{isEn ? 'All Channels' : '全部通道'}</option>
-              {(channelsRes?.channels ?? []).map((ch) => (
-                <option key={ch.channelId} value={ch.channelId}>
-                  {ch.label}
-                </option>
-              ))}
-            </select>
+              onChange={setChannel}
+              testId="usage-filter-channel"
+              options={[
+                { value: '', label: isEn ? 'All Channels' : '全部通道' },
+                ...(channelsRes?.channels ?? []).map((ch) => ({
+                  value: ch.channelId,
+                  label: ch.label,
+                })),
+              ]}
+            />
 
-            <select
+            <PierSelect
               className="pier-usage-select"
-              aria-label={isEn ? 'Filter by runtime' : '按运行时筛选'}
+              variant="compact"
+              locale={locale}
+              theme={theme === 'dark' || theme === 'light' ? theme : undefined}
+              ariaLabel={isEn ? 'Filter by runtime' : '按运行时筛选'}
+              title={isEn ? 'Filter by runtime' : '按运行时筛选'}
               value={runtime}
-              onChange={(e) => setRuntime(e.target.value)}
-              data-testid="usage-filter-runtime"
-            >
-              <option value="">{isEn ? 'All Runtimes' : '全部运行时'}</option>
-              {runtimesList.map((rt) => (
-                <option key={rt} value={rt}>
-                  {rt}
-                </option>
-              ))}
-            </select>
+              onChange={setRuntime}
+              testId="usage-filter-runtime"
+              options={[
+                { value: '', label: isEn ? 'All Runtimes' : '全部运行时' },
+                ...runtimesList.map((rt) => ({
+                  value: rt,
+                  label: rt,
+                })),
+              ]}
+            />
 
-            <select
+            <PierSelect
               className="pier-usage-select"
-              aria-label={isEn ? 'Filter by model' : '按模型筛选'}
+              variant="compact"
+              locale={locale}
+              theme={theme === 'dark' || theme === 'light' ? theme : undefined}
+              ariaLabel={isEn ? 'Filter by model' : '按模型筛选'}
+              title={isEn ? 'Filter by model' : '按模型筛选'}
               value={model}
-              onChange={(e) => setModel(e.target.value)}
-              data-testid="usage-filter-model"
-            >
-              <option value="">{isEn ? 'All Models' : '全部模型'}</option>
-              {modelOptions.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+              onChange={setModel}
+              testId="usage-filter-model"
+              options={[
+                { value: '', label: isEn ? 'All Models' : '全部模型' },
+                ...modelOptions.map((m) => ({
+                  value: m,
+                  label: m,
+                })),
+              ]}
+            />
 
             <label className="pier-usage-checkbox">
               <input

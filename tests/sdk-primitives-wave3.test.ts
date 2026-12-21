@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright';
+import { listPierSelectOptions, readPierSelectValue } from './helpers/pier-select.ts';
 import {
   PierError,
   type Adapter,
@@ -627,11 +628,12 @@ test(
     await devPanel.getByTestId('pier-devices-pair-copy').waitFor();
 
     // NewSessionDialog with maxPermissionMode='ask-user' hides 'full-access'
-    const newPermOptions = await reactPage
-      .locator(
-        '[data-pier-primitive="new-session-dialog"] [data-testid="pier-new-session-permission"] option',
-      )
-      .allInnerTexts();
+    const newPermTrigger = reactPage.locator(
+      '[data-pier-primitive="new-session-dialog"] [data-testid="pier-new-session-permission"]',
+    );
+    const newPermOptions = (await listPierSelectOptions(reactPage, newPermTrigger)).map(
+      (opt) => opt.label,
+    );
     assert.equal(
       newPermOptions.some((label) => label.includes('完全访问')),
       false,
@@ -644,7 +646,7 @@ test(
     const permSelect = forkBox.getByTestId('pier-fork-permission');
     assert.equal(await permSelect.isDisabled(), true);
     assert.equal(await permSelect.getAttribute('data-locked'), 'true');
-    assert.equal(await permSelect.inputValue(), 'read-only');
+    assert.equal(await readPierSelectValue(permSelect), 'read-only');
 
     // readOnlyOnly dialog disables Normal Fork button
     const roOnlyBox = reactPage.getByTestId('fork-readonly-only');

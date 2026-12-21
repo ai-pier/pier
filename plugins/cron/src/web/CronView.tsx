@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type {
   CreateCronJobInput,
   CronHistoryResponse,
@@ -1242,28 +1243,30 @@ export function CronView({
                     {isEn ? 'Target Session' : '目标会话'}
                   </label>
                   {sessions.length > 0 && (
-                    <select
+                    <PierSelect
                       id="cron-session-select"
+                      ariaLabel={isEn ? 'Target Session' : '目标会话'}
+                      title={isEn ? 'Target Session' : '选择目标会话'}
+                      testId="cron-field-session-select"
+                      locale={isEn ? 'en' : 'zh'}
                       value={
                         sessions.some((s) => s.id === editorForm.sessionId)
                           ? editorForm.sessionId
                           : ''
                       }
-                      data-testid="cron-field-session-select"
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          setEditorForm({ ...editorForm, sessionId: e.target.value });
+                      options={[
+                        { value: '', label: isEn ? 'Select a session…' : '选择现有会话…' },
+                        ...sessions.map((s) => ({
+                          value: s.id,
+                          label: `${s.title || shortId(s.id)} (${s.agent}${s.device ? ` · ${s.device.name}` : ''})`,
+                        })),
+                      ]}
+                      onChange={(next) => {
+                        if (next) {
+                          setEditorForm({ ...editorForm, sessionId: next });
                         }
                       }}
-                    >
-                      <option value="">{isEn ? 'Select a session…' : '选择现有会话…'}</option>
-                      {sessions.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.title || shortId(s.id)} ({s.agent}
-                          {s.device ? ` · ${s.device.name}` : ''})
-                        </option>
-                      ))}
-                    </select>
+                    />
                   )}
                   <input
                     type="text"
@@ -1301,19 +1304,22 @@ export function CronView({
                       <label htmlFor="cron-device-select">
                         {isEn ? 'Device (optional)' : '目标设备（可选）'}
                       </label>
-                      <select
+                      <PierSelect
                         id="cron-device-select"
+                        ariaLabel={isEn ? 'Device (optional)' : '目标设备（可选）'}
+                        title={isEn ? 'Target device' : '选择目标设备'}
+                        testId="cron-field-device"
+                        locale={isEn ? 'en' : 'zh'}
                         value={editorForm.deviceId}
-                        data-testid="cron-field-device"
-                        onChange={(e) => setEditorForm({ ...editorForm, deviceId: e.target.value })}
-                      >
-                        <option value="">{isEn ? 'Local hub' : '本机'}</option>
-                        {devices.map((dev) => (
-                          <option key={dev.id} value={dev.id}>
-                            {dev.name} {dev.online ? '' : isEn ? '(offline)' : '（离线）'}
-                          </option>
-                        ))}
-                      </select>
+                        options={[
+                          { value: '', label: isEn ? 'Local hub' : '本机' },
+                          ...devices.map((dev) => ({
+                            value: dev.id,
+                            label: `${dev.name}${dev.online ? '' : isEn ? ' (offline)' : '（离线）'}`,
+                          })),
+                        ]}
+                        onChange={(next) => setEditorForm({ ...editorForm, deviceId: next })}
+                      />
                     </div>
                   </div>
 
@@ -1374,20 +1380,24 @@ export function CronView({
                   <label htmlFor="cron-misfire-select">
                     {isEn ? 'Missed Window Policy' : '漏点补跑策略'}
                   </label>
-                  <select
+                  <PierSelect
                     id="cron-misfire-select"
+                    ariaLabel={isEn ? 'Missed Window Policy' : '漏点补跑策略'}
+                    title={isEn ? 'Missed Window Policy' : '选择漏点补跑策略'}
+                    testId="cron-field-misfire"
+                    locale={isEn ? 'en' : 'zh'}
                     value={editorForm.misfirePolicy}
-                    data-testid="cron-field-misfire"
-                    onChange={(e) =>
+                    options={[
+                      { value: 'skip', label: isEn ? 'Skip missed window' : '跳过漏点（推荐）' },
+                      { value: 'run-once', label: isEn ? 'Catch up once' : '唤醒后补跑一次' },
+                    ]}
+                    onChange={(next) =>
                       setEditorForm({
                         ...editorForm,
-                        misfirePolicy: e.target.value as CronMisfirePolicy,
+                        misfirePolicy: next as CronMisfirePolicy,
                       })
                     }
-                  >
-                    <option value="skip">{isEn ? 'Skip missed window' : '跳过漏点（推荐）'}</option>
-                    <option value="run-once">{isEn ? 'Catch up once' : '唤醒后补跑一次'}</option>
-                  </select>
+                  />
                 </div>
 
                 <div className="pier-cron-field pier-cron-checkbox-field">

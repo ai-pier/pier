@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import type { PierSidePaneContext } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { TerminalClient } from '../client.ts';
 import {
   clampCols,
@@ -885,15 +886,17 @@ export function TerminalPane({ ctx, wsUrlFor }: TerminalPaneProps) {
           {devices.length > 0 && (
             <label className="pier-term-device-wrap" title={activeDevice?.name ?? selectedDeviceId}>
               <span className="pier-term-sr-only">{isEn ? 'Target device' : '目标设备'}</span>
-              <select
+              <PierSelect
                 className="pier-term-device-select"
-                data-testid="terminal-device-select"
+                variant="compact"
+                locale={isEn ? 'en' : 'zh'}
+                theme={ctx.theme === 'dark' || ctx.theme === 'light' ? ctx.theme : undefined}
+                testId="terminal-device-select"
                 value={selectedDeviceId}
                 disabled={busyAction}
-                aria-label={isEn ? 'Target device' : '切换终端设备'}
-                onChange={(e) => void handleDeviceChange(e.target.value)}
-              >
-                {devices.map((device) => {
+                ariaLabel={isEn ? 'Target device' : '切换终端设备'}
+                title={isEn ? 'Target device' : '切换终端设备'}
+                options={devices.map((device) => {
                   const usable = device.online && device.hasTerminalPlugin;
                   const tag = device.local
                     ? isEn
@@ -908,14 +911,14 @@ export function TerminalPane({ ctx, wsUrlFor }: TerminalPaneProps) {
                           ? ' (No plugin)'
                           : '（未装插件）'
                         : '';
-                  return (
-                    <option key={device.id} value={device.id} disabled={!usable}>
-                      {device.name}
-                      {tag}
-                    </option>
-                  );
+                  return {
+                    value: device.id,
+                    label: `${device.name}${tag}`,
+                    disabled: !usable,
+                  };
                 })}
-              </select>
+                onChange={(next) => void handleDeviceChange(next)}
+              />
             </label>
           )}
 

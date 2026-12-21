@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { Creation } from './api.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { CreateMatterPanel } from './MatterCreatePanel.tsx';
 import { MatterManageTab } from './MatterManageTab.tsx';
@@ -13,7 +14,14 @@ export function MatterDrawer({ store, isEn }: { store: MattersWebStore; isEn: bo
   useEffect(() => {
     if (!drawer) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') store.closeDrawer();
+      if (
+        event.key === 'Escape' &&
+        !document.querySelector(
+          '[data-pier-select-root].pier-select-popover, [data-pier-select-root].pier-select-sheet-backdrop',
+        )
+      ) {
+        store.closeDrawer();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -310,20 +318,21 @@ function MatterDetailPanel({
                     <>
                       <label className="mn-field">
                         <span>{isEn ? 'Supervised by' : '交由哪位主控验收'}</span>
-                        <select
-                          data-testid="mn-supervisor-select"
+                        <PierSelect
+                          ariaLabel={isEn ? 'Supervised by' : '交由哪位主控验收'}
+                          title={isEn ? 'Supervised by' : '选择验收主控'}
+                          testId="mn-supervisor-select"
+                          locale={isEn ? 'en' : 'zh'}
                           value={supervisorId}
-                          onChange={(e) => setSupervisorId(e.target.value)}
-                        >
-                          {coordinators.map((coord) => {
+                          options={coordinators.map((coord) => {
                             const session = sessionsById.get(coord.sessionId);
-                            return (
-                              <option key={coord.sessionId} value={coord.sessionId}>
-                                {session?.title || coord.summary || coord.sessionId}
-                              </option>
-                            );
+                            return {
+                              value: coord.sessionId,
+                              label: session?.title || coord.summary || coord.sessionId,
+                            };
                           })}
-                        </select>
+                          onChange={setSupervisorId}
+                        />
                       </label>
                       <label className="mn-field">
                         <span>

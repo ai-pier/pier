@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { QuotaView } from '@ai-pier/core';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { resolveQuotaClient } from './quota-client.ts';
 import type { QuotaOverviewResponse } from '../quota-model.ts';
 import { quotaTargetKey } from '../quota-model.ts';
@@ -183,25 +184,41 @@ export function PierQuotaOverview({
         <div className="pier-q-filters">
           <label>
             {en ? 'Device' : '设备'}
-            <select value={device} onChange={(event) => setDevice(event.target.value)}>
-              <option value="">{en ? 'All devices' : '全部设备'}</option>
-              {data?.devices.map((entry) => (
-                <option key={entry.deviceId} value={entry.deviceId}>
-                  {entry.deviceName}
-                </option>
-              ))}
-            </select>
+            <PierSelect
+              variant="compact"
+              locale={en ? 'en' : 'zh'}
+              theme={theme === 'dark' || theme === 'light' ? theme : undefined}
+              ariaLabel={en ? 'Device' : '设备'}
+              title={en ? 'Filter by device' : '按设备筛选'}
+              value={device}
+              onChange={setDevice}
+              options={[
+                { value: '', label: en ? 'All devices' : '全部设备' },
+                ...(data?.devices ?? []).map((entry) => ({
+                  value: entry.deviceId,
+                  label: entry.deviceName,
+                })),
+              ]}
+            />
           </label>
           <label>
             {en ? 'Channel' : '通道'}
-            <select value={owner} onChange={(event) => setOwner(event.target.value)}>
-              <option value="">{en ? 'All channels' : '全部通道'}</option>
-              {owners.map((value) => (
-                <option key={value} value={value}>
-                  {value}
-                </option>
-              ))}
-            </select>
+            <PierSelect
+              variant="compact"
+              locale={en ? 'en' : 'zh'}
+              theme={theme === 'dark' || theme === 'light' ? theme : undefined}
+              ariaLabel={en ? 'Channel' : '通道'}
+              title={en ? 'Filter by channel' : '按通道筛选'}
+              value={owner}
+              onChange={setOwner}
+              options={[
+                { value: '', label: en ? 'All channels' : '全部通道' },
+                ...owners.map((value) => ({
+                  value,
+                  label: value,
+                })),
+              ]}
+            />
           </label>
         </div>
       </header>

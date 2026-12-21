@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { chromium, type Page } from 'playwright';
+import { listPierSelectOptions, pickPierSelectOption } from './helpers/pier-select.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -243,10 +244,20 @@ test(
 
         const providerSelect = page.getByTestId('readonly-provider-select');
         await providerSelect.waitFor();
-        assert.equal(await providerSelect.locator('option[value="proxy-recovery"]').count(), 1);
+        assert.equal(
+          (await listPierSelectOptions(page, providerSelect)).filter(
+            (opt) => opt.value === 'proxy-recovery',
+          ).length,
+          1,
+        );
         const runtimeSelect = page.getByTestId('readonly-runtime-select');
         await runtimeSelect.waitFor();
-        assert.equal(await runtimeSelect.locator('option[value="alt-runtime"]').count(), 1);
+        assert.equal(
+          (await listPierSelectOptions(page, runtimeSelect)).filter(
+            (opt) => opt.value === 'alt-runtime',
+          ).length,
+          1,
+        );
 
         await assertNoHorizontalOverflow(page, view.width);
         assert.deepEqual(errors, [], `page errors at ${view.width} ${view.theme}`);
@@ -289,7 +300,11 @@ test(
     try {
       await page.getByTestId('readonly-recovery-actions').waitFor();
 
-      await page.getByTestId('readonly-provider-select').selectOption('proxy-recovery');
+      await pickPierSelectOption(
+        page,
+        page.getByTestId('readonly-provider-select'),
+        'proxy-recovery',
+      );
       const dialog = page.getByTestId('fork-provider-dialog');
       await dialog.waitFor();
       // Read-only mode hides the composer, so the "arm composer then send" path must not exist.
@@ -304,7 +319,7 @@ test(
       await page.getByRole('button', { name: '取消' }).click();
       await dialog.waitFor({ state: 'detached' });
 
-      await page.getByTestId('readonly-runtime-select').selectOption('alt-runtime');
+      await pickPierSelectOption(page, page.getByTestId('readonly-runtime-select'), 'alt-runtime');
       const home = page.getByTestId('home-composer');
       await home.waitFor();
       await home.getByTestId('home-env-summary').click();

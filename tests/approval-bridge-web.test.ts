@@ -10,6 +10,7 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, Decision, Message, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { openMobileSessionList } from './helpers/mobile-nav.ts';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 
 /**
  * P0 regression: a waiting-approval session with a projected tri-state card
@@ -188,7 +189,7 @@ test(
       // The read-only composer branch still hosts the live tier switcher.
       const select = page.getByTestId('live-permission-select');
       await select.waitFor();
-      await select.selectOption('accept-edits');
+      await pickPierSelectOption(page, select, 'accept-edits');
       await page.waitForFunction(
         (calls: string[]) => calls.includes('accept-edits'),
         ctx.modeCalls,

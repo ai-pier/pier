@@ -1,6 +1,7 @@
 import { useState, useSyncExternalStore } from 'react';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
 import { formatError, type IntakeRecord, type Route } from './api.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 
@@ -154,19 +155,20 @@ function ComposerIntakePrompt({
         ) : (
           <>
             {matters.length > 1 && (
-              <select
+              <PierSelect
                 className="mn-btn-sm mn-intake-select"
-                aria-label={isEn ? 'Suggested matters' : '候选事项'}
+                variant="compact"
+                locale={isEn ? 'en' : 'zh'}
+                ariaLabel={isEn ? 'Suggested matters' : '候选事项'}
+                title={isEn ? 'Suggested matters' : '选择候选事项'}
                 value={matter.id}
                 disabled={busy}
-                onChange={(event) => setSelected(event.target.value)}
-              >
-                {matters.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.title}
-                  </option>
-                ))}
-              </select>
+                options={matters.map((m) => ({
+                  value: m.id,
+                  label: m.title,
+                }))}
+                onChange={setSelected}
+              />
             )}
             <button
               type="button"
@@ -184,19 +186,20 @@ function ComposerIntakePrompt({
               {isEn ? `Join “${matter.title}” as a lead` : `作为新主控加入「${matter.title}」`}
             </button>
             {leads.length > 1 && (
-              <select
+              <PierSelect
                 className="mn-btn-sm mn-intake-select"
-                aria-label={isEn ? 'Supervising lead' : '托管主控'}
+                variant="compact"
+                locale={isEn ? 'en' : 'zh'}
+                ariaLabel={isEn ? 'Supervising lead' : '托管主控'}
+                title={isEn ? 'Supervising lead' : '选择托管主控'}
                 value={lead.sessionId}
                 disabled={busy}
-                onChange={(event) => setLeadId(event.target.value)}
-              >
-                {leads.map(({ sessionId }) => (
-                  <option key={sessionId} value={sessionId}>
-                    {name(sessionId)}
-                  </option>
-                ))}
-              </select>
+                options={leads.map(({ sessionId }) => ({
+                  value: sessionId,
+                  label: name(sessionId),
+                }))}
+                onChange={setLeadId}
+              />
             )}
             {lead && (
               <button

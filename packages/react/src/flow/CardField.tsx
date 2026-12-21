@@ -1,3 +1,4 @@
+import { PierSelect } from '../primitives/PierSelect.tsx';
 import { rows, string, type CardItem } from './view-data.ts';
 
 export function fieldValue(item: CardItem): string {
@@ -36,24 +37,21 @@ export function CardField({
     return (
       <label className="flow-card-field">
         <span>{label}</span>
-        <select
-          {...common}
+        <PierSelect
+          ariaLabel={label}
+          title={label}
+          disabled={disabled}
+          required={item.required === true}
           multiple={multi}
-          value={multi ? selected : value}
-          onChange={(e) =>
-            onChange(
-              multi
-                ? JSON.stringify([...e.target.selectedOptions].map((o) => o.value))
-                : e.target.value,
-            )
-          }
-        >
-          {choices.map((c, i) => (
-            <option key={i} value={string(c.value)}>
-              {string(c.title) || string(c.label) || string(c.value)}
-            </option>
-          ))}
-        </select>
+          value={multi ? '' : value}
+          values={multi ? selected : undefined}
+          options={choices.map((c) => ({
+            value: string(c.value),
+            label: string(c.title) || string(c.label) || string(c.value),
+          }))}
+          onChange={(next) => onChange(next)}
+          onChangeMultiple={(nextList) => onChange(JSON.stringify(nextList))}
+        />
       </label>
     );
   }

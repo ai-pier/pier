@@ -7,6 +7,7 @@ import {
   type Creation,
 } from './api.ts';
 import { supportsIntake } from '../intake.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 
@@ -94,12 +95,21 @@ export function HomeContextPillSlot({
   useEffect(() => {
     if (!open) return;
     const onDown = (event: PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+      const target = event.target;
+      if (target instanceof Element && target.closest('[data-pier-select-root]')) return;
+      if (wrapRef.current && !wrapRef.current.contains(target as Node)) {
         setOpen(false);
       }
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      if (
+        event.key === 'Escape' &&
+        !document.querySelector(
+          '[data-pier-select-root].pier-select-popover, [data-pier-select-root].pier-select-sheet-backdrop',
+        )
+      ) {
+        setOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('keydown', onKey);
@@ -498,16 +508,19 @@ export function HomeContextPillSlot({
                 {current.supervisorSessionId && matterCoordinators.length > 1 && (
                   <label className="mn-pop-select">
                     <span>{isEn ? 'Lead' : '主控'}</span>
-                    <select
+                    <PierSelect
+                      ariaLabel={isEn ? 'Lead' : '主控'}
+                      title={isEn ? 'Select lead' : '选择主控'}
+                      testId="mn-home-scope-lead-select"
+                      variant="compact"
+                      locale={isEn ? 'en' : 'zh'}
                       value={current.supervisorSessionId}
-                      onChange={(e) => pickMatter(current.matterId!, 'worker', e.target.value)}
-                    >
-                      {matterCoordinators.map((c) => (
-                        <option key={c.sessionId} value={c.sessionId}>
-                          {sessionsById.get(c.sessionId)?.title || c.summary || c.sessionId}
-                        </option>
-                      ))}
-                    </select>
+                      options={matterCoordinators.map((c) => ({
+                        value: c.sessionId,
+                        label: sessionsById.get(c.sessionId)?.title || c.summary || c.sessionId,
+                      }))}
+                      onChange={(next) => pickMatter(current.matterId!, 'worker', next)}
+                    />
                   </label>
                 )}
               </div>

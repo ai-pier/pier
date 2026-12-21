@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { MatterDelegation, MatterMemberSummary } from '../model.ts';
 import { mc } from './i18n.ts';
 import { Icon } from './Icon.tsx';
@@ -47,19 +48,20 @@ function LeadPicker({
 }) {
   const copy = mc(isEn).members;
   return (
-    <select
+    <PierSelect
       className="matter-lead-picker"
+      variant="compact"
+      locale={isEn ? 'en' : 'zh'}
       value={value}
-      onChange={(e) => onChange(e.target.value)}
-      aria-label={copy.leadPickerLabel}
-      data-testid={testid}
-    >
-      {coordinators.map((lead) => (
-        <option key={lead.sessionId} value={lead.sessionId}>
-          {lead.title || lead.sessionId.slice(-12)}
-        </option>
-      ))}
-    </select>
+      onChange={onChange}
+      ariaLabel={copy.leadPickerLabel}
+      title={copy.leadPickerLabel}
+      testId={testid}
+      options={coordinators.map((lead) => ({
+        value: lead.sessionId,
+        label: lead.title || lead.sessionId.slice(-12),
+      }))}
+    />
   );
 }
 

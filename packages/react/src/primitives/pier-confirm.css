@@ -1,0 +1,128 @@
+/* ==========================================================================
+   PierConfirmDialog — Shared In-App Confirmation Modal / Mobile Sheet
+   ========================================================================== */
+:where([data-pier-select-root]).pier-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--ps-overlay);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+:where([data-pier-select-root]) .pier-confirm-card {
+  width: min(420px, 100%);
+  padding: 20px 22px 18px;
+  border-radius: var(--ps-radius-lg);
+  border: 1px solid var(--ps-border);
+  background: var(--ps-surface);
+  color: var(--ps-text);
+  box-shadow: var(--ps-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+:where([data-pier-select-root]) .pier-confirm-handle {
+  display: none;
+  width: 36px;
+  height: 4px;
+  margin: -2px auto 2px;
+  border-radius: 999px;
+  background: var(--ps-border-strong);
+}
+
+:where([data-pier-select-root]) .pier-confirm-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--ps-text);
+}
+
+:where([data-pier-select-root]) .pier-confirm-desc {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ps-secondary);
+}
+
+:where([data-pier-select-root]) .pier-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+:where([data-pier-select-root]) .pier-confirm-btn {
+  min-height: 38px;
+  padding: 0 16px;
+  border-radius: var(--ps-radius-sm);
+  border: 1px solid var(--ps-border);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+:where([data-pier-select-root]) .pier-confirm-btn.is-cancel {
+  background: var(--ps-subtle);
+  color: var(--ps-text);
+}
+
+:where([data-pier-select-root]) .pier-confirm-btn.is-cancel:hover:not(:disabled) {
+  background: var(--ps-hover);
+  border-color: var(--ps-border-strong);
+}
+
+:where([data-pier-select-root]) .pier-confirm-btn.is-confirm {
+  background: var(--ps-accent);
+  border-color: var(--ps-accent);
+  color: var(--ps-accent-fg);
+  font-weight: 600;
+}
+
+:where([data-pier-select-root]) .pier-confirm-btn.is-confirm.is-danger {
+  background: var(--ps-danger);
+  border-color: var(--ps-danger);
+  color: #ffffff;
+}
+
+:where([data-pier-select-root]) .pier-confirm-btn.is-confirm.is-warning {
+  background: var(--ps-warning);
+  border-color: var(--ps-warning);
+  color: #ffffff;
+}
+
+@media (max-width: 760px) {
+  :where([data-pier-select-root]).pier-confirm-backdrop {
+    align-items: end;
+    padding: 0;
+  }
+
+  :where([data-pier-select-root]) .pier-confirm-card {
+    width: 100%;
+    border-radius: 18px 18px 0 0;
+    border-inline: 0;
+    border-bottom: 0;
+    padding: 12px 18px max(20px, env(safe-area-inset-bottom, 0px));
+  }
+
+  :where([data-pier-select-root]) .pier-confirm-handle {
+    display: block;
+  }
+
+  :where([data-pier-select-root]) .pier-confirm-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  :where([data-pier-select-root]) .pier-confirm-btn {
+    min-height: 46px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
+}

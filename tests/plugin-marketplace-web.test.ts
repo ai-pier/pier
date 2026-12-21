@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium, type Page } from 'playwright';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 import { marketplace, registry } from './fixtures/plugin-marketplace.ts';
 
 const desktop = { width: 1440, height: 900 };
@@ -58,7 +59,7 @@ test(
     const row = page.getByTestId('plugin-contributed');
     await panel.getByRole('button', { name: '添加插件源' }).click();
     await panel.getByLabel('目录地址').fill(url);
-    await panel.getByLabel('来源类型').selectOption('internal');
+    await pickPierSelectOption(page, panel.getByLabel('来源类型'), 'internal');
     await panel.getByLabel('源名称').fill('Internal contributions');
     await checkLayout(page, 'form');
     await panel.getByRole('button', { name: '订阅' }).click();

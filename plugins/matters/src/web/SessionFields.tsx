@@ -6,6 +6,7 @@ import {
   type MatterSessionRole,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { mc } from './i18n.ts';
 
@@ -140,6 +141,41 @@ export function Fields({
   const setMatterRole = (role: MatterSessionRole) => setPluginData({ ...context, role });
   const activeMatters = workspace.matters.filter((m) => m.status === 'active');
   const selectedMatter = activeMatters.find((m) => m.id === matterId);
+  const memberCountByMatter = new Map<string, number>();
+  for (const b of workspace.bindings) {
+    memberCountByMatter.set(b.matterId, (memberCountByMatter.get(b.matterId) ?? 0) + 1);
+  }
+  const matterOptions = [
+    {
+      value: '',
+      label: '独立会话',
+      description: '不归属具体事项，作为普通独立会话运行',
+      group: '默认模式',
+    },
+    ...activeMatters.map((m) => {
+      const count = memberCountByMatter.get(m.id) ?? 0;
+      return {
+        value: m.id,
+        label: m.title,
+        description: m.summary || undefined,
+        badge: count > 0 ? `${count} 会话` : '进行中',
+        group: '进行中的事项',
+      };
+    }),
+  ];
+  const roleOptions = [
+    {
+      value: 'coordinator',
+      label: '主控会话',
+      description: '统筹规划、拆解子任务并验收进展',
+      badge: 'Leader',
+    },
+    {
+      value: 'member',
+      label: '协作子会话',
+      description: '执行具体子任务并同步进展给主控',
+    },
+  ];
   return (
     <>
       {activeMatters.length > 0 && (
@@ -149,42 +185,35 @@ export function Fields({
           data-pier-env-summary={selectedMatter ? selectedMatter.title : '独立会话'}
           data-pier-env-tone={selectedMatter ? 'bound' : 'standalone'}
         >
-          <label className="launch-matter-select">
-            <Icon name="layers" size={14} />
-            <select
-              aria-label="所属事项"
+          <div className="launch-matter-select">
+            <PierSelect
+              ariaLabel="所属事项"
+              title="选择关联事项"
+              testId="new-session-matter-select"
+              leading={<Icon name="layers" size={14} />}
+              className="launch-matter-select-trigger"
               value={matterId}
               disabled={busy}
-              onChange={(event) => {
-                const next = event.target.value;
+              options={matterOptions}
+              onChange={(next) => {
                 setMatterId(next);
                 if (next) enableMcp();
               }}
-            >
-              <option value="">独立会话</option>
-              {activeMatters.map((m) => (
-                <option key={m.id} value={m.id}>
-                  事项：{m.title}
-                </option>
-              ))}
-            </select>
-            <Icon name="chevronDown" size={13} />
-          </label>
+            />
+          </div>
           {selectedMatter && (
-            <label className="launch-matter-select">
-              <select
-                aria-label="事项角色"
+            <div className="launch-matter-select is-role">
+              <PierSelect
+                ariaLabel="事项角色"
+                title="选择事项角色"
+                testId="new-session-matter-role-select"
+                className="launch-matter-select-trigger"
                 value={matterRole}
                 disabled={busy}
-                onChange={(event) => {
-                  setMatterRole(event.target.value as MatterSessionRole);
-                }}
-              >
-                <option value="coordinator">主控会话</option>
-                <option value="member">协作子会话</option>
-              </select>
-              <Icon name="chevronDown" size={13} />
-            </label>
+                options={roleOptions}
+                onChange={(next) => setMatterRole(next as MatterSessionRole)}
+              />
+            </div>
           )}
           {selectedMatter && (
             <small className="launch-matter-hint">仅此事项会话可按需拉取共享记忆</small>

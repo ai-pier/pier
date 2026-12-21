@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { context as esbuildContext } from 'esbuild';
 import { chromium } from 'playwright';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
@@ -2421,7 +2422,7 @@ test(
 
       // Interactive filter check via device dropdown on desktop light
       if (cfg.name === 'desktop-1440-light') {
-        await page.selectOption('[data-testid="usage-filter-device"]', remoteDeviceId);
+        await pickPierSelectOption(page, page.getByTestId('usage-filter-device'), remoteDeviceId);
         await page.waitForFunction(
           (expectedText: string) => {
             const el = document.querySelector('[data-testid="kpi-total-tokens"]');

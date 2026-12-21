@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Agent, PermissionMode } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import { PierSelect } from '@ai-pier/react';
 import { Icon } from './Icon.tsx';
 import { elevatedPermissionConfirmOptions, useConfirm } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
@@ -297,13 +298,22 @@ export function LivePermissionModeBar({
     <div className="readonly-recovery" data-testid="live-permission-mode">
       <label className="readonly-recovery-action">
         <span>{isEn ? 'Permission tier' : '权限模式'}</span>
-        <select
-          aria-label={isEn ? 'Switch permission tier' : '切换权限模式'}
-          data-testid="live-permission-select"
+        <PierSelect
+          ariaLabel={isEn ? 'Switch permission tier' : '切换权限模式'}
+          title={isEn ? 'Switch permission tier' : '切换权限模式'}
+          testId="live-permission-select"
+          variant="compact"
+          locale={isEn ? 'en' : 'zh'}
           value={value}
+          placeholder={isEn ? 'Choose tier' : '选择权限模式'}
           disabled={disabled || mutation.isPending || confirming}
-          onChange={async (event) => {
-            const mode = event.target.value;
+          options={modes.map((item) => ({
+            value: item.id,
+            label: item.label,
+            description: item.description,
+            badge: item.requiresConfirmation ? (isEn ? 'Elevated' : '高权限') : undefined,
+          }))}
+          onChange={async (mode) => {
             if (!mode || mode === currentMode || confirming) return;
             const target = modes.find((m) => m.id === mode);
             if (target?.requiresConfirmation) {
@@ -317,16 +327,7 @@ export function LivePermissionModeBar({
             }
             mutation.mutate(mode);
           }}
-        >
-          <option value="" disabled>
-            {isEn ? 'Choose tier' : '选择权限模式'}
-          </option>
-          {modes.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.label}
-            </option>
-          ))}
-        </select>
+        />
       </label>
       {mutation.isPending && (
         <span className="exec-state" role="status">

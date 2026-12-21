@@ -4,6 +4,7 @@ import {
   COORDINATOR_COLDSTART_PREVIEW_ZH,
 } from '../cold-start.ts';
 import { formatError } from './api.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 
@@ -136,14 +137,20 @@ export function CreateMatterPanel({
         {activeMatters.length > 0 && (
           <label className="mn-field">
             <span>{isEn ? 'Parent matter (optional)' : '上级事项（可选）'}</span>
-            <select value={parentId} onChange={(e) => setParentId(e.target.value)}>
-              <option value="">{isEn ? 'None (top-level)' : '无（顶层事项）'}</option>
-              {activeMatters.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.title}
-                </option>
-              ))}
-            </select>
+            <PierSelect
+              ariaLabel={isEn ? 'Parent matter (optional)' : '上级事项（可选）'}
+              title={isEn ? 'Parent matter' : '选择上级事项'}
+              locale={isEn ? 'en' : 'zh'}
+              value={parentId}
+              options={[
+                { value: '', label: isEn ? 'None (top-level)' : '无（顶层事项）' },
+                ...activeMatters.map((m) => ({
+                  value: m.id,
+                  label: m.title,
+                })),
+              ]}
+              onChange={setParentId}
+            />
           </label>
         )}
 
@@ -177,17 +184,18 @@ export function CreateMatterPanel({
           <div className="mn-subcard">
             <label className="mn-field">
               <span>{isEn ? 'Runtime' : '运行时'}</span>
-              <select
-                data-testid="mn-bootstrap-agent"
+              <PierSelect
+                ariaLabel={isEn ? 'Runtime' : '运行时'}
+                title={isEn ? 'Runtime' : '选择运行时'}
+                testId="mn-bootstrap-agent"
+                locale={isEn ? 'en' : 'zh'}
                 value={agent}
-                onChange={(e) => setAgent(e.target.value)}
-              >
-                {creatableRuntimes.map((rt) => (
-                  <option key={rt.id} value={rt.id}>
-                    {rt.label}
-                  </option>
-                ))}
-              </select>
+                options={creatableRuntimes.map((rt) => ({
+                  value: rt.id,
+                  label: rt.label,
+                }))}
+                onChange={setAgent}
+              />
             </label>
             <label className="mn-field">
               <span>{isEn ? 'Working directory' : '工作目录'}</span>

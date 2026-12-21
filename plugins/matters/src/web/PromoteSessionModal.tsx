@@ -7,6 +7,7 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { MattersClient } from '../client.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { sanitizeErrorReason } from './web-errors.ts';
 import { mc, formatCopy } from './i18n.ts';
@@ -238,19 +239,22 @@ export function PromoteSessionModal({
           {activeMatters.length > 0 && (
             <label className="matter-promote-field">
               <span>{copy.parentLabel}</span>
-              <select
-                data-testid="matter-promote-parent"
+              <PierSelect
+                ariaLabel={copy.parentLabel}
+                title={copy.parentLabel}
+                testId="matter-promote-parent"
+                locale={isEn ? 'en' : 'zh'}
                 value={parentId}
                 disabled={submitting}
-                onChange={(e) => setParentId(e.target.value)}
-              >
-                <option value="">{copy.parentNone}</option>
-                {activeMatters.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {matterTitlePath(m)}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: copy.parentNone },
+                  ...activeMatters.map((m) => ({
+                    value: m.id,
+                    label: matterTitlePath(m),
+                  })),
+                ]}
+                onChange={setParentId}
+              />
             </label>
           )}
 
