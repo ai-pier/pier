@@ -31,6 +31,7 @@ import { settleDraft } from './draft-settlement.ts';
 
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
+import { clearDraftPermissionMode, useLivePermissionSwitch } from './useLivePermissionSwitch.ts';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
@@ -509,8 +510,25 @@ export function useReplyComposer({
       requestSettings: undefined,
     });
   }
+  const livePermission = useLivePermissionSwitch({
+    client,
+    sessionId: id,
+    activityState: detail.session.activity.state,
+    currentMode: detail.replySelection?.permissionMode,
+    enabled: !pendingFork && !occupied && !connectionDisconnected && !stale,
+  });
   function changePermission(permissionMode?: string) {
-    if (pendingFork) setPendingFork({ ...pendingFork, permissionMode });
+    livePermission.clearError();
+    if (pendingFork) {
+      setPendingFork({ ...pendingFork, permissionMode });
+    } else if (permissionMode && livePermission.canHotSwitch) {
+      if (permissionMode === detail.replySelection?.permissionMode) {
+        clearDraftPermissionMode(id);
+        return;
+      }
+      livePermission.applyLive(permissionMode);
+      return;
+    }
     const current = loadDraft(id);
     const { permissionMode: _previous, ...other } = current.settings ?? {};
     const settings = { ...other, ...(permissionMode && { permissionMode }) };
@@ -523,6 +541,7 @@ export function useReplyComposer({
   }
 
   return {
+    livePermission,
     questions,
     occupied,
     isEn,

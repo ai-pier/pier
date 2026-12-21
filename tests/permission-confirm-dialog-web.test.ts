@@ -53,6 +53,8 @@ async function createFixture(t: TestContext) {
   const liveModeCalls: string[] = [];
   const forkPayloads: Array<ReplySettings | undefined> = [];
   const waitingId = 'wait-session-1';
+  const runningId = 'run-session-1';
+  const lockedWaitId = 'locked-wait-session-1';
   const replyId = 'reply-session-1';
   const now = new Date().toISOString();
 
@@ -77,9 +79,31 @@ async function createFixture(t: TestContext) {
         activity: { state: 'waiting-approval' },
       },
     ],
+    [
+      runningId,
+      {
+        nativeId: runningId,
+        title: '进行中可热切会话',
+        cwd: root,
+        updatedAt: now,
+        activity: { state: 'running' },
+      },
+    ],
+    [
+      lockedWaitId,
+      {
+        nativeId: lockedWaitId,
+        title: '只读锁定审批会话',
+        cwd: root,
+        updatedAt: now,
+        activity: { state: 'waiting-approval' },
+      },
+    ],
   ]);
 
   let waitingMode = 'read-only';
+  let waitingCleared = false;
+  let runningMode = 'read-only';
 
   const sampleAdapter: Adapter = {
     agent: 'codex',
@@ -97,17 +121,54 @@ async function createFixture(t: TestContext) {
       if (!session) throw new Error('not_found');
       if (id === waitingId) {
         return {
-          session,
+          session: {
+            ...session,
+            activity: { state: waitingCleared ? 'running' : 'waiting-approval' },
+          },
           messages: [],
           canConfigureReply: true,
-          access: { mode: 'read-only', reason: 'approval-pending' },
+          access: waitingCleared
+            ? { mode: 'reply' }
+            : { mode: 'read-only', reason: 'approval-pending' },
           replySelection: { permissionMode: waitingMode },
+          ...(waitingCleared
+            ? { steerableTurnId: 'turn-wait-1', interruptibleTurnId: 'turn-wait-1' }
+            : {
+                approvals: [
+                  {
+                    key: 'appr-1',
+                    title: '执行命令',
+                    description: 'npm test',
+                    choices: ['accept', 'always', 'decline'] as Decision[],
+                  },
+                ],
+              }),
+        };
+      }
+      if (id === runningId) {
+        return {
+          session,
+          messages: [],
+          canConfigureReply: false,
+          access: { mode: 'reply' },
+          steerableTurnId: 'turn-run-1',
+          interruptibleTurnId: 'turn-run-1',
+          replySelection: { model: 'meridian', permissionMode: runningMode },
+        };
+      }
+      if (id === lockedWaitId) {
+        return {
+          session,
+          messages: [],
+          canConfigureReply: false,
+          access: { mode: 'read-only', reason: 'approval-pending' },
+          replySelection: { permissionMode: 'read-only' },
           approvals: [
             {
-              key: 'appr-1',
+              key: 'appr-locked-1',
               title: '执行命令',
-              description: 'npm test',
-              choices: ['accept', 'always', 'decline'] as Decision[],
+              description: 'git status',
+              choices: ['decline'] as Decision[],
             },
           ],
         };
@@ -156,9 +217,14 @@ async function createFixture(t: TestContext) {
         },
       ];
     },
-    async setPermissionMode(_id, mode) {
-      liveModeCalls.push(mode);
-      waitingMode = mode;
+    async setPermissionMode(id, mode) {
+      liveModeCalls.push(`${id}:${mode}`);
+      if (id === waitingId) {
+        waitingMode = mode;
+        if (mode === 'full-access') waitingCleared = true;
+      } else if (id === runningId) {
+        runningMode = mode;
+      }
       return { permissionMode: mode };
     },
   };
@@ -199,6 +265,9 @@ async function createFixture(t: TestContext) {
   const listed = await client.list();
   const replyPublicId = listed.sessions.find((s) => s.title === '常规可续聊会话')!.id;
   const waitingPublicId = listed.sessions.find((s) => s.title === '审批等待只读会话')!.id;
+  const runningPublicId = listed.sessions.find((s) => s.title === '进行中可热切会话')!.id;
+  const lockedWaitPublicId = listed.sessions.find((s) => s.title === '只读锁定审批会话')!.id;
+  journal.lockSessionPermissionMode(lockedWaitPublicId, 'read-only');
 
   await client.recordExecutionPreset({
     agent: 'codex',
@@ -221,6 +290,8 @@ async function createFixture(t: TestContext) {
     token: journal.token,
     replyPublicId,
     waitingPublicId,
+    runningPublicId,
+    lockedWaitPublicId,
     liveModeCalls,
     forkPayloads,
   };
@@ -356,11 +427,40 @@ test(
       await dialog.waitFor();
       await dialog.getByTestId('permission-confirm-dialog-confirm').click();
       await dialog.waitFor({ state: 'detached' });
-      await page.waitForFunction(
-        (calls: string[]) => calls.includes('full-access'),
-        ctx.liveModeCalls,
-      );
-      assert.deepEqual(ctx.liveModeCalls, ['full-access']);
+      // Clearing approval transitions out of read-only waiting-approval and updates trigger to Full Access.
+      await page.getByTestId('approval-card').waitFor({ state: 'detached' });
+      await page.getByTestId('composer-exec-trigger').waitFor();
+      await page
+        .getByTestId('composer-exec-trigger')
+        .filter({ hasText: /完全访问/ })
+        .waitFor();
+      assert.deepEqual(ctx.liveModeCalls, ['wait-session-1:full-access']);
+
+      // Running session (!readOnly): ExecutionPanel hot-switches via setSessionPermissionMode after ConfirmDialog.
+      await page.goto(`${ctx.baseUrl}/#session=${encodeURIComponent(ctx.runningPublicId)}`);
+      await page.getByTestId('composer-exec-trigger').click();
+      await panel.waitFor();
+      await panel.getByRole('menuitemradio', { name: /完全访问/ }).click();
+      await dialog.waitFor();
+      await dialog.getByTestId('permission-confirm-dialog-confirm').click();
+      await dialog.waitFor({ state: 'detached' });
+      await page
+        .getByTestId('composer-exec-trigger')
+        .filter({ hasText: /完全访问/ })
+        .waitFor();
+      assert.deepEqual(ctx.liveModeCalls, [
+        'wait-session-1:full-access',
+        'run-session-1:full-access',
+      ]);
+
+      // Read-only maxPermissionMode locked session never exposes elevated full-access option.
+      await page.goto(`${ctx.baseUrl}/#session=${encodeURIComponent(ctx.lockedWaitPublicId)}`);
+      const lockedSelect = page.getByTestId('live-permission-select');
+      await lockedSelect.waitFor();
+      const lockedOptions = await lockedSelect
+        .locator('option:not([disabled])')
+        .evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value));
+      assert.deepEqual(lockedOptions, ['read-only']);
 
       assert.deepEqual(nativeDialogs, []);
       assert.deepEqual(pageErrors, []);

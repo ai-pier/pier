@@ -287,6 +287,7 @@ export const adapterMethods = [
   'readImage',
   'replyModels',
   'permissionModes',
+  'setPermissionMode',
   'createModels',
   'inspectApprovals',
   'create',
@@ -304,6 +305,7 @@ export const writeMethods = new Set<BrokerMethod>([
   'interrupt',
   'decideApproval',
   'answerQuestion',
+  'setPermissionMode',
 ]);
 
 export interface BrokerBinding extends Omit<Binding, 'adapter'> {
