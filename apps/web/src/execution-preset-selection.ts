@@ -4,10 +4,12 @@ import {
   providerAllowsAgent,
   type Agent,
   type ExecutionPresetSelection,
+  type PermissionMode,
   type ProviderProfile,
   type ReplySettings,
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import { elevatedPermissionConfirmOptions, type ConfirmFn } from './ConfirmDialog.tsx';
 import { readModelCatalog } from './model-catalog-cache.ts';
 
 export interface RuntimeChoice {
@@ -66,18 +68,12 @@ export function presetSelection(
   };
 }
 
-export function confirmPresetPermission(
-  mode: import('@ai-pier/core').PermissionMode | undefined,
+export async function confirmPresetPermission(
+  confirm: ConfirmFn,
+  mode: PermissionMode | undefined,
   current: string | undefined,
   isEn: boolean,
-) {
-  return (
-    !mode?.requiresConfirmation ||
-    mode.id === current ||
-    window.confirm(
-      isEn
-        ? 'Full access lets the agent run actions without per-step approval. Continue?'
-        : '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
-    )
-  );
+): Promise<boolean> {
+  if (!mode?.requiresConfirmation || mode.id === current) return true;
+  return confirm(elevatedPermissionConfirmOptions(mode, isEn));
 }

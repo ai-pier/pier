@@ -8,6 +8,7 @@ import { AccessGate } from './AccessGate.tsx';
 import { NodeRedirectView } from './NodeRedirectView.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { LocaleProvider, useLocale } from './i18n.tsx';
+import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { useTheme, type ThemeMode } from './orchestration.ts';
 import {
@@ -195,7 +196,9 @@ if (
   function DemoWorkspace() {
     return (
       <LocaleProvider>
-        <DemoWorkspaceInner />
+        <ConfirmDialogProvider>
+          <DemoWorkspaceInner />
+        </ConfirmDialogProvider>
       </LocaleProvider>
     );
   }
@@ -203,7 +206,9 @@ if (
 } else {
   root.render(
     <LocaleProvider syncTitle={false}>
-      <App />
+      <ConfirmDialogProvider>
+        <App />
+      </ConfirmDialogProvider>
     </LocaleProvider>,
   );
 }

@@ -15,6 +15,7 @@ import {
   presetSelection,
   supportsPresetProvider,
 } from './execution-preset-selection.ts';
+import { useConfirm } from './ConfirmDialog.tsx';
 import type { ComposerForkPlan } from './useComposerFork.ts';
 import { useExecutionPresets } from './useExecutionPresets.ts';
 import { useLocale } from './i18n.tsx';
@@ -46,6 +47,7 @@ export function ForkProviderDialog({
   onArmComposer?(plan: ComposerForkPlan): void;
 }) {
   const cache = useQueryClient();
+  const confirm = useConfirm();
   const { isEn } = useLocale();
   const presets = useExecutionPresets(client);
   const [applyingPreset, setApplyingPreset] = useState(false);
@@ -113,11 +115,12 @@ export function ForkProviderDialog({
         if (!mode)
           throw new Error(isEn ? 'Permission mode unavailable' : '该运行时不支持此权限模式');
         if (
-          !confirmPresetPermission(
+          !(await confirmPresetPermission(
+            confirm,
             mode,
             permissionMode ?? detail.replySelection?.permissionMode,
             isEn,
-          )
+          ))
         )
           return false;
       }

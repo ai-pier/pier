@@ -8,6 +8,7 @@ import {
 import type { PierClient } from '@ai-pier/sdk';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
 import { confirmPresetPermission, presetModelSettings } from './execution-preset-selection.ts';
+import { useConfirm } from './ConfirmDialog.tsx';
 import { useExecutionPresets } from './useExecutionPresets.ts';
 import { useLocale } from './i18n.tsx';
 
@@ -33,6 +34,7 @@ export function ExecutionPanelPresets({
   close(): void;
 }) {
   const state = useExecutionPresets(client);
+  const confirm = useConfirm();
   const { isEn } = useLocale();
   function unavailable(preset: ExecutionPreset) {
     if ((preset.providerId || nativeProviderId) !== current.providerId)
@@ -52,9 +54,10 @@ export function ExecutionPanelPresets({
       filter={(preset) => preset.agent === current.agent}
       unavailable={unavailable}
       canPin={configurable}
-      apply={(preset) => {
+      apply={async (preset) => {
         const mode = modes?.find((item) => item.id === preset.permissionMode);
-        if (!confirmPresetPermission(mode, current.permissionMode, isEn)) return false;
+        if (!(await confirmPresetPermission(confirm, mode, current.permissionMode, isEn)))
+          return false;
         changeModel?.(presetModelSettings(preset));
         changePermission?.(preset.permissionMode);
         close();

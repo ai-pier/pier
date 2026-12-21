@@ -148,8 +148,11 @@ test(
     await home.getByTestId('new-session-exec-trigger').click();
     const execPanel = page.getByTestId('execution-panel');
     await execPanel.getByTestId('exec-runtime-workflow').click();
-    page.once('dialog', (confirmation) => confirmation.accept());
     await execPanel.getByRole('menuitemradio', { name: /完全访问/ }).click();
+    const confirmDialog = page.getByTestId('permission-confirm-dialog');
+    await confirmDialog.waitFor();
+    await confirmDialog.getByTestId('permission-confirm-dialog-confirm').click();
+    await confirmDialog.waitFor({ state: 'detached' });
     await execPanel.getByRole('button', { name: 'Fixture Model' }).click();
     await execPanel.getByRole('button', { name: '高', exact: true }).click();
     await page.keyboard.press('Escape');
@@ -463,6 +466,7 @@ test(
     const home = page.getByTestId('home-composer');
     await home.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
     assert.equal(unexpectedConfirm, false, 'inherited full-access must not trigger confirm()');
+    assert.equal(await page.getByTestId('permission-confirm-dialog').count(), 0);
 
     // 2. Switching to Claude symmetrically maps full-access -> bypassPermissions without confirm()
     await home.getByTestId('new-session-exec-trigger').click();
@@ -476,6 +480,7 @@ test(
       false,
       'cross-runtime mapped bypassPermissions must not confirm',
     );
+    assert.equal(await page.getByTestId('permission-confirm-dialog').count(), 0);
 
     await home.getByLabel('首条消息').fill('Launch Claude with symmetric permission');
     const claudeReq = page.waitForRequest(
@@ -487,10 +492,17 @@ test(
     assert.equal(submittedClaude.settings?.permissionMode, 'bypassPermissions');
     await home.waitFor({ state: 'detached' });
 
-    // 3. Switching to agy-app (permissionModes: []) omits permissionMode and succeeds without 409
+    // 3. Switching to agy-app (permissionModes: []) shows native-managed readonly card (no fake default radio) and omits permissionMode
     await page.getByTestId('sidebar-new-chat').click();
     await home.getByTestId('new-session-exec-trigger').click();
-    await page.getByTestId('execution-panel').getByTestId('exec-runtime-agy-app').click();
+    const agyPanel = page.getByTestId('execution-panel');
+    await agyPanel.getByTestId('exec-runtime-agy-app').click();
+    await agyPanel.getByTestId('permission-native-readonly').waitFor();
+    await agyPanel
+      .getByTestId('permission-native-readonly')
+      .getByText('由原生客户端管理权限')
+      .waitFor();
+    assert.equal(await agyPanel.getByRole('menuitemradio').count(), 0);
     await page.keyboard.press('Escape');
     await home.getByLabel('首条消息').fill('Launch desktop without permissionMode');
     const desktopReq = page.waitForRequest(

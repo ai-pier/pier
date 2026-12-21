@@ -1,6 +1,7 @@
 @import './fonts/faces.css';
 @import '@ai-pier/react/styles.css';
 @import './design-system.css';
+@import './confirm-dialog.css';
 @import './workspace.css';
 @import './mention-groups.css';
 @import './plugin-manager.css';
