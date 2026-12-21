@@ -390,7 +390,7 @@
   flex-direction: column;
   width: 100%;
   max-height: 72dvh;
-  padding: 0 14px max(14px, env(safe-area-inset-bottom, 0px));
+  padding: 0 14px calc(18px + env(safe-area-inset-bottom, 0px));
   border-radius: 18px 18px 0 0;
   border-top: 1px solid var(--ps-border);
   background: var(--ps-surface);
@@ -479,7 +479,7 @@
 
 :where([data-pier-select-root]) .pier-select-sheet .pier-select-list {
   gap: 3px;
-  padding-bottom: 4px;
+  padding-bottom: 8px;
 }
 
 :where([data-pier-select-root]) .pier-select-sheet .pier-select-option {
