@@ -158,7 +158,7 @@ async function fixture(t: TestContext) {
 async function checkBounds(page: Page, name: string) {
   const overflow = await page
     .locator(
-      'html, .app-frame, .nav-rail, .nav-rail-group, .home-form:visible, .home-context-row:visible, .side-scroll:visible, .thread-head:visible, .thread-head-actions:visible',
+      'html, .app-frame, .nav-rail, .nav-rail-group, .home-form:visible, .home-env:visible, .home-env-summary:visible, .side-scroll:visible, .thread-head:visible, .thread-head-actions:visible',
     )
     .evaluateAll((els) =>
       els
@@ -255,28 +255,11 @@ async function checkTabBar(page: Page, name: string) {
 }
 
 async function checkHome(page: Page, mobile: boolean, name: string, matterId: string) {
-  await page.getByTestId('home-mcp-toggle').waitFor();
-  const fields = page.getByTestId('new-session-matter-row');
-  await fields.waitFor();
-  const layout = await page.locator('.home-form').evaluate((form) => {
-    const input = form.querySelector('input[data-testid=new-session-cwd-input]')!;
-    const dir = form.querySelector('.dir-picker-field')!.getBoundingClientRect();
-    const toggle = form.querySelector('.dir-picker-toggle')!.getBoundingClientRect();
-    const mcp = form.querySelector('.home-mcp-pill')!.getBoundingClientRect();
-    const row = form.querySelector('.launch-matter-row')!.getBoundingClientRect();
-    return {
-      sameLine: dir.right < mcp.left && Math.abs(dir.top - mcp.top) <= 1,
-      pathOverflows: input.scrollWidth > input.clientWidth,
-      overflow: getComputedStyle(input).textOverflow,
-      clearance: toggle.left - input.getBoundingClientRect().right,
-      fieldGap: row.top - mcp.bottom,
-    };
-  });
-  assert.ok(
-    layout.sameLine && layout.pathOverflows && layout.clearance >= 6 && layout.fieldGap >= 6,
-    JSON.stringify(layout),
-  );
-  assert.equal(layout.overflow, 'ellipsis');
+  const summary = page.getByTestId('home-env-summary');
+  await summary.waitFor();
+  await summary.getByText('…/project', { exact: true }).waitFor();
+  await summary.getByText('独立会话', { exact: true }).waitFor();
+  assert.equal(await page.getByTestId('home-env-panel').isVisible(), false);
   if (mobile) {
     // Compose is pushed from the list root: a labelled back control sits top-left above the title.
     const title = await page.locator('.home-title').boundingBox();
@@ -288,6 +271,31 @@ async function checkHome(page: Page, mobile: boolean, name: string, matterId: st
     );
     assert.equal((await back.innerText()).trim(), '会话列表');
   }
+  await checkBounds(page, name + 'home');
+
+  await summary.click();
+  const panel = page.getByTestId('home-env-panel');
+  await panel.waitFor({ state: 'visible' });
+  await panel.getByTestId('home-mcp-toggle').waitFor();
+  const fields = panel.getByTestId('new-session-matter-row');
+  await fields.waitFor();
+  const layout = await panel.evaluate((el) => {
+    const input = el.querySelector<HTMLInputElement>('input[data-testid=new-session-cwd-input]')!;
+    const toggle = el.querySelector('.dir-picker-toggle')!.getBoundingClientRect();
+    const row = el.querySelector('.launch-matter-row')!.getBoundingClientRect();
+    const mcp = el.querySelector('[data-testid=home-mcp-toggle]')!.getBoundingClientRect();
+    return {
+      pathOverflows: input.scrollWidth > input.clientWidth,
+      overflow: getComputedStyle(input).textOverflow,
+      clearance: toggle.left - input.getBoundingClientRect().right,
+      mcpBelowMatter: mcp.top > row.bottom,
+    };
+  });
+  assert.ok(
+    layout.pathOverflows && layout.clearance >= 6 && layout.mcpBelowMatter,
+    JSON.stringify(layout),
+  );
+  assert.equal(layout.overflow, 'ellipsis');
   async function checkSelects(count: number) {
     const styles = await fields.locator('select').evaluateAll((els) =>
       els.map((el) => {
@@ -306,12 +314,14 @@ async function checkHome(page: Page, mobile: boolean, name: string, matterId: st
       assert.deepEqual(style, ['none', '0px', 'rgba(0, 0, 0, 0)', 'ellipsis', styles[0][4]]);
   }
   await checkSelects(1);
-  await checkBounds(page, name + 'home');
-  await page.getByLabel('所属事项').selectOption(matterId);
-  await page.getByLabel('事项角色').selectOption('member');
+  await panel.getByLabel('所属事项').selectOption(matterId);
+  await panel.getByLabel('事项角色').selectOption('member');
   await checkSelects(2);
   await checkBounds(page, name + 'selected');
-  await page.getByLabel('所属事项').selectOption('');
+  await panel.getByLabel('所属事项').selectOption('');
+  await panel.getByRole('button', { name: mobile ? '完成' : '关闭', exact: true }).click();
+  await panel.waitFor({ state: 'hidden' });
+  if (mobile) await waitForOverlayHistorySettled(page);
 }
 
 async function checkDrawer(page: Page, name: string) {

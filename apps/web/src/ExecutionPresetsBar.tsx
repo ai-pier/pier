@@ -1,16 +1,15 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   executionPresetKey,
-  nativeProviderId,
   type ExecutionPreset,
   type ExecutionPresetSelection,
 } from '@ai-pier/core';
 import { AgentLogo } from './AgentLogo.tsx';
-import { Icon } from './Icon.tsx';
 import { agentName, problem } from './environment.ts';
+import { formatExecutionPresetDisplay } from './home-env-format.ts';
 import { useLocale } from './i18n.tsx';
+import { Icon } from './Icon.tsx';
 import { permissionDisplayName } from './PermissionModePicker.tsx';
-import { effortNames, effortNamesEn } from './execution-labels.ts';
 import type { ExecutionPresetState } from './useExecutionPresets.ts';
 
 export interface PresetControls {
@@ -31,17 +30,41 @@ export function ExecutionPresetsBar({
   const { isEn } = useLocale();
   const prefix = useId();
   const [actions, setActions] = useState<string>();
+  const [fade, setFade] = useState({ left: false, right: false });
+  const trackRef = useRef<HTMLDivElement>(null);
   const held = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<unknown>();
   useEffect(() => () => clearTimeout(timer.current), []);
+
   const presets = filter ? state.presets.filter(filter) : state.presets;
   const currentKey = executionPresetKey(current);
   const currentPinned = state.presets.some(
     (preset) => preset.pinned && executionPresetKey(preset) === currentKey,
   );
-  if (!presets.length && !canPin) return null;
+  const hasVisibleBar = presets.length > 0 || canPin;
+
+  useLayoutEffect(() => {
+    const track = trackRef.current;
+    if (!track || !hasVisibleBar) return;
+    const measure = () => {
+      const left = track.scrollLeft > 2;
+      const right = track.scrollLeft + track.clientWidth < track.scrollWidth - 2;
+      setFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+    };
+    measure();
+    track.addEventListener('scroll', measure, { passive: true });
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : undefined;
+    observer?.observe(track);
+    return () => {
+      track.removeEventListener('scroll', measure);
+      observer?.disconnect();
+    };
+  }, [hasVisibleBar, presets.length, actions, canPin, currentPinned]);
+
+  if (!hasVisibleBar) return null;
 
   const clearTimer = () => clearTimeout(timer.current);
   async function select(preset: ExecutionPreset) {
@@ -56,9 +79,15 @@ export function ExecutionPresetsBar({
       setApplying(false);
     }
   }
+
   return (
-    <div className="execution-presets">
+    <div
+      className="execution-presets"
+      data-fade-left={fade.left ? 'true' : 'false'}
+      data-fade-right={fade.right ? 'true' : 'false'}
+    >
       <div
+        ref={trackRef}
         className="execution-presets-track"
         role="group"
         aria-label={isEn ? 'Execution presets' : '常用执行配置'}
@@ -68,33 +97,15 @@ export function ExecutionPresetsBar({
           const active = executionPresetKey(preset) === currentKey;
           const why = unavailable?.(preset);
           const runtime = agentName(preset.agent, preset.agentLabel);
-          const provider =
-            preset.providerLabel ||
-            (preset.providerId === nativeProviderId ? undefined : preset.providerId);
-          const model = preset.modelLabel || preset.model;
-          const efforts = isEn ? effortNamesEn : effortNames;
           const permission =
             preset.permissionMode &&
             permissionDisplayName(preset.permissionMode, undefined, isEn, preset.agent);
-          const summary = [
-            provider || runtime,
-            model,
-            preset.effort && (efforts[preset.effort] || preset.effort),
-            permission,
-          ]
-            .filter(Boolean)
-            .join(' · ');
-          const title = [
-            preset.label,
+          const { summary, title } = formatExecutionPresetDisplay(preset, {
             runtime,
-            provider,
-            model,
-            preset.effort && (efforts[preset.effort] || preset.effort),
             permission,
-            why,
-          ]
-            .filter(Boolean)
-            .join(' · ');
+            isEn,
+            unavailableReason: why,
+          });
           const actionId = prefix + '-' + preset.id;
           return (
             <div className="execution-preset" data-active={active} key={preset.id}>

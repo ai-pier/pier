@@ -18,4 +18,5 @@
 @import './workspace/providers.css';
 @import './workspace/launchpad.css';
 @import './workspace/home.css';
+@import './workspace/home-env.css';
 @import './workspace/responsive.css';

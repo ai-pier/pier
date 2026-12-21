@@ -60,7 +60,7 @@ export function presetSelection(
     agent: runtime.agent,
     agentLabel: runtime.agentLabel,
     providerId,
-    providerLabel: provider.label,
+    providerLabel: providerId === nativeProviderId ? undefined : provider.label,
     model,
     modelLabel: findReplyModel(data?.models ?? [], model)?.name,
     effort: settings?.effort,

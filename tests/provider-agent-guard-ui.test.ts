@@ -80,7 +80,14 @@ test(
     await page.goto(baseUrl);
     const home = page.getByTestId('home-composer');
     await home.waitFor();
-    await home.getByLabel('本机工作目录').fill(root);
+    await home.getByTestId('home-env-summary').click();
+    const envPanel = home.getByTestId('home-env-panel');
+    await envPanel.waitFor({ state: 'visible' });
+    const cwdInput = envPanel.getByLabel('本机工作目录');
+    await cwdInput.fill(root);
+    await cwdInput.press('Escape');
+    await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
+    await envPanel.waitFor({ state: 'hidden' });
     await home.getByTestId('new-session-exec-trigger').click();
     const panel = page.getByTestId('execution-panel');
     await panel.waitFor();

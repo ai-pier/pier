@@ -27,13 +27,20 @@ export async function groupingWeb(t: TestContext) {
   const transcript = page.getByTestId('transcript');
 
   async function submit(text: string, mode: 'auto' | 'standalone') {
+    await home.getByTestId('home-env-summary').click();
+    const envPanel = home.getByTestId('home-env-panel');
+    await envPanel.waitFor({ state: 'visible' });
     await scope.getByText('自动归组', { exact: true }).waitFor();
     if (mode === 'standalone') {
       await scope.click();
       await page.getByTestId('mn-scope-standalone').click();
       await scope.getByText('保持独立', { exact: true }).waitFor();
     }
-    await home.getByTestId('new-session-cwd-input').fill(f.repo);
+    const cwdInput = envPanel.getByTestId('new-session-cwd-input');
+    await cwdInput.fill(f.repo);
+    await cwdInput.press('Escape');
+    await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
+    await envPanel.waitFor({ state: 'hidden' });
     await home.getByLabel('首条消息').fill(text);
     const created = page.waitForResponse(
       (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions'),

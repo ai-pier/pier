@@ -186,10 +186,17 @@ test(
 
     await page.getByTestId('sidebar-new-chat').click();
     const home = page.getByTestId('home-composer');
-    const device = home.getByRole('combobox', { name: '设备' });
+    await home.getByTestId('home-env-summary').click();
+    const envPanel = home.getByTestId('home-env-panel');
+    await envPanel.waitFor({ state: 'visible' });
+    const device = envPanel.getByRole('combobox', { name: '设备' });
     await device.click();
     await page.locator(`[role="option"][data-value="${node.store.id}"]`).click();
-    await home.getByLabel('所选设备的工作目录').fill(root);
+    const cwdInput = envPanel.getByLabel('所选设备的工作目录');
+    await cwdInput.fill(root);
+    await cwdInput.press('Escape');
+    await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
+    await envPanel.waitFor({ state: 'hidden' });
     const first = '远程新建协作会话';
     await home.getByRole('textbox', { name: '首条消息' }).fill(first);
     const post = page.waitForRequest(

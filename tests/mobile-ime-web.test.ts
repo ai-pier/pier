@@ -285,9 +285,15 @@ for (const theme of ['light', 'dark'] as const) {
       await page.goto(home);
       await openMobileCompose(page);
       const prompt = page.getByTestId('home-prompt');
+      await page.getByTestId('home-env-summary').tap();
+      const envPanel = page.getByTestId('home-env-panel');
+      await envPanel.waitFor({ state: 'visible' });
+      await assertMobileFont(envPanel.getByTestId('new-session-cwd-input'));
+      await envPanel.getByRole('button', { name: '完成', exact: true }).tap();
+      await envPanel.waitFor({ state: 'hidden' });
+      await waitForOverlayHistorySettled(page);
       await prompt.tap();
       await assertMobileFont(prompt);
-      await assertMobileFont(page.getByTestId('new-session-cwd-input'));
       const homeBox = await assertLayout(page, '.home-composer-box');
       await keyboard(page, 320);
       await assertLayout(page, '.home-composer-box');
