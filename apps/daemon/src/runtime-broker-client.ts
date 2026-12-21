@@ -3,33 +3,27 @@ import type { Socket } from 'node:net';
 import {
   PierError,
   providerWireApis,
-  type Adapter,
   type NativeChange,
   type ProviderWireApi,
   type ResolvedProvider,
   type SessionMcpProvider,
-  type SessionMcpScope,
 } from '@ai-pier/core';
-import { currentSessionMcpScope, runtimeSourcePrefix, type Binding } from '@ai-pier/core/service';
+import type { Binding } from '@ai-pier/core/service';
 import type { ProviderStore } from './provider-store.ts';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
-  adapterMethods,
   brokerAttachmentIsStale,
   BrokerDetachedError,
   BrokerPeer,
   brokerOperationScope,
   brokerRuntimeEnv,
   brokerRuntimeEnvDigest,
-  decodeBrokerImage,
-  deserializePierError,
   runtimeBrokerProtocolVersion,
   readRuntimeBrokerVersion,
   writeMethods,
   type BrokerAttachment,
   type BrokerBinding,
-  type BrokerCall,
   type BrokerCallResult,
   type BrokerEventEnvelope,
   type BrokerExpectedRuntime,
@@ -41,6 +35,12 @@ import {
   type BrokerOperationRecord,
   type BrokerRequest,
 } from './runtime-broker-protocol.ts';
+import {
+  buildBrokerCall,
+  createBrokerProxy,
+  type BrokerProxyEntry,
+} from './runtime-broker-proxy.ts';
+import { BrokerReconnect } from './runtime-broker-reconnect.ts';
 import { BrokerReplacement } from './runtime-broker-replacement.ts';
 import { launchBroker, openBrokerSocket } from './runtime-broker-process.ts';
 
@@ -61,6 +61,9 @@ interface Options {
   relaunch?: () => Promise<Socket>;
   /** Retry delay after a broker-side runtime_busy (tests use a small value). */
   replaceRetryDelayMs?: number;
+  /** Exponential backoff bounds for unexpected broker disconnect recovery. */
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
 }
 
 export class RuntimeBrokerClient {
@@ -69,13 +72,8 @@ export class RuntimeBrokerClient {
   private peer: BrokerPeer;
   private readonly hostVersion: string;
   private readonly replacement: BrokerReplacement;
-  private readonly proxiesByAgent = new Map<
-    string,
-    {
-      descriptor: BrokerBinding;
-      syncCapabilities: (caps: Pick<BrokerBinding, 'adapter' | 'methods'>) => void;
-    }
-  >();
+  private readonly reconnect: BrokerReconnect;
+  private readonly proxiesByAgent = new Map<string, BrokerProxyEntry>();
   private readonly active = new Set<string>();
   private readonly local = new Set<string>();
   private readonly observers = new Map<string, (change: NativeChange) => void>();
@@ -84,48 +82,131 @@ export class RuntimeBrokerClient {
   private epoch = '';
   private cursor = 0;
   private profiles = '';
+  private attached = false;
   private detaching = false;
   private inbox = Promise.resolve();
   private attaching: BrokerNotification[] | undefined = [];
   /**
-   * Held while a stale broker is being shut down and the peer swapped. Normal
-   * calls await it so they land on the fresh broker instead of racing the
-   * closing handshake and receiving a transient "process is exiting" error.
+   * Held while a stale broker is being replaced or an unexpectedly dropped
+   * broker is being relaunched. Normal calls await it so they land on the
+   * fresh broker instead of racing a closing handshake or failing permanently.
    */
+  private handoffCount = 0;
   private handoffGate: Promise<void> = Promise.resolve();
   private releaseHandoff?: () => void;
 
   constructor(socket: Socket, options: Options) {
     this.options = options;
     this.hostVersion = options.hostVersion ?? readRuntimeBrokerVersion();
-    this.peer = new BrokerPeer(socket, (message) => this.handleMessage(message));
+    this.peer = this.bindPeer(socket);
+    let releaseReplacementHandoff: (() => void) | undefined;
+    this.reconnect = new BrokerReconnect(
+      {
+        isReplacementRunning: () => this.replacement.isRunning,
+        cancelReplacementRetry: () => this.replacement.cancelPendingRetry(),
+        isPeerClosed: () => this.peer.isClosed,
+        relaunchSocket: () => this.relaunchSocket(),
+        adoptSocket: (nextSocket) => this.adoptSocket(nextSocket),
+        acquireHandoff: () => this.acquireHandoff(),
+        onReconnected: () => this.handleReconnected(),
+        onAttemptFailed: (error, nextDelayMs) => {
+          console.error(
+            `[ai-pier] broker reconnect failed (retry in ${nextDelayMs}ms):`,
+            error instanceof Error ? error.message : String(error),
+          );
+        },
+      },
+      {
+        baseDelayMs: options.reconnectBaseDelayMs,
+        maxDelayMs: options.reconnectMaxDelayMs,
+      },
+    );
     this.replacement = new BrokerReplacement(
       {
         hasActiveOperations: () => this.active.size > 0,
+        canReplace: () =>
+          !this.detaching && !this.reconnect.isDisconnected && !this.reconnect.isRunning,
         requestShutdown: (timeoutMs) => this.peer.request({ method: 'broker.shutdown', timeoutMs }),
-        relaunchSocket: async () => {
-          if (!this.options.relaunch)
-            throw new PierError(
-              'runtime_unavailable',
-              '缺少运行时托管重启通道，无法自动替换旧版托管进程。',
-              503,
-            );
-          return this.options.relaunch();
+        relaunchSocket: () => this.relaunchSocket(),
+        adoptSocket: async (nextSocket) => {
+          await this.adoptSocket(nextSocket);
+          this.reconnect.markConnected();
         },
-        adoptSocket: (nextSocket) => this.adoptSocket(nextSocket),
         onAttemptStart: () => {
-          this.handoffGate = new Promise<void>((resolve) => {
-            this.releaseHandoff = resolve;
-          });
+          releaseReplacementHandoff = this.acquireHandoff();
         },
         onAttemptEnd: () => {
-          this.releaseHandoff?.();
-          this.releaseHandoff = undefined;
+          releaseReplacementHandoff?.();
+          releaseReplacementHandoff = undefined;
+          this.reconnect.onReplacementFinished(this.peer.isClosed);
         },
       },
       options.replaceRetryDelayMs,
     );
-    socket.on('close', () => this.active.clear());
+  }
+
+  private relaunchSocket(): Promise<Socket> {
+    if (!this.options.relaunch) {
+      return Promise.reject(
+        new PierError(
+          'runtime_unavailable',
+          '缺少运行时托管重启通道，无法自动恢复运行时托管进程。',
+          503,
+        ),
+      );
+    }
+    return this.options.relaunch();
+  }
+
+  private acquireHandoff(): () => void {
+    if (this.handoffCount === 0) {
+      this.handoffGate = new Promise<void>((resolve) => {
+        this.releaseHandoff = resolve;
+      });
+    }
+    this.handoffCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.handoffCount = Math.max(0, this.handoffCount - 1);
+      if (this.handoffCount === 0) {
+        this.releaseHandoff?.();
+        this.releaseHandoff = undefined;
+      }
+    };
+  }
+
+  private bindPeer(socket: Socket): BrokerPeer {
+    const peer = new BrokerPeer(socket, (message) => this.handleMessage(message));
+    socket.on('close', () => this.handleSocketClose(peer));
+    return peer;
+  }
+
+  private handleSocketClose(closedPeer: BrokerPeer): void {
+    // Ignore delayed close events from sockets already superseded by adoptSocket().
+    if (closedPeer !== this.peer) return;
+    this.active.clear();
+    this.local.clear();
+    void this.releaseProviders();
+    if (this.detaching || !this.attached || this.replacement.isRunning) return;
+    if (!this.options.relaunch) return;
+    this.reconnect.markDisconnected({ immediate: true });
+  }
+
+  private handleReconnected(): void {
+    if (this.detaching) return;
+    const requestCatalog = this.options.events.requestCatalog;
+    if (typeof requestCatalog === 'function') {
+      void Promise.resolve(requestCatalog.call(this.options.events)).catch(() => undefined);
+    }
+  }
+
+  private async releaseProviders(): Promise<void> {
+    if (this.releases.size === 0) return;
+    const pending = [...this.releases.values()];
+    this.releases.clear();
+    await Promise.allSettled(pending.map((release) => release()));
   }
 
   private async handleMessage(message: BrokerMessage): Promise<unknown> {
@@ -191,16 +272,35 @@ export class RuntimeBrokerClient {
   }
 
   /**
+   * Await any active handoff (planned replacement or unexpected-disconnect recovery).
+   * When `allowReconnect` is true and the link is disconnected, kicks off (or joins)
+   * one single-flight reconnect attempt before awaiting the barrier.
+   */
+  private async waitForReady(allowReconnect = true): Promise<void> {
+    if (this.detaching) throw new BrokerDetachedError();
+    if (allowReconnect && this.reconnect.isDisconnected) {
+      void this.reconnect.ensureConnected();
+    }
+    for (;;) {
+      if (this.detaching) throw new BrokerDetachedError();
+      const gate = this.handoffGate;
+      await gate;
+      if (this.detaching) throw new BrokerDetachedError();
+      if (gate === this.handoffGate) return;
+    }
+  }
+
+  /**
    * Route a regular request through the handoff barrier. Attach/ack/shutdown
    * frames intentionally use the raw peer: they are part of the handshake or
    * replacement itself and must not wait on the gate they hold.
    */
-  private async request<T>(message: BrokerRequest | BrokerHostRequest): Promise<T> {
-    for (;;) {
-      const gate = this.handoffGate;
-      await gate;
-      if (gate === this.handoffGate) return this.peer.request<T>(message);
-    }
+  private async request<T>(
+    message: BrokerRequest | BrokerHostRequest,
+    allowReconnect = true,
+  ): Promise<T> {
+    await this.waitForReady(allowReconnect);
+    return this.peer.request<T>(message);
   }
 
   isOperationActive(requestId: string) {
@@ -251,7 +351,9 @@ export class RuntimeBrokerClient {
   private acknowledge(requestId: string) {
     this.local.delete(requestId);
     this.active.delete(requestId);
-    this.peer.send({ method: 'broker.ack', epoch: this.epoch, operations: [requestId] });
+    if (!this.peer.isClosed && this.epoch) {
+      this.peer.send({ method: 'broker.ack', epoch: this.epoch, operations: [requestId] });
+    }
     this.replacement.onActiveDrained();
   }
 
@@ -292,7 +394,14 @@ export class RuntimeBrokerClient {
   async attach(): Promise<boolean> {
     const snapshot = await this.requestAttach();
     await this.applySnapshot(snapshot, 'initial');
-    return this.decideReplacement(snapshot);
+    const keep = await this.decideReplacement(snapshot);
+    if (keep) {
+      this.attached = true;
+      if (this.peer.isClosed && !this.detaching && this.options.relaunch) {
+        this.reconnect.markDisconnected({ immediate: true });
+      }
+    }
+    return keep;
   }
 
   private async requestAttach(): Promise<BrokerAttachment> {
@@ -359,11 +468,27 @@ export class RuntimeBrokerClient {
 
   /** Swap in a freshly launched broker socket and re-run the attach handshake. */
   private async adoptSocket(socket: Socket): Promise<void> {
+    const nextPeer = this.bindPeer(socket);
     this.attaching = [];
-    this.peer = new BrokerPeer(socket, (message) => this.handleMessage(message));
-    socket.on('close', () => this.active.clear());
-    const snapshot = await this.requestAttach();
-    await this.applySnapshot(snapshot, 'refresh');
+    this.peer = nextPeer;
+    try {
+      const snapshot = await this.requestAttach();
+      await this.applySnapshot(snapshot, 'refresh');
+      this.syncReplacementAfterAdopt(snapshot);
+    } catch (error) {
+      this.attaching = undefined;
+      nextPeer.disconnect(error instanceof Error ? error : undefined);
+      throw error;
+    }
+  }
+
+  private syncReplacementAfterAdopt(snapshot: BrokerAttachment): void {
+    if (!brokerAttachmentIsStale(snapshot, this.hostVersion)) {
+      this.replacement.clear();
+      return;
+    }
+    this.replacement.markStale();
+    if (this.active.size === 0) this.replacement.notifyBusy();
   }
 
   private refreshBindings(fresh: BrokerBinding[]): void {
@@ -382,119 +507,38 @@ export class RuntimeBrokerClient {
   }
 
   private proxy(descriptor: BrokerBinding): Binding {
-    const { adapter: capabilities, methods, mcpSources, ...binding } = descriptor;
-    const { agent } = capabilities;
-    const metadata = new Map<string, NonNullable<BrokerCallResult['bindings']>[number]>();
-    const adapter = {
-      ...capabilities,
-      pierMcpAccess: (nativeId: string) => metadata.get(nativeId)?.access,
-      sessionProvider: (nativeId: string) => metadata.get(nativeId)?.provider,
-      observe: async (listener: (change: NativeChange) => void) => {
-        this.observers.set(agent, listener);
-        for (const hint of this.hints.get(agent) ?? []) listener(hint);
-        this.hints.delete(agent);
-        return () => {
-          this.observers.delete(agent);
-        };
-      },
-    } as Adapter;
-    const attachMethod = (method: BrokerMethod) => {
-      Object.assign(adapter, {
-        [method]: async (...args: unknown[]) => {
-          const result = await this.call(descriptor, method, args);
-          if (result.capabilities) syncCapabilities(result.capabilities);
-          for (const item of result.bindings ?? []) metadata.set(item.nativeId, item);
-          if (method === 'list' && typeof args[0] === 'function')
-            for (const issue of result.issues ?? []) args[0](deserializePierError(issue));
-          return method === 'readImage' ? decodeBrokerImage(result.value as string) : result.value;
-        },
-      });
-    };
-    const syncCapabilities = (caps: Pick<BrokerBinding, 'adapter' | 'methods'>) => {
-      Object.assign(adapter, caps.adapter);
-      descriptor.adapter = caps.adapter;
-      descriptor.methods = caps.methods;
-      const allowed = new Set(caps.methods);
-      for (const name of adapterMethods) {
-        if (allowed.has(name)) {
-          if (typeof adapter[name] !== 'function') attachMethod(name);
-        } else if (name in adapter) {
-          delete (adapter as unknown as Record<string, unknown>)[name];
-        }
-      }
-    };
-    for (const method of methods) attachMethod(method);
-    this.proxiesByAgent.set(agent, { descriptor, syncCapabilities });
-    return { ...binding, adapter };
+    const { binding, entry } = createBrokerProxy(descriptor, {
+      call: (target, method, args) => this.call(target, method, args),
+      observers: this.observers,
+      hints: this.hints,
+    });
+    this.proxiesByAgent.set(descriptor.adapter.agent, entry);
+    return binding;
   }
 
   private async call(binding: BrokerBinding, method: BrokerMethod, args: unknown[]) {
     if (this.detaching) throw new BrokerDetachedError();
+    await this.waitForReady(true);
     const { journal, providers, servers } = this.options;
-    if (JSON.stringify(providers.list()) !== this.profiles) await this.syncHost();
-    const { agent } = binding.adapter;
+    if (JSON.stringify(providers.list()) !== this.profiles) {
+      await this.request({ method: 'broker.syncHost', host: await this.snapshot() }, false);
+    }
     const context = writeMethods.has(method) ? brokerOperationScope.getStore() : undefined;
-    const options = args[method === 'fork' ? 1 : 4] as { requestId?: string } | undefined;
-    const operationId =
-      context?.requestId ?? (method === 'answerQuestion' ? String(args[2]) : options?.requestId);
-    let scope: SessionMcpScope | undefined = currentSessionMcpScope();
-    if (!scope && (method === 'create' || method === 'fork')) scope = { requestId: operationId };
-    else if (!scope && typeof args[0] === 'string' && method !== 'createModels') {
-      const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
-      scope = { nativeId: args[0], sessionId: prefix + '.' + args[0] };
-    }
-    const wireArgs =
-      method === 'readQuota' && args[0] && typeof args[0] === 'object'
-        ? [{ ...(args[0] as Record<string, unknown>), signal: undefined }]
-        : args;
-    const call: BrokerCall = {
-      agent,
-      args: wireArgs,
+    const { call, operationId } = buildBrokerCall({
+      binding,
       method,
-      operationId,
-      scope,
-      cwd: context?.cwd,
-      reportIssues: method === 'list' && typeof args[0] === 'function',
-    };
-    if (binding.mcpSources.length) {
-      const scopedMcpServers: NonNullable<BrokerCall['scopedMcpServers']> = {};
-      call.mcpServers = Object.fromEntries(
-        binding.mcpSources.map((source) => {
-          const scopedProvider = journal.sessionMcp(source, servers);
-          const restrictedIds = journal.sessionCredentials.restrictedNativeIds(source);
-          if (restrictedIds.length > 0) {
-            scopedMcpServers[source] = Object.fromEntries(
-              restrictedIds.map((nativeId) => [
-                nativeId,
-                {
-                  read: scopedProvider.servers('read', { nativeId }),
-                  'read-write': scopedProvider.servers('read-write', { nativeId }),
-                },
-              ]),
-            );
-          }
-          const provider = journal.sessionMcp(source, (access, effectiveScope) => {
-            if (effectiveScope?.restrictedPluginId) call.mcpCeiling = access;
-            return servers(access, effectiveScope);
-          });
-          return [
-            source,
-            {
-              read: provider.servers('read', scope),
-              'read-write': provider.servers('read-write', scope),
-            },
-          ];
-        }),
-      );
-      if (Object.keys(scopedMcpServers).length > 0) call.scopedMcpServers = scopedMcpServers;
-    }
+      args,
+      context,
+      journal,
+      servers,
+    });
     if (operationId && context) {
       this.active.add(operationId);
       this.local.add(operationId);
       context.onSettled = () => this.acknowledge(operationId);
     }
     try {
-      return await this.request<BrokerCallResult>({ method: 'broker.call', call });
+      return await this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
     } finally {
       // Bindings sent before this reply must reach storage before dispatch persists its receipt.
       if (!this.detaching) await this.inbox;
@@ -505,11 +549,11 @@ export class RuntimeBrokerClient {
     if (this.detaching) return;
     this.detaching = true;
     this.replacement.dispose();
+    this.reconnect.dispose();
     this.peer.send({ method: 'broker.detach' });
     this.peer.disconnect(new BrokerDetachedError());
     await this.inbox;
-    await Promise.all([...this.releases.values()].map((release) => release()));
-    this.releases.clear();
+    await this.releaseProviders();
   }
 }
 
@@ -517,6 +561,8 @@ export async function connectRuntimeBroker(entryScript: string, options: Options
   const relaunch =
     options.relaunch ??
     (async () => {
+      const existing = await openBrokerSocket(options.stateDir);
+      if (existing) return existing;
       await launchBroker(entryScript, options);
       const next = await openBrokerSocket(options.stateDir);
       if (!next) throw new Error('运行时托管进程未监听。');

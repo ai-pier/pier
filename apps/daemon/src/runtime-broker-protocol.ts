@@ -422,6 +422,10 @@ export class BrokerPeer {
   private closed?: Error;
   readonly socket: Socket;
 
+  get isClosed(): boolean {
+    return this.closed !== undefined;
+  }
+
   constructor(socket: Socket, receive: (message: BrokerMessage) => Promise<unknown>) {
     this.socket = socket;
     const decoder = new StringDecoder('utf8');

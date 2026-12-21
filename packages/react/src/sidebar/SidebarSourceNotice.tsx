@@ -2,6 +2,9 @@ import { useState } from 'react';
 import { agentName, normalizeSourceIssueSeverity, type SourceIssue } from '@ai-pier/core';
 import { Icon } from './Icon.tsx';
 import type { PierLocale } from '../primitives/shared.ts';
+import { resolveSidebarSourceGuidance } from './source-notice-guidance.ts';
+
+export { resolveSidebarSourceGuidance } from './source-notice-guidance.ts';
 
 export interface SidebarSourceNoticeProps {
   issues: readonly SourceIssue[];
@@ -60,11 +63,7 @@ export function SidebarSourceNotice({
               </li>
             ))}
           </ul>
-          <p className="source-notice-guidance">
-            {isEn
-              ? 'Existing sessions remain available. Check runtime status under Plugins → Runtimes, or confirm the device is online.'
-              : '已有会话仍可正常使用。可在「插件 → 运行时」检查来源状态，或在「设备」中确认对应设备在线。'}
-          </p>
+          <p className="source-notice-guidance">{resolveSidebarSourceGuidance(errors, locale)}</p>
           {onOpenGuidance && (
             <button
               type="button"

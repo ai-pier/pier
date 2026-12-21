@@ -179,7 +179,10 @@ test(
           await assert.match(await capsule.innerText(), /来源暂时异常/);
           await page.getByTestId('sidebar-source-notice-toggle').click();
           await page.getByTestId('sidebar-source-notice-detail').waitFor();
-          await assert.match(await capsule.innerText(), /OpenCode 目录扫描超时/);
+          const detailText = await capsule.innerText();
+          await assert.match(detailText, /OpenCode 目录扫描超时/);
+          assert.doesNotMatch(detailText, /已有会话仍可正常使用/);
+          assert.match(detailText, /其他正常来源的会话仍可正常使用/);
 
           // Capsule stays inside the viewport at narrow width.
           const box = await page.getByTestId('sidebar-source-notice-toggle').boundingBox();
@@ -270,3 +273,59 @@ test('P0 catalog fetch failure keeps the blocking red alert', { timeout: 60000 }
   await assert.match(await alert.first().innerText(), /目录|失败/);
   assert.deepEqual(errors, []);
 });
+
+test(
+  'delivery_unknown source disconnect shows accurate unavailable guidance in sidebar notice',
+  { timeout: 60000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-alert-disconnect-'));
+    const state = join(root, 'state');
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    await chmod(state, 0o700);
+    const journal = new SendJournal(state);
+    const devices = new DevicesStore(state, 'Hub');
+    const hub = new DeviceHub(devices);
+    const service = new PierService(
+      [
+        {
+          source: 'codex-profile',
+          adapter: matrixAdapter('codex', {
+            sessions: [session('codex-1', 'Codex 会话')],
+            issue: new PierError('delivery_unknown', '运行时托管连接已中断，请核对原会话。', 502),
+          }),
+        },
+      ],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      hub,
+      webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
+    });
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      await server.close();
+      journal.close();
+      devices.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' });
+    t.after(() => page.close());
+    await page.goto(baseUrl + '/#token=' + encodeURIComponent(journal.token));
+    const capsule = page.getByTestId('sidebar-source-notice');
+    await capsule.waitFor();
+    await page.getByTestId('sidebar-source-notice-toggle').click();
+    const detail = page.getByTestId('sidebar-source-notice-detail');
+    await detail.waitFor();
+    const text = await detail.innerText();
+    assert.doesNotMatch(text, /已有会话仍可正常使用/);
+    assert.match(text, /受影响来源的会话在连接恢复前暂时无法打开/);
+  },
+);

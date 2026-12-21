@@ -16,6 +16,8 @@ import { PierError } from '@ai-pier/core';
 export interface BrokerReplacementActions {
   /** Whether the client currently tracks in-flight operations. */
   hasActiveOperations(): boolean;
+  /** Optional guard returning false while unexpected-disconnect recovery owns the link. */
+  canReplace?(): boolean;
   /** Graceful shutdown request; rejects `runtime_busy` while the broker is busy. */
   requestShutdown(timeoutMs: number): Promise<unknown>;
   /** Launch/open a fresh broker socket after the stale one exited. */
@@ -43,6 +45,14 @@ export class BrokerReplacement {
   constructor(actions: BrokerReplacementActions, retryDelayMs: number = BUSY_RETRY_DELAY_MS) {
     this.actions = actions;
     this.retryDelayMs = retryDelayMs;
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  cancelPendingRetry(): void {
+    this.cancelRetry();
   }
 
   markStale(): void {
@@ -73,6 +83,7 @@ export class BrokerReplacement {
   async tryReplace(): Promise<BrokerReplacementOutcome> {
     if (!this.pending) return 'not-stale';
     if (this.running) return 'in-flight';
+    if (this.actions.canReplace && !this.actions.canReplace()) return 'busy';
     if (this.actions.hasActiveOperations()) return 'busy';
     this.running = true;
     this.actions.onAttemptStart?.();
@@ -99,7 +110,12 @@ export class BrokerReplacement {
 
   /** Called when the tracked active set may have drained. */
   onActiveDrained(): void {
-    if (this.pending && !this.running && !this.actions.hasActiveOperations()) {
+    if (
+      this.pending &&
+      !this.running &&
+      (!this.actions.canReplace || this.actions.canReplace()) &&
+      !this.actions.hasActiveOperations()
+    ) {
       void this.tryReplace().catch(() => {
         // The next drain event or attach retries; a failed replacement must not
         // reject an operation settlement path.
