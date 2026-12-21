@@ -1,4 +1,12 @@
-import type { DraftImage } from './draft-images.ts';
+import { hasEphemeralImages, subscribeEphemeralImages, type DraftImage } from './draft-images.ts';
+import {
+  getDraftAccountScope,
+  getDraftStorageNamespace,
+  isUnverifiedAccountScope,
+  selectActiveWorkspaceScope,
+  setDraftAccountScope,
+  type WorkspaceScopeTransition,
+} from './draft-scope.ts';
 import {
   PROBE_KEY,
   browserLocalStorage,
@@ -35,6 +43,14 @@ import {
 
 export type { StorageLike } from './draft-storage.ts';
 export {
+  getDraftAccountScope,
+  getDraftStorageNamespace,
+  isUnverifiedAccountScope,
+  selectActiveWorkspaceScope,
+  setDraftAccountScope,
+  type WorkspaceScopeTransition,
+} from './draft-scope.ts';
+export {
   ACCOUNT_PREFIX,
   DRAFT_PREFIX,
   EPHEMERAL_ACCOUNT_PREFIX,
@@ -54,19 +70,6 @@ export {
 export const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_DRAFT_SESSIONS = 50;
 export const MAX_SINGLE_DRAFT_CHARS = 512 * 1024;
-
-let activeAccountScope = '';
-
-export function getDraftAccountScope(): string {
-  return activeAccountScope;
-}
-
-export function setDraftAccountScope(scopeOrIdentity?: string | DraftAccountIdentity | null): void {
-  activeAccountScope =
-    typeof scopeOrIdentity === 'string'
-      ? scopeOrIdentity.trim()
-      : formatDraftAccountScope(scopeOrIdentity);
-}
 
 export interface DraftStoreOptions {
   storage?: StorageLike | null | (() => StorageLike | null);
@@ -88,6 +91,8 @@ export interface DraftStore {
   storageKey(id: string): string;
   pruneExpired(): number;
   isUsingMemoryFallback(): boolean;
+  hasInMemoryDrafts(accountScope?: string): boolean;
+  subscribeEphemeralChange(listener: () => void): () => void;
   readScopedRaw(logicalId: string): string | null;
   writeScopedRaw(logicalId: string, raw: string): void;
   removeScopedRaw(logicalId: string): void;
@@ -103,11 +108,16 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   const onDiscardImages = options.onDiscardImages ?? defaultDiscardImages;
   const memory = new Map<string, string>();
   const volatileMemory = new Map<string, string>();
+  const ephemeralListeners = new Set<() => void>();
   let memoryFallback = false;
   const memoryStorage = createMapStorage(memory);
 
+  function notifyEphemeralChange(): void {
+    for (const listener of ephemeralListeners) listener();
+  }
+
   function isEphemeralScope(): boolean {
-    return !getScope().trim() && isEphemeralDraftAccountScope(getAccountScope());
+    return isUnverifiedAccountScope(getScope(), getAccountScope());
   }
 
   function primary(): StorageLike {
@@ -277,6 +287,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
       memory.set(key, serialized);
       pruneExpiredOn(memoryStorage, key);
       enforceSessionLimit(memoryStorage, key);
+      if (isEphemeralScope()) notifyEphemeralChange();
       return;
     }
 
@@ -415,7 +426,8 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
       volatileMemory.delete(key);
       safeRemoveItem(store, key);
       safeRemoveItem(legacyStore, key);
-      memory.delete(key);
+      const deletedMem = memory.delete(key);
+      if (deletedMem && isEphemeralScope()) notifyEphemeralChange();
       return;
     }
     writeSerialized(key, JSON.stringify({ ...draft, updatedAt: now() } satisfies Draft));
@@ -506,7 +518,30 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     volatileMemory.delete(key);
     safeRemoveItem(primary(), key);
     safeRemoveItem(legacy(), key);
-    memory.delete(key);
+    const deletedMem = memory.delete(key);
+    if (deletedMem && isEphemeralScope()) notifyEphemeralChange();
+  }
+
+  function hasInMemoryDrafts(targetAccountScope?: string): boolean {
+    const scope = (targetAccountScope ?? getAccountScope()).trim();
+    if (!scope) return false;
+    const prefix = DRAFT_PREFIX + ACCOUNT_PREFIX + encodeURIComponent(scope) + ':';
+    for (const key of memory.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    for (const key of volatileMemory.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return isEphemeralDraftAccountScope(scope) && hasEphemeralImages();
+  }
+
+  function subscribeEphemeralChange(listener: () => void): () => void {
+    ephemeralListeners.add(listener);
+    const unsubscribeImages = subscribeEphemeralImages(listener);
+    return () => {
+      ephemeralListeners.delete(listener);
+      unsubscribeImages();
+    };
   }
 
   return {
@@ -517,6 +552,8 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     storageKey,
     pruneExpired: () => pruneExpiredOn(primary()),
     isUsingMemoryFallback: () => memoryFallback || volatileMemory.size > 0,
+    hasInMemoryDrafts,
+    subscribeEphemeralChange,
     readScopedRaw,
     writeScopedRaw,
     removeScopedRaw,
@@ -524,6 +561,10 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
 }
 
 export const defaultDraftStore = createDraftStore();
+
+export function hasUnsavedEphemeralDrafts(accountScope?: string): boolean {
+  return defaultDraftStore.hasInMemoryDrafts(accountScope);
+}
 
 export function loadDraft(id: string): Draft {
   return defaultDraftStore.loadDraft(id);

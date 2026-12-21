@@ -1,5 +1,31 @@
 import { delMany, get, setMany } from 'idb-keyval';
 import { replyImageLimits, type ReplyImage } from '@ai-pier/sdk';
+import { isUnverifiedAccountScope } from './draft-scope.ts';
+
+const EPHEMERAL_PHOTO_PREFIX = 'ephemeral-photo-';
+const ephemeralImages = new Map<string, File>();
+const ephemeralImageListeners = new Set<() => void>();
+
+function notifyEphemeralImagesChanged(): void {
+  for (const listener of ephemeralImageListeners) listener();
+}
+
+export function hasEphemeralImages(): boolean {
+  return ephemeralImages.size > 0;
+}
+
+export function clearEphemeralImages(): void {
+  if (!ephemeralImages.size) return;
+  ephemeralImages.clear();
+  notifyEphemeralImagesChanged();
+}
+
+export function subscribeEphemeralImages(listener: () => void): () => void {
+  ephemeralImageListeners.add(listener);
+  return () => {
+    ephemeralImageListeners.delete(listener);
+  };
+}
 
 export interface DraftImage {
   key: string;
@@ -27,6 +53,18 @@ export function validateImages(existing: readonly DraftImage[], files: readonly 
     throw new Error('图片合计最多 ' + replyImageLimits.totalBytes / 1048576 + ' MiB。');
 }
 export async function storeImages(files: readonly File[]): Promise<DraftImage[]> {
+  if (isUnverifiedAccountScope()) {
+    const images = files.map((f) => ({
+      key: EPHEMERAL_PHOTO_PREFIX + crypto.randomUUID(),
+      name: f.name,
+      size: f.size,
+    }));
+    for (let i = 0; i < images.length; i++) {
+      ephemeralImages.set(images[i]!.key, files[i]!);
+    }
+    if (images.length) notifyEphemeralImagesChanged();
+    return images;
+  }
   const images = files.map((f) => ({
     key: 'photo-' + crypto.randomUUID(),
     name: f.name,
@@ -36,12 +74,31 @@ export async function storeImages(files: readonly File[]): Promise<DraftImage[]>
   return images;
 }
 export async function loadImage(ref: DraftImage): Promise<File> {
+  const inMemory = ephemeralImages.get(ref.key);
+  if (inMemory) return inMemory;
+  if (ref.key.startsWith(EPHEMERAL_PHOTO_PREFIX) || isUnverifiedAccountScope()) {
+    throw new Error('浏览器已清除图片草稿，请重新选择 ' + ref.name + '。');
+  }
   const photo = await get<File>(ref.key);
   if (!photo) throw new Error('浏览器已清除图片草稿，请重新选择 ' + ref.name + '。');
   return photo;
 }
-export function discardImages(images: readonly DraftImage[]) {
-  return delMany(images.map((ref) => ref.key));
+export function discardImages(images: readonly DraftImage[]): Promise<void> {
+  if (!images.length) return Promise.resolve();
+  let removedEphemeral = false;
+  const persistedKeys: string[] = [];
+  for (const ref of images) {
+    if (ephemeralImages.delete(ref.key)) {
+      removedEphemeral = true;
+    } else if (!ref.key.startsWith(EPHEMERAL_PHOTO_PREFIX)) {
+      persistedKeys.push(ref.key);
+    }
+  }
+  if (removedEphemeral) notifyEphemeralImagesChanged();
+  if (!persistedKeys.length || isUnverifiedAccountScope() || typeof indexedDB === 'undefined') {
+    return Promise.resolve();
+  }
+  return delMany(persistedKeys);
 }
 async function encodeImage(ref: DraftImage): Promise<ReplyImage> {
   const blob = await loadImage(ref);

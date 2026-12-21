@@ -14,7 +14,7 @@ import type { DraftImage } from './draft-images.ts';
 import {
   DRAFT_PREFIX,
   defaultDraftStore,
-  getDraftAccountScope,
+  getDraftStorageNamespace,
   loadDraft,
   parseDraftImages,
   parseFailedSend,
@@ -144,17 +144,23 @@ export interface PendingCreation {
   mentions?: SessionMention[];
   pluginData?: Record<string, unknown>;
   failedSend?: FailedSendRecord;
+  /** Original authoring/submit timestamp of this draft version; never overwritten on late failure. */
+  draftUpdatedAt?: number;
+  failedAt?: number;
   updatedAt?: number;
 }
 
 export interface CreationDraftOwnership {
   requestId?: string;
   draftVersion?: string;
-  accountScope?: string;
+  storageNamespace?: string;
 }
 
-function isExpectedAccountScope(expected?: CreationDraftOwnership): boolean {
-  return expected?.accountScope === undefined || getDraftAccountScope() === expected.accountScope;
+function isExpectedStorageNamespace(expected?: CreationDraftOwnership): boolean {
+  return (
+    expected?.storageNamespace === undefined ||
+    getDraftStorageNamespace() === expected.storageNamespace
+  );
 }
 
 /**
@@ -185,13 +191,13 @@ export function resolveInitialHomeCreationState(
   );
   if (belongsToPending) return { pending, homeDraft };
   const homeUpdatedAt = homeDraft.updatedAt ?? 0;
-  const pendingUpdatedAt = pending.updatedAt ?? 0;
+  const pendingDraftAt = pending.draftUpdatedAt ?? pending.updatedAt ?? 0;
   if (pending.draftVersion && homeDraft.draftVersion) {
-    return homeUpdatedAt >= pendingUpdatedAt
+    return homeUpdatedAt >= pendingDraftAt
       ? { pending: undefined, homeDraft }
       : { pending, homeDraft };
   }
-  return homeUpdatedAt > pendingUpdatedAt
+  return homeUpdatedAt > pendingDraftAt
     ? { pending: undefined, homeDraft }
     : { pending, homeDraft };
 }
@@ -221,6 +227,14 @@ export function pendingCreation(key: string): PendingCreation | undefined {
             ? draft.draftVersion
             : undefined,
         failedSend: parseFailedSend(draft.failedSend),
+        draftUpdatedAt:
+          typeof draft.draftUpdatedAt === 'number' && Number.isFinite(draft.draftUpdatedAt)
+            ? draft.draftUpdatedAt
+            : undefined,
+        failedAt:
+          typeof draft.failedAt === 'number' && Number.isFinite(draft.failedAt)
+            ? draft.failedAt
+            : undefined,
         updatedAt:
           typeof draft.updatedAt === 'number' && Number.isFinite(draft.updatedAt)
             ? draft.updatedAt
@@ -234,7 +248,14 @@ export function pendingCreation(key: string): PendingCreation | undefined {
 
 export function savePendingCreation(key: string, draft: PendingCreation): void {
   try {
-    const stamped: PendingCreation = { ...draft, updatedAt: Date.now() };
+    const now = Date.now();
+    const draftUpdatedAt = draft.draftUpdatedAt ?? draft.updatedAt ?? now;
+    const stamped: PendingCreation = {
+      ...draft,
+      draftUpdatedAt,
+      ...(draft.failedSend && { failedAt: draft.failedAt ?? draft.failedSend.at }),
+      updatedAt: draft.failedSend ? (draft.updatedAt ?? draftUpdatedAt) : draftUpdatedAt,
+    };
     defaultDraftStore.writeScopedRaw(logicalPendingId(key), JSON.stringify(stamped));
   } catch (storageError) {
     console.warn('[ai-pier] Failed to persist pending session creation draft:', storageError);
@@ -264,7 +285,7 @@ export function clearPendingCreationIfOwned(
   key: string,
   expected?: CreationDraftOwnership,
 ): boolean {
-  if (!isExpectedAccountScope(expected)) return false;
+  if (!isExpectedStorageNamespace(expected)) return false;
   const stored = pendingCreation(key);
   if (!stored || !matchesPendingOwnership(stored, expected)) return false;
   clearPendingCreation(key);
@@ -280,7 +301,7 @@ export function savePendingCreationIfOwned(
   draft: PendingCreation,
   expected?: CreationDraftOwnership,
 ): boolean {
-  if (!isExpectedAccountScope(expected)) return false;
+  if (!isExpectedStorageNamespace(expected)) return false;
   const stored = pendingCreation(key);
   if (
     stored &&
@@ -316,7 +337,7 @@ export function clearHomeDraftIfOwned(
   homeDraftId: string,
   expected: CreationDraftOwnership,
 ): boolean {
-  if (!isExpectedAccountScope(expected)) return false;
+  if (!isExpectedStorageNamespace(expected)) return false;
   const current = loadDraft(homeDraftId);
   if (!matchesHomeDraftOwnership(current, expected)) return false;
   saveDraft(homeDraftId, { text: '' });
@@ -332,7 +353,7 @@ export function saveHomeDraftIfOwned(
   draft: Draft,
   expected: CreationDraftOwnership,
 ): boolean {
-  if (!isExpectedAccountScope(expected)) return false;
+  if (!isExpectedStorageNamespace(expected)) return false;
   const current = loadDraft(homeDraftId);
   const empty =
     !current.text && !current.images?.length && !current.mentions?.length && !current.failedSend;

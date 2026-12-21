@@ -1,5 +1,5 @@
 import type { Receipt } from '@ai-pier/core';
-import { getDraftAccountScope, loadDraft, saveDraft, sentDraftId } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, saveDraft, sentDraftId } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
 import { discardImages } from './draft-images.ts';
 
@@ -10,9 +10,9 @@ export function settleDraft(
   requestId: string,
   receipt?: Receipt,
   submittedAt?: number,
-  expectedAccountScope?: string,
+  expectedNamespace?: string,
 ) {
-  if (expectedAccountScope !== undefined && getDraftAccountScope() !== expectedAccountScope) {
+  if (expectedNamespace !== undefined && getDraftStorageNamespace() !== expectedNamespace) {
     return;
   }
   const current = loadDraft(id);

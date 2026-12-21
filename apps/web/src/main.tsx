@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
@@ -12,12 +12,15 @@ import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { useTheme, type ThemeMode } from './orchestration.ts';
 import {
+  defaultDraftStore,
+  hasUnsavedEphemeralDrafts,
   isStandaloneShowcase,
   onNavigate,
   problem,
   readToken,
   redeemAccessLink,
   resolveAuthenticatedDraftScope,
+  selectActiveWorkspaceScope,
   setDraftAccountScope,
   shareInUrl,
   storeToken,
@@ -40,6 +43,8 @@ function AuthenticatedWorkspace({
   const cache = useQueryClient();
   const [roleSettled, setRoleSettled] = useState(false);
   const [unverifiedScopeId] = useState(() => crypto.randomUUID());
+  const mountedScopeRef = useRef<string | undefined>(undefined);
+  const [, bumpEphemeralCheck] = useState(0);
   const devicesQuery = useQuery({
     queryKey: ['devices'],
     queryFn: ({ signal }) => api.devices({ signal }),
@@ -62,29 +67,59 @@ function AuthenticatedWorkspace({
     setRoleSettled(true);
   }
 
+  const identitySettled =
+    !authUnauthorized && (roleSettled || (!devicesQuery.isPending && !accessQuery.isPending));
+  const resolvedAccountScope = identitySettled
+    ? resolveAuthenticatedDraftScope({
+        access: accessQuery.data,
+        workspaceId: devicesQuery.data?.id,
+        unverifiedScopeId,
+      })
+    : undefined;
+  const scopeTransition =
+    resolvedAccountScope !== undefined
+      ? selectActiveWorkspaceScope({
+          currentMountedScope: mountedScopeRef.current,
+          resolvedScope: resolvedAccountScope,
+          hasUnsavedEphemeralDrafts: hasUnsavedEphemeralDrafts(mountedScopeRef.current),
+        })
+      : undefined;
+  const deferredScope = scopeTransition?.deferredScope;
+
   useEffect(() => {
     if (authUnauthorized) {
+      mountedScopeRef.current = undefined;
       const token = readToken();
       if (token) forgetPasswordSession(token);
     }
   }, [authUnauthorized]);
 
+  useEffect(() => {
+    if (!deferredScope) return;
+    if (!hasUnsavedEphemeralDrafts(mountedScopeRef.current)) {
+      bumpEphemeralCheck((n) => n + 1);
+      return;
+    }
+    return defaultDraftStore.subscribeEphemeralChange(() => {
+      if (!hasUnsavedEphemeralDrafts(mountedScopeRef.current)) {
+        bumpEphemeralCheck((n) => n + 1);
+      }
+    });
+  }, [deferredScope]);
+
   if (authUnauthorized) {
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
   }
 
-  if (!roleSettled && (devicesQuery.isPending || accessQuery.isPending)) {
+  if (!scopeTransition) {
     return <div className="node-redirect-shell" aria-busy="true" />;
   }
 
-  const draftAccountScope = resolveAuthenticatedDraftScope({
-    access: accessQuery.data,
-    workspaceId: devicesQuery.data?.id,
-    unverifiedScopeId,
-  });
+  const draftAccountScope = scopeTransition.activeScope;
   setDraftAccountScope(draftAccountScope);
 
   if (devicesQuery.data?.role === 'node') {
+    mountedScopeRef.current = undefined;
     return (
       <NodeRedirectView
         api={api}
@@ -101,6 +136,8 @@ function AuthenticatedWorkspace({
       />
     );
   }
+
+  mountedScopeRef.current = draftAccountScope;
 
   return (
     <Workspace

@@ -26,7 +26,7 @@ interface RawHttpResponse {
 function rawRequest(
   baseUrl: string,
   path: string,
-  options: { method?: string; headers?: Record<string, string> } = {},
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {},
 ): Promise<RawHttpResponse> {
   return new Promise((resolve, reject) => {
     const url = new URL(path, baseUrl);
@@ -50,6 +50,7 @@ function rawRequest(
       },
     );
     req.on('error', reject);
+    if (options.body) req.write(options.body);
     req.end();
   });
 }
@@ -72,6 +73,7 @@ async function createCompressionFixture(t: TestContext) {
   }));
 
   let publish: ((change: NativeChange) => void) | undefined;
+  let createCalls = 0;
   const adapter: Adapter = {
     agent: 'codex',
     async list() {
@@ -92,6 +94,10 @@ async function createCompressionFixture(t: TestContext) {
       return () => {
         publish = undefined;
       };
+    },
+    async create(_cwd, _text) {
+      createCalls += 1;
+      return { nativeId: `22222222-2222-4222-8222-${String(createCalls).padStart(12, '0')}` };
     },
     async send(nativeId) {
       return { nativeId };
@@ -137,10 +143,12 @@ async function createCompressionFixture(t: TestContext) {
   const firstId = (await service.list()).sessions[0]!.id;
   return {
     baseUrl,
+    dir,
     token: journal.token,
     firstId,
     pluginJs,
     pluginCss,
+    getCreateCalls: () => createCalls,
     emitSessionChange() {
       publish?.({ nativeId: sessions[0]!.nativeId, scope: 'messages' });
     },
@@ -256,6 +264,57 @@ test('large JSON responses compress with br and gzip, set Vary, and preserve ETa
     assert.equal(rejected.status, 406, `expected 406 for ${rejectHeader}`);
     assert.match(String(rejected.headers.vary ?? ''), /Accept-Encoding/i);
   }
+});
+
+test('406 for unacceptable Accept-Encoding rejects in onRequest before POST /api/sessions executes side effects', async (t) => {
+  const { baseUrl, dir, token, getCreateCalls } = await createCompressionFixture(t);
+  const auth = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+  };
+
+  for (const rejectHeader of ['*;q=0', 'br;q=0, gzip;q=0, identity;q=0']) {
+    const res = await rawRequest(baseUrl, '/api/sessions', {
+      method: 'POST',
+      headers: { ...auth, 'accept-encoding': rejectHeader },
+      body: JSON.stringify({
+        agent: 'codex',
+        cwd: dir,
+        text: 'must not execute',
+        requestId: '33333333-3333-4333-8333-333333333333',
+      }),
+    });
+    assert.equal(res.status, 406, `POST /api/sessions must reject with 406 for ${rejectHeader}`);
+    assert.equal(
+      getCreateCalls(),
+      0,
+      'adapter.create must NEVER run when request is rejected with 406',
+    );
+  }
+
+  // *;q=0, br;q=1 accepts br so POST executes once and compresses the small JSON receipt with br
+  const brOnly = await rawRequest(baseUrl, '/api/sessions', {
+    method: 'POST',
+    headers: { ...auth, 'accept-encoding': '*;q=0, br;q=1' },
+    body: JSON.stringify({
+      agent: 'codex',
+      cwd: dir,
+      text: 'allowed with br',
+      requestId: '44444444-4444-4444-8444-444444444444',
+    }),
+  });
+  assert.equal(brOnly.status, 200);
+  assert.equal(getCreateCalls(), 1);
+  assert.equal(brOnly.headers['content-encoding'], 'br');
+  const receipt = JSON.parse(brotliDecompressSync(brOnly.body).toString('utf8')) as {
+    sessionId?: string;
+  };
+  assert.ok(receipt.sessionId);
+});
+
+test('large JSON responses preserve CORS Vary and PierClient round-trip', async (t) => {
+  const { baseUrl, token, firstId } = await createCompressionFixture(t);
+  const auth = { authorization: `Bearer ${token}` };
 
   // Existing Vary: Origin header is preserved alongside Accept-Encoding
   const corsRes = await rawRequest(baseUrl, '/api/sessions', {

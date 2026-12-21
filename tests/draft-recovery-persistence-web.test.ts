@@ -18,13 +18,24 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createDraftStore,
   formatDraftAccountScope,
+  getDraftStorageNamespace,
+  hasUnsavedEphemeralDrafts,
   isEphemeralDraftAccountScope,
   MAX_DRAFT_AGE_MS,
   MAX_DRAFT_SESSIONS,
   resolveAuthenticatedDraftScope,
+  selectActiveWorkspaceScope,
   setDraftAccountScope,
   type StorageLike,
 } from '../apps/web/src/draft-persistence.ts';
+import {
+  clearEphemeralImages,
+  discardImages,
+  hasEphemeralImages,
+  loadImage,
+  storeImages,
+  type DraftImage,
+} from '../apps/web/src/draft-images.ts';
 import {
   buildFailedSendRecord,
   DELIVERY_UNKNOWN_CODE,
@@ -47,7 +58,6 @@ import {
   type PendingCreation,
 } from '../apps/web/src/new-session-draft.ts';
 import { PierClientError } from '../packages/sdk/src/index.ts';
-import type { DraftImage } from '../apps/web/src/draft-images.ts';
 import { editorValue } from './fixtures/editor.ts';
 import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
 
@@ -706,6 +716,7 @@ test('in-flight account switch blocks stale async callbacks from writing drafts 
 
     // Alice stages a new-session submit & an in-flight reply
     setDraftAccountScope(aliceScope);
+    const aliceNamespace = getDraftStorageNamespace();
     const aliceSnapshot: PendingCreation = {
       agent: 'codex',
       cwd: '/work/alice',
@@ -722,7 +733,7 @@ test('in-flight account switch blocks stale async callbacks from writing drafts 
     env.saveDraft('home-composer', { text: 'Bob 自己的首页草稿', draftVersion: 'ver-bob-1' });
     env.saveDraft('sess-1', { text: 'Bob 自己的回复草稿', requestId: 'req-bob-reply' });
 
-    // 1. Alice's late failure callback attempts to persist failure -> blocked by accountScope!
+    // 1. Alice's late failure callback attempts to persist failure -> blocked by storageNamespace!
     const persisted = persistHomeCreationFailure(
       draftKey,
       'home-composer',
@@ -733,7 +744,7 @@ test('in-flight account switch blocks stale async callbacks from writing drafts 
       {
         requestId: 'req-alice-flight',
         draftVersion: 'ver-alice-flight',
-        accountScope: aliceScope,
+        storageNamespace: aliceNamespace,
       },
     );
     assert.equal(persisted, false);
@@ -744,43 +755,192 @@ test('in-flight account switch blocks stale async callbacks from writing drafts 
       'Bob must not receive Alice PendingCreation',
     );
 
-    // 2. Alice's late success callback attempts finalize -> blocked by accountScope!
+    // 2. Alice's late success callback attempts finalize -> blocked by storageNamespace!
     const finalized = await finalizeHomeCreationSuccess(
       draftKey,
       'home-composer',
       {
         requestId: 'req-alice-flight',
         draftVersion: 'ver-alice-flight',
-        accountScope: aliceScope,
+        storageNamespace: aliceNamespace,
       },
       aliceSnapshot.images,
     );
     assert.equal(finalized.clearedHome, false);
     assert.equal(env.loadDraft('home-composer').text, 'Bob 自己的首页草稿');
 
-    // 3. Alice's late reply failure/recovery callbacks -> blocked by accountScope!
+    // 3. Alice's late reply failure/recovery callbacks -> blocked by storageNamespace!
     recordDraftSendFailure(
       'sess-1',
       'req-bob-reply',
       new PierClientError('validation_failed', 'bad', 422),
       'zh',
-      aliceScope,
+      aliceNamespace,
     );
     recordRecoveredOperationFailure(
       'sess-1',
       'req-bob-reply',
       { code: 'upstream_error', message: 'fail' },
       'zh',
-      aliceScope,
+      aliceNamespace,
     );
     assert.equal(env.loadDraft('sess-1').text, 'Bob 自己的回复草稿');
     assert.equal(env.loadDraft('sess-1').requestId, 'req-bob-reply');
     assert.equal(env.loadDraft('sess-1').failedSend, undefined);
+
+    // 4. Entering a share view (#share=pub-1) also changes storageNamespace and blocks in-flight writes
+    const prevLocation = globalThis.location;
+    try {
+      setDraftAccountScope(aliceScope);
+      Object.defineProperty(globalThis, 'location', {
+        value: { hash: '#share=pub-1' },
+        configurable: true,
+      });
+      assert.equal(getDraftStorageNamespace(), 'share:pub-1');
+      assert.notEqual(getDraftStorageNamespace(), aliceNamespace);
+      env.saveDraft('sess-1', { text: '分享页独立草稿', requestId: 'req-share-1' });
+      recordDraftSendFailure(
+        'sess-1',
+        'req-share-1',
+        new PierClientError('validation_failed', 'bad', 422),
+        'zh',
+        aliceNamespace,
+      );
+      assert.equal(env.loadDraft('sess-1').text, '分享页独立草稿');
+      assert.equal(env.loadDraft('sess-1').requestId, 'req-share-1');
+      assert.equal(
+        persistHomeCreationFailure(
+          draftKey,
+          'home-composer',
+          {
+            ...aliceSnapshot,
+            failedSend: { message: 'timeout', code: DELIVERY_UNKNOWN_CODE, at: Date.now() },
+          },
+          {
+            requestId: 'req-alice-flight',
+            draftVersion: 'ver-alice-flight',
+            storageNamespace: aliceNamespace,
+          },
+        ),
+        false,
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true });
+    }
   } finally {
     setDraftAccountScope('');
     Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
     Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
     Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+  }
+});
+
+test('late failure write preserves PendingCreation draftUpdatedAt so reload still favors newer Tab B HomeDraft', async () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  setDraftAccountScope('');
+  try {
+    const env = await import('../apps/web/src/environment.ts');
+    const submittedAt = Date.now() - 10_000;
+    const tabBSavedAt = Date.now() - 5_000;
+    const tabASnapshot: PendingCreation = {
+      agent: 'codex',
+      cwd: '/work/a',
+      text: 'Tab A 较早提交的任务',
+      images: [],
+      requestId: 'req-late-a',
+      draftVersion: 'ver-late-a',
+      draftUpdatedAt: submittedAt,
+      updatedAt: submittedAt,
+    };
+    stageHomeCreationSubmission(draftKey, 'home-composer', tabASnapshot);
+
+    // Tab B edits newer HomeDraft at tabBSavedAt (> submittedAt)
+    local.setItem(
+      'ai-pier.draft.home-composer',
+      JSON.stringify({
+        text: 'Tab B 最新草稿',
+        draftVersion: 'ver-fresh-b',
+        updatedAt: tabBSavedAt,
+      }),
+    );
+
+    // Tab A fails later (Date.now() > tabBSavedAt) -> must preserve draftUpdatedAt = submittedAt
+    persistHomeCreationFailure(
+      draftKey,
+      'home-composer',
+      {
+        ...tabASnapshot,
+        failedSend: { message: 'timeout', code: DELIVERY_UNKNOWN_CODE, at: Date.now() },
+        failedAt: Date.now(),
+      },
+      { requestId: 'req-late-a', draftVersion: 'ver-late-a' },
+    );
+
+    const storedPending = pendingCreation(draftKey);
+    assert.equal(storedPending?.draftUpdatedAt, submittedAt);
+    assert.ok((storedPending?.failedAt ?? 0) >= tabBSavedAt);
+    const resolved = resolveInitialHomeCreationState(storedPending, env.loadDraft('home-composer'));
+    assert.equal(resolved.pending, undefined, 'stale failed Tab A must not override newer Tab B');
+    assert.equal(resolved.homeDraft?.text, 'Tab B 最新草稿');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+  }
+});
+
+test('unverified:* scope stores/loads/discards images purely in memory with zero IndexedDB writes and defers remount while unsaved drafts exist', async () => {
+  setDraftAccountScope('unverified:ephem-img-test');
+  clearEphemeralImages();
+  try {
+    // Node has no global indexedDB; succeeding proves zero idb-keyval persistence calls.
+    const file = new File([ONE_PIXEL_PNG], 'sensitive-unverified.png', { type: 'image/png' });
+    const stored = await storeImages([file]);
+    assert.equal(stored.length, 1);
+    assert.ok(stored[0]!.key.startsWith('ephemeral-photo-'));
+    assert.equal(hasEphemeralImages(), true);
+    assert.equal(hasUnsavedEphemeralDrafts('unverified:ephem-img-test'), true);
+
+    const loaded = await loadImage(stored[0]!);
+    assert.equal(loaded.name, 'sensitive-unverified.png');
+    assert.equal(loaded.size, file.size);
+
+    // Recovery while unsaved ephemeral draft/image exists keeps current mount pinned (no silent wipe)
+    assert.deepEqual(
+      selectActiveWorkspaceScope({
+        currentMountedScope: 'unverified:ephem-img-test',
+        resolvedScope: 'hub-1/user:alice',
+        hasUnsavedEphemeralDrafts: true,
+      }),
+      {
+        activeScope: 'unverified:ephem-img-test',
+        deferredScope: 'hub-1/user:alice',
+      },
+    );
+
+    await discardImages(stored);
+    assert.equal(hasEphemeralImages(), false);
+    assert.equal(hasUnsavedEphemeralDrafts('unverified:ephem-img-test'), false);
+    await assert.rejects(() => loadImage(stored[0]!), /浏览器已清除图片草稿/);
+
+    // Once temporary drafts/images are cleared, recovery transitions cleanly to verified scope
+    assert.deepEqual(
+      selectActiveWorkspaceScope({
+        currentMountedScope: 'unverified:ephem-img-test',
+        resolvedScope: 'hub-1/user:alice',
+        hasUnsavedEphemeralDrafts: false,
+      }),
+      {
+        activeScope: 'hub-1/user:alice',
+      },
+    );
+  } finally {
+    clearEphemeralImages();
+    setDraftAccountScope('');
   }
 });
 
@@ -1566,20 +1726,28 @@ test(
     assert.equal(await editorValue(prompt), 'Alice 专属首页草稿内容');
     await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
 
-    // 5. Fail-closed: if /api/access fails with 500, user must NEVER see default admin drafts
+    // 5. Fail-closed: if /api/access fails with 500, user must NEVER see default admin drafts,
+    //    and recovering /api/access on window refocus must NOT silently remount and wipe unsaved typing!
     await page.evaluate(() => {
       localStorage.setItem(
         'ai-pier.draft.home-composer',
         JSON.stringify({ text: '本地默认管理员机密草稿', updatedAt: Date.now() }),
       );
     });
-    await page.route('**/api/access', (route) =>
-      route.fulfill({
-        status: 500,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: { code: 'internal_error', message: 'transient 500' } }),
-      }),
-    );
+    let accessFailCount = 0;
+    let accessRecovered = false;
+    await page.route('**/api/access', (route) => {
+      if (accessFailCount === 0) {
+        accessFailCount += 1;
+        return route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'internal_error', message: 'transient 500' } }),
+        });
+      }
+      accessRecovered = true;
+      return route.continue();
+    });
     await page.goto(`${address}/#token=bob-tok-1`);
     await page.reload();
     await prompt.waitFor();
@@ -1587,6 +1755,34 @@ test(
       await editorValue(prompt),
       '',
       '/api/access 500 must fail-closed and never expose default admin draft',
+    );
+    await prompt.fill('降级期间刚输入的未发送临时草稿');
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    });
+    await page.waitForTimeout(300);
+    assert.equal(accessRecovered, true, '/api/access should refetch and recover on refocus');
+    assert.equal(
+      await editorValue(prompt),
+      '降级期间刚输入的未发送临时草稿',
+      '/api/access recovery must never silently remount and wipe unsaved temporary draft',
+    );
+    // Clearing the temporary draft releases the deferred transition into Bob's verified scope
+    await prompt.fill('');
+    await page.waitForTimeout(150);
+    await prompt.fill('恢复后写入 Bob 持久化草稿');
+    await page.waitForTimeout(150);
+    const bobPersistedAfterRecovery = await page.evaluate(() => {
+      const prefix = 'ai-pier.draft.acct:' + encodeURIComponent('admin:bob') + ':';
+      return JSON.parse(localStorage.getItem(prefix + 'home-composer') ?? '{}') as {
+        text?: string;
+      };
+    });
+    assert.equal(
+      bobPersistedAfterRecovery.text,
+      '恢复后写入 Bob 持久化草稿',
+      'clearing temporary draft should transition into verified account persistence',
     );
     await page.unroute('**/api/access');
 

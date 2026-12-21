@@ -1,7 +1,7 @@
 import type { Agent, PierMcpAccess, ReplySettings, SessionMention } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { discardImages, encodeImages, type DraftImage } from './draft-images.ts';
-import { getDraftAccountScope, saveDraft } from './draft-persistence.ts';
+import { getDraftStorageNamespace, saveDraft } from './draft-persistence.ts';
 import {
   clearHomeDraftIfOwned,
   clearPendingCreationIfOwned,
@@ -14,7 +14,10 @@ import {
 } from './new-session-draft.ts';
 
 function matchesOwnershipScope(ownership?: CreationDraftOwnership): boolean {
-  return ownership?.accountScope === undefined || getDraftAccountScope() === ownership.accountScope;
+  return (
+    ownership?.storageNamespace === undefined ||
+    getDraftStorageNamespace() === ownership.storageNamespace
+  );
 }
 
 export function stageHomeCreationSubmission(

@@ -3,12 +3,17 @@ import { commitNavigation } from './mobile/useMobileNavStack.ts';
 import { setDraftAccountScope } from './draft-persistence.ts';
 export {
   DRAFT_PREFIX,
+  defaultDraftStore,
   formatDraftAccountScope,
   getDraftAccountScope,
+  getDraftStorageNamespace,
+  hasUnsavedEphemeralDrafts,
   isEphemeralDraftAccountScope,
+  isUnverifiedAccountScope,
   loadDraft,
   resolveAuthenticatedDraftScope,
   saveDraft,
+  selectActiveWorkspaceScope,
   sentDraftId,
   sentDrafts,
   setDraftAccountScope,
@@ -16,6 +21,7 @@ export {
   type DraftAccountIdentity,
   type FailedSendRecord,
   type ResolveDraftScopeInput,
+  type WorkspaceScopeTransition,
 } from './draft-persistence.ts';
 
 const TOKEN_KEY = 'ai-pier.token';

@@ -4,7 +4,7 @@ import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-p
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
 import {
   DRAFT_PREFIX,
-  getDraftAccountScope,
+  getDraftStorageNamespace,
   loadDraft,
   readToken,
   type Draft,
@@ -43,10 +43,10 @@ export function subscribeComposerDraft(listener: () => void) {
 
 export async function attachDraftImages(id: string, files: readonly File[]): Promise<void> {
   const initialCredential = readToken();
-  const initialScope = getDraftAccountScope();
+  const initialNamespace = getDraftStorageNamespace();
   validateImages(loadDraft(id).images ?? [], files);
   const added = await storeImages(files);
-  if (readToken() !== initialCredential || getDraftAccountScope() !== initialScope) {
+  if (readToken() !== initialCredential || getDraftStorageNamespace() !== initialNamespace) {
     await discardImages(added);
     return;
   }

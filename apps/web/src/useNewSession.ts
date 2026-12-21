@@ -14,7 +14,7 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import {
-  getDraftAccountScope,
+  getDraftStorageNamespace,
   loadDraft,
   navigate,
   problem,
@@ -72,7 +72,7 @@ export function useNewSession({
   const cache = useQueryClient();
   const key = demo ? draftKey + '.demo' : draftKey;
   const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
-  const mountedAccountScope = useRef(getDraftAccountScope());
+  const mountedNamespace = useRef(getDraftStorageNamespace());
   const initialState = useRef(
     resolveInitialHomeCreationState(
       pendingCreation(key),
@@ -255,7 +255,7 @@ export function useNewSession({
       clearPendingCreationIfOwned(key, {
         requestId: ownedPending.requestId,
         draftVersion: ownedPending.draftVersion,
-        accountScope: mountedAccountScope.current,
+        storageNamespace: mountedNamespace.current,
       });
     }
     setFailedSend(undefined);
@@ -269,7 +269,7 @@ export function useNewSession({
       savePendingCreationIfOwned(key, pending.current, {
         requestId: owned.requestId,
         draftVersion: owned.draftVersion,
-        accountScope: mountedAccountScope.current,
+        storageNamespace: mountedNamespace.current,
       });
     }
   }, [key]);
@@ -279,7 +279,7 @@ export function useNewSession({
       skipInitialDraftSync.current = false;
       return;
     }
-    if (getDraftAccountScope() !== mountedAccountScope.current) return;
+    if (getDraftStorageNamespace() !== mountedNamespace.current) return;
     try {
       saveDraft(homeDraftId, {
         text,
@@ -372,12 +372,12 @@ export function useNewSession({
 
   async function add(files: File[]) {
     if (deviceId || !files.length || pendingFiles.current || busy) return;
-    const attachAccountScope = getDraftAccountScope();
+    const attachNamespace = getDraftStorageNamespace();
     pendingFiles.current = true;
     try {
       validateImages(photos, files);
       const added = await storeImages(files);
-      if (getDraftAccountScope() !== attachAccountScope) {
+      if (getDraftStorageNamespace() !== attachNamespace) {
         await discardImages(added);
         return;
       }
@@ -404,13 +404,14 @@ export function useNewSession({
       return;
     if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
     const effectivePierMcp = !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp);
-    const submitAccountScope = getDraftAccountScope();
+    const submitNamespace = getDraftStorageNamespace();
     const submitRequestId = request.current;
     const submitDraftVersion = draftVersion.current;
+    const submitDraftUpdatedAt = Date.now();
     const submitOwnership = {
       requestId: submitRequestId,
       draftVersion: submitDraftVersion,
-      accountScope: submitAccountScope,
+      storageNamespace: submitNamespace,
     };
     const submitText = text;
     const submitCwd = cwd.trim();
@@ -426,6 +427,8 @@ export function useNewSession({
       images: photos,
       requestId: submitRequestId,
       draftVersion: submitDraftVersion,
+      draftUpdatedAt: submitDraftUpdatedAt,
+      updatedAt: submitDraftUpdatedAt,
       permissionMode: effectivePermissionMode,
       modelSettings,
       providerId: activeProviderId,
@@ -463,7 +466,7 @@ export function useNewSession({
         sourceSessionId,
         lineageKind,
       });
-      if (getDraftAccountScope() !== submitAccountScope) return;
+      if (getDraftStorageNamespace() !== submitNamespace) return;
       if (!demo) {
         presets.state.record({ ...presets.current, requestId: submitRequestId });
       }
@@ -473,7 +476,7 @@ export function useNewSession({
         submitOwnership,
         photos,
       );
-      if (getDraftAccountScope() !== submitAccountScope) return;
+      if (getDraftStorageNamespace() !== submitNamespace) return;
       pending.current = undefined;
       setFailedSend(undefined);
       if (!clearedHome) skipInitialDraftSync.current = true;
@@ -510,7 +513,7 @@ export function useNewSession({
       close?.();
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
     } catch (cause) {
-      if (getDraftAccountScope() !== submitAccountScope) return;
+      if (getDraftStorageNamespace() !== submitNamespace) return;
       const failed = buildFailedSendRecord(cause, locale, submitRequestId);
       if (!shouldKeepRequestIdOnFailure(cause)) {
         request.current = crypto.randomUUID();
@@ -519,6 +522,7 @@ export function useNewSession({
         ...creationSnapshot,
         requestId: request.current,
         failedSend: failed,
+        failedAt: failed.at,
       };
       pending.current = persistedFailure;
       if (!persistHomeCreationFailure(key, homeDraftId, persistedFailure, submitOwnership)) {

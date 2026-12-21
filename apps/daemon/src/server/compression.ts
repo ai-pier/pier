@@ -178,6 +178,16 @@ async function compressBuffer(raw: Buffer, encoding: SupportedEncoding): Promise
  * pass through untouched.
  */
 export function registerResponseCompression(app: FastifyInstance): void {
+  app.addHook('onRequest', async (req, reply) => {
+    if (req.method === 'OPTIONS' || req.headers.upgrade) return;
+    if (req.headers['accept-encoding'] === undefined) return;
+    const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
+    if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
+      appendVaryAcceptEncoding(reply);
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(406).send();
+    }
+  });
   app.addHook('onSend', async (req, reply, payload) => {
     const status = reply.statusCode;
     if (status < 200 || status >= 300 || status === 204 || status === 206) return payload;

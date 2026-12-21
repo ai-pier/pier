@@ -2,7 +2,7 @@ import { PierClientError } from '@ai-pier/sdk';
 import { discardImages } from './draft-images.ts';
 import { writeComposerDraft } from './draft-events.ts';
 import {
-  getDraftAccountScope,
+  getDraftStorageNamespace,
   loadDraft,
   problem,
   type Draft,
@@ -152,8 +152,8 @@ function safeWriteComposerDraft(
  * - All other definitive failures release `requestId` so 1-click retry sends a
  *   fresh operation ID instead of hitting the journal's failed-entry replay.
  */
-function matchesAccountScope(expectedAccountScope?: string): boolean {
-  return expectedAccountScope === undefined || getDraftAccountScope() === expectedAccountScope;
+function matchesStorageNamespace(expectedNamespace?: string): boolean {
+  return expectedNamespace === undefined || getDraftStorageNamespace() === expectedNamespace;
 }
 
 export function recordDraftSendFailure(
@@ -161,9 +161,9 @@ export function recordDraftSendFailure(
   outgoingRequestId: string,
   error: unknown,
   locale: 'zh' | 'en',
-  expectedAccountScope?: string,
+  expectedNamespace?: string,
 ): void {
-  if (!matchesAccountScope(expectedAccountScope)) return;
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId !== outgoingRequestId) return;
   const failedSend = buildFailedSendRecord(error, locale, outgoingRequestId);
@@ -193,9 +193,9 @@ export function recordRecoveredOperationFailure(
   requestId: string,
   recordedError: { code?: string; message?: string } | undefined,
   locale: 'zh' | 'en',
-  expectedAccountScope?: string,
+  expectedNamespace?: string,
 ): void {
-  if (!matchesAccountScope(expectedAccountScope)) return;
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   if (recordedError?.code === SETTINGS_CONFLICT_CODE) return;
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
@@ -227,9 +227,9 @@ export function recordRecoveredOperationFailure(
 export function releaseMissingOperationLock(
   id: string,
   requestId: string,
-  expectedAccountScope?: string,
+  expectedNamespace?: string,
 ): void {
-  if (!matchesAccountScope(expectedAccountScope)) return;
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
   if (!current.failedSend || current.failedSend.code === DELIVERY_UNKNOWN_CODE) return;
@@ -266,9 +266,9 @@ export function dismissDraftFailedSend(id: string): void {
 export function clearDeliveredFailedDraft(
   id: string,
   requestId: string,
-  expectedAccountScope?: string,
+  expectedNamespace?: string,
 ): void {
-  if (!matchesAccountScope(expectedAccountScope)) return;
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId || current.failedSend?.requestId !== requestId) return;
   if (current.images?.length) void discardImages(current.images);

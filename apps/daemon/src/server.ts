@@ -510,8 +510,8 @@ export function buildServer(dependencies: ServerDependencies) {
   const hooks = { ...streams, ...createSessionHooks(streams) };
   const host = { ...hooks, ...createPluginHost(hooks) };
   const context = { ...host, ...createPluginBindings(host) };
-  registerResponseCompression(context.app);
   registerPublicRoutes(context);
+  registerResponseCompression(context.app);
 
   const { webRoot, app, onPluginsReady } = context;
   app.addHook('onReady', onPluginsReady);
