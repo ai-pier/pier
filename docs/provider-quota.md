@@ -60,8 +60,19 @@ failure is isolated; an offline device can show its authorized stale mirror.
 
 ## UI and embedding
 
-The usage dashboard places **Model quota** above historical token filters. The
-session header has a separate quota/channel badge beside the token badge. It uses
+Open **Usage & Quota** to compare channels by device. Read each window’s remaining
+percentage on its progress bar and check the reset countdown or date. Quotas
+from different devices stay separate. When the timer expires, wait for a fresh
+reading before assuming the quota has reset.
+
+Expand **Other channels** to see why a channel has no reading. For example,
+`unsupported` means the runtime offers no supported quota read. It says nothing
+about the remaining balance. Channels that need attention stay visible.
+
+Use **Refresh** in the header for a regular update. Open **⋯** for **Incremental
+rescan**, **Export CSV** or **Export JSON**.
+
+The session header has a separate quota/channel badge. It uses
 the same React component in Web and RFC-7 React/Vue hosts. An embedding host must
 load the usage entry and mount `session.header.actions` (or enable header actions
 in the standard tools menu); a host without that slot cannot display the badge.
@@ -73,9 +84,8 @@ change an old percentage to 100%. Details preserve window timestamps, source,
 partial/stale state, absolute local/UTC reset times and upstream amounts.
 
 Native Popover behavior provides pointer/keyboard opening, Escape dismissal and
-focus restoration. Controls have 44-pixel touch targets. Narrow Web headers retain
-every action and wrap full channel text inside the quota capsule without duplicating
-the legacy proxy label.
+focus restoration. Controls have 44-pixel touch targets. In a narrow conversation pane,
+open **⋯ → Session context** to find plugin details that no longer fit inline.
 
 ## Validation
 

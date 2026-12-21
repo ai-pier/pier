@@ -37,6 +37,12 @@ const selectedId = ref('');
 
 `PierSessionEmbed` 与 React 版本对称支持按需开启 `enable-mentions`、`enable-images`、`enable-reply-controls`、`enable-delivery-controls`（运行中插话引导/排队待发切换与排队预览条）及 `enable-questions`（原生提问答题卡），并对称导出 `PierQuestionCard` 与 **5 个 Wave 3 独立嵌入式原语**：`PierAttentionList`、`PierDevicesPanel`、`PierNewSessionDialog`、`PierShareDialog`、`PierForkDialog`（含普通 Fork 与锁定只读上限的只读 Fork，均支持 `theme` 与 `locale`）。详见 [架构、接入与扩展](../../docs/integration.md#嵌入式原语矩阵react-19--vue-3-对称导出wave-3)。
 
+### 同步宿主顶栏
+
+在 `PierSessionEmbed` 上绑定 `@detail-change="updateHeader"`。显式回调属性 `:on-detail-change="updateHeader"`（`onDetailChange`）优先，选择一种绑定方式即可。详情变化时，处理函数收到 `Detail | null`（`Detail` 来自 `@ai-pier/core`）。会话重置时收到 `null`，此时应清除旧标题和状态。内置 Fork 或切换运行时后的会话跳转由 `onSessionChange` 单独通知。
+
+为 `PierToolsMenu` 设置 `presentation="auto"`，视口宽度不超过 760 px 时显示三列底部抽屉，更宽时显示弹出菜单。也可用 `"sheet"` 固定为抽屉，或用默认值 `"popover"` 固定为弹出菜单。传入 `session` 并启用 `showHeaderActions` 可挂载 `session.header.actions` 插件插槽。
+
 ## 自由组装：接入底层 `MessageFlow`
 
 在你的 Vue 应用中安装 `@ai-pier/vue`（仓库内使用 `"workspace:*"`）。以下组件接收 SDK 的会话详情，宿主在首次读取和事件刷新后更新 `detail`。

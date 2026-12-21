@@ -13,12 +13,30 @@ Run `pier open` (or `pnpm open` from source) on the machine running Pier. By def
   - **One-Time Invite Link**: Run `pier open --origin https://pier.example --print` (valid 10 minutes, single-use).
 - **Zero-Dependency Showcase**: Visit `/examples/` anytime to explore cross-device `@session` context handoff, the 1,000+ session console, and all-to-all Mesh collaboration with simulated multi-device sessions and zero private API calls.
 
+## Navigate on a phone
+
+The session list is the root page. Long-press a session row for its actions. Use the bottom tab bar for Console, Search and More. Open **More → Settings** for preferences or choose Devices, Model providers or Plugin management on More. Tap the floating **New chat** button to start a conversation.
+
+The 52 px detail header has three touch areas. Use the left arrow to go back, the center for title and status, and the right for Tools and **⋯**. Available tools open in a three-column bottom sheet. System or browser Back unwinds open overlays before leaving the conversation. Choose **⋯ → Outline** to jump to a prompt. With at least three prompts, a floating Outline button also appears alongside the jump to latest control when you scroll up.
+
+## Name a session
+
+Choose **⋯ → Rename session** in the conversation. Save a display title of up to 160 characters. Choose **Reset to default** or save an empty field to restore the runtime title. The public session ID stays the same.
+
+```sh
+pier create --agent codex --cwd "$PWD" --title "Release review" --text "Review the release notes"
+pier rename "$SESSION_ID" "Final review"
+pier rename "$SESSION_ID" --reset
+```
+
+Set `SESSION_ID` to the ID returned by the first command before running either rename command. The SDK accepts `title` in the options for `create` and the input for `createWorkspaceSession`. Call `renameSession(sessionId, title)` or pass `null` to reset. MCP `workspace_session_create` accepts an optional top-level `title`.
+
 ## Minimalist Navigation Rail & Unified Right Workbench
 
-`v0.11` streamlines everyday high-concurrency navigation so multi-device, multi-plugin workspaces stay calm and legible:
+On desktop, the header adapts to the width of the conversation pane, including in split view. Open the outline from the header button. Use **⋯** for session details, sharing, renaming and Search and commands. When space is tight, plugin information moves into the menu.
 
 - **Minimalist Left Rail**: In live workspace mode, the primary rail focuses on high-frequency views — **Console (`会话`)** plus up to 3 primary plugin views (such as **Automations (`定时任务`)** when `@ai-pier/plugin-cron` is installed). Lower-frequency workspace views (such as `@ai-pier/plugin-usage` Token analytics registered with `placement: 'secondary'`) are grouped neatly under the bottom-left **More (`更多`)** menu and indexed automatically in the **`⌘K` / `Ctrl+K`** (or `Mod+Shift+P`) Command Palette. (In the interactive `/examples/` showcase, **Mesh (`协作网`)** and the bottom-left **API (`底座`)** drawer remain available for exploration.)
-- **Collapsible "Tools ⌄" Dropdown & Balanced Split Width**: When 2 or more right-workbench plugin tabs (`terminal`, `preview`, `files`, `git`, `screen`, etc.) are available for the active session, the thread header automatically collapses them into a single compact **"Tools ⌄" (`工具 ⌄`)** dropdown menu with an active open-tab counter badge. `@ai-pier/plugin-git` uses reactive `watchVisibility` probing to hide itself automatically on non-Git directories. The docked right workbench opens at a balanced **40%** default width, supports smooth drag resizing, and offers a one-click **~60%** expanded split mode that keeps the conversation visible alongside code, diffs, terminal, or remote screens.
+- **Tools** opens the available plugin tabs for this session. Drag the divider to resize the right workbench while keeping the conversation in view.
 - **High-Concurrency Console**: Built for 1,000+ sessions and everyday cross-device context handoff (e.g. typing `@` inside a Mac Codex session to reference a Linux devbox Agy / Claude session). Unified chronological list with collaboration tags, custom filter menus (by Time, Project, or Device), a focused `Needs Attention` queue (active approvals/inputs + recent failures within 72h, with persistent cross-device dismissal), and a unified Execution Panel (Runtime · Provider · Model · Permission Mode). Press `⌘/Ctrl + Enter` to send.
 
 ## First-Class `@session` Mentions
@@ -57,11 +75,15 @@ Beyond native CLI authentication, Pier provides first-class **ProviderProfile** 
 3. **Fork-on-Switch with Explicit Confirmation**: Switching the provider on an **existing session** opens a confirmation modal explaining that the original session remains untouched and forks a new session onto the target gateway (instant zero-turn `thread/fork` on Codex CLI; prompt-bearing `--resume --fork-session` on Claude Code). Direct in-place provider overrides via API return `409 fork_required`.
 4. **Zero Native Config Mutation**: Proxy settings are injected strictly per child process (`childOnlyEnv` / isolated `stdio://` `codex app-server`), never modifying `~/.codex/config.toml` or `~/.claude/settings.json`, and never leaking keys to guests or API responses.
 
+## Read usage and quota
+
+With the usage plugin enabled, open the usage dashboard from **More**. For each device, check the remaining percentage bar and the reset countdown or date. Expand **Other channels** for channels without a reading. `unsupported` describes a runtime capability and gives no indication of the balance. Use **Refresh** for updates or **⋯** for an incremental rescan and CSV or JSON export. See [quota and session channels](provider-quota.md).
+
 ## Single-Session Password Sharing
 
 Need to share **one specific session** with a teammate or external reviewer without exposing your workspace?
 
-1. Open the target session and click the **Share** icon in the thread header.
+1. Open the session and choose **⋯ → Share**.
 2. Choose permission mode:
    - **Read-Only (default)**: Guests can inspect history, tool steps, images, HTML previews, and live updates, but cannot send messages.
    - **Allow Reply**: Guests can also send follow-up turns to this single session (native host approvals remain disabled).

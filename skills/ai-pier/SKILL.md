@@ -50,14 +50,21 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
   ```sh
   pier wait "$SESSION_ID" --timeout 300               # Event-driven wait until idle / failed / interrupted / waiting-approval
   ```
-- **Create or Fork sessions**:
+- **Create, rename or fork a session**:
+
   ```sh
-  pier create --agent codex --cwd /path/to/repo --text "Investigate issue" [--provider gw --model gpt-5.4] [--mention "$OTHER_ID"]
-  pier fork "$SESSION_ID" --provider gw [--text "Continue on proxy gateway"]
-  # Quota/runtime recovery: switch a session to another runtime, reusing cwd/device and the source permission ceiling.
-  pier fork "$SESSION_ID" --agent claude [--provider gw --model ... --effort ... --permission-mode ...] [--text "..."]
+  pier create --agent codex --cwd "$PWD" --title "Issue triage" --text "Investigate the issue"
+  pier rename "$SESSION_ID" "Reproduction steps"
+  pier rename "$SESSION_ID" --reset
+  pier fork "$SESSION_ID" --provider gw --text "Continue on the gateway"
+  pier fork "$SESSION_ID" --agent claude --text "Verify the reproduction steps"
   ```
-  MCP equivalent: `session_fork({ sessionId, agent?, provider?, model?, effort?, permissionMode?, text? })`. A same-agent fork is a native fork; a different `agent` is a cross-runtime switch. With the Matters plugin enabled, the successor automatically inherits the source's matter membership and open delegation chains.
+
+  Use an optional display `title` (up to 160 characters) in MCP `workspace_session_create` alongside `deviceId`, `agent`, `cwd`, `text` and a UUID `requestId`. In the SDK use `client.create(agent, cwd, text, requestId, { title })` or `client.createWorkspaceSession({ deviceId, agent, cwd, text, requestId, title })`. Use `client.renameSession(sessionId, title)` to rename or pass `null` to restore the runtime title. In the workspace use **⋯ → Rename session → Reset to default**. Keep using the public ID after a rename.
+
+  For a native fork, stdio MCP accepts `session_fork({ sessionId, requestId, text, settings: { provider, model } })`. To change runtimes, use CLI `--agent` or the HTTP agent tool `session_fork` with a different top-level `agent`. The stdio tool omits this field. Supply any essential instructions in `text` because the handoff includes only source identity, title and a short latest-reply excerpt.
+
+  With Matters enabled, a successor inherits the source matter and open delegations. A successor coordinator takes over and the original remains a member. Treat `idle` with pending background work as waiting. Review each distinct child output once, even if completion events repeat.
 
 ### Cross-session messages and replies
 

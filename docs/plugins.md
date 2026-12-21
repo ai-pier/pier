@@ -153,6 +153,8 @@ export default {
 
 - 每次 `server(host)` 为该实例构造依赖，从 `host.stateDir` 恢复持久化状态，校验 `host.options`。通过 `registerRoutes` 在已鉴权的 Fastify 作用域注册相对路径，例如 `/example` 会成为 `/api/example`。工具用 `ctx.request({ method, url, payload })` 调用同一 HTTP 处理链。返回的 `close()` 负责注销监听器、清理定时器和关闭数据库。
 - `PierClient.create` 和 `host.createSession` 接受 `pluginData`，顶层必须为普通 JSON 对象，序列化上限 64 KiB。插件读取自己的键，例如 `{ matters: { matterId, role: 'coordinator' } }`。在 `registerCreatePromptContributor` 中先校验，未参与时原样返回文本。在 `onSessionCreated` 中按请求和会话标识幂等写入。使用 `registerSendPromptContributor` 的 `onDelivered` 确认投递后再记录一次性状态。
+- 使用 `host.onSessionCreated` 监听本机与配对设备的创建事件。`info.sourceSessionId` 存在时指向源会话，`info.sessionId` 指向新会话。`info.lineageKind` 可为 `fork`、`switch-runtime` 或 `create`。通过 `pier fork <session> --agent <id>` 或 HTTP 工具 `session_fork` 的 `agent` 指定不同目标即可切换运行时。即使没有 `pluginData`，也应按源 ID 查找绑定，并确保重放幂等。例如 Matters 只继承一次事项归属和未结托管，原主控作为成员保留。
+- 判断后台任务是否结束时，同时检查 `activity.waiting` 和 `activity.state`。例如子会话处于 `idle` 且仍有待办时，Matters 会推迟验收。即使状态事件重复到达，同一份输出也只计一轮。
 - 使用 `onEvent`、`onHumanSend` 观察活动与人工接管。通过 `listSessions`、`readSession`、`readSessionConfiguration`、`sendSystemMessage` 访问原生能力。变更后调用 `notifyWorkspaceChange()`。日志只记录来源、操作标识和结果。
 - 可选只读钩子 `host.onPluginEvent?.(listener)` 实时接收已落盘的 `plugin.<pluginId>.<type>` 事件（含自身）。`onEvent` 仍排除插件事件。发布者应只传标识、枚举和计数等元数据，禁止携带正文、路径、工具输入输出或密钥。
 - `host.onAgentToolCall?.(listener)` 观察 `/api/agent-tools` 和 `/api/agent/tools/:toolName` 的已注册工具调用。每次完成时提供工具名、声明权限、耗时、结果、可选错误码和 ISO 时间戳。仅插件工具有 `pluginId`，可信调用会话可提供 `sessionId`。两个钩子均返回退订函数，初始化失败或关闭时自动清理，监听异常只记警告。

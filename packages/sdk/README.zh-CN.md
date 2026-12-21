@@ -118,6 +118,22 @@ console.log(receipt.sessionId);
 - 发送回执确认投递。回复和执行状态从原会话读取。初次订阅与重连的处理方式详见[事件参考](../../docs/api.md#订阅事件)。
 - `@ai-pier/sdk/lifecycle` 提供共享查询缓存、历史窗口及事件消费。宿主可定制查询范围、重连观测和缓存策略。[接入生命周期](../../docs/integration.md#定制读取缓存和重连)
 
+## 创建与重命名会话
+
+可选显示标题最多 160 个字符。省略或留空时使用运行时原标题。按目标设备选择一种创建方式，每次新操作使用新的 UUID。
+
+```ts
+await pier.create(agent, cwd, text, requestId, { title });
+```
+
+```ts
+await pier.createWorkspaceSession({ deviceId, agent, cwd, text, requestId, title });
+```
+
+已有会话使用 `pier.renameSession(sessionId, title)`。第二个参数传 `null` 恢复运行时原标题，等同于「⋯ → 重命名会话 → 恢复默认标题」。CLI 创建时可用 `pier create --title <title>` 配合常规创建参数，改名用 `pier rename <session> <title>`，恢复用 `pier rename <session> --reset`。MCP 工具 `workspace_session_create` 接受顶层字段 `title`。
+
+跨运行时接续时，调用 `pier.fork(sessionId, requestId, { agent, text })` 并指定不同的目标运行时。交接内容只摘录最近一条助手回复，请用 `text` 补充必要上下文。
+
 ## 原生 `@session` 会话提及
 
 在 `send()`、`create()`、`createWorkspaceSession()` 或 `fork()` 中传入 `mentions`。默认 `mode: 'auto'` 会在同机或已开协作时仅附轻量纯引用，跨设备未开协作时自动附精炼结论摘要：

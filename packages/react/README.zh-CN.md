@@ -32,6 +32,12 @@ import '@ai-pier/react/styles.css';
 
 同时提供 **5 个对称导出的独立嵌入式原语**（统一支持 `client` / `theme` / `locale` 与 `--pier-*` 变量）：`PierAttentionList`（跨设备待办）、`PierDevicesPanel`（设备列表与一键配对码）、`PierNewSessionDialog`（跨设备新建会话）、`PierShareDialog`（口令分享与 `SessionGrant` 管理）及 `PierForkDialog`（普通 Fork 与锁定只读上限的只读 Fork）；Vite 项目推荐配合 `@ai-pier/sdk/vite`（或 `@ai-pier/react/vite`）的 `pierHtmlRuntime()` 一行完成沙箱资产、CSP 与反代代理配置。详见 [架构、接入与扩展](../../docs/integration.md#嵌入式原语矩阵react-19--vue-3-对称导出wave-3)。
 
+### 同步宿主顶栏
+
+给 `PierSessionEmbed` 传入 `onDetailChange={updateHeader}`。详情变化时，处理函数收到 `Detail | null`（`Detail` 来自 `@ai-pier/core`）。会话重置时收到 `null`，此时应清除旧标题和状态。内置 Fork 或切换运行时后的会话跳转由 `onSessionChange` 单独通知。
+
+为 `PierToolsMenu` 设置 `presentation="auto"`，视口宽度不超过 760 px 时显示三列底部抽屉，更宽时显示弹出菜单。也可用 `"sheet"` 固定为抽屉，或用默认值 `"popover"` 固定为弹出菜单。传入 `session` 并启用 `showHeaderActions` 可挂载 `session.header.actions` 插件插槽。
+
 ## 自由组装：嵌入底层 `MessageFlow` 渲染器
 
 宿主提供 core 的消息和轮次事实，组件负责分组、折叠、流式 Markdown、`@session` 提及芯片渲染、图片预览、互动卡片与 QuickJS 沙箱 HTML 预览。

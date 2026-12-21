@@ -88,7 +88,9 @@ Break session silos across machines and runtimes. Any session — whether Codex 
 
 ### 3. 1,000+ Session Console & Native Rendering (`Console`)
 
-Designed for high-concurrency workspaces on both desktop and mobile:
+**On a phone**, start from the session list. Long-press a row for actions, use the bottom tabs for Search and More, or tap the floating New chat button. Back closes overlays before returning to the list. The 52 px detail header groups navigation, session identity and actions. Tools open in a three-column bottom sheet. Scroll back in longer conversations for the floating outline.
+
+**On desktop**, the header adapts to the conversation pane as you resize a split. Jump between prompts from the outline button or use **⋯** to rename or share. See the [workspace guide](./docs/workspace.en.md).
 
 - **Focused Attention Triage**: Unified chronological session list with collaboration tags, custom filter menus (by Time, Project, or Device), and a noise-free `Needs Attention` queue (active approvals/inputs + recent failures within 72h, with cross-device persistent dismissal anchored to each failure event).
 - **First-Class `@session` Mentions**: Type `@` or click the `@` toolbar button in any thread or New Session dialog to reference sibling sessions across devices; rendered as clean clickable chips that open a live slide-over preview drawer. Under the hood, Pier sends lightweight pure references on the same device or MCP-enabled sessions and automatically attaches a concise conclusion digest for cross-device non-MCP sessions.

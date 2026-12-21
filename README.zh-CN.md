@@ -88,7 +88,9 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 
 ### 3. 千级会话工作台与原生渲染底座（Console）
 
-面向高并发多设备日常调度，同时深度适配桌面端与手机触控操作：
+**手机端**从会话列表开始。长按会话行打开操作菜单，通过底部标签栏进入「搜索」和「更多」，点悬浮按钮新建对话。系统返回键先关闭浮层，再回列表。52 px 详情顶栏分为返回、会话信息和操作三个热区。工具从底部弹出三列宫格，回看长对话时可用悬浮目录跳转。
+
+**桌面端**顶栏随对话分栏宽度调整。用目录按钮跳转到提问，或从 **⋯** 重命名、分享会话。详见[工作台指南](./docs/workspace.md)。
 
 - **清爽的注意力分流**：统一时间序会话列表 + `可协作` 标签 + 按时间 / 项目 / 设备筛选；「待介入」聚焦此刻需要审批/输入的实时阻塞与 72 小时内的近期失败（主动暂停和陈旧历史不打扰，单条/批量清理跨端持久化且锚定失败事件本身）。
 - **原生 `@session` 会话提及**：在任意对话或新建会话框输入 `@`（或点 `@` 按钮）即可智能联想并提及同机或跨设备会话；发出后渲染为干净的可点击内联芯片，点击即在右侧滑出穿透预览抽屉。底层自动按场景精简 token（同机或已开协作纯引用，跨设备未开协作自动附精炼结论摘要）。
@@ -164,7 +166,7 @@ flowchart LR
 
 > **推荐阅读**：直接查看完整指南 **[事项（Matters）、共享记忆与主控协调器最佳实践](./docs/matters.md)**，内含可直接复制的 5 套共享记忆模板、多路独立 `git worktree` 零冲突并行工作流、侧栏速切（`⌘J` / `Ctrl+J`、一键归档与 `清理 N`）、`PierSidePane` 终端/浏览器同屏检视及托管生命周期治理。
 
-Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。在 CLI 工作区，管理员可直接在左侧导航栏的「**插件**」（或独立「**设置**」页）一键安装随 CLI 打包的 8 大官方插件，也可运行 `pier plugin add matters`（或 `@ai-pier/plugin-matters`，按需搭配 `terminal`、`preview`、`usage`、`files`、`git`、`screen`、`cron`）。后台服务已运行时执行 `pier connect --restart`，刷新网页并重新连接 MCP，启用 Matters 后即可获得只读 9 个、读写 26 个工具。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。在 CLI 工作区，管理员可直接在左侧导航栏的「**插件**」（或独立「**设置**」页）一键安装随 CLI 打包的官方插件，也可运行 `pier plugin add matters`（或 `@ai-pier/plugin-matters`，按需搭配 `terminal`、`preview`、`usage`、`files`、`git`、`screen`、`cron`）。后台服务已运行时执行 `pier connect --restart`，刷新网页并重新连接 MCP，启用 Matters 后即可获得只读 9 个、读写 26 个工具。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
 
 1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
 2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。

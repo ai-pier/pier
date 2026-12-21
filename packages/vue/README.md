@@ -74,6 +74,12 @@ const selectedId = ref('');
 </template>
 ```
 
+### Keep the host header in sync
+
+Bind `@detail-change="updateHeader"` on `PierSessionEmbed`. The explicit callback prop `:on-detail-change="updateHeader"` (`onDetailChange`) takes precedence. Use one binding. The handler receives `Detail | null` from `@ai-pier/core` whenever loaded details change. Clear the previous title and status on `null` during a session reset. Use `onSessionChange` separately to track navigation after a built-in fork or runtime switch.
+
+Set `presentation="auto"` on `PierToolsMenu` for a three-column bottom sheet at viewport widths up to 760 px and a popover above that. Use `"sheet"` to always open the sheet or `"popover"` (default) to always open the popover. Supply `session` and enable `showHeaderActions` to include the `session.header.actions` plugin slot.
+
 ## Capabilities
 
 - **Standalone Workspace Primitives (Wave 3)**: Symmetrically exports `PierAttentionList`, `PierDevicesPanel`, `PierNewSessionDialog`, `PierShareDialog`, and `PierForkDialog` (Normal Fork & locked Read-only Fork) with full `theme` (`'light' | 'dark'`) and `locale` (`'zh' | 'en'`) support. See [Architecture & Embedding](../../docs/architecture.md#wave-3-embedded-ui-primitives-react-19--vue-3-parity).

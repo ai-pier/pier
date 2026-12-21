@@ -379,6 +379,16 @@ With parallel coding agents shipping multiple tracks simultaneously, halting eve
 
 ## 5. Delegation Lifecycle, Attention & Acceptance Governance
 
+### Continue work after a fork or runtime switch
+
+Use `pier fork <session>` for a native fork. To change runtimes, run `pier fork <session> --agent <id>` with a different target. The HTTP agent tool `session_fork` accepts the same target in `agent`. The stdio MCP tool only exposes the native fork. A switch starts a session with the source ID, title and a short excerpt from the latest assistant reply. Add essential instructions with `--text`.
+
+Matters uses `onSessionCreated` to carry over the source matter, context mode and open delegations on either side of the handoff. If the source was coordinator, the successor takes over and the original remains a member with its history. A standalone session has no matter to inherit.
+
+### When a child is ready for review
+
+An `idle` child with pending `waiting` items still has background work. Matters defers review until that work clears. Repeated idle events or catalog updates for the same output consume no extra rounds. A new reply can count even in the same turn. Only completion of the coordinator review linked to that callback can automatically settle it.
+
 ### Complete State Machine & Automated Transitions
 
 ```mermaid

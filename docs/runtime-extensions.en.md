@@ -54,11 +54,11 @@ Official `@ai-pier/runtime-*` packages automatically fall back to `https://regis
 
 Restart the daemon and run `pier doctor` to verify loaded runtimes, session counts, and capabilities.
 
-## Official Runtime Capability Alignment (`v0.11`)
+## Official runtime capabilities
 
 All five official runtime packages (`@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, `@ai-pier/runtime-agy-app`, and `@ai-pier/runtime-acp`) are aligned on core controls and unified timeline semantics:
 
-| Runtime Package            | `v0.11` Capability Alignment                                                                                                                    |
+| Runtime Package            | Capabilities                                                                                                                                    |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@ai-pier/runtime-codex`   | Adds standard **`read-only`** permission mode (aligning with server-enforced `maxPermissionMode` read-only locks), plus zero-turn `thread/fork` |
 | `@ai-pier/runtime-claude`  | Supports `plan` / `ask` / `auto` / `full-access` permission modes, prompt-bearing `--resume --fork-session`, and isolated proxy gateway env     |
@@ -71,6 +71,12 @@ All five official runtime packages (`@ai-pier/runtime-codex`, `@ai-pier/runtime-
   - Registering multiple runtimes when only a subset of CLIs are installed never blocks startup: missing optional CLIs emit the canonical `cli_not_installed` code (`severity: 'warning'`), keep the main sidebar noise-free, leave `pier doctor` exiting `0`, and surface a calm installation hint inside **Plugins → Runtimes**.
   - Genuine failures (crashed installed CLI, scan timeout, broken extension module) remain `severity: 'error'`, render a compact collapsible sidebar notice, and exit `pier doctor` with `1`.
   - Paired devices that are currently **offline** suppress their stale cached `device.issues` from the global sidebar catalog while retaining durable history on the Devices inventory.
+
+### Agy approvals and failures
+
+When Agy CLI requests approval, inspect the action on the native approval card in the conversation. Choose a one-time approval, decline, or use the persistent option only when offered. If the session offers live permission modes, you can change the tier while the turn is waiting for approval, even when the composer is read-only. Check the card for any outstanding decision.
+
+Agy App manages permissions globally. Change **Settings → Permissions / Auto-execution** in the native app for subsequent requests. If a turn fails, check its final status and the native error notice in the conversation. A reported failure can appear even when the assistant returned no final text.
 
 ## Authoring a Custom `RuntimeExtension`
 

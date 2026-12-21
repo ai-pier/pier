@@ -2,6 +2,20 @@
 
 Official `PierPlugin v1` cross-device, multi-channel token usage analytics plugin for **AI Pier**.
 
+## Read the dashboard
+
+Open **Usage & Quota** to compare channels by device. Read each window’s remaining
+percentage on its progress bar and check the reset countdown or date. Quotas
+from different devices stay separate. When the timer expires, wait for a fresh
+reading before assuming the quota has reset.
+
+Expand **Other channels** to see why a channel has no reading. For example,
+`unsupported` means the runtime offers no supported quota read. It says nothing
+about the remaining balance. Channels that need attention stay visible.
+
+Use **Refresh** in the header for a regular update. Open **⋯** for **Incremental
+rescan**, **Export CSV** or **Export JSON**.
+
 ## Highlights
 
 - **Zero Core Coupling & Zero Credential Access**: Stores Hub telemetry in `<stateDir>/usage.sqlite` and DeviceNode telemetry in `<stateDir>/plugins/usage/usage.sqlite` (Node 24 `node:sqlite`, `WAL`, `0600`) by incrementally scanning read-only local runtime logs. Never reads OAuth tokens, API keys, or conversation text.
