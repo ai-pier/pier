@@ -163,8 +163,12 @@ async function browserPage(
   );
   const page = await context.newPage();
   page.setDefaultTimeout(7000);
-  page.on('dialog', (dialog) => void dialog.accept());
-  return { page, context };
+  const nativeDialogs: string[] = [];
+  page.on('dialog', (dialog) => {
+    nativeDialogs.push(dialog.message());
+    void dialog.dismiss();
+  });
+  return { page, context, nativeDialogs };
 }
 
 async function launchpad(page: Page, base: string, cwd: string) {
@@ -211,7 +215,7 @@ test(
     });
     const primary = await browserPage(browser, token, 'light', 1440, 900);
     contexts.push(primary.context);
-    const { page } = primary;
+    const { page, nativeDialogs } = primary;
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     const home = await launchpad(page, base, root);
@@ -225,6 +229,24 @@ test(
     await panel.getByRole('button', { name: 'Atlas', exact: true }).click();
     await panel.getByRole('button', { name: '最高', exact: true }).click();
     await panel.getByRole('menuitemradio', { name: /完全访问/ }).click();
+    const confirmDialog = page.getByTestId('permission-confirm-dialog');
+    await confirmDialog.waitFor();
+    assert.equal(await confirmDialog.getAttribute('role'), 'alertdialog');
+    assert.equal(await confirmDialog.getAttribute('aria-modal'), 'true');
+    await confirmDialog.getByTestId('permission-confirm-dialog-cancel').click();
+    await confirmDialog.waitFor({ state: 'detached' });
+    assert.equal(
+      await panel.getByRole('menuitemradio', { name: /完全访问/ }).getAttribute('aria-checked'),
+      'false',
+    );
+    await panel.getByRole('menuitemradio', { name: /完全访问/ }).click();
+    await confirmDialog.waitFor();
+    await confirmDialog.getByTestId('permission-confirm-dialog-confirm').click();
+    await confirmDialog.waitFor({ state: 'detached' });
+    assert.equal(
+      await panel.getByRole('menuitemradio', { name: /完全访问/ }).getAttribute('aria-checked'),
+      'true',
+    );
     await panel.getByRole('button', { name: '完成配置' }).click();
     assert.deepEqual((await client.executionPresets()).presets, []);
     await home.locator('.cm-content').fill('Prepare the design review');
@@ -262,8 +284,17 @@ test(
     assert.equal(receivedForks[0].effort, 'high');
     assert.equal(receivedForks[0].permissionMode, 'read-only');
 
+    await page.evaluate(() => localStorage.removeItem('ai-pier.last-permission.sample'));
     await launchpad(page, base, root);
     await preset(page, /Atlas · 最高/).click();
+    await confirmDialog.waitFor();
+    await confirmDialog.getByTestId('permission-confirm-dialog-cancel').click();
+    await confirmDialog.waitFor({ state: 'detached' });
+    assert.doesNotMatch((await trigger.getAttribute('title')) ?? '', /完全访问/);
+    await preset(page, /Atlas · 最高/).click();
+    await confirmDialog.waitFor();
+    await confirmDialog.getByTestId('permission-confirm-dialog-confirm').click();
+    await confirmDialog.waitFor({ state: 'detached' });
     await page.waitForFunction(() =>
       document
         .querySelector('[data-testid=new-session-exec-trigger]')
@@ -377,6 +408,10 @@ test(
             };
             await launchpad(visual, base, '/usr/src');
             await preset(visual, /Atlas · 最高/).click();
+            const visualConfirm = visual.getByTestId('permission-confirm-dialog');
+            await visualConfirm.waitFor();
+            await visualConfirm.getByTestId('permission-confirm-dialog-confirm').click();
+            await visualConfirm.waitFor({ state: 'detached' });
             await visual.waitForFunction(() =>
               document
                 .querySelector('[data-testid=new-session-exec-trigger]')
@@ -400,6 +435,7 @@ test(
         }
       }
     }
+    assert.deepEqual(nativeDialogs, []);
     assert.deepEqual(errors, []);
   },
 );

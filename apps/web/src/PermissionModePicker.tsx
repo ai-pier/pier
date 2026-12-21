@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Agent, PermissionMode } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
+import { elevatedPermissionConfirmOptions, useConfirm } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
 import { problem } from './environment.ts';
 import { usePierKeys } from './pier-cache.ts';
@@ -107,6 +108,27 @@ export function PermissionModeMenu({
   onSelect,
 }: PermissionModeMenuProps) {
   const { isEn } = useLocale();
+  const confirm = useConfirm();
+  const confirmingRef = useRef(false);
+
+  if (!isPending && !error && modes && modes.length === 0) {
+    return (
+      <div className="exec-perm-readonly" role="note" data-testid="permission-native-readonly">
+        <span className="exec-perm-readonly-icon" aria-hidden="true">
+          <Icon name="info" size={15} />
+        </span>
+        <div className="exec-perm-readonly-copy">
+          <strong>{isEn ? 'Managed by native client' : '由原生客户端管理权限'}</strong>
+          <p>
+            {isEn
+              ? 'This runtime does not support changing permissions from the web. Native client settings will be used.'
+              : '当前运行时暂不支持通过网页切换权限，将沿用原生客户端设置。'}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   const defaultPermission = modes?.find((m) => m.isDefault);
   return (
     <div
@@ -150,17 +172,17 @@ export function PermissionModeMenu({
             type="button"
             aria-checked={active}
             className={'exec-item' + (active ? ' is-active' : '')}
-            onClick={() => {
-              if (
-                item.requiresConfirmation &&
-                effectivePermissionId !== item.id &&
-                !window.confirm(
-                  isEn
-                    ? 'Full access lets the agent run actions without per-step approval. Continue?'
-                    : '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
-                )
-              )
-                return;
+            onClick={async () => {
+              if (item.requiresConfirmation && effectivePermissionId !== item.id) {
+                if (confirmingRef.current) return;
+                confirmingRef.current = true;
+                try {
+                  const accepted = await confirm(elevatedPermissionConfirmOptions(item, isEn));
+                  if (!accepted) return;
+                } finally {
+                  confirmingRef.current = false;
+                }
+              }
               onSelect?.(item.id);
             }}
           >
@@ -190,11 +212,6 @@ export function PermissionModeMenu({
           {problem(error)}
         </p>
       ) : null}
-      {modes && modes.length === 0 && (
-        <p className="exec-state">
-          {isEn ? 'Managed by the native client.' : '此来源由原生客户端管理权限。'}
-        </p>
-      )}
     </div>
   );
 }
@@ -220,9 +237,11 @@ export function LivePermissionModeBar({
   disabled?: boolean;
 }) {
   const { isEn } = useLocale();
+  const confirm = useConfirm();
   const cache = useQueryClient();
   const keys = usePierKeys();
   const [error, setError] = useState('');
+  const [confirming, setConfirming] = useState(false);
   const modesQuery = usePermissionModesQuery({ client, sessionId, agent, deviceId });
   const mutation = useMutation({
     mutationFn: (mode: string) => client.setSessionPermissionMode(sessionId, mode),
@@ -276,20 +295,20 @@ export function LivePermissionModeBar({
           aria-label={isEn ? 'Switch permission tier' : '切换权限模式'}
           data-testid="live-permission-select"
           value={value}
-          disabled={disabled || mutation.isPending}
-          onChange={(event) => {
+          disabled={disabled || mutation.isPending || confirming}
+          onChange={async (event) => {
             const mode = event.target.value;
-            if (!mode || mode === currentMode) return;
+            if (!mode || mode === currentMode || confirming) return;
             const target = modes.find((m) => m.id === mode);
-            if (
-              target?.requiresConfirmation &&
-              !window.confirm(
-                isEn
-                  ? 'Full access lets the agent run actions without per-step approval. Continue?'
-                  : '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
-              )
-            )
-              return;
+            if (target?.requiresConfirmation) {
+              setConfirming(true);
+              try {
+                const accepted = await confirm(elevatedPermissionConfirmOptions(target, isEn));
+                if (!accepted) return;
+              } finally {
+                setConfirming(false);
+              }
+            }
             mutation.mutate(mode);
           }}
         >

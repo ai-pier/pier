@@ -13,6 +13,7 @@ import {
   presetSelection,
   supportsPresetProvider,
 } from './execution-preset-selection.ts';
+import { useConfirm } from './ConfirmDialog.tsx';
 import { useWarmModelCatalog } from './model-catalog-cache.ts';
 import { useExecutionPresets } from './useExecutionPresets.ts';
 import type { useNewSessionRuntime } from './useNewSessionRuntime.ts';
@@ -39,6 +40,7 @@ export function useCreationExecutionPresets({
   apply(preset: ExecutionPreset): void;
 }): PresetControls & { applying: boolean } {
   const cache = useQueryClient();
+  const confirm = useConfirm();
   const state = useExecutionPresets(client, !demo);
   const current = presetSelection(
     client,
@@ -102,11 +104,12 @@ export function useCreationExecutionPresets({
                 : '此设备的运行时不支持该权限模式',
             );
           if (
-            !confirmPresetPermission(
+            !(await confirmPresetPermission(
+              confirm,
               mode,
               preset.agent === current.agent ? current.permissionMode : undefined,
               isEn,
-            )
+            ))
           )
             return false;
         }

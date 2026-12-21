@@ -23,6 +23,7 @@ import {
 import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
+import { isEventInsideConfirmDialog } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
 import { agentName, problem } from './environment.ts';
 import {
@@ -221,7 +222,7 @@ export function ExecutionPanel({
   });
   const { getReferenceProps, getFloatingProps } = useInteractions([
     useClick(context),
-    useDismiss(context),
+    useDismiss(context, { outsidePress: (event) => !isEventInsideConfirmDialog(event) }),
     useRole(context, { role: 'dialog' }),
   ]);
 
