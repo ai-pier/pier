@@ -1981,6 +1981,12 @@ test(
       deltaPageLimit: 2,
       disableStartupScan: true,
       disableAutoDiscovery: true,
+      // Startup scan is disabled, but trigger-event scans still run on the
+      // default 1.5s debounce and can beat the first explicit rescan under
+      // shard load; the watermark then correctly reports 0 upserted. Push the
+      // debounce past this test's window so rescan1 is deterministically the
+      // first scan of the two hub-local files. The timer is unref'd/cleared.
+      debounceMs: 600_000,
     });
     const instrumentedPlugin = {
       ...basePlugin,

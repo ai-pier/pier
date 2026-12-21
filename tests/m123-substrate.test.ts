@@ -2432,6 +2432,12 @@ test('Matters plugin degrades cleanly on legacy v1 host without captureSubject/r
     async readSession() {
       throw new PierError('not_found', 'not found', 404);
     },
+    // readOperation is a hard host entry contract for matters (8885f9d6); this
+    // fixture still models a v1 host missing captureSubject/requestAs, which is
+    // the degradation exercised below.
+    async readOperation() {
+      throw new PierError('operation_not_found', 'not found', 404);
+    },
     async readSessionConfiguration() {
       throw new PierError('not_found', 'not found', 404);
     },
@@ -2641,6 +2647,9 @@ test('Matters PATCH emits fresh delegation.escalated when escalationRevision cha
     onWorkspaceChange: () => () => {},
     captureSubject: () => ({ id: 'admin', role: 'admin' as const }),
     requestAs: async () => ({}),
+    async readOperation() {
+      throw new PierError('operation_not_found', 'not found', 404);
+    },
     watchEvents: () => () => {},
     async resolveSession(id: string) {
       return {
