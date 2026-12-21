@@ -1,0 +1,262 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation } from '@tanstack/react-query';
+import type { RuntimeSource, Session } from '@ai-pier/core';
+import type { BootstrapMatterResult, Matter, MatterDefaultPermissionMode } from '../model.ts';
+import {
+  COORDINATOR_COLDSTART_PREVIEW_EN,
+  COORDINATOR_COLDSTART_PREVIEW_ZH,
+} from '../cold-start.ts';
+import type { MattersClient } from '../client.ts';
+import { Icon } from './Icon.tsx';
+import { MatterBootstrapSection } from './MatterBootstrapSection.tsx';
+import { MatterCreateAdvancedSection } from './MatterCreateAdvancedSection.tsx';
+import { deriveCreateLaunchDefaults, matterTitlePath } from './matter-create-helpers.ts';
+
+export interface MatterCreateFormProps {
+  client: MattersClient;
+  matters: readonly Matter[];
+  sessions: readonly Session[];
+  selectedSessionId?: string;
+  runtimes: readonly RuntimeSource[];
+  isEn: boolean;
+  createParentId?: string | null;
+  error: string;
+  onError(message: string): void;
+  onClose(): void;
+  onCreated(matterId: string): void;
+  onBootstrapped?(result: BootstrapMatterResult): void | Promise<void>;
+  onInvalidate(): void;
+}
+
+export function MatterCreateForm({
+  client,
+  matters,
+  sessions,
+  selectedSessionId,
+  runtimes,
+  isEn,
+  createParentId,
+  error,
+  onError,
+  onClose,
+  onCreated,
+  onBootstrapped,
+  onInvalidate,
+}: MatterCreateFormProps) {
+  const { currentSession, agentOptions, defaultAgent, defaultCwd, recentCwds } = useMemo(
+    () => deriveCreateLaunchDefaults(sessions, selectedSessionId, runtimes),
+    [sessions, selectedSessionId, runtimes],
+  );
+
+  const [newTitle, setNewTitle] = useState('');
+  const [newSummary, setNewSummary] = useState('');
+  const [newParentId, setNewParentId] = useState<string>(createParentId ?? '');
+  const [newMaxRounds, setNewMaxRounds] = useState(3);
+  const [newAutoWake, setNewAutoWake] = useState(true);
+  const [newPermissionMode, setNewPermissionMode] = useState<MatterDefaultPermissionMode | ''>('');
+  const [launchCoordinator, setLaunchCoordinator] = useState(false);
+  const [launchPrompt, setLaunchPrompt] = useState('');
+  const [launchAgent, setLaunchAgent] = useState(defaultAgent);
+  const [launchCwd, setLaunchCwd] = useState(defaultCwd);
+
+  useEffect(() => setNewParentId(createParentId ?? ''), [createParentId]);
+  useEffect(() => {
+    if (!launchAgent && defaultAgent) setLaunchAgent(defaultAgent);
+  }, [defaultAgent, launchAgent]);
+  useEffect(() => {
+    if (!launchCwd && defaultCwd) setLaunchCwd(defaultCwd);
+  }, [defaultCwd, launchCwd]);
+
+  const activeMatters = useMemo(() => matters.filter((m) => m.status === 'active'), [matters]);
+  const selectedParent = useMemo(
+    () => (newParentId ? matters.find((m) => m.id === newParentId) : undefined),
+    [matters, newParentId],
+  );
+
+  const createMutation = useMutation({
+    mutationFn: () => {
+      const trimmedPrompt = launchPrompt.trim();
+      const trimmedCwd = launchCwd.trim();
+      const inheritedDeviceId =
+        launchCoordinator &&
+        currentSession?.device?.id &&
+        launchAgent === currentSession.agent &&
+        trimmedCwd === (currentSession.cwd ?? '')
+          ? currentSession.device.id
+          : undefined;
+      return client.bootstrapMatter({
+        title: newTitle.trim(),
+        parentId: newParentId || null,
+        summary: newSummary.trim() || undefined,
+        policy: {
+          defaultMaxAutoRounds: newMaxRounds,
+          autoWakeSupervisors: newAutoWake,
+          ...(newPermissionMode && { defaultPermissionMode: newPermissionMode }),
+        },
+        ...(launchCoordinator && {
+          ...(trimmedPrompt
+            ? { prompt: trimmedPrompt }
+            : { launchCoordinator: true, locale: isEn ? 'en' : 'zh' }),
+          ...(launchAgent && { agent: launchAgent }),
+          cwd: trimmedCwd,
+          ...(inheritedDeviceId && { deviceId: inheritedDeviceId }),
+        }),
+      });
+    },
+    onSuccess: async (result) => {
+      onError('');
+      setNewTitle('');
+      setNewSummary('');
+      setNewPermissionMode('');
+      setLaunchCoordinator(false);
+      setLaunchPrompt('');
+      onInvalidate();
+      if (result.coordinatorSessionId && onBootstrapped) {
+        await onBootstrapped(result);
+      } else {
+        onCreated(result.matter.id);
+      }
+    },
+    onError: (err) =>
+      onError(err instanceof Error ? err.message : isEn ? 'Operation failed' : '操作失败'),
+  });
+
+  const canSubmit = Boolean(
+    newTitle.trim() && (!launchCoordinator || launchCwd.trim()) && !createMutation.isPending,
+  );
+
+  return (
+    <form
+      className="matter-create-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (canSubmit) createMutation.mutate();
+      }}
+    >
+      <div className="matter-create-scroll">
+        {error && (
+          <p role="alert" className="problem matter-create-alert">
+            {error}
+          </p>
+        )}
+
+        {selectedParent && (
+          <div className="matter-create-parent-crumb" data-testid="matter-create-parent-crumb">
+            <Icon name="folder" size={13} />
+            <span className="matter-create-parent-crumb-label">
+              {isEn ? 'Parent:' : '所属上级：'}
+            </span>
+            <strong title={matterTitlePath(matters, selectedParent)}>
+              {matterTitlePath(matters, selectedParent)}
+            </strong>
+          </div>
+        )}
+
+        <label className="matter-create-field">
+          <span className="matter-create-label">{isEn ? 'Title' : '名称'}</span>
+          <input
+            type="text"
+            required
+            maxLength={120}
+            className="matter-create-title-input"
+            data-testid="matter-create-title"
+            placeholder={
+              isEn ? 'e.g. Release prep / Performance tuning' : '例如：发布准备 / 性能优化'
+            }
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            autoFocus
+          />
+        </label>
+
+        <label className="matter-create-field">
+          <span className="matter-create-label">
+            <span>{isEn ? 'Description' : '说明'}</span>
+            <span className="matter-create-optional">{isEn ? 'Optional' : '选填'}</span>
+          </span>
+          <textarea
+            rows={2}
+            maxLength={2000}
+            className="matter-create-summary-input"
+            data-testid="matter-create-summary"
+            placeholder={
+              isEn
+                ? 'Briefly note the goal or repository (optional)'
+                : '一句话说明目标或仓库（可选）'
+            }
+            value={newSummary}
+            onChange={(e) => setNewSummary(e.target.value)}
+          />
+        </label>
+
+        <MatterBootstrapSection
+          isEn={isEn}
+          launchCoordinator={launchCoordinator}
+          launchPrompt={launchPrompt}
+          launchAgent={launchAgent}
+          launchCwd={launchCwd}
+          agentOptions={agentOptions}
+          recentCwds={recentCwds}
+          canQuickSubmit={Boolean(canSubmit && launchCoordinator)}
+          onToggleLaunch={setLaunchCoordinator}
+          onPromptChange={(next) => {
+            setLaunchPrompt(next);
+            if (next.trim()) setLaunchCoordinator(true);
+          }}
+          onFillTemplate={() => {
+            setLaunchCoordinator(true);
+            setLaunchPrompt(
+              isEn ? COORDINATOR_COLDSTART_PREVIEW_EN : COORDINATOR_COLDSTART_PREVIEW_ZH,
+            );
+          }}
+          onAgentChange={setLaunchAgent}
+          onCwdChange={setLaunchCwd}
+          onQuickSubmit={() => createMutation.mutate()}
+        />
+
+        <MatterCreateAdvancedSection
+          isEn={isEn}
+          matters={matters}
+          activeMatters={activeMatters}
+          parentId={newParentId}
+          selectedParentTitle={selectedParent?.title}
+          permissionMode={newPermissionMode}
+          maxRounds={newMaxRounds}
+          autoWake={newAutoWake}
+          onParentChange={setNewParentId}
+          onPermissionChange={setNewPermissionMode}
+          onMaxRoundsChange={setNewMaxRounds}
+          onAutoWakeChange={setNewAutoWake}
+        />
+      </div>
+
+      <div className="matter-create-footer">
+        <button type="button" className="matter-create-cancel" onClick={onClose}>
+          {isEn ? 'Cancel' : '取消'}
+        </button>
+        <button
+          type="submit"
+          className="matter-create-submit"
+          data-testid="matter-create-submit"
+          disabled={!canSubmit}
+        >
+          {createMutation.isPending
+            ? launchCoordinator
+              ? isEn
+                ? 'Launching…'
+                : '创建并启动中…'
+              : isEn
+                ? 'Creating…'
+                : '创建中…'
+            : launchCoordinator
+              ? isEn
+                ? 'Create & Launch Lead'
+                : '创建并启动主控'
+              : isEn
+                ? 'Create Matter'
+                : '创建事项'}
+        </button>
+      </div>
+    </form>
+  );
+}

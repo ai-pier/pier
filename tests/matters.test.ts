@@ -5479,11 +5479,14 @@ test(
     await drawer.getByTestId('matter-create-title').fill('One-Step Launch Matter');
     await drawer.getByTestId('matter-create-summary').fill('Launched directly from modal');
     assert.equal(await drawer.getByTestId('matter-bootstrap-env').count(), 0);
+    assert.equal(await drawer.getByTestId('matter-bootstrap-prompt').count(), 0);
+    assert.equal(await drawer.getByTestId('matter-create-advanced').getAttribute('open'), null);
     assert.match(
       (await drawer.getByTestId('matter-create-submit').textContent()) ?? '',
       /创建事项/,
     );
 
+    await drawer.getByTestId('matter-bootstrap-launch-toggle').check();
     const promptBox = drawer.getByTestId('matter-bootstrap-prompt');
     await promptBox.fill('拆解三条并行线并立即开始推进验收');
     await drawer.getByTestId('matter-bootstrap-env').waitFor();
@@ -5780,6 +5783,8 @@ test(
     await page.waitForSelector('[data-testid="create-matter-btn"]');
     await page.getByTestId('create-matter-btn').click();
     await drawer.waitFor();
+    assert.equal(await drawer.getByTestId('matter-bootstrap-prompt').count(), 0);
+    await drawer.getByTestId('matter-bootstrap-launch-toggle').check();
     await drawer.getByTestId('matter-bootstrap-prompt').fill('Mobile launch check');
     await drawer.getByTestId('matter-bootstrap-env').waitFor();
     await assertNoHorizontalOverflow(
