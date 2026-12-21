@@ -260,11 +260,13 @@ export class PierService {
   runtimeSources() {
     return this.agents.map((id) => {
       const matching = [...this.bindings.values()].filter((adapter) => adapter.agent === id);
+      const creators = matching.filter((adapter) => adapter.create);
       const wireApis = [...new Set(matching.flatMap((a) => a.supportedWireApis ?? []))];
       return {
         id,
         label: agentName(id, this.labels.get(id)),
-        canCreate: matching.filter((adapter) => adapter.create).length === 1,
+        canCreate: creators.length === 1,
+        ...(creators.length === 1 && { canListModels: Boolean(creators[0].createModels) }),
         ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
         ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
       };

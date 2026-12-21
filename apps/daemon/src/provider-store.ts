@@ -843,10 +843,22 @@ export class ProviderStore {
     if (!options.catalog) return load();
     const found = this.findProxyEntry(id);
     if (!found) throw new PierError('provider_not_found', '模型通道不存在。', 404);
-    const data = await options.catalog(
-      providerCatalogScope(found, this.file, this.extensionProviders.get(id)?.extensionId),
-      load,
-    );
+    let data: ReplyModels;
+    try {
+      data = await options.catalog(
+        providerCatalogScope(found, this.file, this.extensionProviders.get(id)?.extensionId),
+        load,
+      );
+    } catch (error) {
+      if (
+        error instanceof PierError &&
+        error.code === 'model_catalog_unavailable' &&
+        (found.defaultModel || found.models?.length)
+      ) {
+        return assembleProviderModels(found, [], options.currentModel);
+      }
+      throw error;
+    }
     const activeModel = options.currentModel ?? found.defaultModel;
     return { ...data, current: activeModel ? { model: activeModel } : undefined };
   }

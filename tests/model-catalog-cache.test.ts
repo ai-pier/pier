@@ -208,4 +208,50 @@ test('provider and creation HTTP paths share live discovery and invalidate on pr
   providers.upsert({ ...config, apiKey: 'fixture-credential' });
   assert.equal((await client.providerModels('relay')).models[0].id, 'upstream-4');
   assert.equal(calls, 4);
+
+  // Static configured models remain readable when upstream /v1/models is unreachable without caching failure.
+  providers.upsert({
+    id: 'static-only',
+    label: 'Static Only',
+    wireApi: 'openai-responses',
+    baseUrl: 'https://gateway.example.invalid/v1',
+    defaultModel: 'alpha-1',
+    models: ['alpha-1', 'alpha-2'],
+  });
+  const staticModels = await client.providerModels('static-only');
+  assert.deepEqual(
+    staticModels.models.map((item) => item.id),
+    ['alpha-1', 'alpha-2'],
+  );
+  assert.equal(staticModels.current?.model, 'alpha-1');
+});
+
+test('runtimeSources reports canListModels according to adapter createModels support', async () => {
+  const baseAdapter = (agent: string): Adapter => ({
+    agent,
+    list: async () => [],
+    lookup: async (nativeId) => ({ nativeId, title: '', cwd: '', updatedAt: '' }),
+    read: async (nativeId) => ({
+      session: { nativeId, title: '', cwd: '', updatedAt: '' },
+      access: { mode: 'reply' },
+      messages: [],
+    }),
+    send: async (nativeId) => ({ nativeId }),
+    create: async () => ({ nativeId: 'n1' }),
+  });
+  const withoutModels: Adapter = baseAdapter('sample-a');
+  const withModels: Adapter = {
+    ...baseAdapter('sample-b'),
+    createModels: async () => models('m1'),
+  };
+  const service = new PierService(
+    [
+      { source: 'a', adapter: withoutModels },
+      { source: 'b', adapter: withModels },
+    ],
+    () => true,
+  );
+  const sources = service.runtimeSources();
+  assert.equal(sources.find((s) => s.id === 'sample-a')?.canListModels, false);
+  assert.equal(sources.find((s) => s.id === 'sample-b')?.canListModels, true);
 });

@@ -31,6 +31,7 @@ export interface RuntimeSource {
   id: Agent;
   label: string;
   canCreate: boolean;
+  canListModels?: boolean;
   canFork?: boolean;
   supportedWireApis?: readonly ProviderWireApi[];
 }
