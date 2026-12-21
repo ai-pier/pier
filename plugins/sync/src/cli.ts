@@ -1,8 +1,45 @@
 import { type Command, Option } from 'commander';
-import type { PierPluginCliContext } from '@ai-pier/core/plugin';
+import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { SyncClient } from './client.ts';
-import { syncAssetKinds, type SyncAssetKind, type SyncConflictResolution } from './model.ts';
+import {
+  deviceTagPattern,
+  syncAssetKinds,
+  type SyncAssetKind,
+  type SyncConflictResolution,
+} from './model.ts';
+
+function parseBoolOption(raw: string, flagName: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
+    return false;
+  }
+  throw new PierPluginCliError(
+    'invalid_argument',
+    `参数 ${flagName} 必须是布尔值（true/false），收到：${raw}`,
+  );
+}
+
+function parseDeviceTagsCsv(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const tags = trimmed
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  for (const tag of tags) {
+    if (!deviceTagPattern.test(tag)) {
+      throw new PierPluginCliError(
+        'invalid_argument',
+        `设备标签 "${tag}" 格式无效，仅允许小写字母、数字及 ._-（1~64 字符）。`,
+      );
+    }
+  }
+  return [...new Set(tags)].sort();
+}
 
 export function registerCli(ctx: PierPluginCliContext) {
   const program = ctx.program as Command;
@@ -12,6 +49,13 @@ export function registerCli(ctx: PierPluginCliContext) {
   const syncCmd = program
     .command('sync')
     .description('跨设备配置与记忆双向同步（Hub 标准源、Dry-run 计划、冲突处理、回滚与 Git 备份）');
+
+  syncCmd
+    .command('status')
+    .description('查看全局同步状态、纳管资产统计、设备启停状态与备份摘要')
+    .action(async () => {
+      output(await client().status());
+    });
 
   syncCmd
     .command('list')
@@ -30,6 +74,31 @@ export function registerCli(ctx: PierPluginCliContext) {
       ]);
       output({ assets, devices: devices.devices });
     });
+
+  syncCmd
+    .command('device <deviceId>')
+    .description('查看或更新单个设备的同步启停与标签配置（PATCH /api/sync/devices/:id）')
+    .option('--enable', '启用该设备的跨设备同步')
+    .option('--disable', '停用该设备的跨设备同步（生成计划时自动跳过）')
+    .option('--tags <csv>', '设置设备同步标签（逗号分隔，传空字符串清空标签）')
+    .action(
+      async (deviceId: string, opts: { enable?: boolean; disable?: boolean; tags?: string }) => {
+        if (opts.enable && opts.disable) {
+          throw new PierPluginCliError('invalid_argument', '--enable 与 --disable 不能同时指定。');
+        }
+        const patch: { enabled?: boolean; deviceTags?: string[] } = {};
+        if (opts.enable) patch.enabled = true;
+        if (opts.disable) patch.enabled = false;
+        if (opts.tags !== undefined) {
+          patch.deviceTags = parseDeviceTagsCsv(opts.tags);
+        }
+        if (Object.keys(patch).length === 0) {
+          output(await client().getDevice(deviceId));
+          return;
+        }
+        output(await client().updateDevice(deviceId, patch));
+      },
+    );
 
   syncCmd
     .command('plan')
@@ -63,7 +132,8 @@ export function registerCli(ctx: PierPluginCliContext) {
       async (opts: { all?: boolean; resolve?: string; resolution?: SyncConflictResolution }) => {
         if (opts.resolve) {
           if (!opts.resolution) {
-            throw new Error(
+            throw new PierPluginCliError(
+              'invalid_argument',
               '使用 --resolve 时必须指定 --resolution <keep_hub|keep_device|adopt_device|dismiss>',
             );
           }
@@ -87,6 +157,60 @@ export function registerCli(ctx: PierPluginCliContext) {
     });
 
   syncCmd
+    .command('backup-config')
+    .description('读取或更新私有 Git 自动备份策略（GET/PUT /api/sync/backup）')
+    .option('--remote <url>', '设置私有 Git 远端地址（使用本机 SSH Agent / credential helper）')
+    .option('--branch <name>', '设置备份分支名')
+    .option('--enable', '启用私有 Git 单向备份')
+    .option('--disable', '停用私有 Git 单向备份')
+    .option('--auto', '启用应用同步后自动备份')
+    .option('--no-auto', '关闭应用同步后自动备份')
+    .option('--auto-backup <bool>', '显式设置是否自动备份（true|false）')
+    .action(
+      async (opts: {
+        remote?: string;
+        branch?: string;
+        enable?: boolean;
+        disable?: boolean;
+        auto?: boolean;
+        autoBackup?: string;
+      }) => {
+        if (opts.enable && opts.disable) {
+          throw new PierPluginCliError('invalid_argument', '--enable 与 --disable 不能同时指定。');
+        }
+        if (opts.auto !== undefined && opts.autoBackup !== undefined) {
+          throw new PierPluginCliError(
+            'invalid_argument',
+            '--auto/--no-auto 与 --auto-backup 不能同时指定。',
+          );
+        }
+        const autoBackup =
+          opts.autoBackup !== undefined
+            ? parseBoolOption(opts.autoBackup, '--auto-backup')
+            : opts.auto;
+        const hasUpdate =
+          opts.remote !== undefined ||
+          opts.branch !== undefined ||
+          opts.enable ||
+          opts.disable ||
+          autoBackup !== undefined;
+        if (!hasUpdate) {
+          output(await client().getBackup());
+          return;
+        }
+        output(
+          await client().updateBackup({
+            ...(opts.remote !== undefined && { remoteUrl: opts.remote }),
+            ...(opts.branch !== undefined && { branch: opts.branch }),
+            ...(opts.enable && { enabled: true }),
+            ...(opts.disable && { enabled: false }),
+            ...(autoBackup !== undefined && { autoBackup }),
+          }),
+        );
+      },
+    );
+
+  syncCmd
     .command('backup')
     .description('查看、配置或立即触发私有 Git 单向备份')
     .option('--remote <url>', '设置私有 Git 远端地址（使用本机 SSH Agent / credential helper）')
@@ -105,6 +229,9 @@ export function registerCli(ctx: PierPluginCliContext) {
         auto?: boolean;
         run?: boolean;
       }) => {
+        if (opts.enable && opts.disable) {
+          throw new PierPluginCliError('invalid_argument', '--enable 与 --disable 不能同时指定。');
+        }
         const hasUpdate =
           opts.remote !== undefined ||
           opts.branch !== undefined ||

@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { createElement, useEffect, useMemo, useState } from 'react';
-import type { BuiltinWebPlugin, PierClient } from '@ai-pier/sdk';
+import type { BuiltinWebPlugin, PierClient, PierWebPluginActions } from '@ai-pier/sdk';
 import type { PierWebPluginHost, PierWebState } from '@ai-pier/core/plugin';
 import { PierPluginHost, usePierPluginHost } from '@ai-pier/react';
 import { appendComposerDraft } from './composer-draft.ts';
@@ -14,7 +14,8 @@ export {
 type Actions = Pick<
   PierWebPluginHost,
   'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab' | 'openWorkspaceView'
->;
+> &
+  Pick<PierWebPluginActions, 'configureWithCoordinator'>;
 
 function isMacPlatform(): boolean {
   return typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || '');

@@ -7,6 +7,7 @@
 @import './flow-waiting.css';
 @import './flow-pending.css';
 @import './primitives/pier-select.css';
+@import './primitives/pier-assist-bar.css';
 /* Persona ActionRow / ThinkingRow. The same slots align a mixed trace on either side. */
 :where([data-pier-ui]) :is(.flow-tool, .flow-command-run) {
   border: 0;

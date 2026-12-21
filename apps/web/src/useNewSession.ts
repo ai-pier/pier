@@ -334,6 +334,8 @@ export function useNewSession({
     ) {
       setData({});
       setPierMcp(initialPreset !== 'standard');
+    } else if (initialPreset !== 'standard') {
+      setPierMcp(true);
     }
     if (!preserveForm) {
       if (initialDeviceId !== undefined) setDeviceId(initialDeviceId);

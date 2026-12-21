@@ -40,6 +40,7 @@ import { DemoControls } from './workspace/DemoControls.tsx';
 import { useCatalogRevisionDeviceRefresh } from './workspace/device-queries.ts';
 import { PluginWorkspaceViewOutlet } from './workspace/PluginWorkspaceViewOutlet.tsx';
 import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
+import { CoordinatorAssistToast, useCoordinatorAssist } from './workspace/coordinator-assist.tsx';
 
 export function Workspace({
   api,
@@ -187,6 +188,44 @@ export function Workspace({
   const openMobileOverlay = (kind: 'devices' | 'providers') =>
     kind === 'devices' ? setShowDevices(true) : setShowProviders(true);
 
+  const openNewSession = (opts?: {
+    pluginData?: Record<string, unknown>;
+    titleHint?: string;
+    initialText?: string;
+    enableMcp?: boolean;
+    sourceSessionId?: string;
+  }) => {
+    const sourceContext = sessionCreationContext(opts?.sourceSessionId);
+    const preserveForm = !opts?.sourceSessionId && !selected;
+    openNewSessionHome({
+      ...(sourceContext ?? {}),
+      pluginData: opts?.pluginData,
+      text: opts?.initialText ?? opts?.titleHint,
+      enableMcp: opts?.enableMcp,
+      ...(opts?.sourceSessionId && { sourceSessionId: opts.sourceSessionId }),
+      preserveForm,
+    });
+  };
+
+  const coordinatorAssist = useCoordinatorAssist({
+    api,
+    cache,
+    lifecycle,
+    sessions,
+    selectedSessionId: selected,
+    locale,
+    isEn,
+    closeOverlays: () => {
+      setShareTarget(null);
+      setShowProtocol(false);
+      setShowDevices(false);
+      setShowProviders(false);
+      if (isMobileViewport) closeSidePane();
+    },
+    selectSession: openInConsole,
+    openNewSession,
+  });
+
   const bannerKind = connectionBannerKind(status, maintenance);
   const { sidebarFailure, sidebarNotice } = catalogNotices({
     failure: catalog.error ?? refreshCatalog.error,
@@ -287,18 +326,8 @@ export function Workspace({
           refreshCatalog: refresh,
           openSidePaneTab: openPluginSideTab,
           openWorkspaceView: selectView,
-          openNewSession(opts) {
-            const sourceContext = sessionCreationContext(opts?.sourceSessionId);
-            const preserveForm = !opts?.sourceSessionId && !selected;
-            openNewSessionHome({
-              ...(sourceContext ?? {}),
-              pluginData: opts?.pluginData,
-              text: opts?.titleHint,
-              enableMcp: opts?.enableMcp,
-              ...(opts?.sourceSessionId && { sourceSessionId: opts.sourceSessionId }),
-              preserveForm,
-            });
-          },
+          openNewSession,
+          configureWithCoordinator: coordinatorAssist.configureWithCoordinator,
         }}
       >
         <div className="app-frame" data-mobile-layer={mobileLayer}>
@@ -512,6 +541,12 @@ export function Workspace({
             onCloseDevices={() => setShowDevices(false)}
             showProviders={showProviders}
             onCloseProviders={() => setShowProviders(false)}
+          />
+
+          <CoordinatorAssistToast
+            notice={coordinatorAssist.notice}
+            isEn={isEn}
+            onDismiss={coordinatorAssist.dismissNotice}
           />
         </div>
       </PluginProvider>

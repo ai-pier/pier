@@ -182,6 +182,12 @@ export {
   type PierSelectProps,
 } from './primitives/PierSelect.tsx';
 export { PierConfirmDialog, type PierConfirmDialogProps } from './primitives/PierConfirmDialog.tsx';
+export {
+  PierAssistBar,
+  type PierAssistBarProps,
+  type PierAssistPreset,
+  type PierAssistPresetIcon,
+} from './primitives/PierAssistBar.tsx';
 export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';
 export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';
 export type { PierSessionSidebarClient, PierSessionSidebarProps } from './sidebar/types.ts';

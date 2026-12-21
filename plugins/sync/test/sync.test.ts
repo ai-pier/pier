@@ -1335,10 +1335,13 @@ test('multi-tenant isolation, share guest rejection, read-only MCP tools, offlin
   assert.deepEqual(syncCmd.commands.map((c) => c.name()).sort(), [
     'apply',
     'backup',
+    'backup-config',
     'conflicts',
+    'device',
     'list',
     'plan',
     'rollback',
+    'status',
   ]);
 
   // Verify paired Node role guard: a daemon whose workspace role is 'node' keeps Hub store inactive

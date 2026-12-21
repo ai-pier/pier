@@ -63,9 +63,14 @@ const resolveConflictBodySchema = z.strictObject({
   resolution: z.enum(['keep_hub', 'keep_device', 'adopt_device', 'dismiss']),
 });
 
-const updateDeviceBodySchema = z.strictObject({
-  deviceTags: z.array(z.string().regex(deviceTagPattern)).max(syncLimits.maxTags),
-});
+const updateDeviceBodySchema = z
+  .strictObject({
+    deviceTags: z.array(z.string().regex(deviceTagPattern)).max(syncLimits.maxTags).optional(),
+    enabled: z.boolean().optional(),
+  })
+  .refine((value) => value.deviceTags !== undefined || value.enabled !== undefined, {
+    message: '必须至少提供 deviceTags 或 enabled 之一。',
+  });
 
 const updateBackupBodySchema = z.strictObject({
   enabled: z.boolean().optional(),
@@ -304,6 +309,7 @@ export function registerSyncServer(
               name: d.name,
               role: d.role,
               online: d.online,
+              enabled: st?.enabled !== false,
               os: st?.os,
               deviceTags: st?.deviceTags ?? [],
               lastSyncAt: st?.lastSyncAt,
@@ -490,6 +496,7 @@ export function registerSyncServer(
             name: dev.name,
             role: dev.role,
             online: dev.online,
+            enabled: state?.enabled !== false,
             os: state?.os ?? (liveStatus?.os as string | undefined),
             deviceTags: [
               ...new Set([
@@ -541,6 +548,7 @@ export function registerSyncServer(
             name: dev.name,
             role: dev.role,
             online: dev.online,
+            enabled: state?.enabled !== false,
             state: state ?? null,
             ...(live ? { live } : {}),
             ...(error ? { error } : {}),
@@ -566,7 +574,11 @@ export function registerSyncServer(
           deviceId,
           name: dev.name,
           os: existing?.os,
-          deviceTags: [...new Set(body.deviceTags)].sort(),
+          enabled: body.enabled ?? existing?.enabled ?? true,
+          deviceTags:
+            body.deviceTags !== undefined
+              ? [...new Set(body.deviceTags)].sort()
+              : (existing?.deviceTags ?? []),
         });
         return { state: store.getDeviceState(ownerId, deviceId) };
       });
@@ -620,6 +632,17 @@ export function registerSyncServer(
         const workspaceId = host.workspace().id;
 
         for (const dev of targetDevices) {
+          if (store.getDeviceState(ownerId, dev.id)?.enabled === false) {
+            deviceReports.push({
+              deviceId: dev.id,
+              name: dev.name,
+              online: dev.online,
+              status: 'disabled',
+              errorCode: 'device_disabled',
+              errorMessage: '该设备已停用同步，跳过本次计划生成。',
+            });
+            continue;
+          }
           if (!dev.online) {
             deviceReports.push({
               deviceId: dev.id,

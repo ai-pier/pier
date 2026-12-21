@@ -108,10 +108,11 @@ Single-plugin startup failures are isolated automatically without crashing `pier
 
 On CLI workspaces, administrators can also manage bundled plugins in **Plugins**. After changing the installed set, restart the daemon, refresh the browser and reconnect MCP. Plugin-specific settings are available under **Configure** when the active plugin provides them.
 
-## 4. MCP vs. CLI Selection
+## 4. MCP vs. CLI Selection & Assisted Configuration
 
 - Prefer available MCP tools for session operations.
 - If your session does not have Pier MCP mounted, use the `pier` CLI directly in the shell.
+- **Assisted Configuration (Agent-First)**: When the user asks to configure any plugin or workspace setting, first read the relevant plugin's `SKILL.md` (via `pier skill print` or standalone skill) or run `pier <plugin> --help` / `pier settings --help` and apply changes via CLI. Apply routine preferences directly and reply with a plain-language summary plus how to revert; ask for a one-sentence confirmation before high-risk changes (e.g. credential changes, destructive deletes, or relaxing default permissions to `full-access`).
 
 ## 5. Runtime, Multi-Device, Tailscale & Sharing Reference
 
@@ -138,6 +139,10 @@ pier provider add <id> --wire-api openai-responses --base-url ... --verify [--de
 pier provider default [providerId] [--clear [wireApi]] [--device <deviceId>] [--json]
 pier provider extension add <npm-pkg|local.tgz|local-path> [--registry <url>] [--upgrade]
 pier provider extension list | pier provider extension remove <id|pkg|path>
+
+# Workspace global settings
+pier settings get                                     # Read workspace defaults (e.g. defaultDispatchPermissionMode)
+pier settings set --default-permission-mode ask       # full-access | auto | ask | read-only | unset
 
 # Single-session password sharing
 pier share create "$SESSION_ID" --mode read-only --ttl 24

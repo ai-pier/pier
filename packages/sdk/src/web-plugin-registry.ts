@@ -1,6 +1,8 @@
 import type {
   BubblePresentation,
   MentionRank,
+  PierCoordinatorAssistRequest,
+  PierCoordinatorResolver,
   PierRegisteredCommand,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
@@ -45,6 +47,7 @@ type Bridge = Pick<
   | 'openNewSession'
   | 'refreshCatalog'
   | 'appendComposerContext'
+  | 'configureWithCoordinator'
   | 'openSidePaneTab'
   | 'openWorkspaceView'
   | 'invalidate'
@@ -70,6 +73,7 @@ export function createPluginRegistry(
   const rankers = new Set<Callback<'registerMentionRanker'>>();
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
   const sessionMenuProviders = new Set<Callback<'registerSidebarSessionMenuProvider'>>();
+  const coordinatorResolvers = new Set<PierCoordinatorResolver>();
   let sequence = 0;
 
   function registerPluginCommand(pluginId: string, command: PierWebCommand) {
@@ -158,6 +162,24 @@ export function createPluginRegistry(
       async appendComposerContext(payload) {
         scope.assertActive();
         await bridge.appendComposerContext(payload);
+      },
+      async configureWithCoordinator(request) {
+        scope.assertActive();
+        const enriched: PierCoordinatorAssistRequest =
+          request.pluginId !== undefined ? request : { ...request, pluginId: id };
+        return bridge.configureWithCoordinator(enriched);
+      },
+      registerCoordinatorResolver: (fn) => {
+        if (typeof fn !== 'function') throw new Error('Invalid coordinator resolver');
+        return add(coordinatorResolvers, (request) =>
+          scope.guard('coordinatorResolver', () => {
+            const value = fn(request);
+            if (value === undefined) return undefined;
+            if (typeof value !== 'string') throw new Error('Invalid coordinator session id');
+            const trimmed = value.trim();
+            return trimmed || undefined;
+          }),
+        );
       },
       selectSession(sessionId) {
         scope.assertActive();
@@ -301,6 +323,7 @@ export function createPluginRegistry(
     stop() {
       scopes.forEach((scope) => scope.stop());
       watchers.clear();
+      coordinatorResolvers.clear();
     },
     pluginIds: () => [...scopes.keys()],
     slots,
@@ -381,6 +404,32 @@ export function createPluginRegistry(
           if (contributed?.length) items.push(...contributed);
         }
         return items;
+      },
+      registerCoordinatorResolver(resolver: PierCoordinatorResolver) {
+        if (typeof resolver !== 'function') throw new Error('Invalid coordinator resolver');
+        coordinatorResolvers.add(resolver);
+        invalidate();
+        return () => {
+          if (coordinatorResolvers.delete(resolver)) invalidate();
+        };
+      },
+      resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): string[] {
+        const seen = new Set<string>();
+        const candidates: string[] = [];
+        for (const fn of coordinatorResolvers) {
+          let resolved: string | undefined;
+          try {
+            resolved = fn(request);
+          } catch {
+            continue;
+          }
+          const trimmed = typeof resolved === 'string' ? resolved.trim() : '';
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            candidates.push(trimmed);
+          }
+        }
+        return candidates;
       },
     },
   };
