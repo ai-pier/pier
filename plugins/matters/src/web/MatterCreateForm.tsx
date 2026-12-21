@@ -82,6 +82,11 @@ export function MatterCreateForm({
     () => (newParentId ? matters.find((m) => m.id === newParentId) : undefined),
     [matters, newParentId],
   );
+  // Only expose an explicitly selected session to quick-assist (never fall back to sessions[0]).
+  const explicitSelectedSession = useMemo(
+    () => (selectedSessionId ? sessions.find((s) => s.id === selectedSessionId) : undefined),
+    [sessions, selectedSessionId],
+  );
 
   const createMutation = useMutation({
     mutationFn: () => {
@@ -142,10 +147,16 @@ export function MatterCreateForm({
           <>
             <MatterQuickCreateAssist
               isEn={isEn}
+              selectedParentId={selectedParent?.id}
               selectedParentPath={
                 selectedParent ? matterTitlePath(matters, selectedParent) : undefined
               }
-              selectedSessionTitle={currentSession?.customTitle || currentSession?.title}
+              selectedSessionId={explicitSelectedSession?.id}
+              selectedSessionTitle={
+                explicitSelectedSession
+                  ? explicitSelectedSession.customTitle || explicitSelectedSession.title
+                  : undefined
+              }
               onAssist={onAssist}
               onClose={onClose}
             />

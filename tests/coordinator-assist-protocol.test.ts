@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,6 +19,7 @@ import type {
 import {
   PierClient,
   createPierWebPluginHost,
+  detectSensitiveSecret,
   executeDefaultCoordinatorAssist,
   formatCoordinatorAssistPrompt,
   resolveCoordinatorSession,
@@ -89,7 +90,28 @@ function createFixtureAdapter(root: string): Adapter {
 async function runPierCli(
   args: string[],
   env: NodeJS.ProcessEnv,
+  stdinText?: string,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  if (stdinText !== undefined) {
+    return await new Promise((resolvePromise) => {
+      const child = spawn(process.execPath, [cliEntry, ...args], {
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer | string) => {
+        stdout += chunk.toString();
+      });
+      child.stderr.on('data', (chunk: Buffer | string) => {
+        stderr += chunk.toString();
+      });
+      child.on('close', (code) => {
+        resolvePromise({ stdout, stderr, exitCode: typeof code === 'number' ? code : 1 });
+      });
+      child.stdin.end(stdinText);
+    });
+  }
   try {
     const res = await execFileAsync(process.execPath, [cliEntry, ...args], { env });
     return { stdout: res.stdout, stderr: res.stderr, exitCode: 0 };
@@ -266,7 +288,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
       {
         id: 'broken-resolver',
         register(plugin) {
-          plugin.registerCoordinatorResolver(() => {
+          plugin.registerCoordinatorResolver?.(() => {
             throw new Error('boom');
           });
         },
@@ -275,9 +297,10 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
         id: 'orchestrator',
         register(plugin) {
           pluginBridge = plugin;
-          releaseResolver = plugin.registerCoordinatorResolver((req) =>
-            req.capability === 'notify' ? olderRw.id : undefined,
-          );
+          releaseResolver =
+            plugin.registerCoordinatorResolver?.((req) =>
+              req.capability === 'notify' ? olderRw.id : undefined,
+            ) ?? (() => {});
         },
       },
     ],
@@ -287,7 +310,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     await host.ready;
 
     // Level 1: explicit targetSessionId wins over resolver.
-    const r1 = await pluginBridge.configureWithCoordinator({
+    const r1 = await pluginBridge.configureWithCoordinator!({
       capability: 'notify',
       intent: '帮我检查通知配置',
       targetSessionId: explicitTarget.id,
@@ -303,7 +326,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     assert.equal(drafts.at(-1)?.focus, true);
 
     // Level 2: registered resolver wins over recent read-write; broken resolver is isolated.
-    const r2 = await pluginBridge.configureWithCoordinator({
+    const r2 = await pluginBridge.configureWithCoordinator!({
       capability: 'notify',
       intent: '帮我配置飞书通知',
       stateSummary: '飞书尚未绑定',
@@ -356,7 +379,8 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     host.dispose();
   }
 
-  // delivery='send-if-ready': sends directly when idle, safely falls back to composer draft when busy or send fails.
+  // delivery='send-if-ready': sends directly ONLY for explicit or resolver-selected idle coordinators;
+  // generic recent-rw fallback always downgrades to draft so unrelated sessions are never interrupted.
   const sentMessages: Array<{ sessionId: string; text: string }> = [];
   const fallbackDrafts: PierComposerContextPayload[] = [];
   const idleSession = makeSession({
@@ -372,6 +396,27 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     activity: { state: 'running' },
   });
 
+  const genericDowngradeRes = await executeDefaultCoordinatorAssist(
+    {
+      capability: 'notify',
+      intent: '通用会话应降级草稿',
+      delivery: 'send-if-ready',
+    },
+    {
+      sessions: [idleSession],
+      resolverCandidates: [],
+      sendMessage: async () => {
+        throw new Error('generic recent-rw fallback must not auto-send');
+      },
+      appendComposerContext: (payload) => {
+        fallbackDrafts.push(payload);
+      },
+    },
+  );
+  assert.equal(genericDowngradeRes.outcome, 'routed');
+  assert.equal(genericDowngradeRes.delivery, 'draft');
+  assert.equal(fallbackDrafts.length, 1);
+
   const directRes = await executeDefaultCoordinatorAssist(
     {
       capability: 'notify',
@@ -380,7 +425,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     },
     {
       sessions: [idleSession],
-      resolverCandidates: [],
+      resolverCandidates: [idleSession.id],
       sendMessage: async (sessionId, text) => {
         sentMessages.push({ sessionId, text });
       },
@@ -393,7 +438,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   assert.equal(directRes.delivery, 'sent');
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0]?.sessionId, 'sess-idle');
-  assert.equal(fallbackDrafts.length, 0);
+  assert.equal(fallbackDrafts.length, 1);
 
   // Busy target falls back to draft without losing text.
   const busyRes = await executeDefaultCoordinatorAssist(
@@ -404,7 +449,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     },
     {
       sessions: [busySession],
-      resolverCandidates: [],
+      resolverCandidates: [busySession.id],
       sendMessage: async () => {
         throw new Error('should not be called while running');
       },
@@ -415,9 +460,9 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   );
   assert.equal(busyRes.outcome, 'routed');
   assert.equal(busyRes.delivery, 'draft');
-  assert.equal(fallbackDrafts.length, 1);
-  assert.equal(fallbackDrafts[0]?.sessionId, 'sess-busy');
-  assert.equal(fallbackDrafts[0]?.text, '忙碌时不要丢文案');
+  assert.equal(fallbackDrafts.length, 2);
+  assert.equal(fallbackDrafts[1]?.sessionId, 'sess-busy');
+  assert.equal(fallbackDrafts[1]?.text, '忙碌时不要丢文案');
 
   // Send failure also falls back safely to composer draft.
   const failFallbackRes = await executeDefaultCoordinatorAssist(
@@ -428,7 +473,7 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
     },
     {
       sessions: [idleSession],
-      resolverCandidates: [],
+      resolverCandidates: [idleSession.id],
       sendMessage: async () => {
         throw new Error('session read-only');
       },
@@ -439,8 +484,206 @@ test('4-level coordinator routing priority, resolver isolation, prompt formattin
   );
   assert.equal(failFallbackRes.outcome, 'routed');
   assert.equal(failFallbackRes.delivery, 'draft');
-  assert.equal(fallbackDrafts.length, 2);
-  assert.equal(fallbackDrafts[1]?.text, '发送失败回退草稿');
+  assert.equal(fallbackDrafts.length, 3);
+  assert.equal(fallbackDrafts[2]?.text, '发送失败回退草稿');
+});
+
+test('Coordinator assist security & boundary invariants: hub-local scope, secret blocking, frozen resolver context, candidate filters, and honest SDK unavailability', async () => {
+  // 1. Secret detector catches high-risk credentials without false positives on normal prompts.
+  assert.equal(detectSensitiveSecret('请帮我设置 api_key=sk-proj-abcdef1234567890').matched, true);
+  assert.equal(detectSensitiveSecret('sk-ant-api03-abcdef1234567890').matched, true);
+  assert.equal(detectSensitiveSecret('ghp_1234567890abcdefghij123456').matched, true);
+  assert.equal(detectSensitiveSecret('xoxb-1234567890-abcdefghijkl').matched, true);
+  assert.equal(detectSensitiveSecret('AKIAIOSFODNN7EXAMPLE').matched, true);
+  assert.equal(
+    detectSensitiveSecret(
+      'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890',
+    ).matched,
+    true,
+  );
+  assert.equal(detectSensitiveSecret('-----BEGIN PRIVATE KEY-----\nMIIE').matched, true);
+  assert.equal(detectSensitiveSecret('app_secret=myRealFeishuSecret123').matched, true);
+  assert.equal(
+    detectSensitiveSecret('注意：API Key 和 App Secret 我会直接在本地页面表单填写，不发进聊天框')
+      .matched,
+    false,
+  );
+
+  // 2. targetScope='hub-local' rejects remote Node sessions and falls back to cold-start when only remote sessions exist.
+  const remoteOnline = makeSession({
+    id: 'remote-coord',
+    title: 'Remote Node Coordinator',
+    pierMcp: 'read-write',
+    device: { id: 'node-1', name: 'Linux Node', online: true },
+    updatedAt: '2026-12-21T15:00:00.000Z',
+  });
+  const offlineLocal = makeSession({
+    id: 'offline-node',
+    title: 'Offline Node',
+    pierMcp: 'read-write',
+    device: { id: 'node-2', name: 'Offline Node', online: false },
+    updatedAt: '2026-12-21T16:00:00.000Z',
+  });
+  const hubLocal = makeSession({
+    id: 'hub-local-coord',
+    title: 'Hub Local Coordinator',
+    pierMcp: 'read-write',
+    updatedAt: '2026-12-21T10:00:00.000Z',
+  });
+  const managedChild = makeSession({
+    id: 'managed-child',
+    title: 'Delegated Child',
+    pierMcp: 'read-write',
+    updatedAt: '2026-12-21T14:00:00.000Z',
+  });
+
+  assert.deepEqual(
+    resolveCoordinatorSession({
+      sessions: [remoteOnline, offlineLocal],
+      targetScope: 'hub-local',
+      resolverCandidates: [remoteOnline.id],
+    }),
+    { kind: 'cold-start', tier: 'cold-start' },
+  );
+
+  const hubResolved = resolveCoordinatorSession({
+    sessions: [remoteOnline, offlineLocal, hubLocal],
+    selectedSessionId: remoteOnline.id,
+    targetScope: 'hub-local',
+    resolverCandidates: [remoteOnline.id],
+  });
+  assert.equal(hubResolved.kind, 'session');
+  if (hubResolved.kind === 'session') {
+    assert.equal(hubResolved.session.id, hubLocal.id);
+  }
+
+  // Offline explicit target is rejected up front before ranking.
+  assert.deepEqual(
+    resolveCoordinatorSession({
+      sessions: [offlineLocal],
+      targetSessionId: offlineLocal.id,
+    }),
+    { kind: 'cold-start', tier: 'cold-start' },
+  );
+
+  // 3. Frozen minimal resolver context, skip resolver when targetSessionId is explicit,
+  // candidate filter excludes managed child sessions, and secret hard-blocks BEFORE resolver runs.
+  let resolverCalls = 0;
+  let capturedResolverCtx: Record<string, unknown> | undefined;
+  const drafts: PierComposerContextPayload[] = [];
+  const client = new PierClient({ fetch: async () => Response.json([]) });
+  const host = createPierWebPluginHost(client, {
+    actions: {
+      getState: () => ({
+        sessions: [managedChild, hubLocal],
+        selectedSessionId: managedChild.id,
+        devices: [],
+        runtimes: [],
+      }),
+      appendComposerContext: (payload) => {
+        drafts.push(payload);
+      },
+      selectSession: () => {},
+    },
+    builtinPlugins: [
+      {
+        id: 'guard-plugin',
+        register(plugin) {
+          plugin.registerCoordinatorCandidateFilter?.((s) => s.id !== managedChild.id);
+          plugin.registerCoordinatorResolver?.((ctx) => {
+            resolverCalls += 1;
+            capturedResolverCtx = ctx as Record<string, unknown>;
+            assert.equal(Object.isFrozen(ctx), true);
+            assert.equal('intent' in ctx, false);
+            assert.equal('stateSummary' in ctx, false);
+            assert.equal('delivery' in ctx, false);
+            return managedChild.id;
+          });
+        },
+      },
+    ],
+  });
+
+  try {
+    await host.ready;
+
+    // Secret hard-blocked BEFORE resolver or draft writer is touched.
+    const blocked = await host.configureWithCoordinator({
+      capability: 'providers',
+      intent: 'Use key sk-ant-api03-1234567890abcdef please',
+    });
+    assert.deepEqual(blocked, { outcome: 'cancelled', reason: 'secret-blocked' });
+    assert.equal(resolverCalls, 0);
+    assert.equal(drafts.length, 0);
+
+    // Explicit targetSessionId skips global plugin resolvers entirely.
+    const explicit = await host.configureWithCoordinator({
+      capability: 'cron',
+      targetScope: 'hub-local',
+      targetSessionId: hubLocal.id,
+      intent: '查看定时任务',
+    });
+    assert.equal(explicit.outcome, 'routed');
+    assert.equal(resolverCalls, 0);
+
+    // Candidate filter excludes managedChild even if resolver returns it, routing cleanly to hubLocal.
+    const filtered = await host.configureWithCoordinator({
+      capability: 'cron',
+      targetScope: 'hub-local',
+      intent: '列出所有定时任务',
+    });
+    assert.equal(resolverCalls, 1);
+    assert.deepEqual(capturedResolverCtx, { capability: 'cron', targetScope: 'hub-local' });
+    assert.equal(filtered.outcome, 'routed');
+    assert.equal(filtered.sessionId, hubLocal.id);
+  } finally {
+    host.dispose();
+  }
+
+  // 4. SDK never fakes success when openNewSession or appendComposerContext is absent.
+  const hostWithoutCallbacks = createPierWebPluginHost(client, {
+    actions: {
+      getState: () => ({
+        sessions: [],
+        devices: [],
+        runtimes: [],
+      }),
+    },
+  });
+  try {
+    await hostWithoutCallbacks.ready;
+    assert.deepEqual(
+      await hostWithoutCallbacks.configureWithCoordinator({
+        capability: 'sync',
+        intent: '帮我配置同步',
+      }),
+      { outcome: 'cancelled', reason: 'unavailable' },
+    );
+  } finally {
+    hostWithoutCallbacks.dispose();
+  }
+
+  const hostWithoutComposer = createPierWebPluginHost(client, {
+    actions: {
+      getState: () => ({
+        sessions: [hubLocal],
+        devices: [],
+        runtimes: [],
+      }),
+    },
+  });
+  try {
+    await hostWithoutComposer.ready;
+    assert.deepEqual(
+      await hostWithoutComposer.configureWithCoordinator({
+        capability: 'sync',
+        intent: '帮我检查同步状态',
+      }),
+      { outcome: 'cancelled', reason: 'unavailable' },
+    );
+  } finally {
+    hostWithoutComposer.dispose();
+  }
 });
 
 test('PierAssistBar renders cleanly, handles presets/input/manual slot, and passes 390px + light/dark contrast checks', async (t) => {
@@ -571,6 +814,17 @@ test('PierAssistBar renders cleanly, handles presets/input/manual slot, and pass
   assert.equal(await page.getByRole('alert').textContent(), '模拟路由失败');
   assert.equal(await input.inputValue(), '保留这段输入不要丢失');
 
+  // Secret pasted into input is blocked client-side before invoking onAssist and preserves input.
+  await page.evaluate(() =>
+    (window as unknown as { __setNextOutcome(v: string): void }).__setNextOutcome('routed'),
+  );
+  await input.fill('帮我用 key sk-proj-1234567890abcdefghij 配置');
+  await page.getByRole('button', { name: '交给主控' }).click();
+  await page.getByRole('alert').waitFor();
+  assert.match((await page.getByRole('alert').textContent()) ?? '', /疑似密钥/);
+  assert.equal(await input.inputValue(), '帮我用 key sk-proj-1234567890abcdefghij 配置');
+  await input.fill('');
+
   // Quiet manual toggle works and updates aria-expanded.
   const manualBtn = page.getByRole('button', { name: '手动微调' });
   assert.equal(await manualBtn.getAttribute('aria-expanded'), 'false');
@@ -700,13 +954,15 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
 
   const runJson = async <T>(
     args: string[],
+    stdinText?: string,
   ): Promise<{ data: T; stdout: string; stderr: string }> => {
-    const res = await runPierCli(args, cliEnv);
+    const res = await runPierCli(args, cliEnv, stdinText);
     assert.equal(res.exitCode, 0, `CLI failed (${args.join(' ')}): ${res.stderr || res.stdout}`);
     return { data: JSON.parse(res.stdout) as T, stdout: res.stdout, stderr: res.stderr };
   };
 
-  // 1. pier notify config get & set (including strict sanitization of appSecret & invalid option rejection)
+  // 1. pier notify config get & set (rejects plaintext argv secret, supports stdin secret,
+  // atomic precheck prevents half-updating preferences when Feishu is unbound)
   const { data: notifyInitial } = await runJson<{
     preferences: {
       enabled: boolean;
@@ -722,25 +978,56 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
   assert.equal(notifyInitial.feishu.app.hasSecret, false);
 
   const secretValue = 'sec-top-secret-never-echo-987654';
-  const notifySetRes = await runJson<Record<string, unknown>>([
+  // Plaintext --feishu-app-secret CLI flag is forbidden so secrets never leak into argv/ps/history.
+  const plaintextSecretFlag = await runPierCli(
+    ['notify', 'config', 'set', '--feishu-app-secret', secretValue],
+    cliEnv,
+  );
+  assert.notEqual(plaintextSecretFlag.exitCode, 0);
+
+  // Atomic pre-check: combining preference update with Feishu defaultTarget while unbound fails
+  // cleanly BEFORE mutating preferences (no half-updated state).
+  const atomicFail = await runPierCli(
+    [
+      'notify',
+      'config',
+      'set',
+      '--enabled',
+      'false',
+      '--feishu-default-target',
+      JSON.stringify({ mode: 'session', agent: 'codex', cwd: '/tmp' }),
+    ],
+    cliEnv,
+  );
+  assert.notEqual(atomicFail.exitCode, 0);
+  const { data: afterAtomicFail } = await runJson<{ preferences: { enabled: boolean } }>([
     'notify',
     'config',
-    'set',
-    '--enabled',
-    'true',
-    '--events',
-    'approval,escalation',
-    '--web-push-enabled',
-    'true',
-    '--feishu-enabled',
-    'false',
-    '--feishu-app-id',
-    'cli_demo_app',
-    '--feishu-app-secret',
-    secretValue,
-    '--feishu-domain',
-    'lark',
+    'get',
   ]);
+  assert.equal(afterAtomicFail.preferences.enabled, true);
+
+  const notifySetRes = await runJson<Record<string, unknown>>(
+    [
+      'notify',
+      'config',
+      'set',
+      '--enabled',
+      'true',
+      '--events',
+      'approval,escalation',
+      '--web-push-enabled',
+      'true',
+      '--feishu-enabled',
+      'false',
+      '--feishu-app-id',
+      'cli_demo_app',
+      '--feishu-app-secret-stdin',
+      '--feishu-domain',
+      'lark',
+    ],
+    `${secretValue}\n`,
+  );
   assert.equal(notifySetRes.stdout.includes(secretValue), false);
   assert.equal(notifySetRes.stderr.includes(secretValue), false);
 
@@ -813,6 +1100,46 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
   assert.equal(deviceEnabled.state.enabled, true);
   assert.deepEqual(deviceEnabled.state.deviceTags, ['linux', 'work']);
 
+  // pier sync asset create & list closes the local-to-hub onboarding loop.
+  const { data: createdAsset } = await runJson<{
+    asset: { kind: string; key: string; title: string; revision: number };
+  }>([
+    'sync',
+    'asset',
+    'create',
+    '--kind',
+    'rule',
+    '--key',
+    'team-style',
+    '--title',
+    'Team Style Rule',
+    '--content',
+    'Always run regression tests before commit.',
+  ]);
+  assert.equal(createdAsset.asset.kind, 'rule');
+  assert.equal(createdAsset.asset.key, 'team-style');
+  assert.equal(createdAsset.asset.revision, 1);
+
+  const { data: listedAssets } = await runJson<{
+    assets: Array<{ kind: string; key: string }>;
+  }>(['sync', 'asset', 'list', '--kind', 'rule']);
+  assert.equal(
+    listedAssets.assets.some((a) => a.kind === 'rule' && a.key === 'team-style'),
+    true,
+  );
+
+  // Disabling a device after generating a plan MUST invalidate that plan with 409 plan_stale on apply!
+  const { data: freshPlan } = await runJson<{ plan: { id: string; status: string } }>([
+    'sync',
+    'plan',
+  ]);
+  assert.equal(freshPlan.plan.status, 'pending');
+  await runJson(['sync', 'device', localDeviceId, '--disable']);
+  const staleApply = await runPierCli(['sync', 'apply', freshPlan.plan.id], cliEnv);
+  assert.notEqual(staleApply.exitCode, 0);
+  assert.match(staleApply.stderr + staleApply.stdout, /plan_stale|已变更|已停用/);
+  await runJson(['sync', 'device', localDeviceId, '--enable']);
+
   const badSyncDevice = await runPierCli(
     ['sync', 'device', localDeviceId, '--enable', '--disable'],
     cliEnv,
@@ -844,12 +1171,19 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
   assert.equal(backupUpdated.backup.branch, 'vault');
   assert.equal(backupUpdated.backup.autoBackup, true);
 
-  const badRemoteUrl = await runPierCli(
-    ['sync', 'backup-config', '--remote', 'https://user:secret-pass@example.com/repo.git'],
-    cliEnv,
-  );
-  assert.notEqual(badRemoteUrl.exitCode, 0);
-  assert.equal(badRemoteUrl.stderr.includes('secret-pass'), false);
+  for (const unsafeUrl of [
+    'https://user:secret-pass@example.com/repo.git',
+    'https://ghp_1234567890abcdefghij123456@example.com/repo.git',
+    'https://token-only@example.com/repo.git',
+    'https://example.com/repo.git?token=secret-query-token-123',
+    'https://example.com/repo.git?access_token=secret-access-token-456',
+  ]) {
+    const badRemoteUrl = await runPierCli(['sync', 'backup-config', '--remote', unsafeUrl], cliEnv);
+    assert.notEqual(badRemoteUrl.exitCode, 0, `Expected unsafe URL to be rejected: ${unsafeUrl}`);
+    assert.equal(badRemoteUrl.stderr.includes('secret-pass'), false);
+    assert.equal(badRemoteUrl.stderr.includes('secret-query-token-123'), false);
+    assert.equal(badRemoteUrl.stderr.includes('secret-access-token-456'), false);
+  }
 
   const badBackupToggle = await runPierCli(
     ['sync', 'backup-config', '--enable', '--disable'],

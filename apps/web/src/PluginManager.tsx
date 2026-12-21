@@ -44,9 +44,11 @@ const isInstalled = (p: PluginEntry) => p.installed || (p.active && !p.managed) 
 
 function PluginManagerPanel({
   api,
+  isAdmin = true,
   onAssist,
 }: {
   api: PierClient;
+  isAdmin?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
@@ -266,21 +268,21 @@ function PluginManagerPanel({
   const pluginAssistPresets: readonly PierAssistPreset[] = [
     {
       id: 'recommend-plugins',
-      label: pick('推荐我值得装的官方插件', 'Recommend official plugins'),
+      label: pick('推荐适合当前工作流的插件', 'Recommend plugins for my workflow'),
       icon: 'sparkles',
       delivery: 'send-if-ready',
       intent: isEn
-        ? 'Inspect my currently installed plugins and recommend which additional official plugins would be most useful for my workflow.'
-        : '帮我查看当前已安装的插件，并结合常用协作场景推荐值得安装的官方插件',
+        ? 'Run pier plugin list to inspect installed and available extensions, and recommend which ones best fit my current workflow.'
+        : '帮我运行 pier plugin list 查看已安装与可安装的扩展插件，并结合我的工作流给出安装建议',
     },
     {
-      id: 'install-automation-pack',
-      label: pick('帮我装好定时任务和消息通知', 'Install scheduling & alerts'),
+      id: 'manage-extensions',
+      label: pick('帮我安装或更新指定插件', 'Install or update a plugin'),
       icon: 'bolt',
       delivery: 'draft',
       intent: isEn
-        ? 'Help me install and enable scheduling and proactive notification plugins via pier plugin commands, then check whether a daemon restart is needed.'
-        : '帮我通过 pier plugin 安装并启用定时任务与消息通知插件，并检查是否需要重启生效',
+        ? 'Help me install, enable, or update a workspace plugin via pier plugin commands, then check whether a daemon restart is needed.'
+        : '帮我通过 pier plugin 命令安装、启用或更新需要的插件，并检查是否需要重启 daemon 生效',
     },
     {
       id: 'check-plugin-health',
@@ -294,11 +296,12 @@ function PluginManagerPanel({
   ];
   return (
     <div className="plugin-manager">
-      {handleAssist && (
+      {handleAssist && isAdmin && (
         <PierAssistBar
           variant="compact"
           testId="plugins-assist-bar"
           capability="plugins"
+          targetScope="hub-local"
           skillHint="ai-pier"
           locale={locale}
           title={pick(
@@ -308,8 +311,8 @@ function PluginManagerPanel({
           statusSummary={pluginAssistSummary}
           presets={pluginAssistPresets}
           placeholder={pick(
-            '例如：我想在多台设备间同步规则和记忆，帮我选并装好插件…',
-            'e.g. I want cross-device config sync — pick and install the right plugin…',
+            '例：帮我挑并安装适合当前项目的扩展插件',
+            'e.g. Pick and install a plugin for my workflow',
           )}
           submitLabel={pick('交给主控', 'Ask Coordinator')}
           inputDelivery="send-if-ready"
@@ -367,10 +370,12 @@ export type ManagerTab = 'plugins' | 'runtimes';
 export function PluginManager({
   api,
   initialTab = 'plugins',
+  isAdmin = true,
   onAssist,
 }: {
   api: PierClient;
   initialTab?: ManagerTab;
+  isAdmin?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { isEn } = useLocale();
@@ -422,7 +427,7 @@ export function PluginManager({
         </button>
       </div>
       {tab === 'plugins' ? (
-        <PluginManagerPanel api={api} onAssist={onAssist} />
+        <PluginManagerPanel api={api} isAdmin={isAdmin} onAssist={onAssist} />
       ) : (
         <RuntimeManager api={api} />
       )}

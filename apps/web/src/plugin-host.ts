@@ -117,6 +117,9 @@ export function PluginProvider({
     | 'manualRefreshEpoch'
     | 'dismissals'
     | 'disconnected'
+    | 'principalRole'
+    | 'workspaceId'
+    | 'workspaceName'
   >;
   actions: Actions;
   children: React.ReactNode;
@@ -140,6 +143,8 @@ export function PluginProvider({
       ...state,
       devices: devices.data?.devices ?? [],
       runtimes: runtimes.data ?? [],
+      workspaceId: state.workspaceId ?? devices.data?.id,
+      workspaceName: state.workspaceName ?? devices.data?.name,
     }),
     [
       state.sessions,
@@ -148,6 +153,9 @@ export function PluginProvider({
       state.manualRefreshEpoch,
       state.dismissals,
       state.disconnected,
+      state.principalRole,
+      state.workspaceId,
+      state.workspaceName,
       devices.data,
       runtimes.data,
     ],
@@ -193,8 +201,8 @@ export function useCoordinatorAssistBridge(): CoordinatorAssistHandler | undefin
   const host = usePierPluginHost(true);
   return useMemo(
     () =>
-      host
-        ? (request: PierCoordinatorAssistRequest) => host.configureWithCoordinator(request)
+      host?.configureWithCoordinator
+        ? (request: PierCoordinatorAssistRequest) => host.configureWithCoordinator!(request)
         : undefined,
     [host],
   );

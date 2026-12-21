@@ -27,7 +27,7 @@ import {
   type SyncPluginOptions,
 } from './model.ts';
 import type { DeviceApplyOutput, DevicePlanOutput } from './device.ts';
-import { runGitOneWayBackup, validateGitRemoteUrl } from './git.ts';
+import { runGitOneWayBackup, sanitizeGitBackupConfig, validateGitRemoteUrl } from './git.ts';
 import { computeDeviceMergePlan, summarizePlanItems } from './merge.ts';
 import { HubSyncStore } from './store.ts';
 import { syncTools } from './tools.ts';
@@ -625,6 +625,7 @@ export function registerSyncServer(
         const knownAssets = hubAssets.map((a) => ({ kind: a.kind, key: a.key }));
         const expectedHubRevisions = store.getHubRevisionMap(ownerId);
         const expectedHubDeviceTags: Record<string, string[]> = {};
+        const expectedHubDeviceEnabled: Record<string, boolean> = {};
         const expectedDeviceFileHashes: Record<string, Record<string, string>> = {};
         const expectedDeviceConfigHashes: Record<string, string> = {};
         const deviceReports: SyncPlanDeviceReport[] = [];
@@ -632,7 +633,9 @@ export function registerSyncServer(
         const workspaceId = host.workspace().id;
 
         for (const dev of targetDevices) {
-          if (store.getDeviceState(ownerId, dev.id)?.enabled === false) {
+          const initialEnabled = store.getDeviceState(ownerId, dev.id)?.enabled !== false;
+          expectedHubDeviceEnabled[dev.id] = initialEnabled;
+          if (!initialEnabled) {
             deviceReports.push({
               deviceId: dev.id,
               name: dev.name,
@@ -708,9 +711,15 @@ export function registerSyncServer(
               }
             }
 
-            const latestHubTags = [
-              ...new Set(store.getDeviceState(ownerId, dev.id)?.deviceTags ?? []),
-            ].sort();
+            const latestDeviceState = store.getDeviceState(ownerId, dev.id);
+            if (latestDeviceState?.enabled === false) {
+              throw new PierError(
+                'plan_stale',
+                `设备 ${dev.name} 在扫描与预览期间已停用同步，请重新生成计划。`,
+                409,
+              );
+            }
+            const latestHubTags = [...new Set(latestDeviceState?.deviceTags ?? [])].sort();
             if (
               latestHubTags.length !== hubDeviceTags.length ||
               latestHubTags.some((tag, idx) => tag !== hubDeviceTags[idx])
@@ -801,6 +810,7 @@ export function registerSyncServer(
           summary: summarizePlanItems(allItems),
           expectedHubRevisions,
           expectedHubDeviceTags,
+          expectedHubDeviceEnabled,
           expectedDeviceFileHashes,
           expectedDeviceConfigHashes,
         };
@@ -855,6 +865,32 @@ export function registerSyncServer(
               throw new PierError(
                 'plan_stale',
                 `设备 ${deviceId} 的 Hub 标签在预览后已变更，已中止应用，请重新生成同步计划。`,
+                409,
+              );
+            }
+          }
+          for (const [deviceId, expectedEnabled] of Object.entries(
+            plan.expectedHubDeviceEnabled ?? {},
+          )) {
+            const currentEnabled = store.getDeviceState(plan.ownerId, deviceId)?.enabled !== false;
+            if (currentEnabled !== expectedEnabled) {
+              store.updatePlanStatus(plan.id, 'stale');
+              throw new PierError(
+                'plan_stale',
+                `设备 ${deviceId} 的同步启停状态在预览后已变更，已中止应用，请重新生成同步计划。`,
+                409,
+              );
+            }
+          }
+          for (const dev of plan.devices) {
+            if (
+              dev.status === 'ready' &&
+              store.getDeviceState(plan.ownerId, dev.deviceId)?.enabled === false
+            ) {
+              store.updatePlanStatus(plan.id, 'stale');
+              throw new PierError(
+                'plan_stale',
+                `设备 ${dev.name ?? dev.deviceId} 已停用同步，已中止应用旧计划，请重新生成同步计划。`,
                 409,
               );
             }
@@ -1346,7 +1382,7 @@ export function registerSyncServer(
         const ownerId = ownerForPrincipal(principal);
         await authorize(req, 'read', 'sync-backup', ownerId, ownerId);
         const store = requireHubStore();
-        return { backup: store.getGitBackupConfig(ownerId) };
+        return { backup: sanitizeGitBackupConfig(store.getGitBackupConfig(ownerId)) };
       });
 
       api.put('/sync/backup', async (req) => {
@@ -1359,7 +1395,7 @@ export function registerSyncServer(
           validateGitRemoteUrl(body.remoteUrl);
         }
         const backup = store.saveGitBackupConfig(ownerId, body);
-        return { backup };
+        return { backup: sanitizeGitBackupConfig(backup) };
       });
 
       api.post('/sync/backup/run', async (req) => {
@@ -1375,7 +1411,7 @@ export function registerSyncServer(
         });
         return {
           result,
-          backup: store.getGitBackupConfig(ownerId),
+          backup: sanitizeGitBackupConfig(store.getGitBackupConfig(ownerId)),
         };
       });
     },

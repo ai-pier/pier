@@ -115,7 +115,7 @@ async function isEditorFocused(page: Page, testId: string): Promise<boolean> {
 }
 
 test(
-  'AI-native official plugins & Core UX E2E: active matter coordinator routing, Cron/Notify/Sync/Settings/Providers, light/dark 1280/390 & 4 QA screenshots',
+  'AI-native official plugins & Core UX E2E: security guards, matters scope, Cron/Notify/Sync/Settings/Providers, light/dark 1280/390 & 4 QA screenshots',
   { timeout: 150_000 },
   async (t: TestContext) => {
     await mkdir(qaDir, { recursive: true });
@@ -130,6 +130,13 @@ test(
         title: '架构升级主控',
         cwd: workDir,
         updatedAt: '2026-12-20T09:00:00.000Z',
+        activity: { state: 'idle' },
+      },
+      {
+        nativeId: 'matter-b-lead',
+        title: '专项 B 主控',
+        cwd: workDir,
+        updatedAt: '2026-12-20T08:00:00.000Z',
         activity: { state: 'idle' },
       },
       {
@@ -171,16 +178,26 @@ test(
 
     const listed = (await client.list()).sessions;
     const matterLeadId = listed.find((s) => s.nativeId === 'matter-lead')!.id;
+    const matterBLeadId = listed.find((s) => s.nativeId === 'matter-b-lead')!.id;
     const standaloneId = listed.find((s) => s.nativeId === 'standalone-plain')!.id;
 
-    // Bind `matter-lead` as active coordinator of an active Matter even though `newer-other-rw`
-    // has a newer updatedAt — this proves Matters' registered coordinator resolver takes priority.
+    // Bind `matter-lead` to Matter A and `matter-b-lead` to Matter B.
     const seededMatter = await matters.createMatter({
       title: 'Q1 架构升级',
       summary: '推进 AI 原生体验升级',
     });
     await matters.assignSessionMatter(seededMatter.id, {
       sessionId: matterLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const seededMatterB = await matters.createMatter({
+      title: '专项 B 交付',
+      summary: '独立专项',
+    });
+    await matters.assignSessionMatter(seededMatterB.id, {
+      sessionId: matterBLeadId,
       role: 'coordinator',
       contextMode: 'collaborate',
     });
@@ -202,11 +219,17 @@ test(
     const errors: string[] = [];
     const nativeDialogs: string[] = [];
     const unexpectedHttpErrors: string[] = [];
+    let allowSimulated502 = false;
+    const simulatedOperationLookups: string[] = [];
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
     page.on('response', (res) => {
       if (res.status() < 400) return;
       const pathname = new URL(res.url()).pathname;
-      // Standalone createPierHub intentionally omits daemon management routes; PluginManager falls back cleanly.
+      if (allowSimulated502 && res.status() === 502) return;
+      if (allowSimulated502 && res.status() === 404 && pathname.startsWith('/api/operations/')) {
+        simulatedOperationLookups.push(pathname.slice('/api/operations/'.length));
+        return;
+      }
       if (
         res.status() === 404 &&
         (pathname === '/api/plugin-management' || pathname === '/api/runtime-management')
@@ -218,7 +241,7 @@ test(
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       const text = msg.text();
-      if (text.includes('404 (Not Found)')) return;
+      if (text.includes('404 (Not Found)') || (allowSimulated502 && text.includes('502'))) return;
       errors.push(`console.error: ${text}`);
     });
     page.on('dialog', (dialog) => {
@@ -238,7 +261,7 @@ test(
       .locator('[data-testid="matter-focus-head"]', { hasText: 'Q1 架构升级' })
       .waitFor({ timeout: 10_000 });
 
-    // 1. Matters one-line quick create -> calls coordinator assist with send-if-ready & closes drawer.
+    // 1. Matters one-line quick create -> includes explicit selected sessionId, sends directly & closes drawer.
     await page.getByTestId('create-matter-btn').click();
     const drawer = page.getByTestId('matter-drawer');
     await drawer.waitFor({ state: 'visible' });
@@ -255,8 +278,13 @@ test(
     assert.equal(fixture.sent.length, sentBeforeMatter + 1);
     assert.equal(fixture.sent.at(-1)?.nativeId, 'matter-lead');
     assert.match(fixture.sent.at(-1)?.text ?? '', /帮我推进 Q1 性能优化/);
+    assert.ok(
+      (fixture.sent.at(-1)?.text ?? '').includes(matterLeadId),
+      'Matter quick-create assist should pass explicit selected sessionId',
+    );
 
-    // 2. Cron view: Desktop 1280x860 Light + Mobile 390x844 Dark screenshots, no form wall, preset routing.
+    // 2. Cron view: Desktop 1280x860 Light + Mobile 390x844 Dark screenshots, visual layout assertions,
+    // secret hard-block, unconfirmed draft protection, and preset routing.
     const automationsTab = page.locator('[data-workspace-view-tab="automations"]');
     await automationsTab.waitFor({ state: 'visible', timeout: 10_000 });
     await automationsTab.click();
@@ -268,7 +296,6 @@ test(
       /还没有定时任务/,
     );
     assert.equal(await page.getByTestId('cron-editor-modal').count(), 0);
-    // Dismiss earlier toast before taking clean Cron screenshots
     const prevToastClose = page.locator('.coordinator-assist-toast-close');
     if ((await prevToastClose.count()) > 0) {
       await prevToastClose.click();
@@ -279,39 +306,178 @@ test(
       animations: 'disabled',
     });
 
-    // Switch to Dark theme via real app toggle & Mobile 390x844, then capture Cron screenshot
+    // Switch to Dark theme via real app toggle & Mobile 390x844, verify bottom button fully visible above tab bar!
     await page.getByRole('button', { name: '切换到深色模式' }).click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(180);
     await assertCleanViewport(page, 'cron-mobile-dark');
+
+    const mobileCronGeometry = await page.evaluate(() => {
+      const emptyBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('手动新建任务'),
+      );
+      const tabBar = document.querySelector(
+        '.mobile-tabbar, nav[aria-label="主导航"], .mobile-nav',
+      );
+      const presets = document.querySelector(
+        '[data-testid="cron-assist-bar"] .pier-assist-presets',
+      );
+      const head = document.querySelector('[data-testid="cron-assist-bar"] .pier-assist-head');
+      const titleRow = document.querySelector(
+        '[data-testid="cron-assist-bar"] .pier-assist-title-row',
+      );
+      const manual = document.querySelector('[data-testid="cron-assist-bar"] .pier-assist-manual');
+      const emptyBox = emptyBtn?.getBoundingClientRect();
+      const tabBox = tabBar?.getBoundingClientRect();
+      const titleBox = titleRow?.getBoundingClientRect();
+      const manualBox = manual?.getBoundingClientRect();
+      return {
+        viewportHeight: window.innerHeight,
+        emptyBtnBottom: emptyBox ? emptyBox.bottom : null,
+        tabBarTop: tabBox ? tabBox.top : window.innerHeight,
+        presetsHeight: presets ? presets.getBoundingClientRect().height : null,
+        headDirection: head ? getComputedStyle(head).flexDirection : null,
+        manualSameRow: titleBox && manualBox ? Math.abs(manualBox.top - titleBox.top) < 16 : false,
+      };
+    });
+    assert.ok(
+      mobileCronGeometry.emptyBtnBottom !== null &&
+        mobileCronGeometry.emptyBtnBottom <= mobileCronGeometry.tabBarTop,
+      `cron-mobile-dark: 手动新建任务 button must sit completely above mobile tab bar (${JSON.stringify(mobileCronGeometry)})`,
+    );
+    assert.ok(
+      mobileCronGeometry.presetsHeight !== null && mobileCronGeometry.presetsHeight <= 52,
+      `cron-mobile-dark: presets must stay on a single horizontal strip (height=${mobileCronGeometry.presetsHeight})`,
+    );
+    assert.equal(mobileCronGeometry.headDirection, 'row');
+    assert.equal(mobileCronGeometry.manualSameRow, true);
+
     await page.screenshot({
       path: join(qaDir, 'cron-mobile-dark.png'),
       animations: 'disabled',
     });
 
-    // Click a draft preset pill on Cron -> routes to active Matter coordinator (`matter-lead`), switches to Console, prefills & focuses composer!
-    await cronBar.getByRole('button', { name: '每天早 9 点汇总进展' }).click();
+    // P1-03: Secret pasted into PierAssistBar is hard-blocked inline, preserves input, does not route/send.
+    const sentBeforeSecret = fixture.sent.length;
+    const secretPrompt = '帮我配置定时任务 token=sk-ant-api03-1234567890abcdef';
+    await cronBar.locator('.pier-assist-input').fill(secretPrompt);
+    await cronBar.locator('.pier-assist-submit').click();
+    const secretAlert = cronBar.locator('[role="alert"]');
+    await secretAlert.waitFor({ state: 'visible' });
+    assert.match((await secretAlert.textContent()) ?? '', /疑似密钥/);
+    assert.equal(await cronBar.locator('.pier-assist-input').inputValue(), secretPrompt);
+    assert.equal(fixture.sent.length, sentBeforeSecret);
+    await cronBar.locator('.pier-assist-input').fill('');
+
+    // P1-06: Existing unconfirmed draft (requestId + failedSend) on target coordinator is protected fail-closed!
+    const existingReqId = 'req-unconfirmed-protected-1234';
+    await page.evaluate(
+      ({ sid, reqId }) => {
+        localStorage.setItem(
+          `ai-pier.draft.${sid}`,
+          JSON.stringify({
+            text: '待核对的原消息',
+            requestId: reqId,
+            failedSend: {
+              message: '投递结果未确认',
+              code: 'delivery_unknown',
+              at: Date.now(),
+              requestId: reqId,
+            },
+          }),
+        );
+      },
+      { sid: matterLeadId, reqId: existingReqId },
+    );
+    await cronBar.locator('.pier-assist-input').fill('每天晚上 8 点检查构建');
+    await cronBar.locator('.pier-assist-submit').click();
+    await page.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
+    assert.match(
+      (await page.getByTestId('coordinator-assist-toast').textContent()) ?? '',
+      /未确认投递/,
+    );
+    // Input must remain intact and target session's unconfirmed requestId must NOT be wiped!
+    assert.equal(await cronBar.locator('.pier-assist-input').inputValue(), '每天晚上 8 点检查构建');
+    const preservedDraft = await page.evaluate((sid) => {
+      const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+      return raw ? JSON.parse(raw) : null;
+    }, matterLeadId);
+    assert.equal(preservedDraft?.requestId, existingReqId);
+    assert.equal(preservedDraft?.failedSend?.code, 'delivery_unknown');
+    assert.equal(preservedDraft?.text, '待核对的原消息');
+
+    // Clear the seeded unconfirmed draft before testing delivery_unknown retention and preset routing.
+    await page.evaluate((sid) => localStorage.removeItem(`ai-pier.draft.${sid}`), matterLeadId);
+
+    // P1-05: Direct send hitting 502/delivery_unknown retains original requestId + failedSend (never plain draft).
+    allowSimulated502 = true;
+    await page.route(
+      `**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`,
+      async (route) => {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'delivery_unknown', message: '上游连接中断，结果未知' }),
+        });
+      },
+    );
+    await cronBar.getByRole('button', { name: '帮我梳理当前定时任务' }).click();
+    await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
+    const recoveredDraft = await page.evaluate((sid) => {
+      const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+      return raw ? JSON.parse(raw) : null;
+    }, matterLeadId);
+    assert.ok(
+      typeof recoveredDraft?.requestId === 'string' && recoveredDraft.requestId.length >= 16,
+      `delivery_unknown must preserve original requestId in persisted draft (${JSON.stringify(recoveredDraft)})`,
+    );
+    assert.equal(recoveredDraft?.failedSend?.code, 'delivery_unknown');
+    assert.equal(recoveredDraft?.failedSend?.requestId, recoveredDraft?.requestId);
+    // Wait briefly so native composer recovery lookup finishes under allowSimulated502.
+    await page.waitForTimeout(150);
+    await page.unroute(`**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`);
+    await page.evaluate((sid) => localStorage.removeItem(`ai-pier.draft.${sid}`), matterLeadId);
+    allowSimulated502 = false;
+    assert.ok(
+      simulatedOperationLookups.includes(recoveredDraft.requestId),
+      `Expected native composer recovery to query /api/operations/${recoveredDraft.requestId}, got ${JSON.stringify(simulatedOperationLookups)}`,
+    );
+
+    // P1-08: Stale localStorage pointing to Matter A must NOT hijack URL deep-link to Matter B's coordinator!
+    await page.evaluate(
+      ({ staleMatterId }) => {
+        localStorage.setItem('pier.matters.sidebar.scope.v1', staleMatterId);
+        localStorage.setItem('pier.matters.sidebar.drill.v1', staleMatterId);
+      },
+      { staleMatterId: seededMatter.id },
+    );
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.goto(
+      `${baseUrl}/#token=${encodeURIComponent(hub.masterToken)}&session=${encodeURIComponent(matterBLeadId)}`,
+    );
+    await page.waitForSelector('[data-testid="reply-input"]', { timeout: 10_000 });
+    await page.locator('[data-workspace-view-tab="automations"]').click();
+    await page.getByTestId('cron-assist-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    await page
+      .getByTestId('cron-assist-bar')
+      .getByRole('button', { name: '每天早 9 点汇总进展' })
+      .click();
     await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
     assert.ok(
-      page.url().includes(encodeURIComponent(matterLeadId)),
-      `Expected Cron assist to route to focused Matter coordinator (${matterLeadId}), got ${page.url()}`,
+      page.url().includes(encodeURIComponent(matterBLeadId)),
+      `Expected URL deep-linked Matter B coordinator (${matterBLeadId}) to win over stale localStorage Matter A, got ${page.url()}`,
     );
     await page.waitForTimeout(120);
     const cronDraft = await readEditorText(page, 'reply-input');
     assert.match(cronDraft, /每天早上 9 点汇总项目进展/);
     assert.match(cronDraft, /当前状态：/);
     assert.equal(await isEditorFocused(page, 'reply-input'), true);
-    await page.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
 
-    // Clear draft on matterLeadId so later send-if-ready checks stay deterministic.
-    await page.evaluate((id) => {
-      for (const key of Object.keys(localStorage)) {
-        if (key.includes(id)) localStorage.removeItem(key);
-      }
-    }, matterLeadId);
+    await page.evaluate((id) => localStorage.removeItem(`ai-pier.draft.${id}`), matterBLeadId);
 
-    // 3. Settings page at Mobile 390x844 Light -> verify compact PierAssistBar + capture screenshot
+    // 3. Settings page at Mobile 390x844 Light -> verify compact PierAssistBar + honest P2-06 preset + capture screenshot
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => {
       document.documentElement.dataset.theme = 'light';
       localStorage.setItem('ai-pier.theme', 'light');
@@ -322,13 +488,16 @@ test(
     await page.waitForSelector('.settings-page', { timeout: 10_000 });
     const settingsBar = page.getByTestId('settings-assist-bar');
     await settingsBar.waitFor({ state: 'visible' });
+    await settingsBar.getByRole('button', { name: '检查模型通道连通性与可用模型' }).waitFor({
+      state: 'visible',
+    });
     await assertCleanViewport(page, 'settings-mobile-light');
     await page.screenshot({
       path: join(qaDir, 'settings-mobile-light.png'),
       animations: 'disabled',
     });
 
-    // 4. Notify settings panel -> status overview + PierAssistBar + collapsed unconfigured Feishu manual form + security note
+    // 4. Notify settings panel -> status overview + 0600 wording + PierAssistBar + collapsed unconfigured Feishu manual form
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.goto(
       `${baseUrl}/?view=plugins#token=${encodeURIComponent(hub.masterToken)}&session=${encodeURIComponent(matterLeadId)}`,
@@ -343,7 +512,10 @@ test(
       (await page.getByTestId('notify-assist-bar-summary').textContent()) ?? '',
       /总开关已开启.*飞书通知未配置/,
     );
-    await page.getByTestId('notify-feishu-security-note').waitFor({ state: 'visible' });
+    const securityNoteText =
+      (await page.getByTestId('notify-feishu-security-note').textContent()) ?? '';
+    assert.match(securityNoteText, /0600 权限文件/);
+    assert.equal(securityNoteText.includes('本地加密'), false);
     assert.equal(
       await page.getByTestId('notify-feishu-manual-fold').getAttribute('open'),
       null,
@@ -357,8 +529,10 @@ test(
     assert.ok(page.url().includes(encodeURIComponent(matterLeadId)));
     const notifyDraft = await readEditorText(page, 'reply-input');
     assert.match(notifyDraft, /pier notify config set/);
+    await page.evaluate((id) => localStorage.removeItem(`ai-pier.draft.${id}`), matterLeadId);
 
-    // 5. Sync settings panel at Desktop 1280x860 Dark -> health overview + PierAssistBar + collapsed manual editor + device toggle + screenshot
+    // 5. Sync settings panel at Desktop 1280x860 Dark -> screenshot, P2-08 collapse preserves editor draft,
+    // and P1-09 pausing device clears active plan!
     await page.evaluate(() => {
       localStorage.setItem('ai-pier.theme', 'dark');
       document.documentElement.dataset.theme = 'dark';
@@ -389,9 +563,26 @@ test(
       animations: 'disabled',
     });
 
-    // Verify manual add button expands editor & Devices tab has 1-click pause/resume sync toggle
+    // P2-08: Collapsing Sync manual editor preserves unsaved draft; explicit reset button clears it.
     await page.getByTestId('sync-manual-add-btn').click();
-    await page.getByTestId('sync-manual-editor').waitFor({ state: 'visible' });
+    const syncEditor = page.getByTestId('sync-manual-editor');
+    await syncEditor.waitFor({ state: 'visible' });
+    const keyInput = syncEditor.locator('input[placeholder="coding-style"]');
+    await keyInput.fill('my-unsaved-rule');
+    await page.getByTestId('sync-manual-add-btn').click();
+    await syncEditor.waitFor({ state: 'detached' });
+    await page.getByTestId('sync-manual-add-btn').click();
+    await syncEditor.waitFor({ state: 'visible' });
+    assert.equal(await keyInput.inputValue(), 'my-unsaved-rule');
+    await page.getByTestId('sync-editor-reset-btn').click();
+    assert.equal(await keyInput.inputValue(), '');
+
+    // P1-09: Generate dry-run plan -> pause device -> cached plan is invalidated immediately in UI!
+    await page.getByRole('button', { name: '生成 Dry-run 同步计划' }).click();
+    await page.getByRole('button', { name: '确认并应用计划' }).waitFor({
+      state: 'visible',
+      timeout: 8_000,
+    });
     await page.getByRole('tab', { name: '设备矩阵' }).click();
     const firstDeviceToggle = page.locator('[data-testid^="sync-device-toggle-"]').first();
     await firstDeviceToggle.waitFor({ state: 'visible' });
@@ -404,6 +595,12 @@ test(
         ),
       undefined,
       { timeout: 8_000 },
+    );
+    await page.getByRole('tab', { name: '差异计划' }).click();
+    assert.equal(
+      await page.getByRole('button', { name: '确认并应用计划' }).count(),
+      0,
+      'Stale sync plan must be cleared in UI immediately after toggling device sync state',
     );
 
     // 6. Providers dialog -> compact PierAssistBar with API key security hint & auto-close on assist
@@ -425,6 +622,27 @@ test(
     await providersDialog.waitFor({ state: 'detached', timeout: 8_000 });
     await page.getByTestId('coordinator-assist-toast').waitFor({ state: 'visible' });
 
+    // 7. P1-01: Non-admin user hides admin-only assist bars on Settings & Providers.
+    const nonAdminContext = await browser.newContext({
+      viewport: { width: 1280, height: 860 },
+      locale: 'zh-CN',
+    });
+    t.after(() => nonAdminContext.close());
+    const nonAdminPage = await nonAdminContext.newPage();
+    await nonAdminPage.route('**/api/access', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'member-1', role: 'user', isAdmin: false }),
+      });
+    });
+    await nonAdminPage.goto(
+      `${baseUrl}/?view=settings#token=${encodeURIComponent(hub.masterToken)}&session=${encodeURIComponent(matterLeadId)}`,
+    );
+    await nonAdminPage.waitForSelector('.settings-page', { timeout: 10_000 });
+    await nonAdminPage.waitForTimeout(200);
+    assert.equal(await nonAdminPage.getByTestId('settings-assist-bar').count(), 0);
+
     assert.deepEqual(nativeDialogs, []);
     assert.deepEqual(unexpectedHttpErrors, []);
     assert.deepEqual(errors, []);
@@ -432,7 +650,7 @@ test(
 );
 
 test(
-  'AI-native PluginManager assist bar and 0-session cold start smoothly open MCP-enabled new session with prefilled draft',
+  'AI-native PluginManager assist bar and 0-session cold start preserve existing home draft without overwriting',
   { timeout: 60_000 },
   async (t: TestContext) => {
     const stateDir = await mkdtemp(join(tmpdir(), 'pier-wave-b-cold-'));
@@ -466,15 +684,24 @@ test(
     await pluginsBar.waitFor({ state: 'visible', timeout: 10_000 });
     await assertCleanViewport(page, 'plugins-manager-cold-start');
 
-    // Click preset with 0 sessions -> opens new-session home composer with prefilled draft + gentle toast
-    await pluginsBar.getByRole('button', { name: '帮我装好定时任务和消息通知' }).click();
+    // Seed an existing Home draft to prove P2-08 appends safely instead of overwriting user's draft.
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'ai-pier.draft.home-composer',
+        JSON.stringify({ text: '我原本写了一半的首页草稿' }),
+      );
+    });
+
+    // Click plugin-agnostic preset with 0 sessions -> opens Hub-local new-session home composer preserving prior draft!
+    await pluginsBar.getByRole('button', { name: '帮我安装或更新指定插件' }).click();
     await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
     await page.waitForTimeout(150);
     const prefilled = await readEditorText(page, 'home-prompt');
-    assert.match(prefilled, /定时任务与消息通知插件/);
+    assert.match(prefilled, /我原本写了一半的首页草稿/);
+    assert.match(prefilled, /pier plugin/);
     const toast = page.getByTestId('coordinator-assist-toast');
     await toast.waitFor({ state: 'visible' });
-    assert.match((await toast.textContent()) ?? '', /尚未创建会话/);
+    assert.match((await toast.textContent()) ?? '', /Hub 本机/);
 
     assert.deepEqual(errors, []);
   },

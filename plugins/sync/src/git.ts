@@ -5,12 +5,19 @@ import { promisify } from 'node:util';
 import { PierError } from '@ai-pier/core';
 import {
   sha256,
+  type GitBackupConfig,
   type MemoryPayload,
   type RulePayload,
   type SkillPayload,
   type SyncAsset,
 } from './model.ts';
-import { assertNoSecrets, assertSafeRelativePath, redactSecretsFromText } from './security.ts';
+import {
+  assertNoSecrets,
+  assertSafeRelativePath,
+  detectKnownSecretPattern,
+  isHighEntropySecret,
+  redactSecretsFromText,
+} from './security.ts';
 import { syncPluginDir, type HubSyncStore } from './store.ts';
 
 const execFileAsync = promisify(execFile);
@@ -158,22 +165,133 @@ async function writeCanonicalExportTree(
   return activeAssets.length;
 }
 
+const SENSITIVE_REMOTE_QUERY_PARAM =
+  /^(?:token|access_token|private_token|auth|auth_token|api_key|apikey|key|secret|password|passwd|pwd|client_secret|sig|signature)$/i;
+
 export function validateGitRemoteUrl(remoteUrl: string): void {
   const trimmed = remoteUrl.trim();
   if (!trimmed) {
     throw new PierError('invalid_request', 'Git 远端地址不能为空。', 400);
   }
-  if (trimmed.startsWith('-')) {
+  if (trimmed.startsWith('-') || /[\r\n\0]/.test(trimmed)) {
     throw new PierError('invalid_request', '非法的 Git 远端地址。', 400);
   }
-  // Reject URL-embedded credentials in http(s)://user:pass@host
-  if (/^https?:\/\/[^/\s:@]+:[^/\s@]+@/i.test(trimmed)) {
+  if (detectKnownSecretPattern(trimmed)) {
+    throw new PierError(
+      'secret_rejected',
+      'Git 远端地址包含疑似明文密钥或 Token，请使用本机 SSH Agent 或 Git Credential Helper。',
+      400,
+    );
+  }
+  // Reject SCP-style embedded password `user:pass@host:repo`
+  if (/^[^/\s:@]+:[^/\s@]+@[^/\s]+:/i.test(trimmed)) {
     throw new PierError(
       'secret_rejected',
       'Git 远端地址禁止内嵌明文凭据，请使用本机 SSH Agent 或 Git Credential Helper。',
       400,
     );
   }
+  // Parse standard URL remotes (http/https/ssh/git/...)
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new PierError('invalid_request', 'Git 远端 URL 格式无效。', 400);
+    }
+    if (parsed.password) {
+      throw new PierError(
+        'secret_rejected',
+        'Git 远端地址禁止内嵌明文密码或 Token，请使用本机 SSH Agent 或 Git Credential Helper。',
+        400,
+      );
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'ssh:') {
+      if (parsed.username) {
+        throw new PierError(
+          'secret_rejected',
+          'Git 远端地址禁止内嵌用户名/Token 凭据，请使用本机 SSH Agent 或 Git Credential Helper。',
+          400,
+        );
+      }
+    } else if (
+      parsed.username &&
+      (detectKnownSecretPattern(parsed.username) ||
+        isHighEntropySecret(parsed.username) ||
+        parsed.username.length > 32)
+    ) {
+      throw new PierError(
+        'secret_rejected',
+        'SSH 远端地址用户名疑似包含凭据 Token，请改用标准 SSH 用户名与 SSH Agent。',
+        400,
+      );
+    }
+    for (const [param, value] of parsed.searchParams.entries()) {
+      if (
+        SENSITIVE_REMOTE_QUERY_PARAM.test(param) ||
+        detectKnownSecretPattern(value) ||
+        isHighEntropySecret(value)
+      ) {
+        throw new PierError(
+          'secret_rejected',
+          `Git 远端地址禁止在查询参数 (?${param}) 中携带明文凭据或 Token。`,
+          400,
+        );
+      }
+    }
+    if (
+      parsed.hash &&
+      (/(?:token|secret|password|key)=/i.test(parsed.hash) ||
+        Boolean(detectKnownSecretPattern(parsed.hash)))
+    ) {
+      throw new PierError('secret_rejected', 'Git 远端地址片段中禁止携带明文凭据或 Token。', 400);
+    }
+  }
+}
+
+export function sanitizeGitRemoteUrl(remoteUrl: string): string {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return '';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const protocol = parsed.protocol.toLowerCase();
+      if (parsed.password) parsed.password = '';
+      if (protocol !== 'ssh:') {
+        parsed.username = '';
+      } else if (
+        parsed.username &&
+        (detectKnownSecretPattern(parsed.username) || isHighEntropySecret(parsed.username))
+      ) {
+        parsed.username = '';
+      }
+      for (const [param, value] of [...parsed.searchParams.entries()]) {
+        if (
+          SENSITIVE_REMOTE_QUERY_PARAM.test(param) ||
+          detectKnownSecretPattern(value) ||
+          isHighEntropySecret(value)
+        ) {
+          parsed.searchParams.set(param, '[REDACTED]');
+        }
+      }
+      if (parsed.hash && /(?:token|secret|password|key)=/i.test(parsed.hash)) {
+        parsed.hash = '';
+      }
+      return redactSecretsFromText(parsed.toString());
+    } catch {
+      return redactSecretsFromText(trimmed);
+    }
+  }
+  return redactSecretsFromText(trimmed.replace(/^([^/\s:@]+):[^/\s@]+@/, '$1@'));
+}
+
+export function sanitizeGitBackupConfig(config: GitBackupConfig): GitBackupConfig {
+  return {
+    ...config,
+    remoteUrl: sanitizeGitRemoteUrl(config.remoteUrl),
+    ...(config.lastError ? { lastError: redactSecretsFromText(config.lastError) } : {}),
+  };
 }
 
 export async function runGitOneWayBackup(input: {

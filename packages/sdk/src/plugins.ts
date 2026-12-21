@@ -14,20 +14,28 @@ export type {
   RegisteredWorkspaceView,
 } from './web-plugin-registry.ts';
 export {
+  canDirectSendForTier,
+  detectSensitiveSecret,
   executeDefaultCoordinatorAssist,
   formatCoordinatorAssistPrompt,
+  isEligibleCoordinatorSession,
   isSessionIdleForDirectSend,
   resolveCoordinatorSession,
   sessionDisplayTitle,
   type CoordinatorResolution,
   type CoordinatorResolutionTier,
   type DefaultCoordinatorAssistDeps,
+  type SensitiveSecretMatch,
 } from './coordinator-assist.ts';
 export type {
   PierComposerContextPayload,
+  PierCoordinatorAssistCancelReason,
   PierCoordinatorAssistRequest,
   PierCoordinatorAssistResult,
+  PierCoordinatorAssistTargetScope,
+  PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
+  PierCoordinatorResolverContext,
   PierSidePaneContext,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,

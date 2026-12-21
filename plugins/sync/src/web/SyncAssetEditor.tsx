@@ -25,7 +25,8 @@ export interface SyncAssetEditorProps {
   mcpForm: McpFormState;
   setMcpForm(updater: (prev: McpFormState) => McpFormState): void;
   onSubmit(e: FormEvent): void;
-  onCancel(): void;
+  onCollapse(): void;
+  onReset(): void;
 }
 
 export function SyncAssetEditor({
@@ -50,7 +51,8 @@ export function SyncAssetEditor({
   mcpForm,
   setMcpForm,
   onSubmit,
-  onCancel,
+  onCollapse,
+  onReset,
 }: SyncAssetEditorProps) {
   const t = (zh: string, en: string) => (isEn ? en : zh);
 
@@ -65,8 +67,8 @@ export function SyncAssetEditor({
               )
             : t('手动新增标准同步资产', 'Add Canonical Asset Manually')}
         </strong>
-        <button type="button" className="btn" disabled={busy} onClick={onCancel}>
-          {t('收起', 'Close')}
+        <button type="button" className="btn" disabled={busy} onClick={onCollapse}>
+          {t('收起', 'Hide')}
         </button>
       </div>
       <div className="sync-form-grid">
@@ -242,8 +244,17 @@ export function SyncAssetEditor({
             ? t(`保存更新（rev ${editingRevision}）`, `Save Update (rev ${editingRevision})`)
             : t('保存到 Hub 标准库', 'Save to Hub')}
         </button>
-        <button type="button" className="btn" disabled={busy} onClick={onCancel}>
-          {t('取消', 'Cancel')}
+        <button
+          type="button"
+          className="btn"
+          data-testid="sync-editor-reset-btn"
+          disabled={busy}
+          onClick={onReset}
+        >
+          {t('重置表单', 'Reset form')}
+        </button>
+        <button type="button" className="btn" disabled={busy} onClick={onCollapse}>
+          {t('收起', 'Hide')}
         </button>
       </div>
       {editingExtraSkillFiles.length > 0 && (

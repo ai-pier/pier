@@ -101,6 +101,7 @@ export function CronAssistHeader({
       testId="cron-assist-bar"
       capability="cron"
       pluginId="cron"
+      targetScope="hub-local"
       skillHint="pier-cron"
       locale={locale}
       theme={theme === 'dark' ? 'dark' : undefined}
@@ -112,9 +113,7 @@ export function CronAssistHeader({
       statusSummary={statusSummary}
       presets={presets}
       placeholder={
-        isEn
-          ? 'e.g. Every Friday at 5 PM, summarize this repo’s commits and remind me…'
-          : '例如：每周五下午 5 点帮我总结这个项目的提交并提醒我…'
+        isEn ? 'e.g. Every Fri 17:00, summarize progress' : '例：每周五 17:00 总结进展并提醒我'
       }
       submitLabel={isEn ? 'Ask Coordinator' : '交给主控'}
       inputDelivery="send-if-ready"

@@ -3,6 +3,8 @@ import type {
   PierComposerContextPayload,
   PierCoordinatorAssistRequest,
   PierCoordinatorAssistResult,
+  PierCoordinatorAssistTargetScope,
+  PierCoordinatorCandidateFilter,
   PierWebPluginHost,
 } from '@ai-pier/core/plugin';
 
@@ -26,12 +28,139 @@ export type CoordinatorResolution =
       tier: 'cold-start';
     };
 
+export interface SensitiveSecretMatch {
+  matched: boolean;
+  kind?: string;
+}
+
 const MAX_STATE_SUMMARY_CHARS = 240;
 const MAX_SKILL_HINT_CHARS = 80;
+const MAX_TARGET_LABEL_CHARS = 80;
 const CJK_PATTERN = /[\u3400-\u9fff\uf900-\ufaff]/;
 
-function isEligibleCoordinatorSession(session: Session): boolean {
-  return !session.archived && session.visibility !== 'hidden';
+const SECRET_TOKEN_PATTERNS: ReadonlyArray<{ kind: string; regex: RegExp }> = [
+  {
+    kind: 'private-key',
+    regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/i,
+  },
+  {
+    kind: 'anthropic-api-key',
+    regex: /\bsk-ant-[A-Za-z0-9_-]{12,}\b/,
+  },
+  {
+    kind: 'openai-api-key',
+    regex: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/,
+  },
+  {
+    kind: 'stripe-key',
+    regex: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
+  },
+  {
+    kind: 'github-token',
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/,
+  },
+  {
+    kind: 'gitlab-token',
+    regex: /\bglpat-[A-Za-z0-9_-]{16,}\b/,
+  },
+  {
+    kind: 'slack-token',
+    regex: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/,
+  },
+  {
+    kind: 'aws-access-key',
+    regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  },
+  {
+    kind: 'google-api-key',
+    regex: /\bAIza[0-9A-Za-z_-]{35}\b/,
+  },
+  {
+    kind: 'jwt-token',
+    regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  },
+  {
+    kind: 'bearer-token',
+    regex: /\bBearer\s+(?!\$\{[A-Za-z_][A-Za-z0-9_]*\})(?!<[^>]+>)[A-Za-z0-9._~+/=-]{12,}\b/i,
+  },
+];
+
+const SECRET_ASSIGNMENT_PATTERN =
+  /(?:^|[\s,{;"'])(?:app[_-]?secret|api[_-]?key|access[_-]?token|client[_-]?secret|secret[_-]?key|bot[_-]?token|private[_-]?key|auth[_-]?token|feishu[_-]?app[_-]?secret|webhook[_-]?secret)\s*(?:=|:)\s*["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
+
+const SECRET_CLI_FLAG_PATTERN =
+  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token)(?:=|\s+)["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
+
+const PLACEHOLDER_SECRET_PATTERN =
+  /^(?:x{4,}|\*{4,}|0{4,}|your[_-]?.*|example[_-]?.*|placeholder|redacted|changeme|dummy|test[_-]?only|disabled|required|optional|configured|unset|null|none|true|false)$/i;
+
+function isNonPlaceholderSecretValue(raw: string): boolean {
+  const value = raw.trim();
+  if (value.length < 8) return false;
+  if (value.startsWith('$') || value.startsWith('<')) return false;
+  if (PLACEHOLDER_SECRET_PATTERN.test(value)) return false;
+  return true;
+}
+
+/**
+ * Detect common plaintext API keys, tokens, private keys, and explicit secret
+ * key/value assignments before routing text through coordinator assist.
+ */
+export function detectSensitiveSecret(text: string): SensitiveSecretMatch {
+  if (!text || typeof text !== 'string') return { matched: false };
+
+  for (const { kind, regex } of SECRET_TOKEN_PATTERNS) {
+    if (regex.test(text)) {
+      return { matched: true, kind };
+    }
+  }
+
+  for (const match of text.matchAll(SECRET_ASSIGNMENT_PATTERN)) {
+    const value = match[1];
+    if (value && isNonPlaceholderSecretValue(value)) {
+      return { matched: true, kind: 'secret-assignment' };
+    }
+  }
+
+  for (const match of text.matchAll(SECRET_CLI_FLAG_PATTERN)) {
+    const value = match[1];
+    if (value && isNonPlaceholderSecretValue(value)) {
+      return { matched: true, kind: 'secret-cli-flag' };
+    }
+  }
+
+  return { matched: false };
+}
+
+export function isEligibleCoordinatorSession(
+  session: Session,
+  options: {
+    targetScope?: PierCoordinatorAssistTargetScope;
+    candidateFilters?: readonly PierCoordinatorCandidateFilter[];
+  } = {},
+): boolean {
+  if (session.archived || session.visibility === 'hidden') return false;
+  if (session.device?.online === false) return false;
+  if (options.targetScope === 'hub-local' && session.device) return false;
+  if (options.candidateFilters) {
+    for (const filter of options.candidateFilters) {
+      try {
+        if (!filter(session)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Only explicitly targeted or plugin-resolved active coordinators may auto-send
+ * via `send-if-ready`. Generic session fallbacks always stay in draft mode so
+ * unrelated coding sessions are never interrupted without confirmation.
+ */
+export function canDirectSendForTier(tier: CoordinatorResolutionTier): boolean {
+  return tier === 'explicit' || tier === 'resolver';
 }
 
 function sessionTimestamp(session: Session): number {
@@ -40,8 +169,8 @@ function sessionTimestamp(session: Session): number {
 }
 
 function compareCoordinatorPriority(a: Session, b: Session): number {
-  const onlineDiff = (b.device?.online !== false ? 1 : 0) - (a.device?.online !== false ? 1 : 0);
-  if (onlineDiff !== 0) return onlineDiff;
+  const localDiff = (b.device ? 0 : 1) - (a.device ? 0 : 1);
+  if (localDiff !== 0) return localDiff;
   const ephemeralDiff = (b.ephemeral ? 0 : 1) - (a.ephemeral ? 0 : 1);
   if (ephemeralDiff !== 0) return ephemeralDiff;
   return sessionTimestamp(b) - sessionTimestamp(a);
@@ -61,19 +190,30 @@ export function sessionDisplayTitle(session: Session): string {
 
 /**
  * Resolve the best target session for a coordinator assist request across 4 tiers:
- * 1. Explicit `targetSessionId` (if present and unarchived/visible)
+ * 1. Explicit `targetSessionId` (if eligible; skips global plugin resolvers)
  * 2. Registered coordinator resolvers in registration order (first eligible hit)
  * 3. Current selected session (preferring read-write Pier MCP), then most recently
  *    active eligible read-write session, then selected session, then most recent eligible
  * 4. Cold-start fallback when no eligible session exists
+ *
+ * Offline devices, archived/hidden sessions, sessions outside `targetScope`, and
+ * plugin-excluded sessions (e.g. archived bindings or managed child sessions) are
+ * filtered out up front before priority ranking.
  */
 export function resolveCoordinatorSession(input: {
   sessions: readonly Session[];
   selectedSessionId?: string;
   targetSessionId?: string;
+  targetScope?: PierCoordinatorAssistTargetScope;
   resolverCandidates?: readonly string[];
+  candidateFilters?: readonly PierCoordinatorCandidateFilter[];
 }): CoordinatorResolution {
-  const eligible = input.sessions.filter(isEligibleCoordinatorSession);
+  const eligible = input.sessions.filter((session) =>
+    isEligibleCoordinatorSession(session, {
+      targetScope: input.targetScope,
+      candidateFilters: input.candidateFilters,
+    }),
+  );
   if (eligible.length === 0) {
     return { kind: 'cold-start', tier: 'cold-start' };
   }
@@ -95,7 +235,7 @@ export function resolveCoordinatorSession(input: {
   const selectedId = input.selectedSessionId?.trim();
   const selected = selectedId ? byId.get(selectedId) : undefined;
 
-  if (selected && selected.pierMcp === 'read-write' && selected.device?.online !== false) {
+  if (selected && selected.pierMcp === 'read-write') {
     return { kind: 'session', tier: 'selected-rw', session: selected };
   }
 
@@ -116,11 +256,12 @@ export function resolveCoordinatorSession(input: {
 
 /**
  * Format a human-friendly, low-intrusion prompt for the coordinator composer.
- * Appends at most one concise status/capability line so the user can review and send effortlessly.
+ * Appends at most one concise status/scope/capability line so the user can review
+ * and send effortlessly while giving the coordinator an explicit host target to verify.
  */
 export function formatCoordinatorAssistPrompt(
   request: PierCoordinatorAssistRequest,
-  options: { locale?: 'zh' | 'en' } = {},
+  options: { locale?: 'zh' | 'en'; targetLabel?: string } = {},
 ): string {
   const intent = request.intent.trim();
   if (!intent) return '';
@@ -128,24 +269,32 @@ export function formatCoordinatorAssistPrompt(
   const summary = collapseSingleLine(request.stateSummary, MAX_STATE_SUMMARY_CHARS);
   const rawHint = collapseSingleLine(request.skillHint, MAX_SKILL_HINT_CHARS);
   const hint = rawHint && !intent.toLowerCase().includes(rawHint.toLowerCase()) ? rawHint : '';
+  const targetLabel = collapseSingleLine(options.targetLabel, MAX_TARGET_LABEL_CHARS);
 
-  if (!summary && !hint) return intent;
+  if (!summary && !hint && !targetLabel) return intent;
 
   const isEn =
     options.locale !== undefined
       ? options.locale === 'en'
       : !CJK_PATTERN.test(`${intent} ${summary}`);
 
-  let contextLine = '';
+  let statusLine = '';
   if (isEn) {
-    if (summary && hint) contextLine = `Current status: ${summary} (Reference: ${hint})`;
-    else if (summary) contextLine = `Current status: ${summary}`;
-    else contextLine = `Reference: ${hint}`;
+    if (summary && hint) statusLine = `Current status: ${summary} (Reference: ${hint})`;
+    else if (summary) statusLine = `Current status: ${summary}`;
+    else if (hint) statusLine = `Reference: ${hint}`;
   } else {
-    if (summary && hint) contextLine = `当前状态：${summary}（参考能力：${hint}）`;
-    else if (summary) contextLine = `当前状态：${summary}`;
-    else contextLine = `参考能力：${hint}`;
+    if (summary && hint) statusLine = `当前状态：${summary}（参考能力：${hint}）`;
+    else if (summary) statusLine = `当前状态：${summary}`;
+    else if (hint) statusLine = `参考能力：${hint}`;
   }
+
+  const targetPart = targetLabel
+    ? isEn
+      ? `Target workspace: ${targetLabel}`
+      : `目标设备/工作区：${targetLabel}`
+    : '';
+  const contextLine = [targetPart, statusLine].filter(Boolean).join(' · ');
 
   return `${intent}\n\n${contextLine}`;
 }
@@ -162,7 +311,9 @@ export interface DefaultCoordinatorAssistDeps {
   sessions: readonly Session[];
   selectedSessionId?: string;
   resolverCandidates: readonly string[];
+  candidateFilters?: readonly PierCoordinatorCandidateFilter[];
   locale?: 'zh' | 'en';
+  targetLabel?: string;
   selectSession?: (sessionId: string) => void;
   appendComposerContext?: (payload: PierComposerContextPayload) => void | Promise<void>;
   openNewSession?: PierWebPluginHost['openNewSession'];
@@ -177,18 +328,36 @@ export async function executeDefaultCoordinatorAssist(
   request: PierCoordinatorAssistRequest,
   deps: DefaultCoordinatorAssistDeps,
 ): Promise<PierCoordinatorAssistResult> {
-  const promptText = formatCoordinatorAssistPrompt(request, { locale: deps.locale });
+  const trimmedIntent = request.intent.trim();
+  if (!trimmedIntent) return { outcome: 'cancelled' };
+
+  if (detectSensitiveSecret(trimmedIntent).matched) {
+    return { outcome: 'cancelled', reason: 'secret-blocked' };
+  }
+
+  // Host locks delivery before consulting resolver/candidate state.
+  const requestedDelivery: 'draft' | 'send-if-ready' =
+    request.delivery === 'send-if-ready' ? 'send-if-ready' : 'draft';
+
+  const promptText = formatCoordinatorAssistPrompt(
+    { ...request, intent: trimmedIntent },
+    { locale: deps.locale, targetLabel: deps.targetLabel },
+  );
   if (!promptText) return { outcome: 'cancelled' };
 
   const resolved = resolveCoordinatorSession({
     sessions: deps.sessions,
     selectedSessionId: deps.selectedSessionId,
     targetSessionId: request.targetSessionId,
+    targetScope: request.targetScope,
     resolverCandidates: deps.resolverCandidates,
+    candidateFilters: deps.candidateFilters,
   });
 
   if (resolved.kind === 'cold-start') {
-    if (!deps.openNewSession) return { outcome: 'cancelled' };
+    if (!deps.openNewSession) {
+      return { outcome: 'cancelled', reason: 'unavailable' };
+    }
     deps.openNewSession({
       enableMcp: true,
       ...(request.title?.trim() ? { titleHint: request.title.trim() } : {}),
@@ -197,24 +366,31 @@ export async function executeDefaultCoordinatorAssist(
     return { outcome: 'opened-new-session', delivery: 'draft' };
   }
 
-  const { session } = resolved;
+  const { session, tier } = resolved;
   const sessionTitle = sessionDisplayTitle(session);
-  deps.selectSession?.(session.id);
+  const effectiveDelivery =
+    requestedDelivery === 'send-if-ready' && canDirectSendForTier(tier) ? 'send-if-ready' : 'draft';
 
   if (
-    request.delivery === 'send-if-ready' &&
+    effectiveDelivery === 'send-if-ready' &&
     deps.sendMessage &&
     isSessionIdleForDirectSend(session)
   ) {
+    deps.selectSession?.(session.id);
     try {
       await deps.sendMessage(session.id, promptText);
       return { outcome: 'routed', delivery: 'sent', sessionId: session.id, sessionTitle };
     } catch {
-      // Never lose user intent: fall back to draft injection below.
+      // Fall through to draft injection only when appendComposerContext is available.
     }
   }
 
-  await deps.appendComposerContext?.({
+  if (!deps.appendComposerContext) {
+    return { outcome: 'cancelled', reason: 'unavailable' };
+  }
+
+  deps.selectSession?.(session.id);
+  await deps.appendComposerContext({
     sessionId: session.id,
     text: promptText,
     focus: true,

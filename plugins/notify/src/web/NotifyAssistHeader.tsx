@@ -27,6 +27,7 @@ export function NotifyAssistHeader({
   feishuApp,
   feishuBinding,
 }: NotifyAssistHeaderProps) {
+  const isAdmin = host.getState?.().principalRole !== 'user';
   const checkedCategoryCount = Object.values(prefs.categories).filter(Boolean).length;
   const activeWebPush = status.webPush.activeSubscriptions;
 
@@ -81,15 +82,19 @@ export function NotifyAssistHeader({
         ? 'Enable master notifications and all important alert categories (approval, question, escalation, turn_terminal) via pier notify config set.'
         : '帮我通过 pier notify config set 开启通知总开关并勾选全部重要提醒类别（审批、提问、升级拍板、最终回复）',
     },
-    {
-      id: 'setup-feishu-bot',
-      label: isEn ? 'Set up Feishu bot alerts' : '帮我配置飞书机器人通知',
-      icon: 'compass',
-      delivery: 'draft',
-      intent: isEn
-        ? 'Guide me step by step to set up Feishu bot notifications and account pairing. Reminder: I will enter App Secret directly in the local encrypted form on the Notify settings page, never in chat.'
-        : '帮我一步步配置飞书机器人通知与账号配对（注意：App Secret 密钥我会直接在通知页的本地加密表单填写，不发在聊天框里）',
-    },
+    ...(isAdmin
+      ? [
+          {
+            id: 'setup-feishu-bot',
+            label: isEn ? 'Set up Feishu bot alerts' : '帮我配置飞书机器人通知',
+            icon: 'compass' as const,
+            delivery: 'draft' as const,
+            intent: isEn
+              ? 'Guide me step by step to set up Feishu bot notifications and account pairing. Reminder: I will enter App Secret directly in the local form on the Notify settings page (saved in a 0600 local file only, never in chat), and I will generate the one-time pairing code myself in the local Notify settings page.'
+              : '帮我一步步配置飞书机器人通知与账号配对（注意：App Secret 密钥仅保存在本机 0600 权限文件、不进入聊天上下文，我会在本地通知页手动填写并亲自生成一次性配对码）',
+          },
+        ]
+      : []),
     {
       id: 'inspect-notify-config',
       label: isEn ? 'Inspect my notify setup' : '帮我检查当前通知配置',
@@ -106,6 +111,7 @@ export function NotifyAssistHeader({
       testId="notify-assist-bar"
       capability="notify"
       pluginId="notify"
+      targetScope="hub-local"
       skillHint="notify"
       locale={isEn ? 'en' : 'zh'}
       title={
@@ -116,12 +122,10 @@ export function NotifyAssistHeader({
       statusSummary={statusSummary}
       presets={presets}
       placeholder={
-        isEn
-          ? 'e.g. Only ping me for approvals and escalations, or check why push alerts paused…'
-          : '例如：只在需要我审批或升级拍板时提醒，或者帮我排查推送状态…'
+        isEn ? 'e.g. Only ping me for approvals and escalations' : '例：只在审批或升级拍板时提醒我'
       }
       submitLabel={isEn ? 'Ask Coordinator' : '交给主控'}
-      inputDelivery="send-if-ready"
+      inputDelivery="draft"
       host={host}
     />
   );

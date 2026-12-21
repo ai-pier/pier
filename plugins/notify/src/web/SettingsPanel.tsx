@@ -257,6 +257,7 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
 
       <FeishuConfigCard
         isEn={isEn}
+        isAdmin={host.getState?.().principalRole !== 'user'}
         busy={busy}
         prefs={prefs}
         feishuApp={feishuApp}

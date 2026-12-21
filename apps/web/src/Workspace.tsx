@@ -2,7 +2,7 @@ import { PluginProvider } from './plugin-host.ts';
 import { Activity, lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
-import { UserBubbleMarkdown } from '@ai-pier/react';
+import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react';
 import { duringMaintenance, type Session, type ToolBodyRef } from '@ai-pier/core';
 import { createPierLifecycle, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
@@ -57,6 +57,13 @@ export function Workspace({
 }) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
+  const access = useWorkspaceAccess(api);
+  const principalRole: 'admin' | 'user' | undefined = access.ready
+    ? access.isAdmin
+      ? 'admin'
+      : 'user'
+    : undefined;
+  const isAdmin = principalRole !== 'user';
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
   const workspacePermission = useWorkspacePermissionDefault(api);
@@ -118,6 +125,7 @@ export function Workspace({
   const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
   const [sidebarScrollEl, setSidebarScrollEl] = useState<HTMLDivElement | null>(null);
   const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
+  const [homeResetKey, setHomeResetKey] = useState(0);
 
   const {
     view,
@@ -194,25 +202,36 @@ export function Workspace({
     initialText?: string;
     enableMcp?: boolean;
     sourceSessionId?: string;
+    deviceId?: string;
+    loadFromHomeDraft?: boolean;
   }) => {
     const sourceContext = sessionCreationContext(opts?.sourceSessionId);
-    const preserveForm = !opts?.sourceSessionId && !selected;
+    const forceDevice = opts?.deviceId !== undefined;
+    const preserveForm =
+      !forceDevice && !opts?.loadFromHomeDraft && !opts?.sourceSessionId && !selected;
+    if (opts?.loadFromHomeDraft) {
+      setHomeResetKey((n) => n + 1);
+    }
     openNewSessionHome({
       ...(sourceContext ?? {}),
+      ...(forceDevice ? { deviceId: opts.deviceId } : {}),
       pluginData: opts?.pluginData,
-      text: opts?.initialText ?? opts?.titleHint,
+      text: opts?.loadFromHomeDraft ? undefined : (opts?.initialText ?? opts?.titleHint),
       enableMcp: opts?.enableMcp,
       ...(opts?.sourceSessionId && { sourceSessionId: opts.sourceSessionId }),
       preserveForm,
     });
   };
 
+  const catalogLoaded = catalogData !== undefined || !catalog.isPending;
   const coordinatorAssist = useCoordinatorAssist({
     api,
     cache,
     lifecycle,
     sessions,
+    catalogLoaded,
     selectedSessionId: selected,
+    demo: Boolean(demo),
     locale,
     isEn,
     closeOverlays: () => {
@@ -320,6 +339,7 @@ export function Workspace({
           manualRefreshEpoch,
           dismissals,
           disconnected,
+          principalRole,
         }}
         actions={{
           selectSession: openInConsole,
@@ -368,7 +388,7 @@ export function Workspace({
                 <div className="page-content">
                   <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
                   <Suspense fallback={null}>
-                    <PluginManager api={api} initialTab={managerTab} />
+                    <PluginManager api={api} initialTab={managerTab} isAdmin={isAdmin} />
                   </Suspense>
                 </div>
               </main>
@@ -386,6 +406,7 @@ export function Workspace({
                 }
                 onOpenPlugins={() => navigateView('plugins')}
                 workspacePermission={workspacePermission}
+                isAdmin={isAdmin}
               />
             )}
 
@@ -473,6 +494,7 @@ export function Workspace({
                     />
                   ) : (
                     <NewSession
+                      key={homeResetKey}
                       mode="home"
                       seedNonce={creationSeedKey}
                       client={api}
@@ -533,6 +555,7 @@ export function Workspace({
 
           <WorkspaceDialogs
             api={api}
+            isAdmin={isAdmin}
             shareTarget={shareTarget}
             onCloseShare={() => setShareTarget(null)}
             showProtocol={showProtocol}

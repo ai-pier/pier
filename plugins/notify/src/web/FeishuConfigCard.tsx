@@ -17,6 +17,7 @@ interface WorkspaceDeviceSummary {
 
 export interface FeishuConfigCardProps {
   isEn: boolean;
+  isAdmin?: boolean;
   busy: boolean;
   prefs: NotifyPreferences;
   feishuApp: FeishuAppConfigPublic | null;
@@ -54,6 +55,7 @@ export interface FeishuConfigCardProps {
 
 export function FeishuConfigCard({
   isEn,
+  isAdmin = true,
   busy,
   prefs,
   feishuApp,
@@ -138,8 +140,8 @@ export function FeishuConfigCard({
 
       <p className="notify-security-note" data-testid="notify-feishu-security-note">
         {isEn
-          ? 'Security note: Enter sensitive credentials like Feishu App Secret directly in the local encrypted form below (0600 on disk) — never paste secrets into coordinator chat.'
-          : '安全提示：飞书 App Secret 等敏感密钥仅在本页下方本地加密表单（0600 落盘）安全录入，切勿粘贴进聊天框。'}
+          ? 'Security note: Feishu App Secret is saved only in a local 0600-permission file on this host and never enters chat context. Always enter secrets and generate pairing codes directly on this local page.'
+          : '安全提示：飞书 App Secret 仅保存于本机 0600 权限文件，不进入聊天上下文；请直接在本页填写凭据并亲自生成配对码，切勿贴入聊天框。'}
       </p>
 
       {feishuApp?.configured && !feishuApp.connected && feishuApp.lastError && (
@@ -222,75 +224,77 @@ export function FeishuConfigCard({
         </div>
       )}
 
-      <details
-        className="notify-manual-fold"
-        data-testid="notify-feishu-manual-fold"
-        open={appFormOpen}
-        onToggle={(e) => setAppFormOpen(e.currentTarget.open)}
-      >
-        <summary className="notify-manual-fold-summary">
-          <span>
-            {isEn
-              ? 'Manual Feishu App Credentials (Local 0600 Storage)'
-              : '手动填写飞书应用凭据（App ID / Secret 本地加密存储）'}
-          </span>
-          <span className="notify-toggle-sub">
-            {feishuApp?.configured
-              ? isEn
-                ? 'Configured'
-                : '已配置'
-              : isEn
-                ? 'Optional'
-                : '按需展开'}
-          </span>
-        </summary>
-        <form onSubmit={(e) => void handleSaveFeishuApp(e)} className="notify-manual-fold-body">
-          <div className="notify-field-row">
-            <label className="notify-field">
-              <span>App ID</span>
-              <input
-                className="notify-input"
-                value={appId}
-                onChange={(e) => setAppId(e.target.value)}
-                placeholder="cli_xxxxxxxx"
-              />
-            </label>
-            <label className="notify-field">
-              <span>
-                App Secret{' '}
-                {feishuApp?.hasSecret ? (isEn ? '(saved)' : '（已配置，留空保持不变）') : ''}
-              </span>
-              <input
-                type="password"
-                className="notify-input"
-                value={appSecret}
-                onChange={(e) => setAppSecret(e.target.value)}
-                placeholder={feishuApp?.hasSecret ? '••••••••' : 'App Secret'}
-              />
-            </label>
-            <label className="notify-field">
-              <span>{isEn ? 'Domain' : '服务区域'}</span>
-              <PierSelect
-                className="notify-select"
-                ariaLabel={isEn ? 'Domain' : '服务区域'}
-                title={isEn ? 'Domain' : '选择服务区域'}
-                locale={isEn ? 'en' : 'zh'}
-                value={domain}
-                options={[
-                  { value: 'feishu', label: 'Feishu (中国大陆)' },
-                  { value: 'lark', label: 'Lark (国际版)' },
-                ]}
-                onChange={(next) => setDomain(next as FeishuDomain)}
-              />
-            </label>
-          </div>
-          <div className="notify-actions">
-            <button type="submit" className="notify-btn" disabled={busy}>
-              {isEn ? 'Save App Config (Admin)' : '保存应用配置（管理员）'}
-            </button>
-          </div>
-        </form>
-      </details>
+      {isAdmin && (
+        <details
+          className="notify-manual-fold"
+          data-testid="notify-feishu-manual-fold"
+          open={appFormOpen}
+          onToggle={(e) => setAppFormOpen(e.currentTarget.open)}
+        >
+          <summary className="notify-manual-fold-summary">
+            <span>
+              {isEn
+                ? 'Manual Feishu App Credentials (Local 0600 File Only)'
+                : '手动填写飞书应用凭据（仅保存于本机 0600 权限文件）'}
+            </span>
+            <span className="notify-toggle-sub">
+              {feishuApp?.configured
+                ? isEn
+                  ? 'Configured'
+                  : '已配置'
+                : isEn
+                  ? 'Optional'
+                  : '按需展开'}
+            </span>
+          </summary>
+          <form onSubmit={(e) => void handleSaveFeishuApp(e)} className="notify-manual-fold-body">
+            <div className="notify-field-row">
+              <label className="notify-field">
+                <span>App ID</span>
+                <input
+                  className="notify-input"
+                  value={appId}
+                  onChange={(e) => setAppId(e.target.value)}
+                  placeholder="cli_xxxxxxxx"
+                />
+              </label>
+              <label className="notify-field">
+                <span>
+                  App Secret{' '}
+                  {feishuApp?.hasSecret ? (isEn ? '(saved)' : '（已配置，留空保持不变）') : ''}
+                </span>
+                <input
+                  type="password"
+                  className="notify-input"
+                  value={appSecret}
+                  onChange={(e) => setAppSecret(e.target.value)}
+                  placeholder={feishuApp?.hasSecret ? '••••••••' : 'App Secret'}
+                />
+              </label>
+              <label className="notify-field">
+                <span>{isEn ? 'Domain' : '服务区域'}</span>
+                <PierSelect
+                  className="notify-select"
+                  ariaLabel={isEn ? 'Domain' : '服务区域'}
+                  title={isEn ? 'Domain' : '选择服务区域'}
+                  locale={isEn ? 'en' : 'zh'}
+                  value={domain}
+                  options={[
+                    { value: 'feishu', label: 'Feishu (中国大陆)' },
+                    { value: 'lark', label: 'Lark (国际版)' },
+                  ]}
+                  onChange={(next) => setDomain(next as FeishuDomain)}
+                />
+              </label>
+            </div>
+            <div className="notify-actions">
+              <button type="submit" className="notify-btn" disabled={busy}>
+                {isEn ? 'Save App Config (Admin)' : '保存应用配置（管理员）'}
+              </button>
+            </div>
+          </form>
+        </details>
+      )}
 
       {feishuBinding?.bound && (
         <form

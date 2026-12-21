@@ -93,7 +93,7 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
   const [backupBranch, setBackupBranch] = useState('main');
   const [backupAuto, setBackupAuto] = useState(false);
 
-  const resetEditor = () => {
+  const resetEditor = (closePanel = true) => {
     setEditingRevision(undefined);
     setEditingExtraSkillFiles([]);
     setNewKey('');
@@ -103,7 +103,7 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
     setNewScopeTags('');
     setNewScopeRuntimes('');
     setMcpForm(emptyMcpFormState());
-    setEditorOpen(false);
+    if (closePanel) setEditorOpen(false);
   };
 
   const loadAssetForEdit = (asset: SyncAsset) => {
@@ -368,10 +368,24 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: nextEnabled }),
       });
+      const clearedPlan = activePlan !== null;
+      if (clearedPlan) {
+        setActivePlan(null);
+      }
       setNotice(
         nextEnabled
-          ? t(`已恢复设备「${dev.name}」的同步。`, `Resumed sync for device "${dev.name}".`)
-          : t(`已暂停设备「${dev.name}」的同步。`, `Paused sync for device "${dev.name}".`),
+          ? clearedPlan
+            ? t(
+                `已恢复设备「${dev.name}」的同步；旧同步预览计划已失效，请重新生成计划。`,
+                `Resumed sync for device "${dev.name}"; cleared the previous preview plan — please generate a fresh plan.`,
+              )
+            : t(`已恢复设备「${dev.name}」的同步。`, `Resumed sync for device "${dev.name}".`)
+          : clearedPlan
+            ? t(
+                `已暂停设备「${dev.name}」的同步；旧同步预览计划已失效，请重新生成计划。`,
+                `Paused sync for device "${dev.name}"; cleared the previous preview plan — please generate a fresh plan.`,
+              )
+            : t(`已暂停设备「${dev.name}」的同步。`, `Paused sync for device "${dev.name}".`),
       );
       await loadAll();
     } catch (err) {
@@ -458,7 +472,7 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
         editorOpen={editorOpen}
         onToggleEditor={() => {
           if (editorOpen) {
-            resetEditor();
+            setEditorOpen(false);
           } else {
             setTab('assets');
             setEditorOpen(true);
@@ -561,7 +575,8 @@ export function SyncPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boole
               mcpForm={mcpForm}
               setMcpForm={setMcpForm}
               onSubmit={(e) => void handleSaveAsset(e)}
-              onCancel={resetEditor}
+              onCollapse={() => setEditorOpen(false)}
+              onReset={() => resetEditor(false)}
             />
           )}
 

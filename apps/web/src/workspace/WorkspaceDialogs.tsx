@@ -23,6 +23,7 @@ const ShareDialog = lazy(() =>
 /** Workspace-level modal surfaces; open state stays owned by `Workspace`. */
 export function WorkspaceDialogs({
   api,
+  isAdmin = true,
   shareTarget,
   onCloseShare,
   showProtocol,
@@ -34,6 +35,7 @@ export function WorkspaceDialogs({
   onAssist,
 }: {
   api: PierClient;
+  isAdmin?: boolean;
   shareTarget: Session | null;
   onCloseShare(): void;
   showProtocol: boolean;
@@ -65,7 +67,12 @@ export function WorkspaceDialogs({
         )}
 
         {showProviders && (
-          <ProvidersDialog client={api} close={onCloseProviders} onAssist={resolvedAssist} />
+          <ProvidersDialog
+            client={api}
+            close={onCloseProviders}
+            isAdmin={isAdmin}
+            onAssist={resolvedAssist}
+          />
         )}
       </Suspense>
 

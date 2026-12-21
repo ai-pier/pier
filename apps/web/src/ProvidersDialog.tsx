@@ -142,10 +142,12 @@ function formatPublicHeadersText(headers?: Readonly<Record<string, string>>) {
 export function ProvidersDialog({
   client,
   close,
+  isAdmin = true,
   onAssist,
 }: {
   client: PierClient;
   close(): void;
+  isAdmin?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { isEn, pick } = useLocale();
@@ -631,10 +633,11 @@ export function ProvidersDialog({
           </button>
         </header>
 
-        {handleAssist && (
+        {handleAssist && isAdmin && (
           <ProvidersAssistHeader
             customCount={customProxies.length}
             defaultCount={defaultProxies.length}
+            disabled={busy}
             onAssist={handleAssist}
           />
         )}

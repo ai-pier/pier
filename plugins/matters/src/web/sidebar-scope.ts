@@ -1,5 +1,5 @@
 import type { Session } from '@ai-pier/core';
-import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import type { PierCoordinatorResolverContext, PierWebPluginHost } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
   type BootstrapMatterResult,
@@ -15,6 +15,7 @@ import {
   getMatterAncestors,
   collectActiveSubtreeIds,
   computeSubtreeStats,
+  isLiveDelegation,
 } from './sidebar-model.ts';
 const SCOPE_STORAGE_KEY = 'pier.matters.sidebar.scope.v1';
 const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
@@ -389,6 +390,22 @@ export function createSidebarScope(
       lastSyncedSessionId = nextSelected;
       if (workspace) {
         recordSessionForScope(nextSelected);
+        const m = model(workspace);
+        const initialBinding = m.bindingBySession.get(nextSelected);
+        if (initialBinding) {
+          const rootId = findRootMatterId(m, initialBinding.matterId);
+          const insideDrillSubtree =
+            !!drillMatterId &&
+            collectActiveSubtreeIds(m, drillMatterId).has(initialBinding.matterId);
+          if (
+            rootId &&
+            focusedScope !== COORDINATORS_SCOPE &&
+            (focusedScope !== rootId || (drillMatterId && !insideDrillSubtree))
+          ) {
+            setScope(rootId, '');
+            return;
+          }
+        }
         if (syncCoordReadCursors()) host.invalidate();
       }
       return;
@@ -434,13 +451,33 @@ export function createSidebarScope(
     }
   });
 
-  function resolveActiveCoordinator(): string | undefined {
+  function isCoordinatorCandidateAllowed(session: Session): boolean {
+    const workspace = getWorkspace();
+    if (!workspace) return true;
+    const rawBinding = (workspace.bindings ?? []).find((b) => b.sessionId === session.id);
+    if (rawBinding) {
+      if (rawBinding.workState === 'archived') return false;
+      const boundMatter = (workspace.matters ?? []).find((item) => item.id === rawBinding.matterId);
+      if (boundMatter && boundMatter.status !== 'active') return false;
+    }
+    const m = model(workspace);
+    if (isLiveDelegation(m.delegationByChild.get(session.id))) return false;
+    return true;
+  }
+
+  function resolveActiveCoordinator(context?: PierCoordinatorResolverContext): string | undefined {
     const workspace = getWorkspace();
     if (!workspace) return undefined;
     const state = host.getState();
+    const requireHubLocal = context?.targetScope === 'hub-local';
     const onlineById = new Map<string, Session>();
     for (const s of state.sessions) {
-      if (!s.archived && s.visibility !== 'hidden' && s.device?.online !== false) {
+      if (
+        !s.archived &&
+        s.visibility !== 'hidden' &&
+        s.device?.online !== false &&
+        (!requireHubLocal || !s.device)
+      ) {
         onlineById.set(s.id, s);
       }
     }
@@ -453,7 +490,9 @@ export function createSidebarScope(
         for (const binding of m.bindingsByMatter.get(mid) ?? []) {
           if (binding.role !== 'coordinator' || binding.workState === 'archived') continue;
           const session = onlineById.get(binding.sessionId);
-          if (session) candidates.push({ binding, session });
+          if (session && !isLiveDelegation(m.delegationByChild.get(session.id))) {
+            candidates.push({ binding, session });
+          }
         }
       }
       if (candidates.length === 0) return undefined;
@@ -475,6 +514,33 @@ export function createSidebarScope(
       return candidates[0]?.session.id;
     };
 
+    const pickForMatter = (matterId: string): string | undefined => {
+      if (!m.matterById.has(matterId)) return undefined;
+      const inSubtree = pickBestCoordinator(collectActiveSubtreeIds(m, matterId));
+      if (inSubtree) return inSubtree;
+      const ancestors = getMatterAncestors(m, matterId).reverse();
+      for (const anc of ancestors) {
+        if (anc.id === matterId) continue;
+        const inAnc = pickBestCoordinator([anc.id]);
+        if (inAnc) return inAnc;
+      }
+      return undefined;
+    };
+
+    // Always prefer the active matter of the currently selected session over any
+    // stale localStorage focusedScope/drillMatterId (e.g. URL deep-linked session).
+    if (state.selectedSessionId) {
+      const selectedBinding = m.bindingBySession.get(state.selectedSessionId);
+      if (
+        selectedBinding &&
+        selectedBinding.workState !== 'archived' &&
+        m.matterById.has(selectedBinding.matterId)
+      ) {
+        const fromSelectedMatter = pickForMatter(selectedBinding.matterId);
+        if (fromSelectedMatter) return fromSelectedMatter;
+      }
+    }
+
     const effective = resolveEffectiveScope(
       m,
       state.sessions,
@@ -488,18 +554,7 @@ export function createSidebarScope(
 
     const targetMatterId =
       drillMatterId && m.matterById.has(drillMatterId) ? drillMatterId : effective;
-    if (!m.matterById.has(targetMatterId)) return undefined;
-
-    const inSubtree = pickBestCoordinator(collectActiveSubtreeIds(m, targetMatterId));
-    if (inSubtree) return inSubtree;
-
-    const ancestors = getMatterAncestors(m, targetMatterId).reverse();
-    for (const anc of ancestors) {
-      if (anc.id === targetMatterId) continue;
-      const inAnc = pickBestCoordinator([anc.id]);
-      if (inAnc) return inAnc;
-    }
-    return undefined;
+    return pickForMatter(targetMatterId);
   }
 
   return {
@@ -510,6 +565,7 @@ export function createSidebarScope(
     recordSessionForScope,
     resolveEffectiveScope,
     resolveActiveCoordinator,
+    isCoordinatorCandidateAllowed,
     markRefreshed,
     dispose() {
       disposed = true;

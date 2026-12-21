@@ -1,8 +1,11 @@
+import type { Session } from '@ai-pier/core';
 import type {
   BubblePresentation,
   MentionRank,
   PierCoordinatorAssistRequest,
+  PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
+  PierCoordinatorResolverContext,
   PierRegisteredCommand,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
@@ -16,7 +19,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { createPluginScope, type PluginScope } from './web-plugin-scope.ts';
 
-type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
+type Callback<K extends keyof PierWebPluginHost> = Parameters<NonNullable<PierWebPluginHost[K]>>[0];
 export interface RegisteredWebSlot {
   id: string;
   name: PierWebSlot;
@@ -47,11 +50,11 @@ type Bridge = Pick<
   | 'openNewSession'
   | 'refreshCatalog'
   | 'appendComposerContext'
-  | 'configureWithCoordinator'
   | 'openSidePaneTab'
   | 'openWorkspaceView'
   | 'invalidate'
->;
+> &
+  Required<Pick<PierWebPluginHost, 'configureWithCoordinator'>>;
 
 export function createPluginRegistry(
   bridge: Bridge,
@@ -74,6 +77,7 @@ export function createPluginRegistry(
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
   const sessionMenuProviders = new Set<Callback<'registerSidebarSessionMenuProvider'>>();
   const coordinatorResolvers = new Set<PierCoordinatorResolver>();
+  const coordinatorCandidateFilters = new Set<PierCoordinatorCandidateFilter>();
   let sequence = 0;
 
   function registerPluginCommand(pluginId: string, command: PierWebCommand) {
@@ -171,14 +175,22 @@ export function createPluginRegistry(
       },
       registerCoordinatorResolver: (fn) => {
         if (typeof fn !== 'function') throw new Error('Invalid coordinator resolver');
-        return add(coordinatorResolvers, (request) =>
+        return add(coordinatorResolvers, (context) =>
           scope.guard('coordinatorResolver', () => {
-            const value = fn(request);
+            const value = fn(context);
             if (value === undefined) return undefined;
             if (typeof value !== 'string') throw new Error('Invalid coordinator session id');
             const trimmed = value.trim();
             return trimmed || undefined;
           }),
+        );
+      },
+      registerCoordinatorCandidateFilter: (fn) => {
+        if (typeof fn !== 'function') throw new Error('Invalid coordinator candidate filter');
+        return add(
+          coordinatorCandidateFilters,
+          (session) =>
+            scope.guard('coordinatorCandidateFilter', () => fn(session) === true) === true,
         );
       },
       selectSession(sessionId) {
@@ -324,6 +336,7 @@ export function createPluginRegistry(
       scopes.forEach((scope) => scope.stop());
       watchers.clear();
       coordinatorResolvers.clear();
+      coordinatorCandidateFilters.clear();
     },
     pluginIds: () => [...scopes.keys()],
     slots,
@@ -413,13 +426,28 @@ export function createPluginRegistry(
           if (coordinatorResolvers.delete(resolver)) invalidate();
         };
       },
+      registerCoordinatorCandidateFilter(filter: PierCoordinatorCandidateFilter) {
+        if (typeof filter !== 'function') throw new Error('Invalid coordinator candidate filter');
+        coordinatorCandidateFilters.add(filter);
+        invalidate();
+        return () => {
+          if (coordinatorCandidateFilters.delete(filter)) invalidate();
+        };
+      },
       resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): string[] {
+        // Explicit targetSessionId bypasses global plugin resolvers.
+        if (request.targetSessionId?.trim()) return [];
+        const resolverContext: PierCoordinatorResolverContext = Object.freeze({
+          ...(request.capability ? { capability: request.capability } : {}),
+          ...(request.pluginId ? { pluginId: request.pluginId } : {}),
+          ...(request.targetScope ? { targetScope: request.targetScope } : {}),
+        });
         const seen = new Set<string>();
         const candidates: string[] = [];
         for (const fn of coordinatorResolvers) {
           let resolved: string | undefined;
           try {
-            resolved = fn(request);
+            resolved = fn(resolverContext);
           } catch {
             continue;
           }
@@ -430,6 +458,16 @@ export function createPluginRegistry(
           }
         }
         return candidates;
+      },
+      filterCoordinatorCandidate(session: Session): boolean {
+        for (const fn of coordinatorCandidateFilters) {
+          try {
+            if (!fn(session)) return false;
+          } catch {
+            return false;
+          }
+        }
+        return true;
       },
     },
   };

@@ -260,6 +260,7 @@ export interface SyncPlan {
   summary: SyncPlanSummary;
   expectedHubRevisions: Record<string, number>;
   expectedHubDeviceTags?: Record<string, string[]>;
+  expectedHubDeviceEnabled?: Record<string, boolean>;
   expectedDeviceFileHashes: Record<string, Record<string, string>>;
   expectedDeviceConfigHashes?: Record<string, string>;
 }

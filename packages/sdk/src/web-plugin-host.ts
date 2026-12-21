@@ -1,3 +1,4 @@
+import type { Session } from '@ai-pier/core';
 import type {
   PierComposerContextPayload,
   PierCoordinatorAssistRequest,
@@ -9,7 +10,7 @@ import type {
   PierWebState,
 } from '@ai-pier/core/plugin';
 import type { PierClient, SharedEventStream } from './index.ts';
-import { executeDefaultCoordinatorAssist } from './coordinator-assist.ts';
+import { detectSensitiveSecret, executeDefaultCoordinatorAssist } from './coordinator-assist.ts';
 import {
   createPluginRegistry,
   type PierWebPluginFailure,
@@ -41,6 +42,7 @@ export type PierWebPluginActions = Partial<
     request: PierCoordinatorAssistRequest,
     context: {
       resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): readonly string[];
+      filterCoordinatorCandidate(session: Session): boolean;
     },
   ): PierCoordinatorAssistResult | Promise<PierCoordinatorAssistResult>;
 };
@@ -208,21 +210,31 @@ export function createPierWebPluginHost(
       ...request,
       capability: typeof request.capability === 'string' ? request.capability.trim() : '',
       intent: request.intent.trim(),
+      delivery: request.delivery === 'send-if-ready' ? 'send-if-ready' : 'draft',
     };
     if (!normalized.intent) return { outcome: 'cancelled' };
+    // Hard-block secrets BEFORE invoking any resolver, host handler, draft writer, or sender.
+    if (detectSensitiveSecret(normalized.intent).matched) {
+      return { outcome: 'cancelled', reason: 'secret-blocked' };
+    }
     if (actions.configureWithCoordinator) {
       return await actions.configureWithCoordinator(normalized, {
         resolveCoordinatorCandidates: registry.methods.resolveCoordinatorCandidates,
+        filterCoordinatorCandidate: registry.methods.filterCoordinatorCandidate,
       });
     }
     const current = getState();
+    const select = actions.selectSession ?? sidebar?.current.selectSession;
+    const openNew = actions.openNewSession ?? sidebar?.current.openNewSession;
     return executeDefaultCoordinatorAssist(normalized, {
       sessions: current.sessions,
       selectedSessionId: current.selectedSessionId,
       resolverCandidates: registry.methods.resolveCoordinatorCandidates(normalized),
+      candidateFilters: [registry.methods.filterCoordinatorCandidate],
       locale: sidePaneContext?.locale,
-      selectSession: (id) => (actions.selectSession ?? sidebar?.current.selectSession)?.(id),
-      openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
+      targetLabel: current.workspaceName || current.workspaceId,
+      selectSession: select ? (id) => select(id) : undefined,
+      openNewSession: openNew ? (opts) => openNew(opts) : undefined,
       appendComposerContext: actions.appendComposerContext
         ? (payload) => appendComposerContext(payload, payload.sessionId)
         : undefined,

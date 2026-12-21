@@ -53,6 +53,7 @@ export function SettingsPage({
   onBack,
   onOpenPlugins,
   workspacePermission,
+  isAdmin = true,
   onAssist,
 }: {
   sendMode: ReturnType<typeof useSendMode>;
@@ -62,6 +63,7 @@ export function SettingsPage({
   onBack(): void;
   onOpenPlugins?: () => void;
   workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
+  isAdmin?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
@@ -264,12 +266,12 @@ export function SettingsPage({
     },
     {
       id: 'check-providers',
-      label: pick('帮我检查模型通道和额度', 'Check providers & quota'),
+      label: pick('检查模型通道连通性与可用模型', 'Check provider health & models'),
       icon: 'compass',
       delivery: 'send-if-ready',
       intent: isEn
-        ? 'Check my configured model providers, default gateways, and current quota or connectivity health, and highlight any issues.'
-        : '帮我检查当前已配置的模型通道、默认网关与可用额度状态，看看是否有异常或可优化项',
+        ? 'Use pier provider list, probe, and models to check my configured model gateways, default providers per wire API, and available models, and highlight any connectivity issues.'
+        : '帮我用 pier provider list / probe / models 检查当前已配置的模型通道连通性、默认网关与可用模型，指出任何异常或可优化项',
     },
     {
       id: 'adjust-permissions',
@@ -328,12 +330,13 @@ export function SettingsPage({
           {current ? (
             <>
               <h1>{current.name}</h1>
-              {handleAssist && !query && (
+              {handleAssist && isAdmin && !query && (
                 <div className="settings-assist-wrap">
                   <PierAssistBar
                     variant="compact"
                     testId="settings-assist-bar"
                     capability="workspace.settings"
+                    targetScope="hub-local"
                     skillHint="ai-pier"
                     locale={locale}
                     theme={theme === 'dark' ? 'dark' : undefined}
@@ -344,8 +347,8 @@ export function SettingsPage({
                     statusSummary={assistStatusSummary}
                     presets={assistPresets}
                     placeholder={pick(
-                      '例如：把工作区默认权限设为请求批准，或帮我挑几个实用插件…',
-                      'e.g. Set default permission to Ask, or recommend helpful plugins…',
+                      '例：将默认权限设为请求批准',
+                      'e.g. Set default permission to Ask',
                     )}
                     submitLabel={pick('交给主控', 'Ask Coordinator')}
                     inputDelivery="send-if-ready"

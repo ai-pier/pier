@@ -20,6 +20,9 @@
   --pab-border-strong: var(--pier-border-strong, rgba(17, 24, 39, 0.22));
   --pab-accent: var(--pier-accent, #18181b);
   --pab-accent-fg: var(--pier-accent-fg, #ffffff);
+  --pab-submit-disabled-bg: rgba(24, 24, 27, 0.08);
+  --pab-submit-disabled-fg: #525969;
+  --pab-submit-disabled-border: rgba(17, 24, 39, 0.14);
   --pab-badge-bg: rgba(37, 99, 235, 0.12);
   --pab-badge-fg: #1d4ed8;
   --pab-pill-bg: rgba(255, 255, 255, 0.88);
@@ -59,6 +62,9 @@
   --pab-border-strong: rgba(255, 255, 255, 0.26);
   --pab-accent: #f3f4f6;
   --pab-accent-fg: #0f1218;
+  --pab-submit-disabled-bg: rgba(255, 255, 255, 0.09);
+  --pab-submit-disabled-fg: #a1abbc;
+  --pab-submit-disabled-border: rgba(255, 255, 255, 0.16);
   --pab-badge-bg: rgba(96, 165, 250, 0.18);
   --pab-badge-fg: #93c5fd;
   --pab-pill-bg: rgba(255, 255, 255, 0.06);
@@ -87,6 +93,9 @@
   --pab-border-strong: rgba(17, 24, 39, 0.22);
   --pab-accent: #18181b;
   --pab-accent-fg: #ffffff;
+  --pab-submit-disabled-bg: rgba(24, 24, 27, 0.08);
+  --pab-submit-disabled-fg: #525969;
+  --pab-submit-disabled-border: rgba(17, 24, 39, 0.14);
   --pab-badge-bg: rgba(37, 99, 235, 0.12);
   --pab-badge-fg: #1d4ed8;
   --pab-pill-bg: rgba(255, 255, 255, 0.88);
@@ -310,6 +319,8 @@
   font-family: inherit;
   font-size: 13.5px;
   line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition:
     border-color 120ms ease,
     box-shadow 120ms ease;
@@ -317,6 +328,7 @@
 
 :where([data-pier-assist-bar]) .pier-assist-input::placeholder {
   color: var(--pab-muted);
+  text-overflow: ellipsis;
 }
 
 :where([data-pier-assist-bar]) .pier-assist-input:focus {
@@ -363,7 +375,10 @@
 }
 
 :where([data-pier-assist-bar]) .pier-assist-submit:disabled {
-  opacity: 0.45;
+  opacity: 1;
+  background: var(--pab-submit-disabled-bg);
+  color: var(--pab-submit-disabled-fg);
+  border-color: var(--pab-submit-disabled-border);
   cursor: not-allowed;
 }
 
@@ -379,35 +394,62 @@
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 600px) {
+@media (max-width: 640px) {
   :where([data-pier-assist-bar]).pier-assist-bar {
-    padding: 14px;
+    padding: 12px 14px;
     gap: 10px;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-head {
-    flex-direction: column;
-    align-items: stretch;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
     gap: 8px;
+  }
+
+  :where([data-pier-assist-bar]) .pier-assist-title {
+    font-size: 14.5px;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-summary {
     padding-left: 0;
+    font-size: 12.5px;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-manual {
-    align-self: flex-end;
+    align-self: flex-start;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-manual-btn {
-    min-height: 40px;
-    padding: 8px 12px;
+    min-height: 32px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+  }
+
+  :where([data-pier-assist-bar]) .pier-assist-presets {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  :where([data-pier-assist-bar]) .pier-assist-presets::-webkit-scrollbar {
+    display: none;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-preset {
+    flex-shrink: 0;
+    white-space: nowrap;
     min-height: 40px;
     padding: 8px 12px;
-    font-size: 13.5px;
+    font-size: 13px;
+  }
+
+  :where([data-pier-assist-bar]) .pier-assist-preset-label {
+    white-space: nowrap;
+    overflow-wrap: normal;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-form {
@@ -416,13 +458,13 @@
   }
 
   :where([data-pier-assist-bar]) .pier-assist-input {
-    min-height: 42px;
+    min-height: 40px;
     font-size: 14px;
   }
 
   :where([data-pier-assist-bar]) .pier-assist-submit {
     width: 100%;
-    min-height: 42px;
+    min-height: 40px;
     font-size: 14px;
   }
 }

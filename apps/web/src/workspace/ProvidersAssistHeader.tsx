@@ -5,12 +5,14 @@ import type { CoordinatorAssistHandler } from '../plugin-host.ts';
 export interface ProvidersAssistHeaderProps {
   customCount: number;
   defaultCount: number;
+  disabled?: boolean;
   onAssist: CoordinatorAssistHandler;
 }
 
 export function ProvidersAssistHeader({
   customCount,
   defaultCount,
+  disabled = false,
   onAssist,
 }: ProvidersAssistHeaderProps) {
   const { locale, isEn, pick } = useLocale();
@@ -54,8 +56,10 @@ export function ProvidersAssistHeader({
       variant="compact"
       testId="providers-assist-bar"
       capability="providers"
+      targetScope="hub-local"
       skillHint="ai-pier"
       locale={locale}
+      disabled={disabled}
       title={pick(
         '不知怎么填通道参数？让主控帮你探测并配好',
         'Not sure about gateway parameters? Let your coordinator probe & set it up',
@@ -63,11 +67,11 @@ export function ProvidersAssistHeader({
       statusSummary={statusSummary}
       presets={presets}
       placeholder={pick(
-        '例如：帮我探测本机 4000 端口的代理并告诉我怎么填（密钥不发聊天框）…',
-        'e.g. Probe my local proxy on port 4000 and guide setup (keep keys in dialog)…',
+        '例：探测本机 4000 端口代理并核对路径（密钥不贴聊天框）',
+        'e.g. Probe local proxy on port 4000 (keep keys in dialog)',
       )}
       submitLabel={pick('交给主控', 'Ask Coordinator')}
-      inputDelivery="send-if-ready"
+      inputDelivery="draft"
       onAssist={onAssist}
     />
   );

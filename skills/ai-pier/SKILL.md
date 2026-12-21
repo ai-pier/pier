@@ -112,7 +112,10 @@ On CLI workspaces, administrators can also manage bundled plugins in **Plugins**
 
 - Prefer available MCP tools for session operations.
 - If your session does not have Pier MCP mounted, use the `pier` CLI directly in the shell.
-- **Assisted Configuration (Agent-First)**: When the user asks to configure any plugin or workspace setting, first read the relevant plugin's `SKILL.md` (via `pier skill print` or standalone skill) or run `pier <plugin> --help` / `pier settings --help` and apply changes via CLI. Apply routine preferences directly and reply with a plain-language summary plus how to revert; ask for a one-sentence confirmation before high-risk changes (e.g. credential changes, destructive deletes, or relaxing default permissions to `full-access`).
+- **Assisted Configuration (Agent-First)**: When the user asks to configure any plugin or workspace setting:
+  1. **Verify host & device boundary first**: Run `pier status` to confirm that the local `pier` CLI targets the exact Hub/workspace intended by the user (`role: "hub"` for Hub-side configuration such as settings, plugins, providers, cron, notify, and sync). Never apply Hub-only configuration edits from an unintended paired remote Node.
+  2. **Follow the plugin's playbook**: Read the relevant plugin's `SKILL.md` (via `pier skill print` or standalone skill) or run `pier <plugin> --help` / `pier settings --help` and apply changes via CLI. Never ask users to paste plaintext API keys, App Secrets, or one-time pairing codes into chat.
+  3. **Confirm high-risk changes & provide a revert path**: Apply routine preferences directly and reply with a plain-language summary plus how to revert; ask for a one-sentence confirmation before high-risk changes (e.g. credential changes, destructive deletes, or relaxing default permissions to `full-access`).
 
 ## 5. Runtime, Multi-Device, Tailscale & Sharing Reference
 

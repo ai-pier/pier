@@ -4,6 +4,7 @@ import type {
   PierCoordinatorAssistResult,
   PierWebPluginHost,
 } from '@ai-pier/core/plugin';
+import { detectSensitiveSecret } from '@ai-pier/sdk';
 import type { PierLocale, PierTheme } from './shared.ts';
 
 export type PierAssistPresetIcon =
@@ -24,6 +25,7 @@ export interface PierAssistPreset {
   description?: string;
   icon?: PierAssistPresetIcon | ReactNode;
   delivery?: PierCoordinatorAssistRequest['delivery'];
+  targetScope?: PierCoordinatorAssistRequest['targetScope'];
   capability?: string;
   title?: string;
   stateSummary?: string;
@@ -38,6 +40,7 @@ export interface PierAssistBarProps {
   stateSummary?: string;
   skillHint?: string;
   targetSessionId?: string;
+  targetScope?: PierCoordinatorAssistRequest['targetScope'];
   presets?: readonly PierAssistPreset[];
   placeholder?: string;
   submitLabel?: string;
@@ -254,6 +257,7 @@ export function PierAssistBar({
   stateSummary,
   skillHint,
   targetSessionId,
+  targetScope,
   presets,
   placeholder,
   submitLabel,
@@ -289,15 +293,28 @@ export function PierAssistBar({
   const resolvedSubmitLabel = submitLabel?.trim() || (isEn ? 'Ask Coordinator' : '交给主控');
   const effectiveStateSummary = stateSummary ?? statusSummary;
   const controlsDisabled = disabled || pending;
-  const canInvoke = Boolean(onAssist || host?.configureWithCoordinator);
+  const invokeAssist =
+    onAssist ??
+    (host?.configureWithCoordinator
+      ? (payload: PierCoordinatorAssistRequest) => host.configureWithCoordinator!(payload)
+      : undefined);
+  const canInvoke = Boolean(invokeAssist);
+
+  const secretBlockedMessage = isEn
+    ? 'Detected a possible secret, App Secret, or API token — blocked from sending. Please remove sensitive credentials or enter them in the local secure form.'
+    : '检测到疑似密钥/App Secret/Token，已拦截发送。请删除敏感信息或在本地安全表单填写。';
 
   const dispatchAssist = async (
     request: PierCoordinatorAssistRequest,
     clearInputOnSuccess: boolean,
   ) => {
-    if (controlsDisabled || !canInvoke) return;
+    if (controlsDisabled || !invokeAssist) return;
     const trimmedIntent = request.intent.trim();
     if (!trimmedIntent) return;
+    if (detectSensitiveSecret(trimmedIntent).matched) {
+      setError(secretBlockedMessage);
+      return;
+    }
     setPending(true);
     setError('');
     try {
@@ -305,10 +322,20 @@ export function PierAssistBar({
         ...request,
         intent: trimmedIntent,
       };
-      const result = onAssist
-        ? await onAssist(payload)
-        : await host!.configureWithCoordinator(payload);
-      if (clearInputOnSuccess && result?.outcome !== 'cancelled') {
+      const result = await invokeAssist(payload);
+      if (result?.outcome === 'cancelled') {
+        if (result.reason === 'secret-blocked') {
+          setError(secretBlockedMessage);
+        } else if (result.reason === 'unavailable') {
+          setError(
+            isEn
+              ? 'Coordinator assist is unavailable in this host. Please use the manual controls.'
+              : '当前宿主暂不支持主控协助，请使用手动配置。',
+          );
+        }
+        return;
+      }
+      if (clearInputOnSuccess) {
         setInputText('');
       }
     } catch (err) {
@@ -319,6 +346,7 @@ export function PierAssistBar({
   };
 
   const handlePresetClick = (preset: PierAssistPreset) => {
+    const effectiveScope = preset.targetScope ?? targetScope;
     void dispatchAssist(
       {
         capability: preset.capability ?? capability,
@@ -329,6 +357,7 @@ export function PierAssistBar({
           ? { stateSummary: preset.stateSummary ?? effectiveStateSummary }
           : {}),
         ...(targetSessionId !== undefined && { targetSessionId }),
+        ...(effectiveScope !== undefined && { targetScope: effectiveScope }),
         ...((preset.skillHint ?? skillHint) ? { skillHint: preset.skillHint ?? skillHint } : {}),
         delivery: preset.delivery ?? 'draft',
       },
@@ -348,6 +377,7 @@ export function PierAssistBar({
         intent: trimmed,
         ...(effectiveStateSummary ? { stateSummary: effectiveStateSummary } : {}),
         ...(targetSessionId !== undefined && { targetSessionId }),
+        ...(targetScope !== undefined && { targetScope }),
         ...(skillHint ? { skillHint } : {}),
         delivery: inputDelivery,
       },

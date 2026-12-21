@@ -188,6 +188,11 @@ export {
   type PierAssistPreset,
   type PierAssistPresetIcon,
 } from './primitives/PierAssistBar.tsx';
+export { useWorkspaceAccess } from './primitives/useWorkspaceAccess.ts';
+export {
+  resolveWorkspaceAccess,
+  type WorkspaceAccessGate,
+} from './primitives/access-gate-cache.ts';
 export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';
 export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';
 export type { PierSessionSidebarClient, PierSessionSidebarProps } from './sidebar/types.ts';

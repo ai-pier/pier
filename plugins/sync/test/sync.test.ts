@@ -1334,6 +1334,7 @@ test('multi-tenant isolation, share guest rejection, read-only MCP tools, offlin
   assert.ok(syncCmd);
   assert.deepEqual(syncCmd.commands.map((c) => c.name()).sort(), [
     'apply',
+    'asset',
     'backup',
     'backup-config',
     'conflicts',
