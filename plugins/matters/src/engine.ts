@@ -109,7 +109,9 @@ export class RecursiveDelegationEngine {
   private readonly activityBySession = new Map<string, Activity['state']>();
   private readonly sessionEventSeq = new Map<string, number>();
   private readonly flushTimers = new Map<string, { timer: NodeJS.Timeout; dueAt: number }>();
-  private readonly flushing = new Set<string>();
+  // A timer that matures during a flush owes one more pass after it completes.
+  private readonly flushing = new Map<string, boolean>();
+  private readonly onCallbackReleased = (supervisor: string) => this.scheduleFlush(supervisor);
   private readonly callbacks: CallbackDelivery;
   private readonly humanSendPendingSince = new Map<string, number>();
   private eventQueue: Promise<void> = Promise.resolve();
@@ -154,6 +156,7 @@ export class RecursiveDelegationEngine {
           ),
         ),
     });
+    store.callbackReleases.on('released', this.onCallbackReleased);
   }
 
   private bumpSessionEventSeq(sessionId: string) {
@@ -189,6 +192,7 @@ export class RecursiveDelegationEngine {
 
   close() {
     this.closed = true;
+    this.store.callbackReleases.off('released', this.onCallbackReleased);
     for (const entry of this.flushTimers.values()) clearTimeout(entry.timer);
     this.flushTimers.clear();
     this.humanSendPendingSince.clear();
@@ -713,6 +717,10 @@ export class RecursiveDelegationEngine {
     }
     const timer = setTimeout(() => {
       this.flushTimers.delete(supervisorSessionId);
+      if (this.flushing.has(supervisorSessionId)) {
+        this.flushing.set(supervisorSessionId, true);
+        return;
+      }
       void this.flushSupervisor(supervisorSessionId).catch((error) => {
         this.host.log('error', 'pier.matters.callback_flush_failed', {
           supervisorSessionId,
@@ -779,7 +787,7 @@ export class RecursiveDelegationEngine {
 
   async flushSupervisor(supervisorSessionId: string): Promise<void> {
     if (this.closed || this.flushing.has(supervisorSessionId)) return;
-    this.flushing.add(supervisorSessionId);
+    this.flushing.set(supervisorSessionId, false);
     try {
       const work = await this.store.listDelegations({ supervisorSessionId, onlyCallbacks: true });
       await this.callbacks.reconcile(work);
@@ -867,7 +875,10 @@ export class RecursiveDelegationEngine {
         this.bumpSessionEventSeq(supervisorSessionId);
       }
     } finally {
+      const requested = this.flushing.get(supervisorSessionId);
       this.flushing.delete(supervisorSessionId);
+      if (requested && !this.flushTimers.has(supervisorSessionId))
+        this.scheduleFlush(supervisorSessionId, 0);
     }
   }
 }

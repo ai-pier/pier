@@ -1,4 +1,4 @@
-import type { CallbackBatch, CallbackSignal } from './callback-state.ts';
+import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
 import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
@@ -156,6 +156,7 @@ export interface MatterMemoryStoreLike {
 }
 
 export interface MattersStoreLike {
+  readonly callbackReleases: CallbackReleases;
   readonly memory: MatterMemoryStoreLike;
   readonly revision: number;
   init?(): MaybePromise<void>;

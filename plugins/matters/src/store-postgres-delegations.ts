@@ -1,4 +1,10 @@
-import { callbackAfterEdit, claimable, transition, type CallbackBatch } from './callback-state.ts';
+import {
+  CallbackReleases,
+  callbackAfterEdit,
+  claimable,
+  transition,
+  type CallbackBatch,
+} from './callback-state.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
@@ -49,6 +55,7 @@ import type {
  * Shared PostgreSQL MatterGrant and Delegation persistence base class for `PostgresMattersStore`.
  */
 export abstract class PostgresMattersDelegationsBase {
+  readonly callbackReleases = new CallbackReleases();
   protected readonly db: PluginPostgresDatabaseContext;
   protected readonly tables: PostgresMattersTables;
   protected grantSigningKey = '';
@@ -342,7 +349,7 @@ export abstract class PostgresMattersDelegationsBase {
     this.ensureOpen();
     let completedChildSessionId: string | undefined;
     let completedLastSummary: string | null = null;
-    await this.db.transaction(async (tx) => {
+    const released = await this.db.transaction(async (tx) => {
       const rowRes = await tx.query<DelegationRow>(
         `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
         [id],
@@ -495,7 +502,9 @@ export abstract class PostgresMattersDelegationsBase {
         completedChildSessionId = current.childSessionId;
         completedLastSummary = input.lastSummary ? lastSummary : null;
       }
+      return edited.released;
     });
+    this.callbackReleases.committed(released);
     if (completedChildSessionId) {
       if (completedLastSummary) {
         await this.recordSessionDigest(completedChildSessionId, completedLastSummary);
@@ -631,10 +640,12 @@ export abstract class PostgresMattersDelegationsBase {
           [v.now, result.childSessionId],
         );
       }
-      return result;
+      return { result, released: v.released };
     });
-    if (updated) this.touch();
-    return updated;
+    if (!updated) return;
+    this.touch();
+    this.callbackReleases.committed(updated.released);
+    return updated.result;
   }
 
   async claimEscalationResolution(

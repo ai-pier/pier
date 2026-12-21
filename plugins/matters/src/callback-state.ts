@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import type { Receipt } from '@ai-pier/core';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
@@ -34,6 +35,20 @@ export function callback(d: MatterDelegation): Callback {
   return (d as MatterDelegation & { [metadata]: Callback })[metadata];
 }
 
+// A claim blocks its original supervisor until an explicit change removes it.
+// Read the owner under the write lock, then notify only after commit. Pending
+// rows remain the source of work, including when another process restarts.
+function blockingSupervisor(d: MatterDelegation) {
+  const phase = callback(d).delivery?.phase;
+  return phase === 'sending' || phase === 'unconfirmed' ? d.supervisorSessionId : undefined;
+}
+
+export class CallbackReleases extends EventEmitter<{ released: [supervisor: string] }> {
+  committed(supervisor: string | undefined) {
+    if (supervisor !== undefined) this.emit('released', supervisor);
+  }
+}
+
 // Progress notes and limit edits do not reassign the work or invalidate
 // evidence. Resetting the round counter is a new generation even at zero.
 export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelegationInput) {
@@ -48,6 +63,7 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
     input.resetAutoRounds ||
     input.escalation !== undefined;
   return {
+    released: changed ? blockingSupervisor(current) : undefined,
     revision: changed ? revision + 1 : revision,
     json: !changed && delivery ? JSON.stringify(delivery) : null,
   };
@@ -68,7 +84,7 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
   const claims: { id: string; digest?: string; child: string; json: string }[] = [];
   for (const d of current) {
     const { delivery, revision } = callback(d);
-    if (delivery?.phase === 'sending' || delivery?.phase === 'unconfirmed') return [];
+    if (blockingSupervisor(d) !== undefined) return [];
     const candidate = candidates.get(d.id);
     if (
       !candidate ||
@@ -256,6 +272,7 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     now,
     completedAt:
       status === 'completed' || status === 'cancelled' ? (current.completedAt ?? now) : null,
+    released: input.observation ? undefined : blockingSupervisor(current),
     revision: input.observation && current.status === status ? revision : revision + 1,
     json: delivery ? JSON.stringify(delivery) : null,
   };

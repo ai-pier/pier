@@ -1,4 +1,10 @@
-import { callbackAfterEdit, claimable, transition, type CallbackBatch } from './callback-state.ts';
+import {
+  CallbackReleases,
+  callbackAfterEdit,
+  claimable,
+  transition,
+  type CallbackBatch,
+} from './callback-state.ts';
 import type {
   DelegationRow,
   DelegationTransitionPatch,
@@ -332,6 +338,7 @@ export class SqliteMatterMemoryStore implements MatterMemoryStore {
 }
 
 export class MattersStore {
+  readonly callbackReleases = new CallbackReleases();
   private readonly db: DatabaseSync;
   private readonly grantSigningKey: string;
   readonly memory: MatterMemoryStore;
@@ -1269,6 +1276,7 @@ export class MattersStore {
   }
 
   updateDelegation(id: string, input: UpdateDelegationInput): MatterDelegation {
+    let released: string | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare('SELECT * FROM matter_delegations WHERE id = ?').get(id) as
@@ -1384,6 +1392,7 @@ export class MattersStore {
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
       const edited = callbackAfterEdit(current, input);
+      released = edited.released;
       const pendingCallback =
         (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback
           ? 1
@@ -1431,6 +1440,7 @@ export class MattersStore {
       throw error;
     }
     this.touch();
+    this.callbackReleases.committed(released);
     return this.requireDelegation(id);
   }
 
@@ -1503,6 +1513,8 @@ export class MattersStore {
   }
 
   transitionDelegation(id: string, patch: DelegationTransitionPatch): MatterDelegation | undefined {
+    let result: MatterDelegation;
+    let released: string | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.getDelegation(id);
@@ -1535,7 +1547,8 @@ export class MattersStore {
           v.json,
           id,
         ) as unknown as DelegationRow;
-      const result = mapDelegation(row);
+      result = mapDelegation(row);
+      released = v.released;
       if (patch.observation && result.status === 'completed') {
         this.db
           .prepare(
@@ -1546,12 +1559,13 @@ export class MattersStore {
           .run(v.now, result.childSessionId, result.childSessionId);
       }
       this.db.exec('COMMIT');
-      this.touch();
-      return result;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    this.touch();
+    this.callbackReleases.committed(released);
+    return result;
   }
 
   claimEscalationResolution(
