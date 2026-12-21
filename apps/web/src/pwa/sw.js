@@ -1,12 +1,119 @@
-// AI Pier thin PWA Service Worker: push notifications and notification click routing only.
-// Deliberately omits any fetch listener so API/business/static assets are never cached here.
+// AI Pier PWA Service Worker: push notifications, notification click routing,
+// and strict allowlist Cache-First storage for hashed static build assets & icons only.
+// Never caches /api/*, /healthz, /readyz, HTML navigations, sw.js, manifest.webmanifest,
+// cross-origin requests, or requests carrying Authorization headers.
+
+const CACHE_PREFIX = 'pier-static-';
+const CACHE_NAME = 'pier-static-dev';
+const HASHED_ASSET_PATTERN = /^assets\/[a-zA-Z0-9._-]+-[A-Za-z0-9]{8,}\.(?:js|css|woff2?|svg|png)$/;
+const ICON_ASSET_PATTERN = /^icons\/[a-zA-Z0-9._-]+\.(?:svg|png)$/;
+
+function hasAuthorizationHeader(request) {
+  const headers = request && request.headers;
+  if (!headers) return false;
+  if (typeof headers.has === 'function') {
+    return headers.has('authorization') || headers.has('Authorization');
+  }
+  if (typeof headers.get === 'function') {
+    return Boolean(headers.get('authorization') || headers.get('Authorization'));
+  }
+  if (typeof headers === 'object') {
+    return Object.keys(headers).some(
+      (key) => key.toLowerCase() === 'authorization' && Boolean(headers[key]),
+    );
+  }
+  return false;
+}
+
+function isCacheableStaticAssetRequest(request, scopeHref) {
+  if (!request || request.method !== 'GET') return false;
+  if (request.mode === 'navigate') return false;
+  if (hasAuthorizationHeader(request)) return false;
+  let requestUrl;
+  let scopeUrl;
+  try {
+    requestUrl = new URL(request.url);
+    scopeUrl = new URL(scopeHref);
+  } catch {
+    return false;
+  }
+  if (requestUrl.origin !== scopeUrl.origin) return false;
+  if (requestUrl.search) return false;
+  const scopePath = scopeUrl.pathname.endsWith('/') ? scopeUrl.pathname : scopeUrl.pathname + '/';
+  if (!requestUrl.pathname.startsWith(scopePath)) return false;
+  const relPath = requestUrl.pathname.slice(scopePath.length);
+  if (!relPath || relPath.includes('%')) return false;
+  return HASHED_ASSET_PATTERN.test(relPath) || ICON_ASSET_PATTERN.test(relPath);
+}
+
+function isCacheableStaticResponse(response) {
+  if (!response || !response.ok || response.status !== 200 || response.type !== 'basic') {
+    return false;
+  }
+  const cacheControl =
+    response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('cache-control') || ''
+      : '';
+  if (/\bno-store\b/i.test(cacheControl)) return false;
+  return true;
+}
 
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      const cacheStorage = typeof caches !== 'undefined' ? caches : self.caches;
+      if (cacheStorage && typeof cacheStorage.keys === 'function') {
+        try {
+          const keys = await cacheStorage.keys();
+          await Promise.all(
+            keys
+              .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+              .map((key) => cacheStorage.delete(key)),
+          );
+        } catch {
+          /* ignore cache cleanup failure in restricted browsing modes */
+        }
+      }
+      await self.clients.claim();
+    })(),
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const request = event && event.request;
+  if (!isCacheableStaticAssetRequest(request, self.registration.scope)) return;
+  event.respondWith(
+    (async () => {
+      const cacheStorage = typeof caches !== 'undefined' ? caches : self.caches;
+      const fetchFn = typeof fetch === 'function' ? fetch : self.fetch;
+      let cache = null;
+      if (cacheStorage && typeof cacheStorage.open === 'function') {
+        try {
+          cache = await cacheStorage.open(CACHE_NAME);
+          const cached = await cache.match(request);
+          if (cached) return cached;
+        } catch {
+          cache = null;
+        }
+      }
+      const response = await fetchFn(request);
+      if (cache && isCacheableStaticResponse(response)) {
+        const write = Promise.resolve()
+          .then(() => cache.put(request, response.clone()))
+          .catch(() => {});
+        if (typeof event.waitUntil === 'function') {
+          event.waitUntil(write);
+        } else {
+          await write;
+        }
+      }
+      return response;
+    })(),
+  );
 });
 
 self.addEventListener('push', (event) => {

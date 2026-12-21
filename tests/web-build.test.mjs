@@ -4,6 +4,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -522,7 +523,7 @@ test(
 );
 
 test(
-  'standard Web build emits thin PWA manifest, icons, and push-only root sw.js without fetch caching',
+  'standard Web build emits spec-compliant manifest, precompressed .br/.gz assets, and allowlist-only sw.js',
   { timeout: 60000 },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'ai-pier-web-pwa-'));
@@ -543,11 +544,14 @@ test(
     assert.ok(html.includes('href="/icons/icon-192.png"'));
 
     const manifest = JSON.parse(await readFile(join(output, 'manifest.webmanifest'), 'utf8'));
+    assert.equal(manifest.id, './');
     assert.equal(manifest.start_url, './');
     assert.equal(manifest.scope, './');
     assert.equal(manifest.display, 'standalone');
-    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 5);
     for (const icon of manifest.icons) {
+      assert.notEqual(icon.purpose, 'any maskable');
+      assert.ok(icon.purpose === 'any' || icon.purpose === 'maskable');
       await access(join(output, icon.src.replace(/^\//, '')));
     }
     const png192 = await readFile(join(output, 'icons/icon-192.png'));
@@ -555,12 +559,35 @@ test(
     assert.deepEqual(png192.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
     assert.deepEqual(png512.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
 
+    // Verify build-time Brotli + Gzip precompression for main JS, CSS, index.html, and sw.js
+    const mainScript = html.match(/src="(\/assets\/main-[^"]+\.js)"/)?.[1];
+    const appStyles = html.match(/href="(\/assets\/app-[^"]+\.css)"/)?.[1];
+    assert.ok(mainScript, 'index.html must reference hashed main script');
+    assert.ok(appStyles, 'index.html must reference hashed app stylesheet');
+    for (const rel of [mainScript.slice(1), appStyles.slice(1), 'index.html', 'sw.js']) {
+      const raw = await readFile(join(output, rel));
+      const br = await readFile(join(output, `${rel}.br`));
+      const gz = await readFile(join(output, `${rel}.gz`));
+      assert.ok(br.byteLength < raw.byteLength, `${rel}.br must be smaller than raw`);
+      assert.ok(gz.byteLength < raw.byteLength, `${rel}.gz must be smaller than raw`);
+      assert.deepEqual(brotliDecompressSync(br), raw, `${rel}.br must round-trip cleanly`);
+      assert.deepEqual(gunzipSync(gz), raw, `${rel}.gz must round-trip cleanly`);
+    }
+    // Small assets (< 1024 B) and source maps must never get precompressed variants.
+    await assert.rejects(access(join(output, 'icons/icon.svg.br')), { code: 'ENOENT' });
+    await assert.rejects(access(join(output, 'manifest.webmanifest.br')), { code: 'ENOENT' });
+    await assert.rejects(access(join(output, `${mainScript.slice(1)}.map`)), { code: 'ENOENT' });
+    await assert.rejects(access(join(output, `${mainScript.slice(1)}.map.br`)), {
+      code: 'ENOENT',
+    });
+
     const sw = await readFile(join(output, 'sw.js'), 'utf8');
     assert.ok(sw.includes("addEventListener('push'"));
     assert.ok(sw.includes("addEventListener('notificationclick'"));
+    assert.ok(sw.includes("addEventListener('fetch'"));
     assert.ok(sw.includes('#session='));
-    assert.ok(!/addEventListener\s*\(\s*['"]fetch['"]/.test(sw));
-    assert.ok(!/\bcaches\b/.test(sw));
+    assert.match(sw, /const CACHE_NAME = 'pier-static-[0-9a-f]{12}';/);
+    assert.ok(!sw.includes("'pier-static-dev'"), 'build-pwa must stamp asset fingerprint');
   },
 );
 

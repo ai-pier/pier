@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { precompressBuildOutput } from './build-compress.mjs';
 import { buildPwaAssets } from './build-pwa.mjs';
 
 const webDir = dirname(fileURLToPath(import.meta.url));
@@ -588,6 +589,7 @@ try {
       );
     }
   }
+  await precompressBuildOutput(staging);
   // A generation owns its complete output. Retaining previous hashed assets can
   // otherwise ship deleted code in later distributions.
   await rm(outdir, { recursive: true, force: true });

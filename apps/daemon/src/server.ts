@@ -13,7 +13,7 @@ import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
 import { createAgentToolExecutor } from './agent-tools.ts';
-import serveStatic from '@fastify/static';
+import { registerWebStatic } from './server/web-static.ts';
 import type { SessionList, LocalQuotaService } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
@@ -541,7 +541,7 @@ export function buildServer(dependencies: ServerDependencies) {
   if (webRoot) {
     if (!existsSync(join(webRoot, 'index.html')))
       throw new Error('缺少 Web 构建产物，请先运行 pnpm build');
-    app.register(serveStatic, { root: webRoot });
+    registerWebStatic(app, webRoot);
   }
   registerServerShutdown(context);
   return app;

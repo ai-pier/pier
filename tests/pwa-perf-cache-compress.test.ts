@@ -1,0 +1,532 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  negotiateCompressionEncoding,
+  resolveStaticCacheControl,
+} from '../apps/daemon/src/server/web-static.ts';
+import { PierService } from '../packages/core/src/service.ts';
+
+interface MockResponse {
+  ok: boolean;
+  status: number;
+  type: string;
+  body: string;
+  headers: Headers;
+  clone(): MockResponse;
+}
+
+function makeResponse(
+  body: string,
+  {
+    status = 200,
+    type = 'basic',
+    headers = {},
+  }: { status?: number; type?: string; headers?: Record<string, string> } = {},
+): MockResponse {
+  const headerBag = new Headers(headers);
+  const res: MockResponse = {
+    ok: status >= 200 && status < 300,
+    status,
+    type,
+    body,
+    headers: headerBag,
+    clone() {
+      return makeResponse(body, {
+        status,
+        type,
+        headers: Object.fromEntries(headerBag.entries()),
+      });
+    },
+  };
+  return res;
+}
+
+function createSwHarness(swSource: string, scope = 'https://pier.example.com/') {
+  const listeners = new Map<string, (event: unknown) => void>();
+  const cacheBuckets = new Map<string, Map<string, MockResponse>>();
+  const deletedCaches: string[] = [];
+  let claimed = false;
+  let skippedWaiting = false;
+
+  const cachesMock = {
+    async keys() {
+      return [...cacheBuckets.keys()];
+    },
+    async delete(name: string) {
+      deletedCaches.push(name);
+      return cacheBuckets.delete(name);
+    },
+    async open(name: string) {
+      let bucket = cacheBuckets.get(name);
+      if (!bucket) {
+        bucket = new Map<string, MockResponse>();
+        cacheBuckets.set(name, bucket);
+      }
+      return {
+        async match(request: { url: string }) {
+          return bucket!.get(request.url);
+        },
+        async put(request: { url: string }, response: MockResponse) {
+          bucket!.set(request.url, response);
+        },
+      };
+    },
+  };
+
+  let fetchHandler: (request: { url: string }) => Promise<MockResponse> = async (req) =>
+    makeResponse(`network:${req.url}`);
+
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    Headers,
+    caches: cachesMock,
+    fetch: (req: { url: string }) => fetchHandler(req),
+    self: {
+      registration: {
+        scope,
+        showNotification: async () => {},
+      },
+      skipWaiting: () => {
+        skippedWaiting = true;
+      },
+      clients: {
+        claim: async () => {
+          claimed = true;
+        },
+        matchAll: async () => [],
+        openWindow: async () => undefined,
+      },
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        listeners.set(type, fn);
+      },
+    },
+  };
+
+  vm.runInNewContext(swSource, sandbox);
+
+  return {
+    listeners,
+    cacheBuckets,
+    deletedCaches,
+    get claimed() {
+      return claimed;
+    },
+    get skippedWaiting() {
+      return skippedWaiting;
+    },
+    setFetchHandler(fn: (request: { url: string }) => Promise<MockResponse>) {
+      fetchHandler = fn;
+    },
+  };
+}
+
+test('daemon static serving supports preCompressed br/gzip negotiation, per-asset Cache-Control, and preserves no-store on API & errors', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-pwa-static-'));
+  const webDist = resolve('apps/web/dist');
+  const pluginEntryFile = join(dir, 'plugin-entry.js');
+  const pluginCssFile = join(dir, 'plugin-style.css');
+  const pluginJsSource = `export function mount() { return ${JSON.stringify('pier-plugin-'.repeat(240))}; }\n`;
+  const pluginCssSource = `.pier-plugin-panel { color: #112233; }\n`.repeat(120);
+  await writeFile(pluginEntryFile, pluginJsSource, 'utf8');
+  await writeFile(pluginCssFile, pluginCssSource, 'utf8');
+
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    service: new PierService([], () => true),
+    journal,
+    webRoot: webDist,
+    plugins: [
+      {
+        id: 'perf-sample',
+        name: 'Perf Sample',
+        protocolVersion: 1,
+        version: '0.1.0',
+        web: { entryFile: pluginEntryFile, cssFile: pluginCssFile },
+      },
+    ],
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const indexHtmlRaw = await readFile(join(webDist, 'index.html'));
+  const indexHtmlText = indexHtmlRaw.toString('utf8');
+  const mainAssetUrl = indexHtmlText.match(/src="(\/assets\/main-[^"]+\.js)"/)?.[1];
+  const appCssUrl = indexHtmlText.match(/href="(\/assets\/app-[^"]+\.css)"/)?.[1];
+  assert.ok(mainAssetUrl, 'built index.html must reference hashed main JS');
+  assert.ok(appCssUrl, 'built index.html must reference hashed app CSS');
+
+  const mainRaw = await readFile(join(webDist, mainAssetUrl.slice(1)));
+  const appCssRaw = await readFile(join(webDist, appCssUrl.slice(1)));
+  const swRaw = await readFile(join(webDist, 'sw.js'));
+  const fontFile = (await readdir(join(webDist, 'assets'))).find((f) => f.endsWith('.woff2'));
+  assert.ok(fontFile, 'built assets must include a hashed woff2 font');
+
+  // 1. Accept-Encoding negotiation on hashed JS & CSS (br, gzip, none)
+  const mainBr = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(mainBr.statusCode, 200);
+  assert.equal(mainBr.headers['content-encoding'], 'br');
+  assert.equal(mainBr.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.match(String(mainBr.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  assert.match(String(mainBr.headers['content-type']), /^(?:text|application)\/javascript\b/);
+  assert.ok(mainBr.rawPayload.byteLength < mainRaw.byteLength);
+  assert.deepEqual(brotliDecompressSync(mainBr.rawPayload), mainRaw);
+
+  const mainGz = await server.inject({
+    url: mainAssetUrl,
+    headers: { 'accept-encoding': 'gzip' },
+  });
+  assert.equal(mainGz.statusCode, 200);
+  assert.equal(mainGz.headers['content-encoding'], 'gzip');
+  assert.equal(mainGz.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.ok(mainGz.rawPayload.byteLength < mainRaw.byteLength);
+  assert.deepEqual(gunzipSync(mainGz.rawPayload), mainRaw);
+
+  const mainPlain = await server.inject({ url: mainAssetUrl });
+  assert.equal(mainPlain.statusCode, 200);
+  assert.equal(mainPlain.headers['content-encoding'], undefined);
+  assert.equal(mainPlain.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.match(String(mainPlain.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  assert.deepEqual(mainPlain.rawPayload, mainRaw);
+
+  const cssBr = await server.inject({
+    url: appCssUrl,
+    headers: { 'accept-encoding': 'br' },
+  });
+  assert.equal(cssBr.statusCode, 200);
+  assert.equal(cssBr.headers['content-encoding'], 'br');
+  assert.equal(cssBr.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.deepEqual(brotliDecompressSync(cssBr.rawPayload), appCssRaw);
+
+  const fontRes = await server.inject({
+    url: `/assets/${fontFile}`,
+    headers: { 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(fontRes.statusCode, 200);
+  assert.equal(fontRes.headers['content-encoding'], undefined);
+  assert.equal(fontRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+
+  // 2. Icons get 1-day public cache
+  for (const iconPath of ['/icons/icon-192.png', '/icons/icon.svg']) {
+    const iconRes = await server.inject({ url: iconPath });
+    assert.equal(iconRes.statusCode, 200);
+    assert.equal(iconRes.headers['cache-control'], 'public, max-age=86400');
+  }
+
+  // 3. Entry shell, SW, manifest, and unhashed runtime assets must use no-cache
+  for (const entryPath of [
+    '/',
+    '/index.html',
+    '/sw.js',
+    '/manifest.webmanifest',
+    '/assets/pier-artifact-sandbox.html',
+    '/assets/pier-html/worker.js',
+  ]) {
+    const res = await server.inject({ url: entryPath });
+    assert.equal(res.statusCode, 200, `${entryPath} must return 200`);
+    assert.equal(res.headers['cache-control'], 'no-cache', `${entryPath} must use no-cache`);
+  }
+
+  const rootBr = await server.inject({ url: '/', headers: { 'accept-encoding': 'br' } });
+  assert.equal(rootBr.statusCode, 200);
+  assert.equal(rootBr.headers['content-encoding'], 'br');
+  assert.equal(rootBr.headers['cache-control'], 'no-cache');
+  assert.match(String(rootBr.headers['content-type']), /^text\/html\b/);
+  assert.deepEqual(brotliDecompressSync(rootBr.rawPayload), indexHtmlRaw);
+
+  const swBr = await server.inject({ url: '/sw.js', headers: { 'accept-encoding': 'br' } });
+  assert.equal(swBr.statusCode, 200);
+  assert.equal(swBr.headers['content-encoding'], 'br');
+  assert.equal(swBr.headers['cache-control'], 'no-cache');
+  assert.deepEqual(brotliDecompressSync(swBr.rawPayload), swRaw);
+
+  // Conditional ETag 304 keeps the exact Cache-Control policy
+  const etag = String(swBr.headers['etag'] ?? '');
+  assert.ok(etag.length > 0, 'static responses must emit ETag');
+  const swNotModified = await server.inject({
+    url: '/sw.js',
+    headers: { 'accept-encoding': 'br', 'if-none-match': etag },
+  });
+  assert.equal(swNotModified.statusCode, 304);
+  assert.equal(swNotModified.headers['cache-control'], 'no-cache');
+
+  // 4. API, health probes, and 404 errors must strictly retain Cache-Control: no-store
+  for (const [url, expectedStatus] of [
+    ['/healthz', 200],
+    ['/readyz', 200],
+    ['/api/sessions', 401],
+    ['/does-not-exist-static.js', 404],
+  ] as const) {
+    const res = await server.inject({ url });
+    assert.equal(res.statusCode, expectedStatus, `${url} status`);
+    assert.equal(res.headers['cache-control'], 'no-store', `${url} must stay no-store`);
+  }
+
+  // 5. Authenticated plugin web bundles support br/gzip transfer while keeping no-store and auth checks
+  assert.equal(
+    (await server.inject({ url: '/api/plugins/perf-sample/web/entry.js' })).statusCode,
+    401,
+  );
+  const auth = { authorization: `Bearer ${journal.token}` };
+  const pluginJsBr = await server.inject({
+    url: '/api/plugins/perf-sample/web/entry.js',
+    headers: { ...auth, 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(pluginJsBr.statusCode, 200);
+  assert.equal(pluginJsBr.headers['cache-control'], 'no-store');
+  assert.equal(pluginJsBr.headers['content-encoding'], 'br');
+  assert.match(String(pluginJsBr.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  assert.equal(brotliDecompressSync(pluginJsBr.rawPayload).toString('utf8'), pluginJsSource);
+
+  const pluginCssGz = await server.inject({
+    url: '/api/plugins/perf-sample/web/style.css',
+    headers: { ...auth, 'accept-encoding': 'gzip' },
+  });
+  assert.equal(pluginCssGz.statusCode, 200);
+  assert.equal(pluginCssGz.headers['cache-control'], 'no-store');
+  assert.equal(pluginCssGz.headers['content-encoding'], 'gzip');
+  assert.equal(gunzipSync(pluginCssGz.rawPayload).toString('utf8'), pluginCssSource);
+
+  const pluginJsPlain = await server.inject({
+    url: '/api/plugins/perf-sample/web/entry.js',
+    headers: auth,
+  });
+  assert.equal(pluginJsPlain.statusCode, 200);
+  assert.equal(pluginJsPlain.headers['cache-control'], 'no-store');
+  assert.equal(pluginJsPlain.headers['content-encoding'], undefined);
+  assert.equal(pluginJsPlain.payload, pluginJsSource);
+});
+
+test('compression negotiation and static cache-control helpers handle edge cases cleanly', () => {
+  assert.equal(negotiateCompressionEncoding(undefined), undefined);
+  assert.equal(negotiateCompressionEncoding('identity'), undefined);
+  assert.equal(negotiateCompressionEncoding('br;q=0, gzip;q=0'), undefined);
+  assert.equal(negotiateCompressionEncoding('gzip, br'), 'br');
+  assert.equal(negotiateCompressionEncoding('br;q=0.5, gzip;q=0.9'), 'gzip');
+  assert.equal(negotiateCompressionEncoding('br;q=0, *'), 'gzip');
+
+  assert.equal(
+    resolveStaticCacheControl('assets/main-J3YNEOLK.js'),
+    'public, max-age=31536000, immutable',
+  );
+  assert.equal(resolveStaticCacheControl('assets/pier-artifact-sandbox.html'), 'no-cache');
+  assert.equal(resolveStaticCacheControl('assets/pier-html/worker.js'), 'no-cache');
+  assert.equal(resolveStaticCacheControl('icons/icon-192.png'), 'public, max-age=86400');
+  assert.equal(resolveStaticCacheControl('index.html'), 'no-cache');
+  assert.equal(resolveStaticCacheControl('sw.js'), 'no-cache');
+  assert.equal(resolveStaticCacheControl('manifest.webmanifest'), 'no-cache');
+});
+
+test('built sw.js enforces strict static-asset allowlist, Cache-First hits, response safety guards, and activate cleanup', async () => {
+  const swSource = await readFile(resolve('apps/web/dist/sw.js'), 'utf8');
+  const cacheMatch = swSource.match(/const CACHE_NAME = '(pier-static-[0-9a-f]{12})';/);
+  assert.ok(cacheMatch, 'built sw.js must embed a fingerprinted CACHE_NAME');
+  const activeCacheName = cacheMatch[1];
+
+  const harness = createSwHarness(swSource, 'https://pier.example.com/');
+  const onInstall = harness.listeners.get('install');
+  const onActivate = harness.listeners.get('activate');
+  const onFetch = harness.listeners.get('fetch');
+  assert.ok(onInstall && onActivate && onFetch, 'sw.js must register install, activate, and fetch');
+
+  // install calls skipWaiting()
+  onInstall({});
+  assert.equal(harness.skippedWaiting, true);
+
+  // activate deletes old pier-static-* caches, keeps active cache & unrelated caches, and claims clients
+  harness.cacheBuckets.set('pier-static-old000000000', new Map());
+  harness.cacheBuckets.set('pier-static-legacy', new Map());
+  harness.cacheBuckets.set(activeCacheName, new Map());
+  harness.cacheBuckets.set('unrelated-app-v1', new Map());
+  let activateWait: Promise<unknown> | undefined;
+  onActivate({
+    waitUntil(p: Promise<unknown>) {
+      activateWait = p;
+    },
+  });
+  await activateWait;
+  assert.equal(harness.claimed, true);
+  assert.equal(harness.cacheBuckets.has('pier-static-old000000000'), false);
+  assert.equal(harness.cacheBuckets.has('pier-static-legacy'), false);
+  assert.equal(harness.cacheBuckets.has(activeCacheName), true);
+  assert.equal(harness.cacheBuckets.has('unrelated-app-v1'), true);
+
+  // Helper to dispatch fetch event and report whether SW intercepted it
+  async function dispatchFetch(request: {
+    url: string;
+    method?: string;
+    mode?: string;
+    headers?: Headers;
+  }) {
+    let responsePromise: Promise<MockResponse> | undefined;
+    const waits: Promise<unknown>[] = [];
+    onFetch!({
+      request: {
+        method: request.method ?? 'GET',
+        mode: request.mode ?? 'cors',
+        url: request.url,
+        headers: request.headers ?? new Headers(),
+      },
+      respondWith(p: Promise<MockResponse>) {
+        responsePromise = p;
+      },
+      waitUntil(p: Promise<unknown>) {
+        waits.push(p);
+      },
+    });
+    if (!responsePromise) return { intercepted: false as const };
+    const response = await responsePromise;
+    await Promise.all(waits);
+    return { intercepted: true as const, response };
+  }
+
+  // Strictly forbidden requests must NEVER be intercepted
+  const forbiddenRequests = [
+    { url: 'https://pier.example.com/api/sessions' },
+    { url: 'https://pier.example.com/api/plugins/matters/web/entry.js' },
+    { url: 'https://pier.example.com/healthz' },
+    { url: 'https://pier.example.com/readyz' },
+    { url: 'https://pier.example.com/' },
+    { url: 'https://pier.example.com/index.html' },
+    { url: 'https://pier.example.com/vue/' },
+    { url: 'https://pier.example.com/sw.js' },
+    { url: 'https://pier.example.com/manifest.webmanifest' },
+    { url: 'https://pier.example.com/assets/pier-artifact-sandbox.html' },
+    { url: 'https://pier.example.com/assets/pier-html/worker.js' },
+    { url: 'https://pier.example.com/assets/unhashed.js' },
+    { url: 'https://pier.example.com/assets/main-J3YNEOLK.js.map' },
+    { url: 'https://pier.example.com/assets/main-J3YNEOLK.js', mode: 'navigate' },
+    { url: 'https://pier.example.com/assets/main-J3YNEOLK.js', method: 'POST' },
+    {
+      url: 'https://pier.example.com/assets/main-J3YNEOLK.js',
+      headers: new Headers({ Authorization: 'Bearer secret' }),
+    },
+    { url: 'https://pier.example.com/assets/main-J3YNEOLK.js?token=secret' },
+    { url: 'https://other-origin.example/assets/main-J3YNEOLK.js' },
+    { url: 'https://pier.example.com/assets/foo%2f..%2fapi-12345678.js' },
+  ];
+
+  let networkCalls = 0;
+  harness.setFetchHandler(async (req) => {
+    networkCalls += 1;
+    return makeResponse(`net#${networkCalls}:${req.url}`);
+  });
+
+  for (const req of forbiddenRequests) {
+    const result = await dispatchFetch(req);
+    assert.equal(result.intercepted, false, `must not intercept ${req.method ?? 'GET'} ${req.url}`);
+  }
+  assert.equal(networkCalls, 0);
+  assert.equal(harness.cacheBuckets.get(activeCacheName)!.size, 0);
+
+  // Allowlisted hashed assets and icons use Cache-First
+  for (const url of [
+    'https://pier.example.com/assets/main-J3YNEOLK.js',
+    'https://pier.example.com/assets/app-MGQC6LG4.css',
+    'https://pier.example.com/assets/inter-latin-NRMW37G5.woff2',
+    'https://pier.example.com/icons/icon-192.png',
+  ]) {
+    const before: number = networkCalls;
+    const first = await dispatchFetch({ url });
+    assert.equal(first.intercepted, true, `must intercept ${url}`);
+    assert.equal(networkCalls, before + 1);
+    const second = await dispatchFetch({ url });
+    assert.equal(second.intercepted, true);
+    assert.equal(networkCalls, before + 1, `second fetch for ${url} must hit SW cache`);
+    assert.equal(second.response.body, first.response.body);
+  }
+
+  // Non-200, non-basic, and Cache-Control: no-store responses must never be cached
+  const uncacheableCases = [
+    { url: 'https://pier.example.com/assets/chunk-ERR40400.js', status: 404, type: 'basic' },
+    { url: 'https://pier.example.com/assets/chunk-OPAQUE00.js', status: 200, type: 'opaque' },
+    {
+      url: 'https://pier.example.com/assets/chunk-NOSTORE0.js',
+      status: 200,
+      type: 'basic',
+      headers: { 'cache-control': 'no-store' },
+    },
+  ];
+  for (const scenario of uncacheableCases) {
+    harness.setFetchHandler(async () =>
+      makeResponse('no-cache-me', {
+        status: scenario.status,
+        type: scenario.type,
+        headers: scenario.headers,
+      }),
+    );
+    const res = await dispatchFetch({ url: scenario.url });
+    assert.equal(res.intercepted, true);
+    assert.equal(
+      harness.cacheBuckets.get(activeCacheName)!.has(scenario.url),
+      false,
+      `must not cache response for ${scenario.url}`,
+    );
+  }
+
+  // Subpath deployment scope (/pier-hub/) isolates allowlist to its own prefix
+  const subpathHarness = createSwHarness(swSource, 'https://pier.example.com/pier-hub/');
+  const subpathFetch = subpathHarness.listeners.get('fetch')!;
+  let subpathIntercepted = false;
+  subpathFetch({
+    request: {
+      method: 'GET',
+      mode: 'cors',
+      url: 'https://pier.example.com/assets/main-J3YNEOLK.js',
+      headers: new Headers(),
+    },
+    respondWith() {
+      subpathIntercepted = true;
+    },
+  });
+  assert.equal(subpathIntercepted, false, 'subpath SW must not intercept root-level /assets/*');
+
+  let subpathAssetPromise: Promise<MockResponse> | undefined;
+  subpathFetch({
+    request: {
+      method: 'GET',
+      mode: 'cors',
+      url: 'https://pier.example.com/pier-hub/assets/main-J3YNEOLK.js',
+      headers: new Headers(),
+    },
+    respondWith(p: Promise<MockResponse>) {
+      subpathAssetPromise = p;
+    },
+  });
+  assert.ok(subpathAssetPromise, 'subpath SW must intercept /pier-hub/assets/<hashed>.js');
+  await subpathAssetPromise;
+});
+
+test('manifest.webmanifest declares stable id and separates any and maskable icon purposes', async () => {
+  const manifest = JSON.parse(
+    await readFile(resolve('apps/web/dist/manifest.webmanifest'), 'utf8'),
+  ) as {
+    id?: string;
+    start_url?: string;
+    scope?: string;
+    icons: Array<{ src: string; sizes: string; type: string; purpose?: string }>;
+  };
+  assert.equal(manifest.id, './');
+  assert.equal(manifest.start_url, './');
+  assert.equal(manifest.scope, './');
+  for (const icon of manifest.icons) {
+    assert.notEqual(icon.purpose, 'any maskable');
+  }
+  for (const size of ['192x192', '512x512']) {
+    const matching = manifest.icons.filter((icon) => icon.sizes === size);
+    const purposes = matching.map((icon) => icon.purpose).sort();
+    assert.deepEqual(purposes, ['any', 'maskable'], `icon ${size} must separate any and maskable`);
+  }
+});
