@@ -10,6 +10,7 @@ import type { SidebarSessionRowOptions, PierWebSlotContexts } from '@ai-pier/cor
 import { PierPluginSlot, usePluginRuntime } from '../PierPluginHost.tsx';
 import { Icon } from './Icon.tsx';
 import { SidebarTools } from './SidebarTools.tsx';
+import { SidebarLoadMoreButton } from './SidebarLoadMoreButton.tsx';
 import { SidebarSourceNotice } from './SidebarSourceNotice.tsx';
 import { SessionRow, type RowContext, type RowMenuApi } from './SessionRow.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
@@ -109,7 +110,9 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     locale = 'zh',
     theme,
     selectedSessionId: selected,
+    beforeScroll,
     footerExtra,
+    scrollContainerRef,
     allowRename = true,
     allowArchive = true,
     showPluginOverlays = true,
@@ -287,6 +290,16 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       ? Boolean(groups[0] && groups[0].items.length > shown)
       : groups.some((g) => !collapsedGroups[g.key] && g.items.length > shown);
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const setScrollNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      scrollRef.current = node;
+      if (typeof scrollContainerRef === 'function') scrollContainerRef(node);
+      else if (scrollContainerRef) scrollContainerRef.current = node;
+    },
+    [scrollContainerRef],
+  );
+
   return (
     <aside
       aria-label={isEn ? 'Session list' : '会话列表'}
@@ -297,7 +310,8 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       className={['pier-session-sidebar', props.className].filter(Boolean).join(' ')}
     >
       <SidebarTools props={props} model={model} data={data} />
-      <div className="side-scroll">
+      {beforeScroll}
+      <div className="side-scroll" ref={setScrollNode}>
         {failure && (
           <p role="alert" className="problem">
             {failure}
@@ -468,11 +482,14 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           })
         )}
 
-        {hasMore && (
-          <button type="button" className="more" onClick={() => setShown(shown + 100)}>
-            {isEn ? 'Show more sessions' : '显示更多会话'}
-          </button>
-        )}
+        <SidebarLoadMoreButton
+          scrollRootRef={scrollRef}
+          hasMore={hasMore}
+          loadedCount={shown}
+          onLoadMore={() => setShown((n) => n + ROW_PAGE_SIZE)}
+          label={isEn ? 'Show more sessions' : '显示更多会话'}
+          testId="sidebar-show-more"
+        />
 
         {archivedItems.length > 0 && (
           <section
@@ -499,16 +516,14 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
                 <ul className="session-list">
                   {archivedItems.slice(0, archivedShown).map((s) => renderSessionItem(s, true))}
                 </ul>
-                {archivedItems.length > archivedShown && (
-                  <button
-                    type="button"
-                    className="more"
-                    data-testid="archived-show-more"
-                    onClick={() => setArchivedShown((n) => n + ROW_PAGE_SIZE)}
-                  >
-                    {isEn ? 'Show more archived sessions' : '显示更多归档会话'}
-                  </button>
-                )}
+                <SidebarLoadMoreButton
+                  scrollRootRef={scrollRef}
+                  hasMore={archivedItems.length > archivedShown}
+                  loadedCount={archivedShown}
+                  onLoadMore={() => setArchivedShown((n) => n + ROW_PAGE_SIZE)}
+                  label={isEn ? 'Show more archived sessions' : '显示更多归档会话'}
+                  testId="archived-show-more"
+                />
               </>
             )}
           </section>

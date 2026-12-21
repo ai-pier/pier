@@ -27,7 +27,9 @@ import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
 import { MobileChrome } from './mobile/MobileChrome.tsx';
+import { PullToRefreshIndicator } from './mobile/PullToRefreshIndicator.tsx';
 import { useAttentionTriage } from './mobile/useAttentionTriage.ts';
+import { useWorkspacePullRefresh } from './mobile/useWorkspacePullRefresh.ts';
 import { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 import { catalogNotices, connectionBannerKind } from './workspace/catalog-notices.ts';
 import { DemoControls } from './workspace/DemoControls.tsx';
@@ -109,6 +111,8 @@ export function Workspace({
     mainShortcutsActive,
   } = useSidePaneTabs(sessions);
   const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
+  const [sidebarScrollEl, setSidebarScrollEl] = useState<HTMLDivElement | null>(null);
+  const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
 
   const {
     view,
@@ -141,6 +145,18 @@ export function Workspace({
   useMobileOverlay(showProtocol, 'protocol', () => setShowProtocol(false));
   useMobileOverlay(showDevices, 'devices', () => setShowDevices(false));
   useMobileOverlay(showProviders, 'providers', () => setShowProviders(false));
+  const pullRefreshEnabled = isMobileViewport && view === 'console' && mobileLayer === 'list';
+  const pullRefreshState = useWorkspacePullRefresh({
+    api,
+    cache,
+    lifecycle,
+    scrollElement: sidebarScrollEl,
+    enabled: pullRefreshEnabled,
+    disconnected,
+    retryConnection,
+    selected,
+    onBumpPluginRefresh: () => setManualRefreshEpoch((n) => n + 1),
+  });
   useEffect(() => {
     if (catalog.error instanceof PierClientError && catalog.error.status === 401) {
       const token = readToken();
@@ -253,7 +269,10 @@ export function Workspace({
         state={{
           sessions,
           selectedSessionId: selected,
-          catalogRevision: catalogData?.catalog?.revision,
+          catalogRevision:
+            catalogData?.catalog?.revision !== undefined || manualRefreshEpoch > 0
+              ? (catalogData?.catalog?.revision ?? 0) + manualRefreshEpoch
+              : undefined,
           dismissals,
           disconnected,
         }}
@@ -365,6 +384,12 @@ export function Workspace({
                   forcedTriage={attentionTriage.forcedTriage}
                   onClearForcedTriage={attentionTriage.clearForcedTriage}
                   onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
+                  scrollContainerRef={setSidebarScrollEl}
+                  beforeScroll={
+                    isMobileViewport ? (
+                      <PullToRefreshIndicator state={pullRefreshState} locale={locale} />
+                    ) : undefined
+                  }
                 />
                 <div className="shell-workspace">
                   {selected ? (

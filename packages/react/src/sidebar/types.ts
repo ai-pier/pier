@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 import type { Session, SessionList } from '@ai-pier/core';
 import type { PierWebPluginHost, PierWebState, SidebarSessionMenuItem } from '@ai-pier/core/plugin';
 import type { PierClient, PierWebPluginRuntime, SharedEventStream } from '@ai-pier/sdk';
@@ -41,7 +41,11 @@ export interface PierSessionSidebarProps {
   sessionMenuItems?(session: Session): readonly SidebarSessionMenuItem[];
   renderSessionExtra?(session: Session): ReactNode;
   headerExtra?: ReactNode;
+  /** Optional element rendered directly above the scrollable session list. */
+  beforeScroll?: ReactNode;
   footerExtra?: ReactNode;
+  /** Optional ref attached to the internal `.side-scroll` scroll container. */
+  scrollContainerRef?: Ref<HTMLDivElement>;
   onOpenCommandBar?(): void;
   showShortcut?: boolean;
   /** Disable if the application already provides an overlay slot. */

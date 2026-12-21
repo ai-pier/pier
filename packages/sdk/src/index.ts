@@ -141,6 +141,7 @@ export { PierClientError } from './transport.ts';
 export * from './client.ts';
 export type {
   PierDevice,
+  PierHealth,
   PierWorkspace,
   DeviceInvitation,
   DeviceRegistration,

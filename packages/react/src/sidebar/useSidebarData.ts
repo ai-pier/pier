@@ -124,6 +124,7 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
   const refreshDevices = inventory.load;
   const refreshAlerts = alerts.load;
   const [streamError, setStreamError] = useState('');
+  const [streamRetryNonce, setStreamRetryNonce] = useState(0);
   useEffect(() => {
     setStreamError('');
     if (controlled || (!stream && !client.subscribe)) return;
@@ -162,7 +163,7 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
       off();
       owned?.close();
     };
-  }, [client, controlled, stream, reload, refreshDevices, refreshAlerts]);
+  }, [client, controlled, stream, reload, refreshDevices, refreshAlerts, streamRetryNonce]);
 
   const rawSessions = props.sessions ?? catalog.data?.sessions ?? empty.sessions;
   const rawDevices = props.devices ?? inventory.data ?? empty.devices;
@@ -209,6 +210,7 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
     (controlled
       ? undefined
       : () => {
+          if (!stream && streamError) setStreamRetryNonce((n) => n + 1);
           void reload(client.refreshCatalog && ((signal) => client.refreshCatalog!({ signal })));
           void refreshDevices();
           void refreshAlerts();
