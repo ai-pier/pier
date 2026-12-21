@@ -34,6 +34,7 @@ export function MatterDrawer({ store, isEn }: { store: MattersWebStore; isEn: bo
         role="dialog"
         aria-modal="true"
         data-testid="mn-drawer"
+        data-pier-floating-overlay="modal"
         aria-label={
           drawer.kind === 'create-matter'
             ? isEn

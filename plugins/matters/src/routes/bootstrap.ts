@@ -10,6 +10,7 @@ import {
   type ReplySettings,
 } from '@ai-pier/core';
 import {
+  formatCompactCoordinatorHint,
   matterLimits,
   matterMemoryKeyPattern,
   type BootstrapMatterInput,
@@ -290,11 +291,13 @@ export function registerBootstrapRoute(
             contextMode: 'collaborate',
           });
           host.notifyWorkspaceChange();
+          const promotedMatter = await store.requireMatter(matter.id);
           return {
-            matter: await store.requireMatter(matter.id),
+            matter: promotedMatter,
             coordinatorSessionId: binding.sessionId,
             binding,
             ...(memory && { memory }),
+            coordinatorHint: formatCompactCoordinatorHint(promotedMatter.title),
           };
         }
         if (wantsLaunch && launchTarget) {

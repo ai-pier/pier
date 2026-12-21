@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import {
+  formatCompactCoordinatorHint,
   matterContextModes,
   matterLimits,
   matterMemoryKeyPattern,
@@ -209,7 +210,9 @@ export function registerSessionRoutes(
       }
       const binding = await store.assignSession(req.params.matterId, req.body);
       host.notifyWorkspaceChange();
-      return binding;
+      return binding.role === 'coordinator'
+        ? { ...binding, coordinatorHint: formatCompactCoordinatorHint(targetMatter.title) }
+        : binding;
     },
   );
 

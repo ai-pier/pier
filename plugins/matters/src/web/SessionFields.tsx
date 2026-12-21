@@ -143,7 +143,12 @@ export function Fields({
   return (
     <>
       {activeMatters.length > 0 && (
-        <div className="launch-matter-row" data-testid="new-session-matter-row">
+        <div
+          className="launch-matter-row"
+          data-testid="new-session-matter-row"
+          data-pier-env-summary={selectedMatter ? selectedMatter.title : '独立会话'}
+          data-pier-env-tone={selectedMatter ? 'bound' : 'standalone'}
+        >
           <label className="launch-matter-select">
             <Icon name="layers" size={14} />
             <select

@@ -66,8 +66,8 @@ export function NewSessionEnvironment({
     mobile,
     close,
     toggle,
-    matterSummary,
-    matterSlotRef,
+    contextSummary,
+    contextSlotRef,
     setSummaryRef,
     setFloatingRef,
     floatingStyles,
@@ -108,7 +108,7 @@ export function NewSessionEnvironment({
         className={
           'home-env-summary' +
           (open ? ' is-open' : '') +
-          (matterSummary.tone === 'bound' ? ' has-bound-matter' : '') +
+          (contextSummary.tone === 'bound' ? ' has-bound-context' : '') +
           (showMcpRow && pierMcp ? ' has-mcp' : '')
         }
         data-testid="home-env-summary"
@@ -141,17 +141,17 @@ export function NewSessionEnvironment({
             </>
           )}
 
-          {matterSummary.hasPlugin && matterSummary.label && (
+          {contextSummary.hasPlugin && contextSummary.label && (
             <>
-              <span className="home-env-dot home-env-matter-dot" aria-hidden="true">
+              <span className="home-env-dot home-env-context-dot" aria-hidden="true">
                 ·
               </span>
               <span
-                className={`home-env-matter is-${matterSummary.tone}`}
-                title={matterSummary.label}
+                className={`home-env-context is-${contextSummary.tone}`}
+                title={contextSummary.label}
               >
-                {matterSummary.tone === 'bound' && <Icon name="layers" size={12} />}
-                <span>{matterSummary.label}</span>
+                {contextSummary.tone === 'bound' && <Icon name="layers" size={12} />}
+                <span>{contextSummary.label}</span>
               </span>
             </>
           )}
@@ -244,13 +244,13 @@ export function NewSessionEnvironment({
 
           <section
             className={
-              'home-env-section home-env-matter-section' +
-              (matterSummary.hasPlugin ? '' : ' is-empty')
+              'home-env-section home-env-context-section' +
+              (contextSummary.hasPlugin ? '' : ' is-empty')
             }
-            aria-label={isEn ? 'Matter' : '归属事项'}
+            aria-label={isEn ? 'Scope' : '归属范围'}
           >
-            <div className="home-env-section-label">{isEn ? 'Matter' : '归属事项'}</div>
-            <div className="home-env-matter-slots" ref={matterSlotRef}>
+            <div className="home-env-section-label">{isEn ? 'Scope' : '归属范围'}</div>
+            <div className="home-env-context-slots" ref={contextSlotRef}>
               <PluginSlot
                 name="home.context-pills"
                 context={{

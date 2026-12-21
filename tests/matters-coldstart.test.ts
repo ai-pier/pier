@@ -253,6 +253,7 @@ test(
     assert.ok(zhRes.coordinatorSessionId);
     assert.equal(zhRes.binding?.role, 'coordinator');
     assert.equal(zhRes.binding?.contextMode, 'collaborate');
+    assert.equal(zhRes.coordinatorHint, undefined);
     const zhReceived = fake.records.get(zhRes.receipt!.nativeId)!.received[0];
     assert.ok(
       zhReceived.startsWith(
@@ -303,6 +304,27 @@ test(
     });
     assert.equal(emptyFalse.coordinatorSessionId, undefined);
     assert.equal(emptyFalse.binding, undefined);
+    assert.equal(emptyFalse.coordinatorHint, undefined);
+
+    // 4b. In-place coordinator promotion returns a compact, pull-based coordinatorHint; member assign omits it
+    const inPlaceRes = await matters.bootstrapMatter({
+      title: 'In-Place Lead Matter',
+      coordinatorSessionId: existingId,
+    });
+    assert.equal(inPlaceRes.binding?.role, 'coordinator');
+    assert.ok(inPlaceRes.coordinatorHint && inPlaceRes.coordinatorHint.length <= 120);
+    assert.match(inPlaceRes.coordinatorHint, /In-Place Lead Matter/);
+    const demotedMember = await matters.assignSessionMatter(emptyFalse.matter.id, {
+      sessionId: existingId,
+      role: 'member',
+    });
+    assert.equal(demotedMember.coordinatorHint, undefined);
+    const promotedLead = await matters.assignSessionMatter(emptyFalse.matter.id, {
+      sessionId: existingId,
+      role: 'coordinator',
+    });
+    assert.ok(promotedLead.coordinatorHint && promotedLead.coordinatorHint.length <= 120);
+    assert.match(promotedLead.coordinatorHint, /Empty Shell False/);
 
     // 5. Validation conflicts leave zero orphan matters
     const countBefore = (await matters.listMatters()).length;

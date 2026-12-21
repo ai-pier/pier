@@ -425,7 +425,12 @@ export interface BootstrapMatterResult {
   binding?: MatterSessionBinding;
   memory?: MatterMemoryEntry;
   receipt?: Receipt;
+  coordinatorHint?: string;
 }
+
+export type AssignMatterSessionResult = MatterSessionBinding & {
+  coordinatorHint?: string;
+};
 
 export interface UpdateMatterInput {
   title?: string;
@@ -520,6 +525,16 @@ function cleanInline(value: string, maxChars: number): string {
     .trim();
   if (cleaned.length <= maxChars) return cleaned;
   return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+/**
+ * Compact, pull-based role pointer returned when an existing session is promoted
+ * to coordinator in-place (via bootstrap or assign) so mid-turn self-bootstrapping
+ * sessions immediately recognize their coordinator role without bloated context.
+ */
+export function formatCompactCoordinatorHint(matterTitle: string): string {
+  const title = cleanInline(matterTitle, 80);
+  return `已设为「${title}」主控（Coordinator）：统筹与验收为主、重活优先派发子会话，按需拉取记忆与花名册并沉淀关键决策。`;
 }
 
 /**

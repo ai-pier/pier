@@ -55,27 +55,27 @@
     padding: 8px 12px;
   }
 
-  .home-env-summary:is(.has-bound-matter, .has-mcp) {
+  .home-env-summary:is(.has-bound-context, .has-mcp) {
     padding: 10px 12px;
     align-items: flex-start;
   }
 
-  .home-env-summary:is(.has-bound-matter, .has-mcp) .home-env-summary-items {
+  .home-env-summary:is(.has-bound-context, .has-mcp) .home-env-summary-items {
     flex-wrap: wrap;
     row-gap: 6px;
     overflow: visible;
   }
 
-  .home-env-summary:is(.has-bound-matter, .has-mcp) .home-env-matter-dot {
+  .home-env-summary:is(.has-bound-context, .has-mcp) .home-env-context-dot {
     display: none;
   }
 
-  .home-env-summary:is(.has-bound-matter, .has-mcp) .home-env-matter {
+  .home-env-summary:is(.has-bound-context, .has-mcp) .home-env-context {
     flex: 0 0 100%;
     max-width: 100%;
   }
 
-  .home-env-summary:is(.has-bound-matter, .has-mcp) .home-env-summary-tail {
+  .home-env-summary:is(.has-bound-context, .has-mcp) .home-env-summary-tail {
     padding-top: 1px;
   }
 
@@ -131,9 +131,7 @@
   }
 
   .home-env-location-fields .dir-picker-field,
-  .home-env-location-fields .select-menu-trigger.is-field,
-  .home-env-matter-slots .mn-ctx-pill,
-  .home-env-matter-slots .mn-home-goal-pill {
+  .home-env-location-fields .select-menu-trigger.is-field {
     height: 42px;
   }
 

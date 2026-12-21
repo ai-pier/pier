@@ -9,68 +9,65 @@ import {
   useFloating,
   useInteractions,
 } from '@floating-ui/react';
-import { formatMatterSummaryLabel } from './home-env-format.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 
-export interface MatterSummaryState {
+export interface ContextSummaryState {
   hasPlugin: boolean;
   label: string;
   tone: 'bound' | 'auto' | 'standalone';
 }
 
-const EMPTY_MATTER_SUMMARY: MatterSummaryState = {
+const EMPTY_CONTEXT_SUMMARY: ContextSummaryState = {
   hasPlugin: false,
   label: '',
   tone: 'standalone',
 };
 
 const CHILD_POPOVER_SELECTOR =
-  '[data-testid="dir-picker-popover"], .select-menu-popover, [data-testid="mn-home-scope-popover"]';
+  '[data-testid="dir-picker-popover"], .select-menu-popover, [data-pier-floating-overlay="popover"]';
 const BLOCKING_DIALOG_SELECTOR =
-  '[data-testid="mn-drawer"], [data-testid="permission-confirm-dialog"]';
+  '[data-pier-floating-overlay="modal"], [data-testid="permission-confirm-dialog"]';
 const NESTED_SURFACE_SELECTOR =
-  '.dir-popover, .select-menu-popover, [data-testid="mn-home-scope-popover"], [data-testid="mn-drawer"], [data-testid="permission-confirm-dialog"]';
+  '.dir-popover, .select-menu-popover, [data-pier-floating-overlay], [data-testid="permission-confirm-dialog"]';
 
 function isInsideNestedSurface(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest(NESTED_SURFACE_SELECTOR));
 }
 
-function readMatterSummary(container: HTMLElement | null, isEn: boolean): MatterSummaryState {
-  if (!container) return EMPTY_MATTER_SUMMARY;
+function parseSummaryTone(raw: string | undefined): ContextSummaryState['tone'] {
+  if (raw === 'bound' || raw === 'auto') return raw;
+  return 'standalone';
+}
 
-  const mnPill = container.querySelector<HTMLElement>('[data-testid="mn-home-scope-pill"]');
-  if (mnPill) {
-    const label =
-      mnPill.querySelector('.mn-ctx-pill-label')?.textContent?.trim() ||
-      mnPill.textContent?.trim() ||
-      '';
-    const isBound = mnPill.classList.contains('is-bound');
-    const isAuto = !isBound && (label === '自动归组' || label === 'Auto-group');
+function readContextSummary(container: HTMLElement | null, isEn: boolean): ContextSummaryState {
+  if (!container) return EMPTY_CONTEXT_SUMMARY;
+
+  const declared = container.querySelector<HTMLElement>('[data-pier-env-summary]');
+  if (declared) {
+    const label = declared.dataset.pierEnvSummary?.trim() || declared.textContent?.trim() || '';
     return {
       hasPlugin: true,
       label,
-      tone: isBound ? 'bound' : isAuto ? 'auto' : 'standalone',
+      tone: parseSummaryTone(declared.dataset.pierEnvTone),
     };
   }
 
-  const matterSelect = container.querySelector<HTMLSelectElement>(
-    '[data-testid="new-session-matter-row"] select[aria-label="所属事项"]',
-  );
-  if (matterSelect) {
+  const slotSelect = container.querySelector<HTMLSelectElement>('select');
+  if (slotSelect) {
     const rawLabel =
-      matterSelect.selectedOptions[0]?.textContent?.trim() || (isEn ? 'Standalone' : '独立会话');
-    const isBound = Boolean(matterSelect.value);
+      slotSelect.selectedOptions[0]?.textContent?.trim() || (isEn ? 'Standalone' : '独立会话');
+    const isBound = Boolean(slotSelect.value);
     return {
       hasPlugin: true,
-      label: isBound ? formatMatterSummaryLabel(rawLabel) : rawLabel,
+      label: rawLabel,
       tone: isBound ? 'bound' : 'standalone',
     };
   }
 
   return container.querySelector('button, select, input, a')
     ? { hasPlugin: true, label: '', tone: 'standalone' }
-    : EMPTY_MATTER_SUMMARY;
+    : EMPTY_CONTEXT_SUMMARY;
 }
 
 export function useNewSessionEnvironment({
@@ -83,10 +80,10 @@ export function useNewSessionEnvironment({
   seedNonce?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [matterSummary, setMatterSummary] = useState<MatterSummaryState>(EMPTY_MATTER_SUMMARY);
+  const [contextSummary, setContextSummary] = useState<ContextSummaryState>(EMPTY_CONTEXT_SUMMARY);
   const mobile = useMobileViewport();
   const summaryBtnRef = useRef<HTMLButtonElement | null>(null);
-  const matterSlotRef = useRef<HTMLDivElement | null>(null);
+  const contextSlotRef = useRef<HTMLDivElement | null>(null);
   const prevSeedRef = useRef(seedNonce);
 
   useEffect(() => {
@@ -149,13 +146,13 @@ export function useNewSessionEnvironment({
     return () => document.removeEventListener('keydown', onKeyDown, true);
   }, [open]);
 
-  // Keep summary bar synchronized with plugin-rendered matter state (single source of truth).
+  // Keep summary bar synchronized with plugin-rendered context state (single source of truth).
   useEffect(() => {
-    const node = matterSlotRef.current;
+    const node = contextSlotRef.current;
     if (!node) return;
     const sync = () => {
-      const next = readMatterSummary(node, isEn);
-      setMatterSummary((prev) =>
+      const next = readContextSummary(node, isEn);
+      setContextSummary((prev) =>
         prev.hasPlugin === next.hasPlugin && prev.label === next.label && prev.tone === next.tone
           ? prev
           : next,
@@ -168,7 +165,13 @@ export function useNewSessionEnvironment({
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['class', 'value', 'selected'],
+      attributeFilter: [
+        'class',
+        'value',
+        'selected',
+        'data-pier-env-summary',
+        'data-pier-env-tone',
+      ],
     });
     node.addEventListener('change', sync);
     return () => {
@@ -190,8 +193,8 @@ export function useNewSessionEnvironment({
     mobile,
     close,
     toggle,
-    matterSummary,
-    matterSlotRef: matterSlotRef as RefObject<HTMLDivElement | null>,
+    contextSummary,
+    contextSlotRef: contextSlotRef as RefObject<HTMLDivElement | null>,
     setSummaryRef,
     setFloatingRef: refs.setFloating,
     floatingStyles,

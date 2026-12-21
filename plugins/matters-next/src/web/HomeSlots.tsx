@@ -319,6 +319,10 @@ export function HomeContextPillSlot({
         type="button"
         className={'mn-ctx-pill' + (current?.matterId ? ' is-bound' : '')}
         data-testid="mn-home-scope-pill"
+        data-pier-env-summary={pillLabel}
+        data-pier-env-tone={
+          current?.matterId ? 'bound' : defaultMode === 'auto' ? 'auto' : 'standalone'
+        }
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={busy}
@@ -369,6 +373,7 @@ export function HomeContextPillSlot({
           className="mn-popover"
           role="menu"
           data-testid="mn-home-scope-popover"
+          data-pier-floating-overlay="popover"
           aria-label={isEn ? 'Conversation grouping' : '归属模式'}
         >
           <button

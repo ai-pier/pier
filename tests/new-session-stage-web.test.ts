@@ -493,7 +493,7 @@ test(
           const summaryMetrics = await summary.evaluate((el) => {
             const cwdEl = el.querySelector<HTMLElement>('.home-env-cwd-text')!;
             const devEl = el.querySelector<HTMLElement>('.home-env-device > span')!;
-            const matterEl = el.querySelector<HTMLElement>('.home-env-matter > span')!;
+            const matterEl = el.querySelector<HTMLElement>('.home-env-context > span')!;
             return {
               cwdTruncated: cwdEl.scrollWidth > cwdEl.clientWidth + 1,
               devTruncated: devEl.scrollWidth > devEl.clientWidth + 1,

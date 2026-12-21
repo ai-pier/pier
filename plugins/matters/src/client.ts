@@ -1,6 +1,7 @@
 import type { Agent, ReplySettings, PierMcpAccess, Receipt } from '@ai-pier/core';
 import type {
   AssignMatterSessionInput,
+  AssignMatterSessionResult,
   BootstrapMatterInput,
   BootstrapMatterResult,
   CreateDelegationInput,
@@ -120,7 +121,7 @@ export class MattersClient {
     input: AssignMatterSessionInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.api.requestJson<MatterSessionBinding>(
+    return this.api.requestJson<AssignMatterSessionResult>(
       '/api/matters/' + encodeURIComponent(matterId) + '/sessions',
       {
         signal: options.signal,

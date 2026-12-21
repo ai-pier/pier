@@ -69,16 +69,6 @@ export function formatCompactCwd(dirPath: string, home?: string): string {
   return `…/${segments[segments.length - 1]}`;
 }
 
-/**
- * Strip redundant "事项：" / "Matter: " prefix when rendering next to a dedicated
- * matter icon in the compact environment summary bar.
- */
-export function formatMatterSummaryLabel(label: string): string {
-  const trimmed = label.trim();
-  if (!trimmed) return '';
-  return trimmed.replace(/^(?:事项[：:]\s*|Matter:\s*)/i, '').trim() || trimmed;
-}
-
 export function isNativePresetProvider(providerId?: string): boolean {
   return !providerId || providerId === nativeProviderId;
 }
