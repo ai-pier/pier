@@ -1,11 +1,61 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { discardImages } from './draft-images.ts';
-import { writeComposerDraft } from './composer-draft.ts';
-import { loadDraft, problem, type Draft, type FailedSendRecord } from './environment.ts';
+import { writeComposerDraft } from './draft-events.ts';
+import {
+  getDraftStorageNamespace,
+  loadDraft,
+  problem,
+  type Draft,
+  type FailedSendRecord,
+} from './environment.ts';
 import { SETTINGS_CONFLICT_CODE } from './reply-submission.ts';
 import type { SettingsConflictErrorFact } from './composer-conflict.ts';
 
 export const DELIVERY_UNKNOWN_CODE = 'delivery_unknown';
+
+const DEFINITE_HTTP_REJECT_STATUSES = new Set([400, 401, 403, 404, 405, 413, 415, 422]);
+const UNCERTAIN_HTTP_STATUSES = new Set([0, 408, 502, 504]);
+const UNCERTAIN_ERROR_CODES = new Set([
+  DELIVERY_UNKNOWN_CODE,
+  'timeout',
+  'request_timeout',
+  'gateway_timeout',
+  'bad_gateway',
+  'network_error',
+]);
+
+/**
+ * True when an error leaves server delivery/creation uncertain (network drop,
+ * TypeError/AbortError/NetworkError, non-JSON gateway 5xx/502/504 `http_error`,
+ * missing status, or explicit `delivery_unknown`). Callers MUST retain the
+ * original `requestId` so retries stay idempotent instead of double-delivering.
+ */
+export function isDeliveryUnknownError(error: unknown): boolean {
+  if (!(error instanceof PierClientError)) return true;
+  const code = error.code?.trim();
+  if (!code) return true;
+  if (code === SETTINGS_CONFLICT_CODE) return false;
+  if (UNCERTAIN_ERROR_CODES.has(code)) return true;
+  if (code === 'http_error') {
+    return !DEFINITE_HTTP_REJECT_STATUSES.has(error.status);
+  }
+  if (!Number.isInteger(error.status) || UNCERTAIN_HTTP_STATUSES.has(error.status)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Only definite rejections (e.g. HTTP 400/401/403/404/413/422 or structured
+ * daemon rejection codes) may release the original `requestId`. Uncertain
+ * outcomes and settings conflicts keep the original `requestId` locked.
+ */
+export function shouldKeepRequestIdOnFailure(error: unknown): boolean {
+  if (error instanceof PierClientError && error.code === SETTINGS_CONFLICT_CODE) {
+    return true;
+  }
+  return isDeliveryUnknownError(error);
+}
 
 export interface ComposerErrorFacts {
   errorCode?: string;
@@ -59,9 +109,22 @@ export function buildFailedSendRecord(
   locale: 'zh' | 'en',
   requestId?: string,
 ): FailedSendRecord {
-  const code = error instanceof PierClientError && error.code ? error.code : undefined;
+  const unknownOutcome = isDeliveryUnknownError(error);
+  const code = unknownOutcome
+    ? DELIVERY_UNKNOWN_CODE
+    : error instanceof PierClientError && error.code
+      ? error.code
+      : undefined;
+  const rawMessage = problem(error, locale).trim();
+  const fallbackMessage = unknownOutcome
+    ? locale === 'en'
+      ? 'Delivery outcome unknown. Verify before resending.'
+      : '未收到确切回执，请核对送达状态后再重试。'
+    : locale === 'en'
+      ? 'Request did not complete.'
+      : '请求未完成。';
   return {
-    message: problem(error, locale),
+    message: rawMessage || fallbackMessage,
     ...(code ? { code } : {}),
     at: Date.now(),
     ...(requestId ? { requestId } : {}),
@@ -89,17 +152,22 @@ function safeWriteComposerDraft(
  * - All other definitive failures release `requestId` so 1-click retry sends a
  *   fresh operation ID instead of hitting the journal's failed-entry replay.
  */
+function matchesStorageNamespace(expectedNamespace?: string): boolean {
+  return expectedNamespace === undefined || getDraftStorageNamespace() === expectedNamespace;
+}
+
 export function recordDraftSendFailure(
   id: string,
   outgoingRequestId: string,
   error: unknown,
   locale: 'zh' | 'en',
+  expectedNamespace?: string,
 ): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId !== outgoingRequestId) return;
   const failedSend = buildFailedSendRecord(error, locale, outgoingRequestId);
-  const keepRequestLock =
-    failedSend.code === DELIVERY_UNKNOWN_CODE || failedSend.code === SETTINGS_CONFLICT_CODE;
+  const keepRequestLock = shouldKeepRequestIdOnFailure(error);
   safeWriteComposerDraft(
     id,
     keepRequestLock
@@ -125,7 +193,9 @@ export function recordRecoveredOperationFailure(
   requestId: string,
   recordedError: { code?: string; message?: string } | undefined,
   locale: 'zh' | 'en',
+  expectedNamespace?: string,
 ): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   if (recordedError?.code === SETTINGS_CONFLICT_CODE) return;
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
@@ -154,7 +224,12 @@ export function recordRecoveredOperationFailure(
  * operation journal no longer has the record (`operation_not_found`), while
  * preserving the durable `failedSend` banner and user draft.
  */
-export function releaseMissingOperationLock(id: string, requestId: string): void {
+export function releaseMissingOperationLock(
+  id: string,
+  requestId: string,
+  expectedNamespace?: string,
+): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
   if (!current.failedSend || current.failedSend.code === DELIVERY_UNKNOWN_CODE) return;
@@ -188,7 +263,12 @@ export function dismissDraftFailedSend(id: string): void {
  * Reconcile a draft whose `failedSend.requestId` was actually observed in the
  * server transcript (e.g. transport dropped after reaching the daemon).
  */
-export function clearDeliveredFailedDraft(id: string, requestId: string): void {
+export function clearDeliveredFailedDraft(
+  id: string,
+  requestId: string,
+  expectedNamespace?: string,
+): void {
+  if (!matchesStorageNamespace(expectedNamespace)) return;
   const current = loadDraft(id);
   if (current.requestId || current.failedSend?.requestId !== requestId) return;
   if (current.images?.length) void discardImages(current.images);

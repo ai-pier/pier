@@ -20,7 +20,7 @@ import {
 import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { loadDraft, problem } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, problem } from './environment.ts';
 import {
   applyDraftMention,
   attachDraftImages,
@@ -35,6 +35,7 @@ import {
   clearDeliveredFailedDraft,
   deriveComposerErrorFacts,
   dismissDraftFailedSend,
+  isDeliveryUnknownError,
   recordDraftSendFailure,
   recordRecoveredOperationFailure,
   releaseMissingOperationLock,
@@ -116,6 +117,7 @@ export function useReplyComposer({
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
+  const mountedNamespace = useRef(getDraftStorageNamespace());
   const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
   const draft: ReturnType<typeof loadDraft> = useMemo(() => JSON.parse(snapshot), [snapshot]);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -189,7 +191,8 @@ export function useReplyComposer({
   const mutation = useSessionSend(
     detail,
     client,
-    ({ requestId, settings }, receipt, at) => {
+    ({ requestId, settings, storageNamespace }, receipt, at) => {
+      if (storageNamespace !== undefined && getDraftStorageNamespace() !== storageNamespace) return;
       if (settings) {
         presets.record({
           ...presetSelection(
@@ -202,10 +205,10 @@ export function useReplyComposer({
           requestId,
         });
       }
-      settleDraft(id, requestId, receipt, at);
+      settleDraft(id, requestId, receipt, at, storageNamespace);
     },
-    ({ requestId }, error) => {
-      recordDraftSendFailure(id, requestId, error, locale);
+    ({ requestId, storageNamespace }, error) => {
+      recordDraftSendFailure(id, requestId, error, locale, storageNamespace);
     },
   );
   const local = latest?.outgoing.requestId === draft.requestId ? latest : undefined;
@@ -215,8 +218,7 @@ export function useReplyComposer({
     draft.failedSend?.code === DELIVERY_UNKNOWN_CODE &&
     draft.failedSend.requestId === draft.requestId;
   const localUnknown =
-    (localError instanceof PierClientError && localError.code === DELIVERY_UNKNOWN_CODE) ||
-    persistedUnknown;
+    (localError !== undefined && isDeliveryUnknownError(localError)) || persistedUnknown;
   const recovering = !!draft.requestId && !delivered && (!local || localUnknown);
   const recovery = useQuery({
     ...operationOptions(id, draft.requestId ?? ''),
@@ -263,14 +265,16 @@ export function useReplyComposer({
     dismissDraftFailedSend(id);
   }
   useEffect(() => {
+    const namespace = mountedNamespace.current;
+    if (getDraftStorageNamespace() !== namespace) return;
     if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
-      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt);
+      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt, namespace);
     } else if (deliveredFailedRequestId) {
-      clearDeliveredFailedDraft(id, deliveredFailedRequestId);
+      clearDeliveredFailedDraft(id, deliveredFailedRequestId, namespace);
     } else if (draft.requestId && recorded?.state === 'failed') {
-      recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale);
+      recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale, namespace);
     } else if (draft.requestId && lookupCode === 'operation_not_found' && draft.failedSend) {
-      releaseMissingOperationLock(id, draft.requestId);
+      releaseMissingOperationLock(id, draft.requestId, namespace);
     }
   }, [
     id,
@@ -436,6 +440,7 @@ export function useReplyComposer({
       newRequestId: crypto.randomUUID(),
     });
     const outgoing: Outgoing = {
+      storageNamespace: getDraftStorageNamespace(),
       text: current.text,
       images: current.images,
       mentions: current.mentions,

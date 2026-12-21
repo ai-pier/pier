@@ -588,6 +588,7 @@ test(
     assert.ok(sw.includes('#session='));
     assert.match(sw, /const CACHE_NAME = 'pier-static-[0-9a-f]{12}';/);
     assert.ok(!sw.includes("'pier-static-dev'"), 'build-pwa must stamp asset fingerprint');
+    assert.ok(!sw.includes('ICON_ASSET_PATTERN'), 'sw.js must not Cache-First lock unhashed icons');
   },
 );
 

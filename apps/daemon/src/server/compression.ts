@@ -23,17 +23,26 @@ const Q_VALUE_PATTERN = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
 export type SupportedEncoding = 'br' | 'gzip';
 
+export interface AcceptEncodingPreferences {
+  /** Supported compressed encodings acceptable to the client, ordered by descending q-value. */
+  accepted: SupportedEncoding[];
+  /** Whether an uncompressed (`identity`) representation is acceptable per RFC 9110 §12.5.3. */
+  identityAcceptable: boolean;
+}
+
 /**
- * Parse `Accept-Encoding` per RFC 9110 §12.5.3 and pick `'br'`, `'gzip'`, or `null`.
- * Respects explicit `q=0` exclusions, relative weights, `x-gzip` alias, and `*` wildcards,
- * preferring `'br'` over `'gzip'` on equal positive weights.
+ * Parse `Accept-Encoding` per RFC 9110 §12.5.3, tracking explicit `q=0`
+ * exclusions for `br`, `gzip`/`x-gzip`, `identity`, and `*`.
  */
-export function negotiateEncoding(header: string | string[] | undefined): SupportedEncoding | null {
+export function parseAcceptEncoding(
+  header: string | string[] | undefined,
+): AcceptEncodingPreferences {
   const raw = Array.isArray(header) ? header.join(',') : header;
-  if (!raw || !raw.trim()) return null;
+  if (!raw || !raw.trim()) return { accepted: [], identityAcceptable: true };
 
   let brQ: number | undefined;
   let gzipQ: number | undefined;
+  let identityQ: number | undefined;
   let wildcardQ: number | undefined;
 
   for (const item of raw.split(',')) {
@@ -63,6 +72,8 @@ export function negotiateEncoding(header: string | string[] | undefined): Suppor
       brQ = brQ === undefined ? q : Math.max(brQ, q);
     } else if (coding === 'gzip' || coding === 'x-gzip') {
       gzipQ = gzipQ === undefined ? q : Math.max(gzipQ, q);
+    } else if (coding === 'identity') {
+      identityQ = identityQ === undefined ? q : Math.max(identityQ, q);
     } else if (coding === '*') {
       wildcardQ = wildcardQ === undefined ? q : Math.max(wildcardQ, q);
     }
@@ -70,9 +81,34 @@ export function negotiateEncoding(header: string | string[] | undefined): Suppor
 
   const effectiveBr = brQ !== undefined ? brQ : (wildcardQ ?? 0);
   const effectiveGzip = gzipQ !== undefined ? gzipQ : (wildcardQ ?? 0);
+  const identityAcceptable =
+    identityQ !== undefined ? identityQ > 0 : wildcardQ !== undefined ? wildcardQ > 0 : true;
 
-  if (effectiveBr <= 0 && effectiveGzip <= 0) return null;
-  return effectiveBr >= effectiveGzip ? 'br' : 'gzip';
+  const accepted: Array<{ encoding: SupportedEncoding; q: number }> = [];
+  if (effectiveBr > 0) accepted.push({ encoding: 'br', q: effectiveBr });
+  if (effectiveGzip > 0) accepted.push({ encoding: 'gzip', q: effectiveGzip });
+  accepted.sort((a, b) => b.q - a.q);
+  return { accepted: accepted.map((entry) => entry.encoding), identityAcceptable };
+}
+
+/**
+ * Parse `Accept-Encoding` per RFC 9110 §12.5.3 and return all acceptable
+ * supported encodings ordered by descending preference (`'br'` preferred over
+ * `'gzip'` on equal weights). Explicit `q=0` exclusions are never returned.
+ */
+export function negotiateAcceptedEncodings(
+  header: string | string[] | undefined,
+): SupportedEncoding[] {
+  return parseAcceptEncoding(header).accepted;
+}
+
+/**
+ * Parse `Accept-Encoding` per RFC 9110 §12.5.3 and pick `'br'`, `'gzip'`, or `null`.
+ * Respects explicit `q=0` exclusions, relative weights, `x-gzip` alias, and `*` wildcards,
+ * preferring `'br'` over `'gzip'` on equal positive weights.
+ */
+export function negotiateEncoding(header: string | string[] | undefined): SupportedEncoding | null {
+  return negotiateAcceptedEncodings(header)[0] ?? null;
 }
 
 /** Check whether a `Content-Type` header names a compressible text/JSON media type. */
@@ -142,28 +178,62 @@ async function compressBuffer(raw: Buffer, encoding: SupportedEncoding): Promise
  * pass through untouched.
  */
 export function registerResponseCompression(app: FastifyInstance): void {
+  app.addHook('onRequest', async (req, reply) => {
+    const isWebSocketUpgrade =
+      req.method === 'GET' &&
+      /\bwebsocket\b/i.test(String(req.headers.upgrade ?? '')) &&
+      /\bupgrade\b/i.test(String(req.headers.connection ?? ''));
+    if (req.method === 'OPTIONS' || isWebSocketUpgrade) return;
+    if (req.headers['accept-encoding'] === undefined) return;
+    const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
+    if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
+      appendVaryAcceptEncoding(reply);
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(406).send();
+    }
+  });
   app.addHook('onSend', async (req, reply, payload) => {
-    if (req.method === 'HEAD') return payload;
     const status = reply.statusCode;
-    if (status < 200 || status === 204 || status === 206 || status === 304) return payload;
+    if (status < 200 || status >= 300 || status === 204 || status === 206) return payload;
     if (reply.getHeader('content-encoding') !== undefined) return payload;
     if (reply.getHeader('content-range') !== undefined) return payload;
+    const prefs = parseAcceptEncoding(req.headers['accept-encoding']);
+    if (prefs.accepted.length === 0 && !prefs.identityAcceptable) {
+      if (payload && typeof (payload as { destroy?: () => void }).destroy === 'function') {
+        (payload as { destroy: () => void }).destroy();
+      }
+      reply.removeHeader('etag');
+      reply.removeHeader('content-length');
+      appendVaryAcceptEncoding(reply);
+      reply.code(406);
+      return '';
+    }
+    if (req.method === 'HEAD') return payload;
     if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
     if (hasNoTransform(reply.getHeader('cache-control'))) return payload;
-    if (!isCompressibleContentType(reply.getHeader('content-type'))) return payload;
+    if (!isCompressibleContentType(reply.getHeader('content-type'))) {
+      if (!prefs.identityAcceptable) {
+        reply.removeHeader('etag');
+        reply.removeHeader('content-length');
+        appendVaryAcceptEncoding(reply);
+        reply.code(406);
+        return '';
+      }
+      return payload;
+    }
 
     const rawBytes =
       typeof payload === 'string' ? Buffer.byteLength(payload, 'utf8') : payload.byteLength;
-    if (rawBytes < MIN_COMPRESS_BYTES) return payload;
+    const encoding = prefs.accepted[0] ?? null;
+    if (rawBytes < MIN_COMPRESS_BYTES && prefs.identityAcceptable) return payload;
 
     appendVaryAcceptEncoding(reply);
 
-    const encoding = negotiateEncoding(req.headers['accept-encoding']);
     if (!encoding) return payload;
 
     const rawBuffer = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
     const compressed = await compressBuffer(rawBuffer, encoding);
-    if (compressed.byteLength >= rawBuffer.byteLength) return payload;
+    if (compressed.byteLength >= rawBuffer.byteLength && prefs.identityAcceptable) return payload;
 
     reply.header('content-encoding', encoding);
     reply.header('content-length', compressed.byteLength);

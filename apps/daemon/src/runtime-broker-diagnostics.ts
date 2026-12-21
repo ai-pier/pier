@@ -1,5 +1,22 @@
 import { channel } from 'node:diagnostics_channel';
 import { extractSafeQuotaError } from './quota-service.ts';
+import {
+  KNOWN_DIAGNOSTIC_AGENTS,
+  KNOWN_DIAGNOSTIC_CLASSIFICATIONS,
+  KNOWN_DIAGNOSTIC_EVENTS,
+  KNOWN_DIAGNOSTIC_KINDS,
+  KNOWN_DIAGNOSTIC_METHODS,
+  KNOWN_DIAGNOSTIC_OPERATIONS,
+  KNOWN_DIAGNOSTIC_OUTCOMES,
+  KNOWN_DIAGNOSTIC_REASONS,
+  KNOWN_DIAGNOSTIC_STAGES,
+  KNOWN_DIAGNOSTIC_TRANSPORTS,
+  sanitizeAllowlistedToken,
+  sanitizeDiagnosticCode,
+  sanitizeDiagnosticErrorCode,
+  sanitizeDiagnosticErrorName,
+  sanitizeDiagnosticSource,
+} from './diagnostic-allowlist.ts';
 
 /**
  * Native runtime diagnostic channels observed inside the isolated runtime-broker
@@ -18,25 +35,26 @@ export const RUNTIME_BROKER_DIAGNOSTIC_CHANNELS = [
 
 export type SanitizedBrokerDiagnostic = Record<string, string | number | boolean>;
 
-const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
+const STRING_SANITIZERS: Readonly<Record<string, (value: string) => string>> = {
+  code: sanitizeDiagnosticCode,
+  errorCode: sanitizeDiagnosticErrorCode,
+  errorName: sanitizeDiagnosticErrorName,
+  stage: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_STAGES),
+  phase: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_STAGES),
+  reason: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_REASONS),
+  kind: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_KINDS),
+  agent: (v) => sanitizeAllowlistedToken(v.toLowerCase(), KNOWN_DIAGNOSTIC_AGENTS),
+  source: sanitizeDiagnosticSource,
+  method: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_METHODS),
+  event: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_EVENTS),
+  operation: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_OPERATIONS),
+  outcome: (v) => sanitizeAllowlistedToken(v, KNOWN_DIAGNOSTIC_OUTCOMES),
+  transport: (v) => sanitizeAllowlistedToken(v.toLowerCase(), KNOWN_DIAGNOSTIC_TRANSPORTS),
+  classification: (v) =>
+    sanitizeAllowlistedToken(v.toLowerCase(), KNOWN_DIAGNOSTIC_CLASSIFICATIONS),
+};
 
-const STRING_KEYS = [
-  'code',
-  'errorCode',
-  'errorName',
-  'stage',
-  'phase',
-  'reason',
-  'kind',
-  'agent',
-  'source',
-  'method',
-  'event',
-  'operation',
-  'outcome',
-  'transport',
-  'classification',
-] as const;
+const STRING_KEYS = Object.keys(STRING_SANITIZERS);
 
 const NUMBER_KEYS = [
   'status',
@@ -53,14 +71,15 @@ const NUMBER_KEYS = [
 const BOOLEAN_KEYS = ['retriable', 'retryable', 'aborted', 'timeout'] as const;
 
 /**
- * Strict allowlist sanitizer for broker diagnostic channel payloads.
- * Preserves only bounded machine-readable codes/stages/numeric statuses and
- * guarantees prompts, credentials, URLs, and personal identities never reach disk.
+ * Strict closed-set allowlist sanitizer for broker diagnostic channel payloads.
+ * Preserves only known machine-readable codes/stages/numeric statuses and maps
+ * any unrecognized string token to `'unknown'`, guaranteeing prompts, usernames,
+ * credentials, URLs, and personal identities never reach disk.
  */
 export function sanitizeBrokerDiagnosticEvent(event: unknown): SanitizedBrokerDiagnostic {
   const out: SanitizedBrokerDiagnostic = {};
   if (typeof event === 'string') {
-    out.code = SAFE_TOKEN_PATTERN.test(event) ? event : 'diagnostic_event';
+    out.code = sanitizeDiagnosticCode(event);
     return out;
   }
   if (event instanceof Error) {
@@ -73,8 +92,8 @@ export function sanitizeBrokerDiagnosticEvent(event: unknown): SanitizedBrokerDi
     const record = event as Record<string, unknown>;
     for (const key of STRING_KEYS) {
       const val = record[key];
-      if (typeof val === 'string' && SAFE_TOKEN_PATTERN.test(val)) {
-        out[key] = val;
+      if (typeof val === 'string') {
+        out[key] = STRING_SANITIZERS[key]!(val);
       }
     }
     for (const key of NUMBER_KEYS) {

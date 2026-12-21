@@ -1,13 +1,27 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { commitNavigation } from './mobile/useMobileNavStack.ts';
+import { setDraftAccountScope } from './draft-persistence.ts';
 export {
   DRAFT_PREFIX,
+  defaultDraftStore,
+  formatDraftAccountScope,
+  getDraftAccountScope,
+  getDraftStorageNamespace,
+  hasUnsavedEphemeralDrafts,
+  isEphemeralDraftAccountScope,
+  isUnverifiedAccountScope,
   loadDraft,
+  resolveAuthenticatedDraftScope,
   saveDraft,
+  selectActiveWorkspaceScope,
   sentDraftId,
   sentDrafts,
+  setDraftAccountScope,
   type Draft,
+  type DraftAccountIdentity,
   type FailedSendRecord,
+  type ResolveDraftScopeInput,
+  type WorkspaceScopeTransition,
 } from './draft-persistence.ts';
 
 const TOKEN_KEY = 'ai-pier.token';
@@ -55,6 +69,9 @@ export function forgetPasswordSession(token: string) {
   if (localStorage.getItem(PASSWORD_SESSION_KEY) === token)
     localStorage.removeItem(PASSWORD_SESSION_KEY);
   if (sessionStorage.getItem(TOKEN_KEY) === token) sessionStorage.removeItem(TOKEN_KEY);
+  if (!sessionStorage.getItem(TOKEN_KEY) && !localStorage.getItem(PASSWORD_SESSION_KEY)) {
+    setDraftAccountScope('');
+  }
 }
 export function securePasswordPage() {
   return (

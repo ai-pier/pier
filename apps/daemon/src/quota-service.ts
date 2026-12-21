@@ -22,6 +22,11 @@ import { localQuotaReadSchema, quotaScopeSchema, quotaViewSchema } from './quota
 import { QuotaStore, quotaRecordKey, unverifiedScopeSource } from './quota-store.ts';
 import { resolveQuotaAttribution } from './quota-attribution.ts';
 import type { ProviderQuotaReader } from './provider-quota.ts';
+import {
+  sanitizeDiagnosticErrorCode,
+  sanitizeDiagnosticErrorName,
+  sanitizeDiagnosticSource,
+} from './diagnostic-allowlist.ts';
 
 export type QuotaDiagnosticStage = 'passive' | 'refresh' | 'attribution';
 
@@ -34,13 +39,11 @@ export interface QuotaDiagnosticFields {
   errorCode?: string;
 }
 
-const SAFE_DIAGNOSTIC_TOKEN = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
-
 function safeDiagnosticCodeFromRecord(value: unknown): string | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const record = value as Record<string, unknown>;
-  if (typeof record.code === 'string' && SAFE_DIAGNOSTIC_TOKEN.test(record.code)) {
-    return record.code;
+  if (typeof record.code === 'string') {
+    return sanitizeDiagnosticErrorCode(record.code);
   }
   if (typeof record.errcode === 'number' && Number.isInteger(record.errcode)) {
     return `SQLITE_${record.errcode}`;
@@ -57,21 +60,21 @@ function safeDiagnosticCodeFromRecord(value: unknown): string | undefined {
 }
 
 /**
- * Extract only bounded, machine-readable error metadata for quota diagnostics.
+ * Extract only allowlisted machine-readable error metadata for quota diagnostics.
  * Never includes error messages, URLs, tokens, headers, or account identities.
  */
 export function extractSafeQuotaError(
   error: unknown,
 ): Pick<QuotaDiagnosticFields, 'errorName' | 'errorCode'> {
   if (error instanceof PierError) {
-    const errorCode = SAFE_DIAGNOSTIC_TOKEN.test(error.code) ? error.code : undefined;
+    const errorCode = sanitizeDiagnosticErrorCode(error.code);
     return {
       errorName: 'PierError',
-      ...(errorCode ? { errorCode } : {}),
+      errorCode,
     };
   }
   if (error instanceof Error) {
-    const errorName = SAFE_DIAGNOSTIC_TOKEN.test(error.name) ? error.name : 'Error';
+    const errorName = sanitizeDiagnosticErrorName(error.name);
     const errorCode =
       safeDiagnosticCodeFromRecord(error) ?? safeDiagnosticCodeFromRecord(error.cause);
     return {
@@ -342,7 +345,9 @@ export class DeviceQuotaService implements LocalQuotaService {
                 ? 'timeout'
                 : 'upstream-error';
           this.options.diagnostic?.({
-            source,
+            source: sanitizeDiagnosticSource(
+              owner.kind === 'provider' ? 'provider' : binding.agent,
+            ),
             operationId: randomUUID(),
             code,
             stage: 'passive',
@@ -482,7 +487,9 @@ export class DeviceQuotaService implements LocalQuotaService {
     }
     if (current.kind === 'failed') {
       this.options.diagnostic?.({
-        source: target.sourceBindingId,
+        source: sanitizeDiagnosticSource(
+          target.owner.kind === 'provider' ? 'provider' : binding.agent,
+        ),
         operationId,
         code: current.code,
         stage: 'refresh',
@@ -529,7 +536,7 @@ export class DeviceQuotaService implements LocalQuotaService {
       );
     } catch (error) {
       this.options.diagnostic?.({
-        source: resolved.binding.sourceBindingId,
+        source: sanitizeDiagnosticSource(resolved.binding.agent),
         operationId: randomUUID(),
         code: 'attribution-source-unavailable',
         stage: 'attribution',

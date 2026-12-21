@@ -8,14 +8,18 @@ import {
   type Session,
   type SessionMention,
 } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
 import type { RecentDirectory } from './DirectoryPicker.tsx';
 import type { DraftImage } from './draft-images.ts';
 import {
   DRAFT_PREFIX,
   defaultDraftStore,
+  getDraftStorageNamespace,
+  loadDraft,
   parseDraftImages,
   parseFailedSend,
   saveDraft,
+  type Draft,
   type FailedSendRecord,
 } from './draft-persistence.ts';
 
@@ -98,6 +102,32 @@ export function saveLastUsedPermission(agent: Agent, mode?: string) {
 
 export type CreationPreset = 'standard' | 'mesh';
 
+export interface NewSessionProps {
+  mode?: 'home';
+  seedNonce?: number;
+  client: PierClient;
+  sessions?: readonly Session[];
+  editorMarkdown?: boolean;
+  deferRichEditor?: boolean;
+  initialCwd?: string;
+  initialDeviceId?: string;
+  initialAgent?: Agent;
+  preferredAgent?: Agent;
+  preferredPermissionMode?: string;
+  initialText?: string;
+  close?(): void;
+  demo?: boolean;
+  initialPreset?: CreationPreset;
+  initialPluginData?: Record<string, unknown>;
+  /** Fork/runtime-switch lineage source; passed through to creation so generic lifecycle hooks can inherit lineage. */
+  sourceSessionId?: string;
+  lineageKind?: 'fork' | 'switch-runtime';
+  preserveForm?: boolean;
+  onCreated?(handoff: CreatedSessionHandoff): void;
+  onManageProviders?(): void;
+  onOpenSidebar?(): void;
+}
+
 export interface PendingCreation {
   deviceId?: string;
   agent: Agent;
@@ -105,6 +135,7 @@ export interface PendingCreation {
   text: string;
   images: DraftImage[];
   requestId: string;
+  draftVersion?: string;
   permissionMode?: string;
   modelSettings?: ReplySettings;
   providerId?: string;
@@ -113,7 +144,62 @@ export interface PendingCreation {
   mentions?: SessionMention[];
   pluginData?: Record<string, unknown>;
   failedSend?: FailedSendRecord;
+  /** Original authoring/submit timestamp of this draft version; never overwritten on late failure. */
+  draftUpdatedAt?: number;
+  failedAt?: number;
   updatedAt?: number;
+}
+
+export interface CreationDraftOwnership {
+  requestId?: string;
+  draftVersion?: string;
+  storageNamespace?: string;
+}
+
+function isExpectedStorageNamespace(expected?: CreationDraftOwnership): boolean {
+  return (
+    expected?.storageNamespace === undefined ||
+    getDraftStorageNamespace() === expected.storageNamespace
+  );
+}
+
+/**
+ * Choose initial mount state between persisted `PendingCreation` and shared
+ * `HomeDraft`. If another tab edited and saved a newer independent `HomeDraft`
+ * after an older `PendingCreation`, preserve the newer `HomeDraft` instead of
+ * letting the stale `PendingCreation` overwrite it on reload.
+ */
+export function resolveInitialHomeCreationState(
+  pending: PendingCreation | undefined,
+  homeDraft: Draft | undefined,
+): { pending?: PendingCreation; homeDraft?: Draft } {
+  const hasHome = Boolean(
+    homeDraft &&
+    (homeDraft.text ||
+      homeDraft.images?.length ||
+      homeDraft.mentions?.length ||
+      homeDraft.failedSend),
+  );
+  if (!pending) return { pending: undefined, homeDraft };
+  if (!hasHome || !homeDraft) return { pending, homeDraft: undefined };
+  const belongsToPending = Boolean(
+    (pending.draftVersion &&
+      homeDraft.draftVersion &&
+      pending.draftVersion === homeDraft.draftVersion) ||
+    (homeDraft.requestId && homeDraft.requestId === pending.requestId) ||
+    (homeDraft.failedSend?.requestId && homeDraft.failedSend.requestId === pending.requestId),
+  );
+  if (belongsToPending) return { pending, homeDraft };
+  const homeUpdatedAt = homeDraft.updatedAt ?? 0;
+  const pendingDraftAt = pending.draftUpdatedAt ?? pending.updatedAt ?? 0;
+  if (pending.draftVersion && homeDraft.draftVersion) {
+    return homeUpdatedAt >= pendingDraftAt
+      ? { pending: undefined, homeDraft }
+      : { pending, homeDraft };
+  }
+  return homeUpdatedAt > pendingDraftAt
+    ? { pending: undefined, homeDraft }
+    : { pending, homeDraft };
 }
 
 function logicalPendingId(key: string): string {
@@ -136,7 +222,19 @@ export function pendingCreation(key: string): PendingCreation | undefined {
       return {
         ...draft,
         images: parseDraftImages(draft.images) ?? [],
+        draftVersion:
+          typeof draft.draftVersion === 'string' && draft.draftVersion.trim()
+            ? draft.draftVersion
+            : undefined,
         failedSend: parseFailedSend(draft.failedSend),
+        draftUpdatedAt:
+          typeof draft.draftUpdatedAt === 'number' && Number.isFinite(draft.draftUpdatedAt)
+            ? draft.draftUpdatedAt
+            : undefined,
+        failedAt:
+          typeof draft.failedAt === 'number' && Number.isFinite(draft.failedAt)
+            ? draft.failedAt
+            : undefined,
         updatedAt:
           typeof draft.updatedAt === 'number' && Number.isFinite(draft.updatedAt)
             ? draft.updatedAt
@@ -150,7 +248,14 @@ export function pendingCreation(key: string): PendingCreation | undefined {
 
 export function savePendingCreation(key: string, draft: PendingCreation): void {
   try {
-    const stamped: PendingCreation = { ...draft, updatedAt: Date.now() };
+    const now = Date.now();
+    const draftUpdatedAt = draft.draftUpdatedAt ?? draft.updatedAt ?? now;
+    const stamped: PendingCreation = {
+      ...draft,
+      draftUpdatedAt,
+      ...(draft.failedSend && { failedAt: draft.failedAt ?? draft.failedSend.at }),
+      updatedAt: draft.failedSend ? (draft.updatedAt ?? draftUpdatedAt) : draftUpdatedAt,
+    };
     defaultDraftStore.writeScopedRaw(logicalPendingId(key), JSON.stringify(stamped));
   } catch (storageError) {
     console.warn('[ai-pier] Failed to persist pending session creation draft:', storageError);
@@ -160,6 +265,121 @@ export function savePendingCreation(key: string, draft: PendingCreation): void {
 export function clearPendingCreation(key: string): void {
   defaultDraftStore.removeScopedRaw(logicalPendingId(key));
 }
+
+function matchesPendingOwnership(
+  stored: PendingCreation,
+  expected?: CreationDraftOwnership,
+): boolean {
+  if (!expected) return false;
+  if (expected.requestId && stored.requestId === expected.requestId) return true;
+  if (expected.draftVersion && stored.draftVersion && stored.draftVersion === expected.draftVersion)
+    return true;
+  return false;
+}
+
+/**
+ * Remove the shared PendingCreation only if it belongs to the expected request
+ * or draft version, so typing in another tab never wipes an in-flight submit.
+ */
+export function clearPendingCreationIfOwned(
+  key: string,
+  expected?: CreationDraftOwnership,
+): boolean {
+  if (!isExpectedStorageNamespace(expected)) return false;
+  const stored = pendingCreation(key);
+  if (!stored || !matchesPendingOwnership(stored, expected)) return false;
+  clearPendingCreation(key);
+  return true;
+}
+
+/**
+ * Persist an updated PendingCreation (e.g. failure recovery or banner dismissal)
+ * only if no unrelated tab has taken over with a different requestId.
+ */
+export function savePendingCreationIfOwned(
+  key: string,
+  draft: PendingCreation,
+  expected?: CreationDraftOwnership,
+): boolean {
+  if (!isExpectedStorageNamespace(expected)) return false;
+  const stored = pendingCreation(key);
+  if (
+    stored &&
+    stored.requestId !== draft.requestId &&
+    !matchesPendingOwnership(stored, expected)
+  ) {
+    return false;
+  }
+  savePendingCreation(key, draft);
+  return true;
+}
+
+function matchesHomeDraftOwnership(current: Draft, expected: CreationDraftOwnership): boolean {
+  if (current.draftVersion) {
+    if (expected.draftVersion && current.draftVersion === expected.draftVersion) return true;
+    if (expected.requestId && current.requestId === expected.requestId) return true;
+    return false;
+  }
+  if (current.requestId) {
+    return Boolean(expected.requestId && current.requestId === expected.requestId);
+  }
+  if (current.failedSend?.requestId) {
+    return Boolean(expected.requestId && current.failedSend.requestId === expected.requestId);
+  }
+  return false;
+}
+
+/**
+ * Clear the shared home composer draft only when storage still holds the draft
+ * version / requestId submitted by this tab.
+ */
+export function clearHomeDraftIfOwned(
+  homeDraftId: string,
+  expected: CreationDraftOwnership,
+): boolean {
+  if (!isExpectedStorageNamespace(expected)) return false;
+  const current = loadDraft(homeDraftId);
+  if (!matchesHomeDraftOwnership(current, expected)) return false;
+  saveDraft(homeDraftId, { text: '' });
+  return true;
+}
+
+/**
+ * Update the shared home composer draft with failure metadata only when no
+ * other tab has edited it to a newer draftVersion.
+ */
+export function saveHomeDraftIfOwned(
+  homeDraftId: string,
+  draft: Draft,
+  expected: CreationDraftOwnership,
+): boolean {
+  if (!isExpectedStorageNamespace(expected)) return false;
+  const current = loadDraft(homeDraftId);
+  const empty =
+    !current.text && !current.images?.length && !current.mentions?.length && !current.failedSend;
+  if (!empty && !matchesHomeDraftOwnership(current, expected)) return false;
+  saveDraft(homeDraftId, draft);
+  return true;
+}
+
+export function filterUnreferencedHomeImages(
+  homeDraftId: string,
+  pendingKey: string,
+  candidates: readonly DraftImage[],
+): DraftImage[] {
+  if (!candidates.length) return [];
+  const referenced = new Set<string>();
+  for (const image of loadDraft(homeDraftId).images ?? []) referenced.add(image.key);
+  for (const image of pendingCreation(pendingKey)?.images ?? []) referenced.add(image.key);
+  return candidates.filter((image) => !referenced.has(image.key));
+}
+
+export {
+  dispatchNewSessionCreation,
+  finalizeHomeCreationSuccess,
+  persistHomeCreationFailure,
+  stageHomeCreationSubmission,
+} from './new-session-submission.ts';
 
 export function hasPendingCreation(demo = false) {
   return !!pendingCreation(demo ? draftKey + '.demo' : draftKey);

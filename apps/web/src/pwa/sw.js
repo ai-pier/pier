@@ -1,12 +1,11 @@
 // AI Pier PWA Service Worker: push notifications, notification click routing,
-// and strict allowlist Cache-First storage for hashed static build assets & icons only.
-// Never caches /api/*, /healthz, /readyz, HTML navigations, sw.js, manifest.webmanifest,
-// cross-origin requests, or requests carrying Authorization headers.
+// and strict allowlist Cache-First storage for hashed immutable static build assets only.
+// Never caches /api/*, /healthz, /readyz, /icons/*, HTML navigations, sw.js,
+// manifest.webmanifest, cross-origin requests, or requests carrying Authorization headers.
 
 const CACHE_PREFIX = 'pier-static-';
 const CACHE_NAME = 'pier-static-dev';
 const HASHED_ASSET_PATTERN = /^assets\/[a-zA-Z0-9._-]+-[A-Za-z0-9]{8,}\.(?:js|css|woff2?|svg|png)$/;
-const ICON_ASSET_PATTERN = /^icons\/[a-zA-Z0-9._-]+\.(?:svg|png)$/;
 
 function hasAuthorizationHeader(request) {
   const headers = request && request.headers;
@@ -43,19 +42,53 @@ function isCacheableStaticAssetRequest(request, scopeHref) {
   if (!requestUrl.pathname.startsWith(scopePath)) return false;
   const relPath = requestUrl.pathname.slice(scopePath.length);
   if (!relPath || relPath.includes('%')) return false;
-  return HASHED_ASSET_PATTERN.test(relPath) || ICON_ASSET_PATTERN.test(relPath);
+  return HASHED_ASSET_PATTERN.test(relPath);
 }
 
-function isCacheableStaticResponse(response) {
-  if (!response || !response.ok || response.status !== 200 || response.type !== 'basic') {
+function hasExpectedAssetContentType(requestUrl, contentType) {
+  const mime = String(contentType || '')
+    .split(';', 1)[0]
+    .trim()
+    .toLowerCase();
+  if (!mime) return false;
+  let pathname;
+  try {
+    pathname = new URL(requestUrl).pathname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (pathname.endsWith('.js')) return mime.includes('javascript');
+  if (pathname.endsWith('.css')) return mime === 'text/css';
+  if (pathname.endsWith('.svg')) return mime === 'image/svg+xml';
+  if (pathname.endsWith('.png')) return mime === 'image/png';
+  if (pathname.endsWith('.woff2')) {
+    return mime === 'font/woff2' || mime === 'application/font-woff2';
+  }
+  if (pathname.endsWith('.woff')) {
+    return mime === 'font/woff' || mime === 'application/font-woff';
+  }
+  return false;
+}
+
+function isCacheableStaticResponse(response, request) {
+  if (!response || !request) return false;
+  if (!response.ok || response.status !== 200 || response.type !== 'basic') {
+    return false;
+  }
+  if (response.redirected === true) return false;
+  if (typeof response.url !== 'string' || response.url !== request.url) {
     return false;
   }
   const cacheControl =
     response.headers && typeof response.headers.get === 'function'
       ? response.headers.get('cache-control') || ''
       : '';
-  if (/\bno-store\b/i.test(cacheControl)) return false;
-  return true;
+  if (/\b(?:no-store|private|no-cache)\b/i.test(cacheControl)) return false;
+  const contentType =
+    response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('content-type') || ''
+      : '';
+  return hasExpectedAssetContentType(request.url, contentType);
 }
 
 self.addEventListener('install', () => {
@@ -101,7 +134,7 @@ self.addEventListener('fetch', (event) => {
         }
       }
       const response = await fetchFn(request);
-      if (cache && isCacheableStaticResponse(response)) {
+      if (cache && isCacheableStaticResponse(response, request)) {
         const write = Promise.resolve()
           .then(() => cache.put(request, response.clone()))
           .catch(() => {});

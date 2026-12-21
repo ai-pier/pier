@@ -255,9 +255,8 @@ function SessionRowImpl({
   const hasMenu =
     Boolean(onRenameSession) ||
     Boolean(onArchiveSession && (isArchived || isHostRow)) ||
-    (rowOptions?.menuItems !== undefined
-      ? rowOptions.menuItems.length > 0
-      : getPluginItems().length > 0);
+    (rowOptions?.menuItems !== undefined && rowOptions.menuItems.length > 0) ||
+    getPluginItems().length > 0;
   const isMenuOpenHere = menuOpen;
   const hasActiveStatus =
     !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';

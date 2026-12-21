@@ -34,8 +34,19 @@ export function catalogDeviceSignature(sessions: readonly Session[] | undefined)
     .join('\n');
 }
 
+export interface CatalogDeviceRefreshDecision {
+  refreshNow: boolean;
+  /** Remaining cooldown (ms) before a single trailing refresh should run. */
+  trailingDelayMs?: number;
+}
+
 export interface CatalogDeviceRefreshController {
   shouldRefresh(catalogRevision: number | undefined, sessions?: readonly Session[]): boolean;
+  evaluate(
+    catalogRevision: number | undefined,
+    sessions?: readonly Session[],
+  ): CatalogDeviceRefreshDecision;
+  recordTrailingRefresh(): void;
 }
 
 /**
@@ -43,7 +54,8 @@ export interface CatalogDeviceRefreshController {
  * `/api/devices` queries:
  * - Captures the initial baseline revision without an extra startup refetch.
  * - Immediately refreshes (0 ms delay) whenever the visible device signature changes.
- * - Throttles signature-unchanged revisions to at most once per `minIntervalMs`.
+ * - Throttles signature-unchanged revisions to at most once per `minIntervalMs`
+ *   and returns `trailingDelayMs` so callers schedule a single trailing refresh.
  */
 export function createCatalogDeviceRefreshController(options?: {
   minIntervalMs?: number;
@@ -55,50 +67,144 @@ export function createCatalogDeviceRefreshController(options?: {
   let previousSignature: string | undefined;
   let lastRefreshAt = now();
 
-  return {
-    shouldRefresh(catalogRevision: number | undefined, sessions?: readonly Session[]): boolean {
-      if (catalogRevision === undefined || previousRevision === catalogRevision) return false;
-      const nextSignature = sessions !== undefined ? catalogDeviceSignature(sessions) : undefined;
-      if (previousRevision === undefined) {
-        previousRevision = catalogRevision;
-        previousSignature = nextSignature;
-        lastRefreshAt = now();
-        return false;
-      }
+  function evaluate(
+    catalogRevision: number | undefined,
+    sessions?: readonly Session[],
+  ): CatalogDeviceRefreshDecision {
+    if (catalogRevision === undefined || previousRevision === catalogRevision) {
+      return { refreshNow: false };
+    }
+    const nextSignature = sessions !== undefined ? catalogDeviceSignature(sessions) : undefined;
+    if (previousRevision === undefined) {
       previousRevision = catalogRevision;
-      const signatureChanged =
-        nextSignature !== undefined &&
-        previousSignature !== undefined &&
-        nextSignature !== previousSignature;
-      if (nextSignature !== undefined) previousSignature = nextSignature;
-      const currentTime = now();
-      if (signatureChanged) {
-        lastRefreshAt = currentTime;
-        return true;
-      }
-      if (currentTime - lastRefreshAt >= minIntervalMs) {
-        lastRefreshAt = currentTime;
-        return true;
-      }
-      return false;
+      previousSignature = nextSignature;
+      lastRefreshAt = now();
+      return { refreshNow: false };
+    }
+    previousRevision = catalogRevision;
+    const signatureChanged =
+      nextSignature !== undefined &&
+      previousSignature !== undefined &&
+      nextSignature !== previousSignature;
+    if (nextSignature !== undefined) previousSignature = nextSignature;
+    const currentTime = now();
+    if (signatureChanged) {
+      lastRefreshAt = currentTime;
+      return { refreshNow: true };
+    }
+    const elapsed = currentTime - lastRefreshAt;
+    if (elapsed >= minIntervalMs) {
+      lastRefreshAt = currentTime;
+      return { refreshNow: true };
+    }
+    return {
+      refreshNow: false,
+      trailingDelayMs: Math.max(1, minIntervalMs - elapsed),
+    };
+  }
+
+  return {
+    evaluate,
+    shouldRefresh(catalogRevision: number | undefined, sessions?: readonly Session[]): boolean {
+      return evaluate(catalogRevision, sessions).refreshNow;
+    },
+    recordTrailingRefresh() {
+      lastRefreshAt = now();
     },
   };
 }
 
-/** Re-read device lists on real device state changes or throttled passive catalog revisions. */
+export interface CatalogDeviceRefreshScheduler {
+  observe(catalogRevision: number | undefined, sessions?: readonly Session[]): void;
+  hasPendingTrailing(): boolean;
+  dispose(): void;
+}
+
+/**
+ * Coalesces signature-unchanged passive `catalogRevision` updates inside the
+ * cooldown window into a single trailing refresh so sessionless devices coming
+ * online or changing creation capabilities are never dropped.
+ */
+export function createCatalogDeviceRefreshScheduler(options: {
+  onRefresh: () => void;
+  minIntervalMs?: number;
+  now?: () => number;
+}): CatalogDeviceRefreshScheduler {
+  const controller = createCatalogDeviceRefreshController({
+    minIntervalMs: options.minIntervalMs,
+    now: options.now,
+  });
+  let trailingTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  function clearTrailing() {
+    if (trailingTimer !== undefined) {
+      clearTimeout(trailingTimer);
+      trailingTimer = undefined;
+    }
+  }
+
+  return {
+    observe(catalogRevision: number | undefined, sessions?: readonly Session[]) {
+      if (disposed) return;
+      const decision = controller.evaluate(catalogRevision, sessions);
+      if (decision.refreshNow) {
+        clearTrailing();
+        options.onRefresh();
+        return;
+      }
+      if (decision.trailingDelayMs !== undefined && trailingTimer === undefined) {
+        trailingTimer = setTimeout(() => {
+          trailingTimer = undefined;
+          if (disposed) return;
+          controller.recordTrailingRefresh();
+          options.onRefresh();
+        }, decision.trailingDelayMs);
+      }
+    },
+    hasPendingTrailing() {
+      return trailingTimer !== undefined;
+    },
+    dispose() {
+      disposed = true;
+      clearTrailing();
+    },
+  };
+}
+
+/** Re-read device lists on real device state changes or coalesced trailing catalog revisions. */
 export function useCatalogRevisionDeviceRefresh(
   cache: QueryClient,
   catalogRevision: number | undefined,
   sessions?: readonly Session[],
   minIntervalMs: number = PASSIVE_DEVICE_REFRESH_MIN_INTERVAL_MS,
 ): void {
-  const controllerRef = useRef<CatalogDeviceRefreshController | undefined>(undefined);
-  if (!controllerRef.current) {
-    controllerRef.current = createCatalogDeviceRefreshController({ minIntervalMs });
+  const schedulerRef = useRef<
+    | { cache: QueryClient; minIntervalMs: number; scheduler: CatalogDeviceRefreshScheduler }
+    | undefined
+  >(undefined);
+  if (
+    !schedulerRef.current ||
+    schedulerRef.current.cache !== cache ||
+    schedulerRef.current.minIntervalMs !== minIntervalMs
+  ) {
+    schedulerRef.current?.scheduler.dispose();
+    schedulerRef.current = {
+      cache,
+      minIntervalMs,
+      scheduler: createCatalogDeviceRefreshScheduler({
+        minIntervalMs,
+        onRefresh: () => invalidateDeviceQueries(cache),
+      }),
+    };
   }
   useEffect(() => {
-    if (controllerRef.current!.shouldRefresh(catalogRevision, sessions)) {
-      invalidateDeviceQueries(cache);
-    }
-  }, [cache, catalogRevision, sessions]);
+    const entry = schedulerRef.current;
+    return () => {
+      entry?.scheduler.dispose();
+    };
+  }, [cache, minIntervalMs]);
+  useEffect(() => {
+    schedulerRef.current?.scheduler.observe(catalogRevision, sessions);
+  }, [cache, catalogRevision, sessions, minIntervalMs]);
 }
