@@ -20,74 +20,22 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import { localQuotaReadSchema, quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
 import { QuotaStore, quotaRecordKey, unverifiedScopeSource } from './quota-store.ts';
+import {
+  findVerifiedPoolSiblings,
+  resolveSharedCachedView,
+  sharedPoolFlightKey,
+  syncSharedPoolActive,
+} from './quota-shared-pool.ts';
 import { resolveQuotaAttribution } from './quota-attribution.ts';
 import type { ProviderQuotaReader } from './provider-quota.ts';
+import { sanitizeDiagnosticSource } from './diagnostic-allowlist.ts';
 import {
-  sanitizeDiagnosticErrorCode,
-  sanitizeDiagnosticErrorName,
-  sanitizeDiagnosticSource,
-} from './diagnostic-allowlist.ts';
+  extractSafeQuotaError,
+  type QuotaDiagnosticFields,
+  type QuotaDiagnosticStage,
+} from './quota-diagnostics.ts';
 
-export type QuotaDiagnosticStage = 'passive' | 'refresh' | 'attribution';
-
-export interface QuotaDiagnosticFields {
-  source: string;
-  operationId: string;
-  code: string;
-  stage?: QuotaDiagnosticStage;
-  errorName?: string;
-  errorCode?: string;
-}
-
-function safeDiagnosticCodeFromRecord(value: unknown): string | undefined {
-  if (!value || typeof value !== 'object') return undefined;
-  const record = value as Record<string, unknown>;
-  if (typeof record.code === 'string') {
-    return sanitizeDiagnosticErrorCode(record.code);
-  }
-  if (typeof record.errcode === 'number' && Number.isInteger(record.errcode)) {
-    return `SQLITE_${record.errcode}`;
-  }
-  if (
-    typeof record.status === 'number' &&
-    Number.isInteger(record.status) &&
-    record.status >= 100 &&
-    record.status <= 599
-  ) {
-    return `HTTP_${record.status}`;
-  }
-  return undefined;
-}
-
-/**
- * Extract only allowlisted machine-readable error metadata for quota diagnostics.
- * Never includes error messages, URLs, tokens, headers, or account identities.
- */
-export function extractSafeQuotaError(
-  error: unknown,
-): Pick<QuotaDiagnosticFields, 'errorName' | 'errorCode'> {
-  if (error instanceof PierError) {
-    const errorCode = sanitizeDiagnosticErrorCode(error.code);
-    return {
-      errorName: 'PierError',
-      errorCode,
-    };
-  }
-  if (error instanceof Error) {
-    const errorName = sanitizeDiagnosticErrorName(error.name);
-    const errorCode =
-      safeDiagnosticCodeFromRecord(error) ?? safeDiagnosticCodeFromRecord(error.cause);
-    return {
-      errorName,
-      ...(errorCode ? { errorCode } : {}),
-    };
-  }
-  const errorCode = safeDiagnosticCodeFromRecord(error);
-  return {
-    errorName: 'UnknownError',
-    ...(errorCode ? { errorCode } : {}),
-  };
-}
+export { extractSafeQuotaError, type QuotaDiagnosticFields, type QuotaDiagnosticStage };
 
 export interface QuotaServiceOptions {
   deviceId: string;
@@ -116,6 +64,7 @@ async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise
 /** The only committing owner for this device; plugins consume it through the read-only Core facade. */
 export class DeviceQuotaService implements LocalQuotaService {
   private readonly inFlight = new Map<string, Promise<QuotaView>>();
+  private readonly poolInFlight = new Map<string, Promise<QuotaView>>();
   private readonly now: () => number;
   private readonly ttl: number;
   private readonly cooldown: number;
@@ -186,15 +135,11 @@ export class DeviceQuotaService implements LocalQuotaService {
   private async cached(target: QuotaTarget): Promise<QuotaView> {
     const key = quotaRecordKey(target.sourceBindingId, target.owner);
     const previous = this.options.store.read(key);
-    const valid = previous && sameTarget(previous.target, target) ? previous : undefined;
-    const current: QuotaReadResult = valid?.current ?? {
-      kind: 'unavailable',
-      reason: 'not-observed',
-    };
-    const snapshot = current.kind === 'available' ? current.snapshot : valid?.lastSnapshot;
+    let valid = previous && sameTarget(previous.target, target) ? previous : undefined;
+    const binding = this.binding(target.sourceBindingId, target.owner);
     const live =
       target.owner.kind === 'runtime'
-        ? await this.binding(target.sourceBindingId, target.owner).quotaScope()
+        ? await binding.quotaScope()
         : await this.options.providers.scope(target.owner.providerId, target.sourceBindingId);
     const verified =
       live &&
@@ -205,6 +150,33 @@ export class DeviceQuotaService implements LocalQuotaService {
     // establishment state, not a verified-account fact. Project the single
     // scope-unverified semantics the federation/UI establishment flow keys on.
     const placeholder = this.isUnverifiedScope(target.sourceBindingId, target.owner, target);
+    const capabilities = this.capabilities(target);
+    let nextRefreshAt = this.options.store.nextAllowed(quotaFlightKey(target));
+    if (verified && !placeholder && target.owner.kind === 'runtime') {
+      const siblings = await findVerifiedPoolSiblings(
+        this.options.deviceId,
+        target,
+        this.options.service.quotaBindings(),
+        (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      );
+      if (siblings.length > 0) {
+        const resolved = resolveSharedCachedView(
+          target,
+          capabilities,
+          binding.label,
+          valid,
+          siblings,
+          this.options.store,
+        );
+        valid = resolved.view;
+        nextRefreshAt = resolved.nextRefreshAt;
+      }
+    }
+    const current: QuotaReadResult = valid?.current ?? {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    };
+    const snapshot = current.kind === 'available' ? current.snapshot : valid?.lastSnapshot;
     const displayedCurrent: QuotaReadResult =
       !verified &&
       (current.kind === 'available' ||
@@ -214,7 +186,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         : current;
     return {
       target,
-      capabilities: this.capabilities(target),
+      capabilities,
       current: displayedCurrent,
       ...(snapshot && { lastSnapshot: snapshot }),
       freshness:
@@ -224,9 +196,7 @@ export class DeviceQuotaService implements LocalQuotaService {
           : 'stale',
       connectivity: 'online',
       ...(valid?.fetchedAt && { fetchedAt: valid.fetchedAt }),
-      ...(this.options.store.nextAllowed(quotaFlightKey(target)) && {
-        nextRefreshAt: this.options.store.nextAllowed(quotaFlightKey(target)),
-      }),
+      ...(nextRefreshAt && { nextRefreshAt }),
     };
   }
   /**
@@ -401,12 +371,24 @@ export class DeviceQuotaService implements LocalQuotaService {
     const flightKey = quotaFlightKey(target);
     const existing = this.inFlight.get(flightKey);
     if (existing) return this.fencedView(await existing, readOptions.expectedScope);
+    const poolKey =
+      target.owner.kind === 'runtime' && !this.isUnverifiedScope(source, owner, target)
+        ? sharedPoolFlightKey(target)
+        : undefined;
+    const existingPool = poolKey ? this.poolInFlight.get(poolKey) : undefined;
+    if (existingPool) {
+      await existingPool.catch(() => undefined);
+      readOptions.signal?.throwIfAborted();
+      return this.fencedView(await this.cached(target), readOptions.expectedScope);
+    }
     const work = this.refresh(target, readOptions);
     this.inFlight.set(flightKey, work);
+    if (poolKey) this.poolInFlight.set(poolKey, work);
     try {
       return this.fencedView(await work, readOptions.expectedScope);
     } finally {
       this.inFlight.delete(flightKey);
+      if (poolKey && this.poolInFlight.get(poolKey) === work) this.poolInFlight.delete(poolKey);
     }
   }
   private async refresh(target: QuotaTarget, readOptions: QuotaReadOptions): Promise<QuotaView> {
@@ -521,6 +503,15 @@ export class DeviceQuotaService implements LocalQuotaService {
     };
     quotaViewSchema.parse(view);
     this.options.store.writeActive(key, view, effectiveFlightKey);
+    await syncSharedPoolActive({
+      deviceId: this.options.deviceId,
+      view,
+      now: this.now(),
+      cooldownMs: this.cooldown,
+      bindings: this.options.service.quotaBindings(),
+      store: this.options.store,
+      isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+    });
     readOptions.signal?.throwIfAborted();
     return view;
   }

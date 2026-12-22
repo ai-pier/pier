@@ -1,0 +1,235 @@
+import type {
+  LocalQuotaScope,
+  QuotaBinding,
+  QuotaCapabilities,
+  QuotaOwner,
+  QuotaTarget,
+  QuotaView,
+  RuntimeQuotaSnapshot,
+} from '@ai-pier/core';
+import { quotaFlightKey, sameTarget } from './quota-observations.ts';
+import { quotaViewSchema } from './quota-schema.ts';
+import { QuotaStore, quotaRecordKey } from './quota-store.ts';
+
+export interface VerifiedPoolSibling {
+  binding: QuotaBinding;
+  owner: QuotaOwner;
+  target: QuotaTarget;
+}
+
+export function sharedPoolFlightKey(target: QuotaTarget): string | undefined {
+  if (target.owner.kind !== 'runtime') return undefined;
+  return JSON.stringify([
+    target.deviceId,
+    'runtime-pool',
+    target.quotaScopeId,
+    target.accountGeneration,
+  ]);
+}
+
+function projectSnapshot(
+  snapshot: RuntimeQuotaSnapshot,
+  target: QuotaTarget,
+  label: string,
+): RuntimeQuotaSnapshot {
+  return {
+    ...snapshot,
+    target,
+    label: label || snapshot.label,
+  };
+}
+
+export function projectViewToSibling(
+  sourceView: QuotaView,
+  siblingTarget: QuotaTarget,
+  capabilities: QuotaCapabilities,
+  label: string,
+  priorLastSnapshot?: RuntimeQuotaSnapshot,
+  nextRefreshAt?: string,
+): QuotaView {
+  const projectedCurrent =
+    sourceView.current.kind === 'available'
+      ? {
+          kind: 'available' as const,
+          snapshot: projectSnapshot(sourceView.current.snapshot, siblingTarget, label),
+        }
+      : sourceView.current;
+  const projectedLastSnapshot =
+    projectedCurrent.kind === 'available'
+      ? projectedCurrent.snapshot
+      : sourceView.lastSnapshot
+        ? projectSnapshot(sourceView.lastSnapshot, siblingTarget, label)
+        : priorLastSnapshot;
+  return {
+    target: siblingTarget,
+    capabilities,
+    current: projectedCurrent,
+    ...(projectedLastSnapshot && { lastSnapshot: projectedLastSnapshot }),
+    freshness: sourceView.freshness,
+    connectivity: sourceView.connectivity,
+    ...(sourceView.fetchedAt && { fetchedAt: sourceView.fetchedAt }),
+    ...(nextRefreshAt
+      ? { nextRefreshAt }
+      : sourceView.nextRefreshAt
+        ? { nextRefreshAt: sourceView.nextRefreshAt }
+        : {}),
+  };
+}
+
+export async function findVerifiedPoolSiblings(
+  deviceId: string,
+  target: QuotaTarget,
+  bindings: readonly QuotaBinding[],
+  isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean,
+): Promise<VerifiedPoolSibling[]> {
+  if (target.owner.kind !== 'runtime') return [];
+  if (isUnverifiedScope(target.sourceBindingId, target.owner, target)) return [];
+  const siblings: VerifiedPoolSibling[] = [];
+  for (const binding of bindings) {
+    if (binding.sourceBindingId === target.sourceBindingId) continue;
+    const owner: QuotaOwner = { kind: 'runtime', agent: binding.agent };
+    const scope = await binding.quotaScope();
+    if (
+      !scope ||
+      scope.quotaScopeId !== target.quotaScopeId ||
+      scope.accountGeneration !== target.accountGeneration ||
+      isUnverifiedScope(binding.sourceBindingId, owner, scope)
+    ) {
+      continue;
+    }
+    siblings.push({
+      binding,
+      owner,
+      target: {
+        deviceId,
+        sourceBindingId: binding.sourceBindingId,
+        owner,
+        quotaScopeId: scope.quotaScopeId,
+        accountGeneration: scope.accountGeneration,
+      },
+    });
+  }
+  return siblings;
+}
+
+function viewTimestamp(view: QuotaView): number {
+  const iso =
+    view.fetchedAt ??
+    (view.current.kind === 'available'
+      ? view.current.snapshot.observedAt
+      : view.lastSnapshot?.observedAt);
+  const parsed = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : -1;
+}
+
+function viewHasSnapshot(view: QuotaView): boolean {
+  return view.current.kind === 'available' || Boolean(view.lastSnapshot);
+}
+
+function pickLatestIso(values: readonly (string | undefined)[]): string | undefined {
+  let latest: string | undefined;
+  let latestMs = -1;
+  for (const value of values) {
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latest = value;
+    }
+  }
+  return latest;
+}
+
+export function resolveSharedCachedView(
+  target: QuotaTarget,
+  capabilities: QuotaCapabilities,
+  label: string,
+  selfView: QuotaView | undefined,
+  siblings: readonly VerifiedPoolSibling[],
+  store: QuotaStore,
+): { view: QuotaView | undefined; nextRefreshAt: string | undefined } {
+  const cooldowns: Array<string | undefined> = [store.nextAllowed(quotaFlightKey(target))];
+  let best: { view: QuotaView; fromSibling: boolean } | undefined = selfView
+    ? { view: selfView, fromSibling: false }
+    : undefined;
+
+  for (const sibling of siblings) {
+    cooldowns.push(store.nextAllowed(quotaFlightKey(sibling.target)));
+    const stored = store.read(quotaRecordKey(sibling.binding.sourceBindingId, sibling.owner));
+    if (!stored || !sameTarget(stored.target, sibling.target)) continue;
+    if (!best) {
+      best = { view: stored, fromSibling: true };
+      continue;
+    }
+    const storedHasData = viewHasSnapshot(stored);
+    const bestHasData = viewHasSnapshot(best.view);
+    if (storedHasData && !bestHasData) {
+      best = { view: stored, fromSibling: true };
+    } else if (storedHasData === bestHasData && viewTimestamp(stored) > viewTimestamp(best.view)) {
+      best = { view: stored, fromSibling: true };
+    }
+  }
+
+  const nextRefreshAt = pickLatestIso(cooldowns);
+  if (!best) return { view: undefined, nextRefreshAt };
+  if (!best.fromSibling) return { view: best.view, nextRefreshAt };
+  return {
+    view: projectViewToSibling(
+      best.view,
+      target,
+      capabilities,
+      label,
+      selfView?.lastSnapshot,
+      nextRefreshAt,
+    ),
+    nextRefreshAt,
+  };
+}
+
+export async function syncSharedPoolActive(options: {
+  deviceId: string;
+  view: QuotaView;
+  now: number;
+  cooldownMs: number;
+  bindings: readonly QuotaBinding[];
+  store: QuotaStore;
+  isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
+}): Promise<void> {
+  const { deviceId, view, now, cooldownMs, bindings, store, isUnverifiedScope } = options;
+  if (view.current.kind === 'unavailable' && view.current.reason === 'scope-unverified') {
+    return;
+  }
+  const siblings = await findVerifiedPoolSiblings(
+    deviceId,
+    view.target,
+    bindings,
+    isUnverifiedScope,
+  );
+  if (siblings.length === 0) return;
+
+  const attemptedAt = new Date(now).toISOString();
+  const allowedAt = view.nextRefreshAt ?? new Date(now + cooldownMs).toISOString();
+
+  for (const sibling of siblings) {
+    const siblingKey = quotaRecordKey(sibling.binding.sourceBindingId, sibling.owner);
+    const siblingFlightKey = quotaFlightKey(sibling.target);
+    store.syncCooldown(siblingFlightKey, attemptedAt, allowedAt);
+    const previous = store.read(siblingKey);
+    const priorSnapshot =
+      previous && sameTarget(previous.target, sibling.target)
+        ? previous.current.kind === 'available'
+          ? previous.current.snapshot
+          : previous.lastSnapshot
+        : undefined;
+    const siblingView = projectViewToSibling(
+      view,
+      sibling.target,
+      sibling.binding.quotaCapabilities,
+      sibling.binding.label,
+      priorSnapshot,
+      store.nextAllowed(siblingFlightKey),
+    );
+    quotaViewSchema.parse(siblingView);
+    store.writeActive(siblingKey, siblingView, siblingFlightKey);
+  }
+}

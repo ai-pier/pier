@@ -397,6 +397,7 @@ export class QuotaFederation {
       if (!(await this.allowed(request, device, 'write', view.target)))
         throw new PierError('forbidden', 'Quota refresh permission changed for this account', 403);
       await this.store.write(view);
+      await this.syncSharedMirrorSiblings(device.id, view);
       return view;
     } catch (error) {
       if (
@@ -413,6 +414,60 @@ export class QuotaFederation {
       const view = staleQuotaView(baseline, 'online', code);
       await this.store.write(view);
       return view;
+    }
+  }
+  private async syncSharedMirrorSiblings(deviceId: string, updated: QuotaView): Promise<void> {
+    if (updated.target.owner.kind !== 'runtime') return;
+    if (updated.current.kind === 'unavailable' && updated.current.reason === 'scope-unverified') {
+      return;
+    }
+    const updatedKey = quotaTargetKey(updated.target);
+    const cached = await this.store.readDevice(deviceId);
+    for (const sibling of cached) {
+      if (
+        sibling.target.owner.kind !== 'runtime' ||
+        quotaTargetKey(sibling.target) === updatedKey ||
+        sibling.target.quotaScopeId !== updated.target.quotaScopeId ||
+        sibling.target.accountGeneration !== updated.target.accountGeneration
+      ) {
+        continue;
+      }
+      const priorLabel =
+        sibling.current.kind === 'available'
+          ? sibling.current.snapshot.label
+          : sibling.lastSnapshot?.label;
+      const projectedCurrent =
+        updated.current.kind === 'available'
+          ? {
+              kind: 'available' as const,
+              snapshot: {
+                ...updated.current.snapshot,
+                target: sibling.target,
+                ...(priorLabel ? { label: priorLabel } : {}),
+              },
+            }
+          : updated.current;
+      const projectedLastSnapshot =
+        projectedCurrent.kind === 'available'
+          ? projectedCurrent.snapshot
+          : updated.lastSnapshot
+            ? {
+                ...updated.lastSnapshot,
+                target: sibling.target,
+                ...(priorLabel ? { label: priorLabel } : {}),
+              }
+            : sibling.lastSnapshot;
+      const projected: QuotaView = {
+        target: sibling.target,
+        ...(sibling.capabilities && { capabilities: sibling.capabilities }),
+        current: projectedCurrent,
+        ...(projectedLastSnapshot && { lastSnapshot: projectedLastSnapshot }),
+        freshness: updated.freshness,
+        connectivity: updated.connectivity,
+        ...(updated.fetchedAt && { fetchedAt: updated.fetchedAt }),
+        ...(updated.nextRefreshAt && { nextRefreshAt: updated.nextRefreshAt }),
+      };
+      await this.store.write(projected);
     }
   }
 }

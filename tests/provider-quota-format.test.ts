@@ -23,10 +23,14 @@ import {
 import {
   formatResetShort,
   formatUpdatedAgo,
+  groupSharedQuotaViews,
   humanizeChannelName,
+  projectRefreshedQuotaView,
   quotaCardTier,
   quotaChannelName,
   quotaStatusView,
+  sharedGroupBadgeLabel,
+  sharedGroupTitle,
   visiblePrimaryWindows,
 } from '../plugins/usage/src/ui/quota-display.ts';
 const observedAt = '2026-12-18T00:00:00.000Z';
@@ -346,4 +350,132 @@ test('primary windows cap at four with an explicit remainder count', () => {
   const short = visiblePrimaryWindows(windows.slice(0, 2));
   assert.equal(short.primary.length, 2);
   assert.equal(short.extraCount, 0);
+});
+
+test('shared quota views merge strictly by verified same-device scope and generation', () => {
+  const makeView = (overrides: {
+    deviceId?: string;
+    sourceBindingId: string;
+    agent: string;
+    quotaScopeId: string;
+    accountGeneration: string;
+    label: string;
+    remaining?: number;
+    unverified?: boolean;
+  }): QuotaView => {
+    const target = {
+      deviceId: overrides.deviceId ?? 'dev-1',
+      sourceBindingId: overrides.sourceBindingId,
+      owner: { kind: 'runtime' as const, agent: overrides.agent },
+      quotaScopeId: overrides.quotaScopeId,
+      accountGeneration: overrides.accountGeneration,
+    };
+    if (overrides.unverified) {
+      return {
+        target,
+        capabilities: { active: 'supported', passive: false },
+        current: { kind: 'unavailable', reason: 'scope-unverified' },
+        freshness: 'stale',
+        connectivity: 'online',
+      };
+    }
+    const snap: RuntimeQuotaSnapshot = {
+      version: 1,
+      target,
+      label: overrides.label,
+      observedAt,
+      completeness: 'complete',
+      windows: [window('weekly', overrides.remaining ?? 83, '2026-12-28T03:30:29.000Z')],
+    };
+    return {
+      target,
+      capabilities: { active: 'supported', passive: false },
+      current: { kind: 'available', snapshot: snap },
+      lastSnapshot: snap,
+      freshness: 'fresh',
+      connectivity: 'online',
+      fetchedAt: observedAt,
+    };
+  };
+
+  const agyCli = makeView({
+    sourceBindingId: 'agy.11111111',
+    agent: 'agy',
+    quotaScopeId: 'shared-1',
+    accountGeneration: 'gen-1',
+    label: 'Agy CLI',
+  });
+  const agyApp = makeView({
+    sourceBindingId: 'agy-app.22222222',
+    agent: 'agy-app',
+    quotaScopeId: 'shared-1',
+    accountGeneration: 'gen-1',
+    label: 'Agy App',
+  });
+  const distinctAccount = makeView({
+    sourceBindingId: 'agy-app.33333333',
+    agent: 'agy-app',
+    quotaScopeId: 'distinct-2',
+    accountGeneration: 'gen-2',
+    label: 'Agy App',
+  });
+  const otherDevice = makeView({
+    deviceId: 'dev-2',
+    sourceBindingId: 'agy.44444444',
+    agent: 'agy',
+    quotaScopeId: 'shared-1',
+    accountGeneration: 'gen-1',
+    label: 'Agy CLI',
+  });
+  const unverifiedA = makeView({
+    sourceBindingId: 'agy.55555555',
+    agent: 'agy',
+    quotaScopeId: 'shared-unverified',
+    accountGeneration: 'gen-u',
+    label: 'Agy CLI',
+    unverified: true,
+  });
+  const unverifiedB = makeView({
+    sourceBindingId: 'agy-app.66666666',
+    agent: 'agy-app',
+    quotaScopeId: 'shared-unverified',
+    accountGeneration: 'gen-u',
+    label: 'Agy App',
+    unverified: true,
+  });
+
+  const groups = groupSharedQuotaViews([
+    agyCli,
+    agyApp,
+    distinctAccount,
+    otherDevice,
+    unverifiedA,
+    unverifiedB,
+  ]);
+  assert.equal(groups.length, 5);
+  assert.equal(groups[0]!.members.length, 2);
+  assert.equal(sharedGroupTitle(groups[0]!), 'Agy');
+  assert.equal(sharedGroupBadgeLabel(groups[0]!, 'zh'), 'Agy App + Agy CLI 共用');
+  assert.equal(sharedGroupBadgeLabel(groups[0]!, 'en'), 'Shared by Agy App & Agy CLI');
+
+  const updatedCli = makeView({
+    sourceBindingId: 'agy.11111111',
+    agent: 'agy',
+    quotaScopeId: 'shared-1',
+    accountGeneration: 'gen-1',
+    label: 'Agy CLI',
+    remaining: 64,
+  });
+  const projectedApp = projectRefreshedQuotaView(agyApp, updatedCli);
+  assert.equal(projectedApp.current.kind, 'available');
+  if (projectedApp.current.kind === 'available') {
+    assert.equal(projectedApp.current.snapshot.target.sourceBindingId, 'agy-app.22222222');
+    assert.equal(projectedApp.current.snapshot.label, 'Agy App');
+    assert.equal(
+      projectedApp.current.snapshot.windows[0]!.metric.kind === 'percent' &&
+        projectedApp.current.snapshot.windows[0]!.metric.remainingPercent,
+      64,
+    );
+  }
+  assert.equal(projectRefreshedQuotaView(distinctAccount, updatedCli), distinctAccount);
 });
