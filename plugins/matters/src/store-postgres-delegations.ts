@@ -997,6 +997,10 @@ export abstract class PostgresMattersDelegationsBase {
       if (!res.rows[0]) {
         throw new PierError('escalation_already_resolved', '该升级项状态已变更。', 409);
       }
+      await tx.query(
+        `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state!='dispatching'`,
+        [id],
+      );
       if (input.childInput) {
         await this.upsertDelegationInput(id, input.childInput, tx);
       }

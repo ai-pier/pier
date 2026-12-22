@@ -2345,6 +2345,11 @@ export class MattersStore {
       if (Number(res.changes) !== 1) {
         throw new PierError('escalation_already_resolved', '该升级项状态已变更。', 409);
       }
+      this.db
+        .prepare(
+          "DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state!='dispatching'",
+        )
+        .run(id);
       if (input.childInput) {
         this.upsertDelegationInput(id, input.childInput);
       }

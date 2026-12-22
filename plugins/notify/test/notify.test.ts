@@ -2945,6 +2945,10 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
         questionAnswers.push({ url: input.url, payload: input.payload });
         return { ok: true } as T;
       }
+      if (input.method === 'GET' && input.url.startsWith('/api/sessions/')) {
+        const rawId = input.url.slice('/api/sessions/'.length).split('?')[0] ?? '';
+        return makeDetail(decodeURIComponent(rawId), 'idle') as T;
+      }
       if (input.method === 'POST' && input.url.endsWith('/messages')) {
         childMessagesSent.push({ url: input.url, payload: input.payload });
         return { nativeId: 'child-native', sessionId: 'codex.src.child-int' } as T;
