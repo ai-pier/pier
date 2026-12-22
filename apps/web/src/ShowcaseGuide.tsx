@@ -101,7 +101,7 @@ export function ShowcaseGuide({
           {standalone ? (
             <>
               <a
-                className="btn btn-primary showcase-action-btn"
+                className="btn btn-primary showcase-action-btn showcase-install-top"
                 href={`${appBase()}?lang=${locale}#quick-start-tabs`}
               >
                 {isEn ? '1-Min Install' : '1 分钟安装'}
@@ -148,6 +148,14 @@ export function ShowcaseGuide({
             })}
           </div>
           <div className="showcase-drawer-foot">
+            {standalone && (
+              <a
+                className="btn btn-primary showcase-action-btn showcase-drawer-install-mobile"
+                href={`${appBase()}?lang=${locale}#quick-start-tabs`}
+              >
+                {isEn ? '1-Min Install' : '1 分钟安装'}
+              </a>
+            )}
             <button type="button" className="quiet-link-btn" onClick={onOpenProtocol}>
               <Icon name="code" size={13} />
               <span>{isEn ? 'Open Substrate' : '查看底层原语'}</span>

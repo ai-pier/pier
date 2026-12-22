@@ -127,7 +127,8 @@
 @media (max-width: 820px) {
   .lw-frame,
   .lw-frame[data-viewport='mobile'] {
-    height: clamp(540px, 76dvh, 660px);
+    height: auto;
+    min-height: 480px;
     max-width: 100%;
     border-radius: 14px;
     border: 1px solid var(--border-default);
@@ -153,6 +154,19 @@
     flex: 1;
     min-height: 0;
   }
+  .lw-feed {
+    overflow: visible;
+    padding: 12px 12px 14px;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .lw-mini-table {
+    font-size: 11px;
+  }
+  .lw-mini-table th,
+  .lw-mini-table td {
+    padding: 4px 6px;
+  }
   .lw-matter-btn,
   .lw-rule-chip {
     min-height: 40px;
@@ -160,6 +174,10 @@
   .lw-input,
   .lw-send-btn {
     height: 40px;
+  }
+  .lw-input {
+    padding: 0 12px;
+    font-size: 12px;
   }
   .lw-bubble {
     max-width: 96%;

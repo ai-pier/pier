@@ -152,17 +152,17 @@ export const LIVE_MATTERS: readonly LiveMatterSpec[] = [
       {
         track: { zh: '流式修复（Mac）', en: 'Stream Fix (Mac)' },
         status: { zh: '已完成', en: 'Done' },
-        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
       },
       {
         track: { zh: '千级压测（Linux）', en: 'Load Test (Linux)' },
-        status: { zh: '已完成 · P99 42ms', en: 'Done · P99 42ms' },
-        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+        status: { zh: '完成 · P99 42ms', en: 'Done · P99 42ms' },
+        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
       },
       {
         track: { zh: '契约自检（Linux）', en: 'Contract Check (Linux)' },
         status: { zh: '已完成', en: 'Done' },
-        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
       },
     ],
     pdfArtifact: {
@@ -223,17 +223,17 @@ export const LIVE_MATTERS: readonly LiveMatterSpec[] = [
       {
         track: { zh: '三家竞品定位对比', en: 'Competitor Positioning' },
         status: { zh: '已完成', en: 'Done' },
-        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
       },
       {
         track: { zh: '首屏卖点与案例提炼', en: 'Hero Copy & Stories' },
         status: { zh: '已完成', en: 'Done' },
-        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
       },
       {
         track: { zh: '实测数据口径核验', en: 'Telemetry Verification' },
         status: { zh: '已完成', en: 'Done' },
-        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
       },
     ],
     pdfArtifact: {

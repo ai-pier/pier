@@ -180,8 +180,9 @@
 .lw-mini-table th,
 .lw-mini-table td {
   text-align: left;
-  padding: 4px 8px;
+  padding: 4px 7px;
   border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
 }
 
 .lw-mini-table tr:last-child td {
@@ -433,13 +434,14 @@
   flex: 1;
   min-width: 0;
   height: 36px;
-  padding: 0 11px;
+  padding: 0 12px;
   border-radius: 9px;
   border: 1px solid var(--border-default);
   background: var(--bg-canvas);
   color: var(--ink-primary);
   font-size: 12.5px;
   font-family: inherit;
+  text-overflow: ellipsis;
 }
 
 .lw-input:focus {

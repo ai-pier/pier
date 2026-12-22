@@ -210,6 +210,7 @@ export function ShowcaseLiveMatterStrip({
   const matter = getLiveMatter(matterId);
   const rules = useMemo(() => resolveLiveRuleOptions(overlay, matterId), [overlay, matterId]);
   const [busy, setBusy] = useState(false);
+  const [mobileExpanded, setMobileExpanded] = useState(false);
 
   const activeRule = rules.find((r) => r.id === appliedRuleId) ?? null;
 
@@ -236,7 +237,7 @@ export function ShowcaseLiveMatterStrip({
 
   return (
     <section
-      className="sc-live-strip"
+      className={'sc-live-strip' + (mobileExpanded ? ' is-mobile-open' : '')}
       data-testid={`showcase-live-strip-${matterId}`}
       aria-label={isEn ? 'Live Matter memory and presets' : '活工作台记忆与一键预设'}
     >
@@ -247,49 +248,59 @@ export function ShowcaseLiveMatterStrip({
             ? `${memories.length} isolated memories`
             : `${memories.length} 条专属记忆（独立隔离）`}
         </span>
+        <button
+          type="button"
+          className="sc-chip-btn sc-live-mobile-toggle"
+          aria-expanded={mobileExpanded}
+          onClick={() => setMobileExpanded((v) => !v)}
+        >
+          {mobileExpanded ? (isEn ? 'Hide ▴' : '收起 ▴') : isEn ? 'Presets ▾' : '快捷写入 ▾'}
+        </button>
       </div>
 
-      <div className="sc-live-mem-row">
-        {memories.map((mem) => (
-          <span
-            key={mem.id}
-            className={'sc-live-mem-chip' + (mem.isNew ? ' is-new' : '')}
-            data-testid={mem.isNew ? `sc-live-mem-new-${matterId}` : undefined}
-          >
-            <em>{mem.tag[locale]}</em>
-            <span>{mem.title[locale]}</span>
-          </span>
-        ))}
-      </div>
-
-      <div className="sc-live-preset-row">
-        <span className="sc-live-preset-label">
-          {isEn ? 'Write a live rule to this Matter:' : '一键写入本事项新规矩：'}
-        </span>
-        <div className="sc-live-chip-list">
-          {rules.map((rule) => (
-            <button
-              key={rule.id}
-              type="button"
-              className={'sc-chip-btn' + (appliedRuleId === rule.id ? ' is-active' : '')}
-              data-testid={`sc-live-rule-${matterId}-${rule.id}`}
-              disabled={busy || !canReply}
-              onClick={() => void handleApplyRule(rule)}
+      <div className="sc-live-strip-body">
+        <div className="sc-live-mem-row">
+          {memories.map((mem) => (
+            <span
+              key={mem.id}
+              className={'sc-live-mem-chip' + (mem.isNew ? ' is-new' : '')}
+              data-testid={mem.isNew ? `sc-live-mem-new-${matterId}` : undefined}
             >
-              {rule.chipLabel[locale]}
-            </button>
+              <em>{mem.tag[locale]}</em>
+              <span>{mem.title[locale]}</span>
+            </span>
           ))}
-          {activeRule && (
-            <button
-              type="button"
-              className="btn btn-primary sc-wb-mini-btn"
-              data-testid={`sc-live-next-${matterId}`}
-              disabled={busy || !canReply}
-              onClick={() => void handleRunNextRound()}
-            >
-              {isEn ? 'Run next round with new memory →' : '发下一轮验证新记忆生效 →'}
-            </button>
-          )}
+        </div>
+
+        <div className="sc-live-preset-row">
+          <span className="sc-live-preset-label">
+            {isEn ? 'Write a live rule to this Matter:' : '一键写入本事项新规矩：'}
+          </span>
+          <div className="sc-live-chip-list">
+            {rules.map((rule) => (
+              <button
+                key={rule.id}
+                type="button"
+                className={'sc-chip-btn' + (appliedRuleId === rule.id ? ' is-active' : '')}
+                data-testid={`sc-live-rule-${matterId}-${rule.id}`}
+                disabled={busy || !canReply}
+                onClick={() => void handleApplyRule(rule)}
+              >
+                {rule.chipLabel[locale]}
+              </button>
+            ))}
+            {activeRule && (
+              <button
+                type="button"
+                className="btn btn-primary sc-wb-mini-btn"
+                data-testid={`sc-live-next-${matterId}`}
+                disabled={busy || !canReply}
+                onClick={() => void handleRunNextRound()}
+              >
+                {isEn ? 'Run next round with new memory →' : '发下一轮验证新记忆生效 →'}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </section>
