@@ -214,7 +214,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
   const tools = await discover('read');
-  assert.equal(tools.length, 14);
+  assert.equal(tools.length, 15);
   assert.deepEqual(
     tools
       .map((t) => t.name)
@@ -225,6 +225,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
       'matter_context_pack_get',
       'matter_intake_candidates',
       'matter_native_groups_list',
+      'matter_templates',
       'matters_list',
     ],
   );
