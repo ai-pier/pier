@@ -256,6 +256,27 @@ export function registerForkRoutes(
         effectiveSettings = { ...settings, permissionMode: resolvedPermissionMode };
       }
 
+      if (!isRemoteSource && effectiveSettings?.effort) {
+        let targetProviderId = effectiveSettings.provider;
+        let fallbackModel: string | undefined;
+        if (!targetProviderId || !effectiveSettings.model) {
+          const forkSource =
+            sourceDetail ??
+            (await service
+              .read(sourceId, { recentTurns: 1, toolBodies: 'on-demand' })
+              .catch(() => undefined));
+          targetProviderId ??= forkSource?.provider ?? forkSource?.session.provider;
+          fallbackModel = forkSource?.replySelection?.model;
+        }
+        if (targetProviderId) {
+          effectiveSettings = await providerStore.sanitizeProxySettings(
+            targetProviderId,
+            effectiveSettings,
+            fallbackModel,
+          );
+        }
+      }
+
       if (!shareGrants.has(req)) {
         if (crossRuntime && targetAgent) {
           await routingService.assertDispatchRouteAllowed(req, {

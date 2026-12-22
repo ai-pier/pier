@@ -96,8 +96,12 @@ export function catalogDigest(channels: readonly RoutingCatalogChannel[]): strin
       a.provider.localeCompare(b.provider),
   );
   for (const ch of sorted) {
-    hash.update(`${ch.deviceId}:${ch.agent}:${ch.provider}:`);
-    hash.update(ch.catalog.models.map((m) => m.id).join(','));
+    hash.update(
+      `${ch.deviceId}:${ch.agent}:${ch.provider}:${ch.catalog.controls?.effort === false ? 0 : 1}:`,
+    );
+    hash.update(
+      ch.catalog.models.map((m) => `${m.id}(${m.efforts.map((e) => e.id).join('/')})`).join(','),
+    );
     hash.update('\n');
   }
   return `cat:${hash.digest('hex').slice(0, 8)}`;

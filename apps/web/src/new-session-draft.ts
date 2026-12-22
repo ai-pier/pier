@@ -454,9 +454,11 @@ export function rememberCreatedSessionDefaults(input: {
       saveLastUsedPermission(input.agent, undefined);
     }
   }
-  if (input.effectiveSettings && !input.usingProxy) {
+  if (input.effectiveSettings) {
     const { provider: _omitProvider, ...replyDraftSettings } = input.effectiveSettings;
-    if (Object.keys(replyDraftSettings).length > 0) {
+    const shouldSave =
+      !input.usingProxy || Boolean(replyDraftSettings.effort || replyDraftSettings.permissionMode);
+    if (shouldSave && Object.keys(replyDraftSettings).length > 0) {
       saveDraft(input.sessionId, {
         text: '',
         settings: replyDraftSettings,

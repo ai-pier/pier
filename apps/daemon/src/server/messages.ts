@@ -43,6 +43,7 @@ export function registerMessageRoutes(
     emitHumanSend,
     sendPromptContributors,
     applySendPromptContributors,
+    providerStore,
     routingService,
   }: ServerContext,
 ) {
@@ -196,7 +197,22 @@ export function registerMessageRoutes(
         }
       };
       const enforced = await enforceMessagePermissionCeiling(req.params.id, settings, delivery);
-      const effectiveSettings = enforced.settings;
+      let effectiveSettings = enforced.settings;
+      const isRemoteMessage =
+        service instanceof FederatedService && Boolean(parseRemote(req.params.id));
+      if (!isRemoteMessage && effectiveSettings?.effort) {
+        const detail = await service
+          .read(req.params.id, { recentTurns: 1, toolBodies: 'on-demand' })
+          .catch(() => undefined);
+        const boundProvider = detail?.provider ?? detail?.session.provider;
+        if (boundProvider) {
+          effectiveSettings = await providerStore.sanitizeProxySettings(
+            boundProvider,
+            effectiveSettings,
+            detail?.replySelection?.model,
+          );
+        }
+      }
       if (!shareGrants.has(req)) {
         await routingService.assertSessionMessageAllowed(req, req.params.id, effectiveSettings);
       }

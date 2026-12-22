@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import type { ReplyModel, ReplySettings } from '@ai-pier/core';
 import { Icon } from './Icon.tsx';
 import { problem } from './environment.ts';
+import { resolveEffortForModelChange } from './execution-labels.ts';
 
 export function ExecutionPanelModels({
   mode,
@@ -156,8 +157,13 @@ export function ExecutionPanelModels({
                     className={'exec-item is-compact' + (pressed ? ' is-active' : '')}
                     title={model.id}
                     onClick={() => {
-                      if (modelValue?.model === model.id) return;
-                      onChangeModel?.({ model: model.id });
+                      const nextEffort = resolveEffortForModelChange(modelValue?.effort, model);
+                      if (modelValue?.model === model.id && modelValue?.effort === nextEffort)
+                        return;
+                      onChangeModel?.({
+                        model: model.id,
+                        ...(nextEffort && { effort: nextEffort }),
+                      });
                     }}
                   >
                     <span className="exec-item-name">{model.name}</span>
