@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   artifactLimits,
+  classifyArtifactMetadata,
   classifyFileLinkIcon,
   formatFileLinkLabel,
   parseFileLink,
@@ -118,11 +119,16 @@ test('parseFileLink supports POSIX and Windows bare absolute paths with line anc
     rawHref: 'file:///tmp/app.ts:42:8',
   });
 
-  // Icon classification & formatting
+  // Unified classification metadata & formatting
   assert.equal(classifyFileLinkIcon('decision.pdf'), 'pdf');
   assert.equal(classifyFileLinkIcon('REPORT.PDF'), 'pdf');
   assert.equal(classifyFileLinkIcon('index.html'), 'html');
   assert.equal(classifyFileLinkIcon('appendix.md'), 'markdown');
+  assert.equal(classifyFileLinkIcon('Dockerfile'), 'code');
+  assert.equal(classifyArtifactMetadata('/tmp/decision.pdf').kind, 'pdf');
+  assert.equal(classifyArtifactMetadata('/tmp/decision.pdf').mimeType, 'application/pdf');
+  assert.equal(classifyArtifactMetadata('/tmp/decision.pdf').maxBytes, artifactLimits.pdfBytes);
+  assert.equal(classifyArtifactMetadata('/tmp/Dockerfile').language, 'dockerfile');
   assert.equal(formatFileLinkLabel({ name: 'out.ts', startLine: 42 }), 'out.ts:42');
 
   // Strict rejections: protocol-relative, web schemes, web routes, relative paths, roots, traversal, NUL
@@ -162,14 +168,30 @@ test('parseFileLink supports POSIX and Windows bare absolute paths with line anc
   }
 });
 
-test('extractFileUrlsFromText, extractSessionArtifactReferences & normalizeArtifactPathInput stay aligned', () => {
+test('extractFileUrlsFromText uses CommonMark/GFM AST identically to react-markdown (refs, escaped parens, multiline, spaces, code exclusions)', () => {
   const markdown = [
     '[查看交互式调研报告](/data00/home/dev/research/report.html) · [PDF 决策版](/data00/home/dev/research/report.pdf) · [完整技术附录](/data00/home/dev/research/appendix.md)',
-    'Space path: [Notes](</tmp/my docs/notes.md#L1-L5>)',
+    '',
+    'Reference link: [报告][r] and shortcut [short-doc].',
+    '',
+    '[r]: /tmp/ref-report.pdf',
+    '[short-doc]: /tmp/shortcut-notes.md',
+    '[unused-def]: /tmp/must-not-be-extracted.pdf',
+    '',
+    'Escaped parens: [报告](/tmp/a\\(1\\).pdf)',
+    'Balanced parens with title: [PDF](/tmp/exports/report(v2).pdf "Decision PDF")',
+    'Angle-bracket spaces: [Notes](</tmp/my docs/notes.md#L1-L5>)',
+    'Multiline link: [查看\n跨行调研报告](/tmp/multiline.html)',
     'Codex line: [Impl](/tmp/src/app.ts:42:8) and [Range](/tmp/src/lib.ts:10-20)',
-    'Parens: [PDF](/tmp/exports/report(v2).pdf "Decision PDF")',
-    'Windows: [WinPDF](C:/Users/dev/report.pdf) and [WinTS](C:\\Users\\dev\\app.ts#L5)',
-    'Legacy URI: file:///tmp/legacy.md#L3',
+    'Windows: [WinPDF](C:/Users/dev/report.pdf) and [WinTS](C:\\\\Users\\\\dev\\\\app.ts#L5)',
+    'Autolink: <file:///tmp/autolink.md> and bare: file:///tmp/legacy.md#L3.',
+    'Code exclusions: `file:///tmp/inline-code.md` and `[nope](/tmp/inline-code.pdf)`.',
+    '',
+    '```markdown',
+    '[fenced](/tmp/fenced-only.pdf)',
+    'file:///tmp/fenced-only.md',
+    '```',
+    '',
     'Ignored: [Settings](/settings) [API](/api/sessions) [Proto](//evil.example/a.pdf) [Web](https://example.com/a.pdf) [Rel](./local.md) [Trav](/tmp/../etc/passwd)',
   ].join('\n');
 
@@ -180,9 +202,14 @@ test('extractFileUrlsFromText, extractSessionArtifactReferences & normalizeArtif
       '/data00/home/dev/research/appendix.md',
       '/data00/home/dev/research/report.html',
       '/data00/home/dev/research/report.pdf',
+      '/tmp/a(1).pdf',
+      '/tmp/autolink.md',
       '/tmp/exports/report(v2).pdf',
       '/tmp/legacy.md',
+      '/tmp/multiline.html',
       '/tmp/my docs/notes.md',
+      '/tmp/ref-report.pdf',
+      '/tmp/shortcut-notes.md',
       '/tmp/src/app.ts',
       '/tmp/src/lib.ts',
       'C:/Users/dev/app.ts',

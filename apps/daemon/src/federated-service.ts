@@ -3,6 +3,7 @@ import type { LocalQuotaService } from '@ai-pier/core';
 import {
   agentName,
   artifactLimits,
+  imageMimeByExt,
   PierError,
   nativeProviderId,
   normalizeSourceIssueSeverity,
@@ -58,24 +59,50 @@ import { asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStorage, JournalStoreInput } from './storage/types.ts';
 import type { CollaborativeCreation, RemoteCreationSecurity } from './create-session.ts';
 
-const maxArtifactBase64Length = Math.ceil(artifactLimits.pdfBytes / 3) * 4;
+const maxImageBase64Length = Math.ceil(artifactLimits.imageBytes / 3) * 4;
+const maxPdfBase64Length = Math.ceil(artifactLimits.pdfBytes / 3) * 4;
+const allowedImageMimeTypes = new Set(Object.values(imageMimeByExt));
 
-const sessionArtifactSchema = z
-  .object({
-    path: z.string().min(1).max(4096),
-    name: z.string().min(1).max(512),
-    kind: z.enum(['html', 'markdown', 'code', 'image', 'pdf', 'text']),
-    mimeType: z.string().min(1).max(128),
-    language: z.string().min(1).max(64).optional(),
-    size: z.number().int().nonnegative().max(artifactLimits.pdfBytes),
-    truncated: z.boolean().optional(),
-    content: z
-      .string()
-      .max(4 * 1024 * 1024)
-      .optional(),
-    dataBase64: z.string().max(maxArtifactBase64Length).optional(),
-  })
-  .strict();
+const artifactBaseFields = {
+  path: z.string().min(1).max(4096),
+  name: z.string().min(1).max(512),
+  truncated: z.boolean().optional(),
+};
+
+const textArtifactFields = {
+  ...artifactBaseFields,
+  mimeType: z.string().min(1).max(128),
+  language: z.string().min(1).max(64).optional(),
+  size: z.number().int().nonnegative().max(artifactLimits.textBytes),
+  content: z.string().max(artifactLimits.textBytes),
+};
+
+export const sessionArtifactSchema = z.discriminatedUnion('kind', [
+  z.object({ ...textArtifactFields, kind: z.literal('text') }).strict(),
+  z.object({ ...textArtifactFields, kind: z.literal('markdown') }).strict(),
+  z.object({ ...textArtifactFields, kind: z.literal('html') }).strict(),
+  z.object({ ...textArtifactFields, kind: z.literal('code') }).strict(),
+  z
+    .object({
+      ...artifactBaseFields,
+      kind: z.literal('image'),
+      mimeType: z
+        .string()
+        .refine((value) => allowedImageMimeTypes.has(value), 'unsupported image mimeType'),
+      size: z.number().int().nonnegative().max(artifactLimits.imageBytes),
+      dataBase64: z.string().min(1).max(maxImageBase64Length),
+    })
+    .strict(),
+  z
+    .object({
+      ...artifactBaseFields,
+      kind: z.literal('pdf'),
+      mimeType: z.literal('application/pdf'),
+      size: z.number().int().nonnegative().max(artifactLimits.pdfBytes),
+      dataBase64: z.string().min(1).max(maxPdfBase64Length),
+    })
+    .strict(),
+]);
 
 const detailSchema = z
   .object({

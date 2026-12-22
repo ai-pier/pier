@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -7,9 +7,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { createPierHub, createPierNode } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
-import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
+import { artifactLimits, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
+import { sessionArtifactSchema } from '../apps/daemon/src/federated-service.ts';
 
-function buildMinimalPdf(title = 'Decision PDF'): Buffer {
+function buildMinimalPdf(title = 'Decision PDF', padBytes = 0): Buffer {
   const safeTitle = title.replace(/[()\\]/g, '');
   const stream = `BT /F1 18 Tf 48 720 Td (${safeTitle}) Tj ET\n`;
   const objects = [
@@ -20,6 +21,10 @@ function buildMinimalPdf(title = 'Decision PDF'): Buffer {
     '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
   ];
   let body = '%PDF-1.4\n';
+  if (padBytes > 0) {
+    // Valid PDF comment padding so large chunked RPC fixtures stay valid PDF documents.
+    body += '%' + 'A'.repeat(padBytes) + '\n';
+  }
   const offsets: number[] = [0];
   for (const obj of objects) {
     offsets.push(Buffer.byteLength(body, 'ascii'));
@@ -52,8 +57,128 @@ async function waitFor<T>(
   throw lastError ?? new Error('Timed out waiting for condition');
 }
 
+test('Federated sessionArtifactSchema discriminatedUnion enforces per-kind bounds and payload shapes', () => {
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/notes.md',
+      name: 'notes.md',
+      kind: 'markdown',
+      mimeType: 'text/markdown',
+      language: 'markdown',
+      size: 12,
+      content: '# Hello world',
+    }).success,
+    true,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/report.pdf',
+      name: 'report.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      size: 100,
+      dataBase64: Buffer.from('%PDF-1.4\n').toString('base64'),
+    }).success,
+    true,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/chart.png',
+      name: 'chart.png',
+      kind: 'image',
+      mimeType: 'image/png',
+      size: 10,
+      dataBase64: 'iVBORw0KGgo=',
+    }).success,
+    true,
+  );
+
+  // Oversized text artifact (> 2 MiB) MUST be rejected by federated schema
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/huge.txt',
+      name: 'huge.txt',
+      kind: 'text',
+      mimeType: 'text/plain',
+      size: artifactLimits.textBytes + 1,
+      content: 'x',
+    }).success,
+    false,
+  );
+  // Text kind carrying dataBase64 or omitting content MUST be rejected
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/bad.txt',
+      name: 'bad.txt',
+      kind: 'text',
+      mimeType: 'text/plain',
+      size: 4,
+      dataBase64: 'AAAA',
+    }).success,
+    false,
+  );
+  // Image kind with non-image mimeType or > 5 MiB MUST be rejected
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/bad.png',
+      name: 'bad.png',
+      kind: 'image',
+      mimeType: 'application/pdf',
+      size: 4,
+      dataBase64: 'AAAA',
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/big.png',
+      name: 'big.png',
+      kind: 'image',
+      mimeType: 'image/png',
+      size: artifactLimits.imageBytes + 1,
+      dataBase64: 'AAAA',
+    }).success,
+    false,
+  );
+  // PDF kind with wrong mimeType, content field, or > 20 MiB MUST be rejected
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/bad.pdf',
+      name: 'bad.pdf',
+      kind: 'pdf',
+      mimeType: 'text/html',
+      size: 4,
+      dataBase64: 'AAAA',
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/bad.pdf',
+      name: 'bad.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      size: 4,
+      content: '%PDF-1.4',
+      dataBase64: 'AAAA',
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/huge.pdf',
+      name: 'huge.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      size: artifactLimits.pdfBytes + 1,
+      dataBase64: 'AAAA',
+    }).success,
+    false,
+  );
+});
+
 test(
-  'Bare absolute Markdown links + PDF artifact preview/download E2E (desktop 1280x800 & mobile 390x844, light & dark themes, plus federated RPC)',
+  'Bare absolute Markdown links (inline styles, ref links, escaped parens) + PDF preview/download/popup/revoke + chunked federated PDF E2E',
   { timeout: 90_000 },
   async (t: TestContext) => {
     const root = await mkdtemp(join(tmpdir(), 'pier-bare-pdf-e2e-'));
@@ -69,9 +194,14 @@ test(
 
     const htmlFile = join(filesDir, 'report.html');
     const pdfFile = join(filesDir, 'report.pdf');
+    const pdfFile2 = join(filesDir, 'deck(v2).pdf');
+    const largeChunkedPdf = join(filesDir, 'large-chunked.pdf');
     const mdFile = join(filesDir, 'appendix.md');
     const tsFile = join(filesDir, 'engine.ts');
     const pdfBytes = buildMinimalPdf('Architecture Decision Report');
+    const pdfBytes2 = buildMinimalPdf('Secondary Deck PDF');
+    // ~2.2 MiB valid PDF (~2.93 MiB base64) exceeds maxRpcFrame (1 MiB), exercising chunked RPC.
+    const largePdfBytes = buildMinimalPdf('Chunked Federated PDF', 2_200_000);
 
     await Promise.all([
       writeFile(
@@ -94,6 +224,8 @@ test(
 </html>`,
       ),
       writeFile(pdfFile, pdfBytes),
+      writeFile(pdfFile2, pdfBytes2),
+      writeFile(largeChunkedPdf, largePdfBytes),
       writeFile(
         mdFile,
         `# 完整技术附录\n\n核心结论与基准数据已整理完毕，详见 [核心实现](${tsFile}:3:2)。\n`,
@@ -118,11 +250,14 @@ test(
       activity: { state: 'idle' },
     };
 
+    const escapedPdf2 = pdfFile2.replace(/\(/g, '\\(').replace(/\)/g, '\\)');
     const assistantReply = [
       '调研交付物已全部生成：',
-      `[查看交互式调研报告](${htmlFile}) · [PDF 决策版](${pdfFile}) · [完整技术附录](${mdFile})`,
-      `关键实现见 [核心实现](${tsFile}:3:2)。`,
+      `[**查看交互式调研报告**](${htmlFile}) · [PDF 决策版][exec-pdf] · [完整技术附录](${mdFile}) · [补充幻灯片](${escapedPdf2})`,
+      `关键实现见 [\`engine.ts\`](${tsFile}:3:2)。`,
       '非文件导航示例（绝不能误判为文件芯片）：[设置](/settings) · [会话接口](/api/sessions) · [协议相对链接](//evil.example/report.pdf)',
+      '',
+      `[exec-pdf]: ${pdfFile}`,
     ].join('\n\n');
 
     const localAdapter: Adapter = {
@@ -157,11 +292,11 @@ test(
 
     const baseUrl = await hub.listen();
 
-    // Also verify federated remote node PDF artifact reading over WSS RPC
+    // Verify federated remote node >1 MiB chunked WSS RPC for a 2.2 MiB PDF artifact
     const remoteSession: NativeSession = {
       nativeId: 'remote-pdf-1',
       cwd: filesDir,
-      title: '远端 PDF 产物会话',
+      title: '远端大 PDF 分块产物会话',
       updatedAt: new Date().toISOString(),
       activity: { state: 'idle' },
     };
@@ -178,12 +313,12 @@ test(
           session: remoteSession,
           access: { mode: 'reply' },
           messages: [
-            { id: 'ru-1', turnId: 'rt-1', role: 'user', text: '导出远端 PDF' },
+            { id: 'ru-1', turnId: 'rt-1', role: 'user', text: '导出远端大 PDF' },
             {
               id: 'ra-1',
               turnId: 'rt-1',
               role: 'assistant',
-              text: `请查看 [PDF 决策版](${pdfFile})`,
+              text: `请查看 [大体积 PDF 决策版](${largeChunkedPdf})`,
             },
           ],
         };
@@ -204,13 +339,15 @@ test(
       code: (await api.createDevicePairCode({ origin: baseUrl })).code,
     });
     const remoteSessionId = await waitFor(
-      async () => (await api.list()).sessions.find((s) => s.title === '远端 PDF 产物会话')?.id,
+      async () =>
+        (await api.list()).sessions.find((s) => s.title === '远端大 PDF 分块产物会话')?.id,
     );
-    const remotePdf = await api.readArtifact(remoteSessionId, pdfFile);
+    const remotePdf = await api.readArtifact(remoteSessionId, largeChunkedPdf);
     assert.equal(remotePdf.kind, 'pdf');
     assert.equal(remotePdf.mimeType, 'application/pdf');
-    assert.equal(remotePdf.size, pdfBytes.length);
-    assert.equal(remotePdf.dataBase64, pdfBytes.toString('base64'));
+    assert.equal(remotePdf.size, largePdfBytes.length);
+    assert.ok(remotePdf.size > 2_000_000, 'verified chunked RPC >1 MiB PDF transfer');
+    assert.equal(remotePdf.dataBase64, largePdfBytes.toString('base64'));
 
     // Launch real Chromium browser for desktop & mobile, light & dark E2E checks
     const browser = await chromium.launch({
@@ -218,7 +355,13 @@ test(
     });
     t.after(() => browser.close());
 
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      acceptDownloads: true,
+    });
+    t.after(() => context.close());
+
+    const page = await context.newPage();
     page.setDefaultTimeout(10_000);
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
@@ -227,7 +370,7 @@ test(
       if (msg.type() === 'error') consoleErrors.push(msg.text());
     });
 
-    // Instrument URL.revokeObjectURL to verify Blob URLs are cleaned up on unmount/tab close
+    // Instrument URL.revokeObjectURL to verify Blob URLs are cleaned up on switch & close
     await page.addInitScript(() => {
       const revoked: string[] = [];
       const origRevoke = URL.revokeObjectURL.bind(URL);
@@ -242,22 +385,28 @@ test(
     await page.getByTestId('session-row').filter({ hasText: '调研交付产物会话' }).click();
     await page.getByTestId('thread-title').getByText('调研交付产物会话').waitFor();
 
-    // 1. Assert bare absolute Markdown links render as clickable file chips preserving custom Chinese labels
+    // 1. Assert bare absolute Markdown links (inline, ref, escaped parens) render as clickable file chips
+    //    AND preserve nested inline styling (<strong> and <code>).
     const chips = page.getByTestId('transcript').getByTestId('file-link-chip');
     await chips.filter({ hasText: '查看交互式调研报告' }).waitFor();
-    assert.equal(await chips.count(), 4, 'only the 4 real file links become file chips');
+    assert.equal(await chips.count(), 5, 'only the 5 real file links become file chips');
 
     const htmlChip = chips.filter({ hasText: '查看交互式调研报告' });
     const pdfChip = chips.filter({ hasText: 'PDF 决策版' });
     const mdChip = chips.filter({ hasText: '完整技术附录' });
-    const codeChip = chips.filter({ hasText: '核心实现:3' });
+    const pdf2Chip = chips.filter({ hasText: '补充幻灯片' });
+    const codeChip = chips.filter({ hasText: 'engine.ts:3' });
 
+    assert.equal(await htmlChip.locator('strong').textContent(), '查看交互式调研报告');
+    assert.equal(await codeChip.locator('code').textContent(), 'engine.ts');
     assert.equal(await htmlChip.getAttribute('data-file-kind'), 'html');
     assert.equal(await pdfChip.getAttribute('data-file-kind'), 'pdf');
+    assert.equal(await pdf2Chip.getAttribute('data-file-kind'), 'pdf');
     assert.equal(await mdChip.getAttribute('data-file-kind'), 'markdown');
     assert.equal(await codeChip.getAttribute('data-file-kind'), 'code');
     assert.equal(await htmlChip.getAttribute('title'), htmlFile);
     assert.equal(await pdfChip.getAttribute('title'), pdfFile);
+    assert.equal(await pdf2Chip.getAttribute('title'), pdfFile2);
 
     // Non-file routes must NOT become file chips
     assert.equal(await chips.filter({ hasText: '设置' }).count(), 0);
@@ -279,7 +428,7 @@ test(
       .getByText('ISOLATED_SANDBOX')
       .waitFor();
 
-    // 3. Click Markdown bare link -> rendered Markdown preview (including nested bare file link!)
+    // 3. Click Markdown bare link -> rendered Markdown preview (including nested bare file link)
     await mdChip.click();
     const mdPreview = sidePane.getByTestId('artifact-markdown-preview');
     await mdPreview.getByRole('heading', { name: '完整技术附录' }).waitFor();
@@ -294,26 +443,78 @@ test(
       'true',
     );
 
-    // 5. Click PDF bare link -> PDF preview iframe + Open in new tab + Download PDF (Desktop Light)
+    // 5. Click reference-style PDF link -> PDF preview + fallback hint + real Download + real Popup
     await pdfChip.click();
     const pdfPreview = sidePane.getByTestId('artifact-pdf-preview');
     await pdfPreview.waitFor();
+    await pdfPreview.getByTestId('artifact-pdf-fallback-hint').waitFor();
     const pdfIframe = pdfPreview.getByTestId('artifact-pdf-iframe');
     await pdfIframe.waitFor();
-    const pdfBlobUrl = await pdfIframe.getAttribute('src');
+    const pdfBlobUrl1 = await pdfIframe.getAttribute('src');
     assert.ok(
-      pdfBlobUrl && pdfBlobUrl.startsWith('blob:'),
-      `expected blob: iframe src, got ${pdfBlobUrl}`,
+      pdfBlobUrl1 && pdfBlobUrl1.startsWith('blob:'),
+      `expected blob: iframe src, got ${pdfBlobUrl1}`,
     );
 
     const openLink = pdfPreview.getByTestId('artifact-pdf-open');
     const downloadLink = pdfPreview.getByTestId('artifact-pdf-download');
     await openLink.waitFor();
     await downloadLink.waitFor();
-    assert.equal(await openLink.getAttribute('target'), '_blank');
-    assert.equal(await openLink.getAttribute('href'), pdfBlobUrl);
-    assert.equal(await downloadLink.getAttribute('download'), 'report.pdf');
-    assert.equal(await downloadLink.getAttribute('href'), pdfBlobUrl);
+
+    // Real download event verification (filename + %PDF- bytes)
+    const [download] = await Promise.all([page.waitForEvent('download'), downloadLink.click()]);
+    assert.equal(download.suggestedFilename(), 'report.pdf');
+    const downloadedPath = await download.path();
+    assert.ok(downloadedPath, 'downloaded PDF must produce a file on disk');
+    const downloadedBytes = await readFile(downloadedPath);
+    assert.equal(downloadedBytes.subarray(0, 5).toString('ascii'), '%PDF-');
+    assert.deepEqual(downloadedBytes, pdfBytes);
+
+    // Real popup / new-tab open verification (full Chromium commits blob: URL on the popup;
+    // headless shell without the PDF extension hands the exact blob: URL off as a download).
+    const popupTargetPromise = new Promise<string>((resolveTarget, rejectTarget) => {
+      let settled = false;
+      const finish = (url: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        page.off('download', onDownload);
+        context.off('page', onPage);
+        resolveTarget(url);
+      };
+      const onDownload = (dl: import('playwright').Download) => {
+        if (dl.url() === pdfBlobUrl1) finish(dl.url());
+      };
+      const onPage = (popupPage: import('playwright').Page) => {
+        if (popupPage === page) return;
+        if (popupPage.url() === pdfBlobUrl1) {
+          finish(popupPage.url());
+          return;
+        }
+        popupPage.on('download', onDownload);
+        popupPage.on('framenavigated', (frame) => {
+          if (frame === popupPage.mainFrame() && frame.url() === pdfBlobUrl1) {
+            finish(frame.url());
+          }
+        });
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        page.off('download', onDownload);
+        context.off('page', onPage);
+        rejectTarget(new Error('Timed out waiting for PDF new-tab target URL'));
+      }, 10_000);
+      page.on('download', onDownload);
+      context.on('page', onPage);
+    });
+    const [popup, openedUrl] = await Promise.all([
+      page.waitForEvent('popup'),
+      popupTargetPromise,
+      openLink.click(),
+    ]);
+    assert.equal(openedUrl, pdfBlobUrl1);
+    if (!popup.isClosed()) await popup.close();
 
     const assertNoHorizontalOverflow = async (label: string) => {
       const metrics = await page.evaluate(() => {
@@ -345,13 +546,29 @@ test(
 
     await assertNoHorizontalOverflow('desktop-light');
 
-    // 6. Switch to Dark Theme on Desktop and verify zero overflow
+    // 6. Switch to second PDF (escaped paren link) -> verifies first blob URL is revoked on switch!
+    await pdf2Chip.click();
+    await pdfPreview.getByText('deck(v2).pdf').waitFor();
+    const pdfBlobUrl2 = await pdfPreview.getByTestId('artifact-pdf-iframe').getAttribute('src');
+    assert.ok(
+      pdfBlobUrl2 && pdfBlobUrl2.startsWith('blob:') && pdfBlobUrl2 !== pdfBlobUrl1,
+      'switching PDFs must allocate a fresh blob URL',
+    );
+    const revokedAfterSwitch = await page.evaluate(
+      () => (window as unknown as { __revokedBlobUrls?: string[] }).__revokedBlobUrls ?? [],
+    );
+    assert.ok(
+      revokedAfterSwitch.includes(pdfBlobUrl1),
+      'switching away from first PDF tab must revoke its blob URL',
+    );
+
+    // 7. Dark Theme on Desktop
     await page.evaluate(() => {
       document.documentElement.dataset.theme = 'dark';
     });
     await assertNoHorizontalOverflow('desktop-dark');
 
-    // 7. Mobile 390x844 Dark Theme -> drawer mode, PDF preview + buttons fit cleanly with no overflow
+    // 8. Mobile 390x844 Dark Theme -> drawer mode, PDF preview + hint + buttons fit cleanly
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForFunction(
       () =>
@@ -361,22 +578,22 @@ test(
     await pdfPreview.waitFor();
     await assertNoHorizontalOverflow('mobile-dark');
 
-    // 8. Mobile 390x844 Light Theme -> verify no overflow in drawer AND on transcript file chips
+    // 9. Mobile 390x844 Light Theme -> verify no overflow in drawer AND on transcript file chips
     await page.evaluate(() => {
       document.documentElement.dataset.theme = 'light';
     });
     await assertNoHorizontalOverflow('mobile-light-drawer');
 
-    // Close drawer and verify Blob URL was revoked + transcript chips don't overflow 390px screen
+    // Close drawer and verify second Blob URL is also revoked
     await sidePane.getByTestId('side-pane-back').click();
     await sidePane.waitFor({ state: 'detached' });
 
-    const revokedUrls = await page.evaluate(
+    const revokedAfterClose = await page.evaluate(
       () => (window as unknown as { __revokedBlobUrls?: string[] }).__revokedBlobUrls ?? [],
     );
     assert.ok(
-      revokedUrls.includes(pdfBlobUrl),
-      'closing PDF tab must revoke its blob: object URL to avoid memory leaks',
+      revokedAfterClose.includes(pdfBlobUrl2),
+      'closing PDF drawer must revoke active PDF blob URL',
     );
 
     const mobileTranscriptOverflow = await page.evaluate(() => ({

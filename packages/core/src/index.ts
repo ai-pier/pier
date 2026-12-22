@@ -16,6 +16,7 @@ export type * from './session-ownership.ts';
 export * from './quota.ts';
 export * from './quota-attribution.ts';
 export * from './quota-binding.ts';
+export * from './file-types.ts';
 export * from './file-link.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
@@ -380,26 +381,6 @@ export {
   type AttentionSnapshot,
   type ComputeSessionAttentionOptions,
 } from './attention.ts';
-
-export const artifactLimits = {
-  textBytes: 2 * 1024 * 1024,
-  imageBytes: 5 * 1024 * 1024,
-  pdfBytes: 20 * 1024 * 1024,
-} as const;
-
-export type SessionArtifactKind = 'html' | 'markdown' | 'code' | 'image' | 'pdf' | 'text';
-
-export interface SessionArtifact {
-  path: string;
-  name: string;
-  kind: SessionArtifactKind;
-  mimeType: string;
-  language?: string;
-  size: number;
-  truncated?: boolean;
-  content?: string;
-  dataBase64?: string;
-}
 
 export interface SourceIssue {
   agent: Agent;

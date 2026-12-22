@@ -119,6 +119,10 @@ const continuation = (prefix: string) =>
 
 // Bare URLs and <autolinks>: a $ in them (https://…/odata/$metadata) is part of the address, not math.
 const URL_TEXT = /<https?:\/\/[^\s<>]*>|(^|[^\x21-\x7e]|[\s(])(https?:\/\/[\x21-\x7e]+)/g;
+// Markdown inline link destinations ](dest) and reference definitions [id]: dest: escaped parens
+// \( \) or $ inside destinations are path/URL characters, never LaTeX math delimiters.
+const MD_LINK_DEST = /(\]\([ \t]*)(<[^>\n]*>|(?:\\.|[^\s()\\]|\((?:\\.|[^\s()\\])*\))+)/g;
+const MD_REF_DEF = /^([ \t]{0,3}\[[^\]\n]+\]:[ \t]*)(<[^>\n]*>|[^\s]+)/gm;
 // What normalizeMath holds out of the $ rules while it works: formulas written with \( \) / \[ \] (explicit, so "the
 // \(n\)th term" stays math) and URLs with a $.
 
@@ -150,6 +154,16 @@ export function normalizeMath(md: string): string {
     }
     const midLine = done !== '' && !done.endsWith('\n');
     part = part
+      .replace(MD_LINK_DEST, (m, pre: string, dest: string) =>
+        dest.includes('$') || dest.includes('\\(') || dest.includes('\\[')
+          ? `${pre}${hold(dest, true)}`
+          : m,
+      )
+      .replace(MD_REF_DEF, (m, pre: string, dest: string) =>
+        dest.includes('$') || dest.includes('\\(') || dest.includes('\\[')
+          ? `${pre}${hold(dest, true)}`
+          : m,
+      )
       .replace(URL_TEXT, (m, pre: string | undefined, url: string | undefined) => {
         if (url === undefined) return m.includes('$') ? hold(m, true) : m;
         const u = trimURL(url).replace(/[$}]+$/, '');

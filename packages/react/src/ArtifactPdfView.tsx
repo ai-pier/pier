@@ -23,9 +23,11 @@ export function ArtifactPdfView({
   const isEn = locale === 'en';
   const [objectUrl, setObjectUrl] = useState<string>('');
   const [decodeFailed, setDecodeFailed] = useState(false);
+  const [frameFailed, setFrameFailed] = useState(false);
 
   useEffect(() => {
     setDecodeFailed(false);
+    setFrameFailed(false);
     if (!dataBase64) {
       setDecodeFailed(true);
       setObjectUrl('');
@@ -91,13 +93,57 @@ export function ArtifactPdfView({
           </a>
         </div>
       </div>
+      <div className="pier-artifact-pdf-hint" data-testid="artifact-pdf-fallback-hint">
+        {isEn
+          ? 'If your browser (especially on mobile) cannot preview PDFs inline, open in a new tab or download above.'
+          : '若当前浏览器（尤其是移动端）不支持内联预览 PDF，请直接点击上方「新标签打开」或「下载 PDF」。'}
+      </div>
       <div className="pier-artifact-pdf-frame-wrap">
-        <iframe
-          className="pier-artifact-pdf-iframe"
-          data-testid="artifact-pdf-iframe"
-          title={name}
-          src={objectUrl}
-        />
+        {frameFailed ? (
+          <div
+            className="pier-artifact-pdf-fallback"
+            role="status"
+            data-testid="artifact-pdf-fallback"
+          >
+            <p>
+              {isEn
+                ? 'Inline PDF preview could not be loaded in this browser.'
+                : '当前浏览器未能加载内联 PDF 预览，可直接新开或下载查看。'}
+            </p>
+            <div className="pier-artifact-pdf-actions">
+              <a
+                href={objectUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="pier-artifact-pdf-btn"
+              >
+                {isEn ? 'Open in new tab' : '新标签打开'}
+              </a>
+              <a
+                href={objectUrl}
+                download={downloadName}
+                className="pier-artifact-pdf-btn is-primary"
+              >
+                {isEn ? 'Download PDF' : '下载 PDF'}
+              </a>
+              <button
+                type="button"
+                className="pier-artifact-pdf-btn"
+                onClick={() => setFrameFailed(false)}
+              >
+                {isEn ? 'Retry preview' : '重试预览'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <iframe
+            className="pier-artifact-pdf-iframe"
+            data-testid="artifact-pdf-iframe"
+            title={name}
+            src={objectUrl}
+            onError={() => setFrameFailed(true)}
+          />
+        )}
       </div>
     </div>
   );

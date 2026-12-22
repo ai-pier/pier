@@ -1,3 +1,5 @@
+export { classifyFileLinkIcon, type FileLinkIconKind } from './file-types.ts';
+
 export interface FileLinkRef {
   path: string;
   name: string;
@@ -6,7 +8,12 @@ export interface FileLinkRef {
   rawHref: string;
 }
 
-export type FileLinkIconKind = 'html' | 'code' | 'markdown' | 'image' | 'pdf' | 'file';
+export interface BareFileUriMatch {
+  start: number;
+  end: number;
+  matched: string;
+  trailing: string;
+}
 
 const lineAnchorPattern = /^#L(\d+)(?:-L?(\d+))?$/i;
 const trailingLineRangePattern = /:([1-9]\d*)-([1-9]\d*)$/;
@@ -17,6 +24,8 @@ const uriSchemePattern = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const controlCharPattern = /[\u0000-\u001f\u007f]/;
 const likelyFileExtensionPattern = /^[^./].*\.[A-Za-z][A-Za-z0-9]{0,11}$/;
 const dotEnvNamePattern = /^\.env(?:\..+)?$/i;
+const bareFileUriPattern = /file:\/\/[^\s<>"'`)\]]+/gi;
+const trailingPunctuationPattern = /[.,;:!?'"`)\]}。，；）】]$/;
 
 const knownPosixRoots = new Set([
   'home',
@@ -54,68 +63,6 @@ const knownFileNames = new Set([
   'contributing',
   'codeowners',
 ]);
-
-const imageExtensions = new Set([
-  '.png',
-  '.jpg',
-  '.jpeg',
-  '.webp',
-  '.gif',
-  '.bmp',
-  '.avif',
-  '.ico',
-]);
-
-const htmlExtensions = new Set(['.html', '.htm']);
-
-const markdownExtensions = new Set(['.md', '.markdown', '.mdx', '.txt', '.rst']);
-
-const pdfExtensions = new Set(['.pdf']);
-
-const codeExtensions = new Set([
-  '.ts',
-  '.mts',
-  '.cts',
-  '.tsx',
-  '.js',
-  '.mjs',
-  '.cjs',
-  '.jsx',
-  '.json',
-  '.jsonc',
-  '.css',
-  '.scss',
-  '.less',
-  '.py',
-  '.go',
-  '.rs',
-  '.java',
-  '.kt',
-  '.swift',
-  '.c',
-  '.h',
-  '.cpp',
-  '.cc',
-  '.cxx',
-  '.hpp',
-  '.sh',
-  '.bash',
-  '.zsh',
-  '.yaml',
-  '.yml',
-  '.toml',
-  '.xml',
-  '.svg',
-  '.sql',
-  '.graphql',
-  '.gql',
-  '.vue',
-  '.svelte',
-  '.diff',
-  '.patch',
-]);
-
-const codeFileNames = new Set(['dockerfile', 'makefile']);
 
 function parsePositiveInt(value: string | undefined): number | undefined {
   if (!value) return undefined;
@@ -199,12 +146,14 @@ export function stripPathLineSuffix(input: string): {
       if (rangeMatch && rangeMatch.index > 0) {
         const range = normalizeLineRange(rangeMatch[1]);
         startLine = range.startLine;
+        endLine = range.endLine;
         pathPart = prefix + tail.slice(0, rangeMatch.index);
       } else {
         rangeMatch = trailingLineSinglePattern.exec(tail);
         if (rangeMatch && rangeMatch.index > 0) {
           const range = normalizeLineRange(rangeMatch[1]);
           startLine = range.startLine;
+          endLine = range.endLine;
           pathPart = prefix + tail.slice(0, rangeMatch.index);
         }
       }
@@ -357,7 +306,6 @@ export function parseFileLink(href: unknown): FileLinkRef | undefined {
   const isWindows = windowsDrivePathPattern.test(raw);
   const isPosix = !isWindows && raw.startsWith('/');
   if (!isWindows && !isPosix) {
-    // Rejects relative paths and all non-file URI schemes (http:, https:, mailto:, javascript:, data:, etc.)
     if (uriSchemePattern.test(raw)) return undefined;
     return undefined;
   }
@@ -384,81 +332,40 @@ export function parseFileLink(href: unknown): FileLinkRef | undefined {
   };
 }
 
-function hasClosingParenOnLine(text: string, from: number): number {
-  let i = from;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '\n' || ch === '\r') return -1;
-    if (ch === ')') return i;
-    i++;
+function trimBareFileTrailingPunctuation(raw: string): { matched: string; trailing: string } {
+  let candidate = raw;
+  let trailing = '';
+  while (candidate && trailingPunctuationPattern.test(candidate)) {
+    const parsed = parseFileLink(candidate);
+    if (parsed && !trailingPunctuationPattern.test(parsed.path)) {
+      return { matched: candidate, trailing };
+    }
+    trailing = candidate.slice(-1) + trailing;
+    candidate = candidate.slice(0, -1);
   }
-  return -1;
+  return { matched: candidate, trailing };
 }
 
 /**
- * Extract link destinations from Markdown inline links `[label](dest)` and `![alt](dest)`,
- * supporting both `<angle-bracket destinations with spaces>` and balanced parentheses.
+ * Shared scanner for bare `file://` URIs inside Markdown plain text nodes.
+ * Consumed by both React's `remarkBareFileLinks` plugin and backend AST extraction.
  */
-export function extractMarkdownLinkDestinations(text: string): string[] {
-  if (!text || !text.includes('](')) return [];
-  const destinations: string[] = [];
-  let cursor = 0;
-
-  while (cursor < text.length) {
-    const marker = text.indexOf('](', cursor);
-    if (marker < 0) break;
-    let i = marker + 2;
-    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
-    if (i >= text.length) break;
-
-    if (text[i] === '<') {
-      const start = i + 1;
-      let end = start;
-      while (end < text.length && text[end] !== '>' && text[end] !== '\n' && text[end] !== '\r') {
-        end++;
-      }
-      if (end < text.length && text[end] === '>') {
-        const closeParen = hasClosingParenOnLine(text, end + 1);
-        if (closeParen >= 0) {
-          const dest = text.slice(start, end).trim();
-          if (dest) destinations.push(dest);
-          cursor = closeParen + 1;
-          continue;
-        }
-      }
-      cursor = i + 1;
-      continue;
-    }
-
-    const start = i;
-    let depth = 0;
-    let closedDirectly = false;
-    while (i < text.length) {
-      const ch = text[i];
-      if (ch === '\n' || ch === '\r') break;
-      if (ch === ' ' || ch === '\t') break;
-      if (ch === '(') {
-        depth++;
-      } else if (ch === ')') {
-        if (depth === 0) {
-          closedDirectly = true;
-          break;
-        }
-        depth--;
-      }
-      i++;
-    }
-    const closeParen = closedDirectly ? i : hasClosingParenOnLine(text, i);
-    if (closeParen >= 0) {
-      const dest = text.slice(start, i).trim();
-      if (dest) destinations.push(dest);
-      cursor = closeParen + 1;
-      continue;
-    }
-    cursor = Math.max(i, marker + 2);
+export function findBareFileUriMatches(text: string): BareFileUriMatch[] {
+  if (!text || !text.toLowerCase().includes('file://')) return [];
+  const matches: BareFileUriMatch[] = [];
+  bareFileUriPattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = bareFileUriPattern.exec(text)) !== null) {
+    const { matched, trailing } = trimBareFileTrailingPunctuation(match[0]);
+    if (!parseFileLink(matched)) continue;
+    matches.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      matched,
+      trailing,
+    });
   }
-
-  return destinations;
+  return matches;
 }
 
 export function formatLineSuffix(startLine?: number, endLine?: number): string {
@@ -471,16 +378,4 @@ export function formatFileLinkLabel(
   ref: Pick<FileLinkRef, 'name' | 'startLine' | 'endLine'>,
 ): string {
   return ref.name + formatLineSuffix(ref.startLine, ref.endLine);
-}
-
-export function classifyFileLinkIcon(name: string): FileLinkIconKind {
-  const lower = name.trim().toLowerCase();
-  const dot = lower.lastIndexOf('.');
-  const ext = dot >= 0 ? lower.slice(dot) : '';
-  if (htmlExtensions.has(ext)) return 'html';
-  if (pdfExtensions.has(ext)) return 'pdf';
-  if (imageExtensions.has(ext)) return 'image';
-  if (markdownExtensions.has(ext)) return 'markdown';
-  if (codeExtensions.has(ext) || codeFileNames.has(lower)) return 'code';
-  return 'file';
 }
