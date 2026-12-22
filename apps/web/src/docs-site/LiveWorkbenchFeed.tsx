@@ -1,29 +1,93 @@
-import type { RefObject } from 'react';
+import { useState, type RefObject } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
-import type { LiveMatterSpec, LiveSimMessage } from './live-workbench-data.ts';
+import type {
+  LiveMatterSpec,
+  LiveMentionPeek,
+  LiveSimMessage,
+  MatterKey,
+  OnboardingStage,
+} from './live-workbench-data.ts';
 
 export interface LiveWorkbenchFeedProps {
   readonly locale: UiLocale;
   readonly isEn: boolean;
+  readonly onboardingStage: OnboardingStage;
+  readonly activeMatterId: MatterKey;
   readonly messages: readonly LiveSimMessage[];
   readonly pdfArtifact: LiveMatterSpec['pdfArtifact'];
   readonly pdfPreviewOpen: boolean;
   readonly onTogglePdfPreview: () => void;
   readonly onClosePdfPreview: () => void;
+  readonly onSwitchMobilePreview: () => void;
   readonly feedRef: RefObject<HTMLDivElement | null>;
+}
+
+function MessageBodyWithMention({
+  text,
+  mentionPeek,
+  locale,
+  isEn,
+}: {
+  readonly text: string;
+  readonly mentionPeek?: LiveMentionPeek;
+  readonly locale: UiLocale;
+  readonly isEn: boolean;
+}) {
+  const [peekOpen, setPeekOpen] = useState(false);
+  if (!mentionPeek) return <p className="lw-msg-text">{text}</p>;
+  const token = mentionPeek.token[locale];
+  const idx = text.indexOf(token);
+  const before = idx >= 0 ? text.slice(0, idx) : '';
+  const after = idx >= 0 ? text.slice(idx + token.length) : text;
+  return (
+    <div className="lw-mention-block">
+      <p className="lw-msg-text">
+        {before}
+        <button
+          type="button"
+          className="lw-mention-chip"
+          data-testid="lw-mention-chip"
+          aria-expanded={peekOpen}
+          onClick={() => setPeekOpen((v) => !v)}
+        >
+          {token}
+        </button>
+        {after}
+      </p>
+      {peekOpen && (
+        <div className="lw-mention-peek" data-testid="lw-mention-peek">
+          <div className="lw-mention-peek-head">
+            <strong>{mentionPeek.sessionTitle[locale]}</strong>
+            <span>{mentionPeek.device[locale]}</span>
+          </div>
+          <p>{mentionPeek.digest[locale]}</p>
+          <small>
+            {isEn
+              ? 'Read live via @session — zero copy-paste'
+              : '通过 @session 跨机直读，零复制粘贴'}
+          </small>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function LiveWorkbenchFeed({
   locale,
   isEn,
+  onboardingStage,
+  activeMatterId,
   messages,
   pdfArtifact,
   pdfPreviewOpen,
   onTogglePdfPreview,
   onClosePdfPreview,
+  onSwitchMobilePreview,
   feedRef,
 }: LiveWorkbenchFeedProps) {
+  const isMatterBEmpty = onboardingStage >= 3 && activeMatterId === 'matter_b';
+
   return (
     <div className="lw-feed" ref={feedRef} data-testid="lw-feed">
       {messages.length === 0 ? (
@@ -31,25 +95,29 @@ export function LiveWorkbenchFeed({
           <div className="lw-empty-whisper-row">
             <span className="lw-whisper-dot" aria-hidden="true" />
             <p>
-              {isEn
-                ? 'Ready · Click "Send ↵" below to run this live Matter workbench in 3 clicks.'
-                : '已就绪 · 点击下方「发送 ↵」，3 步亲手体验真 AI Pier 事项活工作台：'}
+              {isMatterBEmpty
+                ? isEn
+                  ? 'Switched to Q1 Competitor Research — notice Shared Memory on the left is 100% isolated from Matter 1. Click "Send ↵" to try:'
+                  : '已新建并切到「Q1 竞品调研与推广」——看左下角，专属记忆已瞬间切换，和研发规矩彻底隔离。点「发送 ↵」试试：'
+                : isEn
+                  ? 'Just like Codex in your terminal — zero setup or new concepts. Click "Send ↵" below to ask an everyday question:'
+                  : '和平常在终端用 Codex 完全一样，没有陌生概念。直接点下方「发送 ↵」，从一句日常排查开始：'}
             </p>
           </div>
           <div className="lw-empty-whisper-steps">
-            <span>
-              {isEn
-                ? '1. Send 1 prompt → parallel fan-out & auto-relay'
-                : '① 发 1 句 → 3 线并发与自动接力'}
-            </span>
-            <span>
-              {isEn
-                ? '2. Steer anytime → writes live Shared Memory'
-                : '② 随时插话改规矩 → 实时写入共享记忆'}
-            </span>
-            <span>
-              {isEn ? '3. Next run visibly obeys your new rule' : '③ 下一轮派发真的按新记忆执行'}
-            </span>
+            {isMatterBEmpty ? (
+              <>
+                <span>{isEn ? 'Isolated Memory' : '独立记忆零串味'}</span>
+                <span>{isEn ? 'Parallel Research & Draft' : '并行查资料与写稿'}</span>
+                <span>{isEn ? 'Direct q1-brief.pdf' : '直出 q1-brief.pdf 预览'}</span>
+              </>
+            ) : (
+              <>
+                <span>{isEn ? '0 prompt injection' : '独立会话 0 注入'}</span>
+                <span>{isEn ? 'Native ~/.codex sync' : '直连原生 ~/.codex'}</span>
+                <span>{isEn ? 'Continue in CLI anytime' : '随时回原终端接着聊'}</span>
+              </>
+            )}
           </div>
         </div>
       ) : (
@@ -83,7 +151,15 @@ export function LiveWorkbenchFeed({
               <div className="lw-bubble">
                 <div className="lw-bubble-head">
                   <span className="lw-role-label">
-                    {msg.role === 'user' ? (isEn ? 'You' : '你') : isEn ? 'Coordinator' : '主控'}
+                    {msg.senderLabel
+                      ? msg.senderLabel[locale]
+                      : msg.role === 'user'
+                        ? isEn
+                          ? 'You'
+                          : '你'
+                        : isEn
+                          ? 'Lead'
+                          : '主控'}
                   </span>
                   {msg.badges?.map((badge) => (
                     <span key={badge.en} className={`lw-pill is-${badge.tone ?? 'info'}`}>
@@ -98,7 +174,12 @@ export function LiveWorkbenchFeed({
                   </div>
                 )}
 
-                <p className="lw-msg-text">{msg.text[locale]}</p>
+                <MessageBodyWithMention
+                  text={msg.text[locale]}
+                  mentionPeek={msg.mentionPeek}
+                  locale={locale}
+                  isEn={isEn}
+                />
 
                 {msg.dispatchChips && (
                   <div className="lw-dispatch-row">
@@ -120,7 +201,7 @@ export function LiveWorkbenchFeed({
                       <thead>
                         <tr>
                           <th>{isEn ? 'Track' : '子线'}</th>
-                          <th>{isEn ? 'Status' : '状态'}</th>
+                          <th>{isEn ? 'Result' : '结果'}</th>
                           <th>{isEn ? 'Effort' : '思考档位'}</th>
                         </tr>
                       </thead>
@@ -166,6 +247,25 @@ export function LiveWorkbenchFeed({
                             : '点击预览'}
                       </span>
                     </button>
+                  </div>
+                )}
+
+                {msg.mobileHint && (
+                  <div className="lw-mobile-hint-row">
+                    <button
+                      type="button"
+                      className="lw-mobile-hint-btn"
+                      data-testid="lw-try-mobile-hint"
+                      onClick={onSwitchMobilePreview}
+                    >
+                      <span>{msg.mobileHint[locale]}</span>
+                    </button>
+                  </div>
+                )}
+
+                {msg.reassureStrip && (
+                  <div className="lw-reassure-bar" data-testid="lw-stage1-reassure">
+                    {msg.reassureStrip[locale]}
                   </div>
                 )}
               </div>

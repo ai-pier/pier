@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
 import type { DocsOverlayManifest } from './docs-overlay-sanitize.ts';
-import { LIVE_MATTERS } from './live-workbench-data.ts';
+import { STAGE1_THREAD_TITLE } from './live-workbench-data.ts';
+import { LiveWorkbenchComposer } from './LiveWorkbenchComposer.tsx';
 import { LiveWorkbenchFeed } from './LiveWorkbenchFeed.tsx';
 import {
   LiveWorkbenchMetrics,
@@ -39,7 +40,20 @@ function PhoneIcon() {
 
 export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveWorkbenchProps) {
   const sim = useLiveWorkbenchSim(locale, overlay);
-  const { activeMatterId, activeMatter, current, ruleOptions, activeRule, rulePending } = sim;
+  const {
+    onboardingStage,
+    stageSteps,
+    hasMatterA,
+    hasMatterB,
+    devicesOnline,
+    activeMatterId,
+    activeMatter,
+    visibleMatters,
+    current,
+    activeRule,
+    stage4OverlayOptions,
+    actionPending,
+  } = sim;
 
   const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'matters' | 'memory'>('none');
@@ -67,7 +81,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
       el.scrollTop = el.scrollHeight;
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [current.messages, activeMatterId, viewportMode, mobileDrawer]);
+  }, [current.messages, activeMatterId, viewportMode, mobileDrawer, onboardingStage]);
 
   const toggleMobileDrawer = (target: 'matters' | 'memory') => {
     setMobileDrawer((cur) => {
@@ -79,14 +93,26 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
     });
   };
 
+  const isStage1Plain = onboardingStage === 1 || !hasMatterA;
   const composerValue = current.draftText || sim.prefilledPrompt;
-  const canSend =
-    !rulePending &&
-    (current.stage === 'ready_round_1' ||
-      current.stage === 'done_round_1' ||
-      current.stage === 'memory_saved');
-  const showRuleChips = current.stage === 'running_round_1' || current.stage === 'done_round_1';
   const showMobileNewMem = current.memoryFlash || current.memoryUnread;
+
+  const statusPillText =
+    devicesOnline === 2
+      ? isEn
+        ? '2 devices online · Federated'
+        : '2 台设备在线 · 跨机联邦'
+      : isStage1Plain
+        ? isEn
+          ? '1 device online · Native direct'
+          : '1 台设备在线 · 原生直连'
+        : hasMatterB
+          ? isEn
+            ? '2 Isolated Matters'
+            : '多事项独立记忆'
+          : isEn
+            ? '1 device online · Matter Active'
+            : '1 台设备在线 · 事项已启用';
 
   return (
     <section
@@ -98,6 +124,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
       <div
         className="lw-frame"
         data-testid="lw-frame"
+        data-onboarding-stage={onboardingStage}
         data-stage={current.stage}
         data-matter={activeMatterId}
         data-viewport={viewportMode}
@@ -105,12 +132,14 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
         <div className="lw-topbar" data-testid="lw-topbar">
           <div className="lw-topbar-left">
             <span className="lw-topbar-matter">
-              <Icon name="folder" size={14} />
-              <strong>{activeMatter.title[locale]}</strong>
+              <Icon name={isStage1Plain ? 'terminal' : 'folder'} size={14} />
+              <strong>
+                {isStage1Plain ? STAGE1_THREAD_TITLE[locale] : activeMatter.title[locale]}
+              </strong>
             </span>
             <span className="lw-scope-pill" data-testid="lw-scope-pill">
               <span className="lw-status-dot is-running" aria-hidden="true" />
-              <span>{isEn ? '2 Isolated Matters' : '双事项独立记忆'}</span>
+              <span>{statusPillText}</span>
             </span>
           </div>
           <div className="lw-topbar-right">
@@ -164,6 +193,41 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
           </div>
         </div>
 
+        <nav
+          className="lw-stage-bar"
+          data-testid="lw-stage-bar"
+          aria-label={isEn ? '4-Stage Progressive Onboarding' : '四阶渐进式上手进度'}
+        >
+          {stageSteps.map((step, idx) => {
+            const isCurrent = step.id === onboardingStage;
+            const isPast = step.id < onboardingStage;
+            return (
+              <div key={step.id} className="lw-stage-step-wrap">
+                <button
+                  type="button"
+                  className={
+                    'lw-stage-pill' + (isCurrent ? ' is-active' : '') + (isPast ? ' is-done' : '')
+                  }
+                  data-testid={`lw-stage-pill-${step.id}`}
+                  aria-current={isCurrent ? 'step' : undefined}
+                  onClick={() => {
+                    setMobileDrawer('none');
+                    sim.jumpToStage(step.id);
+                  }}
+                >
+                  <span className="lw-stage-num">{step.numeral}</span>
+                  <span>{step.label[locale]}</span>
+                </button>
+                {idx < stageSteps.length - 1 && (
+                  <span className="lw-stage-sep" aria-hidden="true">
+                    →
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </nav>
+
         <div className="lw-mobile-bar" data-testid="lw-mobile-bar">
           <button
             type="button"
@@ -172,43 +236,57 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
             aria-expanded={mobileDrawer === 'matters'}
             onClick={() => toggleMobileDrawer('matters')}
           >
-            <Icon name="folder" size={13} />
+            <Icon name={isStage1Plain ? 'terminal' : 'folder'} size={13} />
             <span>
-              {isEn ? `Matters (${LIVE_MATTERS.length}) ▾` : `切换事项 (${LIVE_MATTERS.length}) ▾`}
+              {isStage1Plain
+                ? isEn
+                  ? 'Mac · Native Thread ▾'
+                  : 'Mac · 普通会话 ▾'
+                : isEn
+                  ? `Matters (${visibleMatters.length}) ▾`
+                  : `切换事项 (${visibleMatters.length}) ▾`}
             </span>
           </button>
-          <button
-            type="button"
-            className={
-              'lw-mobile-pill' +
-              (mobileDrawer === 'memory' ? ' is-active' : '') +
-              (current.memoryFlash ? ' is-flashing' : '')
-            }
-            data-testid="lw-mobile-memory-trigger"
-            aria-expanded={mobileDrawer === 'memory'}
-            onClick={() => toggleMobileDrawer('memory')}
-          >
-            <Icon name="layers" size={13} />
-            <span>
-              {isEn
-                ? `Memory (${current.memories.length}) ▾`
-                : `记忆 (${current.memories.length}) ▾`}
-            </span>
-            {showMobileNewMem && (
-              <span className="lw-tab-badge-new" data-testid="lw-mobile-memory-new">
-                NEW
+          {!isStage1Plain && (
+            <button
+              type="button"
+              className={
+                'lw-mobile-pill' +
+                (mobileDrawer === 'memory' ? ' is-active' : '') +
+                (current.memoryFlash ? ' is-flashing' : '')
+              }
+              data-testid="lw-mobile-memory-trigger"
+              aria-expanded={mobileDrawer === 'memory'}
+              onClick={() => toggleMobileDrawer('memory')}
+            >
+              <Icon name="layers" size={13} />
+              <span>
+                {isEn
+                  ? `Memory (${current.memories.length}) ▾`
+                  : `记忆 (${current.memories.length}) ▾`}
               </span>
-            )}
-          </button>
+              {showMobileNewMem && (
+                <span className="lw-tab-badge-new" data-testid="lw-mobile-memory-new">
+                  NEW
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         <div className="lw-body">
           <LiveWorkbenchRail
             locale={locale}
             isEn={isEn}
+            onboardingStage={onboardingStage}
+            hasMatterA={hasMatterA}
+            hasMatterB={hasMatterB}
+            devicesOnline={devicesOnline}
+            visibleMatters={visibleMatters}
             activeMatterId={activeMatterId}
             matterSummaries={sim.matterSummaries}
             onSelectMatter={sim.setActiveMatterId}
+            onAddSecondMatter={() => sim.jumpToStage(3)}
             nodes={current.nodes}
             memories={current.memories}
             memoryFlash={current.memoryFlash}
@@ -218,6 +296,8 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
             <LiveWorkbenchFeed
               locale={locale}
               isEn={isEn}
+              onboardingStage={onboardingStage}
+              activeMatterId={activeMatterId}
               messages={current.messages}
               pdfArtifact={activeMatter.pdfArtifact}
               pdfPreviewOpen={current.pdfPreviewOpen}
@@ -230,119 +310,36 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               onClosePdfPreview={() =>
                 sim.updateMatter(activeMatterId, (prev) => ({ ...prev, pdfPreviewOpen: false }))
               }
+              onSwitchMobilePreview={() => {
+                setMobileDrawer('none');
+                setViewportMode('mobile');
+              }}
               feedRef={feedRef}
             />
 
-            <div className="lw-composer-dock" data-testid="lw-composer-dock">
-              {showRuleChips && (
-                <div className="lw-preset-bar" data-testid="lw-rule-chips">
-                  <span className="lw-preset-label">
-                    {current.stage === 'running_round_1'
-                      ? isEn
-                        ? 'Steer mid-run (non-blocking):'
-                        : '运行中也可随时插话改规矩：'
-                      : isEn
-                        ? 'Try steering — write a rule to this Matter only:'
-                        : '试试插话立规矩（仅写入当前事项记忆）：'}
-                  </span>
-                  <div className="lw-chip-list">
-                    {ruleOptions.map((rule) => (
-                      <button
-                        key={rule.id}
-                        type="button"
-                        className={
-                          'lw-rule-chip' +
-                          (rule.id === activeRule.id ? ' is-selected' : '') +
-                          (rule.kind === 'overlay' ? ' is-overlay' : '')
-                        }
-                        data-testid={`lw-rule-chip-${rule.id}`}
-                        disabled={rulePending}
-                        onClick={() =>
-                          sim.applyRuleSteer(rule, current.stage === 'running_round_1')
-                        }
-                      >
-                        {rule.chipHint && (
-                          <span className="lw-rule-hint">{rule.chipHint[locale]}</span>
-                        )}
-                        <span>{rule.chipLabel[locale]}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {current.stage === 'memory_saved' && (
-                <div className="lw-preset-bar" data-testid="lw-round2-hint">
-                  <span className="lw-preset-label">
-                    {isEn
-                      ? 'Saved to this Matter — switch Matters to verify isolation, or send Act 3:'
-                      : '已写入当前事项记忆 — 可切到另一事项看独立隔离，或点发送见证第 3 幕生效：'}
-                  </span>
-                </div>
-              )}
-
-              {current.stage === 'done_round_2' ? (
-                <div className="lw-finish-bar" data-testid="lw-finish-bar">
-                  <span className="lw-finish-copy">
-                    {isEn
-                      ? '100% native — continue in your original CLI anytime.'
-                      : '原生运行零绑定，随时回原终端接着聊'}
-                  </span>
-                  <div className="lw-finish-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary lw-finish-btn"
-                      data-testid="lw-finish-install"
-                      onClick={onJumpQuickStart}
-                    >
-                      {isEn ? '1-Min Install ↓' : '1 分钟本机安装 ↓'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn lw-finish-btn"
-                      data-testid="lw-try-another-rule"
-                      onClick={sim.retryAnotherRule}
-                    >
-                      {isEn ? 'Try another ↺' : '再试另一条规矩 ↺'}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <form
-                  className="lw-input-row"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (canSend) sim.handleSend();
-                  }}
-                >
-                  <input
-                    type="text"
-                    className="lw-input"
-                    data-testid="lw-composer-input"
-                    aria-label={isEn ? 'Message coordinator' : '给主控发消息'}
-                    value={composerValue}
-                    readOnly={!canSend}
-                    placeholder={
-                      isEn ? 'Coordinator is running…' : '主控正在并发推进中，可直接点上方芯片插话…'
-                    }
-                    onChange={(e) =>
-                      sim.updateMatter(activeMatterId, (prev) => ({
-                        ...prev,
-                        draftText: e.target.value,
-                      }))
-                    }
-                  />
-                  <button
-                    type="submit"
-                    className={'lw-send-btn' + (canSend ? ' is-ready' : '')}
-                    data-testid="lw-send-btn"
-                    disabled={!canSend}
-                  >
-                    <span>{isEn ? 'Send ↵' : '发送 ↵'}</span>
-                  </button>
-                </form>
-              )}
-            </div>
+            <LiveWorkbenchComposer
+              locale={locale}
+              isEn={isEn}
+              onboardingStage={onboardingStage}
+              activeMatterId={activeMatterId}
+              stage={current.stage}
+              hasMatterB={hasMatterB}
+              activeRule={activeRule}
+              stage4Step={stageSteps[3]}
+              stage4OverlayOptions={stage4OverlayOptions}
+              composerValue={composerValue}
+              actionPending={actionPending}
+              onDraftChange={(draftText) =>
+                sim.updateMatter(activeMatterId, (prev) => ({ ...prev, draftText }))
+              }
+              onSend={sim.handleSend}
+              onApplyRuleSteer={sim.applyRuleSteer}
+              onJumpStage={sim.jumpToStage}
+              onRetryAnotherRule={sim.retryAnotherRule}
+              onRunStage4Overlay={sim.runStage4Overlay}
+              onJumpQuickStart={onJumpQuickStart}
+              onResetAll={sim.resetAll}
+            />
           </div>
 
           {mobileDrawer !== 'none' && (
@@ -350,9 +347,14 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               drawer={mobileDrawer}
               locale={locale}
               isEn={isEn}
+              hasMatterA={hasMatterA}
+              hasMatterB={hasMatterB}
+              devicesOnline={devicesOnline}
+              visibleMatters={visibleMatters}
               activeMatterId={activeMatterId}
               matterSummaries={sim.matterSummaries}
               onSelectMatter={sim.setActiveMatterId}
+              onAddSecondMatter={() => sim.jumpToStage(3)}
               nodes={current.nodes}
               memories={current.memories}
               onClose={() => setMobileDrawer('none')}

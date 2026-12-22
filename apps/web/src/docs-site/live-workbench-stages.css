@@ -1,0 +1,269 @@
+/* Live AI Pier Workbench v3.1 — 4-Stage Progress Bar, Devices Strip, Reassurance Bar & @Mention Chip */
+.lw-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.lw-stage-step-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lw-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.lw-stage-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.lw-stage-pill.is-done {
+  border-color: color-mix(in srgb, var(--dot-running) 35%, var(--border-subtle));
+  background: var(--tone-running-bg);
+  color: var(--tone-running);
+}
+
+.lw-stage-pill.is-active {
+  border-color: var(--link-color);
+  background: color-mix(in srgb, var(--dot-mesh) 12%, var(--bg-canvas));
+  color: var(--link-color);
+  font-weight: 650;
+}
+
+.lw-stage-num {
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.lw-stage-sep {
+  font-size: 11px;
+  color: var(--ink-faint);
+  user-select: none;
+}
+
+/* Online Device Capsules */
+.lw-devices-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.lw-device-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.lw-rail-quiet-note {
+  margin-top: auto;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  line-height: 1.48;
+  color: var(--ink-muted);
+}
+
+.lw-matter-add-btn {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-default);
+  background: transparent;
+  color: var(--link-color);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lw-matter-add-btn:hover {
+  border-color: var(--link-color);
+  background: color-mix(in srgb, var(--dot-mesh) 7%, transparent);
+}
+
+/* Stage 1 Low-Distraction Reassurance Strip */
+.lw-reassure-bar {
+  margin-top: 2px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--dot-running) 30%, var(--border-subtle));
+  background: var(--tone-running-bg);
+  color: var(--tone-running);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.4;
+}
+
+/* Stage 4 Clickable Cross-Device @session Chip & Peek Card */
+.lw-mention-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lw-mention-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  margin-right: 4px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--link-color) 42%, transparent);
+  background: color-mix(in srgb, var(--dot-mesh) 14%, var(--bg-canvas));
+  color: var(--link-color);
+  font-size: 12px;
+  font-weight: 650;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.lw-mention-chip:hover {
+  border-color: var(--link-color);
+  background: color-mix(in srgb, var(--dot-mesh) 20%, var(--bg-canvas));
+}
+
+.lw-mention-peek {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--link-color) 35%, var(--border-subtle));
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lw-mention-peek-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.lw-mention-peek-head strong {
+  color: var(--ink-primary);
+  font-weight: 650;
+}
+
+.lw-mention-peek-head span {
+  font-size: 10.5px;
+  color: var(--tone-running);
+  font-weight: 600;
+}
+
+.lw-mention-peek p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.lw-mention-peek small {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.lw-mobile-hint-row {
+  display: flex;
+  align-items: center;
+}
+
+.lw-mobile-hint-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  border: 1px dashed var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--link-color);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lw-mobile-hint-btn:hover {
+  border-color: var(--link-color);
+}
+
+.lw-rule-chip.is-next-stage {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--link-color) 50%, var(--border-default));
+  color: var(--link-color);
+  font-weight: 600;
+}
+
+/* Mobile & Mobile-Preview Compact Stage Bar */
+.lw-frame[data-viewport='mobile'] .lw-stage-bar {
+  padding: 4px 8px;
+  gap: 4px;
+}
+
+.lw-frame[data-viewport='mobile'] .lw-stage-pill {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+.lw-frame[data-viewport='mobile'] .lw-stage-sep {
+  display: none;
+}
+
+@media (max-width: 820px) {
+  .lw-stage-bar {
+    padding: 4px 6px;
+    gap: 3px 4px;
+    justify-content: center;
+  }
+  .lw-stage-pill {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    gap: 2px;
+  }
+  .lw-stage-num {
+    font-size: 10.5px;
+  }
+  .lw-stage-sep {
+    display: none;
+  }
+  .lw-matter-add-btn {
+    min-height: 38px;
+  }
+}
