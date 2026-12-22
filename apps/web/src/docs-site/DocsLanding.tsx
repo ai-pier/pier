@@ -115,14 +115,24 @@ export function DocsLanding({
             <span>MIT Open Source</span>
           </div>
           <h1>
-            {isEn
-              ? 'Zero-Hijack Multi-Device Agent Matter Workbench'
-              : '零入侵的多设备通用 Agent 事项指挥底座'}
+            {isEn ? (
+              'Zero-Hijack Multi-Device Agent Matter Workbench'
+            ) : (
+              <>
+                <span className="hero-phrase">零入侵的多设备</span>
+                <span className="hero-phrase">通用 Agent 事项指挥底座</span>
+              </>
+            )}
           </h1>
           <p className="hero-lead">
-            {isEn
-              ? 'Orchestrate your existing Codex, Claude Code, and Agy sessions into persistent Matters — beyond coding, and switch back to native anytime.'
-              : '围绕「事项」把已有的 Codex / Claude / Agy 编排成小队——不止写代码，随时无感切回原生。'}
+            {isEn ? (
+              'Orchestrate your existing Codex, Claude Code, and Agy sessions into persistent Matters — beyond coding, and switch back to native anytime.'
+            ) : (
+              <>
+                <span className="hero-phrase">围绕「事项」把已有的 Codex / Claude / Agy </span>
+                <span className="hero-phrase">编排成小队——不止写代码，随时无感切回原生。</span>
+              </>
+            )}
           </p>
           <div className="hero-cta-row" data-testid="hero-cta-row">
             <button

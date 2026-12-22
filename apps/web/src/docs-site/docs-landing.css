@@ -57,6 +57,11 @@
   max-width: 680px;
 }
 
+.hero-phrase {
+  display: inline-block;
+  max-width: 100%;
+}
+
 .hero-cta-row {
   display: flex;
   align-items: center;
