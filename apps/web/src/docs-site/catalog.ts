@@ -5,14 +5,11 @@ export {
   type DocsOverlayManifest,
   type OverlayDocGroup,
   type OverlayDocItem,
+  type OverlayLiveWorkbenchConfig,
+  type OverlayLiveWorkbenchRule,
   type OverlayPosition,
   type OverlayQuickStartTab,
-  type OverlaySimulatorCtaKind,
-  type OverlaySimulatorNodeStatus,
-  type OverlaySimulatorPostActionNodePatch,
-  type OverlaySimulatorScenarioId,
-  type OverlaySimulatorScenarioOverride,
-  type OverlaySimulatorStepOverride,
+  type TrustCardId,
 } from './docs-overlay-sanitize.ts';
 
 export type BuiltinDocSlug =

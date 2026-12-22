@@ -19,57 +19,29 @@ export interface OverlayQuickStartTab extends QuickStartTab {
   position?: OverlayPosition;
 }
 
-export type OverlaySimulatorScenarioId =
-  | 'general_matter'
-  | 'mobile_parallel_dev'
-  | 'ai_native_observe';
+export type TrustCardId = 'native_switch' | 'zero_hijack' | 'clean_exit';
 
-export type OverlaySimulatorNodeStatus =
-  | 'idle'
-  | 'running'
-  | 'needs_decision'
-  | 'done'
-  | 'blocked_guard';
-
-export type OverlaySimulatorCtaKind =
-  | 'approve_decision'
-  | 'preview_artifact'
-  | 'open_mention'
-  | 'trigger_handover'
-  | 'next';
-
-export interface OverlaySimulatorPostActionNodePatch {
-  nodeId: string;
-  badge: Record<UiLocale, string>;
-  status: OverlaySimulatorNodeStatus;
-}
-
-export interface OverlaySimulatorStepOverride {
+export interface OverlayLiveWorkbenchRule {
   id: string;
-  label?: Record<UiLocale, string>;
-  headline?: Record<UiLocale, string>;
-  detail?: Record<UiLocale, string>;
-  activeNodes?: ReadonlyArray<{
-    id: string;
-    title: Record<UiLocale, string>;
-    badge: Record<UiLocale, string>;
-    status: OverlaySimulatorNodeStatus;
-  }>;
-  cta?: {
-    kind: OverlaySimulatorCtaKind;
-    label: Record<UiLocale, string>;
-    feedback: Record<UiLocale, string>;
-    postActionNodePatch?: OverlaySimulatorPostActionNodePatch;
-  };
+  chipLabel: Record<UiLocale, string>;
+  chipHint?: Record<UiLocale, string>;
+  userPrompt: Record<UiLocale, string>;
+  coordinatorAck: Record<UiLocale, string>;
+  memoryTitle: Record<UiLocale, string>;
+  memoryDetail: Record<UiLocale, string>;
+  round2Prompt: Record<UiLocale, string>;
+  round2InboundBubble: Record<UiLocale, string>;
+  round2InboundMeta: Record<UiLocale, string>;
+  round2AckAttached: Record<UiLocale, string>;
+  round2AckRevoked: Record<UiLocale, string>;
+  round2ChildNodeTitle: Record<UiLocale, string>;
+  round2ChildNodeDoneBadge: Record<UiLocale, string>;
+  round2CoordinatorSummary: Record<UiLocale, string>;
+  round2VerifyBanner: Record<UiLocale, string>;
 }
 
-export interface OverlaySimulatorScenarioOverride {
-  title?: Record<UiLocale, string>;
-  subtitle?: Record<UiLocale, string>;
-  badge?: Record<UiLocale, string>;
-  assistPrompt?: Record<UiLocale, string>;
-  observeNote?: Record<UiLocale, string>;
-  steps?: readonly OverlaySimulatorStepOverride[];
+export interface OverlayLiveWorkbenchConfig {
+  extraRules: readonly OverlayLiveWorkbenchRule[];
 }
 
 export interface DocsOverlayManifest {
@@ -79,9 +51,8 @@ export interface DocsOverlayManifest {
   extraQuickStartTabs?: OverlayQuickStartTab[];
   hiddenQuickStartTabIds?: string[];
   replaceQuickStartTabs?: boolean;
-  simulatorOverrides?: Partial<
-    Record<OverlaySimulatorScenarioId, OverlaySimulatorScenarioOverride>
-  >;
+  liveWorkbenchOverlay?: OverlayLiveWorkbenchConfig;
+  trustCardNotes?: Partial<Record<TrustCardId, Record<UiLocale, string>>>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -125,128 +96,82 @@ function readPosition(value: unknown): OverlayPosition {
   return value === 'end' ? 'end' : 'start';
 }
 
-const VALID_SIMULATOR_SCENARIOS = new Set<OverlaySimulatorScenarioId>([
-  'general_matter',
-  'mobile_parallel_dev',
-  'ai_native_observe',
-]);
-const VALID_SIMULATOR_STATUSES = new Set<OverlaySimulatorNodeStatus>([
-  'idle',
-  'running',
-  'needs_decision',
-  'done',
-  'blocked_guard',
-]);
-const VALID_SIMULATOR_CTA_KINDS = new Set<OverlaySimulatorCtaKind>([
-  'approve_decision',
-  'preview_artifact',
-  'open_mention',
-  'trigger_handover',
-  'next',
-]);
+const VALID_RULE_ID = /^[a-z0-9][a-z0-9_-]{1,48}$/;
+const VALID_TRUST_CARD_IDS = new Set<TrustCardId>(['native_switch', 'zero_hijack', 'clean_exit']);
 
-function sanitizePostActionNodePatch(
-  rawPatch: unknown,
-): OverlaySimulatorPostActionNodePatch | undefined {
-  if (!isRecord(rawPatch) || typeof rawPatch.nodeId !== 'string' || !rawPatch.nodeId.trim()) {
-    return undefined;
-  }
-  if (
-    typeof rawPatch.status !== 'string' ||
-    !VALID_SIMULATOR_STATUSES.has(rawPatch.status as OverlaySimulatorNodeStatus)
-  ) {
-    return undefined;
-  }
-  const badge = readLocalizedText(rawPatch.badge);
-  if (!badge) return undefined;
-  return {
-    nodeId: rawPatch.nodeId.trim(),
-    badge,
-    status: rawPatch.status as OverlaySimulatorNodeStatus,
-  };
-}
-
-function sanitizeSimulatorOverrides(
-  input: unknown,
-): Partial<Record<OverlaySimulatorScenarioId, OverlaySimulatorScenarioOverride>> | undefined {
-  if (!isRecord(input)) return undefined;
-  const out: Partial<Record<OverlaySimulatorScenarioId, OverlaySimulatorScenarioOverride>> = {};
-  for (const [key, raw] of Object.entries(input)) {
-    if (!VALID_SIMULATOR_SCENARIOS.has(key as OverlaySimulatorScenarioId) || !isRecord(raw)) {
+function sanitizeLiveWorkbenchOverlay(input: unknown): OverlayLiveWorkbenchConfig | undefined {
+  if (!isRecord(input) || !Array.isArray(input.extraRules)) return undefined;
+  const extraRules: OverlayLiveWorkbenchRule[] = [];
+  const seen = new Set<string>();
+  for (const rawRule of input.extraRules) {
+    if (!isRecord(rawRule) || typeof rawRule.id !== 'string') continue;
+    const id = rawRule.id.trim();
+    if (!VALID_RULE_ID.test(id) || seen.has(id)) continue;
+    const chipLabel = readLocalizedText(rawRule.chipLabel);
+    const chipHint = readLocalizedText(rawRule.chipHint);
+    const userPrompt = readLocalizedText(rawRule.userPrompt);
+    const coordinatorAck = readLocalizedText(rawRule.coordinatorAck);
+    const memoryTitle = readLocalizedText(rawRule.memoryTitle);
+    const memoryDetail = readLocalizedText(rawRule.memoryDetail);
+    const round2Prompt = readLocalizedText(rawRule.round2Prompt);
+    const round2InboundBubble = readLocalizedText(rawRule.round2InboundBubble);
+    const round2InboundMeta = readLocalizedText(rawRule.round2InboundMeta);
+    const round2AckAttached = readLocalizedText(rawRule.round2AckAttached);
+    const round2AckRevoked = readLocalizedText(rawRule.round2AckRevoked);
+    const round2ChildNodeTitle = readLocalizedText(rawRule.round2ChildNodeTitle);
+    const round2ChildNodeDoneBadge = readLocalizedText(rawRule.round2ChildNodeDoneBadge);
+    const round2CoordinatorSummary = readLocalizedText(rawRule.round2CoordinatorSummary);
+    const round2VerifyBanner = readLocalizedText(rawRule.round2VerifyBanner);
+    if (
+      !chipLabel ||
+      !userPrompt ||
+      !coordinatorAck ||
+      !memoryTitle ||
+      !memoryDetail ||
+      !round2Prompt ||
+      !round2InboundBubble ||
+      !round2InboundMeta ||
+      !round2AckAttached ||
+      !round2AckRevoked ||
+      !round2ChildNodeTitle ||
+      !round2ChildNodeDoneBadge ||
+      !round2CoordinatorSummary ||
+      !round2VerifyBanner
+    ) {
       continue;
     }
-    const scenarioId = key as OverlaySimulatorScenarioId;
-    const title = readLocalizedText(raw.title);
-    const subtitle = readLocalizedText(raw.subtitle);
-    const badge = readLocalizedText(raw.badge);
-    const assistPrompt = readLocalizedText(raw.assistPrompt);
-    const observeNote = readLocalizedText(raw.observeNote);
-    const steps: OverlaySimulatorStepOverride[] = [];
-    if (Array.isArray(raw.steps)) {
-      for (const rawStep of raw.steps) {
-        if (!isRecord(rawStep) || typeof rawStep.id !== 'string' || !rawStep.id.trim()) continue;
-        const label = readLocalizedText(rawStep.label);
-        const headline = readLocalizedText(rawStep.headline);
-        const detail = readLocalizedText(rawStep.detail);
-        let activeNodes: OverlaySimulatorStepOverride['activeNodes'];
-        if (Array.isArray(rawStep.activeNodes)) {
-          const parsedNodes: NonNullable<OverlaySimulatorStepOverride['activeNodes']>[number][] =
-            [];
-          for (const rawNode of rawStep.activeNodes) {
-            if (!isRecord(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id.trim()) {
-              continue;
-            }
-            if (
-              typeof rawNode.status !== 'string' ||
-              !VALID_SIMULATOR_STATUSES.has(rawNode.status as OverlaySimulatorNodeStatus)
-            ) {
-              continue;
-            }
-            const nodeTitle = readLocalizedText(rawNode.title);
-            const nodeBadge = readLocalizedText(rawNode.badge);
-            if (!nodeTitle || !nodeBadge) continue;
-            parsedNodes.push({
-              id: rawNode.id.trim(),
-              title: nodeTitle,
-              badge: nodeBadge,
-              status: rawNode.status as OverlaySimulatorNodeStatus,
-            });
-          }
-          if (parsedNodes.length > 0) activeNodes = parsedNodes;
-        }
-        let cta: OverlaySimulatorStepOverride['cta'];
-        if (isRecord(rawStep.cta) && typeof rawStep.cta.kind === 'string') {
-          const ctaKind = rawStep.cta.kind as OverlaySimulatorCtaKind;
-          const ctaLabel = readLocalizedText(rawStep.cta.label);
-          const ctaFeedback = readLocalizedText(rawStep.cta.feedback);
-          const postActionNodePatch = sanitizePostActionNodePatch(rawStep.cta.postActionNodePatch);
-          if (VALID_SIMULATOR_CTA_KINDS.has(ctaKind) && ctaLabel && ctaFeedback) {
-            cta = {
-              kind: ctaKind,
-              label: ctaLabel,
-              feedback: ctaFeedback,
-              ...(postActionNodePatch ? { postActionNodePatch } : {}),
-            };
-          }
-        }
-        steps.push({
-          id: rawStep.id.trim(),
-          ...(label ? { label } : {}),
-          ...(headline ? { headline } : {}),
-          ...(detail ? { detail } : {}),
-          ...(activeNodes ? { activeNodes } : {}),
-          ...(cta ? { cta } : {}),
-        });
-      }
-    }
-    out[scenarioId] = {
-      ...(title ? { title } : {}),
-      ...(subtitle ? { subtitle } : {}),
-      ...(badge ? { badge } : {}),
-      ...(assistPrompt ? { assistPrompt } : {}),
-      ...(observeNote ? { observeNote } : {}),
-      ...(steps.length > 0 ? { steps } : {}),
-    };
+    seen.add(id);
+    extraRules.push({
+      id,
+      chipLabel,
+      ...(chipHint ? { chipHint } : {}),
+      userPrompt,
+      coordinatorAck,
+      memoryTitle,
+      memoryDetail,
+      round2Prompt,
+      round2InboundBubble,
+      round2InboundMeta,
+      round2AckAttached,
+      round2AckRevoked,
+      round2ChildNodeTitle,
+      round2ChildNodeDoneBadge,
+      round2CoordinatorSummary,
+      round2VerifyBanner,
+    });
+  }
+  return extraRules.length > 0 ? { extraRules } : undefined;
+}
+
+function sanitizeTrustCardNotes(
+  input: unknown,
+): Partial<Record<TrustCardId, Record<UiLocale, string>>> | undefined {
+  if (!isRecord(input)) return undefined;
+  const out: Partial<Record<TrustCardId, Record<UiLocale, string>>> = {};
+  for (const [key, rawValue] of Object.entries(input)) {
+    if (!VALID_TRUST_CARD_IDS.has(key as TrustCardId)) continue;
+    const text = readLocalizedText(rawValue);
+    if (text) out[key as TrustCardId] = text;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -326,7 +251,8 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     }
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
-  const simulatorOverrides = sanitizeSimulatorOverrides(input.simulatorOverrides);
+  const liveWorkbenchOverlay = sanitizeLiveWorkbenchOverlay(input.liveWorkbenchOverlay);
+  const trustCardNotes = sanitizeTrustCardNotes(input.trustCardNotes);
 
   return {
     ...(siteBadge ? { siteBadge } : {}),
@@ -335,6 +261,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     extraQuickStartTabs,
     ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
     ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
-    ...(simulatorOverrides ? { simulatorOverrides } : {}),
+    ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
+    ...(trustCardNotes ? { trustCardNotes } : {}),
   };
 }
