@@ -9,6 +9,7 @@ import { MarkdownEditor } from './MarkdownEditor.tsx';
 import {
   aggregateRecentDirs,
   readLastUsedCwd,
+  saveLastUsedModel,
   saveLastUsedPermission,
 } from './new-session-draft.ts';
 import { NewSessionEnvironment } from './NewSessionEnvironment.tsx';
@@ -45,6 +46,7 @@ export function NewSession(props: NewSessionProps) {
     setPermissionTouched,
     modelSettings,
     setModelSettings,
+    setModelTouched,
     setProviderId,
     providerTouched,
     setProviderTouched,
@@ -299,9 +301,8 @@ export function NewSession(props: NewSessionProps) {
                           setProviderId(profile.id);
                           setProviderTouched(true);
                           setModelSettings(undefined);
-                          setProxyModel(
-                            profile.mode === 'proxy' ? (profile.defaultModel ?? '') : '',
-                          );
+                          setProxyModel('');
+                          setModelTouched(false);
                           changed();
                         }
                       : undefined
@@ -317,12 +318,14 @@ export function NewSession(props: NewSessionProps) {
                       : modelSettings
                   }
                   onChangeModel={(settings) => {
+                    setModelTouched(true);
                     if (usingProxy) {
                       setProxyModel(settings?.model ?? '');
                       setModelSettings(settings?.effort ? { effort: settings.effort } : undefined);
                     } else {
                       setModelSettings(settings);
                     }
+                    if (!demo && agent) saveLastUsedModel(agent, settings, activeProviderId);
                     changed();
                   }}
                   showPermissions={canCreate}
@@ -377,6 +380,8 @@ export function NewSession(props: NewSessionProps) {
               setCwdTouched(true);
               setCwd(nextCwd);
               setModelSettings(undefined);
+              setProxyModel('');
+              setModelTouched(false);
               changed();
             }}
             onChangeDevice={(nextId) => {
@@ -388,6 +393,7 @@ export function NewSession(props: NewSessionProps) {
               setPermissionMode(undefined);
               setPermissionTouched(false);
               setModelSettings(undefined);
+              setModelTouched(false);
               if (!providerTouched) {
                 setProviderId(nativeProviderId);
               }

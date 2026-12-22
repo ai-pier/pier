@@ -35,10 +35,13 @@ import {
   draftKey,
   type NewSessionProps,
   readLastUsedCwd,
+  readLastUsedModel,
   saveLastUsedAgent,
+  saveLastUsedModel,
   type PendingCreation,
   pendingCreation,
   resolveInitialHomeCreationState,
+  resolveRememberedModelSettings,
   savePendingCreationIfOwned,
   clearPendingCreationIfOwned,
   dispatchNewSessionCreation,
@@ -114,6 +117,9 @@ export function useNewSession({
   const [modelSettings, setModelSettings] = useState<ReplySettings | undefined>(
     pending.current?.modelSettings,
   );
+  const [modelTouched, setModelTouched] = useState(
+    Boolean(pending.current?.modelSettings || pending.current?.proxyModel),
+  );
   const [providerId, setProviderId] = useState(pending.current?.providerId ?? nativeProviderId);
   const [providerTouched, setProviderTouched] = useState(Boolean(pending.current?.providerId));
   const [proxyModel, setProxyModel] = useState(pending.current?.proxyModel ?? '');
@@ -149,6 +155,49 @@ export function useNewSession({
     effectivePermissionMode,
     defaultCompatibleProvider,
   } = runtime;
+  const rememberedModelState = useMemo(() => {
+    if (demo || !agent) return { stored: undefined, resolved: undefined };
+    const stored = readLastUsedModel(agent, activeProviderId);
+    if (!stored) return { stored: undefined, resolved: undefined };
+    const cachedCatalog = readModelCatalog({
+      client,
+      deviceId: deviceId || undefined,
+      agent,
+      providerId: activeProviderId,
+    });
+    const resolved = resolveRememberedModelSettings({
+      remembered: stored,
+      catalog: cachedCatalog,
+      isProxy: usingProxy,
+      providerDefaultModel: runtime.activeProvider?.defaultModel,
+    });
+    return { stored, resolved };
+  }, [
+    demo,
+    agent,
+    activeProviderId,
+    client,
+    deviceId,
+    usingProxy,
+    runtime.activeProvider?.defaultModel,
+  ]);
+  const rememberedModel = rememberedModelState.resolved;
+  useEffect(() => {
+    if (demo || !agent || modelTouched) return;
+    const { stored, resolved } = rememberedModelState;
+    if (!stored) return;
+    if (stored.model !== resolved?.model || stored.effort !== resolved?.effort) {
+      saveLastUsedModel(agent, resolved, activeProviderId);
+    }
+  }, [demo, agent, activeProviderId, modelTouched, rememberedModelState]);
+  const effectiveModelSettings = modelTouched
+    ? modelSettings
+    : usingProxy
+      ? rememberedModel?.effort
+        ? { effort: rememberedModel.effort }
+        : undefined
+      : rememberedModel;
+  const effectiveProxyModel = modelTouched ? proxyModel : (rememberedModel?.model ?? '');
   const [photos, setPhotos] = useState<DraftImage[]>(
     pending.current?.images ?? savedHomeDraft.current?.images ?? [],
   );
@@ -174,8 +223,8 @@ export function useNewSession({
     isEn,
     settings: {
       ...(usingProxy
-        ? { model: proxyModel.trim() || undefined, effort: modelSettings?.effort }
-        : modelSettings),
+        ? { model: effectiveProxyModel.trim() || undefined, effort: effectiveModelSettings?.effort }
+        : effectiveModelSettings),
       permissionMode: effectivePermissionMode,
     },
     apply(preset) {
@@ -191,6 +240,7 @@ export function useNewSession({
           : presetModelSettings(preset),
       );
       setProxyModel(proxy ? (preset.model ?? '') : '');
+      setModelTouched(true);
       setPermissionMode(preset.permissionMode);
       setPermissionTouched(true);
       changed();
@@ -342,6 +392,11 @@ export function useNewSession({
         setPermissionMode(undefined);
         setPermissionTouched(false);
       }
+      if (initialAgent !== undefined || initialDeviceId !== undefined) {
+        setModelSettings(undefined);
+        setProxyModel('');
+        setModelTouched(false);
+      }
     }
     if (initialText !== undefined) setText(initialText);
     changed();
@@ -367,6 +422,7 @@ export function useNewSession({
     setPermissionMode(undefined);
     setPermissionTouched(false);
     setModelSettings(undefined);
+    setModelTouched(false);
     if (!providerTouched) {
       setProviderId(nativeProviderId);
     }
@@ -434,9 +490,9 @@ export function useNewSession({
       draftUpdatedAt: submitDraftUpdatedAt,
       updatedAt: submitDraftUpdatedAt,
       permissionMode: effectivePermissionMode,
-      modelSettings,
+      modelSettings: effectiveModelSettings,
       providerId: activeProviderId,
-      proxyModel,
+      proxyModel: effectiveProxyModel,
       pierMcp: effectivePierMcp,
       mentions,
       pluginData,
@@ -455,10 +511,10 @@ export function useNewSession({
           usingProxy,
           defaultCompatibleProvider: Boolean(defaultCompatibleProvider),
           activeProviderId,
-          proxyModel,
+          proxyModel: effectiveProxyModel,
           providerDefaultModel: runtime.activeProvider?.defaultModel,
           catalog: cachedCatalog,
-          modelSettings,
+          modelSettings: effectiveModelSettings,
           effectivePermissionMode,
           effectivePierMcp,
         });
@@ -503,8 +559,10 @@ export function useNewSession({
         agent,
         deviceId,
         cwd: submitCwd,
+        providerId: activeProviderId,
         effectivePermissionMode,
         permissionTouched,
+        modelTouched,
         sessionId: receipt.sessionId,
         effectiveSettings,
         usingProxy,
@@ -559,12 +617,13 @@ export function useNewSession({
     setText,
     setPermissionMode,
     setPermissionTouched,
-    modelSettings,
+    modelSettings: effectiveModelSettings,
     setModelSettings,
+    setModelTouched,
     setProviderId,
     providerTouched,
     setProviderTouched,
-    proxyModel,
+    proxyModel: effectiveProxyModel,
     setProxyModel,
     pluginData,
     pierMcp,
