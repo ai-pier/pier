@@ -583,6 +583,7 @@ test('programmatic starterTemplates fails fast while host.options isolates bad o
     registerSendPromptContributor: () => {},
     onEvent: () => () => {},
     onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
     onSessionCreated: () => () => {},
     registerRoutes: (fn: (api: unknown) => void) => {
       registeredRoutes.push(fn);

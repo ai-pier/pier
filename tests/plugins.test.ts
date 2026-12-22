@@ -174,7 +174,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 19);
+  assert.equal(summary.capabilities.mcpTools, 20);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },

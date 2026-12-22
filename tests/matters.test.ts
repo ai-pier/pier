@@ -1238,8 +1238,9 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 40);
-  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 19);
+  assert.equal(tools.length, 41);
+  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 20);
+  assert.ok(tools.some((tool) => tool.name === 'matter_templates'));
   assert.ok(tools.some((tool) => tool.name === 'matter_intake_candidates'));
   assert.ok(tools.some((tool) => tool.name === 'matter_route'));
   assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
