@@ -1,6 +1,6 @@
 /* ==========================================================================
    Thread / Compose Skeletons & Smooth Content Fade-In
-   GPU-only opacity/transform animations, respecting prefers-reduced-motion.
+   Opacity-only animations, respecting prefers-reduced-motion.
    ========================================================================== */
 @keyframes pier-skel-pulse {
   0%,
