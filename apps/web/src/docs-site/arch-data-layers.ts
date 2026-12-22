@@ -114,8 +114,8 @@ export const officialPlugins: readonly OfficialPluginBrief[] = [
     pkg: '@ai-pier/plugin-git',
     icon: 'gitBranch',
     summary: {
-      zh: '跨设备 Git Diff 评审、行级批注进草稿与提交；非 Git 目录自动隐藏。',
-      en: 'Cross-device Git diff review, line comments to composer & commit; auto-hides outside Git repos.',
+      zh: '跨设备 Git Diff 评审、行级批注进草稿与提交。',
+      en: 'Cross-device Git diff review, line comments to composer & commit.',
     },
   },
   {

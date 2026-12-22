@@ -336,12 +336,12 @@ test(
       );
     }
 
-    // Verify zero non-Git/hidden-Git marketing copy in visible homepage workbench
-    const homeWorkbenchText = await desktopPage.getByTestId('live-workbench').innerText();
+    // Verify zero non-Git/hidden-Git marketing copy across the entire landing page
+    const fullLandingText = await desktopPage.locator('main.landing-main').innerText();
     assert.doesNotMatch(
-      homeWorkbenchText,
-      /非代码目录|非 Git|隐藏 Git|隐 Git|Git hidden|Non-Git/i,
-      'Homepage workbench must not advertise non-Git/hidden-Git copy',
+      fullLandingText,
+      /非代码目录|非 Git|非仓库|隐藏 Git|隐 Git|Git hidden|Non-Git|auto-hides outside Git/i,
+      'Homepage landing page must not advertise non-Git/hidden-Git copy',
     );
 
     // Act 1 -> .pdf preview (including Escape close) -> Act 2 Rule A (rapid double-click dedupe) -> Matter isolation -> Act 3

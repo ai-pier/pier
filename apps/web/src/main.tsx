@@ -309,9 +309,13 @@ if (
         import('./docs-site/docs-overlay-sanitize.ts'),
         fetch(`${appBase()}docs-overlay.json`),
       ]);
-      if (res.ok) demoOverlay = sanitizeDocsOverlay(await res.json());
-    } catch {
-      /* optional demo overlay */
+      if (res.ok) {
+        demoOverlay = sanitizeDocsOverlay(await res.json());
+      } else {
+        console.warn(`[ai-pier] Optional demo overlay fetch failed (${res.status})`);
+      }
+    } catch (error) {
+      console.warn('[ai-pier] Failed to load optional demo overlay:', error);
     }
   }
   function DemoWorkspaceInner() {
