@@ -64,10 +64,10 @@ test(
     });
     page.on('pageerror', (error) => errors.push(error.message));
 
-    // 1. Default landing: aligned 1:1 with v0.11.0 (no Mesh, no left-rail API/Protocol tab)
+    // 1. Default landing: aligned 1:1 with v0.16 (no Mesh, no left-rail API/Protocol tab)
     await page.goto(new URL(examplesPath, address).href);
     const card01 = page.getByTestId('showcase-card-context');
-    await card01.getByText('跨设备 @ 上下文与右侧工作台').waitFor();
+    await card01.getByText('通用跨事项零 Git 噪音与 @ 上下文').waitFor();
     assert.equal(await card01.getAttribute('aria-current'), 'page');
     await page.getByTestId('thread-title').getByText('支付回调流式输出超时修复').waitFor();
 
@@ -220,6 +220,8 @@ test(
     await nav.getByRole('tab', { name: /定时任务/ }).click();
     await page.getByTestId('showcase-cron-view').getByText('工作日网关回归巡检').waitFor();
     await page.getByTestId('showcase-cron-view').getByText('一次性触发', { exact: true }).waitFor();
+    await page.getByTestId('showcase-cron-assist-bar').getByText('每天早 9 点汇总事项进展').click();
+    await page.getByTestId('showcase-cron-assist-notice').waitFor();
 
     await nav.getByTestId('nav-more-views-trigger').click();
     await page
@@ -262,7 +264,7 @@ test(
     await page.getByTestId('showcase-card-context').click();
     await page
       .getByTestId('showcase-card-context')
-      .getByText('Cross-Device @Context & Side Workbench')
+      .getByText('General Non-Git Matters & @Context')
       .waitFor();
     await page.getByTestId('locale-zh').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'zh');

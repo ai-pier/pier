@@ -10,6 +10,7 @@ import {
   type DocsOverlayManifest,
   type QuickStartTab,
 } from './catalog.ts';
+import { MatterSimulator } from './MatterSimulator.tsx';
 
 function CopySnippetBox({
   code,
@@ -102,10 +103,10 @@ export function DocsLanding({
     <main className="landing-main">
       {/* Hero */}
       <section className="landing-hero">
-        <div className="hero-eyebrow">
-          <span>v0.11</span>
+        <div className="hero-eyebrow" data-testid="hero-eyebrow">
+          <span>v0.16</span>
           <span>·</span>
-          <span>{isEn ? '8 Official Cross-Device Plugins' : '8 大官方跨设备插件'}</span>
+          <span>{isEn ? '10 Official Cross-Device Plugins' : '10 大官方跨设备插件'}</span>
           <span>·</span>
           <span>npx -y @ai-pier/setup</span>
           <span>·</span>
@@ -114,12 +115,14 @@ export function DocsLanding({
           <span>MIT Open Source</span>
         </div>
         <h1>
-          {isEn ? 'Open Multi-Device Agent Substrate' : '开放的多设备 Agent 指挥作战与会话底座'}
+          {isEn
+            ? 'Zero-Hijack Multi-Device Agent Command & Matter Substrate'
+            : '零入侵的多设备通用 Agent 事项指挥底座'}
         </h1>
         <p className="hero-lead">
           {isEn
-            ? 'Unify native Codex, Claude Code & Agy sessions across your Mac and Linux devboxes — plus 8 official cross-device plugins (Matters, Terminal, Preview, Files, Git, Screen, Cron & Usage). Start in 1 command, embed React 19 / Vue 3 primitives, or build your own Agent platform.'
-            : '把分散在 Mac 与多台 Linux 开发机上的 Codex、Claude Code、Agy 原生会话统一接入，并配备 8 大官方跨设备插件（事项、终端、预览、文件、Git、远程桌面、定时任务、Token 统计）。1 行开箱即用，也可按需嵌入 React/Vue 组件或完全自建平台。'}
+            ? 'Stop acting as a human router across terminals, machines, and chat tabs. AI Pier attaches to your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions with zero prompt hijacking — organizing software engineering, deep research, docs, and automations into persistent Matters across desktop and mobile, or embedding directly via SDK and React/Vue primitives.'
+            : '不再在几十扇终端、多台机器和聊天窗口间当“人肉路由器”。AI Pier 零入侵接管你已有的 Codex、Claude Code、Agy、Gemini/OpenCode 等原生 Agent，以「事项（Matter）+ 继承记忆 + 跨机委派」统一推进研发、调研、文档与自动化工作流——手机和电脑一样顺手，随时无缝切回原生客户端，亦可拆成 SDK 与 React/Vue 组件嵌入自有平台。'}
         </p>
         <div className="hero-cta-row">
           <a href={demoHref()} className="btn btn-primary hero-btn-lg" data-testid="hero-demo-cta">
@@ -152,6 +155,18 @@ export function DocsLanding({
           </a>
         </div>
       </section>
+
+      {/* 60-Second Interactive Matter Simulator */}
+      <MatterSimulator
+        locale={locale}
+        isEn={isEn}
+        overlay={overlay}
+        quickStartTabs={mergedQuickStartTabs}
+        demoHref={demoHref}
+        onJumpQuickStart={() =>
+          document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' })
+        }
+      />
 
       {/* Interactive 4-Scenario Quick Start Terminal */}
       <section className="landing-section" id="quick-start-tabs">
@@ -209,13 +224,13 @@ export function DocsLanding({
         <div className="section-head">
           <h2>
             {isEn
-              ? 'Six Complete Guides — From 1-Minute Setup & 8 Plugins to Platform Scale'
-              : '六大核心场景指南 — 从 1 分钟开箱、8 大插件到团队平台化'}
+              ? 'Six Complete Guides — From 1-Minute Setup & 10 Plugins to Platform Scale'
+              : '六大核心场景指南 — 从 1 分钟开箱、10 大插件到团队平台化'}
           </h2>
           <p>
             {isEn
-              ? 'Everything you need to start out of the box, unlock the v0.11 cross-device plugin workbench, federate machines, expose via Tailscale, customize with extensions, or centralize for your org.'
-              : '清晰回答如何 1 行开箱、用好 v0.11 8 大跨设备插件工作台、多机联邦汇总、Tailscale 零服务器直连、自主定制开发与企业平台化托管。'}
+              ? 'Everything you need to start out of the box, unlock the v0.16 cross-device plugin workbench, federate machines, expose via Tailscale, customize with extensions, or centralize for your org.'
+              : '清晰回答如何 1 行开箱、用好 v0.16 10 大跨设备插件工作台、多机联邦汇总、Tailscale 零服务器直连、自主定制开发与企业平台化托管。'}
           </p>
         </div>
 

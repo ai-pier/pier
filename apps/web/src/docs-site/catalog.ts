@@ -50,6 +50,52 @@ export interface OverlayQuickStartTab extends QuickStartTab {
   position?: OverlayPosition;
 }
 
+export type OverlaySimulatorScenarioId =
+  | 'general_matter'
+  | 'mobile_parallel_dev'
+  | 'ai_native_observe';
+
+export type OverlaySimulatorNodeStatus =
+  | 'idle'
+  | 'running'
+  | 'needs_decision'
+  | 'done'
+  | 'blocked_guard';
+
+export type OverlaySimulatorCtaKind =
+  | 'approve_decision'
+  | 'preview_artifact'
+  | 'open_mention'
+  | 'trigger_handover'
+  | 'next';
+
+export interface OverlaySimulatorStepOverride {
+  id: string;
+  label?: Record<UiLocale, string>;
+  headline?: Record<UiLocale, string>;
+  detail?: Record<UiLocale, string>;
+  activeNodes?: ReadonlyArray<{
+    id: string;
+    title: Record<UiLocale, string>;
+    badge: Record<UiLocale, string>;
+    status: OverlaySimulatorNodeStatus;
+  }>;
+  cta?: {
+    kind: OverlaySimulatorCtaKind;
+    label: Record<UiLocale, string>;
+    feedback: Record<UiLocale, string>;
+  };
+}
+
+export interface OverlaySimulatorScenarioOverride {
+  title?: Record<UiLocale, string>;
+  subtitle?: Record<UiLocale, string>;
+  badge?: Record<UiLocale, string>;
+  assistPrompt?: Record<UiLocale, string>;
+  observeNote?: Record<UiLocale, string>;
+  steps?: readonly OverlaySimulatorStepOverride[];
+}
+
 export interface DocsOverlayManifest {
   siteBadge?: Record<UiLocale, string>;
   extraGroups?: OverlayDocGroup[];
@@ -57,6 +103,9 @@ export interface DocsOverlayManifest {
   extraQuickStartTabs?: OverlayQuickStartTab[];
   hiddenQuickStartTabIds?: string[];
   replaceQuickStartTabs?: boolean;
+  simulatorOverrides?: Partial<
+    Record<OverlaySimulatorScenarioId, OverlaySimulatorScenarioOverride>
+  >;
 }
 
 export const docGroups: readonly DocGroup[] = [
@@ -94,12 +143,12 @@ export const docCatalog: readonly DocNavItem[] = [
     slug: 'plugins',
     group: 'customize',
     title: {
-      zh: 'PierPlugin v1 全栈插件与 8 大官方插件',
-      en: 'PierPlugin v1 & 8 Official Plugins',
+      zh: 'PierPlugin v1 全栈插件与 10 大官方插件',
+      en: 'PierPlugin v1 & 10 Official Plugins',
     },
     summary: {
-      zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage，基于 node()、openDeviceStream、watchVisibility、placement 与启动故障隔离构建跨设备插件。',
-      en: 'Install matters/terminal/preview/files/git/screen/cron/usage in one command, or build cross-device plugins with node(), openDeviceStream, watchVisibility, placement & startup fault isolation.',
+      zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage/notify/sync，基于 node()、openDeviceStream、watchVisibility、placement 与启动故障隔离构建跨设备插件。',
+      en: 'Install matters/terminal/preview/files/git/screen/cron/usage/notify/sync in one command, or build cross-device plugins with node(), openDeviceStream, watchVisibility, placement & startup fault isolation.',
     },
     githubPath: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
   },
@@ -380,14 +429,14 @@ export const journeyCards: readonly JourneyCard[] = [
   {
     num: '02',
     slug: 'plugins',
-    tag: { zh: 'v0.11 · 8 大插件', en: 'v0.11 · 8 Plugins' },
+    tag: { zh: 'v0.16 · 10 大插件', en: 'v0.16 · 10 Plugins' },
     title: {
-      zh: '8 大官方跨设备插件与「工具 ⌄」统一工作台',
-      en: '8 Official Cross-Device Plugins & Unified Workbench',
+      zh: '10 大官方跨设备插件与「工具 ⌄」统一工作台',
+      en: '10 Official Cross-Device Plugins & Unified Workbench',
     },
     desc: {
-      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage，同屏搞定跨设备终端、预览、文件、Diff、远控、定时任务与 Token 统计。',
-      en: 'Install matters, terminal, preview, files, git, screen, cron & usage in one line — cross-device terminal, preview, files, Git diff, VNC, Cron & usage in one workbench.',
+      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage、notify、sync，同屏搞定跨设备事项、终端、预览、文件、Diff、远控、定时任务、用量、通知与同步。',
+      en: 'Install matters, terminal, preview, files, git, screen, cron, usage, notify & sync in one line — unified cross-device matters, terminal, preview, files, Git diff, VNC, Cron, usage, notifications & sync.',
     },
     bullets: {
       zh: [
@@ -743,6 +792,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     }
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
+  const simulatorOverrides = sanitizeSimulatorOverrides(input.simulatorOverrides);
 
   return {
     ...(siteBadge ? { siteBadge } : {}),
@@ -751,7 +801,107 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     extraQuickStartTabs,
     ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
     ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
+    ...(simulatorOverrides ? { simulatorOverrides } : {}),
   };
+}
+
+const VALID_SIMULATOR_SCENARIOS = new Set<OverlaySimulatorScenarioId>([
+  'general_matter',
+  'mobile_parallel_dev',
+  'ai_native_observe',
+]);
+const VALID_SIMULATOR_STATUSES = new Set<OverlaySimulatorNodeStatus>([
+  'idle',
+  'running',
+  'needs_decision',
+  'done',
+  'blocked_guard',
+]);
+const VALID_SIMULATOR_CTA_KINDS = new Set<OverlaySimulatorCtaKind>([
+  'approve_decision',
+  'preview_artifact',
+  'open_mention',
+  'trigger_handover',
+  'next',
+]);
+
+function sanitizeSimulatorOverrides(
+  input: unknown,
+): Partial<Record<OverlaySimulatorScenarioId, OverlaySimulatorScenarioOverride>> | undefined {
+  if (!isRecord(input)) return undefined;
+  const out: Partial<Record<OverlaySimulatorScenarioId, OverlaySimulatorScenarioOverride>> = {};
+  for (const [key, raw] of Object.entries(input)) {
+    if (!VALID_SIMULATOR_SCENARIOS.has(key as OverlaySimulatorScenarioId) || !isRecord(raw)) {
+      continue;
+    }
+    const scenarioId = key as OverlaySimulatorScenarioId;
+    const title = readLocalizedText(raw.title);
+    const subtitle = readLocalizedText(raw.subtitle);
+    const badge = readLocalizedText(raw.badge);
+    const assistPrompt = readLocalizedText(raw.assistPrompt);
+    const observeNote = readLocalizedText(raw.observeNote);
+    const steps: OverlaySimulatorStepOverride[] = [];
+    if (Array.isArray(raw.steps)) {
+      for (const rawStep of raw.steps) {
+        if (!isRecord(rawStep) || typeof rawStep.id !== 'string' || !rawStep.id.trim()) continue;
+        const label = readLocalizedText(rawStep.label);
+        const headline = readLocalizedText(rawStep.headline);
+        const detail = readLocalizedText(rawStep.detail);
+        let activeNodes: OverlaySimulatorStepOverride['activeNodes'];
+        if (Array.isArray(rawStep.activeNodes)) {
+          const parsedNodes: NonNullable<OverlaySimulatorStepOverride['activeNodes']>[number][] =
+            [];
+          for (const rawNode of rawStep.activeNodes) {
+            if (!isRecord(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id.trim()) {
+              continue;
+            }
+            if (
+              typeof rawNode.status !== 'string' ||
+              !VALID_SIMULATOR_STATUSES.has(rawNode.status as OverlaySimulatorNodeStatus)
+            ) {
+              continue;
+            }
+            const nodeTitle = readLocalizedText(rawNode.title);
+            const nodeBadge = readLocalizedText(rawNode.badge);
+            if (!nodeTitle || !nodeBadge) continue;
+            parsedNodes.push({
+              id: rawNode.id.trim(),
+              title: nodeTitle,
+              badge: nodeBadge,
+              status: rawNode.status as OverlaySimulatorNodeStatus,
+            });
+          }
+          if (parsedNodes.length > 0) activeNodes = parsedNodes;
+        }
+        let cta: OverlaySimulatorStepOverride['cta'];
+        if (isRecord(rawStep.cta) && typeof rawStep.cta.kind === 'string') {
+          const ctaKind = rawStep.cta.kind as OverlaySimulatorCtaKind;
+          const ctaLabel = readLocalizedText(rawStep.cta.label);
+          const ctaFeedback = readLocalizedText(rawStep.cta.feedback);
+          if (VALID_SIMULATOR_CTA_KINDS.has(ctaKind) && ctaLabel && ctaFeedback) {
+            cta = { kind: ctaKind, label: ctaLabel, feedback: ctaFeedback };
+          }
+        }
+        steps.push({
+          id: rawStep.id.trim(),
+          ...(label ? { label } : {}),
+          ...(headline ? { headline } : {}),
+          ...(detail ? { detail } : {}),
+          ...(activeNodes ? { activeNodes } : {}),
+          ...(cta ? { cta } : {}),
+        });
+      }
+    }
+    out[scenarioId] = {
+      ...(title ? { title } : {}),
+      ...(subtitle ? { subtitle } : {}),
+      ...(badge ? { badge } : {}),
+      ...(assistPrompt ? { assistPrompt } : {}),
+      ...(observeNote ? { observeNote } : {}),
+      ...(steps.length > 0 ? { steps } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function mergeDocGroups(overlay?: DocsOverlayManifest | null): readonly DocGroup[] {
