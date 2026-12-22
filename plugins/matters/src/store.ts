@@ -623,8 +623,17 @@ export class MattersStore {
     status: 'completed' | 'failed',
     nowIso: string,
     errorMessage?: string,
+    expectedStatus?: 'starting' | 'running',
   ): boolean {
-    return settleHabitLearningSqlite(this.db, matterId, operationId, status, nowIso, errorMessage);
+    return settleHabitLearningSqlite(
+      this.db,
+      matterId,
+      operationId,
+      status,
+      nowIso,
+      errorMessage,
+      expectedStatus,
+    );
   }
 
   requireMatter(id: string): Matter {

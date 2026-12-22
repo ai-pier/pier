@@ -609,7 +609,9 @@ test('triggerMatterHabitLearning handles lost claim without overwriting binding 
       }),
     ];
 
-    // Case A: markHabitLearningRunning returns false (claim lost concurrently) -> throws 409 & does NOT bind new session!
+    // Case A: markHabitLearningRunning returns false because another process promoted the claim to 'running':
+    // MUST throw habit_learning_claim_lost, MUST NOT bind orphan, and catch MUST NOT overwrite 'running' -> 'failed'!
+    const promotedWinnerId = `${PROFILE_A}.winner_running`;
     const fakeHostLostClaim = {
       listRuntimeRoots: () => [
         {
@@ -625,14 +627,12 @@ test('triggerMatterHabitLearning handles lost claim without overwriting binding 
       listSessionsForRequest: async () => ({ sessions, issues: [] }),
       readOperation: async () => undefined,
       createSession: async () => {
-        // Simulate another request settling/taking over our claim while createSession was in flight.
         const current = store.getHabitLearningState(matter.id)!;
-        store.settleHabitLearning(
+        store.markHabitLearningRunning(
           matter.id,
           current.operationId,
-          'failed',
+          promotedWinnerId,
           '2026-12-22T12:00:01.000Z',
-          'taken_over',
         );
         return { nativeId: 'orphan1', sessionId: `${PROFILE_A}.orphan1` };
       },
@@ -651,8 +651,99 @@ test('triggerMatterHabitLearning handles lost claim without overwriting binding 
       (err: unknown) => (err as { code?: string })?.code === 'habit_learning_claim_lost',
     );
     assert.equal(store.getBinding(`${PROFILE_A}.orphan1`), undefined);
+    // Persisted record MUST stay 'running' with promotedWinnerId (NOT overwritten to 'failed'!).
+    const afterClaimLost = store.getHabitLearningState(matter.id);
+    assert.equal(afterClaimLost?.status, 'running');
+    assert.equal(afterClaimLost?.sessionId, promotedWinnerId);
 
-    // Case B: stale 'starting' whose operationId actually completed in host.readOperation -> recovers instead of spawning a duplicate!
+    // Settle winner to proceed to Case B.
+    store.settleHabitLearning(
+      matter.id,
+      afterClaimLost!.operationId,
+      'completed',
+      '2026-12-22T12:00:02.000Z',
+    );
+
+    // Case B: stale 'starting' whose operationId is STILL 'submitted' in host.readOperation -> MUST stay already_running!
+    const submittedOpId = '22222222-2222-4222-8222-222222222222';
+    store.claimHabitLearning(matter.id, {
+      operationId: submittedOpId,
+      nowIso: '2026-12-22T11:00:00.000Z',
+      staleStartingMs: 60_000,
+    });
+    let submittedSpawns = 0;
+    const fakeHostSubmitted = {
+      listRuntimeRoots: () => [
+        {
+          agent: 'codex',
+          label: 'Codex',
+          sourcePrefix: PROFILE_A,
+          rootDir: '/tmp',
+          identityNamespace: 'codex',
+        },
+      ],
+      creationCapabilities: async () => ({ pierMcp: true }),
+      listSessions: async () => ({ sessions, issues: [] }),
+      listSessionsForRequest: async () => ({ sessions, issues: [] }),
+      readOperation: async (id: string) =>
+        id === submittedOpId
+          ? { state: 'submitted', sessionId: `${PROFILE_A}.inflight` }
+          : undefined,
+      createSession: async () => {
+        submittedSpawns += 1;
+        return { nativeId: 'dup_sub', sessionId: `${PROFILE_A}.dup_sub` };
+      },
+    } as unknown as PierPluginServerHost;
+    const stillSubmitted = await triggerMatterHabitLearning({
+      host: fakeHostSubmitted,
+      store,
+      resolvePierMcp: async (mode) => mode,
+      req: {},
+      matter,
+      staleStartingMs: 60_000,
+      now: () => new Date('2026-12-22T12:00:00.000Z'),
+    });
+    assert.equal(stillSubmitted.status, 'already_running');
+    assert.equal(submittedSpawns, 0);
+    store.settleHabitLearning(matter.id, submittedOpId, 'failed', '2026-12-22T12:00:03.000Z');
+
+    // Case C: target runtime lacks Pier MCP (`capabilities.pierMcp === false`) -> MUST fail closed (409)
+    // and NEVER call createSession (preventing any downstream 'read-write' default fallback!).
+    let noMcpSpawns = 0;
+    const fakeHostNoMcp = {
+      listRuntimeRoots: () => [
+        {
+          agent: 'codex',
+          label: 'Codex',
+          sourcePrefix: PROFILE_A,
+          rootDir: '/tmp',
+          identityNamespace: 'codex',
+        },
+      ],
+      creationCapabilities: async () => ({ pierMcp: false }),
+      listSessions: async () => ({ sessions, issues: [] }),
+      listSessionsForRequest: async () => ({ sessions, issues: [] }),
+      readOperation: async () => undefined,
+      createSession: async () => {
+        noMcpSpawns += 1;
+        return { nativeId: 'bad', sessionId: `${PROFILE_A}.bad` };
+      },
+    } as unknown as PierPluginServerHost;
+    await assert.rejects(
+      () =>
+        triggerMatterHabitLearning({
+          host: fakeHostNoMcp,
+          store,
+          resolvePierMcp: async (mode) => mode,
+          req: {},
+          matter,
+          now: () => new Date('2026-12-22T12:00:04.000Z'),
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'pier_mcp_unavailable',
+    );
+    assert.equal(noMcpSpawns, 0);
+
+    // Case D: stale 'starting' whose operationId actually completed in host.readOperation -> recovers instead of spawning a duplicate!
     const staleOpId = '11111111-1111-4111-8111-111111111111';
     store.claimHabitLearning(matter.id, {
       operationId: staleOpId,

@@ -187,6 +187,7 @@ export class PostgresMattersStore
     status: 'completed' | 'failed',
     nowIso: string,
     errorMessage?: string,
+    expectedStatus?: 'starting' | 'running',
   ): Promise<boolean> {
     this.ensureOpen();
     return settleHabitLearningPostgres(
@@ -197,6 +198,7 @@ export class PostgresMattersStore
       status,
       nowIso,
       errorMessage,
+      expectedStatus,
     );
   }
 

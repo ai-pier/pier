@@ -267,6 +267,7 @@ export interface MattersStoreLike {
     status: 'completed' | 'failed',
     nowIso: string,
     errorMessage?: string,
+    expectedStatus?: 'starting' | 'running',
   ): MaybePromise<boolean>;
   updateSessionIndex(
     sessionId: string,

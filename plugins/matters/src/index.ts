@@ -166,7 +166,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
       unsubscribes.push(
         host.onEvent((event) => {
-          void reconcileHabitLearningOnEvent(store, event).catch(() => {});
+          void reconcileHabitLearningOnEvent(store, event).catch((error) => {
+            host.log('warn', 'matters.habit_learning.reconcile_failed', {
+              sessionId: event.sessionId,
+              eventType: event.type,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
           return engine.handleEvent(event);
         }),
       );

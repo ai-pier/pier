@@ -129,14 +129,30 @@ export function settleHabitLearningSqlite(
   status: 'completed' | 'failed',
   nowIso: string,
   errorMessage?: string,
+  expectedStatus?: 'starting' | 'running',
 ): boolean {
-  const res = db
-    .prepare(
-      `UPDATE matter_habit_learning
-       SET status = ?, error_message = ?, updated_at = ?
-       WHERE matter_id = ? AND operation_id = ?`,
-    )
-    .run(status, errorMessage?.slice(0, 500) ?? null, nowIso, matterId, operationId);
+  const res = expectedStatus
+    ? db
+        .prepare(
+          `UPDATE matter_habit_learning
+           SET status = ?, error_message = ?, updated_at = ?
+           WHERE matter_id = ? AND operation_id = ? AND status = ?`,
+        )
+        .run(
+          status,
+          errorMessage?.slice(0, 500) ?? null,
+          nowIso,
+          matterId,
+          operationId,
+          expectedStatus,
+        )
+    : db
+        .prepare(
+          `UPDATE matter_habit_learning
+           SET status = ?, error_message = ?, updated_at = ?
+           WHERE matter_id = ? AND operation_id = ?`,
+        )
+        .run(status, errorMessage?.slice(0, 500) ?? null, nowIso, matterId, operationId);
   return Number(res.changes) > 0;
 }
 
@@ -248,12 +264,27 @@ export async function settleHabitLearningPostgres(
   status: 'completed' | 'failed',
   nowIso: string,
   errorMessage?: string,
+  expectedStatus?: 'starting' | 'running',
 ): Promise<boolean> {
-  const res = await db.query(
-    `UPDATE ${tables.habitLearning}
-        SET status = $1, error_message = $2, updated_at = $3
-      WHERE matter_id = $4 AND operation_id = $5`,
-    [status, errorMessage?.slice(0, 500) ?? null, nowIso, matterId, operationId],
-  );
+  const res = expectedStatus
+    ? await db.query(
+        `UPDATE ${tables.habitLearning}
+            SET status = $1, error_message = $2, updated_at = $3
+          WHERE matter_id = $4 AND operation_id = $5 AND status = $6`,
+        [
+          status,
+          errorMessage?.slice(0, 500) ?? null,
+          nowIso,
+          matterId,
+          operationId,
+          expectedStatus,
+        ],
+      )
+    : await db.query(
+        `UPDATE ${tables.habitLearning}
+            SET status = $1, error_message = $2, updated_at = $3
+          WHERE matter_id = $4 AND operation_id = $5`,
+        [status, errorMessage?.slice(0, 500) ?? null, nowIso, matterId, operationId],
+      );
   return (res.rowCount ?? 0) > 0;
 }
