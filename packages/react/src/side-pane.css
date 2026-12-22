@@ -146,6 +146,14 @@
   color: #059669;
 }
 
+:where([data-pier-ui]) .pier-sp-tab-icon.is-pdf {
+  color: #dc2626;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .pier-sp-tab-icon.is-pdf {
+  color: #f87171;
+}
+
 :where([data-pier-ui]) .pier-sp-tab-icon.is-session,
 :where([data-pier-ui]) .pier-sp-tab-icon.is-code {
   color: var(--sp-accent);

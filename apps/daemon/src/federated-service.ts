@@ -2,6 +2,7 @@ import { readFederatedQuotaAttribution } from './federated-quota.ts';
 import type { LocalQuotaService } from '@ai-pier/core';
 import {
   agentName,
+  artifactLimits,
   PierError,
   nativeProviderId,
   normalizeSourceIssueSeverity,
@@ -57,27 +58,22 @@ import { asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStorage, JournalStoreInput } from './storage/types.ts';
 import type { CollaborativeCreation, RemoteCreationSecurity } from './create-session.ts';
 
+const maxArtifactBase64Length = Math.ceil(artifactLimits.pdfBytes / 3) * 4;
+
 const sessionArtifactSchema = z
   .object({
     path: z.string().min(1).max(4096),
     name: z.string().min(1).max(512),
-    kind: z.enum(['html', 'markdown', 'code', 'image', 'text']),
+    kind: z.enum(['html', 'markdown', 'code', 'image', 'pdf', 'text']),
     mimeType: z.string().min(1).max(128),
     language: z.string().min(1).max(64).optional(),
-    size: z
-      .number()
-      .int()
-      .nonnegative()
-      .max(5 * 1024 * 1024),
+    size: z.number().int().nonnegative().max(artifactLimits.pdfBytes),
     truncated: z.boolean().optional(),
     content: z
       .string()
       .max(4 * 1024 * 1024)
       .optional(),
-    dataBase64: z
-      .string()
-      .max(8 * 1024 * 1024)
-      .optional(),
+    dataBase64: z.string().max(maxArtifactBase64Length).optional(),
   })
   .strict();
 

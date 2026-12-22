@@ -1,24 +1,25 @@
 /* ==========================================================================
-   Inline file:// Artifact Chip (Distinct from monospace backtick code pills)
+   Inline File Artifact Chip (Distinct from monospace backtick code pills)
    ========================================================================== */
 :where([data-pier-ui]) .flow-file-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 7px 1px 5px;
-  margin: 0 2px;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
+  margin: 1px 2px;
   border-radius: 6px;
   border: 1px solid
-    color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 24%, transparent);
-  background: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 7%, transparent);
-  color: var(--pier-text, var(--ink-primary, #17171b));
+    color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 30%, transparent);
+  background: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 9%, transparent);
+  color: var(--pier-link, var(--link-color, #1d4ed8));
   font-family: var(--pier-font, inherit);
   font-size: 0.9em;
   font-weight: 500;
   line-height: 1.45;
-  vertical-align: baseline;
+  vertical-align: -0.1em;
   cursor: pointer;
   max-width: 100%;
+  box-sizing: border-box;
   text-decoration: none;
   transition:
     background-color 0.12s ease,
@@ -27,9 +28,14 @@
 }
 
 :where([data-pier-ui]) .flow-file-chip:hover {
-  background: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 14%, transparent);
-  border-color: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 42%, transparent);
-  color: var(--pier-link, var(--link-color, #2563eb));
+  background: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 16%, transparent);
+  border-color: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 48%, transparent);
+  color: var(--pier-link, var(--link-color, #1d4ed8));
+}
+
+:where([data-pier-ui]) .flow-file-chip:focus-visible {
+  outline: 2px solid var(--pier-link, var(--link-color, #2563eb));
+  outline-offset: 1px;
 }
 
 :where([data-pier-ui]) .flow-file-chip-icon {
@@ -45,11 +51,16 @@
   color: #059669;
 }
 
+:where([data-pier-ui]) .flow-file-chip-icon.is-pdf {
+  color: #dc2626;
+}
+
 :where([data-pier-ui]) .flow-file-chip-label {
   display: inline-flex;
   align-items: baseline;
   min-width: 0;
-  max-width: 260px;
+  max-width: min(280px, 100%);
+  overflow: hidden;
 }
 
 :where([data-pier-ui]) .flow-file-chip-name {
@@ -67,13 +78,15 @@
 }
 
 :where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip {
-  border-color: rgba(96, 165, 250, 0.28);
-  background: rgba(96, 165, 250, 0.1);
+  border-color: rgba(96, 165, 250, 0.34);
+  background: rgba(96, 165, 250, 0.13);
+  color: #93c5fd;
 }
 
 :where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip:hover {
-  border-color: rgba(96, 165, 250, 0.48);
-  background: rgba(96, 165, 250, 0.18);
+  border-color: rgba(147, 197, 253, 0.56);
+  background: rgba(96, 165, 250, 0.22);
+  color: #bfdbfe;
 }
 
 :where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip-icon.is-html {
@@ -82,4 +95,8 @@
 
 :where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip-icon.is-image {
   color: #34d399;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip-icon.is-pdf {
+  color: #f87171;
 }

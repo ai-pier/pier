@@ -143,6 +143,12 @@ function FileTypeIcon({ kind }: { kind: FileLinkIconKind }) {
           <circle cx="8.5" cy="9.5" r="1.5" />
           <path d="m21 16-5-5L6 20" />
         </>
+      ) : kind === 'pdf' ? (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6" />
+          <path d="M8 15h8M8 18h5" />
+        </>
       ) : kind === 'markdown' ? (
         <>
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -158,10 +164,51 @@ function FileTypeIcon({ kind }: { kind: FileLinkIconKind }) {
   );
 }
 
-function FileLinkChip({ file, onOpen }: { file: FileLinkRef; onOpen: (ref: FileLinkRef) => void }) {
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return '';
+}
+
+function resolveFileChipDisplay(
+  label: string | undefined,
+  file: FileLinkRef,
+  lineSuffix: string,
+): { text: string; showLineSuffix: boolean } {
+  const trimmed = label?.trim() ?? '';
+  if (
+    !trimmed ||
+    trimmed === file.rawHref ||
+    trimmed === file.path ||
+    trimmed === file.path + lineSuffix ||
+    trimmed === file.name ||
+    trimmed === file.name + lineSuffix ||
+    parseFileLink(trimmed)?.path === file.path
+  ) {
+    return { text: file.name, showLineSuffix: Boolean(lineSuffix) };
+  }
+  return {
+    text: trimmed,
+    showLineSuffix: Boolean(lineSuffix) && !trimmed.includes(lineSuffix),
+  };
+}
+
+function FileLinkChip({
+  file,
+  label,
+  onOpen,
+}: {
+  file: FileLinkRef;
+  label?: string;
+  onOpen: (ref: FileLinkRef) => void;
+}) {
   const kind = classifyFileLinkIcon(file.name);
   const lineSuffix = formatLineSuffix(file.startLine, file.endLine);
   const fullTarget = file.path + lineSuffix;
+  const display = resolveFileChipDisplay(label, file, lineSuffix);
   return (
     <button
       type="button"
@@ -174,8 +221,8 @@ function FileLinkChip({ file, onOpen }: { file: FileLinkRef; onOpen: (ref: FileL
     >
       <FileTypeIcon kind={kind} />
       <span className="flow-file-chip-label">
-        <span className="flow-file-chip-name">{file.name}</span>
-        {lineSuffix && <span className="flow-file-chip-lines">{lineSuffix}</span>}
+        <span className="flow-file-chip-name">{display.text}</span>
+        {display.showLineSuffix && <span className="flow-file-chip-lines">{lineSuffix}</span>}
       </span>
     </button>
   );
@@ -193,7 +240,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   }
   const fileRef = parseFileLink(href);
   if (fileRef && onOpenFile) {
-    return <FileLinkChip file={fileRef} onOpen={onOpenFile} />;
+    return <FileLinkChip file={fileRef} label={extractNodeText(children)} onOpen={onOpenFile} />;
   }
   return <span>{children}</span>;
 }
@@ -212,7 +259,7 @@ function MarkdownImage({ alt, src }: { alt?: string; src?: string }) {
   }
   const fileRef = parseFileLink(src);
   if (fileRef && onOpenFile) {
-    return <FileLinkChip file={fileRef} onOpen={onOpenFile} />;
+    return <FileLinkChip file={fileRef} label={alt} onOpen={onOpenFile} />;
   }
   return <span className="flow-recorded-image">{'［图片' + (alt ? ' · ' + alt : '') + '］'}</span>;
 }
