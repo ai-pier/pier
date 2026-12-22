@@ -25,6 +25,8 @@ import { registerDelegationRoutes } from './routes/delegations.ts';
 import { registerDispatchRoute } from './routes/dispatch.ts';
 import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
+import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
+import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
 
 export { dispatchTarget } from './routes/dispatch.ts';
 export { MattersStore, SqliteMatterMemoryStore, type MatterMemoryStore } from './store.ts';
@@ -162,7 +164,18 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       });
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
-      unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
+      unsubscribes.push(
+        host.onEvent((event) => {
+          void reconcileHabitLearningOnEvent(store, event).catch((error) => {
+            host.log('warn', 'matters.habit_learning.reconcile_failed', {
+              sessionId: event.sessionId,
+              eventType: event.type,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+          return engine.handleEvent(event);
+        }),
+      );
       unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
 
       // A request can rebuild its envelope. Keep only its final counts until creation succeeds.
@@ -322,6 +335,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerDispatchRoute(api, context);
           registerHandoverRoute(api, context);
           registerResolveRoute(api, context);
+          registerNativeGroupsRoutes(api, context);
         },
         {
           allowUserPrincipals: true,
@@ -363,6 +377,8 @@ export * from './delivery-receipt.ts';
 export * from './context-pack.ts';
 export * from './callback-batching.ts';
 export * from './handover-types.ts';
+export * from './native-groups.ts';
+export * from './habit-learning.ts';
 export { executeCoordinatorHandover, assertNotDemotedCoordinator } from './handover.ts';
 export * from './client.ts';
 export * from './tools.ts';

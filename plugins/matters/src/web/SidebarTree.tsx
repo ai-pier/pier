@@ -34,6 +34,7 @@ export interface SidebarProps extends SidebarContext {
   actions: SessionActions;
   open(id: string): void;
   create(): void;
+  openImportGroups(): void;
   createSession(matterId: string, role: MatterSessionRole): void;
 }
 
@@ -44,6 +45,7 @@ export function SidebarTree(props: SidebarProps) {
     actions,
     scope,
     create,
+    openImportGroups,
     sessions: filtered,
     selectedSessionId,
     triage,
@@ -214,6 +216,7 @@ export function SidebarTree(props: SidebarProps) {
       }
     },
     create,
+    openImportGroups,
   });
 
   const { renderSessionItem, buildMatterSessionLists } = createSessionRows(
@@ -240,17 +243,32 @@ export function SidebarTree(props: SidebarProps) {
           <span className="matter-section-label">
             <span>{isEn ? 'Matters' : '事项'}</span>
           </span>
-          <button
-            type="button"
-            className="matter-create-btn"
-            data-testid="create-matter-btn"
-            onClick={() => create()}
-            aria-label={isEn ? 'New Matter' : '新建事项'}
-            title={isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'}
-          >
-            <Icon name="plus" size={12} />
-            <span>{isEn ? 'New Matter' : '新建事项'}</span>
-          </button>
+          <div className="matter-empty-actions">
+            <button
+              type="button"
+              className="matter-create-btn"
+              data-testid="open-import-groups-btn"
+              onClick={openImportGroups}
+              aria-label={isEn ? 'Import local groups' : '导入本地分组'}
+              title={isEn ? 'Import local runtime groups' : '从 Codex 等本地分组导入预建事项'}
+            >
+              <Icon name="layers" size={12} />
+              <span>{isEn ? 'Import' : '导入分组'}</span>
+            </button>
+            <button
+              type="button"
+              className="matter-create-btn"
+              data-testid="create-matter-btn"
+              onClick={() => create()}
+              aria-label={isEn ? 'New Matter' : '新建事项'}
+              title={
+                isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'
+              }
+            >
+              <Icon name="plus" size={12} />
+              <span>{isEn ? 'New Matter' : '新建事项'}</span>
+            </button>
+          </div>
         </div>
         <p className="matter-empty-hint">
           {isEn

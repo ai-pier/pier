@@ -15,6 +15,7 @@ export interface PostgresMattersTables {
   readonly sessions: string;
   readonly memory: string;
   readonly delegations: string;
+  readonly habitLearning: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -32,6 +33,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     sessions: q('pier_matters_sessions'),
     memory: q('pier_matters_memory'),
     delegations: q('pier_matters_delegations'),
+    habitLearning: q('pier_matters_habit_learning'),
   };
 }
 
@@ -307,6 +309,50 @@ export async function migrateMattersPostgresSchema(
       await tx.query(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name)
          VALUES ('matters', 8, '008_matters_pending_since_backfill')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV9 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 9`,
+    );
+    if (!appliedV9.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.matters}
+           ADD COLUMN IF NOT EXISTS source_group_key TEXT`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_source_group_key
+           ON ${tables.matters}(source_group_key)`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 9, '009_matters_source_group_key')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV10 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 10`,
+    );
+    if (!appliedV10.rows.length) {
+      await tx.query(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_pier_matters_source_group_scoped_uniq
+           ON ${tables.matters}(COALESCE(owner_id, ''), COALESCE(scope_key, ''), source_group_key)
+           WHERE source_group_key IS NOT NULL`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.habitLearning} (
+          matter_id TEXT PRIMARY KEY REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+          operation_id TEXT NOT NULL,
+          session_id TEXT,
+          status TEXT NOT NULL CHECK(status IN ('starting','running','completed','failed')),
+          error_message TEXT,
+          started_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 10, '010_matters_native_group_atomics')
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }

@@ -198,6 +198,7 @@ export function mapMatter(row: MatterRow): Matter {
       : 'active') as MatterStatus,
     ...(row.owner_id && { ownerId: row.owner_id }),
     ...(row.scope_key && { scopeKey: row.scope_key }),
+    ...(row.source_group_key && { sourceGroupKey: row.source_group_key }),
     policy: {
       defaultMaxAutoRounds: Number(row.default_max_auto_rounds),
       autoWakeSupervisors: autoWake,

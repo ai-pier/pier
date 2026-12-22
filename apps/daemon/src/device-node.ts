@@ -33,6 +33,7 @@ import {
   localSessionId,
   maxDeviceFrame,
   normalizeWireActivity,
+  normalizeWireNativeGroups,
   rpcFailure,
 } from './device-wire.ts';
 import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
@@ -40,15 +41,19 @@ import { registerDevicePluginHandlers } from './device-node-plugins.ts';
 
 import WebSocket from 'ws';
 
-/** Clamp every activity waiting fact to the wire contract before publishing. */
+/** Clamp every activity waiting fact and native group list to the wire contract before publishing. */
 function normalizeListForWire(list: SessionList): SessionList {
   return {
     ...list,
-    sessions: list.sessions.map((session) =>
-      session.activity
-        ? { ...session, activity: normalizeWireActivity(session.activity) }
-        : session,
-    ),
+    sessions: list.sessions.map((session) => {
+      const nativeGroups = normalizeWireNativeGroups(session.nativeGroups);
+      const { nativeGroups: _rawGroups, ...rest } = session;
+      return {
+        ...rest,
+        ...(nativeGroups && { nativeGroups }),
+        ...(session.activity && { activity: normalizeWireActivity(session.activity) }),
+      };
+    }),
   };
 }
 

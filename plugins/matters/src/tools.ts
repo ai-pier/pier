@@ -7,6 +7,7 @@ import { deliveryReceiptSchema } from './delivery-receipt.ts';
 import { matterContextPackTools } from './tools-context-packs.ts';
 import { matterDispatchTool } from './tools-dispatch.ts';
 import { matterHandoverTool } from './tools-handover.ts';
+import { matterNativeGroupTools } from './tools-native-groups.ts';
 import {
   delegationStatuses,
   matterDefaultPermissionModes,
@@ -535,4 +536,5 @@ export const matterTools: PluginAgentToolDefinition[] = [
   matterDispatchTool,
   matterHandoverTool,
   ...matterContextPackTools,
+  ...matterNativeGroupTools,
 ];

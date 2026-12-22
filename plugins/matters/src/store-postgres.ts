@@ -30,15 +30,28 @@ import {
   PostgresMatterMemoryStore,
 } from './store-postgres-schema.ts';
 import { handoverCoordinatorPostgres } from './store-handover.ts';
+import {
+  assignSessionIfEligiblePostgres,
+  claimHabitLearningPostgres,
+  findHabitLearningBySessionPostgres,
+  findMatterBySourceGroupPostgres,
+  findOrCreateMatterBySourceGroupPostgres,
+  getHabitLearningPostgres,
+  markHabitLearningRunningPostgres,
+  settleHabitLearningPostgres,
+} from './store-native-groups.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type {
+  AtomicAssignSessionResult,
   BindingRow,
+  MatterHabitLearningRecord,
   MatterMemoryStoreLike,
   MatterRow,
   MattersStoreLike,
+  SourceGroupScope,
 } from './store-types.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-schema.ts';
@@ -102,6 +115,91 @@ export class PostgresMattersStore
   async getMatter(id: string): Promise<Matter | undefined> {
     this.ensureOpen();
     return this.getMatterWith(this.db, id);
+  }
+
+  async findMatterBySourceGroupKey(
+    sourceGroupKey: string,
+    scope?: SourceGroupScope,
+  ): Promise<Matter | undefined> {
+    this.ensureOpen();
+    return findMatterBySourceGroupPostgres(this.db, this.tables, sourceGroupKey, scope);
+  }
+
+  async findOrCreateMatterBySourceGroup(
+    input: CreateMatterInput & { sourceGroupKey: string },
+  ): Promise<{ matter: Matter; created: boolean }> {
+    this.ensureOpen();
+    const res = await findOrCreateMatterBySourceGroupPostgres(this.db, this.tables, input);
+    if (res.created) this.touch();
+    return res;
+  }
+
+  async assignSessionIfEligible(
+    matterId: string,
+    input: AssignMatterSessionInput & { reassign?: boolean; expectedPreviousMatterId?: string },
+  ): Promise<AtomicAssignSessionResult> {
+    this.ensureOpen();
+    const res = await assignSessionIfEligiblePostgres(this.db, this.tables, matterId, input);
+    if (res.status === 'assigned') this.touch();
+    return res;
+  }
+
+  async getHabitLearningState(matterId: string): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return getHabitLearningPostgres(this.db, this.tables, matterId);
+  }
+
+  async findHabitLearningBySessionId(
+    sessionId: string,
+  ): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return findHabitLearningBySessionPostgres(this.db, this.tables, sessionId);
+  }
+
+  async claimHabitLearning(
+    matterId: string,
+    input: { operationId: string; nowIso: string; staleStartingMs: number },
+  ) {
+    this.ensureOpen();
+    return claimHabitLearningPostgres(this.db, this.tables, matterId, input);
+  }
+
+  async markHabitLearningRunning(
+    matterId: string,
+    operationId: string,
+    sessionId: string,
+    nowIso: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return markHabitLearningRunningPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      operationId,
+      sessionId,
+      nowIso,
+    );
+  }
+
+  async settleHabitLearning(
+    matterId: string,
+    operationId: string,
+    status: 'completed' | 'failed',
+    nowIso: string,
+    errorMessage?: string,
+    expectedStatus?: 'starting' | 'running',
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return settleHabitLearningPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      operationId,
+      status,
+      nowIso,
+      errorMessage,
+      expectedStatus,
+    );
   }
 
   async requireMatter(id: string): Promise<Matter> {
@@ -182,10 +280,10 @@ export class PostgresMattersStore
     const now = new Date().toISOString();
     const res = await this.db.query<MatterRow>(
       `INSERT INTO ${this.tables.matters} (
-        id, parent_id, title, summary, status, owner_id, scope_key,
+        id, parent_id, title, summary, status, owner_id, scope_key, source_group_key,
         default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
         callback_batch_window_ms, context_packs_json, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       RETURNING *`,
       [
         id,
@@ -194,6 +292,7 @@ export class PostgresMattersStore
         v.summary,
         v.ownerId,
         v.scopeKey,
+        v.sourceGroupKey,
         v.defaultMaxAutoRounds,
         v.autoWakeSupervisors,
         v.defaultPermissionMode,

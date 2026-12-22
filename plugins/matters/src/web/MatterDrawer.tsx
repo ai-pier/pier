@@ -158,6 +158,7 @@ export function MatterDrawer({
   onCreateSessionInMatter,
   onBootstrapped,
   onAssist,
+  onOpenImportGroups,
 }: {
   client: MattersClient;
   workspace: MatterWorkspaceSnapshot;
@@ -173,6 +174,7 @@ export function MatterDrawer({
   onCreateSessionInMatter(matterId: string, role: MatterSessionRole): void;
   onBootstrapped?(result: BootstrapMatterResult): void | Promise<void>;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
+  onOpenImportGroups?(): void;
 }) {
   const cache = useQueryClient();
   const isCreateMode = matterId === '__create__';
@@ -567,6 +569,7 @@ export function MatterDrawer({
             onCreated={onSelectMatter}
             onBootstrapped={onBootstrapped}
             onAssist={onAssist}
+            onOpenImportGroups={onOpenImportGroups}
             onInvalidate={invalidate}
           />
         ) : (

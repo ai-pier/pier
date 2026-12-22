@@ -24,6 +24,7 @@ export function useMatterPicker(
     standaloneAllCount,
     onSelectScope,
     create,
+    openImportGroups,
   }: {
     matterModel: MatterModel;
     allById: ReadonlyMap<string, Session>;
@@ -33,6 +34,7 @@ export function useMatterPicker(
     standaloneAllCount: number;
     onSelectScope(rootId: string, drillId: string): void;
     create(): void;
+    openImportGroups(): void;
   },
 ) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -343,17 +345,31 @@ export function useMatterPicker(
             </div>
           )}
           <div className="matter-picker-foot">
-            <button
-              type="button"
-              className="matter-picker-create"
-              onClick={() => {
-                setPickerOpen(false);
-                create();
-              }}
-            >
-              <Icon name="plus" size={12} />
-              <span>{isEn ? 'New Matter' : '新建事项分组'}</span>
-            </button>
+            <div className="matter-picker-foot-actions">
+              <button
+                type="button"
+                className="matter-picker-create"
+                data-testid="matter-picker-import-groups"
+                onClick={() => {
+                  setPickerOpen(false);
+                  openImportGroups();
+                }}
+              >
+                <Icon name="layers" size={12} />
+                <span>{isEn ? 'Import groups' : '导入本地分组'}</span>
+              </button>
+              <button
+                type="button"
+                className="matter-picker-create"
+                onClick={() => {
+                  setPickerOpen(false);
+                  create();
+                }}
+              >
+                <Icon name="plus" size={12} />
+                <span>{isEn ? 'New Matter' : '新建事项分组'}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
