@@ -39,11 +39,16 @@ export function registerDeviceRoutes(
   // zero /api/doctor disk probing.
   api.get('/daemon/status', async (req): Promise<DaemonStatus> => {
     const principal = principals.get(req);
-    const isAdmin = principal?.role === 'admin';
-    const ownerScope = principal?.role === 'user' ? principal.id : undefined;
-    const [joined, storedDevices] = hub
-      ? await Promise.all([hub.store.joined(), hub.store.list(ownerScope)])
-      : [undefined, []];
+    if (!principal) {
+      throw new PierError('unauthorized', '需要有效的身份认证。', 401);
+    }
+    const isAdmin = principal.role === 'admin';
+    const ownerScope = principal.role === 'user' ? principal.id : undefined;
+    const [joined, storedDevices, summary] = await Promise.all([
+      hub ? hub.store.joined() : Promise.resolve(undefined),
+      hub ? hub.store.list(ownerScope) : Promise.resolve([]),
+      directory.freshCachedSummary(),
+    ]);
     let onlineDeviceCount = 0;
     for (const device of storedDevices) {
       if (hub?.online(device.id)) onlineDeviceCount += 1;
@@ -52,7 +57,6 @@ export function registerDeviceRoutes(
     const hubConnection: DeviceConnectionState | undefined = joined
       ? (node?.status() ?? 'disconnected')
       : undefined;
-    const summary = directory.cachedSummary();
     const ownedIds = !isAdmin ? new Set(storedDevices.map((d) => d.id)) : undefined;
     const issues = isAdmin
       ? summary.issues
@@ -77,7 +81,7 @@ export function registerDeviceRoutes(
       hubOnline: joined ? hubConnection === 'connected' : true,
       deviceCount: storedDevices.length,
       onlineDeviceCount,
-      ...(isAdmin && { sessionCount: summary.sessionCount }),
+      ...(isAdmin && summary.cached && { sessionCount: summary.sessionCount }),
       catalogCached: summary.cached,
       issues,
       ...(maintenance !== undefined && { maintenance }),

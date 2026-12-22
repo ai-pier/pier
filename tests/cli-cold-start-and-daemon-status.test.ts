@@ -15,7 +15,7 @@ import {
   type Session,
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
-import { PierClient } from '../packages/sdk/src/index.ts';
+import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { configuration } from '../apps/daemon/src/config.ts';
 import {
   CORE_SKIP_PLUGIN_INIT_COMMANDS,
@@ -397,7 +397,7 @@ test('Task 3: GET /api/daemon/status enforces auth & tenant isolation, uses pure
   assert.equal(coldStatus.deviceCount, 2);
   assert.equal(coldStatus.onlineDeviceCount, 0);
   assert.equal(coldStatus.catalogCached, false);
-  assert.equal(coldStatus.sessionCount, 0);
+  assert.equal(coldStatus.sessionCount, undefined);
   assert.deepEqual(coldStatus.issues, []);
 
   // 4. Prime catalog via GET /api/sessions, then verify daemonStatus reflects cached visible count (2, excluding hidden)
@@ -468,6 +468,104 @@ test('Task 3: GET /api/daemon/status enforces auth & tenant isolation, uses pure
     'default pier status must skip local.list() when daemonStatus.catalogCached is true',
   );
   assert.equal((outputs[1] as { sessionCount: number }).sessionCount, 2);
+
+  // 7. P1-1: Publishing a new catalog (advancing directoryRevision without calling /api/sessions)
+  // must invalidate cachedSummary -> GET /api/daemon/status reports catalogCached=false & omits stale count
+  // -> default `pier status` auto-refreshes via local.list() -> subsequent daemonStatus returns fresh cached values.
+  adapter.seed('s-3', workDir, { title: 'Visible 3' });
+  const updatedList = await service.list();
+  const catalogWithIssue = {
+    ...updatedList,
+    issues: [
+      { agent: 'codex', code: 'cli_missing', message: 'CLI missing', severity: 'warning' as const },
+    ],
+  };
+  events.catalog(catalogWithIssue, () => true, ['codex'], { mode: 'reconcile', request: 2 });
+
+  const invalidatedStatus = await sdkClient.daemonStatus();
+  assert.equal(invalidatedStatus.catalogCached, false);
+  assert.equal(invalidatedStatus.sessionCount, undefined);
+  assert.deepEqual(invalidatedStatus.issues, []);
+
+  await program.parseAsync(['node', 'pier', 'status'], { from: 'node' });
+  assert.equal(
+    listCalled,
+    1,
+    'default pier status must refresh via local.list() after revision bump',
+  );
+  const refreshedCliStatus = outputs[2] as {
+    sessionCount: number;
+    issues: Array<{ code: string }>;
+  };
+  assert.equal(refreshedCliStatus.sessionCount, 3);
+  assert.equal(refreshedCliStatus.issues.length, 1);
+  assert.equal(refreshedCliStatus.issues[0]!.code, 'cli_missing');
+
+  const rewarmedStatus = await sdkClient.daemonStatus();
+  assert.equal(rewarmedStatus.catalogCached, true);
+  assert.equal(rewarmedStatus.sessionCount, 3);
+  assert.equal(rewarmedStatus.issues.length, 1);
+  assert.equal(rewarmedStatus.issues[0]!.code, 'cli_missing');
+
+  // 8. P1-1 federated invalidation: remote device catalog update bumps directory_revision and invalidates summary
+  events.deviceCatalog(aliceDevId, [], [], { force: true, ownerId: 'alice' });
+  const afterFederatedChange = await sdkClient.daemonStatus();
+  assert.equal(afterFederatedChange.catalogCached, false);
+  assert.equal(afterFederatedChange.sessionCount, undefined);
+
+  // 9. P2-1 rolling upgrade compatibility: `pier status --fast` falls back to devices() on HTTP 404,
+  // while still strictly propagating non-404 errors (e.g., 401).
+  let fallbackDevicesCalled = 0;
+  let fallbackListCalled = 0;
+  const fallbackOutputs: unknown[] = [];
+  const legacyProgram = createCoreCliProgram({
+    config: configuration({ PIER_PORT: String(port), PIER_STATE_DIR: root }),
+    client: () =>
+      ({
+        daemonStatus: async () => {
+          throw new PierClientError('not_found', 'Not found', 404);
+        },
+        devices: async () => {
+          fallbackDevicesCalled += 1;
+          return sdkClient.devices();
+        },
+        list: async () => {
+          fallbackListCalled += 1;
+          return sdkClient.list();
+        },
+      }) as unknown as PierClient,
+    output: (v) => fallbackOutputs.push(v),
+    exitOverride: true,
+  });
+  await legacyProgram.parseAsync(['node', 'pier', 'status', '--fast'], { from: 'node' });
+  assert.equal(fallbackDevicesCalled, 1);
+  assert.equal(fallbackListCalled, 0);
+  const fallbackResult = fallbackOutputs[0] as {
+    running: boolean;
+    role: string;
+    deviceCount: number;
+    catalogCached: boolean;
+  };
+  assert.equal(fallbackResult.running, true);
+  assert.equal(fallbackResult.role, 'hub');
+  assert.equal(fallbackResult.deviceCount, 2);
+  assert.equal(fallbackResult.catalogCached, false);
+
+  const authErrorProgram = createCoreCliProgram({
+    config: configuration({ PIER_PORT: String(port), PIER_STATE_DIR: root }),
+    client: () =>
+      ({
+        daemonStatus: async () => {
+          throw new PierClientError('unauthorized', 'Unauthorized', 401);
+        },
+      }) as unknown as PierClient,
+    output: () => {},
+    exitOverride: true,
+  });
+  await assert.rejects(
+    () => authErrorProgram.parseAsync(['node', 'pier', 'status', '--fast'], { from: 'node' }),
+    (err: unknown) => err instanceof PierClientError && err.status === 401,
+  );
 });
 
 test('Task 4: 1,000-session scale directory caching, revision invalidation, ETag 304, and sidebar search/grouping', async (t) => {
@@ -543,4 +641,59 @@ test('Task 4: 1,000-session scale directory caching, revision invalidation, ETag
   );
   assert.equal(matched.length, 1);
   assert.equal(matched[0]!.nativeId, 'sess-1000');
+
+  // Verify federated/explicit summary invalidation clears cachedSummary immediately
+  directory.invalidateSummary();
+  assert.equal(directory.cachedSummary().cached, false);
+
+  // P2-2: Verify real HTTP GET /api/sessions ETag + If-None-Match -> 304 Not Modified,
+  // and revision bump -> 200 with a distinct new ETag.
+  const app = buildServer({ service, journal, events });
+  await app.ready();
+  t.after(async () => {
+    await app.close();
+  });
+
+  const authHeaders = { authorization: 'Bearer ' + journal.token };
+  const res1 = await app.inject({ method: 'GET', url: '/api/sessions', headers: authHeaders });
+  assert.equal(res1.statusCode, 200);
+  const etag1 = String(res1.headers.etag ?? '');
+  assert.match(etag1, /^"[a-f0-9]{64}"$/);
+  assert.equal((res1.json() as { sessions: Session[] }).sessions.length, 1001);
+
+  const res304 = await app.inject({
+    method: 'GET',
+    url: '/api/sessions',
+    headers: { ...authHeaders, 'if-none-match': etag1 },
+  });
+  assert.equal(res304.statusCode, 304);
+  assert.equal(res304.body, '');
+  assert.equal(res304.headers.etag, etag1);
+
+  // Publish one more session to advance catalog_revision & directory_revision
+  adapter.seed('sess-1001', '/workspace/repo-1', {
+    title: 'Newest session #1001',
+    updatedAt: new Date(now + 120_000).toISOString(),
+  });
+  const listAfter = await service.list();
+  events.catalog(listAfter, () => true, ['codex'], { mode: 'reconcile', request: 3 });
+
+  const res2 = await app.inject({
+    method: 'GET',
+    url: '/api/sessions',
+    headers: { ...authHeaders, 'if-none-match': etag1 },
+  });
+  assert.equal(res2.statusCode, 200);
+  const etag2 = String(res2.headers.etag ?? '');
+  assert.match(etag2, /^"[a-f0-9]{64}"$/);
+  assert.notEqual(etag2, etag1);
+  assert.equal((res2.json() as { sessions: Session[] }).sessions.length, 1002);
+
+  const res304Again = await app.inject({
+    method: 'GET',
+    url: '/api/sessions',
+    headers: { ...authHeaders, 'if-none-match': etag2 },
+  });
+  assert.equal(res304Again.statusCode, 304);
+  assert.equal(res304Again.body, '');
 });

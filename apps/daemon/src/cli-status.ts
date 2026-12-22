@@ -28,7 +28,7 @@ function isLocalDaemonUnavailableError(error: unknown): boolean {
   );
 }
 
-function isClientHttpError(error: unknown): boolean {
+function isClientHttpError(error: unknown): error is Error & { status?: number; code?: string } {
   return error instanceof Error && error.name === 'PierClientError';
 }
 
@@ -65,6 +65,36 @@ export function registerStatusCommand(cli: StatusCliContext): void {
           });
           return;
         } catch (error) {
+          // Rolling-upgrade compatibility: an older daemon that predates GET /api/daemon/status
+          // returns 404. Fall back solely to GET /api/devices (zero tailscale, zero local.list(),
+          // zero /api/doctor) while keeping non-404 errors strictly fail-fast.
+          if (isClientHttpError(error) && error.status === 404) {
+            const workspace = await client().devices();
+            let onlineDeviceCount = 0;
+            for (const device of workspace.devices) {
+              if (device.online) onlineDeviceCount += 1;
+            }
+            output({
+              running: true,
+              version: cliVersion,
+              ...(pid && { pid }),
+              deviceId: workspace.id,
+              deviceName: workspace.name,
+              role: workspace.role,
+              paired: workspace.role === 'node',
+              ...(workspace.hub && { hub: workspace.hub }),
+              hubOnline:
+                workspace.role === 'node' ? workspace.hub?.connection === 'connected' : true,
+              deviceCount: workspace.devices.length,
+              onlineDeviceCount,
+              catalogCached: false,
+              issues: [],
+              ...(workspace.maintenance !== undefined && { maintenance: workspace.maintenance }),
+              port: config.port,
+              stateDir: config.state,
+            });
+            return;
+          }
           if (isClientHttpError(error) && !isLocalDaemonUnavailableError(error)) {
             throw error;
           }
@@ -111,6 +141,8 @@ export function registerStatusCommand(cli: StatusCliContext): void {
         !daemonStatus || !daemonStatus.catalogCached || daemonStatus.sessionCount === undefined;
       const [list, tailscaleOrigin] = await Promise.all([
         needsListFallback ? local.list() : Promise.resolve(undefined),
+        // Only a Hub exposes a local Tailscale Serve HTTPS endpoint; paired Nodes connect
+        // outbound to a remote Hub and never need local Tailscale Serve probing.
         workspace.role === 'hub'
           ? import('./tailscale.ts')
               .then(({ detectTailscaleServeOrigin }) =>

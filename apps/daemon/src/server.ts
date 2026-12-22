@@ -305,6 +305,7 @@ function createRuntime({
     publishBusMessage({ type: 'catalog.changed', revision });
   });
   const unsubscribeBusDeviceStatus = hub?.onDeviceStatusChange(({ deviceId, online, ownerId }) => {
+    directory.invalidateSummary();
     publishBusMessage({
       type: 'device.status',
       deviceId,

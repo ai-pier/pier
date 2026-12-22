@@ -14,7 +14,8 @@ export interface DaemonOptions {
   timeoutMs?: number;
 }
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Strict RFC 4122/9562 UUID (version 1-8, variant 8/9/a/b) aligned with Zod z.uuid().
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function daemonPaths(stateDir: string): BackgroundDaemonPaths {
   return {

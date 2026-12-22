@@ -45,8 +45,19 @@ export class SessionDirectory {
    * avoiding full-table JSON deserialization across 1,000+ sessions.
    */
   private cachedRawLocal?: PublishedCatalog;
-  /** Pure in-memory summary populated by `read()`, never triggering I/O or adapter fan-out. */
-  private lastSummary?: { sessionCount: number; issues: SourceIssue[] };
+  /** Monotonic invalidation epoch bumped on federated/external catalog state changes. */
+  private summaryEpoch = 0;
+  /**
+   * In-memory summary populated by `read()`, bound to its exact `directoryRevision`,
+   * `ownershipGeneration`, and `summaryEpoch` so stale summaries are never served.
+   */
+  private lastSummary?: {
+    directoryRevision: number;
+    ownershipGeneration: number | undefined;
+    summaryEpoch: number;
+    sessionCount: number;
+    issues: SourceIssue[];
+  };
 
   constructor(
     events: EventStoreInput,
@@ -61,21 +72,71 @@ export class SessionDirectory {
     this.annotate = annotate;
     this.readyTimeoutMs = options.readyTimeoutMs ?? 45_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 50;
+
+    const unsubscribe = this.events.subscribeDirectoryChanges?.((revision) => {
+      if (this.lastSummary && this.lastSummary.directoryRevision !== revision) {
+        this.lastSummary = undefined;
+      }
+    });
+    if (unsubscribe) {
+      if (this.shutdown.aborted) {
+        unsubscribe();
+      } else {
+        this.shutdown.addEventListener('abort', unsubscribe, { once: true });
+      }
+    }
+  }
+
+  /**
+   * Explicitly invalidate any cached summary (e.g. when a federated remote node's
+   * online/offline status changes and alters merged remote issues).
+   */
+  invalidateSummary(): void {
+    this.summaryEpoch += 1;
+    this.lastSummary = undefined;
   }
 
   /**
    * Pure in-memory read-only snapshot summary for high-frequency status probes.
    * Never triggers SQLite/Postgres catalog scans, disk reads, or adapter fan-out.
+   * When `currentDirectoryRevision` is supplied, validates that the summary matches
+   * the authoritative revision and ownership generation, returning `cached: false` if stale.
    */
-  cachedSummary(): CachedCatalogSummary {
-    if (!this.lastSummary) {
+  cachedSummary(currentDirectoryRevision?: number): CachedCatalogSummary {
+    const summary = this.lastSummary;
+    if (!summary) {
+      return { sessionCount: 0, issues: [], cached: false };
+    }
+    if (
+      summary.summaryEpoch !== this.summaryEpoch ||
+      summary.ownershipGeneration !== this.service.ownershipGeneration ||
+      (currentDirectoryRevision !== undefined &&
+        summary.directoryRevision !== currentDirectoryRevision)
+    ) {
       return { sessionCount: 0, issues: [], cached: false };
     }
     return {
-      sessionCount: this.lastSummary.sessionCount,
-      issues: [...this.lastSummary.issues],
+      sessionCount: summary.sessionCount,
+      issues: [...summary.issues],
       cached: true,
     };
+  }
+
+  /**
+   * Authoritative lightweight status check (~0.05-0.2ms): validates `lastSummary` against
+   * a single primary-key `events.directoryRevision()` lookup without running `read()`,
+   * deserializing full session catalogs, or fanning out to adapters.
+   */
+  async freshCachedSummary(): Promise<CachedCatalogSummary> {
+    if (!this.lastSummary) {
+      return { sessionCount: 0, issues: [], cached: false };
+    }
+    const currentRevision = await this.events.directoryRevision();
+    const summary = this.cachedSummary(currentRevision);
+    if (!summary.cached) {
+      this.lastSummary = undefined;
+    }
+    return summary;
   }
 
   private async readLocalSnapshot(): Promise<PublishedCatalog | undefined> {
@@ -164,6 +225,9 @@ export class SessionDirectory {
   }
 
   async read(minimumRequest = 0) {
+    // Capture the invalidation epoch before reading so concurrent federated status
+    // changes cannot be overwritten by an in-flight snapshot from an earlier state.
+    const readEpoch = this.summaryEpoch;
     // Publish the same workspace revision as the catalog SSE event. The local
     // inventory revision remains the device publisher's replication cursor.
     const {
@@ -173,6 +237,7 @@ export class SessionDirectory {
       reconciledAt,
       stale,
     } = await this.local(minimumRequest);
+    const ownershipGeneration = this.service.ownershipGeneration;
     const merged =
       'mergeCatalogAsync' in this.service &&
       typeof (this.service as { mergeCatalogAsync?: (l: SessionList) => Promise<SessionList> })
@@ -186,10 +251,15 @@ export class SessionDirectory {
     for (const session of decorated.sessions) {
       if (session.visibility !== 'hidden') visibleCount += 1;
     }
-    this.lastSummary = {
-      sessionCount: visibleCount,
-      issues: [...decorated.issues],
-    };
+    if (this.summaryEpoch === readEpoch) {
+      this.lastSummary = {
+        directoryRevision: revision,
+        ownershipGeneration,
+        summaryEpoch: readEpoch,
+        sessionCount: visibleCount,
+        issues: [...decorated.issues],
+      };
+    }
     return {
       ...decorated,
       catalog: {
