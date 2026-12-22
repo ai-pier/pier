@@ -26,6 +26,7 @@ import {
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
 import { registerSettingsCommands } from './cli-settings.ts';
+import { registerWorkspaceOpsCommands } from './cli-workspace-ops.ts';
 import {
   parseWorkspaceDispatchPermissionModeOption,
   workspaceDispatchPermissionModeOptions,
@@ -372,12 +373,9 @@ export function registerWorkspaceCommands(cli: CliContext) {
         output(await client().registerDevice(invitation));
       },
     );
-  program
-    .command('devices')
-    .description('列出工作区设备与连接状态')
-    .action(async () => {
-      if (!(await reportOfflineMaintenance(cli))) output(await client().devices());
-    });
+  registerWorkspaceOpsCommands(cli, {
+    beforeRequest: () => reportOfflineMaintenance(cli),
+  });
   registerSettingsCommands({
     program,
     client,

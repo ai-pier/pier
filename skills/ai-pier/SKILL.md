@@ -50,6 +50,17 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
   ```sh
   pier wait "$SESSION_ID" --timeout 300               # Event-driven wait until idle / failed / interrupted / waiting-approval
   ```
+- **Interrupt, handle approvals/questions, switch permissions & inspect models**:
+  ```sh
+  pier interrupt "$SESSION_ID" [--turn "$TURN_ID"] [--json]                           # Stop the active turn (auto-resolves interruptibleTurnId)
+  pier approvals "$SESSION_ID" [--inspect [approvalId]] [--json]                      # List pending approvals/questions (--inspect probes runtime live)
+  pier approve "$SESSION_ID" "$APPROVAL_ID" --decision accept|always|decline [--json] # Submit an approval decision
+  pier answer "$SESSION_ID" "$QUESTION_ID" --answer "yes" [--item "$ITEM_ID"] [--json]# Answer a pending native question (or --answers-json / --skip)
+  pier permission "$SESSION_ID" --list [--json]                                       # List allowed permission modes for a session
+  pier permission "$SESSION_ID" auto [--json]                                         # Switch a session's live permission mode
+  pier models [agent] [--session "$SESSION_ID"] [--provider "$PROVIDER_ID"] [--json]  # Inspect model IDs, efforts, and exhausted/resetsAt status
+  pier attention [--restore [sessionId]] [--dismiss "$SESSION_ID"] [--json]           # Triage waiting-approval / waiting-input / failed sessions
+  ```
 - **Create, rename or fork a session**:
 
   ```sh
@@ -124,9 +135,13 @@ On CLI workspaces, administrators can also manage bundled plugins in **Plugins**
 > **Post-Install Cold Start**: After confirming existing sessions appear in `pier list`, proactively help the user organize 1 active project into their first Matter (`matters` plugin: create matter, attach recent related sessions, write initial shared memory, and bind a coordinator) rather than leaving them with a flat list of historical sessions.
 
 ```sh
-# Runtimes & background daemon
+# Runtimes, devices & background daemon
 pier runtime add codex claude agy-app                 # Register runtimes
 pier connect [--restart]                              # Start or reload background daemon without unpairing
+pier restart --yes [--json]                           # Trigger managed daemon self-restart via HTTP API
+pier devices                                          # List hub + paired devices and online status
+pier devices rename "$DEVICE_ID" "Workstation" [--json]
+pier devices prune-offline [--days 7] --yes [--json]  # Remove offline devices older than N days
 pier open --print                                     # One-time login link (forward port 4477 over SSH)
 
 # Zero-server personal HTTPS (Tailscale Serve) & pairing

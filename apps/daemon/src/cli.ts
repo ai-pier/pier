@@ -1,6 +1,5 @@
 import { QuotaStore } from './quota-store.ts';
 import { DeviceQuotaService, type QuotaDiagnosticFields } from './quota-service.ts';
-import { readUpgrade } from './upgrade-state.ts';
 import {
   ensurePluginDataDir,
   loadPluginHost,
@@ -19,7 +18,6 @@ import {
   type RuntimeLoadFailure,
 } from './runtime-load.ts';
 import { createRuntimeManagement } from './runtime-management.ts';
-import { doctorHasBlockingFailure } from './doctor-health.ts';
 import { resolveLiveCatalogIssues } from './catalog-live-issues.ts';
 import { splitRuntimeEntries } from './runtimes.ts';
 import { connectRuntimeBroker, type RuntimeBrokerClient } from './runtime-broker-client.ts';
@@ -47,14 +45,12 @@ import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhoo
 import { createTailscaleOriginSuggester } from './tailscale.ts';
 
 import { warnPluginFailures } from './cli-options.ts';
-import { registerWorkspaceCommands, reportOfflineMaintenance } from './cli-workspace.ts';
-import { registerSessionsCommands } from './cli-sessions.ts';
-import { registerProvidersCommands } from './cli-providers.ts';
-import { registerSharingCommands } from './cli-sharing.ts';
-import { registerPluginsCommands } from './cli-plugins.ts';
-import { registerRouteCommands } from './cli-route.ts';
-import { registerDoctorReportSubcommand, runDoctorReport } from './cli-doctor-report.ts';
-import { registerAutoUpdateCommands } from './cli-auto-update.ts';
+import {
+  CORE_SKIP_PLUGIN_INIT_COMMANDS,
+  registerCoreCliCommands,
+  type CliContext,
+} from './cli-program.ts';
+export type { CliContext };
 function readCliVersion(): string {
   for (const rel of ['../../../package.json', '../package.json']) {
     try {
@@ -93,7 +89,7 @@ let plugins: PierPlugin[] = [];
 let pluginLoadFailures: PluginLoadFailure[] = [];
 let pluginManagement: PluginManagement | undefined;
 
-const cli = {
+const cli: CliContext = {
   program,
   config,
   base,
@@ -105,7 +101,6 @@ const cli = {
     return plugins;
   },
 };
-export type CliContext = typeof cli;
 program
   .command(restartCommand, { hidden: true })
   .option('--execute')
@@ -377,83 +372,7 @@ program
       throw error;
     }
   });
-registerWorkspaceCommands(cli);
-registerSessionsCommands(cli);
-registerProvidersCommands(cli);
-registerSharingCommands(cli);
-registerPluginsCommands(cli);
-registerRouteCommands(cli);
-registerAutoUpdateCommands({
-  program,
-  config,
-  cliVersion,
-  entryScript: process.argv[1],
-  client,
-  output,
-});
-const doctorCmd = program
-  .command('doctor')
-  .enablePositionalOptions()
-  .description('检查连接和来源发现，不输出对话内容')
-  .option('--report', '输出脱敏排查线索摘要（等价于 `pier doctor report`）')
-  .option('--session <id>', '配合 --report 聚焦指定会话元数据与日志')
-  .option('--request-id <id>', '配合 --report 精准匹配指定 requestId 相关日志')
-  .option('--out <file>', '配合 --report 将脱敏诊断包写出到指定 .json 文件（权限 0600）')
-  .option('--json', '配合 --report 以 JSON 格式输出脱敏诊断包')
-  .action(
-    async (opts: {
-      report?: boolean;
-      session?: string;
-      requestId?: string;
-      out?: string;
-      json?: boolean;
-    }) => {
-      if (opts.report) {
-        await runDoctorReport(cli, opts);
-        return;
-      }
-      if (await reportOfflineMaintenance(cli)) return;
-      const local = client();
-      const [workspace, list, runtimes, pluginDiagnostics, runtimeDiagnostics] = await Promise.all([
-        local.devices(),
-        local.list(),
-        local.runtimes(),
-        local
-          .requestJson<{
-            loaded: string[];
-            failures: PluginLoadFailure[];
-          }>('/api/plugins/diagnostics')
-          .catch(() => undefined),
-        local
-          .requestJson<{ runtimeFailures: RuntimeLoadFailure[] }>('/api/doctor')
-          .catch(() => undefined),
-      ]);
-      const pluginIssues = pluginDiagnostics?.failures ?? [];
-      const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
-      output({
-        url: base,
-        upgrade: readUpgrade(config.state),
-        maintenance: workspace.maintenance,
-        devices: workspace.devices,
-        runtimes,
-        projects: config.roots,
-        counts: Object.fromEntries(
-          runtimes.map(({ id }) => [id, list.sessions.filter((s) => s.agent === id).length]),
-        ),
-        issues: list.issues,
-        pluginIssues,
-        runtimeFailures,
-        ...(runtimes.length === 0 &&
-          runtimeFailures.length === 0 && {
-            hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
-          }),
-      });
-      if (doctorHasBlockingFailure(list.issues, pluginIssues, runtimeFailures)) {
-        process.exitCode = 1;
-      }
-    },
-  );
-registerDoctorReportSubcommand(doctorCmd, cli);
+registerCoreCliCommands(cli, process.argv[1]);
 
 function formatPluginCliErrorPayload(err: {
   code: string;
@@ -493,17 +412,8 @@ try {
   const skipPluginInit =
     firstArg === restartCommand ||
     firstArg === runtimeBrokerCommand ||
-    firstArg === 'upgrade' ||
-    firstArg === 'connect' ||
-    firstArg === 'devices' ||
-    firstArg === 'doctor' ||
-    firstArg === 'route' ||
-    firstArg === 'auto-update' ||
-    (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
-    firstArg === 'plugin' ||
-    firstArg === 'extension' ||
-    firstArg === '-v' ||
-    firstArg === '--version';
+    (firstArg !== undefined && CORE_SKIP_PLUGIN_INIT_COMMANDS.has(firstArg)) ||
+    (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined);
 
   if (!skipPluginInit) {
     const context = {
