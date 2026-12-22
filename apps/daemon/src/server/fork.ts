@@ -63,6 +63,7 @@ export function registerForkRoutes(
     authorizePrincipalSession,
     notifySessionCreated,
     providerStore,
+    routingService,
   }: ServerContext,
 ) {
   api.post<{
@@ -253,6 +254,21 @@ export function registerForkRoutes(
         }
         effectiveMaxPermissionMode = resolvedCeiling;
         effectiveSettings = { ...settings, permissionMode: resolvedPermissionMode };
+      }
+
+      if (!shareGrants.has(req)) {
+        if (crossRuntime && targetAgent) {
+          await routingService.assertDispatchRouteAllowed(req, {
+            ...(remoteRef?.device && { deviceId: remoteRef.device }),
+            agent: targetAgent,
+            cwd: sourceDetail?.session.cwd,
+            provider: effectiveSettings?.provider,
+            model: effectiveSettings?.model,
+            effort: effectiveSettings?.effort,
+          });
+        } else {
+          await routingService.assertSessionMessageAllowed(req, sourceId, effectiveSettings);
+        }
       }
 
       const trimmedDelegated = delegatedOwnerId?.trim() || undefined;

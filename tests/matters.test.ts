@@ -1181,7 +1181,7 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 28);
+  assert.equal(tools.length, 33);
   assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
   assert.ok(tools.some((tool) => tool.name === 'matter_handover'));
   await execFileAsync(
@@ -1533,7 +1533,8 @@ test(
     const leadId = (await service.list()).sessions.find((s) => s.nativeId === leadRec.nativeId)!.id;
     await matters.assignSessionMatter(root.id, { sessionId: leadId, role: 'coordinator' });
 
-    // 1. CLI `pier matter dispatch` omitting --mcp succeeds on agy-app and inherits model/effort
+    // 1. CLI `pier matter dispatch` omitting --mcp succeeds on agy-app, inherits model,
+    //    and does NOT implicitly copy supervisor's high-cost xhigh effort.
     const cliOut = await execFileAsync(
       process.execPath,
       [
@@ -1554,7 +1555,6 @@ test(
     assert.ok(cliReceipt.sessionId.startsWith('agy-app.'));
     assert.deepEqual(mock.creations.get(cliReceipt.nativeId), {
       model: 'gemini-4-neon',
-      effort: 'xhigh',
     });
     const createdRec = mock.sessions.get(cliReceipt.nativeId);
     assert.ok(createdRec);

@@ -16,6 +16,7 @@ export const COORDINATOR_COLDSTART_PREVIEW_ZH = [
   '   - 交付验收节奏：希望子会话何时汇报进展、交给主控验收？',
   '   - 人工拍板边界（默认推荐）：关键架构取舍、发版/push/publish 与对外通知发送决策卡或先征询确认；',
   '   - 关联会话整理（默认推荐）：若摸底发现已有相关的零散会话，列出来询问是否一并归类绑定并规范重命名。',
+  '   - 模型与思考深度路由：新派发子会话前可调用 route_recommend 获取结合实时目录与配额的建议；若我提出长期选型偏好或禁用规则，调用 route_preference_set 持久化（默认个人工作区，明确要求事项共享时再指定事项作用域）。',
   '3. 沉淀偏好进事项记忆：用户确认（或回复「按默认来」）后，使用 matter_memory_upsert 将工作偏好持久化到 key="preferences" 的事项共享记忆，供后续全周期与派发子会话自动继承。',
 ].join('\n');
 
@@ -27,6 +28,7 @@ export const COORDINATOR_COLDSTART_PREVIEW_EN = [
   '   - Delivery and review: when should child sessions report progress and request coordinator review?',
   '   - Human decision boundary (recommended default): raise decision cards or ask for confirmation before key architecture trade-offs, releases/push/publish, or external notifications;',
   '   - Related session tidying (recommended default): if discovery surfaces related standalone sessions, list them and ask whether to bind them to this matter and standardize their names.',
+  '   - Model & effort routing: before dispatching new child sessions you may call route_recommend for catalog- and quota-aware selection; if I state persistent model preferences or forbid rules, save them via route_preference_set (personal workspace by default; specify matter scope only when explicitly shared).',
   '3. Persist preferences into matter memory: after confirmation (or "use defaults"), call matter_memory_upsert to save the preferences under key="preferences" in shared matter memory so future work and dispatched child sessions inherit them automatically.',
 ].join('\n');
 

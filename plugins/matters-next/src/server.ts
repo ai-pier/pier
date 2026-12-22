@@ -27,7 +27,6 @@ import {
 } from './model.ts';
 import { MattersStore } from './store.ts';
 import { buildCoordinatorColdStartPrompt } from './cold-start.ts';
-import { supportsIntake } from './intake.ts';
 import { Grouping, type IntakeRecord } from './grouping.ts';
 import { DelegationEngine } from './engine.ts';
 import { emitDelegation, emitMemoryUpserted } from './events.ts';
@@ -66,6 +65,20 @@ export async function registerMattersServer(
   await grouping.recover();
   await engine.recover();
   const { change, supervisor, attach, off } = registerSessionHooks(host, store, grouping, engine);
+
+  host.registerRoutingScopeAuthorizer?.(async (req, scope, scopeId) => {
+    if (scope !== 'matter') return undefined;
+    const principal = host.getRequestPrincipal(req);
+    if (principal && principal.role !== 'admin') return { allowed: false };
+    let matter;
+    try {
+      matter = store.requireMatter(scopeId);
+    } catch {
+      return { allowed: false };
+    }
+    const ancestorScopeIds = [...store.ancestors(matter.id)].reverse().map((a) => a.id);
+    return { allowed: true, ancestorScopeIds };
+  });
 
   const memory = (id: string) => readMatterMemory(store, id);
   const context = (id: string, query: Record<string, string>, focus?: string) =>
@@ -161,15 +174,14 @@ export async function registerMattersServer(
     }
     const settings = store.settings();
     const restrictedMcp = !!host.getTrustedCallerSession?.(request);
-    const agent = input.agent ?? settings.dispatchProfiles[mode]?.agent ?? lead.session.agent;
-    if (restrictedMcp && !supportsIntake(agent))
-      throw new PierError('pier_mcp_unavailable', '受限派发需要本机 Codex 或 Agy CLI。', 409);
+    const ancestorScopeIds = [...store.ancestors(matterId)].reverse().map((a) => a.id);
     const { worktree, ...target } = await resolveDispatch(
       host,
       input,
       settings,
       lead,
       worktreeBase,
+      { request, ancestorScopeIds, restrictedMcp },
     );
     const collisionWarning =
       input.worktree === 'none' &&

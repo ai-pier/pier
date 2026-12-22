@@ -43,6 +43,7 @@ export function registerMessageRoutes(
     emitHumanSend,
     sendPromptContributors,
     applySendPromptContributors,
+    routingService,
   }: ServerContext,
 ) {
   api.post<{
@@ -196,6 +197,9 @@ export function registerMessageRoutes(
       };
       const enforced = await enforceMessagePermissionCeiling(req.params.id, settings, delivery);
       const effectiveSettings = enforced.settings;
+      if (!shareGrants.has(req)) {
+        await routingService.assertSessionMessageAllowed(req, req.params.id, effectiveSettings);
+      }
       const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
         const target = { sessionId: req.params.id, requestId };
         const mode = delivery?.mode ?? 'start';

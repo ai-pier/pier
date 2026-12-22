@@ -2,11 +2,11 @@ import { PierError, type ReplySettings } from '@ai-pier/core';
 import type { PluginAttentionProvider } from '@ai-pier/core/plugin';
 import { type PluginServerHost } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
-import type { HookContext } from '../server.ts';
+import type { RoutingContext } from '../server.ts';
 import { createPluginRequests } from './plugin-requests.ts';
 import { createPluginSubscriptions } from './plugin-subscriptions.ts';
 
-export function createPluginHost(context: HookContext) {
+export function createPluginHost(context: RoutingContext) {
   const {
     service,
     localDeviceId,
@@ -14,6 +14,7 @@ export function createPluginHost(context: HookContext) {
     hub,
     journal,
     providerStore,
+    routingService,
     app,
     events,
     directory,
@@ -159,7 +160,11 @@ export function createPluginHost(context: HookContext) {
       return service.permissionModes(agent);
     },
     sendSystemMessage(sessionId, text, requestId, options) {
-      return sendSystemCallbackMessage(sessionId, text, requestId, options);
+      return sendSystemCallbackMessage(sessionId, text, requestId, {
+        ...options,
+        beforeSend: (effectiveSettings) =>
+          routingService.assertSessionMessageAllowed(undefined, sessionId, effectiveSettings),
+      });
     },
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);

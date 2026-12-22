@@ -11,6 +11,12 @@ import {
   type ReplySettings,
 } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import {
+  mergeRoutedReplySettings,
+  nonInheritableSupervisorEfforts,
+  resolveOrchestratedChildRoute,
+} from '@ai-pier/core/routing';
+import { supportsIntake } from './intake.ts';
 import type { MatterSettings } from './model.ts';
 import type { dispatchSchema } from './schemas.ts';
 import { prepareWorktree } from './worktree.ts';
@@ -21,10 +27,23 @@ export async function resolveDispatch(
   settings: MatterSettings,
   lead: Awaited<ReturnType<PierPluginServerHost['readSessionConfiguration']>>,
   worktreeBase?: string,
+  options?: {
+    request?: unknown;
+    ancestorScopeIds?: readonly string[];
+    restrictedMcp?: boolean;
+  },
 ) {
   const mode = input.mode ?? 'work';
   const defaults = settings.dispatchProfiles[mode];
-  const agent = input.agent ?? defaults?.agent ?? lead.session.agent;
+  const explicit: ReplySettings = input.settings ?? {};
+  const explicitSelection = {
+    ...(input.agent && { agent: input.agent }),
+    ...(explicit.provider && { provider: explicit.provider }),
+    ...(explicit.model && { model: explicit.model }),
+    ...(explicit.effort && { effort: explicit.effort }),
+    ...(explicit.permissionMode && { permissionMode: explicit.permissionMode }),
+  };
+
   const target = input.deviceId ?? lead.session.device?.id;
   const local = target && (await host.listDevices()).find((device) => device.local)?.id;
   const deviceId = target === local ? undefined : target;
@@ -39,28 +58,91 @@ export async function resolveDispatch(
     host.authorizeDirectory?.(cwd);
   }
 
-  // Providers belong to a runtime on one device, and effort belongs to a model.
   const leadDevice = lead.session.device?.id;
-  const sameRuntime =
-    agent === lead.session.agent && deviceId === (leadDevice === local ? undefined : leadDevice);
-  const inherited = sameRuntime ? lead.replySelection : undefined;
-  const provider = sameRuntime
-    ? (lead.provider ?? lead.session.provider ?? inherited?.provider)
+  const leadDeviceNormalized = leadDevice === local ? undefined : leadDevice;
+  const leadProvider = lead.provider ?? lead.session.provider ?? lead.replySelection?.provider;
+  const sameDevice = deviceId === leadDeviceNormalized;
+  const inheritedHint = sameDevice
+    ? {
+        agent: lead.session.agent,
+        ...(leadProvider && { provider: leadProvider }),
+        ...(lead.replySelection?.model && { model: lead.replySelection.model }),
+      }
     : undefined;
-  const explicit: ReplySettings = input.settings ?? {};
-  const compatible = !explicit.provider || explicit.provider === (provider ?? 'native');
-  const profile =
-    compatible && agent === (defaults?.agent ?? lead.session.agent) ? defaults : undefined;
-  const reply: ReplySettings = { ...explicit };
-  if (!reply.provider && provider) reply.provider = provider;
-  if (compatible) {
-    const model = explicit.model ?? profile?.model ?? inherited?.model;
-    if (model) reply.model = model;
-    const effort =
-      (!profile?.model || profile.model === model ? profile?.effort : undefined) ??
-      (inherited?.model === model ? inherited?.effort : undefined);
-    if (!reply.effort && effort) reply.effort = effort;
+
+  // Resolve routing before merging so explicit inputs stay separated from
+  // unspecified fields, and supervisor `xhigh` effort is never implicitly copied.
+  const routed = await resolveOrchestratedChildRoute(host, options?.request, {
+    role: mode,
+    explicit: explicitSelection,
+    ...(defaults && {
+      rolePreset: {
+        ...(defaults.agent && { agent: defaults.agent }),
+        ...(defaults.model && { model: defaults.model }),
+        ...(defaults.effort && { effort: defaults.effort }),
+      },
+    }),
+    ...(inheritedHint && { inherited: inheritedHint }),
+    deviceId,
+    cwd,
+    scope: 'matter',
+    scopeId: input.matterId,
+    ancestorScopeIds: options?.ancestorScopeIds,
+  });
+
+  const hasRouted = routed?.status === 'recommended' && Boolean(routed.agent);
+  const agent =
+    input.agent ?? (hasRouted ? routed!.agent : undefined) ?? defaults?.agent ?? lead.session.agent;
+
+  // P1-7: Validate restricted-MCP intake compatibility BEFORE creating any worktree
+  // so unsupported agents never leave orphan worktrees behind.
+  if (options?.restrictedMcp && !supportsIntake(agent)) {
+    throw new PierError('pier_mcp_unavailable', '受限派发需要本机 Codex 或 Agy CLI。', 409);
   }
+
+  let reply: ReplySettings = {};
+  if (hasRouted && routed?.settings) {
+    reply = mergeRoutedReplySettings(explicit, routed);
+  } else {
+    // Providers belong to a runtime on one device, and effort belongs to a model.
+    const sameRuntime = agent === lead.session.agent && sameDevice;
+    const inherited = sameRuntime ? lead.replySelection : undefined;
+    const provider = sameRuntime ? leadProvider : undefined;
+    const compatible = !explicit.provider || explicit.provider === (provider ?? 'native');
+    const profile =
+      compatible && agent === (defaults?.agent ?? lead.session.agent) ? defaults : undefined;
+    Object.assign(reply, explicit);
+    if (!reply.provider && provider) reply.provider = provider;
+    if (compatible) {
+      const model = explicit.model ?? profile?.model ?? inherited?.model;
+      if (model) reply.model = model;
+      const profileEffort =
+        !profile?.model || profile.model === model ? profile?.effort : undefined;
+      const safeInheritedEffort =
+        !explicit.model &&
+        inherited?.model === model &&
+        inherited?.effort &&
+        !nonInheritableSupervisorEfforts.has(inherited.effort)
+          ? inherited.effort
+          : undefined;
+      const effort = profileEffort ?? safeInheritedEffort;
+      if (!reply.effort && effort) reply.effort = effort;
+    }
+  }
+
+  // Final hard-forbid verification before launching any child session.
+  await host.assertDispatchRouteAllowed?.(options?.request, {
+    role: mode,
+    deviceId,
+    cwd,
+    agent,
+    provider: reply.provider,
+    model: reply.model,
+    effort: reply.effort,
+    scope: 'matter',
+    scopeId: input.matterId,
+    ancestorScopeIds: options?.ancestorScopeIds,
+  });
 
   const capability = await host.creationCapabilities(agent, deviceId);
   if (input.pierMcp && !capability.pierMcp) {

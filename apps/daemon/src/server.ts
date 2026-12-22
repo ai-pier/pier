@@ -41,6 +41,7 @@ import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import { channel } from 'node:diagnostics_channel';
 import { type LocalBrowserApproval } from './local-browser-approval.ts';
 import { bindHubEventListener } from './hub-event-dispatcher.ts';
+import { resolveSessionOwner } from './hub-policy.ts';
 import {
   normalizeAllowedOrigins,
   prepareServiceTokens,
@@ -72,7 +73,11 @@ import { registerTurnRoutes } from './server/turns.ts';
 import { registerShareRoutes } from './server/shares.ts';
 import { registerPluginRoutes } from './server/plugins.ts';
 import { registerDoctorRoutes } from './server/doctor.ts';
+import { registerRoutingRoutes } from './server/routing.ts';
 import { registerServerShutdown } from './server/shutdown.ts';
+import { RoutingService } from './routing/service.ts';
+import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
+import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 export interface ServerDependencies {
@@ -485,7 +490,8 @@ export type SessionContext = ServerRuntime & ReturnType<typeof createSessionStat
 export type AccessContext = SessionContext & ReturnType<typeof createAccessPolicy>;
 export type StreamContext = AccessContext & ReturnType<typeof createPluginStreams>;
 export type HookContext = StreamContext & ReturnType<typeof createSessionHooks>;
-export type HostContext = HookContext & ReturnType<typeof createPluginHost>;
+export type RoutingContext = HookContext & { routingService: RoutingService };
+export type HostContext = RoutingContext & ReturnType<typeof createPluginHost>;
 export type ServerContext = HostContext & ReturnType<typeof createPluginBindings>;
 
 export function buildServer(dependencies: ServerDependencies) {
@@ -494,13 +500,45 @@ export function buildServer(dependencies: ServerDependencies) {
   const access = { ...state, ...createAccessPolicy(state) };
   const streams = { ...access, ...createPluginStreams(access) };
   const hooks = { ...streams, ...createSessionHooks(streams) };
-  const host = { ...hooks, ...createPluginHost(hooks) };
+  const pgDb = hooks.storage?.pluginDatabase;
+  const pgPrefStore = pgDb ? new PostgresRoutingPreferenceStore(pgDb) : undefined;
+  const preferenceStore = pgPrefStore ?? new SqliteRoutingPreferenceStore(hooks.journal.directory);
+  const routingService = new RoutingService({
+    stateDir: hooks.journal.directory,
+    localDeviceId: hooks.localDeviceId,
+    service: hooks.service,
+    providerStore: hooks.providerStore,
+    quota: hooks.quota,
+    preferenceStore,
+    ...(pgPrefStore && { initStore: () => pgPrefStore.init() }),
+    quotaOverviewProviders: hooks.quotaOverviewProviders,
+    scopeAuthorizers: hooks.routingScopeAuthorizers,
+    getPrincipal: (request) =>
+      request && typeof request === 'object' ? hooks.principals.get(request) : undefined,
+    resolveSessionOwner: async (sessionId) => {
+      const remoteOwner = (await resolveSessionOwner(hooks.hub, sessionId)).ownerId;
+      if (remoteOwner) return remoteOwner;
+      return (await hooks.journal.sessionIsolation(sessionId))?.delegatedOwnerId;
+    },
+    isRemoteDevice: hooks.isRemoteDevice,
+    assertDeviceOwner: (request, deviceId) =>
+      hooks.assertDeviceOwner(request as import('fastify').FastifyRequest, deviceId),
+    requireAdmin: (request) => hooks.requireAdmin(request as object),
+  });
+  const routingCtx: RoutingContext = { ...hooks, routingService };
+  const host = { ...routingCtx, ...createPluginHost(routingCtx) };
   const context = { ...host, ...createPluginBindings(host) };
   registerPublicRoutes(context);
   registerResponseCompression(context.app);
 
   const { webRoot, app, onPluginsReady } = context;
-  app.addHook('onReady', onPluginsReady);
+  app.addHook('onReady', async () => {
+    await routingService.ensureReady();
+    await onPluginsReady();
+  });
+  app.addHook('onClose', async () => {
+    await routingService.close();
+  });
   app.register(
     async (api) => {
       registerAuthentication(api, context);
@@ -519,6 +557,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerTurnRoutes(api, context);
       registerShareRoutes(api, context);
       registerDoctorRoutes(api, context);
+      registerRoutingRoutes(api, context);
       await registerPluginRoutes(api, context);
     },
     { prefix: '/api' },

@@ -73,7 +73,26 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
 
       const context = createMatterRouteContext(host, store, engine);
-      const { matterGrants, assertMatterAccess, pendingClaimSeqBeforeSend } = context;
+      const { matterGrants, assertMatterAccess, canAccessMatter, pendingClaimSeqBeforeSend } =
+        context;
+
+      // Generic, read-only routing scope authorizer: validates caller access to
+      // shared matter-scoped routing preferences and projects nearest-first ancestors.
+      host.registerRoutingScopeAuthorizer?.(async (req, scope, scopeId, action) => {
+        if (scope !== 'matter') return undefined;
+        const matter = await store.getMatter(scopeId);
+        if (!matter) return { allowed: false };
+        const allowed = await canAccessMatter(req, action, matter);
+        if (!allowed) return { allowed: false };
+        const ancestors = await store.ancestorChain(matter.id);
+        const visibleAncestors: string[] = [];
+        for (const ancestor of [...ancestors].reverse()) {
+          if (await canAccessMatter(req, 'read', ancestor)) {
+            visibleAncestors.push(ancestor.id);
+          }
+        }
+        return { allowed: true, ancestorScopeIds: visibleAncestors };
+      });
 
       // Generic, read-only permission contribution: the target matter's own
       // policy wins, then the nearest ancestor up to the root. The daemon maps

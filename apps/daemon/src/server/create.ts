@@ -39,6 +39,7 @@ export function registerCreateRoutes(
     extensionHost,
     permissionDefaultResolvers,
     workspacePermissionSettings,
+    routingService,
     app,
   }: ServerContext,
 ) {
@@ -215,6 +216,13 @@ export function registerCreateRoutes(
               }),
             }
           : undefined;
+      await routingService.assertDispatchRouteAllowed(req, {
+        agent: rest.agent,
+        cwd: rest.cwd,
+        provider: effectiveSettings?.provider,
+        model: effectiveSettings?.model,
+        effort: effectiveSettings?.effort,
+      });
       const receipt = await createNativeSession(
         service,
         journal,

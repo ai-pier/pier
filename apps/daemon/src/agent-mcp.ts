@@ -13,6 +13,7 @@ import { z } from 'zod';
 import { PierError, replyImageLimits, type PierMcpAccess, type ReplyImage } from '@ai-pier/core';
 import { PierClientError, PierClient } from '@ai-pier/sdk';
 import { agentToolInputs, readTools } from './agent-tools.ts';
+import { registerRoutingMcpTools } from './routing/agent-tools.ts';
 import { imagesSchema } from './device-wire.ts';
 import { rasterType } from './raster.ts';
 
@@ -512,6 +513,17 @@ export async function serveAgentMcp(
       annotations: readOnly,
     },
     (args) => invoke(() => client.callAgentTool('operation_get', args), args.requestId),
+  );
+
+  registerRoutingMcpTools(
+    (name, config, handler) =>
+      registerTool(
+        name,
+        config as Parameters<typeof registerTool>[1],
+        handler as Parameters<typeof registerTool>[2],
+      ),
+    (fn) => invoke(fn as () => Promise<object>),
+    (tool, args) => client.callAgentTool(tool, args),
   );
 
   for (const { access: required, ...descriptor } of await callWithRestartBackoff(() =>
