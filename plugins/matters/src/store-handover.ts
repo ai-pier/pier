@@ -3,86 +3,23 @@ import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { callback } from './callback-state.ts';
-import type { MatterContextMode, MatterDelegation } from './model.ts';
-import { cleanRequired, mapDelegation, mapMatter } from './store-logic.ts';
+import type { MatterDelegation } from './model.ts';
+import { mapDelegation, mapMatter } from './store-logic.ts';
 import type { BindingRow, DelegationRow, MatterRow } from './store-types.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type { PostgresMattersTables } from './store-postgres-schema.ts';
-
-const SELF_LOOP_CLOSURE_SUMMARY = '该会话已接任事项主控，原下级托管单自动收口。';
-
-function encodePreservingChildOnly(d: MatterDelegation): string | null {
-  const child = callback(d).child;
-  return child ? JSON.stringify({ child }) : null;
-}
-
-function blockingSupervisorOf(d: MatterDelegation): string | undefined {
-  const phase = callback(d).delivery?.phase;
-  return phase === 'sending' || phase === 'unconfirmed' ? d.supervisorSessionId : undefined;
-}
-
-function assertNoHandoverCycles(
-  toSessionId: string,
-  transferRows: readonly MatterDelegation[],
-  allOpenDelegations: readonly MatterDelegation[],
-): void {
-  if (transferRows.length === 0) return;
-  const transferIds = new Set(transferRows.map((d) => d.id));
-  const childrenBySupervisor = new Map<string, string[]>();
-  for (const d of allOpenDelegations) {
-    if (d.childSessionId === toSessionId && transferIds.has(d.id)) continue;
-    const supervisor = transferIds.has(d.id) ? toSessionId : d.supervisorSessionId;
-    const list = childrenBySupervisor.get(supervisor) ?? [];
-    list.push(d.childSessionId);
-    childrenBySupervisor.set(supervisor, list);
-  }
-  const visited = new Set<string>();
-  const queue = transferRows.map((d) => d.childSessionId);
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (current === toSessionId) {
-      throw new PierError(
-        'delegation_cycle',
-        '交接后将形成循环托管关系（目标主控位于待接管托管链的下级）。',
-        409,
-      );
-    }
-    if (visited.has(current)) continue;
-    visited.add(current);
-    const next = childrenBySupervisor.get(current);
-    if (next) queue.push(...next);
-  }
-}
-
-function nextPendingCallbackOnTransfer(d: MatterDelegation, autoWakeSupervisors: boolean): boolean {
-  if (d.status === 'reviewing') {
-    return autoWakeSupervisors ? true : d.pendingCallback;
-  }
-  if (d.status === 'waiting-approval') {
-    return d.pendingCallback;
-  }
-  return false;
-}
-
-function validateHandoverInputs(input: StoreHandoverCoordinatorInput): {
-  toSessionId: string;
-  fromSessionId?: string;
-  targetContextMode: MatterContextMode;
-} {
-  const toSessionId = cleanRequired(input.toSessionId, '目标主控会话 ID', 200);
-  const fromSessionId =
-    input.fromSessionId !== undefined
-      ? cleanRequired(input.fromSessionId, '原主控会话 ID', 200)
-      : undefined;
-  if (fromSessionId && fromSessionId === toSessionId) {
-    throw new PierError('invalid_request', '目标主控会话不能与原主控会话相同。', 400);
-  }
-  const targetContextMode: MatterContextMode = input.contextMode ?? 'collaborate';
-  return { toSessionId, fromSessionId, targetContextMode };
-}
+import {
+  assertNoHandoverCycles,
+  blockingSupervisorOf,
+  encodePreservingChildOnly,
+  isSameHandoverAlreadyApplied,
+  nextPendingCallbackOnTransfer,
+  SELF_LOOP_CLOSURE_SUMMARY,
+  validateHandoverInputs,
+} from './store-handover-helpers.ts';
 
 export function handoverCoordinatorSqlite(
   db: DatabaseSync,
@@ -124,6 +61,36 @@ export function handoverCoordinatorSqlite(
     if (fromSessionId) {
       const fromRow = existingCoords.find((row) => row.session_id === fromSessionId);
       if (!fromRow) {
+        const currentFrom = db
+          .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
+          .get(fromSessionId) as unknown as BindingRow | undefined;
+        const remainingFrom = db
+          .prepare(
+            `SELECT 1 FROM matter_delegations
+             WHERE matter_id = ? AND supervisor_session_id = ? AND status NOT IN ('completed', 'cancelled')
+             LIMIT 1`,
+          )
+          .get(matterId, fromSessionId);
+        if (
+          isSameHandoverAlreadyApplied({
+            fromRow: currentFrom,
+            toRow,
+            matterId,
+            toSessionId,
+            targetContextMode,
+            hasRemainingFromDelegations: Boolean(remainingFrom),
+          })
+        ) {
+          db.exec('COMMIT');
+          return {
+            matterId,
+            toSessionId,
+            demotedCoordinatorIds: [],
+            transferredDelegations: [],
+            alreadySoleCoordinator: true,
+            releasedSupervisors: [],
+          };
+        }
         throw new PierError(
           'invalid_from_coordinator',
           '指定的原主控会话当前不是该事项的主控会话。',
@@ -378,6 +345,39 @@ export async function handoverCoordinatorPostgres(
     if (fromSessionId) {
       const fromRow = existingCoords.find((row) => row.session_id === fromSessionId);
       if (!fromRow) {
+        const currentFrom = (
+          await tx.query<BindingRow>(
+            `SELECT * FROM ${tables.sessions} WHERE session_id = $1 FOR UPDATE`,
+            [fromSessionId],
+          )
+        ).rows[0];
+        const remainingFrom = (
+          await tx.query<{ id: string }>(
+            `SELECT id FROM ${tables.delegations}
+             WHERE matter_id = $1 AND supervisor_session_id = $2 AND status NOT IN ('completed', 'cancelled')
+             LIMIT 1`,
+            [matterId, fromSessionId],
+          )
+        ).rows[0];
+        if (
+          isSameHandoverAlreadyApplied({
+            fromRow: currentFrom,
+            toRow,
+            matterId,
+            toSessionId,
+            targetContextMode,
+            hasRemainingFromDelegations: Boolean(remainingFrom),
+          })
+        ) {
+          return {
+            matterId,
+            toSessionId,
+            demotedCoordinatorIds: [],
+            transferredDelegations: [],
+            alreadySoleCoordinator: true,
+            releasedSupervisors: [],
+          };
+        }
         throw new PierError(
           'invalid_from_coordinator',
           '指定的原主控会话当前不是该事项的主控会话。',

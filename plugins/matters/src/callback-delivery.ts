@@ -169,6 +169,8 @@ export class CallbackDelivery {
         finalReply: reports.get(d.id)?.finalReply,
         digest: reports.get(d.id)?.digest ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
         receipt: d.receipt,
+        lastChildActivity: d.lastChildActivity,
+        lastFailure: reports.get(d.id)?.lastFailure,
         escalationReason: d.escalation?.reason,
         escalationOptions: d.escalation?.options,
       })),

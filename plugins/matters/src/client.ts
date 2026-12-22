@@ -237,10 +237,28 @@ export class MattersClient {
       { signal: options.signal, method: 'DELETE' },
     );
   }
-  sessionMatterContext(sessionId: string, options: { signal?: AbortSignal } = {}) {
+  sessionMatterContext(
+    sessionId: string,
+    options: MatterContextFilter & { signal?: AbortSignal } = {},
+  ) {
+    const params = new URLSearchParams();
+    if (options.query) params.set('query', options.query);
+    if (options.onlyActive) params.set('onlyActive', '1');
+    if (options.includeDescendants) params.set('includeDescendants', '1');
     return this.api.requestJson<
       ({ bound: true } & MatterContextSnapshot) | { bound: false; sessionId: string }
-    >('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/context', options);
+    >(
+      '/api/matters/sessions/' +
+        encodeURIComponent(sessionId) +
+        '/context' +
+        (params.size ? '?' + params : ''),
+      { signal: options.signal },
+    );
+  }
+  sessionMatterRole(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<
+      { role: 'standalone' } | { role: 'member' | 'coordinator'; delegated?: true }
+    >('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/role', options);
   }
   assignSessionMatter(
     matterId: string,

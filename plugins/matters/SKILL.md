@@ -77,33 +77,40 @@ pier matter start "Project X" --prompt "Plan and split tracks" --cwd "$PWD" --me
 pier matter list                                      # { enabled, revision, matters, bindings, delegations, memoryCounts }
 pier matter list --parent root                        # Root-level matters only
 
-# 2. Create root or nested sub-Matters (arbitrary depth, cycle-guarded)
+# 2. Create, update or delete root/nested sub-Matters (arbitrary depth, cycle-guarded)
 pier matter create "Project X" --summary "Scope and goals"
 pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask]
 pier matter update "$ROOT_MATTER_ID" --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask]
+pier matter delete "$MATTER_ID" --yes [--json]        # Irreversible; requires explicit --yes confirmation
 
-# 3. Inspect a Matter, manage dispatch context packs, dispatch with routing/refs, and record structured delivery receipts
+# 3. Inspect a Matter or session context, manage dispatch context packs, dispatch with routing/refs, and record structured delivery receipts
 pier matter show "$MATTER_ID" --only-active --query layout --descendants
+pier matter session-context "$SESSION_ID" [--role-only] [--json]
 pier matter context-pack "$MATTER_ID" --set work --content "Use strict types and run serial tests."
 pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --route-role review --risk medium --ref-memory architecture --ref-session "$PREV_CHILD_ID" --goal "Review layout" --acceptance "Check narrow screens"
 pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done --outcome ready --commit abc1234 --test-status passed --findings p0=0,p1=0,p2=1 --next-action "Ready to merge"
 pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 
-# 4. Assign or unassign sessions
+# 4. Assign, unassign sessions & manage scoped MatterGrants
 pier matter assign "$MATTER_ID" "$SESSION_ID" --role member --mode organize
 pier matter assign "$MATTER_ID" "$LEAD_ID" --role coordinator --mode collaborate
 pier matter unassign "$SESSION_ID"                    # Returns session to standalone & cancels its open delegations in that matter (pass --keep-delegations to preserve)
+pier matter grant list "$MATTER_ID" [--json]
+pier matter grant add "$MATTER_ID" --mode read-only --ttl 3600 --subject "ci-bot" [--json]
+pier matter grant revoke "$MATTER_ID" "$GRANT_ID" [--json]
 
 # 5. Read / upsert / delete shared memory (lowercase slug keys: ^[a-z0-9][a-z0-9._-]{0,63}$)
 pier matter memory "$MATTER_ID"
 pier matter memory "$MATTER_ID" --set architecture --title "Architecture" --content "Key invariants..."
-pier matter memory "$MATTER_ID" --delete architecture
+pier matter memory delete "$MATTER_ID" architecture [--json]
 
-# 6. Recursive delegation, inspection, lifecycle closure, handover & human escalation
+# 6. Recursive delegation, inspection, lifecycle closure, server-side resolve, handover & human escalation
 pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "Ship feature" --acceptance "Tests green"
 pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect delegations (omit matterId for all, or add --open)
 pier matter delegation "$DELEGATION_ID" --status completed --summary "Verified and accepted"
 pier matter delegation "$DELEGATION_ID" --status cancelled
+pier matter delegation resolve "$DELEGATION_ID" --option 0 [--target child|supervisor] [--json]
+pier matter delegation resolve "$DELEGATION_ID" --note "Proceed with Option B" --target supervisor [--json]
 pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
 pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" [--from "$OLD_LEAD_ID"] [--note "Quota switched"] [--decision "Pick cache TTL"] [--worktree "/repo/wt-a"] [--artifact "src/cache.ts"] [--max-card-chars 4800] [--ask-brief] [--no-notify]
 ```
@@ -132,7 +139,7 @@ When a session is forked (`pier fork <session>`) or switched to another runtime 
 - Source is a `member`/child: the successor joins the same Matter as `member`.
 - All **open** delegations are rebound: rows where the source was supervisor move to the successor as `supervisorSessionId`; rows where it was the child move as `childSessionId`. Completed/cancelled rows keep provenance. Open callback chains are flushed against the successor.
 
-Coordinators recovering a quota-exhausted child should fork it with the target runtime and let this inheritance rebind the child-side delegation; do not recreate the delegation manually.
+Coordinators recovering a quota-exhausted child must never blindly retry against the exhausted channel: when a `<pier-matter-events>` callback reports `failureKind=quota_exhausted` (with `resetsAt` and sanitized `detail`), dispatch directly to another healthy runtime/channel (referencing the failed child session via `--mention` if partial progress should be handed off), or fork it onto a healthy target runtime so lineage inheritance rebinds the child-side delegation automatically.
 
 ### Standard Playbook: Organize & Summarize Existing Sessions into a Matter
 

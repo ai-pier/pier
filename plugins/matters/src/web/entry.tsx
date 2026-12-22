@@ -29,6 +29,7 @@ import { createSessionActions } from './session-actions.ts';
 import { SidebarTree } from './SidebarTree.tsx';
 import { Header } from './SessionFields.tsx';
 import { ThreadTopEscalations } from './ThreadTopEscalations.tsx';
+import { CoordinatorHandoverEscape } from './CoordinatorHandoverEscape.tsx';
 import { MatterOverlayHost } from './MatterOverlayHost.tsx';
 import { registerMentionRanker } from './mentions.ts';
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
@@ -424,6 +425,18 @@ export function register(host: PierWebPluginHost) {
     return workspace ? (
       <ThreadTopEscalations {...ctx} {...{ workspace, host, client, open, refreshWorkspaceNow }} />
     ) : null;
+  });
+  mount('session-escape-actions', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return (
+      <CoordinatorHandoverEscape
+        workspace={workspace}
+        host={host}
+        client={client}
+        context={ctx}
+        refreshWorkspaceNow={refreshWorkspaceNow}
+      />
+    );
   });
   mount('overlay', () => (
     <MatterOverlayHost

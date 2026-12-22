@@ -1,6 +1,13 @@
 import { z } from 'zod';
 import { PierError, resolveInheritedPermissionMode } from '@ai-pier/core';
-import type { Activity, Agent, PierMcpAccess, Receipt, ReplySettings } from '@ai-pier/core';
+import type {
+  Activity,
+  Agent,
+  PierMcpAccess,
+  Receipt,
+  ReplySettings,
+  SessionTurnFailure,
+} from '@ai-pier/core';
 import type { ColdStartLocale } from './cold-start.ts';
 import type { RoutingBudget, RoutingNeed, RoutingRiskLevel } from '@ai-pier/core/routing';
 import type {
@@ -13,6 +20,12 @@ import {
   receiptNeedsDeepRead,
   type DeliveryReceipt,
 } from './delivery-receipt.ts';
+import {
+  formatCallbackFailureAlerts,
+  formatCallbackFailureFields,
+  formatDelegationFailureSummary,
+  isGenericFailureDigest,
+} from './failure-format.ts';
 
 export { resolveInheritedPermissionMode };
 
@@ -719,6 +732,8 @@ export interface MatterCallbackEventItem {
   finalReply?: string;
   digest: string;
   receipt?: DeliveryReceipt;
+  lastChildActivity?: Activity['state'];
+  lastFailure?: SessionTurnFailure;
   escalationReason?: string;
   escalationOptions?: readonly string[];
 }
@@ -874,13 +889,20 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
       `rounds=${item.autoRounds}/${item.maxAutoRounds}`,
       `goal=${JSON.stringify(cleanInline(item.goal, 180))}`,
     ];
+    const effectiveDigest =
+      item.lastFailure && isGenericFailureDigest(item.digest)
+        ? formatDelegationFailureSummary(item.lastFailure)
+        : item.digest;
     if (item.receipt) {
       parts.push(...formatCompactReceiptFields(item.receipt));
-      if (item.digest?.trim()) {
-        parts.push(`digest=${JSON.stringify(cleanInline(item.digest, 160))}`);
+      if (effectiveDigest?.trim()) {
+        parts.push(`digest=${JSON.stringify(cleanInline(effectiveDigest, 160))}`);
       }
     } else {
-      parts.push(`digest=${JSON.stringify(cleanInline(item.digest, 260))}`);
+      parts.push(`digest=${JSON.stringify(cleanInline(effectiveDigest, 260))}`);
+    }
+    if (item.lastFailure) {
+      parts.push(...formatCallbackFailureFields(item.lastFailure));
     }
     if (item.escalationReason) {
       parts.push(`escalation=${JSON.stringify(cleanInline(item.escalationReason, 200))}`);
@@ -894,9 +916,13 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
   const hasEscalation = items.some(
     (item) => item.status === 'needs-human' || Boolean(item.escalationReason),
   );
+  const hasFailure = items.some(
+    (item) => Boolean(item.lastFailure) || item.lastChildActivity === 'failed',
+  );
   const allCleanReceipts =
     !hasWaitingApproval &&
     !hasEscalation &&
+    !hasFailure &&
     items.length > 0 &&
     items.every((item) => Boolean(item.receipt) && !receiptNeedsDeepRead(item.receipt));
 
@@ -907,6 +933,7 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
   if (hasEscalation) {
     alerts.push('escalation / needs-human 请优先评估卡点，决定继续推进或升级人工拍板。');
   }
+  alerts.push(...formatCallbackFailureAlerts(items));
   const actionLine = allCleanReceipts
     ? '验收：回执齐全可直接决策（仅异常或 P0/P1 时按需 session_read）；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。'
     : '验收：缺回执或有异常/P0-P1 项请按需 session_read 并用 matter_session_note 更新；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。';
@@ -916,10 +943,16 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     CALLBACK_OPEN,
     ...(metadata.length < 56_000
       ? lines
-      : items.map(
-          (item) =>
-            `- sessionId=${item.childSessionId} | delegationId=${item.delegationId} | status=${item.status} | digest=${JSON.stringify(cleanInline(item.digest, 100))}`,
-        )),
+      : items.map((item) => {
+          const compactFailure = item.lastFailure
+            ? ' | ' + formatCallbackFailureFields(item.lastFailure).slice(0, 3).join(' | ')
+            : '';
+          const compactDigest =
+            item.lastFailure && isGenericFailureDigest(item.digest)
+              ? formatDelegationFailureSummary(item.lastFailure)
+              : item.digest;
+          return `- sessionId=${item.childSessionId} | delegationId=${item.delegationId} | status=${item.status}${compactFailure} | digest=${JSON.stringify(cleanInline(compactDigest, 100))}`;
+        })),
     CALLBACK_CLOSE,
     '',
   ].join('\n');

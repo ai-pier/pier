@@ -29,6 +29,8 @@ import {
   type DeliveryReceiptTestStatus,
 } from './delivery-receipt.ts';
 import { registerHandoverCli } from './cli-handover.ts';
+import { registerGrantCli } from './cli-grants.ts';
+import { registerMatterOpsCli } from './cli-ops.ts';
 import { registerNativeGroupsCli } from './cli-native-groups.ts';
 import { registerStarterTemplatesCli } from './cli-templates.ts';
 import {
@@ -509,18 +511,23 @@ export function registerCli(ctx: PierPluginCliContext) {
         }),
       ),
     );
-  matterCommand
-    .command('memory <matterId>')
-    .description('查看或写入事项共享记忆（自动展示父级继承记忆）')
+  const memoryCommand = matterCommand
+    .command('memory [matterId]')
+    .description('查看、写入或删除事项共享记忆（自动展示父级继承记忆）')
     .option('--set <key>', '写入或更新指定 key 的记忆')
     .option('--title <title>', '记忆标题（配合 --set）')
     .option('--content <text>', '记忆正文（配合 --set）')
     .option('--delete <key>', '删除指定 key 的记忆')
     .action(
       async (
-        matterId: string,
+        matterId: string | undefined,
         opts: { set?: string; title?: string; content?: string; delete?: string },
       ) => {
+        if (!matterId) {
+          throw new InvalidArgumentError(
+            '请指定事项 ID（例如 `pier matter memory <matterId>` 或 `pier matter memory delete <matterId> <key>`）。',
+          );
+        }
         if (opts.delete) return output(await client().deleteMatterMemory(matterId, opts.delete));
         if (opts.set) {
           if (!opts.title || !opts.content) {
@@ -538,6 +545,15 @@ export function registerCli(ctx: PierPluginCliContext) {
         return output(await client().getMatterMemory(matterId));
       },
     );
+  memoryCommand
+    .command('delete <matterId> <key>')
+    .description('删除事项指定 key 的共享记忆')
+    .option('--json', '输出结构化 JSON', false)
+    .action(async (matterId: string, key: string) =>
+      output(await client().deleteMatterMemory(matterId, key)),
+    );
+  registerMatterOpsCli(matterCommand, client, output);
+  registerGrantCli(matterCommand, client, output);
   registerDelegationCli(matterCommand, client, output);
   registerHandoverCli(matterCommand, client, output);
   registerContextPackCli(matterCommand, client, output);
