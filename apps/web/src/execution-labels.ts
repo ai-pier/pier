@@ -1,4 +1,11 @@
-import type { ReplyModel, ReplyModels, ReplySettings } from '@ai-pier/core';
+import {
+  findReplyModel,
+  nativeProviderId,
+  type ProviderProfile,
+  type ReplyModel,
+  type ReplyModels,
+  type ReplySettings,
+} from '@ai-pier/core';
 
 export const effortNamesEn: Record<string, string> = {
   none: 'None',
@@ -99,4 +106,38 @@ export function sanitizeModelSettingsForCatalog(input: {
   if (valid) return value;
   const { effort: _dropped, ...rest } = value;
   return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
+/**
+ * Validate a preset or staged Fork effort against the target provider's catalog,
+ * loading it on demand when cold so stale efforts cannot slip through before the picker opens.
+ */
+export async function resolveValidatedForkEffort(input: {
+  effort: string | undefined;
+  model: string | undefined;
+  provider: Pick<ProviderProfile, 'id' | 'defaultModel'>;
+  loadCatalog: () => Promise<Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined>;
+}): Promise<string | undefined> {
+  const { effort, model, provider, loadCatalog } = input;
+  if (!effort) return undefined;
+  const isProxy = provider.id !== nativeProviderId;
+  let catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
+  try {
+    catalog = await loadCatalog();
+  } catch {
+    return isProxy ? undefined : effort;
+  }
+  if (!catalog) return isProxy ? undefined : effort;
+  const effectiveModelId =
+    model?.trim() ||
+    provider.defaultModel ||
+    catalog.current?.model ||
+    catalog.models.find((m) => m.isDefault)?.id;
+  const selectedModel = findReplyModel(catalog.models, effectiveModelId);
+  return sanitizeModelSettingsForCatalog({
+    catalog,
+    isProxy,
+    selectedModel,
+    value: { ...(model?.trim() && { model: model.trim() }), effort },
+  })?.effort;
 }

@@ -25,6 +25,7 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   resolveCatalogEffortState,
   resolveEffortForModelChange,
+  resolveValidatedForkEffort,
   sanitizeModelSettingsForCatalog,
 } from '../apps/web/src/execution-labels.ts';
 import { resolveCreationExecutionOptions } from '../apps/web/src/new-session-draft.ts';
@@ -466,6 +467,75 @@ test('P2-2: FencedProviderModelCache and ProviderStore fence slow earlier fetche
   assert.equal(cachedAfter.models[0].defaultEffort, 'high');
 });
 
+test('P2-2: concurrent probe() on an extension with listModels must not advance catalog generation and block refresh commit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-provider-probe-fence-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let listCall = 0;
+  let releaseRefresh!: () => void;
+  const refreshEntered = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  let finishRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => {
+    finishRefresh = resolve;
+  });
+
+  const providers = new ProviderStore(join(dir, 'state'), {});
+  providers.registerExtension('probe-fence-ext', {
+    providers: [
+      {
+        id: 'dual-gw',
+        label: 'Dual GW',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:19999/v1',
+        defaultModel: 'm1',
+        listModels: async () => {
+          listCall += 1;
+          if (listCall === 1) {
+            return [{ id: 'm1', name: 'M1 Old' }];
+          }
+          releaseRefresh();
+          await refreshGate;
+          return [
+            {
+              id: 'm1',
+              name: 'M1 New',
+              efforts: [{ id: 'high', description: '' }],
+              defaultEffort: 'high',
+            },
+          ];
+        },
+        probe: async () => ({
+          ok: true,
+          latencyMs: 3,
+          models: ['m1'],
+        }),
+      },
+    ],
+  });
+
+  // 1. Seed initial cached catalog (no efforts)
+  const initial = await providers.replyModels('dual-gw', { refresh: false });
+  assert.equal(initial.controls?.effort, false);
+
+  // 2. Start refresh: true, wait until it is in flight, then run independent probe()
+  const refreshPromise = providers.replyModels('dual-gw', { refresh: true });
+  await refreshEntered;
+  const probeRes = await providers.probe('dual-gw');
+  assert.equal(probeRes.ok, true);
+
+  // 3. Complete refresh -> must commit to cache rather than being fenced out by probe()
+  finishRefresh();
+  const refreshed = await refreshPromise;
+  assert.equal(refreshed.controls?.effort, true);
+
+  const cachedAfter = await providers.replyModels('dual-gw', { refresh: false });
+  assert.equal(cachedAfter.controls?.effort, true);
+  assert.equal(cachedAfter.models[0].defaultEffort, 'high');
+  assert.equal(listCall, 2, 'subsequent read should hit the newly committed cache');
+});
+
 test('P2-4: catalogDigest reflects changes to defaultEffort and effortKinds', () => {
   const baseChannel = {
     deviceId: 'local',
@@ -607,4 +677,76 @@ test('Web effort helpers handle proxy model switching, fallback to defaultEffort
     effectivePierMcp: false,
   });
   assert.deepEqual(createdOpts.effectiveSettings, { provider: 'gw', model: 'm-plain' });
+});
+
+test('P2-1: resolveValidatedForkEffort loads cold target catalog and strips stale preset effort before Fork submit', async () => {
+  const coldCatalog = {
+    controls: { model: true, effort: true },
+    current: { model: 'm-limited' },
+    models: [
+      {
+        id: 'm-limited',
+        name: 'Limited',
+        isDefault: true,
+        defaultEffort: 'medium',
+        efforts: [
+          { id: 'low', description: '' },
+          { id: 'medium', description: '' },
+          { id: 'high', description: '' },
+        ],
+      },
+      { id: 'm-plain', name: 'Plain', efforts: [] },
+    ],
+  };
+
+  let loadCount = 0;
+  const loadCatalog = async () => {
+    loadCount += 1;
+    return coldCatalog;
+  };
+
+  // Stale effort on non-reasoning model is stripped on cold catalog load
+  assert.equal(
+    await resolveValidatedForkEffort({
+      effort: 'xhigh',
+      model: 'm-plain',
+      provider: { id: 'proxy-smart', defaultModel: 'm-limited' },
+      loadCatalog,
+    }),
+    undefined,
+  );
+  // Stale out-of-range effort ('xhigh') on limited reasoning model is stripped
+  assert.equal(
+    await resolveValidatedForkEffort({
+      effort: 'xhigh',
+      model: 'm-limited',
+      provider: { id: 'proxy-smart', defaultModel: 'm-limited' },
+      loadCatalog,
+    }),
+    undefined,
+  );
+  // Valid effort on default model (model omitted) is preserved
+  assert.equal(
+    await resolveValidatedForkEffort({
+      effort: 'high',
+      model: undefined,
+      provider: { id: 'proxy-smart', defaultModel: 'm-limited' },
+      loadCatalog,
+    }),
+    'high',
+  );
+  assert.equal(loadCount, 3);
+
+  // Proxy catalog fetch failure fails closed and clears effort
+  assert.equal(
+    await resolveValidatedForkEffort({
+      effort: 'high',
+      model: 'm-limited',
+      provider: { id: 'proxy-smart', defaultModel: 'm-limited' },
+      loadCatalog: async () => {
+        throw new Error('upstream unreachable');
+      },
+    }),
+    undefined,
+  );
 });

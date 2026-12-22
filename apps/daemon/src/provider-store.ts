@@ -776,9 +776,12 @@ export class ProviderStore {
     if (id === nativeProviderId) return { ok: true, latencyMs: 0, models: [] };
     const { entry: found, apiKey, extension } = await this.resolveStoredOrExtension(id);
     if (extension?.definition.probe) {
+      if (extension.definition.listModels) {
+        return extension.definition.probe();
+      }
       const generation = this.modelCache.begin(id);
       const result = await extension.definition.probe();
-      if (result.ok && !extension.definition.listModels) {
+      if (result.ok) {
         this.modelCache.commit(
           id,
           generation,
