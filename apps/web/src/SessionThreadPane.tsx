@@ -1,27 +1,21 @@
 import { PluginSlot, usePlugins } from './plugin-host.ts';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PierClient } from '@ai-pier/sdk';
-import { SubmissionPreview, type FileLinkRef, type PierToolBodyLoader } from '@ai-pier/react';
+import { SubmissionPreview } from '@ai-pier/react';
 import {
   historyLimits,
   maintenanceLabel,
-  type Agent,
-  type Detail,
   type ParsedSessionMention,
   type Session,
-  type SessionList,
-  type TurnDelivery,
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
-import { type createPierLifecycle, isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
+import { isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
 import { SubmissionHandoff } from './SubmissionHandoff.tsx';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
 import { Composer } from './Composer.tsx';
 import { preloadMarkdownEditor } from './MarkdownEditor.tsx';
-import type { CreatedSessionHandoff } from './NewSession.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
@@ -30,16 +24,15 @@ import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
-import type { SidePaneEntry } from './SidePaneHost.tsx';
-import {
-  isAttentionSession,
-  isSessionAttentionDismissed,
-  type ThemeMode,
-} from './orchestration.ts';
+import { isAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
+import type {
+  DemoSource,
+  SessionThreadPaneProps,
+  WorkspaceLifecycle,
+} from './session-thread-pane-types.ts';
 
-export type DemoSource = ReturnType<typeof import('./examples-source.ts').createExampleSource>;
-export type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, SessionList>>;
+export type { DemoSource, SessionThreadPaneProps, WorkspaceLifecycle };
 
 export function SessionThreadPane({
   api,
@@ -74,51 +67,7 @@ export function SessionThreadPane({
   initialHandoff,
   onClearHandoff,
   onOpenSidebar,
-}: {
-  api: PierClient;
-  sendMode: TurnDelivery['mode'];
-  editorMarkdown: boolean;
-  deferRichEditor?: boolean;
-  theme: ThemeMode;
-  lifecycle: WorkspaceLifecycle;
-  toolBodyLoader: PierToolBodyLoader;
-  selected: string;
-  catalogSessions: readonly Session[];
-  catalogData?: SessionList;
-  providerLabels?: ReadonlyMap<string, string>;
-  dismissals?: Readonly<Record<string, string>>;
-  onDismissAttention?(sessions: readonly Session[]): void;
-  disconnected: boolean;
-  onRefresh(): void;
-  demo?: DemoSource;
-  onShare?(session: Session): void;
-  onCommands?(): void;
-  onNewChat?(): void;
-  onManageProviders?(): void;
-  onSwitchRuntime?(seed: {
-    sourceSessionId?: string;
-    deviceId?: string;
-    agent: Agent;
-    cwd?: string;
-    text?: string;
-    permissionMode?: string;
-  }): void;
-  onPreviewSession?(sessionId: string): void;
-  onOpenFile?(sessionId: string, ref: FileLinkRef): void;
-  sidePaneTriggers?: ReactNode;
-  sidePanePluginMenu?: {
-    openEntries?: readonly SidePaneEntry[];
-    activeTabId?: string;
-    onOpenPluginTab(tabKey: string): void;
-  };
-  paneActive?: boolean;
-  shortcutsActive?: boolean;
-  onActivatePane?(): void;
-  ariaLabel?: string;
-  initialHandoff?: CreatedSessionHandoff;
-  onClearHandoff?(): void;
-  onOpenSidebar?(): void;
-}) {
+}: SessionThreadPaneProps) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
@@ -296,16 +245,14 @@ export function SessionThreadPane({
         onNewChat={onNewChat}
         sidePaneTriggers={
           sidePaneTriggers ??
-          (sidePanePluginMenu ? (
+          (sidePanePluginMenu && (
             <PluginSidePaneTriggers
               session={session}
               locale={locale}
               theme={theme}
-              openEntries={sidePanePluginMenu.openEntries}
-              activeTabId={sidePanePluginMenu.activeTabId}
-              onOpenPluginTab={sidePanePluginMenu.onOpenPluginTab}
+              {...sidePanePluginMenu}
             />
-          ) : undefined)
+          ))
         }
         onOpenSidebar={onOpenSidebar}
         connectionDegraded={disconnected}
@@ -406,15 +353,12 @@ export function SessionThreadPane({
                 at={activeHandoff.at}
                 accepted
                 mentions={activeHandoff.mentions?.map((m) => ({
-                  sessionId: m.sessionId,
+                  ...m,
                   title: m.title || m.sessionId,
-                  agent: m.agent,
-                  deviceName: m.deviceName,
-                  cwd: m.cwd,
                 }))}
                 onOpenMention={
                   onPreviewSession
-                    ? (mention: ParsedSessionMention) => onPreviewSession(mention.sessionId)
+                    ? (m: ParsedSessionMention) => onPreviewSession(m.sessionId)
                     : undefined
                 }
               />

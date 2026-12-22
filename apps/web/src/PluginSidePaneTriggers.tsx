@@ -3,6 +3,12 @@ import { PierToolsMenu } from '@ai-pier/react';
 import type { UiLocale } from './i18n.tsx';
 import type { SidePaneEntry } from './SidePaneHost.tsx';
 
+export interface SidePanePluginMenuProps {
+  openEntries?: readonly SidePaneEntry[];
+  activeTabId?: string;
+  onOpenPluginTab(tabKey: string): void;
+}
+
 export function PluginSidePaneTriggers({
   session,
   locale,
@@ -10,13 +16,10 @@ export function PluginSidePaneTriggers({
   openEntries,
   activeTabId,
   onOpenPluginTab,
-}: {
+}: SidePanePluginMenuProps & {
   session?: Session;
   locale: UiLocale;
   theme: 'light' | 'dark';
-  openEntries?: readonly SidePaneEntry[];
-  activeTabId?: string;
-  onOpenPluginTab(tabKey: string): void;
 }) {
   return (
     <PierToolsMenu

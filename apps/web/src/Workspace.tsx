@@ -153,6 +153,13 @@ export function Workspace({
     onSessionCreated,
   } = useWorkspaceNavigation({ demo, sessions, lifecycle, closeSidePane, closeSideTab });
   const newChat = () => openNewSessionHome(sessionCreationContext());
+  const [composeMounted, setComposeMounted] = useState(
+    () => !isMobileViewport || mobileLayer === 'compose',
+  );
+  const showCompose = composeMounted || !isMobileViewport || mobileLayer === 'compose';
+  useEffect(() => {
+    if (showCompose && !composeMounted) setComposeMounted(true);
+  }, [showCompose, composeMounted]);
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
@@ -504,7 +511,7 @@ export function Workspace({
                         onSwitchRuntime={openSwitchRuntimeSeed}
                       />
                     </Suspense>
-                  ) : !isMobileViewport || mobileLayer === 'compose' ? (
+                  ) : showCompose ? (
                     <Suspense fallback={<ThreadSkeleton variant="compose" />}>
                       <NewSession
                         key={homeResetKey}

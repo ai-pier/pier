@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
-import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
   matterLimits,
@@ -92,13 +92,16 @@ export class PostgresMattersStore
     return res.rows.map(mapMatter);
   }
 
+  private async getMatterWith(exec: PluginSqlExecutor, id: string): Promise<Matter | undefined> {
+    const res = await exec.query<MatterRow>(`SELECT * FROM ${this.tables.matters} WHERE id = $1`, [
+      id,
+    ]);
+    return res.rows[0] ? mapMatter(res.rows[0]) : undefined;
+  }
+
   async getMatter(id: string): Promise<Matter | undefined> {
     this.ensureOpen();
-    const res = await this.db.query<MatterRow>(
-      `SELECT * FROM ${this.tables.matters} WHERE id = $1`,
-      [id],
-    );
-    return res.rows[0] ? mapMatter(res.rows[0]) : undefined;
+    return this.getMatterWith(this.db, id);
   }
 
   async requireMatter(id: string): Promise<Matter> {
@@ -107,20 +110,24 @@ export class PostgresMattersStore
     return matter;
   }
 
-  async ancestorChain(matterId: string): Promise<Matter[]> {
-    this.ensureOpen();
+  private async ancestorChainWith(exec: PluginSqlExecutor, matterId: string): Promise<Matter[]> {
     const chain: Matter[] = [];
     const seen = new Set<string>([matterId]);
-    let current = await this.getMatter(matterId);
+    let current = await this.getMatterWith(exec, matterId);
     while (current?.parentId) {
       if (seen.has(current.parentId)) break;
       seen.add(current.parentId);
-      const parent = await this.getMatter(current.parentId);
+      const parent = await this.getMatterWith(exec, current.parentId);
       if (!parent) break;
       chain.unshift(parent);
       current = parent;
     }
     return chain;
+  }
+
+  async ancestorChain(matterId: string): Promise<Matter[]> {
+    this.ensureOpen();
+    return this.ancestorChainWith(this.db, matterId);
   }
 
   async subtreeIds(matterId: string): Promise<Set<string>> {
@@ -143,13 +150,18 @@ export class PostgresMattersStore
     return result;
   }
 
-  private async assertValidParent(matterId: string | undefined, parentId: string | null) {
+  private async assertValidParent(
+    matterId: string | undefined,
+    parentId: string | null,
+    exec: PluginSqlExecutor = this.db,
+  ) {
     if (parentId === null) return;
     if (matterId && parentId === matterId) {
       throw new PierError('matter_cycle', '事项不能把自己设为上级事项。', 409);
     }
-    const parent = await this.requireMatter(parentId);
-    const ancestors = await this.ancestorChain(parent.id);
+    const parent = await this.getMatterWith(exec, parentId);
+    if (!parent) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+    const ancestors = await this.ancestorChainWith(exec, parent.id);
     if (matterId && ancestors.some((a) => a.id === matterId)) {
       throw new PierError('matter_cycle', '不能将事项移动到自身的子事项下。', 409);
     }
@@ -206,7 +218,7 @@ export class PostgresMattersStore
       const current = mapMatter(curRes.rows[0]);
       const v = prepareUpdateMatterValues(current, input);
       if (v.parentId !== current.parentId) {
-        await this.assertValidParent(id, v.parentId);
+        await this.assertValidParent(id, v.parentId, tx);
       }
       const now = new Date().toISOString();
       const res = await tx.query<MatterRow>(
