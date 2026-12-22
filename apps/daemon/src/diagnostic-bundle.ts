@@ -11,8 +11,12 @@ import {
   redactDiagnosticText,
   redactLogLine,
   type DiagnosticLogEntry,
+  type DiagnosticLogFileStatus,
   type DiagnosticLogMatch,
   type DiagnosticLogSource,
+  type DiagnosticLogSourceStatus,
+  type FocusedLogSliceResult,
+  type TailReadResult,
 } from './diagnostic-redaction.ts';
 import type { UpgradeState } from './upgrade-state.ts';
 
@@ -26,8 +30,12 @@ export {
   redactDiagnosticText,
   redactLogLine,
   type DiagnosticLogEntry,
+  type DiagnosticLogFileStatus,
   type DiagnosticLogMatch,
   type DiagnosticLogSource,
+  type DiagnosticLogSourceStatus,
+  type FocusedLogSliceResult,
+  type TailReadResult,
 };
 
 export interface DiagnosticPluginInfo {
@@ -95,6 +103,7 @@ export interface DiagnosticDaemonInfo {
   connection?: string;
   daemonReachable?: boolean;
   daemonError?: string;
+  daemonHttpError?: string;
   deviceCount?: number;
   onlineDeviceCount?: number;
   platform?: string;
@@ -122,6 +131,7 @@ export interface DiagnosticBundle {
     connection?: string;
     daemonReachable?: boolean;
     daemonError?: string;
+    daemonHttpError?: string;
     deviceCount?: number;
     onlineDeviceCount?: number;
   };
@@ -130,6 +140,7 @@ export interface DiagnosticBundle {
   upgradeState?: DiagnosticUpgradeInfo;
   session?: DiagnosticSessionFocus;
   logs: DiagnosticLogEntry[];
+  logSources?: DiagnosticLogSourceStatus[];
   logsOmittedReason?: 'non-admin' | 'unavailable';
 }
 
@@ -295,7 +306,7 @@ export async function buildDiagnosticBundle(
 
   const isAdmin = scope === 'admin';
   const shouldReadLogs = isAdmin && input.includeLogs !== false && Boolean(input.stateDir);
-  const logs = shouldReadLogs
+  const logResult = shouldReadLogs
     ? await collectFocusedLogSlices({
         stateDir: input.stateDir!,
         sessionId,
@@ -304,7 +315,9 @@ export async function buildDiagnosticBundle(
         maxStatusLogLines: input.maxStatusLogLines,
         maxTotalLogLines: input.maxTotalLogLines,
       })
-    : [];
+    : undefined;
+  const logs = logResult?.entries ?? [];
+  const logSources = logResult?.sources;
 
   const environment: DiagnosticBundle['environment'] = {
     version: input.daemonInfo.version,
@@ -319,6 +332,9 @@ export async function buildDiagnosticBundle(
     }),
     ...(input.daemonInfo.daemonError && {
       daemonError: clampSingleLine(redactDiagnosticText(input.daemonInfo.daemonError), 240),
+    }),
+    ...(input.daemonInfo.daemonHttpError && {
+      daemonHttpError: clampSingleLine(redactDiagnosticText(input.daemonInfo.daemonHttpError), 240),
     }),
     ...(isAdmin &&
       input.daemonInfo.deviceCount !== undefined && { deviceCount: input.daemonInfo.deviceCount }),
@@ -353,6 +369,7 @@ export async function buildDiagnosticBundle(
     ...(isAdmin && input.upgradeState && { upgradeState: sanitizeUpgrade(input.upgradeState) }),
     ...(session && { session }),
     logs,
+    ...(logSources && { logSources }),
     ...(!isAdmin
       ? { logsOmittedReason: 'non-admin' as const }
       : !input.stateDir
@@ -371,11 +388,13 @@ export function formatDiagnosticMarkdown(bundle: DiagnosticBundle): string {
   const roleParts = [`角色=${env.role}`, `在线=${env.online ? 'yes' : 'no'}`];
   if (env.connection) roleParts.push(`连接=${env.connection}`);
   if (env.daemonReachable === false) roleParts.push('Daemon=offline');
+  else if (env.daemonHttpError) roleParts.push('Daemon=reachable (HTTP error)');
   if (env.deviceCount !== undefined) {
     roleParts.push(`设备=${env.onlineDeviceCount ?? 0}/${env.deviceCount} 在线`);
   }
   lines.push(`- **运行态**: ${roleParts.join(' · ')}`);
   if (env.daemonError) lines.push(`- **Daemon 状态异常**: \`${env.daemonError}\``);
+  if (env.daemonHttpError) lines.push(`- **Daemon 接口异常**: \`${env.daemonHttpError}\``);
 
   if (bundle.context?.requestId || bundle.context?.errorMessage) {
     const parts: string[] = [];
@@ -455,6 +474,15 @@ export function formatDiagnosticMarkdown(bundle: DiagnosticBundle): string {
     );
   }
 
+  const readErrors = (bundle.logSources ?? []).filter((item) => item.status === 'read_error');
+  if (readErrors.length > 0) {
+    const summary = readErrors
+      .map((item) => `${item.source} (${item.errorCode ?? 'READ_ERROR'})`)
+      .join(', ');
+    lines.push('');
+    lines.push(`- **日志读取异常**: \`${summary}\``);
+  }
+
   if (bundle.logs.length > 0) {
     lines.push('');
     lines.push(`#### 聚焦日志切片（共 ${bundle.logs.length} 行，已脱敏）`);
@@ -466,6 +494,16 @@ export function formatDiagnosticMarkdown(bundle: DiagnosticBundle): string {
   } else if (bundle.logsOmittedReason === 'non-admin') {
     lines.push('');
     lines.push('_注：当前为非管理员会话视图，已按多租户边界省略全局 Daemon/Broker 日志。_');
+  } else if (bundle.logSources?.length) {
+    const summary = bundle.logSources
+      .map((item) =>
+        item.status === 'read_error'
+          ? `${item.source}=read_error(${item.errorCode ?? 'READ_ERROR'})`
+          : `${item.source}=${item.status}`,
+      )
+      .join(', ');
+    lines.push('');
+    lines.push(`_日志采集状态：${summary}（无匹配或告警日志行）。_`);
   }
 
   return lines.join('\n');

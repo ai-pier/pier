@@ -1,6 +1,92 @@
 import { parsePromptEnvelopes, type Detail } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { Icon } from './Icon.tsx';
 import type { ComposerForkPlan } from './useComposerFork.ts';
+
+export function ComposerRecoveryAlert({
+  client,
+  sessionId,
+  agent,
+  requestId,
+  message,
+  recoveryHardError,
+  canConfirmUndelivered,
+  errorCode,
+  awaitingReceipt,
+  onRetryRecovery,
+  onClearRequest,
+  onUnlockRecovery,
+}: {
+  client: PierClient;
+  sessionId: string;
+  agent: string;
+  requestId?: string;
+  message: string;
+  recoveryHardError: boolean;
+  canConfirmUndelivered: boolean;
+  errorCode?: string;
+  awaitingReceipt: boolean;
+  onRetryRecovery(): void;
+  onClearRequest(): void;
+  onUnlockRecovery(): void;
+}) {
+  return (
+    <div role="alert" className="problem" data-testid="recovery-alert">
+      <div className="problem-with-diagnostic">
+        <span>{message}</span>
+        <DiagnosticCopyButton
+          client={client}
+          sessionId={sessionId}
+          requestId={requestId}
+          errorMessage={message}
+          variant="inline"
+          showDownload
+          testId="recovery-diagnostic-copy"
+        />
+      </div>
+      {recoveryHardError && (
+        <div data-testid="recovery-hard-error-actions">
+          <button
+            type="button"
+            className="text-button"
+            data-testid="recovery-retry-query"
+            onClick={onRetryRecovery}
+          >
+            重试查询
+          </button>
+        </div>
+      )}
+      {canConfirmUndelivered && (
+        <div>
+          <span>请先核对原会话，确认没有收到消息后再重新发送。</span>{' '}
+          <button type="button" className="text-button" onClick={onClearRequest}>
+            已核对未送达，重新编辑
+          </button>
+        </div>
+      )}
+      {errorCode === `${agent}_auth_required` && (
+        <div>
+          <button type="button" className="text-button" onClick={onClearRequest}>
+            认证已恢复，重新编辑
+          </button>
+        </div>
+      )}
+      {awaitingReceipt && requestId && (
+        <div>
+          <button
+            type="button"
+            className="text-button"
+            data-testid="recovery-unlock-edit"
+            onClick={onUnlockRecovery}
+          >
+            取消核对，重新编辑
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function QueuedMessagesSummary({ messages }: { messages?: Detail['queuedMessages'] }) {
   if (!messages?.length) return null;

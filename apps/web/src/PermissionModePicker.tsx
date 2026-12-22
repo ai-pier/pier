@@ -280,7 +280,7 @@ export function LivePermissionModeBar({
           sessionId={sessionId}
           errorMessage={loadError}
           variant="inline"
-          showDownload={false}
+          showDownload
           testId="permission-diagnostic-copy"
         />
       </div>
@@ -360,7 +360,7 @@ export function LivePermissionModeBar({
             sessionId={sessionId}
             errorMessage={error}
             variant="inline"
-            showDownload={false}
+            showDownload
             testId="permission-switch-diagnostic-copy"
           />
         </div>

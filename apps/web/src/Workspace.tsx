@@ -431,14 +431,9 @@ export function Workspace({
                 />
               </Suspense>
             )}
-
             <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
               <div
-                className={
-                  'shell' +
-                  (selected ? ' has-selection' : '') +
-                  (sidePaneOpen ? ' has-side-pane' : '')
-                }
+                className={`shell${selected ? ' has-selection' : ''}${sidePaneOpen ? ' has-side-pane' : ''}`}
               >
                 <Sidebar
                   client={api}

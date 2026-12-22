@@ -80,14 +80,23 @@ export function DiagnosticCopyButton({
   const [feedback, setFeedback] = useState<FeedbackState>({ kind: 'idle' });
   const timerRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
+  const cacheKey = `${sessionId ?? ''}\u0000${requestId ?? ''}\u0000${errorMessage ?? ''}`;
+  const cachedRef = useRef<{ key: string; payload: DiagnosticBundlePayload } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cachedRef.current = null;
       if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (cachedRef.current && cachedRef.current.key !== cacheKey) {
+      cachedRef.current = null;
+    }
+  }, [cacheKey]);
 
   function scheduleClear() {
     if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
@@ -100,15 +109,20 @@ export function DiagnosticCopyButton({
     const resolvedSessionId = sessionId?.trim() || undefined;
     const resolvedRequestId = requestId?.trim() || extractRequestIdFromError(errorMessage);
     const resolvedError = errorMessage?.trim() ? errorMessage.trim().slice(0, 1000) : undefined;
-    return client.requestJson<DiagnosticBundlePayload>('/api/system/diagnostics/bundle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...(resolvedSessionId && { sessionId: resolvedSessionId }),
-        ...(resolvedRequestId && { requestId: resolvedRequestId }),
-        ...(resolvedError && { errorMessage: resolvedError }),
-      }),
-    });
+    const payload = await client.requestJson<DiagnosticBundlePayload>(
+      '/api/system/diagnostics/bundle',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(resolvedSessionId && { sessionId: resolvedSessionId }),
+          ...(resolvedRequestId && { requestId: resolvedRequestId }),
+          ...(resolvedError && { errorMessage: resolvedError }),
+        }),
+      },
+    );
+    cachedRef.current = { key: cacheKey, payload };
+    return payload;
   }
 
   async function handleCopy() {
@@ -138,7 +152,8 @@ export function DiagnosticCopyButton({
     setBusyAction('download');
     setFeedback({ kind: 'idle' });
     try {
-      const payload = await fetchBundle();
+      const cached = cachedRef.current?.key === cacheKey ? cachedRef.current.payload : undefined;
+      const payload = cached ?? (await fetchBundle());
       if (!mountedRef.current) return;
       triggerJsonDownload(payload);
       setFeedback({ kind: 'downloaded' });
@@ -252,7 +267,7 @@ export function ProblemDiagnosticAlert({
         requestId={requestId}
         errorMessage={message}
         variant="inline"
-        showDownload={false}
+        showDownload
         testId={buttonTestId}
       />
     </div>

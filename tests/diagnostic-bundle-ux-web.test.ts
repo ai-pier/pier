@@ -232,7 +232,14 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
   assert.ok(!copiedText.includes('CONFIDENTIAL_WEB_TITLE'));
   assert.ok(!copiedText.includes('secret-web-token-9999'));
 
-  // 2. Error banner auto-extracts requestId (from Approvals inspect failure)
+  // 1b. Approvals bar exposes Fork escape + copy + download .json even BEFORE any failure
+  await page.locator('[data-testid="approvals-bar-fork-escape"]').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="approvals-bar-diagnostic-copy"]').waitFor({ state: 'visible' });
+  await page
+    .locator('[data-testid="approvals-bar-diagnostic-download"]')
+    .waitFor({ state: 'visible' });
+
+  // 2. Error banner auto-extracts requestId AND always provides Download .json (P1-03)
   await page.locator('[data-testid="inspect-approvals"]').click();
   const approvalsError = page.locator('[data-testid="approvals-error"]');
   await approvalsError.waitFor({ state: 'visible' });
@@ -241,6 +248,7 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
 
   const approvalsDiagBtn = page.locator('[data-testid="approvals-diagnostic-copy"]');
   await approvalsDiagBtn.waitFor({ state: 'visible' });
+  await page.locator('[data-testid="approvals-diagnostic-download"]').waitFor({ state: 'visible' });
   const errBundleReqPromise = page.waitForRequest(
     (req) => req.method() === 'POST' && req.url().includes('/api/system/diagnostics/bundle'),
   );
@@ -253,12 +261,27 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
     `expected auto-extracted requestId, got: ${JSON.stringify(errBody)}`,
   );
 
-  // 3. Clipboard failure handled gracefully without unhandled rejection
+  // 3. Clipboard failure handled gracefully AND immediate Download reuses cached report without re-fetching (P2-02)
+  let bundlePostCount = 0;
+  const countListener = (req: import('playwright').Request) => {
+    if (req.method() === 'POST' && req.url().includes('/api/system/diagnostics/bundle')) {
+      bundlePostCount += 1;
+    }
+  };
+  page.on('request', countListener);
   await page.evaluate(() =>
     (window as unknown as { __setClipboardFail(v: boolean): void }).__setClipboardFail(true),
   );
   await diagCopyBtn.click();
   await page.locator('.diagnostic-feedback.is-error').first().waitFor({ state: 'visible' });
+  assert.equal(bundlePostCount, 1);
+
+  const cachedDownloadPromise = page.waitForEvent('download');
+  await diagDownloadBtn.click();
+  const cachedDownload = await cachedDownloadPromise;
+  assert.match(cachedDownload.suggestedFilename(), /^ai-pier-diagnostics-.*\.json$/);
+  assert.equal(bundlePostCount, 1, 'download after failed copy must reuse cached bundle');
+  page.off('request', countListener);
   await page.evaluate(() =>
     (window as unknown as { __setClipboardFail(v: boolean): void }).__setClipboardFail(false),
   );
@@ -318,5 +341,139 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
   );
   assert.ok(desktopOverflow <= 1, `1280px desktop settings overflow: ${desktopOverflow}px`);
 
+  assert.deepEqual(pageErrors, []);
+});
+
+test('occupied + waiting-approval + pendingQuestions expanded state exposes Fork escape and diagnostic actions at 390px Light/Dark', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-diag-occupied-'));
+  const journal = new SendJournal(join(root, 'state'));
+
+  const adapter: Adapter = {
+    agent: 'diag-occ',
+    supportsImageInput: false,
+    supportsPierMcp: false,
+    async list() {
+      return [
+        {
+          nativeId: 'occupied-q-1',
+          title: 'Occupied Question Session',
+          cwd: root,
+          updatedAt: '2026-12-22T07:00:00.000Z',
+          activity: { state: 'waiting-approval' },
+        },
+      ];
+    },
+    async lookup(id) {
+      return {
+        nativeId: id,
+        title: 'Occupied Question Session',
+        cwd: root,
+        updatedAt: '2026-12-22T07:00:00.000Z',
+        activity: { state: 'waiting-approval' },
+      };
+    },
+    async read(id) {
+      return {
+        session: {
+          nativeId: id,
+          title: 'Occupied Question Session',
+          cwd: root,
+          updatedAt: '2026-12-22T07:00:00.000Z',
+          activity: { state: 'waiting-approval' },
+        },
+        access: {
+          mode: 'read-only',
+          reason: 'Session occupied in native client',
+          reasonCode: 'session_in_use',
+        },
+        messages: [{ id: 'm1', role: 'user', text: 'Working...' }],
+        canFork: true,
+        pendingQuestions: [
+          {
+            key: 'pq-1',
+            turnId: 'turn-1',
+            blocking: true,
+            skip: 'local',
+            questions: [
+              {
+                id: 'q-1',
+                title: '请选择继续方式',
+                allowCustom: false,
+                options: [{ value: 'opt-1', label: '继续执行' }],
+              },
+            ],
+          },
+        ],
+      };
+    },
+    async fork() {
+      return { nativeId: 'forked-from-occupied' };
+    },
+    async send() {
+      return { nativeId: randomUUID() };
+    },
+  };
+
+  const service = new PierService(
+    [{ adapter, source: 'diag-occ-src', identityNamespace: 'diag-occ' }],
+    ({ cwd }) => cwd === root,
+  );
+  const listed = await service.list();
+  const sessionId = listed.sessions[0]!.id;
+
+  const app = buildServer({ service, journal, webRoot: webDistDir, version: '0.1.0-occ' });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    args: ['--no-sandbox'],
+  });
+  t.after(async () => {
+    await browser.close();
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const context = await browser.newContext({
+    locale: 'zh-CN',
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  await context.addInitScript(
+    ({ token }) => {
+      sessionStorage.setItem('ai-pier.token', token);
+      localStorage.setItem('ai-pier.locale', 'zh');
+      localStorage.setItem('ai-pier.theme', 'light');
+    },
+    { token: journal.token },
+  );
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+
+  await page.goto(`${baseUrl}/#session=${encodeURIComponent(sessionId)}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await page.waitForSelector('[data-testid="composer-escape-strip"]', { timeout: 15_000 });
+  const escapeForkBtn = page.locator('[data-testid="composer-escape-fork-escape"]');
+  await escapeForkBtn.waitFor({ state: 'visible' });
+  await page
+    .locator('[data-testid="composer-escape-diagnostic-copy"]')
+    .waitFor({ state: 'visible' });
+  await page
+    .locator('[data-testid="composer-escape-diagnostic-download"]')
+    .waitFor({ state: 'visible' });
+
+  for (const theme of ['light', 'dark'] as const) {
+    await page.evaluate((mode) => document.documentElement.setAttribute('data-theme', mode), theme);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    assert.ok(overflow <= 1, `390px ${theme} occupied+question overflow: ${overflow}px`);
+  }
+
+  await escapeForkBtn.click();
+  await page.locator('[data-testid="fork-provider-dialog"]').waitFor({ state: 'visible' });
   assert.deepEqual(pageErrors, []);
 });

@@ -1,7 +1,16 @@
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { Command } from 'commander';
 import { PierClientError } from '@ai-pier/sdk';
+import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-control.ts';
 import { buildDiagnosticBundle, formatDiagnosticMarkdown } from './diagnostic-bundle.ts';
 import type { DiagnosticBundleResponse } from './server/diagnostic-bundle-routes.ts';
 import { readUpgrade } from './upgrade-state.ts';
@@ -14,11 +23,49 @@ export interface DoctorReportOptions {
   json?: boolean;
 }
 
+const UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOENT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ECONNRESET',
+  'ETIMEDOUT',
+]);
+
 function safeReadUpgrade(stateDir: string) {
   try {
     return readUpgrade(stateDir);
   } catch {
     return undefined;
+  }
+}
+
+function errorCodeChain(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const record = current as { code?: unknown; cause?: unknown };
+    if (typeof record.code === 'string' && record.code) return record.code;
+    current = record.cause;
+  }
+  return undefined;
+}
+
+function isConnectionUnreachableError(error: unknown): boolean {
+  if (error instanceof PierClientError) return false;
+  if (error instanceof SyntaxError) return false;
+  const code = errorCodeChain(error);
+  if (code && UNREACHABLE_CODES.has(code)) return true;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /\b(?:ECONNREFUSED|ENOTFOUND|fetch failed|failed to fetch|unable to connect)\b/i.test(
+    message,
+  );
+}
+
+function hasLiveLocalDaemon(stateDir: string): boolean {
+  try {
+    return readLiveDaemonPid(stateDir) !== undefined;
+  } catch {
+    return false;
   }
 }
 
@@ -44,7 +91,35 @@ export async function collectDoctorReport(
     if (error instanceof PierClientError && error.status >= 400 && error.status < 500) {
       throw error;
     }
-    const reason = error instanceof Error ? error.message : String(error);
+
+    const isHttpFailure = error instanceof PierClientError;
+    const isParseFailure = error instanceof SyntaxError;
+    let daemonReachable: boolean;
+    let daemonError: string | undefined;
+    let daemonHttpError: string | undefined;
+
+    if (isHttpFailure) {
+      daemonReachable = true;
+      daemonHttpError = `HTTP ${error.status} (${error.code})${error.requestId ? ` [requestId=${error.requestId}]` : ''}: ${error.message}`;
+    } else if (isParseFailure) {
+      daemonReachable = true;
+      daemonHttpError = `Response parse error: ${error.message}`;
+    } else if (isConnectionUnreachableError(error) || !hasLiveLocalDaemon(cli.config.state)) {
+      const probeReachable = await isLocalDaemonReachable(cli.config.port).catch(() => false);
+      if (probeReachable) {
+        daemonReachable = true;
+        daemonHttpError = error instanceof Error ? error.message : String(error);
+      } else {
+        daemonReachable = false;
+        daemonError = error instanceof Error ? error.message : String(error);
+      }
+    } else {
+      daemonReachable = await isLocalDaemonReachable(cli.config.port).catch(() => false);
+      const reason = error instanceof Error ? error.message : String(error);
+      if (daemonReachable) daemonHttpError = reason;
+      else daemonError = reason;
+    }
+
     const bundle = await buildDiagnosticBundle({
       stateDir: cli.config.state,
       sessionId,
@@ -54,9 +129,10 @@ export async function collectDoctorReport(
       daemonInfo: {
         version: cli.cliVersion,
         role: 'hub',
-        online: false,
-        daemonReachable: false,
-        daemonError: reason,
+        online: daemonReachable,
+        daemonReachable,
+        ...(daemonError && { daemonError }),
+        ...(daemonHttpError && { daemonHttpError }),
       },
       upgradeState: safeReadUpgrade(cli.config.state),
     });
@@ -74,9 +150,23 @@ export function writeDiagnosticBundleFile(
   report: DiagnosticBundleResponse,
 ): string {
   const target = resolve(outPath);
+  try {
+    if (lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink path: ${target}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
-  chmodSync(target, 0o600);
+  const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow;
+  const fd = openSync(target, flags, 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(report, null, 2) + '\n', 'utf8');
+    fchmodSync(fd, 0o600);
+  } finally {
+    closeSync(fd);
+  }
   return target;
 }
 

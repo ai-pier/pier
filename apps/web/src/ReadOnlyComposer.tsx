@@ -1,7 +1,6 @@
 import { ReadOnlyLastModelChip, ReadOnlyRecoveryActions } from '@ai-pier/react';
-import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
-import { Icon } from './Icon.tsx';
 import { LivePermissionModeBar } from './PermissionModePicker.tsx';
+import { SessionEscapeActions } from './SessionEscapeStrip.tsx';
 import { readOnlyReason } from './composer-access.ts';
 import type { ComposerProps, useReplyComposer } from './useReplyComposer.ts';
 
@@ -70,25 +69,15 @@ export function ReadOnlyComposer({
           {reasonText && <span>{reasonText}</span>}
         </>
       )}
-      {canEscapeFork && (
-        <button
-          type="button"
-          className="readonly-fork-escape"
-          data-testid="readonly-fork-escape"
-          disabled={connectionDisconnected || stale}
-          onClick={() => setForkTarget(currentProvider)}
-        >
-          <Icon name="gitBranch" size={13} />
-          <span>{isEn ? 'Fork new session (keep context)' : 'Fork 新会话继续（继承上下文）'}</span>
-        </button>
-      )}
-      <DiagnosticCopyButton
+      <SessionEscapeActions
         client={client}
         sessionId={id}
-        errorMessage={reasonText}
-        variant="inline"
-        showDownload
-        testId="readonly-diagnostic-copy"
+        canFork={canEscapeFork}
+        disabled={connectionDisconnected || stale}
+        isEn={isEn}
+        reasonText={reasonText}
+        onFork={() => setForkTarget(currentProvider)}
+        testIdPrefix="readonly"
       />
       {detail.lastReplyModel && (
         <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={isEn ? 'en' : 'zh'} />

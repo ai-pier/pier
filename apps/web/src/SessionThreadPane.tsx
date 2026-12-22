@@ -144,6 +144,7 @@ export function SessionThreadPane({
   );
   const plugins = usePlugins();
   const pane = useRef<HTMLElement>(null);
+  const [forkRequestSeq, setForkRequestSeq] = useState(0);
   const mobile = useMobileViewport();
   const attentionCount = useMemo(() => {
     if (!mobile || !onOpenSidebar) return 0;
@@ -271,7 +272,7 @@ export function SessionThreadPane({
             sessionId={selected || undefined}
             errorMessage={problem(transportError, isEn ? 'en' : 'zh')}
             variant="inline"
-            showDownload={false}
+            showDownload
             testId="thread-error-diagnostic-copy"
           />
         </div>
@@ -324,6 +325,8 @@ export function SessionThreadPane({
                   client={api}
                   disabled={disconnected}
                   cards={current.approvals}
+                  canFork={current.canFork === true && !(current.session.device && offline)}
+                  onFork={() => setForkRequestSeq((seq) => seq + 1)}
                 />
               )}
               <Composer
@@ -338,6 +341,7 @@ export function SessionThreadPane({
                 stale={stale}
                 offline={offline}
                 connectionDisconnected={disconnected}
+                externalForkRequestSeq={forkRequestSeq}
                 operationOptions={lifecycle.operationOptions}
                 client={api}
                 shortcutsActive={shortcutsActive}

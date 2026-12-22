@@ -10,11 +10,31 @@ export const DEFAULT_MAX_LOG_LINE_CHARS = 360;
 
 export type DiagnosticLogSource = 'daemon.log' | 'runtime-broker.log';
 export type DiagnosticLogMatch = 'request' | 'session' | 'status';
+export type DiagnosticLogFileStatus = 'ok' | 'missing' | 'empty' | 'read_error';
 
 export interface DiagnosticLogEntry {
   source: DiagnosticLogSource;
   match: DiagnosticLogMatch;
   line: string;
+}
+
+export interface DiagnosticLogSourceStatus {
+  source: DiagnosticLogSource;
+  status: DiagnosticLogFileStatus;
+  errorCode?: string;
+  matchedLines: number;
+  statusLines: number;
+}
+
+export interface TailReadResult {
+  lines: string[];
+  status: DiagnosticLogFileStatus;
+  errorCode?: string;
+}
+
+export interface FocusedLogSliceResult {
+  entries: DiagnosticLogEntry[];
+  sources: DiagnosticLogSourceStatus[];
 }
 
 const SECRET_FIELD_KEYS = new Set([
@@ -190,12 +210,17 @@ function isStatusLogLine(rawLine: string): boolean {
 export async function readTailLines(
   filePath: string,
   maxBytes = DEFAULT_LOG_TAIL_BYTES,
-): Promise<string[]> {
+): Promise<TailReadResult> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, 'r');
     const info = await handle.stat();
-    if (!info.isFile() || info.size <= 0) return [];
+    if (!info.isFile()) {
+      return { lines: [], status: 'read_error', errorCode: 'NOT_A_FILE' };
+    }
+    if (info.size <= 0) {
+      return { lines: [], status: 'empty' };
+    }
     const bytesToRead = Math.min(info.size, Math.max(1024, maxBytes));
     const startOffset = info.size - bytesToRead;
     const buffer = Buffer.allocUnsafe(bytesToRead);
@@ -213,11 +238,16 @@ export async function readTailLines(
     const text = buffer.subarray(0, offset).toString('utf8');
     const lines = text.split(/\r?\n/);
     if (startOffset > 0 && lines.length > 0) lines.shift();
-    return lines.filter((line) => line.trim().length > 0);
+    const nonEmpty = lines.filter((line) => line.trim().length > 0);
+    return { lines: nonEmpty, status: nonEmpty.length > 0 ? 'ok' : 'empty' };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'EACCES' || code === 'EISDIR') return [];
-    return [];
+    if (code === 'ENOENT') return { lines: [], status: 'missing' };
+    return {
+      lines: [],
+      status: 'read_error',
+      errorCode: typeof code === 'string' && code ? code : 'READ_ERROR',
+    };
   } finally {
     await handle?.close().catch(() => {});
   }
@@ -230,7 +260,7 @@ export async function collectFocusedLogSlices(options: {
   maxLogTailBytes?: number;
   maxStatusLogLines?: number;
   maxTotalLogLines?: number;
-}): Promise<DiagnosticLogEntry[]> {
+}): Promise<FocusedLogSliceResult> {
   const maxBytes = options.maxLogTailBytes ?? DEFAULT_LOG_TAIL_BYTES;
   const maxStatus = options.maxStatusLogLines ?? DEFAULT_MAX_STATUS_LOG_LINES;
   const maxTotal = options.maxTotalLogLines ?? DEFAULT_MAX_TOTAL_LOG_LINES;
@@ -238,33 +268,52 @@ export async function collectFocusedLogSlices(options: {
   const sessionNeedle = options.sessionId?.trim();
 
   const sources: readonly DiagnosticLogSource[] = ['daemon.log', 'runtime-broker.log'];
-  const fileLines = await Promise.all(
+  const fileReads = await Promise.all(
     sources.map(async (source) => ({
       source,
-      lines: await readTailLines(join(options.stateDir, source), maxBytes),
+      result: await readTailLines(join(options.stateDir, source), maxBytes),
     })),
   );
 
   const matched: Array<{ key: string; entry: DiagnosticLogEntry }> = [];
   const status: Array<{ key: string; entry: DiagnosticLogEntry }> = [];
+  const sourceStatuses: DiagnosticLogSourceStatus[] = [];
 
-  for (const { source, lines } of fileLines) {
-    lines.forEach((rawLine, index) => {
+  for (const { source, result } of fileReads) {
+    let matchedCount = 0;
+    let statusCount = 0;
+    result.lines.forEach((rawLine, index) => {
       const key = `${source}:${index}`;
       if (requestNeedle && requestNeedle.length >= 4 && rawLine.includes(requestNeedle)) {
         const line = redactLogLine(rawLine);
-        if (line) matched.push({ key, entry: { source, match: 'request', line } });
+        if (line) {
+          matched.push({ key, entry: { source, match: 'request', line } });
+          matchedCount += 1;
+        }
         return;
       }
       if (sessionNeedle && sessionNeedle.length >= 4 && rawLine.includes(sessionNeedle)) {
         const line = redactLogLine(rawLine);
-        if (line) matched.push({ key, entry: { source, match: 'session', line } });
+        if (line) {
+          matched.push({ key, entry: { source, match: 'session', line } });
+          matchedCount += 1;
+        }
         return;
       }
       if (isStatusLogLine(rawLine)) {
         const line = redactLogLine(rawLine);
-        if (line) status.push({ key, entry: { source, match: 'status', line } });
+        if (line) {
+          status.push({ key, entry: { source, match: 'status', line } });
+          statusCount += 1;
+        }
       }
+    });
+    sourceStatuses.push({
+      source,
+      status: result.status,
+      ...(result.errorCode && { errorCode: result.errorCode }),
+      matchedLines: matchedCount,
+      statusLines: statusCount,
     });
   }
 
@@ -280,5 +329,5 @@ export async function collectFocusedLogSlices(options: {
     combined.push(item.entry);
     if (combined.length >= maxTotal) break;
   }
-  return combined;
+  return { entries: combined, sources: sourceStatuses };
 }

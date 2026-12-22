@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import type { Adapter, Detail } from '../packages/core/src/index.ts';
+import { PierClientError } from '../packages/sdk/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  collectDoctorReport,
+  writeDiagnosticBundleFile,
+} from '../apps/daemon/src/cli-doctor-report.ts';
 import {
   buildDiagnosticBundle,
   formatDiagnosticMarkdown,
@@ -534,4 +539,96 @@ test('extractRequestIdFromError parses Chinese and English request ID patterns',
   );
   assert.equal(extractRequestIdFromError('requestId=trace-001122'), 'trace-001122');
   assert.equal(extractRequestIdFromError('普通报错无请求号'), undefined);
+});
+
+test('collectDoctorReport preserves HTTP 5xx and parse errors without misreporting Daemon=offline, and rejects symlink --out', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-diag-p101-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const baseCli = {
+    cliVersion: '0.1.0-test',
+    config: { state: dir, port: 1 } as unknown as Parameters<
+      typeof collectDoctorReport
+    >[0]['config'],
+  };
+
+  // HTTP 500 from reachable daemon -> must NOT say Daemon=offline
+  const res500 = await collectDoctorReport(
+    {
+      ...baseCli,
+      client: () =>
+        ({
+          async requestJson() {
+            throw new PierClientError('internal_error', 'Database busy', 500, 'req-500-xyz');
+          },
+        }) as unknown as ReturnType<Parameters<typeof collectDoctorReport>[0]['client']>,
+    },
+    { requestId: 'req-500-xyz' },
+  );
+  assert.equal(res500.bundle.environment.daemonReachable, true);
+  assert.equal(res500.bundle.environment.online, true);
+  assert.ok(res500.bundle.environment.daemonHttpError?.includes('HTTP 500'));
+  assert.ok(!res500.markdown.includes('Daemon=offline'));
+  assert.ok(res500.markdown.includes('Daemon 接口异常'));
+
+  // Malformed JSON response -> must NOT say Daemon=offline
+  const resParse = await collectDoctorReport(
+    {
+      ...baseCli,
+      client: () =>
+        ({
+          async requestJson() {
+            throw new SyntaxError('Unexpected token < in JSON');
+          },
+        }) as unknown as ReturnType<Parameters<typeof collectDoctorReport>[0]['client']>,
+    },
+    {},
+  );
+  assert.equal(resParse.bundle.environment.daemonReachable, true);
+  assert.ok(resParse.bundle.environment.daemonHttpError?.includes('Response parse error'));
+  assert.ok(!resParse.markdown.includes('Daemon=offline'));
+
+  // Symlink protection on writeDiagnosticBundleFile
+  const realTarget = join(dir, 'real.txt');
+  const linkPath = join(dir, 'symlink.json');
+  await writeFile(realTarget, 'DO_NOT_OVERWRITE', 'utf8');
+  await symlink(realTarget, linkPath);
+  assert.throws(() => writeDiagnosticBundleFile(linkPath, res500), /symlink/i);
+  assert.equal(await readFile(realTarget, 'utf8'), 'DO_NOT_OVERWRITE');
+});
+
+test('buildDiagnosticBundle distinguishes missing, empty, and read_error log sources', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-diag-p203-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // daemon.log is empty; runtime-broker.log is a directory (triggers NOT_A_FILE / EISDIR read_error)
+  await writeFile(join(dir, 'daemon.log'), '', 'utf8');
+  await mkdir(join(dir, 'runtime-broker.log'));
+
+  const bundle = await buildDiagnosticBundle({
+    stateDir: dir,
+    daemonInfo: { version: '0.1.0', role: 'hub', online: true },
+  });
+  const daemonSource = bundle.logSources?.find((s) => s.source === 'daemon.log');
+  const brokerSource = bundle.logSources?.find((s) => s.source === 'runtime-broker.log');
+  assert.equal(daemonSource?.status, 'empty');
+  assert.equal(brokerSource?.status, 'read_error');
+  assert.ok(brokerSource?.errorCode);
+
+  const markdown = formatDiagnosticMarkdown(bundle);
+  assert.ok(markdown.includes('日志读取异常'));
+  assert.ok(markdown.includes('runtime-broker.log'));
+
+  // Fresh directory with no logs at all -> missing
+  const emptyDir = await mkdtemp(join(tmpdir(), 'pier-diag-missing-'));
+  t.after(() => rm(emptyDir, { recursive: true, force: true }));
+  const missingBundle = await buildDiagnosticBundle({
+    stateDir: emptyDir,
+    daemonInfo: { version: '0.1.0', role: 'hub', online: true },
+  });
+  assert.equal(
+    missingBundle.logSources?.every((s) => s.status === 'missing'),
+    true,
+  );
+  assert.ok(formatDiagnosticMarkdown(missingBundle).includes('daemon.log=missing'));
 });
