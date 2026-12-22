@@ -530,12 +530,12 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP 工具（14 个）与 HTTP 端点
+### MCP 工具（19 个）与 HTTP 端点
 
-安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 14 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
+安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 19 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
 
-- **只读（`read` / `read-write`）**：`matters_list`、`matter_context`、`matter_intake_candidates`
-- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`、`matter_route`
+- **只读（`read` / `read-write`）**：`matters_list`、`matter_context`、`matter_intake_candidates`、`matter_context_pack_get`、`matter_native_groups_list`
+- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`、`matter_route`、`matter_context_pack_set`、`matter_import_groups`、`matter_learn_habits`
 
 自动归组时用 `matter_intake_candidates` 查询候选，再用 `matter_route` 提交归组决定。遇到 `waiting_user_confirmation` 时，等待用户确认后再派发。新增共享记忆可向 `POST /api/matters/:matterId/memory` 提交标题和内容，由服务端分配唯一键。指定键编辑仍用 `PUT /api/matters/:matterId/memory/:key`。
 

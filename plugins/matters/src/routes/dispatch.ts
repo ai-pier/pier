@@ -21,6 +21,15 @@ import {
   type ReplySettings,
 } from '@ai-pier/core';
 import {
+  mergeRoutedReplySettings,
+  nonInheritableSupervisorEfforts,
+  resolveOrchestratedChildRoute,
+  routingNeeds,
+  routingRiskLevels,
+  routingRolePattern,
+  type RoutingDecision,
+} from '@ai-pier/core/routing';
+import {
   dispatchModes,
   worktreePolicies,
   matterLimits,
@@ -33,48 +42,65 @@ import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
 import { assertNotDemotedCoordinator } from '../handover.ts';
+import { dispatchContextRefsJsonSchema, maxDispatchedPromptChars } from '../context-pack.ts';
+import { applyDispatchContextPreamble } from './dispatch-context.ts';
 
 type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
+
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
 // Permission mode is resolved by the daemon's shared creation chain from the
-// supervisor session and the matter policy resolver; this helper only inherits
-// runtime-independent routing and model settings.
+// supervisor session and the matter policy resolver; this helper only resolves
+// runtime-independent routing and model settings without implicitly inheriting
+// high-cost efforts (such as `xhigh`) from a supervisor session.
 export function dispatchTarget(
   input: { agent?: Agent; cwd?: string; deviceId?: string; settings?: ReplySettings },
   lead?: SupervisorConfiguration,
-  review?: MatterDelegation,
+  routed?: RoutingDecision,
 ) {
-  const agent = input.agent ?? lead?.session.agent;
-  const cwd = input.cwd ?? review?.cwd ?? lead?.session.cwd;
-  const deviceId = input.deviceId ?? (review ? review.deviceId : lead?.session.device?.id);
+  const explicit = input.settings ?? {};
+  const hasRouted = routed?.status === 'recommended' && Boolean(routed.agent);
+  const agent = input.agent ?? (hasRouted ? routed!.agent : undefined) ?? lead?.session.agent;
+  const cwd = input.cwd ?? lead?.session.cwd;
+  // A review of a local checkout stays local even if its supervisor is remote.
+  const deviceId = 'deviceId' in input ? input.deviceId : lead?.session.device?.id;
   if (!agent) throw new PierError('invalid_request', '无法从主控继承运行时，请指定 agent。', 400);
   if (!cwd) throw new PierError('invalid_request', '无法从主控继承目录，请指定 cwd。', 400);
-  const settings: ReplySettings = {};
-  const sameDeviceAndRuntime = Boolean(
-    lead && agent === lead.session.agent && deviceId === lead.session.device?.id,
-  );
-  if (sameDeviceAndRuntime && lead) {
-    const current = lead.replySelection;
-    const provider = lead.provider ?? lead.session.provider ?? current?.provider;
-    if (provider && input.settings?.provider === undefined) settings.provider = provider;
-    if (
-      input.settings?.provider === undefined ||
-      input.settings.provider === (provider ?? 'native')
-    ) {
-      if (current?.model) settings.model = current.model;
-      if (current?.effort && (!input.settings?.model || input.settings.model === current.model))
-        settings.effort = current.effort;
+
+  let settings: ReplySettings = {};
+  if (hasRouted && routed?.settings) {
+    settings = mergeRoutedReplySettings(explicit, routed);
+  } else {
+    const sameDeviceAndRuntime = Boolean(
+      lead && agent === lead.session.agent && deviceId === lead.session.device?.id,
+    );
+    if (sameDeviceAndRuntime && lead) {
+      const current = lead.replySelection;
+      const provider = lead.provider ?? lead.session.provider ?? current?.provider;
+      if (provider) settings.provider = provider;
+      if (!explicit.provider || explicit.provider === (provider ?? 'native')) {
+        if (current?.model) settings.model = current.model;
+        if (
+          current?.effort &&
+          !explicit.model &&
+          !nonInheritableSupervisorEfforts.has(current.effort)
+        ) {
+          settings.effort = current.effort;
+        }
+      }
     }
+    Object.assign(settings, explicit);
   }
-  Object.assign(settings, input.settings);
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
 }
 
 export function registerDispatchRoute(
   api: FastifyInstance,
-  {
+  ctx: MatterRouteContext,
+  worktreeBase?: string,
+) {
+  const {
     host,
     store,
     assertMatterAccess,
@@ -83,9 +109,7 @@ export function registerDispatchRoute(
     permissionModesForInheritance,
     matterPermissionMode,
     dispatchPrompts,
-  }: MatterRouteContext,
-  worktreeBase?: string,
-) {
+  } = ctx;
   api.post<{ Body: DispatchMatterInput }>(
     '/matters/dispatch',
     {
@@ -112,6 +136,24 @@ export function registerDispatchRoute(
               maxLength: matterLimits.acceptanceChars,
             },
             childRole: { type: 'string', enum: [...matterSessionRoles] },
+            role: { type: 'string', pattern: routingRolePattern.source },
+            risk: { type: 'string', enum: [...routingRiskLevels] },
+            needs: {
+              type: 'array',
+              maxItems: 8,
+              items: { type: 'string', enum: [...routingNeeds] },
+            },
+            budget: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                allowLongRun: { type: 'boolean' },
+                weeklyReservePercent: { type: 'number', minimum: 0, maximum: 100 },
+                requireFreshQuota: { type: 'boolean' },
+              },
+            },
+            useContextPack: { type: 'boolean' },
+            contextRefs: dispatchContextRefsJsonSchema,
             deviceId: { type: 'string', minLength: 1, maxLength: 128 },
             settings: {
               type: 'object',
@@ -148,6 +190,12 @@ export function registerDispatchRoute(
         goal,
         acceptanceCriteria,
         childRole = 'member',
+        role: routingRole,
+        risk,
+        needs,
+        budget,
+        useContextPack = true,
+        contextRefs,
         pierMcp,
         maxAutoRounds,
         requestId = randomUUID(),
@@ -172,6 +220,8 @@ export function registerDispatchRoute(
         ),
       ];
       for (const id of candidateCallerIds) await checkConfirmation(id);
+      const effectiveRole = routingRole ?? mode;
+      const normalizedNeeds = needs?.length ? [...new Set(needs)] : undefined;
       const matter = await store.requireMatter(matterId);
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
@@ -253,11 +303,85 @@ export function registerDispatchRoute(
           throw error;
         }
       }
+      const targetDeviceId =
+        req.body.deviceId ?? (review ? review.deviceId : lead?.session.device?.id);
+      const targetCwd = req.body.cwd ?? review?.cwd ?? lead?.session.cwd;
+      const explicitSettings = { ...preset, ...overrides };
+      const ancestors = await store.ancestorChain(matterId);
+      const ancestorScopeIds = [...ancestors].reverse().map((ancestor) => ancestor.id);
+
+      // P0-3: Auto-selection runs ONLY for coordinator-delegated child creations
+      // (`delegate === true` with an active supervisor). Non-delegated creations keep
+      // explicit/manual parameters untouched while still enforcing hard `forbid` rules.
+      let routed: RoutingDecision | undefined;
+      if (delegate && effectiveSupervisorId && lead) {
+        const explicitSelection = {
+          ...(agent && { agent }),
+          ...(explicitSettings.provider && { provider: explicitSettings.provider }),
+          ...(explicitSettings.model && { model: explicitSettings.model }),
+          ...(explicitSettings.effort && { effort: explicitSettings.effort }),
+          ...(explicitSettings.permissionMode && {
+            permissionMode: explicitSettings.permissionMode,
+          }),
+        };
+        const leadProvider =
+          lead.provider ?? lead.session.provider ?? lead.replySelection?.provider;
+        const sameDeviceHint = targetDeviceId === lead.session.device?.id;
+        const inheritedHint = sameDeviceHint
+          ? {
+              agent: lead.session.agent,
+              ...(leadProvider && { provider: leadProvider }),
+              ...(lead.replySelection?.model && { model: lead.replySelection.model }),
+            }
+          : undefined;
+
+        routed = await resolveOrchestratedChildRoute(host, req, {
+          role: effectiveRole,
+          ...(risk && { risk }),
+          ...(normalizedNeeds && { needs: normalizedNeeds }),
+          ...(budget && { budget }),
+          explicit: explicitSelection,
+          ...(inheritedHint && { inherited: inheritedHint }),
+          deviceId: targetDeviceId,
+          cwd: targetCwd,
+          scope: 'matter',
+          scopeId: matterId,
+          ancestorScopeIds,
+        });
+      }
+
       const target = dispatchTarget(
-        { ...req.body, agent, settings: { ...preset, ...req.body.settings } },
+        { agent, cwd: targetCwd, deviceId: targetDeviceId, settings: explicitSettings },
         lead,
-        review,
+        routed,
       );
+      await host.assertDispatchRouteAllowed?.(req, {
+        role: effectiveRole,
+        deviceId: target.deviceId,
+        cwd: target.cwd,
+        agent: target.agent,
+        provider: target.settings?.provider,
+        model: target.settings?.model,
+        effort: target.settings?.effort,
+        scope: 'matter',
+        scopeId: matterId,
+        ancestorScopeIds,
+      });
+      const finalText = await applyDispatchContextPreamble(ctx, req, {
+        matter,
+        ancestors,
+        role: effectiveRole,
+        text,
+        useContextPack,
+        contextRefs,
+      });
+      if (finalText.length > maxDispatchedPromptChars) {
+        throw new PierError(
+          'invalid_request',
+          `派发最终正文长度不能超过 ${maxDispatchedPromptChars} 字符。`,
+          400,
+        );
+      }
       const remote =
         !!target.deviceId &&
         !(await host.listDevices()).some((d) => d.local && d.id === target.deviceId);
@@ -294,6 +418,14 @@ export function registerDispatchRoute(
           );
         target.settings = { ...target.settings, permissionMode };
       }
+      if (
+        !readOnly &&
+        pierMcp &&
+        worktreePolicy !== 'none' &&
+        !remote &&
+        !(await host.creationCapabilities(target.agent, target.deviceId)).pierMcp
+      )
+        throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
       const mcp = await resolvePierMcp(
         readOnly ? undefined : pierMcp,
         target.agent,
@@ -377,7 +509,7 @@ export function registerDispatchRoute(
         receipt = await host.createSession({
           ...target,
           cwd,
-          text,
+          text: finalText,
           requestId,
           request: req,
           ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),

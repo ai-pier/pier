@@ -6,7 +6,13 @@ import type { QuotaOverviewResponse } from '../quota-model.ts';
 import { quotaTargetKey } from '../quota-model.ts';
 import { type UsageClientLike, type UsageLocale, type UsageTheme } from './format.ts';
 import { quotaAutoEstablishable } from './quota-format.ts';
-import { quotaCardTier } from './quota-display.ts';
+import {
+  groupSharedQuotaViews,
+  projectRefreshedQuotaView,
+  quotaCardTier,
+  sharedGroupBadgeLabel,
+  sharedGroupTitle,
+} from './quota-display.ts';
 import { useQuotaClock, useQuotaSnapshot } from './useQuotaSnapshot.ts';
 import { PierQuotaCard } from './PierQuotaCard.tsx';
 import { QuotaOtherChannels } from './QuotaOtherChannels.tsx';
@@ -110,7 +116,7 @@ export function PierQuotaOverview({
         ...(previous ?? data),
         devices: (previous ?? data).devices.map((entry) => ({
           ...entry,
-          views: entry.views.map((old) => (quotaTargetKey(old.target) === key ? updated : old)),
+          views: entry.views.map((old) => projectRefreshedQuotaView(old, updated, key)),
         })),
       }));
     } catch (failure: unknown) {
@@ -135,12 +141,17 @@ export function PierQuotaOverview({
     let added = false;
     for (const entry of data.devices) {
       const refreshable = new Set(entry.refreshableTargets ?? []);
-      for (const view of entry.views) {
-        const key = quotaTargetKey(view.target);
-        if (autoTried.current.has(key)) continue;
-        if (quotaAutoEstablishable(view, refreshable.has(key), nowMs)) {
-          autoTried.current.add(key);
-          autoQueue.current.push(view);
+      for (const group of groupSharedQuotaViews(entry.views)) {
+        const memberKeys = group.members.map((member) => quotaTargetKey(member.target));
+        if (memberKeys.some((key) => autoTried.current.has(key))) continue;
+        const refreshTarget = refreshable.has(quotaTargetKey(group.primary.target))
+          ? group.primary
+          : (group.members.find((member) => refreshable.has(quotaTargetKey(member.target))) ??
+            group.primary);
+        const targetKey = quotaTargetKey(refreshTarget.target);
+        if (quotaAutoEstablishable(group.primary, refreshable.has(targetKey), nowMs)) {
+          for (const key of memberKeys) autoTried.current.add(key);
+          autoQueue.current.push(refreshTarget);
           added = true;
         }
       }
@@ -228,15 +239,16 @@ export function PierQuotaOverview({
         .filter((entry) => !device || device === entry.deviceId)
         .map((entry) => {
           const refreshable = new Set(entry.refreshableTargets ?? []);
-          const views = entry.views
-            .filter((view) => !owner || ownerLabel(view) === owner)
-            .filter((view) => {
-              const tier = quotaCardTier(view);
-              return tier === 'quota' || tier === 'attention';
-            });
-          const quietViews = entry.views
-            .filter((view) => !owner || ownerLabel(view) === owner)
-            .filter((view) => quotaCardTier(view) === 'quiet');
+          const grouped = groupSharedQuotaViews(entry.views).filter(
+            (group) => !owner || group.members.some((member) => ownerLabel(member) === owner),
+          );
+          const cardGroups = grouped.filter((group) => {
+            const tier = quotaCardTier(group.primary);
+            return tier === 'quota' || tier === 'attention';
+          });
+          const quietViews = grouped
+            .filter((group) => quotaCardTier(group.primary) === 'quiet')
+            .map((group) => group.primary);
           return (
             <section className="pier-quota-device pier-q-device" key={entry.deviceId}>
               <div className="pier-q-device-head">
@@ -260,21 +272,34 @@ export function PierQuotaOverview({
                   <span className="pier-q-device-status">{deviceStatusLabel(entry.status)}</span>
                 )}
               </div>
-              {views.length > 0 && (
+              {cardGroups.length > 0 && (
                 <div className="pier-quota-grid pier-q-grid">
-                  {views.map((view) => (
-                    <PierQuotaCard
-                      key={quotaTargetKey(view.target)}
-                      view={view}
-                      locale={locale}
-                      now={now}
-                      pending={pending.has(quotaTargetKey(view.target))}
-                      canRefresh={refreshable.has(quotaTargetKey(view.target))}
-                      onRefresh={() => {
-                        void refresh(view);
-                      }}
-                    />
-                  ))}
+                  {cardGroups.map((group) => {
+                    const refreshTarget = refreshable.has(quotaTargetKey(group.primary.target))
+                      ? group.primary
+                      : (group.members.find((member) =>
+                          refreshable.has(quotaTargetKey(member.target)),
+                        ) ?? group.primary);
+                    const isPending = group.members.some((member) =>
+                      pending.has(quotaTargetKey(member.target)),
+                    );
+                    return (
+                      <PierQuotaCard
+                        key={group.key}
+                        view={group.primary}
+                        sharedMembers={group.members}
+                        titleOverride={sharedGroupTitle(group)}
+                        sharedBadge={sharedGroupBadgeLabel(group, locale)}
+                        locale={locale}
+                        now={now}
+                        pending={isPending}
+                        canRefresh={refreshable.has(quotaTargetKey(refreshTarget.target))}
+                        onRefresh={() => {
+                          void refresh(refreshTarget);
+                        }}
+                      />
+                    );
+                  })}
                 </div>
               )}
               <QuotaOtherChannels

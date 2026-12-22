@@ -48,6 +48,7 @@ import {
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createMattersPlugin,
@@ -1198,9 +1199,25 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const leadRec = mock.addSession('CLI Lead Session', { activity: 'idle' });
   const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
   const journal = new SendJournal(dir);
+  const providers = new ProviderStore(dir, {});
+  providers.registerExtension('test-gateway', {
+    providers: [
+      {
+        id: 'gateway',
+        label: 'Gateway',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        defaultModel: 'alpha',
+        listModels: async () => [
+          { id: 'alpha', name: 'Alpha', efforts: [{ id: 'medium', description: '' }] },
+        ],
+      },
+    ],
+  });
   const daemon = buildServer({
     service,
     journal,
+    providers,
     plugins: [createMattersPlugin({ coalesceMs: 60 })],
   });
   const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
@@ -1221,12 +1238,14 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 30);
-  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 14);
+  assert.equal(tools.length, 40);
+  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 19);
   assert.ok(tools.some((tool) => tool.name === 'matter_intake_candidates'));
   assert.ok(tools.some((tool) => tool.name === 'matter_route'));
   assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
   assert.ok(tools.some((tool) => tool.name === 'matter_handover'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_context_pack_get'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_context_pack_set'));
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
@@ -1591,7 +1610,8 @@ test(
     const leadId = (await service.list()).sessions.find((s) => s.nativeId === leadRec.nativeId)!.id;
     await matters.assignSessionMatter(root.id, { sessionId: leadId, role: 'coordinator' });
 
-    // 1. CLI `pier matter dispatch` omitting --mcp succeeds on agy-app and inherits model/effort
+    // 1. CLI `pier matter dispatch` omitting --mcp succeeds on agy-app, inherits model,
+    //    and does NOT implicitly copy supervisor's high-cost xhigh effort.
     const cliOut = await execFileAsync(
       process.execPath,
       [
@@ -1612,7 +1632,6 @@ test(
     assert.ok(cliReceipt.sessionId.startsWith('agy-app.'));
     assert.deepEqual(mock.creations.get(cliReceipt.nativeId), {
       model: 'gemini-4-neon',
-      effort: 'xhigh',
     });
     const createdRec = mock.sessions.get(cliReceipt.nativeId);
     assert.ok(createdRec);

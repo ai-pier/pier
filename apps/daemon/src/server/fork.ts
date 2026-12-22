@@ -5,6 +5,7 @@ import {
   PierError,
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
+  nativeProviderId,
   replyImageLimits,
   resolvePermissionModeForCeiling,
   type Detail,
@@ -14,6 +15,7 @@ import {
   type SessionMention,
   type SessionVisibility,
 } from '@ai-pier/core';
+import { stripEffortSetting } from '../provider-models.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
@@ -63,6 +65,7 @@ export function registerForkRoutes(
     authorizePrincipalSession,
     notifySessionCreated,
     providerStore,
+    routingService,
   }: ServerContext,
 ) {
   api.post<{
@@ -253,6 +256,61 @@ export function registerForkRoutes(
         }
         effectiveMaxPermissionMode = resolvedCeiling;
         effectiveSettings = { ...settings, permissionMode: resolvedPermissionMode };
+      }
+
+      if (!isRemoteSource && effectiveSettings?.effort) {
+        const explicitProvider = effectiveSettings.provider;
+        const explicitModel = effectiveSettings.model;
+        if (explicitProvider && explicitProvider !== nativeProviderId && explicitModel) {
+          effectiveSettings = await providerStore.sanitizeProxySettings(
+            explicitProvider,
+            effectiveSettings,
+          );
+        } else if (explicitProvider !== nativeProviderId) {
+          try {
+            const forkSource =
+              sourceDetail ??
+              (await service.read(sourceId, { recentTurns: 1, toolBodies: 'on-demand' }));
+            const sourceProviderId =
+              forkSource.provider ?? forkSource.session.provider ?? nativeProviderId;
+            const targetProviderId = explicitProvider ?? sourceProviderId;
+            if (targetProviderId !== nativeProviderId) {
+              const sameProvider = targetProviderId === sourceProviderId;
+              effectiveSettings = await providerStore.sanitizeProxySettings(
+                targetProviderId,
+                effectiveSettings,
+                sameProvider ? forkSource.replySelection?.model : undefined,
+              );
+            }
+          } catch (error) {
+            req.log.warn(
+              {
+                sourceSession: sourceId,
+                operationId: requestId,
+                code: error instanceof PierError ? error.code : 'session_read_failed',
+              },
+              'pier.fork.proxy_effort_context_unavailable',
+            );
+            effectiveSettings = explicitProvider
+              ? await providerStore.sanitizeProxySettings(explicitProvider, effectiveSettings)
+              : stripEffortSetting(effectiveSettings);
+          }
+        }
+      }
+
+      if (!shareGrants.has(req)) {
+        if (crossRuntime && targetAgent) {
+          await routingService.assertDispatchRouteAllowed(req, {
+            ...(remoteRef?.device && { deviceId: remoteRef.device }),
+            agent: targetAgent,
+            cwd: sourceDetail?.session.cwd,
+            provider: effectiveSettings?.provider,
+            model: effectiveSettings?.model,
+            effort: effectiveSettings?.effort,
+          });
+        } else {
+          await routingService.assertSessionMessageAllowed(req, sourceId, effectiveSettings);
+        }
       }
 
       const trimmedDelegated = delegatedOwnerId?.trim() || undefined;

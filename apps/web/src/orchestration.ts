@@ -71,10 +71,18 @@ export function useTheme() {
     } catch {
       /* Storage may be restricted in private browsing. */
     }
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
+    ) {
+      return 'dark';
+    }
     return 'light';
   });
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.setAttribute('content', theme);
     // The workbench frame and top bar use --bg-canvas. Read the same CSS source

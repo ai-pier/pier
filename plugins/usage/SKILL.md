@@ -10,9 +10,11 @@ Read-only exact token usage analytics across paired devices, runtimes (`claude`,
 - `pier usage session <sessionId> [--device <id>] [--no-subagents] [--refresh] [--json]`
 - `pier usage export [--format csv|json] [--view summary|calls] [--by channel|device] [--device <id>] [--since 30d]`
 - `pier usage rescan [--full] [--device <id>]` (admin only; scans local Hub and syncs online remote devices)
+- `pier quota [sessionId] [--device <id>] [--json]` (authorized read-only cached/passive account or session quota windows; never triggers active upstream refresh)
 
 ### Read-Only MCP Tools
 
 - `usage_summary`: Aggregated token totals (4+2 orthogonal model: `input + output + cacheRead + cacheWrite = total`, plus separate `cacheWrite1h` and `reasoning`), cache hit rate, Today's Pace, ranked groups (including `groupBy: 'device'`), and per-device sync metadata.
 - `usage_timeseries`: Hourly or daily stacked series (`splitBy=channel|device|runtime|model`) plus a 53-week daily heatmap, filterable by `device`.
 - `usage_session`: Single-session channel, model, subagent, and recent-call breakdown (authorized via session ACL).
+- `quota_read`: Authorized read-only account quota overview (optional `deviceId`) or single-session quota view (`sessionId`); never triggers upstream active refresh.

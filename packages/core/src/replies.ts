@@ -216,15 +216,69 @@ export interface ReplyControls {
   model: boolean;
   effort: boolean;
 }
+export type EffortKind = 'standard' | 'auto-delegate' | 'persistent';
+export type ModelDefaultSource = 'native' | 'inferred';
+export const replyEffortIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const validEffortKinds = new Set<EffortKind>(['standard', 'auto-delegate', 'persistent']);
+
+export interface ReplyEffort {
+  id: string;
+  description: string;
+}
+
+export function normalizeReplyEffortId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !replyEffortIdPattern.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function normalizeReplyEfforts(
+  raw: readonly (Pick<ReplyEffort, 'id'> & { description?: unknown })[] | undefined,
+): ReplyEffort[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set<string>();
+  const efforts: ReplyEffort[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = normalizeReplyEffortId(entry.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const description = typeof entry.description === 'string' ? entry.description.trim() : '';
+    efforts.push({ id, description });
+  }
+  return efforts;
+}
+
+export function normalizeEffortKinds(
+  raw: Readonly<Record<string, unknown>> | undefined,
+  efforts: readonly ReplyEffort[],
+): Record<string, EffortKind> | undefined {
+  if (!raw || typeof raw !== 'object' || efforts.length === 0) return undefined;
+  const allowed = new Set(efforts.map((entry) => entry.id));
+  const out: Record<string, EffortKind> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const id = normalizeReplyEffortId(key);
+    if (!id || !allowed.has(id)) continue;
+    if (typeof value === 'string' && validEffortKinds.has(value as EffortKind)) {
+      out[id] = value as EffortKind;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export interface ReplyModel {
   id: string;
   name: string;
   aliases?: string[];
   description?: string;
   isDefault?: boolean;
-  efforts: { id: string; description: string }[];
+  efforts: ReplyEffort[];
   defaultEffort?: string;
   acceptsImages?: boolean;
+  effortKinds?: Record<string, EffortKind>;
+  defaultSource?: ModelDefaultSource;
+  quotaGroupRef?: string;
 }
 export interface ReplyModels {
   current?: ReplySettings;

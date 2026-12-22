@@ -94,6 +94,7 @@ test(
     await main.waitFor();
 
     const sectionTabs = page.getByRole('tablist', { name: '管理分类' });
+    await sectionTabs.waitFor();
     assert.deepEqual(await sectionTabs.getByRole('tab').allTextContents(), ['插件', '运行时']);
 
     // Runtime tab lists the built-in catalog as available.

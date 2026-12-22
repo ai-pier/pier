@@ -1,31 +1,35 @@
 import { PluginProvider } from './plugin-host.ts';
-import { Activity, lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { Activity, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
-import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react';
+import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react/shell';
 import { duringMaintenance, type Session, type ToolBodyRef } from '@ai-pier/core';
 import { createPierLifecycle, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
-import { SettingsPage } from './SettingsPage.tsx';
 import type { ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
-import { NewSession } from './NewSession.tsx';
 import { Sidebar } from './Sidebar.tsx';
-import { ShowcaseGuide } from './ShowcaseGuide.tsx';
+import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
-
-const PluginManager = lazy(() =>
-  import('./PluginManager.tsx').then((mod) => ({ default: mod.PluginManager })),
-);
-import { PluginSidePaneTriggers, SidePaneHost } from './SidePaneHost.tsx';
+import {
+  NewSession,
+  PluginManager,
+  prewarmNewSession,
+  prewarmSessionThreadPane,
+  SessionThreadPane,
+  SettingsPage,
+  ShowcaseGuide,
+  SidePaneHost,
+  useIdleThreadPrewarm,
+} from './workspace/lazy-views.ts';
 import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.ts';
 import { navigate, readToken, forgetPasswordSession } from './environment.ts';
 import { ConnectionBanner } from './ConnectionBanner.tsx';
-import { SessionThreadPane, type DemoSource } from './SessionThreadPane.tsx';
+import type { DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
@@ -149,6 +153,13 @@ export function Workspace({
     onSessionCreated,
   } = useWorkspaceNavigation({ demo, sessions, lifecycle, closeSidePane, closeSideTab });
   const newChat = () => openNewSessionHome(sessionCreationContext());
+  const [composeMounted, setComposeMounted] = useState(
+    () => !isMobileViewport || mobileLayer === 'compose',
+  );
+  const showCompose = composeMounted || !isMobileViewport || mobileLayer === 'compose';
+  useEffect(() => {
+    if (showCompose && !composeMounted) setComposeMounted(true);
+  }, [showCompose, composeMounted]);
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
@@ -224,6 +235,7 @@ export function Workspace({
   };
 
   const catalogLoaded = catalog.data !== undefined;
+  useIdleThreadPrewarm(catalogLoaded);
   const coordinatorAssist = useCoordinatorAssist({
     api,
     cache,
@@ -272,57 +284,62 @@ export function Workspace({
 
   const workspaceVisible = view === 'console' && mobileLayer !== 'list' && mobileLayer !== 'more';
 
-  const sidePaneElement = (
-    <SidePaneHost
-      open={sidePaneOpen}
-      entries={sidePaneEntries}
-      activeTabId={activeSideTabId}
-      api={api}
-      sessions={sessions}
-      currentSession={selectedSession}
-      locale={locale}
-      theme={theme}
-      onSelectTab={(tabId) => {
-        setActiveSideTabId(tabId);
-        setActivePane('side-pane');
-      }}
-      onCloseTab={closeSideTab}
-      onClose={closeSidePane}
-      onUpdateArtifact={updateArtifactTab}
-      onOpenFile={openArtifactTab}
-      onOpenInConsole={openInConsole}
-      onActivatePane={() => setActivePane('side-pane')}
-      renderSessionPane={(sessionId, isActive) => (
-        <SessionThreadPane
+  const sidePaneElement =
+    sidePaneOpen && sidePaneEntries.length > 0 ? (
+      <Suspense fallback={null}>
+        <SidePaneHost
+          open={sidePaneOpen}
+          entries={sidePaneEntries}
+          activeTabId={activeSideTabId}
           api={api}
-          sendMode={sendMode.mode}
-          editorMarkdown={editorMarkdown.enabled}
+          sessions={sessions}
+          currentSession={selectedSession}
+          locale={locale}
           theme={theme}
-          lifecycle={lifecycle}
-          toolBodyLoader={toolBodyLoader}
-          selected={sessionId}
-          catalogSessions={sessions}
-          catalogData={catalogData}
-          providerLabels={providerLabels}
-          dismissals={dismissals}
-          onDismissAttention={dismissAttention}
-          disconnected={disconnected && !duringMaintenance(maintenance)}
-          onRefresh={refresh}
-          demo={demo}
-          onShare={demo ? undefined : setShareTarget}
-          onCommands={palette.open}
-          onManageProviders={() => setShowProviders(true)}
-          onPreviewSession={openSessionSideTab}
+          onSelectTab={(tabId) => {
+            setActiveSideTabId(tabId);
+            setActivePane('side-pane');
+          }}
+          onCloseTab={closeSideTab}
+          onClose={closeSidePane}
+          onUpdateArtifact={updateArtifactTab}
           onOpenFile={openArtifactTab}
-          paneActive={workspaceVisible && isActive && activePane === 'side-pane'}
-          shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
+          onOpenInConsole={openInConsole}
           onActivatePane={() => setActivePane('side-pane')}
-          ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
-          onSwitchRuntime={openSwitchRuntimeSeed}
+          renderSessionPane={(sessionId, isActive) => (
+            <Suspense fallback={<ThreadSkeleton withHeader />}>
+              <SessionThreadPane
+                api={api}
+                sendMode={sendMode.mode}
+                editorMarkdown={editorMarkdown.enabled}
+                theme={theme}
+                lifecycle={lifecycle}
+                toolBodyLoader={toolBodyLoader}
+                selected={sessionId}
+                catalogSessions={sessions}
+                catalogData={catalogData}
+                providerLabels={providerLabels}
+                dismissals={dismissals}
+                onDismissAttention={dismissAttention}
+                disconnected={disconnected && !duringMaintenance(maintenance)}
+                onRefresh={refresh}
+                demo={demo}
+                onShare={demo ? undefined : setShareTarget}
+                onCommands={palette.open}
+                onManageProviders={() => setShowProviders(true)}
+                onPreviewSession={openSessionSideTab}
+                onOpenFile={openArtifactTab}
+                paneActive={workspaceVisible && isActive && activePane === 'side-pane'}
+                shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
+                onActivatePane={() => setActivePane('side-pane')}
+                ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
+                onSwitchRuntime={openSwitchRuntimeSeed}
+              />
+            </Suspense>
+          )}
         />
-      )}
-    />
-  );
+      </Suspense>
+    ) : null;
 
   return (
     <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
@@ -375,12 +392,14 @@ export function Workspace({
               />
             )}
             {demo && view !== 'settings' && (
-              <ShowcaseGuide
-                view={view}
-                selectedSessionId={selected}
-                onSelectStep={handleSelectShowcaseStep}
-                onOpenProtocol={() => setShowProtocol(true)}
-              />
+              <Suspense fallback={null}>
+                <ShowcaseGuide
+                  view={view}
+                  selectedSessionId={selected}
+                  onSelectStep={handleSelectShowcaseStep}
+                  onOpenProtocol={() => setShowProtocol(true)}
+                />
+              </Suspense>
             )}
 
             {view === 'plugins' && (
@@ -394,35 +413,34 @@ export function Workspace({
               </main>
             )}
             {view === 'settings' && (
-              <SettingsPage
-                sendMode={sendMode}
-                editorMarkdown={editorMarkdown}
-                theme={theme}
-                onToggleTheme={onToggleTheme}
-                onBack={() =>
-                  history.state?.fromWorkspace || history.state?.pierBelow === 'list'
-                    ? history.back()
-                    : selectView('console')
-                }
-                onOpenPlugins={() => navigateView('plugins')}
-                workspacePermission={workspacePermission}
-                isAdmin={isAdmin}
-              />
+              <Suspense fallback={null}>
+                <SettingsPage
+                  client={api}
+                  sendMode={sendMode}
+                  editorMarkdown={editorMarkdown}
+                  theme={theme}
+                  onToggleTheme={onToggleTheme}
+                  onBack={() =>
+                    history.state?.fromWorkspace || history.state?.pierBelow === 'list'
+                      ? history.back()
+                      : selectView('console')
+                  }
+                  onOpenPlugins={() => navigateView('plugins')}
+                  workspacePermission={workspacePermission}
+                  isAdmin={isAdmin}
+                />
+              </Suspense>
             )}
-
             <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
               <div
-                className={
-                  'shell' +
-                  (selected ? ' has-selection' : '') +
-                  (sidePaneOpen ? ' has-side-pane' : '')
-                }
+                className={`shell${selected ? ' has-selection' : ''}${sidePaneOpen ? ' has-side-pane' : ''}`}
               >
                 <Sidebar
                   client={api}
                   sessions={sessions}
                   selectedSessionId={selected}
                   onSelectSession={navigate}
+                  onPrewarmSession={prewarmSessionThreadPane}
                   issues={catalogData?.issues ?? []}
                   loading={catalog.isPending}
                   failure={sidebarFailure}
@@ -451,73 +469,72 @@ export function Workspace({
                 />
                 <div className="shell-workspace">
                   {selected ? (
-                    <SessionThreadPane
-                      api={api}
-                      sendMode={sendMode.mode}
-                      editorMarkdown={editorMarkdown.enabled}
-                      deferRichEditor={!workspaceVisible}
-                      theme={theme}
-                      lifecycle={lifecycle}
-                      toolBodyLoader={toolBodyLoader}
-                      selected={selected}
-                      catalogSessions={sessions}
-                      catalogData={catalogData}
-                      providerLabels={providerLabels}
-                      dismissals={dismissals}
-                      onDismissAttention={dismissAttention}
-                      disconnected={disconnected && !duringMaintenance(maintenance)}
-                      onRefresh={refresh}
-                      demo={demo}
-                      onShare={demo ? undefined : setShareTarget}
-                      onCommands={palette.open}
-                      onNewChat={newChat}
-                      onManageProviders={() => setShowProviders(true)}
-                      onPreviewSession={openSessionSideTab}
-                      onOpenFile={openArtifactTab}
-                      paneActive={workspaceVisible && mainShortcutsActive}
-                      shortcutsActive={workspaceVisible && mainShortcutsActive}
-                      onActivatePane={() => setActivePane('main')}
-                      initialHandoff={createdHandoff}
-                      onClearHandoff={clearCreatedHandoff}
-                      onOpenSidebar={backToList}
-                      sidePaneTriggers={
-                        <PluginSidePaneTriggers
-                          session={selectedSession}
-                          locale={locale}
-                          theme={theme}
-                          openEntries={sidePaneEntries}
-                          activeTabId={activeSideTabId}
-                          onOpenPluginTab={openPluginSideTab}
-                        />
-                      }
-                      onSwitchRuntime={openSwitchRuntimeSeed}
-                    />
-                  ) : (
-                    <NewSession
-                      key={homeResetKey}
-                      mode="home"
-                      seedNonce={creationSeedKey}
-                      client={api}
-                      sessions={sessions}
-                      editorMarkdown={editorMarkdown.enabled}
-                      deferRichEditor={!workspaceVisible}
-                      demo={!!demo}
-                      initialPreset={creationPreset}
-                      initialDeviceId={creationSeed?.deviceId}
-                      initialAgent={creationSeed?.agent}
-                      preferredAgent={creationSeed?.preferredAgent}
-                      preferredPermissionMode={creationSeed?.preferredPermissionMode}
-                      initialText={creationSeed?.text}
-                      initialPluginData={creationSeed?.pluginData}
-                      initialCwd={creationSeed?.cwd}
-                      sourceSessionId={creationSeed?.sourceSessionId}
-                      lineageKind={creationSeed?.lineageKind}
-                      preserveForm={creationSeed?.preserveForm}
-                      onManageProviders={() => setShowProviders(true)}
-                      onOpenSidebar={backToList}
-                      onCreated={onSessionCreated}
-                    />
-                  )}
+                    <Suspense fallback={<ThreadSkeleton withHeader />}>
+                      <SessionThreadPane
+                        api={api}
+                        sendMode={sendMode.mode}
+                        editorMarkdown={editorMarkdown.enabled}
+                        deferRichEditor={!workspaceVisible}
+                        theme={theme}
+                        lifecycle={lifecycle}
+                        toolBodyLoader={toolBodyLoader}
+                        selected={selected}
+                        catalogSessions={sessions}
+                        catalogData={catalogData}
+                        providerLabels={providerLabels}
+                        dismissals={dismissals}
+                        onDismissAttention={dismissAttention}
+                        disconnected={disconnected && !duringMaintenance(maintenance)}
+                        onRefresh={refresh}
+                        demo={demo}
+                        onShare={demo ? undefined : setShareTarget}
+                        onCommands={palette.open}
+                        onNewChat={newChat}
+                        onManageProviders={() => setShowProviders(true)}
+                        onPreviewSession={openSessionSideTab}
+                        onOpenFile={openArtifactTab}
+                        paneActive={workspaceVisible && mainShortcutsActive}
+                        shortcutsActive={workspaceVisible && mainShortcutsActive}
+                        onActivatePane={() => setActivePane('main')}
+                        initialHandoff={createdHandoff}
+                        onClearHandoff={clearCreatedHandoff}
+                        onOpenSidebar={backToList}
+                        sidePanePluginMenu={{
+                          openEntries: sidePaneEntries,
+                          activeTabId: activeSideTabId,
+                          onOpenPluginTab: openPluginSideTab,
+                        }}
+                        onSwitchRuntime={openSwitchRuntimeSeed}
+                      />
+                    </Suspense>
+                  ) : showCompose ? (
+                    <Suspense fallback={<ThreadSkeleton variant="compose" />}>
+                      <NewSession
+                        key={homeResetKey}
+                        mode="home"
+                        seedNonce={creationSeedKey}
+                        client={api}
+                        sessions={sessions}
+                        editorMarkdown={editorMarkdown.enabled}
+                        deferRichEditor={!workspaceVisible}
+                        demo={!!demo}
+                        initialPreset={creationPreset}
+                        initialDeviceId={creationSeed?.deviceId}
+                        initialAgent={creationSeed?.agent}
+                        preferredAgent={creationSeed?.preferredAgent}
+                        preferredPermissionMode={creationSeed?.preferredPermissionMode}
+                        initialText={creationSeed?.text}
+                        initialPluginData={creationSeed?.pluginData}
+                        initialCwd={creationSeed?.cwd}
+                        sourceSessionId={creationSeed?.sourceSessionId}
+                        lineageKind={creationSeed?.lineageKind}
+                        preserveForm={creationSeed?.preserveForm}
+                        onManageProviders={() => setShowProviders(true)}
+                        onOpenSidebar={backToList}
+                        onCreated={onSessionCreated}
+                      />
+                    </Suspense>
+                  ) : null}
                   {sidePaneElement}
                 </div>
               </div>
@@ -549,6 +566,7 @@ export function Workspace({
             onConsoleHome={openMobileConsole}
             onMoreTap={openMobileMore}
             onNewChat={newChat}
+            onPrewarmNewSession={prewarmNewSession}
             onOpenSession={openInConsole}
             onOpenOverlay={openMobileOverlay}
           />

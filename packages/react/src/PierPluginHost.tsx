@@ -21,7 +21,7 @@ import type {
   PierWebSlotContexts,
   PierWorkspaceViewContext,
 } from '@ai-pier/core/plugin';
-import { BubbleTransformer } from './flow/UserBubble.tsx';
+import { BubbleTransformer } from './flow/bubble-context.ts';
 
 type PluginTheme = 'light' | 'dark';
 

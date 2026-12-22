@@ -1,4 +1,16 @@
 import type { UiLocale } from '../i18n.tsx';
+import type { DocsOverlayManifest } from './docs-overlay-sanitize.ts';
+export {
+  sanitizeDocsOverlay,
+  type DocsOverlayManifest,
+  type OverlayDocGroup,
+  type OverlayDocItem,
+  type OverlayLiveWorkbenchConfig,
+  type OverlayLiveWorkbenchRule,
+  type OverlayPosition,
+  type OverlayQuickStartTab,
+  type TrustCardId,
+} from './docs-overlay-sanitize.ts';
 
 export type BuiltinDocSlug =
   | 'quick-start'
@@ -18,7 +30,6 @@ export type DocSlug = string;
 
 export type BuiltinDocGroupId = 'start' | 'multidevice' | 'customize' | 'platform';
 export type DocGroupId = string;
-export type OverlayPosition = 'start' | 'end';
 
 export interface DocGroup {
   id: DocGroupId;
@@ -32,31 +43,6 @@ export interface DocNavItem {
   summary: Record<UiLocale, string>;
   githubPath?: Record<UiLocale, string>;
   sourceUrl?: Record<UiLocale, string>;
-}
-
-export interface OverlayDocGroup extends DocGroup {
-  position?: OverlayPosition;
-}
-
-export interface OverlayDocItem {
-  slug: DocSlug;
-  group: DocGroupId;
-  title: Record<UiLocale, string>;
-  summary: Record<UiLocale, string>;
-  sourceUrl?: Record<UiLocale, string>;
-}
-
-export interface OverlayQuickStartTab extends QuickStartTab {
-  position?: OverlayPosition;
-}
-
-export interface DocsOverlayManifest {
-  siteBadge?: Record<UiLocale, string>;
-  extraGroups?: OverlayDocGroup[];
-  extraDocs?: OverlayDocItem[];
-  extraQuickStartTabs?: OverlayQuickStartTab[];
-  hiddenQuickStartTabIds?: string[];
-  replaceQuickStartTabs?: boolean;
 }
 
 export const docGroups: readonly DocGroup[] = [
@@ -94,12 +80,12 @@ export const docCatalog: readonly DocNavItem[] = [
     slug: 'plugins',
     group: 'customize',
     title: {
-      zh: 'PierPlugin v1 全栈插件与 8 大官方插件',
-      en: 'PierPlugin v1 & 8 Official Plugins',
+      zh: 'PierPlugin v1 全栈插件与 10 大官方插件',
+      en: 'PierPlugin v1 & 10 Official Plugins',
     },
     summary: {
-      zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage，基于 node()、openDeviceStream、watchVisibility、placement 与启动故障隔离构建跨设备插件。',
-      en: 'Install matters/terminal/preview/files/git/screen/cron/usage in one command, or build cross-device plugins with node(), openDeviceStream, watchVisibility, placement & startup fault isolation.',
+      zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage/notify/sync，基于 node()、openDeviceStream、watchVisibility、placement 与启动故障隔离构建跨设备插件。',
+      en: 'Install matters/terminal/preview/files/git/screen/cron/usage/notify/sync in one command, or build cross-device plugins with node(), openDeviceStream, watchVisibility, placement & startup fault isolation.',
     },
     githubPath: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
   },
@@ -380,14 +366,14 @@ export const journeyCards: readonly JourneyCard[] = [
   {
     num: '02',
     slug: 'plugins',
-    tag: { zh: 'v0.11 · 8 大插件', en: 'v0.11 · 8 Plugins' },
+    tag: { zh: 'v0.16 · 10 大插件', en: 'v0.16 · 10 Plugins' },
     title: {
-      zh: '8 大官方跨设备插件与「工具 ⌄」统一工作台',
-      en: '8 Official Cross-Device Plugins & Unified Workbench',
+      zh: '10 大官方跨设备插件与「工具 ⌄」统一工作台',
+      en: '10 Official Cross-Device Plugins & Unified Workbench',
     },
     desc: {
-      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage，同屏搞定跨设备终端、预览、文件、Diff、远控、定时任务与 Token 统计。',
-      en: 'Install matters, terminal, preview, files, git, screen, cron & usage in one line — cross-device terminal, preview, files, Git diff, VNC, Cron & usage in one workbench.',
+      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage、notify、sync，同屏搞定跨设备事项、终端、预览、文件、Diff、远控、定时任务、用量、通知与同步。',
+      en: 'Install matters, terminal, preview, files, git, screen, cron, usage, notify & sync in one line — unified cross-device matters, terminal, preview, files, Git diff, VNC, Cron, usage, notifications & sync.',
     },
     bullets: {
       zh: [
@@ -626,133 +612,6 @@ export const packageMatrix: Array<{
     slug: 'runtime-extensions',
   },
 ];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function readLocalizedText(
-  value: unknown,
-  allowEmpty = false,
-): Record<UiLocale, string> | undefined {
-  if (typeof value === 'string') {
-    if (!allowEmpty && !value.trim()) return undefined;
-    return { zh: value, en: value };
-  }
-  if (!isRecord(value)) return undefined;
-  const rawZh = typeof value.zh === 'string' ? value.zh : undefined;
-  const rawEn = typeof value.en === 'string' ? value.en : undefined;
-  const zh = rawZh && rawZh.trim() ? rawZh : rawEn;
-  const en = rawEn && rawEn.trim() ? rawEn : rawZh;
-  if (!allowEmpty && (!zh?.trim() || !en?.trim())) return undefined;
-  return { zh: zh ?? '', en: en ?? '' };
-}
-
-function isHttpUrl(value: unknown): value is string {
-  return typeof value === 'string' && /^https?:\/\//i.test(value.trim());
-}
-
-function readLocalizedUrl(value: unknown): Record<UiLocale, string> | undefined {
-  if (isHttpUrl(value)) {
-    const trimmed = value.trim();
-    return { zh: trimmed, en: trimmed };
-  }
-  if (!isRecord(value)) return undefined;
-  const zh = isHttpUrl(value.zh) ? value.zh.trim() : undefined;
-  const en = isHttpUrl(value.en) ? value.en.trim() : undefined;
-  if (!zh && !en) return undefined;
-  return { zh: (zh ?? en)!, en: (en ?? zh)! };
-}
-
-function readPosition(value: unknown): OverlayPosition {
-  return value === 'end' ? 'end' : 'start';
-}
-
-export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null {
-  if (!isRecord(input)) return null;
-  const siteBadge = readLocalizedText(input.siteBadge);
-
-  const extraGroups: OverlayDocGroup[] = [];
-  if (Array.isArray(input.extraGroups)) {
-    for (const item of input.extraGroups) {
-      if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
-      const label = readLocalizedText(item.label);
-      if (!label) continue;
-      extraGroups.push({ id: item.id.trim(), label, position: readPosition(item.position) });
-    }
-  }
-
-  const extraDocs: OverlayDocItem[] = [];
-  if (Array.isArray(input.extraDocs)) {
-    for (const item of input.extraDocs) {
-      if (
-        !isRecord(item) ||
-        typeof item.slug !== 'string' ||
-        !item.slug.trim() ||
-        typeof item.group !== 'string' ||
-        !item.group.trim()
-      ) {
-        continue;
-      }
-      const title = readLocalizedText(item.title);
-      if (!title) continue;
-      const summary = readLocalizedText(item.summary, true) ?? { zh: '', en: '' };
-      const sourceUrl = readLocalizedUrl(item.sourceUrl);
-      extraDocs.push({
-        slug: item.slug.trim(),
-        group: item.group.trim(),
-        title,
-        summary,
-        ...(sourceUrl ? { sourceUrl } : {}),
-      });
-    }
-  }
-
-  const extraQuickStartTabs: OverlayQuickStartTab[] = [];
-  if (Array.isArray(input.extraQuickStartTabs)) {
-    for (const item of input.extraQuickStartTabs) {
-      if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
-      const label = readLocalizedText(item.label);
-      const code = readLocalizedText(item.code);
-      if (!label || !code) continue;
-      const note = readLocalizedText(item.note, true);
-      const kind = item.kind === 'prompt' || item.kind === 'command' ? item.kind : undefined;
-      const docSlug =
-        typeof item.docSlug === 'string' && item.docSlug.trim() ? item.docSlug.trim() : undefined;
-      extraQuickStartTabs.push({
-        id: item.id.trim(),
-        label,
-        code,
-        ...(note ? { note } : {}),
-        ...(kind ? { kind } : {}),
-        ...(docSlug ? { docSlug } : {}),
-        position: readPosition(item.position),
-      });
-    }
-  }
-
-  const hiddenQuickStartTabIds: string[] = [];
-  if (Array.isArray(input.hiddenQuickStartTabIds)) {
-    const seenHidden = new Set<string>();
-    for (const rawId of input.hiddenQuickStartTabIds) {
-      if (typeof rawId !== 'string') continue;
-      const trimmed = rawId.trim();
-      if (!trimmed || seenHidden.has(trimmed)) continue;
-      seenHidden.add(trimmed);
-      hiddenQuickStartTabIds.push(trimmed);
-    }
-  }
-  const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
-
-  return {
-    ...(siteBadge ? { siteBadge } : {}),
-    extraGroups,
-    extraDocs,
-    extraQuickStartTabs,
-    ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
-    ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
-  };
-}
 
 export function mergeDocGroups(overlay?: DocsOverlayManifest | null): readonly DocGroup[] {
   const extraGroups = overlay?.extraGroups ?? [];

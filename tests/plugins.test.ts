@@ -73,8 +73,8 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
 test('empty Hub and real workspace have no plugin effects', async (t) => {
   const { stateDir, api, baseUrl, hub, command, discover } = await fixture(t);
   for (const [access, count] of [
-    ['read', 7],
-    ['read-write', 16],
+    ['read', 9],
+    ['read-write', 21],
   ] as const) {
     const tools = await discover(access);
     assert.equal(tools.length, count);
@@ -148,7 +148,7 @@ test('tool discovery preserves JSON Schema and enforces read mode, request valid
     },
   ]);
   const tools = await discover('read');
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 10);
   assert.deepEqual(tools.find((tool) => tool.name === 'sample_lookup')?.inputSchema, schema);
   assert.deepEqual(await api.callPluginAgentTool('sample_lookup', { n: 2 }, 'read'), { n: 2 });
   await assert.rejects(() => api.callPluginAgentTool('sample_lookup', { n: 1 }, 'read'), {
@@ -174,7 +174,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 14);
+  assert.equal(summary.capabilities.mcpTools, 19);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },
@@ -214,13 +214,19 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
   const tools = await discover('read');
-  assert.equal(tools.length, 10);
+  assert.equal(tools.length, 14);
   assert.deepEqual(
     tools
       .map((t) => t.name)
       .filter((n) => n.startsWith('matter'))
       .sort(),
-    ['matter_context', 'matter_intake_candidates', 'matters_list'],
+    [
+      'matter_context',
+      'matter_context_pack_get',
+      'matter_intake_candidates',
+      'matter_native_groups_list',
+      'matters_list',
+    ],
   );
 });
 test('plugin management persists module options, survives missing modules and installs isolated tarballs', async (t) => {
@@ -251,7 +257,7 @@ test('plugin management persists module options, survives missing modules and in
     assert.match(await command('matter', '--help'), /dispatch/);
     assert.match(await command('skill', 'print'), /pier matter note/);
     const embedded = await fixture(t, plugins);
-    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 14);
+    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 19);
     const client = new MattersClient(embedded.api);
     const root = await client.createMatter({ title: 'Root' });
     assert.equal((await client.getMatter(root.id)).matter.id, root.id);

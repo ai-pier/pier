@@ -29,6 +29,14 @@ export async function registerQuotaRoutes(host: PierPluginServerHost): Promise<{
     store = postgres;
   } else store = new QuotaStore(host.stateDir);
   const federation = new QuotaFederation(host, store);
+  host.registerQuotaOverviewProvider?.(async (request, deviceId) => {
+    const overview = await federation.list(request, deviceId);
+    return overview.devices.map((device) => ({
+      deviceId: device.deviceId,
+      status: device.status,
+      views: device.views,
+    }));
+  });
 
   async function session(
     request: FastifyRequest,

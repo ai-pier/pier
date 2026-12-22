@@ -33,6 +33,7 @@ export interface MatterCreateFormProps {
   onCreated(matterId: string): void;
   onBootstrapped?(result: BootstrapMatterResult): void | Promise<void>;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
+  onOpenImportGroups?(): void;
   onInvalidate(): void;
 }
 
@@ -50,6 +51,7 @@ export function MatterCreateForm({
   onCreated,
   onBootstrapped,
   onAssist,
+  onOpenImportGroups,
   onInvalidate,
 }: MatterCreateFormProps) {
   const manualFormId = useId();
@@ -143,6 +145,24 @@ export function MatterCreateForm({
   return (
     <div className="matter-create-form">
       <div className="matter-create-scroll">
+        {onOpenImportGroups && (
+          <div className="matter-create-import-entry">
+            <span>
+              {isEn
+                ? 'Already organized sessions in Codex?'
+                : '已在 Codex 等运行时按分组整理过会话？'}
+            </span>
+            <button
+              type="button"
+              className="matter-create-import-entry-btn"
+              data-testid="matter-create-import-groups-btn"
+              onClick={onOpenImportGroups}
+            >
+              <Icon name="layers" size={12} />
+              <span>{isEn ? 'Import local groups' : '导入本地分组'}</span>
+            </button>
+          </div>
+        )}
         {onAssist && (
           <>
             <MatterQuickCreateAssist

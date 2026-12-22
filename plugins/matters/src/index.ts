@@ -25,6 +25,8 @@ import { registerDelegationRoutes } from './routes/delegations.ts';
 import { registerDispatchRoute } from './routes/dispatch.ts';
 import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
+import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
+import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
 
 export * from './intake.ts';
 export { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
@@ -108,7 +110,26 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         }),
       );
       const context = createMatterRouteContext(host, store, engine);
-      const { matterGrants, assertMatterAccess, pendingClaimSeqBeforeSend } = context;
+      const { matterGrants, assertMatterAccess, canAccessMatter, pendingClaimSeqBeforeSend } =
+        context;
+
+      // Generic, read-only routing scope authorizer: validates caller access to
+      // shared matter-scoped routing preferences and projects nearest-first ancestors.
+      host.registerRoutingScopeAuthorizer?.(async (req, scope, scopeId, action) => {
+        if (scope !== 'matter') return undefined;
+        const matter = await store.getMatter(scopeId);
+        if (!matter) return { allowed: false };
+        const allowed = await canAccessMatter(req, action, matter);
+        if (!allowed) return { allowed: false };
+        const ancestors = await store.ancestorChain(matter.id);
+        const visibleAncestors: string[] = [];
+        for (const ancestor of [...ancestors].reverse()) {
+          if (await canAccessMatter(req, 'read', ancestor)) {
+            visibleAncestors.push(ancestor.id);
+          }
+        }
+        return { allowed: true, ancestorScopeIds: visibleAncestors };
+      });
 
       // Generic, read-only permission contribution: the target matter's own
       // policy wins, then the nearest ancestor up to the root. The daemon maps
@@ -173,7 +194,18 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       });
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
-      unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
+      unsubscribes.push(
+        host.onEvent((event) => {
+          void reconcileHabitLearningOnEvent(store, event).catch((error) => {
+            host.log('warn', 'matters.habit_learning.reconcile_failed', {
+              sessionId: event.sessionId,
+              eventType: event.type,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+          return engine.handleEvent(event);
+        }),
+      );
       unsubscribes.push(host.onHumanSendLifecycle((ev) => engine.handleHumanSendLifecycle(ev)));
 
       // A request can rebuild its envelope. Keep only its final counts until creation succeeds.
@@ -359,6 +391,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerDispatchRoute(api, context, options.worktreeBase);
           registerHandoverRoute(api, context);
           registerResolveRoute(api, context);
+          registerNativeGroupsRoutes(api, context);
         },
         {
           allowUserPrincipals: true,
@@ -398,7 +431,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 }
 export * from './cold-start.ts';
 export * from './model.ts';
+export * from './delivery-receipt.ts';
+export * from './context-pack.ts';
+export * from './callback-batching.ts';
 export * from './handover-types.ts';
+export * from './native-groups.ts';
+export * from './habit-learning.ts';
 export { executeCoordinatorHandover, assertNotDemotedCoordinator } from './handover.ts';
 export * from './client.ts';
 export * from './tools.ts';

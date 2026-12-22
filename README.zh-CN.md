@@ -2,9 +2,9 @@
 
 # AI Pier
 
-**开放的多设备 Agent 指挥作战与会话协同底座**
+**零入侵的多设备通用 Agent 事项指挥底座**
 
-_基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue 组件，跨设备发现、实时观测、协同调度并加密分享原生 Agent 会话。自带的 Web 界面是一套开源能力样板间——你可以直接使用、按需拆解复用，或完全丢弃自带界面，自建属于自己的 Agent 指挥作战平台。_
+_不再在十几扇终端、多台机器和聊天窗口间充当“人肉路由器”。AI Pier 零入侵接管你本机与远端机器上已有的 Codex、Claude Code、Agy、Gemini/OpenCode 等原生 Agent，以 **「事项（Matter）+ 继承记忆 + 跨机委派」** 统一推进研发、深度调研、文档与自动化工作流——手机和电脑一样顺手，随时无缝切回原生客户端，亦可完全丢弃自带界面，基于 HTTP/SSE、SDK、MCP 与 React/Vue 组件自建你的 Agent 平台。_
 
 <p>
   <a href="./README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong>
@@ -12,10 +12,10 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 
 <p>
   <a href="https://ai-pier.github.io/pier/?lang=zh"><strong>在线文档站</strong></a> &nbsp;·&nbsp;
-  <a href="https://ai-pier.github.io/pier/demo/?lang=zh"><strong>在线交互 Demo</strong></a> &nbsp;·&nbsp;
-  <a href="./docs/matters.md"><strong>主控 + 事项最佳实践</strong></a> &nbsp;·&nbsp;
-  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
-  <a href="#核心场景与能力样板间">核心场景</a> &nbsp;·&nbsp;
+  <a href="https://ai-pier.github.io/pier/demo/?lang=zh"><strong>60 秒在线交互体验</strong></a> &nbsp;·&nbsp;
+  <a href="./docs/matters.md"><strong>事项与主控最佳实践</strong></a> &nbsp;·&nbsp;
+  <a href="#快速开始">1 分钟上手</a> &nbsp;·&nbsp;
+  <a href="#为什么选择-ai-pier">核心差异</a> &nbsp;·&nbsp;
   <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
   <a href="./examples/README.zh-CN.md">代码示例</a>
 </p>
@@ -30,22 +30,39 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 
 <br />
 
-<img src="./docs/images/showcase-context-handoff.png" alt="AI Pier — 跨设备 @ 会话上下文直供（在 Mac Codex 中 @ 开发机 Agy App）" width="100%" />
+<img src="./docs/images/showcase-context-handoff.png" alt="AI Pier — 跨设备多 Agent 事项指挥与上下文直供" width="100%" />
 
 </div>
 
 ---
 
-## 核心设计理念
+## 为什么选择 AI Pier
 
-大多数 Agent 工具把你锁定在封闭界面里，或把对话复制进另一套独立后端。**AI Pier** 坚持三条底线原则：
+大多数多 Agent 工具要么把你锁死在单一模型厂商，要么把产品骨架焊死在 `Git Repo → Worktree → PR`（离开写代码就难以运转）。**AI Pier** 从底座出发，提供 4 个截然不同的工程优势：
 
-1. **能力底座开放，样板间可拆可换可丢弃**
-   所有能力都沉淀为可组合的平台原语：标准化 HTTP/SSE 接口、`@ai-pier/sdk`、标准 stdio MCP 工具、可嵌入的 `@ai-pier/react` / `@ai-pier/vue` 渲染组件，以及服务端强隔离的单会话密码分享。自带 Web 界面只是这套底座的**参考样板间**——你可以直接用、只复用局部组件，也可以**完全丢弃自带前端**，从零搭建自己的 Agent 指挥作战平台。
-2. **原生所有权归属原设备，极低侵入、无感切换且不伤模型效果**
-   原生运行时（Codex CLI、Claude Code、Agy CLI/App 或任何自定义 [`RuntimeExtension`](./docs/runtime-extensions.md)）始终是会话历史、写锁、模型目录、思考深度、权限模式与审批的唯一事实来源。**普通独立会话全程零额外上下文注入**——Pier 不劫持系统提示词、不往每轮对话里灌水塞冗长框架指令，确保原汁原味的模型推理效果，让你随时在原生终端 / 客户端与 AI Pier 之间无感来回切换；即便开启多会话事项协作，也只在首轮或原地升格主控时给一次极简角色指针，共享记忆与花名册全程按需拉取。汇总中心通过证书指纹校验的 WSS + JSON-RPC 聚合多台设备，并把读写与续聊路由回原设备执行。
-3. **为跨设备上下文传递与高并发多机日常而生**
-   管 1 个本机会话很简单，但把 **Mac 上的 Codex**、**Linux 开发机上的 Agy App / Claude Code** 以及几十上百个跨机并行会话打通才是真实刚需。Pier 原生内置**跨设备 `@session` 上下文直供**、**清爽注意力分流**、**全会话网状协作（Mesh）**与**单会话加密分享**。
+| 核心差异                             | AI Pier 怎么做                                                                                                                                                                         | 带给你的直接收益                                                                       |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| **1. 不止写代码（Matter-First）**    | 核心底座默认 **0 插件、100% 领域无关**；以「递归事项 + Pull-first 继承记忆 + 托管回调 + Handover 2.0 原子交接」组织任意长周期工作，`git`/`terminal`/`preview` 插件在非代码目录自动隐藏 | 一套工作台同时推进**软件研发、深度调研、方案文档、定时巡检与跨部门事项**，换主控不丢活 |
+| **2. 零入侵保原味（Zero-Hijack）**   | 原生运行时始终是唯一事实源；独立会话与纯归类会话 **0 提示词注入**，绝不篡改或隔离 `~/.codex` / `~/.claude`；Pinned WSS 多机联邦直连原设备                                              | 100% 保留模型原生推理质量与高 Prompt 缓存命中率，随时无感切回原生终端或客户端          |
+| **3. 实证智能路由与配额保护**        | 提供只读 `quota_read` / `route_recommend`，合并同账号多端共享额度池，在派发前阻断子会话隐式继承主控 `xhigh`，支持策略包 + 自然语言个人/事项偏好覆盖                                    | 告别额度黑盒与隐式高档烧额，低余量自动保护分流，开箱零心智负担                         |
+| **4. 把复杂藏在 AI 后面 + 手机秒开** | 全平台内置 **AI 原生主控代配**（一句话配定时任务、通知、同步与规则，敏感凭据本地 `0600` 隔离）；移动端冷启动同步 JS 瘦身 **54.5%**（`581.9 KB`）+ `2 KB` 零闪白骨架                    | 告别配置表单墙；手机零安装秒开即用，支持裸路径文件链接与 `.pdf` 安全产物预览           |
+
+---
+
+## 四大高频场景（研发与非代码皆为一等公民）
+
+1. **长周期通用事项协同（研发 × 调研 × 文档 × 汇报）**：在父事项沉淀事实基线与共享记忆，拆出子事项并行做竞品调研、文档定稿或产品发布；主控非阻塞统筹，通过结构化交付回执（`receipt`）与并行短窗合批唤醒收口，上下文过长时用 **Handover 2.0** 单事务原子交接主控，物理拦截旧主控误派。
+2. **多机多模型并发研发与跨家族复核**：跨 Mac 与多台 Linux 开发机统一纳管 Codex、Claude Code、Agy、Gemini/OpenCode 等异构 Agent；同一事项下用擅长高速执行的模型并行实现，再由另一家族模型独立只读复核，消除单模型盲区。
+3. **跨设备 `@session` 上下文直供（零复制粘贴）**：在任意对话敲 `@` 即可引用另一台机器、另一个运行时的实时或历史会话；同机或 MCP 会话传极轻引用，跨机非 MCP 自动附精炼摘要，点芯片右侧滑出实时原文。
+4. **手机一等公民工作台 + 单会话密码分享**：通勤手机秒开处理审批、拍板、预览本地 Markdown/PDF 产物；也可对任意单条会话生成带密码、权限（只读/可续聊）和有效期的隔离分享链接（默认拒绝白名单严格隔离其他一切会话）。
+
+---
+
+## 一句话选型参考
+
+- 只需要**单机写代码**且强依赖现成 Git Worktree / 一键 PR 按钮 → 可选专注代码场景的桌面 ADE；
+- 只使用**单一厂商模型**与单一本机环境 → 厂商自带远程客户端即可满足；
+- 需要**跨多台机器、多模型零锁定协同**，希望把**研发、调研、文档与自动化统一装进长周期「事项」**，或需要**开源可嵌入的 SDK / React·Vue / Webhook Hub 底座** → **AI Pier 正是为此而生**。
 
 ---
 
@@ -320,7 +337,7 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 | **CLI、MCP 与 HTTP 接口参考**       | [docs/api.md](./docs/api.md)                                     | [docs/api.en.md](./docs/api.en.md)                                     |
 | **Agent CLI 技能（`ai-pier`）**     | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   |
 | **架构设计、生命周期与嵌入指南**    | [docs/integration.md](./docs/integration.md)                     | [docs/architecture.md](./docs/architecture.md)                         |
-| **PierPlugin v1 与 8 大官方插件**   | [docs/plugins.md](./docs/plugins.md)                             | [docs/plugins.en.md](./docs/plugins.en.md)                             |
+| **PierPlugin v1 与 10 大官方插件**  | [docs/plugins.md](./docs/plugins.md)                             | [docs/plugins.en.md](./docs/plugins.en.md)                             |
 | **运行时扩展（协议 v1）**           | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       |
 | **代理网关与 CLI 插件扩展指南**     | [docs/extensions.md](./docs/extensions.md)                       | [docs/extensions.en.md](./docs/extensions.en.md)                       |
 | **开发、测试、打包与免密发包**      | [docs/development.md](./docs/development.md)                     | [docs/development.en.md](./docs/development.en.md)                     |

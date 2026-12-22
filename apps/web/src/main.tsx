@@ -1,12 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
+import { seedWorkspaceAccess } from '@ai-pier/react/shell';
 import { useVisualViewport } from './useVisualViewport.ts';
 import { pierKeys } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
-import { NodeRedirectView } from './NodeRedirectView.tsx';
-import { SharedSessionPage } from './SharedSessionPage.tsx';
+import { BootSkeleton } from './BootSkeleton.tsx';
 import { LocaleProvider, useLocale } from './i18n.tsx';
 import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
@@ -28,6 +37,13 @@ import {
   forgetPasswordSession,
 } from './environment.ts';
 import { Workspace } from './Workspace.tsx';
+
+const NodeRedirectView = lazy(() =>
+  import('./NodeRedirectView.tsx').then((mod) => ({ default: mod.NodeRedirectView })),
+);
+const SharedSessionPage = lazy(() =>
+  import('./SharedSessionPage.tsx').then((mod) => ({ default: mod.SharedSessionPage })),
+);
 
 function AuthenticatedWorkspace({
   api,
@@ -62,10 +78,46 @@ function AuthenticatedWorkspace({
   const authUnauthorized =
     (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) ||
     (accessQuery.error instanceof PierClientError && accessQuery.error.status === 401);
+  const isNodeRole = devicesQuery.data?.role === 'node';
+  const confirmedNonNode = !authUnauthorized && devicesQuery.data !== undefined && !isNodeRole;
 
   if (!roleSettled && !devicesQuery.isPending && !accessQuery.isPending) {
     setRoleSettled(true);
   }
+
+  // Parallel boot prefetch: kick off catalog and attention dismissals alongside
+  // /api/devices + /api/access so Workspace mounts with data already ready or
+  // in-flight (zero extra RTT, zero duplicate requests).
+  useEffect(() => {
+    if (authUnauthorized || isNodeRole) return;
+    void cache.prefetchQuery({
+      queryKey: pierKeys.catalog,
+      queryFn: ({ signal }) => api.list({ signal }),
+      retry: false,
+    });
+    void cache.prefetchQuery({
+      queryKey: ['attention-dismissals'],
+      queryFn: ({ signal }) => api.attentionDismissals({ signal }),
+      retry: false,
+    });
+  }, [api, cache, authUnauthorized, isNodeRole]);
+
+  // Prefetch /api/plugins as soon as /api/devices confirms this is not a
+  // collector node (collector nodes must never fetch or mount plugins).
+  useEffect(() => {
+    if (!confirmedNonNode) return;
+    void cache.prefetchQuery({
+      queryKey: ['plugins'],
+      queryFn: ({ signal }) => api.plugins({ signal }),
+      retry: false,
+    });
+  }, [api, cache, confirmedNonNode]);
+
+  useEffect(() => {
+    if (accessQuery.data) {
+      seedWorkspaceAccess(api, accessQuery.data);
+    }
+  }, [api, accessQuery.data]);
 
   const identitySettled =
     !authUnauthorized && (roleSettled || (!devicesQuery.isPending && !accessQuery.isPending));
@@ -87,12 +139,19 @@ function AuthenticatedWorkspace({
   const deferredScope = scopeTransition?.deferredScope;
 
   useEffect(() => {
+    if (!authUnauthorized && !isNodeRole) return;
+    void cache.cancelQueries({ queryKey: pierKeys.catalog });
+    void cache.cancelQueries({ queryKey: ['attention-dismissals'] });
+    void cache.cancelQueries({ queryKey: ['plugins'] });
     if (authUnauthorized) {
+      cache.removeQueries({ queryKey: pierKeys.catalog });
+      cache.removeQueries({ queryKey: ['attention-dismissals'] });
+      cache.removeQueries({ queryKey: ['plugins'] });
       mountedScopeRef.current = undefined;
       const token = readToken();
       if (token) forgetPasswordSession(token);
     }
-  }, [authUnauthorized]);
+  }, [authUnauthorized, isNodeRole, cache]);
 
   useEffect(() => {
     if (!deferredScope) return;
@@ -112,7 +171,7 @@ function AuthenticatedWorkspace({
   }
 
   if (!scopeTransition) {
-    return <div className="node-redirect-shell" aria-busy="true" />;
+    return <BootSkeleton />;
   }
 
   const draftAccountScope = scopeTransition.activeScope;
@@ -121,19 +180,21 @@ function AuthenticatedWorkspace({
   if (devicesQuery.data?.role === 'node') {
     mountedScopeRef.current = undefined;
     return (
-      <NodeRedirectView
-        api={api}
-        workspace={devicesQuery.data}
-        theme={theme}
-        onToggleTheme={onToggleTheme}
-        onLeftWorkspace={() => {
-          void Promise.all([
-            cache.invalidateQueries({ queryKey: ['devices'] }),
-            cache.invalidateQueries({ queryKey: ['new-session-devices'] }),
-            cache.invalidateQueries({ queryKey: pierKeys.catalog }),
-          ]);
-        }}
-      />
+      <Suspense fallback={<BootSkeleton />}>
+        <NodeRedirectView
+          api={api}
+          workspace={devicesQuery.data}
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+          onLeftWorkspace={() => {
+            void Promise.all([
+              cache.invalidateQueries({ queryKey: ['devices'] }),
+              cache.invalidateQueries({ queryKey: ['new-session-devices'] }),
+              cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+            ]);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -210,7 +271,13 @@ function App() {
       }),
     };
   }, [shareId, token]);
-  if (shareId) return <SharedSessionPage key={shareId} shareId={shareId} />;
+  if (shareId) {
+    return (
+      <Suspense fallback={<BootSkeleton />}>
+        <SharedSessionPage key={shareId} shareId={shareId} />
+      </Suspense>
+    );
+  }
   return connection ? (
     <QueryClientProvider key={token} client={connection.queries}>
       <AuthenticatedWorkspace

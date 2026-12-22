@@ -2,6 +2,17 @@ import { z } from 'zod';
 import { PierError, resolveInheritedPermissionMode } from '@ai-pier/core';
 import type { Activity, Agent, PierMcpAccess, Receipt, ReplySettings } from '@ai-pier/core';
 import type { ColdStartLocale } from './cold-start.ts';
+import type { RoutingBudget, RoutingNeed, RoutingRiskLevel } from '@ai-pier/core/routing';
+import type {
+  DispatchContextRefs,
+  MatterContextPacks,
+  MatterContextPacksPatch,
+} from './context-pack.ts';
+import {
+  formatCompactReceiptFields,
+  receiptNeedsDeepRead,
+  type DeliveryReceipt,
+} from './delivery-receipt.ts';
 
 export { resolveInheritedPermissionMode };
 
@@ -81,6 +92,7 @@ export const matterLimits = {
   maxEscalationOptions: 6,
   escalationOptionChars: 200,
   escalationCustomReplyChars: 1000,
+  maxCallbackBatchWindowMs: 60_000,
 } as const;
 
 export const matterDefaultPermissionModes = ['full-access', 'auto', 'ask', 'read-only'] as const;
@@ -114,12 +126,14 @@ export interface MatterPolicy {
   defaultMaxAutoRounds: number;
   autoWakeSupervisors: boolean;
   defaultPermissionMode?: MatterDefaultPermissionMode;
+  callbackBatchWindowMs?: number;
 }
 
 export interface MatterPolicyInput {
   defaultMaxAutoRounds?: number;
   autoWakeSupervisors?: boolean;
   defaultPermissionMode?: MatterDefaultPermissionMode | null;
+  callbackBatchWindowMs?: number | null;
 }
 
 export interface Matter {
@@ -130,7 +144,9 @@ export interface Matter {
   status: MatterStatus;
   ownerId?: string;
   scopeKey?: string;
+  sourceGroupKey?: string;
   policy: MatterPolicy;
+  contextPacks?: MatterContextPacks;
   createdAt: string;
   updatedAt: string;
 }
@@ -143,6 +159,10 @@ export interface UpdateMatterSessionIndexInput {
   summary?: string | null;
   tags?: string[];
   workState?: MatterSessionWorkState;
+  receipt?: DeliveryReceipt | null;
+  delegationId?: string;
+  /** Optional optimistic guard: reject if the session was rebound to a different matter. */
+  expectedMatterId?: string;
   indexedSessionUpdatedAt?: string;
   indexedBy?: string;
 }
@@ -222,6 +242,7 @@ interface MatterSessionIndex {
   tags?: string[];
   workState: MatterSessionWorkState;
   lastDigest?: string;
+  receipt?: DeliveryReceipt;
   indexedSessionUpdatedAt?: string;
   indexedAt?: string;
 }
@@ -308,6 +329,13 @@ export interface DispatchMatterInput {
   goal: string;
   acceptanceCriteria?: string;
   childRole?: MatterSessionRole;
+  role?: string;
+  risk?: RoutingRiskLevel;
+  needs?: RoutingNeed[];
+  budget?: RoutingBudget;
+  useContextPack?: boolean;
+  contextRefs?: DispatchContextRefs;
+
   deviceId?: string;
   settings?: ReplySettings;
   pierMcp?: PierMcpAccess;
@@ -345,11 +373,13 @@ export interface MatterDelegation extends Partial<DispatchFacts> {
   maxAutoRounds: number;
   lastChildActivity?: Activity['state'];
   lastSummary?: string;
+  receipt?: DeliveryReceipt;
   escalation?: MatterEscalation;
   escalationRevision: number;
   pendingEscalationClaim?: MatterPendingEscalationClaim;
   inputRev: number;
   pendingCallback: boolean;
+  pendingSince?: string;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -545,7 +575,9 @@ export interface CreateMatterInput {
   summary?: string;
   ownerId?: string;
   scopeKey?: string;
+  sourceGroupKey?: string;
   policy?: MatterPolicyInput;
+  contextPacks?: MatterContextPacks;
 }
 
 export interface BootstrapMatterMemoryInput {
@@ -598,6 +630,7 @@ export interface UpdateMatterInput {
   status?: MatterStatus;
   scopeKey?: string | null;
   policy?: MatterPolicyInput;
+  contextPacks?: MatterContextPacksPatch | null;
 }
 
 export interface AssignMatterSessionInput {
@@ -632,6 +665,7 @@ export interface UpdateDelegationInput {
   status?: DelegationStatus;
   maxAutoRounds?: number;
   lastSummary?: string;
+  receipt?: DeliveryReceipt | null;
   escalation?: MatterEscalation | null;
   resetAutoRounds?: boolean;
 }
@@ -668,6 +702,7 @@ export interface MatterCallbackEventItem {
   maxAutoRounds: number;
   finalReply?: string;
   digest: string;
+  receipt?: DeliveryReceipt;
   escalationReason?: string;
   escalationOptions?: readonly string[];
 }
@@ -817,8 +852,15 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
       `status=${item.status}`,
       `rounds=${item.autoRounds}/${item.maxAutoRounds}`,
       `goal=${JSON.stringify(cleanInline(item.goal, 180))}`,
-      `digest=${JSON.stringify(cleanInline(item.digest, 260))}`,
     ];
+    if (item.receipt) {
+      parts.push(...formatCompactReceiptFields(item.receipt));
+      if (item.digest?.trim()) {
+        parts.push(`digest=${JSON.stringify(cleanInline(item.digest, 160))}`);
+      }
+    } else {
+      parts.push(`digest=${JSON.stringify(cleanInline(item.digest, 260))}`);
+    }
     if (item.escalationReason) {
       parts.push(`escalation=${JSON.stringify(cleanInline(item.escalationReason, 200))}`);
     }
@@ -827,6 +869,27 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     }
     return parts.join(' | ');
   });
+  const hasWaitingApproval = items.some((item) => item.status === 'waiting-approval');
+  const hasEscalation = items.some(
+    (item) => item.status === 'needs-human' || Boolean(item.escalationReason),
+  );
+  const allCleanReceipts =
+    !hasWaitingApproval &&
+    !hasEscalation &&
+    items.length > 0 &&
+    items.every((item) => Boolean(item.receipt) && !receiptNeedsDeepRead(item.receipt));
+
+  const alerts: string[] = [];
+  if (hasWaitingApproval) {
+    alerts.push('waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。');
+  }
+  if (hasEscalation) {
+    alerts.push('escalation / needs-human 请优先评估卡点，决定继续推进或升级人工拍板。');
+  }
+  const actionLine = allCleanReceipts
+    ? '验收：回执齐全可直接决策（仅异常或 P0/P1 时按需 session_read）；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。'
+    : '验收：缺回执或有异常/P0-P1 项请按需 session_read 并用 matter_session_note 更新；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。';
+
   const metadata = lines.join('\n');
   const header = [
     CALLBACK_OPEN,
@@ -839,15 +902,7 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     CALLBACK_CLOSE,
     '',
   ].join('\n');
-  const footer = [
-    ...(items.some((item) => item.status === 'waiting-approval')
-      ? ['waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。']
-      : []),
-    '请用 session_read 或 pier read 核查待验收项，读后用 matter_session_note 或 pier matter note 更新索引。',
-    '1) 若有明确可自主修复的缺漏，用 session_send 或 pier send --as-agent 通知子会话继续迭代；',
-    '2) 若已达标，用 matter_delegate(status="completed") 或 pier matter delegation <delegationId> --status completed 收口并按需用 matter_memory_upsert / pier matter memory 沉淀关键结论，若还有后续无歧义步骤可继续派发；',
-    '3) 若需要人工拍板、外部授权或已卡死，请调用 matter_escalate 或 pier matter escalate <delegationId> --reason ... 将背景与建议选项升级给用户。',
-  ].join('\n');
+  const footer = [...alerts, actionLine].join('\n');
   const finals = items.filter(
     (item): item is MatterCallbackEventItem & { finalReply: string } => !!item.finalReply,
   );

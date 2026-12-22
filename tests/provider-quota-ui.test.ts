@@ -135,6 +135,44 @@ const root=createRoot(document.getElementById('card'));
 root.render(React.createElement(PierQuotaCard,{view:unsupportedView,locale:locale||'zh',now:Date.now(),pending:Boolean(pending),canRefresh:false,onRefresh:()=>{window.__unsupportedClicks+=1;}}));
 window.disposeUnsupported=()=>root.unmount();
 };
+window.mountShared=(theme,locale,separate)=>{
+window.sharedRefreshCalls=[];
+const nowIso=new Date().toISOString();
+const cliTarget={deviceId:'dev-shared',sourceBindingId:'agy.aaaaaaaaaaaaaaaaaaaaaaaa',owner:{kind:'runtime',agent:'agy'},quotaScopeId:'shared-agy-scope',accountGeneration:'shared-gen-1'};
+const appTarget={deviceId:'dev-shared',sourceBindingId:'agy-app.bbbbbbbbbbbbbbbbbbbbbbbb',owner:{kind:'runtime',agent:'agy-app'},quotaScopeId:separate?'distinct-app-scope':'shared-agy-scope',accountGeneration:separate?'distinct-gen-2':'shared-gen-1'};
+const makeView=(target,label,remaining)=>({target,capabilities:{active:'supported',passive:false},current:{kind:'available',snapshot:{version:1,target,label,observedAt:nowIso,completeness:'complete',windows:[{id:'Gemini Models:gemini-weekly',label:'Gemini Models · Weekly Limit Remaining',metric:{kind:'percent',usedPercent:100-remaining,remainingPercent:remaining},modelMatch:{kind:'group',groupId:'Gemini Models'},source:'active',observedAt:nowIso,windowSeconds:604800,resetsAt:new Date(Date.now()+86400000*5).toISOString()}]}},freshness:'fresh',connectivity:'online',fetchedAt:nowIso});
+const sharedClient={requestJson:async(path,init)=>{
+if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'dev-shared',deviceName:'Shared Box',online:true,status:'ready',views:[makeView(cliTarget,'Agy CLI',83),makeView(appTarget,'Agy App',separate?55:83)],refreshableTargets:[quotaTargetKey(cliTarget),quotaTargetKey(appTarget)]}]};
+if(path==='/api/plugins/usage/quota/refresh'){
+window.sharedRefreshCalls.push(JSON.parse(init&&init.body||'{}'));
+return makeView(cliTarget,'Agy CLI',72);
+}
+throw new Error('Unexpected shared path '+path);
+}};
+const root=createRoot(document.getElementById('overview'));
+root.render(React.createElement(PierQuotaOverview,{client:sharedClient,theme,locale:locale||'zh'}));
+window.disposeShared=()=>root.unmount();
+};
+window.mountSharedInitial=()=>{
+window.sharedInitialRefreshCalls=[];
+const nowIso=new Date().toISOString();
+const cliTarget={deviceId:'dev-init',sourceBindingId:'agy.aaaaaaaaaaaaaaaaaaaaaaaa',owner:{kind:'runtime',agent:'agy'},quotaScopeId:'verified-cold-scope',accountGeneration:'gen-cold-1'};
+const appTarget={deviceId:'dev-init',sourceBindingId:'agy-app.bbbbbbbbbbbbbbbbbbbbbbbb',owner:{kind:'runtime',agent:'agy-app'},quotaScopeId:'verified-cold-scope',accountGeneration:'gen-cold-1'};
+const coldView=target=>({target,capabilities:{active:'supported',passive:false},current:{kind:'unavailable',reason:'not-observed'},freshness:'stale',connectivity:'online'});
+const establishedView=target=>({target,capabilities:{active:'supported',passive:false},current:{kind:'available',snapshot:{version:1,target,label:target.owner.agent==='agy'?'Agy CLI':'Agy App',observedAt:nowIso,completeness:'complete',windows:[{id:'w1',label:'Weekly',metric:{kind:'percent',usedPercent:15,remainingPercent:85},modelMatch:{kind:'all'},source:'active',observedAt:nowIso,windowSeconds:604800}]}},freshness:'fresh',connectivity:'online',fetchedAt:nowIso});
+const initClient={requestJson:async(path,init)=>{
+if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'dev-init',deviceName:'Init Box',online:true,status:'ready',views:[coldView(cliTarget),coldView(appTarget)],refreshableTargets:[quotaTargetKey(cliTarget),quotaTargetKey(appTarget)]}]};
+if(path==='/api/plugins/usage/quota/refresh'){
+const req=JSON.parse(init&&init.body||'{}');
+window.sharedInitialRefreshCalls.push(req);
+return establishedView(req.owner.agent==='agy'?cliTarget:appTarget);
+}
+throw new Error('Unexpected init path '+path);
+}};
+const root=createRoot(document.getElementById('overview'));
+root.render(React.createElement(PierQuotaOverview,{client:initClient,theme:'light',locale:'zh'}));
+window.disposeSharedInitial=()=>root.unmount();
+};
 `;
 
 test(
@@ -679,6 +717,177 @@ test(
       assert.match(text, /not an error/i);
       assert.ok(!/stale/i.test(text), `english unsupported must not say stale: ${text}`);
       await page.close();
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'shared Agy account pool collapses into one card, filters by either channel, refreshes once, and renders cleanly in light/dark at 1440px and 390px',
+  { timeout: 90_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readQuotaCss();
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    await mkdir(resolve(root, 'dist/quota-visual'), { recursive: true });
+    try {
+      for (const theme of ['light', 'dark'] as const) {
+        for (const width of [1440, 390] as const) {
+          const context = await browser.newContext({
+            viewport: { width, height: 844 },
+            hasTouch: width === 390,
+          });
+          const page = await context.newPage();
+          const errors: string[] = [];
+          page.on('pageerror', (error) => errors.push(error.message));
+          try {
+            await page.setContent(
+              `<html style="color-scheme:${theme}"><head><style>${css}</style></head><body style="margin:12px;background:${theme === 'dark' ? '#18181b' : '#fff'}"><div id="overview"></div></body></html>`,
+            );
+            await page.addScriptTag({ content: bundle.outputFiles[0].text });
+            await page.evaluate(
+              ({ theme }) => {
+                (
+                  window as unknown as {
+                    mountShared(theme: string, locale: string, separate: boolean): void;
+                  }
+                ).mountShared(theme, 'zh', false);
+              },
+              { theme },
+            );
+            const cards = page.getByTestId('pier-quota-card');
+            await cards.first().waitFor();
+            assert.equal(await cards.count(), 1, 'shared pool merges into exactly one card');
+            assert.equal(await cards.first().locator('.pier-q-name').innerText(), 'Agy');
+            assert.equal(
+              await cards.first().getByTestId('quota-shared-badge').innerText(),
+              'Agy App + Agy CLI 共用',
+            );
+
+            // Expand diagnostics and verify both source bindings are visible.
+            await cards.first().locator('.pier-q-diag > summary').click();
+            const diagText = await cards.first().getByTestId('quota-shared-bindings').innerText();
+            assert.match(diagText, /agy\.aaaaaaaaaaaaaaaaaaaaaaaa/);
+            assert.match(diagText, /agy-app\.bbbbbbbbbbbbbbbbbbbbbbbb/);
+
+            // Channel filter matches the shared card for both agy and agy-app.
+            const channelTrigger = page.getByRole('combobox', { name: '通道' });
+            await channelTrigger.click();
+            await page.getByRole('option', { name: 'agy-app', exact: true }).click();
+            assert.equal(await cards.count(), 1, 'filtering by agy-app still shows shared card');
+            await channelTrigger.click();
+            await page.getByRole('option', { name: 'agy', exact: true }).click();
+            assert.equal(await cards.count(), 1, 'filtering by agy still shows shared card');
+
+            // Clicking refresh triggers one request and updates percentage from 83% -> 72%.
+            await cards.first().getByTestId('quota-card-refresh').click();
+            await page.waitForFunction(() =>
+              document
+                .querySelector('[data-testid="pier-quota-card"]')
+                ?.textContent?.includes('72%'),
+            );
+            const refreshCount = await page.evaluate(
+              () =>
+                (window as unknown as { sharedRefreshCalls: unknown[] }).sharedRefreshCalls.length,
+            );
+            assert.equal(refreshCount, 1, 'single refresh updates the shared card once');
+
+            // Verify zero horizontal overflow at both desktop and 390px mobile viewports.
+            const overflow = await page.evaluate(() => ({
+              docOverflow:
+                document.documentElement.scrollWidth > document.documentElement.clientWidth,
+              cardRect: document
+                .querySelector('[data-testid="pier-quota-card"]')
+                ?.getBoundingClientRect(),
+              viewport: window.innerWidth,
+            }));
+            assert.equal(
+              overflow.docOverflow,
+              false,
+              `no horizontal overflow at ${width}px ${theme}`,
+            );
+            assert.ok(
+              overflow.cardRect && overflow.cardRect.right <= overflow.viewport,
+              `card fits inside ${width}px viewport`,
+            );
+
+            await page.screenshot({
+              path: resolve(root, `dist/quota-visual/shared-agy-${theme}-${width}.png`),
+              fullPage: true,
+            });
+            assert.deepEqual(errors, []);
+          } finally {
+            await context.close();
+          }
+        }
+      }
+
+      // Distinct scopes never merge; English locale renders "Shared by Agy App & Agy CLI".
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      try {
+        await page.setContent(
+          `<html style="color-scheme:light"><head><style>${css}</style></head><body style="margin:12px"><div id="overview"></div></body></html>`,
+        );
+        await page.addScriptTag({ content: bundle.outputFiles[0].text });
+        await page.evaluate(() => {
+          (
+            window as unknown as {
+              mountShared(theme: string, locale: string, separate: boolean): void;
+            }
+          ).mountShared('light', 'en', true);
+        });
+        await page.getByTestId('pier-quota-card').first().waitFor();
+        assert.equal(
+          await page.getByTestId('pier-quota-card').count(),
+          2,
+          'distinct scopes stay separate cards',
+        );
+        assert.equal(await page.getByTestId('quota-shared-badge').count(), 0);
+
+        await page.evaluate(() => {
+          (window as unknown as { disposeShared(): void }).disposeShared();
+          (
+            window as unknown as {
+              mountShared(theme: string, locale: string, separate: boolean): void;
+            }
+          ).mountShared('light', 'en', false);
+        });
+        await page.getByTestId('quota-shared-badge').waitFor();
+        assert.equal(
+          await page.getByTestId('quota-shared-badge').innerText(),
+          'Shared by Agy App & Agy CLI',
+        );
+
+        // P1-6: Cold verified not-observed shared pool auto-establishes with exactly ONE refresh request.
+        await page.evaluate(() => {
+          (window as unknown as { disposeShared(): void }).disposeShared();
+          (window as unknown as { mountSharedInitial(): void }).mountSharedInitial();
+        });
+        await page.waitForFunction(() =>
+          document.querySelector('[data-testid="pier-quota-card"]')?.textContent?.includes('85%'),
+        );
+        assert.equal(await page.getByTestId('pier-quota-card').count(), 1);
+        const initRefreshCount = await page.evaluate(
+          () =>
+            (window as unknown as { sharedInitialRefreshCalls: unknown[] })
+              .sharedInitialRefreshCalls.length,
+        );
+        assert.equal(initRefreshCount, 1, 'shared cold not-observed pool auto-establishes once');
+      } finally {
+        await page.close();
+      }
     } finally {
       await browser.close();
     }

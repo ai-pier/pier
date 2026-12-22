@@ -104,7 +104,7 @@ export function buildForkRequestOptions(input: {
   const settings = compactReplySettings({
     provider: input.targetProviderId,
     ...(input.model.trim() && { model: input.model.trim() }),
-    ...(!input.isTargetProxy && input.effort && { effort: input.effort }),
+    ...(input.effort && { effort: input.effort }),
     ...(effectivePermission && { permissionMode: effectivePermission }),
   });
 

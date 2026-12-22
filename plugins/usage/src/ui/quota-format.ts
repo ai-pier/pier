@@ -185,13 +185,15 @@ export function quotaStateTone(view: QuotaView): 'neutral' | 'default' {
 }
 
 /**
- * A cold runtime has only a synthetic `:unverified` scope and no snapshot.
- * Such a view can be established once through the authorized refresh fence.
+ * A cold supported runtime has no snapshot yet — either its scope is still a
+ * synthetic `:unverified` placeholder (`scope-unverified`) or its verified
+ * account has never been actively sampled (`not-observed`). Either state can be
+ * established once through the authorized refresh fence on initial mount.
  */
 export function isInitialQuotaView(view: QuotaView): boolean {
   return (
     view.current.kind === 'unavailable' &&
-    view.current.reason === 'scope-unverified' &&
+    (view.current.reason === 'scope-unverified' || view.current.reason === 'not-observed') &&
     !view.lastSnapshot &&
     view.capabilities?.active === 'supported'
   );

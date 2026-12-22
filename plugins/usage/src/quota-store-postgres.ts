@@ -59,6 +59,31 @@ export class PostgresQuotaStore implements QuotaMirrorStore {
       );
     });
   }
+  async writeIfTargetUnchanged(view: QuotaView, expectedTargetKey: string): Promise<boolean> {
+    quotaViewSchema.parse(view);
+    return this.db.transaction(async (tx) => {
+      const { rows } = await tx.query(
+        `SELECT target_key, payload FROM ${this.table} WHERE device_id=$1
+          AND payload->'target'->>'sourceBindingId'=$2
+          AND payload->'target'->'owner'=$3::jsonb FOR UPDATE`,
+        [view.target.deviceId, view.target.sourceBindingId, JSON.stringify(view.target.owner)],
+      );
+      if (rows.length !== 1 || String(rows[0]!.target_key) !== expectedTargetKey) return false;
+      const currentStored = quotaViewSchema.parse(rows[0]!.payload);
+      if (
+        currentStored.current.kind === 'unavailable' &&
+        currentStored.current.reason === 'scope-unverified'
+      ) {
+        return false;
+      }
+      await tx.query(
+        `INSERT INTO ${this.table}(target_key,device_id,payload) VALUES($1,$2,$3::jsonb)
+        ON CONFLICT(target_key) DO UPDATE SET payload=excluded.payload`,
+        [quotaTargetKey(view.target), view.target.deviceId, JSON.stringify(view)],
+      );
+      return true;
+    });
+  }
   async pruneDevices(authorizedDeviceIds: readonly string[]): Promise<void> {
     await this.db.query(`DELETE FROM ${this.table} WHERE NOT(device_id=ANY($1::text[]))`, [
       [...authorizedDeviceIds],

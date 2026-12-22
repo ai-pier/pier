@@ -9,6 +9,20 @@ import {
 } from '@ai-pier/core';
 import { localQuotaReadSchema } from './quota-schema.ts';
 
+export async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let listener: () => void = () => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    listener = () => reject(signal.reason);
+    signal.addEventListener('abort', listener, { once: true });
+  });
+  try {
+    return await Promise.race([operation, aborted]);
+  } finally {
+    signal.removeEventListener('abort', listener);
+  }
+}
+
 export function quotaFlightKey(target: QuotaTarget) {
   return JSON.stringify([
     target.deviceId,

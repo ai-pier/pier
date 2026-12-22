@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -34,11 +34,17 @@ import {
 } from './PermissionModePicker.tsx';
 
 import { useModelCatalog } from './model-catalog-cache.ts';
-import { effortNames, effortNamesEn } from './execution-labels.ts';
+import {
+  effortNames,
+  effortNamesEn,
+  resolveCatalogEffortState,
+  sanitizeModelSettingsForCatalog,
+} from './execution-labels.ts';
 import { type RuntimeChoice } from './execution-preset-selection.ts';
 import { ExecutionPresetsBar, type PresetControls } from './ExecutionPresetsBar.tsx';
 import { ExecutionPanelPresets } from './ExecutionPanelPresets.tsx';
 import { ExecutionPanelModels } from './ExecutionPanelModels.tsx';
+import { ExecutionPanelEffort } from './ExecutionPanelEffort.tsx';
 import { ExecutionPanelProviders } from './ExecutionPanelProviders.tsx';
 import { ExecutionPanelHeader } from './ExecutionPanelHeader.tsx';
 
@@ -152,8 +158,6 @@ export function ExecutionPanel({
   const catalogData = modelCatalog.data;
   const canSelectModel =
     modelConfigurable && !modelDisabled && catalogData?.controls?.model !== false;
-  const canSelectEffort =
-    modelConfigurable && !modelDisabled && !proxyActive && catalogData?.controls?.effort !== false;
   const models = catalogData?.models ?? [];
   const selection = modelCurrent ?? catalogData?.current;
   const nativeModel = selection?.model ?? providerDefaultModel;
@@ -167,8 +171,29 @@ export function ExecutionPanel({
     findReplyModel(models, visibleModelId)?.name ??
     (presets?.current.model === visibleModelId ? presets?.current.modelLabel : undefined) ??
     (visibleModelId === 'default' ? '默认模型' : visibleModelId);
-  const inheritedEffort = modelValue?.model ? selectedModel?.defaultEffort : nativeEffort;
-  const effort = showLastUsed ? undefined : (modelValue?.effort ?? inheritedEffort);
+  const { canSelectEffort, inheritedEffort, effort } = resolveCatalogEffortState({
+    configurable: modelConfigurable,
+    disabled: modelDisabled,
+    isProxy: isProxy || proxyActive,
+    catalog: catalogData,
+    selectedModel,
+    explicitModel: modelValue?.model,
+    explicitEffort: modelValue?.effort,
+    nativeEffort,
+    showLastUsed,
+  });
+  useEffect(() => {
+    if (!catalogData || !modelValue?.effort || !onChangeModel) return;
+    const sanitized = sanitizeModelSettingsForCatalog({
+      catalog: catalogData,
+      isProxy: isProxy || proxyActive,
+      selectedModel,
+      value: modelValue,
+    });
+    if (sanitized?.effort !== modelValue.effort) {
+      onChangeModel(sanitized);
+    }
+  }, [catalogData, isProxy, proxyActive, selectedModel, modelValue, onChangeModel]);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
@@ -503,57 +528,13 @@ export function ExecutionPanel({
                     aria-label="思考深度与权限模式"
                   >
                     {canSelectEffort && (
-                      <div className="exec-block">
-                        <div className="exec-col-title">
-                          <span>思考深度</span>
-                        </div>
-                        {!selectedModel ? (
-                          <p className="exec-state">
-                            {canSelectModel
-                              ? '选择模型后查看可用深度。'
-                              : '当前模型没有报告可用深度。'}
-                          </p>
-                        ) : !selectedModel.efforts.length ? (
-                          <p className="exec-state">该模型没有可选的思考深度。</p>
-                        ) : (
-                          <div className="exec-effort-pills" role="group" aria-label="思考深度">
-                            <button
-                              type="button"
-                              aria-pressed={!modelValue?.effort}
-                              className={'exec-pill' + (!modelValue?.effort ? ' is-active' : '')}
-                              onClick={() =>
-                                onChangeModel?.(
-                                  modelValue?.model ? { model: modelValue.model } : undefined,
-                                )
-                              }
-                            >
-                              {inheritedEffort
-                                ? `默认 (${effortNames[inheritedEffort] ?? inheritedEffort})`
-                                : '默认'}
-                            </button>
-                            {selectedModel.efforts.map((opt) => {
-                              const active = modelValue?.effort === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  aria-pressed={active}
-                                  title={opt.description || undefined}
-                                  className={'exec-pill' + (active ? ' is-active' : '')}
-                                  onClick={() =>
-                                    onChangeModel?.({
-                                      ...(modelValue?.model && { model: modelValue.model }),
-                                      effort: opt.id,
-                                    })
-                                  }
-                                >
-                                  {effortNames[opt.id] ?? opt.id}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                      <ExecutionPanelEffort
+                        canSelectModel={canSelectModel}
+                        selectedModel={selectedModel}
+                        modelValue={modelValue}
+                        inheritedEffort={inheritedEffort}
+                        onChangeModel={onChangeModel}
+                      />
                     )}
 
                     {showPermissions && (

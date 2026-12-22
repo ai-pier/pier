@@ -160,7 +160,10 @@ export function createSessionState({ service, hub, journal, events, directory }:
     sessionId: string,
     text: string,
     requestId: string,
-    options?: { images?: readonly ReplyImage[] },
+    options?: {
+      images?: readonly ReplyImage[];
+      beforeSend?: (effectiveSettings?: ReplySettings) => Promise<void>;
+    },
   ): Promise<Receipt> {
     const images = options?.images;
     if (images && images.length > replyImageLimits.count) {
@@ -168,6 +171,7 @@ export function createSessionState({ service, hub, journal, events, directory }:
     }
     const policy = await resolvePermissionPolicy(sessionId, undefined);
     const effectiveSettings = policy.settings;
+    await options?.beforeSend?.(effectiveSettings);
     if (service instanceof FederatedService && parseRemote(sessionId)) {
       const result = await dispatchRemoteMessage(
         service,

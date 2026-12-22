@@ -90,6 +90,8 @@ export interface ComposerProps {
   onOpenFile?(ref: FileLinkRef): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
   shortcutsActive?: boolean;
+  /** Incrementing trigger from sibling thread controls (e.g. Approvals bar) to open the Fork escape dialog. */
+  externalForkRequestSeq?: number;
 }
 export function useReplyComposer({
   id,

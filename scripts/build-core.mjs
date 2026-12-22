@@ -85,6 +85,7 @@ export async function buildCorePackage(root, output, version) {
           ]),
         ),
         engines: { node: '>=24.12' },
+        dependencies: { zod: manifest.dependencies.zod },
       },
       null,
       2,

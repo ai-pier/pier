@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { PGlite } from '@electric-sql/pglite';
 import { makeDirectPluginDb, withPluginDatabase } from './helpers/plugin-db.ts';
 import { chromium } from 'playwright';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -102,7 +103,9 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
     ].map((adapter) => ({ adapter, source: dir })),
     () => true,
   );
+  const providers = new ProviderStore(dir, {});
   const server = buildServer({
+    providers,
     journal,
     service,
     webRoot: resolve('apps/web/dist'),
@@ -166,6 +169,7 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
   }
   return {
     dir,
+    providers,
     repo,
     worktreeBase,
     api,
@@ -180,6 +184,17 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
     lead: sessions.get(nativeId)!,
   };
 }
+
+test('unsupported explicit MCP fails before creating a managed worktree', async (t) => {
+  const { dispatch, repo, worktreeBase } = await fixture(t);
+  const before = await git(repo, 'worktree', 'list', '--porcelain');
+  await assert.rejects(dispatch({ agent: 'other', pierMcp: 'read-write', worktree: 'create' }), {
+    status: 409,
+    code: 'pier_mcp_unavailable',
+  });
+  assert.equal(await git(repo, 'worktree', 'list', '--porcelain'), before);
+  await assert.rejects(readdir(worktreeBase), { code: 'ENOENT' });
+});
 
 test('disabled experiments keep ordinary prompts and inheritance, explicit modes are always read-only', async (t) => {
   const { repo, client, dispatch, launches, lead } = await fixture(t);
@@ -223,7 +238,25 @@ test('disabled experiments keep ordinary prompts and inheritance, explicit modes
 });
 
 test('dispatch profiles and custom role instructions preserve protocol and review context', async (t) => {
-  const { repo, client, dispatch, sessions, input, api } = await fixture(t);
+  const { repo, client, dispatch, sessions, input, api, providers } = await fixture(t);
+  providers.registerExtension('profile-test', {
+    providers: ['custom', 'alt', 'explicit', 'third'].map((id) => ({
+      id,
+      label: id,
+      wireApi: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:9/v1',
+      agents: [id === 'alt' ? 'other' : 'source'],
+      listModels: async () => [
+        {
+          id: id === 'explicit' ? 'direct' : id === 'alt' ? 'model2' : 'model1',
+          efforts: [
+            { id: 'low', description: '' },
+            { id: 'high', description: '' },
+          ],
+        },
+      ],
+    })),
+  });
   const defaults = (await client.getExperimentalSettings()).defaultRolePrompts;
   assert.deepEqual(Object.keys(defaults).sort(), ['coordinator', 'plan', 'review', 'work']);
   assert.doesNotMatch(JSON.stringify(defaults), /reviewRev|findings/);
@@ -334,11 +367,8 @@ test('dispatch profiles and custom role instructions preserve protocol and revie
 
 for (const backend of ['SQLite', 'PGlite']) {
   test(backend + ' dispatch, cleanup, settings and atomic memory', async (t) => {
-    const { client, repo, input, dispatch, launches, sessions, unlisted, api } = await fixture(
-      t,
-      undefined,
-      backend === 'PGlite' ? new PGlite() : undefined,
-    );
+    const { client, repo, input, dispatch, launches, sessions, unlisted, api, providers } =
+      await fixture(t, undefined, backend === 'PGlite' ? new PGlite() : undefined);
     await t.test('same-title memory creates are distinct and edits retain identity', async () => {
       const entries = await Promise.all(
         ['first', 'second'].map((content) =>
@@ -452,6 +482,18 @@ for (const backend of ['SQLite', 'PGlite']) {
           provider: 'native',
           permissionMode: 'full-access',
         });
+        providers.registerExtension('override-test', {
+          providers: [
+            {
+              id: 'proxy',
+              label: 'Proxy',
+              wireApi: 'openai-responses',
+              baseUrl: 'http://127.0.0.1:9/v1',
+              agents: ['source'],
+              listModels: async () => [{ id: 'm' }, { id: 'other' }],
+            },
+          ],
+        });
         await client.updateExperimentalSettings({
           dispatchProfiles: {
             work: { agent: 'source', provider: 'proxy', model: 'm', effort: 'high' },
@@ -512,11 +554,15 @@ test('automatic copies isolate committed code, preserve subdirectories, and stay
   assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
 });
 
-test('creation failure rolls back and both cancel endpoints only clean empty copies', async (t) => {
-  const { repo, worktreeBase, client, dispatch } = await fixture(t);
-  await assert.rejects(dispatch({ worktree: 'create', agent: 'absent', pierMcp: 'read-write' }));
+test('a native creation failure rolls back the managed worktree', async (t) => {
+  const { repo, worktreeBase, dispatch } = await fixture(t, 'create_failed');
+  await assert.rejects(dispatch({ worktree: 'create' }), { code: 'create_failed' });
   assert.deepEqual(await readdir(join(worktreeBase, 'repo')), []);
   assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+});
+
+test('both cancel endpoints only clean empty copies', async (t) => {
+  const { repo, client, dispatch } = await fixture(t);
   for (const patch of [true, false]) {
     const { delegation: d } = await dispatch({ worktree: 'create' });
     const result = patch

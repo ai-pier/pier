@@ -147,6 +147,7 @@ export type {
   DeviceRegistration,
   WorkspaceSearchOptions,
   WorkspacePermissionDefault,
+  PierReadyMeta,
   PierSubscriptionOptions,
   ConversationRead,
   WorkspaceAccessInfo,

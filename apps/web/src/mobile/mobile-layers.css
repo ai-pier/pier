@@ -5,6 +5,24 @@
    detail | compose -> the session thread or new-session page fills the frame;
    view -> a workspace view replaces the console entirely.
    ========================================================================== */
+@keyframes pier-mobile-layer-forward {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pier-mobile-layer-fade {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 760px) {
   .app-frame:is([data-mobile-layer='list'], [data-mobile-layer='more']) .shell-workspace {
     display: none;
@@ -14,9 +32,27 @@
     display: none;
   }
 
+  /* Pure-opacity GPU layer entrance avoids creating a temporary transform
+     containing block that would offset `position: fixed` descendants such as
+     maintenance notices during the transition window. */
+  .app-frame:is([data-mobile-layer='detail'], [data-mobile-layer='compose']) .shell-workspace {
+    animation: pier-mobile-layer-forward 160ms ease-out;
+  }
+
+  .app-frame[data-mobile-layer='list'] .shell .sidebar {
+    animation: pier-mobile-layer-fade 150ms ease-out;
+  }
+
   /* On mobile, NewChatFab in the thumb zone owns new-session entry; hide the
      duplicate top sidebar button without affecting desktop or standalone embeds. */
   .app-frame[data-mobile-layer] .sidebar .sidebar-new-chat-btn {
     display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .app-frame:is([data-mobile-layer='detail'], [data-mobile-layer='compose']) .shell-workspace,
+    .app-frame[data-mobile-layer='list'] .shell .sidebar {
+      animation: none;
+    }
   }
 }

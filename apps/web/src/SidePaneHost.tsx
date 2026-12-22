@@ -4,7 +4,6 @@ import type { PierClient } from '@ai-pier/sdk';
 import {
   PierArtifactPreview,
   PierSidePane,
-  PierToolsMenu,
   PierToolsMenuGrid,
   PierPluginSidePaneTab as PluginSidePaneTabMount,
   classifyFileLinkIcon,
@@ -13,6 +12,7 @@ import {
   type PierSidePaneTabIcon,
   type PierSidePaneTabItem,
 } from '@ai-pier/react';
+export { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
 import { usePlugins } from './plugin-host.ts';
 import { appBase } from './environment.ts';
 import type { UiLocale } from './i18n.tsx';
@@ -52,6 +52,7 @@ function artifactTabIcon(name: string, kind?: SessionArtifactKind): PierSidePane
   if (kind === 'html') return 'html';
   if (kind === 'markdown') return 'markdown';
   if (kind === 'image') return 'image';
+  if (kind === 'pdf') return 'pdf';
   if (kind === 'code') return 'code';
   return classifyFileLinkIcon(name);
 }
@@ -60,36 +61,6 @@ function formatLineRange(startLine?: number, endLine?: number): string {
   if (!startLine || startLine < 1) return '';
   if (endLine && endLine > startLine) return `:${startLine}-${endLine}`;
   return `:${startLine}`;
-}
-
-export function PluginSidePaneTriggers({
-  session,
-  locale,
-  theme,
-  openEntries,
-  activeTabId,
-  onOpenPluginTab,
-}: {
-  session?: Session;
-  locale: UiLocale;
-  theme: 'light' | 'dark';
-  openEntries?: readonly SidePaneEntry[];
-  activeTabId?: string;
-  onOpenPluginTab(tabKey: string): void;
-}) {
-  return (
-    <PierToolsMenu
-      session={session}
-      locale={locale}
-      theme={theme}
-      presentation="auto"
-      activeTabId={activeTabId?.replace(/^plugin:/, '')}
-      openTabIds={openEntries?.flatMap((entry) =>
-        entry.kind === 'plugin' ? [entry.pluginTabKey] : [],
-      )}
-      onOpenTab={onOpenPluginTab}
-    />
-  );
 }
 
 export function SidePaneHost({

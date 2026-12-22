@@ -1,20 +1,25 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { createElement, useEffect, useMemo, useState } from 'react';
-import type { BuiltinWebPlugin, PierClient, PierWebPluginActions } from '@ai-pier/sdk';
+import type {
+  BuiltinWebPlugin,
+  PierClient,
+  PierWebPluginActions,
+  PierWebPluginClient,
+} from '@ai-pier/sdk';
 import type {
   PierCoordinatorAssistRequest,
   PierCoordinatorAssistResult,
   PierWebPluginHost,
   PierWebState,
 } from '@ai-pier/core/plugin';
-import { PierPluginHost, usePierPluginHost } from '@ai-pier/react';
+import { PierPluginHost, usePierPluginHost } from '@ai-pier/react/shell';
 import { appendComposerDraft } from './composer-draft.ts';
 
 export type { BuiltinWebPlugin } from '@ai-pier/sdk';
 export {
   PierPluginSlot as PluginSlot,
   PierPluginWorkspaceView as PluginWorkspaceViewMount,
-} from '@ai-pier/react';
+} from '@ai-pier/react/shell';
 
 type Actions = Pick<
   PierWebPluginHost,
@@ -125,7 +130,24 @@ export function PluginProvider({
   children: React.ReactNode;
 }) {
   // Workspaces without a browser plugin don't need plugin inventory queries.
+  const cache = useQueryClient();
   const [enabled, enableQueries] = useState(false);
+  const pluginClient = useMemo<PierWebPluginClient>(
+    () => ({
+      baseUrl: api.baseUrl,
+      plugins: (opts?: { signal?: AbortSignal }) =>
+        cache.fetchQuery({
+          queryKey: ['plugins'],
+          queryFn: ({ signal }) => api.plugins({ signal: opts?.signal ?? signal }),
+          retry: false,
+          staleTime: 1500,
+        }),
+      requestJson: api.requestJson.bind(api),
+      readArtifact: api.readArtifact.bind(api),
+      withBaseUrl: (nextBaseUrl: string) => api.withBaseUrl(nextBaseUrl),
+    }),
+    [api, cache],
+  );
   const devices = useQuery({
     enabled,
     queryKey: ['devices'],
@@ -163,7 +185,7 @@ export function PluginProvider({
   return createElement(
     PierPluginHost,
     {
-      client: api,
+      client: pluginClient,
       builtinPlugins,
       actions: {
         ...actions,

@@ -390,7 +390,6 @@ export function DocsApp() {
           mergedQuickStartTabs={mergedQuickStartTabs}
           demoHref={demoHref}
           onNavigateDoc={navigateDoc}
-          onNavigateArchitecture={() => navigateArchitecture('layers')}
         />
       ) : route.page === 'architecture' ? (
         <ArchitectureInteractive

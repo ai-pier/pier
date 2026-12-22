@@ -1,6 +1,7 @@
 import type { WorktreeInfo } from './worktree.ts';
 import type { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
-import type { Receipt } from '@ai-pier/core';
+import type { Agent, Receipt } from '@ai-pier/core';
+import type { MatterContextPacks } from './context-pack.ts';
 import type {
   AssignMatterSessionInput,
   AssignMatterSessionResult,
@@ -36,6 +37,12 @@ import type {
   UpsertMatterMemoryInput,
 } from './model.ts';
 import type { HandoverCoordinatorInput, HandoverCoordinatorResult } from './handover-types.ts';
+import type { LearnMatterHabitsInput, LearnMatterHabitsResult } from './habit-learning.ts';
+import type {
+  ImportNativeGroupsInput,
+  ImportNativeGroupsResult,
+  NativeGroupsListResponse,
+} from './native-groups.ts';
 interface JsonClient {
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
 }
@@ -460,6 +467,89 @@ export class MattersClient {
   ) {
     return this.api.requestJson<HandoverCoordinatorResult>(
       '/api/matters/' + encodeURIComponent(matterId) + '/handover',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+  getContextPacks(matterId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{
+      matterId: string;
+      contextPacks: MatterContextPacks;
+      inherited: Array<{
+        matterId: string;
+        matterTitle: string;
+        contextPacks: MatterContextPacks;
+      }>;
+    }>('/api/matters/' + encodeURIComponent(matterId) + '/context-packs', options);
+  }
+  setContextPack(
+    matterId: string,
+    role: string,
+    content: string,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<{
+      matterId: string;
+      role: string;
+      content: string;
+      contextPacks: MatterContextPacks;
+    }>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/context-packs/' + encodeURIComponent(role),
+      {
+        signal: options.signal,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      },
+    );
+  }
+  deleteContextPack(matterId: string, role: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{
+      deleted: boolean;
+      matterId: string;
+      role: string;
+      contextPacks: MatterContextPacks;
+    }>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/context-packs/' + encodeURIComponent(role),
+      {
+        signal: options.signal,
+        method: 'DELETE',
+      },
+    );
+  }
+  listNativeGroups(
+    options: { includeDirectories?: boolean; agent?: Agent; signal?: AbortSignal } = {},
+  ) {
+    const params = new URLSearchParams();
+    if (options.includeDirectories) params.set('includeDirectories', '1');
+    if (options.agent) params.set('agent', options.agent);
+    return this.api.requestJson<NativeGroupsListResponse>(
+      '/api/plugins/matters/native-groups' + (params.size ? '?' + params : ''),
+      { signal: options.signal },
+    );
+  }
+  importNativeGroups(input: ImportNativeGroupsInput, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<ImportNativeGroupsResult>(
+      '/api/plugins/matters/native-groups/import',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+  learnMatterHabits(
+    matterId: string,
+    input: LearnMatterHabitsInput = {},
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<LearnMatterHabitsResult>(
+      '/api/plugins/matters/' + encodeURIComponent(matterId) + '/learn-habits',
       {
         signal: options.signal,
         method: 'POST',

@@ -7,6 +7,7 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { MattersClient } from '../client.ts';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { sanitizeErrorReason } from './web-errors.ts';
@@ -67,11 +68,10 @@ export function PromoteSessionModal({
   };
 
   useEffect(() => {
-    const input = inputRef.current;
-    if (input) {
-      input.focus();
-      input.select();
-    }
+    focusInputIfDesktop(inputRef.current, { select: true });
+  }, []);
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !submitting) {
         event.preventDefault();

@@ -264,6 +264,7 @@ export interface PierWebSlotContexts {
     search: string;
     triage: string;
     hasActiveFilter: boolean;
+    clearFilters?(): void;
     isEn: boolean;
     grouped: boolean;
     dismissals?: Readonly<Record<string, string>>;
@@ -386,6 +387,8 @@ export interface PierWebPluginHost {
       searchLabels?: ReadonlyMap<string, string>;
       hasGroups?: boolean;
       suppressStandalone?: boolean;
+      standaloneFocused?: boolean;
+      suppressEmptyState?: boolean;
     },
   ): () => void;
   registerSidebarSessionMenuProvider(

@@ -2,16 +2,18 @@ import { z } from 'zod';
 import { PierError, agentIdPattern, pierMcpAccessModes, providerIdPattern } from '@ai-pier/core';
 import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier/core/plugin';
 import { coldStartLocales } from './cold-start.ts';
+import { contextPacksSchema } from './context-pack.ts';
+import { deliveryReceiptSchema } from './delivery-receipt.ts';
+import { matterContextPackTools } from './tools-context-packs.ts';
+import { matterDispatchTool } from './tools-dispatch.ts';
 import { matterHandoverTool } from './tools-handover.ts';
+import { matterNativeGroupTools } from './tools-native-groups.ts';
 import {
   intakeRouteSchema,
   delegationStatuses,
-  dispatchModes,
-  worktreePolicies,
   matterDefaultPermissionModes,
   matterLimits,
   matterMemoryKeyPattern,
-  matterSessionRoles,
   matterSessionWorkStates,
 } from './model.ts';
 const sessionId = z.string().min(1).max(200).describe('sessions_find 返回的完整会话 ID。');
@@ -30,6 +32,22 @@ const readOnly = {
   idempotentHint: true,
   openWorldHint: false,
 };
+
+const policyInputSchema = z
+  .strictObject({
+    defaultMaxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
+    autoWakeSupervisors: z.boolean().optional(),
+    defaultPermissionMode: z.enum(matterDefaultPermissionModes).nullable().optional(),
+    callbackBatchWindowMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(matterLimits.maxCallbackBatchWindowMs)
+      .nullable()
+      .optional()
+      .describe('并行回调短窗合批毫秒数（0-60000，默认 0 不等待）。'),
+  })
+  .optional();
 
 const inputs = {
   matter_intake_candidates: z.strictObject({ intakeId: z.uuid() }),
@@ -52,13 +70,10 @@ const inputs = {
       .optional()
       .describe('可选上级事项 ID（支持多级嵌套）；省略或 null 为根级事项。'),
     summary: z.string().max(matterLimits.summaryChars).optional().describe('事项背景与目标说明。'),
-    policy: z
-      .strictObject({
-        defaultMaxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
-        autoWakeSupervisors: z.boolean().optional(),
-        defaultPermissionMode: z.enum(matterDefaultPermissionModes).nullable().optional(),
-      })
-      .optional(),
+    policy: policyInputSchema,
+    contextPacks: contextPacksSchema
+      .optional()
+      .describe('可选事项级公共派发约束包（按 role 或 default 索引）。'),
   }),
   matter_bootstrap: z.strictObject({
     title: z.string().min(1).max(matterLimits.titleChars).describe('新事项标题。'),
@@ -70,13 +85,10 @@ const inputs = {
       .optional()
       .describe('可选上级事项 ID（支持多级嵌套）；省略或 null 为根级事项。'),
     summary: z.string().max(matterLimits.summaryChars).optional().describe('事项背景与目标说明。'),
-    policy: z
-      .strictObject({
-        defaultMaxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
-        autoWakeSupervisors: z.boolean().optional(),
-        defaultPermissionMode: z.enum(matterDefaultPermissionModes).nullable().optional(),
-      })
-      .optional(),
+    policy: policyInputSchema,
+    contextPacks: contextPacksSchema
+      .optional()
+      .describe('可选事项级公共派发约束包（按 role 或 default 索引）。'),
     coordinatorSessionId: z
       .string()
       .min(1)
@@ -150,6 +162,18 @@ const inputs = {
       .max(matterLimits.maxSessionTags)
       .optional(),
     workState: z.enum(matterSessionWorkStates).optional(),
+    receipt: deliveryReceiptSchema
+      .nullable()
+      .optional()
+      .describe(
+        '可选结构化交付回执（outcome/commitSha/branch/testStatus/findings/artifacts/nextAction）；传 null 清除。',
+      ),
+    delegationId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('可选目标托管单 ID：写入 receipt 时精准绑定该未终态托管单。'),
     indexedSessionUpdatedAt: z.string().min(1).max(100).optional(),
     indexedBy: z.string().min(1).max(200).optional(),
   }),
@@ -185,54 +209,6 @@ const inputs = {
     key: z.string().regex(matterMemoryKeyPattern).describe('要删除的记忆主题键。'),
   }),
   matter_assign: z.strictObject({ matterId: z.string().min(1).max(128), sessionId }),
-  matter_dispatch: z.strictObject({
-    mode: z
-      .enum(dispatchModes)
-      .optional()
-      .describe('work 执行（默认），plan 只读出方案，review 只读审查。'),
-    targetDelegationId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('仅 review 可关联同事项同主控的执行或方案单，自动附上改动或方案。'),
-    worktree: z
-      .enum(worktreePolicies)
-      .optional()
-      .describe('auto 自动隔离本机执行，create 要求新建 Git 工作副本，none 复用目录。'),
-    baseBranch: z.string().min(1).max(256).optional().describe('新建工作副本的基线分支。'),
-    matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
-    supervisorSessionId: z
-      .string()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe('回调主控会话的完整 ID（省略时自动绑定当前事项唯一主控；多主控时必填）。'),
-    delegate: z
-      .boolean()
-      .optional()
-      .describe('默认 true 自动建立托管与完成回调；显式传 false 可跳过托管。'),
-    agent: z.string().regex(agentIdPattern).optional().describe('默认继承主控运行时。'),
-    cwd: z.string().min(1).max(4096).optional().describe('默认继承主控工作目录。'),
-    text: z.string().min(1).max(64_000).describe('发给子会话的首条任务指令。'),
-    goal: z.string().min(1).max(matterLimits.goalChars).describe('任务目标一句话摘要。'),
-    acceptanceCriteria: z
-      .string()
-      .max(matterLimits.acceptanceChars)
-      .optional()
-      .describe('验收标准，供完成后核对。'),
-    childRole: z
-      .enum(matterSessionRoles)
-      .default('member')
-      .describe(
-        '子会话角色：普通执行者用 member，下级分线主控用 coordinator（支持无限递归托管）。',
-      ),
-    deviceId: z.string().min(1).max(128).optional().describe('默认继承主控设备。'),
-    settings: settingsSchema.optional(),
-    pierMcp: z.enum(pierMcpAccessModes).optional(),
-    maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
-    requestId: requestId.optional(),
-  }),
   matter_delegate: z.strictObject({
     delegationId: z
       .string()
@@ -265,6 +241,10 @@ const inputs = {
       .optional()
       .describe('更新状态：验收通过传 completed，取消传 cancelled，恢复回调传 active。'),
     lastSummary: z.string().max(2000).optional().describe('更新结论或当前进展摘要。'),
+    receipt: deliveryReceiptSchema
+      .nullable()
+      .optional()
+      .describe('可选结构化交付回执，传 null 清除。'),
     maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
     resetAutoRounds: z.boolean().optional().describe('重置自动打回计数。'),
   }),
@@ -387,18 +367,6 @@ const metadata = {
       destructiveHint: true,
       idempotentHint: true,
       openWorldHint: false,
-    },
-  },
-  matter_dispatch: {
-    title: '非阻塞派发事项子会话（支持多层递归托管）',
-    description:
-      '按用户偏好和上下文选择。同线可用 session_send 接力（组外先 matter_assign），独立并行或隔离时可新开。默认继承主控配置，childRole 可设 coordinator，完成后回调验收。',
-
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: true,
     },
   },
   matter_delegate: {
@@ -534,9 +502,6 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
         payload: { sessionId: call.args.sessionId },
       };
       break;
-    case 'matter_dispatch':
-      request = { method: 'POST', url: '/api/matters/dispatch', payload: call.args };
-      break;
     case 'matter_delegate':
       if (call.args.delegationId) {
         const {
@@ -593,5 +558,8 @@ export const matterTools: PluginAgentToolDefinition[] = [
       },
     };
   }),
+  matterDispatchTool,
   matterHandoverTool,
+  ...matterContextPackTools,
+  ...matterNativeGroupTools,
 ];

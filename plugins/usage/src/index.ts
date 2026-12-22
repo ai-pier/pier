@@ -12,6 +12,7 @@ export * from './attribution.ts';
 export * from './export-format.ts';
 export * from './quota-model.ts';
 export * from './quota-client.ts';
+export { formatQuotaOverviewText, formatQuotaSessionText, registerQuotaCli } from './quota-cli.ts';
 export { QuotaFederation, deviceHasQuotaMethod } from './quota-federation.ts';
 export { QuotaStore } from './quota-store.ts';
 export { PostgresQuotaStore } from './quota-store-postgres.ts';

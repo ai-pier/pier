@@ -1,0 +1,214 @@
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import type { Command } from 'commander';
+import { PierClientError } from '@ai-pier/sdk';
+import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-control.ts';
+import { buildDiagnosticBundle, formatDiagnosticMarkdown } from './diagnostic-bundle.ts';
+import type { DiagnosticBundleResponse } from './server/diagnostic-bundle-routes.ts';
+import { readUpgrade } from './upgrade-state.ts';
+import type { CliContext } from './cli.ts';
+
+export interface DoctorReportOptions {
+  session?: string;
+  requestId?: string;
+  out?: string;
+  json?: boolean;
+}
+
+const UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOENT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ECONNRESET',
+  'ETIMEDOUT',
+]);
+
+function safeReadUpgrade(stateDir: string) {
+  try {
+    return readUpgrade(stateDir);
+  } catch {
+    return undefined;
+  }
+}
+
+function errorCodeChain(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const record = current as { code?: unknown; cause?: unknown };
+    if (typeof record.code === 'string' && record.code) return record.code;
+    current = record.cause;
+  }
+  return undefined;
+}
+
+function isConnectionUnreachableError(error: unknown): boolean {
+  if (error instanceof PierClientError) return false;
+  if (error instanceof SyntaxError) return false;
+  const code = errorCodeChain(error);
+  if (code && UNREACHABLE_CODES.has(code)) return true;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /\b(?:ECONNREFUSED|ENOTFOUND|fetch failed|failed to fetch|unable to connect)\b/i.test(
+    message,
+  );
+}
+
+function hasLiveLocalDaemon(stateDir: string): boolean {
+  try {
+    return readLiveDaemonPid(stateDir) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+export async function collectDoctorReport(
+  cli: Pick<CliContext, 'client' | 'config' | 'cliVersion'>,
+  options: Pick<DoctorReportOptions, 'session' | 'requestId'>,
+): Promise<DiagnosticBundleResponse> {
+  const sessionId = options.session?.trim() || undefined;
+  const requestId = options.requestId?.trim() || undefined;
+  const payload = {
+    ...(sessionId && { sessionId }),
+    ...(requestId && { requestId }),
+  };
+
+  try {
+    const local = cli.client();
+    return await local.requestJson<DiagnosticBundleResponse>('/api/system/diagnostics/bundle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    if (error instanceof PierClientError && error.status >= 400 && error.status < 500) {
+      throw error;
+    }
+
+    const isHttpFailure = error instanceof PierClientError;
+    const isParseFailure = error instanceof SyntaxError;
+    let daemonReachable: boolean;
+    let daemonError: string | undefined;
+    let daemonHttpError: string | undefined;
+
+    if (isHttpFailure) {
+      daemonReachable = true;
+      daemonHttpError = `HTTP ${error.status} (${error.code})${error.requestId ? ` [requestId=${error.requestId}]` : ''}: ${error.message}`;
+    } else if (isParseFailure) {
+      daemonReachable = true;
+      daemonHttpError = `Response parse error: ${error.message}`;
+    } else if (isConnectionUnreachableError(error) || !hasLiveLocalDaemon(cli.config.state)) {
+      const probeReachable = await isLocalDaemonReachable(cli.config.port).catch(() => false);
+      if (probeReachable) {
+        daemonReachable = true;
+        daemonHttpError = error instanceof Error ? error.message : String(error);
+      } else {
+        daemonReachable = false;
+        daemonError = error instanceof Error ? error.message : String(error);
+      }
+    } else {
+      daemonReachable = await isLocalDaemonReachable(cli.config.port).catch(() => false);
+      const reason = error instanceof Error ? error.message : String(error);
+      if (daemonReachable) daemonHttpError = reason;
+      else daemonError = reason;
+    }
+
+    const bundle = await buildDiagnosticBundle({
+      stateDir: cli.config.state,
+      sessionId,
+      requestId,
+      scope: 'admin',
+      includeLogs: true,
+      daemonInfo: {
+        version: cli.cliVersion,
+        role: 'hub',
+        online: daemonReachable,
+        daemonReachable,
+        ...(daemonError && { daemonError }),
+        ...(daemonHttpError && { daemonHttpError }),
+      },
+      upgradeState: safeReadUpgrade(cli.config.state),
+    });
+    return {
+      bundle,
+      markdown: formatDiagnosticMarkdown(bundle),
+      generatedAt: bundle.generatedAt,
+      redacted: true,
+    };
+  }
+}
+
+export function writeDiagnosticBundleFile(
+  outPath: string,
+  report: DiagnosticBundleResponse,
+): string {
+  const target = resolve(outPath);
+  try {
+    if (lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink path: ${target}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow;
+  const fd = openSync(target, flags, 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, JSON.stringify(report, null, 2) + '\n', 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  return target;
+}
+
+export async function runDoctorReport(
+  cli: Pick<CliContext, 'client' | 'config' | 'cliVersion' | 'output'>,
+  options: DoctorReportOptions,
+): Promise<DiagnosticBundleResponse> {
+  const report = await collectDoctorReport(cli, options);
+  if (options.out) {
+    const writtenPath = writeDiagnosticBundleFile(options.out, report);
+    if (options.json) {
+      cli.output({
+        out: writtenPath,
+        generatedAt: report.generatedAt,
+        redacted: report.redacted,
+      });
+    } else {
+      console.log(`已导出脱敏诊断包：${writtenPath}（权限 0600，不含对话正文与密钥）`);
+    }
+    return report;
+  }
+  if (options.json) {
+    cli.output(report);
+  } else {
+    console.log(report.markdown);
+  }
+  return report;
+}
+
+export function registerDoctorReportSubcommand(doctorCmd: Command, cli: CliContext) {
+  doctorCmd
+    .command('report')
+    .description('导出脱敏排查线索（Markdown 摘要或 0600 权限 .json 诊断包），不含对话正文')
+    .option('--session <id>', '聚焦指定会话的运行态元数据与日志')
+    .option('--request-id <id>', '精准匹配指定 requestId 相关日志')
+    .option('--out <file>', '将脱敏诊断包写出到指定 .json 文件（权限 0600）')
+    .option('--json', '以 JSON 格式输出脱敏诊断包')
+    .action(async (opts: DoctorReportOptions, command: Command) => {
+      const merged =
+        typeof command.optsWithGlobals === 'function'
+          ? { ...(command.optsWithGlobals() as DoctorReportOptions), ...opts }
+          : opts;
+      await runDoctorReport(cli, merged);
+    });
+}

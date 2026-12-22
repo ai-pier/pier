@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import type { Matter } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import {
@@ -10,29 +11,30 @@ import {
   type SubtreeStats,
   computeSubtreeStats,
 } from './sidebar-model.ts';
-import type { SidebarScope } from './sidebar-scope.ts';
 type SidebarContext = PierWebSlotContexts['sidebar.top'];
 
 export function useMatterPicker(
-  { isEn, dismissals, hasActiveFilter, grouped }: SidebarContext,
+  { isEn, dismissals, grouped }: SidebarContext,
   {
     matterModel,
     allById,
     orderedRoots,
-    effectiveScope,
-    effectiveDrill,
+    selectedScope,
+    selectedDrill,
     standaloneAllCount,
-    setScope,
+    onSelectScope,
     create,
+    openImportGroups,
   }: {
     matterModel: MatterModel;
     allById: ReadonlyMap<string, Session>;
     orderedRoots: Matter[];
-    effectiveScope: string;
-    effectiveDrill: string;
+    selectedScope: string;
+    selectedDrill: string;
     standaloneAllCount: number;
-    setScope: SidebarScope['setScope'];
+    onSelectScope(rootId: string, drillId: string): void;
     create(): void;
+    openImportGroups(): void;
   },
 ) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -46,6 +48,7 @@ export function useMatterPicker(
   const scopeBarRef = useRef<HTMLDivElement>(null);
   const pickerInputRef = useRef<HTMLInputElement>(null);
   const pickerListRef = useRef<HTMLDivElement>(null);
+  const openedByKeyboardRef = useRef(false);
   interface FlatPickerOption {
     key: string;
     kind: 'matter' | 'standalone';
@@ -68,9 +71,10 @@ export function useMatterPicker(
       const st = computeSubtreeStats(matterModel, m.id, allById, dismissals);
       const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
       const isSelected =
-        !hasActiveFilter &&
-        ((depth === 0 && effectiveScope === m.id && !effectiveDrill) ||
-          (depth > 0 && effectiveDrill === m.id));
+        Boolean(selectedScope) &&
+        selectedScope !== STANDALONE_SCOPE &&
+        ((depth === 0 && selectedScope === m.id && !selectedDrill) ||
+          (depth > 0 && selectedDrill === m.id));
       return [
         {
           key: m.id,
@@ -95,22 +99,13 @@ export function useMatterPicker(
         depth: 0,
         rootId: STANDALONE_SCOPE,
         drillId: '',
-        isSelected: !hasActiveFilter && effectiveScope === STANDALONE_SCOPE,
+        isSelected: selectedScope === STANDALONE_SCOPE,
       });
     }
     return out;
-  }, [
-    pickerSearch,
-    orderedRoots,
-    matterModel,
-    allById,
-    dismissals,
-    hasActiveFilter,
-    effectiveScope,
-    effectiveDrill,
-  ]);
+  }, [pickerSearch, orderedRoots, matterModel, allById, dismissals, selectedScope, selectedDrill]);
 
-  function openPicker() {
+  function togglePicker(byKeyboard: boolean) {
     const rect = scopeBarRef.current?.getBoundingClientRect();
     if (rect) {
       const vw = window.innerWidth;
@@ -119,6 +114,7 @@ export function useMatterPicker(
       setPickerAnchor({ top: Math.min(rect.bottom + 4, window.innerHeight - 160), left, width });
     }
     setPickerSearch('');
+    openedByKeyboardRef.current = byKeyboard;
     setPickerOpen((prev) => {
       if (!prev) {
         const curIdx = pickerOptions.findIndex((o) => o.kind === 'matter' && o.isSelected);
@@ -128,8 +124,12 @@ export function useMatterPicker(
     });
   }
 
+  function openPicker() {
+    togglePicker(false);
+  }
+
   function selectPickerOption(opt: FlatPickerOption) {
-    setScope(opt.rootId, opt.drillId, { autoSelect: true });
+    onSelectScope(opt.rootId, opt.drillId);
     setPickerOpen(false);
   }
 
@@ -149,16 +149,22 @@ export function useMatterPicker(
           target.isContentEditable);
       if (isEditable) return;
       event.preventDefault();
-      openPicker();
+      togglePicker(true);
     };
     window.addEventListener('keydown', onGlobalKey);
     return () => window.removeEventListener('keydown', onGlobalKey);
   }, [grouped, orderedRoots.length, pickerOptions]);
 
+  // Auto-focus search input on desktop fine-pointer devices or explicit ⌘J / Ctrl+J shortcut,
+  // never on mobile touch tap (which would immediately pop the soft keyboard over the sheet).
+  useEffect(() => {
+    if (!pickerOpen) return;
+    focusInputIfDesktop(pickerInputRef.current, { force: openedByKeyboardRef.current });
+  }, [pickerOpen]);
+
   // Keyboard navigation inside the open picker (↑ / ↓ / Enter / Escape).
   useEffect(() => {
     if (!pickerOpen) return;
-    pickerInputRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -339,17 +345,31 @@ export function useMatterPicker(
             </div>
           )}
           <div className="matter-picker-foot">
-            <button
-              type="button"
-              className="matter-picker-create"
-              onClick={() => {
-                setPickerOpen(false);
-                create();
-              }}
-            >
-              <Icon name="plus" size={12} />
-              <span>{isEn ? 'New Matter' : '新建事项分组'}</span>
-            </button>
+            <div className="matter-picker-foot-actions">
+              <button
+                type="button"
+                className="matter-picker-create"
+                data-testid="matter-picker-import-groups"
+                onClick={() => {
+                  setPickerOpen(false);
+                  openImportGroups();
+                }}
+              >
+                <Icon name="layers" size={12} />
+                <span>{isEn ? 'Import groups' : '导入本地分组'}</span>
+              </button>
+              <button
+                type="button"
+                className="matter-picker-create"
+                onClick={() => {
+                  setPickerOpen(false);
+                  create();
+                }}
+              >
+                <Icon name="plus" size={12} />
+                <span>{isEn ? 'New Matter' : '新建事项分组'}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

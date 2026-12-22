@@ -1,12 +1,20 @@
 import type { QuotaView } from '@ai-pier/core';
 import type { UsageLocale } from './format.ts';
-import { quotaChannelName, quotaPlanBadge, quotaStatusView } from './quota-display.ts';
+import {
+  quotaChannelName,
+  quotaMemberLabel,
+  quotaPlanBadge,
+  quotaStatusView,
+} from './quota-display.ts';
 import { QuotaWindowRows } from './QuotaWindowRows.tsx';
 import { QuotaRefreshIconButton } from './QuotaRefreshIconButton.tsx';
 import { QuotaWindowDetails, QuotaExtraUsage, quotaRefreshReason } from './QuotaWindowDetails.tsx';
 
 export function PierQuotaCard({
   view,
+  sharedMembers,
+  titleOverride,
+  sharedBadge,
   locale = 'zh',
   now,
   pending,
@@ -14,6 +22,9 @@ export function PierQuotaCard({
   onRefresh,
 }: {
   view: QuotaView;
+  sharedMembers?: readonly QuotaView[];
+  titleOverride?: string;
+  sharedBadge?: string;
   locale?: UsageLocale;
   now: number;
   pending: boolean;
@@ -22,9 +33,10 @@ export function PierQuotaCard({
 }) {
   const snapshot = view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
   const en = locale === 'en';
-  const name = quotaChannelName(view);
+  const name = titleOverride ?? quotaChannelName(view);
   const plan = quotaPlanBadge(view);
   const status = quotaStatusView(view, now, locale);
+  const members = sharedMembers && sharedMembers.length > 0 ? sharedMembers : [view];
   const refreshReason = quotaRefreshReason(view, canRefresh, now, locale);
   const staleActionable = status?.tone === 'stale' && !refreshReason && !pending;
   const needsAttention =
@@ -50,6 +62,11 @@ export function PierQuotaCard({
           <strong className="pier-q-name" title={name}>
             {name}
           </strong>
+          {sharedBadge && (
+            <span className="pier-q-shared" data-testid="quota-shared-badge" title={sharedBadge}>
+              {sharedBadge}
+            </span>
+          )}
           {plan && (
             <span className="pier-q-plan" data-testid="quota-plan-badge">
               {plan}
@@ -123,8 +140,22 @@ export function PierQuotaCard({
             <dd>{view.target.deviceId}</dd>
           </div>
           <div>
-            <dt>Profile binding</dt>
-            <dd>{view.target.sourceBindingId}</dd>
+            <dt>
+              {members.length > 1 ? (en ? 'Profile bindings' : '共用来源绑定') : 'Profile binding'}
+            </dt>
+            <dd>
+              {members.length > 1 ? (
+                <ul className="pier-q-diag-bindings" data-testid="quota-shared-bindings">
+                  {members.map((member) => (
+                    <li key={member.target.sourceBindingId}>
+                      {quotaMemberLabel(member)} · {member.target.sourceBindingId}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                view.target.sourceBindingId
+              )}
+            </dd>
           </div>
           <div>
             <dt>Scope</dt>

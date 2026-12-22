@@ -1,11 +1,15 @@
+import { useEffect, useRef } from 'react';
 import { ReadOnlyComposer } from './ReadOnlyComposer.tsx';
 import { writeComposerDraft } from './composer-draft.ts';
 import { PluginSlot } from './plugin-host.ts';
 import {
   ComposerContextBar,
+  ComposerRecoveryAlert,
   ForkArmedBanner,
   QueuedMessagesSummary,
 } from './ComposerAuxBanners.tsx';
+import { SessionEscapeActions, shouldShowComposerEscapeStrip } from './SessionEscapeStrip.tsx';
+import { readOnlyReason } from './composer-access.ts';
 
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import { PlanDock } from '@ai-pier/react';
@@ -15,6 +19,7 @@ import { Icon } from './Icon.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
+import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
 import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
@@ -33,6 +38,7 @@ export function Composer(props: ComposerProps) {
     stale,
     offline,
     connectionDisconnected = false,
+    externalForkRequestSeq = 0,
     example,
     onManageProviders,
     onSwitchRuntime,
@@ -102,6 +108,29 @@ export function Composer(props: ComposerProps) {
     compatibleProviders,
     currentProvider,
   } = runtimes;
+  const lastForkSeqRef = useRef(externalForkRequestSeq);
+  useEffect(() => {
+    if (externalForkRequestSeq === lastForkSeqRef.current) return;
+    lastForkSeqRef.current = externalForkRequestSeq;
+    if (detail.canFork === true && !(detail.session.device && offline)) {
+      setForkTarget(currentProvider);
+    }
+  }, [
+    externalForkRequestSeq,
+    detail.canFork,
+    detail.session.device,
+    offline,
+    currentProvider,
+    setForkTarget,
+  ]);
+  const canEscapeFork = detail.canFork === true && !(detail.session.device && offline);
+  const showComposerEscapeStrip = shouldShowComposerEscapeStrip({
+    detail,
+    occupied,
+    readOnly,
+    questionsExpanded: questions.expanded,
+  });
+  const escapeReasonText = access.mode === 'read-only' ? readOnlyReason(access, isEn) : undefined;
   const showConflict =
     conflictDecision &&
     errorDetail &&
@@ -171,9 +200,13 @@ export function Composer(props: ComposerProps) {
               </button>
             )}
           {(fileError || forkError || livePermission.error) && (
-            <p role="alert" className="problem">
-              {fileError || forkError || livePermission.error}
-            </p>
+            <ProblemDiagnosticAlert
+              client={client}
+              sessionId={id}
+              message={fileError || forkError || livePermission.error}
+              testId="composer-error"
+              buttonTestId="composer-diagnostic-copy"
+            />
           )}
           {showConflict ? (
             <SettingsConflictRecovery
@@ -185,83 +218,63 @@ export function Composer(props: ComposerProps) {
               onRecover={() => resendAsInterjection()}
             />
           ) : showRecoveryAlert ? (
-            <div role="alert" className="problem" data-testid="recovery-alert">
-              <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
-              {recoveryHardError && (
-                <div data-testid="recovery-hard-error-actions">
-                  <button
-                    type="button"
-                    className="text-button"
-                    data-testid="recovery-retry-query"
-                    onClick={() => retryRecovery()}
-                  >
-                    重试查询
-                  </button>
-                </div>
-              )}
-              {canConfirmUndelivered && (
-                <div>
-                  <span>请先核对原会话，确认没有收到消息后再重新发送。</span>{' '}
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() =>
-                      write(id, {
-                        ...draft,
-                        requestId: undefined,
-                        requestSettings: undefined,
-                        requestDelivery: undefined,
-                        failedSend: undefined,
-                      })
-                    }
-                  >
-                    已核对未送达，重新编辑
-                  </button>
-                </div>
-              )}
-              {errorCode === `${detail.session.agent}_auth_required` && (
-                <div>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() =>
-                      write(id, {
-                        ...draft,
-                        requestId: undefined,
-                        requestSettings: undefined,
-                        requestDelivery: undefined,
-                        failedSend: undefined,
-                      })
-                    }
-                  >
-                    认证已恢复，重新编辑
-                  </button>
-                </div>
-              )}
-              {awaitingReceipt && draft.requestId && (
-                <div>
-                  <button
-                    type="button"
-                    className="text-button"
-                    data-testid="recovery-unlock-edit"
-                    onClick={() => unlockRecovery()}
-                  >
-                    取消核对，重新编辑
-                  </button>
-                </div>
-              )}
-            </div>
+            <ComposerRecoveryAlert
+              client={client}
+              sessionId={id}
+              agent={detail.session.agent}
+              requestId={draft.requestId}
+              message={recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}
+              recoveryHardError={recoveryHardError}
+              canConfirmUndelivered={canConfirmUndelivered}
+              errorCode={errorCode}
+              awaitingReceipt={awaitingReceipt}
+              onRetryRecovery={() => retryRecovery()}
+              onClearRequest={() =>
+                write(id, {
+                  ...draft,
+                  requestId: undefined,
+                  requestSettings: undefined,
+                  requestDelivery: undefined,
+                  failedSend: undefined,
+                })
+              }
+              onUnlockRecovery={() => unlockRecovery()}
+            />
           ) : showFailedSendBanner && draft.failedSend ? (
             <FailedSendBanner
               message={draft.failedSend.message}
               retryDisabled={sendDisabled}
               isEn={isEn}
+              diagnosticAction={
+                <DiagnosticCopyButton
+                  client={client}
+                  sessionId={id}
+                  errorMessage={draft.failedSend.message}
+                  variant="inline"
+                  showDownload
+                  testId="failed-send-diagnostic-copy"
+                />
+              }
               onRetry={submit}
               onDismiss={dismissFailedSend}
             />
           ) : null}
           <QueuedMessagesSummary messages={queuedMessages} />
           {questions.panel}
+          {showComposerEscapeStrip && (
+            <div className="session-escape-strip" data-testid="composer-escape-strip">
+              <SessionEscapeActions
+                client={client}
+                sessionId={id}
+                canFork={canEscapeFork}
+                disabled={connectionDisconnected || stale}
+                isEn={isEn}
+                reasonText={escapeReasonText}
+                onFork={() => setForkTarget(currentProvider)}
+                testIdPrefix="composer-escape"
+              />
+            </div>
+          )}
           <PluginSlot
             name="composer.top"
             context={{

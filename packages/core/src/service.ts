@@ -45,6 +45,7 @@ import {
   historyLimits,
   nativeIdPattern,
   nativeProviderId,
+  normalizeNativeGroups,
   normalizeSourceIssueSeverity,
 } from './index.ts';
 import { selectLatestPlan } from './timeline.ts';
@@ -262,14 +263,16 @@ export class PierService {
 
   runtimeSources() {
     return this.agents.map((id) => {
-      const matching = [...this.bindings.values()].filter((adapter) => adapter.agent === id);
-      const creators = matching.filter((adapter) => adapter.create);
+      const entries = [...this.bindings.entries()].filter(([, adapter]) => adapter.agent === id);
+      const matching = entries.map(([, adapter]) => adapter);
+      const creators = entries.filter(([, adapter]) => adapter.create);
       const wireApis = [...new Set(matching.flatMap((a) => a.supportedWireApis ?? []))];
       return {
         id,
         label: agentName(id, this.labels.get(id)),
         canCreate: creators.length === 1,
-        ...(creators.length === 1 && creators[0].createModels && { canListModels: true }),
+        ...(creators.length === 1 && { sourceBindingId: creators[0]![0] }),
+        ...(creators.length === 1 && creators[0]![1].createModels && { canListModels: true }),
         ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
         ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
       };
@@ -297,8 +300,11 @@ export class PierService {
     const provider =
       assignedProvider && assignedProvider !== nativeProviderId ? assignedProvider : undefined;
     const label = this.labels.get(adapter.agent);
+    const nativeGroups = normalizeNativeGroups(session.nativeGroups);
+    const { nativeGroups: _rawGroups, ...rest } = session;
     return {
-      ...session,
+      ...rest,
+      ...(nativeGroups && { nativeGroups }),
       agent: adapter.agent,
       ...(label && { agentLabel: label }),
       id,

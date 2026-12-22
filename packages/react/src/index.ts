@@ -82,7 +82,7 @@ export {
   type WaitLocale,
 } from './flow/waiting-presentation.ts';
 
-export { BubbleTransformer, UserBubbleMarkdown } from './flow/UserBubble.tsx';
+export { BubbleTransformer, UserBubbleMarkdown } from './flow/bubble-context.ts';
 
 export type { PierLocale, PierTheme, PierConnectionProps } from './primitives/shared.ts';
 export {
@@ -181,6 +181,12 @@ export {
   type PierSelectOption,
   type PierSelectProps,
 } from './primitives/PierSelect.tsx';
+export {
+  shouldAutoFocusInput,
+  focusInputIfDesktop,
+  type DesktopFocusOptions,
+  type FocusableInputLike,
+} from './primitives/focus-guard.ts';
 export { PierConfirmDialog, type PierConfirmDialogProps } from './primitives/PierConfirmDialog.tsx';
 export {
   PierAssistBar,
@@ -191,6 +197,7 @@ export {
 export { useWorkspaceAccess } from './primitives/useWorkspaceAccess.ts';
 export {
   resolveWorkspaceAccess,
+  seedWorkspaceAccess,
   type WorkspaceAccessGate,
 } from './primitives/access-gate-cache.ts';
 export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';

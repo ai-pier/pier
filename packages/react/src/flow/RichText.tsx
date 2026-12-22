@@ -23,11 +23,12 @@ import { Diagram } from './Diagram.tsx';
 import { webLink } from './view-data.ts';
 import {
   classifyFileLinkIcon,
+  findBareFileUriMatches,
   formatLineSuffix,
   parseFileLink,
   type FileLinkIconKind,
   type FileLinkRef,
-} from './file-link.ts';
+} from '@ai-pier/core';
 
 export const FileLinkHandler = createContext<((ref: FileLinkRef) => void) | undefined>(undefined);
 
@@ -44,22 +45,7 @@ interface MdastNode {
   children?: MdastNode[];
 }
 
-const bareFilePattern = /file:\/\/[^\s<>"'`)\]]+/gi;
 const skipBareFileParents = new Set(['code', 'inlineCode', 'link', 'linkReference', 'html']);
-
-function trimTrailingPunctuation(raw: string): { matched: string; trailing: string } {
-  let candidate = raw;
-  let trailing = '';
-  while (candidate && /[.,;:!?'"`)\]}。，；）】]$/.test(candidate)) {
-    const parsed = parseFileLink(candidate);
-    if (parsed && !/[.,;:!?'"`)\]}。，；）】]$/.test(parsed.path)) {
-      return { matched: candidate, trailing };
-    }
-    trailing = candidate.slice(-1) + trailing;
-    candidate = candidate.slice(0, -1);
-  }
-  return { matched: candidate, trailing };
-}
 
 function remarkBareFileLinks() {
   return (tree: MdastNode) => {
@@ -73,29 +59,24 @@ function remarkBareFileLinks() {
           typeof child.value === 'string' &&
           child.value.toLowerCase().includes('file://')
         ) {
-          bareFilePattern.lastIndex = 0;
           const text = child.value;
-          let cursor = 0;
-          let match: RegExpExecArray | null;
-          let matchedAny = false;
-          while ((match = bareFilePattern.exec(text)) !== null) {
-            const { matched, trailing } = trimTrailingPunctuation(match[0]);
-            if (!parseFileLink(matched)) continue;
-            matchedAny = true;
-            if (match.index > cursor) {
-              nextChildren.push({ type: 'text', value: text.slice(cursor, match.index) });
+          const matches = findBareFileUriMatches(text);
+          if (matches.length > 0) {
+            let cursor = 0;
+            for (const hit of matches) {
+              if (hit.start > cursor) {
+                nextChildren.push({ type: 'text', value: text.slice(cursor, hit.start) });
+              }
+              nextChildren.push({
+                type: 'link',
+                url: hit.matched,
+                children: [{ type: 'text', value: hit.matched }],
+              });
+              if (hit.trailing) {
+                nextChildren.push({ type: 'text', value: hit.trailing });
+              }
+              cursor = hit.end;
             }
-            nextChildren.push({
-              type: 'link',
-              url: matched,
-              children: [{ type: 'text', value: matched }],
-            });
-            if (trailing) {
-              nextChildren.push({ type: 'text', value: trailing });
-            }
-            cursor = match.index + match[0].length;
-          }
-          if (matchedAny) {
             if (cursor < text.length) {
               nextChildren.push({ type: 'text', value: text.slice(cursor) });
             }
@@ -143,6 +124,12 @@ function FileTypeIcon({ kind }: { kind: FileLinkIconKind }) {
           <circle cx="8.5" cy="9.5" r="1.5" />
           <path d="m21 16-5-5L6 20" />
         </>
+      ) : kind === 'pdf' ? (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6" />
+          <path d="M8 15h8M8 18h5" />
+        </>
       ) : kind === 'markdown' ? (
         <>
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -158,10 +145,61 @@ function FileTypeIcon({ kind }: { kind: FileLinkIconKind }) {
   );
 }
 
-function FileLinkChip({ file, onOpen }: { file: FileLinkRef; onOpen: (ref: FileLinkRef) => void }) {
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return '';
+}
+
+function hasStyledInlineElement(node: ReactNode): boolean {
+  if (isValidElement(node)) return true;
+  if (Array.isArray(node)) return node.some(hasStyledInlineElement);
+  return false;
+}
+
+function resolveFileChipDisplay(
+  label: ReactNode,
+  file: FileLinkRef,
+  lineSuffix: string,
+): { content: ReactNode; showLineSuffix: boolean } {
+  const trimmed = extractNodeText(label).trim();
+  if (
+    !trimmed ||
+    trimmed === file.rawHref ||
+    trimmed === file.path ||
+    trimmed === file.path + lineSuffix ||
+    parseFileLink(trimmed)?.path === file.path
+  ) {
+    return { content: file.name, showLineSuffix: Boolean(lineSuffix) };
+  }
+  if (
+    !hasStyledInlineElement(label) &&
+    (trimmed === file.name || trimmed === file.name + lineSuffix)
+  ) {
+    return { content: file.name, showLineSuffix: Boolean(lineSuffix) };
+  }
+  return {
+    content: label,
+    showLineSuffix: Boolean(lineSuffix) && !trimmed.includes(lineSuffix),
+  };
+}
+
+function FileLinkChip({
+  file,
+  label,
+  onOpen,
+}: {
+  file: FileLinkRef;
+  label?: ReactNode;
+  onOpen: (ref: FileLinkRef) => void;
+}) {
   const kind = classifyFileLinkIcon(file.name);
   const lineSuffix = formatLineSuffix(file.startLine, file.endLine);
   const fullTarget = file.path + lineSuffix;
+  const display = resolveFileChipDisplay(label, file, lineSuffix);
   return (
     <button
       type="button"
@@ -174,8 +212,8 @@ function FileLinkChip({ file, onOpen }: { file: FileLinkRef; onOpen: (ref: FileL
     >
       <FileTypeIcon kind={kind} />
       <span className="flow-file-chip-label">
-        <span className="flow-file-chip-name">{file.name}</span>
-        {lineSuffix && <span className="flow-file-chip-lines">{lineSuffix}</span>}
+        <span className="flow-file-chip-name">{display.content}</span>
+        {display.showLineSuffix && <span className="flow-file-chip-lines">{lineSuffix}</span>}
       </span>
     </button>
   );
@@ -193,7 +231,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   }
   const fileRef = parseFileLink(href);
   if (fileRef && onOpenFile) {
-    return <FileLinkChip file={fileRef} onOpen={onOpenFile} />;
+    return <FileLinkChip file={fileRef} label={children} onOpen={onOpenFile} />;
   }
   return <span>{children}</span>;
 }
@@ -212,7 +250,7 @@ function MarkdownImage({ alt, src }: { alt?: string; src?: string }) {
   }
   const fileRef = parseFileLink(src);
   if (fileRef && onOpenFile) {
-    return <FileLinkChip file={fileRef} onOpen={onOpenFile} />;
+    return <FileLinkChip file={fileRef} label={alt} onOpen={onOpenFile} />;
   }
   return <span className="flow-recorded-image">{'［图片' + (alt ? ' · ' + alt : '') + '］'}</span>;
 }

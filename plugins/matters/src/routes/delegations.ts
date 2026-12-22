@@ -13,6 +13,7 @@ import {
   type UpdateDelegationInput,
 } from '../model.ts';
 import { emitDispatched, emitTransition } from '../events.ts';
+import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam, flag, delegationIdParams } from './schemas.ts';
 
@@ -23,6 +24,7 @@ export function registerDelegationRoutes(
     store,
     engine,
     matterGrants,
+    pendingClaimSeqBeforeSend,
     canAccessMatter,
     assertMatterAccess,
     assertNoMatterGrant,
@@ -163,6 +165,7 @@ export function registerDelegationRoutes(
         });
         if (!current)
           throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
+        if (!resume) engine.reevaluateBatchWait(current.supervisorSessionId);
         const result = resume ? await engine.observeDelegationResumed(previous, current) : current;
         host.notifyWorkspaceChange();
         return result;
@@ -265,7 +268,22 @@ export function registerDelegationRoutes(
           })(),
         }
       : body;
-    let delegation = await store.updateDelegation(id, sanitizedBody);
+    // Only an explicit drawer dismissal may retire a verified unknown delivery.
+    const claim = previous.pendingEscalationClaim;
+    let unknownClaim: MatterDelegation['pendingEscalationClaim'];
+    if (claim && body.status === 'active' && body.escalation === null) {
+      const operation = await host.readOperation(claim.requestId);
+      const targetId =
+        claim.target === 'child' ? previous.childSessionId : previous.supervisorSessionId;
+      if (
+        operation?.state === 'unknown' &&
+        operation.sessionId === targetId &&
+        operation.requestId === claim.requestId
+      )
+        unknownClaim = claim;
+    }
+    let delegation = await store.updateDelegation(id, sanitizedBody, unknownClaim);
+    if (unknownClaim) pendingClaimSeqBeforeSend.delete(unknownClaim.requestId);
     if (previous.status !== 'active' && delegation.status === 'active') {
       delegation = await engine.observeDelegationResumed(previous, delegation);
     }
@@ -274,6 +292,11 @@ export function registerDelegationRoutes(
       delegation.supervisorSessionId !== previous.supervisorSessionId
     ) {
       engine.scheduleFlush(delegation.supervisorSessionId);
+    }
+    if (delegation.status === 'needs-human' || delegation.status === 'waiting-approval') {
+      engine.scheduleCallbackFlush(delegation.supervisorSessionId, { urgent: true });
+    } else if (previous.status === 'active' && delegation.status !== 'active') {
+      engine.reevaluateBatchWait(delegation.supervisorSessionId);
     }
     const escalationRevisionChanged =
       delegation.status === 'needs-human' &&
@@ -327,6 +350,7 @@ export function registerDelegationRoutes(
               maximum: matterLimits.maxAutoRounds,
             },
             lastSummary: { type: 'string', maxLength: 2000 },
+            receipt: { anyOf: [{ type: 'null' }, deliveryReceiptJsonSchema] },
             resetAutoRounds: { type: 'boolean' },
             escalation: {
               anyOf: [

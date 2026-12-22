@@ -605,3 +605,218 @@ test('omitting batchMs enables the default 1200ms catalogBatchMs while explicit 
   compactStream.settings.onCatalog?.(1);
   await until(() => compactCatalogReads === 2);
 });
+
+test('initial SSE ready skips redundant catalog resync only with deterministic server revision alignment', async (t) => {
+  // 1. Settled prefetch matching ready catalogRevision (no dirty mark) -> 0 duplicate refetch, even if snapshot is old.
+  {
+    const cache = new QueryClient();
+    const stream = feed();
+    let reads = 0;
+    const lifecycle = createPierLifecycle(
+      {
+        subscribe: stream.subscribe,
+        list: async () => {
+          reads += 1;
+          return { catalog: { revision: 7 }, sessions: [], issues: [] };
+        },
+        read: async () => 1,
+      },
+      cache,
+      { scope: 'ready-rev-match', batchMs: 0, catalogBatchMs: 5_000 },
+    );
+    const obs = new QueryObserver(cache, lifecycle.catalogOptions());
+    const stopObs = obs.subscribe(() => {});
+    const stopWatch = lifecycle.watch();
+    t.after(() => {
+      stopWatch();
+      stopObs();
+      cache.clear();
+    });
+
+    await until(() => reads === 1);
+    // Simulate an arbitrarily old dataUpdatedAt (>> 1500ms) to prove no wall-clock heuristic is involved.
+    const query = cache.getQueryCache().find({ queryKey: lifecycle.keys.catalog, exact: true })!;
+    query.state.dataUpdatedAt = Date.now() - 60_000;
+
+    stream.settings.onReady?.(100, false, { catalogRevision: 7 });
+    await delay(50);
+    assert.equal(reads, 1, 'matching server catalogRevision on initial ready skips resync');
+
+    // Subsequent reconnect ready ALWAYS resyncs even if catalogRevision still equals 7.
+    stream.settings.onReady?.(100, false, { catalogRevision: 7 });
+    await until(() => reads === 2);
+  }
+
+  // 2. Settled prefetch with older catalogRevision than ready baseline -> must resync immediately.
+  {
+    const cache = new QueryClient();
+    const stream = feed();
+    let reads = 0;
+    const lifecycle = createPierLifecycle(
+      {
+        subscribe: stream.subscribe,
+        list: async () => {
+          reads += 1;
+          return { catalog: { revision: reads === 1 ? 7 : 8 }, sessions: [], issues: [] };
+        },
+        read: async () => 1,
+      },
+      cache,
+      { scope: 'ready-rev-stale', batchMs: 0, catalogBatchMs: 5_000 },
+    );
+    const obs = new QueryObserver(cache, lifecycle.catalogOptions());
+    const stopObs = obs.subscribe(() => {});
+    const stopWatch = lifecycle.watch();
+    t.after(() => {
+      stopWatch();
+      stopObs();
+      cache.clear();
+    });
+
+    await until(() => reads === 1);
+    stream.settings.onReady?.(101, false, { catalogRevision: 8 });
+    await until(() => reads === 2);
+  }
+
+  // 3. In-flight prefetch when initial ready arrives: aligned revision -> 0 extra read; older revision -> immediate resync.
+  for (const [label, firstRevision, expectedReads] of [
+    ['inflight-aligned', 9, 1],
+    ['inflight-older', 8, 2],
+  ] as const) {
+    const cache = new QueryClient();
+    const stream = feed();
+    let reads = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const lifecycle = createPierLifecycle(
+      {
+        subscribe: stream.subscribe,
+        list: async () => {
+          reads += 1;
+          if (reads === 1) {
+            await firstGate;
+            return { catalog: { revision: firstRevision }, sessions: [], issues: [] };
+          }
+          return { catalog: { revision: 9 }, sessions: [], issues: [] };
+        },
+        read: async () => 1,
+      },
+      cache,
+      { scope: `ready-${label}`, batchMs: 0, catalogBatchMs: 5_000 },
+    );
+    const obs = new QueryObserver(cache, lifecycle.catalogOptions());
+    const stopObs = obs.subscribe(() => {});
+    const stopWatch = lifecycle.watch();
+    t.after(() => {
+      stopWatch();
+      stopObs();
+      cache.clear();
+    });
+
+    await until(() => reads === 1);
+    stream.settings.onReady?.(102, false, { catalogRevision: 9 });
+    await delay(20);
+    assert.equal(
+      reads,
+      1,
+      `${label}: must not start a duplicate request while prefetch is in-flight`,
+    );
+    releaseFirst();
+    if (expectedReads === 2) {
+      await until(() => reads === 2);
+    } else {
+      await delay(60);
+      assert.equal(reads, 1, `${label}: aligned in-flight settlement must skip redundant resync`);
+    }
+  }
+
+  // 4. Dirty onCatalog before initial ready -> must bypass catalogBatchMs and resync even if revisions match.
+  {
+    const cache = new QueryClient();
+    const stream = feed();
+    let reads = 0;
+    const lifecycle = createPierLifecycle(
+      {
+        subscribe: stream.subscribe,
+        list: async () => {
+          reads += 1;
+          return { catalog: { revision: 12 }, sessions: [], issues: [] };
+        },
+        read: async () => 1,
+      },
+      cache,
+      { scope: 'ready-dirty-before-initial', batchMs: 0, catalogBatchMs: 5_000 },
+    );
+    const obs = new QueryObserver(cache, lifecycle.catalogOptions());
+    const stopObs = obs.subscribe(() => {});
+    const stopWatch = lifecycle.watch();
+    t.after(() => {
+      stopWatch();
+      stopObs();
+      cache.clear();
+    });
+
+    await until(() => reads === 1);
+    stream.settings.onCatalog?.(13);
+    await delay(20);
+    assert.equal(reads, 1, 'passive onCatalog waits for catalogBatchMs');
+    const before = Date.now();
+    stream.settings.onReady?.(103, false, { catalogRevision: 12 });
+    await until(() => reads === 2);
+    assert.ok(
+      Date.now() - before < 500,
+      'dirty catalog before initial ready must resync immediately',
+    );
+  }
+});
+
+test('deferred catalogBatchMs skips redundant refetch when an explicit catalog read already satisfied revision and discovered session', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let reads = 0;
+  let serverRevision = 1;
+  let serverSessions: Array<{ id: string }> = [{ id: 'sess-1' }];
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: stream.subscribe,
+      list: async () => {
+        reads += 1;
+        return { catalog: { revision: serverRevision }, sessions: [...serverSessions], issues: [] };
+      },
+      read: async () => 1,
+    },
+    cache,
+    { scope: 'catalog-already-satisfied', batchMs: 0, catalogBatchMs: 80 },
+  );
+  const obs = new QueryObserver(cache, lifecycle.catalogOptions());
+  const stopObs = obs.subscribe(() => {});
+  const stopWatch = lifecycle.watch();
+  t.after(() => {
+    stopWatch();
+    stopObs();
+    cache.clear();
+  });
+
+  await until(() => reads === 1);
+  // Simulate pull-to-refresh discovering a new session: daemon emits session.discovered + catalog(2),
+  // while the pull-to-refresh invalidation immediately fetches revision 2 containing sess-2.
+  serverRevision = 2;
+  serverSessions = [{ id: 'sess-2' }, { id: 'sess-1' }];
+  stream.send('sess-2', 'session.discovered');
+  stream.settings.onCatalog?.(2);
+  await cache.invalidateQueries({ queryKey: lifecycle.keys.catalog });
+  await until(() => reads === 2);
+
+  // Wait beyond catalogBatchMs (80ms) — deferred drain must NOT issue a redundant 3rd fetch.
+  await delay(140);
+  assert.equal(reads, 2, 'satisfied deferred catalog timer must not trigger duplicate fetch');
+
+  // A genuinely newer catalog revision without an explicit fetch must still refetch after catalogBatchMs.
+  serverRevision = 3;
+  serverSessions = [{ id: 'sess-3' }, { id: 'sess-2' }, { id: 'sess-1' }];
+  stream.send('sess-3', 'session.discovered');
+  stream.settings.onCatalog?.(3);
+  await until(() => reads === 3);
+});

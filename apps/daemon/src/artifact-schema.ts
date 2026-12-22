@@ -1,0 +1,105 @@
+import { artifactLimits, imageMimeByExt } from '@ai-pier/core';
+import { z } from 'zod';
+
+const maxImageBase64Length = Math.ceil(artifactLimits.imageBytes / 3) * 4;
+const maxPdfBase64Length = Math.ceil(artifactLimits.pdfBytes / 3) * 4;
+const allowedImageMimeTypes = new Set(Object.values(imageMimeByExt));
+
+// Canonical RFC 4648 Base64 (no whitespace, valid padding & zeroed trailing pad bits).
+const canonicalBase64Pattern =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
+
+function exactBase64ByteLength(encoded: string): number | undefined {
+  if (!encoded || encoded.length % 4 !== 0 || !canonicalBase64Pattern.test(encoded)) {
+    return undefined;
+  }
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+  return (encoded.length / 4) * 3 - padding;
+}
+
+const artifactBaseFields = {
+  path: z.string().min(1).max(4096),
+  name: z.string().min(1).max(512),
+  truncated: z.boolean().optional(),
+};
+
+const textArtifactFields = {
+  ...artifactBaseFields,
+  mimeType: z.string().min(1).max(128),
+  language: z.string().min(1).max(64).optional(),
+  size: z.number().int().nonnegative().max(artifactLimits.textBytes),
+  content: z.string().max(artifactLimits.textBytes),
+};
+
+export const sessionArtifactSchema = z
+  .discriminatedUnion('kind', [
+    z.object({ ...textArtifactFields, kind: z.literal('text') }).strict(),
+    z.object({ ...textArtifactFields, kind: z.literal('markdown') }).strict(),
+    z.object({ ...textArtifactFields, kind: z.literal('html') }).strict(),
+    z.object({ ...textArtifactFields, kind: z.literal('code') }).strict(),
+    z
+      .object({
+        ...artifactBaseFields,
+        kind: z.literal('image'),
+        mimeType: z
+          .string()
+          .refine((value) => allowedImageMimeTypes.has(value), 'unsupported image mimeType'),
+        size: z.number().int().nonnegative().max(artifactLimits.imageBytes),
+        dataBase64: z.string().min(1).max(maxImageBase64Length),
+      })
+      .strict(),
+    z
+      .object({
+        ...artifactBaseFields,
+        kind: z.literal('pdf'),
+        mimeType: z.literal('application/pdf'),
+        size: z.number().int().nonnegative().max(artifactLimits.pdfBytes),
+        dataBase64: z.string().min(1).max(maxPdfBase64Length),
+      })
+      .strict(),
+  ])
+  .superRefine((value, ctx) => {
+    if (value.kind === 'image' || value.kind === 'pdf') {
+      const limit = value.kind === 'pdf' ? artifactLimits.pdfBytes : artifactLimits.imageBytes;
+      const decodedBytes = exactBase64ByteLength(value.dataBase64);
+      if (decodedBytes === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['dataBase64'],
+          message: 'dataBase64 must be valid canonical Base64',
+        });
+        return;
+      }
+      if (decodedBytes > limit) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['dataBase64'],
+          message: `decoded binary exceeds ${limit} bytes`,
+        });
+      }
+      if (value.size !== decodedBytes) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['size'],
+          message: `size (${value.size}) does not match decoded byte length (${decodedBytes})`,
+        });
+      }
+      return;
+    }
+
+    const utf8Bytes = Buffer.byteLength(value.content, 'utf8');
+    if (utf8Bytes > artifactLimits.textBytes) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['content'],
+        message: `UTF-8 content exceeds ${artifactLimits.textBytes} bytes`,
+      });
+    }
+    if (value.size !== utf8Bytes) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['size'],
+        message: `size (${value.size}) does not match UTF-8 content byte length (${utf8Bytes})`,
+      });
+    }
+  });

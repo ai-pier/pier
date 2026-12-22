@@ -10,6 +10,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import type { PierSidePaneContext } from '@ai-pier/core/plugin';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type {
   LoopbackHost,
@@ -248,6 +249,12 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
   const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>('fit');
   const [connState, setConnState] = useState<RfbConnectionState>('disconnected');
   const [connError, setConnError] = useState<string | null>(null);
+  const authInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (connState === 'authenticating') {
+      focusInputIfDesktop(authInputRef.current);
+    }
+  }, [connState]);
   const [desktopInfo, setDesktopInfo] = useState<RfbDesktopInfo | null>(null);
   const [metrics, setMetrics] = useState<RfbMetrics>({
     firstFrameMs: null,
@@ -1109,9 +1116,9 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
             </div>
             <p>{copy.authHint}</p>
             <input
+              ref={authInputRef}
               type="password"
               autoComplete="off"
-              autoFocus
               className="pier-screen-auth-input"
               data-testid="screen-auth-input"
               placeholder={copy.authPlaceholder}

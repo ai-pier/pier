@@ -20,10 +20,13 @@ import {
   type CallbackBatch,
 } from './callback-state.ts';
 import type {
+  AtomicAssignSessionResult,
   DelegationRow,
   StoredDelegationInput,
   DelegationTransitionPatch,
   MatterDelegationFilter,
+  MatterHabitLearningRecord,
+  SourceGroupScope,
 } from './store-types.ts';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -80,13 +83,32 @@ import {
   delegationInputValues,
   dispatchValues,
   type DelegationInputRow,
+  mapBinding,
   mapDelegation,
+  mapMatter,
   buildEscalationClaimToken,
   isSameEscalationDecision,
   parseEscalationClaimToken,
   resolveEscalationDecision,
 } from './store-logic.ts';
+import {
+  mutateContextPackSqlite,
+  prepareCreateMatterValues,
+  prepareSessionIndexUpdateValues,
+  prepareUpdateMatterValues,
+} from './store-context-packs.ts';
+import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { handoverCoordinatorSqlite } from './store-handover.ts';
+import {
+  assignSessionIfEligibleSqlite,
+  claimHabitLearningSqlite,
+  findHabitLearningBySessionSqlite,
+  findMatterBySourceGroupSqlite,
+  findOrCreateMatterBySourceGroupSqlite,
+  getHabitLearningSqlite,
+  markHabitLearningRunningSqlite,
+  settleHabitLearningSqlite,
+} from './store-native-groups.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
@@ -120,9 +142,12 @@ interface MatterRow {
   status: string;
   owner_id: string | null;
   scope_key: string | null;
+  source_group_key?: string | null;
   default_max_auto_rounds: number;
   auto_wake_supervisors: number;
   default_permission_mode: string | null;
+  callback_batch_window_ms?: number | null;
+  context_packs_json?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -144,6 +169,7 @@ interface BindingRow {
   context_mode: string;
   summary: string | null;
   tags_json: string | null;
+  receipt_json?: string | null;
   work_state: MatterSessionBinding['workState'];
   last_digest: string | null;
   last_reply_at: string | null;
@@ -237,62 +263,6 @@ function mapMatterGrant(row: MatterGrantRow): MatterGrantSummary {
     ...(row.issued_by && { issuedBy: row.issued_by }),
     expiresAt: new Date(row.expires).toISOString(),
     createdAt: row.created_at,
-  };
-}
-
-function mapMatter(row: MatterRow): Matter {
-  const defaultPermissionMode =
-    row.default_permission_mode &&
-    matterDefaultPermissionModes.includes(
-      row.default_permission_mode as MatterDefaultPermissionMode,
-    )
-      ? (row.default_permission_mode as MatterDefaultPermissionMode)
-      : undefined;
-  return {
-    id: row.id,
-    parentId: row.parent_id,
-    title: row.title,
-    summary: row.summary,
-    status: (matterStatuses.includes(row.status as MatterStatus)
-      ? row.status
-      : 'active') as MatterStatus,
-    ...(row.owner_id && { ownerId: row.owner_id }),
-    ...(row.scope_key && { scopeKey: row.scope_key }),
-    policy: {
-      defaultMaxAutoRounds: row.default_max_auto_rounds,
-      autoWakeSupervisors: row.auto_wake_supervisors === 1,
-      ...(defaultPermissionMode && { defaultPermissionMode }),
-    },
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function mapBinding(row: BindingRow): MatterSessionBinding {
-  return {
-    sessionId: row.session_id,
-    matterId: row.matter_id,
-    role: (matterSessionRoles.includes(row.role as MatterSessionRole)
-      ? row.role
-      : 'member') as MatterSessionRole,
-    contextMode: (matterContextModes.includes(row.context_mode as MatterContextMode)
-      ? row.context_mode
-      : 'organize') as MatterContextMode,
-    ...(row.introduced_signature && { introducedSignature: row.introduced_signature }),
-    ...(row.handed_over_to && { handedOverTo: row.handed_over_to }),
-    workState: row.work_state,
-    ...(row.summary && { summary: row.summary }),
-    ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
-    ...(row.last_digest && { lastDigest: row.last_digest }),
-    ...(row.last_reply_at && { lastReplyAt: row.last_reply_at }),
-    ...(row.last_reply_preview && { lastReplyPreview: row.last_reply_preview }),
-    ...(row.indexed_session_updated_at && {
-      indexedSessionUpdatedAt: row.indexed_session_updated_at,
-    }),
-    ...(row.indexed_at && { indexedAt: row.indexed_at }),
-    ...(row.indexed_by && { indexedBy: row.indexed_by }),
-    joinedAt: row.joined_at,
-    updatedAt: row.updated_at,
   };
 }
 
@@ -527,7 +497,35 @@ export class MattersStore {
     if (!matterCols.has('scope_key')) {
       this.db.exec('ALTER TABLE matters ADD COLUMN scope_key TEXT');
     }
+    if (!matterCols.has('callback_batch_window_ms')) {
+      this.db.exec(
+        'ALTER TABLE matters ADD COLUMN callback_batch_window_ms INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!matterCols.has('context_packs_json')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN context_packs_json TEXT');
+    }
+    if (!matterCols.has('source_group_key')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN source_group_key TEXT');
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS matters_owner ON matters(owner_id)');
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS matters_source_group_key ON matters(source_group_key)',
+    );
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS matters_source_group_scoped_uniq
+       ON matters(COALESCE(owner_id, ''), COALESCE(scope_key, ''), source_group_key)
+       WHERE source_group_key IS NOT NULL`,
+    );
+    this.db.exec(`CREATE TABLE IF NOT EXISTS matter_habit_learning (
+      matter_id TEXT PRIMARY KEY REFERENCES matters(id) ON DELETE CASCADE,
+      operation_id TEXT NOT NULL,
+      session_id TEXT,
+      status TEXT NOT NULL CHECK(status IN ('starting','running','completed','failed')),
+      error_message TEXT,
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -554,6 +552,7 @@ export class MattersStore {
       indexed_at: 'TEXT',
       indexed_by: 'TEXT',
       handed_over_to: 'TEXT',
+      receipt_json: 'TEXT',
     };
     for (const [name, type] of Object.entries(columns)) {
       if (!bindingCols.has(name))
@@ -576,6 +575,16 @@ export class MattersStore {
     if (!delegationCols.has('escalation_claim_request_id')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN escalation_claim_request_id TEXT');
     }
+    if (!delegationCols.has('receipt_json')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN receipt_json TEXT');
+    }
+    if (!delegationCols.has('pending_since')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN pending_since TEXT');
+    }
+    this.db.exec(
+      `UPDATE matter_delegations SET pending_since = updated_at
+        WHERE pending_callback = 1 AND pending_since IS NULL`,
+    );
     // Idempotent backfill for databases that already had escalation_revision but were
     // migrated by the narrower historical statement (escalation_json IS NOT NULL only),
     // which left bare needs-human rows (e.g. direct matter_delegate status transitions) at revision 0.
@@ -783,6 +792,71 @@ export class MattersStore {
     return row ? mapMatter(row) : undefined;
   }
 
+  findMatterBySourceGroupKey(sourceGroupKey: string, scope?: SourceGroupScope): Matter | undefined {
+    return findMatterBySourceGroupSqlite(this.db, sourceGroupKey, scope);
+  }
+
+  findOrCreateMatterBySourceGroup(input: CreateMatterInput & { sourceGroupKey: string }): {
+    matter: Matter;
+    created: boolean;
+  } {
+    const res = findOrCreateMatterBySourceGroupSqlite(this.db, input);
+    if (res.created) this.touch();
+    return res;
+  }
+
+  assignSessionIfEligible(
+    matterId: string,
+    input: AssignMatterSessionInput & { reassign?: boolean; expectedPreviousMatterId?: string },
+  ): AtomicAssignSessionResult {
+    const res = assignSessionIfEligibleSqlite(this.db, matterId, input);
+    if (res.status === 'assigned') this.touch();
+    return res;
+  }
+
+  getHabitLearningState(matterId: string): MatterHabitLearningRecord | undefined {
+    return getHabitLearningSqlite(this.db, matterId);
+  }
+
+  findHabitLearningBySessionId(sessionId: string): MatterHabitLearningRecord | undefined {
+    return findHabitLearningBySessionSqlite(this.db, sessionId);
+  }
+
+  claimHabitLearning(
+    matterId: string,
+    input: { operationId: string; nowIso: string; staleStartingMs: number },
+  ) {
+    return claimHabitLearningSqlite(this.db, matterId, input);
+  }
+
+  markHabitLearningRunning(
+    matterId: string,
+    operationId: string,
+    sessionId: string,
+    nowIso: string,
+  ): boolean {
+    return markHabitLearningRunningSqlite(this.db, matterId, operationId, sessionId, nowIso);
+  }
+
+  settleHabitLearning(
+    matterId: string,
+    operationId: string,
+    status: 'completed' | 'failed',
+    nowIso: string,
+    errorMessage?: string,
+    expectedStatus?: 'starting' | 'running',
+  ): boolean {
+    return settleHabitLearningSqlite(
+      this.db,
+      matterId,
+      operationId,
+      status,
+      nowIso,
+      errorMessage,
+      expectedStatus,
+    );
+  }
+
   requireMatter(id: string): Matter {
     const matter = this.getMatter(id);
     if (!matter) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
@@ -844,38 +918,28 @@ export class MattersStore {
   }
 
   createMatter(input: CreateMatterInput): Matter {
-    const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
-    const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
-    const parentId = input.parentId ?? null;
-    this.assertValidParent(undefined, parentId);
-    const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
-    const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
-    const defaultMaxAutoRounds = clampRounds(
-      input.policy?.defaultMaxAutoRounds,
-      matterLimits.defaultMaxAutoRounds,
-    );
-    const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      undefined,
-    );
+    const v = prepareCreateMatterValues(input);
+    this.assertValidParent(undefined, v.parentId);
     const id = randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, source_group_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, callback_batch_window_ms, context_packs_json, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
-        parentId,
-        title,
-        summary,
-        ownerId,
-        scopeKey,
-        defaultMaxAutoRounds,
-        autoWakeSupervisors ? 1 : 0,
-        defaultPermissionMode ?? null,
+        v.parentId,
+        v.title,
+        v.summary,
+        v.ownerId,
+        v.scopeKey,
+        v.sourceGroupKey,
+        v.defaultMaxAutoRounds,
+        v.autoWakeSupervisors ? 1 : 0,
+        v.defaultPermissionMode,
+        v.callbackBatchWindowMs,
+        v.contextPacksJson,
         now,
         now,
       );
@@ -912,83 +976,64 @@ export class MattersStore {
   updateMatter(id: string, input: UpdateMatterInput): Matter {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const updated = this.updateMatterLocked(id, input);
+      const current = this.requireMatter(id);
+      if (current.status !== 'archived' && input.status === 'archived') {
+        assertArchivable(
+          !!this.db
+            .prepare(
+              `SELECT 1 FROM matter_delegations WHERE matter_id = ?
+        AND status NOT IN ('completed','cancelled') LIMIT 1`,
+            )
+            .get(id),
+        );
+      }
+      const v = prepareUpdateMatterValues(current, input);
+      if (v.parentId !== current.parentId) {
+        this.assertValidParent(id, v.parentId);
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE matters
+           SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, context_packs_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          v.parentId,
+          v.title,
+          v.summary,
+          v.status,
+          v.scopeKey,
+          v.policy.defaultMaxAutoRounds,
+          v.policy.autoWakeSupervisors ? 1 : 0,
+          v.policy.defaultPermissionMode ?? null,
+          v.callbackBatchWindowMs,
+          v.contextPacksJson,
+          now,
+          id,
+        );
       this.db
         .prepare(manualOverrideSQL(sqliteTables.intakes, 'created_matter_id=$1'))
         .run({ $1: id });
       this.db.exec('COMMIT');
-      this.touch();
-      return updated;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    this.touch();
+    return this.requireMatter(id);
   }
 
-  private updateMatterLocked(id: string, input: UpdateMatterInput): Matter {
-    const current = this.requireMatter(id);
-    if (current.status !== 'archived' && input.status === 'archived') {
-      assertArchivable(
-        !!this.db
-          .prepare(
-            `SELECT 1 FROM matter_delegations WHERE matter_id = ?
-        AND status NOT IN ('completed','cancelled') LIMIT 1`,
-          )
-          .get(id),
-      );
-    }
-    const title =
-      input.title !== undefined
-        ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
-        : current.title;
-    const summary =
-      input.summary !== undefined
-        ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
-        : current.summary;
-    const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
-    if (parentId !== current.parentId) {
-      this.assertValidParent(id, parentId);
-    }
-    const status = input.status ?? current.status;
-    if (!matterStatuses.includes(status)) {
-      throw new PierError('invalid_request', '事项状态无效。', 400);
-    }
-    const scopeKey =
-      input.scopeKey !== undefined
-        ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
-        : (current.scopeKey ?? null);
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      current.policy.defaultPermissionMode,
-    );
-    const policy: MatterPolicy = {
-      defaultMaxAutoRounds: clampRounds(
-        input.policy?.defaultMaxAutoRounds,
-        current.policy.defaultMaxAutoRounds,
-      ),
-      autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
-      ...(defaultPermissionMode && { defaultPermissionMode }),
-    };
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE matters
-         SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        parentId,
-        title,
-        summary,
-        status,
-        scopeKey,
-        policy.defaultMaxAutoRounds,
-        policy.autoWakeSupervisors ? 1 : 0,
-        policy.defaultPermissionMode ?? null,
-        now,
-        id,
-      );
-    return this.requireMatter(id);
+  upsertContextPack(matterId: string, rawRole: string, rawContent: string): Matter {
+    const { matter } = mutateContextPackSqlite(this.db, matterId, rawRole, rawContent);
+    this.touch();
+    return matter;
+  }
+
+  deleteContextPack(matterId: string, rawRole: string): { matter: Matter; deleted: boolean } {
+    const { matter, existed } = mutateContextPackSqlite(this.db, matterId, rawRole, null);
+    if (existed) this.touch();
+    return { matter, deleted: existed };
   }
 
   deleteMatter(id: string): boolean {
@@ -1031,61 +1076,77 @@ export class MattersStore {
   }
 
   assignSession(matterId: string, input: AssignMatterSessionInput): MatterSessionBinding {
-    return this.transaction(() => this.assignSessionLocked(matterId, input));
-  }
-  private assignSessionLocked(matterId: string, input: AssignMatterSessionInput) {
-    this.requireMatter(matterId);
     const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
-    this.markIntakeManualOverride(sessionId);
-    const existing = this.getBinding(sessionId);
-    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
-    if (!matterSessionRoles.includes(role)) {
-      throw new PierError('invalid_request', '会话角色无效。', 400);
+    const ownTx = !this.db.isTransaction;
+    this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_assign_session');
+    try {
+      this.requireMatter(matterId);
+      this.markIntakeManualOverride(sessionId);
+      const prevRow = this.db
+        .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
+        .get(sessionId) as unknown as BindingRow | undefined;
+      const existing = prevRow ? mapBinding(prevRow) : undefined;
+      const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
+      const contextMode = input.contextMode ?? defaultMatterContextMode(role);
+      if (!matterSessionRoles.includes(role)) {
+        throw new PierError('invalid_request', '会话角色无效。', 400);
+      }
+      if (!matterContextModes.includes(contextMode)) {
+        throw new PierError('invalid_request', '上下文协作模式无效。', 400);
+      }
+      const now = new Date().toISOString();
+      const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
+      const expectedSig = `${matterId}:${role}`;
+      const keepIntro =
+        contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
+      const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
+      const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+      const handedOverTo =
+        role === 'coordinator' || existing?.matterId !== matterId
+          ? null
+          : (prevRow?.handed_over_to ?? null);
+      this.db
+        .prepare(
+          `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET
+             matter_id = excluded.matter_id,
+             role = excluded.role,
+             context_mode = excluded.context_mode,
+             introduced_signature = excluded.introduced_signature,
+             introduced_request_id = excluded.introduced_request_id,
+             handed_over_to = excluded.handed_over_to,
+             receipt_json = CASE
+               WHEN matter_sessions.matter_id = excluded.matter_id
+                 THEN matter_sessions.receipt_json
+               ELSE NULL
+             END,
+             joined_at = excluded.joined_at,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          sessionId,
+          matterId,
+          role,
+          contextMode,
+          introducedSignature,
+          introducedRequestId,
+          handedOverTo,
+          joinedAt,
+          now,
+        );
+      this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
+      this.db.exec(ownTx ? 'COMMIT' : 'RELEASE SAVEPOINT matters_assign_session');
+    } catch (error) {
+      if (ownTx) {
+        this.db.exec('ROLLBACK');
+      } else {
+        this.db.exec('ROLLBACK TO SAVEPOINT matters_assign_session');
+        this.db.exec('RELEASE SAVEPOINT matters_assign_session');
+      }
+      throw error;
     }
-    if (!matterContextModes.includes(contextMode)) {
-      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
-    }
-    const now = new Date().toISOString();
-    const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
-    const prevRow = this.db
-      .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
-      .get(sessionId) as unknown as BindingRow | undefined;
-    const expectedSig = `${matterId}:${role}`;
-    const keepIntro =
-      contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
-    const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
-    const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
-    const handedOverTo =
-      role === 'coordinator' || existing?.matterId !== matterId
-        ? null
-        : (prevRow?.handed_over_to ?? null);
-    this.db
-      .prepare(
-        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_id) DO UPDATE SET
-           matter_id = excluded.matter_id,
-           role = excluded.role,
-           context_mode = excluded.context_mode,
-           introduced_signature = excluded.introduced_signature,
-           introduced_request_id = excluded.introduced_request_id,
-           handed_over_to = excluded.handed_over_to,
-           joined_at = excluded.joined_at,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        sessionId,
-        matterId,
-        role,
-        contextMode,
-        introducedSignature,
-        introducedRequestId,
-        handedOverTo,
-        joinedAt,
-        now,
-      );
-    this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
+    this.touch();
     return this.getBinding(sessionId)!;
   }
 
@@ -1093,57 +1154,74 @@ export class MattersStore {
     sessionId: string,
     input: UpdateMatterSessionIndexInput,
   ): MatterSessionBinding {
-    const binding = this.getBinding(sessionId);
-    if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
-    const workState = input.workState === undefined ? binding.workState : input.workState;
-    if (!matterSessionWorkStates.includes(workState))
-      throw new PierError('invalid_request', '会话工作状态无效。', 400);
-    const summary =
-      input.summary === undefined
-        ? binding.summary
-        : cleanOptional(input.summary ?? undefined, '会话摘要', matterLimits.sessionSummaryChars);
-    const indexedBy =
-      input.indexedBy === undefined
-        ? binding.indexedBy
-        : cleanRequired(input.indexedBy, '索引更新者', 200);
-    const watermark =
-      input.indexedSessionUpdatedAt === undefined
-        ? binding.indexedSessionUpdatedAt
-        : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
-    let tags = binding.tags;
-    if (input.tags !== undefined) {
-      if (!Array.isArray(input.tags) || input.tags.length > matterLimits.maxSessionTags)
-        throw new PierError('invalid_request', '会话标签数量超限。', 400);
-      const seen = new Set<string>();
-      tags = [];
-      for (const raw of input.tags) {
-        if (typeof raw !== 'string')
-          throw new PierError('invalid_request', '会话标签格式无效。', 400);
-        const tag = cleanRequired(
-          raw.replace(/\s+/g, ' '),
-          '会话标签',
-          matterLimits.sessionTagChars,
-        );
-        const key = tag.toLowerCase();
-        if (!seen.has(key)) tags.push(tag);
-        seen.add(key);
+    const ownTx = !this.db.isTransaction;
+    this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_session_index');
+    try {
+      const binding = this.getBinding(sessionId);
+      if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+      if (input.expectedMatterId && binding.matterId !== input.expectedMatterId) {
+        throw new PierError('matter_session_changed', '会话所属事项已变更，请刷新后重试。', 409);
       }
+      const v = prepareSessionIndexUpdateValues(binding, input);
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          'UPDATE matter_sessions SET summary=?,tags_json=?,receipt_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
+        )
+        .run(
+          v.summary,
+          v.tagsJson,
+          v.receiptJson,
+          v.workState,
+          v.watermark,
+          now,
+          v.indexedBy,
+          now,
+          sessionId,
+        );
+      if (input.receipt !== undefined) {
+        if (v.delegationId) {
+          const res = this.db
+            .prepare(
+              `UPDATE matter_delegations
+                 SET receipt_json = ?, updated_at = ?
+               WHERE id = ? AND matter_id = ? AND child_session_id = ?
+                 AND status NOT IN ('completed', 'cancelled')`,
+            )
+            .run(v.receiptJson, now, v.delegationId, binding.matterId, sessionId);
+          if (Number(res.changes) !== 1) {
+            throw new PierError(
+              'invalid_request',
+              '指定的托管单不属于当前事项内该会话的未终态托管单。',
+              400,
+            );
+          }
+        } else {
+          this.db
+            .prepare(
+              `UPDATE matter_delegations
+                 SET receipt_json = ?, updated_at = ?
+               WHERE id = (
+                 SELECT id FROM matter_delegations
+                  WHERE matter_id = ? AND child_session_id = ?
+                    AND status NOT IN ('completed', 'cancelled')
+                  ORDER BY updated_at DESC, created_at DESC
+                  LIMIT 1
+               )`,
+            )
+            .run(v.receiptJson, now, binding.matterId, sessionId);
+        }
+      }
+      this.db.exec(ownTx ? 'COMMIT' : 'RELEASE SAVEPOINT matters_session_index');
+    } catch (error) {
+      if (ownTx) {
+        this.db.exec('ROLLBACK');
+      } else {
+        this.db.exec('ROLLBACK TO SAVEPOINT matters_session_index');
+        this.db.exec('RELEASE SAVEPOINT matters_session_index');
+      }
+      throw error;
     }
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        'UPDATE matter_sessions SET summary=?,tags_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
-      )
-      .run(
-        summary || null,
-        tags ? JSON.stringify(tags) : null,
-        workState,
-        (summary && watermark) || null,
-        now,
-        indexedBy ?? null,
-        now,
-        sessionId,
-      );
     this.touch();
     return this.getBinding(sessionId)!;
   }
@@ -1336,7 +1414,7 @@ export class MattersStore {
             .prepare(
               `UPDATE matter_delegations
                SET status = 'cancelled',
-                   pending_callback = 0, callback_revision = callback_revision + 1, callback_json = NULL,
+                   pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                    escalation_claim_request_id = NULL,
                    last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                    updated_at = ?,
@@ -1602,7 +1680,11 @@ export class MattersStore {
     return this.requireDelegation(id);
   }
 
-  updateDelegation(id: string, input: UpdateDelegationInput): MatterDelegation {
+  updateDelegation(
+    id: string,
+    input: UpdateDelegationInput,
+    unknownClaim?: MatterDelegation['pendingEscalationClaim'],
+  ): MatterDelegation {
     let released: string | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1645,6 +1727,13 @@ export class MattersStore {
         input.lastSummary !== undefined
           ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
           : (current.lastSummary ?? null);
+      const receipt =
+        input.receipt === undefined
+          ? current.receipt
+          : input.receipt === null
+            ? undefined
+            : normalizeDeliveryReceipt(input.receipt);
+      const receiptJson = receipt ? JSON.stringify(receipt) : null;
       let sanitizedInputEscalation: MatterEscalation | undefined;
       if (input.escalation !== undefined && input.escalation !== null) {
         const {
@@ -1687,13 +1776,21 @@ export class MattersStore {
             (sanitizedInputEscalation !== undefined &&
               !sanitizedInputEscalation.resolvedAt &&
               sanitizedInputEscalation.raisedAt !== current.escalation?.raisedAt)));
+      if (
+        unknownClaim &&
+        (current.pendingEscalationClaim?.requestId !== unknownClaim.requestId ||
+          current.escalationRevision !== unknownClaim.escalationRevision)
+      )
+        throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
       const clearingEscalationOnExit = status !== 'needs-human' && input.escalation === null;
       if (
         row.escalation_claim_request_id &&
         (supervisorChanged ||
           (optionsChanged && !clearingEscalationOnExit) ||
           (status === 'needs-human' && isNewEscalation) ||
-          (status !== current.status && (status === 'active' || status === 'paused-by-human')))
+          (status !== current.status &&
+            (status === 'paused-by-human' ||
+              (status === 'active' && !(clearingEscalationOnExit && unknownClaim)))))
       ) {
         throw new PierError(
           'escalation_resolve_in_progress',
@@ -1725,13 +1822,14 @@ export class MattersStore {
         (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback
           ? 1
           : 0;
+      const pendingSince = pendingCallback ? (current.pendingSince ?? null) : null;
       this.db
         .prepare(
           `UPDATE matter_delegations
          SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
-             auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, escalation_json = ?,
+             auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, receipt_json = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
          WHERE id = ?`,
         )
         .run(
@@ -1742,10 +1840,12 @@ export class MattersStore {
           autoRounds,
           maxAutoRounds,
           lastSummary,
+          receiptJson,
           escalation ? JSON.stringify(escalation) : null,
           escalationRevision,
           clearClaim ? 1 : 0,
           pendingCallback,
+          pendingSince,
           now,
           completedAt,
           edited.revision,
@@ -1838,7 +1938,7 @@ export class MattersStore {
       });
       const claims = claimable(batch, current);
       const update = this.db.prepare(`UPDATE matter_delegations SET
-          pending_callback=0, callback_json=?,
+          pending_callback=0, pending_since=NULL, callback_json=?,
           last_summary=COALESCE(?,last_summary), updated_at=? WHERE id=? RETURNING *`);
       const result = claims.map((c) => {
         const row = update.get(
@@ -1903,7 +2003,7 @@ export class MattersStore {
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, input_rev = input_rev + ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, input_rev = input_rev + ?
          WHERE id = ? RETURNING *`,
         )
         .get(
@@ -1915,6 +2015,7 @@ export class MattersStore {
           v.escalationRevision,
           Number(v.clearClaim),
           Number(v.pending),
+          v.pendingSince,
           v.now,
           v.completedAt,
           v.revision,
@@ -2202,7 +2303,7 @@ export class MattersStore {
           `UPDATE matter_delegations
            SET status = 'active',
                auto_rounds = 0,
-               pending_callback = 0, callback_revision = callback_revision + 1, callback_json = NULL,
+               pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                last_summary = ?,
                escalation_json = ?,
                escalation_claim_request_id = NULL,

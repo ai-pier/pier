@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import type { SidebarSessionMenuItem } from '@ai-pier/core/plugin';
+import { focusInputIfDesktop } from '../primitives/focus-guard.ts';
 import type { PierTheme } from '../primitives/shared.ts';
 import { Icon } from './Icon.tsx';
 
@@ -14,6 +15,7 @@ export function useRowMenu(isEn: boolean, theme?: PierTheme) {
     filter: string;
   } | null>(null);
   const rowMenuRef = useRef<HTMLDivElement>(null);
+  const filterInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!openRowMenu) return;
@@ -56,6 +58,13 @@ export function useRowMenu(isEn: boolean, theme?: PierTheme) {
     },
     [],
   );
+
+  const submenuDepth = openRowMenu?.submenuPath.length ?? 0;
+  useEffect(() => {
+    if (submenuDepth > 0) {
+      focusInputIfDesktop(filterInputRef.current);
+    }
+  }, [openRowMenu?.sessionId, submenuDepth]);
 
   // Re-measure after entering a submenu or narrowing the result list.
   useLayoutEffect(() => {
@@ -114,8 +123,8 @@ export function useRowMenu(isEn: boolean, theme?: PierTheme) {
         {showFilter && (
           <div className="session-context-menu-search">
             <input
+              ref={filterInputRef}
               type="search"
-              autoFocus
               placeholder={isEn ? 'Filter…' : '筛选…'}
               value={openRowMenu.filter}
               onChange={(event) => {

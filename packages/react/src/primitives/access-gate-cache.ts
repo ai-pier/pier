@@ -65,6 +65,23 @@ function asCacheKey(client: unknown): object | undefined {
 }
 
 /**
+ * Seed the shared role gate from an already-completed `/api/access` response
+ * (e.g. during app bootstrap) so downstream `useWorkspaceAccess` consumers
+ * reuse the settled gate without issuing a duplicate `/api/access` probe.
+ */
+export function seedWorkspaceAccess(
+  client: unknown,
+  info: { role?: string; isAdmin?: boolean } | undefined,
+): void {
+  if (!info) return;
+  const key = asCacheKey(client);
+  if (!key) return;
+  const entry = accessCache.get(key) ?? {};
+  entry.gate = gateFromAccessInfo(info);
+  accessCache.set(key, entry);
+}
+
+/**
  * Resolve the role gate for a client. Concurrent callers share one probe.
  * A deterministic gate (200 role or 404 legacy) is reused; a transient failure
  * evicts the entry so the next call probes again.

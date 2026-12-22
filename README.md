@@ -2,9 +2,9 @@
 
 # AI Pier
 
-**An Open Multi-Device Agent Command & Orchestration Substrate**
+**A Zero-Hijack Multi-Device Agent Command & Matter Orchestration Substrate**
 
-_Discover, stream, orchestrate, and share native coding-agent sessions across machines — built on open HTTP/SSE, SDK, MCP, and embeddable React/Vue primitives. Use the built-in web showcase out of the box, remix individual pieces, or throw the UI away entirely to build your own Agent command platform._
+_Stop acting as a human router across terminals, machines, and chat tabs. AI Pier attaches to your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions with zero prompt hijacking — organizing software engineering, deep research, docs, and automations into persistent **Matters** across desktop and mobile. Use the fast built-in web workspace out of the box, or embed HTTP/SSE, SDK, MCP, and React/Vue primitives into your own platform._
 
 <p>
   <strong>English</strong> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a>
@@ -12,10 +12,10 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 
 <p>
   <a href="https://ai-pier.github.io/pier/?lang=en"><strong>Docs Portal</strong></a> &nbsp;·&nbsp;
-  <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>Live Demo</strong></a> &nbsp;·&nbsp;
+  <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>60s Interactive Demo</strong></a> &nbsp;·&nbsp;
   <a href="./docs/matters.en.md"><strong>Matters &amp; Coordinator Playbook</strong></a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
-  <a href="#core-scenarios--showcase">Core Scenarios</a> &nbsp;·&nbsp;
+  <a href="#why-ai-pier">Why AI Pier</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="./examples/README.md">Examples</a>
 </p>
@@ -30,22 +30,22 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 
 <br />
 
-<img src="./docs/images/showcase-context-handoff.en.png" alt="AI Pier — Cross-Device @session Context Handoff (Mac Codex @ Linux Devbox Agy)" width="100%" />
+<img src="./docs/images/showcase-context-handoff.en.png" alt="AI Pier — Multi-Device Agent Command & Cross-Device @session Handoff" width="100%" />
 
 </div>
 
 ---
 
-## Core Design Philosophy
+## Why AI Pier
 
-Most agent tools force you into one proprietary UI or copy transcripts into a siloed backend. **AI Pier** is built on three principles:
+Most multi-agent tools either lock you into one vendor or hard-wire their UX around `Git Repo → Worktree → PR` (leaving non-coding workflows behind). **AI Pier** is built as a domain-agnostic open substrate:
 
-1. **Open Substrate First — Built-in UI as an Adopt-or-Discard Showcase**
-   Every capability in this repository is designed as a composable platform primitive: versioned HTTP/SSE endpoints, `@ai-pier/sdk`, standard stdio MCP tools, embeddable `@ai-pier/react` / `@ai-pier/vue` renderers, and server-enforced single-session sharing. The included Web app is an **open showroom** demonstrating how to assemble those primitives — you can run it directly, embed one component into an existing product, or **discard the UI completely** and build your own Agent command platform.
-2. **Native Ownership & Minimal Intrusion — Switch Back Seamlessly Without Hurting Model Quality**
-   Native runtimes (Codex CLI, Claude Code, Agy CLI/App, or any custom [`RuntimeExtension`](./docs/runtime-extensions.en.md)) remain the single source of truth for histories, session locks, models, reasoning effort, permissions, and approvals. **Standalone sessions receive zero hidden prompt injection** — Pier never hijacks system prompts or bloats every turn with framework boilerplate, so native reasoning quality stays untouched and you can switch seamlessly between native terminals/apps and AI Pier at any moment. Even in collaborative Matters, Pier injects only a compact, one-time role pointer while keeping shared memory strictly pull-based. Multi-device hubs federate discovery and route operations back to the originating device over pinned WSS + JSON-RPC without duplicating or mutating native state.
-3. **Built for Cross-Device Context Handoff & High-Concurrency Workflows**
-   Managing one local agent is easy; passing real context between **Codex on your Mac**, **Agy App / Claude Code on a Linux devbox**, and dozens of parallel sessions across machines is hard. Pier treats **cross-device `@session` context handoff**, **attention triage**, **all-to-all peer collaboration**, and **isolated single-session sharing** as first-class primitives.
+| Pillar                                      | How AI Pier Works                                                                                                                                                                                                    | Direct Benefit                                                                                 |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **1. Beyond Code-Only ADEs (Matter-First)** | Zero built-in plugins in Core; recursive **Matters**, pull-first inherited memory, managed callbacks, and atomic **Handover 2.0** work for any complex workflow (`git` auto-hides outside repos)                     | Run engineering, deep research, docs, and scheduled briefs in one unified workspace            |
+| **2. Zero-Hijack Native Ownership**         | Standalone & `organize` sessions get **0 hidden prompt injection**; native `~/.codex` / `~/.claude` configs stay untouched; Pinned WSS federates Mac & Linux boxes                                                   | Preserves native model quality and prompt-cache efficiency; switch back to native CLIs anytime |
+| **3. Quota-Aware Smart Routing**            | Read-only `quota_read` & `route_recommend`, automatic shared-pool merging across same-account runtimes, blocks unintended `xhigh` inheritance on child dispatches, natural-language overrides                        | Protects weekly quotas automatically without manual babysitting                                |
+| **4. AI-Native Config + Fast Mobile Web**   | Configure automations, notifications, sync, and rules in plain language via Coordinator Assist (secrets stay isolated in local `0600` forms); mobile sync JS cut by **54.5%** (`581.9 KB`) + `2 KB` zero-flash shell | Zero settings-form fatigue; full mobile workbench with local file & `.pdf` artifact preview    |
 
 ---
 

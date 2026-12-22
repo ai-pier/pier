@@ -97,9 +97,27 @@ export function openPierEventStream(params: {
   });
   stream.addEventListener('heartbeat', () => options.onHeartbeat?.());
   for (const type of ['ready', 'reset']) {
-    stream.addEventListener(type, (e) =>
-      options.onReady?.(Number(e.lastEventId), type === 'reset'),
-    );
+    stream.addEventListener(type, (e) => {
+      let catalogRevision: number | undefined;
+      if (typeof e.data === 'string' && e.data) {
+        try {
+          const parsed = JSON.parse(e.data) as { catalogRevision?: unknown };
+          if (
+            typeof parsed.catalogRevision === 'number' &&
+            Number.isSafeInteger(parsed.catalogRevision)
+          ) {
+            catalogRevision = parsed.catalogRevision;
+          }
+        } catch {
+          // Legacy servers or empty payloads omit structured ready metadata.
+        }
+      }
+      options.onReady?.(
+        Number(e.lastEventId),
+        type === 'reset',
+        catalogRevision !== undefined ? { catalogRevision } : undefined,
+      );
+    });
   }
   stream.onerror = (e) =>
     options.onError?.(

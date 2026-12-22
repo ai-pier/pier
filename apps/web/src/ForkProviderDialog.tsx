@@ -21,6 +21,8 @@ import { useExecutionPresets } from './useExecutionPresets.ts';
 import { useLocale } from './i18n.tsx';
 import type { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
+import { resolveValidatedForkEffort } from './execution-labels.ts';
+import { loadModelCatalog } from './model-catalog-cache.ts';
 import { navigate, problem } from './environment.ts';
 import { pierKeys } from './pier-cache.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
@@ -124,10 +126,24 @@ export function ForkProviderDialog({
         )
           return false;
       }
+      const validatedEffort = await resolveValidatedForkEffort({
+        effort: preset.effort,
+        model: preset.model,
+        provider,
+        loadCatalog: () =>
+          loadModelCatalog(cache, {
+            client,
+            deviceId,
+            agent: preset.agent,
+            providerId: provider.id,
+            cwd: detail.session.cwd,
+            proxy: provider.id !== nativeProviderId,
+          }),
+      });
       setAgent(preset.agent);
       setTargetProvider(provider);
       setModel(preset.model ?? '');
-      setEffort(preset.effort);
+      setEffort(validatedEffort);
       setPermissionMode(preset.permissionMode);
       rotateRequestId();
       return true;
@@ -137,17 +153,32 @@ export function ForkProviderDialog({
   }
 
   const forkMutation = useMutation({
-    mutationFn: () =>
-      client.fork(detail.session.id, requestId, {
+    mutationFn: async () => {
+      const effectiveEffort = await resolveValidatedForkEffort({
+        effort,
+        model: plan.model,
+        provider: targetProvider,
+        loadCatalog: () =>
+          loadModelCatalog(cache, {
+            client,
+            deviceId,
+            agent,
+            providerId: targetProvider.id,
+            cwd: detail.session.cwd,
+            proxy: isTargetProxy,
+          }),
+      });
+      return client.fork(detail.session.id, requestId, {
         ...(trimmedText ? { text: trimmedText } : {}),
         agent: agent !== detail.session.agent ? agent : undefined,
         settings: {
           provider: targetProvider.id,
           model: plan.model,
-          effort,
+          ...(effectiveEffort && { effort: effectiveEffort }),
           permissionMode,
         },
-      }),
+      });
+    },
     onSuccess: (receipt) => {
       presets.record({ ...selection, requestId });
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
@@ -173,6 +204,7 @@ export function ForkProviderDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [close, forkMutation.isPending]);
 
+  const isSameChannelFork = targetProvider.id === fromProvider.id && agent === detail.session.agent;
   const canForkNow =
     !applyingPreset && !forkMutation.isPending && (!requiresPrompt || trimmedText.length > 0);
 
@@ -193,9 +225,23 @@ export function ForkProviderDialog({
       >
         <header>
           <div className="share-panel-head">
-            <h2 id="fork-provider-title">切换模型通道需要 Fork 新会话</h2>
+            <h2 id="fork-provider-title">
+              {isSameChannelFork
+                ? isEn
+                  ? 'Fork new session (keep context)'
+                  : 'Fork 新会话继续（继承上下文）'
+                : isEn
+                  ? 'Switch channel via Fork'
+                  : '切换模型通道需要 Fork 新会话'}
+            </h2>
             <p className="share-panel-sub">
-              保留当前原会话不变，基于现有上下文分叉出一条绑定新通道的独立会话
+              {isSameChannelFork
+                ? isEn
+                  ? 'Keep the original session untouched and continue in a fresh session with inherited context.'
+                  : '保留当前原会话不变，基于现有上下文分叉出一条可继续对话的新会话'
+                : isEn
+                  ? 'Keep the original session untouched and branch a new session bound to the target channel.'
+                  : '保留当前原会话不变，基于现有上下文分叉出一条绑定新通道的独立会话'}
             </p>
           </div>
           <button type="button" aria-label="关闭" disabled={forkMutation.isPending} onClick={close}>

@@ -4,6 +4,8 @@ import { formatApprovalTitle, type Approval, type Decision, type Session } from 
 import type { PierClient } from '@ai-pier/sdk';
 import { usePierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
+import { SessionEscapeActions } from './SessionEscapeStrip.tsx';
 import { useLocale } from './i18n.tsx';
 
 const decisionNamesZh: Record<Decision, string> = {
@@ -22,6 +24,8 @@ export function Approvals({
   client,
   disabled = false,
   cards: projectedCards,
+  canFork = false,
+  onFork,
 }: {
   session: Session;
   client: PierClient;
@@ -33,6 +37,8 @@ export function Approvals({
    * embedders that do not project cards.
    */
   cards?: readonly Approval[];
+  canFork?: boolean;
+  onFork?: () => void;
 }) {
   const { isEn } = useLocale();
   const decisionNames = isEn ? decisionNamesEn : decisionNamesZh;
@@ -120,11 +126,33 @@ export function Approvals({
           <span role="status" className="review-note">
             {busy ? (isEn ? 'Contacting session…' : '正在联系原会话…') : notice}
           </span>
+          <SessionEscapeActions
+            client={client}
+            sessionId={session.id}
+            canFork={canFork}
+            disabled={busy || disabled}
+            isEn={isEn}
+            reasonText={failure || undefined}
+            onFork={onFork}
+            testIdPrefix="approvals-bar"
+          />
         </div>
         {failure && (
-          <p role="alert" className="problem">
-            {failure}
-          </p>
+          <div
+            role="alert"
+            className="problem problem-with-diagnostic"
+            data-testid="approvals-error"
+          >
+            <span>{failure}</span>
+            <DiagnosticCopyButton
+              client={client}
+              sessionId={session.id}
+              errorMessage={failure}
+              variant="inline"
+              showDownload
+              testId="approvals-diagnostic-copy"
+            />
+          </div>
         )}
         {cards.map((card) => (
           <article className="approval-card" data-testid="approval-card" key={card.key}>

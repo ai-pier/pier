@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import type { PierSidePaneContext } from '@ai-pier/core/plugin';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { TerminalClient } from '../client.ts';
 import {
@@ -401,7 +402,7 @@ export function TerminalPane({ ctx, wsUrlFor }: TerminalPaneProps) {
             if (xtermRef.current) {
               xtermRef.current.options.convertEol = msg.backend === 'pipe';
               if (activeRef.current && msg.status === 'running') {
-                xtermRef.current.focus();
+                focusInputIfDesktop(xtermRef.current);
               }
             }
           } else if (msg.type === 'resize') {
@@ -595,7 +596,7 @@ export function TerminalPane({ ctx, wsUrlFor }: TerminalPaneProps) {
       if (!mountedRef.current) return;
       measureAndFit(true);
       if (connStateRef.current === 'running') {
-        xtermRef.current?.focus();
+        focusInputIfDesktop(xtermRef.current);
       }
     });
     return () => window.cancelAnimationFrame(raf);
@@ -645,7 +646,7 @@ export function TerminalPane({ ctx, wsUrlFor }: TerminalPaneProps) {
     copyTimerRef.current = setTimeout(() => {
       if (mountedRef.current) setCopiedFeedback(false);
     }, 1600);
-    xtermRef.current?.focus();
+    focusInputIfDesktop(xtermRef.current);
   }, [getSelectedOrRecentOutput]);
 
   const handleSendToComposer = useCallback(async () => {
@@ -701,7 +702,7 @@ export function TerminalPane({ ctx, wsUrlFor }: TerminalPaneProps) {
   const handleClear = useCallback(() => {
     xtermRef.current?.clear();
     setHasSelection(false);
-    xtermRef.current?.focus();
+    focusInputIfDesktop(xtermRef.current);
   }, []);
 
   const handleSendKey = useCallback(

@@ -109,3 +109,10 @@
   background: var(--ink-muted);
   animation: none;
 }
+
+/* Suppress transient banner flash while a selected thread chunk mounts
+   (its ThreadHeader reports short outages inline via .activity-disconnected). */
+.app-main:has(.shell-workspace > .thread.thread-skeleton-pane [data-testid='thread-skeleton'])
+  > .connection-banner[data-transient] {
+  display: none;
+}

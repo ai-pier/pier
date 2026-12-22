@@ -23,9 +23,13 @@ import {
   type PluginAttentionProvider,
   type PluginEventInput,
   type PluginPrincipal,
+  type PluginQuotaOverviewProvider,
   type PluginResourceAction,
   type PluginResourceDescriptor,
+  type PluginRouteDispatchCheckInput,
   type PluginRouteOptions,
+  type PluginRouteResolveInput,
+  type PluginRoutingScopeAuthorizer,
   type PluginSessionAction,
   type PluginStreamTicketOptions,
   type PluginWebSocketHandle,
@@ -112,6 +116,10 @@ export type PluginServerHost = Omit<
   | 'authorizeSession'
   | 'listSessionsForRequest'
   | 'registerAttentionProvider'
+  | 'registerQuotaOverviewProvider'
+  | 'registerRoutingScopeAuthorizer'
+  | 'resolveRoute'
+  | 'assertDispatchRouteAllowed'
   | 'emitPluginEvent'
   | 'options'
 > &
@@ -123,6 +131,13 @@ export interface PluginHostBindings {
     pluginId: string,
     resolver: DefaultPermissionModeResolver,
   ): void;
+  registerQuotaOverviewProvider(pluginId: string, provider: PluginQuotaOverviewProvider): void;
+  registerRoutingScopeAuthorizer(pluginId: string, authorizer: PluginRoutingScopeAuthorizer): void;
+  resolveRoute(
+    request: unknown,
+    input: PluginRouteResolveInput,
+  ): Promise<import('@ai-pier/core/routing').RoutingDecision>;
+  assertDispatchRouteAllowed(request: unknown, input: PluginRouteDispatchCheckInput): Promise<void>;
   createSession(
     pluginId: string,
     input: Parameters<PierPluginServerHost['createSession']>[0],
@@ -275,6 +290,18 @@ export function pluginServer(
             },
             registerDefaultPermissionModeResolver(resolver) {
               bindings.registerDefaultPermissionModeResolver(id, resolver);
+            },
+            registerQuotaOverviewProvider(provider) {
+              bindings.registerQuotaOverviewProvider(id, provider);
+            },
+            registerRoutingScopeAuthorizer(authorizer) {
+              bindings.registerRoutingScopeAuthorizer(id, authorizer);
+            },
+            resolveRoute(request, input) {
+              return bindings.resolveRoute(request, input);
+            },
+            assertDispatchRouteAllowed(request, input) {
+              return bindings.assertDispatchRouteAllowed(request, input);
             },
             createSession(input) {
               return bindings.createSession(id, input);

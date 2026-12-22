@@ -2,6 +2,7 @@ import { type Command, Option } from 'commander';
 import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { UsageClient } from './client.ts';
+import { registerQuotaCli } from './quota-cli.ts';
 import { formatCallsCsv, formatSummaryCsv } from './export-format.ts';
 import {
   usageExportFormats,
@@ -478,4 +479,6 @@ export function registerCli(ctx: PierPluginCliContext) {
         }),
       );
     });
+
+  registerQuotaCli(ctx);
 }

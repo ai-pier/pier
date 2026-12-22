@@ -538,12 +538,12 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP Tools (14) & HTTP Endpoints
+### MCP Tools (19) & HTTP Endpoints
 
-With `@ai-pier/plugin-matters` installed, the MCP server registers 14 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
+With `@ai-pier/plugin-matters` installed, the MCP server registers 19 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
 
-- **Read (`read` / `read-write`)**: `matters_list`, `matter_context`, `matter_intake_candidates`
-- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_route`
+- **Read (`read` / `read-write`)**: `matters_list`, `matter_context`, `matter_intake_candidates`, `matter_context_pack_get`, `matter_native_groups_list`
+- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`
 
 For automatic grouping, call `matter_intake_candidates` to find related work and `matter_route` to submit your decision. If you receive `waiting_user_confirmation`, wait for the user before dispatching. Send a title and content to `POST /api/matters/:matterId/memory` to create an entry with a unique server-assigned key. Use `PUT /api/matters/:matterId/memory/:key` for explicit keys.
 

@@ -140,6 +140,180 @@
   cursor: pointer;
 }
 
+/* PDF Preview & Download Stage (Desktop inline iframe + Mobile-friendly top actions) */
+:where([data-pier-ui]) .pier-artifact-pdf-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--art-code-bg);
+  overflow: hidden;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--art-border-subtle);
+  background: var(--art-bg);
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(220, 38, 38, 0.12);
+  color: #dc2626;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .pier-artifact-pdf-badge {
+  background: rgba(248, 113, 113, 0.16);
+  color: #f87171;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--art-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-size {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--art-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--art-border);
+  background: var(--art-subtle);
+  color: var(--art-ink);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-btn:hover {
+  border-color: color-mix(in srgb, var(--pier-link, #2563eb) 45%, var(--art-border));
+  color: var(--pier-link, #2563eb);
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-btn.is-primary {
+  border-color: transparent;
+  background: var(--pier-link, #2563eb);
+  color: #ffffff;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-btn.is-primary:hover {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark'])
+  .pier-artifact-pdf-btn.is-primary {
+  background: #3b82f6;
+  color: #ffffff;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark'])
+  .pier-artifact-pdf-btn.is-primary:hover {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-hint {
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--art-border-subtle);
+  background: var(--art-subtle);
+  color: var(--art-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-frame-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  background: var(--art-code-bg);
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-fallback {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+  padding: 24px 18px;
+  color: var(--art-muted);
+  font-size: 13px;
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-fallback p {
+  margin: 0;
+  max-width: 360px;
+  line-height: 1.55;
+  color: var(--art-ink);
+}
+
+:where([data-pier-ui]) .pier-artifact-pdf-iframe {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #525659;
+}
+
 /* Code / JSON / SVG / Text Line-Numbered Viewer */
 :where([data-pier-ui]) .pier-artifact-code {
   flex: 1;

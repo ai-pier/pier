@@ -3,8 +3,10 @@
 @import './workspace/settings.css';
 @import './workspace/showcase.css';
 @import './workspace/thread.css';
+@import './workspace/skeletons.css';
 @import './workspace/transcript.css';
 @import './workspace/composer.css';
+@import './workspace/diagnostics.css';
 @import './workspace/failed-send.css';
 @import './workspace/settings-conflict.css';
 @import './workspace/composer-actions.css';

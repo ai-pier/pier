@@ -5,12 +5,20 @@ import {
   pierMcpAccessModes,
   PierError,
   historyLimits,
+  hasUnsafeControlChars,
+  isValidNativeGroupId,
   nativeIdPattern,
+  NATIVE_GROUPS_MAX,
+  NATIVE_GROUP_ID_MAX_LENGTH,
+  NATIVE_GROUP_NAME_MAX_LENGTH,
+  normalizeNativeGroups,
+  sessionNativeGroupKinds,
   sessionVisibilities,
   WAIT_ITEMS_MAX,
   WAIT_LABEL_MAX_LENGTH,
   normalizeWaiting,
   type ActivityWaitItem,
+  type SessionNativeGroup,
 } from '@ai-pier/core';
 import {
   pluginIdPattern,
@@ -175,6 +183,22 @@ export const imagesSchema = z
   )
   .max(4)
   .optional();
+const nativeGroupSchema = z.object({
+  id: z
+    .string()
+    .min(1)
+    .max(NATIVE_GROUP_ID_MAX_LENGTH)
+    .refine(isValidNativeGroupId, 'Invalid native group id'),
+  name: z
+    .string()
+    .min(1)
+    .max(NATIVE_GROUP_NAME_MAX_LENGTH)
+    .refine(
+      (value) => value.trim().length > 0 && !hasUnsafeControlChars(value),
+      'Invalid native group name',
+    ),
+  kind: z.enum(sessionNativeGroupKinds),
+});
 export const sessionSchema = z
   .object({
     id: localSessionId,
@@ -185,6 +209,7 @@ export const sessionSchema = z
     title: z.string().max(10000),
     cwd: z.string().max(4096),
     updatedAt: z.string().max(100),
+    nativeGroups: z.array(nativeGroupSchema).max(NATIVE_GROUPS_MAX).optional(),
     visibility: z.enum(sessionVisibilities).optional(),
     ephemeral: z.boolean().optional(),
     activity: activitySchema.passthrough(),
@@ -325,6 +350,12 @@ export function normalizeWireActivity<
 >(activity: A): A {
   if (!activity) return activity;
   return { ...activity, waiting: normalizeWaiting(activity.waiting) } as A;
+}
+
+export function normalizeWireNativeGroups(
+  groups: readonly SessionNativeGroup[] | null | undefined,
+): readonly SessionNativeGroup[] | undefined {
+  return normalizeNativeGroups(groups);
 }
 
 export function hubOrigin(value: string) {

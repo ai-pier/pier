@@ -16,12 +16,7 @@ import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
-  defaultMatterContextMode,
-  matterContextModes,
   matterLimits,
-  matterSessionRoles,
-  matterSessionWorkStates,
-  matterStatuses,
   type AssignMatterSessionInput,
   type CreateMatterInput,
   type EffectiveMatterMemory,
@@ -29,7 +24,6 @@ import {
   type Matter,
   type MatterMemoryEntry,
   type MatterExperimentalSettings,
-  type MatterPolicy,
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
   type UpdateMatterInput,
@@ -38,33 +32,47 @@ import {
   type UpsertMatterMemoryInput,
 } from './model.ts';
 import {
-  clampRounds,
   assertArchivable,
   parseExperimentalSettings,
   mergeExperimentalSettings,
-  cleanDefaultPermissionMode,
-  cleanOptional,
-  cleanOptionalId,
-  cleanRequired,
-  cleanSessionTags,
   mapBinding,
   mapMatter,
 } from './store-logic.ts';
+import {
+  assignSessionPostgres,
+  mutateContextPackPostgres,
+  prepareCreateMatterValues,
+  prepareSessionIndexUpdateValues,
+  prepareUpdateMatterValues,
+} from './store-context-packs.ts';
 import { PostgresMattersDelegationsBase } from './store-postgres-delegations.ts';
 import {
   migrateMattersPostgresSchema,
   PostgresMatterMemoryStore,
 } from './store-postgres-schema.ts';
 import { handoverCoordinatorPostgres } from './store-handover.ts';
+import {
+  assignSessionIfEligiblePostgres,
+  claimHabitLearningPostgres,
+  findHabitLearningBySessionPostgres,
+  findMatterBySourceGroupPostgres,
+  findOrCreateMatterBySourceGroupPostgres,
+  getHabitLearningPostgres,
+  markHabitLearningRunningPostgres,
+  settleHabitLearningPostgres,
+} from './store-native-groups.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type {
+  AtomicAssignSessionResult,
   BindingRow,
+  MatterHabitLearningRecord,
   MatterMemoryStoreLike,
   MatterRow,
   MattersStoreLike,
+  SourceGroupScope,
 } from './store-types.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-schema.ts';
@@ -282,13 +290,101 @@ export class PostgresMattersStore
     return res.rows.map(mapMatter);
   }
 
+  private async getMatterWith(exec: PluginSqlExecutor, id: string): Promise<Matter | undefined> {
+    const res = await exec.query<MatterRow>(`SELECT * FROM ${this.tables.matters} WHERE id = $1`, [
+      id,
+    ]);
+    return res.rows[0] ? mapMatter(res.rows[0]) : undefined;
+  }
+
   async getMatter(id: string): Promise<Matter | undefined> {
     this.ensureOpen();
-    const res = await this.db.query<MatterRow>(
-      `SELECT * FROM ${this.tables.matters} WHERE id = $1`,
-      [id],
+    return this.getMatterWith(this.db, id);
+  }
+
+  async findMatterBySourceGroupKey(
+    sourceGroupKey: string,
+    scope?: SourceGroupScope,
+  ): Promise<Matter | undefined> {
+    this.ensureOpen();
+    return findMatterBySourceGroupPostgres(this.db, this.tables, sourceGroupKey, scope);
+  }
+
+  async findOrCreateMatterBySourceGroup(
+    input: CreateMatterInput & { sourceGroupKey: string },
+  ): Promise<{ matter: Matter; created: boolean }> {
+    this.ensureOpen();
+    const res = await findOrCreateMatterBySourceGroupPostgres(this.db, this.tables, input);
+    if (res.created) this.touch();
+    return res;
+  }
+
+  async assignSessionIfEligible(
+    matterId: string,
+    input: AssignMatterSessionInput & { reassign?: boolean; expectedPreviousMatterId?: string },
+  ): Promise<AtomicAssignSessionResult> {
+    this.ensureOpen();
+    const res = await assignSessionIfEligiblePostgres(this.db, this.tables, matterId, input);
+    if (res.status === 'assigned') this.touch();
+    return res;
+  }
+
+  async getHabitLearningState(matterId: string): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return getHabitLearningPostgres(this.db, this.tables, matterId);
+  }
+
+  async findHabitLearningBySessionId(
+    sessionId: string,
+  ): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return findHabitLearningBySessionPostgres(this.db, this.tables, sessionId);
+  }
+
+  async claimHabitLearning(
+    matterId: string,
+    input: { operationId: string; nowIso: string; staleStartingMs: number },
+  ) {
+    this.ensureOpen();
+    return claimHabitLearningPostgres(this.db, this.tables, matterId, input);
+  }
+
+  async markHabitLearningRunning(
+    matterId: string,
+    operationId: string,
+    sessionId: string,
+    nowIso: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return markHabitLearningRunningPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      operationId,
+      sessionId,
+      nowIso,
     );
-    return res.rows[0] ? mapMatter(res.rows[0]) : undefined;
+  }
+
+  async settleHabitLearning(
+    matterId: string,
+    operationId: string,
+    status: 'completed' | 'failed',
+    nowIso: string,
+    errorMessage?: string,
+    expectedStatus?: 'starting' | 'running',
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return settleHabitLearningPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      operationId,
+      status,
+      nowIso,
+      errorMessage,
+      expectedStatus,
+    );
   }
 
   async requireMatter(id: string): Promise<Matter> {
@@ -297,20 +393,24 @@ export class PostgresMattersStore
     return matter;
   }
 
-  async ancestorChain(matterId: string): Promise<Matter[]> {
-    this.ensureOpen();
+  private async ancestorChainWith(exec: PluginSqlExecutor, matterId: string): Promise<Matter[]> {
     const chain: Matter[] = [];
     const seen = new Set<string>([matterId]);
-    let current = await this.getMatter(matterId);
+    let current = await this.getMatterWith(exec, matterId);
     while (current?.parentId) {
       if (seen.has(current.parentId)) break;
       seen.add(current.parentId);
-      const parent = await this.getMatter(current.parentId);
+      const parent = await this.getMatterWith(exec, current.parentId);
       if (!parent) break;
       chain.unshift(parent);
       current = parent;
     }
     return chain;
+  }
+
+  async ancestorChain(matterId: string): Promise<Matter[]> {
+    this.ensureOpen();
+    return this.ancestorChainWith(this.db, matterId);
   }
 
   async subtreeIds(matterId: string): Promise<Set<string>> {
@@ -333,13 +433,18 @@ export class PostgresMattersStore
     return result;
   }
 
-  private async assertValidParent(matterId: string | undefined, parentId: string | null) {
+  private async assertValidParent(
+    matterId: string | undefined,
+    parentId: string | null,
+    exec: PluginSqlExecutor = this.db,
+  ) {
     if (parentId === null) return;
     if (matterId && parentId === matterId) {
       throw new PierError('matter_cycle', '事项不能把自己设为上级事项。', 409);
     }
-    const parent = await this.requireMatter(parentId);
-    const ancestors = await this.ancestorChain(parent.id);
+    const parent = await this.getMatterWith(exec, parentId);
+    if (!parent) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+    const ancestors = await this.ancestorChainWith(exec, parent.id);
     if (matterId && ancestors.some((a) => a.id === matterId)) {
       throw new PierError('matter_cycle', '不能将事项移动到自身的子事项下。', 409);
     }
@@ -354,40 +459,30 @@ export class PostgresMattersStore
 
   async createMatter(input: CreateMatterInput): Promise<Matter> {
     this.ensureOpen();
-    const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
-    const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
-    const parentId = input.parentId ?? null;
-    await this.assertValidParent(undefined, parentId);
-    const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
-    const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
-    const defaultMaxAutoRounds = clampRounds(
-      input.policy?.defaultMaxAutoRounds,
-      matterLimits.defaultMaxAutoRounds,
-    );
-    const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      undefined,
-    );
+    const v = prepareCreateMatterValues(input);
+    await this.assertValidParent(undefined, v.parentId);
     const id = randomUUID();
     const now = new Date().toISOString();
     const res = await this.db.query<MatterRow>(
       `INSERT INTO ${this.tables.matters} (
-        id, parent_id, title, summary, status, owner_id, scope_key,
+        id, parent_id, title, summary, status, owner_id, scope_key, source_group_key,
         default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
-        created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11)
+        callback_batch_window_ms, context_packs_json, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       RETURNING *`,
       [
         id,
-        parentId,
-        title,
-        summary,
-        ownerId,
-        scopeKey,
-        defaultMaxAutoRounds,
-        autoWakeSupervisors,
-        defaultPermissionMode ?? null,
+        v.parentId,
+        v.title,
+        v.summary,
+        v.ownerId,
+        v.scopeKey,
+        v.sourceGroupKey,
+        v.defaultMaxAutoRounds,
+        v.autoWakeSupervisors,
+        v.defaultPermissionMode,
+        v.callbackBatchWindowMs,
+        v.contextPacksJson,
         now,
         now,
       ],
@@ -428,16 +523,18 @@ export class PostgresMattersStore
 
   async updateMatter(id: string, input: UpdateMatterInput): Promise<Matter> {
     this.ensureOpen();
-    if (input.parentId !== undefined && input.parentId !== (await this.requireMatter(id)).parentId)
-      await this.assertValidParent(id, input.parentId);
-    const updated = await this.db.transaction(async (tx) => {
-      const { rows } = await tx.query<MatterRow>(
-        `SELECT * FROM ${this.tables.matters} WHERE id=$1 FOR UPDATE`,
+    const row = await this.db.transaction(async (tx) => {
+      const curRes = await tx.query<MatterRow>(
+        `SELECT * FROM ${this.tables.matters} WHERE id = $1 FOR UPDATE`,
         [id],
       );
-      if (!rows[0]) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+      if (!curRes.rows[0]) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+      const current = mapMatter(curRes.rows[0]);
+      const v = prepareUpdateMatterValues(current, input);
+      if (v.parentId !== current.parentId) {
+        await this.assertValidParent(id, v.parentId, tx);
+      }
       await tx.query(manualOverrideSQL(this.tables.intakes, 'created_matter_id=$1'), [id]);
-      const current = mapMatter(rows[0]);
       if (current.status !== 'archived' && input.status === 'archived') {
         const open = await tx.query(
           `SELECT 1 FROM ${this.tables.delegations}
@@ -446,61 +543,63 @@ export class PostgresMattersStore
         );
         assertArchivable(open.rows.length > 0);
       }
-      const title =
-        input.title !== undefined
-          ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
-          : current.title;
-      const summary =
-        input.summary !== undefined
-          ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
-          : current.summary;
-      const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
-      const status = input.status ?? current.status;
-      if (!matterStatuses.includes(status)) {
-        throw new PierError('invalid_request', '事项状态无效。', 400);
-      }
-      const scopeKey =
-        input.scopeKey !== undefined
-          ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
-          : (current.scopeKey ?? null);
-      const defaultPermissionMode = cleanDefaultPermissionMode(
-        input.policy?.defaultPermissionMode,
-        current.policy.defaultPermissionMode,
-      );
-      const policy: MatterPolicy = {
-        defaultMaxAutoRounds: clampRounds(
-          input.policy?.defaultMaxAutoRounds,
-          current.policy.defaultMaxAutoRounds,
-        ),
-        autoWakeSupervisors:
-          input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
-        ...(defaultPermissionMode && { defaultPermissionMode }),
-      };
       const now = new Date().toISOString();
       const res = await tx.query<MatterRow>(
         `UPDATE ${this.tables.matters}
-          SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
-              default_max_auto_rounds = $6, auto_wake_supervisors = $7,
-              default_permission_mode = $8, updated_at = $9
-        WHERE id = $10
-       RETURNING *`,
+            SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
+                default_max_auto_rounds = $6, auto_wake_supervisors = $7,
+                default_permission_mode = $8, callback_batch_window_ms = $9,
+                context_packs_json = $10, updated_at = $11
+          WHERE id = $12
+         RETURNING *`,
         [
-          parentId,
-          title,
-          summary,
-          status,
-          scopeKey,
-          policy.defaultMaxAutoRounds,
-          policy.autoWakeSupervisors,
-          policy.defaultPermissionMode ?? null,
+          v.parentId,
+          v.title,
+          v.summary,
+          v.status,
+          v.scopeKey,
+          v.policy.defaultMaxAutoRounds,
+          v.policy.autoWakeSupervisors,
+          v.policy.defaultPermissionMode ?? null,
+          v.callbackBatchWindowMs,
+          v.contextPacksJson,
           now,
           id,
         ],
       );
-      return mapMatter(res.rows[0]);
+      return res.rows[0];
     });
     this.touch();
-    return updated;
+    return mapMatter(row);
+  }
+
+  async upsertContextPack(matterId: string, rawRole: string, rawContent: string): Promise<Matter> {
+    this.ensureOpen();
+    const { matter } = await mutateContextPackPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      rawRole,
+      rawContent,
+    );
+    this.touch();
+    return matter;
+  }
+
+  async deleteContextPack(
+    matterId: string,
+    rawRole: string,
+  ): Promise<{ matter: Matter; deleted: boolean }> {
+    this.ensureOpen();
+    const { matter, existed } = await mutateContextPackPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      rawRole,
+      null,
+    );
+    if (existed) this.touch();
+    return { matter, deleted: existed };
   }
 
   async deleteMatter(id: string): Promise<boolean> {
@@ -545,70 +644,9 @@ export class PostgresMattersStore
     input: AssignMatterSessionInput,
   ): Promise<MatterSessionBinding> {
     this.ensureOpen();
-    await this.requireMatter(matterId);
-    const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
-    const prevRes = await this.db.query<BindingRow>(
-      `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1`,
-      [sessionId],
-    );
-    const prevRow = prevRes.rows[0];
-    const existing = prevRow ? mapBinding(prevRow) : undefined;
-    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
-    if (!matterSessionRoles.includes(role)) {
-      throw new PierError('invalid_request', '会话角色无效。', 400);
-    }
-    if (!matterContextModes.includes(contextMode)) {
-      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
-    }
-    const now = new Date().toISOString();
-    const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
-    const expectedSig = `${matterId}:${role}`;
-    const keepIntro =
-      contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
-    const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
-    const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
-    const handedOverTo =
-      role === 'coordinator' || existing?.matterId !== matterId
-        ? null
-        : (prevRow?.handed_over_to ?? null);
-    const saved = await this.db.transaction(async (tx) => {
-      await tx.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
-      const res = await tx.query<BindingRow>(
-        `INSERT INTO ${this.tables.sessions} (
-           session_id, matter_id, role, context_mode, introduced_signature,
-           introduced_request_id, handed_over_to, joined_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (session_id) DO UPDATE SET
-           matter_id = EXCLUDED.matter_id,
-           role = EXCLUDED.role,
-           context_mode = EXCLUDED.context_mode,
-           introduced_signature = EXCLUDED.introduced_signature,
-           introduced_request_id = EXCLUDED.introduced_request_id,
-           handed_over_to = EXCLUDED.handed_over_to,
-           joined_at = EXCLUDED.joined_at,
-           updated_at = EXCLUDED.updated_at
-         RETURNING *`,
-        [
-          sessionId,
-          matterId,
-          role,
-          contextMode,
-          introducedSignature,
-          introducedRequestId,
-          handedOverTo,
-          joinedAt,
-          now,
-        ],
-      );
-      await tx.query(`UPDATE ${this.tables.matters} SET updated_at = $1 WHERE id = $2`, [
-        now,
-        matterId,
-      ]);
-      return res.rows[0];
-    });
+    const binding = await assignSessionPostgres(this.db, this.tables, matterId, input);
     this.touch();
-    return mapBinding(saved);
+    return binding;
   }
 
   async updateSessionIndex(
@@ -616,45 +654,73 @@ export class PostgresMattersStore
     input: UpdateMatterSessionIndexInput,
   ): Promise<MatterSessionBinding> {
     this.ensureOpen();
-    const binding = await this.getBinding(sessionId);
-    if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
-    const workState = input.workState === undefined ? binding.workState : input.workState;
-    if (!matterSessionWorkStates.includes(workState)) {
-      throw new PierError('invalid_request', '会话工作状态无效。', 400);
-    }
-    const summary =
-      input.summary === undefined
-        ? binding.summary
-        : cleanOptional(input.summary ?? undefined, '会话摘要', matterLimits.sessionSummaryChars);
-    const indexedBy =
-      input.indexedBy === undefined
-        ? binding.indexedBy
-        : cleanRequired(input.indexedBy, '索引更新者', 200);
-    const watermark =
-      input.indexedSessionUpdatedAt === undefined
-        ? binding.indexedSessionUpdatedAt
-        : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
-    const tags = input.tags !== undefined ? cleanSessionTags(input.tags) : binding.tags;
-    const now = new Date().toISOString();
-    const res = await this.db.query<BindingRow>(
-      `UPDATE ${this.tables.sessions}
-          SET summary = $1, tags_json = $2, work_state = $3,
-              indexed_session_updated_at = $4, indexed_at = $5, indexed_by = $6, updated_at = $7
-        WHERE session_id = $8
-       RETURNING *`,
-      [
-        summary || null,
-        tags ? JSON.stringify(tags) : null,
-        workState,
-        (summary && watermark) || null,
-        now,
-        indexedBy ?? null,
-        now,
-        sessionId,
-      ],
-    );
+    const row = await this.db.transaction(async (tx) => {
+      const curRes = await tx.query<BindingRow>(
+        `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 FOR UPDATE`,
+        [sessionId],
+      );
+      if (!curRes.rows[0]) {
+        throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+      }
+      const binding = mapBinding(curRes.rows[0]);
+      if (input.expectedMatterId && binding.matterId !== input.expectedMatterId) {
+        throw new PierError('matter_session_changed', '会话所属事项已变更，请刷新后重试。', 409);
+      }
+      const v = prepareSessionIndexUpdateValues(binding, input);
+      const now = new Date().toISOString();
+      const res = await tx.query<BindingRow>(
+        `UPDATE ${this.tables.sessions}
+            SET summary = $1, tags_json = $2, receipt_json = $3, work_state = $4,
+                indexed_session_updated_at = $5, indexed_at = $6, indexed_by = $7, updated_at = $8
+          WHERE session_id = $9
+         RETURNING *`,
+        [
+          v.summary,
+          v.tagsJson,
+          v.receiptJson,
+          v.workState,
+          v.watermark,
+          now,
+          v.indexedBy,
+          now,
+          sessionId,
+        ],
+      );
+      if (input.receipt !== undefined) {
+        if (v.delegationId) {
+          const delRes = await tx.query(
+            `UPDATE ${this.tables.delegations}
+                SET receipt_json = $1, updated_at = $2
+              WHERE id = $3 AND matter_id = $4 AND child_session_id = $5
+                AND status NOT IN ('completed', 'cancelled')`,
+            [v.receiptJson, now, v.delegationId, binding.matterId, sessionId],
+          );
+          if ((delRes.rowCount ?? 0) !== 1) {
+            throw new PierError(
+              'invalid_request',
+              '指定的托管单不属于当前事项内该会话的未终态托管单。',
+              400,
+            );
+          }
+        } else {
+          await tx.query(
+            `UPDATE ${this.tables.delegations}
+                SET receipt_json = $1, updated_at = $2
+              WHERE id = (
+                SELECT id FROM ${this.tables.delegations}
+                 WHERE matter_id = $3 AND child_session_id = $4
+                   AND status NOT IN ('completed', 'cancelled')
+                 ORDER BY updated_at DESC, created_at DESC
+                 LIMIT 1
+              )`,
+            [v.receiptJson, now, binding.matterId, sessionId],
+          );
+        }
+      }
+      return res.rows[0];
+    });
     this.touch();
-    return mapBinding(res.rows[0]);
+    return mapBinding(row);
   }
 
   async recordSessionDigest(sessionId: string, digest: string): Promise<void> {

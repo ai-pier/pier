@@ -221,7 +221,7 @@ export function Transcript({
   );
 
   return (
-    <div className="transcript-shell">
+    <div className="transcript-shell pier-content-fade-in">
       <div
         ref={viewport}
         className="transcript"

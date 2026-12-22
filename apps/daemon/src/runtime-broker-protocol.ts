@@ -406,7 +406,7 @@ export type BrokerHostRequest =
   | {
       method: 'host.providers.models';
       providerId: string;
-      options?: { refresh?: boolean; currentModel?: string };
+      options?: { refresh?: boolean; currentModel?: string; currentEffort?: string };
     }
   | { method: 'host.providers.release'; releaseId: string };
 

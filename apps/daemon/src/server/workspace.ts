@@ -58,6 +58,7 @@ export function registerWorkspaceRoutes(
     extensionHost,
     permissionDefaultResolvers,
     workspacePermissionSettings,
+    routingService,
     app,
   }: ServerContext,
 ) {
@@ -338,7 +339,27 @@ export function registerWorkspaceRoutes(
             ...(trimmedDelegated && { delegatedOwnerId: trimmedDelegated }),
           }
         : undefined;
+    if (!isTargetRemote && effectiveSettings?.effort) {
+      const createRuntime = service
+        .runtimeSources()
+        .find((rt) => rt.id === creation.agent && rt.canCreate);
+      const effectiveProvider =
+        effectiveSettings.provider ??
+        providerStore.defaultForWireApis(createRuntime?.supportedWireApis, creation.agent);
+      effectiveSettings = await providerStore.sanitizeProxySettings(
+        effectiveProvider,
+        effectiveSettings,
+      );
+    }
     const permissionMode = effectiveSettings?.permissionMode;
+    await routingService.assertDispatchRouteAllowed(req, {
+      ...(isTargetRemote && { deviceId }),
+      agent: creation.agent,
+      cwd: creation.cwd,
+      provider: effectiveSettings?.provider,
+      model: effectiveSettings?.model,
+      effort: effectiveSettings?.effort,
+    });
     const prepared = !isTargetRemote
       ? await localCreation(
           req,

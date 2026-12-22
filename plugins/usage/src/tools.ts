@@ -6,6 +6,7 @@ import {
   buildUsageSummaryPath,
   buildUsageTimeseriesPath,
 } from './client.ts';
+import { buildQuotaOverviewPath, buildSessionQuotaPath } from './quota-client.ts';
 import {
   usageAccuracies,
   usageGranularities,
@@ -99,6 +100,26 @@ const inputs = {
       .optional()
       .describe('Maximum recent calls to return (default 200).'),
   }),
+  quota_read: z
+    .strictObject({
+      sessionId: z
+        .string()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe(
+          'Optional Pier session ID to read authorized quota attribution & view for one session.',
+        ),
+      deviceId: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe('Optional device ID filter when reading account quota overview.'),
+    })
+    .refine((value) => !(value.sessionId && value.deviceId), {
+      message: 'Specify either sessionId or deviceId, not both.',
+    }),
 };
 
 type ToolName = keyof typeof inputs;
@@ -118,6 +139,11 @@ const metadata: Record<ToolName, { title: string; description: string }> = {
     title: 'Single Session Token Usage',
     description:
       'Read token usage breakdown by channel, model, subagents, and recent calls for a specific authorized session.',
+  },
+  quota_read: {
+    title: 'Read-Only Account & Session Quota',
+    description:
+      'Read authorized cached/passive account quota windows across devices or for a specific session. Strictly read-only: never triggers active upstream vendor refresh.',
   },
 };
 
@@ -142,6 +168,11 @@ export const usageTools: PluginAgentToolDefinition[] = (Object.keys(inputs) as T
           url = buildUsageSummaryPath(parsed.data as z.infer<typeof inputs.usage_summary>);
         } else if (name === 'usage_timeseries') {
           url = buildUsageTimeseriesPath(parsed.data as z.infer<typeof inputs.usage_timeseries>);
+        } else if (name === 'quota_read') {
+          const data = parsed.data as z.infer<typeof inputs.quota_read>;
+          url = data.sessionId
+            ? buildSessionQuotaPath(data.sessionId)
+            : buildQuotaOverviewPath(data.deviceId);
         } else {
           const data = parsed.data as z.infer<typeof inputs.usage_session>;
           url = buildUsageSessionPath(data.sessionId, {

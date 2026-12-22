@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { PierSessionSidebar, type PierSessionSidebarProps } from '@ai-pier/react';
+import { PierSessionSidebar, type PierSessionSidebarProps } from '@ai-pier/react/shell';
 import { useLocale } from './i18n.tsx';
 import { pierKeys } from './pier-cache.ts';
 import { problem } from './environment.ts';

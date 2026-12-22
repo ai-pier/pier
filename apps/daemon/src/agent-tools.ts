@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import { z } from 'zod';
 import {
@@ -19,6 +18,18 @@ import type { HubPrincipal } from './hub-policy.ts';
 import { collaborationFilters, conversationLimits } from '@ai-pier/core/agent-view';
 import { collaborativeCreationSchema } from './create-session.ts';
 import { imagesSchema, settingsSchema } from './device-wire.ts';
+import {
+  buildRoutingToolRequest,
+  isRoutingToolCall,
+  routingAgentToolInputs,
+  routingAgentToolUnionMembers,
+  routingReadTools,
+} from './routing/agent-tools.ts';
+import {
+  executeProviderUpsertTool,
+  executeProvidersListTool,
+  executeSessionShareCreateTool,
+} from './agent-tools-helpers.ts';
 
 const sessionId = z.string().min(1).max(200).describe('sessions_find 返回的完整会话 ID。');
 const mentionSchema = z.strictObject({
@@ -45,12 +56,6 @@ const revision = z
   .string()
   .regex(/^[a-f0-9]{64}$/)
   .optional();
-
-function generateSharePassword(length = 12) {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  const bytes = randomBytes(length);
-  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
-}
 
 export const agentToolInputs = {
   workspace_devices: z.strictObject({ ifRevision: revision }),
@@ -214,6 +219,7 @@ export const agentToolInputs = {
     shareId: z.string().regex(shareIdPattern),
   }),
   operation_get: z.strictObject({ requestId }),
+  ...routingAgentToolInputs,
 };
 
 export const readTools = new Set([
@@ -224,6 +230,7 @@ export const readTools = new Set([
   'providers_list',
   'provider_models',
   'session_shares_list',
+  ...routingReadTools,
 ]);
 export const agentToolCall = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('workspace_devices'), args: agentToolInputs.workspace_devices }),
@@ -254,6 +261,7 @@ export const agentToolCall = z.discriminatedUnion('tool', [
     args: agentToolInputs.session_share_revoke,
   }),
   z.strictObject({ tool: z.literal('operation_get'), args: agentToolInputs.operation_get }),
+  ...routingAgentToolUnionMembers,
 ]);
 export type AgentToolCall = z.output<typeof agentToolCall>;
 
@@ -330,221 +338,142 @@ export function createAgentToolExecutor(
       const ifRevision = 'ifRevision' in call.args ? call.args.ifRevision : undefined;
 
       if (call.tool === 'provider_upsert') {
-        const { id, verify, setDefault, ...body } = call.args;
-        if (verify) {
-          const probeRes = await callInternal<{ ok: boolean; error?: string }>({
-            method: 'POST',
-            url: '/api/providers/probe',
-            payload: {
-              wireApi: body.wireApi,
-              baseUrl: body.baseUrl,
-              ...(body.publicHeaders && { publicHeaders: body.publicHeaders }),
-              ...(body.apiKeyEnv && { apiKeyEnv: body.apiKeyEnv }),
-              ...(body.apiKey !== undefined && { apiKey: body.apiKey }),
-              existingId: id,
-            },
-          });
-          if (!probeRes.data.ok) {
-            throw new PierError(
-              'provider_verification_failed',
-              `网关验证未通过：${probeRes.data.error ?? '无法连接上游网关'}`,
-              422,
-            );
-          }
-        }
-        const saved = await callInternal<Record<string, unknown>>({
-          method: 'PUT',
-          url: '/api/providers/' + encodeURIComponent(id),
-          payload: body,
-        });
-        let provider = saved.data;
-        let defaults: Record<string, string> | undefined;
-        if (setDefault === true) {
-          const updated = await callInternal<{ defaults: Record<string, string> }>({
-            method: 'PUT',
-            url: '/api/providers/defaults/' + encodeURIComponent(body.wireApi),
-            payload: { providerId: id },
-          });
-          defaults = updated.data.defaults;
-          provider = { ...provider, isDefault: true };
-        } else if (setDefault === false && provider.isDefault === true) {
-          const updated = await callInternal<{ defaults: Record<string, string> }>({
-            method: 'PUT',
-            url: '/api/providers/defaults/' + encodeURIComponent(body.wireApi),
-            payload: { providerId: null },
-          });
-          defaults = updated.data.defaults;
-          provider = { ...provider, isDefault: false };
-        }
-        return {
-          provider,
-          verified: verify,
-          ...(defaults !== undefined && { defaults }),
-        };
+        return await executeProviderUpsertTool(call.args, callInternal);
       }
-
       if (call.tool === 'providers_list') {
-        const params = new URLSearchParams();
-        if (call.args.agent) params.set('agent', call.args.agent);
-        if (call.args.wireApi) params.set('wireApi', call.args.wireApi);
-        const [listRes, defaultsRes] = await Promise.all([
-          callInternal<unknown[]>({
-            method: 'GET',
-            url: '/api/providers' + (params.size ? '?' + params : ''),
-          }),
-          callInternal<{ defaults: Record<string, string> }>({
-            method: 'GET',
-            url: '/api/providers/defaults',
-          }),
-        ]);
-        return { providers: listRes.data, defaults: defaultsRes.data.defaults };
+        return await executeProvidersListTool(call.args, callInternal);
       }
-
       if (call.tool === 'session_share_create') {
-        const { sessionId: id, password: given, mode, ttlHours, origin } = call.args;
-        const generated = !given;
-        const password = given ?? generateSharePassword();
-        const created = await callInternal<{ id: string } & Record<string, unknown>>({
-          method: 'POST',
-          url: '/api/sessions/' + encodeURIComponent(id) + '/shares',
-          payload: {
-            password,
-            mode,
-            ...(ttlHours !== undefined && { ttlHours }),
-          },
-        });
-        const url = origin ? origin.replace(/\/+$/, '') + '/#share=' + created.data.id : undefined;
-        return {
-          share: created.data,
-          ...(generated && { password }),
-          ...(url && { url }),
-        };
+        return await executeSessionShareCreateTool(call.args, callInternal);
       }
 
       let request: InjectOptions;
-      switch (call.tool) {
-        case 'workspace_devices':
-          request = { method: 'GET', url: '/api/workspace/devices' };
-          break;
-        case 'workspace_session_create':
-          request = { method: 'POST', url: '/api/workspace/sessions', payload: call.args };
-          break;
-        case 'sessions_find': {
-          const { query, agent, limit, deviceId, collaboration, cursor } = call.args;
-          const params = new URLSearchParams({ query, limit: String(limit) });
-          if (agent) params.set('agent', agent);
-          if (deviceId) params.set('deviceId', deviceId);
-          if (collaboration) params.set('collaboration', collaboration);
-          if (cursor) params.set('cursor', cursor);
-          request = { method: 'GET', url: '/api/sessions/search?' + params };
-          break;
-        }
-        case 'session_read': {
-          const { sessionId: id, turns } = call.args;
-          request = {
-            method: 'GET',
-            url: '/api/sessions/' + encodeURIComponent(id) + '/conversation?turns=' + turns,
-          };
-          break;
-        }
-        case 'session_wait': {
-          const { sessionId: id, until, afterCursor, timeoutSeconds } = call.args;
-          request = {
-            method: 'POST',
-            url: '/api/sessions/' + encodeURIComponent(id) + '/wait',
-            payload: {
-              until,
-              timeoutSeconds,
-              ...(afterCursor !== undefined && { afterCursor }),
-            },
-          };
-          break;
-        }
-        case 'session_send': {
-          const { sessionId: id, ...payload } = call.args;
-          request = {
-            method: 'POST',
-            url: '/api/sessions/' + encodeURIComponent(id) + '/messages',
-            payload,
-          };
-          break;
-        }
-        case 'session_fork': {
-          const {
-            sessionId: id,
-            text,
-            images,
-            settings,
-            mentions,
-            pierMcp,
-            agent: targetAgent,
-            requestId: reqId,
-          } = call.args;
-          request = {
-            method: 'POST',
-            url: '/api/sessions/' + encodeURIComponent(id) + '/fork',
-            payload: {
-              requestId: reqId,
-              ...(text !== undefined && { text }),
-              ...(images?.length && { images }),
-              ...(settings && { settings }),
-              ...(mentions?.length && { mentions }),
-              ...(pierMcp && { pierMcp }),
-              ...(targetAgent && { agent: targetAgent }),
-            },
-          };
-          break;
-        }
-        case 'provider_models': {
-          const query = call.args.refresh ? '?refresh=1' : '';
-          request = {
-            method: 'GET',
-            url: '/api/providers/' + encodeURIComponent(call.args.providerId) + '/models' + query,
-          };
-          break;
-        }
-        case 'provider_probe': {
-          if (call.args.providerId) {
-            request = {
-              method: 'POST',
-              url: '/api/providers/' + encodeURIComponent(call.args.providerId) + '/probe',
-            };
-          } else {
-            const { providerId: _omit, ...draft } = call.args;
-            request = {
-              method: 'POST',
-              url: '/api/providers/probe',
-              payload: draft,
-            };
+      if (isRoutingToolCall(call)) {
+        request = buildRoutingToolRequest(call);
+      } else
+        switch (call.tool) {
+          case 'workspace_devices':
+            request = { method: 'GET', url: '/api/workspace/devices' };
+            break;
+          case 'workspace_session_create':
+            request = { method: 'POST', url: '/api/workspace/sessions', payload: call.args };
+            break;
+          case 'sessions_find': {
+            const { query, agent, limit, deviceId, collaboration, cursor } = call.args;
+            const params = new URLSearchParams({ query, limit: String(limit) });
+            if (agent) params.set('agent', agent);
+            if (deviceId) params.set('deviceId', deviceId);
+            if (collaboration) params.set('collaboration', collaboration);
+            if (cursor) params.set('cursor', cursor);
+            request = { method: 'GET', url: '/api/sessions/search?' + params };
+            break;
           }
-          break;
+          case 'session_read': {
+            const { sessionId: id, turns } = call.args;
+            request = {
+              method: 'GET',
+              url: '/api/sessions/' + encodeURIComponent(id) + '/conversation?turns=' + turns,
+            };
+            break;
+          }
+          case 'session_wait': {
+            const { sessionId: id, until, afterCursor, timeoutSeconds } = call.args;
+            request = {
+              method: 'POST',
+              url: '/api/sessions/' + encodeURIComponent(id) + '/wait',
+              payload: {
+                until,
+                timeoutSeconds,
+                ...(afterCursor !== undefined && { afterCursor }),
+              },
+            };
+            break;
+          }
+          case 'session_send': {
+            const { sessionId: id, ...payload } = call.args;
+            request = {
+              method: 'POST',
+              url: '/api/sessions/' + encodeURIComponent(id) + '/messages',
+              payload,
+            };
+            break;
+          }
+          case 'session_fork': {
+            const {
+              sessionId: id,
+              text,
+              images,
+              settings,
+              mentions,
+              pierMcp,
+              agent: targetAgent,
+              requestId: reqId,
+            } = call.args;
+            request = {
+              method: 'POST',
+              url: '/api/sessions/' + encodeURIComponent(id) + '/fork',
+              payload: {
+                requestId: reqId,
+                ...(text !== undefined && { text }),
+                ...(images?.length && { images }),
+                ...(settings && { settings }),
+                ...(mentions?.length && { mentions }),
+                ...(pierMcp && { pierMcp }),
+                ...(targetAgent && { agent: targetAgent }),
+              },
+            };
+            break;
+          }
+          case 'provider_models': {
+            const query = call.args.refresh ? '?refresh=1' : '';
+            request = {
+              method: 'GET',
+              url: '/api/providers/' + encodeURIComponent(call.args.providerId) + '/models' + query,
+            };
+            break;
+          }
+          case 'provider_probe': {
+            if (call.args.providerId) {
+              request = {
+                method: 'POST',
+                url: '/api/providers/' + encodeURIComponent(call.args.providerId) + '/probe',
+              };
+            } else {
+              const { providerId: _omit, ...draft } = call.args;
+              request = {
+                method: 'POST',
+                url: '/api/providers/probe',
+                payload: draft,
+              };
+            }
+            break;
+          }
+          case 'provider_remove':
+            request = {
+              method: 'DELETE',
+              url: '/api/providers/' + encodeURIComponent(call.args.providerId),
+            };
+            break;
+          case 'session_shares_list':
+            request = {
+              method: 'GET',
+              url: '/api/sessions/' + encodeURIComponent(call.args.sessionId) + '/shares',
+            };
+            break;
+          case 'session_share_revoke':
+            request = {
+              method: 'DELETE',
+              url:
+                '/api/sessions/' +
+                encodeURIComponent(call.args.sessionId) +
+                '/shares/' +
+                encodeURIComponent(call.args.shareId),
+            };
+            break;
+          case 'operation_get':
+            request = { method: 'GET', url: '/api/operations/' + call.args.requestId };
+            break;
         }
-        case 'provider_remove':
-          request = {
-            method: 'DELETE',
-            url: '/api/providers/' + encodeURIComponent(call.args.providerId),
-          };
-          break;
-        case 'session_shares_list':
-          request = {
-            method: 'GET',
-            url: '/api/sessions/' + encodeURIComponent(call.args.sessionId) + '/shares',
-          };
-          break;
-        case 'session_share_revoke':
-          request = {
-            method: 'DELETE',
-            url:
-              '/api/sessions/' +
-              encodeURIComponent(call.args.sessionId) +
-              '/shares/' +
-              encodeURIComponent(call.args.shareId),
-          };
-          break;
-        case 'operation_get':
-          request = { method: 'GET', url: '/api/operations/' + call.args.requestId };
-          break;
-      }
 
       const res = await callInternal<object>(request, ifRevision);
       if (

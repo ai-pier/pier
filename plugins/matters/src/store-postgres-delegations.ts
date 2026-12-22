@@ -48,6 +48,7 @@ import {
   verifyMatterGrantSignature,
 } from './store-logic.ts';
 import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
+import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import type {
   DelegationRow,
   StoredDelegationInput,
@@ -379,7 +380,11 @@ export abstract class PostgresMattersDelegationsBase {
     return this.requireDelegation(id);
   }
 
-  async updateDelegation(id: string, input: UpdateDelegationInput): Promise<MatterDelegation> {
+  async updateDelegation(
+    id: string,
+    input: UpdateDelegationInput,
+    unknownClaim?: MatterDelegation['pendingEscalationClaim'],
+  ): Promise<MatterDelegation> {
     this.ensureOpen();
     let completedChildSessionId: string | undefined;
     let completedLastSummary: string | null = null;
@@ -428,6 +433,13 @@ export abstract class PostgresMattersDelegationsBase {
         input.lastSummary !== undefined
           ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
           : (current.lastSummary ?? null);
+      const receipt =
+        input.receipt === undefined
+          ? current.receipt
+          : input.receipt === null
+            ? undefined
+            : normalizeDeliveryReceipt(input.receipt);
+      const receiptJson = receipt ? JSON.stringify(receipt) : null;
       let sanitizedInputEscalation: MatterEscalation | undefined;
       if (input.escalation !== undefined && input.escalation !== null) {
         const {
@@ -470,13 +482,21 @@ export abstract class PostgresMattersDelegationsBase {
             (sanitizedInputEscalation !== undefined &&
               !sanitizedInputEscalation.resolvedAt &&
               sanitizedInputEscalation.raisedAt !== current.escalation?.raisedAt)));
+      if (
+        unknownClaim &&
+        (current.pendingEscalationClaim?.requestId !== unknownClaim.requestId ||
+          current.escalationRevision !== unknownClaim.escalationRevision)
+      )
+        throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
       const clearingEscalationOnExit = status !== 'needs-human' && input.escalation === null;
       if (
         row.escalation_claim_request_id &&
         (supervisorChanged ||
           (optionsChanged && !clearingEscalationOnExit) ||
           (status === 'needs-human' && isNewEscalation) ||
-          (status !== current.status && (status === 'active' || status === 'paused-by-human')))
+          (status !== current.status &&
+            (status === 'paused-by-human' ||
+              (status === 'active' && !(clearingEscalationOnExit && unknownClaim)))))
       ) {
         throw new PierError(
           'escalation_resolve_in_progress',
@@ -505,15 +525,16 @@ export abstract class PostgresMattersDelegationsBase {
       const edited = callbackAfterEdit(current, input);
       const pendingCallback =
         (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback;
+      const pendingSince = pendingCallback ? (current.pendingSince ?? null) : null;
 
       await tx.query(
         `UPDATE ${this.tables.delegations}
             SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3, status = $4,
-                auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
-                escalation_revision = $9,
-                escalation_claim_request_id = CASE WHEN $10 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $11, updated_at = $12, completed_at = $13, callback_revision = $14, callback_json = $15
-          WHERE id = $16`,
+                auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, receipt_json = $8, escalation_json = $9,
+                escalation_revision = $10,
+                escalation_claim_request_id = CASE WHEN $11 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $12, pending_since = $13, updated_at = $14, completed_at = $15, callback_revision = $16, callback_json = $17
+          WHERE id = $18`,
         [
           supervisor,
           goal,
@@ -522,10 +543,12 @@ export abstract class PostgresMattersDelegationsBase {
           autoRounds,
           maxAutoRounds,
           lastSummary,
+          receiptJson,
           escalation ? JSON.stringify(escalation) : null,
           escalationRevision,
           clearClaim,
           pendingCallback,
+          pendingSince,
           now,
           completedAt,
           edited.revision,
@@ -610,7 +633,7 @@ export abstract class PostgresMattersDelegationsBase {
       const now = new Date().toISOString();
       const updated = await tx.query<DelegationRow>(
         `UPDATE ${this.tables.delegations} d SET
-          pending_callback=FALSE, callback_json=c.json,
+          pending_callback=FALSE, pending_since=NULL, callback_json=c.json,
           last_summary=COALESCE(c.digest,d.last_summary), updated_at=$2
           FROM jsonb_to_recordset($1::jsonb) AS c(id text, digest text, json text)
           WHERE d.id=c.id RETURNING d.*`,
@@ -681,8 +704,8 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $8, updated_at = $9, completed_at = $10, callback_revision = $11, callback_json = $12, input_rev = input_rev + $14
-          WHERE id = $13
+                pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11, callback_revision = $12, callback_json = $13, input_rev = input_rev + $15
+          WHERE id = $14
          RETURNING *`,
         [
           v.status,
@@ -693,6 +716,7 @@ export abstract class PostgresMattersDelegationsBase {
           v.escalationRevision,
           v.clearClaim,
           v.pending,
+          v.pendingSince,
           v.now,
           v.completedAt,
           v.revision,
@@ -947,7 +971,7 @@ export abstract class PostgresMattersDelegationsBase {
         `UPDATE ${this.tables.delegations}
             SET status = 'active',
                 auto_rounds = 0,
-                pending_callback = FALSE, callback_revision = callback_revision + 1, callback_json = NULL,
+                pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                 last_summary = $1,
                 escalation_json = $2,
                 escalation_claim_request_id = NULL,
@@ -1009,7 +1033,7 @@ export abstract class PostgresMattersDelegationsBase {
         const openRes = await tx.query<{ id: string }>(
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
-                  pending_callback = FALSE, callback_revision = callback_revision + 1, callback_json = NULL,
+                  pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                   escalation_claim_request_id = NULL,
                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                   updated_at = $1,

@@ -10,6 +10,8 @@ import {
   type DocsOverlayManifest,
   type QuickStartTab,
 } from './catalog.ts';
+import { LiveWorkbench } from './LiveWorkbench.tsx';
+import { TRUST_CARDS } from './live-workbench-data.ts';
 
 function CopySnippetBox({
   code,
@@ -61,7 +63,6 @@ export function DocsLanding({
   mergedQuickStartTabs,
   demoHref,
   onNavigateDoc,
-  onNavigateArchitecture,
 }: {
   locale: UiLocale;
   isEn: boolean;
@@ -71,7 +72,6 @@ export function DocsLanding({
   mergedQuickStartTabs: readonly QuickStartTab[];
   demoHref: (view?: 'console' | 'mesh') => string;
   onNavigateDoc: (slug: DocSlug) => void;
-  onNavigateArchitecture: () => void;
 }) {
   const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
   const imgSrc = (name: string) => `${base}images/${name}${isEn ? '.en.png' : '.png'}`;
@@ -98,58 +98,98 @@ export function DocsLanding({
   const quickTabNote = quickTab.note?.[locale]?.trim() ?? '';
   const quickTabDocSlug = quickTab.docSlug;
 
+  const jumpToQuickStart = () => {
+    document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' });
+  };
+
   return (
     <main className="landing-main">
-      {/* Hero */}
-      <section className="landing-hero">
-        <div className="hero-eyebrow">
-          <span>v0.11</span>
-          <span>·</span>
-          <span>{isEn ? '8 Official Cross-Device Plugins' : '8 大官方跨设备插件'}</span>
-          <span>·</span>
-          <span>npx -y @ai-pier/setup</span>
-          <span>·</span>
-          <span>HTTP / SSE / MCP / WSS</span>
-          <span>·</span>
-          <span>MIT Open Source</span>
+      {/* Compact First-Screen Hero + Live AI Pier Workbench + 1-Line Verified Metrics */}
+      <div className="landing-above-fold">
+        <section className="landing-hero" data-testid="landing-hero">
+          <div className="hero-eyebrow" data-testid="hero-eyebrow">
+            <span>v0.16</span>
+            <span>·</span>
+            <span>{isEn ? '10 Official Plugins' : '10 大官方插件'}</span>
+            <span>·</span>
+            <span>MIT Open Source</span>
+          </div>
+          <h1>
+            {isEn ? (
+              'Zero-Hijack Multi-Device Agent Matter Workbench'
+            ) : (
+              <>
+                <span className="hero-phrase">零入侵的多设备</span>
+                <span className="hero-phrase">通用 Agent 事项指挥底座</span>
+              </>
+            )}
+          </h1>
+          <p className="hero-lead">
+            {isEn ? (
+              'Orchestrate your existing Codex, Claude Code, and Agy sessions into persistent Matters — beyond coding, and switch back to native anytime.'
+            ) : (
+              <>
+                <span className="hero-phrase">围绕「事项」把已有的 Codex / Claude / Agy </span>
+                <span className="hero-phrase">编排成小队——不止写代码，随时无感切回原生。</span>
+              </>
+            )}
+          </p>
+          <div className="hero-cta-row" data-testid="hero-cta-row">
+            <button
+              type="button"
+              className="btn btn-primary hero-btn-lg"
+              data-testid="hero-install-cta"
+              onClick={jumpToQuickStart}
+            >
+              <span>{isEn ? '1-Minute Local Install ↓' : '1 分钟立即安装 ↓'}</span>
+            </button>
+            <a href={demoHref()} className="btn hero-btn-lg" data-testid="hero-demo-cta">
+              <Icon name="sparkles" size={14} />
+              <span>{isEn ? 'Open Fullscreen /demo/ →' : '全屏打开 /demo/ →'}</span>
+            </a>
+          </div>
+        </section>
+
+        <LiveWorkbench
+          locale={locale}
+          isEn={isEn}
+          overlay={overlay}
+          onJumpQuickStart={jumpToQuickStart}
+        />
+      </div>
+
+      {/* 3 Minimalist Trust Cards: Low Intrusion & Seamless Native Switching */}
+      <section className="landing-section trust-section" data-testid="trust-cards-section">
+        <div className="trust-section-head">
+          <h2>
+            {isEn ? 'Low Intrusion · Seamless Switch Back to Native' : '低入侵 · 原生无感互切'}
+          </h2>
+          <p>
+            {isEn
+              ? 'Adopt AI Pier with zero lock-in — your native directories, prompt caches, and default Node stay untouched.'
+              : '打消装新工具前的最后一厘米顾虑：不改原生目录、不劫持提示词、不绑架环境。'}
+          </p>
         </div>
-        <h1>
-          {isEn ? 'Open Multi-Device Agent Substrate' : '开放的多设备 Agent 指挥作战与会话底座'}
-        </h1>
-        <p className="hero-lead">
-          {isEn
-            ? 'Unify native Codex, Claude Code & Agy sessions across your Mac and Linux devboxes — plus 8 official cross-device plugins (Matters, Terminal, Preview, Files, Git, Screen, Cron & Usage). Start in 1 command, embed React 19 / Vue 3 primitives, or build your own Agent platform.'
-            : '把分散在 Mac 与多台 Linux 开发机上的 Codex、Claude Code、Agy 原生会话统一接入，并配备 8 大官方跨设备插件（事项、终端、预览、文件、Git、远程桌面、定时任务、Token 统计）。1 行开箱即用，也可按需嵌入 React/Vue 组件或完全自建平台。'}
-        </p>
-        <div className="hero-cta-row">
-          <a href={demoHref()} className="btn btn-primary hero-btn-lg" data-testid="hero-demo-cta">
-            <Icon name="sparkles" size={14} />
-            <span>{isEn ? 'Launch Interactive Demo →' : '打开在线交互 Demo →'}</span>
-          </a>
-          <button
-            type="button"
-            className="btn hero-btn-lg"
-            data-testid="hero-arch-cta"
-            onClick={onNavigateArchitecture}
-          >
-            <Icon name="layers" size={14} />
-            <span>{isEn ? 'Interactive Architecture' : '交互式架构总览'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn hero-btn-lg"
-            onClick={() => onNavigateDoc('quick-start')}
-          >
-            <span>{isEn ? 'Read Quick Start' : '阅读快速开始文档'}</span>
-          </button>
-          <a
-            href="https://github.com/ai-pier/pier"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn hero-btn-lg"
-          >
-            <span>{isEn ? 'Star on GitHub' : 'GitHub 仓库'}</span>
-          </a>
+        <div className="trust-cards-grid">
+          {TRUST_CARDS.map((card) => {
+            const overlayNote = overlay?.trustCardNotes?.[card.id]?.[locale];
+            return (
+              <article key={card.id} className="trust-card" data-testid={`trust-card-${card.id}`}>
+                <div className="trust-card-head">
+                  <span className="trust-card-icon" aria-hidden="true">
+                    <Icon name={card.icon} size={15} />
+                  </span>
+                  <h3>{card.title[locale]}</h3>
+                </div>
+                <p>{card.body[locale]}</p>
+                {overlayNote && (
+                  <p className="trust-card-overlay-note" data-testid={`trust-note-${card.id}`}>
+                    {overlayNote}
+                  </p>
+                )}
+              </article>
+            );
+          })}
         </div>
       </section>
 
@@ -209,13 +249,13 @@ export function DocsLanding({
         <div className="section-head">
           <h2>
             {isEn
-              ? 'Six Complete Guides — From 1-Minute Setup & 8 Plugins to Platform Scale'
-              : '六大核心场景指南 — 从 1 分钟开箱、8 大插件到团队平台化'}
+              ? 'Six Complete Guides — From 1-Minute Setup & 10 Plugins to Platform Scale'
+              : '六大核心场景指南 — 从 1 分钟开箱、10 大插件到团队平台化'}
           </h2>
           <p>
             {isEn
-              ? 'Everything you need to start out of the box, unlock the v0.11 cross-device plugin workbench, federate machines, expose via Tailscale, customize with extensions, or centralize for your org.'
-              : '清晰回答如何 1 行开箱、用好 v0.11 8 大跨设备插件工作台、多机联邦汇总、Tailscale 零服务器直连、自主定制开发与企业平台化托管。'}
+              ? 'Everything you need to start out of the box, unlock the v0.16 cross-device plugin workbench, federate machines, expose via Tailscale, customize with extensions, or centralize for your org.'
+              : '清晰回答如何 1 行开箱、用好 v0.16 10 大跨设备插件工作台、多机联邦汇总、Tailscale 零服务器直连、自主定制开发与企业平台化托管。'}
           </p>
         </div>
 

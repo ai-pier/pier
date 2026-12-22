@@ -1,5 +1,6 @@
 import { ReadOnlyLastModelChip, ReadOnlyRecoveryActions } from '@ai-pier/react';
 import { LivePermissionModeBar } from './PermissionModePicker.tsx';
+import { SessionEscapeActions } from './SessionEscapeStrip.tsx';
 import { readOnlyReason } from './composer-access.ts';
 import type { ComposerProps, useReplyComposer } from './useReplyComposer.ts';
 
@@ -41,6 +42,7 @@ export function ReadOnlyComposer({
     canSwitchProvider,
     compatibleProviders,
     currentProviderId,
+    currentProvider,
     availableRuntimes,
   } = runtimes;
   const waitingApproval =
@@ -48,6 +50,9 @@ export function ReadOnlyComposer({
   const showLivePermission =
     waitingApproval ||
     (detail.session.activity.state === 'running' && !!detail.interruptibleTurnId);
+  const canEscapeFork = detail.canFork === true && !(detail.session.device && offline);
+  const reasonText =
+    detail.access.mode === 'read-only' ? readOnlyReason(detail.access, isEn) : undefined;
   return (
     <div className="readonly" data-testid="read-only">
       {!explained && detail.access.mode === 'read-only' && (
@@ -61,8 +66,21 @@ export function ReadOnlyComposer({
                 ? 'Read-only'
                 : '仅可查看'}
           </strong>
-          <span>{readOnlyReason(detail.access, isEn)}</span>
+          {reasonText && <span>{reasonText}</span>}
         </>
+      )}
+      <SessionEscapeActions
+        client={client}
+        sessionId={id}
+        canFork={canEscapeFork}
+        disabled={connectionDisconnected || stale}
+        isEn={isEn}
+        reasonText={reasonText}
+        onFork={() => setForkTarget(currentProvider)}
+        testIdPrefix="readonly"
+      />
+      {detail.lastReplyModel && (
+        <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={isEn ? 'en' : 'zh'} />
       )}
       {showLivePermission && (
         <LivePermissionModeBar
@@ -74,9 +92,6 @@ export function ReadOnlyComposer({
           disabled={connectionDisconnected || stale}
           showNativeGuidance={waitingApproval}
         />
-      )}
-      {detail.lastReplyModel && (
-        <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={isEn ? 'en' : 'zh'} />
       )}
       <ReadOnlyRecoveryActions
         detail={detail}

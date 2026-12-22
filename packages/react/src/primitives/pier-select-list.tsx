@@ -6,6 +6,7 @@ import {
   type RefObject,
 } from 'react';
 import type { PierLocale, PierTheme } from './shared.ts';
+import { focusInputIfDesktop } from './focus-guard.ts';
 
 const MOBILE_MEDIA_QUERY = '(max-width: 760px)';
 let nextSelectInstanceSeq = 0;
@@ -217,7 +218,7 @@ export function PierSelectList({
               onClick={() => {
                 onQueryChange('');
                 onHighlight(0);
-                searchInputRef.current?.focus({ preventScroll: true });
+                focusInputIfDesktop(searchInputRef.current, { preventScroll: true });
               }}
             >
               ×

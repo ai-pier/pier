@@ -75,6 +75,12 @@ export async function createNativeSession(
       effectiveSettings = { ...effectiveSettings, provider: defaultProvider };
     }
   }
+  if (effectiveSettings?.effort && providers) {
+    effectiveSettings = await providers.sanitizeProxySettings(
+      effectiveSettings.provider,
+      effectiveSettings,
+    );
+  }
   const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
   const prepared = await service.prepareCreate(
     agent,

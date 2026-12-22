@@ -4,6 +4,8 @@
 @import '../design-system.css';
 @import './docs-shell.css';
 @import './docs-landing.css';
+@import './live-workbench.css';
+@import './live-workbench-chat.css';
 @import './docs-reader.css';
 @import './docs-responsive.css';
 @import './architecture-views.css';

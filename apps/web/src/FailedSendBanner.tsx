@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Icon } from './Icon.tsx';
 
 export interface FailedSendBannerProps {
@@ -5,6 +6,7 @@ export interface FailedSendBannerProps {
   retryDisabled?: boolean;
   isEn?: boolean;
   className?: string;
+  diagnosticAction?: ReactNode;
   onRetry(): void;
   onDismiss(): void;
 }
@@ -14,6 +16,7 @@ export function FailedSendBanner({
   retryDisabled = false,
   isEn = false,
   className = '',
+  diagnosticAction,
   onRetry,
   onDismiss,
 }: FailedSendBannerProps) {
@@ -44,6 +47,7 @@ export function FailedSendBanner({
         >
           {isEn ? 'Retry send' : '立即重发'}
         </button>
+        {diagnosticAction}
         <button
           type="button"
           className="failed-send-dismiss"

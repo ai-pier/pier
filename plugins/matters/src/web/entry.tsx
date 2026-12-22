@@ -12,17 +12,10 @@ import {
 } from '../model.ts';
 import { parseIntakeEnvelope, parseIntakeWakeupEnvelope } from '../intake.ts';
 import { MattersClient } from '../client.ts';
-import { MatterDrawer } from './MatterDrawer.tsx';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
-import { Icon } from './Icon.tsx';
-import {
-  STANDALONE_SCOPE,
-  COORDINATORS_SCOPE,
-  isFocusVisibleSession,
-  model,
-} from './sidebar-model.ts';
+import { isFocusVisibleSession, model } from './sidebar-model.ts';
 import {
   type MatterErrorTitle,
   type MatterErrorState,
@@ -36,7 +29,7 @@ import { createSessionActions } from './session-actions.ts';
 import { SidebarTree } from './SidebarTree.tsx';
 import { Header } from './SessionFields.tsx';
 import { ThreadTopEscalations } from './ThreadTopEscalations.tsx';
-import { PromoteSessionModal } from './PromoteSessionModal.tsx';
+import { MatterOverlayHost } from './MatterOverlayHost.tsx';
 import { registerMentionRanker } from './mentions.ts';
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
 const TOAST_EXIT_MS = 220;
@@ -53,6 +46,7 @@ export function register(host: PierWebPluginHost) {
   let active = '';
   let parent: string | null = null;
   let promoteTarget: Session | null = null;
+  let importGroupsOpen = false;
   let error: MatterErrorState | null = null;
   let errorClosing = false;
   let errorSeq = 0;
@@ -196,15 +190,30 @@ export function register(host: PierWebPluginHost) {
 
   function open(id: string) {
     active = id;
-    if (id) promoteTarget = null;
+    if (id) {
+      promoteTarget = null;
+      importGroupsOpen = false;
+    }
     host.invalidate();
   }
   function create(parentId: string | null = null) {
     parent = parentId;
     open('__create__');
   }
+  function openImportGroups() {
+    active = '';
+    promoteTarget = null;
+    importGroupsOpen = true;
+    host.invalidate();
+  }
+  function closeImportGroups() {
+    if (!importGroupsOpen) return;
+    importGroupsOpen = false;
+    host.invalidate();
+  }
   function openPromoteModal(session: Session) {
     active = '';
+    importGroupsOpen = false;
     promoteTarget = session;
     host.invalidate();
   }
@@ -240,7 +249,7 @@ export function register(host: PierWebPluginHost) {
 
   const getWorkspace = () => workspace;
   const scope = createSidebarScope(host, getWorkspace, refresh);
-  const { syncCoordReadCursors, recordSessionForScope, resolveEffectiveScope } = scope;
+  const { syncCoordReadCursors, recordSessionForScope } = scope;
   const unregisterCoordinatorResolver =
     host.registerCoordinatorResolver?.((context) => scope.resolveActiveCoordinator(context)) ??
     (() => {});
@@ -305,24 +314,15 @@ export function register(host: PierWebPluginHost) {
   host.registerSidebarPartitioner((allSessions, filterCtx) => {
     if (!workspace) return { hiddenSessionIds: [] };
     const m = model(workspace);
-    const hasRoots = (m.childrenByParent.get('__root__')?.length ?? 0) > 0;
-    const hostState = host.getState();
-    const effective = resolveEffectiveScope(
-      m,
-      allSessions,
-      hostState.selectedSessionId,
-      hostState.dismissals,
-    );
-    const suppressStandalone =
-      hasRoots &&
-      !filterCtx?.hasActiveFilter &&
-      effective !== STANDALONE_SCOPE &&
-      (effective === COORDINATORS_SCOPE || m.matterById.has(effective));
+    const { suppressStandalone, standaloneFocused, suppressEmptyState } =
+      scope.resolveSidebarPartition(m, allSessions, filterCtx);
     return {
       hiddenSessionIds: m.bindingBySession.keys(),
       attentionSessionIds: m.needsHumanSessionIds,
       hasGroups: m.activeMatters.length > 0,
       suppressStandalone,
+      standaloneFocused,
+      suppressEmptyState,
       searchLabels: new Map(
         [...m.bindingBySession].map(([id, b]) => [id, m.matterById.get(b.matterId)!.title]),
       ),
@@ -407,6 +407,7 @@ export function register(host: PierWebPluginHost) {
           open,
           create,
           createSession,
+          openImportGroups,
           refreshWorkspaceNow,
         }}
       />
@@ -424,107 +425,31 @@ export function register(host: PierWebPluginHost) {
       <ThreadTopEscalations {...ctx} {...{ workspace, host, client, open, refreshWorkspaceNow }} />
     ) : null;
   });
-  mount('overlay', () => {
-    const isEn = resolveIsEn();
-    const queryToastHidden = error?.source === 'query' && isConnectionOffline();
-    const errorTitle = error ? (isEn ? error.title.en : error.title.zh) : '';
-    const resolvedDetail = error
-      ? error.rawError !== undefined
-        ? sanitizeErrorReason(error.rawError, isEn)
-        : error.message
-      : '';
-    const errorDetail =
-      error && resolvedDetail && resolvedDetail !== errorTitle
-        ? resolvedDetail
-        : error?.source === 'action' && !resolvedDetail
-          ? isEn
-            ? 'Please try again.'
-            : '请稍后重试'
-          : '';
-    return (
-      <>
-        {error && !queryToastHidden && (
-          <div
-            key={error.id}
-            className={
-              'matter-error-toast' +
-              (error.source === 'query' ? ' is-query' : ' is-action') +
-              (errorClosing ? ' is-closing' : '')
-            }
-            role="alert"
-            aria-live="assertive"
-            data-testid="matter-error-toast"
-            data-error-source={error.source}
-          >
-            <span className="matter-error-toast-icon" aria-hidden="true">
-              <Icon name="alert" size={14} />
-            </span>
-            <div className="matter-error-toast-body">
-              <p className="matter-error-toast-title" data-testid="matter-error-toast-title">
-                {errorTitle}
-              </p>
-              {errorDetail && (
-                <p className="matter-error-toast-detail" data-testid="matter-error-toast-detail">
-                  {errorDetail}
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              className="matter-error-toast-close"
-              data-testid="matter-error-toast-close"
-              aria-label={isEn ? 'Dismiss' : '关闭'}
-              title={isEn ? 'Dismiss' : '关闭'}
-              onClick={dismissError}
-            >
-              <Icon name="close" size={13} />
-            </button>
-          </div>
-        )}
-        {active && workspace && (
-          <MatterDrawer
-            key={active}
-            client={client}
-            workspace={workspace}
-            sessions={host.getState().sessions}
-            selectedSessionId={host.getState().selectedSessionId}
-            runtimes={host.getState().runtimes}
-            isEn={isEn}
-            matterId={active}
-            createParentId={parent}
-            onClose={() => open('')}
-            onSelectMatter={open}
-            onPickSession={(id) => {
-              open('');
-              host.selectSession(id);
-            }}
-            onCreateSessionInMatter={createSession}
-            onBootstrapped={focusBootstrappedMatter}
-            onAssist={host.configureWithCoordinator}
-          />
-        )}
-        {promoteTarget && workspace && (
-          <PromoteSessionModal
-            client={client}
-            clearActionError={clearActionError}
-            key={promoteTarget.id}
-            session={promoteTarget}
-            sessions={host.getState().sessions}
-            workspace={workspace}
-            isEn={isEn}
-            onClose={closePromoteModal}
-            onBootstrapped={focusBootstrappedMatter}
-            onPartialFailure={(message) =>
-              showActionError(new Error(message), {
-                zh: '部分会话归入失败',
-                en: 'Some sessions could not be added',
-              })
-            }
-          />
-        )}
-      </>
-    );
-  });
+  mount('overlay', () => (
+    <MatterOverlayHost
+      host={host}
+      client={client}
+      workspace={workspace}
+      isEn={resolveIsEn()}
+      error={error}
+      errorClosing={errorClosing}
+      isConnectionOffline={isConnectionOffline()}
+      active={active}
+      parent={parent}
+      promoteTarget={promoteTarget}
+      importGroupsOpen={importGroupsOpen}
+      dismissError={dismissError}
+      clearActionError={clearActionError}
+      showActionError={showActionError}
+      open={open}
+      openImportGroups={openImportGroups}
+      closeImportGroups={closeImportGroups}
+      closePromoteModal={closePromoteModal}
+      createSession={createSession}
+      focusBootstrappedMatter={focusBootstrappedMatter}
+      refreshWorkspaceNow={refreshWorkspaceNow}
+    />
+  ));
 
   const onVisibilityChange = () => {
     if (disposed || typeof document === 'undefined' || document.visibilityState !== 'visible') {
