@@ -9,10 +9,12 @@ Schedule recurring 5-field Cron expressions (`minute hour dom month dow`) or one
 
 ## Quick Reference — CLI
 
-- List jobs: `pier cron list [--enabled|--disabled] [--session <id>] [--json]`
+- List jobs: `pier cron list [--enabled|--disabled] [--session <id>] [--kind cron|once] [--json]`
+- Inspect job: `pier cron show <id> [--json]`
 - Add recurring job: `pier cron add --name "Daily Check" --cron "0 9 * * *" --tz Asia/Shanghai --session <sessionId> --prompt "Summarize overnight CI status" --json`
 - Add one-shot job: `pier cron add --name "Release Ping" --at "2026-12-31T09:00:00Z" --session <sessionId> --prompt "Verify rollout" --json`
 - Add new-session job: `pier cron add --name "Weekly Audit" --cron "0 9 * * 1" --agent claude --cwd /path/to/repo --prompt "Run audit" --max-runs 10`
+- Update job in place: `pier cron update <id> [--name <name>] [--schedule "<expr>" | --at "<iso>"] [--timezone <iana>] [--prompt <text>] [--enabled true|false] [--target-mode existing-session|new-session] [--session <id> | --agent <agent> --cwd <path>] [--device <id>|--clear-device] [--permission-mode <mode>|--clear-permission-mode] [--max-runs <n>|--clear-max-runs] [--misfire skip|run-once] [--json]`
 - Pause / resume: `pier cron pause <id>` / `pier cron resume <id>`
 - Run immediately: `pier cron run <id> [--json]`
 - View history: `pier cron history <id> [--limit 20] [--json]`

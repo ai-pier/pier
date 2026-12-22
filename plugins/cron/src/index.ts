@@ -39,7 +39,7 @@ function readStandaloneSkillBody(): string {
 export const cronSkillSummary = [
   '## Scheduled Automations (`@ai-pier/plugin-cron`)',
   '',
-  'Schedule recurring 5-field Cron jobs and one-shot timers (`pier cron list|add|pause|resume|run|history|remove`, MCP tools `cron_list`/`cron_upsert`/`cron_toggle`/`cron_run`/`cron_history`/`cron_remove`).',
+  'Schedule recurring 5-field Cron jobs and one-shot timers (`pier cron list|show|add|update|pause|resume|run|history|remove`, MCP tools `cron_list`/`cron_upsert`/`cron_toggle`/`cron_run`/`cron_history`/`cron_remove`).',
   'Read standalone skill `pier-cron` for cron syntax, flags, and safety rules.',
 ].join('\n');
 

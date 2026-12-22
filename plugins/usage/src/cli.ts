@@ -1,209 +1,83 @@
 import { type Command, Option } from 'commander';
-import type { PierPluginCliContext } from '@ai-pier/core/plugin';
+import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { UsageClient } from './client.ts';
-import { registerQuotaCli } from './quota-cli.ts';
+import {
+  formatBreakdownText,
+  formatChannelsText,
+  formatDevicesText,
+  formatSessionsText,
+  formatSessionText,
+  formatSummaryText,
+  formatTimeseriesText,
+} from './cli-format.ts';
 import { formatCallsCsv, formatSummaryCsv } from './export-format.ts';
 import {
   usageExportFormats,
+  usageGranularities,
   usageGroupByValues,
   usageRangePresets,
-  type UsageDevicesResponse,
+  usageSplitByValues,
   type UsageExportFormat,
+  type UsageGranularity,
   type UsageGroupBy,
   type UsageRangePreset,
   type UsageSessionCallItem,
-  type UsageSessionResponse,
-  type UsageSessionsResponse,
+  type UsageSplitBy,
+  type UsageSummaryQuery,
   type UsageSummaryResponse,
 } from './model.ts';
+import { attachQuotaCommand, registerQuotaCli } from './quota-cli.ts';
 
-function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
-}
+const cliGroupByChoices = [...usageGroupByValues, 'agent', 'provider'] as const;
+const cliSplitByChoices = [...usageSplitByValues, 'agent', 'provider'] as const;
 
-function formatPercent(ratio: number): string {
-  return `${Math.round(ratio * 100)}%`;
-}
+type CliGroupBy = (typeof cliGroupByChoices)[number];
+type CliSplitBy = (typeof cliSplitByChoices)[number];
 
-function renderTable(headers: string[], rows: string[][]): string {
-  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)));
-  const sep = widths.map((w) => '-'.repeat(w)).join('  ');
-  const formatRow = (cols: string[]) =>
-    cols.map((c, i) => (i === 0 ? c.padEnd(widths[i]) : c.padStart(widths[i]))).join('  ');
-  return [formatRow(headers), sep, ...rows.map(formatRow)].join('\n');
-}
-
-function formatSyncBadge(status?: string): string {
-  switch (status) {
-    case 'local':
-      return 'local';
-    case 'synced':
-      return 'online';
-    case 'offline_cached':
-      return 'offline/cached';
-    case 'offline':
-      return 'offline';
-    case 'unsupported':
-      return 'no-plugin';
-    case 'error':
-      return 'error';
-    case 'syncing':
-      return 'syncing';
-    case 'pending':
-      return 'pending';
-    default:
-      return '';
-  }
-}
-
-function formatSummaryText(summary: UsageSummaryResponse): string {
-  const lines: string[] = [];
-  const t = summary.totals;
-  lines.push(
-    `AI Pier Usage (${summary.range.preset ?? `${summary.range.since}..${summary.range.until}`} · ${summary.range.tz})`,
-  );
-  lines.push(
-    `Total: ${formatCompactTokens(t.totalTokens)}  |  Input: ${formatCompactTokens(t.inputTokens)}  |  Output: ${formatCompactTokens(t.outputTokens)}  |  Cache Read: ${formatCompactTokens(t.cacheReadTokens)} (${formatPercent(t.cacheHitRate)})  |  Calls: ${t.callCount}  |  Exact: ${formatPercent(t.exactRatio)}`,
-  );
-  if (summary.devices && summary.devices.length > 1) {
-    const online = summary.devices.filter((d) => d.online).length;
-    const cachedOffline = summary.devices.filter(
-      (d) => !d.online && d.syncStatus === 'offline_cached',
-    ).length;
-    const failed = summary.devices.filter((d) => d.syncStatus === 'error').length;
-    const bits = [`Devices: ${online}/${summary.devices.length} online`];
-    if (cachedOffline > 0) bits.push(`${cachedOffline} offline (cached)`);
-    if (failed > 0) bits.push(`${failed} sync error`);
-    lines.push(bits.join(' · '));
-  }
-  lines.push('');
-  if (summary.groups.length === 0) {
-    lines.push('No usage records found in this window.');
-  } else {
-    const isDeviceGroup = summary.groupBy === 'device';
-    lines.push(
-      renderTable(
-        [
-          summary.groupBy.toUpperCase(),
-          ...(isDeviceGroup ? ['STATUS'] : []),
-          'TOTAL',
-          'SHARE',
-          'INPUT',
-          'OUTPUT',
-          'CACHE_R',
-          'CACHE_W',
-          'HIT%',
-          'CALLS',
-        ],
-        summary.groups.map((g) => [
-          g.label !== g.key ? `${g.label} (${g.key.slice(0, 12)})` : g.key,
-          ...(isDeviceGroup
-            ? [formatSyncBadge(g.syncStatus) || (g.online ? 'online' : 'offline')]
-            : []),
-          formatCompactTokens(g.metrics.totalTokens),
-          formatPercent(g.share),
-          formatCompactTokens(g.metrics.inputTokens),
-          formatCompactTokens(g.metrics.outputTokens),
-          formatCompactTokens(g.metrics.cacheReadTokens),
-          formatCompactTokens(g.metrics.cacheWriteTokens),
-          formatPercent(g.metrics.cacheHitRate),
-          String(g.metrics.callCount),
-        ]),
-      ),
+function parsePositiveInt(raw: string, flagName: string): number {
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    throw new PierPluginCliError(
+      'invalid_argument',
+      `Option ${flagName} must be a positive integer, got "${raw}".`,
+      { exitCode: 2, recoverable: true },
     );
   }
-  return lines.join('\n') + '\n';
+  return Number(trimmed);
 }
 
-function formatDevicesText(data: UsageDevicesResponse): string {
-  const lines: string[] = [];
-  const online = data.devices.filter((d) => d.online).length;
-  lines.push(
-    `AI Pier Usage Devices (${online}/${data.devices.length} online${data.lastFederatedSyncAt ? ` · last sync ${data.lastFederatedSyncAt}` : ''})`,
-  );
-  lines.push('');
-  if (data.devices.length === 0) {
-    lines.push('No paired devices found.');
-  } else {
-    lines.push(
-      renderTable(
-        ['DEVICE', 'ID', 'STATUS', 'TOKENS(30D)', 'CALLS', 'FILES', 'LAST_SYNCED'],
-        data.devices.map((d) => [
-          d.name,
-          d.deviceId.slice(0, 12),
-          formatSyncBadge(d.syncStatus),
-          formatCompactTokens(d.totalTokens30d ?? 0),
-          String(d.callCount30d ?? 0),
-          String(d.filesTracked),
-          d.lastSyncedAt ?? '-',
-        ]),
-      ),
+function normalizeGroupBy(value: CliGroupBy): UsageGroupBy {
+  if (value === 'agent') return 'runtime';
+  if (value === 'provider') return 'channel';
+  return value;
+}
+
+function normalizeSplitBy(value: CliSplitBy): UsageSplitBy {
+  if (value === 'agent') return 'runtime';
+  if (value === 'provider') return 'channel';
+  return value;
+}
+
+function resolveWindowOptions(
+  since?: string,
+  days?: string,
+): { range?: UsageRangePreset; since?: string } {
+  if (since && days) {
+    throw new PierPluginCliError(
+      'invalid_argument',
+      'Options --days and --since are mutually exclusive.',
+      { exitCode: 2, recoverable: true },
     );
   }
-  return lines.join('\n') + '\n';
-}
-
-function formatSessionsText(data: UsageSessionsResponse): string {
-  const lines: string[] = [];
-  lines.push(
-    `AI Pier Usage Sessions (${data.range.preset ?? `${data.range.since}..${data.range.until}`} · ${data.sessions.length} sessions)`,
-  );
-  lines.push('');
-  if (data.sessions.length === 0) {
-    lines.push('No sessions with usage found in this window.');
-  } else {
-    lines.push(
-      renderTable(
-        ['SESSION', 'DEVICE', 'RUNTIME', 'TOTAL', 'SHARE', 'HIT%', 'CALLS'],
-        data.sessions.map((s) => [
-          s.sessionId,
-          s.deviceName ?? s.deviceId.slice(0, 12),
-          s.runtime,
-          formatCompactTokens(s.metrics.totalTokens),
-          formatPercent(s.share),
-          formatPercent(s.metrics.cacheHitRate),
-          String(s.metrics.callCount),
-        ]),
-      ),
-    );
+  if (days) {
+    const count = parsePositiveInt(days, '--days');
+    const candidate = `${count}d`;
+    if ((usageRangePresets as readonly string[]).includes(candidate)) {
+      return { range: candidate as UsageRangePreset };
+    }
+    return { since: candidate };
   }
-  return lines.join('\n') + '\n';
-}
-
-function formatSessionText(data: UsageSessionResponse): string {
-  const lines: string[] = [];
-  const t = data.totals;
-  lines.push(
-    `Session: ${data.sessionId}${data.deviceName ? `  (${data.deviceName})` : data.deviceId ? `  (${data.deviceId})` : ''}`,
-  );
-  lines.push(
-    `Total: ${formatCompactTokens(t.totalTokens)}  |  Input: ${formatCompactTokens(t.inputTokens)}  |  Output: ${formatCompactTokens(t.outputTokens)}  |  Cache Hit: ${formatPercent(t.cacheHitRate)}  |  Calls: ${t.callCount}  |  Subagents: ${data.subagentCount}`,
-  );
-  if (data.byChannel.length > 0) {
-    lines.push('');
-    lines.push(
-      renderTable(
-        ['CHANNEL', 'TOTAL', 'INPUT', 'OUTPUT', 'CACHE_R', 'HIT%', 'CALLS'],
-        data.byChannel.map((c) => [
-          c.label !== c.channelId ? `${c.label} (${c.channelId})` : c.channelId,
-          formatCompactTokens(c.metrics.totalTokens),
-          formatCompactTokens(c.metrics.inputTokens),
-          formatCompactTokens(c.metrics.outputTokens),
-          formatCompactTokens(c.metrics.cacheReadTokens),
-          formatPercent(c.metrics.cacheHitRate),
-          String(c.metrics.callCount),
-        ]),
-      ),
-    );
-  }
-  return lines.join('\n') + '\n';
-}
-
-function resolveRangeOrSince(since?: string): { range?: UsageRangePreset; since?: string } {
   if (!since) return {};
   if ((usageRangePresets as readonly string[]).includes(since)) {
     return { range: since as UsageRangePreset };
@@ -211,22 +85,75 @@ function resolveRangeOrSince(since?: string): { range?: UsageRangePreset; since?
   return { since };
 }
 
-function mergeSubcommandOpts<T extends Record<string, unknown>>(
+interface CommonFilterCliOpts {
+  days?: string;
+  since?: string;
+  until?: string;
+  tz?: string;
+  channel?: string;
+  runtime?: string;
+  model?: string;
+  device?: string;
+  project?: string;
+  subagents?: boolean;
+  refresh?: boolean;
+  json?: boolean;
+}
+
+function buildFilterQuery(opts: CommonFilterCliOpts): UsageSummaryQuery {
+  return {
+    ...resolveWindowOptions(opts.since, opts.days),
+    ...(opts.until && { until: opts.until }),
+    ...(opts.tz && { tz: opts.tz }),
+    ...(opts.channel && { channel: opts.channel }),
+    ...(opts.runtime && { runtime: opts.runtime }),
+    ...(opts.model && { model: opts.model }),
+    ...(opts.device && { device: opts.device }),
+    ...(opts.project && { project: opts.project }),
+    ...(opts.subagents === false && { includeSubagents: false }),
+    ...(opts.refresh && { refresh: true }),
+  };
+}
+
+function addCommonFilterOptions(cmd: Command): Command {
+  return cmd
+    .option('--days <n>', '最近 N 天（等价于 --since <n>d）')
+    .option('--since <window>', '时间窗预设（today/7d/30d/90d/365d/all）或起始时间')
+    .option('--until <iso>', '结束时间（ISO 8601）')
+    .option('--tz <iana>', '时区（如 Asia/Shanghai、UTC）')
+    .option('--channel <id>', '按通道 ID 筛选')
+    .option('--runtime <id>', '按运行时 ID 筛选')
+    .option('--model <name>', '按模型名称筛选')
+    .option('--device <id>', '按设备 ID 筛选（支持 local 表示本机 Hub）')
+    .option('--project <key>', '按项目标识筛选')
+    .option('--no-subagents', '排除子 Agent 会话用量')
+    .option('--refresh', '查询前主动同步在线远端设备增量用量');
+}
+
+function mergeSubcommandOpts<T extends object>(
   opts: T,
   cmd: Command,
 ): T & { subagents?: boolean; json?: boolean; refresh?: boolean; device?: string } {
   const globals = cmd.optsWithGlobals() as Record<string, unknown>;
+  const record = opts as Record<string, unknown>;
   const merged: Record<string, unknown> = { ...globals };
-  for (const [k, v] of Object.entries(opts)) {
-    if (v !== undefined) merged[k] = v;
+  for (const [k, v] of Object.entries(record)) {
+    if (v === undefined) continue;
+    const ownSource = cmd.getOptionValueSource(k);
+    const parentSource = cmd.parent?.getOptionValueSource(k);
+    if (ownSource !== 'cli' && parentSource === 'cli' && globals[k] !== undefined) {
+      merged[k] = globals[k];
+      continue;
+    }
+    merged[k] = v;
   }
-  if (opts.subagents === false || globals.subagents === false) {
+  if (record.subagents === false || globals.subagents === false) {
     merged.subagents = false;
   }
-  if (opts.json === true || globals.json === true) {
+  if (record.json === true || globals.json === true) {
     merged.json = true;
   }
-  if (opts.refresh === true || globals.refresh === true) {
+  if (record.refresh === true || globals.refresh === true) {
     merged.refresh = true;
   }
   return merged as T & {
@@ -242,59 +169,149 @@ export function registerCli(ctx: PierPluginCliContext) {
   const { output } = ctx;
   const client = () => new UsageClient(ctx.client() as PierClient);
 
-  const usageCmd = program
-    .command('usage')
-    .enablePositionalOptions()
-    .description('查看跨设备多通道精确 Token 用量统计与分账报表')
-    .addOption(
-      new Option('--by <dimension>', '分组维度')
-        .choices([...usageGroupByValues])
-        .default('channel'),
-    )
-    .option('--since <window>', '时间窗预设（today/7d/30d/90d/365d/all）或起始时间')
-    .option('--until <iso>', '结束时间（ISO 8601）')
-    .option('--tz <iana>', '时区（如 Asia/Shanghai、UTC）')
-    .option('--channel <id>', '按通道 ID 筛选')
-    .option('--runtime <id>', '按运行时 ID 筛选')
-    .option('--model <name>', '按模型名称筛选')
-    .option('--device <id>', '按设备 ID 筛选（支持 local 表示本机 Hub）')
-    .option('--project <key>', '按项目标识筛选')
-    .option('--no-subagents', '排除子 Agent 会话用量')
+  const usageCmd = addCommonFilterOptions(
+    program
+      .command('usage')
+      .enablePositionalOptions()
+      .description('查看跨设备多通道精确 Token 用量统计与分账报表')
+      .addOption(
+        new Option('--by <dimension>', '分组维度')
+          .choices([...cliGroupByChoices])
+          .default('channel'),
+      ),
+  )
     .option('--limit <n>', '最多返回分组数')
-    .option('--refresh', '查询前主动同步在线远端设备增量用量')
+    .option('--json', '输出结构化 JSON')
+    .action(async (opts: CommonFilterCliOpts & { by: CliGroupBy; limit?: string }) => {
+      const res = await client().summary({
+        groupBy: normalizeGroupBy(opts.by),
+        ...buildFilterQuery(opts),
+        ...(opts.limit && { limit: parsePositiveInt(opts.limit, '--limit') }),
+      });
+      if (opts.json) output(res);
+      else process.stdout.write(formatSummaryText(res));
+    });
+
+  addCommonFilterOptions(
+    usageCmd
+      .command('summary')
+      .description('查看指定时间窗的跨设备 Token 用量汇总与分组排行')
+      .addOption(
+        new Option('--by <dimension>', '分组维度')
+          .choices([...cliGroupByChoices])
+          .default('channel'),
+      ),
+  )
+    .option('--limit <n>', '最多返回分组数')
     .option('--json', '输出结构化 JSON')
     .action(
-      async (opts: {
-        by: UsageGroupBy;
-        since?: string;
-        until?: string;
-        tz?: string;
-        channel?: string;
-        runtime?: string;
-        model?: string;
-        device?: string;
-        project?: string;
-        subagents?: boolean;
-        limit?: string;
-        refresh?: boolean;
-        json?: boolean;
-      }) => {
+      async (rawOpts: CommonFilterCliOpts & { by: CliGroupBy; limit?: string }, cmd: Command) => {
+        const opts = mergeSubcommandOpts(rawOpts, cmd);
         const res = await client().summary({
-          groupBy: opts.by,
-          ...resolveRangeOrSince(opts.since),
-          ...(opts.until && { until: opts.until }),
-          ...(opts.tz && { tz: opts.tz }),
-          ...(opts.channel && { channel: opts.channel }),
-          ...(opts.runtime && { runtime: opts.runtime }),
-          ...(opts.model && { model: opts.model }),
-          ...(opts.device && { device: opts.device }),
-          ...(opts.project && { project: opts.project }),
-          ...(opts.subagents === false && { includeSubagents: false }),
-          ...(opts.limit && { limit: Number(opts.limit) }),
-          ...(opts.refresh && { refresh: true }),
+          groupBy: normalizeGroupBy(opts.by),
+          ...buildFilterQuery(opts),
+          ...(opts.limit && { limit: parsePositiveInt(opts.limit, '--limit') }),
         });
         if (opts.json) output(res);
         else process.stdout.write(formatSummaryText(res));
+      },
+    );
+
+  addCommonFilterOptions(
+    usageCmd
+      .command('breakdown')
+      .description('按模型 / 运行时（agent）/ 通道（provider）/ 设备查看 Token 用量拆分')
+      .addOption(
+        new Option('--by <dimension>', '拆分维度').choices([...cliGroupByChoices]).default('model'),
+      ),
+  )
+    .option('--limit <n>', '最多返回分组数')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (rawOpts: CommonFilterCliOpts & { by: CliGroupBy; limit?: string }, cmd: Command) => {
+        const opts = mergeSubcommandOpts(rawOpts, cmd);
+        const res = await client().breakdown({
+          groupBy: normalizeGroupBy(opts.by),
+          ...buildFilterQuery(opts),
+          ...(opts.limit && { limit: parsePositiveInt(opts.limit, '--limit') }),
+        });
+        if (opts.json) output(res);
+        else process.stdout.write(formatBreakdownText(res));
+      },
+    );
+
+  usageCmd
+    .command('channels')
+    .description('查看已配置或活跃的用量统计通道清单及近 30 天用量')
+    .option('--device <id>', '按设备 ID 筛选')
+    .option('--scope <scope>', '按授权范围筛选')
+    .option('--refresh', '查询前同步在线远端设备')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (
+        rawOpts: { device?: string; scope?: string; refresh?: boolean; json?: boolean },
+        cmd: Command,
+      ) => {
+        const opts = mergeSubcommandOpts(rawOpts, cmd);
+        const res = await client().channels({
+          ...(opts.device && { device: opts.device }),
+          ...(opts.scope && { scope: opts.scope }),
+          ...(opts.refresh && { refresh: true }),
+        });
+        if (opts.json) output(res);
+        else process.stdout.write(formatChannelsText(res));
+      },
+    );
+
+  addCommonFilterOptions(
+    usageCmd
+      .command('timeseries')
+      .description('查看按天或按小时聚合的 Token 用量时间序列与热力图')
+      .addOption(
+        new Option('--bucket <granularity>', '聚合时间桶粒度（day|hour|auto）').choices([
+          ...usageGranularities,
+        ]),
+      )
+      .addOption(
+        new Option('--granularity <granularity>', '聚合粒度（--bucket 别名）').choices([
+          ...usageGranularities,
+        ]),
+      )
+      .addOption(
+        new Option('--split-by <dimension>', '堆叠拆分维度')
+          .choices([...cliSplitByChoices])
+          .default('none'),
+      )
+      .option('--no-heatmap', '不返回 53 周热力图数据'),
+  )
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (
+        rawOpts: CommonFilterCliOpts & {
+          bucket?: UsageGranularity;
+          granularity?: UsageGranularity;
+          splitBy?: CliSplitBy;
+          heatmap?: boolean;
+        },
+        cmd: Command,
+      ) => {
+        const opts = mergeSubcommandOpts(rawOpts, cmd);
+        if (opts.bucket && opts.granularity && opts.bucket !== opts.granularity) {
+          throw new PierPluginCliError(
+            'invalid_argument',
+            'Options --bucket and --granularity disagree; pass only one.',
+            { exitCode: 2, recoverable: true },
+          );
+        }
+        const granularity = opts.bucket ?? opts.granularity;
+        const res = await client().timeseries({
+          ...buildFilterQuery(opts),
+          ...(granularity && { granularity }),
+          ...(opts.splitBy && { splitBy: normalizeSplitBy(opts.splitBy) }),
+          ...(opts.heatmap === false && { includeHeatmap: false }),
+        });
+        if (opts.json) output(res);
+        else process.stdout.write(formatTimeseriesText(res));
       },
     );
 
@@ -310,57 +327,20 @@ export function registerCli(ctx: PierPluginCliContext) {
       else process.stdout.write(formatDevicesText(res));
     });
 
-  usageCmd
-    .command('sessions')
-    .description('按 Token 用量排行查看会话列表（支持 --device 筛选）')
-    .option('--since <window>', '时间窗预设（today/7d/30d/90d/365d/all）或起始时间')
-    .option('--until <iso>', '结束时间（ISO 8601）')
-    .option('--tz <iana>', '时区')
-    .option('--channel <id>', '按通道筛选')
-    .option('--runtime <id>', '按运行时筛选')
-    .option('--model <name>', '按模型筛选')
-    .option('--device <id>', '按设备 ID 筛选')
-    .option('--project <key>', '按项目标识筛选')
-    .option('--no-subagents', '排除子 Agent 会话用量')
+  addCommonFilterOptions(
+    usageCmd.command('sessions').description('按 Token 用量排行查看会话列表（支持 --device 筛选）'),
+  )
     .option('--limit <n>', '最多返回会话数')
-    .option('--refresh', '查询前同步在线远端设备')
     .option('--json', '输出结构化 JSON')
-    .action(
-      async (
-        rawOpts: {
-          since?: string;
-          until?: string;
-          tz?: string;
-          channel?: string;
-          runtime?: string;
-          model?: string;
-          device?: string;
-          project?: string;
-          subagents?: boolean;
-          limit?: string;
-          refresh?: boolean;
-          json?: boolean;
-        },
-        cmd: Command,
-      ) => {
-        const opts = mergeSubcommandOpts(rawOpts, cmd);
-        const res = await client().sessions({
-          ...resolveRangeOrSince(opts.since),
-          ...(opts.until && { until: opts.until }),
-          ...(opts.tz && { tz: opts.tz }),
-          ...(opts.channel && { channel: opts.channel }),
-          ...(opts.runtime && { runtime: opts.runtime }),
-          ...(opts.model && { model: opts.model }),
-          ...(opts.device && { device: opts.device }),
-          ...(opts.project && { project: opts.project }),
-          ...(opts.subagents === false && { includeSubagents: false }),
-          ...(opts.limit && { limit: Number(opts.limit) }),
-          ...(opts.refresh && { refresh: true }),
-        });
-        if (opts.json) output(res);
-        else process.stdout.write(formatSessionsText(res));
-      },
-    );
+    .action(async (rawOpts: CommonFilterCliOpts & { limit?: string }, cmd: Command) => {
+      const opts = mergeSubcommandOpts(rawOpts, cmd);
+      const res = await client().sessions({
+        ...buildFilterQuery(opts),
+        ...(opts.limit && { limit: parsePositiveInt(opts.limit, '--limit') }),
+      });
+      if (opts.json) output(res);
+      else process.stdout.write(formatSessionsText(res));
+    });
 
   usageCmd
     .command('session <sessionId>')
@@ -386,7 +366,7 @@ export function registerCli(ctx: PierPluginCliContext) {
         const res = await client().session(sessionId, {
           ...(opts.device && { device: opts.device }),
           ...(opts.subagents === false && { includeSubagents: false }),
-          ...(opts.limit && { limit: Number(opts.limit) }),
+          ...(opts.limit && { limit: parsePositiveInt(opts.limit, '--limit') }),
           ...(opts.refresh && { refresh: true }),
         });
         if (opts.json) output(res);
@@ -394,76 +374,50 @@ export function registerCli(ctx: PierPluginCliContext) {
       },
     );
 
-  usageCmd
-    .command('export')
-    .description('导出脱敏后的 Token 用量汇总或调用明细（CSV / JSON）')
-    .addOption(
-      new Option('--format <format>', '导出格式').choices([...usageExportFormats]).default('json'),
-    )
-    .addOption(
-      new Option('--view <view>', '导出粒度').choices(['summary', 'calls']).default('summary'),
-    )
-    .addOption(
-      new Option('--by <dimension>', '汇总分组维度')
-        .choices([...usageGroupByValues])
-        .default('channel'),
-    )
-    .option('--since <window>', '时间窗预设或起始时间')
-    .option('--until <iso>', '结束时间')
-    .option('--tz <iana>', '时区')
-    .option('--channel <id>', '按通道筛选')
-    .option('--runtime <id>', '按运行时筛选')
-    .option('--model <name>', '按模型筛选')
-    .option('--device <id>', '按设备筛选')
-    .option('--project <key>', '按项目筛选')
-    .option('--no-subagents', '排除子 Agent')
-    .option('--refresh', '导出前同步在线远端设备')
-    .action(
-      async (
-        rawOpts: {
-          format: UsageExportFormat;
-          view: 'summary' | 'calls';
-          by: UsageGroupBy;
-          since?: string;
-          until?: string;
-          tz?: string;
-          channel?: string;
-          runtime?: string;
-          model?: string;
-          device?: string;
-          project?: string;
-          subagents?: boolean;
-          refresh?: boolean;
-        },
-        cmd: Command,
-      ) => {
-        const opts = mergeSubcommandOpts(rawOpts, cmd);
-        const payload = await client().exportJson({
-          view: opts.view,
-          groupBy: opts.by,
-          ...resolveRangeOrSince(opts.since),
-          ...(opts.until && { until: opts.until }),
-          ...(opts.tz && { tz: opts.tz }),
-          ...(opts.channel && { channel: opts.channel }),
-          ...(opts.runtime && { runtime: opts.runtime }),
-          ...(opts.model && { model: opts.model }),
-          ...(opts.device && { device: opts.device }),
-          ...(opts.project && { project: opts.project }),
-          ...(opts.subagents === false && { includeSubagents: false }),
-          ...(opts.refresh && { refresh: true }),
-        });
-        if (opts.format === 'csv') {
-          if (opts.view === 'calls') {
-            const calls = (payload as { calls?: UsageSessionCallItem[] }).calls ?? [];
-            process.stdout.write(formatCallsCsv(calls));
-          } else {
-            process.stdout.write(formatSummaryCsv(payload as UsageSummaryResponse));
-          }
-        } else {
-          output(payload);
-        }
+  addCommonFilterOptions(
+    usageCmd
+      .command('export')
+      .description('导出脱敏后的 Token 用量汇总或调用明细（CSV / JSON）')
+      .addOption(
+        new Option('--format <format>', '导出格式')
+          .choices([...usageExportFormats])
+          .default('json'),
+      )
+      .addOption(
+        new Option('--view <view>', '导出粒度').choices(['summary', 'calls']).default('summary'),
+      )
+      .addOption(
+        new Option('--by <dimension>', '汇总分组维度')
+          .choices([...cliGroupByChoices])
+          .default('channel'),
+      ),
+  ).action(
+    async (
+      rawOpts: CommonFilterCliOpts & {
+        format: UsageExportFormat;
+        view: 'summary' | 'calls';
+        by: CliGroupBy;
       },
-    );
+      cmd: Command,
+    ) => {
+      const opts = mergeSubcommandOpts(rawOpts, cmd);
+      const payload = await client().exportJson({
+        view: opts.view,
+        groupBy: normalizeGroupBy(opts.by),
+        ...buildFilterQuery(opts),
+      });
+      if (opts.format === 'csv') {
+        if (opts.view === 'calls') {
+          const calls = (payload as { calls?: UsageSessionCallItem[] }).calls ?? [];
+          process.stdout.write(formatCallsCsv(calls));
+        } else {
+          process.stdout.write(formatSummaryCsv(payload as UsageSummaryResponse));
+        }
+      } else {
+        output(payload);
+      }
+    },
+  );
 
   usageCmd
     .command('rescan')
@@ -480,5 +434,6 @@ export function registerCli(ctx: PierPluginCliContext) {
       );
     });
 
+  attachQuotaCommand(usageCmd, ctx);
   registerQuotaCli(ctx);
 }
