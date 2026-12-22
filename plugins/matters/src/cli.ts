@@ -344,7 +344,8 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('update <matterId>')
-    .description('更新已有事项的默认权限策略、自动推进轮次、合批窗口等字段')
+    .description('更新已有事项的上级事项、默认权限策略、自动推进轮次、合批窗口等字段')
+    .option('--parent <matterId>', '上级事项 ID（传 root 移回顶层根事项）')
     .addOption(
       new Option(
         '--permission-mode <mode>',
@@ -363,6 +364,7 @@ export function registerCli(ctx: PierPluginCliContext) {
       async (
         matterId: string,
         opts: {
+          parent?: string;
           permissionMode?: MatterDefaultPermissionMode;
           clearPermissionMode?: boolean;
           maxAutoRounds?: number;
@@ -382,13 +384,20 @@ export function registerCli(ctx: PierPluginCliContext) {
         if (opts.callbackBatchWindow !== undefined) {
           policy.callbackBatchWindowMs = opts.callbackBatchWindow;
         }
-        if (opts.summary === undefined && Object.keys(policy).length === 0) {
+        if (
+          opts.parent === undefined &&
+          opts.summary === undefined &&
+          Object.keys(policy).length === 0
+        ) {
           throw new InvalidArgumentError(
-            '请至少指定一个更新项，例如 --permission-mode <mode>、--max-auto-rounds <n> 或 --callback-batch-window <ms>。',
+            '请至少指定一个更新项，例如 --parent <matterId|root>、--permission-mode <mode>、--max-auto-rounds <n> 或 --callback-batch-window <ms>。',
           );
         }
         output(
           await client().updateMatter(matterId, {
+            ...(opts.parent !== undefined && {
+              parentId: opts.parent === 'root' ? null : opts.parent,
+            }),
             ...(opts.summary !== undefined && { summary: opts.summary }),
             ...(Object.keys(policy).length > 0 && { policy }),
           }),
