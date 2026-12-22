@@ -247,7 +247,7 @@ export interface NotifyQuestionDetail {
 }
 
 export interface NotifyEscalationDetail {
-  source?: 'matters' | 'matters-next';
+  source?: 'matters';
   matterId: string;
   matterTitle?: string;
   delegationId: string;

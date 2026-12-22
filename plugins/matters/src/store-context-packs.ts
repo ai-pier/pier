@@ -1,3 +1,4 @@
+import { manualOverrideSQL } from './store-intake.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
@@ -237,6 +238,7 @@ export async function assignSessionPostgres(
     if (!matterRes.rows[0]) {
       throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
     }
+    await tx.query(manualOverrideSQL(tables.intakes), [sessionId]);
     const prevRes = await tx.query<BindingRow>(
       `SELECT * FROM ${tables.sessions} WHERE session_id = $1 FOR UPDATE`,
       [sessionId],

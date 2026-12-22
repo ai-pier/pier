@@ -58,6 +58,7 @@ async function includeNotices(inputs) {
 
 try {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  const coreManifest = JSON.parse(await readFile(join(root, '../core/package.json'), 'utf8'));
   const { metafile } = await build({
     absWorkingDir: root,
     entryPoints: { index: 'src/index.ts', styles: 'styles.css', primitives: 'primitives.css' },
@@ -167,6 +168,7 @@ try {
           },
           './assets/pier-html/*': './assets/pier-html/*',
         },
+        dependencies: { zod: coreManifest.dependencies.zod },
         peerDependencies: manifest.peerDependencies,
       },
       null,

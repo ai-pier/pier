@@ -4,6 +4,10 @@ import { PierError } from '@ai-pier/core';
 import { parseStoredContextPacks } from './context-pack.ts';
 import { parseStoredDeliveryReceipt } from './delivery-receipt.ts';
 import {
+  experimentalSettingsSchema,
+  experimentalSettingsPatch,
+  type MatterExperimentalSettings,
+  type DelegationInput,
   delegationStatuses,
   matterContextModes,
   matterDefaultPermissionModes,
@@ -28,10 +32,111 @@ import {
 import type {
   BindingRow,
   DelegationRow,
+  StoredDelegationInput,
   MatterGrantRow,
   MatterRow,
   MemoryRow,
 } from './store-types.ts';
+
+export function parseExperimentalSettings(raw?: string): MatterExperimentalSettings {
+  if (raw) {
+    try {
+      return experimentalSettingsSchema.parse(JSON.parse(raw));
+    } catch {
+      // Invalid or incomplete settings must never opt a workspace in.
+    }
+  }
+  return {
+    enabled: false,
+    autoGroupEnabled: true,
+    autoWorktreeEnabled: false,
+    dispatchProfiles: {},
+    rolePrompts: {},
+  };
+}
+
+export function mergeExperimentalSettings(
+  current: MatterExperimentalSettings,
+  input: Partial<MatterExperimentalSettings>,
+) {
+  const patch = experimentalSettingsPatch.parse(input);
+  const dispatchProfiles: MatterExperimentalSettings['dispatchProfiles'] = {};
+  for (const mode of ['work', 'plan', 'review'] as const) {
+    const raw =
+      patch.dispatchProfiles && mode in patch.dispatchProfiles
+        ? patch.dispatchProfiles[mode]
+        : current.dispatchProfiles[mode];
+    if (raw) {
+      const cleaned = {
+        ...(raw.agent?.trim() && { agent: raw.agent.trim() }),
+        ...(raw.provider?.trim() && { provider: raw.provider.trim() }),
+        ...(raw.model?.trim() && { model: raw.model.trim() }),
+        ...(raw.effort?.trim() && { effort: raw.effort.trim() }),
+      };
+      if (Object.keys(cleaned).length > 0) dispatchProfiles[mode] = cleaned;
+    }
+  }
+  const rolePrompts: MatterExperimentalSettings['rolePrompts'] = {};
+  for (const role of ['coordinator', 'work', 'plan', 'review'] as const) {
+    const raw =
+      patch.rolePrompts && role in patch.rolePrompts
+        ? patch.rolePrompts[role]
+        : current.rolePrompts[role];
+    const trimmed = raw?.trim();
+    if (trimmed) rolePrompts[role] = trimmed;
+  }
+  return {
+    ...current,
+    ...patch,
+    dispatchProfiles,
+    rolePrompts,
+  };
+}
+
+export function assertArchivable(hasOpenDelegations: boolean) {
+  if (hasOpenDelegations)
+    throw new PierError(
+      'matter_has_open_delegations',
+      '事项仍有未完成的托管任务，请先验收或取消后再归档。',
+      409,
+    );
+}
+
+export type DelegationInputRow = {
+  request_id: string;
+  state: DelegationInput['state'];
+  delivery: DelegationInput['delivery'] | null;
+  turn_id: string | null;
+  queued_id: string | null;
+  client_message_id: string | null;
+  text_preview: string | null;
+};
+
+export function mapDelegationInput(row: DelegationInputRow): DelegationInput {
+  return {
+    requestId: row.request_id,
+    state: row.state,
+    ...(row.delivery && { delivery: row.delivery }),
+    ...(row.turn_id && { turnId: row.turn_id }),
+    ...(row.queued_id && { queuedId: row.queued_id }),
+    ...(row.client_message_id && { clientMessageId: row.client_message_id }),
+    ...(row.text_preview !== null && { textPreview: row.text_preview }),
+  };
+}
+
+export function delegationInputValues(id: string, input: DelegationInput) {
+  return [
+    id,
+    input.requestId,
+    input.state,
+    input.delivery ?? null,
+    input.turnId ?? null,
+    input.queuedId ?? null,
+    input.clientMessageId ?? null,
+    input.textPreview ?? null,
+    new Date().toISOString(),
+  ];
+}
 
 export const activeDelegationStatusSet = new Set<DelegationStatus>([
   'active',
@@ -95,6 +200,16 @@ export function cleanOptionalId(
     throw new PierError('invalid_request', `${label}长度不能超过 ${maxChars} 字符。`, 400);
   }
   return trimmed;
+}
+
+export function memoryKeyCandidate(title: string, index: number) {
+  const slug =
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'note';
+  const suffix = index === 1 ? '' : '-' + index;
+  return slug.slice(0, 64 - suffix.length).replace(/-$/, '') + suffix;
 }
 
 export function cleanMemoryKey(rawKey: string): string {
@@ -370,6 +485,32 @@ export function isSameEscalationDecision(
   return a.optionIndex === b.optionIndex;
 }
 
+export function dispatchValues(
+  input: StoredDelegationInput,
+  options: { booleanManaged: true },
+): (string | number | boolean | null)[];
+export function dispatchValues(
+  input: StoredDelegationInput,
+  options?: { booleanManaged?: false },
+): (string | number | null)[];
+export function dispatchValues(
+  input: StoredDelegationInput,
+  options: { booleanManaged?: boolean } = {},
+) {
+  return [
+    input.dispatchMode ?? 'work',
+    input.cwd ?? null,
+    input.deviceId ?? null,
+    input.targetDelegationId ?? null,
+    options.booleanManaged ? Boolean(input.worktreeManaged) : Number(!!input.worktreeManaged),
+    input.worktreePath ?? null,
+    input.worktreeBranch ?? null,
+    input.worktreeRepoRoot ?? null,
+    input.worktreeBaseBranch ?? null,
+    input.worktreeBaseCommit ?? null,
+  ];
+}
+
 export function mapDelegation(row: DelegationRow): MatterDelegation {
   const rawEscalation = parseEscalation(row.escalation_json);
   const escalationRevision = Number(row.escalation_revision ?? 0);
@@ -401,6 +542,17 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
   return storedDelegation(row, {
     id: row.id,
     matterId: row.matter_id,
+    inputRev: Number(row.input_rev),
+    dispatchMode: row.dispatch_mode,
+    worktreeManaged: Boolean(row.worktree_managed),
+    ...(row.cwd && { cwd: row.cwd }),
+    ...(row.device_id && { deviceId: row.device_id }),
+    ...(row.target_delegation_id && { targetDelegationId: row.target_delegation_id }),
+    ...(row.worktree_path && { worktreePath: row.worktree_path }),
+    ...(row.worktree_branch && { worktreeBranch: row.worktree_branch }),
+    ...(row.worktree_repo_root && { worktreeRepoRoot: row.worktree_repo_root }),
+    ...(row.worktree_base_branch && { worktreeBaseBranch: row.worktree_base_branch }),
+    ...(row.worktree_base_commit && { worktreeBaseCommit: row.worktree_base_commit }),
     supervisorSessionId: row.supervisor_session_id,
     childSessionId: row.child_session_id,
     goal: row.goal,

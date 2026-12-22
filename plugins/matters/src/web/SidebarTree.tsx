@@ -1,5 +1,6 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { PierWebPluginHost, PierWebSlotContexts } from '@ai-pier/core/plugin';
+import type { MattersClient } from '../client.ts';
 import {
   compareMatterTimestamps,
   type MatterSessionRole,
@@ -30,21 +31,26 @@ type SidebarContext = PierWebSlotContexts['sidebar.top'];
 export interface SidebarProps extends SidebarContext {
   workspace: MatterWorkspaceSnapshot;
   host: PierWebPluginHost;
+  client: MattersClient;
   scope: SidebarScope;
   actions: SessionActions;
   open(id: string): void;
   create(): void;
   openImportGroups(): void;
   createSession(matterId: string, role: MatterSessionRole): void;
+  refreshWorkspaceNow(): Promise<void>;
 }
 
 export function SidebarTree(props: SidebarProps) {
   const {
     workspace,
     host,
+    client,
     actions,
     scope,
+    open,
     create,
+    refreshWorkspaceNow,
     openImportGroups,
     sessions: filtered,
     selectedSessionId,
@@ -56,6 +62,15 @@ export function SidebarTree(props: SidebarProps) {
     grouped,
     dismissals,
   } = props;
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [restoringMatterId, setRestoringMatterId] = useState('');
+  const archivedMatters = useMemo(
+    () =>
+      workspace.matters
+        .filter((m) => m.status === 'archived')
+        .sort((a, b) => compareMatterTimestamps(b.updatedAt, a.updatedAt)),
+    [workspace.matters],
+  );
   const {
     resolveEffectiveScope,
     resolveEffectiveFilterScope,
@@ -234,6 +249,57 @@ export function SidebarTree(props: SidebarProps) {
   );
 
   if (grouped) return null;
+  const archivedFold = archivedMatters.length > 0 && !hasActiveFilter && (
+    <div className="matter-archived-fold" data-testid="matter-archived-fold">
+      <button
+        type="button"
+        className="matter-archived-fold-trigger"
+        data-testid="matter-archived-fold-toggle"
+        aria-expanded={archivedOpen}
+        onClick={() => setArchivedOpen((v) => !v)}
+      >
+        <span>
+          {isEn
+            ? `Archived matters (${archivedMatters.length})`
+            : `已归档事项（${archivedMatters.length}）`}
+        </span>
+        <Icon name={archivedOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+      </button>
+      {archivedOpen && (
+        <ul className="matter-archived-list" data-testid="matter-archived-list">
+          {archivedMatters.map((m) => (
+            <li key={m.id} className="matter-archived-item">
+              <button
+                type="button"
+                className="matter-archived-title"
+                title={m.title}
+                onClick={() => open(m.id)}
+              >
+                {m.title}
+              </button>
+              <button
+                type="button"
+                className="matter-intake-btn"
+                data-testid={`matter-restore-${m.id}`}
+                disabled={restoringMatterId === m.id}
+                onClick={async () => {
+                  setRestoringMatterId(m.id);
+                  try {
+                    await client.updateMatter(m.id, { status: 'active' });
+                    await refreshWorkspaceNow();
+                  } finally {
+                    setRestoringMatterId('');
+                  }
+                }}
+              >
+                {isEn ? 'Restore' : '恢复'}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 
   // Zero active matters: render compact header + 1-line hint and separate flat standalone sessions below.
   if (rootMatters.length === 0) {
@@ -275,6 +341,7 @@ export function SidebarTree(props: SidebarProps) {
             ? 'Group sessions by project with shared memory & a coordinator.'
             : '按项目归组会话，配独立共享记忆与专属主控。'}
         </p>
+        {archivedFold}
         {!hasActiveFilter && standaloneAllCount > 0 && (
           <div className="session-section-divider">
             <span>{isEn ? 'Standalone' : '独立会话'}</span>
@@ -564,6 +631,8 @@ export function SidebarTree(props: SidebarProps) {
       ) : activeMatterTarget ? (
         renderFocusedMatter(activeMatterTarget)
       ) : null}
+
+      {archivedFold}
 
       {renderPickerOverlay()}
     </div>

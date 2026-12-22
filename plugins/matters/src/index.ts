@@ -1,15 +1,14 @@
+import { collaborationPrompt } from './prompts.ts';
+import { Grouping } from './grouping.ts';
+import { formatIntakePrompt } from './intake.ts';
+import { registerGroupingRoutes } from './routes/grouping.ts';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { registerCli } from './cli.ts';
 import { matterTools } from './tools.ts';
 import type { FastifyInstance } from 'fastify';
-import { PierError, type AttentionItem } from '@ai-pier/core';
-import {
-  readMatterContext,
-  formatMatterEnvelope,
-  matterLimits,
-  defaultMatterContextMode,
-} from './model.ts';
+import { isReadOnlyPermissionMode, PierError, type AttentionItem } from '@ai-pier/core';
+import { readMatterContext, matterLimits, defaultMatterContextMode } from './model.ts';
 import { pluginProtocolVersion, type PierPlugin } from '@ai-pier/core/runtime';
 import { RecursiveDelegationEngine } from './engine.ts';
 import { inheritSessionLineage } from './lineage.ts';
@@ -20,6 +19,7 @@ import type { MattersStoreLike } from './store-types.ts';
 import { createMatterRouteContext } from './routes/context.ts';
 import { registerMatterRoutes } from './routes/matters.ts';
 import { registerBootstrapRoute } from './routes/bootstrap.ts';
+import { registerSettingsRoutes } from './routes/settings.ts';
 import { registerSessionRoutes } from './routes/sessions.ts';
 import { registerDelegationRoutes } from './routes/delegations.ts';
 import { registerDispatchRoute } from './routes/dispatch.ts';
@@ -28,6 +28,10 @@ import { registerResolveRoute } from './routes/resolve.ts';
 import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
 import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
 
+export * from './intake.ts';
+export { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
+export type { WorktreeInfo } from './worktree.ts';
+export { Grouping } from './grouping.ts';
 export { dispatchTarget } from './routes/dispatch.ts';
 export { MattersStore, SqliteMatterMemoryStore, type MatterMemoryStore } from './store.ts';
 export { PostgresMatterMemoryStore, PostgresMattersStore } from './store-postgres.ts';
@@ -37,6 +41,14 @@ export { RecursiveDelegationEngine } from './engine.ts';
 export interface MattersPluginOptions {
   memoryStore?: MatterMemoryStore;
   coalesceMs?: number;
+  worktreeBase?: string;
+}
+
+function automatic(pluginData?: Record<string, unknown>) {
+  const selection = pluginData?.matters;
+  return (
+    !!selection && typeof selection === 'object' && 'mode' in selection && selection.mode === 'auto'
+  );
 }
 
 export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlugin {
@@ -74,6 +86,29 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       }
       const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
 
+      const grouping = new Grouping(store, host);
+      host.registerSessionCreationHook?.(
+        async ({ text, requestId, cwd, pluginData, settings, supportsPierMcp, pierMcp }) => {
+          if (!automatic(pluginData) || isReadOnlyPermissionMode(settings?.permissionMode)) return;
+          const exp = await store.getExperimentalSettings();
+          if (!exp.enabled || !exp.autoGroupEnabled) return;
+          await store.startIntake(requestId, cwd);
+          return {
+            text: formatIntakePrompt(text, requestId, { hasMcp: supportsPierMcp }),
+            ...(supportsPierMcp && { pierMcp: pierMcp ?? 'read-write' }),
+          };
+        },
+      );
+      unsubscribes.push(
+        host.onEvent((event) => {
+          void grouping.handleEvent(event);
+        }),
+      );
+      unsubscribes.push(
+        host.onHumanSendLifecycle((event) => {
+          void grouping.handleHumanSend(event);
+        }),
+      );
       const context = createMatterRouteContext(host, store, engine);
       const { matterGrants, assertMatterAccess, canAccessMatter, pendingClaimSeqBeforeSend } =
         context;
@@ -104,12 +139,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         if (!matterContext) return undefined;
         const matter = await store.getMatter(matterContext.matterId);
         if (!matter) return undefined;
-        const ancestors = await store.ancestorChain(matter.id);
-        for (const candidate of [matter, ...ancestors.reverse()]) {
-          const mode = candidate.policy.defaultPermissionMode;
-          if (mode) return mode;
-        }
-        return undefined;
+        return context.matterPermissionMode(matter);
       });
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
@@ -176,7 +206,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           return engine.handleEvent(event);
         }),
       );
-      unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
+      unsubscribes.push(host.onHumanSendLifecycle((ev) => engine.handleHumanSendLifecycle(ev)));
 
       // A request can rebuild its envelope. Keep only its final counts until creation succeeds.
       const creationMemory = new WeakMap<object, MemoryCounts>();
@@ -184,6 +214,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       host.registerCreatePromptContributor(async ({ text, pierMcp, pluginData, request }) => {
         const matterContext = readMatterContext(pluginData);
         if (!matterContext) return text;
+        const prompt = pluginData && context.dispatchPrompts.get(pluginData);
+        if (matterContext.dispatch && !prompt)
+          throw new PierError('invalid_request', '派发信息仅由事项派发接口生成。', 400);
         const matter = await store.requireMatter(matterContext.matterId);
         if (request) {
           await assertMatterAccess(request, 'write', matter);
@@ -198,17 +231,22 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         const ancestors = await store.ancestorChain(matter.id);
         const { memoryKeys, counts } = memoryPointers(await store.effectiveMemory(matter.id));
         if (pluginData) creationMemory.set(pluginData, counts);
-        return formatMatterEnvelope(text, {
-          matterId: matter.id,
-          matterTitle: matter.title,
-          ancestorTitles: ancestors.map((a) => a.title),
-          role: matterContext.role ?? 'member',
-          supervisorSessionId: matterContext.supervisorSessionId,
-          goal: matterContext.goal,
-          acceptanceCriteria: matterContext.acceptanceCriteria,
-          memoryKeys,
-          hasMcp: !!pierMcp,
-        });
+        return collaborationPrompt(
+          text,
+          {
+            matterId: matter.id,
+            matterTitle: matter.title,
+            ancestorTitles: ancestors.map((a) => a.title),
+            role: matterContext.role ?? 'member',
+            supervisorSessionId: matterContext.supervisorSessionId,
+            goal: matterContext.goal,
+            acceptanceCriteria: matterContext.acceptanceCriteria,
+            memoryKeys,
+            hasMcp: !!pierMcp,
+          },
+          prompt ?? { experimental: await store.getExperimentalSettings() },
+          pierMcp === 'read',
+        );
       });
 
       // 2b. One-time lazy introduction for existing sessions explicitly switched to collaborate mode.
@@ -231,17 +269,25 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             onlyOpen: true,
           })
         )[0];
-        const enriched = formatMatterEnvelope(text, {
-          matterId: matter.id,
-          matterTitle: matter.title,
-          ancestorTitles: ancestors.map((a) => a.title),
-          role: binding.role,
-          supervisorSessionId: openSupervised?.supervisorSessionId,
-          goal: openSupervised?.goal,
-          acceptanceCriteria: openSupervised?.acceptanceCriteria,
-          memoryKeys,
-          hasMcp: !!pierMcp,
-        });
+        const enriched = collaborationPrompt(
+          text,
+          {
+            matterId: matter.id,
+            matterTitle: matter.title,
+            ancestorTitles: ancestors.map((a) => a.title),
+            role: binding.role,
+            supervisorSessionId: openSupervised?.supervisorSessionId,
+            goal: openSupervised?.goal,
+            acceptanceCriteria: openSupervised?.acceptanceCriteria,
+            memoryKeys,
+            hasMcp: !!pierMcp,
+          },
+          {
+            experimental: await store.getExperimentalSettings(),
+            mode: openSupervised?.dispatchMode,
+          },
+          pierMcp === 'read',
+        );
         return {
           text: enriched,
           onDelivered: async () => {
@@ -255,7 +301,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(
-        host.onSessionCreated(async ({ sessionId, requestId, agent, pluginData }) => {
+        host.onSessionCreated(async (info) => {
+          const { sessionId, requestId, agent, pluginData, cwd, deviceId } = info;
+          if (automatic(pluginData)) {
+            await grouping.created(requestId, sessionId);
+            return;
+          }
           const matterContext = readMatterContext(pluginData);
           if (!matterContext) return;
           const role = matterContext.role ?? 'member';
@@ -304,6 +355,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 goal,
                 acceptanceCriteria: matterContext.acceptanceCriteria,
                 maxAutoRounds: matterContext.maxAutoRounds,
+                ...matterContext.dispatch,
+                cwd,
+                deviceId,
               });
               emitDispatched(host, delegation, agent, createdSession?.provider);
               await engine.markChildRunning(delegation.id, sessionId);
@@ -328,11 +382,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         (rawApi) => {
           const api = rawApi as FastifyInstance;
 
+          registerGroupingRoutes(api, context, grouping);
+          registerSettingsRoutes(api, context);
           registerMatterRoutes(api, context);
           registerBootstrapRoute(api, context);
           registerSessionRoutes(api, context);
           registerDelegationRoutes(api, context);
-          registerDispatchRoute(api, context);
+          registerDispatchRoute(api, context, options.worktreeBase);
           registerHandoverRoute(api, context);
           registerResolveRoute(api, context);
           registerNativeGroupsRoutes(api, context);
@@ -360,11 +416,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         },
       );
       await engine.recoverCallbacks();
+      await grouping.recover();
       return {
         async close() {
           pendingClaimSeqBeforeSend.clear();
           for (const stop of unsubscribes.splice(0)) stop();
           engine.close();
+          await grouping.close();
           await store.close();
         },
       };

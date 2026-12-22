@@ -2,7 +2,7 @@ import { MattersClient } from '../plugins/matters/src/index.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -350,6 +350,44 @@ test('Old binding table migrates in place and a fresh store consumes the index d
     assert.equal(second.getBinding('worker')?.summary, undefined);
   } finally {
     second.close();
+  }
+});
+
+test('SQLite upgrade preserves existing delegations, defaults new fields and fails closed on malformed settings', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-v6-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const before = new MattersStore(dir);
+  const matter = before.createMatter({ title: 'Before migration' });
+  const task = before.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: 'lead',
+    childSessionId: 'worker',
+    goal: 'Finish',
+  });
+  before.close();
+  const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+  db.exec(`ALTER TABLE matter_delegations DROP COLUMN dispatch_mode;
+    ALTER TABLE matter_delegations DROP COLUMN worktree_managed;
+    ALTER TABLE matter_delegations DROP COLUMN input_rev;
+    INSERT INTO matter_settings (key,value) VALUES ('experimental_settings','{"enabled":true,"rolePrompts":false}')`);
+  const upgraded = new MattersStore(dir);
+  try {
+    assert.equal(upgraded.getExperimentalSettings().enabled, false);
+    assert.equal(upgraded.requireDelegation(task.id).inputRev, 1);
+    assert.deepEqual(
+      {
+        ...db
+          .prepare('SELECT dispatch_mode,worktree_managed FROM matter_delegations WHERE id=?')
+          .get(task.id),
+      },
+      { dispatch_mode: 'work', worktree_managed: 0 },
+    );
+    for (const table of ['project_roots', 'intakes', 'intake_roots', 'delegation_inputs']) {
+      db.prepare('SELECT * FROM matter_' + table + ' LIMIT 0').all();
+    }
+  } finally {
+    db.close();
+    upgraded.close();
   }
 });
 
@@ -911,7 +949,7 @@ test(
       (await clientApi.getMatter(matter.id)).members.find((m) => m.sessionId === midId)?.workState,
       'active',
     );
-    // 6. Coordinator MCP session_send does NOT pause delegation, whereas direct human send DOES!
+    // 6. Agent and human messages keep the delegation active.
     const delMC = await clientApi.createDelegation({
       matterId: matter.id,
       supervisorSessionId: topId,
@@ -940,22 +978,24 @@ test(
       (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
       'active',
     );
-    // Direct human send pauses auto-callback!
     await client.send(workerCId, 'Human stepping in directly', randomUUID());
-    const wsAfterHuman = await clientApi.mattersWorkspace();
-    assert.equal(
-      wsAfterHuman.delegations.find((d) => d.id === delMC.id)?.status,
-      'paused-by-human',
-      'direct human send must pause active delegation',
+    await waitFor(
+      async () =>
+        (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)
+          ?.inputRev === 2,
     );
-    const topCountBefore = topRec.received.length;
+    assert.equal(
+      (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
+      'active',
+    );
+    const before = topRec.received.length;
+    mock.setActivity(topRec.nativeId, 'idle');
     mock.setActivity(workerC.nativeId, 'idle', { assistantReply: 'Done with human turn.' });
-    await new Promise((r) => setTimeout(r, 220));
-    assert.equal(
-      topRec.received.length,
-      topCountBefore,
-      'paused-by-human delegation must not wake supervisor',
-    );
+    await waitFor(() => topRec.received.length === before + 1);
+    assert.match(parseMatterCallbackEnvelope(topRec.received.at(-1)!).body, /Done with human turn/);
+    await clientApi.updateDelegation(delMC.id, { status: 'completed' });
+    await assert.rejects(() => clientApi.takeoverDelegation(delMC.id), { status: 409 });
+    const topCountBefore = topRec.received.length;
 
     // 7. Circuit breaker (maxAutoRounds: 1) & explicit escalation
     const delMD = await clientApi.createDelegation({
@@ -1198,7 +1238,10 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 38);
+  assert.equal(tools.length, 40);
+  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 19);
+  assert.ok(tools.some((tool) => tool.name === 'matter_intake_candidates'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_route'));
   assert.ok(tools.some((tool) => tool.name === 'matter_assign'));
   assert.ok(tools.some((tool) => tool.name === 'matter_handover'));
   assert.ok(tools.some((tool) => tool.name === 'matter_context_pack_get'));
@@ -1367,6 +1410,19 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     JSON.parse(
       (await execFileAsync(process.execPath, [cliEntry, 'matter', ...args], { env })).stdout,
     );
+  assert.equal((await cli('settings')).enabled, false);
+  const settings = await cli(
+    'settings',
+    '--experimental',
+    'on',
+    '--auto-group',
+    'off',
+    '--set',
+    '{"rolePrompts":{"plan":"Plan"}}',
+  );
+  assert.equal(settings.enabled, true);
+  assert.equal(settings.autoGroupEnabled, false);
+  assert.equal(settings.rolePrompts.plan, 'Plan');
   assert.equal((await cli('show', cliMatter.id)).members[0].contextMode, 'collaborate');
 
   // New matter defaults to matterLimits.defaultMaxAutoRounds (20), and `pier matter update` supports
@@ -1456,6 +1512,8 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   assert.equal(approval.status, 'waiting-approval');
   assert.equal(approval.autoRounds, 0);
   assert.equal(approval.pendingCallback, false);
+  assert.equal((await cli('takeover', approval.id)).status, 'paused-by-human');
+  assert.equal((await cli('resume', approval.id)).status, 'waiting-approval');
   const solo = await cli(
     'dispatch',
     cliMatter.id,
@@ -2535,7 +2593,7 @@ test(
 );
 
 test(
-  'Needs Attention triage: deduplicated needs-human counts, 72h failed alignment, thread.top escalation action card, human send auto-clear, and sidebar one-click clear',
+  'Needs Attention triage: deduplicated needs-human counts, 72h failed alignment, thread.top escalation action card, human send preserves alerts, and sidebar one-click clear',
   { timeout: 90_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'pier-attention-triage-'));
@@ -2620,7 +2678,7 @@ test(
       });
     }
 
-    // 1. Human send to a needs-human child automatically transitions to paused-by-human while preserving escalation history
+    // 1. Human send to a needs-human child preserves the escalation until explicit resume
     const delHuman = await matters.createDelegation({
       matterId: subMatter.id,
       supervisorSessionId: supId,
@@ -2639,25 +2697,23 @@ test(
     await client.send(childHumanId, '我自己接管处理，直接复用 requestId', randomUUID());
     await waitFor(async () => {
       const ws = await matters.mattersWorkspace();
-      return ws.delegations.find((d) => d.id === delHuman.id)?.status === 'paused-by-human';
+      return ws.delegations.find((d) => d.id === delHuman.id)?.inputRev === 2;
     });
-    const pausedAfterSend = (await matters.mattersWorkspace()).delegations.find(
+    const afterSend = (await matters.mattersWorkspace()).delegations.find(
       (d) => d.id === delHuman.id,
     )!;
-    assert.equal(pausedAfterSend.status, 'paused-by-human');
-    assert.equal(
-      pausedAfterSend.escalation?.reason,
-      'Need confirmation on idempotency key strategy',
-    );
-    assert.deepEqual(pausedAfterSend.escalation?.options, [
-      'Reuse request ID',
-      'Generate per attempt',
-    ]);
-    assert.ok(pausedAfterSend.escalation?.resolvedAt, 'resolvedAt recorded on human takeover');
+    assert.equal(afterSend.status, 'needs-human');
+    assert.equal(afterSend.escalation?.reason, 'Need confirmation on idempotency key strategy');
+    assert.deepEqual(afterSend.escalation?.options, ['Reuse request ID', 'Generate per attempt']);
+    assert.equal(afterSend.escalation?.resolvedAt, undefined);
+    assert.equal((await client.attention({ sessionIds: [childHumanId] })).total, 1);
+    const resumed = await matters.resumeDelegation(delHuman.id);
+    assert.equal(resumed.escalation, undefined);
+    assert.equal(resumed.status, 'active');
     assert.equal(
       (await client.attention({ sessionIds: [childHumanId] })).total,
       0,
-      'needs-human alert cleared from /api/attention immediately after human send',
+      'needs-human alert cleared from /api/attention after resume',
     );
 
     // 2. Create 2 needs-human escalations under the same supervisor (plus 1 recent failed + 1 >72h stale failed)
@@ -4061,7 +4117,7 @@ test(
         }
       },
       onEvent: () => () => {},
-      onHumanSend: () => () => {},
+      onHumanSendLifecycle: () => () => {},
       onSessionCreated: () => () => {},
       registerCreatePromptContributor() {},
       registerSendPromptContributor() {},
@@ -4440,7 +4496,9 @@ test(
     const childPausedNative = dispPaused.receipt.nativeId;
     const delPausedId = dispPaused.delegation!.id;
 
-    // Human intervenes -> paused-by-human
+    // Only explicit takeover pauses automatic review.
+    await assert.rejects(() => matters.resumeDelegation(delPausedId), { status: 409 });
+    await matters.takeoverDelegation(delPausedId);
     await client.send(childPausedId, 'Human tweak on feature P', randomUUID());
     assert.equal(
       (await matters.mattersWorkspace()).delegations.find((d) => d.id === delPausedId)?.status,
@@ -4459,11 +4517,7 @@ test(
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(supRec.received.length, 0, 'paused child must not wake supervisor');
 
-    // User clicks 「恢复托管」 (PATCH status=active + resetAutoRounds=true)
-    const resumedPaused = await matters.updateDelegation(delPausedId, {
-      status: 'active',
-      resetAutoRounds: true,
-    });
+    const resumedPaused = await matters.resumeDelegation(delPausedId);
     assert.equal(resumedPaused.status, 'reviewing');
     assert.equal(resumedPaused.autoRounds, 1);
     assert.equal(resumedPaused.pendingCallback, true);
@@ -4541,6 +4595,7 @@ test(
     const childRunningNative = dispRunning.receipt.nativeId;
     const delRunningId = dispRunning.delegation!.id;
 
+    await matters.takeoverDelegation(delRunningId);
     await client.send(childRunningId, 'Human guidance while running', randomUUID());
     const resumedRunning = await matters.updateDelegation(delRunningId, {
       status: 'active',
@@ -4575,6 +4630,7 @@ test(
     const childNoWakeId = dispNoWake.receipt.sessionId!;
     const childNoWakeNative = dispNoWake.receipt.nativeId;
     const delNoWakeId = dispNoWake.delegation!.id;
+    await matters.takeoverDelegation(delNoWakeId);
     await client.send(childNoWakeId, 'Human pause on no-wake task', randomUUID());
     mock.setActivity(childNoWakeNative, 'idle', { assistantReply: 'No-wake task done.' });
     await waitFor(
@@ -6192,6 +6248,200 @@ test(
     const headerLabel = page.locator('.matter-entry-label').first();
     await headerLabel.waitFor({ state: 'visible' });
     assert.equal((await headerLabel.textContent())?.trim(), '事项');
+
+    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);
+
+test(
+  'MatterDrawer shared memory and overview wrap long content without horizontal overflow (desktop & 390px, light & dark)',
+  { timeout: 120_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-drawer-overflow-'));
+    const mock = createReactiveMockAdapter(dir);
+    const lead = mock.addSession('Drawer Overflow Coordinator');
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const allSessions = (await client.list()).sessions;
+    const leadId = allSessions.find((s) => s.nativeId === lead.nativeId)!.id;
+
+    const parent = await matters.createMatter({
+      title: 'Parent Platform Repo With Long Guardrails',
+      summary:
+        'Shared architecture guardrails and https://example.com/very/long/unbroken/specification/path/that/must/wrap/inside/the/overview/card',
+    });
+    await matters.upsertMatterMemory(parent.id, {
+      key: 'inherited-very-long-architecture-guardrails-key',
+      title: '继承自上级事项的超长红线约定',
+      content: [
+        '## 上级红线',
+        '- **路径约束**：严禁改动 `apps/ad-govern/src/router/menu.ts`、`packages/ai-chat-panel/src/internal/very-long-unbroken-module-name/index.tsx` 以及全局导航配置。',
+        '- **链接**：https://internal.example.invalid/docs/very-long-unbroken-segment-without-spaces-for-wrap-verification-0123456789abcdef',
+      ].join('\n'),
+    });
+
+    const child = await matters.createMatter({
+      parentId: parent.id,
+      title: '3Q策略工作台',
+      summary: '策略工作台联调与口径沉淀',
+    });
+    const boundRoot = join(dir, 'very-long-workspace-directory-name-for-ellipsis-truncation-check');
+    await mkdir(boundRoot, { recursive: true });
+    await matters.addProjectRoot(child.id, boundRoot);
+    await matters.upsertMatterMemory(child.id, {
+      key: 'decisions-and-guardrails',
+      title: '已拍板的产品口径与开发红线',
+      content: [
+        '## 硬性红线（不得触碰）',
+        '- **不动导航与现有入口**：不改 `apps/ad-govern/src/router/menu.ts`、`apps/ad-govern/src/router/routes.ts`、`apps/ad-govern/src/pages/workbench/entry.tsx`。',
+        '- **不动公共对话面板**：零改动 `packages/ai-chat-panel`。',
+        '- **权限与数据边界**：确认前零草稿表、零 TOS 上传；BFF 不接入 `pi_runtime`/`internal-debug-endpoint-with-very-long-unbroken-token`。',
+        '- **数据格式约定**：所有 `i64` 在 BFF 与前端之间按 `string` 传输；比率保留两位小数且展示完整说明，不允许横向裁切溢出。',
+      ].join('\n'),
+    });
+    await matters.assignSessionMatter(child.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.route('**/api/devices', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'test-hub', name: 'Test', role: 'hub', devices: [] }),
+      }),
+    );
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const assertDrawerContained = async (label: string) => {
+      const report = await page.evaluate(() => {
+        const doc = document.documentElement;
+        const drawer = document.querySelector<HTMLElement>('[data-testid="matter-drawer"]');
+        if (!drawer) return { missing: true as const };
+        const drawerRect = drawer.getBoundingClientRect();
+        const checkedSelectors = [
+          '[data-testid="matter-drawer"]',
+          '.matter-drawer-body',
+          '.matter-card',
+          '.matter-memory-item',
+          '.matter-memory-head',
+          '.matter-memory-content',
+          '.matter-roots-item',
+        ];
+        const violations: string[] = [];
+        for (const sel of checkedSelectors) {
+          for (const el of drawer.querySelectorAll<HTMLElement>(sel)) {
+            const scrollDiff = el.scrollWidth - el.clientWidth;
+            if (scrollDiff > 1) {
+              violations.push(`${sel} scrollWidth overflow ${Math.round(scrollDiff)}px`);
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.right > drawerRect.right + 1) {
+              violations.push(
+                `${sel} bleeds past drawer right by ${Math.round(rect.right - drawerRect.right)}px`,
+              );
+            }
+          }
+        }
+        for (const pre of drawer.querySelectorAll<HTMLElement>('.matter-memory-content')) {
+          const item = pre.closest<HTMLElement>('.matter-memory-item');
+          const style = getComputedStyle(pre);
+          if (style.whiteSpace !== 'pre-wrap') {
+            violations.push(`memory pre white-space=${style.whiteSpace}`);
+          }
+          if (item) {
+            const itemRect = item.getBoundingClientRect();
+            const preRect = pre.getBoundingClientRect();
+            if (preRect.right > itemRect.right + 1) {
+              violations.push(
+                `memory pre bleeds past item by ${Math.round(preRect.right - itemRect.right)}px`,
+              );
+            }
+          }
+        }
+        return {
+          missing: false as const,
+          docOverflow: doc.scrollWidth - doc.clientWidth,
+          violations,
+        };
+      });
+      assert.equal(report.missing, false, `${label}: matter-drawer missing`);
+      assert.ok(report.docOverflow <= 1, `${label}: doc overflow ${report.docOverflow}px`);
+      assert.deepEqual(report.violations, [], `${label}: ${report.violations.join('; ')}`);
+    };
+
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await page.getByTestId('matter-picker-btn').click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${child.id}"]`).click();
+    await page.locator(`[data-session-id="${leadId}"]`).first().click();
+    await page.getByTestId('thread-matter-badge').first().click();
+    const drawer = page.getByTestId('matter-drawer');
+    await drawer.waitFor();
+    await drawer.getByTestId('matter-roots-section').waitFor();
+
+    await assertDrawerContained('overview-1440-light');
+
+    await drawer.getByRole('tab', { name: /共享记忆/ }).click();
+    await drawer.locator('.matter-memory-content').first().waitFor();
+    assert.equal(await drawer.locator('.matter-memory-content').count(), 2);
+    assert.equal(await drawer.locator('.matter-memory-key').count(), 2);
+    assert.equal(await drawer.locator('.matter-memory-ops').count(), 1);
+
+    const shotDir = process.env.MATTERS_OVERFLOW_SHOT_DIR;
+    await assertDrawerContained('memory-1440-light');
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/memory-1440-light.png` });
+    }
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertDrawerContained('memory-1440-dark');
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/memory-1440-dark.png` });
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await assertDrawerContained('memory-390-light');
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/memory-390-light.png` });
+    }
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertDrawerContained('memory-390-dark');
+
+    await drawer.getByRole('tab', { name: /概览与托管/ }).click();
+    await drawer.getByTestId('matter-roots-section').waitFor();
+    await assertDrawerContained('overview-390-dark');
 
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);

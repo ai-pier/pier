@@ -16,7 +16,7 @@ import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
 async function until(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000) {
   const end = Date.now() + timeoutMs;
@@ -114,7 +114,7 @@ test(
     const hubUrl = await hubServer.listen({ host: '127.0.0.1', port: 0 });
     const hubClient = new PierClient({ baseUrl: hubUrl, token: hubJournal.token });
 
-    // --- Spin up real Node server (with matters-next plugin installed to prove node UI never mounts it!) ---
+    // --- Spin up real Node server (with matters plugin installed to prove node UI never mounts it!) ---
     const nodeDir = join(root, 'node');
     const nodeJournal = new SendJournal(nodeDir);
     const nodeDevices = new DevicesStore(nodeDir, 'MacBook Pro Node');
@@ -127,7 +127,7 @@ test(
       nodeJournal,
     );
     const deviceNode = new DeviceNode(nodeDevices, nodeService, nodeJournal, nodeProviders);
-    const nodeMattersPlugin = createMattersNextPlugin({ worktreeBase: join(nodeDir, 'worktrees') });
+    const nodeMattersPlugin = createMattersPlugin();
     const nodeServer = buildServer({
       service: nodeService,
       journal: nodeJournal,

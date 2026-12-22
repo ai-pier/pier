@@ -8,6 +8,12 @@ import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
   CreateMatterInput,
+  DelegationInput,
+  DispatchMode,
+  DispatchFacts,
+  MatterExperimentalSettings,
+  MatterProjectRoot,
+  MatterIntakeRecord,
   DelegationStatus,
   EffectiveMatterMemory,
   IssueMatterGrantInput,
@@ -22,6 +28,7 @@ import type {
   UpdateDelegationInput,
   UpdateMatterInput,
   UpdateMatterSessionIndexInput,
+  CreateMatterMemoryInput,
   UpsertMatterMemoryInput,
 } from './model.ts';
 
@@ -87,6 +94,12 @@ export type MemoryRow = {
   updated_at: string;
 };
 
+// The public delegation endpoint cannot supply filesystem ownership facts.
+export interface StoredDelegationInput extends CreateDelegationInput, Partial<DispatchFacts> {
+  cwd?: string;
+  deviceId?: string;
+}
+
 export type DelegationRow = {
   id: string;
   matter_id: string;
@@ -104,6 +117,17 @@ export type DelegationRow = {
   escalation_revision?: number | string;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
+  input_rev: number | string;
+  dispatch_mode: DispatchMode;
+  cwd: string | null;
+  device_id: string | null;
+  target_delegation_id: string | null;
+  worktree_managed: number | boolean;
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  worktree_repo_root: string | null;
+  worktree_base_branch: string | null;
+  worktree_base_commit: string | null;
   pending_since?: string | null;
   callback_revision: number | string;
   callback_json: string | null;
@@ -153,10 +177,17 @@ export interface MatterDelegationFilter {
   onlyOpen?: boolean;
   onlyPendingCallbacks?: boolean;
   onlyCallbacks?: boolean;
+  onlyDispatching?: boolean;
 }
 
 export interface DelegationTransitionPatch {
   expected?: MatterDelegation;
+  input?: DelegationInput;
+  bumpInputRev?: boolean;
+  consumedInputs?: string[];
+  clearInputs?: boolean;
+  clearSettledInputs?: boolean;
+  clearUnknown?: boolean;
   observation?: CallbackSignal;
   child?: ChildRound;
   progressOnly?: boolean;
@@ -197,17 +228,59 @@ export type EscalationClaimResult =
 
 export interface MatterMemoryStoreLike {
   list(matterId: string): MaybePromise<MatterMemoryEntry[]>;
+  create?(matterId: string, input: CreateMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   upsert(matterId: string, input: UpsertMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   remove(matterId: string, key: string): MaybePromise<boolean>;
   countByMatter(): MaybePromise<Record<string, number>>;
 }
 
+export interface IntakePlacement {
+  parentId?: string | null;
+  summary: string;
+  roots: Pick<MatterProjectRoot, 'rootKey' | 'displayPath'>[];
+}
+export interface MatterRootBinding {
+  matter: Matter;
+  addedByRequestId?: string;
+  createdByIntake: boolean;
+}
 export interface MattersStoreLike {
+  listIntakeMembers(matterId: string): MaybePromise<MatterSessionBinding[]>;
+  listProjectRoots(matterId: string): MaybePromise<MatterProjectRoot[]>;
+  addProjectRoot(
+    matterId: string,
+    rootKey: string,
+    displayPath: string,
+    addedByRequestId?: string,
+  ): MaybePromise<MatterProjectRoot>;
+  removeProjectRoot(matterId: string, rootKey: string): MaybePromise<boolean>;
+  listRootBindingsByRootKey(rootKey: string): MaybePromise<MatterRootBinding[]>;
+  getIntake(requestId: string): MaybePromise<MatterIntakeRecord | undefined>;
+  getSessionIntake(sessionId: string): MaybePromise<MatterIntakeRecord | undefined>;
+  listActiveIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  removeEmptyIntake(requestId: string, updatedAt: string): MaybePromise<void>;
+  listPendingIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  listPendingWakeupIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  startIntake(requestId: string, cwd: string): MaybePromise<MatterIntakeRecord>;
+  saveIntake(
+    record: MatterIntakeRecord,
+    placement?: IntakePlacement,
+  ): MaybePromise<MatterIntakeRecord>;
+  markIntakeManualOverride(sessionId: string): MaybePromise<void>;
+  canUndoIntake(record: MatterIntakeRecord): MaybePromise<boolean>;
+  undoIntake(record: MatterIntakeRecord): MaybePromise<MatterIntakeRecord>;
   readonly callbackReleases: CallbackReleases;
   readonly memory: MatterMemoryStoreLike;
   readonly revision: number;
   init?(): MaybePromise<void>;
   close(): MaybePromise<void>;
+  getExperimentalSettings(): MaybePromise<MatterExperimentalSettings>;
+  updateExperimentalSettings(
+    patch: Partial<MatterExperimentalSettings>,
+  ): MaybePromise<MatterExperimentalSettings>;
+  listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;
+  upsertDelegationInput(id: string, input: DelegationInput): MaybePromise<void>;
+  clearDelegationInputs(id: string): MaybePromise<void>;
   listMatters(options?: {
     parentId?: string | null;
     includeArchived?: boolean;
@@ -301,6 +374,7 @@ export interface MattersStoreLike {
     options?: { cancelDelegations?: boolean },
   ): MaybePromise<boolean>;
   effectiveMemory(matterId: string): MaybePromise<EffectiveMatterMemory>;
+  createMemory(matterId: string, input: CreateMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   removeMemory(matterId: string, key: string): MaybePromise<boolean>;
   listDelegations(filter?: MatterDelegationFilter): MaybePromise<MatterDelegation[]>;
@@ -312,8 +386,13 @@ export interface MattersStoreLike {
     ignoreDelegationId?: string,
   ): MaybePromise<boolean>;
   hasOpenChildDelegations(supervisorSessionId: string): MaybePromise<boolean>;
-  createDelegation(input: CreateDelegationInput): MaybePromise<MatterDelegation>;
-  updateDelegation(id: string, input: UpdateDelegationInput): MaybePromise<MatterDelegation>;
+  markWorktreeCleaned(id: string): MaybePromise<void>;
+  createDelegation(input: StoredDelegationInput): MaybePromise<MatterDelegation>;
+  updateDelegation(
+    id: string,
+    input: UpdateDelegationInput,
+    unknownClaim?: MatterDelegation['pendingEscalationClaim'],
+  ): MaybePromise<MatterDelegation>;
   /**
    * Atomically rebind open delegations from a predecessor session to its
    * fork/runtime-switch successor. Closed/cancelled rows keep provenance.

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { Ajv } from 'ajv';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import formats from 'ajv-formats';
@@ -534,6 +535,19 @@ export function pluginServer(
                   if (!url.startsWith('/api/') || (access === 'read' && method !== 'GET'))
                     throw new PierError('forbidden', 'Invalid tool request', 403);
                   const forwarded = bindings.forwardInternalAuth(req);
+                  // Only the daemon workspace credential may attest a standard MCP
+                  // origin. Never promote a browser, service or plugin principal.
+                  if (!caller && bindings.getRequestPrincipal(req)?.role === 'admin') {
+                    const auth = Buffer.from(req.headers.authorization ?? '');
+                    const master = Buffer.from('Bearer ' + token);
+                    if (auth.length === master.length && timingSafeEqual(auth, master)) {
+                      for (const key of ['x-pier-mcp-session-id', 'x-pier-mcp-request-id']) {
+                        const value = req.headers[key];
+                        if (typeof value === 'string' && value.length <= 200)
+                          forwarded.headers[key] = value;
+                      }
+                    }
+                  }
                   try {
                     const res = await api.inject({
                       method,

@@ -1,3 +1,4 @@
+import { manualOverrideSQL, sqliteTables } from './store-intake.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
@@ -313,6 +314,8 @@ export function handoverCoordinatorSqlite(
       transferredDelegations.push(mapDelegation(updatedRow));
     }
 
+    const override = db.prepare(manualOverrideSQL(sqliteTables.intakes));
+    for (const id of [toSessionId, ...demotedCoordinatorIds]) override.run({ $1: id });
     db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
     db.exec('COMMIT');
 
@@ -567,6 +570,9 @@ export async function handoverCoordinatorPostgres(
       transferredDelegations.push(mapDelegation(res.rows[0]));
     }
 
+    await tx.query(manualOverrideSQL(tables.intakes, 'session_id=ANY($1::text[])'), [
+      [toSessionId, ...demotedCoordinatorIds],
+    ]);
     await tx.query(`UPDATE ${tables.matters} SET updated_at = $1 WHERE id = $2`, [now, matterId]);
 
     return {

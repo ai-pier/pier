@@ -153,12 +153,12 @@ test(
     await desktop.locator('[data-testid="arch-interactive-root"]').waitFor();
     await assertNoHorizontalOverflow(desktop, 'desktop zh light layers');
 
-    // View 01: click Extensions layer & verify all 11 official plugins + Core package focus
+    // View 01: click Extensions layer & verify all 10 official plugins + Core package focus
     await desktop.locator('[data-testid="arch-layer-extensions"]').click();
     const extInspectorText = await desktop.locator('[data-testid="arch-inspector"]').innerText();
+    assert.match(extInspectorText, /10 个官方插件/);
     for (const pluginId of [
       'matters',
-      'matters-next',
       'terminal',
       'preview',
       'files',

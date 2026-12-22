@@ -9,7 +9,7 @@ import {
   computeMatterSessionIndexStatus,
   matterSessionWorkStates,
   type UpdateMatterSessionIndexInput,
-  type UpsertMatterMemoryInput,
+  type CreateMatterMemoryInput,
 } from '../model.ts';
 import { emitMemoryUpserted, emitTransition } from '../events.ts';
 import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
@@ -280,9 +280,40 @@ export function registerSessionRoutes(
     },
   );
 
+  const memoryBody = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['title', 'content'],
+    properties: {
+      title: {
+        type: 'string',
+        minLength: 1,
+        maxLength: matterLimits.memoryTitleChars,
+      },
+      content: {
+        type: 'string',
+        minLength: 1,
+        maxLength: matterLimits.memoryContentChars,
+      },
+      updatedBy: { type: 'string', maxLength: 200 },
+    },
+  };
+  api.post<{ Params: { matterId: string }; Body: CreateMatterMemoryInput }>(
+    '/matters/:matterId/memory',
+    { schema: { params: matterIdParams, body: memoryBody } },
+    async (req) => {
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', matter);
+      const entry = await store.createMemory(matter.id, req.body);
+      emitMemoryUpserted(host, matter);
+      host.notifyWorkspaceChange();
+      return entry;
+    },
+  );
+
   api.put<{
     Params: { matterId: string; key: string };
-    Body: Omit<UpsertMatterMemoryInput, 'key'>;
+    Body: CreateMatterMemoryInput;
   }>(
     '/matters/:matterId/memory/:key',
     {
@@ -295,24 +326,7 @@ export function registerSessionRoutes(
             key: { type: 'string', pattern: matterMemoryKeyPattern.source },
           },
         },
-        body: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['title', 'content'],
-          properties: {
-            title: {
-              type: 'string',
-              minLength: 1,
-              maxLength: matterLimits.memoryTitleChars,
-            },
-            content: {
-              type: 'string',
-              minLength: 1,
-              maxLength: matterLimits.memoryContentChars,
-            },
-            updatedBy: { type: 'string', maxLength: 200 },
-          },
-        },
+        body: memoryBody,
       },
     },
     async (req) => {

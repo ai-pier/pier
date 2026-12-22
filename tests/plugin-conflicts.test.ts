@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
@@ -24,7 +24,9 @@ import type {
 import { PierService } from '../packages/core/src/service.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import mattersPlugin from '../plugins/matters/src/index.ts';
-import mattersNextPlugin from '../plugins/matters-next/src/index.ts';
+import customGrouping from './fixtures/grouping-plugin.ts';
+
+const customModule = resolve('tests/fixtures/grouping-plugin.ts');
 
 async function temporaryState(t: TestContext) {
   const state = await mkdtemp(join(tmpdir(), 'pier-plugin-conflicts-'));
@@ -61,7 +63,7 @@ test('workspace reports the active grouping plugin to earlier subscribers after 
     [[failedRoutes], undefined],
     [[legacyMatters], 'matters'],
     [[failed, mattersPlugin], 'matters'],
-    [[mattersNextPlugin, mattersPlugin], 'matters-next'],
+    [[customGrouping, mattersPlugin], customGrouping.id],
   ] as const) {
     let observer!: PierPluginServerHost;
     const changes: PluginWorkspaceInfo[] = [];
@@ -93,20 +95,20 @@ test('loader rejects the later plugin for either declaration direction and share
   const state = await temporaryState(t);
   const paths = new Map([
     ['matters', resolve('plugins/matters')],
-    ['matters-next', resolve('plugins/matters-next')],
+    ['custom-grouping', customModule],
     ['other', join(state, 'other.mjs')],
   ]);
   await writeFile(
     paths.get('other')!,
     `export default {
     protocolVersion: 1, id: 'other', name: 'Other',
-    exclusiveCapabilities: ['independent', 'session-grouping']
+    conflicts: ['custom-grouping']
   }`,
   );
   for (const peer of ['matters', 'other']) {
     for (const [first, second] of [
-      [peer, 'matters-next'],
-      ['matters-next', peer],
+      [peer, 'custom-grouping'],
+      ['custom-grouping', peer],
     ]) {
       const result = await loadServerPluginsIsolated(state, {
         PIER_PLUGINS: [paths.get(first), paths.get(second)].join(','),
@@ -137,24 +139,23 @@ test('CLI and management honor new declarations while installation is pending re
   }`,
   );
   await addPluginEntries(state, [module], { env: {} });
-  await assert.rejects(pluginManagement({ id: 'matters-next', action: 'install' }), {
+  await assert.rejects(pluginManagement({ id: 'matters', action: 'install' }), {
     code: 'plugin_conflict',
     status: 409,
   });
-  await addPluginEntries(state, [resolve('plugins/matters-next')], { env: {} });
+  await addPluginEntries(state, [resolve('plugins/matters')], { env: {} });
   const loaded = await loadPluginsIsolated(state, {}, { command: 'matter' });
   assert.deepEqual(
     loaded.plugins.map((p) => p.id),
     ['custom'],
   );
-  assert.equal(loaded.failures[0]?.id, 'matters-next');
+  assert.equal(loaded.failures[0]?.id, 'matters');
 });
 
-test('strict management requests atomically switch plugins at restart without sharing databases', async (t) => {
+test('strict management requests atomically switch grouping plugins at restart and preserve data', async (t) => {
   const state = await temporaryState(t);
   const manifest = join(state, 'plugins.json');
-  const legacyDb = join(state, 'matters.sqlite');
-  const nextDb = join(state, 'matters-next.sqlite');
+  const db = join(state, 'matters.sqlite');
   const boot = async () => {
     const journal = new SendJournal(state);
     const server = buildServer({
@@ -174,8 +175,8 @@ test('strict management requests atomically switch plugins at restart without sh
     };
     return { request, close: () => server.close() };
   };
-  const install = 'plugin-management/matters-next/install';
-  const legacyInstall = 'plugin-management/matters/install';
+  const install = 'plugin-management/matters/install';
+  const enableCustom = 'plugin-management/custom-grouping/enable';
   const initial = await boot();
   try {
     assert.deepEqual(await initial.request('plugins'), []);
@@ -190,62 +191,63 @@ test('strict management requests atomically switch plugins at restart without sh
     await initial.request(install + '?replaceConflicts=true', undefined, 400);
     await initial.request('plugin-management/matters/remove', {}, 400);
     assert.equal(existsSync(manifest), false);
-    await initial.request(legacyInstall, {});
+    await addPluginEntries(state, [customModule], { env: {} });
     const before = await readFile(manifest, 'utf8');
     const rejected = await initial.request(install, undefined, 409);
     assert.equal(rejected.error.code, 'plugin_conflict');
-    assert.match(rejected.error.message, /\bmatters\b/);
+    assert.match(rejected.error.message, /custom-grouping/);
     assert.equal(await readFile(manifest, 'utf8'), before);
   } finally {
     await initial.close();
   }
-  const legacy = await boot();
+  const custom = await boot();
   try {
-    await legacy.request('matters', { title: 'legacy item' });
-    const inventory: PluginManagementEntry[] = (await legacy.request('plugin-management')).plugins;
-    const replacement = inventory.find((plugin) => plugin.id === 'matters-next');
-    assert.deepEqual(replacement?.conflicts, ['matters']);
+    const inventory: PluginManagementEntry[] = (await custom.request('plugin-management')).plugins;
+    const replacement = inventory.find((plugin) => plugin.id === 'matters');
     assert.deepEqual(replacement?.exclusiveCapabilities, ['session-grouping']);
-    assert.deepEqual(replacement?.conflictingInstalledIds, ['matters']);
-    assert.equal(existsSync(nextDb), false);
-    await legacy.request(install, { replaceConflicts: false }, 409);
-    const switched = await legacy.request(install, { replaceConflicts: true });
+    assert.deepEqual(replacement?.conflictingInstalledIds, ['custom-grouping']);
+    assert.equal(existsSync(db), false);
+    await custom.request(install, { replaceConflicts: false }, 409);
+    const switched = await custom.request(install, { replaceConflicts: true });
     assert.equal(switched.restartRequired, true);
-    const old = switched.plugins.find((p: PluginManagementEntry) => p.id === 'matters');
-    const next = switched.plugins.find((p: PluginManagementEntry) => p.id === 'matters-next');
+    const old = switched.plugins.find((p: PluginManagementEntry) => p.id === 'custom-grouping');
+    const next = switched.plugins.find((p: PluginManagementEntry) => p.id === 'matters');
     assert.ok(
       old.active && old.installed && !old.enabled && !next.active && next.installed && next.enabled,
     );
-    assert.deepEqual(old.conflictingInstalledIds, ['matters-next']);
+    assert.deepEqual(old.conflictingInstalledIds, ['matters']);
     assert.equal(next.conflictingInstalledIds, undefined);
     assert.deepEqual(
       JSON.parse(await readFile(manifest, 'utf8')).map((p: { id: string }) => p.id),
-      ['matters', 'matters-next'],
+      ['custom-grouping', 'matters'],
     );
-    await legacy.request('matters-next/matters', undefined, 404);
+    await custom.request('matters', undefined, 404);
   } finally {
-    await legacy.close();
+    await custom.close();
   }
-  const original = await readFile(legacyDb);
-  const next = await boot();
+  const matters = await boot();
   try {
-    await next.request('matters', undefined, 404);
-    assert.deepEqual((await next.request('matters-next/matters')).matters, []);
-    await next.request('matters-next/matters', { title: 'new item' });
-    assert.equal((await next.request('matters-next/matters')).matters[0].title, 'new item');
-    await next.request(legacyInstall, undefined, 409);
-    await next.request(legacyInstall, { replaceConflicts: true });
+    await matters.request('matters', { title: 'saved item' });
+    await matters.request(enableCustom, {}, 409);
+    await matters.request(enableCustom, { replaceConflicts: true });
   } finally {
-    await next.close();
+    await matters.close();
   }
-  assert.ok(existsSync(nextDb));
-  assert.deepEqual(await readFile(legacyDb), original);
+  const original = await readFile(db);
+  const switchedBack = await boot();
+  try {
+    await switchedBack.request('matters', undefined, 404);
+    await switchedBack.request(install, { replaceConflicts: true });
+  } finally {
+    await switchedBack.close();
+  }
+  assert.deepEqual(await readFile(db), original);
   const restored = await boot();
   try {
     const { matters } = await restored.request('matters');
     assert.deepEqual(
       matters.map((item: { title: string }) => item.title),
-      ['legacy item'],
+      ['saved item'],
     );
   } finally {
     await restored.close();
@@ -256,23 +258,12 @@ test('replaceConflicts refuses to overwrite unmanaged conflicting plugins and al
   // 1. Switching away from a registered third-party plugin preserves its options.
   const state = await temporaryState(t);
   const manifest = join(state, 'plugins.json');
-  const customModule = join(state, 'custom-grouping.mjs');
-  await writeFile(
-    customModule,
-    `export default {
-      protocolVersion: 1,
-      id: 'custom-grouping',
-      name: 'Custom Grouping',
-      exclusiveCapabilities: ['session-grouping'],
-      cli({ program }) { program.command('custom-grouping'); },
-    };`,
-  );
   await addPluginEntries(state, [customModule], { env: {} });
   const rawEntries = JSON.parse(await readFile(manifest, 'utf8'));
   rawEntries[0].options = { customFlag: 'keep-me' };
   await writeFile(manifest, JSON.stringify(rawEntries, null, 2));
   const { pluginManagement } = await loadPluginHost(state, {});
-  await pluginManagement({ id: 'matters-next', action: 'install', replaceConflicts: true });
+  await pluginManagement({ id: 'matters', action: 'install', replaceConflicts: true });
   const saved = JSON.parse(await readFile(manifest, 'utf8'));
   assert.deepEqual(saved[0], { ...rawEntries[0], enabled: false });
   const restored = await pluginManagement({
@@ -280,29 +271,29 @@ test('replaceConflicts refuses to overwrite unmanaged conflicting plugins and al
     action: 'enable',
     replaceConflicts: true,
   });
-  assert.equal(restored.plugins.find((p) => p.id === 'matters-next')?.enabled, false);
+  assert.equal(restored.plugins.find((p) => p.id === 'matters')?.enabled, false);
 
   // 2. Plugin loaded externally via PIER_PLUGINS is reported as conflicting and cannot be replaced.
   const envState = await temporaryState(t);
-  const envHost = await loadPluginHost(envState, { PIER_PLUGINS: resolve('plugins/matters') });
+  const envHost = await loadPluginHost(envState, { PIER_PLUGINS: customModule });
   const envInventory = await envHost.pluginManagement();
-  const nextEntry = envInventory.plugins.find((p) => p.id === 'matters-next');
-  assert.deepEqual(nextEntry?.conflictingInstalledIds, ['matters']);
+  const mattersEntry = envInventory.plugins.find((p) => p.id === 'matters');
+  assert.deepEqual(mattersEntry?.conflictingInstalledIds, ['custom-grouping']);
   await assert.rejects(
-    envHost.pluginManagement({ id: 'matters-next', action: 'install', replaceConflicts: true }),
+    envHost.pluginManagement({ id: 'matters', action: 'install', replaceConflicts: true }),
     { code: 'plugin_unavailable', status: 409 },
   );
 
   // 3. Managed plugin already uninstalled (still active until restart) does not block installing its replacement.
   const managedState = await temporaryState(t);
-  await addPluginEntries(managedState, [resolve('plugins/matters')], { env: {} });
+  await addPluginEntries(managedState, [customModule], { env: {} });
   const managedHost = await loadPluginHost(managedState, {});
-  await managedHost.pluginManagement({ id: 'matters', action: 'remove' });
+  await managedHost.pluginManagement({ id: 'custom-grouping', action: 'remove' });
   const afterInstall = await managedHost.pluginManagement({
-    id: 'matters-next',
+    id: 'matters',
     action: 'install',
   });
-  assert.equal(afterInstall.plugins.find((p) => p.id === 'matters-next')?.installed, true);
+  assert.equal(afterInstall.plugins.find((p) => p.id === 'matters')?.installed, true);
 });
 
 test('human lifecycle wraps native delivery and exposes durable operation outcomes without agent callbacks', async (t) => {
@@ -407,4 +398,98 @@ test('human lifecycle wraps native delivery and exposes durable operation outcom
   } finally {
     await server.close();
   }
+});
+
+test('async creation hooks chain text and format local and workspace mentions with effective MCP access', async (t) => {
+  const state = await temporaryState(t);
+  const created: { text: string; access?: string }[] = [];
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async permissionModes() {
+      return [{ id: 'read-only', label: 'Read', description: 'Read' }];
+    },
+    async list() {
+      return [];
+    },
+    async lookup() {
+      throw new Error('No session lookup requested');
+    },
+    async read() {
+      throw new Error('No summary requested');
+    },
+    async send() {
+      throw new Error('No messages expected');
+    },
+    async create(_dir, text, _images, _settings, options) {
+      created.push({ text, access: options?.pierMcp });
+      return { nativeId: randomUUID() };
+    },
+  };
+  const service = new PierService([{ source: state, adapter }], () => true);
+  const journal = new SendJournal(state);
+  const server = buildServer({
+    service,
+    journal,
+    plugins: [
+      {
+        id: 'prepare',
+        name: 'Prepare',
+        protocolVersion: 1,
+        server(host) {
+          host.registerSessionCreationHook!(
+            async ({ text, supportsPierMcp, pierMcp, settings, pluginData }) => {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              if (pluginData?.restricted) return { text, restrictedMcp: true };
+              return {
+                text: [text, supportsPierMcp, pierMcp ?? 'unset', settings?.permissionMode].join(
+                  '/',
+                ),
+                pierMcp: 'read-write',
+              };
+            },
+          );
+          host.registerSessionCreationHook!(({ text }) => ({ text: text + '/next' }));
+        },
+      },
+    ],
+  });
+  t.after(() => server.close());
+  const create = (workspace: boolean, extra: Record<string, unknown> = {}) =>
+    server.inject({
+      method: 'POST',
+      url: workspace ? '/api/workspace/sessions' : '/api/sessions',
+      headers: { authorization: 'Bearer ' + journal.token },
+      payload: {
+        agent: 'codex',
+        text: 'test',
+        requestId: randomUUID(),
+        cwd: state,
+        pluginData: { prepare: true },
+        ...(workspace && { deviceId: hostname() }),
+        mentions: [{ sessionId: 'peer', mode: 'reference' }],
+        ...extra,
+      },
+    });
+  for (const workspace of [false, true]) {
+    const res = await create(workspace, { settings: { permissionMode: 'read-only' } });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.equal(created.at(-1)?.access, 'read');
+    assert.match(created.at(-1)!.text, /^test\/true\/unset\/read-only\/next/);
+    assert.match(created.at(-1)!.text, /session_read/);
+  }
+  assert.equal((await create(false)).statusCode, 200);
+  assert.equal(created.at(-1)?.access, 'read-write');
+  assert.equal((await create(false, { pierMcp: 'read' })).statusCode, 200);
+  assert.equal(created.at(-1)?.access, 'read');
+  assert.match(created.at(-1)!.text, /^test\/true\/read/);
+  const conflict = await create(false, { pierMcp: 'read', pluginData: { restricted: true } });
+  assert.equal(conflict.statusCode, 409);
+  assert.equal(conflict.json().error.code, 'plugin_conflict');
+  Object.assign(adapter, { supportsPierMcp: false });
+  assert.equal((await create(true)).statusCode, 200);
+  assert.equal(created.at(-1)?.access, undefined);
+  assert.match(created.at(-1)!.text, /^test\/false/);
+  assert.doesNotMatch(created.at(-1)!.text, /session_read/);
+  assert.equal((await create(false, { pluginData: { restricted: true } })).statusCode, 409);
 });

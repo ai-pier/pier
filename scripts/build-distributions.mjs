@@ -22,6 +22,9 @@ import { buildHtmlRuntime } from '../packages/react/build-html-runtime.mjs';
 import { buildCorePackage } from './build-core.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+// Bundled public plugin contracts include Core's Zod-inferred routing types.
+const coreManifest = JSON.parse(await readFile(join(root, 'packages/core/package.json'), 'utf8'));
+const zod = coreManifest.dependencies.zod;
 const output = join(root, 'dist/packages');
 await mkdir(output, { recursive: true });
 const staging = await mkdtemp(join(output, 'build-'));
@@ -180,7 +183,7 @@ await writeFile(
         ),
         './assets/pier-html/*': './assets/pier-html/*',
       },
-      dependencies: { eventsource: '4.1.0', '@tanstack/query-core': '5.90.20' },
+      dependencies: { eventsource: '4.1.0', '@tanstack/query-core': '5.90.20', zod },
     },
     null,
     2,
@@ -355,7 +358,7 @@ const [pluginTypes, pluginUiTypes] = generateDtsBundle(
       filePath: pluginUiEntry,
       libraries: {
         inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['react'],
+        importedLibraries: ['react', 'zod'],
         allowedTypesLibraries: [],
       },
       output: { exportReferencedTypes: false },
@@ -439,7 +442,7 @@ async function buildOfficialPlugin({
         filePath: targetEntry,
         libraries: {
           inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-          importedLibraries,
+          importedLibraries: [...importedLibraries, 'zod'],
           allowedTypesLibraries: [],
         },
         output: { exportReferencedTypes: false },
@@ -474,6 +477,7 @@ async function buildOfficialPlugin({
         type: 'module',
         pierWeb: '../web/',
         exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        dependencies: { zod },
         ...(targetManifest.peerDependencies
           ? { peerDependencies: targetManifest.peerDependencies }
           : {}),
@@ -488,12 +492,6 @@ async function buildOfficialPlugin({
   );
   return targetPkg;
 }
-
-const mattersNextPluginPkg = await buildOfficialPlugin({
-  dir: 'plugins/matters-next',
-  stagingName: 'plugin-matters-next',
-  description: 'AI Pier session grouping, shared memory and versioned delegation reviews',
-});
 
 const terminalPluginPkg = await buildOfficialPlugin({
   dir: 'plugins/terminal',
@@ -709,7 +707,7 @@ const [reactTypes] = generateDtsBundle(
       filePath: join(reactRoot, 'src/index.ts'),
       libraries: {
         inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['react'],
+        importedLibraries: ['react', 'zod'],
         allowedTypesLibraries: [],
       },
       output: { exportReferencedTypes: false },
@@ -768,6 +766,7 @@ await writeFile(
         },
         './assets/pier-html/*': './assets/pier-html/*',
       },
+      dependencies: { zod },
       peerDependencies: reactManifest.peerDependencies,
     },
     null,
@@ -833,7 +832,6 @@ await writeFile(
 try {
   for (const packageDir of [
     pluginPkg,
-    mattersNextPluginPkg,
     terminalPluginPkg,
     previewPluginPkg,
     usagePkg,
@@ -856,7 +854,6 @@ try {
       // Keep the web installer's allowlisted plugins on the exact CLI build, including offline.
       for (const [id, dir] of Object.entries({
         matters: pluginPkg,
-        'matters-next': mattersNextPluginPkg,
         terminal: terminalPluginPkg,
         preview: previewPluginPkg,
         usage: usagePkg,

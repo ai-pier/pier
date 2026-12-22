@@ -254,15 +254,15 @@ test(
     const state = await mkdtemp(join(tmpdir(), 'pier-plugin-web-conflict-'));
     t.after(() => rm(state, { recursive: true, force: true }));
 
-    // Pre-install legacy matters plugin first.
-    await addPluginEntries(state, [resolve('plugins/matters')], { env: {} });
+    const custom = resolve('tests/fixtures/grouping-plugin.ts');
+    await addPluginEntries(state, [custom], { env: {} });
 
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
     });
     t.after(() => browser.close());
 
-    // Step 1: With matters installed and active, switch to matters-next via confirmation UI.
+    // Step 1: Switch from a third-party grouping plugin to matters via confirmation UI.
     {
       const journal = new SendJournal(state);
       const server = buildServer({
@@ -279,33 +279,32 @@ test(
         const manager = page.getByRole('main', { name: '插件管理' });
         await manager.waitFor();
 
+        const customRow = manager.getByTestId('plugin-custom-grouping');
         const mattersRow = manager.getByTestId('plugin-matters');
-        const nextRow = manager.getByTestId('plugin-matters-next');
+        await customRow.waitFor();
         await mattersRow.waitFor();
-        await nextRow.waitFor();
-        await nextRow.getByText('与 Matters 互斥', { exact: true }).waitFor();
+        await mattersRow.getByText('与 Custom Grouping 互斥', { exact: true }).waitFor();
 
-        // Click install on matters-next -> shows explicit conflict confirmation.
-        await nextRow.getByRole('button', { name: '安装', exact: true }).click();
-        const confirmBox = nextRow.getByTestId('plugin-conflict-confirm');
+        // Click install on matters -> shows explicit conflict confirmation.
+        await mattersRow.getByRole('button', { name: '安装', exact: true }).click();
+        const confirmBox = mattersRow.getByTestId('plugin-conflict-confirm');
         await confirmBox.waitFor();
         const confirmText = (await confirmBox.textContent()) ?? '';
-        assert.match(confirmText, /Matters/);
+        assert.match(confirmText, /Custom Grouping/);
         assert.match(confirmText, /原有数据完整保留/);
 
         // Cancel works cleanly without touching manifest.
         await confirmBox.getByRole('button', { name: '取消', exact: true }).click();
-        await nextRow.getByRole('button', { name: '安装', exact: true }).waitFor();
+        await mattersRow.getByRole('button', { name: '安装', exact: true }).waitFor();
         assert.equal(await manager.getByText('pier connect --restart', { exact: true }).count(), 0);
 
         // Re-open and confirm atomic switch with { replaceConflicts: true }.
-        await nextRow.getByRole('button', { name: '安装', exact: true }).click();
+        await mattersRow.getByRole('button', { name: '安装', exact: true }).click();
         const installRequest = page.waitForRequest(
           (req) =>
-            req.method() === 'POST' &&
-            req.url().endsWith('/api/plugin-management/matters-next/install'),
+            req.method() === 'POST' && req.url().endsWith('/api/plugin-management/matters/install'),
         );
-        await nextRow
+        await mattersRow
           .getByTestId('plugin-conflict-confirm')
           .getByRole('button', { name: '确认切换并安装', exact: true })
           .click();
@@ -313,16 +312,16 @@ test(
         assert.deepEqual(req.postDataJSON(), { replaceConflicts: true });
 
         await manager.getByText('pier connect --restart', { exact: true }).waitFor();
-        await nextRow.getByText('重启后启用', { exact: true }).waitFor();
-        await mattersRow.getByText('重启后停用', { exact: true }).waitFor();
-        await mattersRow.getByText('已停用', { exact: true }).waitFor();
+        await mattersRow.getByText('重启后启用', { exact: true }).waitFor();
+        await customRow.getByText('重启后停用', { exact: true }).waitFor();
+        await customRow.getByText('已停用', { exact: true }).waitFor();
       } finally {
         await page.close();
         await server.close();
       }
     }
 
-    // Step 2: After restart, matters-next is active alone without matters.
+    // Step 2: After restart, only matters is active.
     {
       const journal = new SendJournal(state);
       const server = buildServer({
@@ -338,7 +337,7 @@ test(
         });
         assert.deepEqual(
           res.json().map((p: { id: string }) => p.id),
-          ['matters-next'],
+          ['matters'],
         );
       } finally {
         await server.close();
@@ -354,7 +353,7 @@ test(
         journal,
         service: new PierService([], () => true),
         webRoot: resolve('apps/web/dist'),
-        ...(await loadPluginHost(envState, { PIER_PLUGINS: resolve('plugins/matters') })),
+        ...(await loadPluginHost(envState, { PIER_PLUGINS: custom })),
       });
       const page = await browser.newPage({ locale: 'zh-CN' });
       page.setDefaultTimeout(8000);
@@ -363,10 +362,10 @@ test(
         await page.goto(base + '/?view=plugins#token=' + encodeURIComponent(journal.token));
         const manager = page.getByRole('main', { name: '插件管理' });
         await manager.waitFor();
-        const nextRow = manager.getByTestId('plugin-matters-next');
-        await nextRow.getByText('与 Matters 互斥', { exact: true }).waitFor();
-        await nextRow.getByRole('button', { name: '安装', exact: true }).click();
-        const confirmBox = nextRow.getByTestId('plugin-conflict-confirm');
+        const mattersRow = manager.getByTestId('plugin-matters');
+        await mattersRow.getByText('与 Custom Grouping 互斥', { exact: true }).waitFor();
+        await mattersRow.getByRole('button', { name: '安装', exact: true }).click();
+        const confirmBox = mattersRow.getByTestId('plugin-conflict-confirm');
         await confirmBox.waitFor();
         assert.match((await confirmBox.textContent()) ?? '', /由外部配置管理/);
         assert.equal(

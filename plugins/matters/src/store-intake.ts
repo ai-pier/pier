@@ -1,0 +1,194 @@
+import { PierError } from '@ai-pier/core';
+import { basename, dirname } from 'node:path';
+import type { MatterIntakeRecord, MatterProjectRoot } from './model.ts';
+import type { MatterRootBinding, MatterRow } from './store-types.ts';
+import { mapMatter } from './store-logic.ts';
+
+export const sqliteTables = {
+  intakes: 'matter_intakes',
+  projectRoots: 'matter_project_roots',
+  intakeRoots: 'matter_intake_roots',
+  matters: 'matters',
+  sessions: 'matter_sessions',
+  memory: 'matter_memory',
+  grants: 'matter_grants',
+  delegations: 'matter_delegations',
+};
+type Tables = typeof sqliteTables;
+type Row = Record<string, unknown>;
+export function mapRoot(row: Row): MatterProjectRoot {
+  return {
+    matterId: String(row.matter_id),
+    rootKey: String(row.root_key),
+    displayPath: String(row.display_path),
+    addedAt: String(row.added_at),
+    ...(typeof row.added_by_request_id === 'string' && {
+      addedByRequestId: row.added_by_request_id,
+    }),
+  };
+}
+export function mapRootBinding(row: Row): MatterRootBinding {
+  return {
+    matter: mapMatter(row as MatterRow),
+    createdByIntake: Boolean(row.created_by_intake),
+    ...(typeof row.added_by_request_id === 'string' && {
+      addedByRequestId: row.added_by_request_id,
+    }),
+  };
+}
+export function mapIntake(row: Row): MatterIntakeRecord {
+  const record: MatterIntakeRecord = {
+    requestId: String(row.request_id),
+    cwd: String(row.cwd),
+    lockedStandalone: Boolean(row.locked_standalone),
+    manualOverride: Boolean(row.manual_override),
+    inputRev: Number(row.input_rev),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+  for (const [field, column] of Object.entries({
+    sessionId: 'session_id',
+    rootKey: 'root_key',
+    decision: 'decision',
+    targetMatterId: 'target_matter_id',
+    duplicateSessionId: 'duplicate_session_id',
+    createdMatterId: 'created_matter_id',
+    createdTitle: 'created_title',
+    suggestionShownAt: 'suggestion_shown_at',
+    suggestionDismissedAt: 'suggestion_dismissed_at',
+    undoneAt: 'undone_at',
+    pending: 'pending_json',
+    suggestion: 'suggestion_json',
+    pendingWakeup: 'pending_wakeup_json',
+  })) {
+    const value = row[column];
+    if (typeof value === 'string')
+      Object.assign(record, { [field]: column.endsWith('_json') ? JSON.parse(value) : value });
+  }
+  if (record.rootKey)
+    record.projectName = basename(
+      basename(record.rootKey) === '.git' ? dirname(record.rootKey) : record.rootKey,
+    );
+  if (row.can_undo != null) record.canUndo = Boolean(row.can_undo);
+  return record;
+}
+
+export function stale(): never {
+  throw new PierError('intake_stale', '归组状态已变化，请刷新后重试。', 409);
+}
+
+export function manualOverrideSQL(table: string, where = 'session_id=$1') {
+  return `UPDATE ${table} SET manual_override=TRUE, pending_json=NULL, pending_wakeup_json=NULL WHERE ${where}`;
+}
+
+// The same predicate drives the workspace flag, explicit checks and the locked undo.
+function undoable(t: Tables) {
+  return `NOT i.manual_override AND NOT i.locked_standalone AND i.undone_at IS NULL
+    AND i.decision IN ('create_matter','join_as_coordinator')
+    AND EXISTS(SELECT 1 FROM ${t.sessions} s JOIN ${t.matters} m ON m.id=s.matter_id
+      WHERE s.session_id=i.session_id AND s.matter_id=i.target_matter_id AND m.status='active'
+        AND s.role='coordinator' AND s.context_mode='collaborate' AND s.work_state='active'
+        AND s.handed_over_to IS NULL AND s.indexed_by='intake' AND s.indexed_at=s.joined_at)
+    AND NOT EXISTS(SELECT 1 FROM ${t.delegations} d WHERE d.supervisor_session_id=i.session_id OR d.child_session_id=i.session_id)
+    AND NOT EXISTS(SELECT 1 FROM ${t.memory} e WHERE e.matter_id=i.target_matter_id AND (e.updated_by=i.session_id OR (e.updated_by IS NULL AND e.updated_at>=i.created_at)))
+    AND ((i.decision='join_as_coordinator' AND i.created_matter_id IS NULL) OR
+      (i.decision='create_matter' AND i.created_matter_id=i.target_matter_id
+      AND EXISTS(SELECT 1 FROM ${t.matters} m WHERE m.id=i.created_matter_id AND m.title=i.created_title AND m.summary='')
+      AND NOT EXISTS(SELECT 1 FROM ${t.sessions} s WHERE s.matter_id=i.created_matter_id AND s.session_id<>i.session_id)
+      AND NOT EXISTS(SELECT 1 FROM ${t.matters} m WHERE m.parent_id=i.created_matter_id)
+      AND NOT EXISTS(SELECT 1 FROM ${t.grants} g WHERE g.matter_id=i.created_matter_id)
+      AND NOT EXISTS(SELECT 1 FROM ${t.memory} e WHERE e.matter_id=i.created_matter_id)
+      AND NOT EXISTS(SELECT 1 FROM ${t.delegations} d WHERE d.matter_id=i.created_matter_id)
+      AND NOT EXISTS(SELECT 1 FROM ${t.projectRoots} r WHERE r.matter_id=i.created_matter_id
+        AND (r.added_by_request_id IS NULL OR r.added_by_request_id<>i.request_id))
+      AND NOT EXISTS(SELECT 1 FROM ${t.intakeRoots} r WHERE r.matter_id=i.created_matter_id AND r.request_id<>i.request_id)))`;
+}
+
+export function intakeSQL(t: Tables) {
+  const eligible = undoable(t);
+  return {
+    members: `SELECT * FROM ${t.sessions} WHERE matter_id=$1 AND work_state='active' AND context_mode='collaborate'
+      ORDER BY role ASC, updated_at DESC LIMIT 50`,
+    roots: `SELECT * FROM ${t.projectRoots} WHERE matter_id=$1 ORDER BY added_at,root_key`,
+    addRoot: `INSERT INTO ${t.projectRoots} AS r (matter_id,root_key,display_path,added_at,added_by_request_id)
+      VALUES ($1,$2,$3,$4,$5) ON CONFLICT(matter_id,root_key) DO UPDATE SET
+      display_path=CASE WHEN excluded.added_by_request_id IS NULL THEN excluded.display_path ELSE r.display_path END,
+      added_by_request_id=CASE WHEN excluded.added_by_request_id IS NULL THEN NULL ELSE r.added_by_request_id END
+      RETURNING *`,
+    link: `INSERT INTO ${t.intakeRoots} (request_id,matter_id,root_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+    removeRoot: `DELETE FROM ${t.projectRoots} WHERE matter_id=$1 AND root_key=$2`,
+    bindings: `SELECT m.*,r.added_by_request_id, EXISTS(SELECT 1 FROM ${t.intakes} i WHERE i.created_matter_id=m.id) AS created_by_intake
+      FROM ${t.projectRoots} r JOIN ${t.matters} m ON m.id=r.matter_id WHERE r.root_key=$1 AND m.status='active'
+      ORDER BY (r.added_by_request_id IS NULL) DESC, created_by_intake ASC, m.updated_at DESC LIMIT 21`,
+    start: `INSERT INTO ${t.intakes} (request_id,cwd,created_at,updated_at) VALUES ($1,$2,$3,$3) ON CONFLICT DO NOTHING`,
+    active: `SELECT i.*, (${eligible}) AS can_undo FROM ${t.intakes} i WHERE NOT i.manual_override AND i.undone_at IS NULL AND i.decision IS NOT NULL
+      AND (i.pending_wakeup_json IS NOT NULL OR (i.session_id IS NOT NULL
+        AND NOT i.locked_standalone AND i.suggestion_dismissed_at IS NULL
+        AND (i.decision IN ('suggest_only','duplicate_in_progress') OR EXISTS(
+          SELECT 1 FROM ${t.matters} m WHERE m.id=i.target_matter_id AND m.status='active')))) ORDER BY i.updated_at DESC`,
+    removeEmpty: `DELETE FROM ${t.intakes} WHERE request_id=$1 AND updated_at=$2 AND session_id IS NULL
+      AND pending_json IS NULL AND decision IS NULL AND NOT manual_override AND NOT locked_standalone`,
+    pending: `SELECT * FROM ${t.intakes} WHERE (session_id IS NULL OR pending_json IS NOT NULL)
+      AND NOT manual_override AND NOT locked_standalone`,
+    wakeups: `SELECT * FROM ${t.intakes} WHERE pending_wakeup_json IS NOT NULL AND NOT manual_override`,
+    canUndo: `SELECT i.* FROM ${t.intakes} i WHERE i.request_id=$1 AND ${eligible}`,
+    save: `UPDATE ${t.intakes} SET session_id=$1,root_key=$2,decision=$3,pending_json=$4,target_matter_id=$5,
+      duplicate_session_id=$6,created_matter_id=$7,created_title=$8,suggestion_json=$9,suggestion_shown_at=$10,
+      suggestion_dismissed_at=$11,undone_at=$12,locked_standalone=$13,input_rev=$14,manual_override=$15,
+      pending_wakeup_json=$16,updated_at=$17 WHERE request_id=$18 AND updated_at=$19 AND NOT manual_override
+      AND undone_at IS NULL AND (session_id IS NULL OR session_id=$1) RETURNING *`,
+    create: `INSERT INTO ${t.matters} (id,title,parent_id,created_at,updated_at)
+      SELECT $1,$2,$3,$4,$4 WHERE CAST($3 AS TEXT) IS NULL OR EXISTS(
+        SELECT 1 FROM ${t.matters} WHERE id=$3 AND status='active')`,
+    bind: `INSERT INTO ${t.sessions} (session_id,matter_id,role,context_mode,summary,indexed_by,indexed_at,indexed_session_updated_at,joined_at,updated_at)
+      SELECT $1,id,'coordinator','collaborate',$3,'intake',$4,$4,$4,$4 FROM ${t.matters} WHERE id=$2 AND status='active'
+      ON CONFLICT(session_id) DO NOTHING RETURNING session_id`,
+    unlink: `DELETE FROM ${t.intakeRoots} WHERE request_id=$1`,
+    // Transfer provenance when another intake still uses this root. A manual root has no owner.
+    transfer: `UPDATE ${t.projectRoots} AS r SET added_by_request_id=COALESCE(
+      (SELECT MIN(ir.request_id) FROM ${t.intakeRoots} ir WHERE ir.matter_id=r.matter_id AND ir.root_key=r.root_key),$1)
+      WHERE r.matter_id=$2 AND r.added_by_request_id=$1`,
+    cleanup: `DELETE FROM ${t.projectRoots} WHERE added_by_request_id=$1 AND matter_id=$2`,
+  };
+}
+export function intakeValues(i: MatterIntakeRecord) {
+  // Monotonic even when two decisions race within one clock tick.
+  const updatedAt = new Date(Math.max(Date.now(), Date.parse(i.updatedAt) + 1)).toISOString();
+  return [
+    i.sessionId ?? null,
+    i.rootKey ?? null,
+    i.decision ?? null,
+    JSON.stringify(i.pending) ?? null,
+    i.targetMatterId ?? null,
+    i.duplicateSessionId ?? null,
+    i.createdMatterId ?? null,
+    i.createdTitle ?? null,
+    JSON.stringify(i.suggestion) ?? null,
+    i.suggestionShownAt ?? null,
+    i.suggestionDismissedAt ?? null,
+    i.undoneAt ?? null,
+    i.lockedStandalone,
+    i.inputRev,
+    i.manualOverride,
+    JSON.stringify(i.pendingWakeup) ?? null,
+    updatedAt,
+    i.requestId,
+    i.updatedAt,
+  ];
+}
+
+export function undone(i: MatterIntakeRecord): MatterIntakeRecord {
+  return {
+    ...i,
+    decision: 'standalone',
+    lockedStandalone: true,
+    undoneAt: new Date().toISOString(),
+    pending: undefined,
+    pendingWakeup: undefined,
+  };
+}
+export function requireUndoable(row: Row | undefined) {
+  if (!row)
+    throw new PierError('intake_undo_unsafe', '事项或会话已有其他变更，无法安全撤销归组。', 409);
+  return mapIntake(row);
+}

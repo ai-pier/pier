@@ -525,3 +525,30 @@
     min-height: 36px;
   }
 }
+
+.plugin-exec-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.plugin-exec-picker-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 220px;
+  max-width: 100%;
+  font-size: 13px;
+}
+
+.plugin-exec-picker-action {
+  color: var(--muted, #6b7280);
+  font-size: 12px;
+}
+
+.plugin-exec-picker-clear {
+  font-size: 12px;
+  padding: 5px 10px;
+}

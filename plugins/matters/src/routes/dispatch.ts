@@ -1,3 +1,12 @@
+import { fullReply } from '../callback-delivery.ts';
+import type { DispatchPrompt } from '../prompts.ts';
+import {
+  cleanupWorktree,
+  collectDiffFromCommit,
+  collectGitBaseline,
+  prepareWorktree,
+} from '../worktree.ts';
+import { needsConfirmation } from '../grouping.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -5,7 +14,10 @@ import {
   agentIdPattern,
   pierMcpAccessModes,
   type Agent,
-  type PierMcpAccess,
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
+  resolvePermissionModeForCeiling,
+  type Receipt,
   type ReplySettings,
 } from '@ai-pier/core';
 import {
@@ -15,21 +27,22 @@ import {
   routingNeeds,
   routingRiskLevels,
   routingRolePattern,
-  type RoutingBudget,
   type RoutingDecision,
-  type RoutingNeed,
-  type RoutingRiskLevel,
 } from '@ai-pier/core/routing';
-import { matterLimits, matterSessionRoles, type MatterDelegation } from '../model.ts';
+import {
+  dispatchModes,
+  worktreePolicies,
+  matterLimits,
+  matterSessionRoles,
+  type DispatchMatterInput,
+  type DispatchFacts,
+  type MatterDelegation,
+} from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
 import { assertNotDemotedCoordinator } from '../handover.ts';
-import {
-  dispatchContextRefsJsonSchema,
-  maxDispatchedPromptChars,
-  type DispatchContextRefs,
-} from '../context-pack.ts';
+import { dispatchContextRefsJsonSchema, maxDispatchedPromptChars } from '../context-pack.ts';
 import { applyDispatchContextPreamble } from './dispatch-context.ts';
 
 type SupervisorConfiguration = Awaited<
@@ -50,7 +63,8 @@ export function dispatchTarget(
   const hasRouted = routed?.status === 'recommended' && Boolean(routed.agent);
   const agent = input.agent ?? (hasRouted ? routed!.agent : undefined) ?? lead?.session.agent;
   const cwd = input.cwd ?? lead?.session.cwd;
-  const deviceId = input.deviceId ?? lead?.session.device?.id;
+  // A review of a local checkout stays local even if its supervisor is remote.
+  const deviceId = 'deviceId' in input ? input.deviceId : lead?.session.device?.id;
   if (!agent) throw new PierError('invalid_request', '无法从主控继承运行时，请指定 agent。', 400);
   if (!cwd) throw new PierError('invalid_request', '无法从主控继承目录，请指定 cwd。', 400);
 
@@ -81,33 +95,22 @@ export function dispatchTarget(
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
 }
 
-export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteContext) {
-  const { host, store, assertMatterAccess, assertNoMatterGrant, resolvePierMcp } = ctx;
-  api.post<{
-    Body: {
-      matterId: string;
-      supervisorSessionId?: string;
-      callerSessionId?: string;
-      delegate?: boolean;
-      agent?: Agent;
-      cwd?: string;
-      text: string;
-      goal: string;
-      acceptanceCriteria?: string;
-      childRole?: 'member' | 'coordinator';
-      role?: string;
-      risk?: RoutingRiskLevel;
-      needs?: RoutingNeed[];
-      budget?: RoutingBudget;
-      useContextPack?: boolean;
-      contextRefs?: DispatchContextRefs;
-      deviceId?: string;
-      settings?: ReplySettings;
-      pierMcp?: PierMcpAccess;
-      maxAutoRounds?: number;
-      requestId?: string;
-    };
-  }>(
+export function registerDispatchRoute(
+  api: FastifyInstance,
+  ctx: MatterRouteContext,
+  worktreeBase?: string,
+) {
+  const {
+    host,
+    store,
+    assertMatterAccess,
+    assertNoMatterGrant,
+    resolvePierMcp,
+    permissionModesForInheritance,
+    matterPermissionMode,
+    dispatchPrompts,
+  } = ctx;
+  api.post<{ Body: DispatchMatterInput }>(
     '/matters/dispatch',
     {
       schema: {
@@ -117,6 +120,10 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
           required: ['matterId', 'text', 'goal'],
           properties: {
             matterId: uuidParam,
+            mode: { type: 'string', enum: [...dispatchModes] },
+            targetDelegationId: uuidParam,
+            worktree: { type: 'string', enum: [...worktreePolicies] },
+            baseBranch: { type: 'string', minLength: 1, maxLength: 256 },
             supervisorSessionId: sessionIdParam,
             callerSessionId: sessionIdParam,
             delegate: { type: 'boolean' },
@@ -176,6 +183,9 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
         supervisorSessionId,
         callerSessionId,
         delegate = true,
+        mode = 'work',
+        targetDelegationId,
+        baseBranch,
         text,
         goal,
         acceptanceCriteria,
@@ -190,17 +200,33 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
         maxAutoRounds,
         requestId = randomUUID(),
       } = req.body;
-      const effectiveRole = routingRole ?? 'work';
+      const caller = host.getTrustedCallerSession?.(req) ?? host.getMcpCaller?.(req);
+      async function checkConfirmation(id: string, creation = false) {
+        if (
+          needsConfirmation(creation ? await store.getIntake(id) : await store.getSessionIntake(id))
+        )
+          throw new PierError(
+            'intake_confirmation_required',
+            '当前会话正在等待用户确认重复任务或归组建议，请先停手等待用户确认后再派发子任务。',
+            409,
+          );
+      }
+      if (caller?.requestId) await checkConfirmation(caller.requestId, true);
+      const candidateCallerIds = [
+        ...new Set(
+          [caller?.sessionId, callerSessionId, supervisorSessionId].filter((id): id is string =>
+            Boolean(id),
+          ),
+        ),
+      ];
+      for (const id of candidateCallerIds) await checkConfirmation(id);
+      const effectiveRole = routingRole ?? mode;
       const normalizedNeeds = needs?.length ? [...new Set(needs)] : undefined;
       const matter = await store.requireMatter(matterId);
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
         throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
       const bindings = await store.listBindings(matterId);
-      const trustedCallerId = host.getTrustedCallerSession?.(req)?.sessionId;
-      const candidateCallerIds = [trustedCallerId, callerSessionId, supervisorSessionId].filter(
-        (id): id is string => Boolean(id),
-      );
       if (candidateCallerIds.length > 0) {
         assertNotDemotedCoordinator(bindings, candidateCallerIds);
       }
@@ -219,18 +245,68 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
           );
         }
       }
+      if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
+        await checkConfirmation(effectiveSupervisorId);
+      const experimental = await store.getExperimentalSettings();
+      const { agent: presetAgent, ...preset } =
+        (experimental.enabled && experimental.dispatchProfiles[mode]) || {};
+      const agent = req.body.agent ?? presetAgent;
+      const overrides = req.body.settings;
+      if (req.body.agent && presetAgent && req.body.agent !== presetAgent) {
+        delete preset.provider;
+        delete preset.model;
+        delete preset.effort;
+      } else if (overrides?.provider && overrides.provider !== preset.provider) {
+        delete preset.model;
+        delete preset.effort;
+      } else if (overrides?.model && overrides.model !== preset.model) {
+        delete preset.effort;
+      }
+      if (!effectiveSupervisorId && req.body.worktree === 'create')
+        throw new PierError('invalid_request', '创建托管工作副本需要关联主控托管单。', 400);
+      const worktreePolicy = !effectiveSupervisorId
+        ? 'none'
+        : (req.body.worktree ??
+          (experimental.enabled && experimental.autoWorktreeEnabled ? 'auto' : 'none'));
+      let review: MatterDelegation | undefined;
+      if (targetDelegationId) {
+        if (mode !== 'review')
+          throw new PierError('invalid_request', '只有审查任务可关联待审托管单。');
+        review = await store.getDelegation(targetDelegationId);
+        if (
+          !review ||
+          review.matterId !== matterId ||
+          review.supervisorSessionId !== effectiveSupervisorId ||
+          review.status === 'cancelled' ||
+          (review.dispatchMode !== 'work' && review.dispatchMode !== 'plan')
+        )
+          throw new PierError(
+            'invalid_review_target',
+            '请选择同事项同主控的未取消执行或方案托管单。',
+            409,
+          );
+        if (!(await host.authorizeSession(req, 'read', review.childSessionId)))
+          throw new PierError('session_access_denied', '无权读取待审会话。', 403);
+      }
       let lead: SupervisorConfiguration | undefined;
       if (effectiveSupervisorId) {
+        if (
+          host.getRequestPrincipal(req)?.role === 'user' &&
+          !(await host.authorizeSession(req, 'reply', effectiveSupervisorId))
+        )
+          throw new PierError('session_access_denied', '无权操作该主控会话。', 403);
         try {
           lead = await host.readSessionConfiguration(effectiveSupervisorId);
         } catch (error) {
-          if (!req.body.agent && error instanceof PierError && error.status === 404)
+          if (!agent && error instanceof PierError && error.status === 404)
             throw new PierError('invalid_request', '主控会话不存在，无法继承 agent。', 400);
           throw error;
         }
       }
-      const targetDeviceId = req.body.deviceId ?? lead?.session.device?.id;
-      const targetCwd = req.body.cwd ?? lead?.session.cwd;
+      const targetDeviceId =
+        req.body.deviceId ?? (review ? review.deviceId : lead?.session.device?.id);
+      const targetCwd = req.body.cwd ?? review?.cwd ?? lead?.session.cwd;
+      const explicitSettings = { ...preset, ...overrides };
       const ancestors = await store.ancestorChain(matterId);
       const ancestorScopeIds = [...ancestors].reverse().map((ancestor) => ancestor.id);
 
@@ -239,9 +315,8 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
       // explicit/manual parameters untouched while still enforcing hard `forbid` rules.
       let routed: RoutingDecision | undefined;
       if (delegate && effectiveSupervisorId && lead) {
-        const explicitSettings = req.body.settings ?? {};
         const explicitSelection = {
-          ...(req.body.agent && { agent: req.body.agent }),
+          ...(agent && { agent }),
           ...(explicitSettings.provider && { provider: explicitSettings.provider }),
           ...(explicitSettings.model && { model: explicitSettings.model }),
           ...(explicitSettings.effort && { effort: explicitSettings.effort }),
@@ -251,7 +326,7 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
         };
         const leadProvider =
           lead.provider ?? lead.session.provider ?? lead.replySelection?.provider;
-        const sameDeviceHint = !targetDeviceId || targetDeviceId === lead.session.device?.id;
+        const sameDeviceHint = targetDeviceId === lead.session.device?.id;
         const inheritedHint = sameDeviceHint
           ? {
               agent: lead.session.agent,
@@ -275,7 +350,11 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
         });
       }
 
-      const target = dispatchTarget(req.body, lead, routed);
+      const target = dispatchTarget(
+        { agent, cwd: targetCwd, deviceId: targetDeviceId, settings: explicitSettings },
+        lead,
+        routed,
+      );
       await host.assertDispatchRouteAllowed?.(req, {
         role: effectiveRole,
         deviceId: target.deviceId,
@@ -303,26 +382,151 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
           400,
         );
       }
-      const effectivePierMcp = await resolvePierMcp(pierMcp, target.agent, target.deviceId);
-      const receipt = await host.createSession({
-        ...target,
-        text: finalText,
+      const remote =
+        !!target.deviceId &&
+        !(await host.listDevices()).some((d) => d.local && d.id === target.deviceId);
+      if (!remote && host.getRequestPrincipal(req)?.role === 'user')
+        throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
+      const ceiling = lead?.replySelection?.permissionMode;
+      const requested = target.settings?.permissionMode;
+      if (
+        mode === 'work' &&
+        requested &&
+        ceiling &&
+        !isPermissionModeWithinCeiling(requested, ceiling)
+      )
+        throw new PierError('permission_ceiling_exceeded', '派发权限不得超过主控当前权限。', 409);
+      const preferred =
+        mode === 'work'
+          ? (requested ?? ceiling ?? (await matterPermissionMode(matter)))
+          : mode === 'plan'
+            ? 'plan'
+            : 'read-only';
+      const readOnly = isReadOnlyPermissionMode(preferred);
+      if (readOnly && preferred) {
+        const modes = await permissionModesForInheritance(target.agent, target.deviceId);
+        const permissionMode = resolvePermissionModeForCeiling(preferred, modes);
+        if (
+          !permissionMode ||
+          !isReadOnlyPermissionMode(permissionMode) ||
+          (ceiling && !isPermissionModeWithinCeiling(permissionMode, ceiling))
+        )
+          throw new PierError(
+            'permission_mode_unavailable',
+            '目标运行时不支持只读权限，无法派发只读审查或方案任务，请改派给支持只读模式的运行时。',
+            409,
+          );
+        target.settings = { ...target.settings, permissionMode };
+      }
+      if (
+        !readOnly &&
+        pierMcp &&
+        worktreePolicy !== 'none' &&
+        !remote &&
+        !(await host.creationCapabilities(target.agent, target.deviceId)).pierMcp
+      )
+        throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
+      const mcp = await resolvePierMcp(
+        readOnly ? undefined : pierMcp,
+        target.agent,
+        target.deviceId,
+      );
+      const effectivePierMcp = readOnly && mcp ? 'read' : mcp;
+      const authorizeDirectory = host.authorizeDirectory?.bind(host);
+      const prompt: DispatchPrompt = { experimental, mode, readOnly };
+      if (review) {
+        const context: NonNullable<DispatchPrompt['reviewTarget']> = { delegation: review };
+        if (review.dispatchMode === 'plan') {
+          const output = fullReply(await host.readSession(review.childSessionId, 1));
+          context.output =
+            output && output.length > 20_000
+              ? output.slice(0, 19_990).replace(/[\uD800-\uDBFF]$/, '') + '\n（终稿已截断）'
+              : output;
+        } else if (!review.deviceId && review.cwd && review.worktreeBaseCommit) {
+          context.diff = await collectDiffFromCommit(
+            review.cwd,
+            review.worktreeBaseCommit,
+            authorizeDirectory,
+          );
+        }
+        prompt.reviewTarget = context;
+      }
+      const operation = worktreePolicy !== 'none' && (await host.readOperation?.(requestId));
+      const { cwd, worktree, created } = await prepareWorktree({
         requestId,
-        request: req,
-        ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
-        ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
-        pluginData: {
+        hasOperation: !!operation,
+        cwd: target.cwd,
+        mode,
+        worktree: worktreePolicy,
+        baseBranch,
+        worktreeBase,
+        readOnly,
+        remote,
+        authorizeDirectory,
+      });
+      let receipt: Receipt;
+      let collisionWarning: string | undefined;
+      try {
+        if (readOnly)
+          prompt.gitBaseline = remote
+            ? { status: 'remote', cwd }
+            : await collectGitBaseline(cwd, authorizeDirectory);
+        if (
+          mode === 'work' &&
+          !readOnly &&
+          worktreePolicy === 'none' &&
+          (await store.listDelegations({ onlyOpen: true })).some(
+            (d) =>
+              d.dispatchMode === 'work' &&
+              d.cwd === cwd &&
+              d.deviceId === (remote ? target.deviceId : undefined),
+          )
+        )
+          collisionWarning = '同目录已有其他开放的执行任务，请协调修改范围或使用独立工作副本。';
+        const dispatch: DispatchFacts = {
+          dispatchMode: mode,
+          targetDelegationId,
+          worktreeManaged: worktree.managed,
+          worktreePath: worktree.path,
+          worktreeBranch: worktree.branch,
+          worktreeRepoRoot: worktree.repoRoot,
+          worktreeBaseBranch: worktree.baseBranch,
+          worktreeBaseCommit: worktree.baseCommit,
+        };
+        const pluginData = {
           matters: {
             matterId,
             role: childRole,
             contextMode: 'collaborate',
-            ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
+            supervisorSessionId: effectiveSupervisorId,
             goal,
             acceptanceCriteria,
             maxAutoRounds,
+            dispatch,
           },
-        },
-      });
+        };
+        dispatchPrompts.set(pluginData, prompt);
+        receipt = await host.createSession({
+          ...target,
+          cwd,
+          text: finalText,
+          requestId,
+          request: req,
+          ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
+          ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
+          pluginData,
+        });
+      } catch (error) {
+        if (
+          created &&
+          !(
+            error instanceof PierError &&
+            ['delivery_unknown', 'plugin_binding_failed'].includes(error.code)
+          )
+        )
+          await cleanupWorktree(worktree, { cancel: true });
+        throw error;
+      }
       const childSessionId = receipt.sessionId;
       let delegation: MatterDelegation | undefined;
       if (childSessionId && effectiveSupervisorId) {
@@ -333,7 +537,7 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
           })
         ).find((d) => d.matterId === matterId);
       }
-      return { receipt, delegation };
+      return { receipt, delegation, worktree, collisionWarning };
     },
   );
 }

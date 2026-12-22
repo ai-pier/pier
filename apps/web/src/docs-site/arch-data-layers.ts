@@ -74,15 +74,6 @@ export const officialPlugins: readonly OfficialPluginBrief[] = [
     },
   },
   {
-    id: 'matters-next',
-    pkg: '@ai-pier/plugin-matters-next',
-    icon: 'layers',
-    summary: {
-      zh: '新一代事项协作视图，按事项派发对话、共享记忆并逐轮验收成果。',
-      en: 'Next-gen Matters view for dispatching sessions, sharing memory & reviewing rounds.',
-    },
-  },
-  {
     id: 'terminal',
     pkg: '@ai-pier/plugin-terminal',
     icon: 'terminal',
@@ -296,10 +287,10 @@ export const archLayers: readonly ArchLayerItem[] = [
     packages: [
       {
         id: 'pier-plugin-v1',
-        name: 'PierPlugin v1 (11)',
+        name: 'PierPlugin v1 (10)',
         note: {
-          zh: '11 大官方插件按需加载（默认 0 插件）',
-          en: '11 official opt-in plugins (0 by default)',
+          zh: '10 大官方插件按需加载（默认 0 插件）',
+          en: '10 official opt-in plugins (0 by default)',
         },
       },
       {
@@ -321,12 +312,12 @@ export const archLayers: readonly ArchLayerItem[] = [
     ],
     responsibilities: {
       zh: [
-        'PierPlugin v1 覆盖 11 个官方插件（matters、matters-next、terminal、preview、files、git、screen、cron、usage、notify、sync），默认 0 插件，单个插件启动异常完全隔离并上报 /api/plugins/diagnostics。',
+        'PierPlugin v1 覆盖 10 个官方插件（matters、terminal、preview、files、git、screen、cron、usage、notify、sync），默认 0 插件，单个插件启动异常完全隔离并上报 /api/plugins/diagnostics。',
         'RuntimeExtension v1 将 Codex CLI、Claude Code、Agy CLI/App、Gemini CLI / OpenCode (ACP) 与私有运行时解耦在核心仓之外，声明各自能力矩阵。',
         'ProviderExtension v1 对接 openai-responses / anthropic-messages / openai-chat 代理网关，不修改原生 CLI 全局配置文件，支持按协议默认网关与无损 Fork 切换。',
       ],
       en: [
-        'PierPlugin v1 powers 11 official opt-in plugins (matters, matters-next, terminal, preview, files, git, screen, cron, usage, notify, sync) with zero loaded by default and isolated startup diagnostics.',
+        'PierPlugin v1 powers 10 official opt-in plugins (matters, terminal, preview, files, git, screen, cron, usage, notify, sync) with zero loaded by default and isolated startup diagnostics.',
         'RuntimeExtension v1 decouples Codex CLI, Claude Code, Agy CLI/App, Gemini CLI / OpenCode (ACP), and custom runtimes outside core with dynamic capability discovery.',
         'ProviderExtension v1 connects openai-responses, anthropic-messages, and openai-chat gateways without mutating native CLI configs, supporting per-wireApi defaults and Fork-on-Switch.',
       ],

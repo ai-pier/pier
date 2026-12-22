@@ -141,6 +141,7 @@ program
       const servers: SessionMcpProvider['servers'] = (access, scope) =>
         pierMcpServers({
           sessionId: scope?.sessionId,
+          requestId: scope?.restrictedPluginId ? undefined : scope?.requestId,
           access,
           command: process.execPath,
           args: [process.argv[1]],

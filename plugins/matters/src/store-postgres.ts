@@ -1,3 +1,16 @@
+import {
+  intakeSQL,
+  manualOverrideSQL,
+  mapIntake,
+  mapRoot,
+  mapRootBinding,
+  requireUndoable,
+  stale,
+  intakeValues,
+  undone,
+} from './store-intake.ts';
+import type { IntakePlacement } from './store-types.ts';
+import type { MatterIntakeRecord } from './model.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
@@ -10,13 +23,21 @@ import {
   type InheritedMemoryGroup,
   type Matter,
   type MatterMemoryEntry,
+  type MatterExperimentalSettings,
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
   type UpdateMatterInput,
   type UpdateMatterSessionIndexInput,
+  type CreateMatterMemoryInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
-import { mapBinding, mapMatter } from './store-logic.ts';
+import {
+  assertArchivable,
+  parseExperimentalSettings,
+  mergeExperimentalSettings,
+  mapBinding,
+  mapMatter,
+} from './store-logic.ts';
 import {
   assignSessionPostgres,
   mutateContextPackPostgres,
@@ -78,6 +99,170 @@ export class PostgresMattersStore
 
   async close(): Promise<void> {
     this.closed = true;
+  }
+
+  private readonly sql = intakeSQL(this.tables);
+
+  async listIntakeMembers(matterId: string) {
+    const { rows } = await this.db.query<BindingRow>(this.sql.members, [matterId]);
+    return rows.map(mapBinding);
+  }
+  async listProjectRoots(matterId: string) {
+    return (await this.db.query(this.sql.roots, [matterId])).rows.map(mapRoot);
+  }
+  async listRootBindingsByRootKey(rootKey: string) {
+    return (await this.db.query(this.sql.bindings, [rootKey])).rows.map(mapRootBinding);
+  }
+  private async putRoot(
+    tx: PluginSqlExecutor,
+    matterId: string,
+    rootKey: string,
+    displayPath: string,
+    requestId?: string,
+  ) {
+    const { rows } = await tx.query(this.sql.addRoot, [
+      matterId,
+      rootKey,
+      displayPath,
+      new Date().toISOString(),
+      requestId ?? null,
+    ]);
+    if (requestId) await tx.query(this.sql.link, [requestId, matterId, rootKey]);
+    return mapRoot(rows[0]);
+  }
+  async addProjectRoot(matterId: string, rootKey: string, displayPath: string, requestId?: string) {
+    const root = await this.db.transaction((tx) =>
+      this.putRoot(tx, matterId, rootKey, displayPath, requestId),
+    );
+    this.touch();
+    return root;
+  }
+  async removeProjectRoot(matterId: string, rootKey: string) {
+    const result = await this.db.transaction(async (tx) => {
+      const removed = await tx.query(this.sql.removeRoot, [matterId, rootKey]);
+      await tx.query(`DELETE FROM ${this.tables.intakeRoots} WHERE matter_id=$1 AND root_key=$2`, [
+        matterId,
+        rootKey,
+      ]);
+      return Boolean(removed.rowCount);
+    });
+    this.touch();
+    return result;
+  }
+  async getIntake(requestId: string): Promise<MatterIntakeRecord | undefined> {
+    const { rows } = await this.db.query(
+      `SELECT * FROM ${this.tables.intakes} WHERE request_id=$1`,
+      [requestId],
+    );
+    return rows[0] && mapIntake(rows[0]);
+  }
+  async getSessionIntake(sessionId: string): Promise<MatterIntakeRecord | undefined> {
+    const { rows } = await this.db.query(
+      `SELECT * FROM ${this.tables.intakes} WHERE session_id=$1`,
+      [sessionId],
+    );
+    return rows[0] && mapIntake(rows[0]);
+  }
+  async listActiveIntakes() {
+    return (await this.db.query(this.sql.active)).rows.map(mapIntake);
+  }
+  async removeEmptyIntake(requestId: string, updatedAt: string) {
+    await this.db.query(this.sql.removeEmpty, [requestId, updatedAt]);
+  }
+  async listPendingIntakes() {
+    return (await this.db.query(this.sql.pending)).rows.map(mapIntake);
+  }
+  async listPendingWakeupIntakes() {
+    return (await this.db.query(this.sql.wakeups)).rows.map(mapIntake);
+  }
+  async startIntake(requestId: string, cwd: string) {
+    await this.db.query(this.sql.start, [requestId, cwd, new Date().toISOString()]);
+    const record = (await this.getIntake(requestId))!;
+    if (record.cwd !== cwd) stale();
+    return record;
+  }
+  async markIntakeManualOverride(sessionId: string) {
+    await this.db.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
+  }
+  private async writeIntake(tx: PluginSqlExecutor, record: MatterIntakeRecord) {
+    const { rows } = await tx.query(this.sql.save, intakeValues(record));
+    if (!rows[0]) stale();
+    return mapIntake(rows[0]);
+  }
+  async saveIntake(record: MatterIntakeRecord, placement?: IntakePlacement) {
+    const saved = await this.db.transaction(async (tx) => {
+      if (placement) {
+        const existingId = record.createdMatterId ? placement.parentId : record.targetMatterId;
+        if (existingId) {
+          const { rows } = await tx.query(
+            `SELECT id FROM ${this.tables.matters} WHERE id=$1 AND status='active' FOR UPDATE`,
+            [existingId],
+          );
+          if (!rows[0]) stale();
+        }
+      }
+      const i = await this.writeIntake(tx, record);
+      if (placement) {
+        const { createdMatterId, createdTitle, sessionId, targetMatterId, requestId, updatedAt } =
+          i;
+        if (createdMatterId)
+          await tx.query(this.sql.create, [
+            createdMatterId,
+            createdTitle,
+            placement.parentId ?? null,
+            updatedAt,
+          ]);
+        const bound = await tx.query(this.sql.bind, [
+          sessionId,
+          targetMatterId,
+          placement.summary,
+          updatedAt,
+        ]);
+        if (!bound.rows[0]) stale();
+        for (const r of placement.roots)
+          await this.putRoot(tx, targetMatterId!, r.rootKey, r.displayPath, requestId);
+        await tx.query(`UPDATE ${this.tables.matters} SET updated_at=$1 WHERE id=$2`, [
+          updatedAt,
+          targetMatterId,
+        ]);
+      }
+      return i;
+    });
+    this.touch();
+    return saved;
+  }
+  async canUndoIntake(record: MatterIntakeRecord) {
+    return Boolean((await this.db.query(this.sql.canUndo, [record.requestId])).rows[0]);
+  }
+  async undoIntake(record: MatterIntakeRecord) {
+    const saved = await this.db.transaction(async (tx) => {
+      const { matters, sessions, intakes, projectRoots } = this.tables;
+      const ids = [record.requestId];
+      // Lock the FK parent first to exclude new grants, memory, children and members.
+      await tx.query(
+        `SELECT m.id FROM ${matters} m JOIN ${intakes} i ON m.id=i.target_matter_id WHERE i.request_id=$1 FOR UPDATE OF m`,
+        ids,
+      );
+      await tx.query(`SELECT * FROM ${intakes} WHERE request_id=$1 FOR UPDATE`, ids);
+      await tx.query(
+        `SELECT * FROM ${sessions} WHERE session_id=(SELECT session_id FROM ${intakes} WHERE request_id=$1) FOR UPDATE`,
+        ids,
+      );
+      await tx.query(
+        `SELECT root_key FROM ${projectRoots} WHERE matter_id=(SELECT target_matter_id FROM ${intakes} WHERE request_id=$1) AND added_by_request_id=$1 FOR UPDATE`,
+        ids,
+      );
+      const i = requireUndoable((await tx.query(this.sql.canUndo, ids)).rows[0]);
+      await tx.query(`DELETE FROM ${sessions} WHERE session_id=$1`, [i.sessionId]);
+      await tx.query(this.sql.unlink, ids);
+      await tx.query(this.sql.transfer, [i.requestId, i.targetMatterId]);
+      await tx.query(this.sql.cleanup, [i.requestId, i.targetMatterId]);
+      if (i.createdMatterId)
+        await tx.query(`DELETE FROM ${matters} WHERE id=$1`, [i.createdMatterId]);
+      return this.writeIntake(tx, undone(i));
+    });
+    this.touch();
+    return saved;
   }
 
   async listMatters(options?: {
@@ -306,6 +491,36 @@ export class PostgresMattersStore
     return mapMatter(res.rows[0]);
   }
 
+  async getExperimentalSettings() {
+    this.ensureOpen();
+    const { rows } = await this.db.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings'`,
+    );
+    return parseExperimentalSettings(rows[0]?.value);
+  }
+
+  async updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {
+    this.ensureOpen();
+    const settings = await this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO ${this.tables.settings}(key,value) VALUES ('experimental_settings',$1)
+        ON CONFLICT(key) DO NOTHING`,
+        [JSON.stringify(parseExperimentalSettings())],
+      );
+      const { rows } = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings' FOR UPDATE`,
+      );
+      const merged = mergeExperimentalSettings(parseExperimentalSettings(rows[0].value), patch);
+      await tx.query(
+        `UPDATE ${this.tables.settings} SET value=$1 WHERE key='experimental_settings'`,
+        [JSON.stringify(merged)],
+      );
+      return merged;
+    });
+    this.touch();
+    return settings;
+  }
+
   async updateMatter(id: string, input: UpdateMatterInput): Promise<Matter> {
     this.ensureOpen();
     const row = await this.db.transaction(async (tx) => {
@@ -318,6 +533,15 @@ export class PostgresMattersStore
       const v = prepareUpdateMatterValues(current, input);
       if (v.parentId !== current.parentId) {
         await this.assertValidParent(id, v.parentId, tx);
+      }
+      await tx.query(manualOverrideSQL(this.tables.intakes, 'created_matter_id=$1'), [id]);
+      if (current.status !== 'archived' && input.status === 'archived') {
+        const open = await tx.query(
+          `SELECT 1 FROM ${this.tables.delegations}
+        WHERE matter_id=$1 AND status NOT IN ('completed','cancelled') LIMIT 1`,
+          [id],
+        );
+        assertArchivable(open.rows.length > 0);
       }
       const now = new Date().toISOString();
       const res = await tx.query<MatterRow>(
@@ -592,16 +816,34 @@ export class PostgresMattersStore
     };
   }
 
+  async createMemory(matterId: string, input: CreateMatterMemoryInput) {
+    await this.requireMatter(matterId);
+    if (!this.memory.create)
+      throw new PierError('memory_create_unsupported', '当前记忆后端不支持自动分配键。', 501);
+    const entry = await this.memory.create(matterId, input);
+    await this.memoryChanged(matterId);
+    return entry;
+  }
+
   async upsertMemory(matterId: string, input: UpsertMatterMemoryInput): Promise<MatterMemoryEntry> {
     this.ensureOpen();
     await this.requireMatter(matterId);
     const entry = await this.memory.upsert(matterId, input);
+    await this.memoryChanged(matterId);
+    return entry;
+  }
+
+  private async memoryChanged(matterId: string) {
+    if (!(this.memory instanceof PostgresMatterMemoryStore)) {
+      await this.db.query(manualOverrideSQL(this.tables.intakes, 'target_matter_id=$1'), [
+        matterId,
+      ]);
+    }
     await this.db.query(`UPDATE ${this.tables.matters} SET updated_at = $1 WHERE id = $2`, [
       new Date().toISOString(),
       matterId,
     ]);
     this.touch();
-    return entry;
   }
 
   async removeMemory(matterId: string, key: string): Promise<boolean> {

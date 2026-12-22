@@ -2,7 +2,7 @@
 
 [English](./matters.en.md) · **简体中文** · [文档中心](./README.md) · [CLI、MCP 与 HTTP 参考](./api.md)
 
-Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 9 个、读写 28 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
+Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 10 个、读写 30 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
 
 ### 最省心正确姿势（0 手动建事项、0 手动建主控）
 
@@ -79,7 +79,7 @@ flowchart TB
 | ------------------ | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
 | **适用范围**       | **所有独立交付任务**：功能开发、缺陷排障、多文件改动、长单测、文档撰写、需要可见性/人工介入/验收的工作 | **仅限单回合内无独立交付物的一次性只读检索**（例如临时读几个文件汇总答案） |
 | **事项可见性**     | 完整出现在 Web 侧栏、会话花名册与托管板中，支持实时流观测                                              | 用户与同组其他主控完全看不到，也不会进入事项花名册                         |
-| **介入与接管**     | 用户随时可点开查看、发消息接管、处理原生审批或通过行动卡拍板                                           | 无法被用户或同组主控接管、打回或跨会话 `@` 引用                            |
+| **介入与接管**     | 用户随时可点开查看、补充消息、显式接管、处理原生审批或通过行动卡拍板                                   | 无法被用户或同组主控接管、打回或跨会话 `@` 引用                            |
 | **自动回调与集成** | 完成后自动合并回调 `<pier-matter-events>`，带状态机与轮次熔断                                          | 无托管生命周期，失败或中断难以追踪复用                                     |
 
 > **铁律**：凡是能独立成项的开发、排障、多文件改动或长验证，**必须**用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话，严禁用运行时私有 subagent 替代。
@@ -246,7 +246,7 @@ _图 3：`MatterDrawer`「共享记忆」标签页实景——查看子事项 `W
    派发正式事项子会话，禁止用运行时私有 subagent 替代。
 3. **读后即回写 `note`**：深读或验收后及时调用 `matter_session_note`
    或 `pier matter note` 回写摘要、标签与 `workState`，避免重复深读。
-4. **内部周知不触发人工接管**：主控补充上下文或打回修复，
+4. **标明主控消息来源**。主控补充上下文或打回修复时，
    统一用 MCP `session_send` 或 CLI `pier send <id> --as-agent`。
 ```
 
@@ -415,8 +415,8 @@ flowchart TB
   ACT & REV -->|"达到轮次熔断<br/>或 matter_escalate"| HUM
   HUM -->|"点击拍板选项<br/>或恢复托管"| ACT
 
-  ACT & HUM -->|"用户直发消息接管"| PAUSE
-  PAUSE -->|"抽屉恢复<br/>或 --status active"| ACT
+  ACT & REV & HUM & APPR -->|"用户显式接管"| PAUSE
+  PAUSE -->|"恢复托管"| ACT
 
   HUM & PAUSE -->|"取消托管<br/>或移出事项"| CAN
 ```
@@ -426,8 +426,8 @@ flowchart TB
 - **不打断正在对话的主控（合并回调）**：主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会静默排队；等主控回到 `idle` 后，引擎在去抖窗口（默认 `800 ms`，可通过插件选项 `coalesceMs` 配置）内合并为**一条** `<pier-matter-events>` 唤醒主控，绝不抢断你正在和主控的对话。
 - **中层防提前冒泡**：递归派发的中层主控（`childRole: "coordinator"`）在自身还有未完结的下级托管单时，其阶段性空闲**不会**提前惊动上级主控；待所有下级托管完结并完成总结后，才向上汇报。
 - **原生审批透传（`waiting-approval`）**：子会话触发原生审批时，托管状态同步变为 `waiting-approval` 并浮出到工作台等待人工审批；开启自动唤醒时会同步知会主控（不消耗自动验收轮次），审批决定权始终归用户。
-- **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 20`，可配 `0..100`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。此外，用户直接向该子会话发任意消息会自动解除 `needs-human` 告警并切入 `paused-by-human`，也可在侧栏行尾点 `×` 一键解除待拍板告警。
-- **人工接管保护（`paused-by-human`）**：用户亲自向被托管子会话发消息时，自动暂停该托管单的自动回调，避免主控「抢话」；而主控通过 MCP `session_send` 或 CLI `pier send --as-agent` 发送指令不会触发暂停。人工处理完后随时可在 `MatterDrawer` 点「恢复自动回调」或运行 `pier matter delegation <id> --status active` 恢复。
+- **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 20`，可配 `0..100`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。直接向子会话发送消息会保留待拍板状态。
+- **人工插话与接管**。向托管中的子会话补充消息不会自动暂停托管。消息送达后，主控等待子会话处理新输入再验收。排队时，上一轮结束不会触发新输入的验收。要暂停自动回调，请点击「接管」或运行 `pier matter takeover <delegationId>`。处理完毕后点击「恢复托管」或运行 `pier matter resume <delegationId>`，系统会重新核对子会话状态。
 
 ![会话顶部待介入拍板行动卡与右侧 PierSidePane 并排工作台实景](./images/matters-action-card-sidepane.png)
 
@@ -441,16 +441,16 @@ _图 4：三栏并排协同实景——中间主控会话顶部常驻「子任�
 
 ### 常见排障与反模式避坑清单
 
-| 反模式 / 常见现象                                       | 根因与风险                                                                     | 正确做法                                                                                                                     |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| **让主控亲自写大段代码或跑长测试**                      | 主控长时间处于 `running`，既阻塞人类继续提想法，也延迟接收其他子会话回调       | 保持主控轻量统筹；把独立编码、排障、长测试一律通过 `matter_dispatch` 下放给子会话                                            |
-| **多路子会话挤在同一个工作目录**                        | 产生 `.git/index.lock` 争用、互相覆盖修改、diff 混杂无法独立验收               | 每条并行线提前 `git worktree add -b feat/<track>` 分配独立目录，并在派发指令写明文件写边界                                   |
-| **用运行时原生 subagent 替代正式派发**                  | 事项侧栏与花名册完全不可见，无法回调、无法中断接管、无法统一验收               | 独立交付一律走 `matter_dispatch` / `pier matter dispatch`；原生 subagent 仅做单回合只读检索                                  |
-| **把 API Key 或私钥写进共享记忆或 `plugins.json`**      | 共享记忆会对事项内所有协作会话暴露，配置明文也易随备份泄露                     | 密钥留在本地环境变量或权限 `0600` 的 `providers.json`；共享记忆只存规范、路径与架构决策                                      |
-| **主控用普通 `pier send` 通知子会话，导致回调莫名暂停** | 未带 `--as-agent` 时服务端识别为「人类手动发消息」，自动进入 `paused-by-human` | 主控推进子会话务必使用 MCP `session_send` 或 CLI `pier send <id> --as-agent --text "..."`                                    |
-| **几十条会话全部堆在活跃列表，每次排查盲目全量深读**    | 侧栏噪声大、上下文窗口被无关旧会话迅速耗尽                                     | 检索先加 `--only-active` / `--query`；读后用 `pier matter note` 回写摘要与状态；常用侧栏悬停归档与头部 `清理 N` 保持列表清爽 |
-| **跨运行时派发时硬传 `--mcp read-write` 导致创建失败**  | 部分桌面运行时（如无动态会话 MCP 能力时）不支持强挂 session MCP                | CLI 派发时省略 `--mcp` 由 Pier 自动按运行时能力协商；无 MCP 的子会话仍可通过 `pier matter show` 读取记忆                     |
-| **触发 `needs-human` 但只写了一句「卡住了」**           | 人工还得翻半天日志才能知道需要拍什么板                                         | 升级时务必用 `--reason` 写清卡点并用多个 `--option` 给出可直接点击拍板的候选方案                                             |
+| 反模式 / 常见现象                                      | 根因与风险                                                               | 正确做法                                                                                                                     |
+| ------------------------------------------------------ | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| **让主控亲自写大段代码或跑长测试**                     | 主控长时间处于 `running`，既阻塞人类继续提想法，也延迟接收其他子会话回调 | 保持主控轻量统筹；把独立编码、排障、长测试一律通过 `matter_dispatch` 下放给子会话                                            |
+| **多路子会话挤在同一个工作目录**                       | 产生 `.git/index.lock` 争用、互相覆盖修改、diff 混杂无法独立验收         | 每条并行线提前 `git worktree add -b feat/<track>` 分配独立目录，并在派发指令写明文件写边界                                   |
+| **用运行时原生 subagent 替代正式派发**                 | 事项侧栏与花名册完全不可见，无法回调、无法中断接管、无法统一验收         | 独立交付一律走 `matter_dispatch` / `pier matter dispatch`；原生 subagent 仅做单回合只读检索                                  |
+| **把 API Key 或私钥写进共享记忆或 `plugins.json`**     | 共享记忆会对事项内所有协作会话暴露，配置明文也易随备份泄露               | 密钥留在本地环境变量或权限 `0600` 的 `providers.json`；共享记忆只存规范、路径与架构决策                                      |
+| **想暂停托管时只向子会话发消息**                       | 人工插话后自动回调仍然有效                                               | 使用 `pier matter takeover <id>` 暂停回调，处理后用 `pier matter resume <id>` 恢复                                           |
+| **几十条会话全部堆在活跃列表，每次排查盲目全量深读**   | 侧栏噪声大、上下文窗口被无关旧会话迅速耗尽                               | 检索先加 `--only-active` / `--query`；读后用 `pier matter note` 回写摘要与状态；常用侧栏悬停归档与头部 `清理 N` 保持列表清爽 |
+| **跨运行时派发时硬传 `--mcp read-write` 导致创建失败** | 部分桌面运行时（如无动态会话 MCP 能力时）不支持强挂 session MCP          | CLI 派发时省略 `--mcp` 由 Pier 自动按运行时能力协商；无 MCP 的子会话仍可通过 `pier matter show` 读取记忆                     |
+| **触发 `needs-human` 但只写了一句「卡住了」**          | 人工还得翻半天日志才能知道需要拍什么板                                   | 升级时务必用 `--reason` 写清卡点并用多个 `--option` 给出可直接点击拍板的候选方案                                             |
 
 ---
 
@@ -496,7 +496,7 @@ pier matter note "$CHILD_ID" \
   --summary "完成侧栏速切器与 Playwright 四象限验证" \
   --tags web,sidebar --state done
 
-# 6. 主控向子会话发补充指令（--as-agent 不触发人工接管暂停）
+# 6. 主控向子会话发补充指令，用 --as-agent 标明来源
 pier send "$CHILD_ID" --as-agent --text "请补充验证移动端 390px 无溢出"
 
 # 7. 归类或移出既有会话（主控默认 collaborate；成员默认 organize 零注入）
@@ -530,12 +530,14 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP 工具（12 个）与 HTTP 端点
+### MCP 工具（19 个）与 HTTP 端点
 
-安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 12 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
+安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 19 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
 
-- **只读（`read` / `read-write`）**：`matters_list`、`matter_context`
-- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`
+- **只读（`read` / `read-write`）**：`matters_list`、`matter_context`、`matter_intake_candidates`、`matter_context_pack_get`、`matter_native_groups_list`
+- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`、`matter_route`、`matter_context_pack_set`、`matter_import_groups`、`matter_learn_habits`
+
+自动归组时用 `matter_intake_candidates` 查询候选，再用 `matter_route` 提交归组决定。遇到 `waiting_user_confirmation` 时，等待用户确认后再派发。新增共享记忆可向 `POST /api/matters/:matterId/memory` 提交标题和内容，由服务端分配唯一键。指定键编辑仍用 `PUT /api/matters/:matterId/memory/:key`。
 
 所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（包含统一自举端点 `POST /api/matters/bootstrap` 与原子主控交接端点 `POST /api/matters/:matterId/handover`，受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
 

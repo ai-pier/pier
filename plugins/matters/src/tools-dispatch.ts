@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core/routing';
 import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import { dispatchContextRefsSchema } from './context-pack.ts';
-import { matterLimits, matterSessionRoles } from './model.ts';
+import { dispatchModes, worktreePolicies, matterLimits, matterSessionRoles } from './model.ts';
 
 const settingsSchema = z
   .object({
@@ -20,6 +20,21 @@ const settingsSchema = z
   .strict();
 
 export const matterDispatchInputSchema = z.strictObject({
+  mode: z
+    .enum(dispatchModes)
+    .optional()
+    .describe('work 执行（默认），plan 只读出方案，review 只读审查。'),
+  targetDelegationId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe('仅 review 可关联同事项同主控的执行或方案单，自动附上改动或方案。'),
+  worktree: z
+    .enum(worktreePolicies)
+    .optional()
+    .describe('auto 自动隔离本机执行，create 要求新建 Git 工作副本，none 复用目录。'),
+  baseBranch: z.string().min(1).max(256).optional().describe('新建工作副本的基线分支。'),
   matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
   supervisorSessionId: z
     .string()
@@ -47,7 +62,7 @@ export const matterDispatchInputSchema = z.strictObject({
   role: routingRoleSchema
     .optional()
     .describe(
-      '可选路由任务角色（如 work/review/debug/research/architecture/plan/triage/fast/visual），省略默认 work。',
+      '可选路由任务角色（如 work/review/debug/research/architecture/plan/triage/fast/visual），省略时使用 mode（默认 work）。',
     ),
   risk: z.enum(routingRiskLevels).optional().describe('可选任务风险等级：low / medium / high。'),
   needs: z
@@ -69,7 +84,7 @@ export const matterDispatchInputSchema = z.strictObject({
     ),
   deviceId: z.string().min(1).max(128).optional().describe('默认继承主控设备。'),
   settings: settingsSchema.optional(),
-  pierMcp: z.enum(pierMcpAccessModes).default('read-write'),
+  pierMcp: z.enum(pierMcpAccessModes).optional(),
   maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
   requestId: z.uuid().optional().describe('调用方生成的请求 ID，核对或再提交同一操作时沿用。'),
 });

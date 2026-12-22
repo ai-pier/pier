@@ -52,7 +52,7 @@ export function createSessionHooks({
     pluginId: string;
     authorizer: PluginRoutingScopeAuthorizer;
   }> = [];
-  function localCreation(
+  async function localCreation(
     req: FastifyRequest,
     input: {
       agent: Agent;
@@ -66,32 +66,41 @@ export function createSessionHooks({
   ) {
     if (
       !pluginData ||
-      input.pierMcp ||
       principals.get(req)?.role !== 'admin' ||
-      isInternalAgentToolRequest(req.headers) ||
-      !service.creationCapabilities(input.agent).pierMcp
+      isInternalAgentToolRequest(req.headers)
     )
       return;
-    let result: { text: string; restrictedPluginId: string; pierMcp: PierMcpAccess } | undefined;
-    const readOnly =
-      input.pierMcp === 'read' || isReadOnlyPermissionMode(input.settings?.permissionMode);
+    validatePluginData(pluginData);
+    const supportsPierMcp = !!service.creationCapabilities(input.agent).pierMcp;
+    const readOnly = isReadOnlyPermissionMode(input.settings?.permissionMode);
+    let text = input.text;
+    let pierMcp = input.pierMcp;
+    let restrictedPluginId: string | undefined;
     for (const { pluginId, hook } of creationHooks) {
-      const contribution = hook({
+      const contribution = await hook({
         requestId: input.requestId,
         agent: input.agent,
         cwd: input.cwd,
-        text: input.text,
+        text,
         pluginData,
+        pierMcp,
+        supportsPierMcp,
+        settings: input.settings,
       });
-      if (!contribution?.restrictedMcp) continue;
-      if (result) throw new PierError('plugin_conflict', '会话只能启用一个受限插件。', 409);
-      result = {
-        text: contribution.text,
-        restrictedPluginId: pluginId,
-        pierMcp: readOnly ? 'read' : 'read-write',
-      };
+      if (!contribution) continue;
+      text = contribution.text;
+      if (contribution.restrictedMcp) {
+        if (pierMcp || !supportsPierMcp)
+          throw new PierError('plugin_conflict', '无法为该会话启用受限插件。', 409);
+        restrictedPluginId = pluginId;
+        pierMcp = readOnly ? 'read' : 'read-write';
+      } else if (contribution.pierMcp && !input.pierMcp && supportsPierMcp) {
+        if (restrictedPluginId)
+          throw new PierError('plugin_conflict', '受限插件与标准 MCP 权限冲突。', 409);
+        pierMcp = readOnly ? 'read' : contribution.pierMcp;
+      }
     }
-    return result;
+    return { text, pierMcp, ...(restrictedPluginId && { restrictedPluginId }) };
   }
   const createPromptContributors: Array<
     (input: {
@@ -113,12 +122,7 @@ export function createSessionHooks({
       | { text: string; onDelivered?(): void | Promise<void> }
   > = [];
 
-  async function applyCreatePromptContributors(
-    text: string,
-    pierMcp: PierMcpAccess | undefined,
-    pluginData: Record<string, unknown> | undefined,
-    request?: unknown,
-  ): Promise<string> {
+  function validatePluginData(pluginData?: Record<string, unknown>) {
     if (pluginData !== undefined) {
       const invalid = () =>
         new PierError('invalid_request', 'pluginData must be a JSON object within 64 KiB', 400);
@@ -137,7 +141,15 @@ export function createSessionHooks({
         throw invalid();
       }
     }
+  }
 
+  async function applyCreatePromptContributors(
+    text: string,
+    pierMcp: PierMcpAccess | undefined,
+    pluginData: Record<string, unknown> | undefined,
+    request?: unknown,
+  ): Promise<string> {
+    validatePluginData(pluginData);
     let next = text;
     for (const contributor of createPromptContributors) {
       next = await contributor({ text: next, pierMcp, pluginData, request });

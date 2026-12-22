@@ -28,12 +28,6 @@ import {
   buildCoordinatorColdStartPrompt,
   createMattersPlugin,
 } from '../plugins/matters/src/index.ts';
-import {
-  COORDINATOR_COLDSTART_PREVIEW_EN as NEXT_PREVIEW_EN,
-  COORDINATOR_COLDSTART_PREVIEW_ZH as NEXT_PREVIEW_ZH,
-  buildCoordinatorColdStartPrompt as buildNextColdStartPrompt,
-  createMattersNextPlugin,
-} from '../plugins/matters-next/src/index.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -156,21 +150,12 @@ async function assertZeroOverflow(page: Page, selector: string, label: string) {
   assert.ok(metrics.elOverflow <= 1, `${label}: ${selector} overflow ${metrics.elOverflow}px`);
 }
 
-test('buildCoordinatorColdStartPrompt & previews are bilingual, restrained, and symmetric across matters and matters-next', () => {
-  assert.equal(COORDINATOR_COLDSTART_PREVIEW_ZH, NEXT_PREVIEW_ZH);
-  assert.equal(COORDINATOR_COLDSTART_PREVIEW_EN, NEXT_PREVIEW_EN);
-
+test('buildCoordinatorColdStartPrompt & previews are bilingual and restrained', () => {
   const zh = buildCoordinatorColdStartPrompt({
     title: 'AI Pier',
     summary: '多设备协作平台',
     cwd: '/repo/pier',
   });
-  const zhNext = buildNextColdStartPrompt({
-    title: 'AI Pier',
-    summary: '多设备协作平台',
-    cwd: '/repo/pier',
-  });
-  assert.equal(zh, zhNext);
   assert.match(zh, /新事项「AI Pier」/);
   assert.match(zh, /事项简介：多设备协作平台/);
   assert.match(zh, /工作目录：\/repo\/pier/);
@@ -188,13 +173,6 @@ test('buildCoordinatorColdStartPrompt & previews are bilingual, restrained, and 
     cwd: '/workspace/release',
     locale: 'en',
   });
-  const enNext = buildNextColdStartPrompt({
-    title: 'Release Hub',
-    summary: 'Coordinate v1 launch',
-    cwd: '/workspace/release',
-    locale: 'en',
-  });
-  assert.equal(en, enNext);
   assert.match(en, /new matter "Release Hub"/);
   assert.match(en, /Summary: Coordinate v1 launch/);
   assert.match(en, /Working directory: \/workspace\/release/);
@@ -380,155 +358,6 @@ test(
 );
 
 test(
-  'plugins/matters-next bootstrap API & CLI --cold-start support blank-prompt cold-start with zero regression',
-  { timeout: 60_000 },
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'pier-mn-coldstart-'));
-    const workDir = join(dir, 'repo');
-    mkdirSync(workDir, { recursive: true });
-    const fake = createFakeAdapter(workDir);
-    const existing = fake.addSession('Existing Local', workDir);
-
-    const service = new PierService(
-      [{ adapter: fake.adapter, source: workDir, label: 'Codex' }],
-      () => true,
-    );
-    const journal = new SendJournal(dir);
-    const server = buildServer({
-      service,
-      journal,
-      plugins: [createMattersNextPlugin()],
-    });
-    const base = await server.listen({ host: '127.0.0.1', port: 0 });
-    const port = new URL(base).port;
-    t.after(async () => {
-      await server.close();
-      await rm(dir, { recursive: true, force: true });
-    });
-
-    const client = new PierClient({ baseUrl: base, token: journal.token });
-    const existingId = (await client.list()).sessions.find(
-      (s) => s.nativeId === existing.session.nativeId,
-    )!.id;
-
-    async function api(method: 'GET' | 'POST', path: string, payload?: object, expected = 200) {
-      const res = await server.inject({
-        method,
-        url: '/api/matters-next' + path,
-        headers: { authorization: 'Bearer ' + journal.token },
-        payload,
-      });
-      assert.equal(res.statusCode, expected, `${method} ${path}: ${res.body}`);
-      return res.json();
-    }
-
-    // 1. Cold-start ZH (no prompt, auto-inferred agent)
-    const zhRes = await api('POST', '/bootstrap', {
-      title: 'Next 冷启动',
-      summary: '自动摸底与偏好确认',
-      launchCoordinator: true,
-      cwd: workDir,
-    });
-    assert.ok(zhRes.coordinatorSessionId);
-    assert.equal(zhRes.binding.role, 'coordinator');
-    const zhReceived = fake.records.get(zhRes.receipt.nativeId)!.received[0];
-    assert.ok(
-      zhReceived.startsWith(
-        buildNextColdStartPrompt({
-          title: 'Next 冷启动',
-          summary: '自动摸底与偏好确认',
-          cwd: workDir,
-          locale: 'zh',
-        }),
-      ),
-    );
-    assert.match(zhReceived, /<pier-matter>/);
-
-    // 2. Cold-start EN with blank whitespace prompt
-    const enRes = await api('POST', '/bootstrap', {
-      title: 'Next Cold EN',
-      prompt: '   ',
-      launchCoordinator: true,
-      locale: 'en',
-      cwd: workDir,
-    });
-    const enReceived = fake.records.get(enRes.receipt.nativeId)!.received[0];
-    assert.ok(
-      enReceived.startsWith(
-        buildNextColdStartPrompt({ title: 'Next Cold EN', cwd: workDir, locale: 'en' }),
-      ),
-    );
-
-    // 3. Custom prompt preserved verbatim
-    const customRes = await api('POST', '/bootstrap', {
-      title: 'Next Custom',
-      prompt: 'Keep my exact next prompt',
-      launchCoordinator: true,
-      agent: 'codex',
-      cwd: workDir,
-    });
-    const customReceived = fake.records.get(customRes.receipt.nativeId)!.received[0];
-    assert.ok(customReceived.startsWith('Keep my exact next prompt\n\n<pier-matter>'));
-
-    // 4. Empty matter when launchCoordinator=false
-    const emptyRes = await api('POST', '/bootstrap', {
-      title: 'Next Empty Shell',
-      launchCoordinator: false,
-    });
-    assert.equal(emptyRes.coordinatorSessionId, undefined);
-
-    // 5. Validation conflicts leave zero orphan matters
-    const beforeCount = (await api('GET', '/matters')).matters.length;
-    await api(
-      'POST',
-      '/bootstrap',
-      {
-        title: 'Conflict',
-        coordinatorSessionId: existingId,
-        launchCoordinator: true,
-        cwd: workDir,
-      },
-      400,
-    );
-    await api('POST', '/bootstrap', { title: 'Missing Cwd', launchCoordinator: true }, 400);
-    await api('POST', '/bootstrap', { title: 'Blank Prompt', prompt: '   ', cwd: workDir }, 400);
-    assert.equal((await api('GET', '/matters')).matters.length, beforeCount);
-
-    // 6. CLI `pier matter start --cold-start`
-    const cliEnv = {
-      ...process.env,
-      HOME: dir,
-      PIER_STATE_DIR: dir,
-      PIER_PORT: port,
-      PIER_PLUGINS: resolve('plugins/matters-next'),
-    };
-    const cliOut = await execFileAsync(
-      process.execPath,
-      [cliEntry, 'matter', 'start', 'CLI Next Cold-Start', '--cold-start'],
-      { cwd: workDir, env: cliEnv },
-    );
-    const cliJson = JSON.parse(cliOut.stdout) as {
-      coordinatorSessionId?: string;
-      receipt?: { nativeId: string };
-    };
-    assert.ok(cliJson.coordinatorSessionId);
-    const cliPrompt = fake.records.get(cliJson.receipt!.nativeId)!.received[0];
-    assert.ok(
-      cliPrompt.startsWith(
-        buildNextColdStartPrompt({ title: 'CLI Next Cold-Start', cwd: workDir }),
-      ),
-    );
-    await assert.rejects(() =>
-      execFileAsync(
-        process.execPath,
-        [cliEntry, 'matter', 'start', 'Conflict', '--session', existingId, '--cold-start'],
-        { cwd: workDir, env: cliEnv },
-      ),
-    );
-  },
-);
-
-test(
   'Playwright E2E: plugins/matters cold-start blank submit, template fill, light/dark & 390px mobile',
   { timeout: 90_000 },
   async (t) => {
@@ -658,112 +487,6 @@ test(
     const tmplSession = (await client.list()).sessions.find((s) => s.id === tmplBinding.sessionId)!;
     assert.ok(tmplSession, 'Expected launched template-edited coordinator session in catalog');
     assert.ok(fake.records.get(tmplSession.nativeId)!.received[0].startsWith(edited));
-
-    assert.deepEqual(consoleErrors, [], `console errors: ${consoleErrors.join('; ')}`);
-    assert.deepEqual(pageErrors, [], `page errors: ${pageErrors.join('; ')}`);
-  },
-);
-
-test(
-  'Playwright E2E: plugins/matters-next cold-start blank submit, template fill, light/dark & 390px mobile',
-  { timeout: 90_000 },
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), 'pier-mn-coldstart-web-'));
-    const workDir = join(dir, 'repo');
-    mkdirSync(workDir, { recursive: true });
-    const fake = createFakeAdapter(workDir);
-    fake.addSession('Seed Next Session', workDir);
-
-    const journal = new SendJournal(dir);
-    const service = new PierService(
-      [{ adapter: fake.adapter, source: workDir, label: 'Codex' }],
-      () => true,
-    );
-    const server = buildServer({
-      service,
-      journal,
-      webRoot: webDistDir,
-      plugins: [createMattersNextPlugin()],
-    });
-    const base = await server.listen({ host: '127.0.0.1', port: 0 });
-    const browser = await chromium.launch({
-      headless: true,
-      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-    });
-    t.after(async () => {
-      await browser.close();
-      await server.close();
-      await rm(dir, { recursive: true, force: true });
-    });
-
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    const consoleErrors: string[] = [];
-    const pageErrors: string[] = [];
-    page.on('console', (m) => {
-      if (m.type() === 'error') consoleErrors.push(m.text());
-    });
-    page.on('pageerror', (e) => pageErrors.push(e.message));
-    await page.route('**/api/devices', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ id: 'test-hub', name: 'Test', role: 'hub', devices: [] }),
-      }),
-    );
-
-    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await page.getByTestId('mn-create-matter-btn').waitFor();
-
-    // 1. Check launch toggle, leave prompt BLANK -> cold-start hint shown, submits cleanly without error
-    await page.getByTestId('mn-create-matter-btn').click();
-    const drawer = page.getByTestId('mn-drawer');
-    await drawer.waitFor();
-    await drawer.getByTestId('mn-create-title').fill('Next 留空冷启动');
-    await drawer.getByTestId('mn-bootstrap-launch-toggle').check();
-    await drawer.getByTestId('mn-bootstrap-cwd').fill(workDir);
-    await drawer.getByTestId('mn-bootstrap-coldstart-hint').waitFor();
-
-    await assertZeroOverflow(page, '[data-testid="mn-drawer"]', 'mn-1440-light');
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-    await assertZeroOverflow(page, '[data-testid="mn-drawer"]', 'mn-1440-dark');
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
-    await assertZeroOverflow(page, '[data-testid="mn-drawer"]', 'mn-390-light');
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-    await assertZeroOverflow(page, '[data-testid="mn-drawer"]', 'mn-390-dark');
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
-
-    await drawer.getByTestId('mn-create-submit').click();
-    await drawer.waitFor({ state: 'detached' });
-    await page.getByTestId('mn-header-matter').getByText('Next 留空冷启动').waitFor();
-    await page.getByTestId('mn-header-matter').getByText('主控').waitFor();
-    assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
-
-    const launchedRec = [...fake.records.values()].find((r) =>
-      r.received[0]?.startsWith(
-        buildNextColdStartPrompt({ title: 'Next 留空冷启动', cwd: workDir, locale: 'zh' }),
-      ),
-    );
-    assert.ok(launchedRec, 'Expected coordinator created with ZH cold-start prompt');
-
-    // 2. Fill editable cold-start template, tweak it, and submit
-    await page.getByTestId('mn-create-matter-btn').click();
-    await drawer.waitFor();
-    await drawer.getByTestId('mn-create-title').fill('Next 模板微调');
-    await drawer.getByTestId('mn-bootstrap-launch-toggle').check();
-    await drawer.getByTestId('mn-bootstrap-cwd').fill(workDir);
-    await drawer.getByTestId('mn-bootstrap-fill-template').click();
-    const filled = await drawer.getByTestId('mn-bootstrap-prompt').inputValue();
-    assert.equal(filled, NEXT_PREVIEW_ZH);
-    assert.equal(await drawer.getByTestId('mn-bootstrap-coldstart-hint').count(), 0);
-    const edited = filled + '\n补充要求：优先走只读方案评审。';
-    await drawer.getByTestId('mn-bootstrap-prompt').fill(edited);
-    await drawer.getByTestId('mn-create-submit').click();
-    await drawer.waitFor({ state: 'detached' });
-
-    const editedRec = [...fake.records.values()].find((r) => r.received[0]?.startsWith(edited));
-    assert.ok(editedRec, 'Expected coordinator created with user-edited template prompt');
 
     assert.deepEqual(consoleErrors, [], `console errors: ${consoleErrors.join('; ')}`);
     assert.deepEqual(pageErrors, [], `page errors: ${pageErrors.join('; ')}`);

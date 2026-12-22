@@ -37,6 +37,13 @@ import {
   registerDelegationCli,
 } from './cli-delegations.ts';
 import {
+  experimentalSettingsPatch,
+  dispatchModes,
+  worktreePolicies,
+  type DispatchMode,
+  type WorktreePolicy,
+  intakeDecisions,
+  intakeRouteSchema,
   matterDefaultPermissionModes,
   matterMemoryKeyPattern,
   matterSessionRoles,
@@ -53,6 +60,80 @@ export function registerCli(ctx: PierPluginCliContext) {
   const matterCommand = program
     .command('matter')
     .description('管理多级事项分组、共享记忆与多主会话递归托管');
+  matterCommand
+    .command('roots <matterId>')
+    .description('查看、绑定或移除本机项目目录')
+    .addOption(new Option('--add <path>', '绑定本机绝对路径').conflicts('remove'))
+    .option('--remove <rootKey>', '移除目录关联')
+    .action(async (id: string, opts: { add?: string; remove?: string }) => {
+      if (opts.add) output(await client().addProjectRoot(id, opts.add));
+      else if (opts.remove) output(await client().removeProjectRoot(id, opts.remove));
+      else output(await client().listProjectRoots(id));
+    });
+  const intake = matterCommand.command('intake').description('查询或决定新会话自动归组');
+  intake
+    .command('candidates <intakeId>')
+    .action(async (id: string) => output(await client().intakeCandidates(id)));
+  intake
+    .command('show <sessionId>')
+    .action(async (id: string) => output(await client().getSessionIntake(id)));
+  intake
+    .command('undo <sessionId>')
+    .action(async (id: string) => output(await client().undoIntake(id)));
+  intake
+    .command('route <intakeId>')
+    .addOption(
+      new Option('--decision <decision>').choices([...intakeDecisions]).makeOptionMandatory(),
+    )
+    .option('--matter-id <id>', '目标事项')
+    .option('--matter-ids <ids...>', '候选事项')
+    .option('--parent-id <id>', '父项目事项')
+    .option('--duplicate-session-id <id>', '重复任务的活跃会话')
+    .option('--title <text>', '需求名称')
+    .option('--goal <text>', '需求目标')
+    .option('--reason <text>', '建议原因')
+    .option('--project-paths <paths...>', '附加项目目录绝对路径')
+    .action(async (id: string, opts: unknown) =>
+      output(await client().routeIntake(id, intakeRouteSchema.parse(opts))),
+    );
+  matterCommand
+    .command('settings')
+    .description('读取或更新事项实验设置（仅管理员）')
+    .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
+    .addOption(new Option('--auto-group <mode>', '自动归组').choices(['on', 'off']))
+    .addOption(new Option('--auto-worktree <mode>', '自动代码副本').choices(['on', 'off']))
+    .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
+    .option(
+      '--role-prompts <json>',
+      '按角色更新 coordinator / work / plan / review 行为提示词，空串恢复默认',
+    )
+    .action(
+      async (opts: {
+        experimental?: string;
+        autoGroup?: string;
+        autoWorktree?: string;
+        set?: string;
+        rolePrompts?: string;
+      }) => {
+        const patch = experimentalSettingsPatch.parse(
+          opts.set === undefined ? {} : JSON.parse(opts.set),
+        );
+        if (opts.rolePrompts !== undefined) {
+          const { rolePrompts } = experimentalSettingsPatch.parse({
+            rolePrompts: JSON.parse(opts.rolePrompts),
+          });
+          patch.rolePrompts = { ...patch.rolePrompts, ...rolePrompts };
+        }
+        if (opts.experimental) patch.enabled = opts.experimental === 'on';
+        if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
+        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
+        output(
+          Object.keys(patch).length
+            ? await client().updateExperimentalSettings(patch)
+            : await client().getExperimentalSettings(),
+        );
+      },
+    );
   matterCommand
     .command('list')
     .description('查看事项工作区快照或按父事项列出')
@@ -263,7 +344,8 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('update <matterId>')
-    .description('更新已有事项的默认权限策略、自动推进轮次、合批窗口等字段')
+    .description('更新已有事项的上级事项、默认权限策略、自动推进轮次、合批窗口等字段')
+    .option('--parent <matterId>', '上级事项 ID（传 root 移回顶层根事项）')
     .addOption(
       new Option(
         '--permission-mode <mode>',
@@ -282,6 +364,7 @@ export function registerCli(ctx: PierPluginCliContext) {
       async (
         matterId: string,
         opts: {
+          parent?: string;
           permissionMode?: MatterDefaultPermissionMode;
           clearPermissionMode?: boolean;
           maxAutoRounds?: number;
@@ -301,13 +384,20 @@ export function registerCli(ctx: PierPluginCliContext) {
         if (opts.callbackBatchWindow !== undefined) {
           policy.callbackBatchWindowMs = opts.callbackBatchWindow;
         }
-        if (opts.summary === undefined && Object.keys(policy).length === 0) {
+        if (
+          opts.parent === undefined &&
+          opts.summary === undefined &&
+          Object.keys(policy).length === 0
+        ) {
           throw new InvalidArgumentError(
-            '请至少指定一个更新项，例如 --permission-mode <mode>、--max-auto-rounds <n> 或 --callback-batch-window <ms>。',
+            '请至少指定一个更新项，例如 --parent <matterId|root>、--permission-mode <mode>、--max-auto-rounds <n> 或 --callback-batch-window <ms>。',
           );
         }
         output(
           await client().updateMatter(matterId, {
+            ...(opts.parent !== undefined && {
+              parentId: opts.parent === 'root' ? null : opts.parent,
+            }),
             ...(opts.summary !== undefined && { summary: opts.summary }),
             ...(Object.keys(policy).length > 0 && { policy }),
           }),
@@ -407,6 +497,10 @@ export function registerCli(ctx: PierPluginCliContext) {
       '--supervisor <sessionId>',
       '回调主控会话 ID（省略时自动绑定已绑定 PIER_SESSION_ID 或事项唯一主控）',
     )
+    .addOption(new Option('--mode <mode>', '执行、只读方案或只读审查').choices([...dispatchModes]))
+    .option('--target-delegation <id>', '审查关联的执行或方案托管单')
+    .addOption(new Option('--worktree <policy>', 'Git 工作副本策略').choices([...worktreePolicies]))
+    .option('--base-branch <branch>', '新建工作副本的起点分支')
     .option('--no-delegate', '仅派发事项成员会话，不自动建立托管回调')
     .addOption(
       new Option('--role <role>', '子会话角色').choices([...matterSessionRoles]).default('member'),
@@ -445,6 +539,10 @@ export function registerCli(ctx: PierPluginCliContext) {
       async (
         matterId: string,
         opts: ReplySettings & {
+          mode?: DispatchMode;
+          targetDelegation?: string;
+          worktree?: WorktreePolicy;
+          baseBranch?: string;
           agent?: string;
           goal: string;
           cwd?: string;
@@ -494,30 +592,35 @@ export function registerCli(ctx: PierPluginCliContext) {
               }
             : undefined;
         console.error('operationId=' + requestId);
-        const { receipt } = await client().dispatchMatterSession({
-          matterId,
-          goal: opts.goal,
-          agent: opts.agent,
-          cwd: opts.cwd ?? (noDelegate ? process.cwd() : undefined),
-          text,
-          ...(supervisorSessionId && { supervisorSessionId }),
-          ...(callerSessionId && { callerSessionId }),
-          ...(noDelegate && { delegate: false }),
-          childRole: opts.role,
-          ...(opts.routeRole && { role: opts.routeRole }),
-          ...(opts.risk && { risk: opts.risk }),
-          ...(opts.needs?.length && { needs: opts.needs }),
-          ...(budget && { budget }),
-          ...(opts.contextPack === false && { useContextPack: false }),
-          ...(contextRefs && { contextRefs }),
-          deviceId: opts.device,
-          settings: { provider, model, effort, permissionMode },
-          pierMcp: opts.mcp,
-          acceptanceCriteria: opts.acceptance,
-          maxAutoRounds: opts.maxAutoRounds,
-          requestId,
-        });
-        output(receipt);
+        const { receipt, delegation, worktree, collisionWarning } =
+          await client().dispatchMatterSession({
+            matterId,
+            goal: opts.goal,
+            mode: opts.mode,
+            targetDelegationId: opts.targetDelegation,
+            worktree: opts.worktree,
+            baseBranch: opts.baseBranch,
+            agent: opts.agent,
+            cwd: opts.cwd ?? (noDelegate ? process.cwd() : undefined),
+            text,
+            ...(supervisorSessionId && { supervisorSessionId }),
+            ...(callerSessionId && { callerSessionId }),
+            ...(noDelegate && { delegate: false }),
+            childRole: opts.role,
+            ...(opts.routeRole && { role: opts.routeRole }),
+            ...(opts.risk && { risk: opts.risk }),
+            ...(opts.needs?.length && { needs: opts.needs }),
+            ...(budget && { budget }),
+            ...(opts.contextPack === false && { useContextPack: false }),
+            ...(contextRefs && { contextRefs }),
+            deviceId: opts.device,
+            settings: { provider, model, effort, permissionMode },
+            pierMcp: opts.mcp,
+            acceptanceCriteria: opts.acceptance,
+            maxAutoRounds: opts.maxAutoRounds,
+            requestId,
+          });
+        output({ ...receipt, delegationId: delegation?.id, worktree, collisionWarning });
       },
     );
   matterCommand

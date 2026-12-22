@@ -173,7 +173,7 @@ export function LayerInspector({
       {layer.id === 'extensions' && (
         <section className="arch-detail-block">
           <div className="arch-plugin-head">
-            <h4>{isEn ? '11 Official PierPlugin v1 Packages' : '11 大官方插件矩阵（按需加载）'}</h4>
+            <h4>{isEn ? '10 Official PierPlugin v1 Packages' : '10 大官方插件矩阵（按需加载）'}</h4>
             <span className="arch-meta-pill">{isEn ? '0 loaded by default' : '默认 0 插件'}</span>
           </div>
           <div className="arch-plugin-grid">

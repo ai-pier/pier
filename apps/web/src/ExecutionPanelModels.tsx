@@ -5,8 +5,7 @@ import { problem } from './environment.ts';
 import { resolveEffortForModelChange } from './execution-labels.ts';
 
 export function ExecutionPanelModels({
-  mode,
-  cwd,
+  needsCwd,
   showProviderSection,
   proxyActive,
   modelDisabled,
@@ -21,8 +20,7 @@ export function ExecutionPanelModels({
   setSearch,
   onChangeModel,
 }: {
-  mode: 'create' | 'session';
-  cwd?: string;
+  needsCwd: boolean;
   showProviderSection: boolean;
   proxyActive: boolean;
   modelDisabled: boolean;
@@ -77,7 +75,7 @@ export function ExecutionPanelModels({
             ? `由原生客户端管理（上次使用 ${lastReplyModel}）`
             : '由原生客户端管理模型。'}
         </p>
-      ) : mode === 'create' && !proxyActive && !cwd?.trim() ? (
+      ) : needsCwd ? (
         <p className="exec-state">填写工作目录后读取可用模型。</p>
       ) : (
         <>

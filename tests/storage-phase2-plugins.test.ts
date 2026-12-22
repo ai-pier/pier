@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { makeDirectPluginDb } from './helpers/plugin-db.ts';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { PierError, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
@@ -12,7 +13,6 @@ import type {
   PierPlugin,
   PierPluginServerHost,
   PluginPostgresDatabaseContext,
-  PluginSqlExecutor,
 } from '../packages/core/src/plugin.ts';
 import { createPierHub, createPostgresHubStorage } from '../packages/hub/src/index.ts';
 import {
@@ -23,6 +23,7 @@ import {
 } from '../plugins/cron/src/index.ts';
 import {
   MattersStore,
+  Grouping,
   PostgresMattersStore,
   createMattersPlugin,
   type MattersStoreLike,
@@ -55,40 +56,6 @@ async function startEmbeddedPostgres(): Promise<PgFixture> {
     async close() {
       await server.stop();
       await db.close();
-    },
-  };
-}
-
-function makeDirectPluginDb(db: PGlite, schema: string): PluginPostgresDatabaseContext {
-  const exec: PluginSqlExecutor = {
-    async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-      sql: string,
-      params?: readonly unknown[],
-    ) {
-      const res = await db.query<TRow>(sql, params ? [...params] : undefined);
-      return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
-    },
-  };
-  return {
-    driver: 'postgres',
-    schema,
-    query: exec.query.bind(exec),
-    transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T> {
-      return db.transaction((pgTx) =>
-        fn({
-          async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-            sql: string,
-            params?: readonly unknown[],
-          ) {
-            const res = await pgTx.query<TRow>(sql, params ? [...params] : undefined);
-            return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
-          },
-        }),
-      );
-    },
-    async ping() {
-      await db.query('SELECT 1');
-      return true;
     },
   };
 }
@@ -249,6 +216,94 @@ async function runCronStoreContract(
   }
 }
 
+async function groupingContract(store: MattersStoreLike) {
+  const project = await store.createMatter({ title: 'Project' });
+  const id = project.id;
+  await store.addProjectRoot(id, 'manual', '/manual');
+  const host = {
+    notifyWorkspaceChange() {},
+    async readOperation(requestId: string) {
+      return { requestId, state: 'completed', receipt: { sessionId: 'recovered' } };
+    },
+  } as unknown as PierPluginServerHost;
+  const grouping = new Grouping(store, host);
+  const begin = async (sessionId: string) => {
+    const requestId = randomUUID();
+    await store.startIntake(requestId, process.cwd());
+    await grouping.created(requestId, sessionId);
+    return requestId;
+  };
+  const joinSession = async (sessionId: string) =>
+    grouping.route(await begin(sessionId), { decision: 'join_as_coordinator', matterId: id });
+  const pending = randomUUID();
+  await store.startIntake(pending, process.cwd());
+  await grouping.route(pending, { decision: 'create_matter', title: 'Child', parentId: id });
+  assert.equal((await store.listPendingIntakes())[0].pending?.title, 'Child');
+  await grouping.recover();
+  const child = (await store.getIntake(pending))!;
+  assert.equal(child.sessionId, 'recovered');
+  assert.equal((await store.requireMatter(child.createdMatterId!)).parentId, id);
+  assert.equal((await store.listRootBindingsByRootKey(child.rootKey!))[0].createdByIntake, true);
+  assert.equal((await store.listActiveIntakes())[0].canUndo, true);
+  const grant = await store.issueMatterGrant(child.createdMatterId!);
+  assert.equal(await store.canUndoIntake(child), false);
+  await assert.rejects(async () => store.undoIntake(child), { code: 'intake_undo_unsafe' });
+  await store.revokeMatterGrant(child.createdMatterId!, grant.grantId);
+  assert.equal((await grouping.undo('recovered')).lockedStandalone, true);
+  assert.equal(await store.getMatter(child.createdMatterId!), undefined);
+  const first = await joinSession('join-1');
+  const second = await joinSession('join-2');
+  await grouping.undo('join-1');
+  assert.equal(
+    (await store.listProjectRoots(id)).find((r) => r.rootKey === first.rootKey)?.addedByRequestId,
+    second.requestId,
+  );
+  await grouping.undo('join-2');
+  assert.deepEqual(
+    (await store.listProjectRoots(id)).map((r) => r.rootKey),
+    ['manual'],
+  );
+  const third = await joinSession('join-3');
+  await store.addProjectRoot(id, third.rootKey!, process.cwd());
+  await grouping.undo('join-3');
+  assert.equal((await store.listProjectRoots(id)).length, 2);
+  assert.ok(await store.removeProjectRoot(id, third.rootKey!));
+  const override = await joinSession('override');
+  await store.assignSession(id, { sessionId: 'override', role: 'coordinator' });
+  assert.equal((await store.getIntake(override.requestId))?.manualOverride, true);
+  await assert.rejects(async () => store.undoIntake(override), { code: 'intake_undo_unsafe' });
+  const unbound = await joinSession('unbound');
+  await store.unassignSession('unbound');
+  assert.equal((await store.getIntake(unbound.requestId))?.manualOverride, true);
+  const old = await joinSession('old');
+  const next = await joinSession('next');
+  await store.handoverCoordinator(id, { fromSessionId: 'old', toSessionId: 'next' });
+  for (const i of [next, old])
+    assert.equal((await store.getIntake(i.requestId))?.manualOverride, true);
+  const writer = await joinSession('writer');
+  await store.upsertMemory(id, { key: 'memo', title: 'Memo', content: 'x', updatedBy: 'writer' });
+  assert.equal(await store.canUndoIntake(writer), false);
+  const lead = await joinSession('lead-test');
+  await store.createDelegation({
+    matterId: id,
+    supervisorSessionId: 'lead-test',
+    childSessionId: 'worker-test',
+    goal: 'check',
+  });
+  assert.equal(await store.canUndoIntake(lead), false);
+  const race = await begin('race');
+  const other = new Grouping(store, host);
+  const decisions = await Promise.allSettled(
+    [grouping, other].map((g) => g.route(race, { decision: 'create_matter', title: 'race' })),
+  );
+  assert.equal(decisions.filter((d) => d.status === 'fulfilled').length, 1);
+  assert.equal((await store.listMatters()).filter((m) => m.title === 'race').length, 1);
+  await grouping.undo('race');
+  await other.close();
+  await grouping.close();
+  await store.deleteMatter(id);
+}
+
 async function runMattersStoreContract(
   factory: () => Promise<{ store: MattersStoreLike; reopen: () => Promise<MattersStoreLike> }>,
 ) {
@@ -261,6 +316,81 @@ async function runMattersStoreContract(
     }
   };
   try {
+    assert.equal((await store.getExperimentalSettings()).enabled, false);
+    const work = { agent: 'demo', provider: 'local', model: 'small', effort: 'high' };
+    await store.updateExperimentalSettings({
+      enabled: true,
+      dispatchProfiles: { work, plan: { agent: 'temp' } },
+      rolePrompts: { work: 'Check', plan: 'Old' },
+    });
+    const merged = await store.updateExperimentalSettings({
+      dispatchProfiles: { plan: {} },
+      rolePrompts: { review: 'Report', plan: '' },
+    });
+    assert.deepEqual(merged.dispatchProfiles, { work });
+    assert.deepEqual(merged.rolePrompts, { work: 'Check', review: 'Report' });
+
+    const archive = await store.createMatter({ title: 'Archive' });
+    const task = await store.createDelegation({
+      matterId: archive.id,
+      goal: 'Check',
+      supervisorSessionId: 'sup',
+      childSessionId: 'child',
+    });
+    assert.equal(task.inputRev, 1);
+    const requestId = randomUUID();
+    await store.upsertDelegationInput(task.id, {
+      requestId,
+      state: 'dispatching',
+      delivery: 'queue',
+    });
+    const input = {
+      requestId,
+      state: 'delivered',
+      delivery: 'queue',
+      turnId: 't',
+      queuedId: 'q',
+      clientMessageId: 'm',
+      textPreview: 'test',
+    } as const;
+    const updated = await store.transitionDelegation(task.id, {
+      expected: task,
+      input,
+      bumpInputRev: true,
+    });
+    assert.equal(updated?.inputRev, 2);
+    assert.deepEqual(await store.listDelegationInputs(task.id), [input]);
+    assert.equal(
+      await store.transitionDelegation(task.id, {
+        expected: task,
+        clearInputs: true,
+        status: 'completed',
+      }),
+      undefined,
+    );
+    for (const status of [
+      'active',
+      'reviewing',
+      'paused-by-human',
+      'needs-human',
+      'waiting-approval',
+    ] as const) {
+      await store.transitionDelegation(task.id, { status });
+      await assert.rejects(
+        async () => store.updateMatter(archive.id, { status: 'archived', title: 'Changed' }),
+        { code: 'matter_has_open_delegations' },
+      );
+      assert.equal((await store.requireMatter(archive.id)).title, 'Archive');
+    }
+    await store.transitionDelegation(task.id, { progressOnly: true, consumedInputs: [requestId] });
+    assert.deepEqual(await store.listDelegationInputs(task.id), []);
+    await store.upsertDelegationInput(task.id, input);
+    await store.clearDelegationInputs(task.id);
+    assert.deepEqual(await store.listDelegationInputs(task.id), []);
+    await store.updateDelegation(task.id, { status: 'cancelled' });
+    assert.equal((await store.updateMatter(archive.id, { status: 'archived' })).status, 'archived');
+    await store.deleteMatter(archive.id);
+
     const root = await store.createMatter({
       title: 'Root Initiative',
       summary: 'Top level',
@@ -463,7 +593,20 @@ async function runMattersStoreContract(
     const intro = await store.getIntroductionState('codex.worker');
     assert.equal(intro.signature, `${child.id}:member`);
 
+    const dispatch = {
+      dispatchMode: 'review',
+      targetDelegationId: randomUUID(),
+      cwd: '/copies/task/sub',
+      deviceId: 'device-test',
+      worktreeManaged: true,
+      worktreePath: '/copies/task',
+      worktreeBranch: 'pier/task',
+      worktreeRepoRoot: '/original',
+      worktreeBaseBranch: 'refs/heads/main',
+      worktreeBaseCommit: 'a'.repeat(40),
+    } as const;
     const del = await store.createDelegation({
+      ...dispatch,
       matterId: child.id,
       supervisorSessionId: 'codex.lead',
       childSessionId: 'codex.worker',
@@ -525,6 +668,7 @@ async function runMattersStoreContract(
       /升级版本已变更/,
     );
     const req1 = randomUUID();
+    const snapshot = await store.requireDelegation(del.id);
     const firstClaim = await store.claimEscalationResolution(del.id, {
       escalationRevision: 2,
       optionIndex: 0,
@@ -532,6 +676,16 @@ async function runMattersStoreContract(
       requestId: req1,
     });
     assert.equal(firstClaim.kind, 'claimed');
+    for (const status of ['paused-by-human', 'active'] as const) {
+      await assert.rejects(
+        async () => store.transitionDelegation(del.id, { expected: snapshot, status }),
+        {
+          code: 'escalation_resolve_in_progress',
+          status: 409,
+        },
+      );
+      assert.equal((await store.requireDelegation(del.id)).pendingEscalationClaim?.requestId, req1);
+    }
     assert.equal(firstClaim.optionText, 'Proceed');
     const dupClaim = await store.claimEscalationResolution(del.id, {
       escalationRevision: 2,
@@ -679,6 +833,11 @@ async function runMattersStoreContract(
     await closeInitial();
     const reopened = await reopen();
     try {
+      assert.deepEqual(await reopened.getExperimentalSettings(), merged);
+      const restored = await reopened.requireDelegation(del.id);
+      assert.deepEqual(restored, { ...restored, ...dispatch });
+      await reopened.markWorktreeCleaned(del.id);
+      assert.equal((await reopened.requireDelegation(del.id)).worktreeManaged, false);
       assert.equal((await reopened.getMatter(root.id))?.scopeKey, 'team-alpha');
       assert.equal((await reopened.getMatter(root.id))?.sourceGroupKey, 'codex:section:sec_root');
       assert.equal(
@@ -709,6 +868,7 @@ async function runMattersStoreContract(
       assert.equal(await reopened.getMatter(root.id), undefined);
       // ON DELETE SET NULL promotes direct children to root matters cleanly
       assert.equal((await reopened.getMatter(child.id))?.parentId, null);
+      await groupingContract(reopened);
     } finally {
       await reopened.close();
     }
@@ -981,6 +1141,16 @@ test(
       };
     });
 
+    for (const name of ['project_roots', 'intakes', 'intake_roots', 'delegation_inputs']) {
+      await mattersPgDb.query(`SELECT * FROM pier_plugin_matters.pier_matters_${name} LIMIT 0`);
+    }
+    await mattersPgDb.query(
+      "UPDATE pier_plugin_matters.pier_matters_settings SET value='bad-json' WHERE key='experimental_settings'",
+    );
+    const reopened = new PostgresMattersStore(mattersPgDb);
+    await reopened.init();
+    assert.equal((await reopened.getExperimentalSettings()).enabled, false);
+    await reopened.close();
     const usageDir = join(root, 'usage-sqlite');
     await mkdir(usageDir, { mode: 0o700 });
     await runUsageStoreContract(async () => ({
@@ -1254,6 +1424,7 @@ test(
         { plugin_id: 'matters', version: 8 },
         { plugin_id: 'matters', version: 9 },
         { plugin_id: 'matters', version: 10 },
+        { plugin_id: 'matters', version: 11 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

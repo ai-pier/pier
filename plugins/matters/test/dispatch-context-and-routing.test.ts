@@ -56,13 +56,19 @@ async function createRouteHarness() {
       if (!p || p.role === 'admin') return true;
       return !deniedSessions.has(sessionId);
     },
+    async listDevices() {
+      return [];
+    },
     async listSessions() {
       return { sessions, issues: [] };
     },
     async readSessionConfiguration(sessionId) {
       const session = sessions.find((s) => s.id === sessionId);
       if (!session) throw new PierError('session_not_found', 'Not found', 404);
-      return { session, replySelection: { model: 'gpt-5', effort: 'medium' } };
+      return {
+        session: { ...session, device: { id: 'node', name: 'Node', online: true } },
+        replySelection: { model: 'gpt-5', effort: 'medium' },
+      };
     },
     async creationCapabilities() {
       return { pierMcp: true, permissionModes: [] };

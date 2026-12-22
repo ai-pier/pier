@@ -50,6 +50,7 @@ export interface FeishuInboundMessageEvent {
     message_id?: string;
     root_id?: string;
     parent_id?: string;
+    thread_id?: string;
     chat_id?: string;
     chat_type?: string;
     message_type?: string;
@@ -77,14 +78,33 @@ export interface FeishuTransportHandlers {
   onError?(error: string): void;
 }
 
+export interface FeishuSentMessage {
+  messageId?: string;
+  rootId?: string;
+  threadId?: string;
+}
+
+export interface FeishuReplyOptions {
+  replyInThread?: boolean;
+}
+
 export interface FeishuTransport {
   start(handlers: FeishuTransportHandlers): Promise<void>;
   stop(): Promise<void>;
   isConnected(): boolean;
-  sendCard(openId: string, card: FeishuCardJson): Promise<{ messageId?: string }>;
+  sendCard(openId: string, card: FeishuCardJson): Promise<FeishuSentMessage>;
+  replyCard(
+    messageId: string,
+    card: FeishuCardJson,
+    options?: FeishuReplyOptions,
+  ): Promise<FeishuSentMessage>;
   patchCard(messageId: string, card: FeishuCardJson): Promise<void>;
-  replyText(messageId: string, text: string): Promise<{ messageId?: string }>;
-  sendText(openId: string, text: string): Promise<{ messageId?: string }>;
+  replyText(
+    messageId: string,
+    text: string,
+    options?: FeishuReplyOptions,
+  ): Promise<FeishuSentMessage>;
+  sendText(openId: string, text: string): Promise<FeishuSentMessage>;
 }
 
 export type FeishuTransportFactory = (credentials: FeishuCredentials) => FeishuTransport;
@@ -160,7 +180,24 @@ export interface LarkApiResponseLike {
   msg?: unknown;
   data?: {
     message_id?: unknown;
+    root_id?: unknown;
+    thread_id?: unknown;
   };
+}
+
+export const FEISHU_STALE_ANCHOR_ERROR_CODES = new Set([230011, 230019, 230050]);
+
+export function extractFeishuErrorCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const error = err as {
+    response?: { data?: { code?: unknown } };
+    feishuCode?: unknown;
+    code?: unknown;
+  };
+  const apiCode = error.response?.data?.code;
+  if (typeof apiCode === 'number') return apiCode;
+  if (typeof error.feishuCode === 'number') return error.feishuCode;
+  return typeof error.code === 'number' ? error.code : undefined;
 }
 
 /**
@@ -171,23 +208,25 @@ export function assertLarkApiSuccess(
   operation: string,
   res: LarkApiResponseLike | undefined,
   requireMessageId = false,
-): { messageId?: string } {
+): FeishuSentMessage {
   const code = res?.code;
   if (typeof code === 'number' && code !== 0) {
-    throw new PierError('feishu_api_error', `飞书接口 ${operation} 返回错误（code=${code}）`, 502);
+    throw Object.assign(
+      new PierError('feishu_api_error', `飞书接口 ${operation} 返回错误（code=${code}）`, 502),
+      { feishuCode: code },
+    );
   }
   if (code !== undefined && code !== 0) {
     throw new PierError('feishu_api_error', `飞书接口 ${operation} 返回异常状态码`, 502);
   }
-  const rawMessageId = res?.data?.message_id;
-  const messageId =
-    typeof rawMessageId === 'string' && rawMessageId.trim().length > 0
-      ? rawMessageId.trim()
-      : undefined;
+  const readId = (value: unknown) => (typeof value === 'string' && value.trim()) || undefined;
+  const messageId = readId(res?.data?.message_id);
   if (requireMessageId && !messageId) {
     throw new PierError('feishu_api_error', `飞书接口 ${operation} 未返回有效消息 ID`, 502);
   }
-  return { messageId };
+  const rootId = readId(res?.data?.root_id);
+  const threadId = readId(res?.data?.thread_id);
+  return { messageId, ...(rootId && { rootId }), ...(threadId && { threadId }) };
 }
 
 export function redactKnownSecrets(text: string, secrets: readonly string[]): string {
@@ -340,6 +379,23 @@ export function createLarkSdkTransport(
   let wsClient: lark.WSClient | undefined;
   const isConnected = () => !closed && wsClient?.getConnectionStatus().state === 'connected';
 
+  async function reply(
+    messageId: string,
+    msgType: 'interactive' | 'text',
+    content: FeishuCardJson | { text: string },
+    options?: FeishuReplyOptions,
+  ) {
+    const res = await client.im.v1.message.reply({
+      path: { message_id: messageId },
+      data: {
+        msg_type: msgType,
+        content: JSON.stringify(content),
+        ...(options?.replyInThread ? { reply_in_thread: true } : {}),
+      },
+    });
+    return assertLarkApiSuccess('im.v1.message.reply', res, true);
+  }
+
   return {
     async start(handlers) {
       const wsLogger = createSanitizedLarkLogger(
@@ -398,6 +454,7 @@ export function createLarkSdkTransport(
       });
       return assertLarkApiSuccess('im.v1.message.create', res, true);
     },
+    replyCard: (messageId, card, options) => reply(messageId, 'interactive', card, options),
     async patchCard(messageId, card) {
       const res = await client.im.v1.message.patch({
         path: { message_id: messageId },
@@ -405,16 +462,7 @@ export function createLarkSdkTransport(
       });
       assertLarkApiSuccess('im.v1.message.patch', res, false);
     },
-    async replyText(messageId, text) {
-      const res = await client.im.v1.message.reply({
-        path: { message_id: messageId },
-        data: {
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
-        },
-      });
-      return assertLarkApiSuccess('im.v1.message.reply', res, true);
-    },
+    replyText: (messageId, text, options) => reply(messageId, 'text', { text }, options),
     async sendText(openId, text) {
       const res = await client.im.v1.message.create({
         params: { receive_id_type: 'open_id' },

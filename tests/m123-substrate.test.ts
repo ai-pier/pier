@@ -15,6 +15,7 @@ import {
   type NativeSession,
   type PendingQuestion,
   type PierEvent,
+  type SessionList,
 } from '../packages/core/src/index.ts';
 import {
   pluginProtocolVersion,
@@ -628,6 +629,15 @@ test('host.captureSubject and host.requestAs enforce allowlist, multi-tenant ACL
   assert.deepEqual(
     aliceDevices.devices.map((d) => d.id),
     [aliceNode.deviceId],
+  );
+  const aliceSessions = await hostRef.requestAs<SessionList>(aliceSub, {
+    origin: 'human',
+    method: 'GET',
+    url: '/api/sessions',
+  });
+  assert.deepEqual(
+    aliceSessions.sessions.map((session) => session.id),
+    [aliceSessionId],
   );
 
   await assert.rejects(
@@ -2079,6 +2089,15 @@ test('Matters resolve prevents supervisor-transfer race, reconciles delivery_unk
     'escalation_resolve_in_progress',
   );
 
+  const blockedResume = await hub.app.inject({
+    method: 'PATCH',
+    url: `/api/matters/delegations/${del.id}`,
+    headers: authHeaders,
+    payload: { status: 'active', resetAutoRounds: true, escalation: null },
+  });
+  assert.equal(blockedResume.statusCode, 409);
+  assert.equal(blockedResume.json().error.code, 'escalation_resolve_in_progress');
+
   releaseSend();
   const res2 = await resolvePromise2;
   assert.equal(res2.statusCode, 200);
@@ -2423,7 +2442,7 @@ test('Matters plugin degrades cleanly on legacy v1 host without captureSubject/r
     registerAttentionProvider() {},
     emitPluginEvent() {},
     onEvent: () => () => {},
-    onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
     onSessionCreated: () => () => {},
     registerCreatePromptContributor() {},
     registerSendPromptContributor() {},
@@ -2633,7 +2652,7 @@ test('Matters PATCH emits fresh delegation.escalated when escalationRevision cha
     registerSessionHook() {},
     registerAttentionProvider() {},
     onEvent: () => () => {},
-    onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
     onSessionCreated: () => () => {},
     registerCreatePromptContributor() {},
     registerSendPromptContributor() {},

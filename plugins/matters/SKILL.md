@@ -2,6 +2,22 @@
 
 Matters provide arbitrary-depth recursive grouping (`parentId`), ancestor-inherited shared memory, and non-blocking multi-coordinator delegation in an isolated `matters.sqlite` database.
 
+### Automatic grouping for local sessions
+
+Only follow this flow when the first message contains a `<pier-intake>` envelope. Its public `intakeId` identifies the creation request. Answer questions and research requests directly. When work begins, query `matter_intake_candidates({ intakeId })` and submit `matter_route({ intakeId, decision, ... })`. Without session MCP, use the same ID with the CLI.
+
+```sh
+pier matter intake candidates "$INTAKE_ID"
+pier matter intake route "$INTAKE_ID" --decision create_matter --title "$REQUIREMENT" --goal "$GOAL"
+pier matter intake show "$SESSION_ID"
+```
+
+- Create one matter per requirement. A unique manually bound project becomes the parent. Supply additional repositories via `projectPaths` or `--project-paths`.
+- Choose `join_as_coordinator` with `matterId` for parallel work on an existing requirement, or `standalone` to stay independent.
+- Report a running duplicate with `duplicate_in_progress` and `duplicateSessionId`. Use `suggest_only` with candidate `matterIds` when unsure. On `waiting_user_confirmation`, stop editing and dispatching, explain briefly and wait for the user's reply or a `<pier-intake-wakeup>` confirmation.
+
+Admins can manage project bindings with `pier matter roots <matterId> [--add <path>] [--remove <rootKey>]` and undo an untouched grouping with `pier matter intake undo <sessionId>`.
+
 ### Playbook 0: Zero-Friction Bootstrap from Any Session
 
 Whenever the user asks in **any** ordinary/standalone session to spin up a Matter and have you drive it as Coordinator (e.g. "围绕 XX 开个事项并由你当主控推进" / "Start a Matter for XX and coordinate it from here"):
@@ -33,6 +49,22 @@ Whenever the user asks in **any** ordinary/standalone session to spin up a Matte
 
 - Assign ordinary members in `organize` mode by default. Assigning a coordinator enables collaboration unless an explicit mode overrides it.
 - **Collaborating sessions (`--mode collaborate`)**: receive a compact, **one-time** `<pier-matter>` role pointer (on creation or on the next reply after switching an existing session to `collaborate`). Do NOT dump long context manually when shared memory is available.
+
+### Dispatch modes and isolated work
+
+Use `matter_dispatch` with `mode: "work"` (default) for execution. Use `plan` for an independent proposal based on the original request. Use `review` with `targetDelegationId` to inspect an execution diff or a proposal from the same matter and supervisor. Both require a read-only runtime mode. Keep the review separate from acceptance of the original task.
+
+```sh
+pier matter dispatch "$MATTER_ID" --goal "Implement the change" --worktree create --base-branch main
+pier matter dispatch "$MATTER_ID" --goal "Propose a rollout" --mode plan
+pier matter dispatch "$MATTER_ID" --goal "Check the delivered result" --mode review --target-delegation "$TASK_ID"
+pier matter cancel "$TASK_ID"
+pier matter cleanup "$TASK_ID" --target-branch main
+```
+
+Check `collisionWarning` and `worktree.warning` before starting parallel edits. `worktree: "none"` reuses the directory. `auto` isolates writable local work in a Git main checkout, starting from committed code. `create` requires a local repository and a supervisor. Without delegation, `auto` reuses the directory and `create` is rejected. Repeat a dispatch with the same `requestId` to reuse its checkout. Cancellation removes only a clean, unused copy still at its starting commit. If `worktreePreserved` is true, report the path and branch. After completion or cancellation, manual cleanup requires a clean, unused copy merged into the base branch or the specified target.
+
+Admins can inspect defaults with `pier matter settings`. Experiments and automatic worktrees start disabled. With experiments enabled, explicit selections override per-mode `dispatchProfiles` (agent, provider, model, effort), followed by compatible supervisor settings. Use `pier matter settings --role-prompts '{"plan":"Compare two options and cite evidence."}'` to replace role guidance for `coordinator`, `work`, `plan` or `review`. An empty string restores built-in guidance. The protocol and read-only rules always apply.
 
 ### Common `pier matter` Commands
 
@@ -76,6 +108,8 @@ pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --op
 pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" [--from "$OLD_LEAD_ID"] [--note "Quota switched"] [--decision "Pick cache TTL"] [--worktree "/repo/wt-a"] [--artifact "src/cache.ts"] [--max-card-chars 4800] [--ask-brief] [--no-notify]
 ```
 
+Human messages to a child keep delegation active. Review waits for delivered input to be processed, including queued messages. A direct reply leaves an outstanding decision pending. To pause automatic callbacks, explicitly take over with `pier matter takeover "$DELEGATION_ID"`. Use `pier matter resume "$DELEGATION_ID"` to check the latest child activity and resume callbacks.
+
 ### Atomic Coordinator Handover
 
 When an active coordinator hits a quota limit, switches models, or steps away temporarily, hand over the Matter atomically instead of manually editing roles and delegations one by one:
@@ -118,11 +152,14 @@ When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI
 1. Keep the coordinator responsive by focusing on goals, coordination and review. Check shared memory (especially `preferences`) and the roster via `matter_context` or `pier matter show`. Use `sessions_find` or `pier find` for sessions the user mentions. Read relevant progress via `session_read` or `pier read`.
 2. Follow user preferences and context. For related work, prefer resuming the original session via `session_send` or `pier send --as-agent`. Attach outside sessions first with `matter_assign` or `pier matter assign`.
 3. Consider `matter_dispatch` or `pier matter dispatch` for independent parallel work, isolation or a different device or model. Prefer Matter sessions for ongoing collaboration, visibility or takeover. Private runtime subagents such as `spawn_agent` are invisible to users and peers in the Matter.
-4. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Omit `--mcp` / `pierMcp` by default so Pier automatically attaches `read-write` MCP on runtimes that support it and seamlessly dispatches CLI-capable desktop runtimes such as `agy-app` (`pierMcp: false`) without failing. Switch runtimes only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Hosts that expose `runtimes_list` or `devices_list` can also supply capability information. Use `session_send` or `pier send --as-agent` for coordinator updates so callbacks stay active.
+4. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Omit `--mcp` / `pierMcp` by default so Pier automatically attaches `read-write` MCP on runtimes that support it and seamlessly dispatches CLI-capable desktop runtimes such as `agy-app` (`pierMcp: false`) without failing. Switch runtimes only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Hosts that expose `runtimes_list` or `devices_list` can also supply capability information. Use `session_send` or `pier send --as-agent` to identify coordinator updates.
 5. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
 6. If work already exists, report progress and notify affected peers. For recursive coordination use `childRole: "coordinator"` or `--role coordinator`.
 7. **Steward shared memory**: Record settled constraints, architecture choices, and milestones with `matter_memory_upsert` (`pier matter memory --set`).
 8. **Structured Delivery Receipts & Lean Review**: Have child sessions record a structured `receipt` via `matter_session_note` (`outcome`, `commitSha`, `branch`, `changedFilesCount`, `testStatus`, `testSummary`, `findings`, `artifacts`, `nextAction`). Routine clean callbacks include compact receipt fields so coordinators can decide directly and only call `session_read` on anomalies or P0/P1 findings. Configure shared dispatch rules once in `contextPacks` (`matter_context_pack_set`), pass `role`/`risk`/`needs`/`budget` and read-only `contextRefs` on `matter_dispatch`, and optionally enable `policy.callbackBatchWindowMs` (0–60000ms) to coalesce parallel child completions while keeping urgent/last-child callbacks immediate.
 9. **Review & escalate**: Send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
 
-- If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_bootstrap`, `matter_context`, `matter_context_pack_get`, `matter_context_pack_set`, `matter_session_note`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_bootstrap`, `matter_dispatch`, `matter_handover`, and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).
+Prefer MCP when mounted. The Matters plugin adds 19 tools.
+
+- Read with `matters_list`, `matter_context`, `matter_context_pack_get`, `matter_native_groups_list`, and `matter_intake_candidates`.
+- With write access, use `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`, `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, and `matter_handover`.

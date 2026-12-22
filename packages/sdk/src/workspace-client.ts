@@ -170,12 +170,21 @@ export class WorkspaceClient extends PierTransport {
   listPluginAgentTools(access: PierMcpAccess) {
     return this.pluginAgentTools(access);
   }
-  callPluginAgentTool(name: string, args: Record<string, unknown>, access: PierMcpAccess) {
+  callPluginAgentTool(
+    name: string,
+    args: Record<string, unknown>,
+    access: PierMcpAccess,
+    caller?: { sessionId?: string; requestId?: string },
+  ) {
     return this.request<object>(
       '/api/agent/tools/' + encodeURIComponent(name) + '?access=' + encodeURIComponent(access),
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(caller?.sessionId && { 'x-pier-mcp-session-id': caller.sessionId }),
+          ...(caller?.requestId && { 'x-pier-mcp-request-id': caller.requestId }),
+        },
         body: JSON.stringify(args),
       },
     );

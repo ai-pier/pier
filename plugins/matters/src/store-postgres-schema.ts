@@ -1,7 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
-import { matterLimits, type MatterMemoryEntry, type UpsertMatterMemoryInput } from './model.ts';
-import { cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
+import {
+  matterLimits,
+  type MatterMemoryEntry,
+  type CreateMatterMemoryInput,
+  type UpsertMatterMemoryInput,
+} from './model.ts';
+import { memoryKeyCandidate, cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
 import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
 
 const VALID_SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/i;
@@ -14,6 +19,10 @@ export interface PostgresMattersTables {
   readonly grants: string;
   readonly sessions: string;
   readonly memory: string;
+  readonly projectRoots: string;
+  readonly intakes: string;
+  readonly intakeRoots: string;
+  readonly delegationInputs: string;
   readonly delegations: string;
   readonly habitLearning: string;
 }
@@ -32,6 +41,10 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     grants: q('pier_matters_grants'),
     sessions: q('pier_matters_sessions'),
     memory: q('pier_matters_memory'),
+    projectRoots: q('pier_matters_project_roots'),
+    intakes: q('pier_matters_intakes'),
+    intakeRoots: q('pier_matters_intake_roots'),
+    delegationInputs: q('pier_matters_delegation_inputs'),
     delegations: q('pier_matters_delegations'),
     habitLearning: q('pier_matters_habit_learning'),
   };
@@ -252,8 +265,10 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    // Pre-release convergence builds used version 6 for what is now migration 11.
     const appliedV6 = await tx.query(
-      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 6`,
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 6
+         AND name = '006_matters_context_receipt_batching'`,
     );
     if (!appliedV6.rows.length) {
       await tx.query(
@@ -275,7 +290,7 @@ export async function migrateMattersPostgresSchema(
       await tx.query(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name)
          VALUES ('matters', 6, '006_matters_context_receipt_batching')
-         ON CONFLICT (plugin_id, version) DO NOTHING`,
+         ON CONFLICT (plugin_id, version) DO UPDATE SET name = EXCLUDED.name`,
       );
     }
     const appliedV7 = await tx.query(
@@ -356,6 +371,60 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV11 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 11`,
+    );
+    if (!appliedV11.rows.length) {
+      await tx.query(`ALTER TABLE ${tables.delegations}
+        ADD COLUMN IF NOT EXISTS dispatch_mode TEXT NOT NULL DEFAULT 'work',
+        ADD COLUMN IF NOT EXISTS cwd TEXT,
+        ADD COLUMN IF NOT EXISTS device_id TEXT,
+        ADD COLUMN IF NOT EXISTS target_delegation_id TEXT,
+        ADD COLUMN IF NOT EXISTS worktree_managed BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS worktree_path TEXT,
+        ADD COLUMN IF NOT EXISTS worktree_branch TEXT,
+        ADD COLUMN IF NOT EXISTS worktree_repo_root TEXT,
+        ADD COLUMN IF NOT EXISTS worktree_base_branch TEXT,
+        ADD COLUMN IF NOT EXISTS worktree_base_commit TEXT,
+        ADD COLUMN IF NOT EXISTS input_rev INTEGER NOT NULL DEFAULT 1`);
+      await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.projectRoots} (
+        matter_id TEXT NOT NULL REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+        root_key TEXT NOT NULL, display_path TEXT NOT NULL, added_at TEXT NOT NULL,
+        added_by_request_id TEXT, PRIMARY KEY(matter_id, root_key)
+      )`);
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS pier_matters_root_lookup ON ${tables.projectRoots}(root_key)`,
+      );
+      await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.intakes} (
+        request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
+        decision TEXT, pending_json TEXT, target_matter_id TEXT, duplicate_session_id TEXT,
+        created_matter_id TEXT, created_title TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
+        suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone BOOLEAN NOT NULL DEFAULT FALSE,
+        input_rev INTEGER NOT NULL DEFAULT 0, manual_override BOOLEAN NOT NULL DEFAULT FALSE,
+        pending_wakeup_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      )`);
+      await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.intakeRoots} (
+        request_id TEXT NOT NULL REFERENCES ${tables.intakes}(request_id) ON DELETE CASCADE,
+        matter_id TEXT NOT NULL REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+        root_key TEXT NOT NULL, PRIMARY KEY(request_id, matter_id, root_key)
+      )`);
+      await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.delegationInputs} (
+        delegation_id TEXT NOT NULL REFERENCES ${tables.delegations}(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL, state TEXT NOT NULL, delivery TEXT, turn_id TEXT,
+        queued_id TEXT, client_message_id TEXT, text_preview TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY(delegation_id, request_id)
+      )`);
+      await tx.query(`INSERT INTO ${tables.migrations} (plugin_id, version, name)
+        VALUES ('matters', 11, '011_matters_experimental_settings_and_inputs')`);
+    }
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS pier_matters_intake_created ON ${tables.intakes}(created_matter_id)`,
+    );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS pier_matters_intake_refs ON ${tables.intakeRoots}(matter_id,root_key)`,
+    );
+    await tx.query(`CREATE INDEX IF NOT EXISTS pier_matters_intake_active ON ${tables.intakes}(updated_at)
+      WHERE NOT manual_override AND undone_at IS NULL AND decision IS NOT NULL`);
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,
@@ -385,6 +454,30 @@ export class PostgresMatterMemoryStore implements MatterMemoryStoreLike {
       [matterId],
     );
     return res.rows.map(mapMemory);
+  }
+
+  async create(matterId: string, input: CreateMatterMemoryInput): Promise<MatterMemoryEntry> {
+    const title = cleanRequired(input.title, '记忆标题', matterLimits.memoryTitleChars);
+    const content = cleanRequired(input.content, '记忆内容', matterLimits.memoryContentChars);
+    const id = randomUUID();
+    const now = new Date().toISOString();
+
+    for (let index = 1; ; index++) {
+      const { rows } = await this.db.query<MemoryRow>(
+        `INSERT INTO ${this.tables.memory}(id,matter_id,key,title,content,updated_by,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(matter_id,key) DO NOTHING RETURNING *`,
+        [
+          id,
+          matterId,
+          memoryKeyCandidate(title, index),
+          title,
+          content,
+          input.updatedBy?.trim() || null,
+          now,
+        ],
+      );
+      if (rows[0]) return mapMemory(rows[0]);
+    }
   }
 
   async upsert(matterId: string, input: UpsertMatterMemoryInput): Promise<MatterMemoryEntry> {

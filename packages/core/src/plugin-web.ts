@@ -76,6 +76,24 @@ export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
   dispose(): void;
 }
+export interface PluginExecutionPickerValue {
+  agent?: Agent;
+  provider?: string;
+  model?: string;
+  effort?: string;
+}
+export interface PluginExecutionPickerOptions {
+  value?: PluginExecutionPickerValue;
+  placeholder?: string;
+  clearLabel?: string;
+  disabled?: boolean;
+  testId?: string;
+  onChange(next: PluginExecutionPickerValue | undefined): void;
+}
+export interface PluginExecutionPickerHandle {
+  update(options: PluginExecutionPickerOptions): void;
+  dispose(): void;
+}
 // Resolve the DOM constructor even when a bundled adapter inlines React's empty HTMLElement interface.
 type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
 
@@ -233,7 +251,13 @@ export interface PierWebSlotContexts {
     deviceId?: string;
     text?: string;
   };
-  'settings.plugin': { isEn: boolean };
+  'settings.plugin': {
+    isEn: boolean;
+    mountExecutionPicker?(
+      container: PierWebContainer,
+      options: PluginExecutionPickerOptions,
+    ): PluginExecutionPickerHandle;
+  };
   'sidebar.top': {
     sessions: readonly Session[];
     selectedSessionId?: string;

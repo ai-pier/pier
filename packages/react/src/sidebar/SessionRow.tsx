@@ -46,7 +46,7 @@ function displayTime(stamp: string, locale: 'zh' | 'en') {
   return at.toDateString() === currentTodayKey() ? time.format(at) : dates[locale].format(at);
 }
 
-const ARCHIVE_MENU_ITEM_IDS = new Set(['archive', 'restore', 'mn-mark-archived', 'mn-mark-active']);
+const ARCHIVE_MENU_ITEM_IDS = new Set(['archive', 'restore']);
 
 export type SessionRowProps = Omit<PierSessionSidebarProps, 'selectedSessionId'>;
 

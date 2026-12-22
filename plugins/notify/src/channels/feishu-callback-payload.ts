@@ -10,11 +10,14 @@ import { isSimpleSingleSelectQuestion, scrubSensitiveTokens } from './feishu-car
 export function actionCardTitle(kind: StoredFeishuAction['kind']): string {
   switch (kind) {
     case 'approval':
-      return 'AI Pier · 审批';
+      return '审批';
     case 'question':
-      return 'AI Pier · 问答';
+      return '问答';
     case 'escalation':
-      return 'AI Pier · 事项拍板';
+      return '拍板';
+    case 'session_picker':
+    case 'session_disambiguate':
+      return '发送消息';
   }
 }
 

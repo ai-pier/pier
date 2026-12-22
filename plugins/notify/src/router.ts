@@ -27,20 +27,10 @@ export function extractTurnFinalText(
 }
 
 function isEscalation(item: AttentionItem): item is AttentionItem & {
-  source: 'matters' | 'matters-next';
+  source: 'matters';
   resourceId: string;
 } {
-  return (
-    (item.source === 'matters' || item.source === 'matters-next') &&
-    item.reason === 'needs-human' &&
-    Boolean(item.resourceId)
-  );
-}
-
-function escalationKey(source: 'matters' | 'matters-next', delegationId: string): string {
-  return source === 'matters-next'
-    ? `escalation:matters-next:${delegationId}`
-    : `escalation:${delegationId}`;
+  return item.source === 'matters' && item.reason === 'needs-human' && Boolean(item.resourceId);
 }
 
 export class NotifyRouter extends NotifyRuntime {
@@ -146,7 +136,7 @@ export class NotifyRouter extends NotifyRuntime {
                 principalId: p.principalId,
                 subject: p.subject,
                 category: 'escalation',
-                dedupeKey: `${escalationKey(item.source, item.resourceId)}:${revision}`,
+                dedupeKey: `escalation:${item.resourceId}:${revision}`,
                 sessionId: childSessionId,
                 title: item.title,
                 summary: item.summary || '事项升级等待人工拍板',
@@ -259,10 +249,7 @@ export class NotifyRouter extends NotifyRuntime {
             type: ev.type,
           });
         }
-      } else if (
-        ev.type === 'plugin.matters.delegation.escalated' ||
-        ev.type === 'plugin.matters-next.delegation.escalated'
-      ) {
+      } else if (ev.type === 'plugin.matters.delegation.escalated') {
         escalatedEvents.push(ev);
       }
     }
@@ -359,9 +346,7 @@ export class NotifyRouter extends NotifyRuntime {
         const attention = await this.fetchAttention(p.subject);
         if (!this.isGenerationActive(expectedGeneration)) return;
         const liveEscalations = new Map(
-          (attention?.items ?? [])
-            .filter(isEscalation)
-            .map((item) => [escalationKey(item.source, item.resourceId), item]),
+          (attention?.items ?? []).filter(isEscalation).map((item) => [item.resourceId, item]),
         );
         const latestEventByDelegation = new Map<string, PierEvent>();
         for (const ev of escalatedEvents) {
@@ -370,18 +355,15 @@ export class NotifyRouter extends NotifyRuntime {
             ev.resourceId ||
             '';
           if (!delegationId) continue;
-          const source =
-            ev.type === 'plugin.matters-next.delegation.escalated' ? 'matters-next' : 'matters';
-          const key = escalationKey(source, delegationId);
-          const liveItem = liveEscalations.get(key);
+          const liveItem = liveEscalations.get(delegationId);
           if (!liveItem) continue;
           const liveRev =
             liveItem.metadata?.escalationRevision !== undefined
               ? Number(liveItem.metadata.escalationRevision)
               : undefined;
-          const prev = latestEventByDelegation.get(key);
+          const prev = latestEventByDelegation.get(delegationId);
           if (!prev) {
-            latestEventByDelegation.set(key, ev);
+            latestEventByDelegation.set(delegationId, ev);
             continue;
           }
           const prevRev =
@@ -393,13 +375,13 @@ export class NotifyRouter extends NotifyRuntime {
               ? Number(ev.payload.escalationRevision)
               : -1;
           if (liveRev !== undefined && curRev === liveRev) {
-            latestEventByDelegation.set(key, ev);
+            latestEventByDelegation.set(delegationId, ev);
           } else if (!(liveRev !== undefined && prevRev === liveRev) && curRev >= prevRev) {
-            latestEventByDelegation.set(key, ev);
+            latestEventByDelegation.set(delegationId, ev);
           }
         }
-        for (const [key, ev] of latestEventByDelegation) {
-          const liveItem = liveEscalations.get(key);
+        for (const [delegationId, ev] of latestEventByDelegation) {
+          const liveItem = liveEscalations.get(delegationId);
           if (!liveItem) continue;
           const meta = liveItem.metadata ?? {};
           const liveRevision =
@@ -437,7 +419,7 @@ export class NotifyRouter extends NotifyRuntime {
               principalId: p.principalId,
               subject: p.subject,
               category: 'escalation',
-              dedupeKey: `${key}:${revision}`,
+              dedupeKey: `escalation:${delegationId}:${revision}`,
               sessionId: childSessionId,
               title: liveItem.title || goal,
               summary: reason,
@@ -445,7 +427,7 @@ export class NotifyRouter extends NotifyRuntime {
                 source: liveItem.source,
                 matterId,
                 ...(matterTitle ? { matterTitle } : {}),
-                delegationId: liveItem.resourceId,
+                delegationId,
                 supervisorSessionId,
                 childSessionId,
                 escalationRevision: revision,

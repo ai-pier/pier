@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { PierError, resolveInheritedPermissionMode } from '@ai-pier/core';
 import type { Activity, Agent, PierMcpAccess, Receipt, ReplySettings } from '@ai-pier/core';
 import type { ColdStartLocale } from './cold-start.ts';
-import type { MatterContextPacks, MatterContextPacksPatch } from './context-pack.ts';
+import type { RoutingBudget, RoutingNeed, RoutingRiskLevel } from '@ai-pier/core/routing';
+import type {
+  DispatchContextRefs,
+  MatterContextPacks,
+  MatterContextPacksPatch,
+} from './context-pack.ts';
 import {
   formatCompactReceiptFields,
   receiptNeedsDeepRead,
@@ -10,6 +15,35 @@ import {
 } from './delivery-receipt.ts';
 
 export { resolveInheritedPermissionMode };
+
+const profile = z
+  .strictObject({
+    agent: z.string().optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    effort: z.string().optional(),
+  })
+  .optional();
+const prompt = z.string().max(4000).optional();
+export const experimentalSettingsSchema = z.strictObject({
+  enabled: z.boolean(),
+  autoGroupEnabled: z.boolean(),
+  autoWorktreeEnabled: z.boolean(),
+  dispatchProfiles: z.strictObject({ work: profile, plan: profile, review: profile }),
+  rolePrompts: z.strictObject({ coordinator: prompt, work: prompt, plan: prompt, review: prompt }),
+});
+export type MatterExperimentalSettings = z.infer<typeof experimentalSettingsSchema>;
+export const experimentalSettingsPatch = experimentalSettingsSchema.partial();
+
+export interface DelegationInput {
+  requestId: string;
+  state: 'dispatching' | 'delivered' | 'failed' | 'unknown';
+  delivery?: 'start' | 'steer' | 'queue';
+  turnId?: string;
+  queuedId?: string;
+  clientMessageId?: string;
+  textPreview?: string;
+}
 
 export const matterStatuses = ['active', 'archived'] as const;
 export type MatterStatus = (typeof matterStatuses)[number];
@@ -279,7 +313,55 @@ export interface EscalationDecision {
   customText?: string;
 }
 
-export interface MatterDelegation {
+export const dispatchModes = ['work', 'plan', 'review'] as const;
+export type DispatchMode = (typeof dispatchModes)[number];
+export const worktreePolicies = ['auto', 'create', 'none'] as const;
+export type WorktreePolicy = (typeof worktreePolicies)[number];
+
+export interface DispatchMatterInput {
+  matterId: string;
+  supervisorSessionId?: string;
+  callerSessionId?: string;
+  delegate?: boolean;
+  agent?: Agent;
+  cwd?: string;
+  text: string;
+  goal: string;
+  acceptanceCriteria?: string;
+  childRole?: MatterSessionRole;
+  role?: string;
+  risk?: RoutingRiskLevel;
+  needs?: RoutingNeed[];
+  budget?: RoutingBudget;
+  useContextPack?: boolean;
+  contextRefs?: DispatchContextRefs;
+
+  deviceId?: string;
+  settings?: ReplySettings;
+  pierMcp?: PierMcpAccess;
+  maxAutoRounds?: number;
+  requestId?: string;
+  mode?: DispatchMode;
+  targetDelegationId?: string;
+  worktree?: WorktreePolicy;
+  baseBranch?: string;
+}
+
+const dispatchFacts = z.strictObject({
+  dispatchMode: z.enum(dispatchModes),
+  targetDelegationId: z.string().optional(),
+  worktreeManaged: z.boolean(),
+  worktreePath: z.string().optional(),
+  worktreeBranch: z.string().optional(),
+  worktreeRepoRoot: z.string().optional(),
+  worktreeBaseBranch: z.string().optional(),
+  worktreeBaseCommit: z.string().optional(),
+});
+export type DispatchFacts = z.infer<typeof dispatchFacts>;
+
+export interface MatterDelegation extends Partial<DispatchFacts> {
+  cwd?: string;
+  deviceId?: string;
   id: string;
   matterId: string;
   supervisorSessionId: string;
@@ -295,6 +377,7 @@ export interface MatterDelegation {
   escalation?: MatterEscalation;
   escalationRevision: number;
   pendingEscalationClaim?: MatterPendingEscalationClaim;
+  inputRev: number;
   pendingCallback: boolean;
   pendingSince?: string;
   createdAt: string;
@@ -332,6 +415,7 @@ export function normalizeCustomEscalationText(raw: unknown): string {
 }
 
 export interface CreateMatterContext {
+  dispatch?: DispatchFacts;
   matterId: string;
   role?: MatterSessionRole;
   contextMode?: MatterContextMode;
@@ -388,7 +472,100 @@ export interface MatterWorkspaceCapabilities {
   serverEscalationResolve: boolean;
 }
 
+export interface MatterProjectRoot {
+  matterId: string;
+  rootKey: string;
+  displayPath: string;
+  addedAt: string;
+  addedByRequestId?: string;
+}
+
+export const intakeDecisions = [
+  'create_matter',
+  'join_as_coordinator',
+  'duplicate_in_progress',
+  'suggest_only',
+  'standalone',
+] as const;
+export type MatterIntakeDecision = (typeof intakeDecisions)[number];
+export const intakeRouteSchema = z.strictObject({
+  intakeId: z.uuid().optional(),
+  decision: z.enum(intakeDecisions),
+  matterId: z.uuid().optional(),
+  matterIds: z.array(z.uuid()).max(20).optional(),
+  parentId: z.uuid().nullable().optional(),
+  duplicateSessionId: z.string().trim().min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(matterLimits.titleChars).optional(),
+  goal: z.string().trim().min(1).max(matterLimits.goalChars).optional(),
+  reason: z.string().trim().min(1).max(1000).optional(),
+  projectPaths: z.array(z.string().min(1).max(4096)).max(12).optional(),
+});
+export type MatterIntakeRouteInput = z.infer<typeof intakeRouteSchema>;
+export type MatterIntakeSuggestion = Omit<MatterIntakeRouteInput, 'intakeId' | 'decision'> & {
+  initiatedBy: 'agent' | 'after_turn';
+  suggestedInputRev: number;
+  queuedClientMessageIds?: string[];
+};
+export interface PendingIntakeWakeup {
+  requestId: string;
+  mode: 'apply' | 'dismiss';
+  inputRev: number;
+  sending?: boolean;
+  failed?: { reason: string; deliveryUnknown: boolean };
+}
+export interface MatterIntakeRecord {
+  requestId: string;
+  sessionId?: string;
+  cwd: string;
+  rootKey?: string;
+  decision?: MatterIntakeDecision;
+  pending?: MatterIntakeRouteInput;
+  targetMatterId?: string;
+  duplicateSessionId?: string;
+  createdMatterId?: string;
+  createdTitle?: string;
+  suggestion?: MatterIntakeSuggestion;
+  suggestionShownAt?: string;
+  suggestionDismissedAt?: string;
+  undoneAt?: string;
+  lockedStandalone: boolean;
+  inputRev: number;
+  manualOverride: boolean;
+  pendingWakeup?: PendingIntakeWakeup;
+  createdAt: string;
+  updatedAt: string;
+  canUndo?: boolean;
+  projectName?: string;
+}
+export interface MatterIntakeCandidates {
+  intakeId: string;
+  cwd: string;
+  projectName?: string;
+  repoRoot?: string;
+  rootKey?: string;
+  parentProjectMatter?: Matter;
+  candidateParentMatters?: Array<{
+    matterId: string;
+    title: string;
+    summary: string;
+    matchedPaths: string[];
+  }>;
+  matchingMatters: Array<{
+    matterId: string;
+    title: string;
+    summary: string;
+    coordinators: Array<{ sessionId: string; goal: string }>;
+    runningSessions: Array<{ sessionId: string; goal: string }>;
+  }>;
+}
+export type MatterIntakeResult = MatterIntakeRecord & {
+  status?: 'waiting_user_confirmation';
+  instruction?: string;
+};
+
 export interface MatterWorkspaceSnapshot {
+  experimental?: MatterExperimentalSettings;
+  intakes?: MatterIntakeRecord[];
   enabled: true;
   revision: number;
   matters: Matter[];
@@ -468,8 +645,11 @@ export interface AssignMatterSessionInput {
   contextMode?: MatterContextMode;
 }
 
-export interface UpsertMatterMemoryInput {
+export interface UpsertMatterMemoryInput extends CreateMatterMemoryInput {
   key: string;
+}
+
+export interface CreateMatterMemoryInput {
   title: string;
   content: string;
   updatedBy?: string;
@@ -526,6 +706,7 @@ export interface MatterCallbackEventItem {
   status: DelegationStatus;
   autoRounds: number;
   maxAutoRounds: number;
+  finalReply?: string;
   digest: string;
   receipt?: DeliveryReceipt;
   escalationReason?: string;
@@ -564,7 +745,11 @@ export function formatCompactCoordinatorHint(matterTitle: string): string {
  * Append a compact, strictly opt-in <pier-matter> pointer ONLY on the initial turn
  * of an actively collaborating session inside a Matter. Full memory stays pull-based via MCP.
  */
-export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): string {
+export function formatMatterEnvelope(
+  text: string,
+  info: MatterEnvelopeInfo,
+  instructions?: { rule?: string; lines: string[] },
+): string {
   const pathParts = [...(info.ancestorTitles ?? []), info.matterTitle].map((t) =>
     cleanInline(t, 80),
   );
@@ -585,7 +770,10 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
       `memory_keys=${info.memoryKeys.slice(0, matterLimits.envelopeMemoryKeys).join(', ')}`,
     );
   }
-  if (info.role === 'coordinator') {
+  if (instructions) {
+    if (instructions.rule) lines.unshift(instructions.rule);
+    lines.push(...instructions.lines);
+  } else if (info.role === 'coordinator') {
     const send = info.hasMcp ? 'session_send' : 'pier send --as-agent';
     const assign = info.hasMcp ? 'matter_assign' : 'pier matter assign';
     const dispatch = info.hasMcp
@@ -613,7 +801,8 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
       `[hint] 你处于事项协作模式（执行成员，当前未挂载 Pier MCP）：需要项目背景或已定决策时可用 \`pier matter show ${info.matterId}\` 按需读取继承记忆；推进当前目标时如发现与既有背景冲突或遇到阻塞/需拍板问题，请明确说明卡点与建议选项。`,
     );
   }
-  const block = `${MATTER_OPEN}\n${lines.join('\n')}\n${MATTER_CLOSE}`;
+  const body = lines.join('\n').replace(/<\/?pier-matter>/gi, (tag) => '&lt;' + tag.slice(1));
+  const block = `${MATTER_OPEN}\n${body}\n${MATTER_CLOSE}`;
   const base = text.trimEnd();
   return base ? `${base}\n\n${block}` : block;
 }
@@ -627,7 +816,7 @@ export function parseMatterEnvelope(rawText: string): {
   }
   const match = MATTER_REGEX.exec(rawText);
   if (!match) return { text: rawText };
-  const firstLine = match[1].split('\n')[0]?.trim() ?? '';
+  const firstLine = match[1].split('\n', 2).find((line) => line.startsWith('matter=')) ?? '';
   let matterId = '';
   let matterTitle = '';
   let role: MatterSessionRole = 'member';
@@ -707,7 +896,37 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     ? '验收：回执齐全可直接决策（仅异常或 P0/P1 时按需 session_read）；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。'
     : '验收：缺回执或有异常/P0-P1 项请按需 session_read 并用 matter_session_note 更新；续聊 session_send；收口 matter_delegate(status="completed") / pier matter delegation <delegationId> --status completed；沉淀 matter_memory_upsert / pier matter memory；升级 matter_escalate / pier matter escalate <delegationId> --reason ...。';
 
-  return [CALLBACK_OPEN, ...lines, CALLBACK_CLOSE, '', ...alerts, actionLine].join('\n');
+  const metadata = lines.join('\n');
+  const header = [
+    CALLBACK_OPEN,
+    ...(metadata.length < 56_000
+      ? lines
+      : items.map(
+          (item) =>
+            `- sessionId=${item.childSessionId} | delegationId=${item.delegationId} | status=${item.status} | digest=${JSON.stringify(cleanInline(item.digest, 100))}`,
+        )),
+    CALLBACK_CLOSE,
+    '',
+  ].join('\n');
+  const footer = [...alerts, actionLine].join('\n');
+  const finals = items.filter(
+    (item): item is MatterCallbackEventItem & { finalReply: string } => !!item.finalReply,
+  );
+  if (!finals.length) return header + '\n' + footer;
+  const budget = Math.min(56_000, 63_999 - header.length - footer.length - 1);
+  const share = Math.floor(budget / finals.length);
+  const replies = finals.map(({ delegationId, finalReply }) => {
+    const label = `子会话终稿（${delegationId}）\n`;
+    const suffix = '\n（终稿已截断）';
+    const limit = Math.min(30_000, share - label.length - suffix.length - 2);
+    if (limit <= 0) return '';
+    const text =
+      finalReply.length > limit
+        ? finalReply.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') + suffix
+        : finalReply;
+    return label + text + '\n\n';
+  });
+  return header + '\n' + replies.join('') + footer;
 }
 
 export function parseMatterCallbackEnvelope(rawText: string): {
@@ -765,6 +984,7 @@ export function parseMatterCallbackEnvelope(rawText: string): {
 
 const matterContextSchema = z
   .strictObject({
+    dispatch: dispatchFacts.optional(),
     matterId: z.string().min(1).max(128).describe('目标事项分组 ID。'),
     role: z
       .enum(matterSessionRoles)
@@ -792,6 +1012,14 @@ const matterContextSchema = z
   .optional();
 
 export function readMatterContext(data?: Record<string, unknown>): CreateMatterContext | undefined {
+  const value = data?.matters;
+  if (
+    value &&
+    typeof value === 'object' &&
+    'mode' in value &&
+    (value.mode === 'auto' || value.mode === 'standalone' || value.mode === 'organize')
+  )
+    return;
   const result = matterContextSchema.safeParse(data?.matters);
   if (!result.success) throw new PierError('invalid_request', 'Invalid pluginData.matters', 400);
   return result.data;

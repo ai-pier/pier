@@ -201,6 +201,7 @@ export function MatterDrawer({
   const [memKey, setMemKey] = useState('');
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
+  const [newRootPath, setNewRootPath] = useState('');
 
   // Add member & delegation state
   const [query, setQuery] = useState('');
@@ -300,14 +301,46 @@ export function MatterDrawer({
     onError: (err) => setError(problem(err)),
   });
 
+  const rootsQuery = useQuery({
+    queryKey: ['matter-roots', matterId],
+    queryFn: ({ signal }) => client.listProjectRoots(matterId, { signal }),
+    enabled: !isCreateMode && Boolean(matterId),
+    retry: false,
+  });
+
+  const addRootMutation = useMutation({
+    mutationFn: () => client.addProjectRoot(matterId, newRootPath.trim()),
+    onSuccess: () => {
+      setError('');
+      setNewRootPath('');
+      void cache.invalidateQueries({ queryKey: ['matter-roots', matterId] });
+      invalidate();
+    },
+    onError: (err) => setError(problem(err)),
+  });
+
+  const removeRootMutation = useMutation({
+    mutationFn: (rootKey: string) => client.removeProjectRoot(matterId, rootKey),
+    onSuccess: () => {
+      setError('');
+      void cache.invalidateQueries({ queryKey: ['matter-roots', matterId] });
+      invalidate();
+    },
+    onError: (err) => setError(problem(err)),
+  });
+
   const upsertMemoryMutation = useMutation({
-    mutationFn: () =>
-      client.upsertMatterMemory(matterId, {
-        key: memKey.trim().toLowerCase(),
+    mutationFn: () => {
+      const explicitKey = memKey.trim().toLowerCase();
+      const payload = {
         title: memTitle.trim(),
         content: memContent.trim(),
         updatedBy: 'user',
-      }),
+      };
+      return explicitKey
+        ? client.upsertMatterMemory(matterId, { key: explicitKey, ...payload })
+        : client.createMatterMemory(matterId, payload);
+    },
     onSuccess: () => {
       setError('');
       setMemKey('');
@@ -829,6 +862,66 @@ export function MatterDrawer({
                               }
                             </span>
                           </div>
+                          {rootsQuery.data && (
+                            <div
+                              className="matter-roots-section"
+                              data-testid="matter-roots-section"
+                            >
+                              <strong>{isEn ? 'Bound project directories' : '关联仓库目录'}</strong>
+                              <small style={{ color: 'var(--muted, #6b7280)', fontSize: 12 }}>
+                                {isEn
+                                  ? 'Manually binding a repo makes this matter a parent project for auto-grouped requirements in that directory.'
+                                  : '手动绑定仓库目录后，该目录下自动归组的新需求将自动挂为本事项的子事项并继承共享记忆。'}
+                              </small>
+                              {rootsQuery.data.length > 0 && (
+                                <ul className="matter-roots-list">
+                                  {rootsQuery.data.map((r) => (
+                                    <li key={r.rootKey} className="matter-roots-item">
+                                      <span className="matter-roots-path" title={r.displayPath}>
+                                        {r.displayPath}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="quiet-link-btn is-danger"
+                                        disabled={removeRootMutation.isPending}
+                                        onClick={() => removeRootMutation.mutate(r.rootKey)}
+                                      >
+                                        {isEn ? 'Remove' : '移除'}
+                                      </button>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                              <form
+                                className="matter-roots-add"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  if (!newRootPath.trim() || addRootMutation.isPending) return;
+                                  addRootMutation.mutate();
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  data-testid="matter-root-path-input"
+                                  placeholder={
+                                    isEn
+                                      ? 'Absolute path to repository or directory…'
+                                      : '输入仓库或目录绝对路径…'
+                                  }
+                                  value={newRootPath}
+                                  onChange={(e) => setNewRootPath(e.target.value)}
+                                />
+                                <button
+                                  type="submit"
+                                  className="btn"
+                                  data-testid="matter-root-add-btn"
+                                  disabled={!newRootPath.trim() || addRootMutation.isPending}
+                                >
+                                  {isEn ? 'Add' : '绑定'}
+                                </button>
+                              </form>
+                            </div>
+                          )}
                         </div>
                       )}
                     </section>
@@ -1115,11 +1208,13 @@ export function MatterDrawer({
                             </div>
                             {group.entries.map((entry) => (
                               <article key={entry.id} className="matter-memory-item is-inherited">
-                                <header>
-                                  <strong>{entry.title}</strong>
-                                  <code>{entry.key}</code>
+                                <header className="matter-memory-head">
+                                  <div className="matter-memory-title">
+                                    <strong>{entry.title}</strong>{' '}
+                                    <code className="matter-memory-key">{entry.key}</code>
+                                  </div>
                                 </header>
-                                <pre>{entry.content}</pre>
+                                <pre className="matter-memory-content">{entry.content}</pre>
                               </article>
                             ))}
                           </div>
@@ -1140,11 +1235,12 @@ export function MatterDrawer({
                         <div className="matter-memory-list">
                           {detailQuery.data.memory.own.map((entry) => (
                             <article key={entry.id} className="matter-memory-item">
-                              <header>
-                                <div>
-                                  <strong>{entry.title}</strong> <code>{entry.key}</code>
+                              <header className="matter-memory-head">
+                                <div className="matter-memory-title">
+                                  <strong>{entry.title}</strong>{' '}
+                                  <code className="matter-memory-key">{entry.key}</code>
                                 </div>
-                                <div style={{ display: 'flex', gap: 8 }}>
+                                <div className="matter-memory-ops">
                                   <button
                                     type="button"
                                     className="quiet-link-btn"
@@ -1165,7 +1261,7 @@ export function MatterDrawer({
                                   </button>
                                 </div>
                               </header>
-                              <pre>{entry.content}</pre>
+                              <pre className="matter-memory-content">{entry.content}</pre>
                             </article>
                           ))}
                         </div>
@@ -1176,7 +1272,6 @@ export function MatterDrawer({
                         onSubmit={(e) => {
                           e.preventDefault();
                           if (
-                            !memKey.trim() ||
                             !memTitle.trim() ||
                             !memContent.trim() ||
                             upsertMemoryMutation.isPending
@@ -1189,7 +1284,7 @@ export function MatterDrawer({
                         <div className="matter-inline-grid">
                           <input
                             type="text"
-                            placeholder="键名（如 architecture、decisions）"
+                            placeholder="键名（可选，留空按标题自动生成）"
                             value={memKey}
                             onChange={(e) => setMemKey(e.target.value)}
                           />
@@ -1210,10 +1305,7 @@ export function MatterDrawer({
                           type="submit"
                           className="btn btn-primary"
                           disabled={
-                            !memKey.trim() ||
-                            !memTitle.trim() ||
-                            !memContent.trim() ||
-                            upsertMemoryMutation.isPending
+                            !memTitle.trim() || !memContent.trim() || upsertMemoryMutation.isPending
                           }
                         >
                           {upsertMemoryMutation.isPending ? '保存中…' : '保存记忆'}

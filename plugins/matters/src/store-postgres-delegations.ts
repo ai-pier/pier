@@ -1,3 +1,4 @@
+import { manualOverrideSQL } from './store-intake.ts';
 import {
   CallbackReleases,
   callbackAfterEdit,
@@ -13,10 +14,10 @@ import {
   matterGrantModes,
   matterLimits,
   type AssignMatterSessionInput,
-  type CreateDelegationInput,
   type IssueMatterGrantInput,
   type IssuedMatterGrant,
   type Matter,
+  type DelegationInput,
   type MatterDelegation,
   type MatterEscalation,
   type MatterGrantMode,
@@ -34,6 +35,10 @@ import {
   cleanRequired,
   hasDelegationCycleFromEdges,
   isSameEscalationDecision,
+  mapDelegationInput,
+  delegationInputValues,
+  dispatchValues,
+  type DelegationInputRow,
   mapDelegation,
   mapMatterGrant,
   parseEscalationClaimToken,
@@ -46,6 +51,7 @@ import { postgresMattersTables, type PostgresMattersTables } from './store-postg
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import type {
   DelegationRow,
+  StoredDelegationInput,
   DelegationTransitionPatch,
   EscalationClaimResult,
   MatterDelegationFilter,
@@ -227,6 +233,11 @@ export abstract class PostgresMattersDelegationsBase {
     if (filter?.onlyOpen) {
       clauses.push(`status NOT IN ('completed','cancelled')`);
     }
+    if (filter?.onlyDispatching) {
+      clauses.push(
+        `id IN (SELECT delegation_id FROM ${this.tables.delegationInputs} WHERE state IN ('dispatching','unknown'))`,
+      );
+    }
     if (filter?.onlyCallbacks) {
       clauses.push(
         "status IN ('reviewing','waiting-approval') AND (pending_callback OR callback_json IS NOT NULL)",
@@ -292,7 +303,16 @@ export abstract class PostgresMattersDelegationsBase {
     return res.rows.length > 0;
   }
 
-  async createDelegation(input: CreateDelegationInput): Promise<MatterDelegation> {
+  async markWorktreeCleaned(id: string) {
+    this.ensureOpen();
+    await this.db.query(
+      `UPDATE ${this.tables.delegations} SET worktree_managed = FALSE, updated_at = $2 WHERE id = $1`,
+      [id, new Date().toISOString()],
+    );
+    this.touch();
+  }
+
+  async createDelegation(input: StoredDelegationInput): Promise<MatterDelegation> {
     this.ensureOpen();
     const matter = await this.requireMatter(input.matterId);
     const supervisor = cleanRequired(input.supervisorSessionId, '主控会话 ID', 200);
@@ -316,9 +336,23 @@ export abstract class PostgresMattersDelegationsBase {
     await this.db.query(
       `INSERT INTO ${this.tables.delegations} (
         id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
-        status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9)`,
-      [id, matter.id, supervisor, child, goal, acceptanceCriteria || null, maxAutoRounds, now, now],
+        status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at,
+          dispatch_mode, cwd, device_id, target_delegation_id, worktree_managed,
+          worktree_path, worktree_branch, worktree_repo_root, worktree_base_branch, worktree_base_commit
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9,
+        $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+      [
+        id,
+        matter.id,
+        supervisor,
+        child,
+        goal,
+        acceptanceCriteria || null,
+        maxAutoRounds,
+        now,
+        now,
+        ...dispatchValues(input, { booleanManaged: true }),
+      ],
     );
     const supBinding = await this.getBinding(supervisor);
     if (!supBinding) {
@@ -346,7 +380,11 @@ export abstract class PostgresMattersDelegationsBase {
     return this.requireDelegation(id);
   }
 
-  async updateDelegation(id: string, input: UpdateDelegationInput): Promise<MatterDelegation> {
+  async updateDelegation(
+    id: string,
+    input: UpdateDelegationInput,
+    unknownClaim?: MatterDelegation['pendingEscalationClaim'],
+  ): Promise<MatterDelegation> {
     this.ensureOpen();
     let completedChildSessionId: string | undefined;
     let completedLastSummary: string | null = null;
@@ -444,16 +482,25 @@ export abstract class PostgresMattersDelegationsBase {
             (sanitizedInputEscalation !== undefined &&
               !sanitizedInputEscalation.resolvedAt &&
               sanitizedInputEscalation.raisedAt !== current.escalation?.raisedAt)));
+      if (
+        unknownClaim &&
+        (current.pendingEscalationClaim?.requestId !== unknownClaim.requestId ||
+          current.escalationRevision !== unknownClaim.escalationRevision)
+      )
+        throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
       const clearingEscalationOnExit = status !== 'needs-human' && input.escalation === null;
       if (
         row.escalation_claim_request_id &&
         (supervisorChanged ||
           (optionsChanged && !clearingEscalationOnExit) ||
-          (status === 'needs-human' && isNewEscalation))
+          (status === 'needs-human' && isNewEscalation) ||
+          (status !== current.status &&
+            (status === 'paused-by-human' ||
+              (status === 'active' && !(clearingEscalationOnExit && unknownClaim)))))
       ) {
         throw new PierError(
           'escalation_resolve_in_progress',
-          '当前升级项正在拍板处理中，暂不可转交主控或修改拍板选项。',
+          '当前升级项正在拍板处理中，暂不可转交主控、修改拍板选项或变更恢复状态。',
           409,
         );
       }
@@ -509,6 +556,12 @@ export abstract class PostgresMattersDelegationsBase {
           id,
         ],
       );
+      if (current.status !== 'active' && status === 'active') {
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state!='dispatching'`,
+          [id],
+        );
+      }
       if (status === 'completed' && current.status !== 'completed') {
         completedChildSessionId = current.childSessionId;
         completedLastSummary = input.lastSummary ? lastSummary : null;
@@ -606,6 +659,34 @@ export abstract class PostgresMattersDelegationsBase {
     return result;
   }
 
+  async listDelegationInputs(id: string) {
+    this.ensureOpen();
+    const { rows } = await this.db.query<DelegationInputRow>(
+      `SELECT * FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 ORDER BY updated_at,request_id`,
+      [id],
+    );
+    return rows.map(mapDelegationInput);
+  }
+
+  async upsertDelegationInput(id: string, input: DelegationInput, tx: PluginSqlExecutor = this.db) {
+    this.ensureOpen();
+    await tx.query(
+      `INSERT INTO ${this.tables.delegationInputs}
+        (delegation_id, request_id, state, delivery, turn_id, queued_id, client_message_id, text_preview, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        ON CONFLICT(delegation_id,request_id) DO UPDATE SET
+          state=excluded.state, delivery=excluded.delivery, turn_id=excluded.turn_id,
+          queued_id=excluded.queued_id, client_message_id=excluded.client_message_id,
+          text_preview=excluded.text_preview, updated_at=excluded.updated_at`,
+      delegationInputValues(id, input),
+    );
+  }
+
+  async clearDelegationInputs(id: string, tx: PluginSqlExecutor = this.db) {
+    this.ensureOpen();
+    await tx.query(`DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1`, [id]);
+  }
+
   async transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,
@@ -623,7 +704,7 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11, callback_revision = $12, callback_json = $13
+                pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11, callback_revision = $12, callback_json = $13, input_rev = input_rev + $15
           WHERE id = $14
          RETURNING *`,
         [
@@ -641,8 +722,27 @@ export abstract class PostgresMattersDelegationsBase {
           v.revision,
           v.json,
           id,
+          Number(!!patch.bumpInputRev),
         ],
       );
+      if (patch.consumedInputs?.length)
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state IN ('dispatching','delivered','unknown')
+          AND request_id = ANY($2::text[])`,
+          [id, patch.consumedInputs],
+        );
+      if (patch.clearInputs) await this.clearDelegationInputs(id, tx);
+      if (patch.clearSettledInputs)
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state!='dispatching'`,
+          [id],
+        );
+      if (patch.clearUnknown)
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state='unknown'`,
+          [id],
+        );
+      if (patch.input) await this.upsertDelegationInput(id, patch.input, tx);
       const result = mapDelegation(res.rows[0]);
       if (patch.observation && result.status === 'completed') {
         await tx.query(
@@ -917,9 +1017,13 @@ export abstract class PostgresMattersDelegationsBase {
     this.ensureOpen();
     const cancelDelegations = options.cancelDelegations !== false;
     const binding = await this.getBinding(sessionId);
-    if (!binding) return { unbound: false, cancelledDelegations: [] };
+    if (!binding) {
+      await this.db.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
+      return { unbound: false, cancelledDelegations: [] };
+    }
     const now = new Date().toISOString();
     const cancelledIds = await this.db.transaction(async (tx) => {
+      await tx.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
       const del = await tx.query(`DELETE FROM ${this.tables.sessions} WHERE session_id = $1`, [
         sessionId,
       ]);

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +22,6 @@ import { registerRouteCommands } from '../apps/daemon/src/cli-route.ts';
 import { RoutingService } from '../apps/daemon/src/routing/service.ts';
 import { SqliteRoutingPreferenceStore } from '../apps/daemon/src/routing/preference-store.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
-import { resolveDispatch } from '../plugins/matters-next/src/dispatch.ts';
 
 const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
 const { Command } = daemonRequire('commander') as {
@@ -320,85 +318,6 @@ test('P0-3 & P1-4: delegate=false, manual /api/sessions, and reply preserve user
     await app.close();
     await rm(stateDir, { recursive: true, force: true });
     await rm(workDir, { recursive: true, force: true });
-  }
-});
-
-test('P1-7: matters-next restricted MCP failure rejects before creating any git worktree', async () => {
-  const repoDir = await mkdtemp(join(tmpdir(), 'pier-wt-leak-'));
-  const worktreeBase = await mkdtemp(join(tmpdir(), 'pier-wt-base-'));
-  try {
-    execFileSync('git', ['init'], { cwd: repoDir });
-    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repoDir });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-    await writeFile(join(repoDir, 'README.md'), 'init\n');
-    execFileSync('git', ['add', '.'], { cwd: repoDir });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
-
-    const beforeWorktrees = execFileSync('git', ['worktree', 'list', '--porcelain'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-    });
-
-    const host = {
-      async listDevices() {
-        return [
-          {
-            id: 'local',
-            name: 'local',
-            local: true,
-            online: true,
-            role: 'hub',
-            plugins: [],
-            capabilities: {},
-          },
-        ];
-      },
-      async creationCapabilities() {
-        return { pierMcp: true };
-      },
-      async permissionModes() {
-        return [{ id: 'auto', label: 'Auto', description: 'Auto', isDefault: true }];
-      },
-    } as never;
-
-    const lead = {
-      session: { id: 'codex.src.lead', agent: 'codex', cwd: repoDir },
-      replySelection: { permissionMode: 'auto' },
-    } as never;
-
-    await assert.rejects(
-      () =>
-        resolveDispatch(
-          host,
-          {
-            matterId: 'm-1',
-            supervisorSessionId: 'codex.src.lead',
-            agent: 'claude', // unsupported for restrictedMcp intake
-            mode: 'work',
-            worktree: 'create',
-            goal: 'Work',
-            text: 'Run work',
-          },
-          {
-            autoGroupEnabled: false,
-            autoGroupGranularity: 'project',
-            dispatchProfiles: {},
-          },
-          lead,
-          worktreeBase,
-          { restrictedMcp: true },
-        ),
-      (err: unknown) => err instanceof PierError && err.code === 'pier_mcp_unavailable',
-    );
-
-    const afterWorktrees = execFileSync('git', ['worktree', 'list', '--porcelain'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-    });
-    assert.equal(afterWorktrees, beforeWorktrees, 'must leave zero orphan worktrees on failure');
-  } finally {
-    await rm(repoDir, { recursive: true, force: true });
-    await rm(worktreeBase, { recursive: true, force: true });
   }
 });
 

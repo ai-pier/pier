@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,7 +83,6 @@ test(
     );
     const officialPluginIds = [
       'matters',
-      'matters-next',
       'terminal',
       'preview',
       'usage',
@@ -104,6 +103,8 @@ test(
       'setup',
       ...officialPluginIds.map((id) => 'plugin-' + id),
     ];
+    const tarballs = await readdir(join(root, 'dist/packages'));
+    assert.equal(tarballs.filter((name) => name.endsWith(`-${version}.tgz`)).length, 17);
     for (const name of allPackageNames) {
       const tgz = join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`);
       assert.equal(existsSync(tgz), true, `missing distribution tarball: ${tgz}`);
@@ -132,11 +133,6 @@ test(
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.js',
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.d.ts',
       'node_modules/@ai-pier/plugin-matters/dist/ui/matter-panel.css',
-      'node_modules/@ai-pier/plugin-matters-next/dist/index.js',
-      'node_modules/@ai-pier/plugin-matters-next/dist/index.d.ts',
-      'node_modules/@ai-pier/plugin-matters-next/web/entry.js',
-      'node_modules/@ai-pier/plugin-matters-next/web/style.css',
-      'node_modules/@ai-pier/plugin-matters-next/SKILL.md',
       'node_modules/@ai-pier/plugin-terminal/dist/index.js',
       'node_modules/@ai-pier/plugin-terminal/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-terminal/web/entry.js',
@@ -312,7 +308,6 @@ test(
     import { pierHtmlRuntime as vueVitePlugin } from '@ai-pier/vue/vite';
     import { type PierPlugin } from '@ai-pier/core/plugin';
     import { createMattersPlugin, MattersClient } from '@ai-pier/plugin-matters';
-    import { createMattersNextPlugin } from '@ai-pier/plugin-matters-next';
     import type { PierMatterPanel, PierMatterPanelProps } from '@ai-pier/plugin-matters/ui';
     import { createTerminalPlugin } from '@ai-pier/plugin-terminal';
     import { createPreviewPlugin } from '@ai-pier/plugin-preview';
@@ -355,8 +350,7 @@ test(
       createSyncPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
-    const nextPlugin: PierPlugin = createMattersNextPlugin();
-    void [pluginOptions, nextPlugin, new MattersClient(client)];
+    void [pluginOptions, new MattersClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const webHost = createPierWebPluginHost(client, { autoStart: false });
     const _hostProps: ReactHostProps & VueHostProps = { host: webHost };

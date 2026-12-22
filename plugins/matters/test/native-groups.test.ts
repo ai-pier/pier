@@ -327,7 +327,7 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
       eventHandlers.push(handler);
       return () => {};
     },
-    onHumanSend() {
+    onHumanSendLifecycle() {
       return () => {};
     },
     onSessionCreated(

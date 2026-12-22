@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./matters.md) · [Docs Home](./README.md) · [CLI, MCP & HTTP Reference](./api.en.md)
 
-Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (9 read or 28 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
+Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (10 read or 30 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
 
 ### Zero-Friction Start (No Manual Matter or Coordinator Setup)
 
@@ -79,7 +79,7 @@ Keeping this boundary strict is essential for visibility and reliability:
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | **When to Use**             | **Every independent deliverable**: feature coding, debugging, multi-file edits, long test runs, docs upgrades, or any task needing visibility, intervention, or acceptance | **Strictly one-off, single-turn read-only lookups** with no independent deliverable (e.g. quickly inspecting a few files) |
 | **Matter Visibility**       | Appears natively in the Web Sidebar, session roster, and delegation board with live streaming                                                                              | Completely invisible to the user and peer coordinators inside the Matter                                                  |
-| **Takeover & Intervention** | User can inspect live output, reply to take over, handle native approvals, or click thread-top decision cards                                                              | Cannot be inspected, taken over, accepted, or `@mentioned` across the Matter                                              |
+| **Takeover & Intervention** | User can inspect live output, reply, explicitly take over, handle native approvals, or click thread-top decision cards                                                     | Cannot be inspected, taken over, accepted, or `@mentioned` across the Matter                                              |
 | **Lifecycle & Callbacks**   | Coalesced `<pier-matter-events>` callbacks, state machine, and `maxAutoRounds` circuit breaker                                                                             | No delegation lifecycle or structured escalation                                                                          |
 
 > **Hard Rule**: Never substitute a private runtime subagent for an independent engineering deliverable. Always dispatch a formal Pier child session via `matter_dispatch` or `pier matter dispatch`.
@@ -249,7 +249,7 @@ Seeding these five keys on your root Matter aligns every freshly dispatched chil
 3. **Write Back `note` After Review**: After reading or accepting a child,
    record a short summary, tags, and `workState` via `matter_session_note`
    or `pier matter note` so peer coordinators don't re-read from scratch.
-4. **Keep Callbacks Active**: Always send coordinator updates via MCP
+4. Identify coordinator updates with MCP
    `session_send` or CLI `pier send <id> --as-agent`.
 ```
 
@@ -422,8 +422,8 @@ flowchart TB
   ACT & REV -->|"Round breaker or<br/>matter_escalate"| HUM
   HUM -->|"Click option<br/>or Resume"| ACT
 
-  ACT & HUM -->|"Direct reply"| PAUSE
-  PAUSE -->|"Drawer resume<br/>or --status active"| ACT
+  ACT & REV & HUM & APPR -->|"Explicit takeover"| PAUSE
+  PAUSE -->|"Resume delegation"| ACT
 
   HUM & PAUSE -->|"Cancel or<br/>Unassign"| CAN
 ```
@@ -433,8 +433,8 @@ Key governance mechanics:
 - **Coalesced Non-Interrupting Wakeups**: If the Coordinator is `running` or `waiting-approval`, child completions queue silently and flush as a **single** coalesced `<pier-matter-events>` wakeup once the Coordinator turns `idle` (default debounce `800 ms`, configurable via plugin option `coalesceMs`).
 - **Middle-Layer Bubble-Up Guard**: A recursive middle-layer coordinator (`childRole: "coordinator"`) will not prematurely wake its own parent supervisor while it still has open child delegations.
 - **Native Approval Transparency (`waiting-approval`)**: Native child approval prompts mirror onto the delegation as `waiting-approval` and surface for user action; when auto-wake is enabled, the Coordinator is informed without spending a review round, while approval authority stays strictly with the human.
-- **`needs-human` Escalation & Thread-Top Action Card (`thread.top`)**: Exceeding `maxAutoRounds` (default `20`, range `0..100`), a wakeup delivery error, or an explicit `matter_escalate` / `pier matter escalate` moves the delegation to `needs-human` and surfaces it in `/api/attention` (`Needs Attention`, deduplicated once on `childSessionId`). Opening either the child or supervisor session displays a **Thread-Top Action Card** with the goal, reason, round counter, clickable **suggested option pills** (which send your decision, reset `autoRounds`, and restore `active`), plus 1-click **`Mark Completed`**, **`Resume Delegation`**, and **`Cancel Delegation`**. Sending any direct manual message to the child automatically clears the `needs-human` alert into `paused-by-human`; you can also quick-clear from the sidebar row `×` button.
-- **Human Takeover Protection (`paused-by-human`)**: Sending a direct human reply to a delegated child automatically pauses auto-callbacks so the Coordinator never talks over you; internal coordinator updates via MCP `session_send` or `pier send --as-agent` keep callbacks active. Resume anytime from `MatterDrawer` or via `pier matter delegation <id> --status active`.
+- **`needs-human` Escalation & Thread-Top Action Card (`thread.top`)**: Exceeding `maxAutoRounds` (default `20`, range `0..100`), a wakeup delivery error, or an explicit `matter_escalate` / `pier matter escalate` moves the delegation to `needs-human` and surfaces it in `/api/attention` (`Needs Attention`, deduplicated once on `childSessionId`). Opening either the child or supervisor session displays a **Thread-Top Action Card** with the goal, reason, round counter, clickable **suggested option pills** (which send your decision, reset `autoRounds`, and restore `active`), plus 1-click **`Mark Completed`**, **`Resume Delegation`**, and **`Cancel Delegation`**. A direct reply leaves the decision pending.
+- **Human replies and takeover**. Sending a message to a child keeps delegation active. After delivery, review waits for the child to process the new input. For a queued message, the previous turn finishing does not trigger review. To pause automatic callbacks, select **Take over** or run `pier matter takeover <delegationId>`. Select **Resume delegation** or run `pier matter resume <delegationId>` to recheck the child’s progress and resume callbacks.
 
 ![Thread-Top Needs-Human Action Card alongside docked PierSidePane HTML artifact preview and Terminal/Browser tabs](./images/matters-action-card-sidepane.en.png)
 
@@ -454,7 +454,7 @@ _Figure 4: Three-pane collaboration workbench — the Coordinator thread pins a 
 | **Pointing multiple parallel children at the same repo directory**             | Causes `.git/index.lock` contention, interleaved diffs, and clobbered edits                     | Create a separate `git worktree add -b feat/<track>` per track and specify explicit file write boundaries                                |
 | **Using private runtime subagents for real deliverables**                      | Invisible in the Matter sidebar and roster; no callbacks, acceptance, or takeover               | Always use `matter_dispatch` / `pier matter dispatch` for deliverables; limit private subagents to single-turn read-only lookups         |
 | **Storing API keys, tokens, or secrets in shared memory or `plugins.json`**    | Shared memory is readable by every collaborating child; config files may be backed up or logged | Keep secrets in local environment variables or `0600` `providers.json`; store only non-sensitive rules and paths in shared memory        |
-| **Coordinator runs plain `pier send` and auto-callbacks suddenly pause**       | Without `--as-agent`, the daemon treats the send as a human takeover (`paused-by-human`)        | Always notify delegated children with MCP `session_send` or `pier send <id> --as-agent --text "..."`                                     |
+| **Sending a message to pause delegation**                                      | Human replies keep callbacks active                                                             | Run `pier matter takeover <id>` to pause callbacks and `pier matter resume <id>` to resume them                                          |
 | **50+ sessions clutter the active list and Coordinator reads every thread**    | Noisy sidebar and wasted context window on completed or irrelevant threads                      | Filter with `--only-active` / `--query`, write back `pier matter note` after reviewing, and prune with hover Archive or header `Clean N` |
 | **Passing `--mcp read-write` explicitly breaks dispatch on a desktop runtime** | Runtimes without dynamic session MCP reject forced `sessionMcp` injection                       | Omit `--mcp` on CLI so Pier auto-negotiates via `creationCapabilities`; non-MCP children still read memory via `pier matter show`        |
 | **Escalating to `needs-human` with a vague "blocked" message**                 | Forces the human to dig through raw transcripts before deciding                                 | Always include a concrete `--reason` and actionable `--option` choices so the user can decide in one click on the thread-top card        |
@@ -503,7 +503,7 @@ pier matter note "$CHILD_ID" \
   --summary "Verified quick switcher across 4 visual quadrants" \
   --tags web,sidebar --state done
 
-# 6. Send coordinator follow-up without triggering human-takeover pause
+# 6. Identify a coordinator follow-up with --as-agent
 pier send "$CHILD_ID" --as-agent --text "Also check mobile width 390px"
 
 # 7. Assign/unassign sessions (coordinator->collaborate, member->organize)
@@ -538,12 +538,14 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP Tools (12) & HTTP Endpoints
+### MCP Tools (19) & HTTP Endpoints
 
-With `@ai-pier/plugin-matters` installed, the MCP server registers 12 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
+With `@ai-pier/plugin-matters` installed, the MCP server registers 19 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
 
-- **Read (`read` / `read-write`)**: `matters_list`, `matter_context`
-- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`
+- **Read (`read` / `read-write`)**: `matters_list`, `matter_context`, `matter_intake_candidates`, `matter_context_pack_get`, `matter_native_groups_list`
+- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`
+
+For automatic grouping, call `matter_intake_candidates` to find related work and `matter_route` to submit your decision. If you receive `waiting_user_confirmation`, wait for the user before dispatching. Send a title and content to `POST /api/matters/:matterId/memory` to create an entry with a unique server-assigned key. Use `PUT /api/matters/:matterId/memory/:key` for explicit keys.
 
 All REST routes mount under authenticated `/api/matters/*` (including unified bootstrap `POST /api/matters/bootstrap` and atomic coordinator handover `POST /api/matters/:matterId/handover`, enforcing admin / multi-tenant resource ACLs; single-session share guests receive `403`), and `needs-human` delegations surface automatically in `GET /api/attention`. `POST /api/sessions` and `POST /api/workspace/sessions` also accept an optional `pluginData.matters` payload to bind new sessions on creation.
 

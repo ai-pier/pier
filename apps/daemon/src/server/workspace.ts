@@ -360,44 +360,34 @@ export function registerWorkspaceRoutes(
       model: effectiveSettings?.model,
       effort: effectiveSettings?.effort,
     });
-    const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
-      mentions?.length
-        ? await resolveAndFormatMentions({
-            text: creation.text,
-            mentions,
-            receiverDeviceId: isTargetRemote ? deviceId : undefined,
-            receiverHasMcp,
-            service,
-            directory,
-            authorizeMention:
-              principal?.role === 'user'
-                ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
-                : undefined,
-          })
-        : undefined;
-    const resolvedMentions = await resolveWorkspaceMentions(!!creation.pierMcp);
-    const withMentions = resolvedMentions ? resolvedMentions.text : creation.text;
-    const contributedText = await applyCreatePromptContributors(
-      withMentions,
-      creation.pierMcp,
+    const prepared = !isTargetRemote
+      ? await localCreation(
+          req,
+          { ...creation, ...(effectiveSettings && { settings: effectiveSettings }) },
+          pluginData,
+        )
+      : undefined;
+    const pierMcp = prepared?.pierMcp ?? creation.pierMcp;
+    const resolved = mentions?.length
+      ? await resolveAndFormatMentions({
+          text: prepared?.text ?? creation.text,
+          mentions,
+          receiverDeviceId: isTargetRemote ? deviceId : undefined,
+          receiverHasMcp: !!pierMcp && !prepared?.restrictedPluginId,
+          service,
+          directory,
+          authorizeMention:
+            principal?.role === 'user'
+              ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
+              : undefined,
+        })
+      : undefined;
+    const finalText = await applyCreatePromptContributors(
+      resolved?.text ?? prepared?.text ?? creation.text,
+      prepared?.restrictedPluginId ? undefined : pierMcp,
       pluginData,
       req,
     );
-    const restricted = !isTargetRemote
-      ? localCreation(req, { ...creation, text: contributedText }, pluginData)
-      : undefined;
-    let finalText = restricted?.text ?? contributedText;
-    if (restricted?.restrictedPluginId && mentions?.length && creation.pierMcp) {
-      const suffix = restricted.text.slice(contributedText.length);
-      const resolvedRestricted = await resolveWorkspaceMentions(false);
-      const restrictedContributed = await applyCreatePromptContributors(
-        resolvedRestricted ? resolvedRestricted.text : creation.text,
-        creation.pierMcp,
-        pluginData,
-        req,
-      );
-      finalText = restrictedContributed + suffix;
-    }
     const effectiveLineageKind =
       bodyLineageKind ?? (sourceSessionId ? 'switch-runtime' : undefined);
     const lineageSessionCreated = sourceSessionId
@@ -418,7 +408,7 @@ export function registerWorkspaceRoutes(
       ...(effectiveSettings && { settings: effectiveSettings }),
       ...(effectiveMaxMode && { maxPermissionMode: effectiveMaxMode }),
       ...(isolation && { isolation }),
-      ...(restricted ?? {}),
+      ...prepared,
       text: finalText,
     };
     const receipt = isTargetRemote

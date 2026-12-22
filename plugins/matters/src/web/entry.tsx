@@ -10,7 +10,11 @@ import {
   type MatterSessionRole,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import { parseIntakeEnvelope, parseIntakeWakeupEnvelope } from '../intake.ts';
 import { MattersClient } from '../client.ts';
+import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
+import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
+import { SettingsPanel } from './SettingsPanel.tsx';
 import { isFocusVisibleSession, model } from './sidebar-model.ts';
 import {
   type MatterErrorTitle,
@@ -23,7 +27,7 @@ import {
 import { createSidebarScope } from './sidebar-scope.ts';
 import { createSessionActions } from './session-actions.ts';
 import { SidebarTree } from './SidebarTree.tsx';
-import { Header, Fields } from './SessionFields.tsx';
+import { Header } from './SessionFields.tsx';
 import { ThreadTopEscalations } from './ThreadTopEscalations.tsx';
 import { MatterOverlayHost } from './MatterOverlayHost.tsx';
 import { registerMentionRanker } from './mentions.ts';
@@ -280,7 +284,18 @@ export function register(host: PierWebPluginHost) {
           })),
         ],
       };
-    const parsed = parseMatterEnvelope(text);
+    const wakeup = parseIntakeWakeupEnvelope(text);
+    if (wakeup.isWakeup && !wakeup.text) {
+      const label =
+        wakeup.kind === 'coordinator'
+          ? '已确认归组 · 主控'
+          : wakeup.kind === 'dismiss'
+            ? '已忽略归组 · 独立继续'
+            : '已确认继续';
+      return { text: '', pills: [{ label }] };
+    }
+    const intakeStripped = parseIntakeEnvelope(wakeup.isWakeup ? wakeup.text : text);
+    const parsed = parseMatterEnvelope(intakeStripped.text);
     const m = parsed.matter;
     return {
       text: parsed.text,
@@ -352,12 +367,49 @@ export function register(host: PierWebPluginHost) {
     });
   }
 
+  mount('home.attention', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return workspace ? <HomeAttentionSlot workspace={workspace} host={host} context={ctx} /> : null;
+  });
+  mount('home.context-pills', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return workspace ? <HomeContextPillSlot workspace={workspace} context={ctx} /> : null;
+  });
+  mount('composer.top', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return workspace ? (
+      <ComposerIntakeDock
+        workspace={workspace}
+        host={host}
+        client={client}
+        context={ctx}
+        refreshWorkspaceNow={refreshWorkspaceNow}
+      />
+    ) : null;
+  });
+  mount('settings.plugin', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return (
+      <SettingsPanel client={client} context={ctx} refreshWorkspaceNow={refreshWorkspaceNow} />
+    );
+  });
   mount('sidebar.top', (ctx) => {
     lastSlotIsEn = ctx.isEn;
     return workspace ? (
       <SidebarTree
         {...ctx}
-        {...{ workspace, host, scope, actions, open, create, createSession, openImportGroups }}
+        {...{
+          workspace,
+          host,
+          client,
+          scope,
+          actions,
+          open,
+          create,
+          createSession,
+          openImportGroups,
+          refreshWorkspaceNow,
+        }}
       />
     ) : null;
   });
@@ -373,9 +425,6 @@ export function register(host: PierWebPluginHost) {
       <ThreadTopEscalations {...ctx} {...{ workspace, host, client, open, refreshWorkspaceNow }} />
     ) : null;
   });
-  mount('new-session.fields', (ctx) =>
-    workspace ? <Fields {...ctx} workspace={workspace} /> : null,
-  );
   mount('overlay', () => (
     <MatterOverlayHost
       host={host}

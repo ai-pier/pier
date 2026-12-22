@@ -936,6 +936,7 @@ test('Matters sidebar-scope: never falls back to stale localStorage matter when 
             goal: `Task ${i}`,
             status: 'active',
             autoRounds: 1,
+            inputRev: 1,
             maxAutoRounds: 3,
             escalationRevision: 0,
             pendingCallback: false,
@@ -1221,6 +1222,9 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
         },
         async sendCard() {
           return { messageId: 'msg-1' };
+        },
+        async replyCard() {
+          return { messageId: 'msg-4' };
         },
         async patchCard() {},
         async replyText() {

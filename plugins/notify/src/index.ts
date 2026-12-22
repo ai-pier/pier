@@ -40,8 +40,11 @@ export { PresenceTracker } from './presence.ts';
 export { NotifyStore, notifyDatabase, hashEndpoint } from './store.ts';
 export type {
   DedupeMarkInput,
+  FeishuSessionAnchorKey,
   StoredFeishuAction,
   StoredFeishuBinding,
+  StoredFeishuSessionAnchor,
+  StoredFeishuSessionSnapshotItem,
   StoredFeishuThread,
   StoredWebPushSubscription,
 } from './store.ts';
@@ -60,12 +63,16 @@ export {
   FeishuChannel,
   assertLarkApiSuccess,
   createSanitizedLarkLogger,
+  extractFeishuErrorCode,
+  FEISHU_STALE_ANCHOR_ERROR_CODES,
   resolveUnsupportedEnvProxy,
   type FeishuCardActionEvent,
   type FeishuCardCallbackResponse,
   type FeishuChannelOptions,
   type FeishuCredentials,
   type FeishuInboundMessageEvent,
+  type FeishuReplyOptions,
+  type FeishuSentMessage,
   type FeishuTransport,
   type FeishuTransportFactory,
   type FeishuTransportHandlers,
@@ -77,6 +84,8 @@ export {
   buildApprovalCard,
   buildEscalationCard,
   buildQuestionCard,
+  buildSessionDisambiguateCard,
+  buildSessionPickerCard,
   buildTurnTerminalCard,
   evaluateApprovalCardSafety,
   isSimpleSingleSelectQuestion,
@@ -84,6 +93,7 @@ export {
   type ApprovalCardRenderResult,
   type FeishuCardJson,
 } from './channels/feishu-cards.ts';
+export { parseFeishuSlashCommand } from './channels/feishu-sessions.ts';
 export { NotifyRouter, WATCHED_EVENT_TYPES, extractTurnFinalText } from './router.ts';
 export {
   registerNotifyServer,

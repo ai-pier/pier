@@ -284,7 +284,13 @@ test('urgent waiting-approval and human-takeover sibling exit immediately short-
     assert.equal(h2.sent.length, 0);
 
     const started = Date.now();
-    await h2.engine.handleHumanSend('c2');
+    const paused = h2.store.transitionDelegation(h2.d2.id, {
+      expected: h2.store.requireDelegation(h2.d2.id),
+      status: 'paused-by-human',
+      pendingCallback: false,
+    });
+    assert.ok(paused);
+    h2.engine.reevaluateBatchWait(paused.supervisorSessionId);
     await waitFor(() => h2.sent.length === 1, 1500);
     assert.ok(Date.now() - started < 1000);
     const parsed = parseMatterCallbackEnvelope(h2.sent[0]);
@@ -610,7 +616,7 @@ test('cross-matter waiting-approval with pendingCallback=false immediately flush
     const origListDelegations = store.listDelegations.bind(store);
     const spyStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
       listDelegations(filter?: Parameters<typeof store.listDelegations>[0]) {
-        if (filter?.onlyOpen) onlyOpenQueries += 1;
+        if (filter?.onlyOpen && !filter.onlyDispatching) onlyOpenQueries += 1;
         return origListDelegations(filter);
       },
     }) as MattersStore;

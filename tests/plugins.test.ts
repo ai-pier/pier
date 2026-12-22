@@ -174,7 +174,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 17);
+  assert.equal(summary.capabilities.mcpTools, 19);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },
@@ -214,13 +214,19 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
   const tools = await discover('read');
-  assert.equal(tools.length, 13);
+  assert.equal(tools.length, 14);
   assert.deepEqual(
     tools
       .map((t) => t.name)
       .filter((n) => n.startsWith('matter'))
       .sort(),
-    ['matter_context', 'matter_context_pack_get', 'matter_native_groups_list', 'matters_list'],
+    [
+      'matter_context',
+      'matter_context_pack_get',
+      'matter_intake_candidates',
+      'matter_native_groups_list',
+      'matters_list',
+    ],
   );
 });
 test('plugin management persists module options, survives missing modules and installs isolated tarballs', async (t) => {
@@ -251,7 +257,7 @@ test('plugin management persists module options, survives missing modules and in
     assert.match(await command('matter', '--help'), /dispatch/);
     assert.match(await command('skill', 'print'), /pier matter note/);
     const embedded = await fixture(t, plugins);
-    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 17);
+    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 19);
     const client = new MattersClient(embedded.api);
     const root = await client.createMatter({ title: 'Root' });
     assert.equal((await client.getMatter(root.id)).matter.id, root.id);
@@ -356,10 +362,9 @@ test('plugin add/remove auto-refreshes only already-installed local Skills and s
   assert.equal(afterRemoveStatus.upToDate, true);
 });
 
-test('builtinPluginAliases registers all 11 official plugins without core coupling', async () => {
+test('builtinPluginAliases registers all 10 official plugins without core coupling', async () => {
   assert.deepEqual(builtinPluginAliases, {
     matters: '@ai-pier/plugin-matters',
-    'matters-next': '@ai-pier/plugin-matters-next',
     terminal: '@ai-pier/plugin-terminal',
     preview: '@ai-pier/plugin-preview',
     usage: '@ai-pier/plugin-usage',
@@ -393,10 +398,7 @@ test('the base packages and workspace remain independent of the reference plugin
       if (dir === 'apps/daemon/src' && file === 'plugins.ts')
         assert.deepEqual(
           lines.map((line) => line.trim()),
-          [
-            "matters: '@ai-pier/plugin-matters',",
-            "'matters-next': '@ai-pier/plugin-matters-next',",
-          ],
+          ["matters: '@ai-pier/plugin-matters',"],
         );
       else assert.equal(lines.length, 0, path);
     }

@@ -26,7 +26,6 @@ import {
   COORDINATOR_COLDSTART_PREVIEW_EN,
   COORDINATOR_COLDSTART_PREVIEW_ZH,
 } from '../plugins/matters/src/cold-start.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 import {
   formatQuotaOverviewText,
   formatQuotaSessionText,
@@ -165,11 +164,7 @@ const alphaModels: ReplyModels = {
   ],
 };
 
-function makeHarness(
-  stateDir: string,
-  cwd: string,
-  options: { plugin?: 'matters' | 'matters-next'; providers?: ProviderStore } = {},
-) {
+function makeHarness(stateDir: string, cwd: string, options: { providers?: ProviderStore } = {}) {
   const adapterA = new RoutingMockAdapter('runtime-a', alphaModels);
   const adapterB = new RoutingMockAdapter('runtime-b', {
     controls: { model: true, effort: true },
@@ -208,8 +203,7 @@ function makeHarness(
   );
   const journal = new SendJournal(stateDir);
   const providers = options.providers ?? new ProviderStore(stateDir, {});
-  const plugins =
-    options.plugin === 'matters-next' ? [createMattersNextPlugin()] : [createMattersPlugin()];
+  const plugins = [createMattersPlugin()];
   const app = buildServer({ service, journal, providers, plugins });
   const auth = { authorization: 'Bearer ' + journal.token };
   return { app, auth, adapterA, adapterB, service, journal, providers };
@@ -490,30 +484,40 @@ test('Matters dispatch eliminates xhigh inheritance, enforces forbid across alia
   }
 });
 
-test('Matters-next dispatch uses routing engine, avoids xhigh inheritance, and enforces forbid', async () => {
+test('Matters dispatch with a mode preset uses routing engine, avoids xhigh inheritance, and enforces forbid', async () => {
   const stateDir = await mkdtemp(join(tmpdir(), 'pier-routing-mn-'));
   const workDir = await mkdtemp(join(tmpdir(), 'pier-routing-mn-cwd-'));
-  const harness = makeHarness(stateDir, workDir, { plugin: 'matters-next' });
+  const harness = makeHarness(stateDir, workDir);
   await harness.app.ready();
   const { lead1Id } = await resolveSeededIds(harness.service);
 
   try {
     const boot = await harness.app.inject({
       method: 'POST',
-      url: '/api/matters-next/bootstrap',
+      url: '/api/matters/bootstrap',
       headers: harness.auth,
       payload: {
-        title: 'Next Routing Test',
+        title: 'Preset Routing Test',
         coordinatorSessionId: lead1Id,
       },
     });
     assert.equal(boot.statusCode, 200);
     const matterId = boot.json<{ matter: { id: string } }>().matter.id;
 
-    // Supervisor is on model-alpha @ xhigh; child specifies model-alpha with no effort -> gets medium
+    const settings = await harness.app.inject({
+      method: 'PATCH',
+      url: '/api/matters/settings',
+      headers: harness.auth,
+      payload: {
+        enabled: true,
+        dispatchProfiles: { work: { provider: 'native', model: 'model-alpha' } },
+      },
+    });
+    assert.equal(settings.statusCode, 200);
+    // Supervisor is on model-alpha @ xhigh; profile specifies model-alpha with no effort -> gets medium
     const disp = await harness.app.inject({
       method: 'POST',
-      url: '/api/matters-next/dispatch',
+      url: '/api/matters/dispatch',
       headers: harness.auth,
       payload: {
         matterId,
@@ -522,14 +526,13 @@ test('Matters-next dispatch uses routing engine, avoids xhigh inheritance, and e
         worktree: 'none',
         goal: 'Build module',
         text: 'Implement cleanly',
-        settings: { model: 'model-alpha' },
       },
     });
     assert.equal(disp.statusCode, 200);
     assert.equal(harness.adapterA.createdCalls[0]?.settings?.model, 'model-alpha');
     assert.equal(harness.adapterA.createdCalls[0]?.settings?.effort, 'medium');
 
-    // Forbid model-beta in workspace -> matters-next dispatch blocks with 403
+    // Forbid model-beta in workspace -> matters dispatch blocks with 403
     await harness.app.inject({
       method: 'POST',
       url: '/api/routing/preferences',
@@ -538,7 +541,7 @@ test('Matters-next dispatch uses routing engine, avoids xhigh inheritance, and e
     });
     const blocked = await harness.app.inject({
       method: 'POST',
-      url: '/api/matters-next/dispatch',
+      url: '/api/matters/dispatch',
       headers: harness.auth,
       payload: {
         matterId,

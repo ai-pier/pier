@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
+import { createPluginExecutionPickerMount } from './plugin-execution-picker.tsx';
 import {
   PluginSlot,
   useCoordinatorAssistBridge,
@@ -56,6 +57,10 @@ function PluginManagerPanel({
   const bridgeAssist = useCoordinatorAssistBridge();
   const handleAssist = onAssist ?? bridgeAssist;
   const cache = useQueryClient();
+  const mountExecutionPicker = useCallback(
+    createPluginExecutionPickerMount({ client: api, queryClient: cache, locale }),
+    [api, cache, locale],
+  );
   const [editing, setEditing] = useState('');
   const busy = useIsMutating({ mutationKey: queryKey }) > 0;
   const inventory = useQuery({
@@ -153,7 +158,11 @@ function PluginManagerPanel({
               {selectedVisible.name} {isEn ? 'settings' : '配置'}
             </h2>
           </div>
-          <PluginSlot name="settings.plugin" pluginId={selectedVisible.id} context={{ isEn }} />
+          <PluginSlot
+            name="settings.plugin"
+            pluginId={selectedVisible.id}
+            context={{ isEn, mountExecutionPicker }}
+          />
         </>
       );
     }
@@ -230,7 +239,11 @@ function PluginManagerPanel({
           </h2>
         </div>
         {configurable(selected) ? (
-          <PluginSlot name="settings.plugin" pluginId={selected.id} context={{ isEn }} />
+          <PluginSlot
+            name="settings.plugin"
+            pluginId={selected.id}
+            context={{ isEn, mountExecutionPicker }}
+          />
         ) : (
           <div className="plugin-manager">
             <p>
