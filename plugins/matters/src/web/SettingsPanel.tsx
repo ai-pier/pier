@@ -318,20 +318,24 @@ export function SettingsPanel({
                 : '提示：开启自动归组后，支持 MCP 的本机新对话会默认启用跨设备协作能力，与手动新建主控权限一致。'}
             </p>
           </div>
-          <label className="matter-settings-toggle">
-            <input
-              type="checkbox"
-              data-testid="matters-exp-enabled"
-              checked={draft.enabled}
-              disabled={saving}
-              onChange={(e) => {
-                const next = { ...draft, enabled: e.target.checked };
-                setDraft(next);
-                setNotice('');
-              }}
+          <button
+            type="button"
+            role="switch"
+            className="settings-switch matter-settings-switch"
+            data-testid="matters-exp-enabled"
+            aria-checked={draft.enabled}
+            aria-label={isEn ? 'Experimental enhancements' : '实验性增强开关'}
+            disabled={saving}
+            onClick={() => {
+              setDraft({ ...draft, enabled: !draft.enabled });
+              setNotice('');
+            }}
+          >
+            <span
+              className="settings-switch-thumb matter-settings-switch-thumb"
+              aria-hidden="true"
             />
-            <span>{draft.enabled ? (isEn ? 'On' : '已开启') : isEn ? 'Off' : '已关闭'}</span>
-          </label>
+          </button>
         </div>
       </section>
 
@@ -347,21 +351,24 @@ export function SettingsPanel({
                     : '纯问答保持独立；进入实际工作自动按需求建事项担任主控（若该仓库已手动绑定父项目事项则自动挂成子事项继承记忆），发现重复任务停手等你确认。'}
                 </p>
               </div>
-              <label className="matter-settings-toggle">
-                <input
-                  type="checkbox"
-                  data-testid="matters-exp-autogroup"
-                  checked={draft.autoGroupEnabled}
-                  disabled={saving}
-                  onChange={(e) => {
-                    setDraft({ ...draft, autoGroupEnabled: e.target.checked });
-                    setNotice('');
-                  }}
+              <button
+                type="button"
+                role="switch"
+                className="settings-switch matter-settings-switch"
+                data-testid="matters-exp-autogroup"
+                aria-checked={draft.autoGroupEnabled}
+                aria-label={isEn ? 'Auto-group new chats' : '新对话自动归组'}
+                disabled={saving}
+                onClick={() => {
+                  setDraft({ ...draft, autoGroupEnabled: !draft.autoGroupEnabled });
+                  setNotice('');
+                }}
+              >
+                <span
+                  className="settings-switch-thumb matter-settings-switch-thumb"
+                  aria-hidden="true"
                 />
-                <span>
-                  {draft.autoGroupEnabled ? (isEn ? 'On' : '开启') : isEn ? 'Off' : '关闭'}
-                </span>
-              </label>
+              </button>
             </div>
 
             <div className="matter-settings-divider" />
@@ -377,21 +384,26 @@ export function SettingsPanel({
                     : '默认关闭。开启后，主控在本机 Git 仓库派发可写干活子会话时自动创建独立分支与目录副本，避免多路并行改重文件。'}
                 </p>
               </div>
-              <label className="matter-settings-toggle">
-                <input
-                  type="checkbox"
-                  data-testid="matters-exp-worktree"
-                  checked={draft.autoWorktreeEnabled}
-                  disabled={saving}
-                  onChange={(e) => {
-                    setDraft({ ...draft, autoWorktreeEnabled: e.target.checked });
-                    setNotice('');
-                  }}
+              <button
+                type="button"
+                role="switch"
+                className="settings-switch matter-settings-switch"
+                data-testid="matters-exp-worktree"
+                aria-checked={draft.autoWorktreeEnabled}
+                aria-label={
+                  isEn ? 'Auto Git worktree isolation' : '自动创建独立代码副本（Git Worktree）'
+                }
+                disabled={saving}
+                onClick={() => {
+                  setDraft({ ...draft, autoWorktreeEnabled: !draft.autoWorktreeEnabled });
+                  setNotice('');
+                }}
+              >
+                <span
+                  className="settings-switch-thumb matter-settings-switch-thumb"
+                  aria-hidden="true"
                 />
-                <span>
-                  {draft.autoWorktreeEnabled ? (isEn ? 'On' : '开启') : isEn ? 'Off' : '关闭'}
-                </span>
-              </label>
+              </button>
             </div>
           </section>
 
