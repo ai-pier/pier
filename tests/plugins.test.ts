@@ -251,7 +251,7 @@ test('plugin management persists module options, survives missing modules and in
     assert.match(await command('matter', '--help'), /dispatch/);
     assert.match(await command('skill', 'print'), /pier matter note/);
     const embedded = await fixture(t, plugins);
-    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 14);
+    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 17);
     const client = new MattersClient(embedded.api);
     const root = await client.createMatter({ title: 'Root' });
     assert.equal((await client.getMatter(root.id)).matter.id, root.id);

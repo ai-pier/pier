@@ -305,19 +305,23 @@ test('U4 wiring: token/error callbacks are held in refs so effect deps stay stab
 
 test('U6 wiring: hard lookup error exposes retry-query and unlock actions in the composer', async () => {
   const composer = await readFile(resolve('apps/web/src/Composer.tsx'), 'utf8');
-  assert.ok(composer.includes('data-testid="recovery-retry-query"'));
-  assert.ok(composer.includes('data-testid="recovery-unlock-edit"'));
-  assert.ok(composer.includes('onClick={() => retryRecovery()}'));
-  assert.ok(composer.includes('onClick={() => unlockRecovery()}'));
+  const aux = await readFile(resolve('apps/web/src/ComposerAuxBanners.tsx'), 'utf8');
+  assert.ok(composer.includes('<ComposerRecoveryAlert'));
+  assert.ok(composer.includes('onRetryRecovery={() => retryRecovery()}'));
+  assert.ok(composer.includes('onUnlockRecovery={() => unlockRecovery()}'));
+  assert.ok(aux.includes('data-testid="recovery-retry-query"'));
+  assert.ok(aux.includes('data-testid="recovery-unlock-edit"'));
+  assert.ok(aux.includes('onClick={onRetryRecovery}'));
+  assert.ok(aux.includes('onClick={onUnlockRecovery}'));
   // N1: the unlock exit must be mounted for every receipt lock with a persisted
   // requestId, not only inside the recoveryHardError branch (the stale,
   // query-disabled branch has isError=false). Exactly one instance avoids
   // duplicate testids when the hard-error branch also renders it.
   assert.match(
-    composer,
-    /\{awaitingReceipt && draft\.requestId && \([\s\S]*?data-testid="recovery-unlock-edit"/,
+    aux,
+    /\{awaitingReceipt && requestId && \([\s\S]*?data-testid="recovery-unlock-edit"/,
   );
-  assert.equal(composer.match(/data-testid="recovery-unlock-edit"/g)?.length ?? 0, 1);
+  assert.equal(aux.match(/data-testid="recovery-unlock-edit"/g)?.length ?? 0, 1);
   const hook = await readFile(resolve('apps/web/src/useReplyComposer.ts'), 'utf8');
   assert.match(hook, /function retryRecovery\(\)/);
   assert.match(hook, /function unlockRecovery\(\)/);

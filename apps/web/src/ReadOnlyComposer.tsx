@@ -1,6 +1,6 @@
 import { ReadOnlyLastModelChip, ReadOnlyRecoveryActions } from '@ai-pier/react';
 import { LivePermissionModeBar } from './PermissionModePicker.tsx';
-import { SessionEscapeActions } from './SessionEscapeStrip.tsx';
+import { SessionEscapeActions, shouldShowReadOnlyEscapeActions } from './SessionEscapeStrip.tsx';
 import { readOnlyReason } from './composer-access.ts';
 import type { ComposerProps, useReplyComposer } from './useReplyComposer.ts';
 
@@ -51,6 +51,11 @@ export function ReadOnlyComposer({
     waitingApproval ||
     (detail.session.activity.state === 'running' && !!detail.interruptibleTurnId);
   const canEscapeFork = detail.canFork === true && !(detail.session.device && offline);
+  const showEscapeActions = shouldShowReadOnlyEscapeActions({
+    detail,
+    canEscapeFork,
+    explained,
+  });
   const reasonText =
     detail.access.mode === 'read-only' ? readOnlyReason(detail.access, isEn) : undefined;
   return (
@@ -69,16 +74,18 @@ export function ReadOnlyComposer({
           {reasonText && <span>{reasonText}</span>}
         </>
       )}
-      <SessionEscapeActions
-        client={client}
-        sessionId={id}
-        canFork={canEscapeFork}
-        disabled={connectionDisconnected || stale}
-        isEn={isEn}
-        reasonText={reasonText}
-        onFork={() => setForkTarget(currentProvider)}
-        testIdPrefix="readonly"
-      />
+      {showEscapeActions && (
+        <SessionEscapeActions
+          client={client}
+          sessionId={id}
+          canFork={canEscapeFork}
+          disabled={connectionDisconnected || stale}
+          isEn={isEn}
+          reasonText={reasonText}
+          onFork={() => setForkTarget(currentProvider)}
+          testIdPrefix="readonly"
+        />
+      )}
       {detail.lastReplyModel && (
         <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={isEn ? 'en' : 'zh'} />
       )}
