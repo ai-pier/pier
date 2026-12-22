@@ -144,12 +144,14 @@ pier devices rename "$DEVICE_ID" "Workstation" [--json]
 pier devices prune-offline [--days 7] --yes [--json]  # Remove offline devices older than N days
 pier open --print                                     # One-time login link (forward port 4477 over SSH)
 
-# Zero-server personal HTTPS (Tailscale Serve) & pairing
-pier expose tailscale                                 # Enable private HTTPS + print pair command
+# Built-in LAN HTTPS & Tailscale Serve personal HTTPS pairing
+pier expose lan [--host <ip>] [--port <port>]         # Enable built-in LAN HTTPS + print pinned pair command
+pier expose lan status | pier expose lan off
+pier expose tailscale                                 # Enable Tailscale Serve HTTPS + print pair command
 pier expose status | pier expose off
 pier open --tailscale --print
-pier pair-code [--origin https://pier.example]
-pier connect --hub https://pier.example --pair ABCD-EFGH
+pier pair-code [--origin https://pier.example] [--command | --json]
+pier connect --hub https://pier.example --pair ABCD-EFGH [--pin <PIN>]
 
 # Model providers, per-wireApi default gateways & one-command provider extensions
 pier provider list

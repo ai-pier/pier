@@ -459,7 +459,7 @@ test(
             onDismiss: (item) => setLog('dismiss:' + item.reason),
           }),
           createElement(PierDevicesPanel, {
-            client, eventStream: stream, theme, defaultOrigin: cfg.hubUrl,
+            client, eventStream: stream, theme, defaultOrigin: 'https://hub.example.test',
             onPairCodeCreated: (r) => setLog('pair:' + r.code),
           }),
           createElement(PierNewSessionDialog, {
@@ -520,7 +520,7 @@ test(
               onSelectSession: (id, item) => { log.value = 'vue-select:' + id + ':' + item.reason; },
               onAction: (item) => { log.value = 'vue-action:' + item.reason; },
             }),
-            h(PierDevicesPanel, { client, eventStream: stream, theme, defaultOrigin: cfg.hubUrl, locale: 'en' }),
+            h(PierDevicesPanel, { client, eventStream: stream, theme, defaultOrigin: 'https://hub.example.test', locale: 'en' }),
             h(PierNewSessionDialog, { client, inline: true, theme, initialCwd: cfg.projectDir, maxPermissionMode: 'ask-user', locale: 'en' }),
             h(PierShareDialog, { client, inline: true, theme, sessionId: cfg.mainSessionId, sessionTitle: 'Wave 3 Core Session', shareOrigin: cfg.hubUrl, locale: 'en' }),
             h('div', { 'data-testid': 'fork-interactive', style: { minWidth: 0 } }, [

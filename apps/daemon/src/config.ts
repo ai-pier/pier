@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { localPierConfig, sourcePath } from '@ai-pier/core/local';
+import { hubOrigin } from './device-wire.ts';
 import { parsePostgresSslEnv } from './storage/factory.ts';
 import { validatePostgresConnectionString } from './storage/postgres.ts';
 import { validatePostgresSchema } from './storage/postgres-schema.ts';
@@ -85,6 +86,20 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
     );
   }
   const trustForwardedPrefix = parseBooleanEnv(env.PIER_TRUST_FORWARDED_PREFIX);
+  let publicOrigin: string | undefined;
+  const rawPublicOrigin = env.PIER_PUBLIC_ORIGIN?.trim();
+  if (rawPublicOrigin) {
+    const validated = hubOrigin(rawPublicOrigin);
+    if (publicBasePath) {
+      const parsed = new URL(validated);
+      publicOrigin =
+        parsed.pathname === '/' || parsed.pathname === ''
+          ? hubOrigin(`${validated}${publicBasePath}`)
+          : validated;
+    } else {
+      publicOrigin = validated;
+    }
+  }
   const splitCsv = (raw?: string) =>
     (raw ?? '')
       .split(',')
@@ -107,6 +122,7 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
     ...localPierConfig(env),
     host: env.PIER_HOST?.trim() || '127.0.0.1',
     publicCert: env.PIER_PUBLIC_CERT ? sourcePath(env.PIER_PUBLIC_CERT) : undefined,
+    publicOrigin,
     publicBasePath,
     trustForwardedPrefix,
     roots,

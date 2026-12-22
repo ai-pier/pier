@@ -252,16 +252,11 @@ test(
     nodePage.setDefaultTimeout(10000);
     await hubPage.goto(center.url + '/?open=1#invite=' + center.journal.issueAccessLink());
     await nodePage.goto(remote.url + '/?open=1#invite=' + remote.journal.issueAccessLink());
-    await hubPage.getByRole('button', { name: '设备', exact: true }).click();
-    await hubPage.getByRole('button', { name: '生成设备配对链接' }).click();
-    const linkInput = hubPage.getByLabel('设备配对链接', { exact: true });
-    await linkInput.waitFor();
-    const invitation = await linkInput.inputValue();
+    const { link: invitation } = await center.client.deviceInvitation(center.url);
     await nodePage.getByRole('button', { name: '设备', exact: true }).click();
     await nodePage.getByLabel('输入设备配对链接').fill(invitation);
     await nodePage.getByRole('button', { name: '加入工作区' }).click();
     await nodePage.getByText('已加入工作区：', { exact: false }).waitFor();
-    await hubPage.getByRole('button', { name: '关闭' }).click();
     await until(() => center.hub.online(remote.store.id), 'node connected');
     const catalog = await center.client.list();
     assert.equal(catalog.sessions.length, 2);

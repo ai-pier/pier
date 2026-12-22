@@ -1,4 +1,4 @@
-import { maintenanceLabel } from '@ai-pier/core';
+import { maintenanceLabel, type SuggestedOriginSource } from '@ai-pier/core';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
@@ -7,13 +7,42 @@ import { useConfirm } from './ConfirmDialog.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
   try {
-    const parsed = new URL(value);
-    return (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '[::1]')
-    );
+    const parsed = new URL(value.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^\[(.+)\]$/, '$1');
+    if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+    const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    return Boolean(match && match.slice(1).every((part) => Number(part) <= 255));
+  } catch {
+    return false;
+  }
+}
+
+function suggestedOriginCaption(source: SuggestedOriginSource | undefined): string {
+  if (source === 'lan-https') return '已启用局域网 HTTPS 入口（自动附带证书指纹）：';
+  if (source === 'tailscale') return '已探测到 Tailscale 私有 HTTPS 入口：';
+  return '已识别当前工作区 HTTPS 入口：';
+}
+
+async function copyText(value: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    /* fallback below */
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = value;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
   } catch {
     return false;
   }
@@ -34,10 +63,43 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
   const [copied, setCopied] = useState(false);
   const [copiedPairCmd, setCopiedPairCmd] = useState(false);
   const [editing, setEditing] = useState<{ id: string; name: string }>();
+
+  const trimmedOrigin = origin.trim();
+  const originIsLoopback = Boolean(trimmedOrigin) && isLoopbackOrigin(trimmedOrigin);
+  const canIssuePairing = Boolean(trimmedOrigin) && !originIsLoopback;
+
   const generatedPassword = useMutation({ mutationFn: () => client.generatedAccessPassword() });
-  const invite = useMutation({ mutationFn: () => client.deviceInvitation(origin) });
+  const invite = useMutation({
+    mutationFn: () => {
+      if (!canIssuePairing) {
+        return Promise.reject(new Error('请先开启局域网 HTTPS 入口或填写非回环 HTTPS 地址。'));
+      }
+      return client.deviceInvitation(trimmedOrigin);
+    },
+  });
   const pairCode = useMutation({
-    mutationFn: () => client.createDevicePairCode({ origin: origin.trim() || undefined }),
+    mutationFn: () => {
+      if (!canIssuePairing) {
+        return Promise.reject(new Error('请先开启局域网 HTTPS 入口或填写非回环 HTTPS 地址。'));
+      }
+      return client.createDevicePairCode({ origin: trimmedOrigin });
+    },
+  });
+  const enableLan = useMutation({
+    mutationFn: () => client.enableLanExposure(),
+    onSuccess: (status) => {
+      if (status.origin) {
+        setOrigin(status.origin);
+        setOriginTouched(false);
+      }
+      void cache.invalidateQueries({ queryKey: ['devices'] });
+    },
+  });
+  const disableLan = useMutation({
+    mutationFn: () => client.disableLanExposure(),
+    onSuccess: () => {
+      void cache.invalidateQueries({ queryKey: ['devices'] });
+    },
   });
 
   useEffect(() => {
@@ -47,6 +109,7 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
       setOrigin(suggested);
     }
   }, [devices.data?.suggestedOrigin, origin, originTouched]);
+
   const join = useMutation({
     mutationFn: () => client.joinDevice(invitation.trim()),
     onSuccess: () => {
@@ -73,14 +136,20 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
     mutationFn: () => client.leaveDevice(),
     onSuccess: () => void cache.invalidateQueries({ queryKey: ['devices'] }),
   });
+
   const error =
     devices.error ||
+    enableLan.error ||
+    disableLan.error ||
     invite.error ||
     pairCode.error ||
     join.error ||
     rename.error ||
     revoke.error ||
     leave.error;
+
+  const lanExposure = devices.data?.lanExposure;
+
   return (
     <div className="new-session-overlay">
       <section
@@ -141,6 +210,7 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                   其他设备可访问的工作区地址
                   <input
                     aria-label="工作区地址"
+                    placeholder="https://192.168.x.x:4477"
                     value={origin}
                     onChange={(e) => {
                       setOriginTouched(true);
@@ -148,17 +218,73 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                     }}
                   />
                 </label>
+                {originIsLoopback && (
+                  <p
+                    role="alert"
+                    className="device-origin-warning"
+                    data-testid="devices-loopback-warning"
+                  >
+                    当前地址为本机回环（<code>127.0.0.1</code>
+                    ），直接复制到其他电脑无法连接；请开启局域网 HTTPS 入口或填写其他设备可访问的
+                    HTTPS 地址。
+                  </p>
+                )}
+                {lanExposure && (
+                  <div className="device-lan-bar" data-testid="devices-lan-bar">
+                    {lanExposure.active && lanExposure.origin ? (
+                      <>
+                        <span className="device-lan-meta">
+                          局域网 HTTPS 已开启：<code>{lanExposure.origin}</code>
+                        </span>
+                        <button
+                          type="button"
+                          className="device-lan-secondary"
+                          data-testid="devices-disable-lan-https"
+                          disabled={disableLan.isPending}
+                          onClick={() => disableLan.mutate()}
+                        >
+                          {disableLan.isPending ? '关闭中…' : '关闭局域网 HTTPS'}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="device-lan-primary"
+                          data-testid="devices-enable-lan-https"
+                          disabled={enableLan.isPending}
+                          onClick={() => enableLan.mutate()}
+                        >
+                          {enableLan.isPending
+                            ? '正在开启局域网 HTTPS…'
+                            : '一键开启局域网 HTTPS 入口'}
+                        </button>
+                        {lanExposure.detectedLanIp && (
+                          <span className="device-lan-meta">
+                            探测到局域网 IP：<code>{lanExposure.detectedLanIp}</code>
+                          </span>
+                        )}
+                        {lanExposure.error && (
+                          <span className="device-lan-meta" role="alert">
+                            {lanExposure.error}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
                 {devices.data.suggestedOrigin && (
-                  <p className="muted">
-                    已探测到本机 Tailscale 私有 HTTPS 入口：
+                  <p className="device-origin-hint" data-testid="devices-suggested-origin">
+                    {suggestedOriginCaption(devices.data.suggestedOriginSource)}
                     <code>{devices.data.suggestedOrigin}</code>
                   </p>
                 )}
                 <div className="device-invite-actions">
                   <button
                     type="button"
-                    disabled={invite.isPending}
+                    disabled={invite.isPending || !canIssuePairing}
                     onClick={() => {
+                      if (!canIssuePairing) return;
                       setCopied(false);
                       invite.mutate();
                     }}
@@ -167,8 +293,9 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                   </button>
                   <button
                     type="button"
-                    disabled={pairCode.isPending}
+                    disabled={pairCode.isPending || !canIssuePairing}
                     onClick={() => {
+                      if (!canIssuePairing) return;
                       setCopiedPairCmd(false);
                       pairCode.mutate();
                     }}
@@ -177,7 +304,7 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                   </button>
                 </div>
                 {pairCode.data && (
-                  <div className="device-invitation">
+                  <div className="device-invitation" data-testid="devices-pair-command-box">
                     <label>
                       命令行一键接入（10 分钟内有效，适合无浏览器开发机）
                       <textarea
@@ -187,16 +314,26 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                         rows={2}
                       />
                     </label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void navigator.clipboard
-                          .writeText(pairCode.data!.command ?? pairCode.data!.code)
-                          .then(() => setCopiedPairCmd(true))
-                      }
-                    >
-                      {copiedPairCmd ? '已复制' : '复制命令'}
-                    </button>
+                    <div className="device-pair-copy-row">
+                      <button
+                        type="button"
+                        data-testid="devices-copy-pair-cmd"
+                        onClick={() =>
+                          void copyText(pairCode.data!.command ?? pairCode.data!.code).then(
+                            (ok) => {
+                              if (ok) setCopiedPairCmd(true);
+                            },
+                          )
+                        }
+                      >
+                        {copiedPairCmd ? '已复制' : '复制命令'}
+                      </button>
+                      {pairCode.data.pin && (
+                        <span className="device-pair-pin-meta">
+                          已自动附带证书指纹校验（<code>--pin</code>）
+                        </span>
+                      )}
+                    </div>
                   </div>
                 )}
                 {invite.data && (
@@ -213,9 +350,9 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                     <button
                       type="button"
                       onClick={() =>
-                        void navigator.clipboard
-                          .writeText(invite.data!.link)
-                          .then(() => setCopied(true))
+                        void copyText(invite.data!.link).then((ok) => {
+                          if (ok) setCopied(true);
+                        })
                       }
                     >
                       {copied ? '已复制' : '复制链接'}

@@ -112,17 +112,22 @@ export class DeviceHub {
   private readonly pendingStreams = new Map<string, PendingDeviceStream>();
   private readonly activeStreams = new Map<string, Set<WebSocketDeviceStream>>();
   readonly store: DevicesStorage;
-  readonly publicPin?: string;
+  private readonly publicPinSource?: string | (() => string | undefined);
   readonly maxStreamsPerDevice: number;
   private events?: EventStorage;
   constructor(
     store: DevicesStoreInput,
-    publicPin?: string,
+    publicPin?: string | (() => string | undefined),
     maxStreamsPerDevice = DEFAULT_MAX_STREAMS_PER_DEVICE,
   ) {
     this.store = asDevicesStorage(store);
-    this.publicPin = publicPin;
+    this.publicPinSource = publicPin;
     this.maxStreamsPerDevice = maxStreamsPerDevice;
+  }
+  get publicPin(): string | undefined {
+    return typeof this.publicPinSource === 'function'
+      ? this.publicPinSource()
+      : this.publicPinSource;
   }
   bindEvents(events: EventStoreInput) {
     this.events = asEventStorage(events);

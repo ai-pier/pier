@@ -15,42 +15,27 @@ import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
 import { createAgentToolExecutor } from './agent-tools.ts';
 import { registerWebStatic } from './server/web-static.ts';
-import type { SessionList, LocalQuotaService } from '@ai-pier/core';
-import type { PierService } from '@ai-pier/core/service';
-import type { PierPlugin } from '@ai-pier/core/plugin';
+import type { SessionList } from '@ai-pier/core';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer } from './plugin-server.ts';
-import {
-  formatPluginRemediationHint,
-  type PluginLoadFailure,
-  type PluginManagement,
-} from './plugins.ts';
-import type { RuntimeManagement } from './runtime-catalog.ts';
+import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
 import { createWorkspaceRestart } from './workspace-restart.ts';
 import { attachAutoUpdateToServer, registerAutoUpdateRoutes } from './auto-update-routes.ts';
-import type { AutoUpdateApplyPlan, AutoUpdateScheduler } from './auto-update-scheduler.ts';
 import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
-import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
-import type { JournalStoreInput, PierHubStorage } from './storage/types.ts';
 import { setSendFailureDiagnosticSink } from './storage/send-failure-diagnostics.ts';
 import { ProviderStore } from './provider-store.ts';
 import websocket from '@fastify/websocket';
-import { DeviceHub } from './device-hub.ts';
 import { maxDeviceFrame } from './device-wire.ts';
-import type { DeviceNode } from './device-node.ts';
 import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import { channel } from 'node:diagnostics_channel';
-import { type LocalBrowserApproval } from './local-browser-approval.ts';
 import { bindHubEventListener } from './hub-event-dispatcher.ts';
 import { resolveSessionOwner } from './hub-policy.ts';
-import {
-  normalizeAllowedOrigins,
-  prepareServiceTokens,
-  type HubAuthPolicy,
-  type HubEventListener,
-} from './hub-policy.ts';
+import { normalizeAllowedOrigins, prepareServiceTokens } from './hub-policy.ts';
+import { createHubOriginResolver } from './hub-origin-suggest.ts';
+import type { ServerDependencies } from './server/types.ts';
+export type { ServerDependencies };
 import { createSessionState } from './server/session-state.ts';
 import { createInternalAuth } from './server/internal-auth.ts';
 import { createAccessPolicy } from './server/access.ts';
@@ -83,62 +68,6 @@ import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
-export interface ServerDependencies {
-  quota?: LocalQuotaService;
-  quotaExhaustions?: QuotaExhaustionStore;
-  service: PierService;
-  journal: JournalStoreInput;
-  /** Optional Hub storage container owned by this server (checked by `/readyz` and closed on shutdown). */
-  storage?: PierHubStorage;
-  /** Optional explicit EventStore / EventStorage override (defaults to `storage.events` or local SQLite). */
-  events?: EventStoreInput;
-  /** Optional explicit HubEventBus override (defaults to `storage.eventBus` or in-memory bus). */
-  eventBus?: HubEventBus;
-  providers?: ProviderStore;
-  webRoot?: string;
-  logLevel?: string;
-  /** When set and stdout is not a TTY, structured logs rotate through this file instead of the inherited fd. */
-  logFile?: string;
-  hub?: DeviceHub;
-  node?: DeviceNode;
-  tls?: { key: Buffer; cert: Buffer };
-  localBrowserApproval?: LocalBrowserApproval;
-  policy?: HubAuthPolicy;
-  /**
-   * Real-time in-process listener dispatched asynchronously via a bounded FIFO worker pool
-   * (default concurrency 8, buffered queue 4096; oldest unstarted queued event is evicted under overflow).
-   */
-  onEvent?: HubEventListener;
-  /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
-  suggestOrigin?: () => Promise<string | undefined>;
-  plugins?: readonly PierPlugin[];
-  /** Non-fatal plugin load failures captured before server startup (exposed for structured logs & diagnostics). */
-  pluginFailures?: readonly PluginLoadFailure[];
-  /** Non-fatal runtime extension load failures captured before server startup (exposed via /api/doctor). */
-  runtimeFailures?: readonly RuntimeLoadFailure[];
-  /** Only a standalone CLI host owns the persistent plugin configuration. */
-  pluginManagement?: PluginManagement;
-  /** Optional runtime inventory/mutation manager owned by the standalone CLI host. */
-  runtimeManagement?: RuntimeManagement;
-  /** Explicit self-restart capability for embedders. */
-  canSelfRestart?: boolean;
-  triggerRestart?: () => Promise<void> | void;
-  restartManagedDaemon?: (entryScript: string) => Promise<void> | void;
-  /** Optional auto-update upgrade executor & test scheduler override. */
-  triggerAutoUpdate?: (plan: AutoUpdateApplyPlan) => Promise<void>;
-  autoUpdateScheduler?: AutoUpdateScheduler;
-  /** Optional version reported by `GET /healthz` (falls back to package.json). */
-  version?: string;
-  /** Optional predicate returning true while the host process is draining for graceful shutdown. */
-  isShuttingDown?: () => boolean;
-  onPreClose?: () => Promise<void> | void;
-  /** Optional three-phase shutdown orchestrator shared with the host process. */
-  shutdownPhases?: ShutdownPhases;
-  /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
-  publicBasePath?: string;
-  /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */
-  trustForwardedPrefix?: boolean;
-}
 function readDefaultServerVersion(): string {
   for (const rel of ['../../../package.json', '../package.json']) {
     try {
@@ -171,6 +100,8 @@ function createRuntime({
   localBrowserApproval,
   policy,
   onEvent,
+  publicOrigin,
+  lanTls,
   suggestOrigin,
   plugins = [],
   pluginFailures = [],
@@ -441,6 +372,13 @@ function createRuntime({
   const unsubscribeOnEvent = onEvent
     ? bindHubEventListener({ events, hub, onEvent, log: app.log })
     : undefined;
+  const resolveSuggestedOrigin = createHubOriginResolver({
+    publicOrigin,
+    lanHttpsOrigin: () => lanTls?.origin(),
+    trustForwardedPrefix,
+    publicBasePath: normalizedPublicBasePath,
+    fallbackSuggest: suggestOrigin,
+  });
 
   return {
     workspacePermissionSettings,
@@ -452,7 +390,8 @@ function createRuntime({
     node,
     localBrowserApproval,
     policy,
-    suggestOrigin,
+    lanTls,
+    resolveSuggestedOrigin,
     pluginManagement,
     runtimeManagement,
     workspaceRestart,

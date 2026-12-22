@@ -24,6 +24,7 @@ export function registerServerShutdown(context: ServerContext): void {
     journal,
     hub,
     node,
+    lanTls,
     service,
     observer,
     providerStore,
@@ -54,6 +55,17 @@ export function registerServerShutdown(context: ServerContext): void {
     },
     10,
   );
+
+  if (lanTls) {
+    shutdownPhases.register(
+      'beforeTransport',
+      'lan-tls-listener',
+      async () => {
+        await lanTls.close();
+      },
+      15,
+    );
+  }
 
   shutdownPhases.register(
     'beforeTransport',

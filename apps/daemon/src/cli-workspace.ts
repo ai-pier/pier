@@ -16,15 +16,11 @@ import {
   stopBackgroundDaemon,
 } from './daemon-control.ts';
 import { restartBackgroundDaemon } from './daemon-restart.ts';
-import {
-  detectTailscaleServeOrigin,
-  disableTailscaleServe,
-  enableTailscaleServe,
-  inspectTailscale,
-} from './tailscale.ts';
+import { detectTailscaleServeOrigin } from './tailscale.ts';
 
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
+import { registerExposeAndPairingCommands } from './cli-expose.ts';
 import { registerSettingsCommands } from './cli-settings.ts';
 import { registerWorkspaceOpsCommands } from './cli-workspace-ops.ts';
 import {
@@ -204,6 +200,11 @@ export function registerWorkspaceCommands(cli: CliContext) {
         role: workspace.role,
         deviceId: workspace.id,
         deviceName: workspace.name,
+        ...(workspace.suggestedOrigin && { suggestedOrigin: workspace.suggestedOrigin }),
+        ...(workspace.suggestedOriginSource && {
+          suggestedOriginSource: workspace.suggestedOriginSource,
+        }),
+        ...(workspace.lanExposure && { lanExposure: workspace.lanExposure }),
         ...(tailscaleOrigin && { tailscaleOrigin }),
         ...(workspace.hub && { hub: workspace.hub }),
         maintenance: workspace.maintenance,
@@ -243,83 +244,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
         ...(runtimes && { runtimesStopped: runtimes.stopped }),
       });
     });
-  program
-    .command('pair-code')
-    .description(
-      '生成一次性短配对码及一键接入命令（省略 --origin 时自动探测本机 Tailscale HTTPS 入口）',
-    )
-    .option('--origin <url>', '汇总中心访问地址，用于自动拼接 pier connect 命令')
-    .action(async (opts: { origin?: string }) => {
-      const origin =
-        opts.origin ??
-        (await detectTailscaleServeOrigin(config.port, { timeoutMs: 1500 }).catch(() => undefined));
-      output(await client().createDevicePairCode({ origin }));
-    });
-  const exposeCommand = program
-    .command('expose')
-    .description('零服务器远程暴露本机 Pier 汇总中心（支持 Tailscale Serve 私有 HTTPS）');
-  exposeCommand
-    .command('tailscale')
-    .description('通过 Tailscale Serve 将本机 Pier 暴露为私有 HTTPS 入口（零服务器、免自签证书）')
-    .option(
-      '--https-port <port>',
-      'Tailscale HTTPS 监听端口（默认 443，如 8443）',
-      countOption(65535),
-    )
-    .option('--force', '若目标 HTTPS 端口已指向其他本地服务，允许覆盖')
-    .option('--no-start', '不自动启动本机后台 Pier 守护进程')
-    .option('--no-pair-code', '不自动签发一次性短配对码')
-    .action(
-      async (opts: {
-        httpsPort?: number;
-        force?: boolean;
-        start?: boolean;
-        pairCode?: boolean;
-      }) => {
-        const daemon =
-          opts.start !== false
-            ? await ensureBackgroundDaemon(process.argv[1], daemonOptions)
-            : undefined;
-        const exposed = await enableTailscaleServe(config.port, {
-          httpsPort: opts.httpsPort,
-          force: opts.force,
-        });
-        let pair:
-          | Awaited<ReturnType<ReturnType<typeof client>['createDevicePairCode']>>
-          | undefined;
-        if (opts.pairCode !== false && (await isLocalDaemonReachable(config.port))) {
-          const local = client();
-          const workspace = await local.devices();
-          if (workspace.role === 'hub') {
-            pair = await local.createDevicePairCode({ origin: exposed.origin });
-          }
-        }
-        output({
-          ...exposed,
-          ...(daemon && { daemon: { running: true, ...daemon } }),
-          ...(pair && {
-            pairCode: pair.code,
-            expiresIn: pair.expiresIn,
-            connectCommand: pair.command,
-          }),
-        });
-      },
-    );
-  exposeCommand
-    .command('status')
-    .description('查看本机 Tailscale 与远程 HTTPS 暴露状态')
-    .action(async () => output(await inspectTailscale(config.port)));
-  exposeCommand
-    .command('off')
-    .description('关闭本机 Pier 对应的 Tailscale Serve HTTPS 暴露')
-    .option(
-      '--https-port <port>',
-      '指定要关闭的 HTTPS 端口（省略时自动匹配当前 Pier 端口）',
-      countOption(65535),
-    )
-    .action(async (opts: { httpsPort?: number }) =>
-      output(await disableTailscaleServe(config.port, { httpsPort: opts.httpsPort })),
-    );
+  registerExposeAndPairingCommands(cli);
   program
     .command('join')
     .description('通过配对链接（stdin）、短配对码（--pair）或登录凭证（--hub）将本设备加入汇总中心')
@@ -410,21 +335,6 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .command('leave-device')
     .description('清除本机已被中心撤销的配对')
     .action(async () => output(await client().leaveDevice()));
-  program
-    .command('invite-device')
-    .description('创建一次性设备配对链接（省略 --origin 时自动探测本机 Tailscale HTTPS 入口）')
-    .option('--origin <https-url>', '其他设备可访问的工作区 HTTPS 地址')
-    .action(async (opts: { origin?: string }) => {
-      const origin =
-        opts.origin ??
-        (await detectTailscaleServeOrigin(config.port, { timeoutMs: 1500 }).catch(() => undefined));
-      if (!origin) {
-        throw new InvalidArgumentError(
-          '请通过 --origin <https-url> 指定其他设备可访问的 HTTPS 地址，或先运行 pier expose tailscale。',
-        );
-      }
-      output(await client().deviceInvitation(origin));
-    });
   program
     .command('password')
     .description('显示本机自动生成的工作区密码')
