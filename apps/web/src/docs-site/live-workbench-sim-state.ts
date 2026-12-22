@@ -17,7 +17,10 @@ import {
 import {
   createStage1Nodes,
   createStage2CompletedMessages,
+  createStage2DispatchMsg,
+  createStage2DoneMsg,
   createStage2Nodes,
+  STAGE2_RELAY_EVENT,
 } from './live-workbench-engine.ts';
 import { createStage3Nodes, createStage4Nodes } from './live-workbench-engine-multi.ts';
 
@@ -129,6 +132,27 @@ export function markMessageChipsDone(
         }
       : m,
   );
+}
+
+export function ensureStage2DispatchPresent(messages: readonly LiveSimMessage[]): LiveSimMessage[] {
+  if (messages.some((m) => m.id === 's2-dispatch')) return [...messages];
+  return [...messages, createStage2DispatchMsg(false)];
+}
+
+export function settleStage2MessagesBeforeAck(
+  messages: readonly LiveSimMessage[],
+): LiveSimMessage[] {
+  const withDispatch = messages.some((m) => m.id === 's2-dispatch')
+    ? markMessageChipsDone(messages, 's2-dispatch')
+    : [...messages, createStage2DispatchMsg(true)];
+  const out = [...withDispatch];
+  if (!out.some((m) => m.id === STAGE2_RELAY_EVENT.id)) {
+    out.push(STAGE2_RELAY_EVENT);
+  }
+  if (!out.some((m) => m.id === 's2-done')) {
+    out.push(createStage2DoneMsg());
+  }
+  return out;
 }
 
 export function hydrateMatterAForStage2(prev: MatterSimState): MatterSimState {

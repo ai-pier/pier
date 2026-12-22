@@ -38,10 +38,12 @@ import {
 import {
   createMatterAInitial,
   createMatterBInitial,
+  ensureStage2DispatchPresent,
   hydrateMatterAForStage2,
   hydrateMatterAForStage4,
   markMessageChipsDone,
   resolvePrefilledPrompt,
+  settleStage2MessagesBeforeAck,
   type MatterSimState,
 } from './live-workbench-sim-state.ts';
 import type { MatterRailSummary } from './LiveWorkbenchRail.tsx';
@@ -126,6 +128,8 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
       if (target === 2) {
         setOnboardingStage(2);
         setHasMatterA(true);
+        setHasMatterB(false);
+        setDevicesOnline(1);
         setActiveMatterId('matter_a');
         updateMatter('matter_a', hydrateMatterAForStage2);
         return;
@@ -134,9 +138,15 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
         setOnboardingStage(3);
         setHasMatterA(true);
         setHasMatterB(true);
+        setDevicesOnline(1);
         setActiveMatterId('matter_b');
         updateMatter('matter_a', (prev) =>
-          prev.stage.startsWith('s1_') ? hydrateMatterAForStage2(prev) : prev,
+          prev.stage.startsWith('s1_') || prev.stage.startsWith('s4_')
+            ? hydrateMatterAForStage2(prev)
+            : prev,
+        );
+        updateMatter('matter_b', (prev) =>
+          prev.stage.startsWith('s4_') ? createMatterBInitial() : prev,
         );
         return;
       }
@@ -170,7 +180,7 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
           nodes: createStage1Nodes('done'),
           messages: [...prev.messages, createStage1ReplyMsg()],
         })),
-      480,
+      720,
     );
   }, [clearTimers, scheduleFor, updateMatter]);
 
@@ -246,7 +256,7 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
         selectedRuleId: rule.id,
         draftText: '',
         messages: [
-          ...prev.messages,
+          ...(midRun ? ensureStage2DispatchPresent(prev.messages) : prev.messages),
           {
             id: `s2-rule-${rule.id}`,
             role: 'user',
@@ -278,7 +288,7 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
             memoryFlash: true,
             memoryUnread: true,
             messages: [
-              ...prev.messages,
+              ...settleStage2MessagesBeforeAck(prev.messages),
               {
                 id: `s2-ack-${rule.id}`,
                 role: 'coordinator',

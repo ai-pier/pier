@@ -446,6 +446,36 @@ test(
     await desktopPage.getByTestId('lw-mention-chip').click();
     await desktopPage.getByTestId('lw-mention-peek').waitFor();
 
+    // Backward jump regression: Stage 4 -> Stage 2 / Stage 3 must restore stage-scoped devices & matters
+    await desktopPage.getByTestId('lw-stage-pill-2').click();
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '1');
+    assert.match(await desktopPage.getByTestId('lw-scope-pill').innerText(), /1 台设备在线/);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_a').count(), 1);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_b').count(), 0);
+
+    await desktopPage.getByTestId('lw-stage-pill-4').click();
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '2');
+    await desktopPage.getByTestId('lw-stage-pill-3').click();
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '1');
+    assert.doesNotMatch(await desktopPage.getByTestId('lw-scope-pill').innerText(), /2 台设备/);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_a').count(), 1);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_b').count(), 1);
+
+    // Mid-run Stage 2 steer regression: clicking memory chip after dispatch leaves zero stuck .is-running chips
+    await desktopPage.getByTestId('lw-reset-btn').click();
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-stage1-reassure').waitFor({ timeout: 3000 });
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-s2-dispatch').waitFor({ timeout: 2000 });
+    await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
+    await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
+    await desktopPage.getByTestId('lw-msg-s2-done').waitFor({ timeout: 2000 });
+    assert.equal(await desktopPage.locator('.lw-dispatch-chip.is-running').count(), 0);
+    assert.equal(await desktopPage.locator('.lw-node.is-running').count(), 0);
+
+    // Return to Stage 3/4 state for mobile preview drawer check
+    await desktopPage.getByTestId('lw-stage-pill-4').click();
+
     // Mobile preview toggle + light drawers + metrics + 3 trust cards
     await desktopPage.getByTestId('lw-viewport-toggle').click();
     assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-viewport'), 'mobile');
