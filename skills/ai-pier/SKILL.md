@@ -142,6 +142,9 @@ On CLI workspaces, administrators can also manage bundled plugins in **Plugins**
 pier runtime add codex claude agy-app                 # Register runtimes
 pier connect [--restart]                              # Start or reload background daemon without unpairing
 pier restart --yes [--json]                           # Trigger managed daemon self-restart via HTTP API
+pier auto-update status [--device "$DEVICE_ID"]       # Inspect local or paired remote node auto-update state & version
+pier auto-update check [--device "$DEVICE_ID"]        # Trigger immediate update check on local or paired remote node
+pier auto-update apply [--device "$DEVICE_ID"] [--force] # Trigger safe idle-gated (or --force) update & restart on local or remote node
 pier devices                                          # List hub + paired devices and online status
 pier devices rename "$DEVICE_ID" "Workstation" [--json]
 pier devices prune-offline [--days 7] --yes [--json]  # Remove offline devices older than N days

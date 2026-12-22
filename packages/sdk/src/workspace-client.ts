@@ -11,6 +11,8 @@ import type {
   AttentionSnapshot,
   CreateCatalogSnapshot,
   DaemonStatus,
+  DeviceAutoUpdateApplyResponse,
+  DeviceAutoUpdateResponse,
   DeviceEnrollInput,
   DeviceEnrollResult,
   DevicePairCodeResult,
@@ -371,6 +373,29 @@ export class WorkspaceClient extends PierTransport {
     return this.request<{ ok: true }>('/api/devices/' + encodeURIComponent(id), {
       method: 'DELETE',
     });
+  }
+  deviceAutoUpdateStatus(deviceId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<DeviceAutoUpdateResponse>(
+      '/api/devices/' + encodeURIComponent(deviceId) + '/auto-update',
+      options,
+    );
+  }
+  checkDeviceAutoUpdate(deviceId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<DeviceAutoUpdateResponse>(
+      '/api/devices/' + encodeURIComponent(deviceId) + '/auto-update/check',
+      { ...options, method: 'POST' },
+    );
+  }
+  applyDeviceAutoUpdate(deviceId: string, options: { force?: boolean; signal?: AbortSignal } = {}) {
+    return this.request<DeviceAutoUpdateApplyResponse>(
+      '/api/devices/' + encodeURIComponent(deviceId) + '/auto-update/apply',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: options.force === true }),
+      },
+    );
   }
   /**
    * Resolve the current principal's role. Clients use this to gate Hub-local

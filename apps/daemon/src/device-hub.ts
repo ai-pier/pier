@@ -47,6 +47,11 @@ import {
   WebSocketDeviceStream,
 } from './device-stream.ts';
 import { parseAgentToolCall, type AgentToolCall } from './agent-tools.ts';
+import {
+  callApplyDeviceAutoUpdate,
+  callCheckDeviceAutoUpdate,
+  callDeviceAutoUpdateStatus,
+} from './device-auto-update-rpc.ts';
 
 const linkDiagnostics = channel('ai-pier.device.link');
 
@@ -67,6 +72,7 @@ interface Link {
   lazyToolBodies?: boolean;
   creationControls?: boolean;
   sendPermissionPolicy?: boolean;
+  autoUpdateRpc?: boolean;
   artifacts?: boolean;
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
@@ -179,6 +185,23 @@ export class DeviceHub {
     const link = this.links.get(id);
     if (!link?.ready) return false;
     return link.capabilities?.deviceStream === true;
+  }
+  supportsAutoUpdateRpc(id: string) {
+    const link = this.links.get(id);
+    return link?.ready === true && link.autoUpdateRpc === true;
+  }
+  deviceAutoUpdateStatus(deviceId: string, options?: DeviceCallOptions) {
+    return callDeviceAutoUpdateStatus(this, deviceId, options);
+  }
+  checkDeviceAutoUpdate(deviceId: string, options?: DeviceCallOptions) {
+    return callCheckDeviceAutoUpdate(this, deviceId, options);
+  }
+  applyDeviceAutoUpdate(
+    deviceId: string,
+    input?: { force?: boolean },
+    options?: DeviceCallOptions,
+  ) {
+    return callApplyDeviceAutoUpdate(this, deviceId, input, options);
   }
   devicePlugins(id: string): readonly PierDevicePluginDescriptor[] {
     const link = this.links.get(id);
@@ -431,6 +454,7 @@ export class DeviceHub {
       // Legacy nodes require identity({}) with no extra keys. Confirm support
       // only with advertising nodes, before even the initial list response.
       link.sendPermissionPolicy = hello.capabilities?.sendPermissionPolicy === true;
+      link.autoUpdateRpc = hello.capabilities?.autoUpdateRpc === true;
       if (hello.capabilities?.chunkedRpc || link.sendPermissionPolicy) {
         stage = 'capabilities';
         await rpc.sendNotification('capabilities', {

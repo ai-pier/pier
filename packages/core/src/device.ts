@@ -86,3 +86,91 @@ export interface DevicePairRedeemInput {
   pin?: string;
   name?: string;
 }
+
+export type AutoUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'update_available'
+  | 'deferred_busy'
+  | 'updating'
+  | 'failed';
+
+export type AutoUpdateIneligibleReason =
+  | 'not_managed_daemon'
+  | 'git_source_workspace'
+  | 'external_database_mode'
+  | 'interrupted_upgrade'
+  | 'control_lock_held';
+
+export interface AutoUpdatePendingExtension {
+  kind: 'plugin' | 'runtime';
+  id: string;
+  packageName: string;
+  currentVersion: string | null;
+  latestVersion: string;
+  registry?: string;
+}
+
+export interface AutoUpdateStatus {
+  enabled: boolean;
+  checkIntervalMin: number;
+  idleGraceSec: number;
+  includeExtensions: boolean;
+  lastCheckedAt: string | null;
+  lastKnownLatest: string | null;
+  pendingExtensions: AutoUpdatePendingExtension[];
+  phase: AutoUpdatePhase;
+  lastAttemptAt: string | null;
+  lastUpgradedAt: string | null;
+  lastUpgradedVersion: string | null;
+  lastConsumedUpgradeKey: string | null;
+  lastError: string | null;
+  pausedUntil: string | null;
+  skippedVersions: string[];
+  currentVersion: string;
+  eligible: boolean;
+  ineligibleReason: AutoUpdateIneligibleReason | null;
+  ineligibleMessage: string | null;
+  canSelfRestart: boolean;
+  hasUpdate: boolean;
+  expectedReturnSec: number;
+}
+
+export type AutoUpdateApplyResponse =
+  | {
+      updating: true;
+      expectedReturnSec: number;
+      targetVersion: string | null;
+      pendingExtensions: AutoUpdatePendingExtension[];
+    }
+  | {
+      updating: false;
+      reason: 'up_to_date' | 'backed_off' | 'daemon_busy';
+      status: AutoUpdateStatus;
+    };
+
+export interface DeviceAutoUpdateResponse extends AutoUpdateStatus {
+  deviceId: string;
+  deviceName: string;
+  /** Alias of `currentVersion` for compact multi-device version display. */
+  version: string;
+}
+
+export type DeviceAutoUpdateApplyResponse =
+  | {
+      deviceId: string;
+      deviceName: string;
+      version: string;
+      updating: true;
+      expectedReturnSec: number;
+      targetVersion: string | null;
+      pendingExtensions: AutoUpdatePendingExtension[];
+    }
+  | {
+      deviceId: string;
+      deviceName: string;
+      version: string;
+      updating: false;
+      reason: 'up_to_date' | 'backed_off' | 'daemon_busy';
+      status: AutoUpdateStatus;
+    };

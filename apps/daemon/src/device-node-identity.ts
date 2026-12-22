@@ -9,6 +9,7 @@ export function deviceNodeIdentity(
   plugins: readonly PierDevicePluginDescriptor[],
   modelCatalogRefresh: boolean,
   notice?: DeviceMaintenance,
+  autoUpdateRpc = false,
 ) {
   const runtimes = service.runtimeSources();
   return {
@@ -36,6 +37,7 @@ export function deviceNodeIdentity(
       pluginCall: true,
       deviceStream: true,
       modelCatalogRefresh,
+      ...(autoUpdateRpc && { autoUpdateRpc: true }),
     },
   };
 }
