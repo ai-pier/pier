@@ -1,6 +1,8 @@
 import { globalInstall } from './upgrade-npm.ts';
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import { pendingExtensionUpdateSchema, type PendingExtensionUpdate } from './auto-update-config.ts';
+import { upgradePendingExtensions } from './auto-update-extensions.ts';
 import { daemonPaths, type DaemonOptions } from './daemon-control.ts';
 import { detach, detachWithIpc, receiveHandoff } from './daemon-handoff.ts';
 import { runGuardedUpgrade } from './upgrade-guard.ts';
@@ -8,8 +10,18 @@ import { versionSchema } from './upgrade-state.ts';
 
 export const restartCommand = '__daemon-restart';
 const plan = z
-  .strictObject({ entry: z.string().min(1).optional(), version: versionSchema })
+  .strictObject({
+    entry: z.string().min(1).optional(),
+    version: versionSchema.optional(),
+    extensions: z.array(pendingExtensionUpdateSchema).max(64).optional(),
+  })
   .nullable();
+
+export interface RestartCandidate {
+  entry?: string;
+  version?: string;
+  extensions?: readonly PendingExtensionUpdate[];
+}
 
 function daemonResult(result: unknown, options: DaemonOptions) {
   const { pid } = z.object({ pid: z.number().int().positive() }).parse(result);
@@ -31,7 +43,7 @@ export async function restartWithIpc(
 export async function restartBackgroundDaemon(
   entryScript: string,
   options: DaemonOptions,
-  candidate?: { entry?: string; version: string },
+  candidate?: RestartCandidate,
 ) {
   return daemonResult(
     await detach(entryScript, restartCommand, options, candidate ?? null),
@@ -48,15 +60,37 @@ export function runRestartHandoff(
   return receiveHandoff(entryScript, restartCommand, execute, async (payload) => {
     const candidate = plan.parse(payload);
     const entry = candidate?.entry;
-    const install = candidate
+    const extensions = candidate?.extensions ?? [];
+    const targetVersion = candidate?.version;
+    const cliInstall = targetVersion
       ? entry
-        ? async () => ({ entry: resolve(entry), version: candidate.version })
-        : await globalInstall(entryScript, candidate.version)
+        ? async () => ({ entry: resolve(entry), version: targetVersion })
+        : await globalInstall(entryScript, targetVersion)
       : undefined;
+    const install =
+      cliInstall || extensions.length > 0
+        ? async () => {
+            if (extensions.length > 0) {
+              const extResults = await upgradePendingExtensions(options.stateDir, extensions, {
+                env: process.env,
+              });
+              const failed = extResults.filter((r) => r.error);
+              for (const item of failed) {
+                console.warn('pier.auto_update.extension_failed', item.packageName, item.error);
+              }
+              if (!cliInstall && extResults.every((r) => !r.upgraded)) {
+                const detail = failed.map((f) => `${f.packageName}: ${f.error}`).join('; ');
+                throw new Error(detail || '扩展升级未成功完成。');
+              }
+            }
+            if (cliInstall) return cliInstall();
+            return { entry: entryScript, version };
+          }
+        : undefined;
     return runGuardedUpgrade({
       ...options,
       current: { entry: entryScript, version },
-      targetVersion: candidate?.version ?? version,
+      targetVersion: targetVersion ?? version,
       bin: entryScript,
       install,
     });

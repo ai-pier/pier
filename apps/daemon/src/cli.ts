@@ -54,6 +54,7 @@ import { registerSharingCommands } from './cli-sharing.ts';
 import { registerPluginsCommands } from './cli-plugins.ts';
 import { registerRouteCommands } from './cli-route.ts';
 import { registerDoctorReportSubcommand, runDoctorReport } from './cli-doctor-report.ts';
+import { registerAutoUpdateCommands } from './cli-auto-update.ts';
 function readCliVersion(): string {
   for (const rel of ['../../../package.json', '../package.json']) {
     try {
@@ -264,6 +265,12 @@ program
         restartManagedDaemon: async (entryScript) => {
           await restartBackgroundDaemon(entryScript, daemonOptions);
         },
+        triggerAutoUpdate: async (plan) => {
+          await restartBackgroundDaemon(plan.entryScript, daemonOptions, {
+            ...(plan.targetVersion ? { version: plan.targetVersion } : {}),
+            ...(plan.pendingExtensions.length > 0 ? { extensions: plan.pendingExtensions } : {}),
+          });
+        },
         service,
         journal,
         storage,
@@ -375,6 +382,14 @@ registerProvidersCommands(cli);
 registerSharingCommands(cli);
 registerPluginsCommands(cli);
 registerRouteCommands(cli);
+registerAutoUpdateCommands({
+  program,
+  config,
+  cliVersion,
+  entryScript: process.argv[1],
+  client,
+  output,
+});
 const doctorCmd = program
   .command('doctor')
   .enablePositionalOptions()
@@ -482,6 +497,7 @@ try {
     firstArg === 'devices' ||
     firstArg === 'doctor' ||
     firstArg === 'route' ||
+    firstArg === 'auto-update' ||
     (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
     firstArg === 'plugin' ||
     firstArg === 'extension' ||

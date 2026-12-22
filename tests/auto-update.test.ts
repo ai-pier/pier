@@ -1,0 +1,1449 @@
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { Session } from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { withDaemonControl } from '../apps/daemon/src/daemon-control.ts';
+import { saveUpgrade } from '../apps/daemon/src/upgrade-state.ts';
+import {
+  AUTO_UPDATE_FAILURE_BACKOFF_MS,
+  autoUpdateConfigFile,
+  evaluateAutoUpdateEligibility,
+  isLocalGitSourceWorkspace,
+  patchAutoUpdateConfig,
+  readAutoUpdateState,
+  reconcilePostRestartUpgradeState,
+  writeAutoUpdateState,
+} from '../apps/daemon/src/auto-update-config.ts';
+import {
+  assertSafeRegistryUrl,
+  assertSafeRegistryUrlResolved,
+  checkForUpdates,
+  fetchLatestRegistryVersion,
+  isSafeAutoUpdateVersion,
+  parseStableSemver,
+} from '../apps/daemon/src/auto-update-checker.ts';
+import { upgradePendingExtensions } from '../apps/daemon/src/auto-update-extensions.ts';
+import {
+  createAutoUpdateScheduler,
+  isDaemonIdleForUpdate,
+  type AutoUpdateApplyPlan,
+} from '../apps/daemon/src/auto-update-scheduler.ts';
+import { createAutoUpdateProgram } from '../apps/daemon/src/cli-auto-update.ts';
+import { upsertRuntimePackage } from '../apps/daemon/src/runtime-package-metadata.ts';
+
+function fakeSession(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'session-1',
+    nativeId: 'native-1',
+    agent: 'codex',
+    title: 'Test Session',
+    cwd: '/tmp',
+    updatedAt: new Date().toISOString(),
+    activity: { state: 'idle' },
+    ...overrides,
+  };
+}
+
+test('auto-update config defaults, strict validation, and 0600 permissions', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-cfg-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const initial = readAutoUpdateState(dir);
+  assert.equal(initial.enabled, false);
+  assert.equal(initial.checkIntervalMin, 30);
+  assert.equal(initial.idleGraceSec, 120);
+  assert.equal(initial.includeExtensions, true);
+  assert.equal(initial.phase, 'idle');
+  assert.deepEqual(initial.skippedVersions, []);
+
+  const updated = patchAutoUpdateConfig(dir, {
+    enabled: true,
+    checkIntervalMin: 45,
+    idleGraceSec: 180,
+    includeExtensions: false,
+  });
+  assert.equal(updated.enabled, true);
+  assert.equal(updated.checkIntervalMin, 45);
+  assert.equal(updated.idleGraceSec, 180);
+  assert.equal(updated.includeExtensions, false);
+
+  if (process.platform !== 'win32') {
+    const mode = statSync(autoUpdateConfigFile(dir)).mode & 0o777;
+    assert.equal(mode, 0o600);
+  }
+
+  assert.throws(() => patchAutoUpdateConfig(dir, { checkIntervalMin: 5 }));
+  assert.throws(() => patchAutoUpdateConfig(dir, { idleGraceSec: 10 }));
+  assert.throws(() =>
+    patchAutoUpdateConfig(dir, { enabled: true, extra: 1 } as unknown as { enabled: boolean }),
+  );
+});
+
+test('auto-update eligibility guard blocks all four forbidden zones', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-elig-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(
+    dir,
+    'global',
+    'node_modules',
+    '@ai-pier',
+    'cli',
+    'apps',
+    'daemon',
+    'src',
+    'cli.js',
+  );
+  mkdirSync(join(dir, 'global', 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  const repoEntry = join(dir, 'repo', 'apps', 'daemon', 'src', 'cli.ts');
+  mkdirSync(join(dir, 'repo', '.git'), { recursive: true });
+  mkdirSync(join(dir, 'repo', 'apps', 'daemon', 'src'), { recursive: true });
+  writeFileSync(repoEntry, '// source\n');
+
+  assert.equal(isLocalGitSourceWorkspace(repoEntry), true);
+  assert.equal(isLocalGitSourceWorkspace(npmEntry), false);
+
+  // 1. Not a managed daemon
+  const notManaged = await evaluateAutoUpdateEligibility({
+    stateDir: dir,
+    env: {},
+    selfRestart: { canSelfRestart: false },
+  });
+  assert.equal(notManaged.eligible, false);
+  assert.equal(notManaged.ineligibleReason, 'not_managed_daemon');
+
+  // 2. Local git source workspace
+  const inRepo = await evaluateAutoUpdateEligibility({
+    stateDir: dir,
+    env: {},
+    selfRestart: { canSelfRestart: true, entryScript: repoEntry },
+  });
+  assert.equal(inRepo.eligible, false);
+  assert.equal(inRepo.ineligibleReason, 'git_source_workspace');
+
+  // 3. External database mode (PIER_DATABASE_URL)
+  const extDb = await evaluateAutoUpdateEligibility({
+    stateDir: dir,
+    env: { PIER_DATABASE_URL: 'postgres://user:pass@localhost:5432/pier' },
+    selfRestart: { canSelfRestart: true, entryScript: npmEntry },
+  });
+  assert.equal(extDb.eligible, false);
+  assert.equal(extDb.ineligibleReason, 'external_database_mode');
+
+  // 4a. Interrupted upgrade in upgrade-state.json
+  const now = new Date().toISOString();
+  saveUpgrade(dir, {
+    kind: 'upgrade',
+    phase: 'installing',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: now,
+    updatedAt: now,
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: 12345,
+  });
+  const interrupted = await evaluateAutoUpdateEligibility({
+    stateDir: dir,
+    env: {},
+    selfRestart: { canSelfRestart: true, entryScript: npmEntry },
+  });
+  assert.equal(interrupted.eligible, false);
+  assert.equal(interrupted.ineligibleReason, 'interrupted_upgrade');
+
+  // Clear interrupted state -> completed
+  saveUpgrade(dir, {
+    kind: 'upgrade',
+    phase: 'completed',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: now,
+    updatedAt: now,
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: 12345,
+  });
+
+  // 4b. Control lock held
+  await withDaemonControl(dir, async () => {
+    const locked = await evaluateAutoUpdateEligibility({
+      stateDir: dir,
+      env: {},
+      selfRestart: { canSelfRestart: true, entryScript: npmEntry },
+    });
+    assert.equal(locked.eligible, false);
+    assert.equal(locked.ineligibleReason, 'control_lock_held');
+  });
+
+  // Eligible when all checks pass
+  const ok = await evaluateAutoUpdateEligibility({
+    stateDir: dir,
+    env: {},
+    selfRestart: { canSelfRestart: true, entryScript: npmEntry },
+  });
+  assert.equal(ok.eligible, true);
+  assert.equal(ok.ineligibleReason, null);
+});
+
+test('strict SemVer guard forbids cross-major bumps, prereleases, and skipped versions', () => {
+  assert.equal(parseStableSemver('0.16.13')?.patch, 13);
+  assert.equal(parseStableSemver('0.16.13-rc.1'), null);
+  assert.equal(parseStableSemver('1.0.0-alpha.0'), null);
+
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '0.16.13'), true);
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '0.17.0'), true);
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '0.16.12'), false);
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '0.16.11'), false);
+  // Cross-major forbidden
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '1.0.0'), false);
+  assert.equal(isSafeAutoUpdateVersion('1.4.2', '2.0.0'), false);
+  // Prerelease forbidden
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '0.16.13-beta.1'), false);
+  // Skipped blacklist respected
+  assert.equal(isSafeAutoUpdateVersion('0.16.12', '0.16.13', ['0.16.13']), false);
+  assert.equal(
+    isSafeAutoUpdateVersion(
+      '0.5.4',
+      '0.5.5',
+      ['@example/plugin-demo@0.5.5'],
+      '@example/plugin-demo',
+    ),
+    false,
+  );
+});
+
+test('checker queries CLI + installed plugins & runtimes using recorded registries', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-chk-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Fixture plugin in plugins.json with custom registry & options
+  const pluginPkgDir = join(
+    dir,
+    'plugin-packages',
+    'install-abc',
+    'node_modules',
+    '@acme',
+    'plugin-alpha',
+  );
+  mkdirSync(pluginPkgDir, { recursive: true });
+  writeFileSync(
+    join(pluginPkgDir, 'package.json'),
+    JSON.stringify({ name: '@acme/plugin-alpha', version: '0.5.4', main: 'index.js' }),
+  );
+  writeFileSync(join(pluginPkgDir, 'index.js'), 'export default {};\n');
+  writeFileSync(
+    join(dir, 'plugins.json'),
+    JSON.stringify([
+      {
+        id: 'alpha',
+        module: join(pluginPkgDir, 'index.js'),
+        source: '@acme/plugin-alpha',
+        registry: 'https://registry.example.test/',
+        options: { mode: 'safe' },
+      },
+    ]),
+  );
+
+  // Fixture runtime in runtimes.json + runtime-packages/metadata.json
+  const rtPkgDir = join(dir, 'runtime-packages', 'node_modules', '@acme', 'runtime-beta');
+  mkdirSync(rtPkgDir, { recursive: true });
+  writeFileSync(
+    join(rtPkgDir, 'package.json'),
+    JSON.stringify({ name: '@acme/runtime-beta', version: '1.2.0', main: 'index.js' }),
+  );
+  writeFileSync(join(rtPkgDir, 'index.js'), 'export default {};\n');
+  writeFileSync(
+    join(dir, 'runtimes.json'),
+    JSON.stringify([{ module: join(rtPkgDir, 'index.js'), options: { preset: 'custom' } }]),
+  );
+  await upsertRuntimePackage(dir, '@acme/runtime-beta', 'https://rt.example.test/');
+
+  const requestedUrls: string[] = [];
+  const fetchImpl = async (input: string | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (url.includes(encodeURIComponent('@ai-pier/cli'))) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { version: '0.16.13' };
+        },
+      };
+    }
+    if (url.startsWith('https://registry.example.test/')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { version: '0.5.6' };
+        },
+      };
+    }
+    if (url.startsWith('https://rt.example.test/')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { version: '1.3.0' };
+        },
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      async json() {
+        return {};
+      },
+    };
+  };
+
+  const result = await checkForUpdates({
+    stateDir: dir,
+    currentVersion: '0.16.12',
+    includeExtensions: true,
+    cliRegistry: 'https://registry.npmjs.org/',
+    fetchImpl,
+  });
+
+  assert.equal(result.cliUpdateAvailable, true);
+  assert.equal(result.cliLatest, '0.16.13');
+  assert.equal(result.pendingExtensions.length, 2);
+  assert.deepEqual(
+    result.pendingExtensions.map((e) => [
+      e.kind,
+      e.packageName,
+      e.currentVersion,
+      e.latestVersion,
+      e.registry,
+    ]),
+    [
+      ['plugin', '@acme/plugin-alpha', '0.5.4', '0.5.6', 'https://registry.example.test/'],
+      ['runtime', '@acme/runtime-beta', '1.2.0', '1.3.0', 'https://rt.example.test/'],
+    ],
+  );
+  assert.ok(requestedUrls.some((u) => u.startsWith('https://registry.example.test/')));
+  assert.ok(requestedUrls.some((u) => u.startsWith('https://rt.example.test/')));
+});
+
+test('upgradePendingExtensions preserves recorded registry and --options for plugins and runtimes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-ext-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const pluginModule = join(
+    dir,
+    'plugin-packages',
+    'install-1',
+    'node_modules',
+    '@acme',
+    'plugin-a',
+    'index.js',
+  );
+  mkdirSync(join(dir, 'plugin-packages', 'install-1', 'node_modules', '@acme', 'plugin-a'), {
+    recursive: true,
+  });
+  writeFileSync(pluginModule, 'export default {};\n');
+  writeFileSync(
+    join(dir, 'plugins.json'),
+    JSON.stringify([
+      {
+        id: 'plugin-a',
+        module: pluginModule,
+        source: '@acme/plugin-a',
+        registry: 'https://custom-plugins.example.test/',
+        options: { channel: 'team', retries: 3 },
+      },
+    ]),
+  );
+
+  const rtModule = join(
+    dir,
+    'runtime-packages',
+    'node_modules',
+    '@acme',
+    'runtime-multi',
+    'index.js',
+  );
+  mkdirSync(join(dir, 'runtime-packages', 'node_modules', '@acme', 'runtime-multi'), {
+    recursive: true,
+  });
+  writeFileSync(rtModule, 'export default {};\n');
+  writeFileSync(
+    join(dir, 'runtimes.json'),
+    JSON.stringify([
+      { module: rtModule, options: { preset: 'one' } },
+      { module: rtModule, options: { preset: 'two' } },
+    ]),
+  );
+  await upsertRuntimePackage(dir, '@acme/runtime-multi', 'https://custom-rt.example.test/');
+
+  const pluginCalls: Array<{ targets: readonly string[]; opts: Record<string, unknown> }> = [];
+  const runtimeCalls: Array<{ targets: readonly string[]; opts: Record<string, unknown> }> = [];
+
+  const outcomes = await upgradePendingExtensions(
+    dir,
+    [
+      {
+        kind: 'plugin',
+        id: 'plugin-a',
+        packageName: '@acme/plugin-a',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+        registry: 'https://custom-plugins.example.test/',
+      },
+      {
+        kind: 'runtime',
+        id: '@acme/runtime-multi',
+        packageName: '@acme/runtime-multi',
+        currentVersion: '1.0.0',
+        latestVersion: '1.2.0',
+        registry: 'https://custom-rt.example.test/',
+      },
+    ],
+    {
+      addPlugins: async (_state, targets, opts) => {
+        pluginCalls.push({ targets, opts: (opts ?? {}) as Record<string, unknown> });
+        return { file: join(dir, 'plugins.json'), added: [], restartRequired: true };
+      },
+      addRuntimes: async (_state, targets, opts) => {
+        runtimeCalls.push({ targets, opts: (opts ?? {}) as Record<string, unknown> });
+        return { file: join(dir, 'runtimes.json'), added: [], restartRequired: true };
+      },
+    },
+  );
+
+  assert.equal(outcomes.length, 2);
+  assert.equal(outcomes[0].preservedOptions, true);
+  assert.equal(outcomes[1].preservedOptions, true);
+
+  assert.equal(pluginCalls.length, 1);
+  assert.deepEqual(pluginCalls[0].targets, ['@acme/plugin-a@1.1.0']);
+  assert.equal(pluginCalls[0].opts.registry, 'https://custom-plugins.example.test/');
+  assert.deepEqual(pluginCalls[0].opts.options, { channel: 'team', retries: 3 });
+
+  assert.equal(runtimeCalls.length, 2);
+  assert.deepEqual(runtimeCalls[0].targets, ['@acme/runtime-multi@1.2.0']);
+  assert.equal(runtimeCalls[0].opts.upgrade, true);
+  assert.equal(runtimeCalls[0].opts.registry, 'https://custom-rt.example.test/');
+  assert.deepEqual(runtimeCalls[0].opts.options, { preset: 'one' });
+  assert.equal(runtimeCalls[1].opts.upgrade, false);
+  assert.deepEqual(runtimeCalls[1].opts.options, { preset: 'two' });
+});
+
+test('idle detection, deferred_busy, consecutive idleGraceSec, and rollback blacklist loop guard', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-sched-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  // Direct isDaemonIdleForUpdate checks
+  assert.equal(
+    (
+      await isDaemonIdleForUpdate({
+        listLocalSessions: async () => [fakeSession({ activity: { state: 'running' } })],
+      })
+    ).reason,
+    'session_running',
+  );
+  assert.equal(
+    (
+      await isDaemonIdleForUpdate({
+        listLocalSessions: async () => [
+          fakeSession({
+            activity: {
+              state: 'idle',
+              waiting: [{ id: 'w1', kind: 'subagent', label: 'Worker' }],
+            },
+          }),
+        ],
+      })
+    ).reason,
+    'session_waiting',
+  );
+  assert.equal(
+    (
+      await isDaemonIdleForUpdate({
+        listLocalSessions: async () => [fakeSession()],
+        hasActiveInteractions: () => true,
+      })
+    ).reason,
+    'active_interactions',
+  );
+  assert.equal(
+    (await isDaemonIdleForUpdate({ listLocalSessions: async () => [fakeSession()] })).idle,
+    true,
+  );
+
+  // Scheduler flow: busy -> deferred_busy -> idle (< grace) -> activity resets -> idle (>= grace) -> apply
+  let clock = Date.parse('2026-12-22T08:00:00.000Z');
+  let sessions: Session[] = [fakeSession({ activity: { state: 'running' } })];
+  const appliedPlans: AutoUpdateApplyPlan[] = [];
+
+  patchAutoUpdateConfig(dir, { enabled: true, checkIntervalMin: 30, idleGraceSec: 120 });
+
+  const scheduler = createAutoUpdateScheduler({
+    stateDir: dir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => sessions,
+    now: () => clock,
+    random: () => 0.5,
+    busyRetryMs: 60_000,
+    initialDelayMs: 60_000,
+    checkUpdatesImpl: async ({ skippedVersions = [] }) => {
+      const allowed = isSafeAutoUpdateVersion(
+        '0.16.12',
+        '0.16.13',
+        skippedVersions,
+        '@ai-pier/cli',
+      );
+      return {
+        checkedAt: new Date(clock).toISOString(),
+        cliLatest: allowed ? '0.16.13' : null,
+        cliUpdateAvailable: allowed,
+        pendingExtensions: [],
+        hasUpdate: allowed,
+        errors: [],
+      };
+    },
+    triggerUpgrade: async (plan) => {
+      appliedPlans.push(plan);
+    },
+  });
+  t.after(() => scheduler.close());
+
+  // Tick 1: busy running session -> deferred_busy
+  await scheduler.runCycleNow();
+  assert.equal(readAutoUpdateState(dir).phase, 'deferred_busy');
+  assert.equal(appliedPlans.length, 0);
+
+  // Tick 2: becomes idle at t=60s -> starts grace window, does NOT apply yet
+  clock += 60_000;
+  sessions = [fakeSession({ activity: { state: 'idle' } })];
+  await scheduler.runCycleNow();
+  assert.equal(readAutoUpdateState(dir).phase, 'update_available');
+  assert.equal(appliedPlans.length, 0);
+
+  // Activity arrives at t=120s -> resets grace window!
+  clock += 60_000;
+  scheduler.notifyActivity();
+  await scheduler.runCycleNow();
+  assert.equal(appliedPlans.length, 0);
+
+  // Still only 60s elapsed since reset -> does NOT apply
+  clock += 60_000;
+  await scheduler.runCycleNow();
+  assert.equal(appliedPlans.length, 0);
+
+  // Full 120s continuous idle elapsed -> applies upgrade!
+  clock += 60_000;
+  await scheduler.runCycleNow();
+  assert.equal(appliedPlans.length, 1);
+  assert.equal(appliedPlans[0].targetVersion, '0.16.13');
+
+  // Simulate post-restart rollback recorded in upgrade-state.json
+  clock += 10_000;
+  const rollbackAt = new Date(clock).toISOString();
+  saveUpgrade(dir, {
+    kind: 'upgrade',
+    phase: 'rolled_back',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: rollbackAt,
+    updatedAt: rollbackAt,
+    expectedReturnSec: 180,
+    lastError: 'plugin diagnostics failed',
+    rollbackVersion: '0.16.12',
+    activePid: 4242,
+  });
+
+  const reconciled = reconcilePostRestartUpgradeState(dir, '0.16.12', clock);
+  assert.equal(reconciled.phase, 'failed');
+  assert.ok(reconciled.skippedVersions.includes('0.16.13'));
+  assert.equal(Date.parse(reconciled.pausedUntil!), clock + AUTO_UPDATE_FAILURE_BACKOFF_MS);
+
+  // Even after backoff expires, 0.16.13 stays blacklisted and is NEVER retried!
+  clock += AUTO_UPDATE_FAILURE_BACKOFF_MS + 3_600_000;
+  await scheduler.runCycleNow();
+  assert.equal(appliedPlans.length, 1);
+  assert.equal(readAutoUpdateState(dir).lastKnownLatest, null);
+});
+
+test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire cleanly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-http-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  const applied: AutoUpdateApplyPlan[] = [];
+  const scheduler = createAutoUpdateScheduler({
+    stateDir: dir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date().toISOString(),
+      cliLatest: '0.16.13',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async (plan) => {
+      applied.push(plan);
+    },
+  });
+
+  const journal = new SendJournal(dir);
+  const app = buildServer({
+    service: new PierService([], () => true),
+    journal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: scheduler,
+    policy: {
+      resolvePrincipal: async (req) => {
+        const header = (req as { headers?: Record<string, string | undefined> }).headers
+          ?.authorization;
+        if (header === 'Bearer user-token') return { id: 'user-1', role: 'user' };
+        return undefined;
+      },
+    },
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+
+  const adminHeaders = { authorization: `Bearer ${journal.token}` };
+  const userHeaders = { authorization: 'Bearer user-token' };
+
+  // Non-admin receives 403 on all 4 routes
+  for (const [method, path] of [
+    ['GET', '/api/system/auto-update'],
+    ['PATCH', '/api/system/auto-update'],
+    ['POST', '/api/system/auto-update/check'],
+    ['POST', '/api/system/auto-update/apply'],
+  ] as const) {
+    const hasBody = method === 'PATCH' || path.endsWith('/apply');
+    const res = await fetch(baseUrl + path, {
+      method,
+      headers: { ...userHeaders, ...(hasBody ? { 'content-type': 'application/json' } : {}) },
+      ...(method === 'PATCH' ? { body: JSON.stringify({ enabled: true }) } : {}),
+      ...(path.endsWith('/apply') ? { body: JSON.stringify({}) } : {}),
+    });
+    assert.equal(res.status, 403, `${method} ${path} must reject non-admin`);
+  }
+
+  // Admin PATCH enable
+  const patchRes = await fetch(baseUrl + '/api/system/auto-update', {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: true, checkIntervalMin: 20 }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = (await patchRes.json()) as { enabled: boolean; checkIntervalMin: number };
+  assert.equal(patched.enabled, true);
+  assert.equal(patched.checkIntervalMin, 20);
+
+  // Admin POST check
+  const checkRes = await fetch(baseUrl + '/api/system/auto-update/check', {
+    method: 'POST',
+    headers: adminHeaders,
+  });
+  assert.equal(checkRes.status, 200);
+  const checked = (await checkRes.json()) as { hasUpdate: boolean; lastKnownLatest: string };
+  assert.equal(checked.hasUpdate, true);
+  assert.equal(checked.lastKnownLatest, '0.16.13');
+
+  // Admin POST apply -> 202 + expectedReturnSec
+  const applyRes = await fetch(baseUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(applyRes.status, 202);
+  const applyPayload = (await applyRes.json()) as {
+    updating: boolean;
+    expectedReturnSec: number;
+    targetVersion: string;
+  };
+  assert.equal(applyPayload.updating, true);
+  assert.equal(applyPayload.expectedReturnSec, 180);
+  assert.equal(applyPayload.targetVersion, '0.16.13');
+
+  // Second concurrent apply during restart handoff hits P0-2 503 freeze (or 409 lock guard)
+  const dupRes = await fetch(baseUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(dupRes.status, 503);
+  assert.equal(
+    ((await dupRes.json()) as { error?: { code?: string } }).error?.code,
+    'daemon_restarting_for_update',
+  );
+
+  // Wait a tick for setImmediate trigger
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].targetVersion, '0.16.13');
+
+  // CLI unit test (offline mode)
+  const offlineDir = await mkdtemp(join(tmpdir(), 'pier-au-cli-'));
+  t.after(() => rm(offlineDir, { recursive: true, force: true }));
+  const outputs: unknown[] = [];
+  const program = createAutoUpdateProgram({
+    config: { state: offlineDir, port: 59999 },
+    cliVersion: '0.16.12',
+    entryScript: npmEntry,
+    client: () => ({
+      requestJson: async () => {
+        throw new Error('should not call online client when offline');
+      },
+    }),
+    output: (value) => outputs.push(value),
+    isReachable: async () => false,
+  });
+
+  await program.parseAsync([
+    'node',
+    'pier',
+    'auto-update',
+    'enable',
+    '--interval',
+    '45',
+    '--idle-sec',
+    '180',
+    '--no-extensions',
+  ]);
+  const enabledCli = outputs.at(-1) as {
+    enabled: boolean;
+    checkIntervalMin: number;
+    idleGraceSec: number;
+    includeExtensions: boolean;
+  };
+  assert.equal(enabledCli.enabled, true);
+  assert.equal(enabledCli.checkIntervalMin, 45);
+  assert.equal(enabledCli.idleGraceSec, 180);
+  assert.equal(enabledCli.includeExtensions, false);
+
+  await program.parseAsync(['node', 'pier', 'auto-update', 'disable']);
+  assert.equal((outputs.at(-1) as { enabled: boolean }).enabled, false);
+
+  await program.parseAsync(['node', 'pier', 'auto-update', 'status']);
+  assert.equal((outputs.at(-1) as { currentVersion: string }).currentVersion, '0.16.12');
+
+  // Keep writeAutoUpdateState imported/exercised with chmod sanity check
+  writeAutoUpdateState(offlineDir, readAutoUpdateState(offlineDir));
+  if (process.platform !== 'win32') {
+    chmodSync(autoUpdateConfigFile(offlineDir), 0o600);
+  }
+});
+
+test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault isolation, concurrent config, busy/backoff apply, 503 guard', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-r2-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  // P2-3: SemVer leading zeros rejected
+  assert.equal(parseStableSemver('01.2.3'), null);
+  assert.equal(parseStableSemver('0.01.0'), null);
+  assert.equal(parseStableSemver('0.1.02'), null);
+  assert.equal(parseStableSemver('0.0.0')?.raw, '0.0.0');
+
+  // P1-4: SSRF protection blocks metadata IPs, non-loopback HTTP, and cross-origin redirects
+  assert.throws(() => assertSafeRegistryUrl('http://169.254.169.254/latest'));
+  assert.throws(() => assertSafeRegistryUrl('https://169.254.169.254/'));
+  assert.throws(() => assertSafeRegistryUrl('http://registry.example.test/'));
+  assert.equal(assertSafeRegistryUrl('http://127.0.0.1:4873/'), 'http://127.0.0.1:4873/');
+  assert.equal(assertSafeRegistryUrl('https://registry.npmjs.org/'), 'https://registry.npmjs.org/');
+  await assert.rejects(
+    () =>
+      fetchLatestRegistryVersion('@ai-pier/cli', 'https://registry.example.test/', {
+        fetchImpl: async () => ({
+          ok: false,
+          status: 302,
+          headers: {
+            get: (k) => (k.toLowerCase() === 'location' ? 'http://169.254.169.254/latest' : null),
+          },
+          json: async () => ({}),
+        }),
+      }),
+    /Unsafe registry host rejected|cross-origin redirect rejected/,
+  );
+
+  // Docker Bug #1: legacy runtime under runtime-packages/node_modules without metadata.json is discovered
+  const legacyDir = join(dir, 'legacy-rt');
+  const legacyMod = join(
+    legacyDir,
+    'runtime-packages',
+    'node_modules',
+    '@acme',
+    'rt-legacy',
+    'index.js',
+  );
+  mkdirSync(join(legacyDir, 'runtime-packages', 'node_modules', '@acme', 'rt-legacy'), {
+    recursive: true,
+  });
+  writeFileSync(
+    join(legacyDir, 'runtime-packages', 'node_modules', '@acme', 'rt-legacy', 'package.json'),
+    JSON.stringify({ name: '@acme/rt-legacy', version: '1.0.0', main: 'index.js' }),
+  );
+  writeFileSync(legacyMod, 'export default {};\n');
+  writeFileSync(join(legacyDir, 'runtimes.json'), JSON.stringify([{ module: legacyMod }]));
+  const legacyCheck = await checkForUpdates({
+    stateDir: legacyDir,
+    currentVersion: '0.16.12',
+    includeExtensions: true,
+    cliRegistry: 'https://registry.npmjs.org/',
+    fetchImpl: async (input) => {
+      const u = String(input);
+      if (u.includes(encodeURIComponent('@acme/rt-legacy'))) {
+        return { ok: true, status: 200, json: async () => ({ version: '1.1.0' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ version: '0.16.12' }) };
+    },
+  });
+  assert.equal(legacyCheck.pendingExtensions.length, 1);
+  assert.equal(legacyCheck.pendingExtensions[0].packageName, '@acme/rt-legacy');
+
+  // P1-3: Single extension install failure is isolated without aborting remaining extensions
+  const isoDir = join(dir, 'iso-ext');
+  const p1Mod = join(isoDir, 'plugin-packages', 'i1', 'node_modules', '@acme', 'p1', 'index.js');
+  const p2Mod = join(isoDir, 'plugin-packages', 'i2', 'node_modules', '@acme', 'p2', 'index.js');
+  mkdirSync(join(isoDir, 'plugin-packages', 'i1', 'node_modules', '@acme', 'p1'), {
+    recursive: true,
+  });
+  mkdirSync(join(isoDir, 'plugin-packages', 'i2', 'node_modules', '@acme', 'p2'), {
+    recursive: true,
+  });
+  writeFileSync(p1Mod, '');
+  writeFileSync(p2Mod, '');
+  writeFileSync(
+    join(isoDir, 'plugins.json'),
+    JSON.stringify([
+      { id: 'p1', module: p1Mod, source: '@acme/p1', registry: 'https://reg.example.test/' },
+      { id: 'p2', module: p2Mod, source: '@acme/p2', registry: 'https://reg.example.test/' },
+    ]),
+  );
+  const extRes = await upgradePendingExtensions(
+    isoDir,
+    [
+      {
+        kind: 'plugin',
+        id: 'p1',
+        packageName: '@acme/p1',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+      },
+      {
+        kind: 'plugin',
+        id: 'p2',
+        packageName: '@acme/p2',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+      },
+    ],
+    {
+      addPlugins: async (_state, targets) => {
+        if (targets[0].startsWith('@acme/p1@')) throw new Error('broken tarball');
+        return { file: join(isoDir, 'plugins.json'), added: [], restartRequired: true };
+      },
+    },
+  );
+  assert.equal(extRes[0].upgraded, false);
+  assert.match(extRes[0].error ?? '', /broken tarball/);
+  assert.equal(extRes[1].upgraded, true);
+
+  // P0-1: Delayed rolled_back written AFTER start() is reconciled by post-restart timer & getStatus()
+  const rbDir = join(dir, 'delayed-rb');
+  mkdirSync(rbDir, { recursive: true });
+  const now = Date.now();
+  const startedIso = new Date(now).toISOString();
+  saveUpgrade(rbDir, {
+    kind: 'upgrade',
+    phase: 'rolling_back',
+    fromVersion: '0.16.13',
+    targetVersion: '0.16.14',
+    startedAt: startedIso,
+    updatedAt: startedIso,
+    expectedReturnSec: 180,
+    lastError: 'startup failed',
+    rollbackVersion: '0.16.13',
+    activePid: null,
+  });
+  patchAutoUpdateConfig(rbDir, { enabled: true });
+
+  let appliedDelayed = 0;
+  const delayedSched = createAutoUpdateScheduler({
+    stateDir: rbDir,
+    currentVersion: '0.16.13',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    postRestartReconcileDelayMs: 40,
+    initialDelayMs: 60_000,
+    triggerUpgrade: async () => {
+      appliedDelayed += 1;
+    },
+  });
+  t.after(() => delayedSched.close());
+  delayedSched.start();
+
+  // While upgrade-state is still rolling_back, runCycleNow must NOT launch a new upgrade
+  await delayedSched.runCycleNow();
+  assert.equal(appliedDelayed, 0);
+
+  // Simulate upgrade-guard writing terminal rolled_back 15ms AFTER start()
+  saveUpgrade(rbDir, {
+    kind: 'upgrade',
+    phase: 'rolled_back',
+    fromVersion: '0.16.13',
+    targetVersion: '0.16.14',
+    startedAt: startedIso,
+    updatedAt: new Date(now + 2500).toISOString(),
+    expectedReturnSec: 180,
+    lastError: 'restarting: daemon startup failed',
+    rollbackVersion: '0.16.13',
+    activePid: 9999,
+  });
+
+  await new Promise((r) => setTimeout(r, 80));
+  const reconciled = readAutoUpdateState(rbDir);
+  assert.equal(reconciled.phase, 'failed');
+  assert.ok(reconciled.skippedVersions.includes('0.16.14'));
+  assert.ok(reconciled.pausedUntil);
+
+  // P1-2: Disabling enabled/includeExtensions during async check is never overwritten by stale check
+  const raceDir = join(dir, 'cfg-race');
+  patchAutoUpdateConfig(raceDir, { enabled: true, includeExtensions: true });
+  let releaseCheck!: () => void;
+  const checkStarted = new Promise<void>((r) => {
+    releaseCheck = r;
+  });
+  let finishCheck!: () => void;
+  const holdCheck = new Promise<void>((r) => {
+    finishCheck = r;
+  });
+  const raceSched = createAutoUpdateScheduler({
+    stateDir: raceDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    checkUpdatesImpl: async () => {
+      releaseCheck();
+      await holdCheck;
+      return {
+        checkedAt: new Date().toISOString(),
+        cliLatest: '0.16.13',
+        cliUpdateAvailable: true,
+        pendingExtensions: [
+          {
+            kind: 'plugin',
+            id: 'p',
+            packageName: '@acme/p',
+            currentVersion: '1.0.0',
+            latestVersion: '1.1.0',
+          },
+        ],
+        hasUpdate: true,
+        errors: [],
+      };
+    },
+    triggerUpgrade: async () => {},
+  });
+  const pendingCheck = raceSched.checkNow();
+  await checkStarted;
+  await raceSched.updateConfig({ enabled: false, includeExtensions: false });
+  finishCheck();
+  const afterRace = await pendingCheck;
+  assert.equal(afterRace.enabled, false);
+  assert.equal(afterRace.includeExtensions, false);
+  assert.deepEqual(afterRace.pendingExtensions, []);
+
+  // P0-2 + P1-1: Activity during pre-handoff aborts cleanly & releases claim without failure/backoff
+  const preDir = join(dir, 'pre-handoff');
+  let preClock = Date.parse('2026-12-22T09:00:00.000Z');
+  patchAutoUpdateConfig(preDir, { enabled: true, idleGraceSec: 60 });
+  writeAutoUpdateState(preDir, {
+    ...readAutoUpdateState(preDir),
+    lastCheckedAt: new Date(preClock).toISOString(),
+    lastKnownLatest: '0.16.13',
+    phase: 'update_available',
+  });
+  let claimCount = 0;
+  let releaseCount = 0;
+  let preApplied = 0;
+  const preSched = createAutoUpdateScheduler({
+    stateDir: preDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => preClock,
+    claimRestart: async () => {
+      claimCount += 1;
+      // Simulate activity arriving right during pre-handoff claim!
+      preSched.notifyActivity();
+      return { ok: true };
+    },
+    releaseRestartClaim: () => {
+      releaseCount += 1;
+    },
+    triggerUpgrade: async () => {
+      preApplied += 1;
+    },
+  });
+  await preSched.runCycleNow();
+  preClock += 65_000;
+  await preSched.runCycleNow();
+  assert.equal(claimCount, 1);
+  assert.equal(releaseCount, 1);
+  assert.equal(preApplied, 0);
+  assert.equal(readAutoUpdateState(preDir).phase, 'deferred_busy');
+  assert.equal(readAutoUpdateState(preDir).pausedUntil, null);
+
+  // P1-5 & P2-3 & P0-2 (503 guard): HTTP apply respects busy/backoff unless force:true, check rejects invalid body
+  const httpDir = join(dir, 'http-r2');
+  let busyFlag = true;
+  let holdUpgradeResolve: (() => void) | undefined;
+  const httpSched = createAutoUpdateScheduler({
+    stateDir: httpDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () =>
+      busyFlag ? [fakeSession({ activity: { state: 'running' } })] : [fakeSession()],
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date().toISOString(),
+      cliLatest: '0.16.13',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () =>
+      new Promise<void>((r) => {
+        holdUpgradeResolve = r;
+      }),
+  });
+  const journal = new SendJournal(httpDir);
+  const app = buildServer({
+    service: new PierService([], () => true),
+    journal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: httpSched,
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    holdUpgradeResolve?.();
+    await app.close();
+  });
+  const adminHeaders = { authorization: `Bearer ${journal.token}` };
+
+  // P2-3: invalid body on POST /check -> 400
+  const badCheck = await fetch(baseUrl + '/api/system/auto-update/check', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ unexpected: true }),
+  });
+  assert.equal(badCheck.status, 400);
+
+  // Seed update available
+  assert.equal(
+    (
+      await fetch(baseUrl + '/api/system/auto-update/check', {
+        method: 'POST',
+        headers: adminHeaders,
+      })
+    ).status,
+    200,
+  );
+
+  // P1-5: non-force apply while busy -> 409 daemon_busy
+  const busyApply = await fetch(baseUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(busyApply.status, 409);
+  const busyBody = (await busyApply.json()) as { error?: { code?: string } };
+  assert.equal(busyBody.error?.code, 'daemon_busy');
+
+  // Force apply -> 202 and flips updatingForRestart -> new writes get 503 daemon_restarting_for_update
+  const forceApply = await fetch(baseUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(forceApply.status, 202);
+  await new Promise((r) => setTimeout(r, 30));
+  const writeDuringUpdate = await fetch(baseUrl + '/api/workspace/permission-default', {
+    method: 'PUT',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ defaultDispatchPermissionMode: 'auto' }),
+  });
+  assert.equal(writeDuringUpdate.status, 503);
+  const wBody = (await writeDuringUpdate.json()) as { error?: { code?: string } };
+  assert.equal(wBody.error?.code, 'daemon_restarting_for_update');
+  busyFlag = false;
+});
+
+test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-claim abort, DNS metadata SSRF, non-force apply busy abort', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-r3-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  // 1. P0-1: Transient failure (not blacklisted) is consumed exactly once; repeated getStatus() + checkNow() never extends pausedUntil
+  const onceDir = join(dir, 'exact-once');
+  mkdirSync(onceDir, { recursive: true });
+  const failTime = Date.parse('2026-12-22T10:00:00.000Z');
+  const failIso = new Date(failTime).toISOString();
+  saveUpgrade(onceDir, {
+    kind: 'upgrade',
+    phase: 'failed',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: failIso,
+    updatedAt: failIso,
+    expectedReturnSec: 180,
+    lastError: 'installing: ETIMEDOUT',
+    rollbackVersion: null,
+    activePid: 1111,
+  });
+
+  let clock = failTime + 60_000;
+  const onceSched = createAutoUpdateScheduler({
+    stateDir: onceDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => clock,
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date(clock).toISOString(),
+      cliLatest: '0.16.13',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () => {},
+  });
+
+  const st1 = await onceSched.getStatus();
+  assert.equal(st1.phase, 'failed');
+  assert.equal(st1.skippedVersions.length, 0);
+  const expectedPaused = new Date(failTime + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString();
+  assert.equal(st1.pausedUntil, expectedPaused);
+  assert.ok(st1.lastConsumedUpgradeKey);
+
+  // Advance clock by 1 hour, run checkNow() (which changes phase to update_available), then call getStatus() again:
+  // pausedUntil MUST NOT slide forward and upgrade-state.json MUST NOT be re-consumed!
+  clock += 3_600_000;
+  const checked = await onceSched.checkNow();
+  assert.equal(checked.phase, 'update_available');
+  assert.equal(checked.pausedUntil, expectedPaused);
+  clock += 3_600_000;
+  const st2 = await onceSched.getStatus();
+  assert.equal(st2.phase, 'update_available');
+  assert.equal(st2.pausedUntil, expectedPaused);
+
+  // 2. P1-4: DNS resolution returning cloud metadata / link-local IPs is blocked across checker & extension installer
+  for (const badIp of ['169.254.169.254', '::ffff:169.254.169.254', 'fe80::1', '0.0.0.0']) {
+    await assert.rejects(
+      () =>
+        assertSafeRegistryUrlResolved('https://evil-rebind.example.test/', {
+          lookupImpl: async () => [{ address: badIp, family: badIp.includes(':') ? 6 : 4 }],
+        }),
+      /Unsafe registry DNS resolution rejected/,
+    );
+  }
+  await assert.rejects(
+    () =>
+      fetchLatestRegistryVersion('@ai-pier/cli', 'https://evil-rebind.example.test/', {
+        lookupImpl: async () => [{ address: '169.254.169.254', family: 4 }],
+        fetchImpl: async () => {
+          throw new Error('fetch should not be called after DNS SSRF block');
+        },
+      }),
+    /Unsafe registry DNS resolution rejected/,
+  );
+  const extDnsDir = join(dir, 'ext-dns');
+  const extMod = join(
+    extDnsDir,
+    'plugin-packages',
+    'i1',
+    'node_modules',
+    '@acme',
+    'dns',
+    'index.js',
+  );
+  mkdirSync(join(extDnsDir, 'plugin-packages', 'i1', 'node_modules', '@acme', 'dns'), {
+    recursive: true,
+  });
+  writeFileSync(extMod, '');
+  writeFileSync(
+    join(extDnsDir, 'plugins.json'),
+    JSON.stringify([
+      {
+        id: 'dns',
+        module: extMod,
+        source: '@acme/dns',
+        registry: 'https://evil-rebind.example.test/',
+      },
+    ]),
+  );
+  let addPlugCalled = false;
+  const dnsExtRes = await upgradePendingExtensions(
+    extDnsDir,
+    [
+      {
+        kind: 'plugin',
+        id: 'dns',
+        packageName: '@acme/dns',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+      },
+    ],
+    {
+      lookupImpl: async () => [{ address: '169.254.169.254', family: 4 }],
+      addPlugins: async () => {
+        addPlugCalled = true;
+        return { file: join(extDnsDir, 'plugins.json'), added: [], restartRequired: true };
+      },
+    },
+  );
+  assert.equal(addPlugCalled, false);
+  assert.equal(dnsExtRes[0].upgraded, false);
+  assert.match(dnsExtRes[0].error ?? '', /Unsafe registry DNS resolution rejected/);
+
+  // 3. P1-2: Disabling master toggle during claimRestart() aborts stale plan and releases claim
+  const disDir = join(dir, 'disable-post-claim');
+  let disClock = Date.parse('2026-12-22T11:00:00.000Z');
+  patchAutoUpdateConfig(disDir, { enabled: true, idleGraceSec: 60 });
+  writeAutoUpdateState(disDir, {
+    ...readAutoUpdateState(disDir),
+    lastCheckedAt: new Date(disClock).toISOString(),
+    lastKnownLatest: '0.16.13',
+    phase: 'update_available',
+  });
+  let disReleased = 0;
+  let disApplied = 0;
+  const disSched = createAutoUpdateScheduler({
+    stateDir: disDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => disClock,
+    claimRestart: async () => {
+      // User flips enabled: false while claimRestart is awaiting!
+      patchAutoUpdateConfig(disDir, { enabled: false });
+      return { ok: true };
+    },
+    releaseRestartClaim: () => {
+      disReleased += 1;
+    },
+    triggerUpgrade: async () => {
+      disApplied += 1;
+    },
+  });
+  await disSched.runCycleNow();
+  disClock += 65_000;
+  await disSched.runCycleNow();
+  assert.equal(disReleased, 1);
+  assert.equal(disApplied, 0);
+
+  // 4. P1-5 & P0-2: Non-force manual apply becoming busy after 202 aborts + releases claim;
+  //    once irreversible update starts, SSE (/api/events) AND plugin WS upgrade get 503!
+  const srvDir = join(dir, 'srv-r3');
+  let idlePollCount = 0;
+  let srvTriggerCount = 0;
+  let releaseHold: (() => void) | undefined;
+  const srvSched = createAutoUpdateScheduler({
+    stateDir: srvDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => {
+      idlePollCount += 1;
+      // 1st check (during prepareApply before HTTP 202): idle;
+      // 2nd check (inside setImmediate right before handoff): running!
+      return idlePollCount === 1
+        ? [fakeSession()]
+        : [fakeSession({ activity: { state: 'running' } })];
+    },
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date().toISOString(),
+      cliLatest: '0.16.13',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () => {
+      srvTriggerCount += 1;
+      await new Promise<void>((r) => {
+        releaseHold = r;
+      });
+    },
+  });
+  const srvJournal = new SendJournal(srvDir);
+  const srvApp = buildServer({
+    service: new PierService([], () => true),
+    journal: srvJournal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: srvSched,
+    plugins: [
+      {
+        protocolVersion: 1,
+        id: 'ws-guard',
+        name: 'WS Guard',
+        server(host) {
+          host.registerWebSocket('/live', () => {});
+        },
+      },
+    ],
+  });
+  const srvBase = await srvApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    releaseHold?.();
+    await srvApp.close();
+  });
+  const auth = { authorization: `Bearer ${srvJournal.token}` };
+
+  await fetch(srvBase + '/api/system/auto-update/check', { method: 'POST', headers: auth });
+
+  // Non-force apply: idle at prepareApply (returns 202), then busy in setImmediate before handoff!
+  const res202 = await fetch(srvBase + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(res202.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(idlePollCount, 2);
+  assert.equal(
+    srvTriggerCount,
+    0,
+    'Non-force apply must abort when daemon becomes busy before handoff',
+  );
+  assert.equal(readAutoUpdateState(srvDir).phase, 'deferred_busy');
+
+  // Claim must have been released so force apply now succeeds!
+  const force202 = await fetch(srvBase + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(force202.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(srvTriggerCount, 1);
+
+  // P0-2: During irreversible update, SSE (/api/events) AND plugin WS upgrade MUST return 503!
+  const sseBlocked = await fetch(srvBase + '/api/events', {
+    headers: { ...auth, accept: 'text/event-stream' },
+  });
+  assert.equal(sseBlocked.status, 503);
+  assert.equal(
+    ((await sseBlocked.json()) as { error?: { code?: string } }).error?.code,
+    'daemon_restarting_for_update',
+  );
+
+  const wsBlocked = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      srvBase + '/api/plugins/ws-guard/live',
+      {
+        method: 'GET',
+        headers: {
+          ...auth,
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => resolveReq({ status: res.statusCode ?? 0, body }));
+      },
+    );
+    req.on('error', rejectReq);
+    req.end();
+  });
+  assert.equal(wsBlocked.status, 503);
+  assert.equal(
+    (JSON.parse(wsBlocked.body) as { error?: { code?: string } }).error?.code,
+    'daemon_restarting_for_update',
+  );
+
+  // P0-2: Auto-update write/action routes are also frozen with 503 during restart handoff;
+  // only read-only GET /api/system/auto-update and health probes remain reachable.
+  const patchBlocked = await fetch(srvBase + '/api/system/auto-update', {
+    method: 'PATCH',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(patchBlocked.status, 503);
+  const checkBlocked = await fetch(srvBase + '/api/system/auto-update/check', {
+    method: 'POST',
+    headers: auth,
+  });
+  assert.equal(checkBlocked.status, 503);
+
+  // Health & auto-update status remain reachable (200)
+  assert.equal((await fetch(srvBase + '/api/access/password/status')).status, 200);
+  assert.equal((await fetch(srvBase + '/api/system/auto-update', { headers: auth })).status, 200);
+
+  // P1-5: isDaemonIdleForUpdate re-checks hasActiveInteractions() AFTER async listLocalSessions().
+  let becameBusyDuringList = false;
+  const raceIdle = await isDaemonIdleForUpdate({
+    listLocalSessions: async () => {
+      becameBusyDuringList = true;
+      return [];
+    },
+    hasActiveInteractions: () => becameBusyDuringList,
+  });
+  assert.equal(raceIdle.idle, false);
+  assert.equal(raceIdle.reason, 'active_interactions');
+});

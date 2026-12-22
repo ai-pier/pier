@@ -1,6 +1,8 @@
 import { useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
 import { BrandMark } from './AgentLogo.tsx';
+import { useAutoUpdateStatus } from './AutoUpdateSettings.tsx';
 import { CommandPalette, usePaletteCommands, type WorkspacePalette } from './CommandPalette.tsx';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
@@ -11,6 +13,8 @@ import { useRailMoreViewsMenu } from './useRailMoreViewsMenu.ts';
 import { localizedText, useWorkspaceViewPartition } from './useWorkspaceViewPartition.ts';
 
 export function CommandBar({
+  api,
+  isAdmin = true,
   palette,
   view,
   onChangeView,
@@ -22,6 +26,8 @@ export function CommandBar({
   onOpenDevices,
   onOpenProviders,
 }: {
+  api?: Pick<PierClient, 'requestJson'>;
+  isAdmin?: boolean;
   palette: WorkspacePalette;
   view: string;
   onChangeView(view: string): void;
@@ -44,7 +50,14 @@ export function CommandBar({
     useWorkspaceViewPartition(view);
   const more = useRailMoreViewsMenu(secondaryPluginViews.length);
   const paletteCommands = usePaletteCommands(secondaryPluginViews, onChangeView);
+  const autoUpdateQuery = useAutoUpdateStatus(api, !demo && Boolean(api) && isAdmin);
+  const hasPendingUpdate = Boolean(autoUpdateQuery.data?.hasUpdate);
   const settingsLabel = isEn ? 'Settings' : '设置';
+  const settingsTitle = hasPendingUpdate
+    ? isEn
+      ? 'Settings (update available)'
+      : '设置（有可用更新）'
+    : settingsLabel;
 
   return (
     <nav className="nav-rail" aria-label={isEn ? 'Primary navigation' : '主导航'}>
@@ -167,11 +180,18 @@ export function CommandBar({
           type="button"
           className="rail-btn"
           onClick={() => onChangeView('settings')}
-          aria-label={settingsLabel}
-          title={settingsLabel}
+          aria-label={settingsTitle}
+          title={settingsTitle}
         >
           <Icon name="settings" size={16} />
           <span className="rail-label">{settingsLabel}</span>
+          {hasPendingUpdate && (
+            <span
+              className="rail-btn-dot is-update"
+              data-testid="settings-update-badge"
+              aria-hidden="true"
+            />
+          )}
         </button>
 
         <button
