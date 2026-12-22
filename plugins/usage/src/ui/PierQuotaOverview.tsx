@@ -12,7 +12,6 @@ import {
   quotaCardTier,
   sharedGroupBadgeLabel,
   sharedGroupTitle,
-  sharedQuotaPoolKey,
 } from './quota-display.ts';
 import { useQuotaClock, useQuotaSnapshot } from './useQuotaSnapshot.ts';
 import { PierQuotaCard } from './PierQuotaCard.tsx';
@@ -142,15 +141,17 @@ export function PierQuotaOverview({
     let added = false;
     for (const entry of data.devices) {
       const refreshable = new Set(entry.refreshableTargets ?? []);
-      const queuedPools = new Set<string>();
-      for (const view of entry.views) {
-        const key = quotaTargetKey(view.target);
-        const poolKey = sharedQuotaPoolKey(view);
-        if (autoTried.current.has(key) || (poolKey && queuedPools.has(poolKey))) continue;
-        if (quotaAutoEstablishable(view, refreshable.has(key), nowMs)) {
-          autoTried.current.add(key);
-          if (poolKey) queuedPools.add(poolKey);
-          autoQueue.current.push(view);
+      for (const group of groupSharedQuotaViews(entry.views)) {
+        const memberKeys = group.members.map((member) => quotaTargetKey(member.target));
+        if (memberKeys.some((key) => autoTried.current.has(key))) continue;
+        const refreshTarget = refreshable.has(quotaTargetKey(group.primary.target))
+          ? group.primary
+          : (group.members.find((member) => refreshable.has(quotaTargetKey(member.target))) ??
+            group.primary);
+        const targetKey = quotaTargetKey(refreshTarget.target);
+        if (quotaAutoEstablishable(group.primary, refreshable.has(targetKey), nowMs)) {
+          for (const key of memberKeys) autoTried.current.add(key);
+          autoQueue.current.push(refreshTarget);
           added = true;
         }
       }

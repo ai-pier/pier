@@ -148,7 +148,11 @@ export function resolveSharedCachedView(
   siblings: readonly VerifiedPoolSibling[],
   store: QuotaStore,
 ): { view: QuotaView | undefined; nextRefreshAt: string | undefined } {
-  const cooldowns: Array<string | undefined> = [store.nextAllowed(quotaFlightKey(target))];
+  const poolKey = sharedPoolFlightKey(target);
+  const cooldowns: Array<string | undefined> = [
+    store.nextAllowed(quotaFlightKey(target)),
+    ...(poolKey ? [store.nextAllowed(poolKey)] : []),
+  ];
   let best: { view: QuotaView; fromSibling: boolean } | undefined = selfView
     ? { view: selfView, fromSibling: false }
     : undefined;
@@ -209,6 +213,10 @@ export async function syncSharedPoolActive(options: {
 
   const attemptedAt = new Date(now).toISOString();
   const allowedAt = view.nextRefreshAt ?? new Date(now + cooldownMs).toISOString();
+  const poolKey = sharedPoolFlightKey(view.target);
+  if (poolKey) {
+    store.syncCooldown(poolKey, attemptedAt, allowedAt);
+  }
 
   for (const sibling of siblings) {
     const siblingKey = quotaRecordKey(sibling.binding.sourceBindingId, sibling.owner);
@@ -232,4 +240,88 @@ export async function syncSharedPoolActive(options: {
     quotaViewSchema.parse(siblingView);
     store.writeActive(siblingKey, siblingView, siblingFlightKey);
   }
+}
+
+export async function isVerifiedRuntimeScope(
+  binding: QuotaBinding,
+  target: QuotaTarget,
+  isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean,
+): Promise<boolean> {
+  if (target.owner.kind !== 'runtime') return false;
+  if (isUnverifiedScope(target.sourceBindingId, target.owner, target)) return false;
+  const live = await binding.quotaScope();
+  return (
+    live !== undefined &&
+    live.quotaScopeId === target.quotaScopeId &&
+    live.accountGeneration === target.accountGeneration
+  );
+}
+
+export async function buildPoolReserveKeys(options: {
+  deviceId: string;
+  target: QuotaTarget;
+  binding: QuotaBinding;
+  bindings: readonly QuotaBinding[];
+  isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
+}): Promise<string[]> {
+  const flightKey = quotaFlightKey(options.target);
+  const verified = await isVerifiedRuntimeScope(
+    options.binding,
+    options.target,
+    options.isUnverifiedScope,
+  );
+  if (!verified) return [flightKey];
+  const poolKey = sharedPoolFlightKey(options.target);
+  const siblings = await findVerifiedPoolSiblings(
+    options.deviceId,
+    options.target,
+    options.bindings,
+    options.isUnverifiedScope,
+  );
+  return [
+    flightKey,
+    ...(poolKey ? [poolKey] : []),
+    ...siblings.map((sibling) => quotaFlightKey(sibling.target)),
+  ];
+}
+
+export async function projectPoolLeaderResult(options: {
+  target: QuotaTarget;
+  binding: QuotaBinding;
+  leaderView: QuotaView;
+  store: QuotaStore;
+}): Promise<QuotaView> {
+  const { target, binding, leaderView, store } = options;
+  const postLive = await binding.quotaScope();
+  if (
+    !postLive ||
+    postLive.quotaScopeId !== leaderView.target.quotaScopeId ||
+    postLive.accountGeneration !== leaderView.target.accountGeneration ||
+    (leaderView.current.kind === 'unavailable' && leaderView.current.reason === 'scope-unverified')
+  ) {
+    return {
+      target,
+      capabilities: binding.quotaCapabilities,
+      current: { kind: 'unavailable', reason: 'scope-unverified' },
+      freshness: 'stale',
+      connectivity: 'online',
+    };
+  }
+  const waiterTarget: QuotaTarget = { ...target, ...postLive };
+  if (sameTarget(leaderView.target, waiterTarget)) return leaderView;
+  const priorRecord = store.read(quotaRecordKey(target.sourceBindingId, target.owner));
+  const priorSnapshot =
+    priorRecord && sameTarget(priorRecord.target, waiterTarget)
+      ? priorRecord.current.kind === 'available'
+        ? priorRecord.current.snapshot
+        : priorRecord.lastSnapshot
+      : undefined;
+  return projectViewToSibling(
+    leaderView,
+    waiterTarget,
+    binding.quotaCapabilities,
+    binding.label,
+    priorSnapshot,
+    leaderView.nextRefreshAt,
+  );
 }

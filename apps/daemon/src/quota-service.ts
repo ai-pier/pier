@@ -21,7 +21,10 @@ import type { PierService } from '@ai-pier/core/service';
 import { localQuotaReadSchema, quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
 import { QuotaStore, quotaRecordKey, unverifiedScopeSource } from './quota-store.ts';
 import {
+  buildPoolReserveKeys,
   findVerifiedPoolSiblings,
+  isVerifiedRuntimeScope,
+  projectPoolLeaderResult,
   resolveSharedCachedView,
   sharedPoolFlightKey,
   syncSharedPoolActive,
@@ -369,17 +372,31 @@ export class DeviceQuotaService implements LocalQuotaService {
         );
     }
     const flightKey = quotaFlightKey(target);
+    const refreshBinding = this.binding(source, owner);
+    const isVerifiedRuntimePool = await isVerifiedRuntimeScope(refreshBinding, target, (s, o, sc) =>
+      this.isUnverifiedScope(s, o, sc),
+    );
     const existing = this.inFlight.get(flightKey);
-    if (existing) return this.fencedView(await existing, readOptions.expectedScope);
-    const poolKey =
-      target.owner.kind === 'runtime' && !this.isUnverifiedScope(source, owner, target)
-        ? sharedPoolFlightKey(target)
-        : undefined;
+    if (existing) {
+      const result = readOptions.signal
+        ? await abortable(existing, readOptions.signal)
+        : await existing;
+      return this.fencedView(result, readOptions.expectedScope);
+    }
+    const poolKey = isVerifiedRuntimePool ? sharedPoolFlightKey(target) : undefined;
     const existingPool = poolKey ? this.poolInFlight.get(poolKey) : undefined;
     if (existingPool) {
-      await existingPool.catch(() => undefined);
-      readOptions.signal?.throwIfAborted();
-      return this.fencedView(await this.cached(target), readOptions.expectedScope);
+      // Wait abortably for the in-flight leader without cancelling it; propagate errors explicitly.
+      const leaderView = readOptions.signal
+        ? await abortable(existingPool, readOptions.signal)
+        : await existingPool;
+      const projected = await projectPoolLeaderResult({
+        target,
+        binding: refreshBinding,
+        leaderView,
+        store: this.options.store,
+      });
+      return this.fencedView(projected, readOptions.expectedScope);
     }
     const work = this.refresh(target, readOptions);
     this.inFlight.set(flightKey, work);
@@ -394,10 +411,17 @@ export class DeviceQuotaService implements LocalQuotaService {
   private async refresh(target: QuotaTarget, readOptions: QuotaReadOptions): Promise<QuotaView> {
     const key = quotaRecordKey(target.sourceBindingId, target.owner);
     const flightKey = quotaFlightKey(target);
-    if (!this.options.store.reserve(flightKey, this.now(), this.cooldown))
+    const binding = this.binding(target.sourceBindingId, target.owner);
+    const reserveKeys = await buildPoolReserveKeys({
+      deviceId: this.options.deviceId,
+      target,
+      binding,
+      bindings: this.options.service.quotaBindings(),
+      isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+    });
+    if (!this.options.store.reserveAll(reserveKeys, this.now(), this.cooldown))
       return this.cached(target);
     const previous = await this.cached(target);
-    const binding = this.binding(target.sourceBindingId, target.owner);
     const timeoutSignal = AbortSignal.timeout(this.timeout);
     const signal = readOptions.signal
       ? AbortSignal.any([readOptions.signal, timeoutSignal])
@@ -477,11 +501,25 @@ export class DeviceQuotaService implements LocalQuotaService {
         stage: 'refresh',
         ...failureDiagnostics,
       });
-      if (current.retryAt) this.options.store.defer(flightKey, current.retryAt);
+      if (current.retryAt) this.options.store.deferAll(reserveKeys, current.retryAt);
     }
     const effectiveFlightKey = quotaFlightKey(effectiveTarget);
-    if (effectiveFlightKey !== flightKey)
-      this.options.store.reserve(effectiveFlightKey, this.now(), this.cooldown);
+    if (effectiveFlightKey !== flightKey) {
+      const effectivePoolKey =
+        effectiveTarget.owner.kind === 'runtime' &&
+        !this.isUnverifiedScope(
+          effectiveTarget.sourceBindingId,
+          effectiveTarget.owner,
+          effectiveTarget,
+        )
+          ? sharedPoolFlightKey(effectiveTarget)
+          : undefined;
+      this.options.store.reserveAll(
+        [effectiveFlightKey, ...(effectivePoolKey ? [effectivePoolKey] : [])],
+        this.now(),
+        this.cooldown,
+      );
+    }
     const lastSnapshot =
       current.kind === 'available'
         ? current.snapshot
@@ -503,15 +541,21 @@ export class DeviceQuotaService implements LocalQuotaService {
     };
     quotaViewSchema.parse(view);
     this.options.store.writeActive(key, view, effectiveFlightKey);
-    await syncSharedPoolActive({
-      deviceId: this.options.deviceId,
-      view,
-      now: this.now(),
-      cooldownMs: this.cooldown,
-      bindings: this.options.service.quotaBindings(),
-      store: this.options.store,
-      isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
-    });
+    if (
+      await isVerifiedRuntimeScope(binding, effectiveTarget, (s, o, sc) =>
+        this.isUnverifiedScope(s, o, sc),
+      )
+    ) {
+      await syncSharedPoolActive({
+        deviceId: this.options.deviceId,
+        view,
+        now: this.now(),
+        cooldownMs: this.cooldown,
+        bindings: this.options.service.quotaBindings(),
+        store: this.options.store,
+        isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+      });
+    }
     readOptions.signal?.throwIfAborted();
     return view;
   }

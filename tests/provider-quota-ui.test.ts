@@ -153,6 +153,26 @@ const root=createRoot(document.getElementById('overview'));
 root.render(React.createElement(PierQuotaOverview,{client:sharedClient,theme,locale:locale||'zh'}));
 window.disposeShared=()=>root.unmount();
 };
+window.mountSharedInitial=()=>{
+window.sharedInitialRefreshCalls=[];
+const nowIso=new Date().toISOString();
+const cliTarget={deviceId:'dev-init',sourceBindingId:'agy.aaaaaaaaaaaaaaaaaaaaaaaa',owner:{kind:'runtime',agent:'agy'},quotaScopeId:'verified-cold-scope',accountGeneration:'gen-cold-1'};
+const appTarget={deviceId:'dev-init',sourceBindingId:'agy-app.bbbbbbbbbbbbbbbbbbbbbbbb',owner:{kind:'runtime',agent:'agy-app'},quotaScopeId:'verified-cold-scope',accountGeneration:'gen-cold-1'};
+const coldView=target=>({target,capabilities:{active:'supported',passive:false},current:{kind:'unavailable',reason:'not-observed'},freshness:'stale',connectivity:'online'});
+const establishedView=target=>({target,capabilities:{active:'supported',passive:false},current:{kind:'available',snapshot:{version:1,target,label:target.owner.agent==='agy'?'Agy CLI':'Agy App',observedAt:nowIso,completeness:'complete',windows:[{id:'w1',label:'Weekly',metric:{kind:'percent',usedPercent:15,remainingPercent:85},modelMatch:{kind:'all'},source:'active',observedAt:nowIso,windowSeconds:604800}]}},freshness:'fresh',connectivity:'online',fetchedAt:nowIso});
+const initClient={requestJson:async(path,init)=>{
+if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'dev-init',deviceName:'Init Box',online:true,status:'ready',views:[coldView(cliTarget),coldView(appTarget)],refreshableTargets:[quotaTargetKey(cliTarget),quotaTargetKey(appTarget)]}]};
+if(path==='/api/plugins/usage/quota/refresh'){
+const req=JSON.parse(init&&init.body||'{}');
+window.sharedInitialRefreshCalls.push(req);
+return establishedView(req.owner.agent==='agy'?cliTarget:appTarget);
+}
+throw new Error('Unexpected init path '+path);
+}};
+const root=createRoot(document.getElementById('overview'));
+root.render(React.createElement(PierQuotaOverview,{client:initClient,theme:'light',locale:'zh'}));
+window.disposeSharedInitial=()=>root.unmount();
+};
 `;
 
 test(
@@ -849,6 +869,22 @@ test(
           await page.getByTestId('quota-shared-badge').innerText(),
           'Shared by Agy App & Agy CLI',
         );
+
+        // P1-6: Cold verified not-observed shared pool auto-establishes with exactly ONE refresh request.
+        await page.evaluate(() => {
+          (window as unknown as { disposeShared(): void }).disposeShared();
+          (window as unknown as { mountSharedInitial(): void }).mountSharedInitial();
+        });
+        await page.waitForFunction(() =>
+          document.querySelector('[data-testid="pier-quota-card"]')?.textContent?.includes('85%'),
+        );
+        assert.equal(await page.getByTestId('pier-quota-card').count(), 1);
+        const initRefreshCount = await page.evaluate(
+          () =>
+            (window as unknown as { sharedInitialRefreshCalls: unknown[] })
+              .sharedInitialRefreshCalls.length,
+        );
+        assert.equal(initRefreshCount, 1, 'shared cold not-observed pool auto-establishes once');
       } finally {
         await page.close();
       }

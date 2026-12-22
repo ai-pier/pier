@@ -244,21 +244,18 @@ export interface QuotaCardGroup {
   members: readonly QuotaView[];
 }
 
-function isUnverifiedPlaceholderView(view: QuotaView): boolean {
-  return (
-    view.current.kind === 'unavailable' &&
-    view.current.reason === 'scope-unverified' &&
-    !view.lastSnapshot
-  );
+function isScopeUnverifiedView(view: QuotaView): boolean {
+  return view.current.kind === 'unavailable' && view.current.reason === 'scope-unverified';
 }
 
 /**
  * Only views backed by a server-verified identical runtime account scope on the
- * same device are eligible to share a card. Never groups by name or reset time.
+ * same device are eligible to share a card. Any `scope-unverified` view (even if
+ * carrying a stale historical `lastSnapshot`) stays strictly isolated.
  */
 export function sharedQuotaPoolKey(view: QuotaView): string | undefined {
   if (view.target.owner.kind !== 'runtime') return undefined;
-  if (isUnverifiedPlaceholderView(view)) return undefined;
+  if (isScopeUnverifiedView(view)) return undefined;
   return `${view.target.deviceId}\0${view.target.quotaScopeId}\0${view.target.accountGeneration}`;
 }
 

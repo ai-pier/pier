@@ -48,6 +48,49 @@ export class QuotaStore {
     }
     return false;
   }
+  /**
+   * When a legacy row (`identity_digest IS NULL`) converges onto an already-upgraded
+   * sibling's shared scope, re-project its persisted views in the same transaction so
+   * neither startup order drops the sole or fresher historical snapshot.
+   */
+  private migrateLegacyViewsToScope(from: LocalQuotaScope, to: LocalQuotaScope): void {
+    if (from.quotaScopeId === to.quotaScopeId && from.accountGeneration === to.accountGeneration) {
+      return;
+    }
+    const rows = this.db.prepare('SELECT key, value FROM quota_views').all();
+    for (const row of rows) {
+      const view = quotaViewSchema.parse(JSON.parse(String(row.value)));
+      if (
+        view.target.quotaScopeId !== from.quotaScopeId ||
+        view.target.accountGeneration !== from.accountGeneration
+      ) {
+        continue;
+      }
+      const nextTarget = {
+        ...view.target,
+        quotaScopeId: to.quotaScopeId,
+        accountGeneration: to.accountGeneration,
+      };
+      const migrated: QuotaView = {
+        ...view,
+        target: nextTarget,
+        current:
+          view.current.kind === 'available'
+            ? {
+                kind: 'available',
+                snapshot: { ...view.current.snapshot, target: nextTarget },
+              }
+            : view.current,
+        ...(view.lastSnapshot && {
+          lastSnapshot: { ...view.lastSnapshot, target: nextTarget },
+        }),
+      };
+      quotaViewSchema.parse(migrated);
+      this.db
+        .prepare('UPDATE quota_views SET value=? WHERE key=?')
+        .run(JSON.stringify(migrated), String(row.key));
+    }
+  }
   scope(source: string, accountIdentity?: string): LocalQuotaScope {
     const digest =
       accountIdentity === undefined
@@ -64,8 +107,22 @@ export class QuotaStore {
           ? String(row.identity_digest)
           : undefined;
       let scope: LocalQuotaScope;
+      let nextDigest: string | null = digest ?? null;
       if (digest === undefined) {
-        scope = previous ?? { quotaScopeId: randomUUID(), accountGeneration: randomUUID() };
+        if (previousDigest !== undefined) {
+          // Previously verified account lost identity (logout / unreadable / mismatch):
+          // immediately detach from any shared pool, clear identity_digest, and rotate generation.
+          const reuseScopeId =
+            previous && !this.scopeIdUsedByOtherSource(previous.quotaScopeId, source)
+              ? previous.quotaScopeId
+              : randomUUID();
+          scope = { quotaScopeId: reuseScopeId, accountGeneration: randomUUID() };
+          nextDigest = null;
+        } else {
+          // Never bound to an accountIdentity (e.g. runtimes that do not supply identity).
+          scope = previous ?? { quotaScopeId: randomUUID(), accountGeneration: randomUUID() };
+          nextDigest = null;
+        }
       } else if (previous && previousDigest === digest) {
         scope = previous;
       } else {
@@ -77,6 +134,9 @@ export class QuotaStore {
         if (peer) {
           // Verified identical account identity across sources on this device converges to one shared pool.
           scope = quotaScopeSchema.parse(JSON.parse(String(peer.scope)));
+          if (previous && previousDigest === undefined) {
+            this.migrateLegacyViewsToScope(previous, scope);
+          }
         } else if (
           previous &&
           previousDigest === undefined &&
@@ -97,7 +157,7 @@ export class QuotaStore {
         .prepare(
           'INSERT INTO quota_scopes(source,scope,identity_digest) VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET scope=excluded.scope,identity_digest=excluded.identity_digest',
         )
-        .run(source, JSON.stringify(scope), digest ?? previousDigest ?? null);
+        .run(source, JSON.stringify(scope), nextDigest);
       this.db.exec('COMMIT');
       return scope;
     } catch (error) {
@@ -209,27 +269,60 @@ export class QuotaStore {
   }
   /** An atomic persisted cooldown lease also excludes refreshes from another live process. */
   reserve(key: string, now: number, cooldownMs: number): boolean {
+    return this.reserveAll([key], now, cooldownMs);
+  }
+  /**
+   * Atomically reserve a set of cooldown keys (e.g. source key + shared runtime pool key
+   * + sibling keys) inside one SQLite `BEGIN IMMEDIATE` transaction so concurrent processes
+   * cannot both pass cooldown checks for the same shared account pool.
+   */
+  reserveAll(keys: readonly string[], now: number, cooldownMs: number): boolean {
+    const uniqueKeys = [...new Set(keys)];
+    if (uniqueKeys.length === 0) return false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const next = this.nextAllowed(key);
-      const allowed = !next || Date.parse(next) <= now;
-      if (allowed)
-        this.db
-          .prepare(
-            'INSERT INTO quota_attempts(key,attempted_at,allowed_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET attempted_at=excluded.attempted_at,allowed_at=excluded.allowed_at',
-          )
-          .run(key, new Date(now).toISOString(), new Date(now + cooldownMs).toISOString());
+      for (const key of uniqueKeys) {
+        const next = this.nextAllowed(key);
+        if (next && Date.parse(next) > now) {
+          this.db.exec('ROLLBACK');
+          return false;
+        }
+      }
+      const attemptedAt = new Date(now).toISOString();
+      const allowedAt = new Date(now + cooldownMs).toISOString();
+      const stmt = this.db.prepare(
+        'INSERT INTO quota_attempts(key,attempted_at,allowed_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET attempted_at=excluded.attempted_at,allowed_at=excluded.allowed_at',
+      );
+      for (const key of uniqueKeys) {
+        stmt.run(key, attemptedAt, allowedAt);
+      }
       this.db.exec('COMMIT');
-      return allowed;
+      return true;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
   }
   defer(key: string, retryAt: string): void {
-    const next = this.nextAllowed(key);
-    if (!next || Date.parse(retryAt) > Date.parse(next))
-      this.db.prepare('UPDATE quota_attempts SET allowed_at=? WHERE key=?').run(retryAt, key);
+    this.deferAll([key], retryAt);
+  }
+  deferAll(keys: readonly string[], retryAt: string): void {
+    const uniqueKeys = [...new Set(keys)];
+    if (uniqueKeys.length === 0) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const update = this.db.prepare('UPDATE quota_attempts SET allowed_at=? WHERE key=?');
+      for (const key of uniqueKeys) {
+        const next = this.nextAllowed(key);
+        if (!next || Date.parse(retryAt) > Date.parse(next)) {
+          update.run(retryAt, key);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
   /** Align a shared-pool sibling's cooldown lease with the pool refresh outcome. */
   syncCooldown(key: string, attemptedAt: string, allowedAt: string): void {

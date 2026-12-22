@@ -478,4 +478,31 @@ test('shared quota views merge strictly by verified same-device scope and genera
     );
   }
   assert.equal(projectRefreshedQuotaView(distinctAccount, updatedCli), distinctAccount);
+
+  // P1-5: scope-unverified view carrying a stale lastSnapshot MUST remain isolated and never projected.
+  const staleUnverifiedApp: QuotaView = {
+    ...agyApp,
+    current: { kind: 'unavailable', reason: 'scope-unverified' },
+    lastSnapshot: agyApp.lastSnapshot,
+    freshness: 'stale',
+  };
+  const isolatedGroups = groupSharedQuotaViews([agyCli, staleUnverifiedApp]);
+  assert.equal(isolatedGroups.length, 2, 'scope-unverified with lastSnapshot never merges');
+  assert.equal(
+    projectRefreshedQuotaView(staleUnverifiedApp, updatedCli),
+    staleUnverifiedApp,
+    'scope-unverified with lastSnapshot is never projected as verified',
+  );
+
+  // P1-6: Verified first-time not-observed view (active supported, no snapshot) is auto-establishable.
+  const coldNotObserved: QuotaView = {
+    target: agyCli.target,
+    capabilities: { active: 'supported', passive: false },
+    current: { kind: 'unavailable', reason: 'not-observed' },
+    freshness: 'stale',
+    connectivity: 'online',
+  };
+  assert.equal(isInitialQuotaView(coldNotObserved), true);
+  assert.equal(quotaAutoEstablishable(coldNotObserved, true, Date.parse(observedAt)), true);
+  assert.equal(quotaAutoEstablishable(coldNotObserved, false, Date.parse(observedAt)), false);
 });

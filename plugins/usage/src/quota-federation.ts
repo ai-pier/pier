@@ -284,6 +284,7 @@ export class QuotaFederation {
       )
     )
       throw new PierError('quota_hidden', 'Account quota is hidden', 403);
+    let onlineReadSucceeded = false;
     if (!device.online) {
       if (!view) throw new PierError('source_unavailable', 'Quota device is offline', 503);
       view = staleQuotaView(view, 'offline');
@@ -295,6 +296,7 @@ export class QuotaFederation {
           throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
         view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
         await this.store.write(view);
+        onlineReadSucceeded = true;
       } catch (error) {
         const code = failureCode(error);
         this.host.log('warn', 'pier.quota.device_read_failed', {
@@ -315,6 +317,9 @@ export class QuotaFederation {
       )
     )
       throw new PierError('quota_hidden', 'Account quota is hidden', 403);
+    if (onlineReadSucceeded) {
+      await this.syncSharedMirrorSiblings(request, device, view, 'read');
+    }
     return view;
   }
   async canRefresh(request: unknown, target: QuotaTarget): Promise<boolean> {
@@ -397,7 +402,7 @@ export class QuotaFederation {
       if (!(await this.allowed(request, device, 'write', view.target)))
         throw new PierError('forbidden', 'Quota refresh permission changed for this account', 403);
       await this.store.write(view);
-      await this.syncSharedMirrorSiblings(device.id, view);
+      await this.syncSharedMirrorSiblings(request, device, view, 'write');
       return view;
     } catch (error) {
       if (
@@ -416,13 +421,25 @@ export class QuotaFederation {
       return view;
     }
   }
-  private async syncSharedMirrorSiblings(deviceId: string, updated: QuotaView): Promise<void> {
+  private async syncSharedMirrorSiblings(
+    request: unknown,
+    device: PierPluginDeviceInfo,
+    updated: QuotaView,
+    mode: 'read' | 'write',
+  ): Promise<void> {
     if (updated.target.owner.kind !== 'runtime') return;
     if (updated.current.kind === 'unavailable' && updated.current.reason === 'scope-unverified') {
       return;
     }
     const updatedKey = quotaTargetKey(updated.target);
-    const cached = await this.store.readDevice(deviceId);
+    const updatedObsMs = Date.parse(
+      (updated.current.kind === 'available'
+        ? updated.current.snapshot.observedAt
+        : updated.lastSnapshot?.observedAt) ??
+        updated.fetchedAt ??
+        '',
+    );
+    const cached = await this.store.readDevice(device.id);
     for (const sibling of cached) {
       if (
         sibling.target.owner.kind !== 'runtime' ||
@@ -431,6 +448,30 @@ export class QuotaFederation {
         sibling.target.accountGeneration !== updated.target.accountGeneration
       ) {
         continue;
+      }
+      // Never project verified pool data onto a sibling whose own scope is currently unverified.
+      if (sibling.current.kind === 'unavailable' && sibling.current.reason === 'scope-unverified') {
+        continue;
+      }
+      // Enforce target-level authorization before mutating any sibling mirror record.
+      if (!(await this.allowed(request, device, 'read', sibling.target))) continue;
+      if (mode === 'write' && !(await this.allowed(request, device, 'write', sibling.target))) {
+        continue;
+      }
+      if (mode === 'read') {
+        const siblingObsMs = Date.parse(
+          (sibling.current.kind === 'available'
+            ? sibling.current.snapshot.observedAt
+            : sibling.lastSnapshot?.observedAt) ??
+            sibling.fetchedAt ??
+            '',
+        );
+        if (
+          Number.isFinite(siblingObsMs) &&
+          (!Number.isFinite(updatedObsMs) || updatedObsMs < siblingObsMs)
+        ) {
+          continue;
+        }
       }
       const priorLabel =
         sibling.current.kind === 'available'
