@@ -25,16 +25,19 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import type { ProviderStore } from '../provider-store.ts';
+import type { QuotaExhaustionStore } from '../quota-exhaustion.ts';
 
 export interface RoutingCatalogLoaderDeps {
   localDeviceId: string;
   service: PierService;
   providerStore: ProviderStore;
   quota?: LocalQuotaService;
+  quotaExhaustions?: QuotaExhaustionStore;
   quotaOverviewProviders: readonly { pluginId: string; provider: PluginQuotaOverviewProvider }[];
   getPrincipal: (request: unknown) => PluginPrincipal | undefined;
   isRemoteDevice: (deviceId?: string) => boolean;
   assertDeviceOwner: (request: unknown, deviceId: string) => Promise<void>;
+  clock?: () => number;
 }
 
 /**
@@ -228,6 +231,12 @@ export async function loadAuthorizedChannels(
       resolvedDeviceId,
       detail.session.agent,
     );
+    const provider = normalizeRoutingProvider(
+      detail.provider ?? detail.session.provider ?? detail.replySelection?.provider,
+    );
+    const observedExhaustion = !deps.isRemoteDevice(resolvedDeviceId)
+      ? deps.quotaExhaustions?.getActive(detail.session.agent, provider, deps.clock?.())
+      : undefined;
     return {
       explicitChannelRejected: false,
       channels: [
@@ -235,10 +244,9 @@ export async function loadAuthorizedChannels(
           deviceId: resolvedDeviceId,
           ...(sourceBindingId && { sourceBindingId }),
           agent: detail.session.agent,
-          provider: normalizeRoutingProvider(
-            detail.provider ?? detail.session.provider ?? detail.replySelection?.provider,
-          ),
+          provider,
           catalog,
+          ...(observedExhaustion && { observedExhaustion }),
         },
       ],
     };
@@ -289,6 +297,9 @@ export async function loadAuthorizedChannels(
         input.target?.cwd,
       );
       if (!catalog || catalog.models.length === 0) continue;
+      const observedExhaustion = !deps.isRemoteDevice(deviceId)
+        ? deps.quotaExhaustions?.getActive(runtime.id, providerId, deps.clock?.())
+        : undefined;
       channels.push({
         deviceId,
         ...(runtime.sourceBindingId && { sourceBindingId: runtime.sourceBindingId }),
@@ -296,6 +307,7 @@ export async function loadAuthorizedChannels(
         provider: providerId,
         catalog,
         isDefaultGateway: defaultGw === providerId,
+        ...(observedExhaustion && { observedExhaustion }),
       });
     }
   }

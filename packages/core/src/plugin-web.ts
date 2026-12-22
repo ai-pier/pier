@@ -1,4 +1,11 @@
-import type { Agent, Session, SessionArtifact, RuntimeSource } from './index.ts';
+import type {
+  Agent,
+  Detail,
+  Session,
+  SessionArtifact,
+  SessionTurnFailure,
+  RuntimeSource,
+} from './index.ts';
 export interface PierWebState {
   sessions: readonly Session[];
   selectedSessionId?: string;
@@ -274,8 +281,28 @@ export interface PierWebSlotContexts {
     busy: boolean;
     enableMcp(): void;
   };
+  'session-escape-actions': SessionEscapeActionsContext;
   'workbench.sidePane': PierSidePaneContext;
   overlay: Record<string, never>;
+}
+
+/** Generic read-only context for session continuation / escape action plugins. */
+export interface SessionEscapeActionsContext {
+  sessionId: string;
+  detail: Detail;
+  lastFailure?: SessionTurnFailure;
+  lastFailedUserText?: string;
+  canFork: boolean;
+  disabled: boolean;
+  locale: 'zh' | 'en';
+  isEn: boolean;
+  openDefaultContinueModal(): void;
+  openDefaultForkDialog?(providerId?: string): void;
+  /**
+   * Invoke with `true` when a plugin renders a replacement continuation action
+   * for the active session and wants to suppress duplicate default buttons.
+   */
+  setSuppressDefaultContinuation?(suppress: boolean): void;
 }
 export type PierWebSlot = keyof PierWebSlotContexts;
 export type PierWebMount<C> = (

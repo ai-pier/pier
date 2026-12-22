@@ -11,6 +11,7 @@ import type {
   Message,
   NativeSession,
   Session,
+  SessionTurnFailure,
   Access,
   LiveVersion,
   LiveMessage,
@@ -92,6 +93,8 @@ export interface NativeDetail extends TranscriptPage {
   replySelection?: ReplySettings;
   /** Model reported by the most recent native assistant response. */
   lastReplyModel?: string;
+  /** Structured failure fact when the latest turn failed. */
+  lastFailure?: SessionTurnFailure;
   resumesOnSend?: boolean;
   session: NativeSession;
   access: Access;

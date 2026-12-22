@@ -11,6 +11,7 @@ import type {
 import type { Agent, PierEvent } from '@ai-pier/core';
 import type {
   AttentionSnapshot,
+  CreateCatalogSnapshot,
   DeviceEnrollInput,
   DeviceEnrollResult,
   DevicePairCodeResult,
@@ -416,6 +417,12 @@ export class WorkspaceClient extends PierTransport {
   runtimes(options: { deviceId?: string; signal?: AbortSignal } = {}) {
     const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
     return this.request<RuntimeSource[]>('/api/runtimes' + query, { signal: options.signal });
+  }
+  createCatalog(options: { deviceId?: string; signal?: AbortSignal } = {}) {
+    const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
+    return this.request<CreateCatalogSnapshot>('/api/create/catalog' + query, {
+      signal: options.signal,
+    });
   }
   directories(options: { path?: string; signal?: AbortSignal } = {}) {
     const query = options.path ? '?path=' + encodeURIComponent(options.path) : '';

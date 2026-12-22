@@ -266,11 +266,15 @@ export function Composer(props: ComposerProps) {
               <SessionEscapeActions
                 client={client}
                 sessionId={id}
+                detail={detail}
+                runtimes={runtimes}
+                draftText={draft.text}
                 canFork={canEscapeFork}
                 disabled={connectionDisconnected || stale}
                 isEn={isEn}
                 reasonText={escapeReasonText}
                 onFork={() => setForkTarget(currentProvider)}
+                onForkProvider={(provider) => setForkTarget(provider)}
                 testIdPrefix="composer-escape"
               />
             </div>

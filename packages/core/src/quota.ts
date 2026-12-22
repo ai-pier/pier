@@ -1,4 +1,4 @@
-import type { Agent } from './index.ts';
+import type { Agent, ProviderDefaults, ProviderProfile, RuntimeSource } from './index.ts';
 
 /** Account quota is independent of transcript token usage and context capacity. */
 export type QuotaModelMatch =
@@ -99,4 +99,37 @@ export interface QuotaView {
   connectivity: 'online' | 'offline';
   fetchedAt?: string;
   nextRefreshAt?: string;
+}
+
+/** Observed channel-level quota exhaustion cooldown persisted by the daemon. */
+export interface ChannelQuotaExhaustion {
+  agent: Agent;
+  providerId: string;
+  observedAt: string;
+  expiresAt: string;
+  resetsAt?: string;
+  code?: string;
+  detail?: string;
+}
+
+export interface CreateCatalogChannel {
+  agent: Agent;
+  agentLabel: string;
+  providerId: string;
+  providerLabel: string;
+  mode: 'native' | 'proxy';
+  canCreate: boolean;
+  canFork?: boolean;
+  defaultModel?: string;
+  isDefaultGateway?: boolean;
+  exhaustion?: ChannelQuotaExhaustion;
+}
+
+export interface CreateCatalogSnapshot {
+  deviceId: string;
+  runtimes: RuntimeSource[];
+  providers: ProviderProfile[];
+  defaults: ProviderDefaults;
+  exhaustions: ChannelQuotaExhaustion[];
+  channels: CreateCatalogChannel[];
 }

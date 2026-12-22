@@ -1,0 +1,435 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  nativeProviderId,
+  type CreateCatalogChannel,
+  type Detail,
+  type SessionMention,
+  type SessionTurnFailure,
+} from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import { AgentLogo } from './AgentLogo.tsx';
+import { Icon } from './Icon.tsx';
+import { ReplyModelPicker } from './ReplyModelPicker.tsx';
+import {
+  buildContinuePromptText,
+  formatFailureSummary,
+  formatResetTimeLabel,
+  isChannelExhaustedNow,
+  pickDefaultContinueChannel,
+} from './escape-continuation.ts';
+import { navigate, problem } from './environment.ts';
+import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
+import { useLocale } from './i18n.tsx';
+import { pierKeys } from './pier-cache.ts';
+
+export interface ContinueInNewSessionDialogProps {
+  client: PierClient;
+  detail: Detail;
+  deviceId?: string;
+  currentProviderId: string;
+  lastFailure?: SessionTurnFailure;
+  lastFailedUserText?: string;
+  draftText?: string;
+  close(): void;
+}
+
+function channelKey(ch: Pick<CreateCatalogChannel, 'agent' | 'providerId'>): string {
+  return `${ch.agent}::${ch.providerId}`;
+}
+
+export function ContinueInNewSessionDialog({
+  client,
+  detail,
+  deviceId,
+  currentProviderId,
+  lastFailure,
+  lastFailedUserText,
+  draftText,
+  close,
+}: ContinueInNewSessionDialogProps) {
+  const cache = useQueryClient();
+  const { isEn } = useLocale();
+  const initialInstruction = (lastFailedUserText?.trim() || draftText?.trim() || '').trim();
+  const [includeInstruction, setIncludeInstruction] = useState(initialInstruction.length > 0);
+  const [instruction, setInstruction] = useState(initialInstruction);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [model, setModel] = useState('');
+  const [effort, setEffort] = useState<string>();
+  const [requestId, setRequestId] = useState(() => newForkRequestId());
+  const rotateRequestId = () => setRequestId(newForkRequestId());
+
+  const catalogQuery = useQuery({
+    queryKey: ['create-catalog', deviceId ?? ''],
+    queryFn: ({ signal }) => client.createCatalog({ deviceId, signal }),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const channels = catalogQuery.data?.channels ?? [];
+  const recommended = useMemo(
+    () =>
+      pickDefaultContinueChannel(channels, {
+        agent: detail.session.agent,
+        providerId: currentProviderId,
+      }),
+    [channels, detail.session.agent, currentProviderId],
+  );
+  const selectedChannel = useMemo(() => {
+    if (selectedKey) {
+      const exact = channels.find((ch) => channelKey(ch) === selectedKey);
+      if (exact) return exact;
+    }
+    return recommended ?? channels[0];
+  }, [channels, selectedKey, recommended]);
+
+  useEffect(() => {
+    if (!selectedChannel) return;
+    setModel(selectedChannel.mode === 'proxy' ? (selectedChannel.defaultModel ?? '') : '');
+    setEffort(undefined);
+  }, [selectedChannel?.agent, selectedChannel?.providerId]);
+
+  const failureBanner = useMemo(
+    () => (lastFailure ? formatFailureSummary(lastFailure, isEn) : undefined),
+    [lastFailure, isEn],
+  );
+
+  const createMutation = useMutation({
+    mutationFn: async () => {
+      if (!selectedChannel) {
+        throw new Error(isEn ? 'No available target channel' : '当前没有可用的目标通道');
+      }
+      const sourceTitle = detail.session.title || detail.session.id;
+      const promptText = buildContinuePromptText({
+        sourceTitle,
+        sourceSessionId: detail.session.id,
+        failure: lastFailure,
+        instruction: includeInstruction ? instruction : undefined,
+        isEn,
+      });
+      const mentions: SessionMention[] = [
+        {
+          sessionId: detail.session.id,
+          title: sourceTitle,
+          agent: detail.session.agent,
+          ...(detail.session.device?.name && { deviceName: detail.session.device.name }),
+          cwd: detail.session.cwd,
+          mode: 'summary',
+        },
+      ];
+      const trimmedModel = model.trim();
+      const settings = {
+        provider: selectedChannel.providerId,
+        ...(trimmedModel && { model: trimmedModel }),
+        ...(effort && { effort }),
+      };
+      if (deviceId) {
+        return client.createWorkspaceSession({
+          deviceId,
+          agent: selectedChannel.agent,
+          cwd: detail.session.cwd,
+          text: promptText,
+          requestId,
+          settings,
+          mentions,
+          ...(detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+          sourceSessionId: detail.session.id,
+          lineageKind: 'switch-runtime',
+        });
+      }
+      return client.create(selectedChannel.agent, detail.session.cwd, promptText, requestId, {
+        settings,
+        mentions,
+        ...(detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+        sourceSessionId: detail.session.id,
+        lineageKind: 'switch-runtime',
+      });
+    },
+    onSuccess: (receipt) => {
+      void cache.invalidateQueries({ queryKey: pierKeys.catalog });
+      if (receipt.sessionId) navigate(receipt.sessionId);
+      close();
+    },
+    onError: (cause) => {
+      if (shouldRotateForkRequestId(cause)) rotateRequestId();
+    },
+  });
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented && !createMutation.isPending) {
+        close();
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [close, createMutation.isPending]);
+
+  const selectedRuntime = useMemo(
+    () => catalogQuery.data?.runtimes.find((r) => r.id === selectedChannel?.agent),
+    [catalogQuery.data?.runtimes, selectedChannel?.agent],
+  );
+  const modelConfigurable = Boolean(
+    selectedChannel &&
+    (selectedChannel.mode === 'proxy' || selectedRuntime?.canListModels !== false),
+  );
+  const sourceLabel = detail.session.title || detail.session.id;
+  const canSubmit =
+    Boolean(selectedChannel) && !createMutation.isPending && !catalogQuery.isLoading;
+
+  return (
+    <div
+      className="new-session-overlay"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !createMutation.isPending) close();
+      }}
+    >
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="continue-session-title"
+        className="new-session continue-session-panel"
+        data-testid="continue-session-dialog"
+      >
+        <header>
+          <div className="share-panel-head">
+            <h2 id="continue-session-title">{isEn ? 'Continue in New Chat' : '在新会话中继续'}</h2>
+            <p className="share-panel-sub">
+              {isEn
+                ? 'Start a fresh session on a healthy runtime or channel with an @mention back to the original session.'
+                : '在健康的运行时或通道开启新会话，自动通过 @原会话 继承上下文与工作目录'}
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label={isEn ? 'Close' : '关闭'}
+            disabled={createMutation.isPending}
+            onClick={close}
+          >
+            ×
+          </button>
+        </header>
+
+        {failureBanner && (
+          <div
+            className={
+              'escape-failure-banner' + (failureBanner.tone === 'danger' ? ' is-danger' : '')
+            }
+            data-testid="continue-dialog-failure"
+          >
+            <span className="escape-failure-headline">{failureBanner.headline}</span>
+            {failureBanner.detail && (
+              <span className="escape-failure-detail">{failureBanner.detail}</span>
+            )}
+          </div>
+        )}
+
+        <div className="continue-mention-preview" data-testid="continue-mention-preview">
+          <span>{isEn ? 'Linked reference:' : '将自动携带引用：'}</span>
+          <span className="continue-mention-pill">@{sourceLabel}</span>
+        </div>
+
+        <form
+          className="fork-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (canSubmit) createMutation.mutate();
+          }}
+        >
+          <div>
+            <span className="continue-section-label">
+              {isEn ? 'Target Runtime & Channel' : '目标运行时与模型通道'}
+            </span>
+            {catalogQuery.isLoading ? (
+              <p className="share-panel-sub">
+                {isEn ? 'Loading available channels…' : '正在加载可用运行时与通道…'}
+              </p>
+            ) : catalogQuery.error ? (
+              <p role="alert" className="problem">
+                {problem(catalogQuery.error)}
+              </p>
+            ) : channels.length === 0 ? (
+              <p role="alert" className="problem">
+                {isEn ? 'No creatable runtimes available.' : '当前设备没有可新建会话的运行时。'}
+              </p>
+            ) : (
+              <div
+                className="continue-channel-list"
+                role="radiogroup"
+                aria-label={isEn ? 'Target Runtime & Channel' : '目标运行时与模型通道'}
+                data-testid="continue-channel-list"
+              >
+                {channels.map((ch) => {
+                  const key = channelKey(ch);
+                  const selected = selectedChannel ? channelKey(selectedChannel) === key : false;
+                  const exhausted = isChannelExhaustedNow(ch.exhaustion);
+                  const resetLabel = formatResetTimeLabel(ch.exhaustion?.resetsAt);
+                  const isCurrent =
+                    ch.agent === detail.session.agent && ch.providerId === currentProviderId;
+                  const isRecommended = recommended ? channelKey(recommended) === key : false;
+                  return (
+                    <button
+                      type="button"
+                      key={key}
+                      role="radio"
+                      aria-checked={selected}
+                      data-testid={`continue-channel-${ch.agent}-${ch.providerId}`}
+                      className={
+                        'continue-channel-item' +
+                        (selected ? ' is-selected' : '') +
+                        (exhausted ? ' is-exhausted' : '')
+                      }
+                      disabled={createMutation.isPending}
+                      onClick={() => {
+                        setSelectedKey(key);
+                        rotateRequestId();
+                      }}
+                    >
+                      <span className="continue-channel-head">
+                        <AgentLogo agent={ch.agent} size="sm" />
+                        <span className="continue-channel-title">{ch.agentLabel}</span>
+                      </span>
+                      <span className="continue-channel-sub">
+                        {ch.providerId === nativeProviderId
+                          ? isEn
+                            ? 'Native (default)'
+                            : ch.providerLabel
+                          : ch.providerLabel}
+                      </span>
+                      <span className="continue-channel-tags">
+                        {exhausted && (
+                          <span className="continue-channel-tag is-exhausted">
+                            {resetLabel
+                              ? isEn
+                                ? `Quota exhausted (resets ~${resetLabel})`
+                                : `额度已耗尽（预计 ${resetLabel} 恢复）`
+                              : isEn
+                                ? 'Quota exhausted'
+                                : '额度已耗尽'}
+                          </span>
+                        )}
+                        {!exhausted && isRecommended && (
+                          <span className="continue-channel-tag is-recommended">
+                            {isEn ? 'Recommended' : '推荐'}
+                          </span>
+                        )}
+                        {isCurrent && (
+                          <span className="continue-channel-tag">{isEn ? 'Current' : '当前'}</span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {selectedChannel && (
+            <div className="fork-model-row">
+              <span className="launch-label">{isEn ? 'Target Model' : '目标模型'}</span>
+              <div data-testid="continue-model-picker">
+                <ReplyModelPicker
+                  agent={selectedChannel.agent}
+                  cwd={detail.session.cwd}
+                  client={client}
+                  deviceId={deviceId}
+                  providerId={selectedChannel.providerId}
+                  providerDefaultModel={selectedChannel.defaultModel}
+                  hideAgentLogo
+                  allowManualModel
+                  placement="bottom-start"
+                  value={
+                    model.trim() || effort
+                      ? { model: model.trim() || undefined, effort }
+                      : undefined
+                  }
+                  configurable={modelConfigurable}
+                  disabled={createMutation.isPending}
+                  onChange={(settings) => {
+                    setModel(settings?.model ?? '');
+                    setEffort(settings?.effort);
+                    rotateRequestId();
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <label className="continue-include-check">
+            <input
+              type="checkbox"
+              checked={includeInstruction}
+              disabled={createMutation.isPending}
+              data-testid="continue-include-instruction"
+              onChange={(event) => {
+                setIncludeInstruction(event.target.checked);
+                rotateRequestId();
+              }}
+            />
+            <span>
+              {isEn
+                ? 'Include the last failed instruction and continue immediately'
+                : '自动带上最近失败的指令并立即续跑'}
+            </span>
+          </label>
+
+          {includeInstruction && (
+            <label>
+              {isEn ? 'Instruction to continue (editable)' : '续跑指令预览（可微调）'}
+              <textarea
+                rows={3}
+                value={instruction}
+                disabled={createMutation.isPending}
+                data-testid="continue-instruction-input"
+                placeholder={
+                  isEn
+                    ? 'Enter or refine the instruction for the new session…'
+                    : '输入或微调要在新会话中继续执行的指令…'
+                }
+                onChange={(event) => {
+                  setInstruction(event.target.value);
+                  rotateRequestId();
+                }}
+              />
+            </label>
+          )}
+
+          {createMutation.error && (
+            <p role="alert" className="problem" data-testid="continue-dialog-error">
+              {problem(createMutation.error)}
+            </p>
+          )}
+
+          <div className="continue-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={createMutation.isPending}
+              onClick={close}
+            >
+              {isEn ? 'Cancel' : '取消'}
+            </button>
+            <button
+              type="submit"
+              className={'btn' + (canSubmit ? ' btn-primary' : '')}
+              disabled={!canSubmit}
+              data-testid="continue-confirm-btn"
+            >
+              <Icon name="arrowRight" size={14} />
+              <span>
+                {createMutation.isPending
+                  ? isEn
+                    ? 'Creating…'
+                    : '正在创建新会话…'
+                  : isEn
+                    ? 'Continue in New Chat'
+                    : '确认并在新会话中继续'}
+              </span>
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}

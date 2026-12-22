@@ -252,11 +252,12 @@ export function registerWorkspaceRoutes(
         throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
     }
     const trustedCaller = trustedCallers.get(req as object);
+    const sourceSessionId = normalizeSessionReference(bodySourceSessionId);
     const chainCallerSessionId =
       normalizeSessionReference(bodyCallerSessionId) ??
-      normalizeSessionReference(trustedCaller?.sessionId);
+      normalizeSessionReference(trustedCaller?.sessionId) ??
+      sourceSessionId;
     const chainSupervisorSessionId = normalizeSessionReference(bodySupervisorSessionId);
-    const sourceSessionId = normalizeSessionReference(bodySourceSessionId);
     if (principal?.role === 'user') {
       for (const refId of new Set(
         [chainCallerSessionId, chainSupervisorSessionId, sourceSessionId].filter(
@@ -266,6 +267,9 @@ export function registerWorkspaceRoutes(
         await authorizePrincipalSession(principal, 'read', refId, req);
       }
     }
+    const sourceLock = sourceSessionId
+      ? await journal.sessionPermissionLock(sourceSessionId)
+      : undefined;
     const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
       agent: creation.agent,
       cwd: creation.cwd,
@@ -279,7 +283,19 @@ export function registerWorkspaceRoutes(
     const localDeviceId = hub?.store.id ?? hostname();
     const isTargetRemote = deviceId !== localDeviceId;
     const requestedMode = creation.settings?.permissionMode?.trim() || undefined;
-    const requestedMax = rawMaxPermissionMode?.trim() || undefined;
+    const rawRequestedMax = rawMaxPermissionMode?.trim() || undefined;
+    if (
+      sourceLock &&
+      rawRequestedMax &&
+      !isPermissionModeWithinCeiling(rawRequestedMax, sourceLock.maxPermissionMode)
+    ) {
+      throw new PierError(
+        'permission_locked',
+        '源会话已锁定权限上限，新建接续会话不得突破该上限。',
+        403,
+      );
+    }
+    const requestedMax = rawRequestedMax ?? sourceLock?.maxPermissionMode;
     if (
       requestedMax &&
       requestedMode &&

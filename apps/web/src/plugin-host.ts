@@ -10,6 +10,7 @@ import type {
   PierCoordinatorAssistRequest,
   PierCoordinatorAssistResult,
   PierWebPluginHost,
+  PierWebSlot,
   PierWebState,
 } from '@ai-pier/core/plugin';
 import { PierPluginHost, usePierPluginHost } from '@ai-pier/react/shell';
@@ -202,6 +203,15 @@ export function usePlugins() {
   const host = usePierPluginHost();
   const { version } = host.getSnapshot();
   return useMemo(() => ({ ...host, version }), [host, version]);
+}
+
+export function useHasPluginSlot(name: PierWebSlot): boolean {
+  const host = usePierPluginHost(true);
+  const version = host?.getSnapshot().version;
+  return useMemo(
+    () => Boolean(host?.slots.some((slot) => slot.name === name)),
+    [host, name, version],
+  );
 }
 
 // Shared read-only pages can render a composer without installing workspace plugins.

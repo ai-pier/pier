@@ -1,4 +1,4 @@
-import type { QuotaView, QuotaWindow } from './quota.ts';
+import type { ChannelQuotaExhaustion, QuotaView, QuotaWindow } from './quota.ts';
 import { nativeProviderId } from './providers.ts';
 import type { ReplyModel } from './replies.ts';
 import type {
@@ -362,4 +362,65 @@ export function computeDecisionValiditySeconds(
     if (Number.isFinite(remaining)) ttl = Math.min(ttl, Math.max(0, remaining));
   }
   return Math.max(0, ttl);
+}
+
+export function isChannelExhaustionActive(
+  exhaustion: ChannelQuotaExhaustion | undefined,
+  nowMs: number,
+): boolean {
+  if (!exhaustion) return false;
+  const expiresMs = Date.parse(exhaustion.expiresAt);
+  if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return false;
+  if (exhaustion.resetsAt) {
+    const resetMs = Date.parse(exhaustion.resetsAt);
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) return false;
+  }
+  return true;
+}
+
+export function applyObservedExhaustionFilter<
+  T extends {
+    channel: { agent: string; observedExhaustion?: ChannelQuotaExhaustion };
+    provider: string;
+    reasons: string[];
+  },
+>(
+  pool: readonly T[],
+  explicit: { agent?: string; provider?: string },
+  nowMs: number,
+): { ok: true; pool: T[] } | { ok: false; code: string; message: string } {
+  const healthy = pool.filter(
+    (item) => !isChannelExhaustionActive(item.channel.observedExhaustion, nowMs),
+  );
+  const exhausted = pool.filter((item) =>
+    isChannelExhaustionActive(item.channel.observedExhaustion, nowMs),
+  );
+  if (exhausted.length === 0) return { ok: true, pool: [...pool] };
+  if (healthy.length > 0) {
+    for (const item of healthy) {
+      if (!item.reasons.includes('avoided_exhausted_channel')) {
+        if (item.reasons.length < 3) item.reasons.push('avoided_exhausted_channel');
+        else item.reasons[item.reasons.length - 1] = 'avoided_exhausted_channel';
+      }
+    }
+    return { ok: true, pool: healthy };
+  }
+  if (explicit.agent || explicit.provider) {
+    for (const item of exhausted) {
+      if (!item.reasons.includes('channel_quota_exhausted')) {
+        if (item.reasons.length < 3) item.reasons.push('channel_quota_exhausted');
+        else item.reasons[item.reasons.length - 1] = 'channel_quota_exhausted';
+      }
+    }
+    return { ok: true, pool: exhausted };
+  }
+  const sample = exhausted[0]!;
+  const resetHint = sample.channel.observedExhaustion?.resetsAt
+    ? ` (resets at ${sample.channel.observedExhaustion.resetsAt})`
+    : '';
+  return {
+    ok: false,
+    code: 'quota_exhausted',
+    message: `Observed quota exhaustion for ${sample.channel.agent}/${sample.provider}${resetHint}`,
+  };
 }
