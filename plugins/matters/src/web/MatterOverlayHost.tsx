@@ -12,6 +12,8 @@ import { MatterDrawer } from './MatterDrawer.tsx';
 import { PromoteSessionModal } from './PromoteSessionModal.tsx';
 import { QuickPromoteToast } from './QuickPromoteToast.tsx';
 import type { QuickPromoteToastState } from './quick-promote-controller.ts';
+import { SavedMemoryToast, SaveMessageMemoryModal } from './SaveMessageMemoryModal.tsx';
+import type { SavedMemoryToastState, SaveMemoryDraft } from './message-memory-action.ts';
 import { sanitizeErrorReason, type MatterErrorState, type MatterErrorTitle } from './web-errors.ts';
 
 export interface MatterOverlayHostProps {
@@ -23,19 +25,30 @@ export interface MatterOverlayHostProps {
   errorClosing: boolean;
   isConnectionOffline: boolean;
   quickPromoteToast: QuickPromoteToastState | null;
+  savedMemoryToast: SavedMemoryToastState | null;
+  saveMemoryDraft: SaveMemoryDraft | null;
   active: string;
+  activeInitialTab?: 'overview' | 'memory' | 'members';
   parent: string | null;
   promoteTarget: Session | null;
   importGroupsOpen: boolean;
   dismissError(): void;
   dismissQuickPromoteToast(): void;
+  dismissSavedMemoryToast(): void;
   undoQuickPromote(): void;
   clearActionError(): void;
   showActionError(err: unknown, title: MatterErrorTitle): void;
-  open(id: string): void;
+  open(id: string, initialTab?: 'overview' | 'memory' | 'members'): void;
   openImportGroups(): void;
   closeImportGroups(): void;
   closePromoteModal(): void;
+  closeSaveMemoryModal(): void;
+  onMemorySaved(result: {
+    matterId: string;
+    matterTitle: string;
+    key: string;
+    title: string;
+  }): Promise<void>;
   createSession(matterId: string, role: MatterSessionRole): void;
   focusBootstrappedMatter(result: BootstrapMatterResult): Promise<void>;
   refreshWorkspaceNow(): Promise<void>;
@@ -50,12 +63,16 @@ export function MatterOverlayHost({
   errorClosing,
   isConnectionOffline,
   quickPromoteToast,
+  savedMemoryToast,
+  saveMemoryDraft,
   active,
+  activeInitialTab,
   parent,
   promoteTarget,
   importGroupsOpen,
   dismissError,
   dismissQuickPromoteToast,
+  dismissSavedMemoryToast,
   undoQuickPromote,
   clearActionError,
   showActionError,
@@ -63,6 +80,8 @@ export function MatterOverlayHost({
   openImportGroups,
   closeImportGroups,
   closePromoteModal,
+  closeSaveMemoryModal,
+  onMemorySaved,
   createSession,
   focusBootstrappedMatter,
   refreshWorkspaceNow,
@@ -132,9 +151,17 @@ export function MatterOverlayHost({
           onDismiss={dismissQuickPromoteToast}
         />
       )}
+      {savedMemoryToast && (
+        <SavedMemoryToast
+          toast={savedMemoryToast}
+          isEn={isEn}
+          onOpenMemory={(matterId) => open(matterId, 'memory')}
+          onDismiss={dismissSavedMemoryToast}
+        />
+      )}
       {active && workspace && (
         <MatterDrawer
-          key={active}
+          key={`${active}:${activeInitialTab ?? 'overview'}`}
           client={client}
           workspace={workspace}
           sessions={host.getState().sessions}
@@ -142,6 +169,7 @@ export function MatterOverlayHost({
           runtimes={host.getState().runtimes}
           isEn={isEn}
           matterId={active}
+          initialTab={activeInitialTab}
           createParentId={parent}
           onClose={() => open('')}
           onSelectMatter={open}
@@ -183,6 +211,15 @@ export function MatterOverlayHost({
               en: 'Some sessions could not be added',
             })
           }
+        />
+      )}
+      {saveMemoryDraft && (
+        <SaveMessageMemoryModal
+          client={client}
+          draft={saveMemoryDraft}
+          isEn={isEn}
+          onClose={closeSaveMemoryModal}
+          onSaved={onMemorySaved}
         />
       )}
     </>

@@ -1,114 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { copyExcerptText, type MessageExcerpt } from './message-excerpt.ts';
+import {
+  CheckIcon,
+  CopyIcon,
+  ForwardIcon,
+  MoreDotsIcon,
+  PluginActionGlyph,
+  QuoteIcon,
+  SelectListIcon,
+} from './MessageActionIcons.tsx';
+import type { MessageActionsResolver } from './TextSelectionActionPopover.tsx';
 
 export interface MessageActionBarProps {
   excerpt: MessageExcerpt;
   isEn: boolean;
   onQuote?: (excerpt: MessageExcerpt) => void;
   onForward?: (excerpt: MessageExcerpt) => void;
+  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
   onOpenSheet: (excerpt: MessageExcerpt) => void;
+  resolveMessageActions?: MessageActionsResolver;
 }
 
 type CopyFeedback = 'copied' | 'error' | null;
 
-function CopyIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <rect x="9" y="9" width="11" height="11" rx="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </svg>
-  );
-}
-
-function CheckIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m5 12 4 4L19 6" />
-    </svg>
-  );
-}
-
-function QuoteIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M10 11H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.5 4.2-4 5" />
-      <path d="M20 11h-4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.5 4.2-4 5" />
-    </svg>
-  );
-}
-
-function ForwardIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m15 10 5-5-5-5" />
-      <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
-    </svg>
-  );
-}
-
-function MoreDotsIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="15"
-      height="15"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      stroke="none"
-    >
-      <circle cx="5" cy="12" r="1.7" />
-      <circle cx="12" cy="12" r="1.7" />
-      <circle cx="19" cy="12" r="1.7" />
-    </svg>
-  );
-}
+const noop = () => {};
 
 export function MessageActionBar({
   excerpt,
   isEn,
   onQuote,
   onForward,
+  onEnterMultiSelect,
   onOpenSheet,
+  resolveMessageActions,
 }: MessageActionBarProps) {
   const [feedback, setFeedback] = useState<CopyFeedback>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -144,6 +68,8 @@ export function MessageActionBar({
 
   const quoteLabel = isEn ? 'Quote' : '引用';
   const forwardLabel = isEn ? 'Forward' : '转发';
+  const selectLabel = isEn ? 'Select' : '多选';
+  const pluginActions = resolveMessageActions?.([excerpt], 'single', noop) ?? [];
 
   return (
     <>
@@ -195,6 +121,44 @@ export function MessageActionBar({
               <span>{forwardLabel}</span>
             </button>
           )}
+          {onEnterMultiSelect && (
+            <button
+              type="button"
+              className="flow-msg-action-btn"
+              data-testid="message-action-select"
+              title={selectLabel}
+              aria-label={selectLabel}
+              onClick={() => onEnterMultiSelect(excerpt)}
+            >
+              <SelectListIcon />
+              <span>{selectLabel}</span>
+            </button>
+          )}
+          {pluginActions.length > 0 && (
+            <span className="flow-msg-actions-divider" aria-hidden="true" />
+          )}
+          {pluginActions.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={
+                'flow-msg-action-btn' +
+                (item.tone === 'primary'
+                  ? ' is-primary'
+                  : item.tone === 'danger'
+                    ? ' is-danger'
+                    : '')
+              }
+              data-testid={`message-action-plugin-${item.id}`}
+              title={item.title ?? item.label}
+              aria-label={item.title ?? item.label}
+              disabled={item.disabled}
+              onClick={() => void item.onSelect()}
+            >
+              <PluginActionGlyph name={item.icon} size={13} />
+              <span>{item.label}</span>
+            </button>
+          ))}
         </div>
       </div>
       <div className="flow-msg-mobile-bar">

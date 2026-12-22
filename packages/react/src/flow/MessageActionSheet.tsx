@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { copyExcerptText, type MessageExcerpt } from './message-excerpt.ts';
+import {
+  CopyIcon,
+  ForwardIcon,
+  PluginActionGlyph,
+  QuoteIcon,
+  SelectListIcon,
+} from './MessageActionIcons.tsx';
 import { acquireBodyScrollLock } from './scroll-lock.ts';
+import type { MessageActionsResolver } from './TextSelectionActionPopover.tsx';
 
 export interface MessageActionSheetProps {
   excerpt: MessageExcerpt | null;
@@ -9,63 +17,8 @@ export interface MessageActionSheetProps {
   onClose(): void;
   onQuote?: (excerpt: MessageExcerpt) => void;
   onForward?: (excerpt: MessageExcerpt) => void;
-}
-
-function SheetCopyIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="17"
-      height="17"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <rect x="9" y="9" width="11" height="11" rx="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </svg>
-  );
-}
-
-function SheetQuoteIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="17"
-      height="17"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M10 11H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.5 4.2-4 5" />
-      <path d="M20 11h-4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6c0 2.5-1.5 4.2-4 5" />
-    </svg>
-  );
-}
-
-function SheetForwardIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="17"
-      height="17"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m15 10 5-5-5-5" />
-      <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
-    </svg>
-  );
+  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
+  resolveMessageActions?: MessageActionsResolver;
 }
 
 export function MessageActionSheet({
@@ -74,6 +27,8 @@ export function MessageActionSheet({
   onClose,
   onQuote,
   onForward,
+  onEnterMultiSelect,
+  resolveMessageActions,
 }: MessageActionSheetProps) {
   const titleId = useId();
   const [copyError, setCopyError] = useState<string | null>(null);
@@ -122,6 +77,7 @@ export function MessageActionSheet({
         ? 'Assistant reply'
         : '助手回复';
   const preview = excerpt.text.replace(/\s+/g, ' ').trim();
+  const pluginActions = resolveMessageActions?.([excerpt], 'single', onClose) ?? [];
 
   return createPortal(
     <div
@@ -163,7 +119,7 @@ export function MessageActionSheet({
             data-testid="message-sheet-copy"
             onClick={() => void handleCopy()}
           >
-            <SheetCopyIcon />
+            <CopyIcon size={17} />
             <span>{isEn ? 'Copy message' : '复制整条消息'}</span>
           </button>
           {onQuote && (
@@ -177,7 +133,7 @@ export function MessageActionSheet({
                 onQuote(target);
               }}
             >
-              <SheetQuoteIcon />
+              <QuoteIcon size={17} />
               <span>{isEn ? 'Quote to input' : '引用到输入框'}</span>
             </button>
           )}
@@ -192,10 +148,49 @@ export function MessageActionSheet({
                 onForward(target);
               }}
             >
-              <SheetForwardIcon />
+              <ForwardIcon size={17} />
               <span>{isEn ? 'Forward to session…' : '转发到其他会话…'}</span>
             </button>
           )}
+          {onEnterMultiSelect && (
+            <button
+              type="button"
+              className="flow-msg-sheet-item"
+              data-testid="message-sheet-select"
+              onClick={() => {
+                const target = excerpt;
+                onClose();
+                onEnterMultiSelect(target);
+              }}
+            >
+              <SelectListIcon size={17} />
+              <span>{isEn ? 'Select messages' : '多选消息'}</span>
+            </button>
+          )}
+          {pluginActions.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={
+                'flow-msg-sheet-item' +
+                (item.tone === 'primary'
+                  ? ' is-primary'
+                  : item.tone === 'danger'
+                    ? ' is-danger'
+                    : '')
+              }
+              data-testid={`message-sheet-plugin-${item.id}`}
+              title={item.title ?? item.label}
+              disabled={item.disabled}
+              onClick={() => {
+                onClose();
+                void item.onSelect();
+              }}
+            >
+              <PluginActionGlyph name={item.icon} size={17} />
+              <span>{item.label}</span>
+            </button>
+          ))}
         </div>
         <div className="flow-msg-sheet-footer">
           <button

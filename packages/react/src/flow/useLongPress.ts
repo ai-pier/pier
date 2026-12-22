@@ -42,7 +42,11 @@ export interface LongPressController {
   isPending(): boolean;
 }
 
-const INTERACTIVE_SELECTOR = 'a, button, input, textarea, select, summary, [role="button"]';
+export const INTERACTIVE_SELECTOR = 'a, button, input, textarea, select, summary, [role="button"]';
+
+export function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(INTERACTIVE_SELECTOR));
+}
 
 function defaultHasTextSelection(): boolean {
   if (typeof window === 'undefined') return false;
@@ -179,9 +183,7 @@ export function useLongPress({
         isPrimary: event.isPrimary,
         clientX: event.clientX,
         clientY: event.clientY,
-        isInteractiveTarget: Boolean(
-          event.target instanceof Element && event.target.closest(INTERACTIVE_SELECTOR),
-        ),
+        isInteractiveTarget: isInteractiveTarget(event.target),
       }),
     onPointerMove: (event) =>
       controller.pointerMove({

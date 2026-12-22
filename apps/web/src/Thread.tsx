@@ -12,7 +12,6 @@ import {
   MessageFlow,
   SubmissionPreview,
   type FileLinkRef,
-  type MessageExcerpt,
   type PierToolBodyLoader,
   type MessageRenderers,
 } from '@ai-pier/react';
@@ -21,6 +20,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import { TranscriptSubmissions } from './TranscriptSubmissions.tsx';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 import { createTranscriptAutoLoadGuard, nearTranscriptEnd } from './transcript-viewport.ts';
+import type { ThreadMessageFlowActions } from './workspace/useThreadMessageActions.tsx';
 
 export function userPrompts(
   messages: Detail['messages'],
@@ -73,8 +73,7 @@ export function Transcript({
   initialSubmission,
   onOpenMention,
   onOpenFile,
-  onQuoteMessage,
-  onForwardMessage,
+  messageActions,
 }: {
   prompts: Prompts;
   detail: Detail;
@@ -87,8 +86,7 @@ export function Transcript({
   initialSubmission?: InitialSubmissionPreview;
   onOpenMention?(mention: ParsedSessionMention): void;
   onOpenFile?(ref: FileLinkRef): void;
-  onQuoteMessage?(excerpt: MessageExcerpt): void;
-  onForwardMessage?(excerpt: MessageExcerpt): void;
+  messageActions?: ThreadMessageFlowActions;
 }) {
   const { isEn } = useLocale();
   const { messages, session } = detail;
@@ -332,8 +330,7 @@ export function Transcript({
             isEn={isEn}
             onOpenMention={onOpenMention}
             onOpenFile={onOpenFile}
-            onQuoteMessage={onQuoteMessage}
-            onForwardMessage={onForwardMessage}
+            {...messageActions}
           />
           {initialSubmission && !messages.some((m) => m.role === 'user') && (
             <SubmissionPreview

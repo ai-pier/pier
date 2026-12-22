@@ -1,4 +1,13 @@
-import { createContext, useContext, type ReactNode, memo, useMemo, useState } from 'react';
+import {
+  createContext,
+  useContext,
+  type ReactNode,
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   Agent,
   LiveMessage,
@@ -7,25 +16,28 @@ import type {
   Presentation,
   TurnSummary,
 } from '@ai-pier/core';
-import type { PierImageLoader, LocalImagePreview, TurnImage } from './image-loader.ts';
+import type { PierImageLoader, LocalImagePreview } from './image-loader.ts';
 import type { PierToolBodyLoader } from './tool-body-loader.ts';
 import { Visualization, type PierHtmlLoader } from './flow/Visualization.tsx';
-import { TurnImages } from './TurnImages.tsx';
 import { CardHistory } from './flow/CardHost.tsx';
 import { HtmlRuntimeAssets } from './flow/HtmlPreview.tsx';
 import { FileLinkHandler, RichText } from './flow/RichText.tsx';
-import { parseFileLink, type FileLinkRef } from './flow/file-link.ts';
+import type { FileLinkRef } from './flow/file-link.ts';
+import { FlowAttachments } from './flow/FlowAttachments.tsx';
 import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 import { UserBubble } from './flow/UserBubble.tsx';
 import { UnlinkedOutputs } from './flow/UnlinkedOutputs.tsx';
 import { AnswerMessageArticle, UserMessageBlock } from './flow/AnswerMessageArticle.tsx';
 import { MessageActionSheet } from './flow/MessageActionSheet.tsx';
+import {
+  TextSelectionActionPopover,
+  type MessageActionsResolver,
+} from './flow/TextSelectionActionPopover.tsx';
 import type { MessageExcerpt } from './flow/message-excerpt.ts';
 import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
 import { sectionDuration } from './flow/run-presentation.ts';
 import { WorkSteps } from './WorkSteps.tsx';
-import { webLink } from './flow/view-data.ts';
 
 export { exchangeStartAt } from '@ai-pier/core/timeline';
 
@@ -63,6 +75,11 @@ type FlowScope = FlowContext & {
   onOpenFile?: (ref: FileLinkRef) => void;
   onQuoteMessage?: (excerpt: MessageExcerpt) => void;
   onForwardMessage?: (excerpt: MessageExcerpt) => void;
+  multiSelectActive?: boolean;
+  selectedMessageKeys?: ReadonlySet<string>;
+  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
+  onToggleMultiSelect?: (excerpt: MessageExcerpt) => void;
+  resolveMessageActions?: MessageActionsResolver;
   onOpenSheet: (excerpt: MessageExcerpt) => void;
 };
 const Scope = createContext<FlowScope | null>(null);
@@ -83,74 +100,16 @@ function slot<T>(
   return result === undefined ? preset : result;
 }
 
-function Attachment({ message }: { message: Message }) {
-  const scope = useScope();
-  const p = message.presentation;
-  if (p?.kind !== 'attachment') return null;
-  const name = p.name || message.text || '附件',
-    href = webLink(p.url),
-    fileRef = !href ? parseFileLink(p.url) : undefined;
-  return (
-    <div className="flow-attachment">
-      <small>附件</small>
-      {href ? (
-        <a href={href} target="_blank" rel="noopener noreferrer">
-          {name}
-        </a>
-      ) : fileRef && scope.onOpenFile ? (
-        <button
-          type="button"
-          className="flow-file-chip"
-          data-testid="file-link-chip"
-          data-file-path={fileRef.path}
-          title={fileRef.path}
-          onClick={() => scope.onOpenFile!(fileRef)}
-        >
-          <span className="flow-file-chip-name">{fileRef.name}</span>
-        </button>
-      ) : (
-        <span>{name}</span>
-      )}
-      {p.mediaType && <small>{p.mediaType}</small>}
-    </div>
-  );
-}
-
-function image(m: Message) {
-  const p = m.presentation;
-  return p?.kind === 'attachment' && p.imageKey
-    ? { imageKey: p.imageKey, name: p.name }
-    : undefined;
-}
-
 function Attachments({ items }: { items: readonly Message[] }) {
-  const scope = useScope(),
-    { client, sessionId, imagePreviews } = scope;
-  const media = new Map<string, TurnImage>();
-  const files: Message[] = [];
-  for (const m of items) {
-    if (m.presentation?.kind !== 'attachment') continue;
-    const img = image(m);
-    if (img && client) {
-      const preview = imagePreviews?.get(img.imageKey);
-      media.set(img.imageKey, {
-        ...img,
-        preview:
-          preview?.sourceMessageId && preview.sourceMessageId !== m.sourceMessageId
-            ? undefined
-            : preview,
-      });
-    } else files.push(m);
-  }
+  const scope = useScope();
   const preset = (
-    <>
-      {client && media.size > 0 && (
-        <TurnImages client={client} sessionId={sessionId} images={[...media.values()]} />
-      )}
-      {files.map((m) => (
-        <Attachment key={m.id} message={m} />
-      ))}
-    </>
+    <FlowAttachments
+      items={items}
+      client={scope.client}
+      sessionId={scope.sessionId}
+      imagePreviews={scope.imagePreviews}
+      onOpenFile={scope.onOpenFile}
+    />
   );
   return slot(
     scope.renderers?.attachment,
@@ -283,6 +242,11 @@ function Exchange() {
             onOpenMention={scope.onOpenMention}
             onQuote={scope.onQuoteMessage}
             onForward={scope.onForwardMessage}
+            multiSelectActive={scope.multiSelectActive}
+            selectedMessageKeys={scope.selectedMessageKeys}
+            onEnterMultiSelect={scope.onEnterMultiSelect}
+            onToggleMultiSelect={scope.onToggleMultiSelect}
+            resolveMessageActions={scope.resolveMessageActions}
             onOpenSheet={scope.onOpenSheet}
             attachments={
               inputAttachments.length ? <Attachments items={inputAttachments} /> : undefined
@@ -341,6 +305,11 @@ function Exchange() {
             isEn={scope.isEn}
             onQuote={scope.onQuoteMessage}
             onForward={scope.onForwardMessage}
+            multiSelectActive={scope.multiSelectActive}
+            selectedMessageKeys={scope.selectedMessageKeys}
+            onEnterMultiSelect={scope.onEnterMultiSelect}
+            onToggleMultiSelect={scope.onToggleMultiSelect}
+            resolveMessageActions={scope.resolveMessageActions}
             onOpenSheet={scope.onOpenSheet}
           >
             {slot(
@@ -413,6 +382,16 @@ export interface MessageFlowProps {
   onQuoteMessage?: (excerpt: MessageExcerpt) => void;
   /** Invoked when the user chooses to forward a message to another session. */
   onForwardMessage?: (excerpt: MessageExcerpt) => void;
+  /** Whether multi-select mode is currently active for this transcript. */
+  multiSelectActive?: boolean;
+  /** Selected message keys (produced by `messageExcerptKey`) while multi-select is active. */
+  selectedMessageKeys?: ReadonlySet<string>;
+  /** Invoked when the user enters multi-select mode from a message action bar or sheet. */
+  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
+  /** Invoked when the user toggles a message in multi-select mode. */
+  onToggleMultiSelect?: (excerpt: MessageExcerpt) => void;
+  /** Generic plugin action resolver for single, multi, and partial text selection contexts. */
+  resolveMessageActions?: MessageActionsResolver;
   /** Locale flag for built-in message action labels. Falls back to `<html lang>`. */
   isEn?: boolean;
 }
@@ -436,9 +415,18 @@ export function MessageFlow({
   onOpenFile,
   onQuoteMessage,
   onForwardMessage,
+  multiSelectActive = false,
+  selectedMessageKeys,
+  onEnterMultiSelect,
+  onToggleMultiSelect,
+  resolveMessageActions,
   isEn,
 }: MessageFlowProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const [sheetExcerpt, setSheetExcerpt] = useState<MessageExcerpt | null>(null);
+  useEffect(() => {
+    if (multiSelectActive) setSheetExcerpt(null);
+  }, [multiSelectActive, sessionId]);
   const resolvedIsEn =
     isEn ??
     (typeof document !== 'undefined' &&
@@ -452,7 +440,13 @@ export function MessageFlow({
     <HtmlRuntimeAssets.Provider value={htmlRuntimeAssets ?? inheritedAssets}>
       <FileLinkHandler.Provider value={onOpenFile}>
         <CardHistory messages={messages}>
-          <div data-pier-ui="" data-pier-transcript="" className={className}>
+          <div
+            ref={containerRef}
+            data-pier-ui=""
+            data-pier-transcript=""
+            data-multiselect={multiSelectActive ? 'true' : undefined}
+            className={className}
+          >
             {groups.map((exchange) => (
               <Scope.Provider
                 key={sessionId + ':' + exchange.id}
@@ -471,6 +465,11 @@ export function MessageFlow({
                   onOpenFile,
                   onQuoteMessage,
                   onForwardMessage,
+                  multiSelectActive,
+                  selectedMessageKeys,
+                  onEnterMultiSelect,
+                  onToggleMultiSelect,
+                  resolveMessageActions,
                   onOpenSheet: setSheetExcerpt,
                 }}
               >
@@ -482,11 +481,22 @@ export function MessageFlow({
             )}
           </div>
           <MessageActionSheet
-            excerpt={sheetExcerpt}
+            excerpt={multiSelectActive ? null : sheetExcerpt}
             isEn={resolvedIsEn}
             onClose={() => setSheetExcerpt(null)}
             onQuote={onQuoteMessage}
             onForward={onForwardMessage}
+            onEnterMultiSelect={onEnterMultiSelect}
+            resolveMessageActions={resolveMessageActions}
+          />
+          <TextSelectionActionPopover
+            containerRef={containerRef}
+            sessionId={sessionId}
+            enabled={!multiSelectActive}
+            isEn={resolvedIsEn}
+            onQuote={onQuoteMessage}
+            onForward={onForwardMessage}
+            resolveMessageActions={resolveMessageActions}
           />
         </CardHistory>
       </FileLinkHandler.Provider>

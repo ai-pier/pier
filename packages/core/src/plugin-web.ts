@@ -68,6 +68,34 @@ export interface SidebarSessionMenuItem {
   children?: readonly SidebarSessionMenuItem[];
   onSelect?(): void;
 }
+export interface PluginMessageExcerpt {
+  sessionId: string;
+  messageIds: readonly string[];
+  role: 'user' | 'assistant';
+  text: string;
+  at?: string;
+  isPartialSelection?: boolean;
+}
+export type MessageSelectionKind = 'single' | 'multi' | 'partial';
+export interface MessageActionContext {
+  session: Session;
+  excerpts: readonly PluginMessageExcerpt[];
+  selectionKind: MessageSelectionKind;
+  isEn: boolean;
+  close(): void;
+}
+export interface MessageActionItem {
+  id: string;
+  label: string;
+  icon?: string;
+  tone?: 'default' | 'primary' | 'danger';
+  disabled?: boolean;
+  title?: string;
+  onSelect(): void | Promise<void>;
+}
+export type MessageActionProvider = (
+  ctx: MessageActionContext,
+) => readonly MessageActionItem[] | undefined;
 export interface SidebarSessionRowOptions {
   session: Session;
   selected?: boolean;
@@ -425,4 +453,5 @@ export interface PierWebPluginHost {
       context: { isEn: boolean },
     ) => readonly SidebarSessionMenuItem[] | undefined,
   ): () => void;
+  registerMessageActionProvider(provider: MessageActionProvider): () => void;
 }

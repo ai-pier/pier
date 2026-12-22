@@ -18,7 +18,7 @@ import { HighlightedCode } from './HighlightedCode.tsx';
 import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
-import { useLongPress } from './useLongPress.ts';
+import { isInteractiveTarget, useLongPress } from './useLongPress.ts';
 import { webLink } from './view-data.ts';
 
 export { BubbleTransformer, UserBubbleMarkdown };
@@ -330,6 +330,11 @@ export function UserBubble({
   pinnedTime = false,
   actionSlot,
   onLongPress,
+  selectableMessage = false,
+  multiSelectActive = false,
+  multiSelected = false,
+  selectControl,
+  onToggleMultiSelect,
 }: {
   messages: readonly Message[];
   attachments?: ReactNode;
@@ -339,6 +344,11 @@ export function UserBubble({
   pinnedTime?: boolean;
   actionSlot?: ReactNode;
   onLongPress?(): void;
+  selectableMessage?: boolean;
+  multiSelectActive?: boolean;
+  multiSelected?: boolean;
+  selectControl?: ReactNode;
+  onToggleMultiSelect?(): void;
 }) {
   const markdownEnabled = useContext(UserBubbleMarkdown);
   const text = messages
@@ -424,12 +434,27 @@ export function UserBubble({
   const first = messages[0];
   return (
     <article
-      className="flow-user"
+      className={
+        'flow-user' +
+        (multiSelectActive ? ' is-multiselect' : '') +
+        (multiSelected ? ' is-selected' : '')
+      }
       data-testid="message"
       data-role="user"
       data-message-id={first.id}
+      data-selectable-message={selectableMessage ? 'true' : undefined}
+      data-selected={multiSelected ? 'true' : undefined}
+      onClick={
+        multiSelectActive && onToggleMultiSelect
+          ? (event) => {
+              if (isInteractiveTarget(event.target)) return;
+              onToggleMultiSelect();
+            }
+          : undefined
+      }
       {...longPress}
     >
+      {selectControl}
       {(parsed.peer || body || trailingMentions.length > 0) && (
         <div className="flow-user-bubble">
           {parsed.peer && (

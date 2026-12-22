@@ -2,6 +2,9 @@ import type { Session } from '@ai-pier/core';
 import type {
   BubblePresentation,
   MentionRank,
+  MessageActionContext,
+  MessageActionItem,
+  MessageActionProvider,
   PierCoordinatorAssistRequest,
   PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
@@ -76,6 +79,7 @@ export function createPluginRegistry(
   const rankers = new Set<Callback<'registerMentionRanker'>>();
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
   const sessionMenuProviders = new Set<Callback<'registerSidebarSessionMenuProvider'>>();
+  const messageActionProviders = new Set<MessageActionProvider>();
   const coordinatorResolvers = new Set<PierCoordinatorResolver>();
   const coordinatorCandidateFilters = new Set<PierCoordinatorCandidateFilter>();
   let sequence = 0;
@@ -303,6 +307,26 @@ export function createPluginRegistry(
           sessionMenuProviders,
           (session, context) => scope.guard('sessionMenu', () => fn(session, context)) ?? [],
         ),
+      registerMessageActionProvider: (fn) => {
+        if (typeof fn !== 'function') throw new Error('Invalid message action provider');
+        return add(
+          messageActionProviders,
+          (context) =>
+            scope.guard('messageAction', () => {
+              const contributed = fn(context);
+              if (!contributed?.length) return [];
+              return contributed.filter(
+                (item): item is MessageActionItem =>
+                  Boolean(item) &&
+                  typeof item.id === 'string' &&
+                  item.id.trim().length > 0 &&
+                  typeof item.label === 'string' &&
+                  item.label.trim().length > 0 &&
+                  typeof item.onSelect === 'function',
+              );
+            }) ?? [],
+        );
+      },
       registerMentionRanker: (fn) =>
         add(
           rankers,
@@ -420,6 +444,19 @@ export function createPluginRegistry(
         const items: SidebarSessionMenuItem[] = [];
         for (const fn of sessionMenuProviders) {
           const contributed = fn(session, context);
+          if (contributed?.length) items.push(...contributed);
+        }
+        return items;
+      },
+      messageActions(context: MessageActionContext): MessageActionItem[] {
+        const items: MessageActionItem[] = [];
+        for (const fn of messageActionProviders) {
+          let contributed: readonly MessageActionItem[] | undefined;
+          try {
+            contributed = fn(context);
+          } catch {
+            continue;
+          }
           if (contributed?.length) items.push(...contributed);
         }
         return items;

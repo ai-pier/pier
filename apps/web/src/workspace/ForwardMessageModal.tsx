@@ -1,10 +1,13 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { agentName, type Session } from '@ai-pier/core';
-import { acquireBodyScrollLock, formatForwardedExcerpt, type MessageExcerpt } from '@ai-pier/react';
+import {
+  acquireBodyScrollLock,
+  formatMergedForwardedExcerpts,
+  type MessageExcerpt,
+} from '@ai-pier/react';
 import { focusInputIfDesktop, shouldAutoFocusInput } from '@ai-pier/react/shell';
 import type { PierClient } from '@ai-pier/sdk';
-import { AgentLogo } from '../AgentLogo.tsx';
 import { appendForwardDraft, hasUnconfirmedComposerSend } from '../composer-draft.ts';
 import { centerDeviceLabel, centerDeviceName } from '../DeviceBadge.tsx';
 import { problem } from '../environment.ts';
@@ -12,7 +15,6 @@ import { Icon } from '../Icon.tsx';
 import { mentionSections, visibleMentions } from '../mention-candidates.ts';
 import { sessionToMention } from '../mention-text.ts';
 import { useMobileOverlay } from '../mobile/useMobileNavStack.ts';
-import { projectBasename } from '../orchestration.ts';
 import { useMentionPlugins } from '../plugin-host.ts';
 import {
   buildForwardPayloadKey,
@@ -23,9 +25,14 @@ import {
   validateForwardTextLength,
   type ForwardAttemptState,
 } from './forward-send.ts';
+import {
+  describeForwardExcerpts,
+  ForwardMessageModalFooter,
+} from './ForwardMessageModalFooter.tsx';
+import { ForwardSessionList } from './ForwardSessionList.tsx';
 
 export interface ForwardMessageModalProps {
-  excerpt: MessageExcerpt | null;
+  excerpts: readonly MessageExcerpt[];
   sourceSession?: Session;
   sessions: readonly Session[];
   client: PierClient;
@@ -52,7 +59,7 @@ function matchesSearch(session: Session, needle: string): boolean {
 }
 
 export function ForwardMessageModal({
-  excerpt,
+  excerpts,
   sourceSession,
   sessions,
   client,
@@ -81,11 +88,11 @@ export function ForwardMessageModal({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [recoveryTarget, setRecoveryTarget] = useState<Session | null>(null);
 
-  const open = Boolean(excerpt);
+  const open = excerpts.length > 0;
   sendingRef.current = sending;
 
   useEffect(() => {
-    if (!excerpt) return;
+    if (!open) return;
     attemptRef.current = null;
     setQuery('');
     setSelectedId(null);
@@ -98,7 +105,7 @@ export function ForwardMessageModal({
     setRecoveryTarget(null);
     const timer = setTimeout(() => focusInputIfDesktop(searchRef.current), 0);
     return () => clearTimeout(timer);
-  }, [excerpt]);
+  }, [open, excerpts]);
 
   useMobileOverlay(open, 'forward-message', () => {
     if (!sendingRef.current) onClose();
@@ -175,19 +182,26 @@ export function ForwardMessageModal({
     [selectedId, sessions],
   );
 
-  if (!excerpt || typeof document === 'undefined') return null;
+  if (!open || typeof document === 'undefined') return null;
 
-  const sourceTitle = sourceSession?.title?.trim() || excerpt.sessionId;
-  const roleLabel =
-    excerpt.role === 'user' ? (isEn ? 'User' : '用户') : isEn ? 'Assistant' : '助手';
+  const first = excerpts[0]!;
+  const sourceTitle = sourceSession?.title?.trim() || first.sessionId;
+  const { modalTitle, previewMeta, previewText, isLongPreview } = describeForwardExcerpts(
+    excerpts,
+    sourceTitle,
+    isEn,
+  );
   const centerLabel = centerDeviceLabel(locale);
-  const isLongPreview = excerpt.text.length > 160 || excerpt.text.split('\n').length > 3;
   const isSelfTarget = Boolean(
     selectedTarget && sourceSession && selectedTarget.id === sourceSession.id,
   );
-  const lockedForCurrentTarget = Boolean(
-    selectedTarget && recoveryTarget && recoveryTarget.id === selectedTarget.id,
+  const persistedTargetLock = Boolean(
+    selectedTarget && hasUnconfirmedComposerSend(selectedTarget.id),
   );
+  const lockedForCurrentTarget = Boolean(
+    selectedTarget && (persistedTargetLock || recoveryTarget?.id === selectedTarget.id),
+  );
+  const activeRecoveryTarget = lockedForCurrentTarget ? (selectedTarget ?? null) : null;
   const canAct = Boolean(selectedTarget) && !sending;
   const canSendNow = canAct && !lockedForCurrentTarget;
 
@@ -200,7 +214,7 @@ export function ForwardMessageModal({
   }
 
   function buildPayload(target: Session) {
-    const formatted = formatForwardedExcerpt(excerpt!, {
+    const formatted = formatMergedForwardedExcerpts(excerpts, {
       sourceTitle: sourceSession?.title,
       note,
       isEn,
@@ -332,7 +346,7 @@ export function ForwardMessageModal({
         <div className="fwd-modal-grabber" aria-hidden="true" />
         <header className="fwd-modal-head">
           <h2 id={titleId} className="fwd-modal-title">
-            {isEn ? 'Forward message' : '转发消息'}
+            {modalTitle}
           </h2>
           <button
             type="button"
@@ -349,9 +363,7 @@ export function ForwardMessageModal({
         <div className="fwd-modal-body">
           <div className="fwd-preview" data-testid="forward-excerpt-preview">
             <div className="fwd-preview-head">
-              <span className="fwd-preview-meta">
-                {roleLabel} · {sourceTitle}
-              </span>
+              <span className="fwd-preview-meta">{previewMeta}</span>
               {isLongPreview && (
                 <button
                   type="button"
@@ -363,7 +375,7 @@ export function ForwardMessageModal({
               )}
             </div>
             <div className={'fwd-preview-text' + (previewExpanded ? ' is-expanded' : '')}>
-              {excerpt.text}
+              {previewText}
             </div>
           </div>
 
@@ -383,107 +395,23 @@ export function ForwardMessageModal({
             />
           </div>
 
-          <div
-            className="fwd-session-list"
-            role="listbox"
-            aria-label={isEn ? 'Target sessions' : '目标会话列表'}
-            data-testid="forward-session-list"
-          >
-            {!groups.length ? (
-              <p className="fwd-empty">
-                {query
-                  ? isEn
-                    ? `No sessions matching "${query}"`
-                    : `未找到匹配「${query}」的会话`
-                  : isEn
-                    ? 'No sessions available'
-                    : '暂无可转发的会话'}
-              </p>
-            ) : (
-              groups.map(({ group, expanded, count, sessions: groupSessions }) => (
-                <Fragment key={group?.id ?? 'default'}>
-                  {group && (
-                    <button
-                      type="button"
-                      className="mention-group-heading fwd-group-heading"
-                      data-testid="forward-group"
-                      aria-expanded={expanded}
-                      disabled={searching}
-                      onClick={() => toggleGroup(group.id)}
-                    >
-                      {!searching && (
-                        <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={13} />
-                      )}
-                      <span className="mention-group-label">{group.label}</span>
-                      {group.badge && <span className="mention-group-badge">{group.badge}</span>}
-                      <span className="mention-group-count">{count}</span>
-                    </button>
-                  )}
-                  {groupSessions.map((session) => {
-                    const isSelected = session.id === selectedId;
-                    const isCurrent = session.id === sourceSession?.id;
-                    const rank = ranks?.get(session.id);
-                    return (
-                      <button
-                        key={session.id}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        disabled={sending}
-                        data-testid="forward-session-option"
-                        data-session-id={session.id}
-                        className={'fwd-session-option' + (isSelected ? ' is-selected' : '')}
-                        onClick={() => {
-                          setSelectedId(session.id);
-                          setErrorText(null);
-                          if (recoveryTarget && recoveryTarget.id !== session.id) {
-                            setRecoveryTarget(null);
-                          }
-                        }}
-                      >
-                        <AgentLogo
-                          agent={session.agent}
-                          label={session.agentLabel}
-                          size="sm"
-                          decorative
-                        />
-                        <span className="fwd-option-copy">
-                          <span className="fwd-option-top">
-                            <strong>
-                              {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
-                            </strong>
-                            {rank?.label && (
-                              <span
-                                className="mention-plugin-badge"
-                                data-highlight={rank.highlight}
-                              >
-                                {rank.label}
-                              </span>
-                            )}
-                            {isCurrent && (
-                              <span className="fwd-current-badge">
-                                {isEn ? 'Current session' : '当前会话'}
-                              </span>
-                            )}
-                          </span>
-                          <small>
-                            {session.device?.name ?? centerLabel}
-                            {session.cwd ? ` · ${projectBasename(session.cwd)}` : ''}
-                            {session.pierMcp ? (isEn ? ' · Collab' : ' · 可协作') : ''}
-                          </small>
-                        </span>
-                        {isSelected && (
-                          <span className="fwd-option-check" aria-hidden="true">
-                            <Icon name="check" size={14} />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </Fragment>
-              ))
-            )}
-          </div>
+          <ForwardSessionList
+            groups={groups}
+            query={query}
+            searching={searching}
+            sending={sending}
+            selectedId={selectedId}
+            sourceSessionId={sourceSession?.id}
+            ranks={ranks}
+            centerLabel={centerLabel}
+            isEn={isEn}
+            onToggleGroup={toggleGroup}
+            onSelectSession={(session) => {
+              setSelectedId(session.id);
+              setErrorText(null);
+              setRecoveryTarget(hasUnconfirmedComposerSend(session.id) ? session : null);
+            }}
+          />
 
           <div className="fwd-controls">
             <textarea
@@ -516,44 +444,19 @@ export function ForwardMessageModal({
               </span>
             </label>
           </div>
-
-          {errorText && (
-            <div className="fwd-error" role="alert" data-testid="forward-error">
-              <span className="fwd-error-text">{errorText}</span>
-              {recoveryTarget && onReviewTarget && (
-                <button
-                  type="button"
-                  className="fwd-error-action"
-                  data-testid="forward-review-target-btn"
-                  onClick={() => onReviewTarget(recoveryTarget)}
-                >
-                  {isEn ? 'Review in target session' : '前往目标会话核对'}
-                </button>
-              )}
-            </div>
-          )}
         </div>
 
-        <footer className="fwd-modal-footer" data-testid="forward-modal-actions">
-          <button
-            type="button"
-            className="fwd-btn-secondary"
-            data-testid="forward-send-btn"
-            disabled={!canSendNow}
-            onClick={() => void handleSendNow()}
-          >
-            {sending ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send now' : '立即发送'}
-          </button>
-          <button
-            type="button"
-            className="fwd-btn-primary"
-            data-testid="forward-draft-btn"
-            disabled={!canAct}
-            onClick={handleInsertDraft}
-          >
-            {isEn ? 'Insert into draft & open' : '填入目标草稿并跳转'}
-          </button>
-        </footer>
+        <ForwardMessageModalFooter
+          isEn={isEn}
+          sending={sending}
+          canAct={canAct}
+          canSendNow={canSendNow}
+          errorText={errorText}
+          recoveryTarget={activeRecoveryTarget}
+          onSendNow={() => void handleSendNow()}
+          onInsertDraft={handleInsertDraft}
+          onReviewTarget={onReviewTarget}
+        />
       </div>
     </div>,
     document.body,

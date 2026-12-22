@@ -1,28 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import type { Session } from '@ai-pier/core';
-import { formatQuotedExcerpt, type MessageExcerpt } from '@ai-pier/react';
+import type { Message, Session } from '@ai-pier/core';
+import type { MessageActionItem, MessageSelectionKind } from '@ai-pier/core/plugin';
+import {
+  copyExcerptText,
+  formatMergedCopyText,
+  formatMergedQuotedExcerpts,
+  messageExcerptKey,
+  sortExcerptsByTimeline,
+  type MessageActionsResolver,
+  type MessageExcerpt,
+} from '@ai-pier/react';
 import { shouldAutoFocusInput } from '@ai-pier/react/shell';
 import type { PierClient } from '@ai-pier/sdk';
 import { appendComposerDraft, hasUnconfirmedComposerSend } from '../composer-draft.ts';
 import { navigate } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
 import { pierKeys } from '../pier-cache.ts';
+import { useMessageActionPlugins } from '../plugin-host.ts';
 import { ForwardMessageModal } from './ForwardMessageModal.tsx';
+import { MultiSelectActionBar } from './MultiSelectActionBar.tsx';
 
 interface ForwardNotice {
   id: number;
-  tone: 'info' | 'success';
+  tone: 'info' | 'success' | 'error';
   message: string;
   targetSessionId?: string;
 }
 
+export interface ThreadMessageFlowActions {
+  onQuoteMessage?: (excerpt: MessageExcerpt) => void;
+  onForwardMessage?: (excerpt: MessageExcerpt) => void;
+  multiSelectActive: boolean;
+  selectedMessageKeys: ReadonlySet<string>;
+  onEnterMultiSelect: (excerpt: MessageExcerpt) => void;
+  onToggleMultiSelect: (excerpt: MessageExcerpt) => void;
+  resolveMessageActions?: MessageActionsResolver;
+}
+
 const TOAST_TTL_MS = 6000;
+const EMPTY_EXCERPTS: readonly MessageExcerpt[] = [];
+const EMPTY_MESSAGES: readonly Message[] = [];
 
 export function useThreadMessageActions({
   sessionId,
   sourceSession,
+  messages = EMPTY_MESSAGES,
   sessions,
   client,
   canReply,
@@ -32,6 +56,7 @@ export function useThreadMessageActions({
 }: {
   sessionId: string;
   sourceSession?: Session;
+  messages?: readonly Message[];
   sessions: readonly Session[];
   client: PierClient;
   canReply: boolean;
@@ -40,10 +65,17 @@ export function useThreadMessageActions({
   pluginData?: Record<string, unknown>;
 }) {
   const cache = useQueryClient();
-  const [forwardExcerpt, setForwardExcerpt] = useState<MessageExcerpt | null>(null);
+  const pluginActionsHost = useMessageActionPlugins();
+  const [forwardExcerpts, setForwardExcerpts] = useState<readonly MessageExcerpt[]>(EMPTY_EXCERPTS);
+  const [multiSelectActive, setMultiSelectActive] = useState(false);
+  const [selectedByKey, setSelectedByKey] = useState<ReadonlyMap<string, MessageExcerpt>>(
+    () => new Map(),
+  );
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const [notice, setNotice] = useState<ForwardNotice | null>(null);
   const seqRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const dismissNotice = useCallback(() => {
     if (timerRef.current !== null) {
@@ -66,14 +98,49 @@ export function useThreadMessageActions({
     [],
   );
 
+  const exitMultiSelect = useCallback(() => {
+    setMultiSelectActive(false);
+    setSelectedByKey(new Map());
+    setCopyState('idle');
+  }, []);
+
+  useEffect(() => {
+    exitMultiSelect();
+    setForwardExcerpts(EMPTY_EXCERPTS);
+  }, [sessionId, exitMultiSelect]);
+
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) clearTimeout(timerRef.current);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     };
   }, []);
 
-  const onQuoteMessage = useCallback(
-    (excerpt: MessageExcerpt) => {
+  useEffect(() => {
+    if (!multiSelectActive || forwardExcerpts.length > 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        exitMultiSelect();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [multiSelectActive, forwardExcerpts.length, exitMultiSelect]);
+
+  const selectedMessageKeys = useMemo<ReadonlySet<string>>(
+    () => new Set(selectedByKey.keys()),
+    [selectedByKey],
+  );
+
+  const selectedExcerpts = useMemo(
+    () => sortExcerptsByTimeline([...selectedByKey.values()], messages),
+    [selectedByKey, messages],
+  );
+
+  const quoteExcerpts = useCallback(
+    (excerpts: readonly MessageExcerpt[]): boolean => {
+      if (!excerpts.length) return false;
       if (hasUnconfirmedComposerSend(sessionId)) {
         showNotice(
           'info',
@@ -81,28 +148,117 @@ export function useThreadMessageActions({
             ? 'This session has an unconfirmed send pending verification. Resolve it in the composer before quoting.'
             : '当前会话有待核对的发送，请先在输入框核对后再引用。',
         );
-        return;
+        return false;
       }
-      const quoted = formatQuotedExcerpt(excerpt, { isEn });
-      if (!quoted) return;
+      const quoted = formatMergedQuotedExcerpts(excerpts, { isEn });
+      if (!quoted) return false;
       void appendComposerDraft(sessionId, {
         markdown: quoted,
         focus: shouldAutoFocusInput(),
       }).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        showNotice('info', isEn ? `Quote failed: ${msg}` : `引用失败：${msg}`);
+        showNotice('error', isEn ? `Quote failed: ${msg}` : `引用失败：${msg}`);
       });
+      return true;
     },
     [sessionId, isEn, showNotice],
   );
 
+  const onQuoteMessage = useCallback(
+    (excerpt: MessageExcerpt) => {
+      quoteExcerpts([excerpt]);
+    },
+    [quoteExcerpts],
+  );
+
   const onForwardMessage = useCallback((excerpt: MessageExcerpt) => {
-    setForwardExcerpt(excerpt);
+    setForwardExcerpts([excerpt]);
   }, []);
+
+  const onEnterMultiSelect = useCallback((initialExcerpt: MessageExcerpt) => {
+    const key = messageExcerptKey(initialExcerpt);
+    setMultiSelectActive(true);
+    setSelectedByKey(new Map([[key, initialExcerpt]]));
+    setCopyState('idle');
+  }, []);
+
+  const onToggleMultiSelect = useCallback((excerpt: MessageExcerpt) => {
+    const key = messageExcerptKey(excerpt);
+    setSelectedByKey((prev) => {
+      const next = new Map(prev);
+      if (next.has(key)) next.delete(key);
+      else next.set(key, excerpt);
+      return next;
+    });
+  }, []);
+
+  const resolveMessageActions = useCallback<MessageActionsResolver>(
+    (excerpts, selectionKind: MessageSelectionKind, close) => {
+      if (!sourceSession || !excerpts.length || !pluginActionsHost) return [];
+      let rawItems: MessageActionItem[];
+      try {
+        rawItems = pluginActionsHost.messageActions({
+          session: sourceSession,
+          excerpts,
+          selectionKind,
+          isEn,
+          close,
+        });
+      } catch (err) {
+        console.error('Message action provider failed', err);
+        return [];
+      }
+      if (!rawItems.length) return [];
+      return rawItems.map((item) => ({
+        ...item,
+        onSelect: async () => {
+          try {
+            await item.onSelect();
+          } catch (err) {
+            console.error('Message plugin action failed', item.id, err);
+            const msg = err instanceof Error && err.message ? err.message : String(err);
+            showNotice(
+              'error',
+              isEn ? `Action "${item.label}" failed: ${msg}` : `操作「${item.label}」失败：${msg}`,
+            );
+          }
+        },
+      }));
+    },
+    [sourceSession, pluginActionsHost, isEn, showNotice],
+  );
+
+  const handleCopyMulti = useCallback(async () => {
+    if (!selectedExcerpts.length) return;
+    const text = formatMergedCopyText(selectedExcerpts, { isEn });
+    const result = await copyExcerptText(text);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    setCopyState(result.ok ? 'copied' : 'error');
+    if (!result.ok) {
+      showNotice('error', isEn ? `Copy failed: ${result.error}` : `复制失败：${result.error}`);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopyState('idle');
+      copyTimerRef.current = null;
+    }, 1800);
+  }, [selectedExcerpts, isEn, showNotice]);
+
+  const handleQuoteMulti = useCallback(() => {
+    if (!selectedExcerpts.length) return;
+    if (quoteExcerpts(selectedExcerpts)) {
+      exitMultiSelect();
+    }
+  }, [selectedExcerpts, quoteExcerpts, exitMultiSelect]);
+
+  const handleForwardMulti = useCallback(() => {
+    if (!selectedExcerpts.length) return;
+    setForwardExcerpts(selectedExcerpts);
+  }, [selectedExcerpts]);
 
   const handlePrefilledDraft = useCallback(
     (target: Session) => {
-      setForwardExcerpt(null);
+      setForwardExcerpts(EMPTY_EXCERPTS);
+      exitMultiSelect();
       navigate(target.id);
       const title = target.title || target.id;
       showNotice(
@@ -112,12 +268,13 @@ export function useThreadMessageActions({
           : `已填入「${title}」草稿，请确认后发送。`,
       );
     },
-    [isEn, showNotice],
+    [exitMultiSelect, isEn, showNotice],
   );
 
   const handleSent = useCallback(
     (target: Session) => {
-      setForwardExcerpt(null);
+      setForwardExcerpts(EMPTY_EXCERPTS);
+      exitMultiSelect();
       void Promise.all([
         cache.invalidateQueries({ queryKey: pierKeys.session(target.id) }),
         cache.invalidateQueries({ queryKey: pierKeys.catalog }),
@@ -129,21 +286,69 @@ export function useThreadMessageActions({
         target.id,
       );
     },
-    [cache, isEn, showNotice],
+    [cache, exitMultiSelect, isEn, showNotice],
   );
 
   const handleReviewTarget = useCallback((target: Session) => {
-    setForwardExcerpt(null);
+    setForwardExcerpts(EMPTY_EXCERPTS);
     navigate(target.id);
   }, []);
+
+  const multiPluginActions = useMemo(
+    () =>
+      multiSelectActive && selectedExcerpts.length > 0
+        ? resolveMessageActions(selectedExcerpts, 'multi', exitMultiSelect)
+        : [],
+    [multiSelectActive, selectedExcerpts, resolveMessageActions, exitMultiSelect],
+  );
+
+  const flowProps = useMemo<ThreadMessageFlowActions>(
+    () => ({
+      onQuoteMessage: canReply ? onQuoteMessage : undefined,
+      onForwardMessage: sessions.length > 0 ? onForwardMessage : undefined,
+      multiSelectActive,
+      selectedMessageKeys,
+      onEnterMultiSelect,
+      onToggleMultiSelect,
+      resolveMessageActions: sourceSession && pluginActionsHost ? resolveMessageActions : undefined,
+    }),
+    [
+      canReply,
+      onQuoteMessage,
+      sessions.length,
+      onForwardMessage,
+      multiSelectActive,
+      selectedMessageKeys,
+      onEnterMultiSelect,
+      onToggleMultiSelect,
+      sourceSession,
+      pluginActionsHost,
+      resolveMessageActions,
+    ],
+  );
+
+  const bottomBar = multiSelectActive ? (
+    <MultiSelectActionBar
+      selectedCount={selectedExcerpts.length}
+      isEn={isEn}
+      canQuote={canReply}
+      canForward={sessions.length > 0}
+      copyState={copyState}
+      pluginActions={multiPluginActions}
+      onCopy={() => void handleCopyMulti()}
+      onQuote={handleQuoteMulti}
+      onForward={handleForwardMulti}
+      onCancel={exitMultiSelect}
+    />
+  ) : null;
 
   const toastPortal =
     notice && typeof document !== 'undefined'
       ? createPortal(
           <div
             className={`fwd-toast is-${notice.tone}`}
-            role="status"
-            aria-live="polite"
+            role={notice.tone === 'error' ? 'alert' : 'status'}
+            aria-live={notice.tone === 'error' ? 'assertive' : 'polite'}
             data-testid="forward-toast"
           >
             <span className="fwd-toast-text">{notice.message}</span>
@@ -177,14 +382,14 @@ export function useThreadMessageActions({
   const overlay = (
     <>
       <ForwardMessageModal
-        excerpt={forwardExcerpt}
+        excerpts={forwardExcerpts}
         sourceSession={sourceSession}
         sessions={sessions}
         client={client}
         locale={locale}
         isEn={isEn}
         pluginData={pluginData}
-        onClose={() => setForwardExcerpt(null)}
+        onClose={() => setForwardExcerpts(EMPTY_EXCERPTS)}
         onPrefilledDraft={handlePrefilledDraft}
         onSent={handleSent}
         onReviewTarget={handleReviewTarget}
@@ -194,8 +399,9 @@ export function useThreadMessageActions({
   );
 
   return {
-    onQuoteMessage: canReply ? onQuoteMessage : undefined,
-    onForwardMessage: sessions.length > 0 ? onForwardMessage : undefined,
+    multiSelectActive,
+    flowProps,
+    bottomBar,
     overlay,
   };
 }
