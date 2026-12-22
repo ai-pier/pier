@@ -14,6 +14,7 @@ import type {
 } from '@ai-pier/core';
 import type { Conversation, ConversationRead, PierSubscriptionOptions } from './index.ts';
 import { patchCatalogActivity } from './catalog-activity-patch.ts';
+import { CatalogDirtyTracker, readCatalogRevision } from './catalog-dirty.ts';
 
 export { createPierHistoryView, type PierHistorySnapshot } from './history-view.ts';
 
@@ -133,17 +134,6 @@ function containsInput(snapshot: unknown, turnId: string, inputId: string) {
   );
 }
 
-function readCatalogRevision(snapshot: unknown): number | undefined {
-  if (!snapshot || typeof snapshot !== 'object' || !('catalog' in snapshot)) return undefined;
-  const meta = (snapshot as { catalog?: unknown }).catalog;
-  if (!meta || typeof meta !== 'object') return undefined;
-  const record = meta as { revision?: unknown; refreshState?: unknown };
-  if (record.refreshState === 'stale') return undefined;
-  return typeof record.revision === 'number' && Number.isSafeInteger(record.revision)
-    ? record.revision
-    : undefined;
-}
-
 function httpStatus(error: unknown) {
   return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
     ? error.status
@@ -229,12 +219,18 @@ export function createPierLifecycle<Snapshot, Catalog>(
     };
   }
 
+  let catalogFetchToken = 0;
+  let completedCatalogStartToken = 0;
+
   function catalogOptions() {
     const list = source.list?.bind(source);
     if (!list) throw new Error('This pier source has no catalog');
-    return readQuery(keys.catalog, 'catalog', undefined, async (signal) => ({
-      data: await list({ signal }),
-    }));
+    return readQuery(keys.catalog, 'catalog', undefined, async (signal) => {
+      const startedToken = ++catalogFetchToken;
+      const data = await list({ signal });
+      completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
+      return { data };
+    });
   }
 
   function detailOptions(id: string, options?: number | DetailReadOptions) {
@@ -306,6 +302,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
     const { session, after, onConnection, onObservation, refreshTransient } = settings;
     const sessions = new Set<string>();
     const liveSessions = new Set<string>();
+    const catalogDirty = new CatalogDirtyTracker();
     let catalog = false;
     let catalogImmediate = false;
     let all = false;
@@ -337,8 +334,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
     function drainCatalog() {
       catalogTimer = undefined;
       if (!catalog) return;
+      const satisfied =
+        !catalogImmediate &&
+        catalogDirty.isSatisfiedBy(cache.getQueryData(keys.catalog), completedCatalogStartToken);
       catalog = false;
       catalogImmediate = false;
+      catalogDirty.clear();
+      if (satisfied) return;
       dirty.set('catalog', keys.catalog);
       if (!refreshing.has('catalog')) {
         void refreshIndependently('catalog', keys.catalog).catch(() => {});
@@ -360,6 +362,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
         dirty.set('catalog', keys.catalog);
         catalog = false;
         catalogImmediate = false;
+        catalogDirty.clear();
       }
       if (all) dirty.set('sessions', keys.sessions);
       else for (const id of sessions) dirty.set('session:' + id, keys.session(id));
@@ -437,10 +440,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
           if (event.type === 'session.activity') {
             const current = cache.getQueryData<Catalog>(keys.catalog);
             const patched = patchCatalogActivity(current, event);
-            if (patched === undefined) markCatalog = true;
-            else if (patched !== current) cache.setQueryData(keys.catalog, patched);
+            if (patched === undefined) {
+              catalogDirty.markUnversioned(catalogFetchToken);
+              markCatalog = true;
+            } else if (patched !== current) cache.setQueryData(keys.catalog, patched);
+          } else if (event.type === 'session.discovered') {
+            catalogDirty.markSessionDiscovered(event.sessionId);
+            markCatalog = true;
           } else {
-            // discovered/removed/updated change identity, title or directory membership.
+            // removed/updated change identity, title or directory membership.
+            catalogDirty.markUnversioned(catalogFetchToken);
             markCatalog = true;
           }
         }
@@ -487,8 +496,17 @@ export function createPierLifecycle<Snapshot, Catalog>(
         onMaintenance: (notice) => {
           if (!disposed) settings.onMaintenance?.(notice);
         },
-        onCatalog: () => {
+        onCatalog: (revision) => {
           if (disposed || !source.list) return;
+          if (
+            !catalogDirty.markCatalogRevision(
+              revision,
+              cache.getQueryData(keys.catalog),
+              catalogFetchToken,
+            )
+          ) {
+            return;
+          }
           catalog = true;
           scheduleCatalog();
         },

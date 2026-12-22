@@ -771,3 +771,52 @@ test('initial SSE ready skips redundant catalog resync only with deterministic s
     );
   }
 });
+
+test('deferred catalogBatchMs skips redundant refetch when an explicit catalog read already satisfied revision and discovered session', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let reads = 0;
+  let serverRevision = 1;
+  let serverSessions: Array<{ id: string }> = [{ id: 'sess-1' }];
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: stream.subscribe,
+      list: async () => {
+        reads += 1;
+        return { catalog: { revision: serverRevision }, sessions: [...serverSessions], issues: [] };
+      },
+      read: async () => 1,
+    },
+    cache,
+    { scope: 'catalog-already-satisfied', batchMs: 0, catalogBatchMs: 80 },
+  );
+  const obs = new QueryObserver(cache, lifecycle.catalogOptions());
+  const stopObs = obs.subscribe(() => {});
+  const stopWatch = lifecycle.watch();
+  t.after(() => {
+    stopWatch();
+    stopObs();
+    cache.clear();
+  });
+
+  await until(() => reads === 1);
+  // Simulate pull-to-refresh discovering a new session: daemon emits session.discovered + catalog(2),
+  // while the pull-to-refresh invalidation immediately fetches revision 2 containing sess-2.
+  serverRevision = 2;
+  serverSessions = [{ id: 'sess-2' }, { id: 'sess-1' }];
+  stream.send('sess-2', 'session.discovered');
+  stream.settings.onCatalog?.(2);
+  await cache.invalidateQueries({ queryKey: lifecycle.keys.catalog });
+  await until(() => reads === 2);
+
+  // Wait beyond catalogBatchMs (80ms) — deferred drain must NOT issue a redundant 3rd fetch.
+  await delay(140);
+  assert.equal(reads, 2, 'satisfied deferred catalog timer must not trigger duplicate fetch');
+
+  // A genuinely newer catalog revision without an explicit fetch must still refetch after catalogBatchMs.
+  serverRevision = 3;
+  serverSessions = [{ id: 'sess-3' }, { id: 'sess-2' }, { id: 'sess-1' }];
+  stream.send('sess-3', 'session.discovered');
+  stream.settings.onCatalog?.(3);
+  await until(() => reads === 3);
+});
