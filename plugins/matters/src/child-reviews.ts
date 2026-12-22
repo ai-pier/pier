@@ -1,8 +1,9 @@
-import type { Activity, Detail, PierEvent } from '@ai-pier/core';
+import type { Activity, Detail, PierEvent, SessionTurnFailure } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import { callback } from './callback-state.ts';
+import { formatDelegationFailureSummary } from './failure-format.ts';
 import {
   consumed,
   isTerminalActivityState,
@@ -72,6 +73,7 @@ export class ChildReviews {
       const sawWork =
         (d.status === 'active' && d.inputRev > 1) ||
         event.type.startsWith('turn.') ||
+        event.type === 'session.failed' ||
         previous === 'running' ||
         previous === 'waiting-approval' ||
         d.lastChildActivity === 'running' ||
@@ -212,20 +214,42 @@ export class ChildReviews {
       }
       return;
     }
+    const failure: SessionTurnFailure | undefined =
+      state === 'failed'
+        ? (detail?.lastFailure ?? detail?.session.lastFailure ?? event?.lastFailure)
+        : undefined;
+    const failureSummary = failure ? formatDelegationFailureSummary(failure) : undefined;
     const last = reviewOutput(state, detail, child, event);
     if (event?.type === 'message.added' && (!last?.reply || last.reply !== event.messageId)) return;
     // Existing reviews created without a checkpoint already consumed their
     // round. Record the first observed output without claiming it a second time.
     const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
     if (!last || baseline) {
+      const enrichFailure =
+        state === 'failed' &&
+        Boolean(failure) &&
+        Boolean(child?.last) &&
+        (child?.last?.failure?.kind !== failure?.kind ||
+          child?.last?.failure?.detail !== failure?.detail ||
+          child?.last?.failure?.resetsAt !== failure?.resetsAt ||
+          d.lastSummary !== failureSummary);
       const progress =
-        baseline || child?.waiting || d.lastChildActivity !== state || consumedInputs.length
+        baseline ||
+        child?.waiting ||
+        d.lastChildActivity !== state ||
+        consumedInputs.length ||
+        enrichFailure
           ? await this.store.transitionDelegation(d.id, {
               expected: d,
               lastChildActivity: state,
               progressOnly: true,
               consumedInputs,
-              child: baseline ? { last } : { ...child, waiting: false },
+              ...(enrichFailure && failureSummary ? { lastSummary: failureSummary } : {}),
+              child: baseline
+                ? { last }
+                : enrichFailure && child?.last
+                  ? { ...child, waiting: false, last: { ...child.last, failure } }
+                  : { ...child, waiting: false },
             })
           : undefined;
       const current = progress ?? d;
@@ -235,7 +259,7 @@ export class ChildReviews {
       return progress;
     }
     // Explicit resume/decision paths can return to manual review at the cap.
-    if (event && d.autoRounds >= d.maxAutoRounds) return this.escalate(d, state);
+    if (event && d.autoRounds >= d.maxAutoRounds) return this.escalate(d, state, failure);
     const matter = await this.store.requireMatter(d.matterId);
     const autoWake = matter.policy.autoWakeSupervisors;
     const pendingCallback = autoWake && d.autoRounds < d.maxAutoRounds;
@@ -243,6 +267,7 @@ export class ChildReviews {
       expected: d,
       status: 'reviewing',
       lastChildActivity: state,
+      ...(failureSummary ? { lastSummary: failureSummary } : {}),
       pendingCallback,
       autoRounds: d.autoRounds + Number(pendingCallback),
       clearInputs: inputs.length > 0,
@@ -257,16 +282,25 @@ export class ChildReviews {
     return updated;
   }
 
-  private async escalate(delegation: MatterDelegation, nextState: TerminalState) {
+  private async escalate(
+    delegation: MatterDelegation,
+    nextState: TerminalState,
+    failure?: SessionTurnFailure,
+  ) {
+    const failureSummary = failure ? formatDelegationFailureSummary(failure) : undefined;
     const escalated = await this.store.transitionDelegation(delegation.id, {
       expected: delegation,
       status: 'needs-human',
       clearInputs: true,
       lastChildActivity: nextState,
       pendingCallback: false,
-      lastSummary: `已达到自动推进轮次上限（${delegation.autoRounds}/${delegation.maxAutoRounds}），请人工确认结果或继续推进。`,
+      lastSummary:
+        failureSummary ??
+        `已达到自动推进轮次上限（${delegation.autoRounds}/${delegation.maxAutoRounds}），请人工确认结果或继续推进。`,
       escalation: {
-        reason: `子任务已自动推进 ${delegation.autoRounds}/${delegation.maxAutoRounds} 轮仍未收口，已触发熔断等待人工核查。`,
+        reason: failureSummary
+          ? `子任务已自动推进 ${delegation.autoRounds}/${delegation.maxAutoRounds} 轮且末轮失败（${failureSummary}），已触发熔断等待人工核查。`
+          : `子任务已自动推进 ${delegation.autoRounds}/${delegation.maxAutoRounds} 轮仍未收口，已触发熔断等待人工核查。`,
         options: ['查看子会话并直接验收收口', '重置自动轮次让主会话继续推进', '手动接管子会话'],
         raisedBy: 'system',
         raisedAt: new Date().toISOString(),

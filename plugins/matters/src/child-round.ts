@@ -1,8 +1,25 @@
 import { z } from 'zod';
-import { hasWaiting, type Activity, type Detail, type PierEvent } from '@ai-pier/core';
+import {
+  hasWaiting,
+  turnFailureKinds,
+  type Activity,
+  type Detail,
+  type PierEvent,
+  type SessionTurnFailure,
+} from '@ai-pier/core';
 import type { DelegationInput } from './model.ts';
 
 const identity = z.string().min(1).optional();
+const turnFailure = z.object({
+  kind: z.enum(turnFailureKinds),
+  code: identity,
+  detail: z.string(),
+  resetsAt: identity,
+  retryable: z.boolean(),
+  observedAt: identity,
+  agent: identity,
+  providerId: identity,
+});
 const dispatch = z.object({ turnId: identity, requestId: identity });
 const reviewed = dispatch.extend({
   state: z.enum(['idle', 'failed', 'interrupted']),
@@ -10,6 +27,7 @@ const reviewed = dispatch.extend({
   input: identity,
   historyTurn: identity,
   updatedAt: z.string(),
+  failure: turnFailure.optional(),
 });
 
 // The last reviewed output and the current dispatch are distinct facts.
@@ -22,7 +40,9 @@ export const childRound = z.object({
   waiting: z.boolean().optional(),
 });
 export type ChildRound = z.infer<typeof childRound>;
-export type ReviewEvent = Partial<Pick<PierEvent, 'type' | 'messageId' | 'turnId' | 'requestId'>>;
+export type ReviewEvent = Partial<
+  Pick<PierEvent, 'type' | 'messageId' | 'turnId' | 'requestId' | 'lastFailure'>
+>;
 export type TerminalState = z.infer<typeof reviewed>['state'];
 
 export function isTerminalActivityState(
@@ -38,6 +58,7 @@ export function eventActivityState(event: PierEvent): Activity['state'] | undefi
   ) {
     return event.activity.state;
   }
+  if (event.type === 'session.failed') return 'failed';
   if (event.type === 'turn.started') return 'running';
   if (event.type === 'turn.completed') return 'idle';
   if (event.type === 'turn.failed') return 'failed';
@@ -118,6 +139,10 @@ export function reviewOutput(
   const historyTurn = detail?.turns?.at(-1)?.id ?? reply?.turnId ?? input?.turnId;
   const last = child?.last;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
+  const failure: SessionTurnFailure | undefined =
+    state === 'failed'
+      ? (detail?.lastFailure ?? detail?.session.lastFailure ?? event?.lastFailure)
+      : undefined;
   const next = {
     state,
     reply: reply?.id,
@@ -133,6 +158,7 @@ export function reviewOutput(
       event?.requestId ??
       child?.start?.requestId ??
       (sameInput && !child?.start ? last?.requestId : undefined),
+    ...(failure && { failure }),
   };
   if (!last || child.start) return next;
   // Only compare native identifiers when both observations carry them. A

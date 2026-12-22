@@ -1,0 +1,524 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { Command } from 'commander';
+import type { FastifyInstance } from 'fastify';
+import { SendJournal } from '../../../apps/daemon/src/journal.ts';
+import { buildServer } from '../../../apps/daemon/src/server.ts';
+import type { Adapter, NativeSession } from '@ai-pier/core';
+import { PierService } from '@ai-pier/core/service';
+import { PierClient } from '@ai-pier/sdk';
+import { registerCli } from '../src/cli.ts';
+import { createMattersPlugin } from '../src/index.ts';
+import { registerBootstrapRoute } from '../src/routes/bootstrap.ts';
+import type { MatterRouteContext } from '../src/routes/context.ts';
+import { registerDelegationRoutes } from '../src/routes/delegations.ts';
+import { registerDispatchRoute } from '../src/routes/dispatch.ts';
+import { registerGroupingRoutes } from '../src/routes/grouping.ts';
+import { registerHandoverRoute } from '../src/routes/handover.ts';
+import { registerMatterRoutes } from '../src/routes/matters.ts';
+import { registerNativeGroupsRoutes } from '../src/routes/native-groups.ts';
+import { registerResolveRoute } from '../src/routes/resolve.ts';
+import { registerSessionRoutes } from '../src/routes/sessions.ts';
+import { registerSettingsRoutes } from '../src/routes/settings.ts';
+
+const ROUTE_HELPER_FILES = new Set(['context.ts', 'dispatch-context.ts', 'schemas.ts']);
+
+const REGISTERED_ROUTE_FILES = new Set([
+  'bootstrap.ts',
+  'delegations.ts',
+  'dispatch.ts',
+  'grouping.ts',
+  'handover.ts',
+  'matters.ts',
+  'native-groups.ts',
+  'resolve.ts',
+  'sessions.ts',
+  'settings.ts',
+]);
+
+// Map every HTTP route registered by plugin-matters to the exact Commander path
+// under `pier` (verified against the live registerCli Command tree).
+const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
+  'GET /matters/templates': 'matter templates',
+  'GET /matters/workspace': 'matter list',
+  'GET /matters': 'matter list',
+  'POST /matters': 'matter create',
+  'GET /matters/:matterId': 'matter show',
+  'PATCH /matters/:matterId': 'matter update',
+  'DELETE /matters/:matterId': 'matter delete',
+  'GET /matters/:matterId/grants': 'matter grant list',
+  'POST /matters/:matterId/grants': 'matter grant add',
+  'DELETE /matters/:matterId/grants/:grantId': 'matter grant revoke',
+  'GET /matters/:matterId/context-packs': 'matter context-pack',
+  'PUT /matters/:matterId/context-packs/:role': 'matter context-pack',
+  'DELETE /matters/:matterId/context-packs/:role': 'matter context-pack',
+  'POST /matters/bootstrap': 'matter start',
+  'GET /matters/settings': 'matter settings',
+  'PATCH /matters/settings': 'matter settings',
+  'PATCH /matters/sessions/:sessionId/index': 'matter note',
+  'GET /matters/sessions/:sessionId/role': 'matter session-context',
+  'GET /matters/sessions/:sessionId/context': 'matter session-context',
+  'POST /matters/:matterId/sessions': 'matter assign',
+  'DELETE /matters/sessions/:sessionId': 'matter unassign',
+  'GET /matters/:matterId/memory': 'matter memory',
+  'PUT /matters/:matterId/memory/:key': 'matter memory',
+  'DELETE /matters/:matterId/memory/:key': 'matter memory delete',
+  'GET /matters/delegations': 'matter delegations',
+  'POST /matters/delegations': 'matter delegate',
+  'POST /matters/delegations/:delegationId/takeover': 'matter takeover',
+  'POST /matters/delegations/:delegationId/resume': 'matter resume',
+  'POST /matters/delegations/:delegationId/worktree/cleanup': 'matter cleanup',
+  'POST /matters/delegations/:delegationId/cancel': 'matter cancel',
+  'PATCH /matters/delegations/:delegationId': 'matter delegation',
+  'POST /matters/delegations/:delegationId/escalate': 'matter escalate',
+  'DELETE /matters/delegations/:delegationId': 'matter delegation',
+  'POST /matters/delegations/:delegationId/resolve': 'matter delegation resolve',
+  'POST /matters/dispatch': 'matter dispatch',
+  'POST /matters/:matterId/handover': 'matter handover',
+  'GET /matters/:matterId/roots': 'matter roots',
+  'POST /matters/:matterId/roots': 'matter roots',
+  'DELETE /matters/:matterId/roots': 'matter roots',
+  'GET /matters/intake/candidates': 'matter intake candidates',
+  'POST /matters/intake/route': 'matter intake route',
+  'GET /matters/sessions/:sessionId/intake': 'matter intake show',
+  'POST /matters/sessions/:sessionId/intake/undo': 'matter intake undo',
+  'GET /plugins/matters/native-groups': 'matter groups',
+  'POST /plugins/matters/native-groups/import': 'matter import-groups',
+  'POST /plugins/matters/:matterId/learn-habits': 'matter learn-habits',
+};
+
+// Explicit UI-only allowlist with rationale (every route outside ROUTE_TO_CLI_COMMAND must appear here).
+const ROUTE_CLI_ALLOWLIST: Readonly<Record<string, string>> = {
+  'POST /matters/:matterId/memory':
+    'Web UI auto-slug memory creation convenience route; CLI uses explicit-key PUT via `pier matter memory <matterId> --set <key>`.',
+  'POST /matters/sessions/:sessionId/intake/apply':
+    'Web UI composer intake confirmation dock action; CLI submits decisions directly via `pier matter intake route`.',
+  'POST /matters/sessions/:sessionId/intake/dismiss':
+    'Web UI composer intake dismissal action; CLI marks standalone directly via `pier matter intake route --decision standalone`.',
+};
+
+function collectRegisteredRoutes(): string[] {
+  const routes: string[] = [];
+  const spyApi = {} as Record<string, (path: string) => void>;
+  for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+    spyApi[method] = (path: string) => {
+      routes.push(`${method.toUpperCase()} ${path}`);
+    };
+  }
+  const fakeCtx = {} as MatterRouteContext;
+  const fakeGrouping = {} as never;
+  const api = spyApi as unknown as FastifyInstance;
+  registerGroupingRoutes(api, fakeCtx, fakeGrouping);
+  registerSettingsRoutes(api, fakeCtx);
+  registerMatterRoutes(api, fakeCtx);
+  registerBootstrapRoute(api, fakeCtx);
+  registerSessionRoutes(api, fakeCtx);
+  registerDelegationRoutes(api, fakeCtx);
+  registerDispatchRoute(api, fakeCtx);
+  registerHandoverRoute(api, fakeCtx);
+  registerResolveRoute(api, fakeCtx);
+  registerNativeGroupsRoutes(api, fakeCtx);
+  return routes.sort();
+}
+
+function collectCommanderPaths(root: Command, prefix: string[] = []): Set<string> {
+  const paths = new Set<string>();
+  for (const cmd of root.commands) {
+    const next = [...prefix, cmd.name()];
+    paths.add(next.join(' '));
+    for (const sub of collectCommanderPaths(cmd, next)) {
+      paths.add(sub);
+    }
+  }
+  return paths;
+}
+
+test('HTTP-to-CLI parity guard: every plugin-matters HTTP route maps to a real Commander command or documented allowlist', async () => {
+  // 1. Ensure no new route file in src/routes/ (including subdirectories) escaped the guard.
+  const routeFiles = (
+    await readdir(new URL('../src/routes/', import.meta.url), { recursive: true })
+  )
+    .map((file) => String(file).replaceAll('\\', '/'))
+    .filter((file) => file.endsWith('.ts') && !ROUTE_HELPER_FILES.has(file))
+    .sort();
+  assert.deepEqual(
+    routeFiles,
+    [...REGISTERED_ROUTE_FILES].sort(),
+    'Route file list changed — register the new file in cli-parity-guard.test.ts',
+  );
+
+  // 2. Collect every registered HTTP route & live Commander command tree.
+  const routes = collectRegisteredRoutes();
+  assert.ok(routes.length >= 45, `expected >= 45 routes, got ${routes.length}`);
+
+  const program = new Command('pier');
+  registerCli({
+    program,
+    client: () => {
+      throw new Error('guard should not invoke network');
+    },
+    output: () => {},
+    config: { port: 0, state: tmpdir(), baseUrl: 'http://127.0.0.1:0' },
+    pluginDataDir: (id) => join(tmpdir(), id),
+    env: {},
+    options: {},
+  });
+  const cliPaths = collectCommanderPaths(program);
+
+  // 3. Every route must be covered by a real Commander command or justified allowlist.
+  const missing: string[] = [];
+  const brokenMappings: string[] = [];
+  for (const route of routes) {
+    const mapped = ROUTE_TO_CLI_COMMAND[route];
+    const allowed = ROUTE_CLI_ALLOWLIST[route];
+    if (!mapped && !allowed) {
+      missing.push(route);
+      continue;
+    }
+    if (mapped && !cliPaths.has(mapped)) {
+      brokenMappings.push(`${route} -> "${mapped}" (not found in Commander tree)`);
+    }
+    if (allowed && !allowed.trim()) {
+      brokenMappings.push(`${route} has empty allowlist rationale`);
+    }
+  }
+  assert.deepEqual(missing, [], `Uncovered Matters HTTP routes: ${missing.join(', ')}`);
+  assert.deepEqual(brokenMappings, [], `Broken CLI mappings: ${brokenMappings.join('; ')}`);
+
+  // 4. Reject stale mappings or allowlist entries that no longer correspond to real routes.
+  const routeSet = new Set(routes);
+  const stale = [
+    ...Object.keys(ROUTE_TO_CLI_COMMAND).filter((r) => !routeSet.has(r)),
+    ...Object.keys(ROUTE_CLI_ALLOWLIST).filter((r) => !routeSet.has(r)),
+  ];
+  assert.deepEqual(stale, [], `Stale route entries in parity guard: ${stale.join(', ')}`);
+});
+
+async function createCliServerFixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'pier-matters-cli-e2e-'));
+  const sentMessages: Array<{ nativeId: string; text: string }> = [];
+  const sessions = new Map<string, NativeSession>([
+    [
+      'lead-native',
+      {
+        nativeId: 'lead-native',
+        title: 'Coordinator Session',
+        activity: { state: 'idle' },
+        cwd: root,
+        updatedAt: '2026-12-22T10:00:00.000Z',
+      },
+    ],
+    [
+      'child-native',
+      {
+        nativeId: 'child-native',
+        title: 'Worker Session',
+        activity: { state: 'idle' },
+        cwd: root,
+        updatedAt: '2026-12-22T10:00:00.000Z',
+      },
+    ],
+    [
+      'solo-native',
+      {
+        nativeId: 'solo-native',
+        title: 'Standalone Session',
+        activity: { state: 'idle' },
+        cwd: root,
+        updatedAt: '2026-12-22T10:00:00.000Z',
+      },
+    ],
+  ]);
+
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [...sessions.values()];
+    },
+    async lookup(nativeId) {
+      const s = sessions.get(nativeId);
+      if (!s) throw new Error('not_found');
+      return s;
+    },
+    async read(nativeId) {
+      const s = sessions.get(nativeId);
+      if (!s) throw new Error('not_found');
+      return {
+        session: s,
+        messages: [],
+        turns: [],
+        access: { mode: 'reply' },
+      };
+    },
+    async send(nativeId, text) {
+      sentMessages.push({ nativeId, text });
+      return { nativeId, turnId: `turn-${sentMessages.length}` };
+    },
+  };
+
+  const service = new PierService([{ adapter, source: 'codex-src' }], () => true);
+  const listed = (await service.list()).sessions;
+  const leadId = listed.find((s) => s.nativeId === 'lead-native')!.id;
+  const childId = listed.find((s) => s.nativeId === 'child-native')!.id;
+  const soloId = listed.find((s) => s.nativeId === 'solo-native')!.id;
+
+  const journal = new SendJournal(join(root, 'journal'));
+  const server = buildServer({
+    service,
+    journal,
+    plugins: [createMattersPlugin({ coalesceMs: 60_000 })],
+  });
+  const base = await server.listen({ host: '127.0.0.1', port: 0 });
+  const sdkClient = new PierClient({ baseUrl: base, token: journal.token });
+
+  t.after(async () => {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function runCli(args: string[]): Promise<unknown> {
+    let captured: unknown;
+    const program = new Command('pier');
+    program.exitOverride();
+    program.configureOutput({
+      writeOut: () => {},
+      writeErr: () => {},
+    });
+    registerCli({
+      program,
+      client: () => sdkClient,
+      output: (value) => {
+        captured = value;
+      },
+      config: { port: 0, state: root, baseUrl: base },
+      pluginDataDir: (id) => join(root, id),
+      env: {},
+      options: {},
+    });
+    await program.parseAsync(['node', 'pier', ...args]);
+    return captured;
+  }
+
+  return { runCli, leadId, childId, soloId, sentMessages };
+}
+
+test('new P0 Matters CLI commands execute end-to-end against live daemon routes', async (t) => {
+  const { runCli, leadId, childId, soloId, sentMessages } = await createCliServerFixture(t);
+
+  // Create matter & assign coordinator + member.
+  const created = (await runCli([
+    'matter',
+    'create',
+    'CLI Parity Matter',
+    '--summary',
+    'End-to-end P0 CLI check',
+  ])) as { id: string; title: string };
+  assert.ok(created.id);
+
+  await runCli(['matter', 'assign', created.id, leadId, '--role', 'coordinator']);
+  await runCli(['matter', 'assign', created.id, childId, '--role', 'member']);
+
+  // 1. pier matter session-context <sessionId> [--role-only] [--json]
+  const leadRole = (await runCli([
+    'matter',
+    'session-context',
+    leadId,
+    '--role-only',
+    '--json',
+  ])) as { role: string };
+  assert.equal(leadRole.role, 'coordinator');
+
+  const soloRole = (await runCli([
+    'matter',
+    'session-context',
+    soloId,
+    '--role-only',
+    '--json',
+  ])) as { role: string };
+  assert.equal(soloRole.role, 'standalone');
+
+  const leadCtx = (await runCli(['matter', 'session-context', leadId, '--json'])) as {
+    bound: boolean;
+    matter: { id: string; title: string };
+  };
+  assert.equal(leadCtx.bound, true);
+  assert.equal(leadCtx.matter.id, created.id);
+
+  const soloCtx = (await runCli(['matter', 'session-context', soloId, '--json'])) as {
+    bound: boolean;
+    sessionId: string;
+  };
+  assert.equal(soloCtx.bound, false);
+  assert.equal(soloCtx.sessionId, soloId);
+
+  // 2. pier matter memory delete <matterId> <key> [--json] (plus legacy read/upsert compatibility)
+  await runCli([
+    'matter',
+    'memory',
+    created.id,
+    '--set',
+    'architecture',
+    '--title',
+    'Arch',
+    '--content',
+    'Keep plugin isolated',
+  ]);
+  const memBefore = (await runCli(['matter', 'memory', created.id])) as {
+    own: Array<{ key: string }>;
+  };
+  assert.equal(memBefore.own.length, 1);
+  assert.equal(memBefore.own[0]!.key, 'architecture');
+
+  const memDeleted = (await runCli([
+    'matter',
+    'memory',
+    'delete',
+    created.id,
+    'architecture',
+    '--json',
+  ])) as { deleted: boolean; key: string };
+  assert.equal(memDeleted.deleted, true);
+  assert.equal(memDeleted.key, 'architecture');
+
+  const memAfter = (await runCli(['matter', 'memory', created.id])) as {
+    own: Array<{ key: string }>;
+  };
+  assert.equal(memAfter.own.length, 0);
+
+  // 3. pier matter grant add / list / revoke
+  const addedGrant = (await runCli([
+    'matter',
+    'grant',
+    'add',
+    created.id,
+    '--mode',
+    'read-only',
+    '--ttl',
+    '600',
+    '--subject',
+    'ci-audit-runner',
+    '--json',
+  ])) as { grantId: string; token: string; mode: string; subject?: string };
+  assert.ok(addedGrant.grantId);
+  assert.ok(addedGrant.token);
+  assert.equal(addedGrant.mode, 'read-only');
+  assert.equal(addedGrant.subject, 'ci-audit-runner');
+
+  const listedGrants = (await runCli(['matter', 'grant', 'list', created.id, '--json'])) as Array<{
+    grantId: string;
+    mode: string;
+  }>;
+  assert.equal(listedGrants.length, 1);
+  assert.equal(listedGrants[0]!.grantId, addedGrant.grantId);
+
+  const revokedGrant = (await runCli([
+    'matter',
+    'grant',
+    'revoke',
+    created.id,
+    addedGrant.grantId,
+    '--json',
+  ])) as { ok: boolean };
+  assert.equal(revokedGrant.ok, true);
+
+  const grantsAfter = (await runCli([
+    'matter',
+    'grant',
+    'list',
+    created.id,
+    '--json',
+  ])) as unknown[];
+  assert.equal(grantsAfter.length, 0);
+
+  // 4. pier matter delegation resolve <delegationId> [--option | --note] [--target] [--json]
+  const del = (await runCli([
+    'matter',
+    'delegate',
+    created.id,
+    leadId,
+    childId,
+    '--goal',
+    'Verify resolve CLI',
+  ])) as { id: string };
+  await runCli([
+    'matter',
+    'escalate',
+    del.id,
+    '--reason',
+    'Choose rollout option',
+    '--option',
+    'Rollout A',
+    '--option',
+    'Rollout B',
+  ]);
+
+  // Reject missing both --option and --note.
+  await assert.rejects(
+    () => runCli(['matter', 'delegation', 'resolve', del.id]),
+    /--option 与 --note 必须且只能传一个/,
+  );
+
+  // Resolve by --option index targeting child.
+  const resolvedOpt = (await runCli([
+    'matter',
+    'delegation',
+    'resolve',
+    del.id,
+    '--option',
+    '1',
+    '--target',
+    'child',
+    '--json',
+  ])) as { delegation: { status: string; escalation?: { resolution?: string } } };
+  assert.equal(resolvedOpt.delegation.status, 'active');
+  assert.equal(resolvedOpt.delegation.escalation?.resolution, 'Rollout B');
+  assert.equal(sentMessages.at(-1)?.nativeId, 'child-native');
+  assert.match(sentMessages.at(-1)?.text ?? '', /Rollout B/);
+
+  // Re-escalate and resolve with custom --note targeting supervisor.
+  await runCli(['matter', 'escalate', del.id, '--reason', 'Need custom sign-off']);
+  const resolvedNote = (await runCli([
+    'matter',
+    'delegation',
+    'resolve',
+    del.id,
+    '--note',
+    'Proceed with phased rollout',
+    '--target',
+    'supervisor',
+    '--json',
+  ])) as { delegation: { status: string; escalation?: { resolution?: string } } };
+  assert.equal(resolvedNote.delegation.escalation?.resolution, 'Proceed with phased rollout');
+  assert.equal(sentMessages.at(-1)?.nativeId, 'lead-native');
+  assert.match(sentMessages.at(-1)?.text ?? '', /Proceed with phased rollout/);
+
+  // Verify legacy `pier matter delegation <id> --status completed` remains compatible.
+  const closed = (await runCli([
+    'matter',
+    'delegation',
+    del.id,
+    '--status',
+    'completed',
+    '--summary',
+    'Done',
+  ])) as { status: string };
+  assert.equal(closed.status, 'completed');
+
+  // 5. pier matter delete <matterId> [--yes] [--json]
+  await assert.rejects(() => runCli(['matter', 'delete', created.id]), /--yes/);
+
+  // Matter still exists after rejected delete.
+  const stillThere = (await runCli(['matter', 'show', created.id])) as { matter: { id: string } };
+  assert.equal(stillThere.matter.id, created.id);
+
+  // Confirmed delete succeeds.
+  const deleted = (await runCli(['matter', 'delete', created.id, '--yes', '--json'])) as {
+    deleted: boolean;
+    matterId: string;
+  };
+  assert.equal(deleted.deleted, true);
+  assert.equal(deleted.matterId, created.id);
+});

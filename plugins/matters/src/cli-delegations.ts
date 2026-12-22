@@ -1,6 +1,27 @@
+import { randomUUID } from 'node:crypto';
 import { type Command, InvalidArgumentError, Option } from 'commander';
 import type { MattersClient } from './client.ts';
 import { delegationStatuses, matterLimits, type DelegationStatus } from './model.ts';
+
+function parseOptionIndex(value: string): number {
+  const trimmed = value.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed >= matterLimits.maxEscalationOptions) {
+    throw new InvalidArgumentError(
+      `--option 必须是 0 到 ${matterLimits.maxEscalationOptions - 1} 之间的整数索引`,
+    );
+  }
+  return parsed;
+}
+
+function parseEscalationRevision(value: string): number {
+  const trimmed = value.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new InvalidArgumentError('--revision 必须是非负整数');
+  }
+  return parsed;
+}
 
 export const maxRoundsRange = `0-${matterLimits.maxAutoRounds}`;
 export const defaultMaxRoundsHint = `默认自动推进打回上限（${maxRoundsRange}，默认 ${matterLimits.defaultMaxAutoRounds}）`;
@@ -105,10 +126,10 @@ export function registerDelegationCli(
         );
       },
     );
-  matterCommand
-    .command('delegation <delegationId> [nestedId]')
+  const delegationCommand = matterCommand
+    .command('delegation [delegationId] [nestedId]')
     .description(
-      '查询/更新/收口指定托管单（支持 `pier matter delegation <id> --status completed|cancelled|active` 或 `delegation update <id> ...`）',
+      '查询/更新/收口/拍板指定托管单（支持 `pier matter delegation <id> --status completed`、`delegation resolve <id>` 或 `delegation update <id>`）',
     )
     .addOption(
       new Option(
@@ -129,7 +150,7 @@ export function registerDelegationCli(
     .option('--clear-escalation', '清除当前人工升级记录')
     .action(
       async (
-        first: string,
+        first: string | undefined,
         second: string | undefined,
         opts: {
           status?: DelegationStatus;
@@ -142,6 +163,11 @@ export function registerDelegationCli(
           clearEscalation?: boolean;
         },
       ) => {
+        if (!first) {
+          throw new InvalidArgumentError(
+            '请指定托管单 ID（例如 `pier matter delegation <id> --status completed` 或 `pier matter delegation resolve <id> --option 0`）。',
+          );
+        }
         const isUpdateAlias = first === 'update' && Boolean(second);
         const isDeleteAlias = first === 'delete' && Boolean(second);
         const delegationId = isUpdateAlias || isDeleteAlias ? second! : first;
@@ -165,6 +191,64 @@ export function registerDelegationCli(
           );
         }
         output(await client().updateDelegation(delegationId, patch));
+      },
+    );
+  delegationCommand
+    .command('resolve <delegationId>')
+    .description('服务端原子拍板处理 needs-human 升级托管单（支持建议方案索引或自定义意见）')
+    .option('--option <index>', '结构化建议方案索引（0-based，与 --note 二选一）', parseOptionIndex)
+    .option('--note <text>', '自定义人工拍板意见（与 --option 二选一）')
+    .addOption(
+      new Option('--target <target>', '拍板结果投递目标会话')
+        .choices(['child', 'supervisor'])
+        .default('child'),
+    )
+    .option(
+      '--revision <n>',
+      '可选升级版本号 escalationRevision（省略时自动查询当前托管单版本号）',
+      parseEscalationRevision,
+    )
+    .option('--request-id <uuid>', '可选幂等请求标识')
+    .option('--json', '输出结构化 JSON', false)
+    .action(
+      async (
+        delegationId: string,
+        opts: {
+          option?: number;
+          note?: string;
+          target: 'child' | 'supervisor';
+          revision?: number;
+          requestId?: string;
+          json?: boolean;
+        },
+      ) => {
+        const hasOption = opts.option !== undefined;
+        const hasNote = opts.note !== undefined;
+        if (hasOption === hasNote) {
+          throw new InvalidArgumentError('--option 与 --note 必须且只能传一个');
+        }
+        if (hasNote && !opts.note!.trim()) {
+          throw new InvalidArgumentError('--note 不能为空');
+        }
+        let escalationRevision = opts.revision;
+        if (escalationRevision === undefined) {
+          const listed = await client().listDelegations();
+          const current = listed.find((d) => d.id === delegationId);
+          if (!current) {
+            throw new InvalidArgumentError(`未找到指定的托管单：${delegationId}`);
+          }
+          escalationRevision = current.escalationRevision;
+        }
+        const requestId = opts.requestId ?? randomUUID();
+        console.error('operationId=' + requestId);
+        output(
+          await client().resolveDelegationEscalation(delegationId, {
+            requestId,
+            escalationRevision,
+            target: opts.target,
+            ...(hasOption ? { optionIndex: opts.option } : { customText: opts.note!.trim() }),
+          }),
+        );
       },
     );
   matterCommand

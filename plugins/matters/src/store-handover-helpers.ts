@@ -1,0 +1,104 @@
+import { PierError } from '@ai-pier/core';
+import { callback } from './callback-state.ts';
+import type { StoreHandoverCoordinatorInput } from './handover-types.ts';
+import type { MatterContextMode, MatterDelegation } from './model.ts';
+import { cleanRequired } from './store-logic.ts';
+import type { BindingRow } from './store-types.ts';
+
+export const SELF_LOOP_CLOSURE_SUMMARY = '该会话已接任事项主控，原下级托管单自动收口。';
+
+export function encodePreservingChildOnly(d: MatterDelegation): string | null {
+  const child = callback(d).child;
+  return child ? JSON.stringify({ child }) : null;
+}
+
+export function blockingSupervisorOf(d: MatterDelegation): string | undefined {
+  const phase = callback(d).delivery?.phase;
+  return phase === 'sending' || phase === 'unconfirmed' ? d.supervisorSessionId : undefined;
+}
+
+export function assertNoHandoverCycles(
+  toSessionId: string,
+  transferRows: readonly MatterDelegation[],
+  allOpenDelegations: readonly MatterDelegation[],
+): void {
+  if (transferRows.length === 0) return;
+  const transferIds = new Set(transferRows.map((d) => d.id));
+  const childrenBySupervisor = new Map<string, string[]>();
+  for (const d of allOpenDelegations) {
+    if (d.childSessionId === toSessionId && transferIds.has(d.id)) continue;
+    const supervisor = transferIds.has(d.id) ? toSessionId : d.supervisorSessionId;
+    const list = childrenBySupervisor.get(supervisor) ?? [];
+    list.push(d.childSessionId);
+    childrenBySupervisor.set(supervisor, list);
+  }
+  const visited = new Set<string>();
+  const queue = transferRows.map((d) => d.childSessionId);
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current === toSessionId) {
+      throw new PierError(
+        'delegation_cycle',
+        '交接后将形成循环托管关系（目标主控位于待接管托管链的下级）。',
+        409,
+      );
+    }
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const next = childrenBySupervisor.get(current);
+    if (next) queue.push(...next);
+  }
+}
+
+export function nextPendingCallbackOnTransfer(
+  d: MatterDelegation,
+  autoWakeSupervisors: boolean,
+): boolean {
+  if (d.status === 'reviewing') {
+    return autoWakeSupervisors ? true : d.pendingCallback;
+  }
+  if (d.status === 'waiting-approval') {
+    return d.pendingCallback;
+  }
+  return false;
+}
+
+export function isSameHandoverAlreadyApplied(params: {
+  fromRow?: BindingRow;
+  toRow?: BindingRow;
+  matterId: string;
+  toSessionId: string;
+  targetContextMode: MatterContextMode;
+  hasRemainingFromDelegations: boolean;
+}): boolean {
+  const { fromRow, toRow, matterId, toSessionId, targetContextMode, hasRemainingFromDelegations } =
+    params;
+  return Boolean(
+    !hasRemainingFromDelegations &&
+    fromRow &&
+    fromRow.matter_id === matterId &&
+    fromRow.handed_over_to === toSessionId &&
+    toRow &&
+    toRow.matter_id === matterId &&
+    toRow.role === 'coordinator' &&
+    toRow.context_mode === targetContextMode &&
+    toRow.work_state === 'active',
+  );
+}
+
+export function validateHandoverInputs(input: StoreHandoverCoordinatorInput): {
+  toSessionId: string;
+  fromSessionId?: string;
+  targetContextMode: MatterContextMode;
+} {
+  const toSessionId = cleanRequired(input.toSessionId, '目标主控会话 ID', 200);
+  const fromSessionId =
+    input.fromSessionId !== undefined
+      ? cleanRequired(input.fromSessionId, '原主控会话 ID', 200)
+      : undefined;
+  if (fromSessionId && fromSessionId === toSessionId) {
+    throw new PierError('invalid_request', '目标主控会话不能与原主控会话相同。', 400);
+  }
+  const targetContextMode: MatterContextMode = input.contextMode ?? 'collaborate';
+  return { toSessionId, fromSessionId, targetContextMode };
+}

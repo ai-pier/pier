@@ -13,7 +13,13 @@ import {
   type PierEvent,
   type Receipt,
   type Session,
+  type SessionTurnFailure,
 } from '@ai-pier/core';
+import {
+  formatDelegationFailureSummary,
+  isGenericFailureDigest,
+  resolveActiveChildFailure,
+} from './failure-format.ts';
 import { SessionReplies } from './session-replies.ts';
 import { ChildReviews } from './child-reviews.ts';
 import {
@@ -42,6 +48,7 @@ export class RecursiveDelegationEngine {
   private readonly transientRetryMaxMs: number;
   private readonly transientRetryLimit: number;
   private readonly activityBySession = new Map<string, Activity>();
+  private readonly failureBySession = new Map<string, SessionTurnFailure>();
   private readonly children: ChildReviews;
   private readonly replies: SessionReplies;
   private readonly sessionEventSeq = new Map<string, number>();
@@ -149,6 +156,7 @@ export class RecursiveDelegationEngine {
     this.humanSendPendingSince.clear();
     this.sessionEventSeq.clear();
     this.activityBySession.clear();
+    this.failureBySession.clear();
   }
 
   /** Called right after dispatching a fresh child session so its first idle transition triggers review. */
@@ -448,6 +456,11 @@ export class RecursiveDelegationEngine {
     }
     const nextState = eventActivityState(event);
     if (!nextState) return;
+    if (event.lastFailure) {
+      this.failureBySession.set(sessionId, event.lastFailure);
+    } else if (nextState === 'running' || nextState === 'idle') {
+      this.failureBySession.delete(sessionId);
+    }
     const prevState = previous?.state ?? event.previousState;
     const activity: Activity = {
       state: nextState,
@@ -715,11 +728,24 @@ export class RecursiveDelegationEngine {
             blocksReview(detail?.session.activity, d.lastChildActivity))
         )
           return [];
+        const rawDigest = detail && extractMentionDigest(detail);
+        const lastFailure = resolveActiveChildFailure({
+          lastChildActivity: d.lastChildActivity,
+          detail,
+          session: sessionsById.get(d.childSessionId),
+          persistedFailure: callback(d).child?.last?.failure,
+          cachedFailure: this.failureBySession.get(d.childSessionId),
+        });
+        const digest =
+          lastFailure && isGenericFailureDigest(rawDigest)
+            ? formatDelegationFailureSummary(lastFailure)
+            : rawDigest;
         return [
           {
             delegation: d,
-            digest: detail && extractMentionDigest(detail),
+            digest,
             finalReply: detail && d.status === 'reviewing' ? fullReply(detail) : undefined,
+            ...(lastFailure && { lastFailure }),
           },
         ];
       });

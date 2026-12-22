@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
-import { PierError, type Receipt } from '@ai-pier/core';
+import { PierError, type Receipt, type SessionTurnFailure } from '@ai-pier/core';
 import { childRound, type ChildRound } from './child-round.ts';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
 import type { DelegationRow, DelegationTransitionPatch } from './store-types.ts';
@@ -97,6 +97,7 @@ export interface CallbackCandidate {
   delegation: MatterDelegation;
   finalReply?: string;
   digest?: string;
+  lastFailure?: SessionTurnFailure;
 }
 export interface CallbackBatch {
   supervisor: string;
