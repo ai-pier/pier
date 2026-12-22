@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { makeDirectPluginDb } from './helpers/plugin-db.ts';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { PierError, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
@@ -12,7 +13,6 @@ import type {
   PierPlugin,
   PierPluginServerHost,
   PluginPostgresDatabaseContext,
-  PluginSqlExecutor,
 } from '../packages/core/src/plugin.ts';
 import { createPierHub, createPostgresHubStorage } from '../packages/hub/src/index.ts';
 import {
@@ -56,40 +56,6 @@ async function startEmbeddedPostgres(): Promise<PgFixture> {
     async close() {
       await server.stop();
       await db.close();
-    },
-  };
-}
-
-function makeDirectPluginDb(db: PGlite, schema: string): PluginPostgresDatabaseContext {
-  const exec: PluginSqlExecutor = {
-    async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-      sql: string,
-      params?: readonly unknown[],
-    ) {
-      const res = await db.query<TRow>(sql, params ? [...params] : undefined);
-      return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
-    },
-  };
-  return {
-    driver: 'postgres',
-    schema,
-    query: exec.query.bind(exec),
-    transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T> {
-      return db.transaction((pgTx) =>
-        fn({
-          async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-            sql: string,
-            params?: readonly unknown[],
-          ) {
-            const res = await pgTx.query<TRow>(sql, params ? [...params] : undefined);
-            return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
-          },
-        }),
-      );
-    },
-    async ping() {
-      await db.query('SELECT 1');
-      return true;
     },
   };
 }
@@ -563,6 +529,7 @@ async function runMattersStoreContract(
       /升级版本已变更/,
     );
     const req1 = randomUUID();
+    const snapshot = await store.requireDelegation(del.id);
     const firstClaim = await store.claimEscalationResolution(del.id, {
       escalationRevision: 2,
       optionIndex: 0,
@@ -570,6 +537,16 @@ async function runMattersStoreContract(
       requestId: req1,
     });
     assert.equal(firstClaim.kind, 'claimed');
+    for (const status of ['paused-by-human', 'active'] as const) {
+      await assert.rejects(
+        async () => store.transitionDelegation(del.id, { expected: snapshot, status }),
+        {
+          code: 'escalation_resolve_in_progress',
+          status: 409,
+        },
+      );
+      assert.equal((await store.requireDelegation(del.id)).pendingEscalationClaim?.requestId, req1);
+    }
     assert.equal(firstClaim.optionText, 'Proceed');
     const dupClaim = await store.claimEscalationResolution(del.id, {
       escalationRevision: 2,

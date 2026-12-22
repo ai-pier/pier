@@ -465,8 +465,16 @@ export class Grouping {
         const op = i.sessionId ? undefined : await this.host.readOperation(i.requestId);
         const id = i.sessionId ?? (op?.state === 'completed' ? op.receipt?.sessionId : undefined);
         if (id) await this.created(i.requestId, id);
-        else if (op?.state === 'failed')
+        else if (op?.state === 'failed' && op.error?.code !== 'delivery_unknown')
           await this.store.saveIntake({ ...i, pending: undefined, lockedStandalone: true });
+        else if (
+          !op &&
+          !i.sessionId &&
+          !i.pending &&
+          !i.decision &&
+          Date.now() - Date.parse(i.createdAt) >= 24 * 60 * 60_000
+        )
+          await this.store.removeEmptyIntake(i.requestId, i.updatedAt);
       } catch (err) {
         this.warn(i.requestId, err);
       }

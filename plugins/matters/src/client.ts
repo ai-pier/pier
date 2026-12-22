@@ -32,6 +32,7 @@ import type {
   UpdateDelegationInput,
   UpdateMatterInput,
   UpdateMatterSessionIndexInput,
+  CreateMatterMemoryInput,
   UpsertMatterMemoryInput,
 } from './model.ts';
 import type { HandoverCoordinatorInput, HandoverCoordinatorResult } from './handover-types.ts';
@@ -283,6 +284,21 @@ export class MattersClient {
     return this.api.requestJson<EffectiveMatterMemory>(
       '/api/matters/' + encodeURIComponent(matterId) + '/memory',
       options,
+    );
+  }
+  createMatterMemory(
+    matterId: string,
+    input: CreateMatterMemoryInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<MatterMemoryEntry>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/memory',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
     );
   }
   upsertMatterMemory(

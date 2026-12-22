@@ -226,6 +226,13 @@ export async function serveAgentMcp(
   access: PierMcpAccess,
 ): Promise<void> {
   const credential = process.env.PIER_MCP_SESSION_CREDENTIAL;
+  const caller =
+    credential === undefined
+      ? {
+          sessionId: process.env.PIER_SESSION_ID,
+          requestId: process.env.PIER_REQUEST_ID,
+        }
+      : undefined;
   const client =
     credential === undefined
       ? openLocalClient()
@@ -527,7 +534,7 @@ export async function serveAgentMcp(
     tools.push(descriptor as Tool);
     calls.set(name, (args) =>
       invoke(
-        () => client.callPluginAgentTool(name, args, access),
+        () => client.callPluginAgentTool(name, args, access, caller),
         typeof args.requestId === 'string' ? args.requestId : undefined,
       ),
     );

@@ -1,3 +1,4 @@
+import type { FastifyRequest } from 'fastify';
 import { PierError, type ReplySettings } from '@ai-pier/core';
 import type { PluginAttentionProvider } from '@ai-pier/core/plugin';
 import { type PluginServerHost } from '../plugin-server.ts';
@@ -36,6 +37,24 @@ export function createPluginHost(context: HookContext) {
     ...requests.methods,
     ...subscriptions.methods,
     ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
+    listLocalSessions() {
+      return service.localList();
+    },
+    getMcpCaller(request) {
+      const req = request as FastifyRequest;
+      if (
+        context.principals.get(req)?.role !== 'admin' ||
+        !context.isInternalAgentToolRequest(req.headers)
+      )
+        return;
+      const sessionId = req.headers['x-pier-mcp-session-id'];
+      const requestId = req.headers['x-pier-mcp-request-id'];
+      if (sessionId || requestId)
+        return {
+          ...(typeof sessionId === 'string' && { sessionId }),
+          ...(typeof requestId === 'string' && { requestId }),
+        };
+    },
     listProviders() {
       return providerStore.list();
     },

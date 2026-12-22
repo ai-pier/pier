@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdir, realpath, stat } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -152,6 +151,8 @@ async function prepareParent(parent: string, authorize?: Authorize) {
 }
 
 export async function prepareWorktree(input: {
+  requestId: string;
+  hasOperation: boolean;
   cwd: string;
   mode: DispatchMode;
   worktree: WorktreePolicy;
@@ -160,7 +161,7 @@ export async function prepareWorktree(input: {
   readOnly: boolean;
   remote: boolean;
   authorizeDirectory?: Authorize;
-}): Promise<{ cwd: string; worktree: WorktreeInfo }> {
+}): Promise<{ cwd: string; worktree: WorktreeInfo; created?: boolean }> {
   const { cwd, mode, worktree, remote, readOnly, authorizeDirectory: authorize } = input;
   const unchanged = { cwd, worktree: { managed: false } };
   if (worktree !== 'create' && (remote || readOnly || mode !== 'work')) return unchanged;
@@ -230,23 +231,50 @@ export async function prepareWorktree(input: {
     authorize,
   );
   const subdir = relative(root, await realpath(cwd));
-  const slug = randomUUID().slice(0, 12);
+  const slug = input.requestId.slice(0, 12).toLowerCase();
   const branch = 'pier/' + slug;
   const path = join(parent, slug);
-  await git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
+  const info: WorktreeInfo = {
+    managed: true,
+    path,
+    branch,
+    repoRoot,
+    baseBranch,
+    baseCommit,
+    ...(dirty && { warning: '工作副本基于已提交的代码创建，原目录中的未提交改动未带入。' }),
+  };
+  const existing = registered.find((entry) => entry.path === path);
+  const marker = async () =>
+    join(await git(path, 'rev-parse', '--absolute-git-dir'), 'pier-request-id');
+  if (existing) {
+    authorize?.(path);
+    // The prefix locates the checkout. The private per-worktree Git directory
+    // records its full owner and disappears with git worktree remove.
+    if (
+      existing.branch !== 'refs/heads/' + branch ||
+      (!input.hasOperation && existing.head !== baseCommit) ||
+      (await realpath(path)) !== path ||
+      (await commonDir(path)) !== (await commonDir(root)) ||
+      (await readFile(await marker(), 'utf8').catch(() => undefined)) !== input.requestId
+    )
+      throw new PierError('worktree_conflict', '同名工作副本不属于本次派发或基线已变化。', 409);
+  } else {
+    if (input.hasOperation)
+      throw new PierError('worktree_unavailable', '该请求已有操作记录，原工作副本不可用。', 409);
+    await git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
+    try {
+      await writeFile(await marker(), input.requestId, { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      await cleanupWorktree(info, { cancel: true, authorizeDirectory: authorize });
+      throw error;
+    }
+  }
   const target = join(path, subdir);
   const child = subdir && (await realpath(target).catch(() => undefined));
   return {
+    created: !existing,
     cwd: child && child.startsWith(path + sep) ? child : path,
-    worktree: {
-      managed: true,
-      path,
-      branch,
-      repoRoot,
-      baseBranch,
-      baseCommit,
-      ...(dirty && { warning: '工作副本基于已提交的代码创建，原目录中的未提交改动未带入。' }),
-    },
+    worktree: info,
   };
 }
 

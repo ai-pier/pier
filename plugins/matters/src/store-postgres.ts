@@ -34,6 +34,7 @@ import {
   type MatterWorkspaceSnapshot,
   type UpdateMatterInput,
   type UpdateMatterSessionIndexInput,
+  type CreateMatterMemoryInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
 import {
@@ -156,6 +157,9 @@ export class PostgresMattersStore
   }
   async listActiveIntakes() {
     return (await this.db.query(this.sql.active)).rows.map(mapIntake);
+  }
+  async removeEmptyIntake(requestId: string, updatedAt: string) {
+    await this.db.query(this.sql.removeEmpty, [requestId, updatedAt]);
   }
   async listPendingIntakes() {
     return (await this.db.query(this.sql.pending)).rows.map(mapIntake);
@@ -746,10 +750,24 @@ export class PostgresMattersStore
     };
   }
 
+  async createMemory(matterId: string, input: CreateMatterMemoryInput) {
+    await this.requireMatter(matterId);
+    if (!this.memory.create)
+      throw new PierError('memory_create_unsupported', '当前记忆后端不支持自动分配键。', 501);
+    const entry = await this.memory.create(matterId, input);
+    await this.memoryChanged(matterId);
+    return entry;
+  }
+
   async upsertMemory(matterId: string, input: UpsertMatterMemoryInput): Promise<MatterMemoryEntry> {
     this.ensureOpen();
     await this.requireMatter(matterId);
     const entry = await this.memory.upsert(matterId, input);
+    await this.memoryChanged(matterId);
+    return entry;
+  }
+
+  private async memoryChanged(matterId: string) {
     if (!(this.memory instanceof PostgresMatterMemoryStore)) {
       await this.db.query(manualOverrideSQL(this.tables.intakes, 'target_matter_id=$1'), [
         matterId,
@@ -760,7 +778,6 @@ export class PostgresMattersStore
       matterId,
     ]);
     this.touch();
-    return entry;
   }
 
   async removeMemory(matterId: string, key: string): Promise<boolean> {

@@ -280,7 +280,7 @@ export class RecursiveDelegationEngine {
     return latest;
   }
 
-  handleHumanSendLifecycle(event: HumanSendLifecycleEvent) {
+  handleHumanSendLifecycle(event: HumanSendLifecycleEvent, recovering = false) {
     if (this.closed) return;
     const { sessionId, requestId } = event;
     if (event.phase === 'dispatching') this.humanSendPendingSince.set(sessionId, Date.now());
@@ -360,14 +360,17 @@ export class RecursiveDelegationEngine {
         if (updated.pendingCallback) this.scheduleFlush(updated.supervisorSessionId);
         if (
           updated.status === 'active' &&
-          child?.terminalDuringSend &&
+          (child?.terminalDuringSend || (recovering && delivered)) &&
           !(await this.store.hasOpenChildDelegations(sessionId))
         ) {
-          await this.children.reconcile(
-            updated,
-            { state: child.terminalDuringSend.state },
-            child.terminalDuringSend,
-          );
+          if (recovering && delivered)
+            await this.children.recover(updated, child?.terminalDuringSend);
+          else if (child?.terminalDuringSend)
+            await this.children.reconcile(
+              updated,
+              { state: child.terminalDuringSend.state },
+              child.terminalDuringSend,
+            );
         }
       }
       if (event.phase === 'failed') this.humanSendPendingSince.delete(sessionId);
@@ -534,6 +537,38 @@ export class RecursiveDelegationEngine {
   }
 
   async recoverCallbacks(): Promise<void> {
+    const pending = await this.store.listDelegations({ onlyOpen: true, onlyDispatching: true });
+    for (const d of pending) {
+      for (const { requestId, state } of await this.store.listDelegationInputs(d.id)) {
+        if (state !== 'dispatching') continue;
+        const sessionId = d.childSessionId;
+        try {
+          const op = await this.host.readOperation(requestId);
+          if (!op || op.requestId !== requestId || op.sessionId !== sessionId) continue;
+          if (
+            op.state === 'completed' &&
+            op.receipt &&
+            (!op.receipt.sessionId || op.receipt.sessionId === sessionId)
+          ) {
+            await this.handleHumanSendLifecycle(
+              { sessionId, requestId, phase: 'delivered', receipt: op.receipt },
+              true,
+            );
+          } else if (op.state === 'failed' && op.error?.code !== 'delivery_unknown') {
+            await this.handleHumanSendLifecycle(
+              { sessionId, requestId, phase: 'failed', code: op.error?.code ?? 'send_failed' },
+              true,
+            );
+          }
+        } catch (error) {
+          this.host.log('warn', 'pier.matters.input_lookup_failed', {
+            sessionId,
+            requestId,
+            code: error instanceof PierError ? error.code : 'lookup_failed',
+          });
+        }
+      }
+    }
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
     for (const supervisor of new Set(

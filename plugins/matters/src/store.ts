@@ -67,11 +67,13 @@ import {
   type MatterWorkspaceSnapshot,
   type UpdateDelegationInput,
   type UpdateMatterInput,
+  type CreateMatterMemoryInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
   assertArchivable,
+  memoryKeyCandidate,
   parseExperimentalSettings,
   mergeExperimentalSettings,
   mapDelegationInput,
@@ -96,6 +98,7 @@ export const mattersDatabase = 'matters.sqlite';
 /** Pluggable memory persistence contract so external/custom memory backends can replace SQLite. */
 export interface MatterMemoryStore {
   list(matterId: string): MatterMemoryEntry[];
+  create?(matterId: string, input: CreateMatterMemoryInput): MatterMemoryEntry;
   upsert(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry;
   remove(matterId: string, key: string): boolean;
   countByMatter(): Record<string, number>;
@@ -316,6 +319,29 @@ export class SqliteMatterMemoryStore implements MatterMemoryStore {
       .prepare('SELECT * FROM matter_memory WHERE matter_id = ? ORDER BY updated_at DESC, key ASC')
       .all(matterId) as unknown as MemoryRow[];
     return rows.map(mapMemory);
+  }
+
+  create(matterId: string, input: CreateMatterMemoryInput): MatterMemoryEntry {
+    const title = cleanRequired(input.title, '记忆标题', matterLimits.memoryTitleChars);
+    const content = cleanRequired(input.content, '记忆内容', matterLimits.memoryContentChars);
+    const id = randomUUID();
+    const now = new Date().toISOString();
+
+    const insert = this.db
+      .prepare(`INSERT INTO matter_memory(id,matter_id,key,title,content,updated_by,updated_at)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(matter_id,key) DO NOTHING RETURNING *`);
+    for (let index = 1; ; index++) {
+      const row = insert.get(
+        id,
+        matterId,
+        memoryKeyCandidate(title, index),
+        title,
+        content,
+        input.updatedBy?.trim() || null,
+        now,
+      ) as MemoryRow | undefined;
+      if (row) return mapMemory(row);
+    }
   }
 
   upsert(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry {
@@ -659,6 +685,9 @@ export class MattersStore {
   }
   listActiveIntakes() {
     return this.db.prepare(sql.active).all().map(mapIntake);
+  }
+  removeEmptyIntake(requestId: string, updatedAt: string) {
+    this.db.prepare(sql.removeEmpty).run({ $1: requestId, $2: updatedAt });
   }
   listPendingIntakes() {
     return this.db.prepare(sql.pending).all().map(mapIntake);
@@ -1354,9 +1383,23 @@ export class MattersStore {
     };
   }
 
+  createMemory(matterId: string, input: CreateMatterMemoryInput) {
+    this.requireMatter(matterId);
+    if (!this.memory.create)
+      throw new PierError('memory_create_unsupported', '当前记忆后端不支持自动分配键。', 501);
+    const entry = this.memory.create(matterId, input);
+    this.memoryChanged(matterId);
+    return entry;
+  }
+
   upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry {
     this.requireMatter(matterId);
     const entry = this.memory.upsert(matterId, input);
+    this.memoryChanged(matterId);
+    return entry;
+  }
+
+  private memoryChanged(matterId: string) {
     if (!(this.memory instanceof SqliteMatterMemoryStore)) {
       this.db
         .prepare(manualOverrideSQL(sqliteTables.intakes, 'target_matter_id=$1'))
@@ -1366,7 +1409,6 @@ export class MattersStore {
       .prepare('UPDATE matters SET updated_at = ? WHERE id = ?')
       .run(new Date().toISOString(), matterId);
     this.touch();
-    return entry;
   }
 
   removeMemory(matterId: string, key: string): boolean {
@@ -1404,6 +1446,11 @@ export class MattersStore {
     }
     if (filter?.onlyOpen) {
       clauses.push("status NOT IN ('completed','cancelled')");
+    }
+    if (filter?.onlyDispatching) {
+      clauses.push(
+        `id IN (SELECT delegation_id FROM matter_delegation_inputs WHERE state='dispatching')`,
+      );
     }
     if (filter?.onlyCallbacks) {
       clauses.push(

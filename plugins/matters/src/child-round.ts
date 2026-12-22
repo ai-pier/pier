@@ -66,38 +66,43 @@ export function newDispatch(event: PierEvent, child?: ChildRound) {
   return { turnId: event.turnId, requestId: event.requestId };
 }
 
+function finalAnswer(m: Detail['messages'][number]) {
+  return (
+    m.role === 'assistant' &&
+    !m.provisional &&
+    !m.presentation &&
+    m.phase !== 'commentary' &&
+    !!m.text.trim()
+  );
+}
+
 // A queue receipt may refer to the currently running (older) turn. Only
 // the committed user message identifies the turn which consumed the queue.
 export function consumed(input: DelegationInput, detail: Detail | undefined, event?: ReviewEvent) {
   if (input.state !== 'delivered') return false;
   const queued = input.delivery === 'queue' || !!input.queuedId;
-  const source =
-    input.clientMessageId &&
-    detail?.messages.find(
-      (m) => m.role === 'user' && !m.provisional && m.sourceMessageId === input.clientMessageId,
-    );
-  const turnId = (source && source.turnId) || (!queued && input.turnId);
-  if (!turnId) return !queued && !input.turnId;
+  const key = input.clientMessageId ?? input.requestId;
+  const source = detail?.messages.find(
+    (m) => m.role === 'user' && !m.provisional && m.sourceMessageId === key,
+  );
+  const directTurn =
+    input.turnId ?? (event?.requestId === input.requestId ? event.turnId : undefined);
+  const turnId = source?.turnId ?? (queued ? undefined : directTurn);
+  if (!turnId) {
+    // A cached terminal can predate this send. On histories without turn IDs,
+    // require a committed answer following this specific user message.
+    if (!detail || !source) return false;
+    return detail.messages.slice(detail.messages.indexOf(source) + 1).some(finalAnswer);
+  }
   const turn = detail?.turns?.find((t) => t.id === turnId);
-  if (turn)
-    return (
-      turn.status === 'completed' || (!queued && ['failed', 'interrupted'].includes(turn.status))
-    );
-  if (
-    detail?.messages.some(
-      (m) =>
-        m.role === 'assistant' &&
-        m.turnId === turnId &&
-        !m.provisional &&
-        !m.presentation &&
-        m.phase !== 'commentary' &&
-        m.text.trim(),
-    )
-  )
-    return true;
+  if (turn) return ['completed', 'failed', 'interrupted'].includes(turn.status);
+  if (detail?.messages.some((m) => m.turnId === turnId && finalAnswer(m))) return true;
+  if (source && event?.turnId === turnId) return true;
   if (queued || detail?.turns?.length) return false;
   // Some adapters expose the native turn only on the terminal event.
-  return event?.turnId ? event.turnId === turnId : !detail?.messages.some((m) => m.turnId);
+  return event?.turnId
+    ? event.turnId === turnId
+    : !!event && !detail?.messages.some((m) => m.turnId);
 }
 
 export function reviewOutput(

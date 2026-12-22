@@ -148,6 +148,12 @@ export class ChildReviews {
     });
   }
 
+  async recover(d: MatterDelegation, terminal?: ReviewEvent) {
+    const detail = await this.options.read(d.childSessionId);
+    if (detail)
+      await this.finish(d, detail.session.activity, () => Promise.resolve(detail), terminal);
+  }
+
   async reconcile(d: MatterDelegation, activity: Activity, event?: ReviewEvent) {
     return (await this.finish(d, activity, () => this.options.read(d.childSessionId), event)) ?? d;
   }
@@ -213,11 +219,12 @@ export class ChildReviews {
     const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
     if (!last || baseline) {
       const progress =
-        baseline || child?.waiting || d.lastChildActivity !== state
+        baseline || child?.waiting || d.lastChildActivity !== state || consumedInputs.length
           ? await this.store.transitionDelegation(d.id, {
               expected: d,
               lastChildActivity: state,
               progressOnly: true,
+              consumedInputs,
               child: baseline ? { last } : { ...child, waiting: false },
             })
           : undefined;
@@ -251,6 +258,7 @@ export class ChildReviews {
     const escalated = await this.store.transitionDelegation(delegation.id, {
       expected: delegation,
       status: 'needs-human',
+      clearInputs: true,
       lastChildActivity: nextState,
       pendingCallback: false,
       lastSummary: `已达到自动推进轮次上限（${delegation.autoRounds}/${delegation.maxAutoRounds}），请人工确认结果或继续推进。`,

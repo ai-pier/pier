@@ -28,6 +28,7 @@ import type {
   UpdateDelegationInput,
   UpdateMatterInput,
   UpdateMatterSessionIndexInput,
+  CreateMatterMemoryInput,
   UpsertMatterMemoryInput,
 } from './model.ts';
 
@@ -137,6 +138,7 @@ export interface MatterDelegationFilter {
   onlyOpen?: boolean;
   onlyPendingCallbacks?: boolean;
   onlyCallbacks?: boolean;
+  onlyDispatching?: boolean;
 }
 
 export interface DelegationTransitionPatch {
@@ -186,6 +188,7 @@ export type EscalationClaimResult =
 
 export interface MatterMemoryStoreLike {
   list(matterId: string): MaybePromise<MatterMemoryEntry[]>;
+  create?(matterId: string, input: CreateMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   upsert(matterId: string, input: UpsertMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   remove(matterId: string, key: string): MaybePromise<boolean>;
   countByMatter(): MaybePromise<Record<string, number>>;
@@ -215,6 +218,7 @@ export interface MattersStoreLike {
   getIntake(requestId: string): MaybePromise<MatterIntakeRecord | undefined>;
   getSessionIntake(sessionId: string): MaybePromise<MatterIntakeRecord | undefined>;
   listActiveIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  removeEmptyIntake(requestId: string, updatedAt: string): MaybePromise<void>;
   listPendingIntakes(): MaybePromise<MatterIntakeRecord[]>;
   listPendingWakeupIntakes(): MaybePromise<MatterIntakeRecord[]>;
   startIntake(requestId: string, cwd: string): MaybePromise<MatterIntakeRecord>;
@@ -286,6 +290,7 @@ export interface MattersStoreLike {
     options?: { cancelDelegations?: boolean },
   ): MaybePromise<boolean>;
   effectiveMemory(matterId: string): MaybePromise<EffectiveMatterMemory>;
+  createMemory(matterId: string, input: CreateMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MaybePromise<MatterMemoryEntry>;
   removeMemory(matterId: string, key: string): MaybePromise<boolean>;
   listDelegations(filter?: MatterDelegationFilter): MaybePromise<MatterDelegation[]>;

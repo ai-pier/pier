@@ -2,7 +2,7 @@ import { sep } from 'node:path';
 import { z } from 'zod';
 import { cleanupWorktree } from '../worktree.ts';
 import type { FastifyInstance } from 'fastify';
-import { PierError } from '@ai-pier/core';
+import { PierError, type Session } from '@ai-pier/core';
 import {
   delegationStatuses,
   matterLimits,
@@ -153,8 +153,6 @@ export function registerDelegationRoutes(
           (resume && previous.status !== 'paused-by-human' && previous.status !== 'needs-human')
         )
           throw new PierError('delegation_conflict', '当前托管状态不支持此操作。', 409);
-        if (previous.pendingEscalationClaim)
-          throw new PierError('escalation_resolve_in_progress', '已有拍板操作正在处理中。', 409);
         const current = await store.transitionDelegation(previous.id, {
           expected: previous,
           status: resume ? 'active' : 'paused-by-human',
@@ -187,6 +185,29 @@ export function registerDelegationRoutes(
         targetBranch,
         authorizeDirectory: host.authorizeDirectory?.bind(host),
         async assertUnused() {
+          const { sessions } = await (host.listLocalSessions?.() ?? host.listSessions());
+          // A new or hidden child may not have appeared in the inventory yet.
+          let child = sessions.find((s) => s.id === delegation.childSessionId);
+          if (!child) {
+            try {
+              child = (await host.readSessionConfiguration(delegation.childSessionId)).session;
+            } catch (error) {
+              if (!(error instanceof PierError && error.status === 404))
+                throw new PierError(
+                  'worktree_in_use',
+                  '无法确认子会话已停止，已保留工作副本。',
+                  409,
+                );
+            }
+          }
+          const active = (s: Session) =>
+            s.activity.state !== 'idle' && s.activity.state !== 'failed';
+          const busy =
+            (child && active(child)) ||
+            sessions.some(
+              (s) => !s.device && (s.cwd === path || s.cwd.startsWith(path + sep)) && active(s),
+            );
+          if (busy) throw new PierError('worktree_in_use', '仍有活跃会话使用该工作副本。', 409);
           const current = await store.requireDelegation(id);
           if (
             !current.worktreeManaged ||

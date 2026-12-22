@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { PGlite } from '@electric-sql/pglite';
+import { makeDirectPluginDb, withPluginDatabase } from './helpers/plugin-db.ts';
 import { chromium } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -34,7 +36,7 @@ async function git(cwd: string, ...args: string[]) {
   return stdout.trim();
 }
 
-async function fixture(t: TestContext, failure?: string) {
+async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-dispatch-'));
   const repo = join(dir, 'repo');
   const worktreeBase = join(dir, 'copies');
@@ -45,6 +47,7 @@ async function fixture(t: TestContext, failure?: string) {
   await git(repo, 'commit', '-m', 'initial baseline');
   const journal = new SendJournal(dir);
   const sessions = new Map<string, NativeDetail>();
+  const unlisted = new Set<string>();
   const launches = new Map<
     string,
     { agent: string; cwd: string; text: string; settings?: ReplySettings; pierMcp?: PierMcpAccess }
@@ -59,7 +62,7 @@ async function fixture(t: TestContext, failure?: string) {
         return modes.map((id) => ({ id, label: id, description: id }));
       },
       async list() {
-        return [...own].map((id) => sessions.get(id)!.session);
+        return [...own].filter((id) => !unlisted.has(id)).map((id) => sessions.get(id)!.session);
       },
       async lookup(id) {
         return sessions.get(id)!.session;
@@ -103,10 +106,16 @@ async function fixture(t: TestContext, failure?: string) {
     journal,
     service,
     webRoot: resolve('apps/web/dist'),
-    plugins: [createMattersPlugin({ worktreeBase })],
+    plugins: [
+      withPluginDatabase(
+        createMattersPlugin({ worktreeBase }),
+        pg && makeDirectPluginDb(pg, 'public'),
+      ),
+    ],
   });
   t.after(async () => {
     await server.close();
+    await pg?.close();
     await rm(dir, { recursive: true, force: true });
   });
   const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
@@ -167,6 +176,7 @@ async function fixture(t: TestContext, failure?: string) {
     dispatch,
     launches,
     sessions,
+    unlisted,
     lead: sessions.get(nativeId)!,
   };
 }
@@ -321,6 +331,148 @@ test('dispatch profiles and custom role instructions preserve protocol and revie
   await client.cancelDelegation(plan.delegation.id);
   await assert.rejects(dispatch({ mode: 'review', targetDelegationId: plan.delegation.id }));
 });
+
+for (const backend of ['SQLite', 'PGlite']) {
+  test(backend + ' dispatch, cleanup, settings and atomic memory', async (t) => {
+    const { client, repo, input, dispatch, launches, sessions, unlisted, api } = await fixture(
+      t,
+      undefined,
+      backend === 'PGlite' ? new PGlite() : undefined,
+    );
+    await t.test('same-title memory creates are distinct and edits retain identity', async () => {
+      const entries = await Promise.all(
+        ['first', 'second'].map((content) =>
+          client.createMatterMemory(input.matterId, { title: '中文标题', content }),
+        ),
+      );
+      assert.deepEqual(entries.map((e) => e.key).sort(), ['note', 'note-2']);
+      assert.deepEqual(
+        (await client.getMatterMemory(input.matterId)).own.map((e) => e.content).sort(),
+        ['first', 'second'],
+      );
+      const edit = await client.upsertMatterMemory(input.matterId, {
+        key: entries[0].key,
+        title: '中文标题',
+        content: 'edited',
+      });
+      assert.equal(edit.id, entries[0].id);
+      await assert.rejects(
+        api.requestJson('/api/matters/' + input.matterId + '/memory', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: '中文标题', key: 'note', content: 'overwrite' }),
+        }),
+        { status: 400 },
+      );
+      const long = { title: 'Very long title '.repeat(7), content: 'ok' };
+      for (const suffix of ['', '-2']) {
+        const entry = await client.createMatterMemory(input.matterId, long);
+        assert.ok(entry.key.startsWith('very-long-title-'));
+        assert.ok(entry.key.endsWith(suffix) && entry.key.length <= 64);
+      }
+    });
+    await t.test('unmanaged dispatch never creates an orphan worktree', async () => {
+      const opts = { ...input, agent: 'source', cwd: repo, delegate: false };
+      await assert.rejects(client.dispatchMatterSession({ ...opts, worktree: 'create' }), {
+        code: 'invalid_request',
+        status: 400,
+      });
+      const auto = await client.dispatchMatterSession({ ...opts, worktree: 'auto' });
+      assert.equal(auto.worktree?.managed, false);
+      assert.equal(launches.get(auto.receipt.nativeId)?.cwd, repo);
+      assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+    });
+    await t.test(
+      'retries reuse the original managed checkout, even after child commits',
+      async () => {
+        const requestId = randomUUID();
+        const opts = { requestId, worktree: 'create' } as const;
+        const first = await dispatch(opts);
+        const count = launches.size;
+        const path = first.delegation.worktreePath!;
+        await assert.rejects(
+          dispatch({ ...opts, requestId: requestId.slice(0, 12) + randomUUID().slice(12) }),
+          { code: 'worktree_conflict' },
+        );
+        await git(path, 'commit', '--allow-empty', '-m', 'progress');
+        const replay = await dispatch(opts);
+        assert.equal(replay.receipt.sessionId, first.receipt.sessionId);
+        assert.equal(replay.delegation.id, first.delegation.id);
+        assert.equal(replay.worktree?.path, path);
+        assert.equal(launches.size, count);
+        assert.equal(
+          await git(repo, 'branch', '--list', 'pier/*'),
+          '+ pier/' + requestId.slice(0, 12),
+        );
+        await assert.rejects(dispatch({ ...opts, text: 'Different' }), {
+          code: 'request_conflict',
+        });
+        assert.equal(await git(path, 'branch', '--show-current'), first.delegation.worktreeBranch);
+      },
+    );
+    await t.test(
+      'cancel preserves live children and cleanup waits for other local users',
+      async () => {
+        const child = await dispatch({ worktree: 'create' });
+        const session = sessions.get(child.receipt.nativeId)!.session;
+        session.activity = { state: 'running' };
+        const { id, worktreePath } = child.delegation;
+        unlisted.add(child.receipt.nativeId);
+        assert.equal((await client.cancelDelegation(id)).worktreePreserved, true);
+        unlisted.clear();
+        await assert.rejects(client.cleanupDelegationWorktree(id), {
+          code: 'worktree_in_use',
+          status: 409,
+        });
+        session.activity = { state: 'idle' };
+        const other = await client.dispatchMatterSession({
+          ...input,
+          delegate: false,
+          agent: 'source',
+          cwd: worktreePath,
+        });
+        const active = sessions.get(other.receipt.nativeId)!.session;
+        active.activity = { state: 'waiting-approval' };
+        await assert.rejects(client.cleanupDelegationWorktree(id), {
+          code: 'worktree_in_use',
+          status: 409,
+        });
+        active.activity = { state: 'idle' };
+        assert.equal((await client.cleanupDelegationWorktree(id)).worktreeManaged, false);
+      },
+    );
+    await t.test(
+      'native preset and runtime, provider and model overrides invalidate incompatible settings',
+      async () => {
+        await client.updateExperimentalSettings({
+          enabled: true,
+          dispatchProfiles: { work: { agent: 'source', provider: 'native' } },
+        });
+        assert.deepEqual((await dispatch()).launch.settings, {
+          provider: 'native',
+          permissionMode: 'full-access',
+        });
+        await client.updateExperimentalSettings({
+          dispatchProfiles: {
+            work: { agent: 'source', provider: 'proxy', model: 'm', effort: 'high' },
+          },
+        });
+        assert.deepEqual((await dispatch({ agent: 'other' })).launch.settings, {
+          permissionMode: 'full-access',
+        });
+        assert.deepEqual((await dispatch({ settings: { provider: 'native' } })).launch.settings, {
+          provider: 'native',
+          permissionMode: 'full-access',
+        });
+        assert.deepEqual((await dispatch({ settings: { model: 'other' } })).launch.settings, {
+          provider: 'proxy',
+          model: 'other',
+          permissionMode: 'full-access',
+        });
+      },
+    );
+  });
+}
 
 test('automatic copies isolate committed code, preserve subdirectories, and stay alive while a review uses them', async (t) => {
   const { repo, worktreeBase, client, dispatch } = await fixture(t);

@@ -29,7 +29,7 @@ function session(id: string): Session {
   };
 }
 
-async function fixture(t: TestContext, open: Open) {
+export async function callbackFixture(t: TestContext, open: Open) {
   const store = await open();
   const { id: matterId } = await store.createMatter({ title: 'Review' });
   const children: string[] = [];
@@ -149,7 +149,7 @@ async function fixture(t: TestContext, open: Open) {
 }
 
 export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
-  const setup = async (t: TestContext) => fixture(t, await factory(t));
+  const setup = async (t: TestContext) => callbackFixture(t, await factory(t));
 
   test('fresh engine reconciles the exact batch once, then waits for its review turn', async (t) => {
     const f = await setup(t);

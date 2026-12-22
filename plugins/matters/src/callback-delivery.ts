@@ -143,9 +143,11 @@ export class CallbackDelivery {
     const requestId = deferred?.requestId ?? randomUUID();
     // A lock denial may only defer its own batch. Never attach newly pending
     // work to that operation or reuse an ID after an ambiguous outcome.
-    const selected = candidates.filter(
-      (c) => callback(c.delegation).delivery?.requestId === deferred?.requestId,
-    );
+    // Bound metadata even for batches of escalations. Remaining pending
+    // rows are picked up when this supervisor next goes idle.
+    const selected = candidates
+      .filter((c) => callback(c.delegation).delivery?.requestId === deferred?.requestId)
+      .slice(0, 32);
     const claimed = await this.store.claimCallbacks({
       supervisor,
       requestId,

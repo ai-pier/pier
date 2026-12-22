@@ -6,6 +6,11 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
+import { PGlite } from '@electric-sql/pglite';
+import { makeDirectPluginDb, withPluginDatabase } from './helpers/plugin-db.ts';
 import { chromium } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -20,13 +25,14 @@ import {
   Grouping,
   MattersStore,
 } from '../plugins/matters/src/index.ts';
-import { PierClient } from '../packages/sdk/src/index.ts';
+import { PierClient, pierMcpServers } from '../packages/sdk/src/index.ts';
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, pg?: PGlite) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-intake-'));
   const journal = new SendJournal(dir);
   const sessions = new Map<string, NativeDetail>();
   const launches = new Map<string, { text: string; pierMcp?: PierMcpAccess }>();
+  const hooks: { beforeReceipt?: (id: string) => Promise<void> } = {};
   function adapter(agent: string, supportsPierMcp: boolean): Adapter {
     const own = new Set<string>();
     return {
@@ -76,6 +82,7 @@ async function fixture(t: TestContext) {
           messages: [],
           turns: [],
         });
+        await hooks.beforeReceipt?.(input!.requestId!);
         return { nativeId, turnId: randomUUID() };
       },
       async send(nativeId, text) {
@@ -95,10 +102,11 @@ async function fixture(t: TestContext) {
     journal,
     service,
     webRoot: resolve('apps/web/dist'),
-    plugins: [createMattersPlugin()],
+    plugins: [withPluginDatabase(createMattersPlugin(), pg && makeDirectPluginDb(pg, 'public'))],
   });
   t.after(async () => {
     await server.close();
+    await pg?.close();
     await rm(dir, { recursive: true, force: true });
   });
   const base = await server.listen({ host: '127.0.0.1', port: 0 });
@@ -134,6 +142,7 @@ async function fixture(t: TestContext) {
   return {
     dir,
     base,
+    hooks,
     journal,
     create,
     call,
@@ -306,6 +315,74 @@ test('duplicate and suggested tasks block dispatch and self-confirmation, then w
     }
   }
 });
+
+for (const backend of ['SQLite', 'PGlite']) {
+  test(
+    backend + ' standard MCP checks the actual pending caller before inferring a supervisor',
+    async (t) => {
+      const { base, dir, create, client, sessions, hooks, journal } = await fixture(
+        t,
+        backend === 'PGlite' ? new PGlite() : undefined,
+      );
+      await client.updateExperimentalSettings({ enabled: true });
+      const lead = await create('claude');
+      const matterId = (
+        await client.routeIntake(lead.requestId, { decision: 'create_matter', title: 'Existing' })
+      ).targetMatterId!;
+      sessions.get(lead.sessionId.split('.').at(-1)!)!.session.activity = { state: 'running' };
+      const dispatch = { matterId, text: 'Do task', goal: 'Check' };
+      async function check(scope: { requestId?: string; sessionId?: string }) {
+        const config = pierMcpServers({
+          ...scope,
+          access: 'read-write',
+          command: process.execPath,
+          args: [resolve('apps/daemon/src/cli.ts')],
+          env: { PIER_STATE_DIR: dir, PIER_PORT: new URL(base).port, HOME: dir },
+        }).pier_sessions;
+        const mcp = new Client({ name: 'intake-test', version: '1' });
+        try {
+          await mcp.connect(new StdioClientTransport({ ...config, stderr: 'pipe' }));
+          const res = CallToolResultSchema.parse(
+            await mcp.callTool({ name: 'matter_dispatch', arguments: dispatch }),
+          );
+          assert.equal(res.isError, true);
+          assert.partialDeepStrictEqual(res.structuredContent, {
+            error: { code: 'intake_confirmation_required', httpStatus: 409 },
+          });
+        } finally {
+          await mcp.close();
+        }
+      }
+      hooks.beforeReceipt = async (requestId) => {
+        hooks.beforeReceipt = undefined;
+        await client.routeIntake(requestId, {
+          decision: 'duplicate_in_progress',
+          duplicateSessionId: lead.sessionId,
+        });
+        await check({ requestId });
+      };
+      const second = await create('codex');
+      await check({ sessionId: second.sessionId });
+      assert.equal(sessions.size, 2);
+      // Browser credentials can invoke permitted tools but cannot assert an MCP origin.
+      const token = journal.issuePasswordSession(journal.passwordVerifier()!);
+      assert.ok(token);
+      const origin = { sessionId: second.sessionId, requestId: second.requestId };
+      const browser = new PierClient({ baseUrl: base, token });
+      await assert.rejects(
+        new PierClient({ baseUrl: base }).callPluginAgentTool(
+          'matter_dispatch',
+          dispatch,
+          'read-write',
+          origin,
+        ),
+        { status: 401 },
+      );
+      await browser.callPluginAgentTool('matter_dispatch', dispatch, 'read-write', origin);
+      assert.equal(sessions.size, 3);
+    },
+  );
+}
 
 test('registered MCP and CLI accept the same public creation ID', async (t) => {
   const { base, dir, journal, create, client } = await fixture(t);

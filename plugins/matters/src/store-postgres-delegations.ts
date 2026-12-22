@@ -232,6 +232,11 @@ export abstract class PostgresMattersDelegationsBase {
     if (filter?.onlyOpen) {
       clauses.push(`status NOT IN ('completed','cancelled')`);
     }
+    if (filter?.onlyDispatching) {
+      clauses.push(
+        `id IN (SELECT delegation_id FROM ${this.tables.delegationInputs} WHERE state='dispatching')`,
+      );
+    }
     if (filter?.onlyCallbacks) {
       clauses.push(
         "status IN ('reviewing','waiting-approval') AND (pending_callback OR callback_json IS NOT NULL)",

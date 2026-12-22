@@ -58,8 +58,11 @@ export function dispatchTarget(
   if (sameDeviceAndRuntime && lead) {
     const current = lead.replySelection;
     const provider = lead.provider ?? lead.session.provider ?? current?.provider;
-    if (provider) settings.provider = provider;
-    if (!input.settings?.provider || input.settings.provider === (provider ?? 'native')) {
+    if (provider && input.settings?.provider === undefined) settings.provider = provider;
+    if (
+      input.settings?.provider === undefined ||
+      input.settings.provider === (provider ?? 'native')
+    ) {
       if (current?.model) settings.model = current.model;
       if (current?.effort && (!input.settings?.model || input.settings.model === current.model))
         settings.effort = current.effort;
@@ -149,18 +152,21 @@ export function registerDispatchRoute(
         maxAutoRounds,
         requestId = randomUUID(),
       } = req.body;
-      const trustedCallerId = host.getTrustedCallerSession?.(req)?.sessionId;
-      async function checkConfirmation(id: string) {
-        if (needsConfirmation(await store.getSessionIntake(id)))
+      const caller = host.getTrustedCallerSession?.(req) ?? host.getMcpCaller?.(req);
+      async function checkConfirmation(id: string, creation = false) {
+        if (
+          needsConfirmation(creation ? await store.getIntake(id) : await store.getSessionIntake(id))
+        )
           throw new PierError(
             'intake_confirmation_required',
             '当前会话正在等待用户确认重复任务或归组建议，请先停手等待用户确认后再派发子任务。',
             409,
           );
       }
+      if (caller?.requestId) await checkConfirmation(caller.requestId, true);
       const candidateCallerIds = [
         ...new Set(
-          [trustedCallerId, callerSessionId, supervisorSessionId].filter((id): id is string =>
+          [caller?.sessionId, callerSessionId, supervisorSessionId].filter((id): id is string =>
             Boolean(id),
           ),
         ),
@@ -195,9 +201,23 @@ export function registerDispatchRoute(
       const { agent: presetAgent, ...preset } =
         (experimental.enabled && experimental.dispatchProfiles[mode]) || {};
       const agent = req.body.agent ?? presetAgent;
-      const worktreePolicy =
-        req.body.worktree ??
-        (experimental.enabled && experimental.autoWorktreeEnabled ? 'auto' : 'none');
+      const overrides = req.body.settings;
+      if (req.body.agent && presetAgent && req.body.agent !== presetAgent) {
+        delete preset.provider;
+        delete preset.model;
+        delete preset.effort;
+      } else if (overrides?.provider && overrides.provider !== preset.provider) {
+        delete preset.model;
+        delete preset.effort;
+      } else if (overrides?.model && overrides.model !== preset.model) {
+        delete preset.effort;
+      }
+      if (!effectiveSupervisorId && req.body.worktree === 'create')
+        throw new PierError('invalid_request', '创建托管工作副本需要关联主控托管单。', 400);
+      const worktreePolicy = !effectiveSupervisorId
+        ? 'none'
+        : (req.body.worktree ??
+          (experimental.enabled && experimental.autoWorktreeEnabled ? 'auto' : 'none'));
       let review: MatterDelegation | undefined;
       if (targetDelegationId) {
         if (mode !== 'review')
@@ -299,7 +319,10 @@ export function registerDispatchRoute(
         }
         prompt.reviewTarget = context;
       }
-      const { cwd, worktree } = await prepareWorktree({
+      const operation = worktreePolicy !== 'none' && (await host.readOperation?.(requestId));
+      const { cwd, worktree, created } = await prepareWorktree({
+        requestId,
+        hasOperation: !!operation,
         cwd: target.cwd,
         mode,
         worktree: worktreePolicy,
@@ -363,7 +386,7 @@ export function registerDispatchRoute(
         });
       } catch (error) {
         if (
-          worktree.managed &&
+          created &&
           !(
             error instanceof PierError &&
             ['delivery_unknown', 'plugin_binding_failed'].includes(error.code)

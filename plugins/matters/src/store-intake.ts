@@ -126,6 +126,8 @@ export function intakeSQL(t: Tables) {
         AND NOT i.locked_standalone AND i.suggestion_dismissed_at IS NULL
         AND (i.decision IN ('suggest_only','duplicate_in_progress') OR EXISTS(
           SELECT 1 FROM ${t.matters} m WHERE m.id=i.target_matter_id AND m.status='active')))) ORDER BY i.updated_at DESC`,
+    removeEmpty: `DELETE FROM ${t.intakes} WHERE request_id=$1 AND updated_at=$2 AND session_id IS NULL
+      AND pending_json IS NULL AND decision IS NULL AND NOT manual_override AND NOT locked_standalone`,
     pending: `SELECT * FROM ${t.intakes} WHERE (session_id IS NULL OR pending_json IS NOT NULL)
       AND NOT manual_override AND NOT locked_standalone`,
     wakeups: `SELECT * FROM ${t.intakes} WHERE pending_wakeup_json IS NOT NULL AND NOT manual_override`,

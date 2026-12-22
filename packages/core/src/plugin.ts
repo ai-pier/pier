@@ -456,6 +456,8 @@ export interface PierPluginServerHost {
   openDeviceStream(deviceId: string, options: OpenDeviceStreamOptions): Promise<PierDeviceStream>;
   /** Read the authenticated caller principal for a route request, if present. */
   getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
+  /** Read-only origin of an internal workspace MCP tool call. Grants no privileges. */
+  getMcpCaller?(request: unknown): Readonly<{ sessionId?: string; requestId?: string }> | undefined;
   /** Only returned for a daemon-authenticated session credential scoped to this plugin. */
   getTrustedCallerSession?(request: unknown): TrustedCallerSession | undefined;
   /** Recover the public ID only for a creation scoped to this plugin. */
@@ -538,6 +540,8 @@ export interface PierPluginServerHost {
   /** Optional catalog revision bump so connected SSE clients refresh extension metadata cleanly. */
   notifyWorkspaceChange(): void;
   listSessions(): Promise<SessionList>;
+  /** Fresh native inventory for explicit operations that must verify local resource use. */
+  listLocalSessions?(): Promise<SessionList>;
   readSession(sessionId: string, recentTurns?: number): Promise<Detail>;
   /** Read the source-owned configuration for a new child without exposing transcript content. */
   readSessionConfiguration(

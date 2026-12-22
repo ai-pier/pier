@@ -606,8 +606,11 @@ export interface AssignMatterSessionInput {
   contextMode?: MatterContextMode;
 }
 
-export interface UpsertMatterMemoryInput {
+export interface UpsertMatterMemoryInput extends CreateMatterMemoryInput {
   key: string;
+}
+
+export interface CreateMatterMemoryInput {
   title: string;
   content: string;
   updatedBy?: string;
@@ -824,19 +827,19 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     }
     return parts.join(' | ');
   });
-  return [
+  const metadata = lines.join('\n');
+  const header = [
     CALLBACK_OPEN,
-    ...lines,
+    ...(metadata.length < 56_000
+      ? lines
+      : items.map(
+          (item) =>
+            `- sessionId=${item.childSessionId} | delegationId=${item.delegationId} | status=${item.status} | digest=${JSON.stringify(cleanInline(item.digest, 100))}`,
+        )),
     CALLBACK_CLOSE,
     '',
-    ...items.flatMap(({ delegationId, finalReply }) => {
-      if (!finalReply) return [];
-      const text =
-        finalReply.length > 30_000
-          ? finalReply.slice(0, 30_000).replace(/[\uD800-\uDBFF]$/, '') + '\n（终稿已截断）'
-          : finalReply;
-      return [`子会话终稿（${delegationId}）`, text, ''];
-    }),
+  ].join('\n');
+  const footer = [
     ...(items.some((item) => item.status === 'waiting-approval')
       ? ['waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。']
       : []),
@@ -845,6 +848,24 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     '2) 若已达标，用 matter_delegate(status="completed") 或 pier matter delegation <delegationId> --status completed 收口并按需用 matter_memory_upsert / pier matter memory 沉淀关键结论，若还有后续无歧义步骤可继续派发；',
     '3) 若需要人工拍板、外部授权或已卡死，请调用 matter_escalate 或 pier matter escalate <delegationId> --reason ... 将背景与建议选项升级给用户。',
   ].join('\n');
+  const finals = items.filter(
+    (item): item is MatterCallbackEventItem & { finalReply: string } => !!item.finalReply,
+  );
+  if (!finals.length) return header + '\n' + footer;
+  const budget = Math.min(56_000, 63_999 - header.length - footer.length - 1);
+  const share = Math.floor(budget / finals.length);
+  const replies = finals.map(({ delegationId, finalReply }) => {
+    const label = `子会话终稿（${delegationId}）\n`;
+    const suffix = '\n（终稿已截断）';
+    const limit = Math.min(30_000, share - label.length - suffix.length - 2);
+    if (limit <= 0) return '';
+    const text =
+      finalReply.length > limit
+        ? finalReply.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') + suffix
+        : finalReply;
+    return label + text + '\n\n';
+  });
+  return header + '\n' + replies.join('') + footer;
 }
 
 export function parseMatterCallbackEnvelope(rawText: string): {

@@ -200,6 +200,16 @@ export function cleanOptionalId(
   return trimmed;
 }
 
+export function memoryKeyCandidate(title: string, index: number) {
+  const slug =
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'note';
+  const suffix = index === 1 ? '' : '-' + index;
+  return slug.slice(0, 64 - suffix.length).replace(/-$/, '') + suffix;
+}
+
 export function cleanMemoryKey(rawKey: string): string {
   const key = rawKey.trim().toLowerCase();
   if (!matterMemoryKeyPattern.test(key)) {
