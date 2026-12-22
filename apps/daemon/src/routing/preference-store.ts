@@ -9,6 +9,7 @@ import {
   isPreferenceRuleContentEqual,
   preferenceMatcherKey,
   rowToPreferenceRule,
+  type DeleteRoutingPreferenceResult,
   type ListRoutingPreferencesFilter,
   type ResetRoutingPreferencesInput,
   type ResetRoutingPreferencesResult,
@@ -16,6 +17,7 @@ import {
   type RoutingPreferenceSnapshot,
   type RoutingPreferenceStoreLike,
   type SetRoutingPreferenceInput,
+  type SetRoutingPreferenceResult,
 } from './preference-store-types.ts';
 
 export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike {
@@ -115,7 +117,7 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
     return row ? rowToPreferenceRule(row) : undefined;
   }
 
-  async set(input: SetRoutingPreferenceInput): Promise<RoutingPreferenceRule> {
+  async set(input: SetRoutingPreferenceInput): Promise<SetRoutingPreferenceResult> {
     if (!input.agent && !input.provider && !input.model && !input.effort) {
       throw new PierError(
         'invalid_request',
@@ -143,8 +145,11 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
       if (existingRow && (!byId || !byMatcher || String(byId.id) === String(byMatcher.id))) {
         const existingRule = rowToPreferenceRule(existingRow);
         if (isPreferenceRuleContentEqual(existingRule, input)) {
+          const snap = this.readSnapshotSync([
+            { scope: existingRule.scope, scopeId: existingRule.scopeId },
+          ]);
           this.db.exec('COMMIT');
-          return existingRule;
+          return { rule: existingRule, revision: snap.revision };
         }
       }
 
@@ -212,15 +217,16 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
           rule.updatedBy,
         );
       this.bumpScopeSeqSync(rule.scope, rule.scopeId, nowIso);
+      const snap = this.readSnapshotSync([{ scope: rule.scope, scopeId: rule.scopeId }]);
       this.db.exec('COMMIT');
-      return rule;
+      return { rule, revision: snap.revision };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
   }
 
-  async delete(id: string): Promise<RoutingPreferenceRule | undefined> {
+  async delete(id: string): Promise<DeleteRoutingPreferenceResult | undefined> {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db.prepare('SELECT * FROM routing_preferences WHERE id = ?').get(id) as
@@ -233,8 +239,9 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
       const rule = rowToPreferenceRule(existing);
       this.db.prepare('DELETE FROM routing_preferences WHERE id = ?').run(id);
       this.bumpScopeSeqSync(rule.scope, rule.scopeId, new Date().toISOString());
+      const snap = this.readSnapshotSync([{ scope: rule.scope, scopeId: rule.scopeId }]);
       this.db.exec('COMMIT');
-      return rule;
+      return { deleted: rule, revision: snap.revision };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;

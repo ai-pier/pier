@@ -139,7 +139,7 @@ async function runPreferenceStoreContract(
     assert.equal(emptyRev, 'pref:0', label);
 
     // Create personal workspace forbid rule
-    const r1 = await current.set({
+    const r1Res = await current.set({
       scope: 'workspace',
       scopeId: 'default',
       action: 'forbid',
@@ -148,11 +148,17 @@ async function runPreferenceStoreContract(
       updatedBy: 'admin:local',
       nowIso: '2026-12-22T02:00:00.000Z',
     });
+    const r1 = r1Res.rule;
     assert.equal(r1.version, 1, label);
     assert.equal(r1.previousVersion, null, label);
+    assert.equal(
+      r1Res.revision,
+      await current.revision([{ scope: 'workspace', scopeId: 'default' }]),
+      label,
+    );
 
-    // True idempotency: setting identical content does not increment version or change updatedAt
-    const r1Idempotent = await current.set({
+    // True idempotency: setting identical content does not increment version, updatedAt, or revision
+    const r1IdempotentRes = await current.set({
       scope: 'workspace',
       scopeId: 'default',
       action: 'forbid',
@@ -161,13 +167,15 @@ async function runPreferenceStoreContract(
       updatedBy: 'admin:local',
       nowIso: '2026-12-22T02:00:30.000Z',
     });
+    const r1Idempotent = r1IdempotentRes.rule;
     assert.equal(r1Idempotent.id, r1.id, label);
     assert.equal(r1Idempotent.version, 1, label);
     assert.equal(r1Idempotent.previousVersion, null, label);
     assert.equal(r1Idempotent.updatedAt, r1.updatedAt, label);
+    assert.equal(r1IdempotentRes.revision, r1Res.revision, label);
 
     // Updating the same matcher with a new note increments version & records previousVersion
-    const r1Updated = await current.set({
+    const r1UpdatedRes = await current.set({
       scope: 'workspace',
       scopeId: 'default',
       action: 'forbid',
@@ -176,23 +184,21 @@ async function runPreferenceStoreContract(
       updatedBy: 'admin:local',
       nowIso: '2026-12-22T02:01:00.000Z',
     });
+    const r1Updated = r1UpdatedRes.rule;
     assert.equal(r1Updated.id, r1.id, label);
     assert.equal(r1Updated.version, 2, label);
     assert.equal(r1Updated.previousVersion, 1, label);
     assert.equal(r1Updated.note, 'Updated reason', label);
+    assert.notEqual(r1UpdatedRes.revision, r1Res.revision, label);
 
     // Atomic snapshot read returns matching rules and revision from a single snapshot
     const snap = await current.snapshotForScopes([{ scope: 'workspace', scopeId: 'default' }]);
     assert.equal(snap.rules.length, 1, label);
     assert.equal(snap.rules[0]?.id, r1.id, label);
-    assert.equal(
-      snap.revision,
-      await current.revision([{ scope: 'workspace', scopeId: 'default' }]),
-      label,
-    );
+    assert.equal(snap.revision, r1UpdatedRes.revision, label);
 
     // Shared matter-scoped preference rule stays isolated from workspace
-    const r2 = await current.set({
+    const { rule: r2 } = await current.set({
       scope: 'matter',
       scopeId: 'matter-1',
       action: 'prefer',
@@ -225,9 +231,14 @@ async function runPreferenceStoreContract(
     const wsRevAfterRestart = await current.revision([{ scope: 'workspace', scopeId: 'default' }]);
     assert.equal(wsRevAfterRestart, wsRevBeforeRestart, label);
 
-    // Delete single rule advances revision
-    const deleted = await current.delete(r2.id);
-    assert.equal(deleted?.id, r2.id, label);
+    // Delete single rule advances revision inside the same write transaction
+    const deletedRes = await current.delete(r2.id);
+    assert.equal(deletedRes?.deleted.id, r2.id, label);
+    assert.equal(
+      deletedRes?.revision,
+      await current.revision([{ scope: 'matter', scopeId: 'matter-1' }]),
+      label,
+    );
     assert.equal((await current.list({ scope: 'matter', scopeId: 'matter-1' })).length, 0, label);
 
     // Reset workspace clears workspace rules and advances revision without touching other scopes
@@ -333,8 +344,87 @@ test('P1-5: PostgreSQL concurrent atomic set on identical matcher never throws u
     ]);
     const rows = await store.list({ scope: 'workspace', scopeId: 'default' });
     assert.equal(rows.length, 1);
-    assert.ok(results.every((r) => r.id === rows[0]!.id));
+    assert.ok(results.every((r) => r.rule.id === rows[0]!.id));
     assert.equal(rows[0]!.version, 3);
+
+    // R2 P1-5 & P1-6: Explicit-id concurrent atomic upsert computes monotonic versions in-DB
+    // and returns consistent in-transaction revision + single-CTE multi-scope snapshot.
+    const explicitId = 'explicit-rule-1';
+    const explicitResults = await Promise.all([
+      store.set({
+        id: explicitId,
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'capEffort',
+        effort: 'medium',
+        note: 'cap-v1',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:01:01.000Z',
+      }),
+      store.set({
+        id: explicitId,
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'capEffort',
+        effort: 'medium',
+        note: 'cap-v2',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:01:02.000Z',
+      }),
+      store.set({
+        id: explicitId,
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'capEffort',
+        effort: 'medium',
+        note: 'cap-v3',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:01:03.000Z',
+      }),
+    ]);
+    assert.ok(explicitResults.every((r) => r.rule.id === explicitId));
+    const versions = explicitResults.map((r) => r.rule.version).sort((a, b) => a - b);
+    assert.deepEqual(versions, [1, 2, 3]);
+    const finalExplicit = await store.get(explicitId);
+    assert.equal(finalExplicit?.version, 3);
+    assert.equal(finalExplicit?.previousVersion, 2);
+
+    // Identical explicit-id set is truly idempotent (same version & same revision)
+    const revBeforeIdempotent = await store.revision([{ scope: 'workspace', scopeId: 'default' }]);
+    const idempotent = await store.set({
+      id: explicitId,
+      scope: 'workspace',
+      scopeId: 'default',
+      action: 'capEffort',
+      effort: 'medium',
+      note: finalExplicit?.note,
+      updatedBy: 'admin:local',
+      nowIso: '2026-12-22T02:01:10.000Z',
+    });
+    assert.equal(idempotent.rule.version, 3);
+    assert.equal(idempotent.revision, revBeforeIdempotent);
+
+    // Multi-scope single-CTE snapshot returns rules across scopes with matching revision
+    await store.set({
+      scope: 'group',
+      scopeId: 'g-1',
+      action: 'prefer',
+      model: 'model-beta',
+      updatedBy: 'admin:local',
+      nowIso: '2026-12-22T02:02:00.000Z',
+    });
+    const multiSnap = await store.snapshotForScopes([
+      { scope: 'workspace', scopeId: 'default' },
+      { scope: 'group', scopeId: 'g-1' },
+    ]);
+    assert.equal(multiSnap.rules.length, 3);
+    assert.equal(
+      multiSnap.revision,
+      await store.revision([
+        { scope: 'workspace', scopeId: 'default' },
+        { scope: 'group', scopeId: 'g-1' },
+      ]),
+    );
   } finally {
     await db.close();
   }

@@ -205,11 +205,22 @@ export function computeAllowedEfforts(
     agent: string;
     provider: string;
   },
-): { controlEnabled: boolean; availableIds: string[]; allowedIds: string[] } {
+): {
+  controlEnabled: boolean;
+  availableIds: string[];
+  longRunAllowedIds: string[];
+  allowedIds: string[];
+} {
   const controlEnabled = catalog.controls?.effort !== false && model.efforts.length > 0;
-  if (!controlEnabled) return { controlEnabled: false, availableIds: [], allowedIds: [] };
+  if (!controlEnabled) {
+    return { controlEnabled: false, availableIds: [], longRunAllowedIds: [], allowedIds: [] };
+  }
   const availableIds = model.efforts.map((entry) => entry.id);
-  const allowedIds = availableIds.filter((effortId) => {
+  const longRunAllowedIds = availableIds.filter((effortId) => {
+    const kind = model.effortKinds?.[effortId] ?? 'standard';
+    return options.allowLongRun || kind === 'standard';
+  });
+  const allowedIds = longRunAllowedIds.filter((effortId) => {
     if (
       findForbidViolation(options.forbidRules, {
         role: options.role,
@@ -222,12 +233,10 @@ export function computeAllowedEfforts(
     ) {
       return false;
     }
-    const kind = model.effortKinds?.[effortId] ?? 'standard';
-    if (!options.allowLongRun && kind !== 'standard') return false;
     if (options.effortCap && !isEffortWithinCap(effortId, options.effortCap)) return false;
     return true;
   });
-  return { controlEnabled: true, availableIds, allowedIds };
+  return { controlEnabled: true, availableIds, longRunAllowedIds, allowedIds };
 }
 
 export function selectEffortForModel(
@@ -248,14 +257,18 @@ export function selectEffortForModel(
 ):
   | { ok: true; effort?: string; allowedIds: string[] }
   | { ok: false; code: string; message: string } {
-  const { controlEnabled, availableIds, allowedIds } = computeAllowedEfforts(model, catalog, {
-    role: options.role,
-    allowLongRun: options.allowLongRun,
-    forbidRules: options.forbidRules,
-    effortCap: options.effortCap,
-    agent: options.agent,
-    provider: options.provider,
-  });
+  const { controlEnabled, availableIds, longRunAllowedIds, allowedIds } = computeAllowedEfforts(
+    model,
+    catalog,
+    {
+      role: options.role,
+      allowLongRun: options.allowLongRun,
+      forbidRules: options.forbidRules,
+      effortCap: options.effortCap,
+      agent: options.agent,
+      provider: options.provider,
+    },
+  );
 
   if (!controlEnabled) {
     if (options.explicitEffort) {
@@ -313,13 +326,21 @@ export function selectEffortForModel(
     return { ok: true, effort: options.explicitEffort, allowedIds };
   }
 
-  // Hard `require` effort locks the candidate to that exact effort (or disqualifies the candidate).
+  // Hard `require` effort locks the candidate to that exact effort (or disqualifies the candidate),
+  // enforcing the same `allowLongRun` gate, forbid rules, and effort cap as normal selection.
   if (options.requiredEffort) {
     if (!availableIds.includes(options.requiredEffort)) {
       return {
         ok: false,
         code: 'requirement_not_met',
         message: `Model ${model.id} does not support required effort "${options.requiredEffort}"`,
+      };
+    }
+    if (!longRunAllowedIds.includes(options.requiredEffort)) {
+      return {
+        ok: false,
+        code: 'requirement_not_met',
+        message: `Required effort "${options.requiredEffort}" on ${model.id} requires allowLongRun`,
       };
     }
     if (isForbiddenEffort(options.requiredEffort)) {

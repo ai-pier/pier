@@ -750,3 +750,147 @@ test('P1-2, P1-3, P1-4, capEffort, and xhigh-only auto avoidance', () => {
   assert.equal(blockedAutoXhigh.status, 'blocked');
   assert.equal(blockedAutoXhigh.reasons[0], 'no_standard_effort');
 });
+
+test('R2 P0-2: same-layer conflicting require effort fails explicitly & workspace capEffort beats matter require effort', () => {
+  const ch = makeChannel('runtime-a', [
+    makeModel({ id: 'model-alpha', isDefault: true }),
+    makeModel({ id: 'model-beta' }),
+  ]);
+
+  // 1. Same-layer (workspace) conflicting require effort -> explicit requirement_conflict
+  const wsConflict = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-r1', scope: 'workspace', action: 'require', effort: 'low' }),
+      makeRule({ id: 'ws-r2', scope: 'workspace', action: 'require', effort: 'high' }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(wsConflict.status, 'blocked');
+  assert.equal(wsConflict.reasons[0], 'requirement_conflict');
+  assert.match(wsConflict.blockedReason ?? '', /low.*high|high.*low/i);
+
+  // 2. Same-layer (scoped) conflicting require effort with no workspace override -> explicit requirement_conflict
+  const scopedConflict = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    scopedPreferences: [
+      makeRule({ id: 'sc-r1', scope: 'group', scopeId: 'g-1', action: 'require', effort: 'low' }),
+      makeRule({ id: 'sc-r2', scope: 'group', scopeId: 'g-1', action: 'require', effort: 'high' }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(scopedConflict.status, 'blocked');
+  assert.equal(scopedConflict.reasons[0], 'requirement_conflict');
+
+  // 3. Cross-layer: workspace capEffort='medium' supersedes conflicting matter require effort='high'
+  const capBeatsMatterRequire = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-cap', scope: 'workspace', action: 'capEffort', effort: 'medium' }),
+    ],
+    scopedPreferences: [
+      makeRule({
+        id: 'sc-req-high',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'require',
+        effort: 'high',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(capBeatsMatterRequire.status, 'recommended');
+  assert.equal(capBeatsMatterRequire.settings?.effort, 'medium');
+  assert.ok(capBeatsMatterRequire.reasons.includes('scoped_constraint_overridden'));
+});
+
+test('R2 P1-2: require effort enforces allowLongRun gate for non-standard effort kinds', () => {
+  const modelWithLongRun = makeModel({
+    id: 'model-alpha',
+    isDefault: true,
+    efforts: [
+      { id: 'medium', description: 'Medium' },
+      { id: 'auto-runner', description: 'Auto delegate' },
+    ],
+    effortKinds: {
+      medium: 'standard',
+      'auto-runner': 'auto-delegate',
+    },
+  });
+  const ch = makeChannel('runtime-a', [modelWithLongRun]);
+
+  // allowLongRun defaults to false -> requiring auto-delegate effort is blocked
+  const blockedLongRun = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [makeRule({ id: 'ws-lr', action: 'require', effort: 'auto-runner' })],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(blockedLongRun.status, 'blocked');
+  assert.equal(blockedLongRun.reasons[0], 'requirement_not_met');
+
+  // allowLongRun=true -> requiring auto-delegate effort succeeds
+  const allowedLongRun = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { allowLongRun: true },
+    channels: [ch],
+    workspacePreferences: [makeRule({ id: 'ws-lr', action: 'require', effort: 'auto-runner' })],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(allowedLongRun.status, 'recommended');
+  assert.equal(allowedLongRun.settings?.effort, 'auto-runner');
+});
+
+test('R2 P1-3: prefer(model, effort) only awards ranking bonus when final resolved effort matches', () => {
+  const alphaDefault = makeModel({ id: 'model-alpha', isDefault: true });
+  const beta = makeModel({ id: 'model-beta', isDefault: false });
+  const ch = makeChannel('runtime-a', [alphaDefault, beta]);
+  const preferBetaHigh = makeRule({
+    id: 'pref-beta-high',
+    action: 'prefer',
+    model: 'model-beta',
+    effort: 'high',
+  });
+
+  // Without explicit effort override, prefer(model-beta, high) selects model-beta + high with preference_matched
+  const autoDecision = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [preferBetaHigh],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(autoDecision.status, 'recommended');
+  assert.equal(autoDecision.settings?.model, 'model-beta');
+  assert.equal(autoDecision.settings?.effort, 'high');
+  assert.ok(autoDecision.reasons.includes('preference_matched'));
+
+  // When caller explicitly requests effort='low', prefer(model-beta, high) must NOT boost model-beta
+  const overriddenDecision = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    explicit: { effort: 'low' },
+    channels: [ch],
+    workspacePreferences: [preferBetaHigh],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(overriddenDecision.status, 'recommended');
+  assert.equal(overriddenDecision.settings?.model, 'model-alpha');
+  assert.equal(overriddenDecision.settings?.effort, 'low');
+  assert.ok(!overriddenDecision.reasons.includes('preference_matched'));
+});

@@ -4,9 +4,9 @@ import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/
 import { routingPreferenceRuleSchema, type RoutingPreferenceRule } from '@ai-pier/core/routing';
 import {
   computePreferenceRevision,
-  isPreferenceRuleContentEqual,
   preferenceMatcherKey,
   rowToPreferenceRule,
+  type DeleteRoutingPreferenceResult,
   type ListRoutingPreferencesFilter,
   type ResetRoutingPreferencesInput,
   type ResetRoutingPreferencesResult,
@@ -14,7 +14,14 @@ import {
   type RoutingPreferenceSnapshot,
   type RoutingPreferenceStoreLike,
   type SetRoutingPreferenceInput,
+  type SetRoutingPreferenceResult,
 } from './preference-store-types.ts';
+
+function parseJsonArray<T>(value: unknown): T[] {
+  if (Array.isArray(value)) return value as T[];
+  if (typeof value === 'string') return JSON.parse(value) as T[];
+  return [];
+}
 
 export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLike {
   private readonly db: PluginPostgresDatabaseContext;
@@ -79,27 +86,48 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
     );
   }
 
+  /**
+   * Single-statement CTE snapshot query: executes under one PostgreSQL MVCC
+   * snapshot even under READ COMMITTED, eliminating cross-query revision tearing.
+   */
   private async readSnapshotTx(
     tx: PluginSqlExecutor,
     scopes: readonly RoutingPreferenceScopeRef[],
   ): Promise<RoutingPreferenceSnapshot> {
     if (scopes.length === 0) return { rules: [], revision: 'pref:0' };
-    const seqs: Array<{ scope: string; scopeId: string; seq: number }> = [];
-    const rules: RoutingPreferenceRule[] = [];
-    for (const ref of scopes) {
-      const meta = await tx.query(
-        `SELECT seq FROM ${this.metaTable} WHERE scope = $1 AND scope_id = $2`,
-        [ref.scope, ref.scopeId],
-      );
-      if (meta.rows[0]?.seq !== undefined) {
-        seqs.push({ scope: ref.scope, scopeId: ref.scopeId, seq: Number(meta.rows[0].seq) });
-      }
-      const res = await tx.query(
-        `SELECT * FROM ${this.table} WHERE scope = $1 AND scope_id = $2 ORDER BY updated_at DESC, id ASC`,
-        [ref.scope, ref.scopeId],
-      );
-      for (const row of res.rows) rules.push(rowToPreferenceRule(row));
-    }
+    const scopeNames = scopes.map((s) => s.scope);
+    const scopeIds = scopes.map((s) => s.scopeId);
+    const { rows } = await tx.query<{ meta_json: unknown; rules_json: unknown }>(
+      `WITH target_scopes AS (
+         SELECT DISTINCT s.scope, s.scope_id
+         FROM UNNEST($1::text[], $2::text[]) AS s(scope, scope_id)
+       ),
+       meta_rows AS (
+         SELECT m.scope, m.scope_id, m.seq
+         FROM ${this.metaTable} m
+         JOIN target_scopes t ON m.scope = t.scope AND m.scope_id = t.scope_id
+       ),
+       rule_rows AS (
+         SELECT r.*
+         FROM ${this.table} r
+         JOIN target_scopes t ON r.scope = t.scope AND r.scope_id = t.scope_id
+         ORDER BY r.updated_at DESC, r.id ASC
+       )
+       SELECT
+         COALESCE((SELECT json_agg(row_to_json(meta_rows)) FROM meta_rows), '[]'::json) AS meta_json,
+         COALESCE((SELECT json_agg(row_to_json(rule_rows)) FROM rule_rows), '[]'::json) AS rules_json`,
+      [scopeNames, scopeIds],
+    );
+    const metaRaw = parseJsonArray<{ scope: string; scope_id: string; seq: number }>(
+      rows[0]?.meta_json,
+    );
+    const rulesRaw = parseJsonArray<Record<string, unknown>>(rows[0]?.rules_json);
+    const seqs = metaRaw.map((item) => ({
+      scope: String(item.scope),
+      scopeId: String(item.scope_id),
+      seq: Number(item.seq),
+    }));
+    const rules = rulesRaw.map((row) => rowToPreferenceRule(row));
     return { rules, revision: computePreferenceRevision(seqs, rules) };
   }
 
@@ -140,7 +168,7 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
     return rows[0] ? rowToPreferenceRule(rows[0]) : undefined;
   }
 
-  async set(input: SetRoutingPreferenceInput): Promise<RoutingPreferenceRule> {
+  async set(input: SetRoutingPreferenceInput): Promise<SetRoutingPreferenceResult> {
     if (!input.agent && !input.provider && !input.model && !input.effort) {
       throw new PierError(
         'invalid_request',
@@ -153,27 +181,41 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
     }
     const nowIso = input.nowIso ?? new Date().toISOString();
     const matcherKey = preferenceMatcherKey(input);
+    const validated = routingPreferenceRuleSchema.parse({
+      id: input.id ?? randomUUID(),
+      scope: input.scope,
+      scopeId: input.scopeId,
+      action: input.action,
+      ...(input.role !== undefined && { role: input.role }),
+      ...(input.agent !== undefined && { agent: input.agent }),
+      ...(input.provider !== undefined && { provider: input.provider }),
+      ...(input.model !== undefined && { model: input.model }),
+      ...(input.effort !== undefined && { effort: input.effort }),
+      ...(input.note !== undefined && { note: input.note }),
+      version: 1,
+      previousVersion: null,
+      updatedAt: nowIso,
+      updatedBy: input.updatedBy,
+    });
+    const baseParams = [
+      validated.id,
+      validated.scope,
+      validated.scopeId,
+      validated.action,
+      validated.role ?? null,
+      validated.agent ?? null,
+      validated.provider ?? null,
+      validated.model ?? null,
+      validated.effort ?? null,
+      validated.note ?? null,
+      matcherKey,
+      validated.updatedAt,
+      validated.updatedBy,
+    ];
+
     return this.db.transaction(async (tx) => {
-      // Atomic upsert on `matcher_key` when `input.id` is omitted avoids concurrent
-      // check-then-insert unique-constraint races and guarantees monotonic versions.
       if (!input.id) {
-        const candidateId = randomUUID();
-        const candidateRule = routingPreferenceRuleSchema.parse({
-          id: candidateId,
-          scope: input.scope,
-          scopeId: input.scopeId,
-          action: input.action,
-          ...(input.role !== undefined && { role: input.role }),
-          ...(input.agent !== undefined && { agent: input.agent }),
-          ...(input.provider !== undefined && { provider: input.provider }),
-          ...(input.model !== undefined && { model: input.model }),
-          ...(input.effort !== undefined && { effort: input.effort }),
-          ...(input.note !== undefined && { note: input.note }),
-          version: 1,
-          previousVersion: null,
-          updatedAt: nowIso,
-          updatedBy: input.updatedBy,
-        });
+        // Atomic upsert on `matcher_key`: version increments in-database with zero JS pre-computation.
         const { rows } = await tx.query<Record<string, unknown>>(
           `INSERT INTO ${this.table} (
             id, scope, scope_id, action, role, agent, provider, model, effort, note,
@@ -187,83 +229,38 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
             updated_by = excluded.updated_by
           WHERE (${this.table}.note IS DISTINCT FROM excluded.note)
           RETURNING *`,
-          [
-            candidateRule.id,
-            candidateRule.scope,
-            candidateRule.scopeId,
-            candidateRule.action,
-            candidateRule.role ?? null,
-            candidateRule.agent ?? null,
-            candidateRule.provider ?? null,
-            candidateRule.model ?? null,
-            candidateRule.effort ?? null,
-            candidateRule.note ?? null,
-            matcherKey,
-            candidateRule.updatedAt,
-            candidateRule.updatedBy,
-          ],
+          baseParams,
         );
         if (rows[0]) {
           const saved = rowToPreferenceRule(rows[0]);
           await this.bumpScopeSeq(tx, saved.scope, saved.scopeId, saved.updatedAt);
-          return saved;
+          const snap = await this.readSnapshotTx(tx, [
+            { scope: saved.scope, scopeId: saved.scopeId },
+          ]);
+          return { rule: saved, revision: snap.revision };
         }
-        // Content was identical (WHERE skipped the update): return existing row unchanged (idempotent).
         const existing = (
           await tx.query<Record<string, unknown>>(
             `SELECT * FROM ${this.table} WHERE matcher_key = $1`,
             [matcherKey],
           )
         ).rows[0]!;
-        return rowToPreferenceRule(existing);
+        const rule = rowToPreferenceRule(existing);
+        const snap = await this.readSnapshotTx(tx, [{ scope: rule.scope, scopeId: rule.scopeId }]);
+        return { rule, revision: snap.revision };
       }
 
-      const byId = (
-        await tx.query(`SELECT * FROM ${this.table} WHERE id = $1 FOR UPDATE`, [input.id])
-      ).rows[0];
-      const byMatcher = (
-        await tx.query(`SELECT * FROM ${this.table} WHERE matcher_key = $1 FOR UPDATE`, [
-          matcherKey,
-        ])
-      ).rows[0];
-
-      const existingRow = byId ?? byMatcher;
-      if (existingRow && (!byId || !byMatcher || String(byId.id) === String(byMatcher.id))) {
-        const existingRule = rowToPreferenceRule(existingRow);
-        if (isPreferenceRuleContentEqual(existingRule, input)) {
-          return existingRule;
-        }
-      }
-
-      if (byId && byMatcher && String(byId.id) !== String(byMatcher.id)) {
-        await tx.query(`DELETE FROM ${this.table} WHERE id = $1`, [String(byMatcher.id)]);
-      }
-      const id = existingRow ? String(existingRow.id) : input.id;
-      const previousVersion = existingRow ? Number(existingRow.version) : null;
-      const version = previousVersion === null ? 1 : previousVersion + 1;
-
-      const rule = routingPreferenceRuleSchema.parse({
-        id,
-        scope: input.scope,
-        scopeId: input.scopeId,
-        action: input.action,
-        ...(input.role !== undefined && { role: input.role }),
-        ...(input.agent !== undefined && { agent: input.agent }),
-        ...(input.provider !== undefined && { provider: input.provider }),
-        ...(input.model !== undefined && { model: input.model }),
-        ...(input.effort !== undefined && { effort: input.effort }),
-        ...(input.note !== undefined && { note: input.note }),
-        version,
-        previousVersion,
-        updatedAt: nowIso,
-        updatedBy: input.updatedBy,
-      });
-
-      await tx.query(
+      // Explicit `id`: remove any superseded row sharing `matcher_key` under a different id,
+      // then atomically upsert on `id` computing `version = table.version + 1` in-database.
+      const replaced = await tx.query<{ scope: string; scope_id: string }>(
+        `DELETE FROM ${this.table} WHERE matcher_key = $1 AND id <> $2 RETURNING scope, scope_id`,
+        [matcherKey, validated.id],
+      );
+      const { rows } = await tx.query<Record<string, unknown>>(
         `INSERT INTO ${this.table} (
           id, scope, scope_id, action, role, agent, provider, model, effort, note,
           matcher_key, version, previous_version, updated_at, updated_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, NULL, $12, $13)
         ON CONFLICT(id) DO UPDATE SET
           scope = excluded.scope,
           scope_id = excluded.scope_id,
@@ -275,34 +272,55 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
           effort = excluded.effort,
           note = excluded.note,
           matcher_key = excluded.matcher_key,
-          version = excluded.version,
-          previous_version = excluded.previous_version,
+          version = ${this.table}.version + 1,
+          previous_version = ${this.table}.version,
           updated_at = excluded.updated_at,
-          updated_by = excluded.updated_by`,
-        [
-          rule.id,
-          rule.scope,
-          rule.scopeId,
-          rule.action,
-          rule.role ?? null,
-          rule.agent ?? null,
-          rule.provider ?? null,
-          rule.model ?? null,
-          rule.effort ?? null,
-          rule.note ?? null,
-          matcherKey,
-          rule.version,
-          rule.previousVersion,
-          rule.updatedAt,
-          rule.updatedBy,
-        ],
+          updated_by = excluded.updated_by
+        WHERE (
+          ${this.table}.scope IS DISTINCT FROM excluded.scope OR
+          ${this.table}.scope_id IS DISTINCT FROM excluded.scope_id OR
+          ${this.table}.action IS DISTINCT FROM excluded.action OR
+          ${this.table}.role IS DISTINCT FROM excluded.role OR
+          ${this.table}.agent IS DISTINCT FROM excluded.agent OR
+          ${this.table}.provider IS DISTINCT FROM excluded.provider OR
+          ${this.table}.model IS DISTINCT FROM excluded.model OR
+          ${this.table}.effort IS DISTINCT FROM excluded.effort OR
+          ${this.table}.note IS DISTINCT FROM excluded.note
+        )
+        RETURNING *`,
+        baseParams,
       );
-      await this.bumpScopeSeq(tx, rule.scope, rule.scopeId, nowIso);
-      return rule;
+
+      for (const oldRow of replaced.rows) {
+        if (oldRow.scope !== validated.scope || oldRow.scope_id !== validated.scopeId) {
+          await this.bumpScopeSeq(tx, String(oldRow.scope), String(oldRow.scope_id), nowIso);
+        }
+      }
+
+      if (rows[0]) {
+        const saved = rowToPreferenceRule(rows[0]);
+        await this.bumpScopeSeq(tx, saved.scope, saved.scopeId, saved.updatedAt);
+        const snap = await this.readSnapshotTx(tx, [
+          { scope: saved.scope, scopeId: saved.scopeId },
+        ]);
+        return { rule: saved, revision: snap.revision };
+      }
+
+      const existing = (
+        await tx.query<Record<string, unknown>>(`SELECT * FROM ${this.table} WHERE id = $1`, [
+          validated.id,
+        ])
+      ).rows[0]!;
+      const rule = rowToPreferenceRule(existing);
+      if (replaced.rows.length > 0) {
+        await this.bumpScopeSeq(tx, rule.scope, rule.scopeId, nowIso);
+      }
+      const snap = await this.readSnapshotTx(tx, [{ scope: rule.scope, scopeId: rule.scopeId }]);
+      return { rule, revision: snap.revision };
     });
   }
 
-  async delete(id: string): Promise<RoutingPreferenceRule | undefined> {
+  async delete(id: string): Promise<DeleteRoutingPreferenceResult | undefined> {
     return this.db.transaction(async (tx) => {
       const { rows } = await tx.query(`SELECT * FROM ${this.table} WHERE id = $1 FOR UPDATE`, [id]);
       const existing = rows[0];
@@ -310,7 +328,8 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
       const rule = rowToPreferenceRule(existing);
       await tx.query(`DELETE FROM ${this.table} WHERE id = $1`, [id]);
       await this.bumpScopeSeq(tx, rule.scope, rule.scopeId, new Date().toISOString());
-      return rule;
+      const snap = await this.readSnapshotTx(tx, [{ scope: rule.scope, scopeId: rule.scopeId }]);
+      return { deleted: rule, revision: snap.revision };
     });
   }
 

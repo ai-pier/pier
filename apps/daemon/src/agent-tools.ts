@@ -338,13 +338,13 @@ export function createAgentToolExecutor(
       const ifRevision = 'ifRevision' in call.args ? call.args.ifRevision : undefined;
 
       if (call.tool === 'provider_upsert') {
-        return executeProviderUpsertTool(call.args, callInternal);
+        return await executeProviderUpsertTool(call.args, callInternal);
       }
       if (call.tool === 'providers_list') {
-        return executeProvidersListTool(call.args, callInternal);
+        return await executeProvidersListTool(call.args, callInternal);
       }
       if (call.tool === 'session_share_create') {
-        return executeSessionShareCreateTool(call.args, callInternal);
+        return await executeSessionShareCreateTool(call.args, callInternal);
       }
 
       let request: InjectOptions;

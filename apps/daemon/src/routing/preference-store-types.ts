@@ -35,6 +35,16 @@ export interface ResetRoutingPreferencesInput {
   nowIso?: string;
 }
 
+export interface SetRoutingPreferenceResult {
+  rule: RoutingPreferenceRule;
+  revision: string;
+}
+
+export interface DeleteRoutingPreferenceResult {
+  deleted: RoutingPreferenceRule;
+  revision: string;
+}
+
 export interface ResetRoutingPreferencesResult {
   deletedCount: number;
   scope: string;
@@ -55,11 +65,13 @@ export interface RoutingPreferenceSnapshot {
 export interface RoutingPreferenceStoreLike {
   list(filter?: ListRoutingPreferencesFilter): Promise<RoutingPreferenceRule[]>;
   get(id: string): Promise<RoutingPreferenceRule | undefined>;
-  set(input: SetRoutingPreferenceInput): Promise<RoutingPreferenceRule>;
-  delete(id: string): Promise<RoutingPreferenceRule | undefined>;
+  /** Atomically upsert rule and return both the persisted rule and latest scope revision in the same write transaction. */
+  set(input: SetRoutingPreferenceInput): Promise<SetRoutingPreferenceResult>;
+  /** Atomically delete rule and return both the deleted rule and latest scope revision in the same write transaction. */
+  delete(id: string): Promise<DeleteRoutingPreferenceResult | undefined>;
   reset(input: ResetRoutingPreferencesInput): Promise<ResetRoutingPreferencesResult>;
   revision(scopes: readonly RoutingPreferenceScopeRef[]): Promise<string>;
-  /** Atomically read both rules and revision for the given scopes from one snapshot. */
+  /** Atomically read both rules and revision for the given scopes from one consistent snapshot. */
   snapshotForScopes(
     scopes: readonly RoutingPreferenceScopeRef[],
   ): Promise<RoutingPreferenceSnapshot>;

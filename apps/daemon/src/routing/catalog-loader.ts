@@ -20,6 +20,7 @@ import {
   type RoutingCatalogChannel,
   type RoutingQuotaDeviceSnapshot,
 } from '@ai-pier/core/routing';
+import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import type { ProviderStore } from '../provider-store.ts';
 
@@ -128,42 +129,98 @@ export async function readCreateCatalog(
   }
 }
 
+function resolveSessionSourceBindingId(
+  deps: RoutingCatalogLoaderDeps,
+  sessionId: string,
+  resolvedDeviceId: string,
+  agent: string,
+): string | undefined {
+  const remoteRef = parseRemote(sessionId);
+  if (remoteRef) {
+    // Remote public session IDs carry `<sourceBindingId>.<nativeId>` after `device.<uuid>.`.
+    const dot = remoteRef.session.lastIndexOf('.');
+    return dot > 0 ? remoteRef.session.slice(0, dot) : undefined;
+  }
+  if (deps.isRemoteDevice(resolvedDeviceId)) {
+    // Never borrow local runtime sources for a remote device session.
+    return undefined;
+  }
+  const dot = sessionId.lastIndexOf('.');
+  if (dot > 0) {
+    const prefix = sessionId.slice(0, dot);
+    if (deps.service.sourceAgents.some((entry) => entry.prefix === prefix)) {
+      return prefix;
+    }
+  }
+  const matchingRuntimes = deps.service
+    .runtimeSources()
+    .filter((runtime) => runtime.id === agent && Boolean(runtime.sourceBindingId));
+  return matchingRuntimes.length === 1 ? matchingRuntimes[0]!.sourceBindingId : undefined;
+}
+
+export interface AuthorizedChannelsResult {
+  channels: RoutingCatalogChannel[];
+  explicitChannelRejected: boolean;
+}
+
 export async function loadAuthorizedChannels(
   deps: RoutingCatalogLoaderDeps,
   request: unknown,
   input: PluginRouteResolveInput,
   deviceId: string,
-): Promise<RoutingCatalogChannel[]> {
+): Promise<AuthorizedChannelsResult> {
   if ((input.operation === 'reply' || input.operation === 'fork') && input.target?.sessionId) {
-    const detail = await deps.service.read(input.target.sessionId, {
+    const sessionId = input.target.sessionId;
+    const remoteRef = parseRemote(sessionId);
+    const detail = await deps.service.read(sessionId, {
       recentTurns: 1,
       toolBodies: 'on-demand',
     });
-    const catalog = await deps.service.replyModels(input.target.sessionId, { refresh: false });
-    const runtime = deps.service.runtimeSources().find((r) => r.id === detail.session.agent);
-    return [
-      {
-        deviceId: detail.session.device?.id ?? deps.localDeviceId,
-        ...(runtime?.sourceBindingId && { sourceBindingId: runtime.sourceBindingId }),
-        agent: detail.session.agent,
-        provider: normalizeRoutingProvider(
-          detail.provider ?? detail.session.provider ?? detail.replySelection?.provider,
-        ),
-        catalog,
-      },
-    ];
+    const catalog = await deps.service.replyModels(sessionId, { refresh: false });
+    const resolvedDeviceId = remoteRef?.device ?? detail.session.device?.id ?? deps.localDeviceId;
+    const sourceBindingId = resolveSessionSourceBindingId(
+      deps,
+      sessionId,
+      resolvedDeviceId,
+      detail.session.agent,
+    );
+    return {
+      explicitChannelRejected: false,
+      channels: [
+        {
+          deviceId: resolvedDeviceId,
+          ...(sourceBindingId && { sourceBindingId }),
+          agent: detail.session.agent,
+          provider: normalizeRoutingProvider(
+            detail.provider ?? detail.session.provider ?? detail.replySelection?.provider,
+          ),
+          catalog,
+        },
+      ],
+    };
   }
 
   if (deps.isRemoteDevice(deviceId) && !(deps.service instanceof FederatedService)) {
-    return [];
+    return { channels: [], explicitChannelRejected: false };
   }
   const { runtimes, providers, defaults } = await loadRuntimeInventory(deps, request, deviceId);
   const creatable = runtimes.filter((r) => r.canCreate);
+  if (creatable.length === 0) {
+    return { channels: [], explicitChannelRejected: false };
+  }
   const agentFilter = input.explicit?.agent;
+  const providerFilter = input.explicit?.provider
+    ? normalizeRoutingProvider(input.explicit.provider)
+    : undefined;
 
+  const matchingRuntimes = agentFilter ? creatable.filter((r) => r.id === agentFilter) : creatable;
+  if (agentFilter && matchingRuntimes.length === 0) {
+    return { channels: [], explicitChannelRejected: true };
+  }
+
+  let matchedAnyProvider = false;
   const channels: RoutingCatalogChannel[] = [];
-  for (const runtime of creatable) {
-    if (agentFilter && runtime.id !== agentFilter) continue;
+  for (const runtime of matchingRuntimes) {
     const defaultGw = defaultGatewayForRuntime(runtime, providers, defaults);
     const providerIds: string[] = [nativeProviderId];
     const supportsProxy = Boolean(runtime.supportedWireApis?.length);
@@ -178,6 +235,8 @@ export async function loadAuthorizedChannels(
       }
     }
     for (const providerId of providerIds) {
+      if (providerFilter && normalizeRoutingProvider(providerId) !== providerFilter) continue;
+      matchedAnyProvider = true;
       const catalog = await readCreateCatalog(
         deps,
         deviceId,
@@ -196,7 +255,10 @@ export async function loadAuthorizedChannels(
       });
     }
   }
-  return channels;
+  return {
+    channels,
+    explicitChannelRejected: Boolean(providerFilter && !matchedAnyProvider),
+  };
 }
 
 export async function loadQuotaDevice(

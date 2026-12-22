@@ -16,9 +16,12 @@ import {
 import { PierService } from '../packages/core/src/service.ts';
 import type { RoutingDecision } from '../packages/core/src/routing.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { createAgentToolExecutor } from '../apps/daemon/src/agent-tools.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { registerRouteCommands } from '../apps/daemon/src/cli-route.ts';
+import { RoutingService } from '../apps/daemon/src/routing/service.ts';
+import { SqliteRoutingPreferenceStore } from '../apps/daemon/src/routing/preference-store.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 import { resolveDispatch } from '../plugins/matters-next/src/dispatch.ts';
 
@@ -464,4 +467,377 @@ test('P2 CLI: unknown --needs fails explicitly and capEffort works via pier rout
   ]);
   assert.equal((requests[0]?.body as { action?: string })?.action, 'capEffort');
   assert.equal((requests[0]?.body as { effort?: string })?.effort, 'medium');
+});
+
+test('R2 P1: agent-tools cleanup runs only AFTER async helper settles', async () => {
+  const events: string[] = [];
+  const fakeApp = {
+    async inject(req: { method: string; url: string }) {
+      events.push(`start:${req.method}:${req.url}`);
+      await new Promise((r) => setTimeout(r, 15));
+      events.push(`end:${req.method}:${req.url}`);
+      if (req.url === '/api/providers/probe') {
+        return { statusCode: 200, headers: {}, json: () => ({ ok: true }) };
+      }
+      if (req.url.startsWith('/api/providers/defaults/')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          json: () => ({ defaults: { 'openai-responses': 'gw-1' } }),
+        };
+      }
+      if (req.url === '/api/providers/defaults') {
+        return { statusCode: 200, headers: {}, json: () => ({ defaults: {} }) };
+      }
+      if (req.url === '/api/providers') {
+        return { statusCode: 200, headers: {}, json: () => [] };
+      }
+      return { statusCode: 200, headers: {}, json: () => ({ id: 'gw-1', isDefault: false }) };
+    },
+  };
+
+  const execute = createAgentToolExecutor(fakeApp as never, 'test-token', () => ({
+    headers: {},
+    cleanup: () => {
+      events.push('cleanup');
+    },
+  }));
+
+  await execute({
+    tool: 'provider_upsert',
+    args: {
+      id: 'gw-1',
+      label: 'Gateway 1',
+      wireApi: 'openai-responses',
+      baseUrl: 'https://example.invalid/v1',
+      verify: true,
+      setDefault: true,
+    },
+  });
+
+  // All 3 async sub-requests (probe, PUT provider, PUT default) must finish BEFORE cleanup runs.
+  const cleanupIdx = events.indexOf('cleanup');
+  assert.equal(cleanupIdx, events.length - 1, `cleanup ran early: ${JSON.stringify(events)}`);
+  assert.ok(events.includes('end:POST:/api/providers/probe'));
+  assert.ok(events.includes('end:PUT:/api/providers/gw-1'));
+  assert.ok(events.includes('end:PUT:/api/providers/defaults/openai-responses'));
+
+  events.length = 0;
+  await execute({ tool: 'providers_list', args: {} });
+  assert.equal(
+    events.indexOf('cleanup'),
+    events.length - 1,
+    `providers_list cleanup ran early: ${JSON.stringify(events)}`,
+  );
+});
+
+test('R2 P0-3: forbid(model, defaultEffort) blocks create and follow-up reply even when effort is omitted', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r2-default-effort-'));
+  const journal = new SendJournal(dir);
+  const adapter = new BoundaryMockAdapter(
+    'codex',
+    {
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'model-alpha',
+          name: 'Alpha',
+          isDefault: true,
+          defaultEffort: 'medium',
+          efforts: [
+            { id: 'low', description: 'Low' },
+            { id: 'medium', description: 'Medium' },
+          ],
+        },
+      ],
+    },
+    ['openai-responses'],
+  );
+  const service = new PierService([{ adapter, source: join(dir, 'src-codex') }], () => true);
+  const providerStore = new ProviderStore(dir, {});
+  const app = buildServer({ service, journal, providers: providerStore });
+  const headers = { authorization: `Bearer ${journal.token}` };
+  try {
+    await app.ready();
+
+    // First create a session using explicit effort='low' (allowed before or after forbid on medium)
+    // Wait: create one session on default medium BEFORE adding forbid to test follow-up reply enforcement too.
+    const preCreate = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        agent: 'codex',
+        cwd: dir,
+        text: 'Initial session on default medium',
+        requestId: randomUUID(),
+        settings: { model: 'model-alpha' },
+      },
+    });
+    assert.equal(preCreate.statusCode, 200);
+    const existingSessionId = (preCreate.json() as { sessionId: string }).sessionId;
+
+    // Forbid (model-alpha, effort='medium')
+    const setForbid = await app.inject({
+      method: 'POST',
+      url: '/api/routing/preferences',
+      headers,
+      payload: {
+        action: 'forbid',
+        model: 'model-alpha',
+        effort: 'medium',
+        note: 'Avoid default medium tier on alpha',
+      },
+    });
+    assert.equal(setForbid.statusCode, 200);
+
+    // 1. Create with effort omitted resolves model-alpha's defaultEffort='medium' -> 403 route_forbidden
+    const blockedCreate = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        agent: 'codex',
+        cwd: dir,
+        text: 'Create without explicit effort',
+        requestId: randomUUID(),
+        settings: { model: 'model-alpha' },
+      },
+    });
+    assert.equal(blockedCreate.statusCode, 403);
+    assert.equal(
+      (blockedCreate.json() as { error: { code: string } }).error.code,
+      'route_forbidden',
+    );
+
+    // 2. Create with explicit effort='low' is allowed (not forbidden)
+    const allowedCreate = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers,
+      payload: {
+        agent: 'codex',
+        cwd: dir,
+        text: 'Create with explicit low effort',
+        requestId: randomUUID(),
+        settings: { model: 'model-alpha', effort: 'low' },
+      },
+    });
+    assert.equal(allowedCreate.statusCode, 200);
+
+    // 3. Follow-up reply omitting effort on the existing session resolves defaultEffort='medium' -> 403
+    const blockedReply = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(existingSessionId)}/messages`,
+      headers,
+      payload: {
+        text: 'Follow-up without effort',
+        requestId: randomUUID(),
+      },
+    });
+    assert.equal(blockedReply.statusCode, 403);
+    assert.equal(
+      (blockedReply.json() as { error: { code: string } }).error.code,
+      'route_forbidden',
+    );
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2 P1-1: reply/fork resolves real remote deviceId & sourceBindingId for quota and pre-filters explicit provider', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r2-remote-binding-'));
+  const prefStore = new SqliteRoutingPreferenceStore(dir);
+  const providerStore = new ProviderStore(dir, {});
+  const remoteDeviceId = '11111111-2222-4333-8444-555555555555';
+  const profileA = 'codex.aaaaaaaaaaaaaaaaaaaaaaaa';
+  const profileB = 'codex.bbbbbbbbbbbbbbbbbbbbbbbb';
+  const remoteSessionId = `device.${remoteDeviceId}.${profileB}.sess-99`;
+  const quotaRequestedDevices: string[] = [];
+  const catalogReadProviders: string[] = [];
+
+  const stubService = {
+    async read(id: string) {
+      assert.equal(id, remoteSessionId);
+      return {
+        session: {
+          id: remoteSessionId,
+          agent: 'codex',
+          cwd: '/remote/work',
+          device: { id: remoteDeviceId, name: 'Remote Box' },
+          provider: 'native',
+        },
+        provider: 'native',
+        replySelection: { model: 'model-alpha', effort: 'medium' },
+        messages: [],
+      };
+    },
+    async replyModels(id: string) {
+      assert.equal(id, remoteSessionId);
+      return {
+        controls: { model: true, effort: true },
+        models: [
+          {
+            id: 'model-alpha',
+            name: 'Alpha',
+            isDefault: true,
+            defaultEffort: 'medium',
+            efforts: [{ id: 'medium', description: 'Medium' }],
+          },
+        ],
+      };
+    },
+    sourceAgents: [{ prefix: 'codex.local-only', agent: 'codex' }],
+    runtimeSources() {
+      return [
+        {
+          id: 'codex',
+          label: 'Codex',
+          canCreate: true,
+          sourceBindingId: 'codex.local-only',
+          supportedWireApis: ['openai-responses'],
+        },
+      ];
+    },
+    async createModels(_agent: string) {
+      catalogReadProviders.push('native');
+      return {
+        controls: { model: true, effort: true },
+        models: [
+          {
+            id: 'model-alpha',
+            name: 'Alpha',
+            isDefault: true,
+            defaultEffort: 'medium',
+            efforts: [{ id: 'medium', description: 'Medium' }],
+          },
+        ],
+      };
+    },
+  };
+
+  // Add a proxy provider and intercept its replyModels to prove explicit provider pre-filtering skips it.
+  providerStore.upsert({
+    id: 'gw-unused',
+    label: 'Unused Proxy',
+    wireApi: 'openai-responses',
+    baseUrl: 'https://unused.invalid/v1',
+    models: ['model-alpha'],
+  });
+  const origProxyModels = providerStore.replyModels.bind(providerStore);
+  providerStore.replyModels = (async (providerId: string, opts?: { refresh?: boolean }) => {
+    catalogReadProviders.push(providerId);
+    return origProxyModels(providerId, opts);
+  }) as typeof providerStore.replyModels;
+
+  const makeRemoteQuotaView = (
+    sourceBindingId: string,
+    shortRemaining: number,
+    weeklyRemaining: number,
+  ) => {
+    const observedAt = new Date().toISOString();
+    const target = {
+      deviceId: remoteDeviceId,
+      sourceBindingId,
+      owner: { kind: 'runtime' as const, agent: 'codex' },
+      quotaScopeId: `scope-${sourceBindingId}`,
+      accountGeneration: `gen-${sourceBindingId}`,
+    };
+    return {
+      target,
+      current: {
+        kind: 'available' as const,
+        snapshot: {
+          version: 1 as const,
+          target,
+          label: `Remote ${sourceBindingId}`,
+          observedAt,
+          completeness: 'complete' as const,
+          windows: [
+            {
+              id: '5h',
+              label: '5-hour window',
+              modelMatch: { kind: 'all' as const },
+              metric: {
+                kind: 'percent' as const,
+                remainingPercent: shortRemaining,
+                usedPercent: 100 - shortRemaining,
+              },
+              windowSeconds: 5 * 3600,
+              observedAt,
+              source: 'active' as const,
+            },
+            {
+              id: 'weekly',
+              label: 'Weekly window',
+              modelMatch: { kind: 'all' as const },
+              metric: {
+                kind: 'percent' as const,
+                remainingPercent: weeklyRemaining,
+                usedPercent: 100 - weeklyRemaining,
+              },
+              windowSeconds: 7 * 24 * 3600,
+              observedAt,
+              source: 'active' as const,
+            },
+          ],
+        },
+      },
+      freshness: 'fresh' as const,
+      connectivity: 'online' as const,
+    };
+  };
+
+  const routingService = new RoutingService({
+    stateDir: dir,
+    localDeviceId: 'local-center',
+    service: stubService as never,
+    providerStore,
+    preferenceStore: prefStore,
+    quotaOverviewProviders: [
+      {
+        pluginId: 'usage',
+        provider: async (_req, deviceId) => {
+          quotaRequestedDevices.push(deviceId ?? 'all');
+          return [
+            {
+              deviceId: remoteDeviceId,
+              status: 'ready' as const,
+              views: [makeRemoteQuotaView(profileA, 10, 5), makeRemoteQuotaView(profileB, 85, 72)],
+            },
+          ];
+        },
+      },
+    ],
+    scopeAuthorizers: [],
+    getPrincipal: () => undefined,
+    isRemoteDevice: (id) => Boolean(id && id !== 'local-center'),
+    assertDeviceOwner: async () => {},
+    requireAdmin: () => {},
+  });
+
+  try {
+    // 1. reply on remote session without target.deviceId must query remoteDeviceId quota
+    // and match `codex.profile-b` (72% weekly), NOT local-center or profile-a (5%).
+    const decision = await routingService.recommend(undefined, {
+      operation: 'reply',
+      target: { sessionId: remoteSessionId },
+    });
+    assert.deepEqual(quotaRequestedDevices, [remoteDeviceId]);
+    assert.equal(decision.status, 'recommended');
+    assert.equal(decision.quota.state, 'fresh');
+    assert.equal(decision.quota.weeklyRemainingPercent, 72);
+
+    // 2. create with explicit.provider='native' must NOT read proxy catalog for `gw-unused`
+    const createDecision = await routingService.recommend(undefined, {
+      operation: 'create',
+      explicit: { agent: 'codex', provider: 'native' },
+    });
+    assert.equal(createDecision.status, 'recommended');
+    assert.deepEqual(catalogReadProviders, ['native']);
+  } finally {
+    await routingService.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

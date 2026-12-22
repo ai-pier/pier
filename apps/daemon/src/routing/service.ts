@@ -22,6 +22,7 @@ import {
   type RoutingPreferenceAction,
   type RoutingPreferenceRule,
 } from '@ai-pier/core/routing';
+import { parseRemote } from '../device-hub.ts';
 import type { ProviderStore } from '../provider-store.ts';
 import {
   catalogDigest,
@@ -36,6 +37,15 @@ import type {
   ResetRoutingPreferencesResult,
   RoutingPreferenceStoreLike,
 } from './preference-store-types.ts';
+
+export interface EffectiveRoutingSelection {
+  role?: string;
+  agent: string;
+  provider: string;
+  model?: ReplyModel;
+  rawModel?: string;
+  effort?: string;
+}
 
 export interface RoutingServiceDeps {
   stateDir: string;
@@ -210,7 +220,9 @@ export class RoutingService {
       );
     }
     const policyState = this.getPolicyStatus();
-    const targetDeviceId = input.target?.deviceId?.trim() || this.deps.localDeviceId;
+    const remoteSession = input.target?.sessionId ? parseRemote(input.target.sessionId) : undefined;
+    const initialDeviceId =
+      input.target?.deviceId?.trim() || remoteSession?.device || this.deps.localDeviceId;
     const {
       workspaceRules,
       scopedRules,
@@ -237,11 +249,22 @@ export class RoutingService {
       };
     }
 
-    const [channels, quotaDevice] = await Promise.all([
-      loadAuthorizedChannels(this.deps, request, input, targetDeviceId),
-      loadQuotaDevice(this.deps, request, targetDeviceId),
-    ]);
+    let channelResult;
+    let quotaDevice;
+    if ((input.operation === 'reply' || input.operation === 'fork') && input.target?.sessionId) {
+      // P1-1: resolve the existing session's authoritative deviceId before reading quota
+      // so remote sessions never fall back to local device quota.
+      channelResult = await loadAuthorizedChannels(this.deps, request, input, initialDeviceId);
+      const resolvedDeviceId = channelResult.channels[0]?.deviceId ?? initialDeviceId;
+      quotaDevice = await loadQuotaDevice(this.deps, request, resolvedDeviceId);
+    } else {
+      [channelResult, quotaDevice] = await Promise.all([
+        loadAuthorizedChannels(this.deps, request, input, initialDeviceId),
+        loadQuotaDevice(this.deps, request, initialDeviceId),
+      ]);
+    }
 
+    const { channels, explicitChannelRejected } = channelResult;
     return evaluateRoutingDecision({
       operation: input.operation,
       role: input.role,
@@ -252,6 +275,7 @@ export class RoutingService {
       rolePreset: input.rolePreset,
       inherited: input.inherited,
       channels,
+      ...(explicitChannelRejected && { explicitChannelRejected }),
       quotaDevice,
       policy: policyState.status === 'active' ? policyState.policy : undefined,
       workspacePreferences: workspaceRules,
@@ -266,14 +290,46 @@ export class RoutingService {
   }
 
   /**
-   * Final pre-dispatch hard `forbid` gate. Resolves default gateway fallback and
-   * model aliases to their canonical targets so no indirect path can bypass a
-   * personal or scoped `forbid` rule.
+   * Single source of truth for validating a fully resolved `(agent, provider, model, effort)`
+   * against all active hard `forbid` rules across personal workspace and shared scopes.
    */
-  async assertDispatchRouteAllowed(
+  async validateEffectiveSelection(
+    request: unknown,
+    selection: EffectiveRoutingSelection,
+    scopeOpts?: { scope?: string; scopeId?: string; ancestorScopeIds?: readonly string[] },
+  ): Promise<void> {
+    await this.ensureReady();
+    const { workspaceRules, scopedRules } = await this.loadEffectivePreferences(
+      request,
+      scopeOpts?.scope,
+      scopeOpts?.scopeId,
+      scopeOpts?.ancestorScopeIds,
+    );
+    const allForbids = [...workspaceRules, ...scopedRules].filter((r) => r.action === 'forbid');
+    if (allForbids.length === 0) return;
+
+    const violation = findForbidViolation(allForbids, {
+      role: selection.role,
+      agent: selection.agent,
+      provider: selection.provider,
+      model: selection.model,
+      rawModel: selection.rawModel ?? selection.model?.id,
+      effort: selection.effort,
+    });
+    if (violation) {
+      throw new PierError('route_forbidden', violation.reason, 403);
+    }
+  }
+
+  /**
+   * Resolve the concrete effective `(agent, provider, model, effort)` for a create/switch
+   * dispatch (including default gateway fallback, model alias canonicalization, and default
+   * model effort when effort is omitted) and enforce all hard `forbid` rules.
+   */
+  async resolveAndValidateDispatch(
     request: unknown,
     input: PluginRouteDispatchCheckInput,
-  ): Promise<void> {
+  ): Promise<EffectiveRoutingSelection> {
     await this.ensureReady();
     const { workspaceRules, scopedRules } = await this.loadEffectivePreferences(
       request,
@@ -282,11 +338,20 @@ export class RoutingService {
       input.ancestorScopeIds,
     );
     const allForbids = [...workspaceRules, ...scopedRules].filter((r) => r.action === 'forbid');
-    if (allForbids.length === 0) return;
-
     const targetDeviceId = input.deviceId?.trim() || this.deps.localDeviceId;
+    if (allForbids.length === 0) {
+      return {
+        role: input.role,
+        agent: input.agent,
+        provider: normalizeRoutingProvider(input.provider),
+        rawModel: input.model,
+        effort: input.effort,
+      };
+    }
+
     let effectiveProvider = input.provider?.trim();
     let resolvedModel: ReplyModel | undefined;
+    let effectiveEffort = input.effort?.trim() || undefined;
 
     try {
       const { runtimes, providers, defaults } = await loadRuntimeInventory(
@@ -313,26 +378,45 @@ export class RoutingService {
           catalog.models.find((m) => m.isDefault) ??
           findReplyModel(catalog.models, catalog.current?.model);
       }
+      if (!effectiveEffort && catalog && catalog.controls?.effort !== false) {
+        effectiveEffort =
+          resolvedModel?.defaultEffort ?? (!input.model ? catalog.current?.effort : undefined);
+      }
     } catch {
       effectiveProvider = normalizeRoutingProvider(effectiveProvider);
     }
 
-    const violation = findForbidViolation(allForbids, {
+    const selection: EffectiveRoutingSelection = {
       role: input.role,
       agent: input.agent,
-      provider: effectiveProvider ?? nativeProviderId,
+      provider: normalizeRoutingProvider(effectiveProvider),
       model: resolvedModel,
       rawModel: input.model ?? resolvedModel?.id,
-      effort: input.effort,
-    });
+      effort: effectiveEffort,
+    };
+    const violation = findForbidViolation(allForbids, selection);
     if (violation) {
       throw new PierError('route_forbidden', violation.reason, 403);
     }
+    return selection;
+  }
+
+  /**
+   * Final pre-dispatch hard `forbid` gate. Resolves default gateway fallback,
+   * model aliases, and default model effort so no indirect path can bypass a
+   * personal or scoped `forbid` rule.
+   */
+  async assertDispatchRouteAllowed(
+    request: unknown,
+    input: PluginRouteDispatchCheckInput,
+  ): Promise<void> {
+    await this.resolveAndValidateDispatch(request, input);
   }
 
   /**
    * Enforce personal workspace `forbid` rules on an existing-session follow-up message
-   * without ever auto-selecting or rewriting user/session settings.
+   * or fork without ever auto-selecting or rewriting user/session settings.
+   * Resolves concrete effective `(agent, provider, model, effort)` including default effort.
    */
   async assertSessionMessageAllowed(
     request: unknown,
@@ -358,22 +442,29 @@ export class RoutingService {
         detail.replySelection?.provider ??
         catalog?.current?.provider,
     );
-    const rawModel = settings?.model ?? detail.replySelection?.model ?? catalog?.current?.model;
+    const rawModel =
+      settings?.model ??
+      detail.replySelection?.model ??
+      catalog?.current?.model ??
+      catalog?.models.find((m) => m.isDefault)?.id;
     const resolvedModel =
-      catalog && rawModel ? findReplyModel(catalog.models, rawModel) : undefined;
+      catalog && rawModel
+        ? findReplyModel(catalog.models, rawModel)
+        : catalog?.models.find((m) => m.isDefault);
     const effectiveEffort =
-      settings?.effort ?? detail.replySelection?.effort ?? catalog?.current?.effort;
+      settings?.effort ??
+      (!settings?.model
+        ? (detail.replySelection?.effort ?? catalog?.current?.effort)
+        : undefined) ??
+      (catalog?.controls?.effort !== false ? resolvedModel?.defaultEffort : undefined);
 
-    const violation = findForbidViolation(forbids, {
+    await this.validateEffectiveSelection(request, {
       agent: detail.session.agent,
       provider: effectiveProvider,
       model: resolvedModel,
       rawModel: rawModel ?? resolvedModel?.id,
       effort: effectiveEffort,
     });
-    if (violation) {
-      throw new PierError('route_forbidden', violation.reason, 403);
-    }
   }
 
   async listPreferences(
@@ -413,7 +504,7 @@ export class RoutingService {
       throw new PierError('invalid_request', `Scope "${scope}" requires scopeId.`, 400);
     }
     await this.authorizeScope(request, scope, scopeId, 'write');
-    const rule = await this.deps.preferenceStore.set({
+    return this.deps.preferenceStore.set({
       id: input.id,
       scope,
       scopeId,
@@ -427,8 +518,6 @@ export class RoutingService {
       updatedBy: this.actorId(request),
       nowIso: new Date(this.now()).toISOString(),
     });
-    const revision = await this.deps.preferenceStore.revision([{ scope, scopeId }]);
-    return { rule, revision };
   }
 
   async deletePreference(
@@ -441,14 +530,11 @@ export class RoutingService {
       throw new PierError('preference_not_found', '找不到该路由偏好规则。', 404);
     }
     await this.authorizeScope(request, existing.scope, existing.scopeId, 'write');
-    const deleted = await this.deps.preferenceStore.delete(id);
-    if (!deleted) {
+    const result = await this.deps.preferenceStore.delete(id);
+    if (!result) {
       throw new PierError('preference_not_found', '找不到该路由偏好规则。', 404);
     }
-    const revision = await this.deps.preferenceStore.revision([
-      { scope: deleted.scope, scopeId: deleted.scopeId },
-    ]);
-    return { deleted, revision };
+    return result;
   }
 
   async resetPreferences(
