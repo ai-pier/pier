@@ -5,10 +5,11 @@ import { pendingExtensionUpdateSchema, type PendingExtensionUpdate } from './aut
 import { upgradePendingExtensions } from './auto-update-extensions.ts';
 import { daemonPaths, type DaemonOptions } from './daemon-control.ts';
 import { detach, detachWithIpc, receiveHandoff } from './daemon-handoff.ts';
+import { restartCommand } from './daemon-restart-command.ts';
 import { runGuardedUpgrade } from './upgrade-guard.ts';
 import { versionSchema } from './upgrade-state.ts';
 
-export const restartCommand = '__daemon-restart';
+export { restartCommand };
 const plan = z
   .strictObject({
     entry: z.string().min(1).optional(),

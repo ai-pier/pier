@@ -303,6 +303,7 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'GET /api/runtimes': ['pier status', 'pier doctor'],
 
   // Devices & workspace control
+  'GET /api/daemon/status': ['pier status'],
   'GET /api/devices': ['pier devices'],
   'GET /api/workspace/devices': ['pier workspace-devices'],
   'GET /api/devices/lan-exposure': ['pier expose lan status'],

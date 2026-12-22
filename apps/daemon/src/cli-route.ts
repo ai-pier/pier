@@ -1,17 +1,17 @@
 import { InvalidArgumentError, Option } from 'commander';
-import { agentIdPattern, providerIdPattern } from '@ai-pier/core';
 import {
+  agentIdPattern,
+  providerIdPattern,
   routingNeeds,
   routingOperations,
   routingPreferenceActions,
   routingRiskLevels,
-  type RoutingDecision,
   type RoutingNeed,
   type RoutingOperation,
   type RoutingPreferenceAction,
-  type RoutingPreferenceRule,
   type RoutingRiskLevel,
-} from '@ai-pier/core/routing';
+} from '@ai-pier/core';
+import type { RoutingDecision, RoutingPreferenceRule } from '@ai-pier/core/routing';
 import type { CliContext } from './cli.ts';
 
 function formatDecisionText(decision: RoutingDecision): string {

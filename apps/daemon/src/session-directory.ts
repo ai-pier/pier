@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { PierError, normalizeSourceIssueSeverity } from '@ai-pier/core';
-import type { SessionList } from '@ai-pier/core';
+import type { Session, SessionList, SourceIssue } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type {
   EventStorage,
@@ -17,7 +17,18 @@ export interface SessionDirectoryOptions {
   pollIntervalMs?: number;
 }
 
+export interface CachedCatalogSummary {
+  sessionCount: number;
+  issues: SourceIssue[];
+  cached: boolean;
+}
+
 export type LocalCatalog = PublishedCatalog & { stale?: boolean };
+
+function compareSessionsByRecency(a: Session, b: Session): number {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
+  return a.id.localeCompare(b.id);
+}
 
 /** All directory consumers read the observer's published inventory. Native authority stays with session operations. */
 export class SessionDirectory {
@@ -27,6 +38,16 @@ export class SessionDirectory {
   private readonly annotate?: (list: SessionList) => Promise<SessionList>;
   private readonly readyTimeoutMs: number;
   private readonly pollIntervalMs: number;
+  /**
+   * Authoritative local snapshot cached by monotonic `catalog_revision`.
+   * On reads where `events.catalogAfter(cachedRevision)` returns `undefined`,
+   * the underlying `local_catalog` and `catalog_issues` have not changed,
+   * avoiding full-table JSON deserialization across 1,000+ sessions.
+   */
+  private cachedRawLocal?: PublishedCatalog;
+  /** Pure in-memory summary populated by `read()`, never triggering I/O or adapter fan-out. */
+  private lastSummary?: { sessionCount: number; issues: SourceIssue[] };
+
   constructor(
     events: EventStoreInput,
     service: PierService,
@@ -42,6 +63,57 @@ export class SessionDirectory {
     this.pollIntervalMs = options.pollIntervalMs ?? 50;
   }
 
+  /**
+   * Pure in-memory read-only snapshot summary for high-frequency status probes.
+   * Never triggers SQLite/Postgres catalog scans, disk reads, or adapter fan-out.
+   */
+  cachedSummary(): CachedCatalogSummary {
+    if (!this.lastSummary) {
+      return { sessionCount: 0, issues: [], cached: false };
+    }
+    return {
+      sessionCount: this.lastSummary.sessionCount,
+      issues: [...this.lastSummary.issues],
+      cached: true,
+    };
+  }
+
+  private async readLocalSnapshot(): Promise<PublishedCatalog | undefined> {
+    if (!this.cachedRawLocal) {
+      const initial = await this.events.catalogAfter(0);
+      if (initial) this.cachedRawLocal = initial;
+      return initial;
+    }
+    const newer = await this.events.catalogAfter(this.cachedRawLocal.revision);
+    if (newer) {
+      this.cachedRawLocal = newer;
+      return newer;
+    }
+    const [directoryRevision, work] = await Promise.all([
+      this.events.directoryRevision(),
+      this.events.catalogWork(),
+    ]);
+    const reconciledAt =
+      work.reconciledAt > 0
+        ? new Date(work.reconciledAt).toISOString()
+        : this.cachedRawLocal.reconciledAt;
+    if (
+      directoryRevision === this.cachedRawLocal.directoryRevision &&
+      work.completed === this.cachedRawLocal.completed &&
+      reconciledAt === this.cachedRawLocal.reconciledAt
+    ) {
+      return this.cachedRawLocal;
+    }
+    const updated: PublishedCatalog = {
+      ...this.cachedRawLocal,
+      directoryRevision,
+      completed: work.completed,
+      reconciledAt,
+    };
+    this.cachedRawLocal = updated;
+    return updated;
+  }
+
   async local(minimumRequest = 0): Promise<LocalCatalog> {
     await this.service.initializeOwnership();
     const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(this.readyTimeoutMs)]);
@@ -49,7 +121,7 @@ export class SessionDirectory {
     // served as degraded data instead of turning a populated catalog into 503.
     let snapshot: PublishedCatalog | undefined;
     while (!signal.aborted) {
-      const current = await this.events.catalogAfter(0);
+      const current = await this.readLocalSnapshot();
       if (current) snapshot = current;
       if (current && current.completed >= minimumRequest) {
         await this.service.refreshOwnershipLedger();
@@ -61,7 +133,7 @@ export class SessionDirectory {
         if (!signal.aborted) throw error;
       }
     }
-    const durable = snapshot ?? (await this.events.catalogAfter(0));
+    const durable = snapshot ?? (await this.readLocalSnapshot());
     if (durable) {
       return { ...this.scoped(durable), stale: true };
     }
@@ -76,14 +148,18 @@ export class SessionDirectory {
         .filter((issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error')
         .map(({ agent }) => agent),
     );
-    const sessions = current.list.sessions
-      .filter(({ id, cwd }) => this.service.visibleRecord(id, cwd))
-      .map((session) =>
-        unavailable.has(session.agent)
-          ? { ...session, activity: { state: 'unknown' as const } }
-          : session,
-      )
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    const visibleSessions = current.list.sessions.filter(({ id, cwd }) =>
+      this.service.visibleRecord(id, cwd),
+    );
+    const sessions = (
+      unavailable.size > 0
+        ? visibleSessions.map((session) =>
+            unavailable.has(session.agent)
+              ? { ...session, activity: { state: 'unknown' as const } }
+              : session,
+          )
+        : visibleSessions
+    ).sort(compareSessionsByRecency);
     return { ...current, list: { ...current.list, sessions } };
   }
 
@@ -106,6 +182,14 @@ export class SessionDirectory {
           ).mergeCatalogAsync(list)
         : this.service.mergeCatalog(list);
     const decorated = this.annotate ? await this.annotate(merged) : merged;
+    let visibleCount = 0;
+    for (const session of decorated.sessions) {
+      if (session.visibility !== 'hidden') visibleCount += 1;
+    }
+    this.lastSummary = {
+      sessionCount: visibleCount,
+      issues: [...decorated.issues],
+    };
     return {
       ...decorated,
       catalog: {

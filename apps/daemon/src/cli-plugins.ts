@@ -1,36 +1,28 @@
 import { pluginCommands } from './plugin-commands.ts';
-import {
-  addPluginEntries,
-  listPluginEntries,
-  loadPluginsIsolated,
-  removePluginEntry,
-} from './plugins.ts';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { compareReferences, inspectSkillFile, skillText, writeSkillFile } from './skill-disk.ts';
 import { Option } from 'commander';
-import { isLocalDaemonReachable } from './daemon-control.ts';
+import { isLocalDaemonReachable } from './daemon-probe.ts';
 
 import type { CliContext } from './cli.ts';
 import { parseJsonOptions, warnPluginFailures } from './cli-options.ts';
-import { skillFiles, type SkippedSkillConflict, type SkillTargetName } from './cli-skill-files.ts';
+import type { SkippedSkillConflict, SkillTargetName } from './cli-skill-files.ts';
 export function registerPluginsCommands(cli: CliContext) {
   const { program, config, output } = cli;
-  const {
-    skillTargets,
-    currentSkillFingerprint,
-    parseSkillFingerprint,
-    inspectManagedSkillOwner,
-    collectPluginSkillBundles,
-    syncPluginSkillsInRoot,
-    removeManagedPluginSkills,
-    composedSkill,
-    resolveBundledSkillPath,
-  } = skillFiles(cli);
+  const loadSkillTools = async () => {
+    const [{ skillFiles }, skillDisk] = await Promise.all([
+      import('./cli-skill-files.ts'),
+      import('./skill-disk.ts'),
+    ]);
+    return { ...skillFiles(cli), ...skillDisk };
+  };
   const pluginCommand = program.command('plugin').description('管理全栈插件（plugins.json）');
   pluginCommands(pluginCommand, config.state, output);
-  pluginCommand.command('list').action(async () => output(await listPluginEntries(config.state)));
+  pluginCommand.command('list').action(async () => {
+    const { listPluginEntries } = await import('./plugins.ts');
+    output(await listPluginEntries(config.state));
+  });
   async function syncSkillsAfterPluginChange(opts: {
     mode: 'add' | 'remove';
     addedPluginIds?: readonly string[];
@@ -43,6 +35,17 @@ export function registerPluginsCommands(cli: CliContext) {
     const refreshed: string[] = [];
     const removed: string[] = [];
     const skipped: SkippedSkillConflict[] = [];
+    const [
+      { loadPluginsIsolated },
+      {
+        skillTargets,
+        collectPluginSkillBundles,
+        syncPluginSkillsInRoot,
+        removeManagedPluginSkills,
+        composedSkill,
+        writeSkillFile,
+      },
+    ] = await Promise.all([import('./plugins.ts'), loadSkillTools()]);
     const { plugins: loaded, failures } = await loadPluginsIsolated(config.state, process.env);
     warnPluginFailures(failures);
 
@@ -131,6 +134,7 @@ export function registerPluginsCommands(cli: CliContext) {
         targets: string[],
         opts: { options?: string; registry?: string; upgrade?: boolean },
       ) => {
+        const { addPluginEntries } = await import('./plugins.ts');
         const result = await addPluginEntries(config.state, targets, {
           ...opts,
           options: parseJsonOptions(opts.options),
@@ -142,6 +146,7 @@ export function registerPluginsCommands(cli: CliContext) {
       },
     );
   pluginCommand.command('remove <target>').action(async (target: string) => {
+    const { removePluginEntry } = await import('./plugins.ts');
     const result = await removePluginEntry(config.state, target);
     await reportChange(result, { mode: 'remove', removedPluginId: result.id });
   });
@@ -152,13 +157,15 @@ export function registerPluginsCommands(cli: CliContext) {
     .command('print')
     .description('输出核心 Skill 和所有已安装插件贡献的章节')
     .action(async () => {
+      const { composedSkill } = await loadSkillTools();
       const content = await composedSkill();
       process.stdout.write(content);
     });
   skillCommand
     .command('path')
     .description('输出内置 ai-pier SKILL.md 绝对路径')
-    .action(() => {
+    .action(async () => {
+      const { resolveBundledSkillPath } = await loadSkillTools();
       output({ path: resolveBundledSkillPath() });
     });
   skillCommand
@@ -167,6 +174,17 @@ export function registerPluginsCommands(cli: CliContext) {
       '检查本机已安装的 ai-pier Skill 及插件独立 Skill 是否与当前 CLI 版本和插件组合同步',
     )
     .action(async () => {
+      const {
+        skillTargets,
+        currentSkillFingerprint,
+        parseSkillFingerprint,
+        inspectManagedSkillOwner,
+        collectPluginSkillBundles,
+        composedSkill,
+        compareReferences,
+        inspectSkillFile,
+        skillText,
+      } = await loadSkillTools();
       const currentFp = currentSkillFingerprint();
       const expectedCore = await composedSkill();
       const ownedBundles = await collectPluginSkillBundles(cli.plugins);
@@ -276,6 +294,14 @@ export function registerPluginsCommands(cli: CliContext) {
         .default('agents'),
     )
     .action(async (opts: { target: SkillTargetName | 'all' }) => {
+      const {
+        skillTargets,
+        collectPluginSkillBundles,
+        syncPluginSkillsInRoot,
+        composedSkill,
+        resolveBundledSkillPath,
+        writeSkillFile,
+      } = await loadSkillTools();
       const src = resolveBundledSkillPath();
       const content = await composedSkill();
       const ownedBundles = await collectPluginSkillBundles(cli.plugins);

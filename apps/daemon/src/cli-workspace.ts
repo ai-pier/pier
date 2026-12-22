@@ -1,48 +1,54 @@
-import { localNotice, interruptedUpgrade, readUpgrade } from './upgrade-state.ts';
-import { stopRuntimeBroker } from './runtime-broker-client.ts';
-import { type PluginLoadFailure } from './plugins.ts';
 import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { text as readText } from 'node:stream/consumers';
 import { InvalidArgumentError } from 'commander';
-import open from 'open';
-import { createHubStorage } from './storage/factory.ts';
-import { hubOrigin } from './device-wire.ts';
-import { launchWorkspace } from './launcher.ts';
-import {
-  ensureBackgroundDaemon,
-  isLocalDaemonReachable,
-  readLiveDaemonPid,
-  stopBackgroundDaemon,
-} from './daemon-control.ts';
-import { restartBackgroundDaemon } from './daemon-restart.ts';
-import { detectTailscaleServeOrigin } from './tailscale.ts';
+import { hubOrigin } from './hub-origin.ts';
+import { isLocalDaemonReachable } from './daemon-probe.ts';
 
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
 import { registerExposeAndPairingCommands } from './cli-expose.ts';
 import { registerSettingsCommands } from './cli-settings.ts';
+import { registerStatusCommand } from './cli-status.ts';
 import { registerWorkspaceOpsCommands } from './cli-workspace-ops.ts';
 import {
   parseWorkspaceDispatchPermissionModeOption,
   workspaceDispatchPermissionModeOptions,
 } from './permission-defaults.ts';
+
+async function readLocalMaintenanceNotice(stateDir: string) {
+  if (!existsSync(join(stateDir, 'upgrade-state.json'))) return undefined;
+  const { localNotice } = await import('./upgrade-state.ts');
+  return localNotice(stateDir);
+}
+
+async function readInterruptedUpgrade(stateDir: string) {
+  if (!existsSync(join(stateDir, 'upgrade-state.json'))) return undefined;
+  const { interruptedUpgrade } = await import('./upgrade-state.ts');
+  return interruptedUpgrade(stateDir);
+}
+
 export async function reportOfflineMaintenance({ config, output }: CliContext) {
-  const maintenance = localNotice(config.state);
+  const maintenance = await readLocalMaintenanceNotice(config.state);
   if (!maintenance || (await isLocalDaemonReachable(config.port))) return false;
+  const { readUpgrade } = await import('./upgrade-state.ts');
   output({ running: false, maintenance, upgrade: readUpgrade(config.state) });
   process.exitCode = 1;
   return true;
 }
+
 export function registerWorkspaceCommands(cli: CliContext) {
-  const { program, config, base, client, output, daemonOptions, cliVersion } = cli;
+  const { program, config, base, client, output, daemonOptions } = cli;
   program
     .command('start')
     .description('启动工作区，首次可粘贴设备配对链接')
     .option('--no-open', '启动后不打开浏览器')
-    .action(async (opts) =>
-      launchWorkspace(process.argv[1], opts.open ? () => openWorkspace({}) : undefined),
-    );
+    .action(async (opts) => {
+      const { launchWorkspace } = await import('./launcher.ts');
+      return launchWorkspace(process.argv[1], opts.open ? () => openWorkspace({}) : undefined);
+    });
   function resolveAuthToken(opts: { token?: string; authCommand?: string }): string {
     const direct = opts.token?.trim() || process.env.PIER_ENROLL_TOKEN?.trim() || '';
     if (direct) return direct;
@@ -63,6 +69,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .option('--target-version <version>', '目标版本号，默认 latest')
     .action(async ({ entry, targetVersion }: { entry?: string; targetVersion?: string }) => {
       if (entry && !targetVersion) throw new InvalidArgumentError('--entry 需要 --target-version');
+      const { restartBackgroundDaemon } = await import('./daemon-restart.ts');
       output(
         await restartBackgroundDaemon(process.argv[1], daemonOptions, {
           entry,
@@ -97,10 +104,14 @@ export function registerWorkspaceCommands(cli: CliContext) {
         waitOnline?: number;
         restart?: boolean;
       }) => {
-        const daemon =
-          opts.restart || interruptedUpgrade(config.state)
-            ? await restartBackgroundDaemon(process.argv[1], daemonOptions)
-            : await ensureBackgroundDaemon(process.argv[1], daemonOptions);
+        const shouldRestart = opts.restart || Boolean(await readInterruptedUpgrade(config.state));
+        const daemon = shouldRestart
+          ? await (
+              await import('./daemon-restart.ts')
+            ).restartBackgroundDaemon(process.argv[1], daemonOptions)
+          : await (
+              await import('./daemon-control.ts')
+            ).ensureBackgroundDaemon(process.argv[1], daemonOptions);
         const local = client();
         let enrollment: object | undefined;
         if (opts.invitation) {
@@ -145,77 +156,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
         });
       },
     );
-  program
-    .command('status')
-    .description('查看本机 Pier 守护进程、设备连接、运行时与会话状态')
-    .action(async () => {
-      const pid = readLiveDaemonPid(config.state);
-      const reachable = await isLocalDaemonReachable(config.port);
-      if (!reachable) {
-        output({
-          running: false,
-          maintenance: localNotice(config.state),
-          version: cliVersion,
-          ...(pid && { pid }),
-          port: config.port,
-          stateDir: config.state,
-        });
-        return;
-      }
-      const local = client();
-      const [workspace, runtimes, list, tailscaleOrigin, pluginDiagnostics, runtimeDiagnostics] =
-        await Promise.all([
-          local.devices(),
-          local.runtimes(),
-          local.list(),
-          detectTailscaleServeOrigin(config.port, { timeoutMs: 1200 }).catch(() => undefined),
-          local
-            .requestJson<{
-              loaded: string[];
-              failures: PluginLoadFailure[];
-            }>('/api/plugins/diagnostics')
-            .catch(() => undefined),
-          local
-            .requestJson<{
-              runtimeFailures: Array<{
-                module: string;
-                id?: string;
-                label?: string;
-                stage: string;
-                code?: string;
-                error: string;
-                hint: string;
-              }>;
-            }>('/api/doctor')
-            .catch(() => undefined),
-        ]);
-      const pluginIssues = pluginDiagnostics?.failures ?? [];
-      const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
-      output({
-        running: true,
-        version: cliVersion,
-        ...(pid && { pid }),
-        port: config.port,
-        stateDir: config.state,
-        role: workspace.role,
-        deviceId: workspace.id,
-        deviceName: workspace.name,
-        ...(workspace.suggestedOrigin && { suggestedOrigin: workspace.suggestedOrigin }),
-        ...(workspace.suggestedOriginSource && {
-          suggestedOriginSource: workspace.suggestedOriginSource,
-        }),
-        ...(workspace.lanExposure && { lanExposure: workspace.lanExposure }),
-        ...(tailscaleOrigin && { tailscaleOrigin }),
-        ...(workspace.hub && { hub: workspace.hub }),
-        maintenance: workspace.maintenance,
-        devices: workspace.devices,
-        runtimes: runtimes.map((r) => ({ id: r.id, label: r.label })),
-        sessionCount: list.sessions.length,
-        issues: list.issues,
-        ...(pluginIssues.length > 0 && { pluginIssues }),
-        ...(runtimeFailures.length > 0 && { runtimeFailures }),
-      });
-    });
+  registerStatusCommand(cli);
   program
     .command('disconnect')
     .description('解除本机与汇总中心的连接（可选同时停止后台守护进程）')
@@ -232,10 +173,14 @@ export function registerWorkspaceCommands(cli: CliContext) {
           }
         }
       };
-      const stopped = opts.stop ? await stopBackgroundDaemon(config.state, disconnect) : undefined;
+      const stopped = opts.stop
+        ? await (await import('./daemon-control.ts')).stopBackgroundDaemon(config.state, disconnect)
+        : undefined;
       if (!opts.stop) await disconnect();
       const runtimes = opts.stopRuntimes
-        ? await stopRuntimeBroker(config.state, { force: true })
+        ? await (
+            await import('./runtime-broker-client.ts')
+          ).stopRuntimeBroker(config.state, { force: true })
         : undefined;
       output({
         ok: true,
@@ -339,6 +284,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .command('password')
     .description('显示本机自动生成的工作区密码')
     .action(async () => {
+      const { createHubStorage } = await import('./storage/factory.ts');
       const storage = createHubStorage({ stateDir: config.state, env: process.env });
       await storage.init();
       try {
@@ -364,6 +310,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
     local?: boolean;
     print?: boolean;
   }) {
+    const { createHubStorage } = await import('./storage/factory.ts');
     const storage = createHubStorage({ stateDir: config.state, env: process.env });
     await storage.init();
     let targetUrl: string;
@@ -377,6 +324,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
       } else {
         let targetOrigin = opts.origin;
         if (!targetOrigin && opts.tailscale) {
+          const { detectTailscaleServeOrigin } = await import('./tailscale.ts');
           targetOrigin = await detectTailscaleServeOrigin(config.port, { timeoutMs: 1500 });
           if (!targetOrigin) {
             throw new InvalidArgumentError(
@@ -418,6 +366,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
       if (redirectedToHub) {
         console.error('当前设备为采集节点，已直接指向主汇总中心（如需节点本机运维页请加 --local）');
       }
+      const { default: open } = await import('open');
       await open(targetUrl);
     }
   }

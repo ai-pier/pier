@@ -1,4 +1,4 @@
-import { EventSource } from 'eventsource';
+import type { EventSource as EventSourceInstance } from 'eventsource';
 import type { DeviceMaintenance, PierEvent } from '@ai-pier/core';
 import type { PierSubscriptionOptions } from './workspace-client.ts';
 
@@ -55,75 +55,99 @@ export function openPierEventStream(params: {
     return refreshInFlight;
   }
 
-  const stream = new EventSource(url, {
-    fetch: async (input, init) => {
-      const send = (token: string) => {
-        const headers = new Headers(init?.headers);
-        if (token) headers.set('Authorization', 'Bearer ' + token);
-        return transport(input, { ...init, headers, redirect: 'error' });
-      };
-      let response = await send(activeToken);
-      if (response.status === 401 && options.onTokenExpired) {
-        await response.body?.cancel();
-        const refreshed = await refreshTokenOnce();
-        if (refreshed && refreshed !== activeToken) {
-          activeToken = refreshed;
-          response = await send(activeToken);
-        } else {
-          return new Response(null, { status: 401, statusText: 'Unauthorized' });
-        }
-      }
-      // A temporary gateway outage interrupts this read-only subscription. Use EventSource's
-      // own reconnect timer and Last-Event-ID; other HTTP errors retain its terminal semantics.
-      if (response.status === 502 || response.status === 503 || response.status === 504) {
-        await response.body?.cancel();
-        throw new Error(`事件服务暂时不可用（HTTP ${response.status}）`);
-      }
-      return response;
-    },
-  });
+  let closed = false;
+  let stream: EventSourceInstance | undefined;
 
-  stream.addEventListener('pier', (e) => onEvent(JSON.parse(e.data) as PierEvent));
-  stream.addEventListener('plugin', (e) =>
-    options.onPluginEvent?.(JSON.parse(e.data) as PierEvent),
-  );
-  stream.addEventListener('maintenance', (e) => {
-    const { notice } = JSON.parse(e.data) as { notice: DeviceMaintenance | null };
-    options.onMaintenance?.(notice ?? undefined);
-  });
-  stream.addEventListener('catalog', (e) => {
-    const { revision } = JSON.parse(e.data) as { revision: number };
-    if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);
-  });
-  stream.addEventListener('heartbeat', () => options.onHeartbeat?.());
-  for (const type of ['ready', 'reset']) {
-    stream.addEventListener(type, (e) => {
-      let catalogRevision: number | undefined;
-      if (typeof e.data === 'string' && e.data) {
-        try {
-          const parsed = JSON.parse(e.data) as { catalogRevision?: unknown };
-          if (
-            typeof parsed.catalogRevision === 'number' &&
-            Number.isSafeInteger(parsed.catalogRevision)
-          ) {
-            catalogRevision = parsed.catalogRevision;
+  void import('eventsource').then(
+    ({ EventSource }) => {
+      if (closed) return;
+      const source = new EventSource(url, {
+        fetch: async (input, init) => {
+          const send = (token: string) => {
+            const headers = new Headers(init?.headers);
+            if (token) headers.set('Authorization', 'Bearer ' + token);
+            return transport(input, { ...init, headers, redirect: 'error' });
+          };
+          let response = await send(activeToken);
+          if (response.status === 401 && options.onTokenExpired) {
+            await response.body?.cancel();
+            const refreshed = await refreshTokenOnce();
+            if (refreshed && refreshed !== activeToken) {
+              activeToken = refreshed;
+              response = await send(activeToken);
+            } else {
+              return new Response(null, { status: 401, statusText: 'Unauthorized' });
+            }
           }
-        } catch {
-          // Legacy servers or empty payloads omit structured ready metadata.
-        }
-      }
-      options.onReady?.(
-        Number(e.lastEventId),
-        type === 'reset',
-        catalogRevision !== undefined ? { catalogRevision } : undefined,
+          // A temporary gateway outage interrupts this read-only subscription. Use EventSource's
+          // own reconnect timer and Last-Event-ID; other HTTP errors retain its terminal semantics.
+          if (response.status === 502 || response.status === 503 || response.status === 504) {
+            await response.body?.cancel();
+            throw new Error(`事件服务暂时不可用（HTTP ${response.status}）`);
+          }
+          return response;
+        },
+      });
+      stream = source;
+
+      source.addEventListener('pier', (e) => onEvent(JSON.parse(e.data) as PierEvent));
+      source.addEventListener('plugin', (e) =>
+        options.onPluginEvent?.(JSON.parse(e.data) as PierEvent),
       );
-    });
-  }
-  stream.onerror = (e) =>
-    options.onError?.(
-      normalizeStreamErrorMessage(e.message, e.code),
-      stream.readyState === EventSource.CLOSED,
-      e.code,
-    );
-  return () => stream.close();
+      source.addEventListener('maintenance', (e) => {
+        const { notice } = JSON.parse(e.data) as { notice: DeviceMaintenance | null };
+        options.onMaintenance?.(notice ?? undefined);
+      });
+      source.addEventListener('catalog', (e) => {
+        const { revision } = JSON.parse(e.data) as { revision: number };
+        if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);
+      });
+      source.addEventListener('heartbeat', () => options.onHeartbeat?.());
+      for (const type of ['ready', 'reset']) {
+        source.addEventListener(type, (e) => {
+          let catalogRevision: number | undefined;
+          if (typeof e.data === 'string' && e.data) {
+            try {
+              const parsed = JSON.parse(e.data) as { catalogRevision?: unknown };
+              if (
+                typeof parsed.catalogRevision === 'number' &&
+                Number.isSafeInteger(parsed.catalogRevision)
+              ) {
+                catalogRevision = parsed.catalogRevision;
+              }
+            } catch {
+              // Legacy servers or empty payloads omit structured ready metadata.
+            }
+          }
+          options.onReady?.(
+            Number(e.lastEventId),
+            type === 'reset',
+            catalogRevision !== undefined ? { catalogRevision } : undefined,
+          );
+        });
+      }
+      source.onerror = (e) =>
+        options.onError?.(
+          normalizeStreamErrorMessage(e.message, e.code),
+          source.readyState === EventSource.CLOSED,
+          e.code,
+        );
+    },
+    (error) => {
+      if (!closed) {
+        options.onError?.(
+          normalizeStreamErrorMessage(
+            error instanceof Error ? error.message : String(error),
+            undefined,
+          ),
+          true,
+          undefined,
+        );
+      }
+    },
+  );
+  return () => {
+    closed = true;
+    stream?.close();
+  };
 }

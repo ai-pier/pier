@@ -32,7 +32,7 @@ export const runtimeBrokerProtocolVersion = 1;
  * drained and replaced instead of being pinned for the broker's lifetime.
  */
 export function readRuntimeBrokerVersion(): string {
-  for (const rel of ['../package.json', '../../../package.json']) {
+  for (const rel of ['../package.json', '../../../package.json', '../../../../package.json']) {
     try {
       const pkg = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8')) as {
         version?: unknown;

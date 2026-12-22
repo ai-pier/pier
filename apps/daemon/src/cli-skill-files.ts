@@ -1,15 +1,10 @@
-import {
-  parseManagedSkillMarker,
-  renderManagedSkillMarkdown,
-  resolvePluginSkillBundles,
-  type ResolvedPluginSkillBundle,
-} from './plugins.ts';
+import type { ResolvedPluginSkillBundle } from './plugins.ts';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type PierPlugin } from '@ai-pier/core/plugin';
+import type { PierPlugin } from '@ai-pier/core/plugin';
 
 import {
   inspectSkillFile,
@@ -141,6 +136,7 @@ export function skillFiles(cli: CliContext) {
     const skillMdPath = join(skillDir, 'SKILL.md');
     if (inspectSkillFile(skillMdPath) !== 'regular') return { state: 'unmanaged' };
     const content = await readFile(skillMdPath, 'utf8');
+    const { parseManagedSkillMarker } = await import('./plugins.ts');
     const parsed = parseManagedSkillMarker(content);
     if (!parsed) return { state: 'unmanaged' };
     return { state: 'managed', ...parsed, content };
@@ -149,6 +145,7 @@ export function skillFiles(cli: CliContext) {
     loaded: readonly PierPlugin[],
   ): Promise<OwnedSkillBundle[]> {
     const items: OwnedSkillBundle[] = [];
+    const { renderManagedSkillMarkdown, resolvePluginSkillBundles } = await import('./plugins.ts');
     for (const plugin of loaded) {
       if (!plugin.skills) continue;
       try {
@@ -268,6 +265,7 @@ export function skillFiles(cli: CliContext) {
   function resolveBundledSkillPath(): string {
     const candidates = [
       fileURLToPath(new URL('../../../skills/ai-pier/SKILL.md', import.meta.url)),
+      fileURLToPath(new URL('../../../../skills/ai-pier/SKILL.md', import.meta.url)),
       fileURLToPath(new URL('../../skills/ai-pier/SKILL.md', import.meta.url)),
     ];
     const found = candidates.find((p) => existsSync(p));

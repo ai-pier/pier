@@ -10,6 +10,7 @@ import type { Agent, PierEvent } from '@ai-pier/core';
 import type {
   AttentionSnapshot,
   CreateCatalogSnapshot,
+  DaemonStatus,
   DeviceEnrollInput,
   DeviceEnrollResult,
   DevicePairCodeResult,
@@ -93,6 +94,10 @@ export class WorkspaceClient extends PierTransport {
   /** Lightweight unauthenticated liveness and server version probe (`GET /healthz`). */
   health(options: { signal?: AbortSignal } = {}) {
     return this.request<PierHealth>('/healthz', options, true);
+  }
+  /** Lightweight authenticated daemon status probe (`GET /api/daemon/status`, zero catalog fan-out). */
+  daemonStatus(options: { signal?: AbortSignal } = {}) {
+    return this.request<DaemonStatus>('/api/daemon/status', options);
   }
   pluginAgentTools(access: PierMcpAccess) {
     return this.request<PluginAgentToolDescriptor[]>(

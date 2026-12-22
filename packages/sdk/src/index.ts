@@ -122,6 +122,8 @@ export type {
   SessionWaitUntil,
   SessionWaitResult,
   SessionStatusSummary,
+  DaemonStatus,
+  DeviceConnectionState,
   DeviceEnrollInput,
   DeviceEnrollResult,
   DevicePairCodeResult,

@@ -154,8 +154,12 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
   const external = (id: string) => envModules.has(origins.get(id)?.module ?? '');
 
   async function bundledPlugin(id: OfficialPluginId) {
-    const root = fileURLToPath(new URL('../../../plugins/' + id + '/', import.meta.url));
-    const module = existsSync(join(root, 'package.json'))
+    const candidates = [
+      fileURLToPath(new URL('../../../plugins/' + id + '/', import.meta.url)),
+      fileURLToPath(new URL('../../../../plugins/' + id + '/', import.meta.url)),
+    ];
+    const root = candidates.find((candidate) => existsSync(join(candidate, 'package.json')));
+    const module = root
       ? await resolvePackageEntry(root)
       : fileURLToPath(import.meta.resolve(aliases[id]));
     const entry = { id, module, source: module };

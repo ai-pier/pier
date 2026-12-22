@@ -1,17 +1,24 @@
 import { z } from 'zod';
 import { agentIdPattern } from './agent-id.ts';
 import { providerIdPattern } from './providers.ts';
+import {
+  routingNeeds,
+  routingOperations,
+  routingPreferenceActions,
+  routingRiskLevels,
+} from './routing-constants.ts';
+export {
+  routingNeeds,
+  routingOperations,
+  routingPreferenceActions,
+  routingRiskLevels,
+  type RoutingNeed,
+  type RoutingOperation,
+  type RoutingPreferenceAction,
+  type RoutingRiskLevel,
+} from './routing-constants.ts';
 
 export const routingProtocolVersion = 1;
-
-export const routingOperations = ['create', 'reply', 'fork'] as const;
-export type RoutingOperation = (typeof routingOperations)[number];
-
-export const routingRiskLevels = ['low', 'medium', 'high'] as const;
-export type RoutingRiskLevel = (typeof routingRiskLevels)[number];
-
-export const routingNeeds = ['images'] as const;
-export type RoutingNeed = (typeof routingNeeds)[number];
 
 export const routingStandardRoles = [
   'general',
@@ -24,9 +31,6 @@ export const routingStandardRoles = [
   'architecture',
   'debug',
 ] as const;
-
-export const routingPreferenceActions = ['forbid', 'require', 'prefer', 'capEffort'] as const;
-export type RoutingPreferenceAction = (typeof routingPreferenceActions)[number];
 
 export const routingQuotaStates = [
   'fresh',

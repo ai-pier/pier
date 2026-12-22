@@ -1,6 +1,5 @@
 import { InvalidArgumentError } from 'commander';
-import { ensureBackgroundDaemon, isLocalDaemonReachable } from './daemon-control.ts';
-import { disableTailscaleServe, enableTailscaleServe, inspectTailscale } from './tailscale.ts';
+import { isLocalDaemonReachable } from './daemon-probe.ts';
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
 
@@ -95,7 +94,9 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
       }) => {
         const daemon =
           opts.start !== false
-            ? await ensureBackgroundDaemon(process.argv[1], daemonOptions)
+            ? await (
+                await import('./daemon-control.ts')
+              ).ensureBackgroundDaemon(process.argv[1], daemonOptions)
             : undefined;
         const local = client();
         const exposed = await local.enableLanExposure({
@@ -188,6 +189,10 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
         start?: boolean;
         pairCode?: boolean;
       }) => {
+        const [{ ensureBackgroundDaemon }, { enableTailscaleServe }] = await Promise.all([
+          import('./daemon-control.ts'),
+          import('./tailscale.ts'),
+        ]);
         const daemon =
           opts.start !== false
             ? await ensureBackgroundDaemon(process.argv[1], daemonOptions)
@@ -221,7 +226,10 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
   exposeCommand
     .command('status')
     .description('查看本机 Tailscale 与远程 HTTPS 暴露状态')
-    .action(async () => output(await inspectTailscale(config.port)));
+    .action(async () => {
+      const { inspectTailscale } = await import('./tailscale.ts');
+      output(await inspectTailscale(config.port));
+    });
 
   exposeCommand
     .command('off')
@@ -231,7 +239,8 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
       '指定要关闭的 HTTPS 端口（省略时自动匹配当前 Pier 端口）',
       countOption(65535),
     )
-    .action(async (opts: { httpsPort?: number }) =>
-      output(await disableTailscaleServe(config.port, { httpsPort: opts.httpsPort })),
-    );
+    .action(async (opts: { httpsPort?: number }) => {
+      const { disableTailscaleServe } = await import('./tailscale.ts');
+      output(await disableTailscaleServe(config.port, { httpsPort: opts.httpsPort }));
+    });
 }

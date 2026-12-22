@@ -20,9 +20,12 @@ Before running commands against a custom port or state directory, check whether 
 
 ```sh
 pier status           # Daemon running state, PID, role (hub/node), paired devices, tailscaleOrigin, pluginIssues
+pier status --fast    # Fast local status via GET /api/daemon/status only (no tailscale subprocess or full catalog read)
 pier doctor           # Registered runtimes (canCreate), session counts per runtime, source issues & pluginIssues
 pier workspace-devices # Online devices across hub + nodes and each device's creationAgents
 ```
+
+For embedded Electron desktop hosts or frequent local health checks, prefer HTTP `GET /api/daemon/status` with the local Bearer token (or `client.daemonStatus()` via `@ai-pier/sdk/local`) for ~1–2 ms in-memory status with zero process overhead, or `pier status --fast` from shell scripts.
 
 If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `node apps/daemon/src/cli.ts`.
 
