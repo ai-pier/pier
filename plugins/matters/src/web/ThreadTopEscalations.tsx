@@ -42,12 +42,17 @@ export function ThreadTopEscalations({
   const [actionError, setActionError] = useState('');
   const [expandedReasons, setExpandedReasons] = useState<Record<string, boolean>>({});
   const [collapsedCards, setCollapsedCards] = useState<Record<string, boolean>>({});
+  const [compactExpanded, setCompactExpanded] = useState(false);
+  const [compactBusy, setCompactBusy] = useState(false);
+  const [compactError, setCompactError] = useState('');
   const [pendingResolves, setPendingResolves] = useState<
     Record<string, PendingEscalationResolveEntry>
   >(() => loadPendingResolveMap());
 
   useEffect(() => {
     setActionError('');
+    setCompactExpanded(false);
+    setCompactError('');
     setPendingResolves(loadPendingResolveMap());
   }, [session.id]);
 
@@ -80,7 +85,25 @@ export function ThreadTopEscalations({
     return [...childItems, ...supItems];
   }, [matterModel, session.id]);
 
-  if (entries.length === 0) return null;
+  type DelegationWithOptionalWorktree = MatterDelegation & {
+    dispatchMode?: 'work' | 'plan' | 'review';
+    worktreeManaged?: boolean;
+    worktreeBranch?: string;
+    worktreePath?: string;
+  };
+
+  const compactDelegation = useMemo<DelegationWithOptionalWorktree | undefined>(() => {
+    const childAll = workspace.delegations
+      .filter((d) => d.childSessionId === session.id)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) as DelegationWithOptionalWorktree[];
+    const openChild = childAll.find(
+      (d) => d.status !== 'completed' && d.status !== 'cancelled' && d.status !== 'needs-human',
+    );
+    if (openChild) return openChild;
+    return childAll.find((d) => d.worktreeManaged);
+  }, [workspace.delegations, session.id]);
+
+  if (entries.length === 0 && !compactDelegation) return null;
 
   async function handleStatusAction(d: MatterDelegation, nextStatus: EscalationStatusAction) {
     if (busyId) return;
@@ -225,81 +248,223 @@ export function ThreadTopEscalations({
     }
   }
 
+  async function runCompactAction(kind: 'takeover' | 'resume' | 'cleanup') {
+    if (!compactDelegation || compactBusy) return;
+    setCompactBusy(true);
+    setCompactError('');
+    try {
+      if (kind === 'takeover') {
+        await client.takeoverDelegation(compactDelegation.id);
+      } else if (kind === 'resume') {
+        await client.resumeDelegation(compactDelegation.id);
+      } else {
+        await host.request(
+          '/api/matters/delegations/' +
+            encodeURIComponent(compactDelegation.id) +
+            '/worktree/cleanup',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          },
+        );
+      }
+      await refreshWorkspaceNow();
+    } catch (err) {
+      setCompactError(
+        err instanceof Error
+          ? err.message
+          : isEn
+            ? 'Operation failed. Please try again.'
+            : '操作失败，请重试。',
+      );
+    } finally {
+      setCompactBusy(false);
+    }
+  }
+
+  const compactStatusLabel = compactDelegation
+    ? compactDelegation.status === 'active'
+      ? isEn
+        ? 'Delegated'
+        : '托管执行中'
+      : compactDelegation.status === 'reviewing'
+        ? isEn
+          ? 'Awaiting lead review'
+          : '待主控验收'
+        : compactDelegation.status === 'paused-by-human'
+          ? isEn
+            ? 'Taken over (paused)'
+            : '已人工接管'
+          : compactDelegation.status === 'waiting-approval'
+            ? isEn
+              ? 'Waiting approval'
+              : '待原生审批'
+            : isEn
+              ? 'Managed worktree'
+              : '托管副本待清理'
+    : '';
+
   return (
     <section
       className="matter-escalation-strip"
       data-testid="thread-escalation-strip"
-      aria-label={isEn ? 'Escalations awaiting your decision' : '待人工拍板事项'}
+      aria-label={isEn ? 'Delegation & escalations' : '事项托管与待拍板'}
     >
-      <div className="matter-escalation-stack">
-        {actionError && (
-          <div className="matter-esc-error" role="alert">
-            <span>{actionError}</span>
-            <button
-              type="button"
-              className="matter-esc-error-close"
-              aria-label={isEn ? 'Dismiss error' : '关闭提示'}
-              onClick={() => setActionError('')}
-            >
-              <Icon name="close" size={12} />
-            </button>
-          </div>
-        )}
-        {entries.map(({ delegation: d, viewRole }) => {
-          const isBusy = busyId === d.id;
-          const matter = matterModel.matterById.get(d.matterId);
-          const childSession = sessionsById.get(d.childSessionId);
-          const childTitle = cleanSessionTitle(childSession?.title, d.childSessionId.slice(-12));
-          const pendingCardEntry = findPendingCardEntry(d, pendingResolves);
-          const pendingDecision: EscalationDecisionRef | undefined = pendingCardEntry
-            ? pendingCardEntry.customText !== undefined
-              ? { customText: pendingCardEntry.customText }
-              : { optionIndex: pendingCardEntry.optionIndex }
-            : undefined;
-          return (
-            <EscalationCard
-              key={d.id}
-              d={d}
-              viewRole={viewRole}
-              isEn={isEn}
-              canReply={canReply}
-              serverResolveSupported={serverResolveSupported}
-              busy={isBusy}
-              busyDecisionKey={busyDecisionKey}
-              reasonExpanded={!!expandedReasons[d.id]}
-              collapsed={!!collapsedCards[d.id]}
-              pendingEntry={pendingCardEntry}
-              matterTitle={matter?.title}
-              childTitle={childTitle}
-              onToggleCollapsed={() =>
-                setCollapsedCards((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
-              }
-              onToggleReason={() =>
-                setExpandedReasons((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
-              }
-              onOpenChild={() => host.selectSession(d.childSessionId)}
-              onOpenMatter={() => open(d.matterId)}
-              onOptionDecision={(optionIndex) =>
-                void handleDecision(d, viewRole, { optionIndex }, `${d.id}:option:${optionIndex}`)
-              }
-              onCustomDecision={(text) =>
-                void handleDecision(d, viewRole, { customText: text }, `${d.id}:custom`)
-              }
-              onVerify={() => {
-                if (!pendingCardEntry || !pendingDecision) return;
-                void handleDecision(
-                  d,
-                  pendingCardEntry.target,
-                  pendingDecision,
-                  `${d.id}:verify`,
-                  pendingCardEntry.requestId,
-                );
-              }}
-              onStatusAction={(next) => void handleStatusAction(d, next)}
-            />
-          );
-        })}
-      </div>
+      {compactDelegation && (
+        <div className="matter-delegation-compact" data-testid="thread-delegation-compact">
+          <button
+            type="button"
+            className="matter-delegation-compact-head"
+            data-testid="thread-delegation-compact-toggle"
+            aria-expanded={compactExpanded}
+            onClick={() => setCompactExpanded((v) => !v)}
+          >
+            <span className="matter-delegation-compact-summary">
+              <Icon name="layers" size={13} />
+              <strong>{compactStatusLabel}</strong>
+              {compactDelegation.dispatchMode && compactDelegation.dispatchMode !== 'work' && (
+                <span className="matter-settings-badge">{compactDelegation.dispatchMode}</span>
+              )}
+              {compactDelegation.worktreeBranch && <code>{compactDelegation.worktreeBranch}</code>}
+              <span>· {compactDelegation.goal}</span>
+            </span>
+            <Icon name={compactExpanded ? 'chevronDown' : 'chevronRight'} size={13} />
+          </button>
+          {compactExpanded && (
+            <div className="matter-delegation-compact-body">
+              <p className="matter-delegation-compact-meta">
+                {compactDelegation.goal}
+                {compactDelegation.worktreePath
+                  ? ` · ${isEn ? 'Worktree' : '工作副本'}: ${compactDelegation.worktreePath}`
+                  : ''}
+              </p>
+              <div className="matter-delegation-compact-actions">
+                {(compactDelegation.status === 'active' ||
+                  compactDelegation.status === 'reviewing' ||
+                  compactDelegation.status === 'waiting-approval') && (
+                  <button
+                    type="button"
+                    className="matter-intake-btn"
+                    data-testid="thread-delegation-takeover"
+                    disabled={compactBusy}
+                    onClick={() => void runCompactAction('takeover')}
+                  >
+                    {isEn ? 'Take over (pause callbacks)' : '人工接管（暂停自动回调）'}
+                  </button>
+                )}
+                {compactDelegation.status === 'paused-by-human' && (
+                  <button
+                    type="button"
+                    className="matter-intake-btn is-primary"
+                    data-testid="thread-delegation-resume"
+                    disabled={compactBusy}
+                    onClick={() => void runCompactAction('resume')}
+                  >
+                    {isEn ? 'Resume supervision' : '恢复自动托管'}
+                  </button>
+                )}
+                {compactDelegation.worktreeManaged &&
+                  (compactDelegation.status === 'completed' ||
+                    compactDelegation.status === 'cancelled') && (
+                    <button
+                      type="button"
+                      className="matter-intake-btn"
+                      data-testid="thread-delegation-cleanup"
+                      disabled={compactBusy}
+                      onClick={() => void runCompactAction('cleanup')}
+                    >
+                      {isEn ? 'Clean up worktree' : '安全清理工作副本'}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  className="matter-intake-btn"
+                  onClick={() => open(compactDelegation.matterId)}
+                >
+                  {isEn ? 'Open matter' : '打开事项'}
+                </button>
+              </div>
+              {compactError && (
+                <p className="matter-intake-error" role="alert">
+                  {compactError}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {entries.length > 0 && (
+        <div className="matter-escalation-stack">
+          {actionError && (
+            <div className="matter-esc-error" role="alert">
+              <span>{actionError}</span>
+              <button
+                type="button"
+                className="matter-esc-error-close"
+                aria-label={isEn ? 'Dismiss error' : '关闭提示'}
+                onClick={() => setActionError('')}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+          )}
+          {entries.map(({ delegation: d, viewRole }) => {
+            const isBusy = busyId === d.id;
+            const matter = matterModel.matterById.get(d.matterId);
+            const childSession = sessionsById.get(d.childSessionId);
+            const childTitle = cleanSessionTitle(childSession?.title, d.childSessionId.slice(-12));
+            const pendingCardEntry = findPendingCardEntry(d, pendingResolves);
+            const pendingDecision: EscalationDecisionRef | undefined = pendingCardEntry
+              ? pendingCardEntry.customText !== undefined
+                ? { customText: pendingCardEntry.customText }
+                : { optionIndex: pendingCardEntry.optionIndex }
+              : undefined;
+            return (
+              <EscalationCard
+                key={d.id}
+                d={d}
+                viewRole={viewRole}
+                isEn={isEn}
+                canReply={canReply}
+                serverResolveSupported={serverResolveSupported}
+                busy={isBusy}
+                busyDecisionKey={busyDecisionKey}
+                reasonExpanded={!!expandedReasons[d.id]}
+                collapsed={!!collapsedCards[d.id]}
+                pendingEntry={pendingCardEntry}
+                matterTitle={matter?.title}
+                childTitle={childTitle}
+                onToggleCollapsed={() =>
+                  setCollapsedCards((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
+                }
+                onToggleReason={() =>
+                  setExpandedReasons((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
+                }
+                onOpenChild={() => host.selectSession(d.childSessionId)}
+                onOpenMatter={() => open(d.matterId)}
+                onOptionDecision={(optionIndex) =>
+                  void handleDecision(d, viewRole, { optionIndex }, `${d.id}:option:${optionIndex}`)
+                }
+                onCustomDecision={(text) =>
+                  void handleDecision(d, viewRole, { customText: text }, `${d.id}:custom`)
+                }
+                onVerify={() => {
+                  if (!pendingCardEntry || !pendingDecision) return;
+                  void handleDecision(
+                    d,
+                    pendingCardEntry.target,
+                    pendingDecision,
+                    `${d.id}:verify`,
+                    pendingCardEntry.requestId,
+                  );
+                }}
+                onStatusAction={(next) => void handleStatusAction(d, next)}
+              />
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
