@@ -633,7 +633,7 @@ test(
       title: 'Pristine Promote',
       coordinatorSessionId: sid(sPristine.nativeId),
     });
-    // Half-specified guard query params must fail closed with 400.
+    // Half-specified or blank guard query params must fail closed with 400 (never downgrade to unconditional delete).
     await assert.rejects(
       () =>
         matters.deleteMatter(pristine.matter.id, {
@@ -642,6 +642,16 @@ test(
       (err: { status?: number; code?: string }) =>
         err.status === 400 && err.code === 'invalid_request',
     );
+    const blankGuardRes = await fetch(
+      `${base}/api/matters/${encodeURIComponent(pristine.matter.id)}?ifUnusedForSession=&expectedUpdatedAt=%20`,
+      {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${journal.token}` },
+      },
+    );
+    assert.equal(blankGuardRes.status, 400);
+    const blankGuardBody = (await blankGuardRes.json()) as { error?: { code?: string } };
+    assert.equal(blankGuardBody.error?.code, 'invalid_request');
     const deletedRes = await matters.deleteMatter(pristine.matter.id, {
       ifUnusedForSession: sid(sPristine.nativeId),
       expectedUpdatedAt: pristine.matter.updatedAt,

@@ -215,16 +215,18 @@ export function registerMatterRoutes(
       assertNoMatterGrant(req);
       const existing = await store.requireMatter(req.params.matterId);
       await assertMatterAccess(req, 'manage', existing);
-      const sessionGuard = req.query.ifUnusedForSession?.trim() ?? '';
-      const updatedGuard = req.query.expectedUpdatedAt?.trim() ?? '';
-      if (Boolean(sessionGuard) !== Boolean(updatedGuard)) {
-        throw new PierError(
-          'invalid_request',
-          '原子撤销删除必须同时提供 ifUnusedForSession 与 expectedUpdatedAt。',
-          400,
-        );
-      }
-      if (sessionGuard && updatedGuard) {
+      const hasSessionGuardParam = req.query.ifUnusedForSession !== undefined;
+      const hasUpdatedGuardParam = req.query.expectedUpdatedAt !== undefined;
+      if (hasSessionGuardParam || hasUpdatedGuardParam) {
+        const sessionGuard = req.query.ifUnusedForSession?.trim() ?? '';
+        const updatedGuard = req.query.expectedUpdatedAt?.trim() ?? '';
+        if (!sessionGuard || !updatedGuard) {
+          throw new PierError(
+            'invalid_request',
+            '原子撤销删除必须同时提供非空的 ifUnusedForSession 与 expectedUpdatedAt。',
+            400,
+          );
+        }
         const result = await store.deleteMatterIfUnused(req.params.matterId, {
           ifUnusedForSession: sessionGuard,
           expectedUpdatedAt: updatedGuard,

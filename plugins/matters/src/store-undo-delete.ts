@@ -80,6 +80,7 @@ function evaluateSessionRows(
   rows: readonly UndoSessionRow[],
   expectedSessionId: string,
 ): AtomicUndoDeleteReason | null {
+  if (rows.length === 0) return 'session_modified';
   for (const row of rows) {
     if (row.session_id !== expectedSessionId) return 'has_other_members';
     if (
