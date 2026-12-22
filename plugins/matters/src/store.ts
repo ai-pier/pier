@@ -2263,6 +2263,7 @@ export class MattersStore {
       optionIndex?: number;
       customText?: string;
       optionText: string;
+      childInput?: DelegationInput;
     },
   ): { delegation: MatterDelegation; settled: boolean } {
     const claimToken = buildEscalationClaimToken({
@@ -2321,6 +2322,7 @@ export class MattersStore {
            SET status = 'active',
                auto_rounds = 0,
                pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+               input_rev = input_rev + ?,
                last_summary = ?,
                escalation_json = ?,
                escalation_claim_request_id = NULL,
@@ -2332,6 +2334,7 @@ export class MattersStore {
              AND escalation_claim_request_id = ?`,
         )
         .run(
+          Number(Boolean(input.childInput)),
           `人工已拍板：${input.optionText}`,
           JSON.stringify(escalation),
           now,
@@ -2341,6 +2344,9 @@ export class MattersStore {
         );
       if (Number(res.changes) !== 1) {
         throw new PierError('escalation_already_resolved', '该升级项状态已变更。', 409);
+      }
+      if (input.childInput) {
+        this.upsertDelegationInput(id, input.childInput);
       }
       this.db.exec('COMMIT');
     } catch (error) {

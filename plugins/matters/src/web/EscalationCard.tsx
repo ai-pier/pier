@@ -244,7 +244,13 @@ export function EscalationCard({
             disabled={busy || !canReply || !serverResolveSupported}
             onClick={onVerify}
           >
-            {isEn ? 'Verify Receipt' : '核对原操作'}
+            {busy && busyDecisionKey === `${d.id}:verify`
+              ? isEn
+                ? 'Verifying…'
+                : '核对中…'
+              : isEn
+                ? 'Verify Receipt'
+                : '核对原操作'}
           </button>
         </div>
       )}

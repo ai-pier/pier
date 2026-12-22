@@ -5645,6 +5645,9 @@ test(
       (s) => s.id === launchedBinding.sessionId,
     )!;
     assert.match(mock.sessions.get(launchedSession.nativeId)!.received[0], /<pier-matter>/);
+    // The mock adapter starts newly created sessions in `running` without steer/queue capabilities;
+    // settle its initial bootstrap turn so subsequent escalation resolves target an idle supervisor.
+    mock.setActivity(launchedSession.nativeId, 'idle');
 
     // 4. Upgraded ThreadTopEscalations: long multi-line reason with long URL + 3 Chinese decision options
     // Reason carries raw inline Markdown (bold + backticks) that thread.top must clean (U19).
@@ -5709,8 +5712,13 @@ test(
       .getByTestId('escalation-collapse-btn')
       .getByText('收起卡片', { exact: true })
       .waitFor();
-    const assertEscalationNotClipped = async (label: string) => {
+    const assertEscalationNotClipped = async (label: string, allowScroll = false) => {
       const strip = page.getByTestId('thread-escalation-strip');
+      if (allowScroll) {
+        await strip.evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+      }
       const stripBox = await strip.boundingBox();
       const cancelBox = await escCard.getByTestId('escalation-cancel-btn').boundingBox();
       const lastOptBox = await escCard.getByTestId('escalation-option-btn').last().boundingBox();
@@ -5726,6 +5734,18 @@ test(
         cancelBottom <= stripBottom + 1,
         `${label}: footer actions clipped (${cancelBottom} > ${stripBottom})`,
       );
+      if (allowScroll) {
+        const composerBox = await page.locator('.composer').boundingBox();
+        if (composerBox) {
+          assert.ok(
+            stripBottom <= composerBox.y + 1,
+            `${label}: escalation strip overlaps composer (${stripBottom} > ${composerBox.y})`,
+          );
+        }
+        await strip.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+      }
       await assertNoHorizontalOverflow(label, '[data-testid="thread-escalation-strip"]');
     };
     await assertEscalationNotClipped('escalation-desktop-1440-light');
@@ -5763,11 +5783,12 @@ test(
     await assertEscalationNotClipped('escalation-desktop-1440-dark');
 
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('.app-frame[data-mobile-layer="detail"]').waitFor();
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
-    await assertEscalationNotClipped('escalation-mobile-390-light');
+    await assertEscalationNotClipped('escalation-mobile-390-light', true);
 
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-    await assertEscalationNotClipped('escalation-mobile-390-dark');
+    await assertEscalationNotClipped('escalation-mobile-390-dark', true);
 
     // Mobile 390px thread-header matter menu popover must stay strictly within viewport (never clipped left/right)
     await openSessionMenu(page);
@@ -5861,6 +5882,7 @@ test(
     );
 
     // 6. Options card inline custom reply is independently submittable alongside option buttons.
+    mock.setActivity(launchedSession.nativeId, 'idle');
     const customOptDel = await matters.createDelegation({
       matterId: launchedMatter.id,
       supervisorSessionId: launchedBinding.sessionId,
@@ -5892,6 +5914,7 @@ test(
       'inline custom decision must be delivered from the options card',
     );
 
+    mock.setActivity(launchedSession.nativeId, 'idle');
     await escCard.getByRole('button', { name: chineseOptions[1], exact: true }).click();
     await waitFor(async () => {
       const ws = await matters.mattersWorkspace();
