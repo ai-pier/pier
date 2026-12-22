@@ -160,6 +160,40 @@ export async function runEventStorageContract(
     assert.ok(d2Types.includes('tool.completed'));
     assert.ok(d2Types.includes('message.added'));
 
+    // 2b. Indexed vs reconcile removal parity (SQLite & PostgreSQL)
+    const sKeep = makeSession('codex.indexed-keep', 'idle');
+    const sRevoke = makeSession('codex.indexed-revoke', 'idle');
+    const base = [s1Running, s2];
+    const hasRemoved = async (since: number, id: string) =>
+      (await events.replay(since)).rows.some(
+        (r) => r.event.type === 'session.removed' && r.event.sessionId === id,
+      );
+    await events.catalog(
+      { sessions: [...base, sKeep, sRevoke], issues: [] },
+      () => true,
+      ['codex'],
+      {
+        mode: 'reconcile',
+        request: req1 + 1,
+      },
+    );
+    const beforeIdx = (await events.bounds()).last;
+    await events.catalog({ sessions: base, issues: [] }, (id) => id !== sRevoke.id, ['codex'], {
+      mode: 'indexed',
+      request: req1 + 1,
+    });
+    assert.equal(await events.known(sKeep.id), true);
+    assert.equal(await events.known(sRevoke.id), false);
+    assert.equal(await hasRemoved(beforeIdx, sKeep.id), false);
+
+    const beforeRec = (await events.bounds()).last;
+    await events.catalog({ sessions: base, issues: [] }, () => true, ['codex'], {
+      mode: 'reconcile',
+      request: req1 + 2,
+    });
+    assert.equal(await events.known(sKeep.id), false);
+    assert.equal(await hasRemoved(beforeRec, sKeep.id), true);
+
     // 3. Live stream + nativeText + readLive + read + overlay
     const scope = { id: 'codex.s1', agent: 'codex', cwd: '/repo/demo' };
     const liveReqId = randomUUID();

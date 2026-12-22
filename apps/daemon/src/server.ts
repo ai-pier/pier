@@ -40,10 +40,10 @@ import type { DeviceNode } from './device-node.ts';
 import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import { channel } from 'node:diagnostics_channel';
 import { type LocalBrowserApproval } from './local-browser-approval.ts';
+import { bindHubEventListener } from './hub-event-dispatcher.ts';
 import {
   normalizeAllowedOrigins,
   prepareServiceTokens,
-  resolveSessionOwner,
   type HubAuthPolicy,
   type HubEventListener,
 } from './hub-policy.ts';
@@ -95,6 +95,10 @@ export interface ServerDependencies {
   tls?: { key: Buffer; cert: Buffer };
   localBrowserApproval?: LocalBrowserApproval;
   policy?: HubAuthPolicy;
+  /**
+   * Real-time in-process listener dispatched asynchronously via a bounded FIFO worker pool
+   * (default concurrency 8, buffered queue 4096; oldest unstarted queued event is evicted under overflow).
+   */
   onEvent?: HubEventListener;
   /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
   suggestOrigin?: () => Promise<string | undefined>;
@@ -419,25 +423,7 @@ function createRuntime({
     ];
   };
   const unsubscribeOnEvent = onEvent
-    ? events.subscribe(({ cwd, event }) => {
-        void (async () => {
-          const sessionOwner = event.sessionId
-            ? await resolveSessionOwner(hub, event.sessionId)
-            : {};
-          const ownerId = event.ownerId ?? sessionOwner.ownerId;
-          await onEvent(event, {
-            cwd,
-            ...(sessionOwner.deviceId && { deviceId: sessionOwner.deviceId }),
-            ...(ownerId && { ownerId }),
-            ...(event.pluginId && { pluginId: event.pluginId }),
-          });
-        })().catch((err) => {
-          app.log.warn(
-            { error: err instanceof Error ? err.message : String(err) },
-            'pier.hub.event_listener_failed',
-          );
-        });
-      })
+    ? bindHubEventListener({ events, hub, onEvent, log: app.log })
     : undefined;
 
   return {

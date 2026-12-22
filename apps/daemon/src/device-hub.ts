@@ -127,6 +127,9 @@ export class DeviceHub {
   bindEvents(events: EventStoreInput) {
     this.events = asEventStorage(events);
   }
+  peekDeviceOwner(id: string): { readonly known: boolean; readonly ownerId?: string } {
+    return this.store.peekOwner ? this.store.peekOwner(id) : { known: false };
+  }
   online(id: string) {
     return this.links.get(id)?.ready === true;
   }
@@ -288,7 +291,10 @@ export class DeviceHub {
           .get(id)
           .then((device) => {
             const sessions = device?.sessions ?? [];
-            return this.events?.deviceCatalog(id, sessions, sessions, { force: true });
+            return this.events?.deviceCatalog(id, sessions, sessions, {
+              force: true,
+              ...(device?.ownerId && { ownerId: device.ownerId }),
+            });
           })
           .catch(() => {
             /* Ignore storage errors while shutting down or closing links. */
@@ -306,7 +312,10 @@ export class DeviceHub {
       );
       const device = await this.store.get(id);
       if (device)
-        await this.events?.deviceCatalog(id, device.sessions, device.sessions, { force: true });
+        await this.events?.deviceCatalog(id, device.sessions, device.sessions, {
+          force: true,
+          ...(device.ownerId && { ownerId: device.ownerId }),
+        });
       return { ok: true };
     });
     rpc.onRequest('catalog', async (params: unknown) => {
@@ -332,16 +341,23 @@ export class DeviceHub {
       const rows = parsed.data.rows;
       if (rows.some((row, i) => i > 0 && row.event.cursor <= rows[i - 1].event.cursor))
         throw rpcError(new PierError('invalid_event', '设备事件顺序无效。', 400));
-      const known = new Set(((await this.store.get(id))?.sessions ?? []).map((s) => s.id));
+      let device = await this.store.get(id);
+      const known = new Set((device?.sessions ?? []).map((s) => s.id));
       if (
         rows.some((row) => !known.has(row.event.sessionId) && row.event.type !== 'session.removed')
       ) {
         const latest = listSchema.parse(await rpc.sendRequest('list', {}));
-        if (this.links.get(id) !== link || !(await this.store.get(id)))
+        device = await this.store.get(id);
+        if (this.links.get(id) !== link || !device)
           throw rpcError(new PierError('device_offline', '设备已断开。', 503));
         await this.saveCatalog(id, latest.sessions as Session[], latest.issues);
       }
-      const cursor = await this.events.appendDeviceEvents(id, parsed.data.epoch, rows);
+      const cursor = await this.events.appendDeviceEvents(
+        id,
+        parsed.data.epoch,
+        rows,
+        device?.ownerId,
+      );
       return { cursor };
     });
     if (executeAgentTool) {
@@ -474,10 +490,13 @@ export class DeviceHub {
     const before = await this.store.get(id);
     const old = before?.sessions ?? [];
     await this.store.snapshot(id, sessions, issues);
+    const after = await this.store.get(id);
+    const ownerId = after?.ownerId ?? before?.ownerId;
     const force = sync.force || JSON.stringify(before?.issues ?? []) !== JSON.stringify(issues);
-    await this.events?.deviceCatalog(id, old, (await this.store.get(id))?.sessions ?? [], {
+    await this.events?.deviceCatalog(id, old, after?.sessions ?? [], {
       ...sync,
       force,
+      ...(ownerId && { ownerId }),
     });
   }
   async call<T>(

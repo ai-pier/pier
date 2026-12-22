@@ -50,6 +50,7 @@ export class SqliteEventLive {
   ) {
     const result = this.context.transaction(() => {
       this.context.assertPublication(session.id);
+      if (!this.context.visible(session.id, session.cwd)) return false;
       if (advanceCursor && !advanceCursor()) return false;
       const { changed, event, error } = sqliteStream(
         this.db,

@@ -48,15 +48,21 @@ function listSourceWithTimeout(
   return Promise.race([pending, timeout]).finally(() => clearTimeout(timer));
 }
 
-/** Enumerate all native candidates before requesting claimant inventory or publishing anything. */
-export async function localSessionCatalog(
+export interface LocalSessionCatalogResult {
+  readonly list: SessionList;
+  /** Session IDs explicitly filtered out by visibility or ownership policy during this scan. */
+  readonly excludedIds: Set<string>;
+}
+
+/** Enumerate all native candidates and track IDs explicitly excluded by visibility or ownership policy. */
+export async function collectLocalSessionCatalog(
   bindings: ReadonlyMap<string, Adapter>,
   visible: (session: Pick<NativeSession, 'cwd'>) => boolean,
   summary: (id: string, adapter: Adapter, session: NativeSession) => Session,
   ownership: ServiceOwnership,
   scan: CatalogScan,
   sourceTimeoutMs: number = catalogSourceTimeoutMs,
-): Promise<SessionList> {
+): Promise<LocalSessionCatalogResult> {
   const sources = [...bindings];
   const results = await Promise.allSettled(
     sources.map(async ([source, adapter]) => {
@@ -86,17 +92,19 @@ export async function localSessionCatalog(
   );
   const ownershipIssues = await ownership.inventory(records);
   const list: SessionList = { sessions: [], issues: [...ownershipIssues] };
+  const excludedIds = new Set<string>();
   results.forEach((result, i) => {
     if (result.status === 'fulfilled') {
       const { source, sessions, issues } = result.value;
       const adapter = bindings.get(source)!;
-      list.sessions.push(
-        ...sessions
-          .filter(
-            (session) => visible(session) && ownership.visible(source + '.' + session.nativeId),
-          )
-          .map((session) => summary(source + '.' + session.nativeId, adapter, session)),
-      );
+      for (const session of sessions) {
+        const id = source + '.' + session.nativeId;
+        if (!visible(session) || !ownership.visible(id)) {
+          excludedIds.add(id);
+          continue;
+        }
+        list.sessions.push(summary(id, adapter, session));
+      }
       list.issues.push(...issues);
     } else {
       const error: unknown = result.reason;
@@ -115,7 +123,35 @@ export async function localSessionCatalog(
     }
   });
   await ownership.published(list.sessions.map(({ id }) => id));
-  list.sessions = list.sessions.filter(({ id }) => ownership.visible(id));
+  const published: Session[] = [];
+  for (const session of list.sessions) {
+    if (ownership.visible(session.id)) {
+      published.push(session);
+    } else {
+      excludedIds.add(session.id);
+    }
+  }
+  list.sessions = published;
   list.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+  return { list, excludedIds };
+}
+
+/** Enumerate all native candidates before requesting claimant inventory or publishing anything. */
+export async function localSessionCatalog(
+  bindings: ReadonlyMap<string, Adapter>,
+  visible: (session: Pick<NativeSession, 'cwd'>) => boolean,
+  summary: (id: string, adapter: Adapter, session: NativeSession) => Session,
+  ownership: ServiceOwnership,
+  scan: CatalogScan,
+  sourceTimeoutMs: number = catalogSourceTimeoutMs,
+): Promise<SessionList> {
+  const { list } = await collectLocalSessionCatalog(
+    bindings,
+    visible,
+    summary,
+    ownership,
+    scan,
+    sourceTimeoutMs,
+  );
   return list;
 }

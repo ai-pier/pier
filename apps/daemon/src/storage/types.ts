@@ -199,9 +199,11 @@ export interface DevicesStorage {
   pruneOffline(
     maxAgeMs: number,
     isOnline: (id: string) => boolean,
-  ): Promise<Array<{ id: string; sessions: Session[] }>>;
+  ): Promise<Array<{ id: string; ownerId?: string; sessions: Session[] }>>;
   list(ownerId?: string): Promise<PairedDevice[]>;
   get(id: string): Promise<PairedDevice | undefined>;
+  /** Synchronously peek the locally tracked ownerId snapshot for a device without triggering I/O. */
+  peekOwner?(id: string): { readonly known: boolean; readonly ownerId?: string };
   rename(id: string, label: string): Promise<string>;
   revoke(id: string): Promise<boolean>;
   operationRoute(id: string): Promise<RemoteOperationRoute | undefined>;
@@ -404,9 +406,10 @@ export type DevicesStoreInput =
       pruneOffline(
         maxAgeMs: number,
         isOnline: (id: string) => boolean,
-      ): MaybePromise<Array<{ id: string; sessions: Session[] }>>;
+      ): MaybePromise<Array<{ id: string; ownerId?: string; sessions: Session[] }>>;
       list(ownerId?: string): MaybePromise<PairedDevice[]>;
       get(id: string): MaybePromise<PairedDevice | undefined>;
+      peekOwner?(id: string): { readonly known: boolean; readonly ownerId?: string };
       rename(id: string, label: string): MaybePromise<string>;
       revoke(id: string): MaybePromise<boolean>;
       operationRoute(id: string): MaybePromise<RemoteOperationRoute | undefined>;

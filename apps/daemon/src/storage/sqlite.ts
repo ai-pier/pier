@@ -72,6 +72,9 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async get(id) {
       return store.get(id);
     },
+    peekOwner(id) {
+      return store.peekOwner(id);
+    },
     async rename(id, label) {
       return store.rename(id, label);
     },
@@ -338,8 +341,8 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     subscribeDirectoryChanges(listener) {
       return store.subscribeDirectoryChanges(listener);
     },
-    async appendDeviceEvents(device, epoch, rows) {
-      return store.appendDeviceEvents(device, epoch, rows);
+    async appendDeviceEvents(device, epoch, rows, ownerId) {
+      return store.appendDeviceEvents(device, epoch, rows, ownerId);
     },
     stopStreams() {
       store.stopStreams();
@@ -410,8 +413,8 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     async deviceCatalog(deviceId, previous, current, sync) {
       store.deviceCatalog(deviceId, previous, current, sync);
     },
-    async removeDevice(deviceId, sessions) {
-      store.removeDevice(deviceId, sessions);
+    async removeDevice(deviceId, sessions, ownerId) {
+      store.removeDevice(deviceId, sessions, ownerId);
     },
     configureSessionPublicationPolicy(visible, expectedGeneration) {
       store.configureSessionPublicationPolicy?.(visible, expectedGeneration);

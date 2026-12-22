@@ -61,6 +61,16 @@ function mapLiveItem(row: LiveItemRow): StoredLiveItem {
  * (`stream`, `nativeText`, `readLive`, `read`, `overlay`) for `PostgresEventStorage`.
  */
 export abstract class PostgresEventLiveStorage {
+  private publicationPolicy?: (id: string, cwd: string) => boolean;
+  configureSessionPublicationPolicy(
+    visible: (id: string, cwd: string) => boolean,
+    _expectedGeneration?: () => number | undefined,
+  ): void {
+    this.publicationPolicy = visible;
+  }
+  protected isSessionVisible(id: string, cwd: string): boolean {
+    return this.publicationPolicy?.(id, cwd) ?? true;
+  }
   private streamsStopped = false;
   stopStreams() {
     this.streamsStopped = true;
@@ -142,6 +152,7 @@ export abstract class PostgresEventLiveStorage {
     source: 'snapshot' | 'native' = 'snapshot',
     ignoreDuplicate = false,
   ): Promise<PierEvent | undefined> {
+    if (!this.isSessionVisible(session.id, session.cwd)) return undefined;
     await this.lockEventSequenceInTx(tx);
     const at = new Date().toISOString();
     const payload = { ...event, source };
@@ -171,6 +182,7 @@ export abstract class PostgresEventLiveStorage {
   }
 
   protected async saveSummaryInTx(tx: SqlExecutor, session: Session): Promise<number> {
+    if (!this.isSessionVisible(session.id, session.cwd)) return 0;
     const res = await tx.query(
       `INSERT INTO ${this.tables.localCatalog} (id, payload) VALUES ($1, $2::jsonb)
        ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload
@@ -285,7 +297,9 @@ export abstract class PostgresEventLiveStorage {
     cursor?: { epoch: string; seq: number },
   ): Promise<boolean> {
     if (this.streamsStopped || this.closed) return false;
+    if (!this.isSessionVisible(session.id, session.cwd)) return false;
     const result = await this.txWithNotifications(async (tx, batch) => {
+      if (!this.isSessionVisible(session.id, session.cwd)) return false;
       if (cursor && !(await this.advanceCursor(tx, cursor.epoch, cursor.seq))) return false;
       const { changed, event, error } = await postgresStream(
         tx,
@@ -313,6 +327,7 @@ export abstract class PostgresEventLiveStorage {
 
   async nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
+      if (!this.isSessionVisible(session.id, session.cwd)) return;
       const { turnId, itemId, observerId, fromStart, phase } = sample;
       const prevRes = await tx.query<LiveItemRow>(
         `SELECT turn, item, observer, from_start, text, at, phase, input_id

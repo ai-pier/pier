@@ -1,7 +1,6 @@
 import type {
   Activity,
   Agent,
-  CatalogScan,
   Detail,
   HistoryObservation,
   ObservedTurn,
@@ -19,7 +18,7 @@ import {
   type StoredObservedSession,
 } from './event-logic.ts';
 import { digestMessage } from '../mark-baseline-cache.ts';
-import type { EventSessionScope, ObservationWork } from './event-types.ts';
+import type { CatalogScanOptions, EventSessionScope, ObservationWork } from './event-types.ts';
 import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -158,11 +157,30 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     }
   }
 
+  private async purgeInvisibleSessionInTx(tx: SqlExecutor, id: string): Promise<number> {
+    const delCat = await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE id = $1`, [id]);
+    for (const table of [
+      this.tables.marks,
+      this.tables.historyCheckpoints,
+      this.tables.historyWork,
+      this.tables.capabilities,
+      this.tables.liveItems,
+      this.tables.liveMessages,
+      this.tables.streamEnds,
+      this.tables.liveVersions,
+      this.tables.nativeQueue,
+    ]) {
+      await tx.query(`DELETE FROM ${table} WHERE session = $1`, [id]);
+    }
+    await tx.query(`DELETE FROM ${this.tables.observed} WHERE id = $1`, [id]);
+    return delCat.rowCount ?? 0;
+  }
+
   async catalog(
     list: SessionList,
     visible: (id: string, cwd: string) => boolean,
     agents: Agent[],
-    scan?: { mode: CatalogScan; request: number },
+    scan?: CatalogScanOptions,
   ): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
       const issuesRes = await tx.query(
@@ -189,8 +207,18 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           ),
       );
 
+      const purged = new Set<string>();
       for (const s of list.sessions) {
-        if (!visible(s.id, s.cwd)) continue;
+        if (
+          !visible(s.id, s.cwd) ||
+          !this.isSessionVisible(s.id, s.cwd) ||
+          scan?.excludedIds?.has(s.id)
+        ) {
+          previous.delete(s.id);
+          purged.add(s.id);
+          changed += await this.purgeInvisibleSessionInTx(tx, s.id);
+          continue;
+        }
         changed += await this.saveSummaryInTx(tx, s);
         const old = previous.get(s.id);
         previous.delete(s.id);
@@ -221,29 +249,23 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         );
       }
 
+      // Partial indexed scans may omit sessions that are still live in the full store;
+      // only full reconciliation (or callers omitting scan metadata) may emit session.removed.
+      // Proven visibility/ownership revocations are cleaned up immediately, while cold-start
+      // unverified sessions omitted by an indexed scan keep their durable baselines.
+      const canRemoveMissing = scan?.mode !== 'indexed';
       for (const s of previous.values()) {
-        if (!visible(s.id, s.cwd)) {
-          const delCat = await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE id = $1`, [
-            s.id,
-          ]);
-          changed += delCat.rowCount ?? 0;
-          for (const table of [
-            this.tables.marks,
-            this.tables.historyCheckpoints,
-            this.tables.historyWork,
-            this.tables.capabilities,
-            this.tables.liveItems,
-            this.tables.liveMessages,
-            this.tables.streamEnds,
-            this.tables.liveVersions,
-            this.tables.nativeQueue,
-          ]) {
-            await tx.query(`DELETE FROM ${table} WHERE session = $1`, [s.id]);
-          }
-          await tx.query(`DELETE FROM ${this.tables.observed} WHERE id = $1`, [s.id]);
+        const revoked =
+          scan?.excludedIds?.has(s.id) ||
+          (canRemoveMissing || !scan?.isRevoked
+            ? !visible(s.id, s.cwd) || !this.isSessionVisible(s.id, s.cwd)
+            : scan.isRevoked(s.id, s.cwd));
+        if (revoked) {
+          purged.add(s.id);
+          changed += await this.purgeInvisibleSessionInTx(tx, s.id);
           continue;
         }
-        if (!healthy.includes(s.agent)) continue;
+        if (!canRemoveMissing || !healthy.includes(s.agent)) continue;
         await this.emitInTx(tx, batch, s, { type: 'session.removed' });
         await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1`, [s.id]);
         await tx.query(`DELETE FROM ${this.tables.historyCheckpoints} WHERE session = $1`, [s.id]);
@@ -255,6 +277,13 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           s.id,
         ]);
         changed += delCat.rowCount ?? 0;
+      }
+      if (scan?.excludedIds) {
+        for (const id of scan.excludedIds) {
+          if (purged.has(id)) continue;
+          purged.add(id);
+          changed += await this.purgeInvisibleSessionInTx(tx, id);
+        }
       }
 
       for (const agent of healthy) {

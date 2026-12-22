@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   Agent,
-  CatalogScan,
   Detail,
   EventKind,
   HistoryObservation,
@@ -18,6 +17,7 @@ import type {
 import { SessionOwnershipPublicationGate } from './session-ownership-publication.ts';
 import { buildPluginEventBody, type EventEmission } from './storage/event-logic.ts';
 import type {
+  CatalogScanOptions,
   DeviceCatalogSync,
   EventSessionScope as Scope,
   EventStoreListener,
@@ -142,7 +142,12 @@ export class EventStore {
     if (this.pendingNotifications) this.pendingNotifications.push(row);
     else this.notify([row]);
   }
-  appendDeviceEvents(device: string, epoch: string, rows: { cwd: string; event: PierEvent }[]) {
+  appendDeviceEvents(
+    device: string,
+    epoch: string,
+    rows: { cwd: string; event: PierEvent }[],
+    ownerId?: string,
+  ) {
     return this.transaction(() => {
       let cursor = this.deviceCursor(device, epoch);
       const insert = this.db.prepare(
@@ -150,7 +155,9 @@ export class EventStore {
       );
       for (const { cwd, event } of rows) {
         if (event.cursor <= cursor) continue;
-        const { cursor: sourceCursor, sessionId, agent, observedAt, ...payload } = event;
+        const { cursor: sourceCursor, sessionId, agent, observedAt, ...rest } = event;
+        const resolvedOwnerId = ownerId ?? rest.ownerId;
+        const payload = resolvedOwnerId ? { ...rest, ownerId: resolvedOwnerId } : rest;
         const fullSessionId = 'device.' + device + '.' + sessionId;
         const result = insert.run(fullSessionId, agent, cwd, observedAt, JSON.stringify(payload));
         if (Number(result.changes) > 0) {
@@ -436,6 +443,7 @@ export class EventStore {
       const force = sync.force || expiredReplay;
       const old = new Map(previous.map((session) => [session.id, session]));
       let changed = force;
+      const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
       for (const session of current) {
         const prior = old.get(session.id);
         old.delete(session.id);
@@ -443,20 +451,21 @@ export class EventStore {
           changed = true;
           this.emit(
             { ...session, id: `device.${deviceId}.${session.id}` },
-            { type: prior ? 'session.updated' : 'session.discovered' },
+            { type: prior ? 'session.updated' : 'session.discovered', ...ownerField },
           );
         }
       }
       for (const session of old.values())
         this.emit(
           { ...session, id: `device.${deviceId}.${session.id}` },
-          { type: 'session.removed' },
+          { type: 'session.removed', ...ownerField },
         );
       if (changed || old.size) this.bumpDirectory();
     });
   }
-  removeDevice(deviceId: string, sessions: Session[]) {
+  removeDevice(deviceId: string, sessions: Session[], ownerId?: string) {
     const prefix = 'device.' + deviceId + '.';
+    const ownerField = ownerId ? { ownerId } : {};
     this.transaction(() => {
       // Remote device sessions are never written to `observed`, so the previous
       // observed-driven cleanup missed every remote table. Sweep each session-keyed
@@ -486,7 +495,10 @@ export class EventStore {
         .run(prefix.length, prefix);
       this.db.prepare('DELETE FROM remote_cursors WHERE device=?').run(deviceId);
       for (const session of sessions)
-        this.emit({ ...session, id: prefix + session.id }, { type: 'session.removed' });
+        this.emit(
+          { ...session, id: prefix + session.id },
+          { type: 'session.removed', ...ownerField },
+        );
       this.bumpDirectory();
     });
   }
@@ -497,7 +509,7 @@ export class EventStore {
     list: SessionList,
     visible: (id: string, cwd: string) => boolean,
     agents: Agent[],
-    scan?: { mode: CatalogScan; request: number },
+    scan?: CatalogScanOptions,
   ) {
     this.observations.catalog(list, visible, agents, scan);
   }

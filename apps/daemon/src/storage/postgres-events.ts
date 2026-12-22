@@ -139,6 +139,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     device: string,
     epoch: string,
     rows: { cwd: string; event: PierEvent }[],
+    ownerId?: string,
   ): Promise<number> {
     return this.txWithNotifications(async (tx, batch) => {
       await this.lockEventSequenceInTx(tx);
@@ -146,7 +147,9 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
       let maxInsertedId = 0;
       for (const { cwd, event } of rows) {
         if (event.cursor <= cursor) continue;
-        const { cursor: sourceCursor, sessionId, agent, observedAt, ...payload } = event;
+        const { cursor: sourceCursor, sessionId, agent, observedAt, ...rest } = event;
+        const resolvedOwnerId = ownerId ?? rest.ownerId;
+        const payload = resolvedOwnerId ? { ...rest, ownerId: resolvedOwnerId } : rest;
         const fullSessionId = 'device.' + device + '.' + sessionId;
         const inserted = await tx.query<{ id: number | string }>(
           `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
@@ -338,6 +341,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
       const force = Boolean(sync.force || expiredReplay);
       const old = new Map(previous.map((session) => [session.id, session]));
       let changed = force;
+      const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
       for (const session of current) {
         const prior = old.get(session.id);
         old.delete(session.id);
@@ -347,7 +351,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
             tx,
             batch,
             { ...session, id: `device.${deviceId}.${session.id}` },
-            { type: prior ? 'session.updated' : 'session.discovered' },
+            { type: prior ? 'session.updated' : 'session.discovered', ...ownerField },
           );
         }
       }
@@ -356,15 +360,16 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
           tx,
           batch,
           { ...session, id: `device.${deviceId}.${session.id}` },
-          { type: 'session.removed' },
+          { type: 'session.removed', ...ownerField },
         );
       }
       if (changed || old.size) await this.bumpDirectoryInTx(tx, batch);
     });
   }
 
-  async removeDevice(deviceId: string, sessions: Session[]): Promise<void> {
+  async removeDevice(deviceId: string, sessions: Session[], ownerId?: string): Promise<void> {
     const prefix = 'device.' + deviceId + '.';
+    const ownerField = ownerId ? { ownerId } : {};
     await this.txWithNotifications(async (tx, batch) => {
       // Remote sessions are absent from `observed`; sweep every session-keyed table by
       // the stable device prefix so no event/live/mark residue survives device removal.
@@ -399,7 +404,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
           tx,
           batch,
           { ...session, id: prefix + session.id },
-          { type: 'session.removed' },
+          { type: 'session.removed', ...ownerField },
         );
       }
       await this.bumpDirectoryInTx(tx, batch);
@@ -408,24 +413,52 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
 
   async publishNative(): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
-      await this.lockEventSequenceInTx(tx);
       const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
-      // Share one snapshot of the queue and observed sessions. A separate DELETE
-      // at READ COMMITTED could consume transitions the INSERT never saw.
+      // Lock candidate observed rows (in deterministic id order, before acquiring the event
+      // sequence lock to match detail()'s lock ordering) so READ COMMITTED concurrent cwd
+      // updates cannot drift between visibility inspection and atomic dequeue+insert.
+      const candidates = await tx.query<{ session: string; cwd: string }>(
+        `SELECT s.id AS session, s.cwd
+           FROM ${this.tables.observed} s
+          WHERE EXISTS (
+            SELECT 1 FROM ${this.tables.nativeQueue} q WHERE q.session = s.id
+          )
+          ORDER BY s.id ASC
+          FOR SHARE OF s`,
+      );
+      await this.lockEventSequenceInTx(tx);
+      const visibleIds: string[] = [];
+      const visibleCwds: string[] = [];
+      for (const candidate of candidates.rows) {
+        if (this.isSessionVisible(candidate.session, candidate.cwd)) {
+          visibleIds.push(candidate.session);
+          visibleCwds.push(candidate.cwd);
+        }
+      }
+      // Dequeue only visible queue entries whose observed (id, cwd) still matches the locked
+      // snapshot; unverified cold-start rows stay queued until reconcile verifies or purges them,
+      // while expired entries (> 1h) are always reaped.
       const inserted = await tx.query<EventRow>(
-        `WITH dequeued AS (
-           DELETE FROM ${this.tables.nativeQueue}
-            WHERE session IN (SELECT id FROM ${this.tables.observed}) OR at < $1
-           RETURNING seq, session, at, payload
+        `WITH expired AS (
+           DELETE FROM ${this.tables.nativeQueue} q
+            WHERE q.at < $1
+         ),
+         dequeued AS (
+           DELETE FROM ${this.tables.nativeQueue} q
+            USING ${this.tables.observed} s,
+                  unnest($2::text[], $3::text[]) AS allowed(id, cwd)
+            WHERE q.session = s.id
+              AND allowed.id = s.id
+              AND allowed.cwd = s.cwd
+           RETURNING q.seq, q.session, s.agent, s.cwd, q.at, q.payload
          )
          INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
-         SELECT q.session, s.agent, s.cwd, q.at, q.payload::jsonb
+         SELECT q.session, q.agent, q.cwd, q.at, q.payload::jsonb
            FROM dequeued q
-           JOIN ${this.tables.observed} s ON s.id = q.session
           ORDER BY q.seq ASC
          ON CONFLICT DO NOTHING
          RETURNING id, session, agent, cwd, at, payload`,
-        [oneHourAgo],
+        [oneHourAgo, visibleIds, visibleCwds],
       );
       let maxId = 0;
       for (const row of inserted.rows) {

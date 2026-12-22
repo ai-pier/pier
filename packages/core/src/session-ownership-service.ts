@@ -120,6 +120,18 @@ export class ServiceOwnership {
     return this.registry.visible(target, candidate);
   }
 
+  /**
+   * True only when `id` is proven excluded by ownership (never for cold-start sessions whose
+   * native identity simply has not been enumerated yet during a partial indexed scan).
+   */
+  excluded(id: string) {
+    if (!this.enabled) return false;
+    const target = this.target(id);
+    const candidate = this.registry.candidate(target);
+    if (!candidate && this.bindings.get(target.source)?.nativeSessionRef) return false;
+    return !this.registry.visible(target, candidate);
+  }
+
   async authorize(
     id: string,
     adapter: Adapter,

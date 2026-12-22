@@ -4,7 +4,6 @@ import {
   waitingSignature,
   type Activity,
   type Agent,
-  type CatalogScan,
   type Detail,
   type HistoryObservation,
   type NativeTransition,
@@ -28,7 +27,7 @@ import {
   TOOL_STATUS_EVENTS as toolEvent,
   validateHistoryCoverage,
 } from './event-logic.ts';
-import type { EventStoreListener, ObservationWork } from './event-types.ts';
+import type { CatalogScanOptions, EventStoreListener, ObservationWork } from './event-types.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
 
 type StoredSession = {
@@ -138,8 +137,11 @@ export class SqliteEventObservations {
         .all();
       const insert = this.db.prepare(`INSERT OR IGNORE INTO events(session,agent,cwd,at,payload)
         VALUES(?,?,?,?,?) RETURNING id,session,agent,cwd,at,payload`);
+      const publishedSessions = new Set<string>();
       for (const queuedRow of queued) {
-        if (!this.context.visible(String(queuedRow.session), String(queuedRow.cwd))) continue;
+        const sessionId = String(queuedRow.session);
+        if (!this.context.visible(sessionId, String(queuedRow.cwd))) continue;
+        publishedSessions.add(sessionId);
         const row = insert.get(
           queuedRow.session,
           queuedRow.agent,
@@ -159,8 +161,13 @@ export class SqliteEventObservations {
           } as PierEvent,
         });
       }
-      this.db.exec(`DELETE FROM native_queue WHERE session IN (SELECT id FROM observed)
-          OR at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour');`);
+      if (publishedSessions.size > 0) {
+        const deletePublished = this.db.prepare('DELETE FROM native_queue WHERE session=?');
+        for (const sessionId of publishedSessions) deletePublished.run(sessionId);
+      }
+      this.db.exec(
+        `DELETE FROM native_queue WHERE at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour');`,
+      );
     });
   }
   requestCatalog() {
@@ -234,11 +241,32 @@ export class SqliteEventObservations {
       ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
     this.bumpDirectory();
   }
+  private purgeInvisibleSession(id: string): number {
+    const removedCatalog = Number(
+      this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(id).changes,
+    );
+    for (const table of [
+      'marks',
+      'history_checkpoints',
+      'history_work',
+      'capabilities',
+      'live_items',
+      'live_messages',
+      'stream_ends',
+      'live_versions',
+      'native_queue',
+    ]) {
+      this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(id);
+    }
+    this.markBaselines.delete(id);
+    this.db.prepare('DELETE FROM observed WHERE id=?').run(id);
+    return removedCatalog;
+  }
   catalog(
     list: SessionList,
     visible: (id: string, cwd: string) => boolean,
     agents: Agent[],
-    scan?: { mode: CatalogScan; request: number },
+    scan?: CatalogScanOptions,
   ) {
     this.context.transaction(() => {
       this.context.assertPublication();
@@ -269,8 +297,18 @@ export class SqliteEventObservations {
             (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
           ),
       );
+      const purged = new Set<string>();
       for (const s of list.sessions) {
-        if (!visible(s.id, s.cwd)) continue;
+        if (
+          !visible(s.id, s.cwd) ||
+          !this.context.visible(s.id, s.cwd) ||
+          scan?.excludedIds?.has(s.id)
+        ) {
+          previous.delete(s.id);
+          purged.add(s.id);
+          changed += this.purgeInvisibleSession(s.id);
+          continue;
+        }
         changed += Number(this.saveSummary(s));
         const old = previous.get(s.id);
         previous.delete(s.id);
@@ -311,28 +349,23 @@ export class SqliteEventObservations {
           +fresh,
         );
       }
+      // Partial indexed scans may omit sessions that are still live in the full store;
+      // only full reconciliation (or callers omitting scan metadata) may emit session.removed.
+      // Proven visibility/ownership revocations are cleaned up immediately, while cold-start
+      // unverified sessions omitted by an indexed scan keep their durable baselines.
+      const canRemoveMissing = scan?.mode !== 'indexed';
       for (const s of previous.values()) {
-        if (!visible(s.id, s.cwd)) {
-          changed += Number(
-            this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
-          );
-          for (const table of [
-            'marks',
-            'history_checkpoints',
-            'history_work',
-            'capabilities',
-            'live_items',
-            'live_messages',
-            'stream_ends',
-            'live_versions',
-            'native_queue',
-          ])
-            this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(s.id);
-          this.markBaselines.delete(s.id);
-          this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
+        const revoked =
+          scan?.excludedIds?.has(s.id) ||
+          (canRemoveMissing || !scan?.isRevoked
+            ? !visible(s.id, s.cwd) || !this.context.visible(s.id, s.cwd)
+            : scan.isRevoked(s.id, s.cwd));
+        if (revoked) {
+          purged.add(s.id);
+          changed += this.purgeInvisibleSession(s.id);
           continue;
         }
-        if (!healthy.includes(s.agent)) continue;
+        if (!canRemoveMissing || !healthy.includes(s.agent)) continue;
         this.context.emit(s, { type: 'session.removed' });
         this.db.prepare('DELETE FROM marks WHERE session=?').run(s.id);
         this.markBaselines.delete(s.id);
@@ -344,6 +377,13 @@ export class SqliteEventObservations {
         changed += Number(
           this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
         );
+      }
+      if (scan?.excludedIds) {
+        for (const id of scan.excludedIds) {
+          if (purged.has(id)) continue;
+          purged.add(id);
+          changed += this.purgeInvisibleSession(id);
+        }
       }
       for (const agent of healthy)
         this.db.prepare('INSERT OR IGNORE INTO sources VALUES (?)').run(agent);

@@ -152,33 +152,48 @@ export class NativeObserver {
       // Ownership inventory is a publication fence, not a later catalog clean-up.
       // Run it before publishing native updates whenever a catalog scan is actually due,
       // without forcing a full cross-source scan on every 150ms known-session hint.
+      let initialExcluded: ReadonlySet<string> | undefined;
+      let catalogRan = false;
       if (this.service.ownershipEnabled && initialDue) {
-        await this.publishCatalog(initialWork);
+        initialExcluded = await this.publishCatalog(initialWork);
+        catalogRan = true;
       }
-      // Known sessions can be refreshed without waiting for a full cross-source catalog.
-      // A slow or disconnected source must not delay a different session's message hint.
-      await this.store.publishNative();
+      // When a catalog scan is already due (even with ownership disabled), defer publishNative
+      // until after publishCatalog refreshes observed visibility/cwd so moved-out sessions
+      // cannot leak queued transitions, while still letting known-session hints (which verify
+      // live cwd via readObserved) complete before a slow catalog refresh blocks.
+      if (!initialDue || catalogRan) {
+        await this.store.publishNative();
+      }
       const attempted = new Set<string>();
       let hasUnknownHint = false;
+      let hasExcludedHint = false;
       for (const id of hints) {
         if (this.closed) return;
         if (parseRemote(id)) continue;
         if (!(await this.store.known(id))) {
-          hasUnknownHint = true;
+          if (!initialExcluded?.has(id)) hasUnknownHint = true;
           continue;
         }
         attempted.add(id);
         await this.collectSession(id);
+        if (this.service.hasPendingVisibilityExclusion(id)) hasExcludedHint = true;
       }
       const work = await this.store.catalogWork();
       const now = Date.now();
-      const reconcile =
-        work.requested > work.completed || now - work.reconciledAt >= catalogReconciliationInterval;
+      const newRequest = work.requested > work.completed;
+      const dueAfterHints =
+        newRequest ||
+        now - work.reconciledAt >= catalogReconciliationInterval ||
+        now >= this.catalogDue;
       if (
         hasUnknownHint ||
-        (!this.service.ownershipEnabled && (reconcile || now >= this.catalogDue))
-      )
+        hasExcludedHint ||
+        newRequest ||
+        (!catalogRan && (initialDue || dueAfterHints))
+      ) {
         await this.publishCatalog(work);
+      }
       // Catalog discovery may have made queued transitions for a new session publishable.
       await this.store.publishNative();
       const pending = new Set(
@@ -199,13 +214,13 @@ export class NativeObserver {
     requested: number;
     completed: number;
     reconciledAt: number;
-  }) {
+  }): Promise<ReadonlySet<string>> {
     const reconcile =
       work.requested > work.completed ||
       Date.now() - work.reconciledAt >= catalogReconciliationInterval;
     const mode = reconcile ? 'reconcile' : 'indexed';
     const started = performance.now();
-    const list = await this.service.localList(mode);
+    const { list, excludedIds } = await this.service.localCatalogScan(mode);
     this.catalogDue = Date.now() + this.interval;
     for (const issue of list.issues)
       this.log.debug({ agent: issue.agent, code: issue.code }, 'pier.events.source_unavailable');
@@ -213,7 +228,12 @@ export class NativeObserver {
       list,
       (id, cwd) => this.service.visibleRecord(id, cwd),
       this.service.agents,
-      { mode, request: work.requested },
+      {
+        mode,
+        request: work.requested,
+        ...(excludedIds.size > 0 && { excludedIds }),
+        isRevoked: (id, cwd) => this.service.revokedRecord(id, cwd),
+      },
     );
     this.log.debug(
       {
@@ -225,6 +245,7 @@ export class NativeObserver {
       },
       'pier.catalog.publish',
     );
+    return excludedIds;
   }
   private async collectSession(id: string) {
     try {

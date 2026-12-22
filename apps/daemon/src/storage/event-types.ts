@@ -19,6 +19,7 @@ export type EventSessionScope = Pick<Session, 'id' | 'agent' | 'cwd'>;
 export type DeviceCatalogSync = {
   force?: boolean;
   baseline?: { epoch: string; cursor: number };
+  ownerId?: string;
 };
 
 export interface StoredEventRow {
@@ -32,6 +33,15 @@ export interface CatalogWorkState {
   requested: number;
   completed: number;
   reconciledAt: number;
+}
+
+export interface CatalogScanOptions {
+  mode: CatalogScan;
+  request: number;
+  /** Session IDs explicitly filtered out by visibility or ownership policy during this scan. */
+  excludedIds?: ReadonlySet<string>;
+  /** Optional predicate distinguishing proven revocation from cold unverified identities during indexed scans. */
+  isRevoked?: (id: string, cwd: string) => boolean;
 }
 
 export interface PublishedCatalogSnapshot {
@@ -79,6 +89,7 @@ export interface EventStorage {
     device: string,
     epoch: string,
     rows: { cwd: string; event: PierEvent }[],
+    ownerId?: string,
   ): Promise<number>;
   stream(session: EventSessionScope, request: string, update: NativeStreamUpdate): Promise<void>;
   brokerCursor(epoch: string): Promise<number>;
@@ -113,13 +124,13 @@ export interface EventStorage {
     current: Session[],
     sync?: DeviceCatalogSync,
   ): Promise<void>;
-  removeDevice(deviceId: string, sessions: Session[]): Promise<void>;
+  removeDevice(deviceId: string, sessions: Session[], ownerId?: string): Promise<void>;
   publishNative(): Promise<void>;
   catalog(
     list: SessionList,
     visible: (id: string, cwd: string) => boolean,
     agents: Agent[],
-    scan?: { mode: CatalogScan; request: number },
+    scan?: CatalogScanOptions,
   ): Promise<void>;
   known(id: string): Promise<boolean>;
   pending(): Promise<string[]>;
@@ -149,6 +160,7 @@ export type EventStoreInput =
         device: string,
         epoch: string,
         rows: { cwd: string; event: PierEvent }[],
+        ownerId?: string,
       ): MaybePromise<number>;
       stream(
         session: EventSessionScope,
@@ -189,13 +201,13 @@ export type EventStoreInput =
         current: Session[],
         sync?: DeviceCatalogSync,
       ): MaybePromise<void>;
-      removeDevice(deviceId: string, sessions: Session[]): MaybePromise<void>;
+      removeDevice(deviceId: string, sessions: Session[], ownerId?: string): MaybePromise<void>;
       publishNative(): MaybePromise<void>;
       catalog(
         list: SessionList,
         visible: (id: string, cwd: string) => boolean,
         agents: Agent[],
-        scan?: { mode: CatalogScan; request: number },
+        scan?: CatalogScanOptions,
       ): MaybePromise<void>;
       known(id: string): MaybePromise<boolean>;
       pending(): MaybePromise<string[]>;

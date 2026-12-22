@@ -51,7 +51,7 @@ import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
 import { ServiceOwnership } from './session-ownership-service.ts';
 import { ObserveScopeCache, type ObservedScope } from './observe-scope-cache.ts';
-import { localSessionCatalog } from './session-catalog.ts';
+import { collectLocalSessionCatalog } from './session-catalog.ts';
 import type { SessionOwnershipStore } from './session-ownership.ts';
 
 export interface PierServiceOptions {
@@ -125,6 +125,7 @@ export class PierService {
   private readonly visible: Scope;
   private readonly ownership: ServiceOwnership;
   private readonly observeScopes = new ObserveScopeCache();
+  private readonly visibilityExcluded = new Set<string>();
   private ownershipInitialization?: Promise<void>;
   readonly ownershipEnabled: boolean;
   // Facts that failed before any adapter binding existed (e.g. a broken
@@ -316,9 +317,12 @@ export class PierService {
     return local;
   }
 
-  /** The originating machine's native sources, excluding any federated devices. */
-  async localList(scan: CatalogScan = 'reconcile'): Promise<SessionList> {
-    const list = await localSessionCatalog(
+  /** The originating machine's native sources plus IDs explicitly filtered out by visibility/ownership. */
+  async localCatalogScan(
+    scan: CatalogScan = 'reconcile',
+  ): Promise<{ list: SessionList; excludedIds: ReadonlySet<string> }> {
+    const scanStartRevision = this.observeScopes.currentRevision();
+    const { list, excludedIds } = await collectLocalSessionCatalog(
       this.bindings,
       this.visible,
       (id, adapter, session) => this.summary(id, adapter, session),
@@ -327,19 +331,37 @@ export class PierService {
       this.catalogSourceTimeoutMs,
     );
     if (this.startupIssues.length) list.issues.push(...this.startupIssues);
+    const mergedExcluded = new Set(excludedIds);
+    for (const id of this.visibilityExcluded) mergedExcluded.add(id);
+    this.visibilityExcluded.clear();
     const generation = this.ownership.generation;
     for (const session of list.sessions) {
-      this.observeScopes.remember(
+      mergedExcluded.delete(session.id);
+      this.observeScopes.rememberIfUnchangedSince(
         { id: session.id, cwd: session.cwd, agent: session.agent },
         generation,
+        scanStartRevision,
       );
+    }
+    for (const id of mergedExcluded) {
+      this.observeScopes.forget(id);
     }
     this.catalogIssueCache = list.issues;
     this.catalogScanCompleted = true;
-    return list;
+    return { list, excludedIds: mergedExcluded };
+  }
+
+  hasPendingVisibilityExclusion(id: string): boolean {
+    return this.visibilityExcluded.has(id);
+  }
+
+  /** The originating machine's native sources, excluding any federated devices. */
+  async localList(scan: CatalogScan = 'reconcile'): Promise<SessionList> {
+    return (await this.localCatalogScan(scan)).list;
   }
 
   async authorize(id: string, write = false) {
+    const scopeToken = this.observeScopes.token(id);
     const target = this.target(id);
     const { adapter, nativeId } = target;
     const session = adapter.locate
@@ -347,11 +369,17 @@ export class PierService {
       : await adapter.lookup(nativeId);
     if (session.nativeId !== target.nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-    if (!this.visible(session)) return notFound();
+    if (!this.visible(session)) {
+      this.observeScopes.forget(id);
+      this.visibilityExcluded.add(id);
+      return notFound();
+    }
     await this.ownership.authorize(id, adapter, session, write);
+    this.visibilityExcluded.delete(id);
     this.observeScopes.remember(
       { id, cwd: session.cwd, agent: adapter.agent },
       this.ownership.generation,
+      scopeToken,
     );
     return { ...target, session };
   }
@@ -373,6 +401,18 @@ export class PierService {
       this.bindings.has(id.slice(0, id.lastIndexOf('.'))) &&
       this.visible({ cwd }) &&
       this.ownership.visible(id)
+    );
+  }
+
+  /**
+   * True when a previously stored session is proven revoked by binding, directory visibility,
+   * or verified ownership (distinguished from cold-start unverified identities omitted by an indexed scan).
+   */
+  revokedRecord(id: string, cwd: string) {
+    return (
+      !this.bindings.has(id.slice(0, id.lastIndexOf('.'))) ||
+      !this.visible({ cwd }) ||
+      this.ownership.excluded(id)
     );
   }
 

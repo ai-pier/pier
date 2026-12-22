@@ -37,6 +37,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
   private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
+  private readonly ownerCache = new Map<string, string | undefined>();
   readonly name: string;
   private _id?: string;
 
@@ -66,6 +67,17 @@ export class PostgresDevicesStorage implements DevicesStorage {
     if (!id) throw new Error('Failed to load stored device identity from PostgreSQL');
     assertValidDeviceId(id);
     this._id = id;
+    const owners = await this.runner.query<{ id: string; owner_id: string | null }>(
+      `SELECT id, owner_id FROM ${this.tables.devices}`,
+    );
+    for (const row of owners.rows) {
+      this.ownerCache.set(row.id, row.owner_id ?? undefined);
+    }
+  }
+
+  peekOwner(id: string): { readonly known: boolean; readonly ownerId?: string } {
+    if (!this.ownerCache.has(id)) return { known: false };
+    return { known: true, ownerId: this.ownerCache.get(id) };
   }
 
   async issueInvitation(ownerId?: string): Promise<string> {
@@ -92,7 +104,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
     const tokenHash = digestSecret(token);
     const now = Date.now();
 
-    return this.runner.transaction(async (tx) => {
+    const result = await this.runner.transaction(async (tx) => {
       const existingRes = await tx.query<{
         token_hash: string;
         pair_hash: string | null;
@@ -103,7 +115,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
       );
       const existing = existingRes.rows[0];
       if (existing && existing.token_hash === tokenHash && existing.pair_hash === codeHash) {
-        return { hubId };
+        return { hubId, ownerId: existing.owner_id ?? undefined };
       }
 
       const claimed = await tx.query<{ owner_id: string | null }>(
@@ -114,13 +126,16 @@ export class PostgresDevicesStorage implements DevicesStorage {
         [codeHash, now],
       );
       if (claimed.rows.length === 0) {
-        const recheck = await tx.query<{ token_hash: string; pair_hash: string | null }>(
-          `SELECT token_hash, pair_hash FROM ${this.tables.devices} WHERE id = $1`,
-          [id],
-        );
+        const recheck = await tx.query<{
+          token_hash: string;
+          pair_hash: string | null;
+          owner_id: string | null;
+        }>(`SELECT token_hash, pair_hash, owner_id FROM ${this.tables.devices} WHERE id = $1`, [
+          id,
+        ]);
         const latest = recheck.rows[0];
         if (latest && latest.token_hash === tokenHash && latest.pair_hash === codeHash) {
-          return { hubId };
+          return { hubId, ownerId: latest.owner_id ?? undefined };
         }
         if (existing || latest) {
           throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
@@ -135,7 +150,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
           `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = $3 WHERE id = $4`,
           [trimmedName, tokenHash, codeHash, id],
         );
-        return { hubId };
+        return { hubId, ownerId: existing.owner_id ?? undefined };
       }
 
       const inserted = await tx.query<{ id: string }>(
@@ -148,8 +163,10 @@ export class PostgresDevicesStorage implements DevicesStorage {
       if (inserted.rows.length === 0) {
         throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
       }
-      return { hubId };
+      return { hubId, ownerId: inviteOwner ?? undefined };
     });
+    this.ownerCache.set(id, result.ownerId);
+    return { hubId: result.hubId };
   }
 
   async enroll(
@@ -163,7 +180,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
     const { trimmedName, owner } = validateEnrollInput(id, hubId, name, ownerId);
     const tokenHash = digestSecret(token);
 
-    return this.runner.transaction(async (tx) => {
+    const enrolledOwner = await this.runner.transaction(async (tx) => {
       const existingRes = await tx.query<{ owner_id: string | null }>(
         `SELECT owner_id FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
         [id],
@@ -175,15 +192,17 @@ export class PostgresDevicesStorage implements DevicesStorage {
           `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = NULL WHERE id = $3`,
           [trimmedName, tokenHash, id],
         );
-      } else {
-        await tx.query(
-          `INSERT INTO ${this.tables.devices} (id, name, token_hash, pair_hash, owner_id)
-           VALUES ($1, $2, $3, NULL, $4)`,
-          [id, trimmedName, tokenHash, owner],
-        );
+        return existing.owner_id ?? undefined;
       }
-      return { hubId, ...(owner && { ownerId: owner }) };
+      await tx.query(
+        `INSERT INTO ${this.tables.devices} (id, name, token_hash, pair_hash, owner_id)
+         VALUES ($1, $2, $3, NULL, $4)`,
+        [id, trimmedName, tokenHash, owner],
+      );
+      return owner ?? undefined;
     });
+    this.ownerCache.set(id, enrolledOwner);
+    return { hubId, ...(owner && { ownerId: owner }) };
   }
 
   async authorized(id: string, token: string): Promise<boolean> {
@@ -233,12 +252,16 @@ export class PostgresDevicesStorage implements DevicesStorage {
   async pruneOffline(
     maxAgeMs: number,
     isOnline: (id: string) => boolean,
-  ): Promise<Array<{ id: string; sessions: Session[] }>> {
+  ): Promise<Array<{ id: string; ownerId?: string; sessions: Session[] }>> {
     const candidates = selectOfflineDevicesToPrune(await this.list(), maxAgeMs, isOnline);
-    const removed: Array<{ id: string; sessions: Session[] }> = [];
+    const removed: Array<{ id: string; ownerId?: string; sessions: Session[] }> = [];
     for (const device of candidates) {
       if (await this.revoke(device.id)) {
-        removed.push({ id: device.id, sessions: device.sessions });
+        removed.push({
+          id: device.id,
+          ...(device.ownerId && { ownerId: device.ownerId }),
+          sessions: device.sessions,
+        });
       }
     }
     return removed;
@@ -259,7 +282,11 @@ export class PostgresDevicesStorage implements DevicesStorage {
                FROM ${this.tables.devices}
               ORDER BY name, id`,
           );
-    return res.rows.map((row) => mapDeviceRow(row));
+    const devices = res.rows.map((row) => mapDeviceRow(row));
+    for (const device of devices) {
+      this.ownerCache.set(device.id, device.ownerId);
+    }
+    return devices;
   }
 
   async get(id: string): Promise<PairedDevice | undefined> {
@@ -269,7 +296,13 @@ export class PostgresDevicesStorage implements DevicesStorage {
         WHERE id = $1`,
       [id],
     );
-    return res.rows[0] ? mapDeviceRow(res.rows[0]) : undefined;
+    if (!res.rows[0]) {
+      this.ownerCache.delete(id);
+      return undefined;
+    }
+    const device = mapDeviceRow(res.rows[0]);
+    this.ownerCache.set(id, device.ownerId);
+    return device;
   }
 
   async rename(id: string, label: string): Promise<string> {
@@ -287,6 +320,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
       `DELETE FROM ${this.tables.devices} WHERE id = $1 RETURNING id`,
       [id],
     );
+    this.ownerCache.delete(id);
     return res.rows.length > 0;
   }
 

@@ -40,6 +40,7 @@ export type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute };
 export class DevicesStore {
   private readonly db: DatabaseSync;
   private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
+  private readonly ownerCache = new Map<string, string | undefined>();
   private closed = false;
   readonly id: string;
   readonly name: string;
@@ -106,6 +107,17 @@ export class DevicesStore {
     );
     this.name = name;
     assertValidDeviceId(this.id);
+    for (const row of this.db.prepare('SELECT id,owner_id FROM devices').all() as Array<{
+      id: string;
+      owner_id?: string | null;
+    }>) {
+      this.ownerCache.set(String(row.id), row.owner_id ?? undefined);
+    }
+  }
+
+  peekOwner(id: string): { readonly known: boolean; readonly ownerId?: string } {
+    if (!this.ownerCache.has(id)) return { known: false };
+    return { known: true, ownerId: this.ownerCache.get(id) };
   }
 
   issueInvitation(ownerId?: string) {
@@ -134,6 +146,7 @@ export class DevicesStore {
         | undefined;
       if (existing && existing.token_hash === tokenHash && existing.pair_hash === codeHash) {
         this.db.exec('COMMIT');
+        this.ownerCache.set(id, existing.owner_id ?? undefined);
         return { hubId: this.id };
       }
       const invitation = this.db
@@ -153,6 +166,7 @@ export class DevicesStore {
           .prepare('UPDATE devices SET name=?, token_hash=?, pair_hash=? WHERE id=?')
           .run(trimmedName, tokenHash, codeHash, id);
         this.db.exec('COMMIT');
+        this.ownerCache.set(id, existing.owner_id ?? undefined);
         return { hubId: this.id };
       }
       this.db.prepare('DELETE FROM invitations WHERE hash=?').run(codeHash);
@@ -160,6 +174,7 @@ export class DevicesStore {
         .prepare('INSERT INTO devices(id,name,token_hash,pair_hash,owner_id) VALUES(?,?,?,?,?)')
         .run(id, trimmedName, tokenHash, codeHash, inviteOwner);
       this.db.exec('COMMIT');
+      this.ownerCache.set(id, inviteOwner ?? undefined);
       return { hubId: this.id };
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -190,6 +205,7 @@ export class DevicesStore {
           .run(id, trimmedName, tokenHash, owner);
       }
       this.db.exec('COMMIT');
+      this.ownerCache.set(id, (existing ? existing.owner_id : owner) ?? undefined);
       return { hubId: this.id, ...(owner && { ownerId: owner }) };
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -228,9 +244,14 @@ export class DevicesStore {
 
   pruneOffline(maxAgeMs: number, isOnline: (id: string) => boolean) {
     const candidates = selectOfflineDevicesToPrune(this.list(), maxAgeMs, isOnline);
-    const removed: Array<{ id: string; sessions: Session[] }> = [];
+    const removed: Array<{ id: string; ownerId?: string; sessions: Session[] }> = [];
     for (const device of candidates) {
-      if (this.revoke(device.id)) removed.push({ id: device.id, sessions: device.sessions });
+      if (this.revoke(device.id))
+        removed.push({
+          id: device.id,
+          ...(device.ownerId && { ownerId: device.ownerId }),
+          sessions: device.sessions,
+        });
     }
     return removed;
   }
@@ -247,7 +268,11 @@ export class DevicesStore {
             'SELECT id,name,owner_id,platform,node_version,maintenance,last_seen,sessions,issues FROM devices ORDER BY name,id',
           )
           .all()) as unknown as RawDeviceRow[];
-    return rows.map((row) => mapDeviceRow(row));
+    const devices = rows.map((row) => mapDeviceRow(row));
+    for (const device of devices) {
+      this.ownerCache.set(device.id, device.ownerId);
+    }
+    return devices;
   }
 
   get(id: string) {
@@ -256,7 +281,13 @@ export class DevicesStore {
         'SELECT id,name,owner_id,platform,node_version,maintenance,last_seen,sessions,issues FROM devices WHERE id=?',
       )
       .get(id) as unknown as RawDeviceRow | undefined;
-    return row ? mapDeviceRow(row) : undefined;
+    if (!row) {
+      this.ownerCache.delete(id);
+      return undefined;
+    }
+    const device = mapDeviceRow(row);
+    this.ownerCache.set(id, device.ownerId);
+    return device;
   }
 
   rename(id: string, label: string) {
@@ -269,7 +300,9 @@ export class DevicesStore {
   }
 
   revoke(id: string) {
-    return Number(this.db.prepare('DELETE FROM devices WHERE id=?').run(id).changes) > 0;
+    const removed = Number(this.db.prepare('DELETE FROM devices WHERE id=?').run(id).changes) > 0;
+    this.ownerCache.delete(id);
+    return removed;
   }
 
   operationRoute(id: string): RemoteOperationRoute | undefined {

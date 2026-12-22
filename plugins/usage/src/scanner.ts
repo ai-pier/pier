@@ -205,15 +205,19 @@ async function processFileIncremental(input: {
   filePath: string;
   root: PluginRuntimeRoot;
   parse: (watermark: ScanWatermark | undefined) => Promise<ParsedFileResult>;
+  isAborted?: () => boolean;
   onError?: (err: unknown) => void;
 }): Promise<{ updated: boolean; callsUpserted: number }> {
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
   let st;
   try {
     st = await stat(input.filePath);
   } catch {
     return { updated: false, callsUpserted: 0 };
   }
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
   const wm = await input.store.getWatermark(input.filePath);
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
   if (
     wm &&
     wm.inode === String(st.ino) &&
@@ -230,7 +234,10 @@ async function processFileIncremental(input: {
     input.onError?.(err);
     return { updated: false, callsUpserted: 0 };
   }
+  if (input.isAborted?.()) return { updated: false, callsUpserted: 0 };
 
+  // Once per-file store mutation begins, finish delete -> upsert -> saveWatermark together so a
+  // concurrent abort never leaves deleted calls paired with a stale watermark.
   if (result.truncated) {
     await input.store.deleteCallsBySourceFile(input.filePath);
   } else if (result.purgeSourceKind) {
@@ -270,8 +277,26 @@ export interface ScanRootsInput {
  */
 export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<UsageRescanResult> {
   const started = performance.now();
+  if (input.isAborted?.()) {
+    return {
+      scannedFiles: 0,
+      updatedFiles: 0,
+      callsUpserted: 0,
+      durationMs: 0,
+      lastScanAt: new Date().toISOString(),
+    };
+  }
   if (input.full) {
     await input.store.resetAllWatermarks();
+    if (input.isAborted?.()) {
+      return {
+        scannedFiles: 0,
+        updatedFiles: 0,
+        callsUpserted: 0,
+        durationMs: Number((performance.now() - started).toFixed(2)),
+        lastScanAt: new Date().toISOString(),
+      };
+    }
     await input.store.bumpEpoch();
   }
 
@@ -294,6 +319,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           store: input.store,
           filePath,
           root,
+          isAborted: input.isAborted,
           parse: (wm) =>
             parseClaudeFileIncremental({
               filePath,
@@ -326,6 +352,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           store: input.store,
           filePath,
           root,
+          isAborted: input.isAborted,
           parse: (wm) =>
             parseCodexFileIncremental({
               filePath,
@@ -357,6 +384,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           store: input.store,
           filePath,
           root,
+          isAborted: input.isAborted,
           parse: (wm) =>
             parseAgyFileIncremental({
               filePath,
@@ -384,7 +412,9 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
   }
 
   const lastScanAt = new Date().toISOString();
-  await input.store.setMeta('last_scan_at', lastScanAt);
+  if (!input.isAborted?.()) {
+    await input.store.setMeta('last_scan_at', lastScanAt);
+  }
   const durationMs = Number((performance.now() - started).toFixed(2));
   return { scannedFiles, updatedFiles, callsUpserted, durationMs, lastScanAt };
 }

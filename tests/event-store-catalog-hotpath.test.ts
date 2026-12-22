@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
-import type { Session, SessionList } from '../packages/core/src/index.ts';
+import { NativeObserver } from '../apps/daemon/src/observer.ts';
+import type { Adapter, NativeSession, Session, SessionList } from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
 
 function makeSession(i: number, overrides: Partial<Session> = {}): Session {
   return {
@@ -159,5 +161,333 @@ test('wait signature changes are persisted even when state stays idle', () => {
       .get(base.id) as { wait_signature: string; pending: number };
     assert.notEqual(after.wait_signature, '');
     assert.equal(after.pending, 1);
+  });
+});
+
+test('indexed scan preserves visible sessions omitted from partial index while reconcile removes them', () => {
+  withCatalogStore((store, db) => {
+    const visible = () => true;
+    const s0 = makeSession(0);
+    const s1 = makeSession(1);
+
+    // Full reconciliation discovers both sessions and populates marks + history_checkpoints for s1.
+    store.catalog(listOf([s0, s1]), visible, ['codex'], { mode: 'reconcile', request: 1 });
+    store.detail(
+      {
+        session: s1,
+        access: { mode: 'reply' },
+        acceptsImages: false,
+        messages: [{ id: 'm-1', turnId: 't-1', role: 'assistant', text: 'kept baseline' }],
+      },
+      { turns: [{ id: 't-1', revision: '1' }], readTurns: ['t-1'] },
+    );
+
+    const revBeforeIndexed = revision(db);
+    const cursorBeforeIndexed = store.bounds().last;
+
+    // Partial indexed scan omits s1: s1 is still visible and MUST NOT be removed or lose its baseline.
+    store.catalog(listOf([s0]), visible, ['codex'], { mode: 'indexed', request: 1 });
+
+    assert.equal(store.known(s1.id), true, 'indexed scan must not evict visible missing session');
+    assert.equal(revision(db), revBeforeIndexed, 'indexed omission must not bump catalog_revision');
+    assert.deepEqual(
+      store.page(cursorBeforeIndexed).filter((r) => r.event.type === 'session.removed'),
+      [],
+      'indexed scan must not emit session.removed for visible missing sessions',
+    );
+    const markCount = db
+      .prepare('SELECT COUNT(*) AS cnt FROM marks WHERE session=?')
+      .get(s1.id) as {
+      cnt: number;
+    };
+    const cpCount = db
+      .prepare('SELECT COUNT(*) AS cnt FROM history_checkpoints WHERE session=?')
+      .get(s1.id) as { cnt: number };
+    assert.equal(markCount.cnt, 1, 'marks baseline must remain intact across indexed scan');
+    assert.equal(cpCount.cnt, 1, 'history_checkpoints must remain intact across indexed scan');
+    assert.deepEqual(
+      store
+        .catalogAfter(0)
+        ?.list.sessions.map((s) => s.id)
+        .sort(),
+      [s0.id, s1.id].sort(),
+    );
+
+    // Full reconcile scan omitting s1 DOES remove it and emit session.removed.
+    const cursorBeforeReconcile = store.bounds().last;
+    store.catalog(listOf([s0]), visible, ['codex'], { mode: 'reconcile', request: 2 });
+
+    assert.equal(store.known(s1.id), false, 'reconcile must remove truly vanished sessions');
+    assert.equal(
+      store
+        .page(cursorBeforeReconcile)
+        .some((r) => r.event.type === 'session.removed' && r.event.sessionId === s1.id),
+      true,
+      'reconcile must emit session.removed',
+    );
+    const marksAfterReconcile = db
+      .prepare('SELECT COUNT(*) AS cnt FROM marks WHERE session=?')
+      .get(s1.id) as { cnt: number };
+    assert.equal(marksAfterReconcile.cnt, 0);
+    assert.deepEqual(
+      store.catalogAfter(0)?.list.sessions.map((s) => s.id),
+      [s0.id],
+    );
+  });
+});
+
+test('indexed scan still immediately cleans up sessions whose visibility was revoked', () => {
+  withCatalogStore((store, db) => {
+    const s0 = makeSession(0);
+    const s1 = makeSession(1);
+    const s2 = makeSession(2);
+
+    store.catalog(listOf([s0, s1, s2]), () => true, ['codex'], { mode: 'reconcile', request: 1 });
+    for (const s of [s1, s2]) {
+      store.detail(
+        {
+          session: s,
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [{ id: `msg-${s.id}`, turnId: 't-1', role: 'assistant', text: 'secret' }],
+        },
+        { turns: [{ id: 't-1', revision: '1' }], readTurns: ['t-1'] },
+      );
+    }
+
+    const revBefore = revision(db);
+    // Revoke visibility for both s1 (omitted from indexed list) and s2 (present in indexed list).
+    store.catalog(listOf([s0, s2]), (id) => id === s0.id, ['codex'], {
+      mode: 'indexed',
+      request: 1,
+    });
+
+    assert.equal(store.known(s0.id), true);
+    assert.equal(store.known(s1.id), false, 'revoked omitted session must be purged under indexed');
+    assert.equal(store.known(s2.id), false, 'revoked present session must be purged under indexed');
+    assert.ok(revision(db) > revBefore, 'visibility cleanup must bump catalog_revision');
+    assert.deepEqual(
+      store.catalogAfter(0)?.list.sessions.map((s) => s.id),
+      [s0.id],
+    );
+    for (const id of [s1.id, s2.id]) {
+      const marks = db.prepare('SELECT COUNT(*) AS cnt FROM marks WHERE session=?').get(id) as {
+        cnt: number;
+      };
+      const cps = db
+        .prepare('SELECT COUNT(*) AS cnt FROM history_checkpoints WHERE session=?')
+        .get(id) as { cnt: number };
+      assert.equal(marks.cnt, 0);
+      assert.equal(cps.cnt, 0);
+    }
+  });
+});
+
+test('indexed scan immediately purges sessions whose cwd moved outside allowed directories', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-catalog-cwd-move-'));
+  const store = new EventStore(dir);
+  try {
+    const db = (store as unknown as StoreInternals).db;
+    const isAllowed = (cwd: string) => cwd.startsWith('/allowed/');
+
+    // 1. Direct EventStore.catalog path: session arrives with new disallowed cwd while observed still holds old allowed cwd.
+    const sDirect = makeSession(0, { cwd: '/allowed/alpha' });
+    store.catalog(listOf([sDirect]), (_id, cwd) => isAllowed(cwd), ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+    assert.equal(store.known(sDirect.id), true);
+
+    store.catalog(
+      listOf([{ ...sDirect, cwd: '/forbidden/secret' }]),
+      (_id, cwd) => isAllowed(cwd),
+      ['codex'],
+      { mode: 'indexed', request: 1 },
+    );
+    assert.equal(
+      store.known(sDirect.id),
+      false,
+      'direct indexed catalog with moved disallowed cwd must purge immediately',
+    );
+    assert.deepEqual(store.catalogAfter(0)?.list.sessions ?? [], []);
+
+    // 2. End-to-end PierService + NativeObserver real collect()/wake() path (ownershipEnabled=false):
+    // When catalog scan is due and a session moved outside allowed roots while a turn.started is queued
+    // in native_queue, publishCatalog MUST run BEFORE publishNative so turn.started never leaks.
+    let dynamicCwd = '/allowed/workspace';
+    let listCalls = 0;
+    const adapter: Adapter = {
+      agent: 'codex',
+      async list(): Promise<NativeSession[]> {
+        listCalls += 1;
+        return [
+          {
+            nativeId: 'sess-move',
+            title: 'Moving Session',
+            cwd: dynamicCwd,
+            updatedAt: '2026-12-21T00:00:00.000Z',
+            activity: { state: 'idle' },
+          },
+        ];
+      },
+      async lookup(id: string): Promise<NativeSession> {
+        return {
+          nativeId: id,
+          title: 'Moving Session',
+          cwd: dynamicCwd,
+          updatedAt: '2026-12-21T00:00:00.000Z',
+          activity: { state: 'idle' },
+        };
+      },
+      async read(id: string) {
+        return {
+          session: {
+            nativeId: id,
+            title: 'Moving Session',
+            cwd: dynamicCwd,
+            updatedAt: '2026-12-21T00:00:00.000Z',
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' as const },
+          messages: [],
+        };
+      },
+      async send(id: string) {
+        return { nativeId: id };
+      },
+    };
+    const service = new PierService([{ adapter, source: '/codex-root' }], ({ cwd }) =>
+      isAllowed(cwd),
+    );
+    assert.equal(service.ownershipEnabled, false);
+    const silentLog = {
+      debug() {},
+      info() {},
+      warn() {},
+      error() {},
+    } as unknown as ConstructorParameters<typeof NativeObserver>[2];
+    const observer = new NativeObserver(store, service, silentLog, 60_000);
+    const waitUntil = async (pred: () => boolean, msg: string) => {
+      const deadline = Date.now() + 4000;
+      while (!pred() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(pred(), msg);
+    };
+    try {
+      // Trigger real observer.start() -> collect() to discover the allowed session.
+      store.requestCatalog();
+      observer.start();
+      await waitUntil(
+        () => (store.catalogAfter(0)?.list.sessions.length ?? 0) === 1,
+        'initial real collect() should publish the allowed session',
+      );
+      const published = store.catalogAfter(0)?.list.sessions ?? [];
+      const movedId = published[0].id;
+      assert.equal(store.known(movedId), true);
+
+      store.detail(
+        {
+          session: published[0],
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [{ id: 'm-1', turnId: 't-1', role: 'assistant', text: 'private' }],
+        },
+        { turns: [{ id: 't-1', revision: '1' }], readTurns: ['t-1'] },
+      );
+
+      // Move session outside allowed roots AND enqueue a native turn.started before the due scan.
+      dynamicCwd = '/forbidden/outside';
+      store.queueNative(movedId, { type: 'turn.started', turnId: 'must-not-leak' });
+      const cursorBeforeMove = store.bounds().last;
+      const listCallsBeforeMove = listCalls;
+      // Make catalog due on the next real collect() pass (even as an indexed pass with fresh reconciledAt).
+      const req = store.requestCatalog();
+      observer.wake();
+
+      await waitUntil(
+        () => store.catalogWork().completed >= req,
+        'real wake()/collect() must finish due catalog scan',
+      );
+      assert.equal(
+        store.known(movedId),
+        false,
+        'NativeObserver real collect() must purge session whose cwd moved outside allowed dirs',
+      );
+      assert.equal(
+        listCalls - listCallsBeforeMove,
+        1,
+        'due collect() pass must run publishCatalog exactly once instead of twice',
+      );
+      assert.deepEqual(
+        store.page(cursorBeforeMove).filter((r) => r.event.type === 'turn.started'),
+        [],
+        'queued turn.started must NOT leak before publishCatalog when ownershipEnabled is false',
+      );
+      assert.deepEqual(store.catalogAfter(0)?.list.sessions ?? [], []);
+      const marks = db
+        .prepare('SELECT COUNT(*) AS cnt FROM marks WHERE session=?')
+        .get(movedId) as {
+        cnt: number;
+      };
+      assert.equal(marks.cnt, 0);
+      await assert.rejects(
+        service.resolveObservedScope(movedId),
+        { code: 'session_not_found' },
+        'excluded session must also be evicted from observeScopes cache',
+      );
+    } finally {
+      await observer.close();
+      await service.close();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SQLite publishNative holds invisible transitions without losing cold-start events until verified or catalog-purged', () => {
+  withCatalogStore((store, db) => {
+    const allowed = makeSession(0, { cwd: '/allowed/a' });
+    const unverified = makeSession(1, { cwd: '/allowed/b' });
+    let allowSecond = true;
+    store.configureSessionPublicationPolicy((id) => (id === unverified.id ? allowSecond : true));
+    store.catalog(listOf([allowed, unverified]), () => true, ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+
+    store.queueNative(allowed.id, { type: 'turn.started', turnId: 't-ok' });
+    store.queueNative(unverified.id, { type: 'turn.started', turnId: 't-deferred' });
+    allowSecond = false;
+
+    const before = store.bounds().last;
+    store.publishNative();
+    const published = store.page(before);
+    assert.deepEqual(
+      published.map((r) => [r.event.sessionId, r.event.turnId]),
+      [[allowed.id, 't-ok']],
+    );
+    const remaining = db.prepare('SELECT COUNT(*) AS cnt FROM native_queue').get() as {
+      cnt: number;
+    };
+    assert.equal(
+      remaining.cnt,
+      1,
+      'unverified observed transitions stay queued instead of being permanently dropped before reconcile',
+    );
+
+    // Once visibility is confirmed (e.g. cold-start reconcile verifies ownership), the queued transition publishes.
+    allowSecond = true;
+    const beforeVerify = store.bounds().last;
+    store.publishNative();
+    assert.deepEqual(
+      store.page(beforeVerify).map((r) => [r.event.sessionId, r.event.turnId]),
+      [[unverified.id, 't-deferred']],
+    );
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS cnt FROM native_queue').get() as { cnt: number }).cnt,
+      0,
+    );
   });
 });

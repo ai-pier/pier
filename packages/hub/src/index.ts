@@ -213,7 +213,12 @@ export interface CreatePierHubOptions {
   webRoot?: string;
   /** Multi-user authentication, per-session authorization, enrollment, CORS, and service token policy. */
   policy?: HubAuthPolicy;
-  /** Real-time in-process listener fired for every committed session/turn/tool/message event. */
+  /**
+   * Real-time in-process listener for committed session/turn/tool/message events.
+   * Dispatched asynchronously through a bounded FIFO worker pool (default concurrency 8,
+   * buffered queue 4096); under sustained backpressure when the queue is full, the oldest
+   * unstarted queued event is evicted and logged as a rate-limited overflow warning.
+   */
   onEvent?: HubEventListener;
   /** Environment variables used for resolving provider credentials and `PIER_DATABASE_*` (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
@@ -248,7 +253,11 @@ export interface PierHubInstance {
   readonly masterToken: string;
   /** Stable Hub UUID persisted in configured storage. */
   readonly hubId: string;
-  /** Register an additional real-time in-process event listener; returns an unsubscribe callback. */
+  /**
+   * Register an additional real-time in-process event listener; returns an unsubscribe callback.
+   * Shares the Hub's bounded asynchronous event dispatcher (default concurrency 8, buffered queue
+   * 4096; oldest unstarted queued event is evicted under sustained backpressure).
+   */
   onEvent(listener: HubEventListener): () => void;
   /** Issue a short one-time pair code (optionally bound to `ownerId`) for headless device onboarding. */
   issuePairCode(options?: { ownerId?: string; origin?: string }): Promise<DevicePairCodeResult>;
@@ -294,6 +303,7 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
   const publicPin = options.publicCertPem ? certificatePin(options.publicCertPem) : undefined;
   const listeners = new Set<HubEventListener>();
   if (options.onEvent) listeners.add(options.onEvent);
+  let closed = false;
 
   try {
     providers = new ProviderStore(options.stateDir, options.env ?? process.env);
@@ -320,12 +330,21 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
       trustForwardedPrefix: options.trustForwardedPrefix,
       onEvent: async (event, metadata) => {
         for (const listener of [...listeners]) {
+          if (closed) break;
+          if (!listeners.has(listener)) continue;
           await listener(event, metadata);
         }
       },
     });
   } catch (error) {
-    await storage.close().catch(() => {});
+    try {
+      await storage.close();
+    } catch (closeError) {
+      console.warn(
+        '[pier-hub] failed to close storage after init error:',
+        closeError instanceof Error ? closeError.message : String(closeError),
+      );
+    }
     throw error;
   }
 
@@ -344,6 +363,7 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
     masterToken: journal.token,
     hubId: devices.id,
     onEvent(listener) {
+      if (closed) return () => {};
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
@@ -396,8 +416,9 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
       });
     },
     close() {
+      closed = true;
+      listeners.clear();
       return (closing ??= (async () => {
-        listeners.clear();
         try {
           await app.close();
         } finally {

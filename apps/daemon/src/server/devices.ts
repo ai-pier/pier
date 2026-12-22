@@ -208,7 +208,7 @@ export function registerDeviceRoutes(
         requireAdmin(req);
         const days = req.query.maxAgeDays ? Math.min(365, Number(req.query.maxAgeDays)) : 7;
         const removed = await hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
-        for (const item of removed) await events.removeDevice(item.id, item.sessions);
+        for (const item of removed) await events.removeDevice(item.id, item.sessions, item.ownerId);
         return { removed: removed.map((item) => item.id) };
       },
     );
@@ -240,7 +240,10 @@ export function registerDeviceRoutes(
         }
         const name = await hub.store.rename(id, req.body.name);
         if (previous && previous.name !== name)
-          await events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
+          await events.deviceCatalog(id, previous.sessions, previous.sessions, {
+            force: true,
+            ...(previous.ownerId && { ownerId: previous.ownerId }),
+          });
         return { id, name };
       },
     );
@@ -266,7 +269,7 @@ export function registerDeviceRoutes(
         const sessions = existing?.sessions ?? [];
         if (!(await hub.revoke(req.params.id)))
           throw new PierError('device_not_found', '设备不存在。', 404);
-        await events.removeDevice(req.params.id, sessions);
+        await events.removeDevice(req.params.id, sessions, existing?.ownerId);
         return { ok: true };
       },
     );

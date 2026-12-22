@@ -34,6 +34,7 @@ export class UsageCollector {
   private pollTimer?: ReturnType<typeof setInterval>;
   private activeScan?: Promise<UsageRescanResult>;
   private pendingRescan = false;
+  private settledEmpty = false;
   private closed = false;
 
   constructor(host: PierPluginServerHost, store: UsageStoreLike, options: UsagePluginOptions = {}) {
@@ -133,23 +134,58 @@ export class UsageCollector {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
-    if (this.activeScan) {
-      await this.activeScan.catch(() => {});
+    while (this.activeScan) {
+      try {
+        await this.activeScan;
+      } catch (err) {
+        this.host.log('warn', 'pier.usage.close_scan_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
+  }
+
+  private emptyScanResult(): UsageRescanResult {
+    return {
+      scannedFiles: 0,
+      updatedFiles: 0,
+      callsUpserted: 0,
+      durationMs: 0,
+      lastScanAt: new Date().toISOString(),
+    };
+  }
+
+  private shouldScheduleScan(): boolean {
+    const roots = this.resolveRoots();
+    if (roots.length > 0) {
+      this.settledEmpty = false;
+      return true;
+    }
+    return !this.settledEmpty;
   }
 
   private scheduleDebouncedScan() {
     if (this.closed) return;
+    try {
+      if (!this.shouldScheduleScan()) return;
+    } catch (err) {
+      this.host.log('warn', 'pier.usage.event_scan_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
-      if (!this.closed) {
-        void this.scan().catch((err) => {
-          this.host.log('warn', 'pier.usage.event_scan_failed', {
-            error: err instanceof Error ? err.message : String(err),
-          });
+      if (this.closed) return;
+      void (async () => {
+        if (!this.shouldScheduleScan()) return;
+        await this.scan();
+      })().catch((err) => {
+        this.host.log('warn', 'pier.usage.event_scan_failed', {
+          error: err instanceof Error ? err.message : String(err),
         });
-      }
+      });
     }, this.debounceMs);
     this.debounceTimer.unref?.();
   }
@@ -199,14 +235,25 @@ export class UsageCollector {
   }
 
   async scan(opts: { full?: boolean } = {}): Promise<UsageRescanResult> {
-    if (this.activeScan) {
-      if (opts.full) {
-        await this.activeScan.catch(() => {});
-      } else {
-        this.pendingRescan = true;
-        return this.activeScan;
+    if (this.closed) return this.emptyScanResult();
+    if (opts.full) {
+      this.settledEmpty = false;
+      while (this.activeScan) {
+        try {
+          await this.activeScan;
+        } catch (err) {
+          this.host.log('warn', 'pier.usage.wait_active_scan_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        if (this.closed) return this.emptyScanResult();
       }
+    } else if (this.activeScan) {
+      this.pendingRescan = true;
+      return this.activeScan;
     }
+
+    if (this.closed) return this.emptyScanResult();
 
     const run = this.executeScan(opts);
     this.activeScan = run;
@@ -222,10 +269,39 @@ export class UsageCollector {
   }
 
   private async executeScan(opts: { full?: boolean }): Promise<UsageRescanResult> {
+    if (this.closed) return this.emptyScanResult();
     const localDevice = await this.resolveLocalDevice();
+    if (this.closed) return this.emptyScanResult();
     const roots = this.resolveRoots();
-    const providersById = this.getProvidersMap();
-    const sessionProviderById = await this.buildSessionProviderMap();
+    if (roots.length > 0 || opts.full) {
+      this.settledEmpty = false;
+    }
+    const prev = await this.store.getDeviceSyncState(localDevice.id);
+    if (this.closed) return this.emptyScanResult();
+
+    if (
+      roots.length === 0 &&
+      !opts.full &&
+      prev?.isLocal &&
+      prev.status === 'local' &&
+      prev.filesTracked === 0 &&
+      prev.runtimesScanned.length === 0
+    ) {
+      if (!this.pendingRescan) this.settledEmpty = true;
+      return {
+        scannedFiles: 0,
+        updatedFiles: 0,
+        callsUpserted: 0,
+        durationMs: 0,
+        lastScanAt: prev.lastSyncAt ?? prev.lastSuccessAt ?? new Date().toISOString(),
+      };
+    }
+
+    const providersById =
+      roots.length > 0 ? this.getProvidersMap() : new Map<string, ProviderProfile>();
+    const sessionProviderById =
+      roots.length > 0 ? await this.buildSessionProviderMap() : new Map<string, string>();
+    if (this.closed) return this.emptyScanResult();
 
     const result = await scanRuntimeRootsIntoStore({
       store: this.store,
@@ -238,9 +314,12 @@ export class UsageCollector {
       isAborted: () => this.closed,
       log: (level, msg, fields) => this.host.log(level, msg, fields),
     });
+    if (this.closed) return result;
 
-    const prev = await this.store.getDeviceSyncState(localDevice.id);
     const snap = await this.store.getNodeStatusSnapshot();
+    if (this.closed) return result;
+
+    const runtimesScanned = [...new Set(roots.map((r) => r.agent))].sort();
     await this.store.upsertDeviceSyncState({
       deviceId: localDevice.id,
       deviceName: localDevice.name,
@@ -256,11 +335,20 @@ export class UsageCollector {
       lastSyncDurationMs: result.durationMs,
       callsSyncedTotal: (prev?.callsSyncedTotal ?? 0) + result.callsUpserted,
       filesTracked: result.scannedFiles,
-      runtimesScanned: [...new Set(roots.map((r) => r.agent))].sort(),
+      runtimesScanned,
       lastError: null,
       lastErrorCode: null,
       status: 'local',
     });
+
+    if (
+      roots.length === 0 &&
+      result.scannedFiles === 0 &&
+      runtimesScanned.length === 0 &&
+      !this.pendingRescan
+    ) {
+      this.settledEmpty = true;
+    }
 
     return result;
   }
