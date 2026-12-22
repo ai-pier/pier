@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import type { Matter } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import {
@@ -46,6 +47,7 @@ export function useMatterPicker(
   const scopeBarRef = useRef<HTMLDivElement>(null);
   const pickerInputRef = useRef<HTMLInputElement>(null);
   const pickerListRef = useRef<HTMLDivElement>(null);
+  const openedByKeyboardRef = useRef(false);
   interface FlatPickerOption {
     key: string;
     kind: 'matter' | 'standalone';
@@ -110,7 +112,7 @@ export function useMatterPicker(
     effectiveDrill,
   ]);
 
-  function openPicker() {
+  function togglePicker(byKeyboard: boolean) {
     const rect = scopeBarRef.current?.getBoundingClientRect();
     if (rect) {
       const vw = window.innerWidth;
@@ -119,6 +121,7 @@ export function useMatterPicker(
       setPickerAnchor({ top: Math.min(rect.bottom + 4, window.innerHeight - 160), left, width });
     }
     setPickerSearch('');
+    openedByKeyboardRef.current = byKeyboard;
     setPickerOpen((prev) => {
       if (!prev) {
         const curIdx = pickerOptions.findIndex((o) => o.kind === 'matter' && o.isSelected);
@@ -126,6 +129,10 @@ export function useMatterPicker(
       }
       return !prev;
     });
+  }
+
+  function openPicker() {
+    togglePicker(false);
   }
 
   function selectPickerOption(opt: FlatPickerOption) {
@@ -149,16 +156,22 @@ export function useMatterPicker(
           target.isContentEditable);
       if (isEditable) return;
       event.preventDefault();
-      openPicker();
+      togglePicker(true);
     };
     window.addEventListener('keydown', onGlobalKey);
     return () => window.removeEventListener('keydown', onGlobalKey);
   }, [grouped, orderedRoots.length, pickerOptions]);
 
+  // Auto-focus search input on desktop fine-pointer devices or explicit ⌘J / Ctrl+J shortcut,
+  // never on mobile touch tap (which would immediately pop the soft keyboard over the sheet).
+  useEffect(() => {
+    if (!pickerOpen) return;
+    focusInputIfDesktop(pickerInputRef.current, { force: openedByKeyboardRef.current });
+  }, [pickerOpen]);
+
   // Keyboard navigation inside the open picker (↑ / ↓ / Enter / Escape).
   useEffect(() => {
     if (!pickerOpen) return;
-    pickerInputRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();

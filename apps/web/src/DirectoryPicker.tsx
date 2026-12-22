@@ -11,6 +11,7 @@ import {
   useInteractions,
 } from '@floating-ui/react';
 import { useQuery } from '@tanstack/react-query';
+import { focusInputIfDesktop } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { formatCompactCwd } from './home-env-format.ts';
 import { Icon } from './Icon.tsx';
@@ -222,7 +223,7 @@ export function DirectoryPicker({
           onClick={() => {
             if (disabled) return;
             setOpen((prev) => !prev);
-            if (matchMedia('(pointer:fine)').matches) inputRef.current?.focus();
+            focusInputIfDesktop(inputRef.current);
           }}
         >
           <Icon name="chevronDown" size={13} />

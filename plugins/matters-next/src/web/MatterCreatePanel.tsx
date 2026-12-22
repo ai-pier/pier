@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   COORDINATOR_COLDSTART_PREVIEW_EN,
   COORDINATOR_COLDSTART_PREVIEW_ZH,
 } from '../cold-start.ts';
 import { formatError } from './api.ts';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
@@ -31,6 +32,10 @@ export function CreateMatterPanel({
   );
 
   const [title, setTitle] = useState('');
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    focusInputIfDesktop(titleInputRef.current);
+  }, []);
   const [summary, setSummary] = useState('');
   const [parentId, setParentId] = useState(initialParentId ?? '');
   const [memoryContent, setMemoryContent] = useState('');
@@ -113,9 +118,9 @@ export function CreateMatterPanel({
         <label className="mn-field">
           <span>{isEn ? 'Matter title' : '事项名称'}</span>
           <input
+            ref={titleInputRef}
             type="text"
             required
-            autoFocus
             data-testid="mn-create-title"
             value={title}
             placeholder={isEn ? 'e.g. AI Pier' : '例如：AI Pier'}

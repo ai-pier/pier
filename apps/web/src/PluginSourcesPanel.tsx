@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { PierSelect } from '@ai-pier/react';
+import { useEffect, useRef, useState } from 'react';
+import { PierSelect, focusInputIfDesktop } from '@ai-pier/react';
 import type { PluginSource } from '../../daemon/src/plugin-catalog.ts';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
@@ -23,6 +23,10 @@ export function PluginSourcesPanel({
 }: Controls & { sources: PluginSource[] }) {
   const { pick, locale, isEn } = useLocale();
   const [adding, setAdding] = useState(false);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (adding) focusInputIfDesktop(urlInputRef.current);
+  }, [adding]);
   const [sourceKind, setSourceKind] = useState<PluginSource['kind']>('community');
   const [removing, setRemoving] = useState('');
   return (
@@ -67,11 +71,11 @@ export function PluginSourcesPanel({
           }}
         >
           <input
+            ref={urlInputRef}
             name="url"
             required
             aria-label={pick('目录地址', 'Catalog URL')}
             placeholder="github:owner/repo · https://…/catalog.json"
-            autoFocus
           />
           <input
             name="name"

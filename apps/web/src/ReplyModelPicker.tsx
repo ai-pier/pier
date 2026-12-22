@@ -14,6 +14,7 @@ import {
   useRole,
 } from '@floating-ui/react';
 import { findReplyModel, nativeProviderId, type Agent, type ReplySettings } from '@ai-pier/core';
+import { shouldAutoFocusInput } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
@@ -178,7 +179,7 @@ export function ReplyModelPicker({
           <FloatingFocusManager
             context={context}
             modal={false}
-            initialFocus={canSelectModel && matchMedia('(pointer:fine)').matches ? searchInput : -1}
+            initialFocus={canSelectModel && shouldAutoFocusInput() ? searchInput : -1}
           >
             <div
               ref={refs.setFloating}

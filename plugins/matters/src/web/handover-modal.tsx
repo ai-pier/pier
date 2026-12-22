@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { agentName, type Session } from '@ai-pier/core';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import type { MattersClient } from '../client.ts';
 import { handoverLimits, type HandoverCoordinatorResult } from '../handover-types.ts';
 import type { MatterDelegation, MatterMemberSummary, MatterWorkspaceSnapshot } from '../model.ts';
@@ -175,7 +176,10 @@ export function MatterHandoverModal({
   }, [candidates, toSessionId]);
 
   useEffect(() => {
-    searchRef.current?.focus();
+    focusInputIfDesktop(searchRef.current);
+  }, []);
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !submitting) {
         event.preventDefault();

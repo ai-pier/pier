@@ -10,6 +10,7 @@ import {
 } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
+import { focusInputIfDesktop } from '@ai-pier/react';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
@@ -140,17 +141,25 @@ export function CommandPalette({
   }, []);
   useLayoutEffect(() => closePalette, [dialogMounted, closePalette]);
 
-  const openPalette = useCallback(() => {
-    beforeOpen.current?.();
-    setPaletteQuery('');
-    setPaletteIndex(0);
-    if (palette.current && !palette.current.open) {
-      palette.current.showModal();
-      releaseOverlay.current = pushOverlay('command-palette', closePalette);
-    }
-    requestAnimationFrame(() => paletteInput.current?.focus());
-  }, [closePalette]);
-  useImperativeHandle(dialogMounted ? ref : null, () => ({ open: openPalette }), [openPalette]);
+  const openPalette = useCallback(
+    (options?: { byKeyboard?: boolean }) => {
+      beforeOpen.current?.();
+      setPaletteQuery('');
+      setPaletteIndex(0);
+      if (palette.current && !palette.current.open) {
+        palette.current.showModal();
+        releaseOverlay.current = pushOverlay('command-palette', closePalette);
+      }
+      const force = Boolean(options?.byKeyboard);
+      requestAnimationFrame(() => {
+        focusInputIfDesktop(paletteInput.current, { force });
+      });
+    },
+    [closePalette],
+  );
+  useImperativeHandle(dialogMounted ? ref : null, () => ({ open: () => openPalette() }), [
+    openPalette,
+  ]);
 
   const runCommand = (cmd: PierRegisteredCommand) => {
     closePalette();
@@ -172,7 +181,7 @@ export function CommandPalette({
         if (palette.current?.open) {
           closePalette();
         } else {
-          openPalette();
+          openPalette({ byKeyboard: true });
         }
       }
     };

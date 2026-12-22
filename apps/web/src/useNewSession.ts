@@ -13,6 +13,7 @@ import {
   type Session,
   type SessionMention,
 } from '@ai-pier/core';
+import { focusInputIfDesktop } from '@ai-pier/react';
 import {
   getDraftStorageNamespace,
   loadDraft,
@@ -243,7 +244,7 @@ export function useNewSession({
   }
 
   useEffect(() => {
-    if (matchMedia('(pointer:fine)').matches) promptRef.current?.focus();
+    focusInputIfDesktop(promptRef.current);
   }, []);
 
   const changed = useCallback(() => {
@@ -343,7 +344,7 @@ export function useNewSession({
     }
     if (initialText !== undefined) setText(initialText);
     changed();
-    if (matchMedia('(pointer:fine)').matches) promptRef.current?.focus();
+    focusInputIfDesktop(promptRef.current);
   }, [
     seedNonce,
     initialPluginData,

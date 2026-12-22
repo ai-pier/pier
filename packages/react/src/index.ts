@@ -181,6 +181,12 @@ export {
   type PierSelectOption,
   type PierSelectProps,
 } from './primitives/PierSelect.tsx';
+export {
+  shouldAutoFocusInput,
+  focusInputIfDesktop,
+  type DesktopFocusOptions,
+  type FocusableInputLike,
+} from './primitives/focus-guard.ts';
 export { PierConfirmDialog, type PierConfirmDialogProps } from './primitives/PierConfirmDialog.tsx';
 export {
   PierAssistBar,

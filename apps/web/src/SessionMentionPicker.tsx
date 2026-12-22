@@ -14,6 +14,7 @@ import {
   useInteractions,
 } from '@floating-ui/react';
 import { sessionMentionLimits, type Session, type SessionMention } from '@ai-pier/core';
+import { focusInputIfDesktop, shouldAutoFocusInput } from '@ai-pier/react';
 import { AgentLogo } from './AgentLogo.tsx';
 import { centerDeviceLabel, centerDeviceName } from './DeviceBadge.tsx';
 import { useLocale } from './i18n.tsx';
@@ -169,8 +170,8 @@ export function SessionMentionPopover({
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!open || !searchable || !matchMedia('(pointer:fine)').matches) return;
-    const timer = setTimeout(() => searchRef.current?.focus(), 0);
+    if (!open || !searchable || !shouldAutoFocusInput()) return;
+    const timer = setTimeout(() => focusInputIfDesktop(searchRef.current), 0);
     return () => clearTimeout(timer);
   }, [open, searchable]);
 

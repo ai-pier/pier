@@ -21,6 +21,7 @@ import {
   useRole,
 } from '@floating-ui/react';
 import type { PierLocale, PierTheme } from './shared.ts';
+import { focusInputIfDesktop } from './focus-guard.ts';
 import {
   detectSelectTheme,
   makeSelectInstanceId,
@@ -223,7 +224,7 @@ export function PierSelect({
   useEffect(() => {
     if (!effectiveOpen) return;
     if (!isMobile && showSearch) {
-      searchInputRef.current?.focus({ preventScroll: true });
+      focusInputIfDesktop(searchInputRef.current, { preventScroll: true });
     }
   }, [effectiveOpen, isMobile, showSearch]);
 
