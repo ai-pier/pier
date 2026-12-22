@@ -29,6 +29,7 @@ import {
   createWebhookHubPolicy,
 } from '../packages/hub/src/index.ts';
 import { MattersClient, MattersStore, createMattersPlugin } from '../plugins/matters/src/index.ts';
+import { DEFAULT_ROLE_PROMPTS } from '../plugins/matters/src/prompts.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 
 const run = promisify(execFile);
@@ -313,6 +314,7 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
     autoWorktreeEnabled: false,
     dispatchProfiles: {},
     rolePrompts: {},
+    defaultRolePrompts: DEFAULT_ROLE_PROMPTS,
   });
   await assert.rejects(() => aliceMatters.getExperimentalSettings(), { status: 403 });
   await assert.rejects(() => aliceMatters.updateExperimentalSettings({ enabled: true }), {

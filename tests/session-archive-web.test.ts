@@ -192,43 +192,26 @@ test(
     const rowOf = (p: Page, id: string) =>
       p.locator(`.session-item:has([data-session-id="${id}"])`);
 
-    await page.getByTestId('matter-scope-standalone').click();
+    // 1. In cross-scope search (partitioned, unfocused), standalone collapse toggle collapses & re-expands;
+    // in dedicated [独立] scope (standaloneFocused), standalone sessions expand directly without a toggle.
+    const search = page.getByRole('searchbox', { name: '搜索会话' });
+    await search.fill('Alpha');
     await rowOf(page, stoppedAId).waitFor();
     await assertNoHorizontalOverflow(page, 'desktop-initial');
 
-    // 1. Standalone collapse button toggles, persists across reload, and auto-expands on search.
     const standaloneToggle = page.getByTestId('standalone-section-toggle');
     assert.equal(await standaloneToggle.getAttribute('aria-expanded'), 'true');
     await standaloneToggle.click();
     assert.equal(await standaloneToggle.getAttribute('aria-expanded'), 'false');
     await rowOf(page, stoppedAId).waitFor({ state: 'detached' });
-
-    await page.reload();
-    await page.getByTestId('standalone-section-toggle').waitFor();
-    assert.equal(
-      await page.getByTestId('standalone-section-toggle').getAttribute('aria-expanded'),
-      'false',
-    );
-    assert.equal(await rowOf(page, stoppedAId).count(), 0);
-
-    const search = page.getByRole('searchbox', { name: '搜索会话' });
-    await search.fill('Alpha');
-    assert.equal(
-      await page.getByTestId('standalone-section-toggle').getAttribute('aria-expanded'),
-      'true',
-    );
+    await standaloneToggle.click();
+    assert.equal(await standaloneToggle.getAttribute('aria-expanded'), 'true');
     await rowOf(page, stoppedAId).waitFor();
     await search.fill('');
-    assert.equal(
-      await page.getByTestId('standalone-section-toggle').getAttribute('aria-expanded'),
-      'false',
-    );
-    await page.getByTestId('standalone-section-toggle').click();
-    assert.equal(
-      await page.getByTestId('standalone-section-toggle').getAttribute('aria-expanded'),
-      'true',
-    );
+
+    await page.getByTestId('matter-scope-standalone').click();
     await rowOf(page, stoppedAId).waitFor();
+    assert.equal(await page.getByTestId('standalone-section-toggle').count(), 0);
 
     // 2. Running session cannot be archived (no quick archive button; menu item disabled with hint).
     const runningRow = rowOf(page, runningId);
@@ -469,7 +452,8 @@ test(
     const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(10_000);
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await page.getByTestId('matter-scope-standalone').click();
+    // Cross-scope search enters partitioned unfocused view where both standalone collapse toggle and Show More render.
+    await page.getByRole('searchbox', { name: '搜索会话' }).fill('批量独立会话');
     const moreBtn = page.getByRole('button', { name: '显示更多会话' });
     await moreBtn.waitFor();
     await page.getByTestId('standalone-section-toggle').click();

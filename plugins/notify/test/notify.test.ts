@@ -2890,6 +2890,7 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
   const notifyCmd = program.commands.find((c) => c.name() === 'notify');
   assert.ok(notifyCmd);
   assert.deepEqual(notifyCmd!.commands.map((c) => c.name()).sort(), [
+    'binding',
     'config',
     'pair',
     'status',

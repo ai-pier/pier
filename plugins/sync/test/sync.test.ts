@@ -1346,6 +1346,7 @@ test('multi-tenant isolation, share guest rejection, read-only MCP tools, offlin
     'list',
     'plan',
     'rollback',
+    'snapshots',
     'status',
   ]);
 

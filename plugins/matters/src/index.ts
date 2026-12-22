@@ -81,7 +81,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         throw new Error('Matters requires host.readOperation');
       const unsubscribes: Array<() => void> = [];
       for (const tool of matterTools) host.registerAgentTool(tool);
-      const coalesceMs = options.coalesceMs ?? host.options.coalesceMs;
+      const coalesceMs = options.coalesceMs ?? host.options?.coalesceMs;
       if (
         coalesceMs !== undefined &&
         (typeof coalesceMs !== 'number' || !Number.isFinite(coalesceMs) || coalesceMs < 0)
@@ -91,7 +91,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         programmaticStarterTemplates ??
         resolveStarterTemplatesFaultIsolated(
           BUILTIN_STARTER_TEMPLATES,
-          host.options.starterTemplates,
+          host.options?.starterTemplates,
           ({ index, id, reason }) => {
             host.log('error', 'matters.starter_template_overlay_invalid', {
               index,
