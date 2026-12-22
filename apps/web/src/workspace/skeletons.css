@@ -1,0 +1,109 @@
+/* ==========================================================================
+   Thread / Compose Skeletons & Smooth Content Fade-In
+   GPU-only opacity/transform animations, respecting prefers-reduced-motion.
+   ========================================================================== */
+@keyframes pier-skel-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+@keyframes pier-content-fade-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.pier-skel-bar {
+  display: block;
+  border-radius: 6px;
+  background: var(--border-default);
+  animation: pier-skel-pulse 1.6s ease-in-out infinite;
+}
+
+.thread-skeleton-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+
+.thread-skeleton-header {
+  height: 48px;
+  flex-shrink: 0;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.thread-skeleton-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 24px 20px;
+}
+
+.thread-skeleton-inner {
+  max-width: 760px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.thread-skeleton-user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.thread-skeleton-bubble {
+  height: 36px;
+  border-radius: 12px;
+}
+
+.thread-skeleton-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.thread-skeleton-compose {
+  max-width: 680px;
+  width: 100%;
+  margin: auto;
+  padding: 28px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.thread-skeleton-compose-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pier-content-fade-in {
+  animation: pier-content-fade-in 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pier-skel-bar,
+  .pier-content-fade-in {
+    animation: none;
+  }
+}

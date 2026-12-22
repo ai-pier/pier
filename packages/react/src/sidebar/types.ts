@@ -33,6 +33,8 @@ export interface PierSessionSidebarProps {
   theme?: PierTheme;
   locale?: PierLocale;
   onSelectSession(sessionId: string): void;
+  /** Optional pointer/touch hint to prewarm lazy thread bundles before click completes. */
+  onPrewarmSession?(sessionId: string): void;
   onNewSession?: PierWebPluginHost['openNewSession'];
   /** Replaces the default PATCH. A null title restores the runtime title. */
   onRenameSession?(sessionId: string, title: string | null): void | Promise<void>;

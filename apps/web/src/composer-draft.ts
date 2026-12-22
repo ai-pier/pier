@@ -11,7 +11,7 @@ import {
 } from './environment.ts';
 import { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
-import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
+import { insertMentionIntoText, sessionToMention } from './mention-text.ts';
 
 export { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
 

@@ -4,6 +4,7 @@
 @import './rows-mobile.css';
 @import './rows-sections.css';
 @import './workbench.css';
+@import './skeleton.css';
 @import './menu.css';
 
 /* Native slot styles inherit the workbench palette inside this boundary,

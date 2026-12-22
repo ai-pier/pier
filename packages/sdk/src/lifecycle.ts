@@ -385,6 +385,8 @@ export function createPierLifecycle<Snapshot, Catalog>(
       schedule();
     }
 
+    let hasConnected = false;
+
     notify('onConnection', onConnection, { state: 'connecting' });
     const stop = source.subscribe(
       (event) => {
@@ -465,7 +467,25 @@ export function createPierLifecycle<Snapshot, Catalog>(
         },
         onReady: (cursor, reset) => {
           if (disposed) return;
-          resync();
+          const isInitialReady = !hasConnected && !reset;
+          hasConnected = true;
+          if (isInitialReady) {
+            // On the very first SSE handshake (not a reconnect or cursor reset),
+            // avoid invalidating a catalog that is already in-flight or freshly
+            // populated during bootstrap so cold start never fires a duplicate
+            // /api/sessions round-trip immediately after mount.
+            const catalogQuery = cache
+              .getQueryCache()
+              .find({ queryKey: keys.catalog, exact: true });
+            const catalogFresh =
+              catalogQuery !== undefined &&
+              (catalogQuery.state.fetchStatus === 'fetching' ||
+                (catalogQuery.state.status === 'success' &&
+                  Date.now() - catalogQuery.state.dataUpdatedAt < 1500));
+            if (!catalogFresh) resync();
+          } else {
+            resync();
+          }
           notify('onConnection', onConnection, { state: 'connected', cursor, reset });
         },
         onError: (_message, closed, status) => {

@@ -10,7 +10,7 @@ import {
 } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
-import { focusInputIfDesktop } from '@ai-pier/react';
+import { focusInputIfDesktop } from '@ai-pier/react/shell';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';

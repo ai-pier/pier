@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import type { Session } from '@ai-pier/core';
@@ -49,6 +49,20 @@ export function useAttentionDismissals(api: PierClient, demo: boolean) {
     },
     retry: false,
   });
+  useEffect(() => {
+    const serverData = dismissalsQuery.data;
+    if (!serverData) return;
+    if (
+      pendingDismissRef.current.size > 0 ||
+      pendingRestoreRef.current.all ||
+      pendingRestoreRef.current.ids.size > 0
+    ) {
+      return;
+    }
+    confirmedDismissalsRef.current = serverData;
+    setLocalDismissals(serverData);
+    if (!demo) saveAttentionDismissals(serverData);
+  }, [dismissalsQuery.data, demo]);
   const dismissals = dismissalsQuery.data ?? localDismissals;
   const dismissAttention = useCallback(
     (targets: readonly Session[]) => {
