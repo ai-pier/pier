@@ -56,7 +56,12 @@ test('a fresh host resolves a third-party runtime and its original ID directly f
   const id = prefix + '.ses_fixture-1';
   const fresh = new PierService(await registered(), () => true);
   assert.deepEqual(fresh.runtimeSources(), [
-    { id: 'independent-runtime', label: 'Independent Runtime', canCreate: true },
+    {
+      id: 'independent-runtime',
+      label: 'Independent Runtime',
+      sourceBindingId: prefix,
+      canCreate: true,
+    },
   ]);
   const detail = await fresh.read(id);
   assert.equal(detail.session.id, id);

@@ -58,6 +58,8 @@ export async function verifyFederatedWorkspace({
   assert.deepEqual((await readOnly.listTools()).tools.map((tool) => tool.name).sort(), [
     'provider_models',
     'providers_list',
+    'route_preference_list',
+    'route_recommend',
     'session_read',
     'session_shares_list',
     'session_wait',
