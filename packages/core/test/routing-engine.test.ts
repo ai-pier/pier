@@ -894,3 +894,106 @@ test('R2 P1-3: prefer(model, effort) only awards ranking bonus when final resolv
   assert.equal(overriddenDecision.settings?.effort, 'low');
   assert.ok(!overriddenDecision.reasons.includes('preference_matched'));
 });
+
+test('R3 P0-1: unrelated workspace rule never silences scoped same-layer conflict; cross-layer overrides only conflicting dimension', () => {
+  const ch = makeChannel('runtime-a', [
+    makeModel({
+      id: 'model-alpha',
+      isDefault: true,
+      efforts: [
+        { id: 'low', description: 'Low' },
+        { id: 'medium', description: 'Medium' },
+        { id: 'high', description: 'High' },
+        { id: 'auto-runner', description: 'Auto delegate' },
+      ],
+      effortKinds: {
+        low: 'standard',
+        medium: 'standard',
+        high: 'standard',
+        'auto-runner': 'auto-delegate',
+      },
+    }),
+    makeModel({ id: 'model-beta', isDefault: false }),
+  ]);
+
+  // 1. workspace require agent=runtime-a + matter require effort=low & high -> MUST fail with requirement_conflict
+  const unrelatedWsVsSelfConflict = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-agent', scope: 'workspace', action: 'require', agent: 'runtime-a' }),
+    ],
+    scopedPreferences: [
+      makeRule({ id: 'sc-low', scope: 'group', scopeId: 'g-1', action: 'require', effort: 'low' }),
+      makeRule({
+        id: 'sc-high',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'require',
+        effort: 'high',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(unrelatedWsVsSelfConflict.status, 'blocked');
+  assert.equal(unrelatedWsVsSelfConflict.reasons[0], 'requirement_conflict');
+
+  // 2. workspace capEffort=medium + matter require effort=high + matter require model=model-beta:
+  //    workspace overrides ONLY the conflicting effort dimension while preserving compatible model-beta!
+  const perDimensionOverride = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-cap', scope: 'workspace', action: 'capEffort', effort: 'medium' }),
+    ],
+    scopedPreferences: [
+      makeRule({
+        id: 'sc-high',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'require',
+        effort: 'high',
+      }),
+      makeRule({
+        id: 'sc-beta',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'require',
+        model: 'model-beta',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(perDimensionOverride.status, 'recommended');
+  assert.equal(perDimensionOverride.settings?.model, 'model-beta');
+  assert.equal(perDimensionOverride.settings?.effort, 'medium');
+  assert.ok(perDimensionOverride.reasons.includes('scoped_constraint_overridden'));
+
+  // 3. workspace require agent=runtime-a + matter require auto-runner (allowLongRun=false):
+  //    unrelated workspace agent rule must NOT swallow the scoped allowLongRun failure.
+  const unrelatedWsVsLongRun = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-agent', scope: 'workspace', action: 'require', agent: 'runtime-a' }),
+    ],
+    scopedPreferences: [
+      makeRule({
+        id: 'sc-lr',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'require',
+        effort: 'auto-runner',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(unrelatedWsVsLongRun.status, 'blocked');
+  assert.equal(unrelatedWsVsLongRun.reasons[0], 'requirement_not_met');
+});

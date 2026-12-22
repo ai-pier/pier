@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
+  findReplyModel,
   nativeProviderId,
   PierError,
   providerAllowsAgent,
   type LocalQuotaService,
   type ProviderDefaults,
   type ProviderProfile,
+  type ReplyModel,
   type ReplyModels,
   type RuntimeSource,
 } from '@ai-pier/core';
@@ -33,6 +35,39 @@ export interface RoutingCatalogLoaderDeps {
   getPrincipal: (request: unknown) => PluginPrincipal | undefined;
   isRemoteDevice: (deviceId?: string) => boolean;
   assertDeviceOwner: (request: unknown, deviceId: string) => Promise<void>;
+}
+
+/**
+ * Single source of truth for resolving concrete effective `(model, rawModel, effort)`
+ * from an authorized catalog for create, follow-up reply, fork, and system callbacks.
+ */
+export function resolveCatalogModelAndEffort(
+  catalog: ReplyModels | undefined,
+  input: {
+    explicitModel?: string;
+    explicitEffort?: string;
+    currentModel?: string;
+    currentEffort?: string;
+  },
+): { model?: ReplyModel; rawModel?: string; effort?: string } {
+  const explicitModel = input.explicitModel?.trim() || undefined;
+  const explicitEffort = input.explicitEffort?.trim() || undefined;
+  const fallbackModel =
+    input.currentModel ?? catalog?.current?.model ?? catalog?.models.find((m) => m.isDefault)?.id;
+  const rawModel = explicitModel ?? fallbackModel;
+  const model =
+    catalog && rawModel
+      ? findReplyModel(catalog.models, rawModel)
+      : catalog?.models.find((m) => m.isDefault);
+  const effort =
+    explicitEffort ??
+    (!explicitModel ? (input.currentEffort ?? catalog?.current?.effort) : undefined) ??
+    (catalog?.controls?.effort !== false ? model?.defaultEffort : undefined);
+  return {
+    model,
+    rawModel: rawModel ?? model?.id,
+    effort,
+  };
 }
 
 export function defaultGatewayForRuntime(

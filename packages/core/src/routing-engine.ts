@@ -86,6 +86,7 @@ interface RawCandidate {
   channel: RoutingCatalogChannel;
   provider: string;
   model: ReplyModel;
+  preferredEfforts: string[];
   quota: RoutingQuotaAssessment;
   weeklyReserveThreshold?: number;
   budgetEligibility: RoutingBudgetEligibility;
@@ -406,6 +407,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         channel,
         provider,
         model,
+        preferredEfforts,
         quota,
         weeklyReserveThreshold,
         budgetEligibility,
@@ -427,7 +429,29 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     );
   }
 
-  const reconciled = reconcileConstraintLayers(rawCandidates, layers, scopedReqEffortRes);
+  const reconciled = reconcileConstraintLayers(
+    rawCandidates,
+    layers,
+    workspaceReqEffortRes.effort,
+    scopedReqEffortRes,
+    (raw, subset) =>
+      evaluateCandidateConstraintTier({
+        role,
+        risk,
+        agent: raw.channel.agent,
+        provider: raw.provider,
+        model: raw.model,
+        rawModel: explicit.model ?? raw.model.id,
+        catalog: raw.channel.catalog,
+        explicitEffort: explicit.effort,
+        allowLongRun,
+        forbidRules: layers.allForbidRules,
+        requireRules: subset.requireRules,
+        requiredEffort: subset.requiredEffort,
+        capRules: subset.capRules,
+        preferredEfforts: raw.preferredEfforts,
+      }),
+  );
   if (!reconciled.ok) {
     if (forbiddenScopedTarget) {
       return blocked(forbiddenScopedTarget.code, forbiddenScopedTarget.message);

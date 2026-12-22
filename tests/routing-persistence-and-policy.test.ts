@@ -191,11 +191,43 @@ async function runPreferenceStoreContract(
     assert.equal(r1Updated.note, 'Updated reason', label);
     assert.notEqual(r1UpdatedRes.revision, r1Res.revision, label);
 
+    // R3 P1-3 symmetry: writing the SAME matcher with a DIFFERENT explicit id B preserves
+    // rule A's id, stays strictly idempotent on identical content, and increments version on change.
+    const r1DiffIdSameContent = await current.set({
+      id: 'different-explicit-id-b',
+      scope: 'workspace',
+      scopeId: 'default',
+      action: 'forbid',
+      provider: 'gw-forbidden',
+      note: 'Updated reason',
+      updatedBy: 'admin:local',
+      nowIso: '2026-12-22T02:01:15.000Z',
+    });
+    assert.equal(r1DiffIdSameContent.rule.id, r1.id, label);
+    assert.equal(r1DiffIdSameContent.rule.version, 2, label);
+    assert.equal(r1DiffIdSameContent.rule.updatedAt, r1Updated.updatedAt, label);
+    assert.equal(r1DiffIdSameContent.revision, r1UpdatedRes.revision, label);
+
+    const r1DiffIdNewNote = await current.set({
+      id: 'different-explicit-id-b',
+      scope: 'workspace',
+      scopeId: 'default',
+      action: 'forbid',
+      provider: 'gw-forbidden',
+      note: 'Updated via different explicit id',
+      updatedBy: 'admin:local',
+      nowIso: '2026-12-22T02:01:30.000Z',
+    });
+    assert.equal(r1DiffIdNewNote.rule.id, r1.id, label);
+    assert.equal(r1DiffIdNewNote.rule.version, 3, label);
+    assert.equal(r1DiffIdNewNote.rule.previousVersion, 2, label);
+    assert.notEqual(r1DiffIdNewNote.revision, r1UpdatedRes.revision, label);
+
     // Atomic snapshot read returns matching rules and revision from a single snapshot
     const snap = await current.snapshotForScopes([{ scope: 'workspace', scopeId: 'default' }]);
     assert.equal(snap.rules.length, 1, label);
     assert.equal(snap.rules[0]?.id, r1.id, label);
-    assert.equal(snap.revision, r1UpdatedRes.revision, label);
+    assert.equal(snap.revision, r1DiffIdNewNote.revision, label);
 
     // Shared matter-scoped preference rule stays isolated from workspace
     const { rule: r2 } = await current.set({
@@ -222,7 +254,7 @@ async function runPreferenceStoreContract(
     const wsRules = await current.list({ scope: 'workspace', scopeId: 'default' });
     assert.equal(wsRules.length, 1, label);
     assert.equal(wsRules[0]?.id, r1.id, label);
-    assert.equal(wsRules[0]?.version, 2, label);
+    assert.equal(wsRules[0]?.version, 3, label);
 
     const matterRules = await current.list({ scope: 'matter', scopeId: 'matter-1' });
     assert.equal(matterRules.length, 1, label);
@@ -404,6 +436,34 @@ test('P1-5: PostgreSQL concurrent atomic set on identical matcher never throws u
     assert.equal(idempotent.rule.version, 3);
     assert.equal(idempotent.revision, revBeforeIdempotent);
 
+    // R3 P1-3: Concurrent writes with DIFFERENT explicit IDs targeting the SAME new matcher
+    // must never throw a unique-constraint conflict and must preserve the winning id monotonically.
+    const diffIdConc = await Promise.all([
+      store.set({
+        id: 'conc-explicit-a',
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'prefer',
+        model: 'model-gamma',
+        note: 'gamma-a',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:01:20.000Z',
+      }),
+      store.set({
+        id: 'conc-explicit-b',
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'prefer',
+        model: 'model-gamma',
+        note: 'gamma-b',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:01:21.000Z',
+      }),
+    ]);
+    assert.equal(diffIdConc[0].rule.id, diffIdConc[1].rule.id);
+    const gammaVersions = diffIdConc.map((r) => r.rule.version).sort((a, b) => a - b);
+    assert.deepEqual(gammaVersions, [1, 2]);
+
     // Multi-scope single-CTE snapshot returns rules across scopes with matching revision
     await store.set({
       scope: 'group',
@@ -417,7 +477,7 @@ test('P1-5: PostgreSQL concurrent atomic set on identical matcher never throws u
       { scope: 'workspace', scopeId: 'default' },
       { scope: 'group', scopeId: 'g-1' },
     ]);
-    assert.equal(multiSnap.rules.length, 3);
+    assert.equal(multiSnap.rules.length, 4);
     assert.equal(
       multiSnap.revision,
       await store.revision([

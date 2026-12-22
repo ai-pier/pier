@@ -41,6 +41,7 @@ import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import { channel } from 'node:diagnostics_channel';
 import { type LocalBrowserApproval } from './local-browser-approval.ts';
 import { bindHubEventListener } from './hub-event-dispatcher.ts';
+import { resolveSessionOwner } from './hub-policy.ts';
 import {
   normalizeAllowedOrigins,
   prepareServiceTokens,
@@ -514,6 +515,11 @@ export function buildServer(dependencies: ServerDependencies) {
     scopeAuthorizers: hooks.routingScopeAuthorizers,
     getPrincipal: (request) =>
       request && typeof request === 'object' ? hooks.principals.get(request) : undefined,
+    resolveSessionOwner: async (sessionId) => {
+      const remoteOwner = (await resolveSessionOwner(hooks.hub, sessionId)).ownerId;
+      if (remoteOwner) return remoteOwner;
+      return (await hooks.journal.sessionIsolation(sessionId))?.delegatedOwnerId;
+    },
     isRemoteDevice: hooks.isRemoteDevice,
     assertDeviceOwner: (request, deviceId) =>
       hooks.assertDeviceOwner(request as import('fastify').FastifyRequest, deviceId),

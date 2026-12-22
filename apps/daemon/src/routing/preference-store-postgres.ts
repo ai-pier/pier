@@ -214,8 +214,7 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
     ];
 
     return this.db.transaction(async (tx) => {
-      if (!input.id) {
-        // Atomic upsert on `matcher_key`: version increments in-database with zero JS pre-computation.
+      const upsertByMatcher = async (): Promise<SetRoutingPreferenceResult> => {
         const { rows } = await tx.query<Record<string, unknown>>(
           `INSERT INTO ${this.table} (
             id, scope, scope_id, action, role, agent, provider, model, effort, note,
@@ -248,10 +247,29 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
         const rule = rowToPreferenceRule(existing);
         const snap = await this.readSnapshotTx(tx, [{ scope: rule.scope, scopeId: rule.scopeId }]);
         return { rule, revision: snap.revision };
+      };
+
+      if (!input.id) {
+        return upsertByMatcher();
       }
 
-      // Explicit `id`: remove any superseded row sharing `matcher_key` under a different id,
-      // then atomically upsert on `id` computing `version = table.version + 1` in-database.
+      // Serialize concurrent mutations targeting the same explicit id without blocking other ids.
+      await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [validated.id]);
+      const byId = (
+        await tx.query<{ id: string }>(`SELECT id FROM ${this.table} WHERE id = $1 FOR UPDATE`, [
+          validated.id,
+        ])
+      ).rows[0];
+
+      // Strict symmetry with SQLite: if explicit `id` does not yet exist, upsert atomically on
+      // `matcher_key` so an existing rule with the same matcher keeps its id, preserves monotonic
+      // versions, stays idempotent on identical content, and never hits unique-constraint races.
+      if (!byId) {
+        return upsertByMatcher();
+      }
+
+      // Updating an existing rule by its own `id`: remove any different-id row superseded by the
+      // updated matcher, then atomically upsert on `id` computing version in-database.
       const replaced = await tx.query<{ scope: string; scope_id: string }>(
         `DELETE FROM ${this.table} WHERE matcher_key = $1 AND id <> $2 RETURNING scope, scope_id`,
         [matcherKey, validated.id],

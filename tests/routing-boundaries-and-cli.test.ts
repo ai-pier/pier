@@ -841,3 +841,101 @@ test('R2 P1-1: reply/fork resolves real remote deviceId & sourceBindingId for qu
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('R3 P0-2: system callback without HTTP request enforces session owner workspace forbid and optional bound scopeIds', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r3-owner-callback-'));
+  const prefStore = new SqliteRoutingPreferenceStore(dir);
+  const providerStore = new ProviderStore(dir, {});
+  const aliceSessionId = 'codex.aaaaaaaaaaaaaaaaaaaaaaaa.alice-1';
+  const bobSessionId = 'codex.aaaaaaaaaaaaaaaaaaaaaaaa.bob-1';
+
+  const stubService = {
+    async read(id: string) {
+      return {
+        session: {
+          id,
+          agent: 'codex',
+          cwd: dir,
+          provider: 'native',
+        },
+        provider: 'native',
+        replySelection: { model: 'model-alpha' },
+        messages: [],
+      };
+    },
+    async replyModels() {
+      return {
+        controls: { model: true, effort: true },
+        models: [
+          {
+            id: 'model-alpha',
+            name: 'Alpha',
+            isDefault: true,
+            defaultEffort: 'medium',
+            efforts: [{ id: 'medium', description: 'Medium' }],
+          },
+        ],
+      };
+    },
+    sourceAgents: [],
+    runtimeSources: () => [],
+  };
+
+  // Seed forbid ONLY on `user:alice` workspace (leave `default` workspace completely empty)
+  await prefStore.set({
+    scope: 'workspace',
+    scopeId: 'user:alice',
+    action: 'forbid',
+    model: 'model-alpha',
+    effort: 'medium',
+    note: 'Alice forbids alpha/medium',
+    updatedBy: 'user:alice',
+  });
+  await prefStore.set({
+    scope: 'group',
+    scopeId: 'grp-blocked',
+    action: 'forbid',
+    model: 'model-alpha',
+    note: 'Shared group forbids alpha',
+    updatedBy: 'admin',
+  });
+
+  const routingService = new RoutingService({
+    stateDir: dir,
+    localDeviceId: 'local-center',
+    service: stubService as never,
+    providerStore,
+    preferenceStore: prefStore,
+    quotaOverviewProviders: [],
+    scopeAuthorizers: [],
+    getPrincipal: () => undefined,
+    resolveSessionOwner: async (sessionId) => (sessionId === aliceSessionId ? 'alice' : 'bob'),
+    isRemoteDevice: () => false,
+    assertDeviceOwner: async () => {},
+    requireAdmin: () => {},
+  });
+
+  try {
+    // 1. System callback (request = undefined) for Alice's session MUST resolve owner='alice'
+    //    and enforce `user:alice` workspace forbid (including defaultEffort='medium').
+    await assert.rejects(
+      () => routingService.assertSessionMessageAllowed(undefined, aliceSessionId),
+      (err: unknown) => err instanceof PierError && err.code === 'route_forbidden',
+    );
+
+    // 2. Bob's session has no personal forbid -> allowed
+    await routingService.assertSessionMessageAllowed(undefined, bobSessionId);
+
+    // 3. Bob's session checked with bound shared scope `grp-blocked` -> blocked by scoped forbid
+    await assert.rejects(
+      () =>
+        routingService.assertSessionMessageAllowed(undefined, bobSessionId, undefined, {
+          extraScopeRefs: [{ scope: 'group', scopeId: 'grp-blocked' }],
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'route_forbidden',
+    );
+  } finally {
+    await routingService.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

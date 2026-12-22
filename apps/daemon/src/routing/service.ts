@@ -1,9 +1,9 @@
 import {
-  findReplyModel,
   nativeProviderId,
   PierError,
   type LocalQuotaService,
   type ReplyModel,
+  type ReplyModels,
 } from '@ai-pier/core';
 import type {
   PluginPrincipal,
@@ -31,10 +31,12 @@ import {
   loadQuotaDevice,
   loadRuntimeInventory,
   readCreateCatalog,
+  resolveCatalogModelAndEffort,
 } from './catalog-loader.ts';
 import { loadRoutingPolicyPack, type LoadedRoutingPolicy } from './policy-loader.ts';
 import type {
   ResetRoutingPreferencesResult,
+  RoutingPreferenceScopeRef,
   RoutingPreferenceStoreLike,
 } from './preference-store-types.ts';
 
@@ -58,6 +60,7 @@ export interface RoutingServiceDeps {
   quotaOverviewProviders: readonly { pluginId: string; provider: PluginQuotaOverviewProvider }[];
   scopeAuthorizers: readonly { pluginId: string; authorizer: PluginRoutingScopeAuthorizer }[];
   getPrincipal: (request: unknown) => PluginPrincipal | undefined;
+  resolveSessionOwner?: (sessionId: string) => Promise<string | undefined>;
   isRemoteDevice: (deviceId?: string) => boolean;
   assertDeviceOwner: (request: unknown, deviceId: string) => Promise<void>;
   requireAdmin: (request: unknown) => void;
@@ -111,9 +114,11 @@ export class RoutingService {
     await this.deps.preferenceStore.close();
   }
 
-  private workspaceScopeId(request: unknown): string {
+  private workspaceScopeId(request: unknown, ownerId?: string): string {
     const principal = this.deps.getPrincipal(request);
     if (principal?.role === 'user') return `user:${principal.id}`;
+    const trimmedOwner = ownerId?.trim();
+    if (trimmedOwner) return `user:${trimmedOwner}`;
     return 'default';
   }
 
@@ -165,16 +170,16 @@ export class RoutingService {
     scope?: string,
     scopeId?: string,
     explicitAncestors?: readonly string[],
+    options?: { ownerId?: string; extraScopeRefs?: readonly RoutingPreferenceScopeRef[] },
   ): Promise<{
     workspaceRules: RoutingPreferenceRule[];
     scopedRules: RoutingPreferenceRule[];
     revision: string;
   }> {
     await this.ensureReady();
-    const wsScopeId = this.workspaceScopeId(request);
-    const scopeRefs: Array<{ scope: string; scopeId: string }> = [
-      { scope: 'workspace', scopeId: wsScopeId },
-    ];
+    const wsScopeId = this.workspaceScopeId(request, options?.ownerId);
+    const scopeRefs: RoutingPreferenceScopeRef[] = [{ scope: 'workspace', scopeId: wsScopeId }];
+    const extraRefs = options?.extraScopeRefs ?? [];
     let orderedScopedIds: string[] = [];
 
     if (scope && scope !== 'workspace' && scopeId) {
@@ -185,27 +190,44 @@ export class RoutingService {
       ];
       for (const id of orderedScopedIds) scopeRefs.push({ scope, scopeId: id });
     }
+    for (const ref of extraRefs) {
+      if (ref.scope === 'workspace') continue;
+      if (request) await this.authorizeScope(request, ref.scope, ref.scopeId, 'read');
+      if (!scopeRefs.some((s) => s.scope === ref.scope && s.scopeId === ref.scopeId)) {
+        scopeRefs.push(ref);
+      }
+    }
 
     // Single atomic snapshot read guarantees rules and revision match the exact same point in time.
     const snapshot = await this.deps.preferenceStore.snapshotForScopes(scopeRefs);
     const workspaceRules = snapshot.rules.filter(
       (r) => r.scope === 'workspace' && r.scopeId === wsScopeId,
     );
-    const scopedRules =
-      scope && scope !== 'workspace' && orderedScopedIds.length > 0
-        ? (() => {
-            const orderIndex = new Map(orderedScopedIds.map((id, idx) => [id, idx]));
-            return snapshot.rules
-              .filter((r) => r.scope === scope && orderIndex.has(r.scopeId))
-              .sort(
-                (a, b) =>
-                  (orderIndex.get(a.scopeId) ?? Number.MAX_SAFE_INTEGER) -
-                    (orderIndex.get(b.scopeId) ?? Number.MAX_SAFE_INTEGER) ||
-                  b.updatedAt.localeCompare(a.updatedAt) ||
-                  a.id.localeCompare(b.id),
-              );
-          })()
-        : [];
+    const scopedRules = (() => {
+      const orderIndex = new Map(orderedScopedIds.map((id, idx) => [id, idx]));
+      const extraIndex = new Map(
+        extraRefs.map((ref, idx) => [`${ref.scope}:${ref.scopeId}`, orderedScopedIds.length + idx]),
+      );
+      return snapshot.rules
+        .filter(
+          (r) =>
+            (scope && scope !== 'workspace' && r.scope === scope && orderIndex.has(r.scopeId)) ||
+            extraIndex.has(`${r.scope}:${r.scopeId}`),
+        )
+        .sort((a, b) => {
+          const aRank =
+            (a.scope === scope ? orderIndex.get(a.scopeId) : undefined) ??
+            extraIndex.get(`${a.scope}:${a.scopeId}`) ??
+            Number.MAX_SAFE_INTEGER;
+          const bRank =
+            (b.scope === scope ? orderIndex.get(b.scopeId) : undefined) ??
+            extraIndex.get(`${b.scope}:${b.scopeId}`) ??
+            Number.MAX_SAFE_INTEGER;
+          return (
+            aRank - bRank || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)
+          );
+        });
+    })();
 
     return { workspaceRules, scopedRules, revision: snapshot.revision };
   }
@@ -296,16 +318,27 @@ export class RoutingService {
   async validateEffectiveSelection(
     request: unknown,
     selection: EffectiveRoutingSelection,
-    scopeOpts?: { scope?: string; scopeId?: string; ancestorScopeIds?: readonly string[] },
+    scopeOpts?: {
+      ownerId?: string;
+      scope?: string;
+      scopeId?: string;
+      ancestorScopeIds?: readonly string[];
+      extraScopeRefs?: readonly RoutingPreferenceScopeRef[];
+      preloadedForbids?: readonly RoutingPreferenceRule[];
+    },
   ): Promise<void> {
-    await this.ensureReady();
-    const { workspaceRules, scopedRules } = await this.loadEffectivePreferences(
-      request,
-      scopeOpts?.scope,
-      scopeOpts?.scopeId,
-      scopeOpts?.ancestorScopeIds,
-    );
-    const allForbids = [...workspaceRules, ...scopedRules].filter((r) => r.action === 'forbid');
+    const allForbids =
+      scopeOpts?.preloadedForbids ??
+      (await (async () => {
+        const { workspaceRules, scopedRules } = await this.loadEffectivePreferences(
+          request,
+          scopeOpts?.scope,
+          scopeOpts?.scopeId,
+          scopeOpts?.ancestorScopeIds,
+          { ownerId: scopeOpts?.ownerId, extraScopeRefs: scopeOpts?.extraScopeRefs },
+        );
+        return [...workspaceRules, ...scopedRules].filter((r) => r.action === 'forbid');
+      })());
     if (allForbids.length === 0) return;
 
     const violation = findForbidViolation(allForbids, {
@@ -350,9 +383,7 @@ export class RoutingService {
     }
 
     let effectiveProvider = input.provider?.trim();
-    let resolvedModel: ReplyModel | undefined;
-    let effectiveEffort = input.effort?.trim() || undefined;
-
+    let catalog: ReplyModels | undefined;
     try {
       const { runtimes, providers, defaults } = await loadRuntimeInventory(
         this.deps,
@@ -364,40 +395,28 @@ export class RoutingService {
         effectiveProvider =
           defaultGatewayForRuntime(runtime, providers, defaults) ?? nativeProviderId;
       }
-      const catalog = await readCreateCatalog(
+      catalog = await readCreateCatalog(
         this.deps,
         targetDeviceId,
         input.agent,
         effectiveProvider,
         input.cwd,
       );
-      if (catalog && input.model) {
-        resolvedModel = findReplyModel(catalog.models, input.model);
-      } else if (catalog && !input.model) {
-        resolvedModel =
-          catalog.models.find((m) => m.isDefault) ??
-          findReplyModel(catalog.models, catalog.current?.model);
-      }
-      if (!effectiveEffort && catalog && catalog.controls?.effort !== false) {
-        effectiveEffort =
-          resolvedModel?.defaultEffort ?? (!input.model ? catalog.current?.effort : undefined);
-      }
     } catch {
       effectiveProvider = normalizeRoutingProvider(effectiveProvider);
     }
 
+    const resolved = resolveCatalogModelAndEffort(catalog, {
+      explicitModel: input.model,
+      explicitEffort: input.effort,
+    });
     const selection: EffectiveRoutingSelection = {
       role: input.role,
       agent: input.agent,
       provider: normalizeRoutingProvider(effectiveProvider),
-      model: resolvedModel,
-      rawModel: input.model ?? resolvedModel?.id,
-      effort: effectiveEffort,
+      ...resolved,
     };
-    const violation = findForbidViolation(allForbids, selection);
-    if (violation) {
-      throw new PierError('route_forbidden', violation.reason, 403);
-    }
+    await this.validateEffectiveSelection(request, selection, { preloadedForbids: allForbids });
     return selection;
   }
 
@@ -414,19 +433,37 @@ export class RoutingService {
   }
 
   /**
-   * Enforce personal workspace `forbid` rules on an existing-session follow-up message
-   * or fork without ever auto-selecting or rewriting user/session settings.
-   * Resolves concrete effective `(agent, provider, model, effort)` including default effort.
+   * Enforce personal workspace & optional bound-scope `forbid` rules on an existing-session
+   * follow-up message, fork, or system callback without ever rewriting settings.
+   * When invoked without an HTTP request (e.g. system callback), resolves the session's
+   * authoritative owner rather than blindly defaulting to `'default'`.
    */
   async assertSessionMessageAllowed(
     request: unknown,
     sessionId: string,
     settings?: { provider?: string; model?: string; effort?: string },
+    options?: {
+      ownerId?: string;
+      scope?: string;
+      scopeId?: string;
+      ancestorScopeIds?: readonly string[];
+      extraScopeRefs?: readonly RoutingPreferenceScopeRef[];
+    },
   ): Promise<void> {
     await this.ensureReady();
-    const { workspaceRules } = await this.loadEffectivePreferences(request);
-    const forbids = workspaceRules.filter((r) => r.action === 'forbid');
-    if (forbids.length === 0) return;
+    const resolvedOwnerId =
+      this.deps.getPrincipal(request)?.role === 'user'
+        ? undefined
+        : (options?.ownerId ?? (await this.deps.resolveSessionOwner?.(sessionId)));
+    const { workspaceRules, scopedRules } = await this.loadEffectivePreferences(
+      request,
+      options?.scope,
+      options?.scopeId,
+      options?.ancestorScopeIds,
+      { ownerId: resolvedOwnerId, extraScopeRefs: options?.extraScopeRefs },
+    );
+    const allForbids = [...workspaceRules, ...scopedRules].filter((r) => r.action === 'forbid');
+    if (allForbids.length === 0) return;
 
     const detail = await this.deps.service.read(sessionId, {
       recentTurns: 1,
@@ -442,29 +479,22 @@ export class RoutingService {
         detail.replySelection?.provider ??
         catalog?.current?.provider,
     );
-    const rawModel =
-      settings?.model ??
-      detail.replySelection?.model ??
-      catalog?.current?.model ??
-      catalog?.models.find((m) => m.isDefault)?.id;
-    const resolvedModel =
-      catalog && rawModel
-        ? findReplyModel(catalog.models, rawModel)
-        : catalog?.models.find((m) => m.isDefault);
-    const effectiveEffort =
-      settings?.effort ??
-      (!settings?.model
-        ? (detail.replySelection?.effort ?? catalog?.current?.effort)
-        : undefined) ??
-      (catalog?.controls?.effort !== false ? resolvedModel?.defaultEffort : undefined);
-
-    await this.validateEffectiveSelection(request, {
-      agent: detail.session.agent,
-      provider: effectiveProvider,
-      model: resolvedModel,
-      rawModel: rawModel ?? resolvedModel?.id,
-      effort: effectiveEffort,
+    const resolved = resolveCatalogModelAndEffort(catalog, {
+      explicitModel: settings?.model,
+      explicitEffort: settings?.effort,
+      currentModel: detail.replySelection?.model,
+      currentEffort: detail.replySelection?.effort,
     });
+
+    await this.validateEffectiveSelection(
+      request,
+      {
+        agent: detail.session.agent,
+        provider: effectiveProvider,
+        ...resolved,
+      },
+      { preloadedForbids: allForbids },
+    );
   }
 
   async listPreferences(

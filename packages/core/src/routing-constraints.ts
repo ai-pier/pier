@@ -209,11 +209,8 @@ export function evaluateCandidateConstraintTier(input: {
  * Determine whether `workspace` has any active constraining rule on the surviving
  * candidates that can legitimately supersede a conflicting lower-priority `scoped` layer.
  */
-export function workspaceOverridesScopedConflict(
-  layers: RoutingConstraintLayers,
-  candidatesHaveWorkspaceCap: boolean,
-): boolean {
-  return layers.workspaceRequireRules.length > 0 || candidatesHaveWorkspaceCap;
+function ruleHasChannelConstraint(rule: RoutingPreferenceRule): boolean {
+  return Boolean(rule.agent || rule.provider || rule.model);
 }
 
 export function recordBlockedReason<T extends { code: string; message: string }>(
@@ -270,12 +267,32 @@ export function collectPreferredEfforts(input: {
   return preferredEfforts;
 }
 
+/**
+ * Reconcile Tier 1 (personal workspace) and Tier 2 (workspace + shared scoped) outcomes.
+ *
+ * Rules:
+ * 1. Same-layer self-conflicts inside `scoped` (e.g. mutually exclusive `require effort`
+ *    rules) MUST fail explicitly as `requirement_conflict` unless personal `workspace`
+ *    explicitly locks that exact dimension (`workspaceReqEffort`). Unrelated workspace
+ *    rules (such as `require agent=A`) never silence a scoped same-layer conflict.
+ * 2. Cross-layer conflicts are resolved strictly per conflicting dimension (channel/model
+ *    vs effort) while keeping all compatible rules from the scoped layer intact.
+ */
 export function reconcileConstraintLayers<
   T extends { workspaceOutcome: EvaluatedTierOutcome; combinedOutcome?: TierEvaluation },
 >(
   rawCandidates: readonly T[],
   layers: RoutingConstraintLayers,
+  workspaceReqEffort: string | undefined,
   scopedReqEffortRes: LayerEffortResolution,
+  reevaluateSubset: (
+    raw: T,
+    subset: {
+      requireRules: readonly RoutingPreferenceRule[];
+      requiredEffort?: string;
+      capRules: readonly RoutingPreferenceRule[];
+    },
+  ) => TierEvaluation,
 ):
   | {
       ok: true;
@@ -292,6 +309,12 @@ export function reconcileConstraintLayers<
       scopedOverridden: false,
     };
   }
+
+  // 1. Same-layer self-conflict in `scoped` cannot be masked by unrelated workspace rules.
+  if (!scopedReqEffortRes.ok && workspaceReqEffort === undefined) {
+    return { ok: false, code: scopedReqEffortRes.code, message: scopedReqEffortRes.message };
+  }
+
   const combinedValid = rawCandidates
     .filter((raw): raw is T & { combinedOutcome: EvaluatedTierOutcome } =>
       Boolean(raw.combinedOutcome?.ok),
@@ -300,18 +323,77 @@ export function reconcileConstraintLayers<
   if (combinedValid.length > 0) {
     return { ok: true, entries: combinedValid, scopedOverridden: false };
   }
+
+  // 2. Per-dimension cross-layer conflict resolution:
+  //    Only drop the specific scoped dimension that actually conflicts with an active
+  //    personal workspace constraint, preserving compatible scoped constraints.
+  const wsHasChannel = layers.workspaceRequireRules.some(ruleHasChannelConstraint);
   const anyWorkspaceCap = rawCandidates.some((raw) => Boolean(raw.workspaceOutcome.effortCap));
-  const workspaceOverrides = workspaceOverridesScopedConflict(layers, anyWorkspaceCap);
-  if (!scopedReqEffortRes.ok && !workspaceOverrides) {
-    return { ok: false, code: scopedReqEffortRes.code, message: scopedReqEffortRes.message };
+  const wsHasEffort = Boolean(workspaceReqEffort) || anyWorkspaceCap;
+
+  const scopedChannelOnly = layers.scopedRequireRules
+    .filter(ruleHasChannelConstraint)
+    .map((r) => ({ ...r, effort: undefined }));
+  const scopedEffortOnly = layers.scopedRequireRules
+    .filter((r) => Boolean(r.effort))
+    .map((r) => ({ ...r, agent: undefined, provider: undefined, model: undefined }));
+
+  const tryOverride = (subset: {
+    requireRules: readonly RoutingPreferenceRule[];
+    requiredEffort?: string;
+    capRules: readonly RoutingPreferenceRule[];
+  }): Array<{ raw: T; outcome: EvaluatedTierOutcome }> => {
+    const matched: Array<{ raw: T; outcome: EvaluatedTierOutcome }> = [];
+    for (const raw of rawCandidates) {
+      const res = reevaluateSubset(raw, subset);
+      if (res.ok) matched.push({ raw, outcome: res });
+    }
+    return matched;
+  };
+
+  // Try dropping ONLY the conflicting scoped effort dimension (keep scoped channel/model rules).
+  if (
+    (wsHasEffort && (scopedReqEffortRes.ok ? Boolean(scopedReqEffortRes.effort) : true)) ||
+    (wsHasEffort && layers.scopedCapRules.length > 0)
+  ) {
+    const keepChannel = tryOverride({
+      requireRules: [...layers.workspaceRequireRules, ...scopedChannelOnly],
+      requiredEffort: workspaceReqEffort,
+      capRules: layers.workspaceCapRules,
+    });
+    if (keepChannel.length > 0) {
+      return { ok: true, entries: keepChannel, scopedOverridden: true };
+    }
   }
-  if (workspaceOverrides) {
+
+  // Try dropping ONLY the conflicting scoped channel/model dimension (keep scoped effort rules).
+  if (wsHasChannel && scopedChannelOnly.length > 0 && scopedReqEffortRes.ok) {
+    const keepEffort = tryOverride({
+      requireRules: [...layers.workspaceRequireRules, ...scopedEffortOnly],
+      requiredEffort: workspaceReqEffort ?? scopedReqEffortRes.effort,
+      capRules: [...layers.workspaceCapRules, ...layers.scopedCapRules],
+    });
+    if (keepEffort.length > 0) {
+      return { ok: true, entries: keepEffort, scopedOverridden: true };
+    }
+  }
+
+  // Both channel and effort dimensions in workspace actively conflict with scoped rules.
+  if (
+    wsHasChannel &&
+    scopedChannelOnly.length > 0 &&
+    wsHasEffort &&
+    ((scopedReqEffortRes.ok && Boolean(scopedReqEffortRes.effort)) ||
+      !scopedReqEffortRes.ok ||
+      layers.scopedCapRules.length > 0)
+  ) {
     return {
       ok: true,
       entries: rawCandidates.map((raw) => ({ raw, outcome: raw.workspaceOutcome })),
       scopedOverridden: true,
     };
   }
+
   let scopedFailure: { code: string; message: string } | undefined;
   for (const raw of rawCandidates) {
     if (raw.combinedOutcome && !raw.combinedOutcome.ok) {
