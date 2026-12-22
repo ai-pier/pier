@@ -6,18 +6,28 @@
 
 ```sh
 # List online devices and their terminal plugin capabilities
-pier terminal devices
+pier terminal devices [--json]
 
 # Query available shells on the local Hub or a paired remote device
 pier terminal shells
-pier terminal shells --device "$DEVICE_ID"
+pier terminal shells --device "$DEVICE_ID" [--json]
 
 # List interactive terminal sessions visible to the current user
 pier terminal list
-pier terminal list --device "$DEVICE_ID" --session "$SESSION_ID" --running-only
+pier terminal list --device "$DEVICE_ID" --session "$SESSION_ID" --running-only [--json]
+
+# Open (or reuse) a terminal session on the local Hub or a paired remote device
+pier terminal open --cwd /path/to/repo [--device "$DEVICE_ID"] [--shell /bin/bash] [--session "$SESSION_ID"] [--cols 100 --rows 28] [--json]
+
+# Inspect latest status and metadata for a terminal session
+pier terminal show "$TERM_ID" [--json]
+
+# Send text input (append newline with --newline) or resize a running terminal PTY
+pier terminal send "$TERM_ID" "git status" --newline [--json]
+pier terminal resize "$TERM_ID" --cols 120 --rows 36 [--json]
 
 # Terminate and reclaim a terminal session and its child process group
-pier terminal close "$TERM_ID"
+pier terminal close "$TERM_ID" [--json]
 ```
 
 ### Security & Lifecycle Rules

@@ -2,14 +2,17 @@ import { type Command, Option } from 'commander';
 import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { CronClient } from './client.ts';
+import { formatJobDetail, formatJobsTable, formatRunsTable } from './cli-format.ts';
 import {
+  cronKinds,
   cronMisfirePolicies,
+  cronTargetModes,
   type CreateCronJobInput,
-  type CronJob,
+  type CronJobKind,
   type CronMisfirePolicy,
-  type CronRun,
+  type CronTargetMode,
+  type UpdateCronJobInput,
 } from './model.ts';
-import { describeCron } from './schedule.ts';
 
 function mapClientError(err: unknown): never {
   if (err instanceof PierPluginCliError) throw err;
@@ -34,54 +37,6 @@ function mapClientError(err: unknown): never {
   throw err;
 }
 
-function renderTable(headers: string[], rows: string[][]): string {
-  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)));
-  const sep = widths.map((w) => '-'.repeat(w)).join('  ');
-  const formatRow = (cols: string[]) => cols.map((c, i) => c.padEnd(widths[i]!)).join('  ');
-  return [formatRow(headers), sep, ...rows.map(formatRow)].join('\n') + '\n';
-}
-
-function shortText(value: string, maxLen: number): string {
-  if (value.length <= maxLen) return value;
-  return value.slice(0, maxLen - 1) + '…';
-}
-
-function formatJobsTable(jobs: readonly CronJob[]): string {
-  if (jobs.length === 0) return 'No scheduled cron jobs.\n';
-  return renderTable(
-    ['ID', 'NAME', 'STATE', 'SCHEDULE', 'NEXT RUN', 'LAST', 'TARGET'],
-    jobs.map((job) => [
-      shortText(job.id, 14),
-      shortText(job.name, 22),
-      job.enabled ? 'enabled' : 'paused',
-      job.kind === 'cron'
-        ? `${job.cron ?? ''} (${describeCron(job.cron ?? '', 'en')})`
-        : `once @ ${job.runAt ?? ''}`,
-      job.nextRunAt ?? '—',
-      job.lastStatus ?? 'never',
-      job.targetMode === 'existing-session'
-        ? shortText(job.sessionId ?? '', 24)
-        : `new:${job.agent ?? ''}`,
-    ]),
-  );
-}
-
-function formatRunsTable(jobId: string, runs: readonly CronRun[]): string {
-  if (runs.length === 0) return `No run history for job ${jobId}.\n`;
-  return renderTable(
-    ['RUN ID', 'TRIGGER', 'STATUS', 'STARTED', 'DURATION', 'SESSION', 'ERROR'],
-    runs.map((run) => [
-      shortText(run.id, 12),
-      run.trigger,
-      run.status,
-      run.startedAt,
-      run.durationMs !== null ? `${run.durationMs}ms` : '—',
-      run.sessionId ? shortText(run.sessionId, 20) : '—',
-      run.error ? shortText(run.error, 40) : '',
-    ]),
-  );
-}
-
 function parsePositiveIntOption(raw: string, flagName: string): number {
   if (!/^[1-9]\d*$/.test(raw.trim())) {
     throw new PierPluginCliError(
@@ -91,6 +46,154 @@ function parsePositiveIntOption(raw: string, flagName: string): number {
     );
   }
   return Number(raw.trim());
+}
+
+function parseBoolOption(raw: string, flagName: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
+    return false;
+  }
+  throw new PierPluginCliError(
+    'invalid_request',
+    `Option ${flagName} must be true or false, got "${raw}".`,
+    { exitCode: 2, recoverable: true },
+  );
+}
+
+interface CronUpdateCliOptions {
+  name?: string;
+  enabled?: string;
+  kind?: CronJobKind;
+  schedule?: string;
+  cron?: string;
+  at?: string;
+  runAt?: string;
+  timezone?: string;
+  targetMode?: CronTargetMode;
+  session?: string;
+  agent?: string;
+  cwd?: string;
+  device?: string;
+  clearDevice?: boolean;
+  prompt?: string;
+  permissionMode?: string;
+  clearPermissionMode?: boolean;
+  maxRuns?: string;
+  clearMaxRuns?: boolean;
+  misfire?: CronMisfirePolicy;
+  json?: boolean;
+}
+
+function buildUpdatePayload(opts: CronUpdateCliOptions): UpdateCronJobInput {
+  if (opts.schedule !== undefined && opts.cron !== undefined && opts.schedule !== opts.cron) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Options --schedule and --cron disagree; pass only one.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+  if (opts.at !== undefined && opts.runAt !== undefined && opts.at !== opts.runAt) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Options --at and --run-at disagree; pass only one.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+  const cronExpr = opts.schedule ?? opts.cron;
+  const runAtExpr = opts.at ?? opts.runAt;
+  if (cronExpr !== undefined && runAtExpr !== undefined) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Options --schedule/--cron and --at/--run-at are mutually exclusive.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+  if (opts.device !== undefined && opts.clearDevice) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Options --device and --clear-device are mutually exclusive.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+  if (opts.permissionMode !== undefined && opts.clearPermissionMode) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Options --permission-mode and --clear-permission-mode are mutually exclusive.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+  if (opts.maxRuns !== undefined && opts.clearMaxRuns) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Options --max-runs and --clear-max-runs are mutually exclusive.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+
+  const hasSession = opts.session !== undefined;
+  const hasNewTarget = opts.agent !== undefined || opts.cwd !== undefined;
+  if (hasSession && hasNewTarget) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Use either --session <id> OR --agent/--cwd, not both.',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+
+  const patch: UpdateCronJobInput = {};
+  if (opts.name !== undefined) patch.name = opts.name;
+  if (opts.enabled !== undefined) patch.enabled = parseBoolOption(opts.enabled, '--enabled');
+  if (opts.kind !== undefined) patch.kind = opts.kind;
+  if (cronExpr !== undefined) {
+    patch.cron = cronExpr;
+    if (opts.kind === undefined) {
+      patch.kind = 'cron';
+      patch.runAt = null;
+    }
+  }
+  if (runAtExpr !== undefined) {
+    patch.runAt = runAtExpr;
+    if (opts.kind === undefined) {
+      patch.kind = 'once';
+      patch.cron = null;
+    }
+  }
+  if (opts.timezone !== undefined) patch.timezone = opts.timezone;
+  if (opts.targetMode !== undefined) {
+    patch.targetMode = opts.targetMode;
+  } else if (hasSession) {
+    patch.targetMode = 'existing-session';
+  } else if (hasNewTarget) {
+    patch.targetMode = 'new-session';
+  }
+  if (opts.session !== undefined) patch.sessionId = opts.session;
+  if (opts.agent !== undefined) patch.agent = opts.agent;
+  if (opts.cwd !== undefined) patch.cwd = opts.cwd;
+  if (opts.clearDevice) patch.deviceId = null;
+  else if (opts.device !== undefined) patch.deviceId = opts.device;
+  if (opts.prompt !== undefined) patch.prompt = opts.prompt;
+  if (opts.clearPermissionMode) patch.permissionMode = null;
+  else if (opts.permissionMode !== undefined) patch.permissionMode = opts.permissionMode;
+  if (opts.clearMaxRuns) patch.maxRuns = null;
+  else if (opts.maxRuns !== undefined) {
+    patch.maxRuns =
+      opts.maxRuns.trim().toLowerCase() === 'null'
+        ? null
+        : parsePositiveIntOption(opts.maxRuns, '--max-runs');
+  }
+  if (opts.misfire !== undefined) patch.misfirePolicy = opts.misfire;
+
+  if (Object.keys(patch).length === 0) {
+    throw new PierPluginCliError(
+      'invalid_request',
+      'Specify at least one field to update (run `pier cron update --help` for options).',
+      { exitCode: 2, recoverable: true },
+    );
+  }
+  return patch;
 }
 
 export function registerCli(ctx: PierPluginCliContext): void {
@@ -108,7 +211,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--enabled', 'Show only enabled jobs')
     .option('--disabled', 'Show only paused jobs')
     .option('--session <sessionId>', 'Filter by target session ID')
-    .addOption(new Option('--kind <kind>', 'Filter by schedule kind').choices(['cron', 'once']))
+    .addOption(new Option('--kind <kind>', 'Filter by schedule kind').choices([...cronKinds]))
     .option('--json', 'Output structured JSON')
     .action(
       async (
@@ -116,7 +219,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
           enabled?: boolean;
           disabled?: boolean;
           session?: string;
-          kind?: 'cron' | 'once';
+          kind?: CronJobKind;
           json?: boolean;
         },
         cmd: Command,
@@ -143,6 +246,21 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
       },
     );
+
+  cronCmd
+    .command('show <id>')
+    .description('Show full configuration and status for a scheduled job')
+    .option('--json', 'Output structured JSON')
+    .action(async (id: string, opts: { json?: boolean }, cmd: Command) => {
+      try {
+        const res = await client().get(id);
+        const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+        if (asJson) output(res);
+        else process.stdout.write(formatJobDetail(res.job));
+      } catch (err) {
+        mapClientError(err);
+      }
+    });
 
   cronCmd
     .command('add')
@@ -244,6 +362,52 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
       },
     );
+
+  cronCmd
+    .command('update <id>')
+    .description('Update fields of an existing scheduled job without deleting and recreating it')
+    .option('--name <name>', 'New descriptive job name')
+    .option('--enabled <bool>', 'Enable or pause the job (true|false)')
+    .addOption(new Option('--kind <kind>', 'Schedule kind').choices([...cronKinds]))
+    .option('--schedule <expr>', '5-field Cron expression (alias for --cron)')
+    .option('--cron <expr>', '5-field Cron expression')
+    .option('--at <iso>', 'One-shot ISO 8601 timestamp with timezone')
+    .option('--run-at <iso>', 'One-shot ISO 8601 timestamp (alias for --at)')
+    .option('--tz, --timezone <iana>', 'IANA timezone (e.g. UTC, Asia/Shanghai)')
+    .addOption(
+      new Option('--target-mode <mode>', 'Execution target mode').choices([...cronTargetModes]),
+    )
+    .option('--session <sessionId>', 'Deliver to an existing Pier session')
+    .option('--agent <agent>', 'Runtime agent ID for new-session mode')
+    .option('--cwd <path>', 'Absolute working directory for new-session mode')
+    .option('--device <deviceId>', 'Device ID for new-session mode')
+    .option('--clear-device', 'Clear target device ID (set to null)')
+    .option('--prompt <text>', 'Prompt text delivered when triggered')
+    .option('--permission-mode <mode>', 'Non-elevated permission mode for new-session mode')
+    .option('--clear-permission-mode', 'Clear permission mode (set to null)')
+    .option('--max-runs <n>', 'Automatically pause after N executions (or "null" to clear)')
+    .option('--clear-max-runs', 'Clear max-runs limit (set to null)')
+    .addOption(
+      new Option('--misfire <policy>', 'Misfire policy after sleep/restart').choices([
+        ...cronMisfirePolicies,
+      ]),
+    )
+    .option('--json', 'Output structured JSON')
+    .action(async (id: string, opts: CronUpdateCliOptions, cmd: Command) => {
+      const payload = buildUpdatePayload(opts);
+      try {
+        const res = await client().update(id, payload);
+        const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+        if (asJson) output(res);
+        else {
+          process.stdout.write(
+            `Updated cron job ${res.job.id} (${res.job.name}) — next run: ${res.job.nextRunAt ?? 'paused'}\n`,
+          );
+        }
+      } catch (err) {
+        mapClientError(err);
+      }
+    });
 
   cronCmd
     .command('pause <id>')

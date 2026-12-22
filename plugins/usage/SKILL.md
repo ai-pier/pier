@@ -4,13 +4,17 @@ Read-only exact token usage analytics across paired devices, runtimes (`claude`,
 
 ### CLI Commands
 
-- `pier usage [--by channel|device|runtime|model|project|session] [--device <id|local>] [--since today|7d|30d|90d|365d|all] [--channel <id>] [--runtime <id>] [--model <name>] [--refresh] [--json]`
+- `pier usage [--by channel|device|runtime|model|project|session] [--days <n> | --since today|7d|30d|90d|365d|all] [--device <id|local>] [--channel <id>] [--runtime <id>] [--model <name>] [--refresh] [--json]`
+- `pier usage summary [--by channel|device|runtime|model|project|session] [--days <n> | --since <window>] [--device <id|local>] [--refresh] [--json]`
+- `pier usage breakdown [--by model|agent|provider|device|runtime|channel|project|session] [--days <n> | --since <window>] [--device <id>] [--refresh] [--json]`
+- `pier usage channels [--device <id>] [--scope <scope>] [--refresh] [--json]`
+- `pier usage timeseries [--days <n> | --since <window>] [--bucket day|hour|auto] [--split-by none|channel|runtime|model|device] [--no-heatmap] [--device <id>] [--refresh] [--json]`
 - `pier usage devices [--refresh] [--json]`
-- `pier usage sessions [--device <id>] [--since 30d] [--limit 50] [--refresh] [--json]`
+- `pier usage sessions [--days <n> | --since 30d] [--device <id>] [--limit 50] [--refresh] [--json]`
 - `pier usage session <sessionId> [--device <id>] [--no-subagents] [--refresh] [--json]`
-- `pier usage export [--format csv|json] [--view summary|calls] [--by channel|device] [--device <id>] [--since 30d]`
+- `pier usage export [--format csv|json] [--view summary|calls] [--by channel|device] [--days <n> | --since 30d] [--device <id>]`
 - `pier usage rescan [--full] [--device <id>]` (admin only; scans local Hub and syncs online remote devices)
-- `pier quota [sessionId] [--device <id>] [--json]` (authorized read-only cached/passive account or session quota windows; never triggers active upstream refresh)
+- `pier usage quota [sessionId] [--device <id>] [--refresh] [--source <sourceBindingId> --agent <agent>|--provider <providerId>] [--json]` (also available as top-level `pier quota [sessionId]`; default read-only cached/passive view, pass `--refresh` to trigger active upstream refresh)
 
 ### Read-Only MCP Tools
 

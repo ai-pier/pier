@@ -14,8 +14,14 @@ pier notify config set --enabled true
 pier notify config set --events approval,question,escalation
 pier notify config set --turn-terminal false --web-push-enabled true --feishu-enabled true
 
-# Configure Feishu workspace app credentials (admin only; enter App Secret in the local Web form
-# where it is stored in a 0600 local file, or pipe via stdin — never pass secrets in argv or chat)
+# Configure Feishu workspace app credentials & default dispatch target (admin only for app credentials;
+# enter App Secret in the local Web form where it is stored in a 0600 local file, or pipe via stdin —
+# never pass secrets in argv or chat)
+pier notify binding get [--json]
+pier notify binding set --domain feishu --app-id "cli_xxx" [--json]
+printf '%s' "$FEISHU_SECRET" | pier notify binding set --app-secret-stdin [--json]
+pier notify binding set --default-target '{"mode":"session","deviceId":"local","agent":"claude","cwd":"/path/to/repo"}' [--json]
+pier notify binding set --clear-default-target [--json]
 pier notify config set --feishu-domain feishu --feishu-app-id "cli_xxx"
 printf '%s' "$FEISHU_SECRET" | pier notify config set --feishu-app-secret-stdin
 pier notify config set --clear-feishu-default-target

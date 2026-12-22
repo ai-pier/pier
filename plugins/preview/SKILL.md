@@ -30,13 +30,21 @@ pier preview open 5173
 pier preview open 5173 --device "$DEVICE_ID" --viewport mobile
 pier preview open 5173 --snapshot /tmp/preview.png
 
-# 4. Capture a fresh PNG snapshot + page telemetry (URL, title, console error count)
-pier preview snapshot "$PREVIEW_SESSION_ID" --out /tmp/preview.png
+# 4. Inspect session status, pick elements by normalized coords (0..1), or send UI interactions
+pier preview show "$PREVIEW_SESSION_ID" [--json]
+pier preview inspect "$PREVIEW_SESSION_ID" --x 0.5 --y 0.25 [--json]
+pier preview interact "$PREVIEW_SESSION_ID" --type click --x 120 --y 80 [--json]
+pier preview interact "$PREVIEW_SESSION_ID" --type type --text "hello" [--json]
+pier preview interact "$PREVIEW_SESSION_ID" --type navigate --url http://127.0.0.1:5173/settings [--json]
+pier preview interact "$PREVIEW_SESSION_ID" --type reload [--json]
 
-# 5. List or close preview sessions (releases remote/local Chromium contexts cleanly)
-pier preview sessions
-pier preview close "$PREVIEW_SESSION_ID"
-pier preview close --all
+# 5. Capture a fresh PNG snapshot + page telemetry (URL, title, console error count)
+pier preview snapshot "$PREVIEW_SESSION_ID" --out /tmp/preview.png [--json]
+
+# 6. List or close preview sessions (releases remote/local Chromium contexts cleanly)
+pier preview sessions [--json]
+pier preview close "$PREVIEW_SESSION_ID" [--json]
+pier preview close --all [--json]
 ```
 
 ### MCP Tools

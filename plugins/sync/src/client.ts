@@ -65,6 +65,28 @@ export class SyncClient {
     });
   }
 
+  updateAsset(
+    kind: SyncAssetKind,
+    key: string,
+    input: {
+      title?: string;
+      payload: SyncAssetPayload;
+      scope?: AssetScope;
+      expectedRevision?: number;
+    },
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<{ asset: SyncAsset }>(
+      `/api/sync/assets/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`,
+      {
+        signal: options.signal,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
   deleteAsset(kind: SyncAssetKind, key: string, options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<{ deleted: boolean; asset: SyncAsset }>(
       `/api/sync/assets/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`,

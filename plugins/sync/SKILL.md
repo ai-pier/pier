@@ -30,15 +30,23 @@ When a user asks you to set up or adjust cross-device sync in natural language:
 ## CLI Reference (User-Facing)
 
 ```bash
-pier sync status
-pier sync list [--kind memory|skill|rule|mcp] [--devices]
-pier sync asset list [--kind memory|skill|rule|mcp] [--all]
-pier sync asset create --kind rule|memory|skill|mcp --key <key> [--title <title>] [--content <text> | --file <path> | --payload-json <json>] [--os darwin,linux] [--tags work] [--runtimes codex,claude]
-pier sync device <deviceId> [--enable|--disable] [--tags <csv>]
-pier sync backup-config [--remote <url>] [--branch main] [--enable|--disable] [--auto|--no-auto] [--auto-backup true|false]
-pier sync plan [--device <id>...]
-pier sync apply <planId>
-pier sync conflicts [--resolve <id> --resolution keep_hub|keep_device|adopt_device|dismiss]
-pier sync rollback [snapshotId]
-pier sync backup [--remote <url>] [--branch main] [--enable|--disable] [--run]
+pier sync status [--json]
+pier sync list [--kind memory|skill|rule|mcp] [--devices] [--json]
+pier sync asset list [--kind memory|skill|rule|mcp] [--all] [--json]
+pier sync asset show <kind> <key> [--json]
+pier sync asset create --kind rule|memory|skill|mcp --key <key> [--title <title>] [--content <text> | --file <path> | --payload-json <json>] [--os darwin,linux] [--tags work] [--runtimes codex,claude] [--expected-revision <n>] [--json]
+pier sync asset update <kind> <key> [--title <title>] [--content <text> | --file <path> | --payload-json <json>] [--os darwin,linux] [--tags work] [--runtimes codex,claude] [--expected-revision <n>] [--json]
+pier sync asset delete <kind> <key> [--json]
+pier sync device <deviceId> [--enable|--disable] [--enabled true|false] [--tags <csv>] [--json]
+pier sync device update <deviceId> [--enable|--disable] [--enabled true|false] [--tags <csv>] [--json]
+pier sync backup-config [--remote <url>] [--branch main] [--enable|--disable] [--auto|--no-auto] [--auto-backup true|false] [--json]
+pier sync plan [--device <id>...] [--json]
+pier sync plan list [--json]
+pier sync plan show <planId> [--json]
+pier sync apply <planId> [--json]
+pier sync conflicts [--all] [--resolve <id> --resolution keep_hub|keep_device|adopt_device|dismiss] [--json]
+pier sync conflicts resolve <id> --strategy keep_hub|keep_device|adopt_device|dismiss [--json]
+pier sync snapshots [--device <deviceId>] [--limit <n>] [--json]
+pier sync rollback [snapshotId] [--device <deviceId>] [--json]
+pier sync backup [--remote <url>] [--branch main] [--enable|--disable] [--run] [--json]
 ```
