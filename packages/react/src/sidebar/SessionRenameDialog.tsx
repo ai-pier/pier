@@ -1,6 +1,7 @@
 import { useLayoutEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { sessionTitleLimits, type Session } from '@ai-pier/core';
 import { Icon } from './Icon.tsx';
+import { focusInputIfDesktop } from '../primitives/focus-guard.ts';
 import { formatError, type PierLocale, type PierTheme } from '../primitives/shared.ts';
 
 const normalizeDraft = (value: string) =>
@@ -36,7 +37,7 @@ export function SessionRenameDialog({
   useLayoutEffect(() => {
     const el = dialog.current!;
     el.showModal();
-    inputRef.current?.select();
+    focusInputIfDesktop(inputRef.current, { select: true });
     return () => el.close();
   }, []);
 

@@ -151,7 +151,7 @@ async function createFixture(t: TestContext) {
   });
 
   await matters.createMatter({
-    title: 'CoDev日常处理',
+    title: '日常需求与问题跟进',
     summary: '日常需求跟进与问题闭环',
   });
   await matters.createMatter({
@@ -159,11 +159,11 @@ async function createFixture(t: TestContext) {
     summary: '统一模型调度与配额监控',
   });
   await matters.createMatter({
-    title: '飞书自动回复插件',
+    title: '消息通知插件',
     summary: '规则路由、审批收件箱与后台转发',
   });
 
-  return { base, token: hub.masterToken, primaryMatter };
+  return { base, token: hub.masterToken, primaryMatter, leadSession };
 }
 
 test(
@@ -262,7 +262,20 @@ test(
         .click();
       await page.getByTestId('matter-drawer').waitFor({ state: 'detached' });
 
-      // 1b. Command palette must NOT focus search input when opened via mobile tap
+      // 1b. SessionRenameDialog must NOT auto-focus or select input on mobile touch tap
+      const mobileLeadRow = page.locator(
+        `.session-item:has([data-session-id="${fixture.leadSession.id}"])`,
+      );
+      await mobileLeadRow.waitFor({ state: 'visible' });
+      await mobileLeadRow.getByTestId('session-menu-btn').click();
+      await page.getByTestId('session-context-menu').waitFor({ state: 'visible' });
+      await page.getByTestId('session-menu-item-rename').click();
+      await page.getByTestId('session-rename-dialog').waitFor({ state: 'visible' });
+      await assertNoTextInputFocused(page, `mobile-${theme}-session-rename-dialog`);
+      await page.keyboard.press('Escape');
+      await page.getByTestId('session-rename-dialog').waitFor({ state: 'detached' });
+
+      // 1c. Command palette must NOT focus search input when opened via mobile tap
       const mobileSearchTab = page.getByTestId('mobile-tab-search');
       await mobileSearchTab.waitFor({ state: 'visible' });
       await mobileSearchTab.click();
@@ -327,7 +340,29 @@ test(
         .click();
       await page.getByTestId('matter-drawer').waitFor({ state: 'detached' });
 
-      // 2b. Desktop command palette click focuses search input
+      // 2b. Desktop SessionRenameDialog preserves auto-focus & select-all
+      const desktopLeadRow = page.locator(
+        `.session-item:has([data-session-id="${fixture.leadSession.id}"])`,
+      );
+      await desktopLeadRow.hover();
+      await desktopLeadRow.getByTestId('session-menu-btn').click();
+      await page.getByTestId('session-context-menu').waitFor({ state: 'visible' });
+      await page.getByTestId('session-menu-item-rename').click();
+      await page.getByTestId('session-rename-dialog').waitFor({ state: 'visible' });
+      const renameSelected = await page.evaluate(() => {
+        const el = document.querySelector<HTMLInputElement>('[data-testid="session-rename-input"]');
+        return (
+          document.activeElement === el &&
+          el !== null &&
+          el.selectionStart === 0 &&
+          el.selectionEnd === el.value.length
+        );
+      });
+      assert.equal(renameSelected, true, 'Desktop rename dialog must auto-focus and select all');
+      await page.keyboard.press('Escape');
+      await page.getByTestId('session-rename-dialog').waitFor({ state: 'detached' });
+
+      // 2c. Desktop command palette click focuses search input
       await page.getByTestId('command-palette-trigger').click();
       await page.locator('[data-testid="command-palette-dialog"][open]').waitFor();
       await page.waitForFunction(

@@ -213,3 +213,42 @@ test('static guard: no native autoFocus on <input> or <textarea> across web, rea
     `Found forbidden native autoFocus on <input>/<textarea> (use focusInputIfDesktop instead):\n${violations.join('\n')}`,
   );
 });
+
+test('static guard: no unguarded ref .select() auto-focus bypasses across web, react, and official plugins', async () => {
+  const roots = ['apps/web/src', 'packages/react/src'];
+  const pluginEntries = await readdir('plugins', { withFileTypes: true });
+  for (const entry of pluginEntries) {
+    if (!entry.isDirectory()) continue;
+    const webDir = join('plugins', entry.name, 'src', 'web');
+    try {
+      await readdir(webDir);
+      roots.push(webDir);
+    } catch {
+      /* Plugin without a web source tree */
+    }
+  }
+
+  // Only explicit physical keyboard shortcut (Cmd/Ctrl+K in SidebarTools.tsx) may call ref.current.select() directly.
+  const allowedFiles = new Set(['packages/react/src/sidebar/SidebarTools.tsx']);
+  const refSelectRe = /\.current\??\.select\(\)/;
+  const violations: string[] = [];
+
+  for (const root of roots) {
+    const files = await readdir(root, { recursive: true, encoding: 'utf8' });
+    for (const rel of files) {
+      if (!/\.(?:tsx?|jsx?)$/.test(rel)) continue;
+      const fullPath = join(root, rel).replaceAll('\\', '/');
+      if (allowedFiles.has(fullPath)) continue;
+      const source = await readFile(fullPath, 'utf8');
+      if (refSelectRe.test(source)) {
+        violations.push(fullPath);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found unguarded ref .select() bypass (use focusInputIfDesktop(ref, { select: true }) instead):\n${violations.join('\n')}`,
+  );
+});
