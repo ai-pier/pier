@@ -204,6 +204,10 @@ async function checkTabBar(page: Page, name: string) {
   await bar.waitFor();
   const cells = bar.locator('.mobile-tab');
   await cells.nth(4).waitFor();
+  // Wait for the separately bundled cron plugin (order: 40) to finish registering
+  // before asserting the ordered primary tab labels, even when `?extra` loads a
+  // faster un-ordered view (`日程`) in the inline test plugin bundle.
+  await bar.locator('.mobile-tab-label', { hasText: '定时任务' }).waitFor();
   assert.equal(await cells.count(), 5);
   assert.deepEqual(await cells.locator('.mobile-tab-label').allInnerTexts(), [
     '会话',
