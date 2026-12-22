@@ -129,7 +129,7 @@ export function DocsLanding({
               'Orchestrate your existing Codex, Claude Code, and Agy sessions into persistent Matters — beyond coding, and switch back to native anytime.'
             ) : (
               <>
-                <span className="hero-phrase">围绕「事项」把已有的 Codex / Claude / Agy </span>
+                <span className="hero-phrase">围绕「事项」把已有的 Codex / Claude / Agy</span>{' '}
                 <span className="hero-phrase">编排成小队——不止写代码，随时无感切回原生。</span>
               </>
             )}

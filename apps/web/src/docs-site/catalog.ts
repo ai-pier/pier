@@ -378,12 +378,12 @@ export const journeyCards: readonly JourneyCard[] = [
     bullets: {
       zh: [
         '同构 node() RPC + 出站 WSS openDeviceStream 跨设备穿透',
-        '顶栏多插件自动收拢「工具 ⌄」，git 非仓库目录自动隐藏',
+        '顶栏多插件自动收拢「工具 ⌄」，各工作区工具按需呈现',
         '单插件启动故障完全隔离，/api/plugins/diagnostics 一目了然',
       ],
       en: [
         'Isomorphic node() RPC + outbound WSS openDeviceStream tunnels',
-        'Collapsible "Tools ⌄" menu; Git auto-hides outside Git repos',
+        'Collapsible "Tools ⌄" menu; workspace tools appear on demand',
         'Single-plugin startup fault isolation & /api/plugins/diagnostics',
       ],
     },
@@ -574,8 +574,8 @@ export const packageMatrix: Array<{
   {
     pkg: '@ai-pier/plugin-git',
     role: {
-      zh: '跨设备 Git Diff 评审、行级批注回传草稿与本地提交（pier git、pier-git Skill；非 Git 目录自动隐藏）',
-      en: 'Cross-device Git diff review, line comments to Composer & local commit (pier git, pier-git Skill; auto-hides outside Git repos)',
+      zh: '跨设备 Git Diff 评审、行级批注回传草稿与本地提交（pier git、pier-git Skill）',
+      en: 'Cross-device Git diff review, line comments to Composer & local commit (pier git, pier-git Skill)',
     },
     slug: 'plugins',
   },
