@@ -18,7 +18,7 @@ import { HighlightedCode } from './HighlightedCode.tsx';
 import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
-import { useLongPress } from './useLongPress.ts';
+import { isInteractiveTarget, useLongPress } from './useLongPress.ts';
 import { webLink } from './view-data.ts';
 
 export { BubbleTransformer, UserBubbleMarkdown };
@@ -444,7 +444,14 @@ export function UserBubble({
       data-message-id={first.id}
       data-selectable-message={selectableMessage ? 'true' : undefined}
       data-selected={multiSelected ? 'true' : undefined}
-      onClick={multiSelectActive && onToggleMultiSelect ? onToggleMultiSelect : undefined}
+      onClick={
+        multiSelectActive && onToggleMultiSelect
+          ? (event) => {
+              if (isInteractiveTarget(event.target)) return;
+              onToggleMultiSelect();
+            }
+          : undefined
+      }
       {...longPress}
     >
       {selectControl}

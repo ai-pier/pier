@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import type { Adapter, Message, NativeSession, Session } from '../packages/core/src/index.ts';
+import type {
+  MessageActionProvider,
+  PierPlugin,
+  PierWebPluginHost,
+} from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import {
   formatMergedCopyText,
@@ -22,8 +27,12 @@ import {
 import { computeSelectionPopoverPosition } from '../packages/react/src/flow/selection-excerpt.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
-import { matterMemoryKeyPattern } from '../plugins/matters/src/model.ts';
 import {
+  matterMemoryKeyPattern,
+  type MatterWorkspaceSnapshot,
+} from '../plugins/matters/src/model.ts';
+import {
+  createSaveMemoryController,
   deriveMemoryContentFromExcerpts,
   deriveMemoryKeyFromExcerpts,
   deriveMemoryTitleFromExcerpts,
@@ -168,6 +177,130 @@ test('batch excerpt formatting, timeline sorting, popover geometry, and memory k
   assert.ok(derivedContent.includes('[助手]\nSecond answer'));
 });
 
+test('createSaveMemoryController hides action for archived matters, unbound sessions, and empty excerpts', () => {
+  let provider: MessageActionProvider | undefined;
+  const fakeHost = {
+    registerMessageActionProvider(fn: MessageActionProvider) {
+      provider = fn;
+      return () => {
+        provider = undefined;
+      };
+    },
+  } as unknown as PierWebPluginHost;
+
+  const workspace: MatterWorkspaceSnapshot = {
+    enabled: true,
+    revision: 1,
+    matters: [
+      {
+        id: 'm-active',
+        parentId: null,
+        title: 'Active Matter',
+        summary: '',
+        status: 'active',
+        policy: { defaultMaxAutoRounds: 20, autoWakeSupervisors: true },
+        createdAt: '2026-12-23T00:00:00.000Z',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+      {
+        id: 'm-archived',
+        parentId: null,
+        title: 'Archived Matter',
+        summary: '',
+        status: 'archived',
+        policy: { defaultMaxAutoRounds: 20, autoWakeSupervisors: true },
+        createdAt: '2026-12-23T00:00:00.000Z',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+    ],
+    bindings: [
+      {
+        sessionId: 'sess-active',
+        matterId: 'm-active',
+        role: 'coordinator',
+        contextMode: 'collaborate',
+        workState: 'active',
+        joinedAt: '2026-12-23T00:00:00.000Z',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+      {
+        sessionId: 'sess-archived',
+        matterId: 'm-archived',
+        role: 'member',
+        contextMode: 'organize',
+        workState: 'archived',
+        joinedAt: '2026-12-23T00:00:00.000Z',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+    ],
+    delegations: [],
+    memoryCounts: {},
+  };
+
+  const ctrl = createSaveMemoryController({
+    host: fakeHost,
+    getWorkspace: () => workspace,
+    onInvalidate: () => {},
+  });
+  assert.ok(provider);
+
+  const mkSession = (id: string): Session => ({
+    id,
+    nativeId: id,
+    agent: 'codex',
+    title: id,
+    cwd: '/tmp',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+    activity: { state: 'idle' },
+  });
+  const sampleExcerpt: MessageExcerpt = {
+    sessionId: 'sess-active',
+    messageIds: ['m1'],
+    role: 'assistant',
+    text: 'Key architectural conclusion',
+  };
+
+  const activeItems = provider!({
+    session: mkSession('sess-active'),
+    excerpts: [sampleExcerpt],
+    selectionKind: 'single',
+    isEn: false,
+    close: () => {},
+  });
+  assert.equal(activeItems?.length, 1);
+  assert.equal(activeItems?.[0]?.id, 'matters-save-memory');
+
+  const archivedItems = provider!({
+    session: mkSession('sess-archived'),
+    excerpts: [{ ...sampleExcerpt, sessionId: 'sess-archived' }],
+    selectionKind: 'single',
+    isEn: false,
+    close: () => {},
+  });
+  assert.deepEqual(archivedItems, []);
+
+  const unboundItems = provider!({
+    session: mkSession('sess-unbound'),
+    excerpts: [{ ...sampleExcerpt, sessionId: 'sess-unbound' }],
+    selectionKind: 'single',
+    isEn: false,
+    close: () => {},
+  });
+  assert.deepEqual(unboundItems, []);
+
+  const emptyItems = provider!({
+    session: mkSession('sess-active'),
+    excerpts: [],
+    selectionKind: 'multi',
+    isEn: false,
+    close: () => {},
+  });
+  assert.deepEqual(emptyItems, []);
+
+  ctrl.dispose();
+  assert.equal(provider, undefined);
+});
+
 async function createMultiSelectFixture(t: TestContext) {
   const state = await mkdtemp(join(tmpdir(), 'pier-msel-plugin-'));
   const projectDir = join(state, 'repo-main');
@@ -226,7 +359,9 @@ async function createMultiSelectFixture(t: TestContext) {
             makeMessage({
               id: 'm-a1',
               role: 'assistant',
-              text: '第一条回复：实测冷启动耗时降至 180ms，内存峰值下降 22%。',
+              text:
+                '第一条回复：实测冷启动耗时降至 180ms，内存峰值下降 22%。\n\n' +
+                '```ts\nconst bootMs = 180;\n```',
               at: '2026-12-23T01:02:00.000Z',
             }),
             makeMessage({
@@ -268,12 +403,40 @@ async function createMultiSelectFixture(t: TestContext) {
     },
   };
 
+  const faultyPluginEntry = join(state, 'faulty-action-probe.mjs');
+  await writeFile(
+    faultyPluginEntry,
+    `
+export function register(host) {
+  host.registerMessageActionProvider((ctx) => {
+    if (ctx.selectionKind !== 'single') return [];
+    return [
+      {
+        id: 'faulty-reject-action',
+        label: ctx.isEn ? 'Faulty Probe' : '故障探针',
+        onSelect: () => Promise.reject(new Error('Simulated plugin boom')),
+      },
+    ];
+  });
+}
+`,
+    'utf8',
+  );
+  const faultyPlugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'faulty-action-probe',
+    name: 'Faulty Action Probe',
+    version: '0.1.0',
+    description: 'Verifies plugin message action rejection isolation.',
+    web: { entryFile: faultyPluginEntry },
+  };
+
   const service = new PierService([{ adapter, source: 'mseltest' }], () => true);
   const journal = new SendJournal(state);
   const server = buildServer({
     service,
     journal,
-    plugins: [createMattersPlugin()],
+    plugins: [createMattersPlugin(), faultyPlugin],
     webRoot: resolve('apps/web/dist'),
   });
   t.after(async () => {
@@ -364,6 +527,16 @@ test(
         ({ themeMode }) => {
           localStorage.setItem('ai-pier.theme', themeMode);
           localStorage.setItem('ai-pier.editor-markdown', 'false');
+          const copied: string[] = [];
+          (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = copied;
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+              writeText: async (value: string) => {
+                copied.push(value);
+              },
+            },
+          });
         },
         { themeMode: theme },
       );
@@ -404,6 +577,13 @@ test(
         state: 'visible',
       });
 
+      // P2-3(b): Plugin action onSelect rejection surfaces visible error toast without crashing
+      await msgA1.getByTestId('message-action-plugin-faulty-reject-action').click();
+      const errToast = page.locator('[data-testid="forward-toast"].is-error');
+      await errToast.waitFor({ state: 'visible' });
+      assert.ok((await errToast.innerText()).includes('Simulated plugin boom'));
+      assert.deepEqual(pageErrors, []);
+
       // Enter multi-select from m-a2 (later message), then toggle m-u1 (earlier message)
       await msgA2.hover();
       await msgA2.getByTestId('message-action-select').click();
@@ -411,6 +591,18 @@ test(
       await thumbBar.waitFor({ state: 'visible' });
       assert.equal(await thumbBar.getByTestId('multi-select-count').innerText(), '已选 1 条');
       assert.equal(await msgA2.getByTestId('message-action-bar').count(), 0);
+
+      // P1-1 regression: clicking nested "复制代码" button inside m-a1 MUST NOT flip m-a1 selection
+      assert.equal(await msgA1.getAttribute('data-selected'), null);
+      const copyCodeBtn = msgA1.locator('.flow-code button', { hasText: '复制代码' });
+      await copyCodeBtn.click();
+      await msgA1.locator('.flow-code small', { hasText: '已复制' }).waitFor({ state: 'visible' });
+      assert.equal(
+        await msgA1.getAttribute('data-selected'),
+        null,
+        'clicking nested copy-code button must not toggle row selection',
+      );
+      assert.equal(await thumbBar.getByTestId('multi-select-count').innerText(), '已选 1 条');
 
       await msgU1.getByTestId('message-select-checkbox').click();
       assert.equal(await thumbBar.getByTestId('multi-select-count').innerText(), '已选 2 条');
@@ -582,6 +774,35 @@ test(
       await page
         .locator('.matter-memory-key', { hasText: memoryKey })
         .waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+
+      // P2-2: Manual duplicate key warns & blocks silent overwrite until explicit checkbox confirm
+      await msgA1.hover();
+      await msgA1.getByTestId('message-action-plugin-matters-save-memory').click();
+      await memModal.waitFor({ state: 'visible' });
+      await memModal.getByTestId('save-memory-key-input').fill(memoryKey);
+      await memModal.getByTestId('save-memory-overwrite-warning').waitFor({ state: 'visible' });
+      assert.equal(
+        await memModal.getByTestId('save-memory-submit').isDisabled(),
+        true,
+        'submit must be disabled until overwrite checkbox is confirmed',
+      );
+      const beforeOverwrite = await fixture.matters.getMatter(fixture.matterId);
+      assert.equal(
+        beforeOverwrite.memory.own.find((entry) => entry.key === memoryKey)?.title,
+        memoryTitle,
+      );
+      const updatedTitle = `冷启动结论-已确认覆盖 (${theme})`;
+      await memModal.getByTestId('save-memory-title-input').fill(updatedTitle);
+      await memModal.getByTestId('save-memory-overwrite-checkbox').check();
+      assert.equal(await memModal.getByTestId('save-memory-submit').isDisabled(), false);
+      await memModal.getByTestId('save-memory-submit').click();
+      await memModal.waitFor({ state: 'hidden' });
+      const afterOverwrite = await fixture.matters.getMatter(fixture.matterId);
+      assert.equal(
+        afterOverwrite.memory.own.find((entry) => entry.key === memoryKey)?.title,
+        updatedTitle,
+      );
 
       assert.deepEqual(pageErrors, []);
       await page.close();
@@ -622,6 +843,16 @@ test(
         ({ themeMode }) => {
           localStorage.setItem('ai-pier.theme', themeMode);
           localStorage.setItem('ai-pier.editor-markdown', 'false');
+          const copied: string[] = [];
+          (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = copied;
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+              writeText: async (value: string) => {
+                copied.push(value);
+              },
+            },
+          });
         },
         { themeMode: theme },
       );
@@ -699,10 +930,18 @@ test(
       assert.ok(savedEntry.content.includes('第一条需求：核对冷启动基线与内存占用'));
       assert.ok(savedEntry.content.includes('第一条回复：实测冷启动耗时降至 180ms'));
 
-      // Partial selection popover on mobile stays strictly inside viewport
+      // Partial selection popover on mobile stays strictly inside viewport with >= 44px touch targets
       await selectSubstringInMessage(page, 'm-a1', '内存峰值下降 22%');
       const popover = page.getByTestId('text-selection-popover');
       await popover.waitFor({ state: 'visible' });
+      for (const id of [
+        'selection-action-quote',
+        'selection-action-forward',
+        'selection-plugin-action-matters-save-memory',
+      ]) {
+        const btnBox = await popover.getByTestId(id).boundingBox();
+        assert.ok(btnBox && btnBox.height >= 44, `mobile selection popover ${id} height >= 44px`);
+      }
       const popBox = await popover.boundingBox();
       assert.ok(popBox);
       assert.ok(

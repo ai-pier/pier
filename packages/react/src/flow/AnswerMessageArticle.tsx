@@ -10,7 +10,7 @@ import { messageExcerptKey } from './message-multiselect.ts';
 import { MessageActionBar } from './MessageActionBar.tsx';
 import { CheckIcon } from './MessageActionIcons.tsx';
 import type { MessageActionsResolver } from './TextSelectionActionPopover.tsx';
-import { useLongPress } from './useLongPress.ts';
+import { isInteractiveTarget, useLongPress } from './useLongPress.ts';
 
 function SelectCheckbox({
   checked,
@@ -190,7 +190,14 @@ export function AnswerMessageArticle({
       data-message-id={message.id}
       data-selectable-message={excerpt ? 'true' : undefined}
       data-selected={isSelected ? 'true' : undefined}
-      onClick={canSelect ? handleToggle : undefined}
+      onClick={
+        canSelect
+          ? (event) => {
+              if (isInteractiveTarget(event.target)) return;
+              handleToggle();
+            }
+          : undefined
+      }
       {...longPress}
     >
       {canSelect ? (

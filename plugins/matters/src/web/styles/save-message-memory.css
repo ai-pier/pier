@@ -143,6 +143,38 @@
   border-color: var(--link-color);
 }
 
+.matter-save-mem-overwrite {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--tone-warning-border, rgba(217, 119, 6, 0.35));
+  background: var(--tone-warning-bg, rgba(245, 158, 11, 0.1));
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.matter-save-mem-overwrite-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.matter-save-mem-overwrite-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.matter-save-mem-overwrite-check input {
+  flex: none;
+  margin: 0;
+}
+
 .matter-save-mem-error {
   padding: 8px 10px;
   border-radius: var(--radius-sm);

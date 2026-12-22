@@ -34,20 +34,47 @@ export function SaveMessageMemoryModal({
   const [key, setKey] = useState(draft.initialKey);
   const [title, setTitle] = useState(draft.initialTitle);
   const [content, setContent] = useState(draft.initialContent);
+  const [existingOwnByKey, setExistingOwnByKey] = useState<ReadonlyMap<string, string> | null>(
+    null,
+  );
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   submittingRef.current = submitting;
+  const normalizedKey = key.trim().toLowerCase();
+  const collidingTitle = existingOwnByKey?.get(normalizedKey);
+  const requiresOverwriteConfirm = collidingTitle !== undefined && !confirmOverwrite;
 
   useEffect(() => {
     setKey(draft.initialKey);
     setTitle(draft.initialTitle);
     setContent(draft.initialContent);
+    setExistingOwnByKey(null);
+    setConfirmOverwrite(false);
     setErrorText(null);
     setSubmitting(false);
     const timer = setTimeout(() => focusInputIfDesktop(titleInputRef.current), 0);
     return () => clearTimeout(timer);
   }, [draft]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void client
+      .getMatterMemory(draft.matterId, { signal: controller.signal })
+      .then((mem) => {
+        if (controller.signal.aborted) return;
+        setExistingOwnByKey(new Map(mem.own.map((entry) => [entry.key, entry.title])));
+      })
+      .catch(() => {
+        // Defer lookup to submit time so transient fetch errors never silently overwrite.
+      });
+    return () => controller.abort();
+  }, [client, draft.matterId]);
+
+  useEffect(() => {
+    setConfirmOverwrite(false);
+  }, [normalizedKey]);
 
   useEffect(() => {
     const releaseLock = acquireBodyScrollLock();
@@ -70,7 +97,6 @@ export function SaveMessageMemoryModal({
     if (submittingRef.current) return;
     setErrorText(null);
 
-    const normalizedKey = key.trim().toLowerCase();
     const trimmedTitle = title.trim();
     const trimmedContent = content.trim();
 
@@ -106,10 +132,34 @@ export function SaveMessageMemoryModal({
       );
       return;
     }
+    if (requiresOverwriteConfirm) {
+      setErrorText(
+        isEn
+          ? `Key "${normalizedKey}" already exists. Confirm overwrite before saving.`
+          : `记忆键「${normalizedKey}」已存在，请先勾选确认覆盖后再保存。`,
+      );
+      return;
+    }
 
     submittingRef.current = true;
     setSubmitting(true);
     try {
+      // Ensure we always check latest own memory keys before writing if initial fetch hasn't settled.
+      if (existingOwnByKey === null) {
+        const mem = await client.getMatterMemory(draft.matterId);
+        const loadedMap = new Map(mem.own.map((entry) => [entry.key, entry.title]));
+        setExistingOwnByKey(loadedMap);
+        if (loadedMap.has(normalizedKey) && !confirmOverwrite) {
+          submittingRef.current = false;
+          setSubmitting(false);
+          setErrorText(
+            isEn
+              ? `Key "${normalizedKey}" already exists. Confirm overwrite before saving.`
+              : `记忆键「${normalizedKey}」已存在，请先勾选确认覆盖后再保存。`,
+          );
+          return;
+        }
+      }
       const saved = await client.upsertMatterMemory(draft.matterId, {
         key: normalizedKey,
         title: trimmedTitle,
@@ -201,9 +251,39 @@ export function SaveMessageMemoryModal({
                 disabled={submitting}
                 data-testid="save-memory-key-input"
                 placeholder="note-summary"
-                onChange={(event) => setKey(event.target.value)}
+                onChange={(event) => {
+                  setKey(event.target.value);
+                  setErrorText(null);
+                }}
               />
             </label>
+
+            {collidingTitle !== undefined && (
+              <div
+                className="matter-save-mem-overwrite"
+                role="status"
+                data-testid="save-memory-overwrite-warning"
+              >
+                <p className="matter-save-mem-overwrite-text">
+                  {isEn
+                    ? `Key "${normalizedKey}" already exists ("${collidingTitle}"). Continuing will overwrite the existing entry.`
+                    : `该 key「${normalizedKey}」已存在（原题：${collidingTitle}），继续保存将覆盖原内容。`}
+                </p>
+                <label className="matter-save-mem-overwrite-check">
+                  <input
+                    type="checkbox"
+                    checked={confirmOverwrite}
+                    disabled={submitting}
+                    data-testid="save-memory-overwrite-checkbox"
+                    onChange={(event) => {
+                      setConfirmOverwrite(event.target.checked);
+                      setErrorText(null);
+                    }}
+                  />
+                  <span>{isEn ? 'Confirm overwrite existing memory' : '确认覆盖已有共享记忆'}</span>
+                </label>
+              </div>
+            )}
 
             <label className="matter-save-mem-field">
               <span>{isEn ? 'Title' : '标题'}</span>
@@ -251,15 +331,19 @@ export function SaveMessageMemoryModal({
               type="submit"
               className="matter-save-mem-btn is-primary"
               data-testid="save-memory-submit"
-              disabled={submitting}
+              disabled={submitting || requiresOverwriteConfirm}
             >
               {submitting
                 ? isEn
                   ? 'Saving…'
                   : '保存中…'
-                : isEn
-                  ? 'Save to Shared Memory'
-                  : '保存至共享记忆'}
+                : collidingTitle !== undefined
+                  ? isEn
+                    ? 'Overwrite & Save'
+                    : '确认覆盖并保存'
+                  : isEn
+                    ? 'Save to Shared Memory'
+                    : '保存至共享记忆'}
             </button>
           </footer>
         </form>
