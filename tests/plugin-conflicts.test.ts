@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
@@ -407,4 +407,98 @@ test('human lifecycle wraps native delivery and exposes durable operation outcom
   } finally {
     await server.close();
   }
+});
+
+test('async creation hooks chain text and format local and workspace mentions with effective MCP access', async (t) => {
+  const state = await temporaryState(t);
+  const created: { text: string; access?: string }[] = [];
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async permissionModes() {
+      return [{ id: 'read-only', label: 'Read', description: 'Read' }];
+    },
+    async list() {
+      return [];
+    },
+    async lookup() {
+      throw new Error('No session lookup requested');
+    },
+    async read() {
+      throw new Error('No summary requested');
+    },
+    async send() {
+      throw new Error('No messages expected');
+    },
+    async create(_dir, text, _images, _settings, options) {
+      created.push({ text, access: options?.pierMcp });
+      return { nativeId: randomUUID() };
+    },
+  };
+  const service = new PierService([{ source: state, adapter }], () => true);
+  const journal = new SendJournal(state);
+  const server = buildServer({
+    service,
+    journal,
+    plugins: [
+      {
+        id: 'prepare',
+        name: 'Prepare',
+        protocolVersion: 1,
+        server(host) {
+          host.registerSessionCreationHook!(
+            async ({ text, supportsPierMcp, pierMcp, settings, pluginData }) => {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              if (pluginData?.restricted) return { text, restrictedMcp: true };
+              return {
+                text: [text, supportsPierMcp, pierMcp ?? 'unset', settings?.permissionMode].join(
+                  '/',
+                ),
+                pierMcp: 'read-write',
+              };
+            },
+          );
+          host.registerSessionCreationHook!(({ text }) => ({ text: text + '/next' }));
+        },
+      },
+    ],
+  });
+  t.after(() => server.close());
+  const create = (workspace: boolean, extra: Record<string, unknown> = {}) =>
+    server.inject({
+      method: 'POST',
+      url: workspace ? '/api/workspace/sessions' : '/api/sessions',
+      headers: { authorization: 'Bearer ' + journal.token },
+      payload: {
+        agent: 'codex',
+        text: 'test',
+        requestId: randomUUID(),
+        cwd: state,
+        pluginData: { prepare: true },
+        ...(workspace && { deviceId: hostname() }),
+        mentions: [{ sessionId: 'peer', mode: 'reference' }],
+        ...extra,
+      },
+    });
+  for (const workspace of [false, true]) {
+    const res = await create(workspace, { settings: { permissionMode: 'read-only' } });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.equal(created.at(-1)?.access, 'read');
+    assert.match(created.at(-1)!.text, /^test\/true\/unset\/read-only\/next/);
+    assert.match(created.at(-1)!.text, /session_read/);
+  }
+  assert.equal((await create(false)).statusCode, 200);
+  assert.equal(created.at(-1)?.access, 'read-write');
+  assert.equal((await create(false, { pierMcp: 'read' })).statusCode, 200);
+  assert.equal(created.at(-1)?.access, 'read');
+  assert.match(created.at(-1)!.text, /^test\/true\/read/);
+  const conflict = await create(false, { pierMcp: 'read', pluginData: { restricted: true } });
+  assert.equal(conflict.statusCode, 409);
+  assert.equal(conflict.json().error.code, 'plugin_conflict');
+  Object.assign(adapter, { supportsPierMcp: false });
+  assert.equal((await create(true)).statusCode, 200);
+  assert.equal(created.at(-1)?.access, undefined);
+  assert.match(created.at(-1)!.text, /^test\/false/);
+  assert.doesNotMatch(created.at(-1)!.text, /session_read/);
+  assert.equal((await create(false, { pluginData: { restricted: true } })).statusCode, 409);
 });

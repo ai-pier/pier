@@ -14,6 +14,7 @@ import type {
   MatterContextFilter,
   MatterContextSnapshot,
   MatterDelegation,
+  MatterExperimentalSettings,
   MatterGrantSummary,
   MatterMemoryEntry,
   MatterSessionBinding,
@@ -33,6 +34,20 @@ export class MattersClient {
   private readonly api: JsonClient;
   constructor(api: JsonClient) {
     this.api = api;
+  }
+  getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterExperimentalSettings>('/api/matters/settings', options);
+  }
+  updateExperimentalSettings(
+    patch: Partial<MatterExperimentalSettings>,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<MatterExperimentalSettings>('/api/matters/settings', {
+      signal: options.signal,
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
   }
   mattersWorkspace(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<MatterWorkspaceSnapshot>('/api/matters/workspace', options);
@@ -280,6 +295,18 @@ export class MattersClient {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
       },
+    );
+  }
+  takeoverDelegation(delegationId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterDelegation>(
+      '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/takeover',
+      { method: 'POST', signal: options.signal },
+    );
+  }
+  resumeDelegation(delegationId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterDelegation>(
+      '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/resume',
+      { method: 'POST', signal: options.signal },
     );
   }
   escalateDelegation(

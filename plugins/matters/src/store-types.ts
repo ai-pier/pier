@@ -8,6 +8,8 @@ import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
   CreateMatterInput,
+  DelegationInput,
+  MatterExperimentalSettings,
   DelegationStatus,
   EffectiveMatterMemory,
   IssueMatterGrantInput,
@@ -99,6 +101,7 @@ export type DelegationRow = {
   escalation_revision?: number | string;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
+  input_rev: number | string;
   callback_revision: number | string;
   callback_json: string | null;
   created_at: string;
@@ -118,6 +121,11 @@ export interface MatterDelegationFilter {
 
 export interface DelegationTransitionPatch {
   expected?: MatterDelegation;
+  input?: DelegationInput;
+  bumpInputRev?: boolean;
+  consumedInputs?: string[];
+  clearInputs?: boolean;
+  clearUnknown?: boolean;
   observation?: CallbackSignal;
   child?: ChildRound;
   progressOnly?: boolean;
@@ -169,6 +177,13 @@ export interface MattersStoreLike {
   readonly revision: number;
   init?(): MaybePromise<void>;
   close(): MaybePromise<void>;
+  getExperimentalSettings(): MaybePromise<MatterExperimentalSettings>;
+  updateExperimentalSettings(
+    patch: Partial<MatterExperimentalSettings>,
+  ): MaybePromise<MatterExperimentalSettings>;
+  listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;
+  upsertDelegationInput(id: string, input: DelegationInput): MaybePromise<void>;
+  clearDelegationInputs(id: string): MaybePromise<void>;
   listMatters(options?: {
     parentId?: string | null;
     includeArchived?: boolean;

@@ -335,13 +335,20 @@ export interface TrustedCallerSession {
   restrictedPluginId: string;
   access?: PierMcpAccess;
 }
+export type SessionCreationHookResult =
+  | { text: string; restrictedMcp: true }
+  | { text: string; restrictedMcp?: false; pierMcp?: PierMcpAccess };
+
 export type SessionCreationHook = (input: {
   requestId: string;
   agent: Agent;
   cwd: string;
   text: string;
   pluginData?: Record<string, unknown>;
-}) => { text: string; restrictedMcp: true } | undefined;
+  pierMcp?: PierMcpAccess;
+  supportsPierMcp: boolean;
+  settings?: ReplySettings;
+}) => Promise<SessionCreationHookResult | undefined> | SessionCreationHookResult | undefined;
 
 /**
  * How a newly created session relates to an existing session.
@@ -495,7 +502,7 @@ export interface PierPluginServerHost {
   readOperation(requestId: string): Promise<PluginOperationRecord | undefined>;
   /** Notified after a new native session is created (local or remote). */
   onSessionCreated(listener: (info: SessionCreatedInfo) => void | Promise<void>): () => void;
-  /** Opt a local web creation into only this plugin's tools on MCP-capable runtimes. */
+  /** Prepare a local web creation before formatting mentions and contributing prompts. */
   registerSessionCreationHook?(hook: SessionCreationHook): void;
   /**
    * Register a generic read-only default permission mode contributor. The host

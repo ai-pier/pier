@@ -39,11 +39,13 @@ import {
   type Matter,
   type MatterContextMode,
   type MatterDefaultPermissionMode,
+  type DelegationInput,
   type MatterDelegation,
   type MatterEscalation,
   type MatterGrantMode,
   type MatterGrantSummary,
   type MatterMemoryEntry,
+  type MatterExperimentalSettings,
   type MatterPolicy,
   type MatterSessionBinding,
   type MatterSessionRole,
@@ -55,6 +57,12 @@ import {
 } from './model.ts';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
+  assertArchivable,
+  parseExperimentalSettings,
+  mergeExperimentalSettings,
+  mapDelegationInput,
+  delegationInputValues,
+  type DelegationInputRow,
   mapDelegation,
   buildEscalationClaimToken,
   isSameEscalationDecision,
@@ -432,7 +440,32 @@ export class MattersStore {
       );
       CREATE INDEX IF NOT EXISTS matter_delegations_matter ON matter_delegations(matter_id);
       CREATE INDEX IF NOT EXISTS matter_delegations_supervisor ON matter_delegations(supervisor_session_id);
-      CREATE INDEX IF NOT EXISTS matter_delegations_child ON matter_delegations(child_session_id);`);
+      CREATE INDEX IF NOT EXISTS matter_delegations_child ON matter_delegations(child_session_id);
+      CREATE TABLE IF NOT EXISTS matter_project_roots (
+        matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+        root_key TEXT NOT NULL, display_path TEXT NOT NULL, added_at TEXT NOT NULL,
+        added_by_request_id TEXT, PRIMARY KEY(matter_id, root_key)
+      );
+      CREATE INDEX IF NOT EXISTS matter_root_lookup ON matter_project_roots(root_key);
+      CREATE TABLE IF NOT EXISTS matter_intakes (
+        request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
+        decision TEXT, pending_json TEXT, target_matter_id TEXT, duplicate_session_id TEXT,
+        created_matter_id TEXT, created_title TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
+        suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone INTEGER NOT NULL DEFAULT 0,
+        input_rev INTEGER NOT NULL DEFAULT 0, manual_override INTEGER NOT NULL DEFAULT 0,
+        pending_wakeup_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS matter_intake_roots (
+        request_id TEXT NOT NULL REFERENCES matter_intakes(request_id) ON DELETE CASCADE,
+        matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+        root_key TEXT NOT NULL, PRIMARY KEY(request_id, matter_id, root_key)
+      );
+      CREATE TABLE IF NOT EXISTS matter_delegation_inputs (
+        delegation_id TEXT NOT NULL REFERENCES matter_delegations(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL, state TEXT NOT NULL, delivery TEXT, turn_id TEXT,
+        queued_id TEXT, client_message_id TEXT, text_preview TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY(delegation_id, request_id)
+      );`);
     // Safe idempotent migration for pre-existing matters.sqlite databases.
     const matterCols = new Set(
       (this.db.prepare("PRAGMA table_info('matters')").all() as Array<{ name: string }>).map(
@@ -507,6 +540,22 @@ export class MattersStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const columns = this.db.prepare("PRAGMA table_info('matter_delegations')").all();
+      for (const [name, type] of Object.entries({
+        dispatch_mode: "TEXT NOT NULL DEFAULT 'work'",
+        cwd: 'TEXT',
+        device_id: 'TEXT',
+        target_delegation_id: 'TEXT',
+        worktree_managed: 'INTEGER NOT NULL DEFAULT 0',
+        worktree_path: 'TEXT',
+        worktree_branch: 'TEXT',
+        worktree_repo_root: 'TEXT',
+        worktree_base_branch: 'TEXT',
+        worktree_base_commit: 'TEXT',
+        input_rev: 'INTEGER NOT NULL DEFAULT 1',
+      })) {
+        if (!columns.some((c) => c.name === name))
+          this.db.exec(`ALTER TABLE matter_delegations ADD COLUMN ${name} ${type}`);
+      }
       if (!columns.some((c) => c.name === 'callback_revision')) {
         this.db
           .exec(`ALTER TABLE matter_delegations ADD COLUMN callback_revision INTEGER NOT NULL DEFAULT 0;
@@ -662,8 +711,57 @@ export class MattersStore {
     return this.requireMatter(id);
   }
 
+  getExperimentalSettings() {
+    const row = this.db
+      .prepare("SELECT value FROM matter_settings WHERE key = 'experimental_settings'")
+      .get();
+    return parseExperimentalSettings(row?.value as string | undefined);
+  }
+
+  updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const settings = mergeExperimentalSettings(this.getExperimentalSettings(), patch);
+      this.db
+        .prepare(
+          `INSERT INTO matter_settings(key, value) VALUES ('experimental_settings', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+        )
+        .run(JSON.stringify(settings));
+      this.db.exec('COMMIT');
+      this.touch();
+      return settings;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   updateMatter(id: string, input: UpdateMatterInput): Matter {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updated = this.updateMatterLocked(id, input);
+      this.db.exec('COMMIT');
+      this.touch();
+      return updated;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private updateMatterLocked(id: string, input: UpdateMatterInput): Matter {
     const current = this.requireMatter(id);
+    if (current.status !== 'archived' && input.status === 'archived') {
+      assertArchivable(
+        !!this.db
+          .prepare(
+            `SELECT 1 FROM matter_delegations WHERE matter_id = ?
+        AND status NOT IN ('completed','cancelled') LIMIT 1`,
+          )
+          .get(id),
+      );
+    }
     const title =
       input.title !== undefined
         ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
@@ -715,7 +813,6 @@ export class MattersStore {
         now,
         id,
       );
-    this.touch();
     return this.requireMatter(id);
   }
 
@@ -1538,6 +1635,33 @@ export class MattersStore {
     }
   }
 
+  listDelegationInputs(id: string) {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM matter_delegation_inputs WHERE delegation_id=? ORDER BY updated_at,request_id',
+      )
+      .all(id) as DelegationInputRow[];
+    return rows.map(mapDelegationInput);
+  }
+
+  upsertDelegationInput(id: string, input: DelegationInput) {
+    this.db
+      .prepare(
+        `INSERT INTO matter_delegation_inputs
+        (delegation_id, request_id, state, delivery, turn_id, queued_id, client_message_id, text_preview, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(delegation_id,request_id) DO UPDATE SET
+          state=excluded.state, delivery=excluded.delivery, turn_id=excluded.turn_id,
+          queued_id=excluded.queued_id, client_message_id=excluded.client_message_id,
+          text_preview=excluded.text_preview, updated_at=excluded.updated_at`,
+      )
+      .run(...delegationInputValues(id, input));
+  }
+
+  clearDelegationInputs(id: string) {
+    this.db.prepare('DELETE FROM matter_delegation_inputs WHERE delegation_id=?').run(id);
+  }
+
   transitionDelegation(id: string, patch: DelegationTransitionPatch): MatterDelegation | undefined {
     let result: MatterDelegation;
     let released: string | undefined;
@@ -1555,7 +1679,7 @@ export class MattersStore {
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, input_rev = input_rev + ?
          WHERE id = ? RETURNING *`,
         )
         .get(
@@ -1571,8 +1695,22 @@ export class MattersStore {
           v.completedAt,
           v.revision,
           v.json,
+          Number(!!patch.bumpInputRev),
           id,
         ) as unknown as DelegationRow;
+      if (patch.consumedInputs?.length)
+        this.db
+          .prepare(
+            `DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state='delivered'
+          AND request_id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(id, JSON.stringify(patch.consumedInputs));
+      if (patch.clearInputs) this.clearDelegationInputs(id);
+      if (patch.clearUnknown)
+        this.db
+          .prepare("DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state='unknown'")
+          .run(id);
+      if (patch.input) this.upsertDelegationInput(id, patch.input);
       result = mapDelegation(row);
       released = v.released;
       if (patch.observation && result.status === 'completed') {

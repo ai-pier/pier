@@ -352,6 +352,44 @@ test('Old binding table migrates in place and a fresh store consumes the index d
   }
 });
 
+test('SQLite upgrade preserves existing delegations, defaults new fields and fails closed on malformed settings', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-v6-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const before = new MattersStore(dir);
+  const matter = before.createMatter({ title: 'Before migration' });
+  const task = before.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: 'lead',
+    childSessionId: 'worker',
+    goal: 'Finish',
+  });
+  before.close();
+  const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+  db.exec(`ALTER TABLE matter_delegations DROP COLUMN dispatch_mode;
+    ALTER TABLE matter_delegations DROP COLUMN worktree_managed;
+    ALTER TABLE matter_delegations DROP COLUMN input_rev;
+    INSERT INTO matter_settings (key,value) VALUES ('experimental_settings','{"enabled":true,"rolePrompts":false}')`);
+  const upgraded = new MattersStore(dir);
+  try {
+    assert.equal(upgraded.getExperimentalSettings().enabled, false);
+    assert.equal(upgraded.requireDelegation(task.id).inputRev, 1);
+    assert.deepEqual(
+      {
+        ...db
+          .prepare('SELECT dispatch_mode,worktree_managed FROM matter_delegations WHERE id=?')
+          .get(task.id),
+      },
+      { dispatch_mode: 'work', worktree_managed: 0 },
+    );
+    for (const table of ['project_roots', 'intakes', 'intake_roots', 'delegation_inputs']) {
+      db.prepare('SELECT * FROM matter_' + table + ' LIMIT 0').all();
+    }
+  } finally {
+    db.close();
+    upgraded.close();
+  }
+});
+
 test('Escalation card text strips inline Markdown from reason and lastSummary fallback', () => {
   const reason = '请拍板 **PPE 0.15.3** 原生样式：`pnpm test` 已全部通过';
   assert.equal(
@@ -910,7 +948,7 @@ test(
       (await clientApi.getMatter(matter.id)).members.find((m) => m.sessionId === midId)?.workState,
       'active',
     );
-    // 6. Coordinator MCP session_send does NOT pause delegation, whereas direct human send DOES!
+    // 6. Agent and human messages keep the delegation active.
     const delMC = await clientApi.createDelegation({
       matterId: matter.id,
       supervisorSessionId: topId,
@@ -939,22 +977,24 @@ test(
       (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
       'active',
     );
-    // Direct human send pauses auto-callback!
     await client.send(workerCId, 'Human stepping in directly', randomUUID());
-    const wsAfterHuman = await clientApi.mattersWorkspace();
-    assert.equal(
-      wsAfterHuman.delegations.find((d) => d.id === delMC.id)?.status,
-      'paused-by-human',
-      'direct human send must pause active delegation',
+    await waitFor(
+      async () =>
+        (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)
+          ?.inputRev === 2,
     );
-    const topCountBefore = topRec.received.length;
+    assert.equal(
+      (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
+      'active',
+    );
+    const before = topRec.received.length;
+    mock.setActivity(topRec.nativeId, 'idle');
     mock.setActivity(workerC.nativeId, 'idle', { assistantReply: 'Done with human turn.' });
-    await new Promise((r) => setTimeout(r, 220));
-    assert.equal(
-      topRec.received.length,
-      topCountBefore,
-      'paused-by-human delegation must not wake supervisor',
-    );
+    await waitFor(() => topRec.received.length === before + 1);
+    assert.match(parseMatterCallbackEnvelope(topRec.received.at(-1)!).body, /Done with human turn/);
+    await clientApi.updateDelegation(delMC.id, { status: 'completed' });
+    await assert.rejects(() => clientApi.takeoverDelegation(delMC.id), { status: 409 });
+    const topCountBefore = topRec.received.length;
 
     // 7. Circuit breaker (maxAutoRounds: 1) & explicit escalation
     const delMD = await clientApi.createDelegation({
@@ -1345,6 +1385,19 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     JSON.parse(
       (await execFileAsync(process.execPath, [cliEntry, 'matter', ...args], { env })).stdout,
     );
+  assert.equal((await cli('settings')).enabled, false);
+  const settings = await cli(
+    'settings',
+    '--experimental',
+    'on',
+    '--auto-group',
+    'off',
+    '--set',
+    '{"rolePrompts":{"plan":"Plan"}}',
+  );
+  assert.equal(settings.enabled, true);
+  assert.equal(settings.autoGroupEnabled, false);
+  assert.equal(settings.rolePrompts.plan, 'Plan');
   assert.equal((await cli('show', cliMatter.id)).members[0].contextMode, 'collaborate');
 
   // New matter defaults to matterLimits.defaultMaxAutoRounds (20), and `pier matter update` supports
@@ -1434,6 +1487,8 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   assert.equal(approval.status, 'waiting-approval');
   assert.equal(approval.autoRounds, 0);
   assert.equal(approval.pendingCallback, false);
+  assert.equal((await cli('takeover', approval.id)).status, 'paused-by-human');
+  assert.equal((await cli('resume', approval.id)).status, 'waiting-approval');
   const solo = await cli(
     'dispatch',
     cliMatter.id,
@@ -2513,7 +2568,7 @@ test(
 );
 
 test(
-  'Needs Attention triage: deduplicated needs-human counts, 72h failed alignment, thread.top escalation action card, human send auto-clear, and sidebar one-click clear',
+  'Needs Attention triage: deduplicated needs-human counts, 72h failed alignment, thread.top escalation action card, human send preserves alerts, and sidebar one-click clear',
   { timeout: 90_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'pier-attention-triage-'));
@@ -2598,7 +2653,7 @@ test(
       });
     }
 
-    // 1. Human send to a needs-human child automatically transitions to paused-by-human while preserving escalation history
+    // 1. Human send to a needs-human child preserves the escalation until explicit resume
     const delHuman = await matters.createDelegation({
       matterId: subMatter.id,
       supervisorSessionId: supId,
@@ -2617,25 +2672,23 @@ test(
     await client.send(childHumanId, '我自己接管处理，直接复用 requestId', randomUUID());
     await waitFor(async () => {
       const ws = await matters.mattersWorkspace();
-      return ws.delegations.find((d) => d.id === delHuman.id)?.status === 'paused-by-human';
+      return ws.delegations.find((d) => d.id === delHuman.id)?.inputRev === 2;
     });
-    const pausedAfterSend = (await matters.mattersWorkspace()).delegations.find(
+    const afterSend = (await matters.mattersWorkspace()).delegations.find(
       (d) => d.id === delHuman.id,
     )!;
-    assert.equal(pausedAfterSend.status, 'paused-by-human');
-    assert.equal(
-      pausedAfterSend.escalation?.reason,
-      'Need confirmation on idempotency key strategy',
-    );
-    assert.deepEqual(pausedAfterSend.escalation?.options, [
-      'Reuse request ID',
-      'Generate per attempt',
-    ]);
-    assert.ok(pausedAfterSend.escalation?.resolvedAt, 'resolvedAt recorded on human takeover');
+    assert.equal(afterSend.status, 'needs-human');
+    assert.equal(afterSend.escalation?.reason, 'Need confirmation on idempotency key strategy');
+    assert.deepEqual(afterSend.escalation?.options, ['Reuse request ID', 'Generate per attempt']);
+    assert.equal(afterSend.escalation?.resolvedAt, undefined);
+    assert.equal((await client.attention({ sessionIds: [childHumanId] })).total, 1);
+    const resumed = await matters.resumeDelegation(delHuman.id);
+    assert.equal(resumed.escalation, undefined);
+    assert.equal(resumed.status, 'active');
     assert.equal(
       (await client.attention({ sessionIds: [childHumanId] })).total,
       0,
-      'needs-human alert cleared from /api/attention immediately after human send',
+      'needs-human alert cleared from /api/attention after resume',
     );
 
     // 2. Create 2 needs-human escalations under the same supervisor (plus 1 recent failed + 1 >72h stale failed)
@@ -4039,7 +4092,7 @@ test(
         }
       },
       onEvent: () => () => {},
-      onHumanSend: () => () => {},
+      onHumanSendLifecycle: () => () => {},
       onSessionCreated: () => () => {},
       registerCreatePromptContributor() {},
       registerSendPromptContributor() {},
@@ -4418,7 +4471,9 @@ test(
     const childPausedNative = dispPaused.receipt.nativeId;
     const delPausedId = dispPaused.delegation!.id;
 
-    // Human intervenes -> paused-by-human
+    // Only explicit takeover pauses automatic review.
+    await assert.rejects(() => matters.resumeDelegation(delPausedId), { status: 409 });
+    await matters.takeoverDelegation(delPausedId);
     await client.send(childPausedId, 'Human tweak on feature P', randomUUID());
     assert.equal(
       (await matters.mattersWorkspace()).delegations.find((d) => d.id === delPausedId)?.status,
@@ -4437,11 +4492,7 @@ test(
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(supRec.received.length, 0, 'paused child must not wake supervisor');
 
-    // User clicks 「恢复托管」 (PATCH status=active + resetAutoRounds=true)
-    const resumedPaused = await matters.updateDelegation(delPausedId, {
-      status: 'active',
-      resetAutoRounds: true,
-    });
+    const resumedPaused = await matters.resumeDelegation(delPausedId);
     assert.equal(resumedPaused.status, 'reviewing');
     assert.equal(resumedPaused.autoRounds, 1);
     assert.equal(resumedPaused.pendingCallback, true);
@@ -4519,6 +4570,7 @@ test(
     const childRunningNative = dispRunning.receipt.nativeId;
     const delRunningId = dispRunning.delegation!.id;
 
+    await matters.takeoverDelegation(delRunningId);
     await client.send(childRunningId, 'Human guidance while running', randomUUID());
     const resumedRunning = await matters.updateDelegation(delRunningId, {
       status: 'active',
@@ -4553,6 +4605,7 @@ test(
     const childNoWakeId = dispNoWake.receipt.sessionId!;
     const childNoWakeNative = dispNoWake.receipt.nativeId;
     const delNoWakeId = dispNoWake.delegation!.id;
+    await matters.takeoverDelegation(delNoWakeId);
     await client.send(childNoWakeId, 'Human pause on no-wake task', randomUUID());
     mock.setActivity(childNoWakeNative, 'idle', { assistantReply: 'No-wake task done.' });
     await waitFor(

@@ -15,6 +15,7 @@ import {
   type InheritedMemoryGroup,
   type Matter,
   type MatterMemoryEntry,
+  type MatterExperimentalSettings,
   type MatterPolicy,
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
@@ -24,6 +25,9 @@ import {
 } from './model.ts';
 import {
   clampRounds,
+  assertArchivable,
+  parseExperimentalSettings,
+  mergeExperimentalSettings,
   cleanDefaultPermissionMode,
   cleanOptional,
   cleanOptionalId,
@@ -214,64 +218,110 @@ export class PostgresMattersStore
     return mapMatter(res.rows[0]);
   }
 
+  async getExperimentalSettings() {
+    this.ensureOpen();
+    const { rows } = await this.db.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings'`,
+    );
+    return parseExperimentalSettings(rows[0]?.value);
+  }
+
+  async updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {
+    this.ensureOpen();
+    const settings = await this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO ${this.tables.settings}(key,value) VALUES ('experimental_settings',$1)
+        ON CONFLICT(key) DO NOTHING`,
+        [JSON.stringify(parseExperimentalSettings())],
+      );
+      const { rows } = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings' FOR UPDATE`,
+      );
+      const merged = mergeExperimentalSettings(parseExperimentalSettings(rows[0].value), patch);
+      await tx.query(
+        `UPDATE ${this.tables.settings} SET value=$1 WHERE key='experimental_settings'`,
+        [JSON.stringify(merged)],
+      );
+      return merged;
+    });
+    this.touch();
+    return settings;
+  }
+
   async updateMatter(id: string, input: UpdateMatterInput): Promise<Matter> {
     this.ensureOpen();
-    const current = await this.requireMatter(id);
-    const title =
-      input.title !== undefined
-        ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
-        : current.title;
-    const summary =
-      input.summary !== undefined
-        ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
-        : current.summary;
-    const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
-    if (parentId !== current.parentId) {
-      await this.assertValidParent(id, parentId);
-    }
-    const status = input.status ?? current.status;
-    if (!matterStatuses.includes(status)) {
-      throw new PierError('invalid_request', '事项状态无效。', 400);
-    }
-    const scopeKey =
-      input.scopeKey !== undefined
-        ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
-        : (current.scopeKey ?? null);
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      current.policy.defaultPermissionMode,
-    );
-    const policy: MatterPolicy = {
-      defaultMaxAutoRounds: clampRounds(
-        input.policy?.defaultMaxAutoRounds,
-        current.policy.defaultMaxAutoRounds,
-      ),
-      autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
-      ...(defaultPermissionMode && { defaultPermissionMode }),
-    };
-    const now = new Date().toISOString();
-    const res = await this.db.query<MatterRow>(
-      `UPDATE ${this.tables.matters}
+    if (input.parentId !== undefined && input.parentId !== (await this.requireMatter(id)).parentId)
+      await this.assertValidParent(id, input.parentId);
+    const updated = await this.db.transaction(async (tx) => {
+      const { rows } = await tx.query<MatterRow>(
+        `SELECT * FROM ${this.tables.matters} WHERE id=$1 FOR UPDATE`,
+        [id],
+      );
+      if (!rows[0]) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+      const current = mapMatter(rows[0]);
+      if (current.status !== 'archived' && input.status === 'archived') {
+        const open = await tx.query(
+          `SELECT 1 FROM ${this.tables.delegations}
+        WHERE matter_id=$1 AND status NOT IN ('completed','cancelled') LIMIT 1`,
+          [id],
+        );
+        assertArchivable(open.rows.length > 0);
+      }
+      const title =
+        input.title !== undefined
+          ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
+          : current.title;
+      const summary =
+        input.summary !== undefined
+          ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
+          : current.summary;
+      const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
+      const status = input.status ?? current.status;
+      if (!matterStatuses.includes(status)) {
+        throw new PierError('invalid_request', '事项状态无效。', 400);
+      }
+      const scopeKey =
+        input.scopeKey !== undefined
+          ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
+          : (current.scopeKey ?? null);
+      const defaultPermissionMode = cleanDefaultPermissionMode(
+        input.policy?.defaultPermissionMode,
+        current.policy.defaultPermissionMode,
+      );
+      const policy: MatterPolicy = {
+        defaultMaxAutoRounds: clampRounds(
+          input.policy?.defaultMaxAutoRounds,
+          current.policy.defaultMaxAutoRounds,
+        ),
+        autoWakeSupervisors:
+          input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
+        ...(defaultPermissionMode && { defaultPermissionMode }),
+      };
+      const now = new Date().toISOString();
+      const res = await tx.query<MatterRow>(
+        `UPDATE ${this.tables.matters}
           SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
               default_max_auto_rounds = $6, auto_wake_supervisors = $7,
               default_permission_mode = $8, updated_at = $9
         WHERE id = $10
        RETURNING *`,
-      [
-        parentId,
-        title,
-        summary,
-        status,
-        scopeKey,
-        policy.defaultMaxAutoRounds,
-        policy.autoWakeSupervisors,
-        policy.defaultPermissionMode ?? null,
-        now,
-        id,
-      ],
-    );
+        [
+          parentId,
+          title,
+          summary,
+          status,
+          scopeKey,
+          policy.defaultMaxAutoRounds,
+          policy.autoWakeSupervisors,
+          policy.defaultPermissionMode ?? null,
+          now,
+          id,
+        ],
+      );
+      return mapMatter(res.rows[0]);
+    });
     this.touch();
-    return mapMatter(res.rows[0]);
+    return updated;
   }
 
   async deleteMatter(id: string): Promise<boolean> {

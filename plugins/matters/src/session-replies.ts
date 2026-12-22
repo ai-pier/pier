@@ -66,7 +66,7 @@ export class SessionReplies {
     this.stopped = stopped;
   }
 
-  async read(sessionId: string): Promise<Detail | undefined> {
+  async read(sessionId: string, recentTurns = 1): Promise<Detail | undefined> {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
@@ -75,7 +75,7 @@ export class SessionReplies {
       );
     });
     try {
-      return await Promise.race([this.host.readSession(sessionId, 1), timeout]);
+      return await Promise.race([this.host.readSession(sessionId, recentTurns), timeout]);
     } catch (error) {
       this.host.log('warn', 'pier.matters.digest_unavailable', {
         sessionId,

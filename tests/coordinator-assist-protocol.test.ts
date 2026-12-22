@@ -936,6 +936,7 @@ test('Matters sidebar-scope: never falls back to stale localStorage matter when 
             goal: `Task ${i}`,
             status: 'active',
             autoRounds: 1,
+            inputRev: 1,
             maxAutoRounds: 3,
             escalationRevision: 0,
             pendingCallback: false,

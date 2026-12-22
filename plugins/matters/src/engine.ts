@@ -1,4 +1,6 @@
-import { CallbackDelivery } from './callback-delivery.ts';
+import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
+import { callback } from './callback-state.ts';
+import { CallbackDelivery, fullReply } from './callback-delivery.ts';
 import {
   PierError,
   extractMentionDigest,
@@ -15,7 +17,7 @@ import {
   isTerminalActivityState,
   eventActivityState,
 } from './child-round.ts';
-import { matterLimits, type MatterDelegation } from './model.ts';
+import { matterLimits, type DelegationInput, type MatterDelegation } from './model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
@@ -67,7 +69,7 @@ export class RecursiveDelegationEngine {
     this.transientRetryLimit = options?.transientRetryLimit ?? TRANSIENT_WAKE_RETRY_LIMIT;
     this.replies = new SessionReplies(store, host, () => this.closed);
     this.children = new ChildReviews(store, host, {
-      read: (id) => this.replies.read(id),
+      read: (id, recentTurns) => this.replies.read(id, recentTurns),
       latest: (id) => this.activityBySession.get(id),
       schedule: (supervisor) => this.scheduleFlush(supervisor),
       stopped: () => this.closed,
@@ -266,6 +268,7 @@ export class RecursiveDelegationEngine {
       const hadChildWork =
         previous.lastChildActivity !== undefined ||
         latest.lastChildActivity !== undefined ||
+        latest.inputRev > 1 ||
         previous.autoRounds > 0;
       if (!resumedFromSuspension || !hadChildWork) {
         return latest;
@@ -277,44 +280,98 @@ export class RecursiveDelegationEngine {
     return latest;
   }
 
-  handleHumanSend(sessionId: string) {
+  handleHumanSendLifecycle(event: HumanSendLifecycleEvent) {
     if (this.closed) return;
-    this.humanSendPendingSince.set(sessionId, Date.now());
+    const { sessionId, requestId } = event;
+    if (event.phase === 'dispatching') this.humanSendPendingSince.set(sessionId, Date.now());
     return this.enqueueEventWork(async () => {
       const incoming = await this.store.listDelegations({
         childSessionId: sessionId,
         onlyOpen: true,
       });
-      let changed = false;
-      for (const delegation of incoming) {
-        if (
-          delegation.status === 'active' ||
-          delegation.status === 'reviewing' ||
-          delegation.status === 'waiting-approval' ||
-          delegation.status === 'needs-human'
-        ) {
-          const wasEscalated = delegation.status === 'needs-human';
-          const resolvedEscalation =
-            wasEscalated && delegation.escalation
-              ? {
-                  ...delegation.escalation,
-                  resolvedAt: delegation.escalation.resolvedAt ?? new Date().toISOString(),
-                  resolution: delegation.escalation.resolution ?? '用户已手动发消息介入处理。',
-                }
-              : undefined;
-          await this.store.transitionDelegation(delegation.id, {
-            expected: delegation,
-            status: 'paused-by-human',
-            pendingCallback: false,
-            lastSummary: wasEscalated
-              ? '用户已手动发消息接管该子会话，已解除待介入告警并暂停自动回调。'
-              : '用户已手动接管该子会话，已暂停自动回调。',
-            ...(resolvedEscalation && { escalation: resolvedEscalation }),
+      for (const d of incoming) {
+        const inputs = await this.store.listDelegationInputs(d.id);
+        const previous = inputs.find((i) => i.requestId === requestId);
+        const child = callback(d).child;
+        if (event.phase === 'dispatching') {
+          if (previous && previous.state !== 'failed') continue;
+          await this.store.transitionDelegation(d.id, {
+            expected: d,
+            input: {
+              requestId,
+              state: 'dispatching',
+              delivery: event.delivery,
+              textPreview: event.textPreview,
+            },
+            ...(d.status === 'reviewing' && {
+              status: 'active',
+              pendingCallback: false,
+              child: { ...child, deferredReview: d.pendingCallback },
+            }),
           });
-          changed = true;
+          continue;
+        }
+        if (!previous || (previous.state !== 'dispatching' && previous.state !== 'unknown'))
+          continue;
+        const input: DelegationInput =
+          event.phase === 'delivered'
+            ? {
+                ...previous,
+                state: 'delivered',
+                delivery: event.delivery ?? previous.delivery,
+                turnId: event.receipt.turnId,
+                queuedId: event.receipt.queuedId,
+                clientMessageId: event.receipt.clientMessageId,
+              }
+            : {
+                ...previous,
+                state:
+                  event.deliveryUnknown || event.code === 'delivery_unknown' ? 'unknown' : 'failed',
+              };
+        const restore =
+          input.state === 'failed' &&
+          child?.deferredReview !== undefined &&
+          d.status === 'active' &&
+          inputs.every((i) => i.requestId === requestId || i.state === 'failed');
+        const delivered = input.state === 'delivered';
+        const updated = await this.store.transitionDelegation(d.id, {
+          expected: d,
+          input,
+          bumpInputRev: delivered,
+          clearUnknown: delivered,
+          ...(restore && { status: 'reviewing', pendingCallback: child.deferredReview }),
+          ...(input.state === 'unknown' &&
+            d.status === 'active' && {
+              lastSummary: '人工消息送达状态未知，请核对子会话后接管并恢复托管。',
+            }),
+          ...(delivered &&
+            d.status === 'active' &&
+            inputs.some((i) => i.state === 'unknown') && {
+              lastSummary: '已收到新的人工输入，等待子会话回复。',
+            }),
+          child: {
+            ...child,
+            terminalDuringSend: undefined,
+            ...((restore || delivered) && { deferredReview: undefined }),
+          },
+        });
+        if (!updated) continue;
+        this.humanSendPendingSince.delete(sessionId);
+        if (updated.pendingCallback) this.scheduleFlush(updated.supervisorSessionId);
+        if (
+          updated.status === 'active' &&
+          child?.terminalDuringSend &&
+          !(await this.store.hasOpenChildDelegations(sessionId))
+        ) {
+          await this.children.reconcile(
+            updated,
+            { state: child.terminalDuringSend.state },
+            child.terminalDuringSend,
+          );
         }
       }
-      if (changed) this.host.notifyWorkspaceChange();
+      if (event.phase === 'failed') this.humanSendPendingSince.delete(sessionId);
+      if (incoming.length) this.host.notifyWorkspaceChange();
     });
   }
 
@@ -565,7 +622,13 @@ export class RecursiveDelegationEngine {
             blocksReview(detail?.session.activity, d.lastChildActivity))
         )
           return [];
-        return [{ delegation: d, digest: detail && extractMentionDigest(detail) }];
+        return [
+          {
+            delegation: d,
+            digest: detail && extractMentionDigest(detail),
+            finalReply: detail && d.status === 'reviewing' ? fullReply(detail) : undefined,
+          },
+        ];
       });
       if (!candidates.length) return;
       const sequence = this.sessionEventSequence(supervisorSessionId);

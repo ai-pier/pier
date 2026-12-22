@@ -261,6 +261,81 @@ async function runMattersStoreContract(
     }
   };
   try {
+    assert.equal((await store.getExperimentalSettings()).enabled, false);
+    const work = { agent: 'demo', provider: 'local', model: 'small', effort: 'high' };
+    await store.updateExperimentalSettings({
+      enabled: true,
+      dispatchProfiles: { work },
+      rolePrompts: { work: 'Check' },
+    });
+    const merged = await store.updateExperimentalSettings({
+      dispatchProfiles: { plan: {} },
+      rolePrompts: { review: 'Report' },
+    });
+    assert.deepEqual(merged.dispatchProfiles, { work, plan: {} });
+    assert.deepEqual(merged.rolePrompts, { work: 'Check', review: 'Report' });
+
+    const archive = await store.createMatter({ title: 'Archive' });
+    const task = await store.createDelegation({
+      matterId: archive.id,
+      goal: 'Check',
+      supervisorSessionId: 'sup',
+      childSessionId: 'child',
+    });
+    assert.equal(task.inputRev, 1);
+    const requestId = randomUUID();
+    await store.upsertDelegationInput(task.id, {
+      requestId,
+      state: 'dispatching',
+      delivery: 'queue',
+    });
+    const input = {
+      requestId,
+      state: 'delivered',
+      delivery: 'queue',
+      turnId: 't',
+      queuedId: 'q',
+      clientMessageId: 'm',
+      textPreview: 'test',
+    } as const;
+    const updated = await store.transitionDelegation(task.id, {
+      expected: task,
+      input,
+      bumpInputRev: true,
+    });
+    assert.equal(updated?.inputRev, 2);
+    assert.deepEqual(await store.listDelegationInputs(task.id), [input]);
+    assert.equal(
+      await store.transitionDelegation(task.id, {
+        expected: task,
+        clearInputs: true,
+        status: 'completed',
+      }),
+      undefined,
+    );
+    for (const status of [
+      'active',
+      'reviewing',
+      'paused-by-human',
+      'needs-human',
+      'waiting-approval',
+    ] as const) {
+      await store.transitionDelegation(task.id, { status });
+      await assert.rejects(
+        async () => store.updateMatter(archive.id, { status: 'archived', title: 'Changed' }),
+        { code: 'matter_has_open_delegations' },
+      );
+      assert.equal((await store.requireMatter(archive.id)).title, 'Archive');
+    }
+    await store.transitionDelegation(task.id, { progressOnly: true, consumedInputs: [requestId] });
+    assert.deepEqual(await store.listDelegationInputs(task.id), []);
+    await store.upsertDelegationInput(task.id, input);
+    await store.clearDelegationInputs(task.id);
+    assert.deepEqual(await store.listDelegationInputs(task.id), []);
+    await store.updateDelegation(task.id, { status: 'cancelled' });
+    assert.equal((await store.updateMatter(archive.id, { status: 'archived' })).status, 'archived');
+    await store.deleteMatter(archive.id);
+
     const root = await store.createMatter({
       title: 'Root Initiative',
       summary: 'Top level',
@@ -540,6 +615,7 @@ async function runMattersStoreContract(
     await closeInitial();
     const reopened = await reopen();
     try {
+      assert.deepEqual(await reopened.getExperimentalSettings(), merged);
       assert.equal((await reopened.getMatter(root.id))?.scopeKey, 'team-alpha');
       assert.equal((await reopened.resolveMatterGrant(grant.token))?.grantId, grant.grantId);
       assert.equal(await reopened.revokeMatterGrant(root.id, grant.grantId), true);
@@ -829,6 +905,16 @@ test(
       };
     });
 
+    for (const name of ['project_roots', 'intakes', 'intake_roots', 'delegation_inputs']) {
+      await mattersPgDb.query(`SELECT * FROM pier_plugin_matters.pier_matters_${name} LIMIT 0`);
+    }
+    await mattersPgDb.query(
+      "UPDATE pier_plugin_matters.pier_matters_settings SET value='bad-json' WHERE key='experimental_settings'",
+    );
+    const reopened = new PostgresMattersStore(mattersPgDb);
+    await reopened.init();
+    assert.equal((await reopened.getExperimentalSettings()).enabled, false);
+    await reopened.close();
     const usageDir = join(root, 'usage-sqlite');
     await mkdir(usageDir, { mode: 0o700 });
     await runUsageStoreContract(async () => ({
@@ -1097,6 +1183,7 @@ test(
         { plugin_id: 'matters', version: 3 },
         { plugin_id: 'matters', version: 4 },
         { plugin_id: 'matters', version: 5 },
+        { plugin_id: 'matters', version: 6 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

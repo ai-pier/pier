@@ -265,7 +265,7 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
     assert.deepEqual(f.events, ['delegation.completed']);
   });
 
-  test('batch claim excludes pending rows reassigned, paused or superseded during digest reads', async (t) => {
+  test('batch claim excludes pending rows reassigned, interrupted or superseded during digest reads', async (t) => {
     const f = await setup(t);
     const keep = await f.add('keep');
     const move = await f.add('move');
@@ -276,7 +276,12 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
     f.host.readSession = async (child) => {
       if (child === 'keep') {
         await peer.store.updateDelegation(move, { supervisorSessionId: 'next' });
-        await peer.engine.handleHumanSend('human');
+        await peer.engine.handleHumanSendLifecycle({
+          sessionId: 'human',
+          phase: 'dispatching',
+          requestId: randomUUID(),
+          textPreview: 'new',
+        });
         await peer.store.transitionDelegation(newer, { status: 'active', pendingCallback: false });
         await peer.store.transitionDelegation(newer, {
           status: 'reviewing',
@@ -292,7 +297,7 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
     for (const id of [move, human, newer]) assert.ok(!f.calls[0].text.includes(id));
     assert.equal((await f.get(move)).pendingCallback, true);
     assert.equal((await f.get(newer)).pendingCallback, true);
-    assert.equal(await f.status(human), 'paused-by-human');
+    assert.equal(await f.status(human), 'active');
     await peer.engine.flushSupervisor('next');
     assert.equal(f.calls.length, 2);
     assert.equal(f.calls[1].supervisor, 'next');
@@ -311,7 +316,12 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
       await peer.store.updateDelegation(ids.move, { supervisorSessionId: 'next' });
       await peer.store.updateDelegation(ids.move, { supervisorSessionId: 'parent' });
       await peer.store.reassignSessionLineage('lineage', 'successor');
-      await peer.engine.handleHumanSend('human');
+      await peer.engine.handleHumanSendLifecycle({
+        sessionId: 'human',
+        phase: 'dispatching',
+        requestId: randomUUID(),
+        textPreview: 'new',
+      });
       await peer.store.updateDelegation(ids.accepted, { status: 'completed' });
       await peer.store.updateDelegation(ids.cancelled, { status: 'cancelled' });
       await f.event(peer.engine, 'turn.started', 'child-turn', 'again');
@@ -325,7 +335,7 @@ export function callbackContract(factory: (t: TestContext) => Promise<Open>) {
       assert.equal(await f.status(ids[child]), 'reviewing');
     assert.equal((await f.get(ids.again)).autoRounds, 2);
     assert.equal((await f.get(ids.again)).pendingCallback, true);
-    assert.equal(await f.status(ids.human), 'paused-by-human');
+    assert.equal(await f.status(ids.human), 'active');
     assert.equal(await f.status(ids.cancelled), 'cancelled');
     assert.equal(await f.status(ids.accepted), 'completed');
     assert.equal(await f.status(ids.approval), 'waiting-approval');

@@ -86,6 +86,7 @@ export function callbackAfterEdit(current: MatterDelegation, input: UpdateDelega
 
 export interface CallbackCandidate {
   delegation: MatterDelegation;
+  finalReply?: string;
   digest?: string;
 }
 export interface CallbackBatch {
@@ -113,6 +114,7 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
       !d.pendingCallback ||
       childBusy(d) ||
       (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
+      candidate.delegation.inputRev !== d.inputRev ||
       callback(candidate.delegation).revision !== revision
     )
       continue;
@@ -261,7 +263,9 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
   const { revision } = callback(current);
   if (
     input.expected &&
-    (input.expected.id !== current.id || callback(input.expected).revision !== revision)
+    (input.expected.id !== current.id ||
+      input.expected.inputRev !== current.inputRev ||
+      callback(input.expected).revision !== revision)
   )
     return;
   if (input.observation) {

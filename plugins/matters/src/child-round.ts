@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { hasWaiting, type Activity, type Detail, type PierEvent } from '@ai-pier/core';
+import type { DelegationInput } from './model.ts';
 
 const identity = z.string().min(1).optional();
 const dispatch = z.object({ turnId: identity, requestId: identity });
@@ -16,9 +17,12 @@ const reviewed = dispatch.extend({
 export const childRound = z.object({
   last: reviewed.optional(),
   start: dispatch.optional(),
+  deferredReview: z.boolean().optional(),
+  terminalDuringSend: dispatch.extend({ state: reviewed.shape.state }).optional(),
   waiting: z.boolean().optional(),
 });
 export type ChildRound = z.infer<typeof childRound>;
+export type ReviewEvent = Partial<Pick<PierEvent, 'type' | 'messageId' | 'turnId' | 'requestId'>>;
 export type TerminalState = z.infer<typeof reviewed>['state'];
 
 export function isTerminalActivityState(
@@ -62,11 +66,45 @@ export function newDispatch(event: PierEvent, child?: ChildRound) {
   return { turnId: event.turnId, requestId: event.requestId };
 }
 
+// A queue receipt may refer to the currently running (older) turn. Only
+// the committed user message identifies the turn which consumed the queue.
+export function consumed(input: DelegationInput, detail: Detail | undefined, event?: ReviewEvent) {
+  if (input.state !== 'delivered') return false;
+  const queued = input.delivery === 'queue' || !!input.queuedId;
+  const source =
+    input.clientMessageId &&
+    detail?.messages.find(
+      (m) => m.role === 'user' && !m.provisional && m.sourceMessageId === input.clientMessageId,
+    );
+  const turnId = (source && source.turnId) || (!queued && input.turnId);
+  if (!turnId) return !queued && !input.turnId;
+  const turn = detail?.turns?.find((t) => t.id === turnId);
+  if (turn)
+    return (
+      turn.status === 'completed' || (!queued && ['failed', 'interrupted'].includes(turn.status))
+    );
+  if (
+    detail?.messages.some(
+      (m) =>
+        m.role === 'assistant' &&
+        m.turnId === turnId &&
+        !m.provisional &&
+        !m.presentation &&
+        m.phase !== 'commentary' &&
+        m.text.trim(),
+    )
+  )
+    return true;
+  if (queued || detail?.turns?.length) return false;
+  // Some adapters expose the native turn only on the terminal event.
+  return event?.turnId ? event.turnId === turnId : !detail?.messages.some((m) => m.turnId);
+}
+
 export function reviewOutput(
   state: TerminalState,
   detail: Detail | undefined,
   child?: ChildRound,
-  event?: PierEvent,
+  event?: ReviewEvent,
 ) {
   const reply = detail?.messages.findLast(
     (m) => m.role === 'assistant' && !m.provisional && !m.presentation && m.text.trim(),

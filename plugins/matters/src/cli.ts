@@ -18,6 +18,7 @@ import {
   registerDelegationCli,
 } from './cli-delegations.ts';
 import {
+  experimentalSettingsPatch,
   matterDefaultPermissionModes,
   matterMemoryKeyPattern,
   matterSessionRoles,
@@ -34,6 +35,33 @@ export function registerCli(ctx: PierPluginCliContext) {
   const matterCommand = program
     .command('matter')
     .description('管理多级事项分组、共享记忆与多主会话递归托管');
+  matterCommand
+    .command('settings')
+    .description('读取或更新事项实验设置（仅管理员）')
+    .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
+    .addOption(new Option('--auto-group <mode>', '自动归组').choices(['on', 'off']))
+    .addOption(new Option('--auto-worktree <mode>', '自动代码副本').choices(['on', 'off']))
+    .option('--set <json>', '部分更新实验设置')
+    .action(
+      async (opts: {
+        experimental?: string;
+        autoGroup?: string;
+        autoWorktree?: string;
+        set?: string;
+      }) => {
+        const patch = experimentalSettingsPatch.parse(
+          opts.set === undefined ? {} : JSON.parse(opts.set),
+        );
+        if (opts.experimental) patch.enabled = opts.experimental === 'on';
+        if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
+        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
+        output(
+          Object.keys(patch).length
+            ? await client().updateExperimentalSettings(patch)
+            : await client().getExperimentalSettings(),
+        );
+      },
+    );
   matterCommand
     .command('list')
     .description('查看事项工作区快照或按父事项列出')

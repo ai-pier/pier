@@ -307,6 +307,40 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
   const aliceMatters = new MattersClient(aliceClient);
   const bobMatters = new MattersClient(bobClient);
 
+  assert.deepEqual(await adminMatters.getExperimentalSettings(), {
+    enabled: false,
+    autoGroupEnabled: true,
+    autoWorktreeEnabled: false,
+    dispatchProfiles: {},
+    rolePrompts: {},
+  });
+  await assert.rejects(() => aliceMatters.getExperimentalSettings(), { status: 403 });
+  await assert.rejects(() => aliceMatters.updateExperimentalSettings({ enabled: true }), {
+    status: 403,
+  });
+  for (const body of [
+    { enabled: 'true' },
+    { experimental: true },
+    { rolePrompts: { plan: '字'.repeat(4001) } },
+    { rolePrompts: { admin: 'no' } },
+    { dispatchProfiles: { work: { token: 'no' } } },
+  ]) {
+    await assert.rejects(
+      () =>
+        adminClient.requestJson('/api/matters/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      { status: 400 },
+    );
+  }
+  assert.equal(
+    (await adminMatters.updateExperimentalSettings({ rolePrompts: { work: '字'.repeat(4000) } }))
+      .enabled,
+    false,
+  );
+
   // Admin mode works with zero friction (ownerId undefined)
   const adminMatter = await adminMatters.createMatter({ title: 'Admin Global Matter' });
   assert.equal(adminMatter.ownerId, undefined);
@@ -409,6 +443,10 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
 
   const roClient = new PierClient({ baseUrl, token: roGrant.token });
   const roMatters = new MattersClient(roClient);
+  await assert.rejects(() => roMatters.getExperimentalSettings(), { status: 403 });
+  await assert.rejects(() => roMatters.updateExperimentalSettings({ enabled: true }), {
+    status: 403,
+  });
   // Read granted matter & memory succeeds
   assert.equal((await roMatters.getMatter(aliceMatter.id)).matter.title, 'Alice Confidential');
   assert.equal((await roMatters.getMatterMemory(aliceMatter.id)).own.length, 1);

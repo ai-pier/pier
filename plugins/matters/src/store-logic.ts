@@ -2,6 +2,10 @@ import { storedDelegation } from './callback-state.ts';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import {
+  experimentalSettingsSchema,
+  experimentalSettingsPatch,
+  type MatterExperimentalSettings,
+  type DelegationInput,
   delegationStatuses,
   matterContextModes,
   matterDefaultPermissionModes,
@@ -30,6 +34,81 @@ import type {
   MatterRow,
   MemoryRow,
 } from './store-types.ts';
+
+export function parseExperimentalSettings(raw?: string): MatterExperimentalSettings {
+  if (raw) {
+    try {
+      return experimentalSettingsSchema.parse(JSON.parse(raw));
+    } catch {
+      // Invalid or incomplete settings must never opt a workspace in.
+    }
+  }
+  return {
+    enabled: false,
+    autoGroupEnabled: true,
+    autoWorktreeEnabled: false,
+    dispatchProfiles: {},
+    rolePrompts: {},
+  };
+}
+
+export function mergeExperimentalSettings(
+  current: MatterExperimentalSettings,
+  input: Partial<MatterExperimentalSettings>,
+) {
+  const patch = experimentalSettingsPatch.parse(input);
+  return {
+    ...current,
+    ...patch,
+    dispatchProfiles: { ...current.dispatchProfiles, ...patch.dispatchProfiles },
+    rolePrompts: { ...current.rolePrompts, ...patch.rolePrompts },
+  };
+}
+
+export function assertArchivable(hasOpenDelegations: boolean) {
+  if (hasOpenDelegations)
+    throw new PierError(
+      'matter_has_open_delegations',
+      '事项仍有未完成的托管任务，请先验收或取消后再归档。',
+      409,
+    );
+}
+
+export type DelegationInputRow = {
+  request_id: string;
+  state: DelegationInput['state'];
+  delivery: DelegationInput['delivery'] | null;
+  turn_id: string | null;
+  queued_id: string | null;
+  client_message_id: string | null;
+  text_preview: string | null;
+};
+
+export function mapDelegationInput(row: DelegationInputRow): DelegationInput {
+  return {
+    requestId: row.request_id,
+    state: row.state,
+    ...(row.delivery && { delivery: row.delivery }),
+    ...(row.turn_id && { turnId: row.turn_id }),
+    ...(row.queued_id && { queuedId: row.queued_id }),
+    ...(row.client_message_id && { clientMessageId: row.client_message_id }),
+    ...(row.text_preview !== null && { textPreview: row.text_preview }),
+  };
+}
+
+export function delegationInputValues(id: string, input: DelegationInput) {
+  return [
+    id,
+    input.requestId,
+    input.state,
+    input.delivery ?? null,
+    input.turnId ?? null,
+    input.queuedId ?? null,
+    input.clientMessageId ?? null,
+    input.textPreview ?? null,
+    new Date().toISOString(),
+  ];
+}
 
 export const activeDelegationStatusSet = new Set<DelegationStatus>([
   'active',
@@ -385,6 +464,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
   return storedDelegation(row, {
     id: row.id,
     matterId: row.matter_id,
+    inputRev: Number(row.input_rev),
     supervisorSessionId: row.supervisor_session_id,
     childSessionId: row.child_session_id,
     goal: row.goal,

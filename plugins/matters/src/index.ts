@@ -20,6 +20,7 @@ import type { MattersStoreLike } from './store-types.ts';
 import { createMatterRouteContext } from './routes/context.ts';
 import { registerMatterRoutes } from './routes/matters.ts';
 import { registerBootstrapRoute } from './routes/bootstrap.ts';
+import { registerSettingsRoutes } from './routes/settings.ts';
 import { registerSessionRoutes } from './routes/sessions.ts';
 import { registerDelegationRoutes } from './routes/delegations.ts';
 import { registerDispatchRoute } from './routes/dispatch.ts';
@@ -144,7 +145,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
       unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
-      unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
+      unsubscribes.push(host.onHumanSendLifecycle((ev) => engine.handleHumanSendLifecycle(ev)));
 
       // A request can rebuild its envelope. Keep only its final counts until creation succeeds.
       const creationMemory = new WeakMap<object, MemoryCounts>();
@@ -296,6 +297,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         (rawApi) => {
           const api = rawApi as FastifyInstance;
 
+          registerSettingsRoutes(api, context);
           registerMatterRoutes(api, context);
           registerBootstrapRoute(api, context);
           registerSessionRoutes(api, context);

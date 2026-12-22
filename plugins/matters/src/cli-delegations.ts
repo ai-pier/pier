@@ -22,6 +22,14 @@ export function registerDelegationCli(
   output: (value: unknown) => void,
 ) {
   matterCommand
+    .command('takeover <delegationId>')
+    .description('人工接管子会话并暂停自动回调')
+    .action(async (id: string) => output(await client().takeoverDelegation(id)));
+  matterCommand
+    .command('resume <delegationId>')
+    .description('恢复托管并核对最新子会话产出')
+    .action(async (id: string) => output(await client().resumeDelegation(id)));
+  matterCommand
     .command('delegate <matterId> <supervisorSessionId> <childSessionId>')
     .description('建立递归托管关系（支持多主会话与多层主控托管主控）')
     .requiredOption('--goal <text>', '子任务目标')

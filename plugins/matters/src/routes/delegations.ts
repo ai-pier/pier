@@ -135,6 +135,39 @@ export function registerDelegationRoutes(
     },
   );
 
+  for (const action of ['takeover', 'resume'] as const) {
+    api.post<{ Params: { delegationId: string } }>(
+      '/matters/delegations/:delegationId/' + action,
+      { schema: { params: delegationIdParams } },
+      async (req) => {
+        assertNoMatterGrant(req);
+        const previous = await store.requireDelegation(req.params.delegationId);
+        await assertMatterAccess(req, 'write', await store.requireMatter(previous.matterId));
+        const resume = action === 'resume';
+        if (
+          previous.status === 'completed' ||
+          previous.status === 'cancelled' ||
+          (resume && previous.status !== 'paused-by-human' && previous.status !== 'needs-human')
+        )
+          throw new PierError('delegation_conflict', '当前托管状态不支持此操作。', 409);
+        if (previous.pendingEscalationClaim)
+          throw new PierError('escalation_resolve_in_progress', '已有拍板操作正在处理中。', 409);
+        const current = await store.transitionDelegation(previous.id, {
+          expected: previous,
+          status: resume ? 'active' : 'paused-by-human',
+          pendingCallback: false,
+          lastSummary: resume ? '用户已恢复自动托管。' : '用户已手动接管该子会话，已暂停自动回调。',
+          ...(resume && { autoRounds: 0, escalation: null, clearUnknown: true, child: {} }),
+        });
+        if (!current)
+          throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
+        const result = resume ? await engine.observeDelegationResumed(previous, current) : current;
+        host.notifyWorkspaceChange();
+        return result;
+      },
+    );
+  }
+
   api.patch<{ Params: { delegationId: string }; Body: UpdateDelegationInput }>(
     '/matters/delegations/:delegationId',
     {

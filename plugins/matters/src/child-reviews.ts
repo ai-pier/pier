@@ -4,17 +4,19 @@ import type { MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import { callback } from './callback-state.ts';
 import {
+  consumed,
   isTerminalActivityState,
   newDispatch,
   reviewOutput,
   waitingOnActors,
+  type ReviewEvent,
   type TerminalState,
 } from './child-round.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 
 interface Options {
   latest(sessionId: string): Activity | undefined;
-  read(sessionId: string): Promise<Detail | undefined>;
+  read(sessionId: string, recentTurns?: number): Promise<Detail | undefined>;
   schedule(supervisor: string): void;
   stopped(): boolean;
 }
@@ -36,12 +38,13 @@ export class ChildReviews {
     const { sessionId, messageId } = event;
     const reviews = await this.store.listDelegations({
       childSessionId: sessionId,
-      statuses: ['reviewing'],
+      statuses: ['reviewing', 'active'],
     });
     let read: Promise<Detail | undefined> | undefined;
     for (const d of reviews) {
       const { child } = callback(d);
-      if (!child?.last || child.waiting || child.last.reply === messageId) continue;
+      if (d.status === 'active' ? d.inputRev === 1 : !child?.last) continue;
+      if (child?.waiting || child?.last?.reply === messageId) continue;
       const detail = await (read ??= this.options.read(sessionId));
       if (!detail || detail.session.activity.state !== 'idle' || this.options.stopped()) return;
       if (await this.store.hasOpenChildDelegations(sessionId)) return;
@@ -67,6 +70,7 @@ export class ChildReviews {
       if (this.options.stopped()) return;
       const child = callback(d).child;
       const sawWork =
+        (d.status === 'active' && d.inputRev > 1) ||
         event.type.startsWith('turn.') ||
         previous === 'running' ||
         previous === 'waiting-approval' ||
@@ -144,20 +148,26 @@ export class ChildReviews {
     });
   }
 
-  async reconcile(d: MatterDelegation, activity: Activity) {
-    return (await this.finish(d, activity, () => this.options.read(d.childSessionId))) ?? d;
+  async reconcile(d: MatterDelegation, activity: Activity, event?: ReviewEvent) {
+    return (await this.finish(d, activity, () => this.options.read(d.childSessionId), event)) ?? d;
   }
 
   private async finish(
     d: MatterDelegation,
     activity: Activity,
     read: () => Promise<Detail | undefined>,
-    event?: PierEvent,
+    event?: ReviewEvent,
   ) {
     const { state } = activity;
     if (!isTerminalActivityState(state)) return;
     if (waitingOnActors(activity)) return this.wait(d);
-    const detail = await read();
+    const inputs = await this.store.listDelegationInputs(d.id);
+    const delivered = inputs.filter((input) => input.state === 'delivered').length;
+    // Several queued turns can finish between observations, including across a restart.
+    const detail =
+      delivered > 1
+        ? await this.options.read(d.childSessionId, Math.min(delivered, 32))
+        : await read();
     if (this.options.stopped()) return;
     // Native turn terminals may precede the activity snapshot, including on
     // a fresh engine. An idle edge alone cannot establish quiescence.
@@ -170,6 +180,32 @@ export class ChildReviews {
       if (live.state !== 'idle') return;
     }
     const child = callback(d).child;
+    const consumedInputs: string[] = [];
+    let blocked = false;
+    let dispatching = false;
+    for (const input of inputs) {
+      if (input.state === 'failed') continue;
+      if (consumed(input, detail, event)) consumedInputs.push(input.requestId);
+      else blocked = true;
+      if (input.state === 'dispatching') dispatching = true;
+    }
+    if (blocked) {
+      // A later one-turn read may no longer contain the first queued message.
+      if (dispatching || consumedInputs.length) {
+        await this.store.transitionDelegation(d.id, {
+          expected: d,
+          progressOnly: true,
+          consumedInputs,
+          ...(dispatching && {
+            child: {
+              ...child,
+              terminalDuringSend: { state, turnId: event?.turnId, requestId: event?.requestId },
+            },
+          }),
+        });
+      }
+      return;
+    }
     const last = reviewOutput(state, detail, child, event);
     if (event?.type === 'message.added' && (!last?.reply || last.reply !== event.messageId)) return;
     // Existing reviews created without a checkpoint already consumed their
@@ -201,6 +237,7 @@ export class ChildReviews {
       lastChildActivity: state,
       pendingCallback,
       autoRounds: d.autoRounds + Number(pendingCallback),
+      clearInputs: inputs.length > 0,
       child: { last },
     });
     if (updated && pendingCallback) {

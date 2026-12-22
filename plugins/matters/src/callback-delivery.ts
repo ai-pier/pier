@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { PierError, type Receipt, type Session } from '@ai-pier/core';
+import { selectExchanges } from '@ai-pier/core/timeline';
+import { PierError, type Detail, type Receipt, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   callback,
@@ -11,6 +12,27 @@ import {
 import { emitTransition } from './events.ts';
 import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
+
+export function fullReply(detail: Detail) {
+  const turn = detail.turns?.at(-1);
+  if (turn && turn.status !== 'completed') return;
+  const turnMessages = turn && detail.messages.filter((m) => m.turnId === turn.id);
+  const latest = turnMessages?.length
+    ? turnMessages
+    : selectExchanges(detail.messages).at(-1)?.answer;
+  if (!latest || (turn && !turnMessages?.length && latest.some((m) => m.turnId))) return;
+  return latest
+    .filter(
+      (m) =>
+        m.role === 'assistant' &&
+        !m.provisional &&
+        !m.presentation &&
+        m.phase !== 'commentary' &&
+        m.text.trim(),
+    )
+    .map((m) => m.text)
+    .join('\n\n');
+}
 
 interface Options {
   stopped(): boolean;
@@ -130,7 +152,7 @@ export class CallbackDelivery {
       candidates: selected,
     });
     if (!claimed.length || this.options.stopped()) return false;
-    const digests = new Map(selected.map((c) => [c.delegation.id, c.digest]));
+    const reports = new Map(selected.map((c) => [c.delegation.id, c]));
     const text = formatMatterCallbackEnvelope(
       claimed.map((d) => ({
         delegationId: d.id,
@@ -142,7 +164,8 @@ export class CallbackDelivery {
         status: d.status,
         autoRounds: d.autoRounds,
         maxAutoRounds: d.maxAutoRounds,
-        digest: digests.get(d.id) ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
+        finalReply: reports.get(d.id)?.finalReply,
+        digest: reports.get(d.id)?.digest ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
         escalationReason: d.escalation?.reason,
         escalationOptions: d.escalation?.options,
       })),

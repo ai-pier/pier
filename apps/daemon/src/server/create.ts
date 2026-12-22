@@ -165,46 +165,28 @@ export function registerCreateRoutes(
           effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
         }
       }
-      const resolveLocalMentions = async (receiverHasMcp: boolean) =>
-        mentions?.length
-          ? await resolveAndFormatMentions({
-              text: rest.text,
-              mentions,
-              receiverDeviceId: undefined,
-              receiverHasMcp,
-              service,
-              directory,
-            })
-          : undefined;
-      const resolved = await resolveLocalMentions(!!rest.pierMcp);
-      const withMentions = resolved ? resolved.text : rest.text;
-      const contributedText = await applyCreatePromptContributors(
-        withMentions,
-        rest.pierMcp,
+      const prepared = await localCreation(
+        req,
+        { ...rest, ...(effectiveSettings && { settings: effectiveSettings }) },
+        pluginData,
+      );
+      const pierMcp = prepared?.pierMcp ?? rest.pierMcp;
+      const resolved = mentions?.length
+        ? await resolveAndFormatMentions({
+            text: prepared?.text ?? rest.text,
+            mentions,
+            receiverDeviceId: undefined,
+            receiverHasMcp: !!pierMcp && !prepared?.restrictedPluginId,
+            service,
+            directory,
+          })
+        : undefined;
+      const finalText = await applyCreatePromptContributors(
+        resolved?.text ?? prepared?.text ?? rest.text,
+        prepared?.restrictedPluginId ? undefined : pierMcp,
         pluginData,
         req,
       );
-      const restricted = localCreation(
-        req,
-        {
-          ...rest,
-          ...(effectiveSettings && { settings: effectiveSettings }),
-          text: contributedText,
-        },
-        pluginData,
-      );
-      let finalText = restricted?.text ?? contributedText;
-      if (restricted?.restrictedPluginId && mentions?.length && rest.pierMcp) {
-        const suffix = restricted.text.slice(contributedText.length);
-        const resolvedRestricted = await resolveLocalMentions(false);
-        const restrictedContributed = await applyCreatePromptContributors(
-          resolvedRestricted ? resolvedRestricted.text : rest.text,
-          rest.pierMcp,
-          pluginData,
-          req,
-        );
-        finalText = restrictedContributed + suffix;
-      }
       const isolation =
         visibility !== undefined || ephemeral !== undefined || delegatedOwnerId !== undefined
           ? {
@@ -224,7 +206,7 @@ export function registerCreateRoutes(
           ...(sourceSessionId && { sourceSessionId }),
           ...(lineageKind && { lineageKind }),
           ...(effectiveSettings && { settings: effectiveSettings }),
-          ...restricted,
+          ...prepared,
           text: finalText,
           maxPermissionMode: effectiveMaxMode,
           isolation,
@@ -239,7 +221,7 @@ export function registerCreateRoutes(
           agent: rest.agent,
           cwd: rest.cwd,
           requestId: rest.requestId,
-          pierMcp: restricted?.pierMcp ?? rest.pierMcp,
+          pierMcp,
           pluginData,
           ...(sourceSessionId && { sourceSessionId }),
           ...(lineageKind && { lineageKind }),

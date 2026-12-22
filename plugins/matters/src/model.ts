@@ -5,6 +5,35 @@ import type { ColdStartLocale } from './cold-start.ts';
 
 export { resolveInheritedPermissionMode };
 
+const profile = z
+  .strictObject({
+    agent: z.string().optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    effort: z.string().optional(),
+  })
+  .optional();
+const prompt = z.string().max(4000).optional();
+export const experimentalSettingsSchema = z.strictObject({
+  enabled: z.boolean(),
+  autoGroupEnabled: z.boolean(),
+  autoWorktreeEnabled: z.boolean(),
+  dispatchProfiles: z.strictObject({ work: profile, plan: profile, review: profile }),
+  rolePrompts: z.strictObject({ coordinator: prompt, work: prompt, plan: prompt, review: prompt }),
+});
+export type MatterExperimentalSettings = z.infer<typeof experimentalSettingsSchema>;
+export const experimentalSettingsPatch = experimentalSettingsSchema.partial();
+
+export interface DelegationInput {
+  requestId: string;
+  state: 'dispatching' | 'delivered' | 'failed' | 'unknown';
+  delivery?: 'start' | 'steer' | 'queue';
+  turnId?: string;
+  queuedId?: string;
+  clientMessageId?: string;
+  textPreview?: string;
+}
+
 export const matterStatuses = ['active', 'archived'] as const;
 export type MatterStatus = (typeof matterStatuses)[number];
 
@@ -278,6 +307,7 @@ export interface MatterDelegation {
   escalation?: MatterEscalation;
   escalationRevision: number;
   pendingEscalationClaim?: MatterPendingEscalationClaim;
+  inputRev: number;
   pendingCallback: boolean;
   createdAt: string;
   updatedAt: string;
@@ -504,6 +534,7 @@ export interface MatterCallbackEventItem {
   status: DelegationStatus;
   autoRounds: number;
   maxAutoRounds: number;
+  finalReply?: string;
   digest: string;
   escalationReason?: string;
   escalationOptions?: readonly string[];
@@ -661,6 +692,14 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     ...lines,
     CALLBACK_CLOSE,
     '',
+    ...items.flatMap(({ delegationId, finalReply }) => {
+      if (!finalReply) return [];
+      const text =
+        finalReply.length > 30_000
+          ? finalReply.slice(0, 30_000).replace(/[\uD800-\uDBFF]$/, '') + '\n（终稿已截断）'
+          : finalReply;
+      return [`子会话终稿（${delegationId}）`, text, ''];
+    }),
     ...(items.some((item) => item.status === 'waiting-approval')
       ? ['waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。']
       : []),

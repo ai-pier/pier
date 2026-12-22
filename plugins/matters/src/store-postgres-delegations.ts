@@ -17,6 +17,7 @@ import {
   type IssueMatterGrantInput,
   type IssuedMatterGrant,
   type Matter,
+  type DelegationInput,
   type MatterDelegation,
   type MatterEscalation,
   type MatterGrantMode,
@@ -34,6 +35,9 @@ import {
   cleanRequired,
   hasDelegationCycleFromEdges,
   isSameEscalationDecision,
+  mapDelegationInput,
+  delegationInputValues,
+  type DelegationInputRow,
   mapDelegation,
   mapMatterGrant,
   parseEscalationClaimToken,
@@ -595,6 +599,34 @@ export abstract class PostgresMattersDelegationsBase {
     return result;
   }
 
+  async listDelegationInputs(id: string) {
+    this.ensureOpen();
+    const { rows } = await this.db.query<DelegationInputRow>(
+      `SELECT * FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 ORDER BY updated_at,request_id`,
+      [id],
+    );
+    return rows.map(mapDelegationInput);
+  }
+
+  async upsertDelegationInput(id: string, input: DelegationInput, tx: PluginSqlExecutor = this.db) {
+    this.ensureOpen();
+    await tx.query(
+      `INSERT INTO ${this.tables.delegationInputs}
+        (delegation_id, request_id, state, delivery, turn_id, queued_id, client_message_id, text_preview, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        ON CONFLICT(delegation_id,request_id) DO UPDATE SET
+          state=excluded.state, delivery=excluded.delivery, turn_id=excluded.turn_id,
+          queued_id=excluded.queued_id, client_message_id=excluded.client_message_id,
+          text_preview=excluded.text_preview, updated_at=excluded.updated_at`,
+      delegationInputValues(id, input),
+    );
+  }
+
+  async clearDelegationInputs(id: string, tx: PluginSqlExecutor = this.db) {
+    this.ensureOpen();
+    await tx.query(`DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1`, [id]);
+  }
+
   async transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,
@@ -612,7 +644,7 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $8, updated_at = $9, completed_at = $10, callback_revision = $11, callback_json = $12
+                pending_callback = $8, updated_at = $9, completed_at = $10, callback_revision = $11, callback_json = $12, input_rev = input_rev + $14
           WHERE id = $13
          RETURNING *`,
         [
@@ -629,8 +661,22 @@ export abstract class PostgresMattersDelegationsBase {
           v.revision,
           v.json,
           id,
+          Number(!!patch.bumpInputRev),
         ],
       );
+      if (patch.consumedInputs?.length)
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state='delivered'
+          AND request_id = ANY($2::text[])`,
+          [id, patch.consumedInputs],
+        );
+      if (patch.clearInputs) await this.clearDelegationInputs(id, tx);
+      if (patch.clearUnknown)
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state='unknown'`,
+          [id],
+        );
+      if (patch.input) await this.upsertDelegationInput(id, patch.input, tx);
       const result = mapDelegation(res.rows[0]);
       if (patch.observation && result.status === 'completed') {
         await tx.query(
