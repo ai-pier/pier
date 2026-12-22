@@ -15,6 +15,7 @@ import { Icon } from './Icon.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
+import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
 import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
@@ -171,9 +172,13 @@ export function Composer(props: ComposerProps) {
               </button>
             )}
           {(fileError || forkError || livePermission.error) && (
-            <p role="alert" className="problem">
-              {fileError || forkError || livePermission.error}
-            </p>
+            <ProblemDiagnosticAlert
+              client={client}
+              sessionId={id}
+              message={fileError || forkError || livePermission.error}
+              testId="composer-error"
+              buttonTestId="composer-diagnostic-copy"
+            />
           )}
           {showConflict ? (
             <SettingsConflictRecovery
@@ -186,7 +191,18 @@ export function Composer(props: ComposerProps) {
             />
           ) : showRecoveryAlert ? (
             <div role="alert" className="problem" data-testid="recovery-alert">
-              <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
+              <div className="problem-with-diagnostic">
+                <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
+                <DiagnosticCopyButton
+                  client={client}
+                  sessionId={id}
+                  requestId={draft.requestId}
+                  errorMessage={recoveryErrorText ?? errorText}
+                  variant="inline"
+                  showDownload={false}
+                  testId="recovery-diagnostic-copy"
+                />
+              </div>
               {recoveryHardError && (
                 <div data-testid="recovery-hard-error-actions">
                   <button
@@ -256,6 +272,16 @@ export function Composer(props: ComposerProps) {
               message={draft.failedSend.message}
               retryDisabled={sendDisabled}
               isEn={isEn}
+              diagnosticAction={
+                <DiagnosticCopyButton
+                  client={client}
+                  sessionId={id}
+                  errorMessage={draft.failedSend.message}
+                  variant="inline"
+                  showDownload={false}
+                  testId="failed-send-diagnostic-copy"
+                />
+              }
               onRetry={submit}
               onDismiss={dismissFailedSend}
             />

@@ -1,4 +1,6 @@
 import { ReadOnlyLastModelChip, ReadOnlyRecoveryActions } from '@ai-pier/react';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
+import { Icon } from './Icon.tsx';
 import { LivePermissionModeBar } from './PermissionModePicker.tsx';
 import { readOnlyReason } from './composer-access.ts';
 import type { ComposerProps, useReplyComposer } from './useReplyComposer.ts';
@@ -41,6 +43,7 @@ export function ReadOnlyComposer({
     canSwitchProvider,
     compatibleProviders,
     currentProviderId,
+    currentProvider,
     availableRuntimes,
   } = runtimes;
   const waitingApproval =
@@ -48,6 +51,9 @@ export function ReadOnlyComposer({
   const showLivePermission =
     waitingApproval ||
     (detail.session.activity.state === 'running' && !!detail.interruptibleTurnId);
+  const canEscapeFork = detail.canFork === true && !(detail.session.device && offline);
+  const reasonText =
+    detail.access.mode === 'read-only' ? readOnlyReason(detail.access, isEn) : undefined;
   return (
     <div className="readonly" data-testid="read-only">
       {!explained && detail.access.mode === 'read-only' && (
@@ -61,8 +67,31 @@ export function ReadOnlyComposer({
                 ? 'Read-only'
                 : '仅可查看'}
           </strong>
-          <span>{readOnlyReason(detail.access, isEn)}</span>
+          {reasonText && <span>{reasonText}</span>}
         </>
+      )}
+      {canEscapeFork && (
+        <button
+          type="button"
+          className="readonly-fork-escape"
+          data-testid="readonly-fork-escape"
+          disabled={connectionDisconnected || stale}
+          onClick={() => setForkTarget(currentProvider)}
+        >
+          <Icon name="gitBranch" size={13} />
+          <span>{isEn ? 'Fork new session (keep context)' : 'Fork 新会话继续（继承上下文）'}</span>
+        </button>
+      )}
+      <DiagnosticCopyButton
+        client={client}
+        sessionId={id}
+        errorMessage={reasonText}
+        variant="inline"
+        showDownload
+        testId="readonly-diagnostic-copy"
+      />
+      {detail.lastReplyModel && (
+        <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={isEn ? 'en' : 'zh'} />
       )}
       {showLivePermission && (
         <LivePermissionModeBar
@@ -74,9 +103,6 @@ export function ReadOnlyComposer({
           disabled={connectionDisconnected || stale}
           showNativeGuidance={waitingApproval}
         />
-      )}
-      {detail.lastReplyModel && (
-        <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={isEn ? 'en' : 'zh'} />
       )}
       <ReadOnlyRecoveryActions
         detail={detail}

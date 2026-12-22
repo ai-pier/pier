@@ -6,6 +6,7 @@ import { PierSelect } from '@ai-pier/react';
 import { Icon } from './Icon.tsx';
 import { elevatedPermissionConfirmOptions, useConfirm } from './ConfirmDialog.tsx';
 import { useLocale } from './i18n.tsx';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { problem } from './environment.ts';
 import { usePierKeys } from './pier-cache.ts';
 import { clearDraftPermissionMode } from './useLivePermissionSwitch.ts';
@@ -266,10 +267,23 @@ export function LivePermissionModeBar({
     );
   }
   if (modesQuery.isError) {
+    const loadError = problem(modesQuery.error);
     return (
-      <p className="exec-state is-error" role="alert" data-testid="live-permission-mode">
-        {problem(modesQuery.error)}
-      </p>
+      <div
+        className="exec-state is-error problem-with-diagnostic"
+        role="alert"
+        data-testid="live-permission-mode"
+      >
+        <span>{loadError}</span>
+        <DiagnosticCopyButton
+          client={client}
+          sessionId={sessionId}
+          errorMessage={loadError}
+          variant="inline"
+          showDownload={false}
+          testId="permission-diagnostic-copy"
+        />
+      </div>
     );
   }
   const modes = modesQuery.data ?? [];
@@ -335,9 +349,21 @@ export function LivePermissionModeBar({
         </span>
       )}
       {error && (
-        <p className="exec-state is-error" role="alert">
-          {error}
-        </p>
+        <div
+          className="exec-state is-error problem-with-diagnostic"
+          role="alert"
+          data-testid="live-permission-error"
+        >
+          <span>{error}</span>
+          <DiagnosticCopyButton
+            client={client}
+            sessionId={sessionId}
+            errorMessage={error}
+            variant="inline"
+            showDownload={false}
+            testId="permission-switch-diagnostic-copy"
+          />
+        </div>
       )}
     </div>
   );

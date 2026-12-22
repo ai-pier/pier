@@ -14,6 +14,7 @@ import { SubmissionHandoff } from './SubmissionHandoff.tsx';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { Composer } from './Composer.tsx';
 import { preloadMarkdownEditor } from './MarkdownEditor.tsx';
 import { SessionCards } from './SessionCards.tsx';
@@ -258,11 +259,21 @@ export function SessionThreadPane({
         connectionDegraded={disconnected}
       />
       {transportError && !offline && !suppressNetworkError && (
-        <div role="alert" className="detail-error problem">
-          {problem(transportError, isEn ? 'en' : 'zh')}{' '}
-          <button type="button" className="text-button" onClick={onRefresh}>
-            {isEn ? 'Refresh' : '刷新'}
-          </button>
+        <div role="alert" className="detail-error problem problem-with-diagnostic">
+          <span>
+            {problem(transportError, isEn ? 'en' : 'zh')}{' '}
+            <button type="button" className="text-button" onClick={onRefresh}>
+              {isEn ? 'Refresh' : '刷新'}
+            </button>
+          </span>
+          <DiagnosticCopyButton
+            client={api}
+            sessionId={selected || undefined}
+            errorMessage={problem(transportError, isEn ? 'en' : 'zh')}
+            variant="inline"
+            showDownload={false}
+            testId="thread-error-diagnostic-copy"
+          />
         </div>
       )}
       {session && (

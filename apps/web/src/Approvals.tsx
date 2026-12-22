@@ -4,6 +4,7 @@ import { formatApprovalTitle, type Approval, type Decision, type Session } from 
 import type { PierClient } from '@ai-pier/sdk';
 import { usePierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { useLocale } from './i18n.tsx';
 
 const decisionNamesZh: Record<Decision, string> = {
@@ -122,9 +123,21 @@ export function Approvals({
           </span>
         </div>
         {failure && (
-          <p role="alert" className="problem">
-            {failure}
-          </p>
+          <div
+            role="alert"
+            className="problem problem-with-diagnostic"
+            data-testid="approvals-error"
+          >
+            <span>{failure}</span>
+            <DiagnosticCopyButton
+              client={client}
+              sessionId={session.id}
+              errorMessage={failure}
+              variant="inline"
+              showDownload={false}
+              testId="approvals-diagnostic-copy"
+            />
+          </div>
         )}
         {cards.map((card) => (
           <article className="approval-card" data-testid="approval-card" key={card.key}>

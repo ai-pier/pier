@@ -415,6 +415,7 @@ export function Workspace({
             {view === 'settings' && (
               <Suspense fallback={null}>
                 <SettingsPage
+                  client={api}
                   sendMode={sendMode}
                   editorMarkdown={editorMarkdown}
                   theme={theme}

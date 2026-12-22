@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
+import type { PierClient } from '@ai-pier/sdk';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode, useEditorMarkdown, useSendMode } from './orchestration.ts';
@@ -30,6 +32,14 @@ type SettingItem =
       checked: boolean;
       onToggle(): void;
       keywords?: string;
+    }
+  | {
+      id: string;
+      kind: 'custom';
+      title: string;
+      description: string;
+      control: ReactNode;
+      keywords?: string;
     };
 
 interface SettingGroup {
@@ -46,6 +56,7 @@ interface SettingCategory {
 }
 
 export function SettingsPage({
+  client,
   sendMode,
   editorMarkdown,
   theme,
@@ -56,6 +67,7 @@ export function SettingsPage({
   isAdmin = true,
   onAssist,
 }: {
+  client?: PierClient;
   sendMode: ReturnType<typeof useSendMode>;
   editorMarkdown: ReturnType<typeof useEditorMarkdown>;
   theme: ThemeMode;
@@ -120,6 +132,38 @@ export function SettingsPage({
             },
           ],
         },
+        ...(client
+          ? [
+              {
+                id: 'diagnostics',
+                title: pick('故障排查与诊断', 'Diagnostics & Troubleshooting'),
+                items: [
+                  {
+                    id: 'diagnostic-bundle',
+                    kind: 'custom' as const,
+                    title: pick(
+                      '一键复制排查线索 / 导出脱敏诊断包',
+                      'Copy diagnostic clues / export redacted bundle',
+                    ),
+                    description: pick(
+                      '遇到报错、卡死或连接异常时可一键生成排查线索或 .json 诊断包发给开发者。已自动脱敏，不含对话正文与密钥。',
+                      'Generate structured diagnostic clues or download a .json bundle when reporting issues. Automatically redacted — excludes conversation text and secrets.',
+                    ),
+                    keywords:
+                      '诊断 排查 日志 导出 复制 报错 卡死 帮助 diagnostic bundle log report export copy help',
+                    control: (
+                      <DiagnosticCopyButton
+                        client={client}
+                        variant="card"
+                        showDownload
+                        testId="settings-diagnostic-copy"
+                      />
+                    ),
+                  },
+                ],
+              },
+            ]
+          : []),
       ],
     },
     ...(workspacePermission
@@ -368,7 +412,9 @@ export function SettingsPage({
                           <strong id={titleId}>{item.title}</strong>
                           <p id={descId}>{item.description}</p>
                         </div>
-                        {item.kind === 'radio' ? (
+                        {item.kind === 'custom' ? (
+                          item.control
+                        ) : item.kind === 'radio' ? (
                           <div
                             className="settings-options"
                             role="radiogroup"
