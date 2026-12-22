@@ -18,6 +18,7 @@ import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts'
 import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
+import { stripEffortSetting } from '../provider-models.ts';
 import { params, messageBody } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -43,6 +44,7 @@ export function registerMessageRoutes(
     emitHumanSend,
     sendPromptContributors,
     applySendPromptContributors,
+    providerStore,
     routingService,
   }: ServerContext,
 ) {
@@ -196,7 +198,35 @@ export function registerMessageRoutes(
         }
       };
       const enforced = await enforceMessagePermissionCeiling(req.params.id, settings, delivery);
-      const effectiveSettings = enforced.settings;
+      let effectiveSettings = enforced.settings;
+      const isRemoteMessage =
+        service instanceof FederatedService && Boolean(parseRemote(req.params.id));
+      if (!isRemoteMessage && effectiveSettings?.effort) {
+        try {
+          const detail = await service.read(req.params.id, {
+            recentTurns: 1,
+            toolBodies: 'on-demand',
+          });
+          const boundProvider = detail.provider ?? detail.session.provider;
+          if (boundProvider) {
+            effectiveSettings = await providerStore.sanitizeProxySettings(
+              boundProvider,
+              effectiveSettings,
+              detail.replySelection?.model,
+            );
+          }
+        } catch (error) {
+          req.log.warn(
+            {
+              session: req.params.id,
+              operationId: requestId,
+              code: error instanceof PierError ? error.code : 'session_read_failed',
+            },
+            'pier.send.proxy_effort_context_unavailable',
+          );
+          effectiveSettings = stripEffortSetting(effectiveSettings);
+        }
+      }
       if (!shareGrants.has(req)) {
         await routingService.assertSessionMessageAllowed(req, req.params.id, effectiveSettings);
       }

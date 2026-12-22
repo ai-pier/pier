@@ -107,6 +107,10 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
   };
 }
 
+export function loadModelCatalog(cache: QueryClient, scope: Scope): Promise<ReplyModels> {
+  return cache.fetchQuery(modelCatalogOptions(scope, cache).options);
+}
+
 export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
   const cache = useQueryClient();
   const { options, load, known } = modelCatalogOptions(scope, cache);

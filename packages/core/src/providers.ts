@@ -121,7 +121,7 @@ export interface SessionProviderResolver {
   ): Promise<ResolvedProvider>;
   models?(
     providerId: string,
-    options?: { refresh?: boolean; currentModel?: string },
+    options?: { refresh?: boolean; currentModel?: string; currentEffort?: string },
   ): Promise<ReplyModels>;
   /** Await before returning a successful launch receipt; durable backends may be asynchronous. */
   remember(nativeId: string, providerId: string, scope?: LocalQuotaScope): void | Promise<void>;

@@ -407,7 +407,8 @@ export function PierNewSessionDialog({
 
   const models = modelCatalog?.models ?? [];
   const activeModel = findReplyModel(models, model || modelCatalog?.current?.model);
-  const efforts = usingProxy ? [] : (activeModel?.efforts ?? []);
+  const efforts = modelCatalog?.controls?.effort === false ? [] : (activeModel?.efforts ?? []);
+  const validEffort = effort && efforts.some((opt) => opt.id === effort) ? effort : undefined;
 
   const allSessions = providedSessions ?? fetchedSessions;
   const recentDirs = useMemo(
@@ -451,7 +452,7 @@ export function PierNewSessionDialog({
             ? { provider: nativeProviderId }
             : {}),
         ...(model.trim() && { model: model.trim() }),
-        ...(!usingProxy && effort && { effort }),
+        ...(validEffort && { effort: validEffort }),
         ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
       });
 
@@ -693,7 +694,17 @@ export function PierNewSessionDialog({
                   ]}
                   onChange={(nextModel) => {
                     setModel(nextModel);
-                    setEffort('');
+                    const nextEntry = findReplyModel(
+                      models,
+                      nextModel || modelCatalog?.current?.model,
+                    );
+                    setEffort(
+                      !nextEntry?.efforts.length || !effort
+                        ? ''
+                        : nextEntry.efforts.some((opt) => opt.id === effort)
+                          ? effort
+                          : (nextEntry.defaultEffort ?? ''),
+                    );
                     setRequestId(makeUuid());
                   }}
                 />

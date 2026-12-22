@@ -9,6 +9,8 @@ import type {
   ProviderProbeResult,
   ProviderTranslator,
   ProviderWireApi,
+  ReplyEffort,
+  ReplyModel,
   SessionMcpProvider,
   SessionProviderResolver,
 } from './index.ts';
@@ -48,6 +50,15 @@ export interface ProviderExtensionContext {
   options: Readonly<Record<string, unknown>>;
 }
 
+export interface ProviderCatalogModel {
+  id: string;
+  name?: string;
+  efforts?: readonly ReplyEffort[];
+  defaultEffort?: string;
+  effortKinds?: ReplyModel['effortKinds'];
+  acceptsImages?: boolean;
+}
+
 export interface ExtensionProviderDefinition {
   readonly quotaCapabilities?: QuotaCapabilities;
   quotaScope?(sourceBindingId: string): Promise<LocalQuotaScope | undefined>;
@@ -69,7 +80,7 @@ export interface ExtensionProviderDefinition {
     | { apiKey?: string; publicHeaders?: Readonly<Record<string, string>> }
     | undefined;
   /** Optional custom upstream model catalog discovery (defaults to standard GET /models). */
-  listModels?(options?: { refresh?: boolean }): Promise<readonly { id: string; name?: string }[]>;
+  listModels?(options?: { refresh?: boolean }): Promise<readonly ProviderCatalogModel[]>;
   /** Optional custom connectivity/auth probe. */
   probe?(): Promise<ProviderProbeResult>;
 }

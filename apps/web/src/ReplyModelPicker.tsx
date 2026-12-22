@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -21,17 +21,12 @@ import { Icon } from './Icon.tsx';
 import { useModelCatalog } from './model-catalog-cache.ts';
 import { ModelCatalogRefresh } from './ModelCatalogRefresh.tsx';
 import { problem } from './environment.ts';
-
-const effortNames: Record<string, string> = {
-  none: '无',
-  minimal: '极低',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '很高',
-  max: '最高',
-  ultra: '超高',
-};
+import {
+  effortNames,
+  resolveCatalogEffortState,
+  resolveEffortForModelChange,
+  sanitizeModelSettingsForCatalog,
+} from './execution-labels.ts';
 
 export function ReplyModelPicker({
   id,
@@ -80,9 +75,6 @@ export function ReplyModelPicker({
   );
   const data = catalog.data;
   const canSelectModel = configurable && data?.controls?.model !== false;
-  const canSelectEffort = configurable && !useProviderCatalog && data?.controls?.effort !== false;
-  const interactive = canSelectModel || canSelectEffort || (useProviderCatalog && allowManualModel);
-  const canOpen = interactive || (configurable && !!value);
   const models = data?.models ?? [];
   const selection = current ?? data?.current;
   const nativeModel = selection?.model ?? providerDefaultModel;
@@ -95,9 +87,32 @@ export function ReplyModelPicker({
     findReplyModel(models, visibleModelId)?.name ??
     (visibleModelId === 'default' ? '默认模型' : visibleModelId);
   const tooltip = showLastUsed ? `上次使用的模型 · ${lastReplyModel}` : label;
-  const inheritedEffort = value?.model ? selected?.defaultEffort : nativeEffort;
-  const effort =
-    showLastUsed || useProviderCatalog ? undefined : (value?.effort ?? inheritedEffort);
+  const { canSelectEffort, inheritedEffort, effort } = resolveCatalogEffortState({
+    configurable,
+    disabled,
+    isProxy: useProviderCatalog,
+    catalog: data,
+    selectedModel: selected,
+    explicitModel: value?.model,
+    explicitEffort: value?.effort,
+    nativeEffort,
+    showLastUsed,
+  });
+  useEffect(() => {
+    if (!data || !value?.effort) return;
+    const sanitized = sanitizeModelSettingsForCatalog({
+      catalog: data,
+      isProxy: useProviderCatalog,
+      selectedModel: selected,
+      value,
+    });
+    if (sanitized?.effort !== value.effort) {
+      onChange(sanitized);
+    }
+  }, [data, useProviderCatalog, selected, value, onChange]);
+  const showEffortColumn = !useProviderCatalog || canSelectEffort;
+  const interactive = canSelectModel || canSelectEffort || (useProviderCatalog && allowManualModel);
+  const canOpen = interactive || (configurable && !!value);
   const filter = search.trim().toLocaleLowerCase();
   const matches = models.filter((model) =>
     [model.name, model.id, ...(model.aliases ?? [])].some((part) =>
@@ -183,7 +198,7 @@ export function ReplyModelPicker({
           >
             <div
               ref={refs.setFloating}
-              className={'reply-model-panel' + (useProviderCatalog ? ' is-single-column' : '')}
+              className={'reply-model-panel' + (showEffortColumn ? '' : ' is-single-column')}
               style={floatingStyles}
               {...getFloatingProps({ 'aria-label': '模型与思考深度' })}
             >
@@ -271,7 +286,7 @@ export function ReplyModelPicker({
                   className={
                     'reply-model-columns' +
                     (!canSelectModel ? ' is-effort-only' : '') +
-                    (useProviderCatalog ? ' is-model-only' : '')
+                    (!showEffortColumn ? ' is-model-only' : '')
                   }
                 >
                   {canSelectModel && (
@@ -316,12 +331,17 @@ export function ReplyModelPicker({
                           className="reply-option"
                           title={model.id}
                           onClick={() => {
-                            if (value?.model === model.id) {
-                              if (useProviderCatalog) setOpen(false);
+                            const nextEffort = resolveEffortForModelChange(value?.effort, model);
+                            const shouldClose = useProviderCatalog && model.efforts.length === 0;
+                            if (value?.model === model.id && value?.effort === nextEffort) {
+                              if (shouldClose) setOpen(false);
                               return;
                             }
-                            onChange({ model: model.id });
-                            if (useProviderCatalog) setOpen(false);
+                            onChange({
+                              model: model.id,
+                              ...(nextEffort && { effort: nextEffort }),
+                            });
+                            if (shouldClose) setOpen(false);
                           }}
                         >
                           <span>{model.name}</span>
@@ -333,7 +353,7 @@ export function ReplyModelPicker({
                       ))}
                     </div>
                   )}
-                  {!useProviderCatalog && (
+                  {showEffortColumn && (
                     <section className="reply-effort-list" aria-label="思考深度">
                       <div className="reply-effort-heading">思考深度</div>
                       {!canSelectEffort ? (
@@ -358,8 +378,10 @@ export function ReplyModelPicker({
                           >
                             <span>
                               {inheritedEffort
-                                ? `沿用会话设置 · ${effortNames[inheritedEffort] ?? inheritedEffort}`
-                                : '沿用会话设置'}
+                                ? `${useProviderCatalog || !id ? '默认' : '沿用会话设置'} · ${effortNames[inheritedEffort] ?? inheritedEffort}`
+                                : useProviderCatalog || !id
+                                  ? '默认'
+                                  : '沿用会话设置'}
                             </span>
                             {!value?.effort && <Icon name="check" size={15} />}
                           </button>

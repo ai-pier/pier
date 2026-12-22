@@ -156,7 +156,8 @@ export function PierForkDialog({
 
   const models = modelCatalog?.models ?? [];
   const selectedModel = findReplyModel(models, model || modelCatalog?.current?.model);
-  const efforts = isTargetProxy ? [] : (selectedModel?.efforts ?? []);
+  const efforts = modelCatalog?.controls?.effort === false ? [] : (selectedModel?.efforts ?? []);
+  const validEffort = effort && efforts.some((opt) => opt.id === effort) ? effort : '';
 
   const forkState = useMemo(
     () =>
@@ -213,7 +214,7 @@ export function PierForkDialog({
         targetProviderId: targetProvider.id,
         isTargetProxy,
         model,
-        effort,
+        effort: validEffort,
         permissionMode,
         text,
         forkState,
@@ -374,7 +375,17 @@ export function PierForkDialog({
                   ]}
                   onChange={(nextModel) => {
                     setModel(nextModel);
-                    setEffort('');
+                    const nextEntry = findReplyModel(
+                      models,
+                      nextModel || modelCatalog?.current?.model,
+                    );
+                    setEffort(
+                      !nextEntry?.efforts.length || !effort
+                        ? ''
+                        : nextEntry.efforts.some((opt) => opt.id === effort)
+                          ? effort
+                          : (nextEntry.defaultEffort ?? ''),
+                    );
                     setRequestId(makeUuid());
                   }}
                 />

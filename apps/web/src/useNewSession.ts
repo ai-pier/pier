@@ -29,6 +29,7 @@ import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
 import { pierKeys } from './pier-cache.ts';
+import { readModelCatalog } from './model-catalog-cache.ts';
 import { updatePluginDataRecord } from './new-session-submission.ts';
 import {
   draftKey,
@@ -443,12 +444,20 @@ export function useNewSession({
     try {
       pending.current = creationSnapshot;
       stageHomeCreationSubmission(key, homeDraftId, creationSnapshot);
+      const cachedCatalog = readModelCatalog({
+        client,
+        deviceId: deviceId || undefined,
+        agent,
+        providerId: activeProviderId,
+      });
       const { effectiveSettings, localMcpAccess, remoteMcpAccess } =
         resolveCreationExecutionOptions({
           usingProxy,
           defaultCompatibleProvider: Boolean(defaultCompatibleProvider),
           activeProviderId,
           proxyModel,
+          providerDefaultModel: runtime.activeProvider?.defaultModel,
+          catalog: cachedCatalog,
           modelSettings,
           effectivePermissionMode,
           effectivePierMcp,

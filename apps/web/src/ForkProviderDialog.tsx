@@ -21,6 +21,8 @@ import { useExecutionPresets } from './useExecutionPresets.ts';
 import { useLocale } from './i18n.tsx';
 import type { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
+import { resolveValidatedForkEffort } from './execution-labels.ts';
+import { loadModelCatalog } from './model-catalog-cache.ts';
 import { navigate, problem } from './environment.ts';
 import { pierKeys } from './pier-cache.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
@@ -124,10 +126,24 @@ export function ForkProviderDialog({
         )
           return false;
       }
+      const validatedEffort = await resolveValidatedForkEffort({
+        effort: preset.effort,
+        model: preset.model,
+        provider,
+        loadCatalog: () =>
+          loadModelCatalog(cache, {
+            client,
+            deviceId,
+            agent: preset.agent,
+            providerId: provider.id,
+            cwd: detail.session.cwd,
+            proxy: provider.id !== nativeProviderId,
+          }),
+      });
       setAgent(preset.agent);
       setTargetProvider(provider);
       setModel(preset.model ?? '');
-      setEffort(preset.effort);
+      setEffort(validatedEffort);
       setPermissionMode(preset.permissionMode);
       rotateRequestId();
       return true;
@@ -137,17 +153,32 @@ export function ForkProviderDialog({
   }
 
   const forkMutation = useMutation({
-    mutationFn: () =>
-      client.fork(detail.session.id, requestId, {
+    mutationFn: async () => {
+      const effectiveEffort = await resolveValidatedForkEffort({
+        effort,
+        model: plan.model,
+        provider: targetProvider,
+        loadCatalog: () =>
+          loadModelCatalog(cache, {
+            client,
+            deviceId,
+            agent,
+            providerId: targetProvider.id,
+            cwd: detail.session.cwd,
+            proxy: isTargetProxy,
+          }),
+      });
+      return client.fork(detail.session.id, requestId, {
         ...(trimmedText ? { text: trimmedText } : {}),
         agent: agent !== detail.session.agent ? agent : undefined,
         settings: {
           provider: targetProvider.id,
           model: plan.model,
-          effort,
+          ...(effectiveEffort && { effort: effectiveEffort }),
           permissionMode,
         },
-      }),
+      });
+    },
     onSuccess: (receipt) => {
       presets.record({ ...selection, requestId });
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });

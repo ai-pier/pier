@@ -1,4 +1,11 @@
-import { assembleProviderModels, providerCatalogScope } from './provider-models.ts';
+import {
+  assembleProviderModels,
+  providerCatalogScope,
+  resolveValidProviderEffort,
+  sanitizeProxyReplySettings,
+  stripEffortSetting,
+} from './provider-models.ts';
+import { FencedProviderModelCache } from './provider-model-cache.ts';
 import { createProviderQuotaReader } from './provider-quota.ts';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -7,6 +14,9 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { inspect } from 'node:util';
 import {
   agentIdPattern,
+  normalizeEffortKinds,
+  normalizeReplyEffortId,
+  normalizeReplyEfforts,
   PierError,
   nativeProviderId,
   providerAllowsAgent,
@@ -21,6 +31,7 @@ import {
   type ProviderTranslator,
   type ProviderWireApi,
   type ReplyModels,
+  type ReplySettings,
   type ModelCatalogRead,
   type ResolvedProvider,
   type SessionProviderResolver,
@@ -28,6 +39,7 @@ import {
 } from '@ai-pier/core';
 import type {
   ExtensionProviderDefinition,
+  ProviderCatalogModel,
   ProviderExtensionContribution,
 } from '@ai-pier/core/runtime';
 
@@ -162,7 +174,7 @@ function normalizeProvider(input: UpsertProviderInput, existing?: StoredProvider
 
 const MODEL_CACHE_TTL_MS = 60_000;
 
-interface DiscoveredModel {
+interface DiscoveredModel extends ProviderCatalogModel {
   id: string;
   name: string;
 }
@@ -215,10 +227,7 @@ export class ProviderStore {
   private readonly translators: ProviderTranslator[] = [];
   private readonly extensionProviders = new Map<string, RegisteredExtensionProvider>();
   private readonly extensionClosers: Array<() => Promise<void> | void> = [];
-  private readonly modelCache = new Map<
-    string,
-    { fingerprint: string; fetchedAt: number; models: DiscoveredModel[] }
-  >();
+  private readonly modelCache = new FencedProviderModelCache<DiscoveredModel>();
 
   constructor(stateDir: string, env: Readonly<NodeJS.ProcessEnv> = process.env) {
     const configured = env.PIER_PROVIDERS_CONFIG;
@@ -549,7 +558,7 @@ export class ProviderStore {
     else entries.push(normalized);
     this.writeAll(entries);
     this.pruneDefaultsForProvider(id, normalized.wireApi);
-    this.modelCache.delete(id);
+    this.modelCache.invalidate(id);
     return this.toPublic(normalized, { source: 'custom' }, this.getDefaults());
   }
 
@@ -567,7 +576,7 @@ export class ProviderStore {
     if (next.length === entries.length) return false;
     this.writeAll(next);
     this.pruneDefaultsForProvider(id);
-    this.modelCache.delete(id);
+    this.modelCache.invalidate(id);
     return true;
   }
 
@@ -767,16 +776,22 @@ export class ProviderStore {
     if (id === nativeProviderId) return { ok: true, latencyMs: 0, models: [] };
     const { entry: found, apiKey, extension } = await this.resolveStoredOrExtension(id);
     if (extension?.definition.probe) {
+      if (extension.definition.listModels) {
+        return extension.definition.probe();
+      }
+      const generation = this.modelCache.begin(id);
       const result = await extension.definition.probe();
       if (result.ok) {
-        this.modelCache.set(id, {
-          fingerprint: this.cacheFingerprint(found, apiKey),
-          fetchedAt: Date.now(),
-          models: result.models.map((m) => ({ id: m, name: m })),
-        });
+        this.modelCache.commit(
+          id,
+          generation,
+          this.cacheFingerprint(found, apiKey),
+          result.models.map((m) => ({ id: m, name: m })),
+        );
       }
       return result;
     }
+    const generation = this.modelCache.begin(id);
     const { discovered, ...result } = await this.probeTarget({
       wireApi: found.wireApi,
       baseUrl: found.baseUrl,
@@ -784,11 +799,7 @@ export class ProviderStore {
       apiKey,
     });
     if (result.ok) {
-      this.modelCache.set(id, {
-        fingerprint: this.cacheFingerprint(found, apiKey),
-        fetchedAt: Date.now(),
-        models: discovered,
-      });
+      this.modelCache.commit(id, generation, this.cacheFingerprint(found, apiKey), discovered);
     }
     return result;
   }
@@ -832,7 +843,12 @@ export class ProviderStore {
 
   async replyModels(
     id: string,
-    options: { refresh?: boolean; currentModel?: string; catalog?: ModelCatalogRead } = {},
+    options: {
+      refresh?: boolean;
+      currentModel?: string;
+      currentEffort?: string;
+      catalog?: ModelCatalogRead;
+    } = {},
   ): Promise<ReplyModels> {
     if (id === nativeProviderId)
       throw new PierError('reply_settings_unavailable', '原生模型列表请从对应运行时读取。', 409);
@@ -855,39 +871,81 @@ export class ProviderStore {
         error.code === 'model_catalog_unavailable' &&
         (found.defaultModel || found.models?.length)
       ) {
-        return assembleProviderModels(found, [], options.currentModel);
+        return assembleProviderModels(found, [], options.currentModel, options.currentEffort);
       }
       throw error;
     }
     const activeModel = options.currentModel ?? found.defaultModel;
-    return { ...data, current: activeModel ? { model: activeModel } : undefined };
+    const validCurrentEffort = resolveValidProviderEffort(data, activeModel, options.currentEffort);
+    return {
+      ...data,
+      current: activeModel
+        ? { model: activeModel, ...(validCurrentEffort && { effort: validCurrentEffort }) }
+        : undefined,
+    };
+  }
+
+  async sanitizeProxySettings(
+    providerId: string | undefined,
+    settings: ReplySettings | undefined,
+    fallbackModel?: string,
+  ): Promise<ReplySettings | undefined> {
+    if (!providerId || providerId === nativeProviderId || !settings?.effort) return settings;
+    if (!this.findProxyEntry(providerId)) return stripEffortSetting(settings);
+    try {
+      const catalog = await this.replyModels(providerId, { refresh: false });
+      return sanitizeProxyReplySettings(catalog, settings, fallbackModel);
+    } catch {
+      return stripEffortSetting(settings);
+    }
   }
 
   private async discoverReplyModels(
     found: StoredProvider,
     apiKey: string | undefined,
     extension: RegisteredExtensionProvider | undefined,
-    options: { refresh?: boolean; currentModel?: string; catalog?: ModelCatalogRead },
+    options: {
+      refresh?: boolean;
+      currentModel?: string;
+      currentEffort?: string;
+      catalog?: ModelCatalogRead;
+    },
   ): Promise<ReplyModels> {
     const id = found.id;
     const refresh = options.refresh || !!options.catalog;
     const fingerprint = this.cacheFingerprint(found, apiKey);
-    const cached = this.modelCache.get(id);
-    let upstream: DiscoveredModel[];
-    if (
-      !refresh &&
-      cached &&
-      cached.fingerprint === fingerprint &&
-      Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS
-    ) {
-      upstream = cached.models;
+    const fresh = !refresh
+      ? this.modelCache.getFresh(id, fingerprint, MODEL_CACHE_TTL_MS)
+      : undefined;
+    let upstream: readonly DiscoveredModel[];
+    if (fresh) {
+      upstream = fresh;
     } else if (extension?.definition.listModels) {
+      const generation = this.modelCache.begin(id);
       const customList = await extension.definition.listModels({ refresh });
-      upstream = customList
+      const parsed = customList
         .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
-        .map((item) => ({ id: item.id.trim(), name: item.name?.trim() || item.id.trim() }));
-      this.modelCache.set(id, { fingerprint, fetchedAt: Date.now(), models: upstream });
+        .map((item) => {
+          const modelId = item.id.trim();
+          const efforts = normalizeReplyEfforts(item.efforts);
+          const rawDefaultEffort = normalizeReplyEffortId(item.defaultEffort);
+          const defaultEffort =
+            rawDefaultEffort && efforts.some((entry) => entry.id === rawDefaultEffort)
+              ? rawDefaultEffort
+              : undefined;
+          const effortKinds = normalizeEffortKinds(item.effortKinds, efforts);
+          return {
+            id: modelId,
+            name: item.name?.trim() || modelId,
+            ...(efforts.length > 0 && { efforts }),
+            ...(defaultEffort && { defaultEffort }),
+            ...(effortKinds && { effortKinds }),
+            ...(item.acceptsImages !== undefined && { acceptsImages: item.acceptsImages }),
+          };
+        });
+      upstream = this.modelCache.commit(id, generation, fingerprint, parsed).models;
     } else {
+      const generation = this.modelCache.begin(id);
       const probed = await this.probeTarget({
         wireApi: found.wireApi,
         baseUrl: found.baseUrl,
@@ -896,12 +954,12 @@ export class ProviderStore {
       });
       if (!probed.ok && options.catalog)
         throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
-      upstream = probed.discovered;
-      if (probed.ok)
-        this.modelCache.set(id, { fingerprint, fetchedAt: Date.now(), models: upstream });
+      upstream = probed.ok
+        ? this.modelCache.commit(id, generation, fingerprint, probed.discovered).models
+        : probed.discovered;
     }
 
-    return assembleProviderModels(found, upstream, options.currentModel);
+    return assembleProviderModels(found, upstream, options.currentModel, options.currentEffort);
   }
 
   quotaReader() {

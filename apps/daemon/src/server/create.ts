@@ -216,6 +216,18 @@ export function registerCreateRoutes(
               }),
             }
           : undefined;
+      if (effectiveSettings?.effort) {
+        const createRuntime = service
+          .runtimeSources()
+          .find((rt) => rt.id === rest.agent && rt.canCreate);
+        const effectiveProvider =
+          effectiveSettings.provider ??
+          providerStore.defaultForWireApis(createRuntime?.supportedWireApis, rest.agent);
+        effectiveSettings = await providerStore.sanitizeProxySettings(
+          effectiveProvider,
+          effectiveSettings,
+        );
+      }
       await routingService.assertDispatchRouteAllowed(req, {
         agent: rest.agent,
         cwd: rest.cwd,
