@@ -176,6 +176,7 @@
     border-left: 0;
     border-right: 0;
     overscroll-behavior: contain;
+    transform-origin: bottom center;
     animation: session-context-sheet-rise 190ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
@@ -381,11 +382,11 @@
 
 @keyframes session-context-sheet-rise {
   from {
-    transform: translateY(24px);
-    opacity: 0.72;
+    transform: scaleY(0.94);
+    opacity: 0;
   }
   to {
-    transform: translateY(0);
+    transform: scaleY(1);
     opacity: 1;
   }
 }

@@ -169,6 +169,18 @@ export function subscribeComposerFocus(
       return;
     }
     if (pendingFocusSessionId === id) pendingFocusSessionId = undefined;
+    // Never steal focus or collapse an active transcript text selection that the
+    // user started before this delayed animation frame fired.
+    const activeSelection = typeof window !== 'undefined' ? window.getSelection() : null;
+    if (
+      activeSelection &&
+      !activeSelection.isCollapsed &&
+      activeSelection.toString().trim().length > 0 &&
+      activeSelection.anchorNode &&
+      !el.contains(activeSelection.anchorNode)
+    ) {
+      return;
+    }
     editor.focus();
     editor.setCaret(editor.getValue().length);
     editor.scrollToBottom();
