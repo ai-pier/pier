@@ -43,14 +43,15 @@ function isPassivePollingOrStaticUrl(rawUrl: string): boolean {
   );
 }
 
-function isUpdateAdmissionExemptUrl(rawUrl: string): boolean {
+function isUpdateAdmissionExemptUrl(rawUrl: string, method: string): boolean {
   const path = rawUrl.split('?')[0] ?? rawUrl;
+  const upper = method.toUpperCase();
   return (
     path === '/healthz' ||
     path === '/readyz' ||
     path === '/api/access/password/status' ||
     path === '/api/plugins/diagnostics' ||
-    path.startsWith('/api/system/auto-update') ||
+    (upper === 'GET' && path === '/api/system/auto-update') ||
     !path.startsWith('/api/')
   );
 }
@@ -132,7 +133,7 @@ export function attachAutoUpdateToServer(
     // and WebSocket upgrades with retryable 503 while keeping health/status probes open.
     if (
       scheduler.isUpdatingForRestart() &&
-      !isUpdateAdmissionExemptUrl(request.url) &&
+      !isUpdateAdmissionExemptUrl(request.url, method) &&
       (isWrite || isStreamOrWs)
     ) {
       throw new PierError(

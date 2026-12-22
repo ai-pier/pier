@@ -30,16 +30,16 @@ import {
   type IdleCheckResult,
 } from './auto-update-idle.ts';
 
-export {
-  isDaemonIdleForUpdate,
-  type AutoUpdateApplyPlan,
-  type AutoUpdateApplyResult,
-  type AutoUpdateLogger,
-  type AutoUpdateScheduler,
-  type AutoUpdateSchedulerDeps,
-  type AutoUpdateStatusSnapshot,
-  type IdleCheckDeps,
-  type IdleCheckResult,
+export { isDaemonIdleForUpdate };
+export type {
+  AutoUpdateApplyPlan,
+  AutoUpdateApplyResult,
+  AutoUpdateLogger,
+  AutoUpdateScheduler,
+  AutoUpdateSchedulerDeps,
+  AutoUpdateStatusSnapshot,
+  IdleCheckDeps,
+  IdleCheckResult,
 };
 
 export const AUTO_UPDATE_BUSY_RETRY_MS = 60_000;
@@ -62,6 +62,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   let closed = false;
   let started = false;
   let idleSinceMs: number | null = null;
+  let activitySeq = 0;
   let updatingForRestart = false;
   let inFlightCheck: Promise<AutoUpdateStatusSnapshot> | undefined;
   let inFlightCycle: Promise<void> | undefined;
@@ -252,63 +253,42 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       throw new Error(eligibility.ineligibleMessage ?? '当前环境不支持自动更新与重启。');
     }
 
+    const decline = (
+      reason: AutoUpdateApplyResult['reason'],
+      status: AutoUpdateStatusSnapshot,
+      extra?: Partial<AutoUpdateApplyResult>,
+    ): AutoUpdateApplyResult => ({
+      applied: false,
+      reason,
+      expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
+      targetVersion: null,
+      pendingExtensions: [],
+      status,
+      ...extra,
+    });
+
     let snapshot = await getStatus();
     if (!force && isBackedOff(snapshot, now())) {
-      return {
-        applied: false,
-        reason: 'backed_off',
-        pausedUntil: snapshot.pausedUntil,
-        expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
-        targetVersion: null,
-        pendingExtensions: [],
-        status: snapshot,
-      };
+      return decline('backed_off', snapshot, { pausedUntil: snapshot.pausedUntil });
     }
 
     if (!snapshot.hasUpdate && (!snapshot.lastCheckedAt || force)) {
       snapshot = await checkNow();
     }
-    if (!snapshot.hasUpdate) {
-      return {
-        applied: false,
-        reason: 'up_to_date',
-        expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
-        targetVersion: null,
-        pendingExtensions: [],
-        status: snapshot,
-      };
-    }
+    if (!snapshot.hasUpdate) return decline('up_to_date', snapshot);
 
     if (!force) {
       const idleCheck = await isDaemonIdleForUpdate({
         listLocalSessions: deps.listLocalSessions,
         hasActiveInteractions: deps.hasActiveInteractions,
       });
-      if (!idleCheck.idle) {
-        return {
-          applied: false,
-          reason: 'daemon_busy',
-          busyReason: idleCheck.reason,
-          expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
-          targetVersion: null,
-          pendingExtensions: [],
-          status: snapshot,
-        };
-      }
+      if (!idleCheck.idle)
+        return decline('daemon_busy', snapshot, { busyReason: idleCheck.reason });
     }
 
     const latestConfig = readAutoUpdateState(deps.stateDir);
     const plan = resolveExecutablePlan(latestConfig, deps.currentVersion, eligibility.entryScript);
-    if (!plan) {
-      return {
-        applied: false,
-        reason: 'up_to_date',
-        expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
-        targetVersion: null,
-        pendingExtensions: [],
-        status: buildSnapshot(latestConfig, eligibility),
-      };
-    }
+    if (!plan) return decline('up_to_date', buildSnapshot(latestConfig, eligibility));
 
     return {
       applied: true,
@@ -329,11 +309,18 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
           return;
         }
         // P1-5: Non-force manual apply shares the final idle + admission check before handoff.
+        const seqBefore = activitySeq;
         const finalIdle = await isDaemonIdleForUpdate({
           listLocalSessions: deps.listLocalSessions,
           hasActiveInteractions: deps.hasActiveInteractions,
         });
-        if (!finalIdle.idle || closed || deps.isDraining?.()) {
+        if (
+          !finalIdle.idle ||
+          activitySeq !== seqBefore ||
+          deps.hasActiveInteractions?.() ||
+          closed ||
+          deps.isDraining?.()
+        ) {
           abort();
           idleSinceMs = null;
           updateAutoUpdateRuntimeState(
@@ -583,6 +570,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     start,
     close,
     notifyActivity: () => {
+      activitySeq += 1;
       idleSinceMs = null;
     },
     isUpdatingForRestart: () => updatingForRestart,

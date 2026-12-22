@@ -693,13 +693,17 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
   assert.equal(applyPayload.expectedReturnSec, 180);
   assert.equal(applyPayload.targetVersion, '0.16.13');
 
-  // Second concurrent apply hits workspaceRestart lock guard -> 409
+  // Second concurrent apply during restart handoff hits P0-2 503 freeze (or 409 lock guard)
   const dupRes = await fetch(baseUrl + '/api/system/auto-update/apply', {
     method: 'POST',
     headers: { ...adminHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({}),
   });
-  assert.equal(dupRes.status, 409);
+  assert.equal(dupRes.status, 503);
+  assert.equal(
+    ((await dupRes.json()) as { error?: { code?: string } }).error?.code,
+    'daemon_restarting_for_update',
+  );
 
   // Wait a tick for setImmediate trigger
   await new Promise((r) => setTimeout(r, 30));
@@ -1413,7 +1417,33 @@ test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-c
     'daemon_restarting_for_update',
   );
 
+  // P0-2: Auto-update write/action routes are also frozen with 503 during restart handoff;
+  // only read-only GET /api/system/auto-update and health probes remain reachable.
+  const patchBlocked = await fetch(srvBase + '/api/system/auto-update', {
+    method: 'PATCH',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(patchBlocked.status, 503);
+  const checkBlocked = await fetch(srvBase + '/api/system/auto-update/check', {
+    method: 'POST',
+    headers: auth,
+  });
+  assert.equal(checkBlocked.status, 503);
+
   // Health & auto-update status remain reachable (200)
   assert.equal((await fetch(srvBase + '/api/access/password/status')).status, 200);
   assert.equal((await fetch(srvBase + '/api/system/auto-update', { headers: auth })).status, 200);
+
+  // P1-5: isDaemonIdleForUpdate re-checks hasActiveInteractions() AFTER async listLocalSessions().
+  let becameBusyDuringList = false;
+  const raceIdle = await isDaemonIdleForUpdate({
+    listLocalSessions: async () => {
+      becameBusyDuringList = true;
+      return [];
+    },
+    hasActiveInteractions: () => becameBusyDuringList,
+  });
+  assert.equal(raceIdle.idle, false);
+  assert.equal(raceIdle.reason, 'active_interactions');
 });

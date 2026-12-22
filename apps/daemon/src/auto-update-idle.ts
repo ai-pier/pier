@@ -166,6 +166,9 @@ export async function isDaemonIdleForUpdate(deps: IdleCheckDeps): Promise<IdleCh
   if (!sessions) {
     return { idle: false, reason: 'sessions_unavailable', runningCount: 0, waitingCount: 0 };
   }
+  if (deps.hasActiveInteractions?.()) {
+    return { idle: false, reason: 'active_interactions', runningCount: 0, waitingCount: 0 };
+  }
   let runningCount = 0;
   let waitingCount = 0;
   for (const session of sessions) {
