@@ -1208,11 +1208,13 @@ export function MatterDrawer({
                             </div>
                             {group.entries.map((entry) => (
                               <article key={entry.id} className="matter-memory-item is-inherited">
-                                <header>
-                                  <strong>{entry.title}</strong>
-                                  <code>{entry.key}</code>
+                                <header className="matter-memory-head">
+                                  <div className="matter-memory-title">
+                                    <strong>{entry.title}</strong>{' '}
+                                    <code className="matter-memory-key">{entry.key}</code>
+                                  </div>
                                 </header>
-                                <pre>{entry.content}</pre>
+                                <pre className="matter-memory-content">{entry.content}</pre>
                               </article>
                             ))}
                           </div>
@@ -1233,11 +1235,12 @@ export function MatterDrawer({
                         <div className="matter-memory-list">
                           {detailQuery.data.memory.own.map((entry) => (
                             <article key={entry.id} className="matter-memory-item">
-                              <header>
-                                <div>
-                                  <strong>{entry.title}</strong> <code>{entry.key}</code>
+                              <header className="matter-memory-head">
+                                <div className="matter-memory-title">
+                                  <strong>{entry.title}</strong>{' '}
+                                  <code className="matter-memory-key">{entry.key}</code>
                                 </div>
-                                <div style={{ display: 'flex', gap: 8 }}>
+                                <div className="matter-memory-ops">
                                   <button
                                     type="button"
                                     className="quiet-link-btn"
@@ -1258,7 +1261,7 @@ export function MatterDrawer({
                                   </button>
                                 </div>
                               </header>
-                              <pre>{entry.content}</pre>
+                              <pre className="matter-memory-content">{entry.content}</pre>
                             </article>
                           ))}
                         </div>

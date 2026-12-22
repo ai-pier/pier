@@ -2,7 +2,7 @@ import { MattersClient } from '../plugins/matters/src/index.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6248,6 +6248,200 @@ test(
     const headerLabel = page.locator('.matter-entry-label').first();
     await headerLabel.waitFor({ state: 'visible' });
     assert.equal((await headerLabel.textContent())?.trim(), '事项');
+
+    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);
+
+test(
+  'MatterDrawer shared memory and overview wrap long content without horizontal overflow (desktop & 390px, light & dark)',
+  { timeout: 120_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-drawer-overflow-'));
+    const mock = createReactiveMockAdapter(dir);
+    const lead = mock.addSession('Drawer Overflow Coordinator');
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const allSessions = (await client.list()).sessions;
+    const leadId = allSessions.find((s) => s.nativeId === lead.nativeId)!.id;
+
+    const parent = await matters.createMatter({
+      title: 'Parent Platform Repo With Long Guardrails',
+      summary:
+        'Shared architecture guardrails and https://example.com/very/long/unbroken/specification/path/that/must/wrap/inside/the/overview/card',
+    });
+    await matters.upsertMatterMemory(parent.id, {
+      key: 'inherited-very-long-architecture-guardrails-key',
+      title: '继承自上级事项的超长红线约定',
+      content: [
+        '## 上级红线',
+        '- **路径约束**：严禁改动 `apps/ad-govern/src/router/menu.ts`、`packages/ai-chat-panel/src/internal/very-long-unbroken-module-name/index.tsx` 以及全局导航配置。',
+        '- **链接**：https://internal.example.invalid/docs/very-long-unbroken-segment-without-spaces-for-wrap-verification-0123456789abcdef',
+      ].join('\n'),
+    });
+
+    const child = await matters.createMatter({
+      parentId: parent.id,
+      title: '3Q策略工作台',
+      summary: '策略工作台联调与口径沉淀',
+    });
+    const boundRoot = join(dir, 'very-long-workspace-directory-name-for-ellipsis-truncation-check');
+    await mkdir(boundRoot, { recursive: true });
+    await matters.addProjectRoot(child.id, boundRoot);
+    await matters.upsertMatterMemory(child.id, {
+      key: 'decisions-and-guardrails',
+      title: '已拍板的产品口径与开发红线',
+      content: [
+        '## 硬性红线（不得触碰）',
+        '- **不动导航与现有入口**：不改 `apps/ad-govern/src/router/menu.ts`、`apps/ad-govern/src/router/routes.ts`、`apps/ad-govern/src/pages/workbench/entry.tsx`。',
+        '- **不动公共对话面板**：零改动 `packages/ai-chat-panel`。',
+        '- **权限与数据边界**：确认前零草稿表、零 TOS 上传；BFF 不接入 `pi_runtime`/`internal-debug-endpoint-with-very-long-unbroken-token`。',
+        '- **数据格式约定**：所有 `i64` 在 BFF 与前端之间按 `string` 传输；比率保留两位小数且展示完整说明，不允许横向裁切溢出。',
+      ].join('\n'),
+    });
+    await matters.assignSessionMatter(child.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.route('**/api/devices', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'test-hub', name: 'Test', role: 'hub', devices: [] }),
+      }),
+    );
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const assertDrawerContained = async (label: string) => {
+      const report = await page.evaluate(() => {
+        const doc = document.documentElement;
+        const drawer = document.querySelector<HTMLElement>('[data-testid="matter-drawer"]');
+        if (!drawer) return { missing: true as const };
+        const drawerRect = drawer.getBoundingClientRect();
+        const checkedSelectors = [
+          '[data-testid="matter-drawer"]',
+          '.matter-drawer-body',
+          '.matter-card',
+          '.matter-memory-item',
+          '.matter-memory-head',
+          '.matter-memory-content',
+          '.matter-roots-item',
+        ];
+        const violations: string[] = [];
+        for (const sel of checkedSelectors) {
+          for (const el of drawer.querySelectorAll<HTMLElement>(sel)) {
+            const scrollDiff = el.scrollWidth - el.clientWidth;
+            if (scrollDiff > 1) {
+              violations.push(`${sel} scrollWidth overflow ${Math.round(scrollDiff)}px`);
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.right > drawerRect.right + 1) {
+              violations.push(
+                `${sel} bleeds past drawer right by ${Math.round(rect.right - drawerRect.right)}px`,
+              );
+            }
+          }
+        }
+        for (const pre of drawer.querySelectorAll<HTMLElement>('.matter-memory-content')) {
+          const item = pre.closest<HTMLElement>('.matter-memory-item');
+          const style = getComputedStyle(pre);
+          if (style.whiteSpace !== 'pre-wrap') {
+            violations.push(`memory pre white-space=${style.whiteSpace}`);
+          }
+          if (item) {
+            const itemRect = item.getBoundingClientRect();
+            const preRect = pre.getBoundingClientRect();
+            if (preRect.right > itemRect.right + 1) {
+              violations.push(
+                `memory pre bleeds past item by ${Math.round(preRect.right - itemRect.right)}px`,
+              );
+            }
+          }
+        }
+        return {
+          missing: false as const,
+          docOverflow: doc.scrollWidth - doc.clientWidth,
+          violations,
+        };
+      });
+      assert.equal(report.missing, false, `${label}: matter-drawer missing`);
+      assert.ok(report.docOverflow <= 1, `${label}: doc overflow ${report.docOverflow}px`);
+      assert.deepEqual(report.violations, [], `${label}: ${report.violations.join('; ')}`);
+    };
+
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await page.getByTestId('matter-picker-btn').click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${child.id}"]`).click();
+    await page.locator(`[data-session-id="${leadId}"]`).first().click();
+    await page.getByTestId('thread-matter-badge').first().click();
+    const drawer = page.getByTestId('matter-drawer');
+    await drawer.waitFor();
+    await drawer.getByTestId('matter-roots-section').waitFor();
+
+    await assertDrawerContained('overview-1440-light');
+
+    await drawer.getByRole('tab', { name: /共享记忆/ }).click();
+    await drawer.locator('.matter-memory-content').first().waitFor();
+    assert.equal(await drawer.locator('.matter-memory-content').count(), 2);
+    assert.equal(await drawer.locator('.matter-memory-key').count(), 2);
+    assert.equal(await drawer.locator('.matter-memory-ops').count(), 1);
+
+    const shotDir = process.env.MATTERS_OVERFLOW_SHOT_DIR;
+    await assertDrawerContained('memory-1440-light');
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/memory-1440-light.png` });
+    }
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertDrawerContained('memory-1440-dark');
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/memory-1440-dark.png` });
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await assertDrawerContained('memory-390-light');
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/memory-390-light.png` });
+    }
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertDrawerContained('memory-390-dark');
+
+    await drawer.getByRole('tab', { name: /概览与托管/ }).click();
+    await drawer.getByTestId('matter-roots-section').waitFor();
+    await assertDrawerContained('overview-390-dark');
 
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);

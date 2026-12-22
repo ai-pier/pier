@@ -431,16 +431,22 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid var(--line, #e5e7eb);
   font-size: 12px;
 }
 .matter-roots-path {
+  flex: 1;
+  min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.matter-roots-item > button {
+  flex-shrink: 0;
 }
 .matter-roots-add {
   display: flex;
