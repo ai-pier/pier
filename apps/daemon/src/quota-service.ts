@@ -23,12 +23,13 @@ import { localQuotaReadSchema, quotaScopeSchema, quotaViewSchema } from './quota
 import { QuotaStore, quotaRecordKey, unverifiedScopeSource } from './quota-store.ts';
 import {
   buildPoolReserveKeys,
+  commitActiveRefresh,
   findVerifiedPoolSiblings,
+  isRefreshCommitFenced,
   isVerifiedRuntimeScope,
   projectPoolLeaderResult,
   resolveSharedCachedView,
   sharedPoolFlightKey,
-  syncSharedPoolActive,
 } from './quota-shared-pool.ts';
 import { resolveQuotaAttribution } from './quota-attribution.ts';
 import type { ProviderQuotaReader } from './provider-quota.ts';
@@ -118,17 +119,21 @@ export class DeviceQuotaService implements LocalQuotaService {
     quotaScopeSchema.parse(scope);
     return { deviceId: this.options.deviceId, sourceBindingId: source, owner, ...scope };
   }
-  /**
-   * Whether `scope` is this owner's canonical never-established placeholder or a
-   * durably detached scope whose verified account identity was lost.
-   */
-  private isUnverifiedScope(source: string, owner: QuotaOwner, scope: LocalQuotaScope): boolean {
-    if (this.options.store.isScopeDetached(scope)) return true;
+  private isCanonicalPlaceholder(
+    source: string,
+    owner: QuotaOwner,
+    scope: LocalQuotaScope,
+  ): boolean {
     const canonical = this.options.store.peekScope(unverifiedScopeSource(source, owner));
     return (
       canonical !== undefined &&
       canonical.quotaScopeId === scope.quotaScopeId &&
       canonical.accountGeneration === scope.accountGeneration
+    );
+  }
+  private isUnverifiedScope(source: string, owner: QuotaOwner, scope: LocalQuotaScope): boolean {
+    return (
+      this.options.store.isScopeDetached(scope) || this.isCanonicalPlaceholder(source, owner, scope)
     );
   }
   private async cached(target: QuotaTarget): Promise<QuotaView> {
@@ -501,61 +506,57 @@ export class DeviceQuotaService implements LocalQuotaService {
         stage: 'refresh',
         ...failureDiagnostics,
       });
-      if (current.retryAt) this.options.store.deferAll(reserveKeys, current.retryAt);
     }
-    const effectiveFlightKey = quotaFlightKey(effectiveTarget);
-    if (effectiveFlightKey !== flightKey) {
-      const effectivePoolKey =
-        effectiveTarget.owner.kind === 'runtime' &&
-        !this.isUnverifiedScope(
-          effectiveTarget.sourceBindingId,
-          effectiveTarget.owner,
-          effectiveTarget,
-        )
-          ? sharedPoolFlightKey(effectiveTarget)
-          : undefined;
-      this.options.store.reserveAll(
-        [effectiveFlightKey, ...(effectivePoolKey ? [effectivePoolKey] : [])],
-        this.now(),
-        this.cooldown,
-      );
-    }
-    const lastSnapshot =
-      current.kind === 'available'
-        ? current.snapshot
-        : sameTarget(effectiveTarget, previous.target)
+    const postLive = await this.liveScopeOf(target.sourceBindingId, target.owner);
+    if (
+      isRefreshCommitFenced({
+        target,
+        effectiveTarget,
+        postLive,
+        isCanonicalPlaceholder: this.isCanonicalPlaceholder(
+          target.sourceBindingId,
+          target.owner,
+          target,
+        ),
+        store: this.options.store,
+      })
+    ) {
+      readOptions.signal?.throwIfAborted();
+      const detached =
+        this.options.store.isScopeDetached(effectiveTarget) ||
+        (!postLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner));
+      const retainedSnapshot =
+        !detached && sameTarget(effectiveTarget, previous.target)
           ? previous.lastSnapshot
           : undefined;
-    const view: QuotaView = {
-      target: effectiveTarget,
+      return {
+        target: effectiveTarget,
+        capabilities: this.capabilities(effectiveTarget),
+        current: { kind: 'unavailable', reason: 'scope-unverified' },
+        ...(retainedSnapshot && { lastSnapshot: retainedSnapshot }),
+        freshness: 'stale',
+        connectivity: 'online',
+      };
+    }
+    if (current.kind === 'failed' && current.retryAt) {
+      this.options.store.deferAll(reserveKeys, current.retryAt);
+    }
+    const view = await commitActiveRefresh({
+      deviceId: this.options.deviceId,
+      key,
+      initialFlightKey: flightKey,
+      effectiveTarget,
       capabilities: this.capabilities(effectiveTarget),
       current,
-      ...(lastSnapshot && { lastSnapshot }),
-      freshness:
-        current.kind === 'available' && snapshotFresh(current.snapshot, this.now(), this.ttl)
-          ? 'fresh'
-          : 'stale',
-      connectivity: 'online',
-      fetchedAt: new Date(this.now()).toISOString(),
-      nextRefreshAt: this.options.store.nextAllowed(effectiveFlightKey),
-    };
-    quotaViewSchema.parse(view);
-    this.options.store.writeActive(key, view, effectiveFlightKey);
-    if (
-      await isVerifiedRuntimeScope(binding, effectiveTarget, (s, o, sc) =>
-        this.isUnverifiedScope(s, o, sc),
-      )
-    ) {
-      await syncSharedPoolActive({
-        deviceId: this.options.deviceId,
-        view,
-        now: this.now(),
-        cooldownMs: this.cooldown,
-        bindings: this.options.service.quotaBindings(),
-        store: this.options.store,
-        isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
-      });
-    }
+      previous,
+      now: this.now(),
+      ttlMs: this.ttl,
+      cooldownMs: this.cooldown,
+      binding,
+      bindings: this.options.service.quotaBindings(),
+      store: this.options.store,
+      isUnverifiedScope: (s, o, sc) => this.isUnverifiedScope(s, o, sc),
+    });
     readOptions.signal?.throwIfAborted();
     return view;
   }

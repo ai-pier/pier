@@ -7,7 +7,7 @@ import type {
   QuotaView,
   RuntimeQuotaSnapshot,
 } from '@ai-pier/core';
-import { quotaFlightKey, sameTarget } from './quota-observations.ts';
+import { quotaFlightKey, sameTarget, snapshotFresh } from './quota-observations.ts';
 import { quotaViewSchema } from './quota-schema.ts';
 import { QuotaStore, quotaRecordKey } from './quota-store.ts';
 
@@ -331,4 +331,123 @@ export async function projectPoolLeaderResult(options: {
     priorSnapshot,
     leaderView.nextRefreshAt,
   );
+}
+
+/**
+ * Commit-time identity fence for `DeviceQuotaService.refresh()` across all result
+ * kinds (`available`, `unavailable`, `failed`). Blocks committing onto a detached
+ * or drifted target when logout or account switching happened mid-refresh.
+ */
+export function isRefreshCommitFenced(options: {
+  target: QuotaTarget;
+  effectiveTarget: QuotaTarget;
+  postLive: LocalQuotaScope | undefined;
+  isCanonicalPlaceholder: boolean;
+  store: QuotaStore;
+}): boolean {
+  const { target, effectiveTarget, postLive, isCanonicalPlaceholder, store } = options;
+  if (
+    store.isScopeDetached(effectiveTarget) ||
+    (!postLive && store.isBindingDetached(target.sourceBindingId, target.owner))
+  ) {
+    return true;
+  }
+  if (isCanonicalPlaceholder) {
+    // A synthetic placeholder without detachment may still record its initial failure probe;
+    // however, if a real account appeared mid-refresh without matching effectiveTarget, fence it.
+    return (
+      postLive !== undefined &&
+      (postLive.quotaScopeId !== effectiveTarget.quotaScopeId ||
+        postLive.accountGeneration !== effectiveTarget.accountGeneration)
+    );
+  }
+  return (
+    !postLive ||
+    postLive.quotaScopeId !== effectiveTarget.quotaScopeId ||
+    postLive.accountGeneration !== effectiveTarget.accountGeneration
+  );
+}
+
+/**
+ * Reserve any newly established effective scope keys, persist the active refresh view,
+ * and fan out verified shared-pool updates to sibling bindings.
+ */
+export async function commitActiveRefresh(options: {
+  deviceId: string;
+  key: string;
+  initialFlightKey: string;
+  effectiveTarget: QuotaTarget;
+  capabilities: QuotaCapabilities;
+  current: QuotaView['current'];
+  previous: QuotaView;
+  now: number;
+  ttlMs: number;
+  cooldownMs: number;
+  binding: QuotaBinding;
+  bindings: readonly QuotaBinding[];
+  store: QuotaStore;
+  isUnverifiedScope: (source: string, owner: QuotaOwner, scope: LocalQuotaScope) => boolean;
+}): Promise<QuotaView> {
+  const {
+    deviceId,
+    key,
+    initialFlightKey,
+    effectiveTarget,
+    capabilities,
+    current,
+    previous,
+    now,
+    ttlMs,
+    cooldownMs,
+    binding,
+    bindings,
+    store,
+    isUnverifiedScope,
+  } = options;
+  const effectiveFlightKey = quotaFlightKey(effectiveTarget);
+  if (effectiveFlightKey !== initialFlightKey) {
+    const effectivePoolKey =
+      effectiveTarget.owner.kind === 'runtime' &&
+      !isUnverifiedScope(effectiveTarget.sourceBindingId, effectiveTarget.owner, effectiveTarget)
+        ? sharedPoolFlightKey(effectiveTarget)
+        : undefined;
+    store.reserveAll(
+      [effectiveFlightKey, ...(effectivePoolKey ? [effectivePoolKey] : [])],
+      now,
+      cooldownMs,
+    );
+  }
+  const lastSnapshot =
+    current.kind === 'available'
+      ? current.snapshot
+      : sameTarget(effectiveTarget, previous.target)
+        ? previous.lastSnapshot
+        : undefined;
+  const view: QuotaView = {
+    target: effectiveTarget,
+    capabilities,
+    current,
+    ...(lastSnapshot && { lastSnapshot }),
+    freshness:
+      current.kind === 'available' && snapshotFresh(current.snapshot, now, ttlMs)
+        ? 'fresh'
+        : 'stale',
+    connectivity: 'online',
+    fetchedAt: new Date(now).toISOString(),
+    nextRefreshAt: store.nextAllowed(effectiveFlightKey),
+  };
+  quotaViewSchema.parse(view);
+  store.writeActive(key, view, effectiveFlightKey);
+  if (await isVerifiedRuntimeScope(binding, effectiveTarget, isUnverifiedScope)) {
+    await syncSharedPoolActive({
+      deviceId,
+      view,
+      now,
+      cooldownMs,
+      bindings,
+      store,
+      isUnverifiedScope,
+    });
+  }
+  return view;
 }

@@ -1466,3 +1466,150 @@ test('QuotaFederation.syncSharedMirrorSiblings aborts stale sibling write when s
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-3: mid-refresh logout or account switch with failed CLI response never writes stale target and returns scope-unverified', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-refresh-mid-logout-fail-'));
+  const store = new QuotaStore(dir);
+  let now = t1;
+  let identity: string | undefined = 'antigravity:unified:alice@example.com';
+  let mode: 'ok' | 'logout-then-fail' | 'switch-then-fail' = 'ok';
+
+  const service = new PierService(
+    [
+      {
+        source: '/isolated/cli',
+        label: 'Agy CLI',
+        adapter: makeAdapter({
+          agent: 'agy',
+          label: 'Agy CLI',
+          scope: () => {
+            const s = store.scope('agy:/isolated/cli', identity);
+            return identity ? s : undefined;
+          },
+          read: async () => {
+            if (mode === 'logout-then-fail') {
+              identity = undefined;
+              store.scope('agy:/isolated/cli', undefined);
+              return { kind: 'failed', code: 'upstream-error' };
+            }
+            if (mode === 'switch-then-fail') {
+              identity = 'antigravity:unified:bob@example.com';
+              store.scope('agy:/isolated/cli', identity);
+              return { kind: 'failed', code: 'upstream-error' };
+            }
+            return {
+              kind: 'available',
+              snapshot: {
+                version: 1,
+                scope: store.scope('agy:/isolated/cli', identity),
+                label: 'Agy CLI',
+                observedAt: iso(now),
+                completeness: 'complete',
+                windows: [percentWindow(81, now)],
+              },
+            };
+          },
+        }),
+      },
+    ],
+    () => true,
+  );
+  const [binding] = service.quotaBindings();
+  const owner = { kind: 'runtime' as const, agent: 'agy' };
+  const quota = new DeviceQuotaService({
+    deviceId: 'dev-1',
+    service,
+    store,
+    providers: emptyProviders,
+    clock: () => now,
+  });
+
+  try {
+    // Establish initial healthy 81% view for Alice.
+    const initialView = await quota.read(binding.sourceBindingId, owner, { mode: 'refresh' });
+    assert.equal(initialView.current.kind, 'available');
+    const aliceFlightKey = quotaFlightKey(initialView.target);
+    assert.equal(store.activeFailure(aliceFlightKey), false);
+
+    // Mid-refresh logout + CLI failure -> returns scope-unverified and does NOT write failed onto Alice's target.
+    now += 61_000;
+    mode = 'logout-then-fail';
+    const afterLogoutFail = await quota.read(binding.sourceBindingId, owner, { mode: 'refresh' });
+    assert.deepEqual(afterLogoutFail.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(store.read(quotaRecordKey(binding.sourceBindingId, owner)), undefined);
+    assert.equal(store.activeFailure(aliceFlightKey), false);
+
+    // Re-login Alice -> establish healthy view -> mid-refresh switch to Bob + CLI failure.
+    now += 61_000;
+    identity = 'antigravity:unified:alice@example.com';
+    mode = 'ok';
+    const aliceAgain = await quota.read(binding.sourceBindingId, owner, { mode: 'refresh' });
+    assert.equal(aliceAgain.current.kind, 'available');
+
+    now += 61_000;
+    mode = 'switch-then-fail';
+    const afterSwitchFail = await quota.read(binding.sourceBindingId, owner, { mode: 'refresh' });
+    assert.deepEqual(afterSwitchFail.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    const storedAfterSwitch = store.read(quotaRecordKey(binding.sourceBindingId, owner));
+    assert.equal(
+      storedAfterSwitch?.current.kind,
+      'available',
+      'mid-refresh account switch failure never overwrites persisted view with failed state',
+    );
+    const bobCached = await quota.read(binding.sourceBindingId, owner, { mode: 'cached' });
+    assert.deepEqual(bobCached.current, { kind: 'unavailable', reason: 'not-observed' });
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2: legacy migration migrates quota_attempts and quota_active_outcomes even when quota_views has no row', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-legacy-attempts-only-'));
+  const store = new QuotaStore(dir);
+  try {
+    const legacyCliScope = store.scope('agy:/isolated/cli');
+    const legacyAppScope = store.scope('agy-app:/isolated/app');
+    const cliLegacyTarget = {
+      deviceId: 'dev-1',
+      sourceBindingId: 'agy.111111111111111111111111',
+      owner: { kind: 'runtime' as const, agent: 'agy' },
+      ...legacyCliScope,
+    };
+    const oldFlightKey = quotaFlightKey(cliLegacyTarget);
+    // Reserve cooldown and mark an active failure WITHOUT writing any row into `quota_views`.
+    assert.equal(store.reserve(oldFlightKey, t1, 60_000), true);
+    const rawDb = new DatabaseSync(join(dir, 'provider-quota.sqlite'));
+    try {
+      rawDb
+        .prepare('INSERT INTO quota_active_outcomes(scope_key,failed) VALUES(?,1)')
+        .run(oldFlightKey);
+    } finally {
+      rawDb.close();
+    }
+    assert.equal(
+      store.read(quotaRecordKey(cliLegacyTarget.sourceBindingId, cliLegacyTarget.owner)),
+      undefined,
+    );
+
+    // App upgrades first, CLI migrates second onto App's scope without any quota_views row.
+    const id = 'antigravity:unified:alice@example.com';
+    const appUpgraded = store.scope('agy-app:/isolated/app', id);
+    const cliUpgraded = store.scope('agy:/isolated/cli', id);
+    assert.deepEqual(cliUpgraded, appUpgraded);
+
+    const newFlightKey = quotaFlightKey({ ...cliLegacyTarget, ...cliUpgraded });
+    const poolKey = JSON.stringify([
+      'dev-1',
+      'runtime-pool',
+      cliUpgraded.quotaScopeId,
+      cliUpgraded.accountGeneration,
+    ]);
+    assert.equal(store.nextAllowed(newFlightKey), iso(t1 + 60_000));
+    assert.equal(store.nextAllowed(poolKey), iso(t1 + 60_000));
+    assert.equal(store.activeFailure(newFlightKey), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -30,6 +30,40 @@ function snapshotObservedMs(view: QuotaView): number {
   return Number.isFinite(parsed) ? parsed : -1;
 }
 
+function remapFlightKeyScope(
+  rawKey: string,
+  from: LocalQuotaScope,
+  to: LocalQuotaScope,
+): { deviceId: string; ownerKind: string; newKey: string } | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawKey);
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length !== 6 ||
+    !parsed.every((part) => typeof part === 'string')
+  ) {
+    return undefined;
+  }
+  const [deviceId, sourceBindingId, ownerKind, ownerId, scopeId, generation] = parsed as string[];
+  if (scopeId !== from.quotaScopeId || generation !== from.accountGeneration) return undefined;
+  return {
+    deviceId,
+    ownerKind,
+    newKey: JSON.stringify([
+      deviceId,
+      sourceBindingId,
+      ownerKind,
+      ownerId,
+      to.quotaScopeId,
+      to.accountGeneration,
+    ]),
+  };
+}
+
 export function quotaOwnerKey(owner: QuotaOwner): string {
   return owner.kind === 'runtime' ? 'runtime:' + owner.agent : 'provider:' + owner.providerId;
 }
@@ -119,15 +153,15 @@ export class QuotaStore {
   }
   /**
    * When a legacy row (`identity_state = 'legacy'`) converges onto an already-upgraded
-   * sibling's shared scope, migrate its views, cooldown attempts, and active outcomes
-   * in the same transaction so neither startup order drops persisted facts.
+   * sibling's shared scope, independently migrate its views, cooldown attempts, and active
+   * outcomes in the same transaction so persisted facts survive even when `quota_views` is empty.
    */
   private migrateLegacyScopeFacts(from: LocalQuotaScope, to: LocalQuotaScope): void {
     if (from.quotaScopeId === to.quotaScopeId && from.accountGeneration === to.accountGeneration) {
       return;
     }
-    const rows = this.db.prepare('SELECT key, value FROM quota_views').all();
-    for (const row of rows) {
+    const viewRows = this.db.prepare('SELECT key, value FROM quota_views').all();
+    for (const row of viewRows) {
       const view = quotaViewSchema.parse(JSON.parse(String(row.value)));
       if (
         view.target.quotaScopeId !== from.quotaScopeId ||
@@ -135,13 +169,11 @@ export class QuotaStore {
       ) {
         continue;
       }
-      const oldFlightKey = quotaFlightKey(view.target);
       const nextTarget = {
         ...view.target,
         quotaScopeId: to.quotaScopeId,
         accountGeneration: to.accountGeneration,
       };
-      const newFlightKey = quotaFlightKey(nextTarget);
       const migrated: QuotaView = {
         ...view,
         target: nextTarget,
@@ -168,29 +200,38 @@ export class QuotaStore {
           .prepare('UPDATE quota_views SET value=? WHERE key=?')
           .run(JSON.stringify(migrated), String(row.key));
       }
-      // Migrate cooldown lease (keeping the later allowed_at) to both source and shared pool keys.
-      const oldAttempt = this.db
-        .prepare('SELECT attempted_at, allowed_at FROM quota_attempts WHERE key=?')
-        .get(oldFlightKey) as { attempted_at?: string; allowed_at?: string } | undefined;
-      if (oldAttempt?.attempted_at && oldAttempt?.allowed_at) {
-        this.upsertLatestAttemptInTx(newFlightKey, oldAttempt.attempted_at, oldAttempt.allowed_at);
-        if (nextTarget.owner.kind === 'runtime') {
-          this.upsertLatestAttemptInTx(
-            runtimePoolKeyFor(nextTarget.deviceId, to),
-            oldAttempt.attempted_at,
-            oldAttempt.allowed_at,
-          );
-        }
+    }
+
+    // Independently migrate cooldown leases regardless of whether `quota_views` has a row yet.
+    const attemptRows = this.db
+      .prepare('SELECT key, attempted_at, allowed_at FROM quota_attempts')
+      .all() as Array<{ key?: string; attempted_at?: string; allowed_at?: string }>;
+    for (const row of attemptRows) {
+      if (!row.key || !row.attempted_at || !row.allowed_at) continue;
+      const remapped = remapFlightKeyScope(row.key, from, to);
+      if (!remapped) continue;
+      this.upsertLatestAttemptInTx(remapped.newKey, row.attempted_at, row.allowed_at);
+      if (remapped.ownerKind === 'runtime') {
+        this.upsertLatestAttemptInTx(
+          runtimePoolKeyFor(remapped.deviceId, to),
+          row.attempted_at,
+          row.allowed_at,
+        );
       }
-      // Migrate active outcome when the destination key does not already have one.
-      const oldOutcome = this.db
-        .prepare('SELECT failed FROM quota_active_outcomes WHERE scope_key=?')
-        .get(oldFlightKey) as { failed?: number } | undefined;
-      if (oldOutcome?.failed === 0 || oldOutcome?.failed === 1) {
-        this.db
-          .prepare('INSERT OR IGNORE INTO quota_active_outcomes(scope_key,failed) VALUES(?,?)')
-          .run(newFlightKey, oldOutcome.failed);
-      }
+    }
+
+    // Independently migrate active failure outcomes regardless of `quota_views`.
+    const outcomeRows = this.db
+      .prepare('SELECT scope_key, failed FROM quota_active_outcomes')
+      .all() as Array<{ scope_key?: string; failed?: number }>;
+    const insertOutcome = this.db.prepare(
+      'INSERT OR IGNORE INTO quota_active_outcomes(scope_key,failed) VALUES(?,?)',
+    );
+    for (const row of outcomeRows) {
+      if (!row.scope_key || (row.failed !== 0 && row.failed !== 1)) continue;
+      const remapped = remapFlightKeyScope(row.scope_key, from, to);
+      if (!remapped) continue;
+      insertOutcome.run(remapped.newKey, row.failed);
     }
   }
   scope(source: string, accountIdentity?: string): LocalQuotaScope {
