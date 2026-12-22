@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { lazy, Suspense, useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import {
@@ -10,10 +10,13 @@ import {
 import { useLocale } from '../i18n.tsx';
 import type { ThemeMode } from '../orchestration.ts';
 import { useWorkspaceViewPartition } from '../useWorkspaceViewPartition.ts';
-import { MobileMorePage } from './MobileMorePage.tsx';
 import { MobileTabBar } from './MobileTabBar.tsx';
 import { NewChatFab } from './NewChatFab.tsx';
 import { useMobileNavStack } from './useMobileNavStack.ts';
+
+const MobileMorePage = lazy(() =>
+  import('./MobileMorePage.tsx').then((mod) => ({ default: mod.MobileMorePage })),
+);
 
 export interface MobileChromeProps {
   palette: WorkspacePalette;
@@ -28,6 +31,7 @@ export interface MobileChromeProps {
   onConsoleHome(): void;
   onMoreTap(): void;
   onNewChat(): void;
+  onPrewarmNewSession?(): void;
   onOpenSession(sessionId: string): void;
   onOpenOverlay(overlay: 'devices' | 'providers'): void;
 }
@@ -50,6 +54,7 @@ export function MobileChrome({
   onConsoleHome,
   onMoreTap,
   onNewChat,
+  onPrewarmNewSession,
   onOpenSession,
   onOpenOverlay,
 }: MobileChromeProps) {
@@ -73,19 +78,21 @@ export function MobileChrome({
   return (
     <>
       {layer === 'more' && (
-        <MobileMorePage
-          view={view}
-          primaryViews={primaryPluginViews}
-          secondaryViews={secondaryPluginViews}
-          api={api}
-          theme={theme}
-          onToggleTheme={onToggleTheme}
-          onViewTap={onViewTap}
-          onOpenDevices={() => onOpenOverlay('devices')}
-          onOpenProviders={() => onOpenOverlay('providers')}
-          onOpenPlugins={() => onViewTap('plugins')}
-          onOpenSettings={() => onViewTap('settings')}
-        />
+        <Suspense fallback={null}>
+          <MobileMorePage
+            view={view}
+            primaryViews={primaryPluginViews}
+            secondaryViews={secondaryPluginViews}
+            api={api}
+            theme={theme}
+            onToggleTheme={onToggleTheme}
+            onViewTap={onViewTap}
+            onOpenDevices={() => onOpenOverlay('devices')}
+            onOpenProviders={() => onOpenOverlay('providers')}
+            onOpenPlugins={() => onViewTap('plugins')}
+            onOpenSettings={() => onViewTap('settings')}
+          />
+        </Suspense>
       )}
 
       <MobileTabBar
@@ -100,7 +107,7 @@ export function MobileChrome({
         onMoreTap={onMoreTap}
       />
 
-      {layer === 'list' && <NewChatFab onClick={onNewChat} />}
+      {layer === 'list' && <NewChatFab onClick={onNewChat} onPrewarm={onPrewarmNewSession} />}
 
       <CommandPalette
         ref={palette.register}

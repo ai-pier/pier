@@ -60,7 +60,11 @@ export interface SharedEventSubscriptionOptions {
   types?: readonly EventKind[];
   /** Optional cursor hint used only if the shared stream has not established a cursor yet. */
   after?: number;
-  onReady?: (cursor: number, reset: boolean) => void;
+  onReady?: (
+    cursor: number,
+    reset: boolean,
+    meta?: import('./workspace-client.ts').PierReadyMeta,
+  ) => void;
   onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
@@ -72,7 +76,11 @@ interface SubscriberEntry {
   onEvent: (event: PierEvent) => void;
   sessions?: ReadonlySet<string>;
   types?: ReadonlySet<EventKind>;
-  onReady?: (cursor: number, reset: boolean) => void;
+  onReady?: (
+    cursor: number,
+    reset: boolean,
+    meta?: import('./workspace-client.ts').PierReadyMeta,
+  ) => void;
   onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
@@ -137,6 +145,7 @@ export class SharedEventStream {
   private readonly subscribers = new Set<SubscriberEntry>();
   private _state: SharedEventStreamState = 'idle';
   private _lastCursor: number | undefined;
+  private _lastCatalogRevision: number | undefined;
   private _reconnectAttempts = 0;
   private disposed = false;
   private generation = 0;
@@ -242,10 +251,12 @@ export class SharedEventStream {
     } else if (this._state === 'open') {
       this.invokeCallback(() => entry.onStateChange?.('open'));
       const cursor = this._lastCursor;
+      const catalogRevision = this._lastCatalogRevision;
       if (cursor !== undefined && entry.onReady) {
         queueMicrotask(() => {
           if (this.subscribers.has(entry) && this._state === 'open') {
-            this.invokeCallback(() => entry.onReady?.(cursor, false));
+            const meta = catalogRevision !== undefined ? { catalogRevision } : undefined;
+            this.invokeCallback(() => entry.onReady?.(cursor, false, meta));
           }
         });
       }
@@ -419,17 +430,23 @@ export class SharedEventStream {
         {
           ...(this._lastCursor !== undefined && { after: this._lastCursor }),
           ...(this.onTokenExpired && { onTokenExpired: this.onTokenExpired }),
-          onReady: (cursor, reset) => {
+          onReady: (cursor, reset, meta) => {
             if (gen !== this.generation || this.disposed) return;
             this.lastFrameAt = this.now();
             if (Number.isSafeInteger(cursor)) {
               this._lastCursor = cursor;
             }
+            if (
+              typeof meta?.catalogRevision === 'number' &&
+              Number.isSafeInteger(meta.catalogRevision)
+            ) {
+              this._lastCatalogRevision = meta.catalogRevision;
+            }
             this._reconnectAttempts = 0;
             this.setState('open');
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
-              this.invokeCallback(() => sub.onReady?.(cursor, reset));
+              this.invokeCallback(() => sub.onReady?.(cursor, reset, meta));
             }
           },
           onMaintenance: (notice) => {
@@ -441,6 +458,9 @@ export class SharedEventStream {
           onCatalog: (revision) => {
             if (gen !== this.generation || this.disposed) return;
             this.lastFrameAt = this.now();
+            if (Number.isSafeInteger(revision)) {
+              this._lastCatalogRevision = revision;
+            }
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
               this.invokeCallback(() => sub.onCatalog?.(revision));

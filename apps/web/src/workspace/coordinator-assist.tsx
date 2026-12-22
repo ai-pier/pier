@@ -6,7 +6,7 @@ import type {
   PierCoordinatorAssistResult,
   PierWebPluginHost,
 } from '@ai-pier/core/plugin';
-import { resolveWorkspaceAccess } from '@ai-pier/react';
+import { resolveWorkspaceAccess } from '@ai-pier/react/shell';
 import {
   ADMIN_ONLY_COORDINATOR_CAPABILITIES,
   canDirectSendForTier,

@@ -28,6 +28,9 @@ import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.tsx';
 import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
+import { ThreadSkeleton } from './ThreadSkeleton.tsx';
+import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
+import type { SidePaneEntry } from './SidePaneHost.tsx';
 import {
   isAttentionSession,
   isSessionAttentionDismissed,
@@ -63,6 +66,7 @@ export function SessionThreadPane({
   onPreviewSession,
   onOpenFile,
   sidePaneTriggers,
+  sidePanePluginMenu,
   paneActive = true,
   shortcutsActive = true,
   onActivatePane,
@@ -102,6 +106,11 @@ export function SessionThreadPane({
   onPreviewSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, ref: FileLinkRef): void;
   sidePaneTriggers?: ReactNode;
+  sidePanePluginMenu?: {
+    openEntries?: readonly SidePaneEntry[];
+    activeTabId?: string;
+    onOpenPluginTab(tabKey: string): void;
+  };
   paneActive?: boolean;
   shortcutsActive?: boolean;
   onActivatePane?(): void;
@@ -285,7 +294,19 @@ export function SessionThreadPane({
         onRename={demo ? undefined : renameDialog.openRename}
         onCommands={onCommands}
         onNewChat={onNewChat}
-        sidePaneTriggers={sidePaneTriggers}
+        sidePaneTriggers={
+          sidePaneTriggers ??
+          (sidePanePluginMenu ? (
+            <PluginSidePaneTriggers
+              session={session}
+              locale={locale}
+              theme={theme}
+              openEntries={sidePanePluginMenu.openEntries}
+              activeTabId={sidePanePluginMenu.activeTabId}
+              onOpenPluginTab={sidePanePluginMenu.onOpenPluginTab}
+            />
+          ) : undefined)
+        }
         onOpenSidebar={onOpenSidebar}
         connectionDegraded={disconnected}
       />
@@ -400,15 +421,15 @@ export function SessionThreadPane({
             </div>
           </div>
         </div>
+      ) : selected && detail.isPending ? (
+        <ThreadSkeleton />
       ) : (
         <div className="standby" role="status">
           {selected
-            ? detail.isPending
-              ? '正在读取会话…'
-              : offline
-                ? maintenanceLabel(listed?.device?.maintenance, isEn) ||
-                  '原设备已离线，连接后可读取会话。'
-                : '暂时无法打开这段会话。'
+            ? offline
+              ? maintenanceLabel(listed?.device?.maintenance, isEn) ||
+                '原设备已离线，连接后可读取会话。'
+              : '暂时无法打开这段会话。'
             : '选择一段会话，查看历史和最新进展。'}
         </div>
       )}

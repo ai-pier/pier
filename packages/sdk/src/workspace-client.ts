@@ -120,10 +120,15 @@ type AgentTool =
   | 'route_preference_delete'
   | 'route_preference_reset';
 
+export interface PierReadyMeta {
+  /** Authoritative workspace directory revision captured at the SSE ready/reset baseline. */
+  catalogRevision?: number;
+}
+
 export interface PierSubscriptionOptions {
   after?: number;
   session?: string;
-  onReady?: (cursor: number, reset: boolean) => void;
+  onReady?: (cursor: number, reset: boolean, meta?: PierReadyMeta) => void;
   onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;

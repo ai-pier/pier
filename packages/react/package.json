@@ -5,6 +5,9 @@
   "license": "MIT",
   "type": "module",
   "private": true,
+  "sideEffects": [
+    "**/*.css"
+  ],
   "exports": {
     ".": "./src/index.ts",
     "./styles.css": "./src/flow.css",
@@ -15,7 +18,8 @@
       "import": "./vite.mjs"
     },
     "./workbench.css": "./src/sidebar/workbench.css",
-    "./workbench": "./src/sidebar/workbench.ts"
+    "./workbench": "./src/sidebar/workbench.ts",
+    "./shell": "./src/shell.ts"
   },
   "peerDependencies": {
     "react": "^19.0.0",

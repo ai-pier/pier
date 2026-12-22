@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { precompressBuildOutput } from './build-compress.mjs';
+import { collectStaticModulePreloads, normalizeBase } from './build-preload.mjs';
 import { buildPwaAssets } from './build-pwa.mjs';
 
 const webDir = dirname(fileURLToPath(import.meta.url));
@@ -64,12 +65,6 @@ for (let i = 0; i < args.length; i++) {
 
 if (docsOverlayArg && !showcaseOnly) {
   throw new Error('--docs-overlay can only be used together with --showcase.');
-}
-
-function normalizeBase(input) {
-  const trimmed = (input || '/').trim();
-  const leading = trimmed.startsWith('/') ? trimmed : '/' + trimmed;
-  return leading.endsWith('/') ? leading : leading + '/';
 }
 
 function isPlainObject(value) {
@@ -513,7 +508,9 @@ try {
     out = showcaseOnly
       ? out.replace('    <link rel="manifest" href="./manifest.webmanifest" />\n', '')
       : out.replace('href="./manifest.webmanifest"', `href="${basePrefix}manifest.webmanifest"`);
-    if (extraHead) out = out.replace('</head>', `    ${extraHead}\n  </head>`);
+    const preloads = collectStaticModulePreloads(metafile, script, { webDir, staging, basePrefix });
+    const headAdditions = [...preloads, ...(extraHead ? [extraHead] : [])].join('\n    ');
+    if (headAdditions) out = out.replace('</head>', `    ${headAdditions}\n  </head>`);
     return out;
   }
 

@@ -6,8 +6,10 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
     />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#ffffff" />
+    <!-- prettier-ignore -->
+    <script>(function(){try{var s=localStorage.getItem('ai-pier.theme'),t=s==='dark'||s==='light'?s:window.matchMedia&&matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light',r=document.documentElement;r.dataset.theme=t;r.style.colorScheme=t;var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t;var c=document.querySelector('meta[name="theme-color"]');if(c)c.content=t==='dark'?'#14171e':'#ffffff';}catch{}})();</script>
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Pier" />
@@ -15,9 +17,314 @@
     <title>Pier · Agent 指挥作战工作台</title>
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="stylesheet" href="{{styles}}" />
+    <style data-pier-boot-style>
+      :root,
+      [data-theme='light'] {
+        --boot-canvas: #ffffff;
+        --boot-rail: #f7f7f8;
+        --boot-nav: #f2f3f5;
+        --boot-border: rgba(17, 24, 39, 0.065);
+        --boot-bar: rgba(17, 24, 39, 0.065);
+        --boot-bar-hi: rgba(17, 24, 39, 0.11);
+      }
+      [data-theme='dark'] {
+        --boot-canvas: #14171e;
+        --boot-rail: #101318;
+        --boot-nav: #0b0d11;
+        --boot-border: rgba(255, 255, 255, 0.065);
+        --boot-bar: rgba(255, 255, 255, 0.065);
+        --boot-bar-hi: rgba(255, 255, 255, 0.12);
+      }
+      html,
+      body {
+        margin: 0;
+        background: var(--boot-canvas);
+      }
+      @keyframes pier-boot-shimmer {
+        0%,
+        100% {
+          background-color: var(--boot-bar);
+        }
+        50% {
+          background-color: var(--boot-bar-hi);
+        }
+      }
+      .pier-boot-shell {
+        display: flex;
+        flex-direction: row;
+        width: 100%;
+        height: 100dvh;
+        overflow: hidden;
+        background: var(--boot-canvas);
+        box-sizing: border-box;
+      }
+      .pier-boot-shell *,
+      .pier-boot-shell *::before,
+      .pier-boot-shell *::after {
+        box-sizing: border-box;
+      }
+      .pier-boot-shimmer {
+        border-radius: 6px;
+        background: var(--boot-bar);
+        animation: pier-boot-shimmer 1.6s ease-in-out infinite;
+      }
+      .pier-boot-nav {
+        width: 64px;
+        flex: 0 0 64px;
+        padding: 14px 12px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        background: var(--boot-nav);
+        border-right: 1px solid var(--boot-border);
+      }
+      .pier-boot-logo {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+      }
+      .pier-boot-nav-dot {
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+      }
+      .pier-boot-sidebar {
+        width: 300px;
+        flex: 0 0 300px;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        background: var(--boot-rail);
+        border-right: 1px solid var(--boot-border);
+      }
+      .pier-boot-head {
+        padding: 12px 12px 10px;
+        border-bottom: 1px solid var(--boot-border);
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+      .pier-boot-search {
+        height: 32px;
+        width: 100%;
+        border-radius: 8px;
+      }
+      .pier-boot-pills {
+        display: flex;
+        gap: 6px;
+      }
+      .pier-boot-pill {
+        height: 24px;
+        border-radius: 999px;
+      }
+      .pier-boot-list {
+        flex: 1;
+        min-height: 0;
+        padding: 10px 10px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        overflow: hidden;
+      }
+      .pier-boot-row {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 10px 9px;
+      }
+      .pier-boot-row-top {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .pier-boot-row-icon {
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
+        flex: 0 0 18px;
+      }
+      .pier-boot-row-title {
+        height: 13px;
+        flex: 1;
+        max-width: 72%;
+      }
+      .pier-boot-row-time {
+        width: 32px;
+        height: 10px;
+        margin-left: auto;
+        flex: 0 0 32px;
+      }
+      .pier-boot-row-meta {
+        height: 10px;
+        width: 48%;
+        margin-left: 26px;
+      }
+      .pier-boot-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        background: var(--boot-canvas);
+      }
+      .pier-boot-topbar {
+        height: 48px;
+        padding: 0 20px;
+        border-bottom: 1px solid var(--boot-border);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .pier-boot-canvas {
+        flex: 1;
+        padding: 28px 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+        max-width: 760px;
+        width: 100%;
+        margin: 0 auto;
+      }
+      .pier-boot-tabbar {
+        display: none;
+      }
+      @media (max-width: 760px) {
+        .pier-boot-shell {
+          flex-direction: column;
+        }
+        .pier-boot-nav,
+        .pier-boot-main {
+          display: none;
+        }
+        .pier-boot-sidebar {
+          width: 100%;
+          flex: 1;
+          border-right: 0;
+        }
+        .pier-boot-row {
+          min-height: 56px;
+          justify-content: center;
+        }
+        .pier-boot-tabbar {
+          flex: 0 0 auto;
+          display: flex;
+          align-items: center;
+          justify-content: space-around;
+          min-height: 49px;
+          padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+          background: var(--boot-nav);
+          border-top: 1px solid var(--boot-border);
+        }
+        .pier-boot-tab {
+          width: 44px;
+          height: 28px;
+          border-radius: 8px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .pier-boot-shimmer {
+          animation: none;
+        }
+      }
+    </style>
   </head>
   <body data-pier-workbench>
-    <div id="root"></div>
+    <div id="root">
+      <div
+        class="pier-boot-shell"
+        data-testid="boot-skeleton"
+        role="status"
+        aria-busy="true"
+        aria-label="正在加载工作台…"
+      >
+        <div class="pier-boot-nav" aria-hidden="true">
+          <span class="pier-boot-shimmer pier-boot-logo"></span>
+          <span class="pier-boot-shimmer pier-boot-nav-dot"></span>
+          <span class="pier-boot-shimmer pier-boot-nav-dot"></span>
+          <span class="pier-boot-shimmer pier-boot-nav-dot"></span>
+        </div>
+        <div class="pier-boot-sidebar" aria-hidden="true">
+          <div class="pier-boot-head">
+            <span class="pier-boot-shimmer pier-boot-search"></span>
+            <div class="pier-boot-pills">
+              <span class="pier-boot-shimmer pier-boot-pill" style="width: 54px"></span>
+              <span class="pier-boot-shimmer pier-boot-pill" style="width: 68px"></span>
+              <span class="pier-boot-shimmer pier-boot-pill" style="width: 56px"></span>
+            </div>
+          </div>
+          <div class="pier-boot-list">
+            <div class="pier-boot-row">
+              <div class="pier-boot-row-top">
+                <span class="pier-boot-shimmer pier-boot-row-icon"></span>
+                <span class="pier-boot-shimmer pier-boot-row-title" style="max-width: 66%"></span>
+                <span class="pier-boot-shimmer pier-boot-row-time"></span>
+              </div>
+              <span class="pier-boot-shimmer pier-boot-row-meta" style="width: 44%"></span>
+            </div>
+            <div class="pier-boot-row">
+              <div class="pier-boot-row-top">
+                <span class="pier-boot-shimmer pier-boot-row-icon"></span>
+                <span class="pier-boot-shimmer pier-boot-row-title" style="max-width: 78%"></span>
+                <span class="pier-boot-shimmer pier-boot-row-time"></span>
+              </div>
+              <span class="pier-boot-shimmer pier-boot-row-meta" style="width: 52%"></span>
+            </div>
+            <div class="pier-boot-row">
+              <div class="pier-boot-row-top">
+                <span class="pier-boot-shimmer pier-boot-row-icon"></span>
+                <span class="pier-boot-shimmer pier-boot-row-title" style="max-width: 58%"></span>
+                <span class="pier-boot-shimmer pier-boot-row-time"></span>
+              </div>
+              <span class="pier-boot-shimmer pier-boot-row-meta" style="width: 38%"></span>
+            </div>
+            <div class="pier-boot-row">
+              <div class="pier-boot-row-top">
+                <span class="pier-boot-shimmer pier-boot-row-icon"></span>
+                <span class="pier-boot-shimmer pier-boot-row-title" style="max-width: 72%"></span>
+                <span class="pier-boot-shimmer pier-boot-row-time"></span>
+              </div>
+              <span class="pier-boot-shimmer pier-boot-row-meta" style="width: 48%"></span>
+            </div>
+            <div class="pier-boot-row">
+              <div class="pier-boot-row-top">
+                <span class="pier-boot-shimmer pier-boot-row-icon"></span>
+                <span class="pier-boot-shimmer pier-boot-row-title" style="max-width: 62%"></span>
+                <span class="pier-boot-shimmer pier-boot-row-time"></span>
+              </div>
+              <span class="pier-boot-shimmer pier-boot-row-meta" style="width: 42%"></span>
+            </div>
+            <div class="pier-boot-row">
+              <div class="pier-boot-row-top">
+                <span class="pier-boot-shimmer pier-boot-row-icon"></span>
+                <span class="pier-boot-shimmer pier-boot-row-title" style="max-width: 70%"></span>
+                <span class="pier-boot-shimmer pier-boot-row-time"></span>
+              </div>
+              <span class="pier-boot-shimmer pier-boot-row-meta" style="width: 46%"></span>
+            </div>
+          </div>
+        </div>
+        <div class="pier-boot-main" aria-hidden="true">
+          <div class="pier-boot-topbar">
+            <span class="pier-boot-shimmer" style="width: 180px; height: 15px"></span>
+          </div>
+          <div class="pier-boot-canvas">
+            <span
+              class="pier-boot-shimmer"
+              style="width: 42%; height: 34px; border-radius: 12px; align-self: flex-end"
+            ></span>
+            <span class="pier-boot-shimmer" style="width: 76%; height: 14px"></span>
+            <span class="pier-boot-shimmer" style="width: 64%; height: 14px"></span>
+            <span class="pier-boot-shimmer" style="width: 52%; height: 14px"></span>
+          </div>
+        </div>
+        <div class="pier-boot-tabbar" aria-hidden="true">
+          <span class="pier-boot-shimmer pier-boot-tab"></span>
+          <span class="pier-boot-shimmer pier-boot-tab"></span>
+          <span class="pier-boot-shimmer pier-boot-tab"></span>
+          <span class="pier-boot-shimmer pier-boot-tab"></span>
+        </div>
+      </div>
+    </div>
     <noscript>请启用 JavaScript 以打开 AI Pier 工作台。</noscript>
     <script type="module" src="{{script}}"></script>
   </body>

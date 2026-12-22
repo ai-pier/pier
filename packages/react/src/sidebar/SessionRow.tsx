@@ -93,7 +93,13 @@ function SessionRowImpl({
     menu,
     props,
   } = context;
-  const { locale = 'zh', providerLabels, onSelectSession: onPick, renderSessionExtra } = props;
+  const {
+    locale = 'zh',
+    providerLabels,
+    onSelectSession: onPick,
+    onPrewarmSession,
+    renderSessionExtra,
+  } = props;
   const { setOpenRowMenu, openSessionMenuAt } = menu;
   const lpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lpOrigin = useRef<{ x: number; y: number } | null>(null);
@@ -264,6 +270,7 @@ function SessionRowImpl({
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
   const onRowPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+    onPrewarmSession?.(s.id);
     if (!hasMenu || (event.pointerType === 'mouse' && event.button !== 0)) return;
     lpFired.current = false;
     lpOrigin.current = { x: event.clientX, y: event.clientY };
@@ -321,6 +328,7 @@ function SessionRowImpl({
           event.stopPropagation();
         }}
         onPointerDown={onRowPointerDown}
+        onTouchStart={() => onPrewarmSession?.(s.id)}
         onPointerMove={onRowPointerMove}
         onPointerUp={cancelRowPress}
         onPointerCancel={cancelRowPress}

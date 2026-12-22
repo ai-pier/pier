@@ -15,15 +15,12 @@ import remarkGfm from 'remark-gfm';
 import type { BubblePresentation } from '@ai-pier/core/plugin';
 import { parsePromptEnvelopes, type Message, type ParsedSessionMention } from '@ai-pier/core';
 import { HighlightedCode } from './HighlightedCode.tsx';
+import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
 import { webLink } from './view-data.ts';
 
-export const BubbleTransformer = createContext<(text: string) => BubblePresentation>((text) => ({
-  text,
-}));
-
-export const UserBubbleMarkdown = createContext(false);
+export { BubbleTransformer, UserBubbleMarkdown };
 
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',

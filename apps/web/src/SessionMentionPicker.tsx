@@ -13,58 +13,14 @@ import {
   useFloating,
   useInteractions,
 } from '@floating-ui/react';
-import { sessionMentionLimits, type Session, type SessionMention } from '@ai-pier/core';
-import { focusInputIfDesktop, shouldAutoFocusInput } from '@ai-pier/react';
+import { type Session, type SessionMention } from '@ai-pier/core';
+import { focusInputIfDesktop, shouldAutoFocusInput } from '@ai-pier/react/shell';
 import { AgentLogo } from './AgentLogo.tsx';
-import { centerDeviceLabel, centerDeviceName } from './DeviceBadge.tsx';
+import { centerDeviceLabel } from './DeviceBadge.tsx';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { projectBasename } from './orchestration.ts';
-
-export function cleanMentionTitle(raw: string): string {
-  return (raw || '未命名会话')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\|/g, '／')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, sessionMentionLimits.titleChars);
-}
-
-export function insertMentionIntoText(
-  text: string,
-  range: ActiveMentionRange | null,
-  caret: number,
-  title: string,
-): { nextText: string; nextCaret: number } {
-  const token = `@${cleanMentionTitle(title)} `;
-  if (range) {
-    const before = text.slice(0, range.start);
-    const after = text.slice(range.end);
-    return {
-      nextText: before + token + after,
-      nextCaret: before.length + token.length,
-    };
-  }
-  const safeCaret = Math.max(0, Math.min(caret, text.length));
-  const before = text.slice(0, safeCaret);
-  const after = text.slice(safeCaret);
-  const spacer = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-  return {
-    nextText: before + spacer + token + after,
-    nextCaret: before.length + spacer.length + token.length,
-  };
-}
-
-export function sessionToMention(session: Session): SessionMention {
-  return {
-    sessionId: session.id,
-    title: cleanMentionTitle(session.title || session.id),
-    agent: session.agent,
-    deviceName: session.device?.name ?? centerDeviceName,
-    ...(session.cwd && { cwd: session.cwd }),
-    mode: 'auto',
-  };
-}
+export { cleanMentionTitle, insertMentionIntoText, sessionToMention } from './mention-text.ts';
 
 export function SessionMentionChips({
   mentions,

@@ -30,8 +30,10 @@ export function registerPublicRoutes({
 }: ServerContext) {
   // The opaque preview frame renders vetted DOM instructions. Only its dedicated worker runs guest JS.
   // Allow blob: frames for first-party application/pdf artifact previews created by the web UI.
-  const appPolicy =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; frame-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  // The single SHA-256 hash permits only the tiny synchronous theme-restore boot script in index.html
+  // so dark mode never flashes white before JS executes, without relaxing script-src to 'unsafe-inline'.
+  const themeInitScriptHash = "'sha256-8yUmbvIrGO81jEmSUQFMqYYqmNHI9l9BSRhbJILNZGM='";
+  const appPolicy = `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' ${themeInitScriptHash}; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; frame-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`;
   const previewPolicies = new Map([
     [
       '/assets/pier-html/frame.html',
