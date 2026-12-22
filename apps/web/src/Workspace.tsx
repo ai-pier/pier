@@ -62,10 +62,10 @@ export function Workspace({
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const access = useWorkspaceAccess(api);
-  const principalRole: 'admin' | 'user' | undefined = access.ready
+  const principalRole = access.ready
     ? access.isAdmin
-      ? 'admin'
-      : 'user'
+      ? ('admin' as const)
+      : ('user' as const)
     : undefined;
   const isAdmin = principalRole !== 'user';
   const sendMode = useSendMode();
@@ -371,6 +371,7 @@ export function Workspace({
           {!isMobileViewport && view !== 'settings' && (
             <CommandBar
               palette={palette}
+              api={isAdmin ? api : undefined}
               view={view}
               onChangeView={navigateView}
               sessions={sessions}
@@ -427,6 +428,7 @@ export function Workspace({
                   onOpenPlugins={() => navigateView('plugins')}
                   workspacePermission={workspacePermission}
                   isAdmin={isAdmin}
+                  api={demo ? undefined : api}
                 />
               </Suspense>
             )}

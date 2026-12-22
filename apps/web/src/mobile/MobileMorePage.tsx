@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
+import { useAutoUpdateStatus } from '../AutoUpdateSettings.tsx';
 import { useLocale } from '../i18n.tsx';
 import { hasIconName, Icon } from '../Icon.tsx';
 import type { ThemeMode } from '../orchestration.ts';
@@ -92,6 +93,8 @@ export function MobileMorePage({
     queryFn: ({ signal }) => api.providers({ signal }),
     retry: false,
   });
+  const autoUpdateQuery = useAutoUpdateStatus(api, true);
+  const hasPendingUpdate = Boolean(autoUpdateQuery.data?.hasUpdate);
   const devices = devicesQuery.data?.devices ?? [];
   const onlineCount = devices.filter((device) => device.online).length;
   const providerCount = providersQuery.data?.length ?? 0;
@@ -173,7 +176,12 @@ export function MobileMorePage({
             ariaLabel={themeLabel}
             onClick={onToggleTheme}
           />
-          <MoreRow icon="settings" title={isEn ? 'Settings' : '设置'} onClick={onOpenSettings} />
+          <MoreRow
+            icon="settings"
+            title={isEn ? 'Settings' : '设置'}
+            summary={hasPendingUpdate ? (isEn ? 'Update available' : '有可用更新') : undefined}
+            onClick={onOpenSettings}
+          />
         </div>
       </div>
     </section>

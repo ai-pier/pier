@@ -26,6 +26,8 @@ import {
 } from './plugins.ts';
 import type { RuntimeManagement } from './runtime-catalog.ts';
 import { createWorkspaceRestart } from './workspace-restart.ts';
+import { attachAutoUpdateToServer, registerAutoUpdateRoutes } from './auto-update-routes.ts';
+import type { AutoUpdateApplyPlan, AutoUpdateScheduler } from './auto-update-scheduler.ts';
 import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
@@ -120,6 +122,9 @@ export interface ServerDependencies {
   canSelfRestart?: boolean;
   triggerRestart?: () => Promise<void> | void;
   restartManagedDaemon?: (entryScript: string) => Promise<void> | void;
+  /** Optional auto-update upgrade executor & test scheduler override. */
+  triggerAutoUpdate?: (plan: AutoUpdateApplyPlan) => Promise<void>;
+  autoUpdateScheduler?: AutoUpdateScheduler;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -172,6 +177,8 @@ function createRuntime({
   canSelfRestart,
   triggerRestart,
   restartManagedDaemon,
+  triggerAutoUpdate,
+  autoUpdateScheduler,
   version,
   isShuttingDown,
   onPreClose,
@@ -445,6 +452,9 @@ function createRuntime({
     pluginManagement,
     runtimeManagement,
     workspaceRestart,
+    canSelfRestart,
+    triggerAutoUpdate,
+    autoUpdateScheduler,
     isShuttingDown,
     isDraining,
     onPreClose,
@@ -528,6 +538,7 @@ export function buildServer(dependencies: ServerDependencies) {
   const routingCtx: RoutingContext = { ...hooks, routingService };
   const host = { ...routingCtx, ...createPluginHost(routingCtx) };
   const context = { ...host, ...createPluginBindings(host) };
+  const resolvedAutoUpdateScheduler = attachAutoUpdateToServer(context);
   registerPublicRoutes(context);
   registerResponseCompression(context.app);
 
@@ -558,6 +569,12 @@ export function buildServer(dependencies: ServerDependencies) {
       registerShareRoutes(api, context);
       registerDoctorRoutes(api, context);
       registerRoutingRoutes(api, context);
+      registerAutoUpdateRoutes(
+        api,
+        context.requireAdmin,
+        resolvedAutoUpdateScheduler,
+        context.workspaceRestart,
+      );
       await registerPluginRoutes(api, context);
     },
     { prefix: '/api' },

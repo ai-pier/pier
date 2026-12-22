@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import type { PierClient } from '@ai-pier/sdk';
 import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
+import { AutoUpdateSettings } from './AutoUpdateSettings.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode, useEditorMarkdown, useSendMode } from './orchestration.ts';
@@ -46,6 +48,7 @@ interface SettingCategory {
 }
 
 export function SettingsPage({
+  api,
   sendMode,
   editorMarkdown,
   theme,
@@ -54,8 +57,10 @@ export function SettingsPage({
   onOpenPlugins,
   workspacePermission,
   isAdmin = true,
+  showAutoUpdate = true,
   onAssist,
 }: {
+  api?: PierClient;
   sendMode: ReturnType<typeof useSendMode>;
   editorMarkdown: ReturnType<typeof useEditorMarkdown>;
   theme: ThemeMode;
@@ -64,6 +69,7 @@ export function SettingsPage({
   onOpenPlugins?: () => void;
   workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
   isAdmin?: boolean;
+  showAutoUpdate?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
@@ -214,6 +220,10 @@ export function SettingsPage({
       ...(item.kind === 'radio' ? item.choices.map((c) => c.label) : []),
     ].some(matches);
 
+  const autoUpdateEnabled = Boolean(api && isAdmin && showAutoUpdate);
+  const autoUpdateMatches =
+    autoUpdateEnabled &&
+    matches('闲时自动更新 自动更新 升级 重启 版本 回滚 auto-update update upgrade restart');
   const visible: SettingCategory[] = categories
     .map((category) => {
       if (!query || matches(category.name)) return category;
@@ -224,7 +234,9 @@ export function SettingsPage({
           return items.length ? { ...group, items } : null;
         })
         .filter((group): group is SettingGroup => group !== null);
-      return groups.length ? { ...category, groups } : null;
+      if (groups.length) return { ...category, groups };
+      if (category.id === 'general' && autoUpdateMatches) return { ...category, groups: [] };
+      return null;
     })
     .filter((category): category is SettingCategory => category !== null);
 
@@ -407,6 +419,9 @@ export function SettingsPage({
                   })}
                 </section>
               ))}
+              {current.id === 'general' && autoUpdateMatches && api && (
+                <AutoUpdateSettings api={api} />
+              )}
             </>
           ) : showPlugins ? (
             <button type="button" className="btn" onClick={onOpenPlugins}>

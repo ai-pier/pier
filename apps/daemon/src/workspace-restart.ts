@@ -26,6 +26,8 @@ export interface WorkspaceRestartManager {
   claim(): Promise<RestartClaim>;
   /** Runs the detached restart chain. Only invoked after the 202 response is scheduled. */
   runTrigger(): Promise<void>;
+  /** Runs an alternate detached trigger under the same in-flight guard, releasing on error. */
+  runCustomTrigger(trigger: () => Promise<void>): Promise<void>;
 }
 
 export interface CreateWorkspaceRestartDeps {
@@ -121,6 +123,16 @@ export function createWorkspaceRestart(deps: CreateWorkspaceRestartDeps): Worksp
     }
   }
 
+  async function runCustomTrigger(trigger: () => Promise<void>): Promise<void> {
+    try {
+      await trigger();
+    } catch (error) {
+      claimedTrigger = undefined;
+      inFlight = false;
+      throw error;
+    }
+  }
+
   return {
     get canSelfRestart() {
       return deps.canSelfRestart ?? Boolean(resolveTrigger());
@@ -128,5 +140,6 @@ export function createWorkspaceRestart(deps: CreateWorkspaceRestartDeps): Worksp
     expectedReturnSec,
     claim,
     runTrigger,
+    runCustomTrigger,
   };
 }
