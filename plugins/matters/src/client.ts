@@ -1,4 +1,6 @@
 import type { Agent, ReplySettings, PierMcpAccess, Receipt } from '@ai-pier/core';
+import type { RoutingBudget, RoutingNeed, RoutingRiskLevel } from '@ai-pier/core/routing';
+import type { DispatchContextRefs, MatterContextPacks } from './context-pack.ts';
 import type {
   AssignMatterSessionInput,
   AssignMatterSessionResult,
@@ -249,6 +251,12 @@ export class MattersClient {
       goal: string;
       acceptanceCriteria?: string;
       childRole?: 'member' | 'coordinator';
+      role?: string;
+      risk?: RoutingRiskLevel;
+      needs?: RoutingNeed[];
+      budget?: RoutingBudget;
+      useContextPack?: boolean;
+      contextRefs?: DispatchContextRefs;
       deviceId?: string;
       settings?: ReplySettings;
       pierMcp?: PierMcpAccess;
@@ -331,6 +339,52 @@ export class MattersClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
+      },
+    );
+  }
+  getContextPacks(matterId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{
+      matterId: string;
+      contextPacks: MatterContextPacks;
+      inherited: Array<{
+        matterId: string;
+        matterTitle: string;
+        contextPacks: MatterContextPacks;
+      }>;
+    }>('/api/matters/' + encodeURIComponent(matterId) + '/context-packs', options);
+  }
+  setContextPack(
+    matterId: string,
+    role: string,
+    content: string,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<{
+      matterId: string;
+      role: string;
+      content: string;
+      contextPacks: MatterContextPacks;
+    }>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/context-packs/' + encodeURIComponent(role),
+      {
+        signal: options.signal,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      },
+    );
+  }
+  deleteContextPack(matterId: string, role: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{
+      deleted: boolean;
+      matterId: string;
+      role: string;
+      contextPacks: MatterContextPacks;
+    }>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/context-packs/' + encodeURIComponent(role),
+      {
+        signal: options.signal,
+        method: 'DELETE',
       },
     );
   }

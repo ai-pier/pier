@@ -1,4 +1,5 @@
 import { matterDefaultPermissionModes, matterLimits, type MatterContextFilter } from '../model.ts';
+import { contextPacksJsonSchema } from '../context-pack.ts';
 
 export const uuidParam = { type: 'string', minLength: 1, maxLength: 128 };
 export const sessionIdParam = { type: 'string', minLength: 1, maxLength: 200 };
@@ -48,8 +49,15 @@ export const createMatterProperties = {
       defaultPermissionMode: {
         anyOf: [{ type: 'null' }, { type: 'string', enum: [...matterDefaultPermissionModes] }],
       },
+      callbackBatchWindowMs: {
+        anyOf: [
+          { type: 'null' },
+          { type: 'integer', minimum: 0, maximum: matterLimits.maxCallbackBatchWindowMs },
+        ],
+      },
     },
   },
+  contextPacks: contextPacksJsonSchema,
 };
 export const delegationIdParams = {
   type: 'object',

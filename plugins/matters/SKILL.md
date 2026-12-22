@@ -47,13 +47,14 @@ pier matter list --parent root                        # Root-level matters only
 
 # 2. Create root or nested sub-Matters (arbitrary depth, cycle-guarded)
 pier matter create "Project X" --summary "Scope and goals"
-pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 20 [--permission-mode full-access|auto|ask]
-pier matter update "$ROOT_MATTER_ID" --max-auto-rounds 20 [--permission-mode full-access|auto|ask]
+pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask]
+pier matter update "$ROOT_MATTER_ID" --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask]
 
-# 3. Inspect a Matter (ancestors, children, inherited + own memory, members, delegations)
+# 3. Inspect a Matter, manage dispatch context packs, dispatch with routing/refs, and record structured delivery receipts
 pier matter show "$MATTER_ID" --only-active --query layout --descendants
-pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --goal "Review layout" --acceptance "Check narrow screens"
-pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done
+pier matter context-pack "$MATTER_ID" --set work --content "Use strict types and run serial tests."
+pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --route-role review --risk medium --ref-memory architecture --ref-session "$PREV_CHILD_ID" --goal "Review layout" --acceptance "Check narrow screens"
+pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done --outcome ready --commit abc1234 --test-status passed --findings p0=0,p1=0,p2=1 --next-action "Ready to merge"
 pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 
 # 4. Assign or unassign sessions
@@ -72,19 +73,19 @@ pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect de
 pier matter delegation "$DELEGATION_ID" --status completed --summary "Verified and accepted"
 pier matter delegation "$DELEGATION_ID" --status cancelled
 pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
-pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" [--from "$OLD_LEAD_ID"] [--note "Quota switched"] [--ask-brief] [--no-notify]
+pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" [--from "$OLD_LEAD_ID"] [--note "Quota switched"] [--decision "Pick cache TTL"] [--worktree "/repo/wt-a"] [--artifact "src/cache.ts"] [--max-card-chars 4800] [--ask-brief] [--no-notify]
 ```
 
 ### Atomic Coordinator Handover
 
 When an active coordinator hits a quota limit, switches models, or steps away temporarily, hand over the Matter atomically instead of manually editing roles and delegations one by one:
 
-- **MCP**: `matter_handover({ matterId, toSessionId, fromSessionId?, note?, notify?, askBrief? })`
-- **CLI**: `pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" --note "Context summary"`
+- **MCP**: `matter_handover({ matterId, toSessionId, fromSessionId?, note?, openDecisions?, activeArtifacts?, worktrees?, maxCardChars?, notify?, askBrief? })`
+- **CLI**: `pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" --note "Context summary" --decision "Approve API v2"`
 - **Atomicity & Safety**:
   - In a single database transaction, demotes the outgoing coordinator (or all other active coordinators when `fromSessionId` is omitted) to `role: "member", workState: "done"`, promotes `toSessionId` to active `coordinator`, and rebinds every open delegation (`active`, `reviewing`, `waiting-approval`, `needs-human`, `paused-by-human`) to `toSessionId` while preserving rounds and history.
   - Immediately wakes `toSessionId` for any transferred `reviewing` / pending-callback delegations.
-  - Sends a fail-open stop notice to outgoing leads and a structured `<pier-matter-handover>` card to the incoming lead (notification failures never roll back the committed handover).
+  - Sends a fail-open stop notice to outgoing leads and a budget-bounded rich `<pier-matter-handover>` card (delegations + structured receipts, high-priority memory highlights, open decisions, worktrees, active artifacts) to the incoming lead (notification failures never roll back the committed handover).
   - Dispatch guardrail: once demoted, any stale dispatch attempt by an outgoing coordinator returns `409 coordinator_handed_over` with the active coordinator ID.
   - Replaying the same `toSessionId` without `fromSessionId` is idempotent (`alreadySoleCoordinator: true`).
 
@@ -121,6 +122,7 @@ When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI
 5. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
 6. If work already exists, report progress and notify affected peers. For recursive coordination use `childRole: "coordinator"` or `--role coordinator`.
 7. **Steward shared memory**: Record settled constraints, architecture choices, and milestones with `matter_memory_upsert` (`pier matter memory --set`).
-8. **Review & escalate**: Review completed child sessions via `session_read` (`pier read`), send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
+8. **Structured Delivery Receipts & Lean Review**: Have child sessions record a structured `receipt` via `matter_session_note` (`outcome`, `commitSha`, `branch`, `changedFilesCount`, `testStatus`, `testSummary`, `findings`, `artifacts`, `nextAction`). Routine clean callbacks include compact receipt fields so coordinators can decide directly and only call `session_read` on anomalies or P0/P1 findings. Configure shared dispatch rules once in `contextPacks` (`matter_context_pack_set`), pass `role`/`risk`/`needs`/`budget` and read-only `contextRefs` on `matter_dispatch`, and optionally enable `policy.callbackBatchWindowMs` (0–60000ms) to coalesce parallel child completions while keeping urgent/last-child callbacks immediate.
+9. **Review & escalate**: Send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
 
-- If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_bootstrap`, `matter_context`, `matter_session_note`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_bootstrap`, `matter_dispatch`, `matter_handover`, and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).
+- If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_bootstrap`, `matter_context`, `matter_context_pack_get`, `matter_context_pack_set`, `matter_session_note`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_bootstrap`, `matter_dispatch`, `matter_handover`, and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).

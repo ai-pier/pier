@@ -12,6 +12,7 @@ import {
   type UpsertMatterMemoryInput,
 } from '../model.ts';
 import { emitMemoryUpserted, emitTransition } from '../events.ts';
+import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
 import type { MatterRouteContext } from './context.ts';
 import {
   uuidParam,
@@ -61,6 +62,8 @@ export function registerSessionRoutes(
               },
             },
             workState: { type: 'string', enum: [...matterSessionWorkStates] },
+            receipt: { anyOf: [{ type: 'null' }, deliveryReceiptJsonSchema] },
+            delegationId: uuidParam,
             indexedSessionUpdatedAt: { type: 'string', minLength: 1, maxLength: 100 },
             indexedBy: sessionIdParam,
           },
@@ -86,9 +89,13 @@ export function registerSessionRoutes(
           );
         input.indexedSessionUpdatedAt = live.updatedAt;
       }
-      const binding = await store.updateSessionIndex(sessionId, input);
+      const binding = await store.updateSessionIndex(sessionId, {
+        ...input,
+        expectedMatterId: existingBinding.matterId,
+      });
       if (input.workState === 'done' || input.workState === 'archived') {
         const reviewingDelegations = await store.listDelegations({
+          matterId: binding.matterId,
           childSessionId: sessionId,
           statuses: ['reviewing'],
         });

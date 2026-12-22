@@ -17,6 +17,7 @@ export const COORDINATOR_COLDSTART_PREVIEW_ZH = [
   '   - 人工拍板边界（默认推荐）：关键架构取舍、发版/push/publish 与对外通知发送决策卡或先征询确认；',
   '   - 关联会话整理（默认推荐）：若摸底发现已有相关的零散会话，列出来询问是否一并归类绑定并规范重命名。',
   '   - 模型与思考深度路由：新派发子会话前可调用 route_recommend 获取结合实时目录与配额的建议；若我提出长期选型偏好或禁用规则，调用 route_preference_set 持久化（默认个人工作区，明确要求事项共享时再指定事项作用域）。',
+  '   - 结构化交付回执与低 Token 协作：子会话收尾时优先用 matter_session_note 写入结构化 receipt（outcome/commitSha/testStatus/findings/nextAction），回调验收凭回执直接决策，仅异常或存在 P0/P1 时按需 session_read；公共规范可沉淀进事项 contextPacks 避免每次派发重复粘贴。',
   '3. 沉淀偏好进事项记忆：用户确认（或回复「按默认来」）后，使用 matter_memory_upsert 将工作偏好持久化到 key="preferences" 的事项共享记忆，供后续全周期与派发子会话自动继承。',
 ].join('\n');
 
@@ -29,6 +30,7 @@ export const COORDINATOR_COLDSTART_PREVIEW_EN = [
   '   - Human decision boundary (recommended default): raise decision cards or ask for confirmation before key architecture trade-offs, releases/push/publish, or external notifications;',
   '   - Related session tidying (recommended default): if discovery surfaces related standalone sessions, list them and ask whether to bind them to this matter and standardize their names.',
   '   - Model & effort routing: before dispatching new child sessions you may call route_recommend for catalog- and quota-aware selection; if I state persistent model preferences or forbid rules, save them via route_preference_set (personal workspace by default; specify matter scope only when explicitly shared).',
+  '   - Structured delivery receipts & lean context: have child sessions record a structured receipt via matter_session_note (outcome/commitSha/testStatus/findings/nextAction) so review callbacks can decide directly without unnecessary session_read unless anomalous or P0/P1 findings exist; store shared dispatch conventions in matter contextPacks instead of repeating them.',
   '3. Persist preferences into matter memory: after confirmation (or "use defaults"), call matter_memory_upsert to save the preferences under key="preferences" in shared matter memory so future work and dispatched child sessions inherit them automatically.',
 ].join('\n');
 

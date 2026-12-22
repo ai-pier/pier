@@ -38,6 +38,8 @@ export type MatterRow = {
   default_max_auto_rounds: number | string;
   auto_wake_supervisors: number | boolean;
   default_permission_mode: string | null;
+  callback_batch_window_ms?: number | string | null;
+  context_packs_json?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -59,6 +61,7 @@ export type BindingRow = {
   context_mode: string;
   summary: string | null;
   tags_json: string | null;
+  receipt_json?: string | null;
   work_state: MatterSessionBinding['workState'];
   last_digest: string | null;
   last_reply_at: string | null;
@@ -95,10 +98,12 @@ export type DelegationRow = {
   max_auto_rounds: number | string;
   last_child_activity: string | null;
   last_summary: string | null;
+  receipt_json?: string | null;
   escalation_json: string | null;
   escalation_revision?: number | string;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
+  pending_since?: string | null;
   callback_revision: number | string;
   callback_json: string | null;
   created_at: string;
@@ -179,6 +184,11 @@ export interface MattersStoreLike {
   subtreeIds(matterId: string): MaybePromise<Set<string>>;
   createMatter(input: CreateMatterInput): MaybePromise<Matter>;
   updateMatter(id: string, input: UpdateMatterInput): MaybePromise<Matter>;
+  upsertContextPack(matterId: string, role: string, content: string): MaybePromise<Matter>;
+  deleteContextPack(
+    matterId: string,
+    role: string,
+  ): MaybePromise<{ matter: Matter; deleted: boolean }>;
   deleteMatter(id: string): MaybePromise<boolean>;
   getBinding(sessionId: string): MaybePromise<MatterSessionBinding | undefined>;
   listBindings(matterId?: string): MaybePromise<MatterSessionBinding[]>;

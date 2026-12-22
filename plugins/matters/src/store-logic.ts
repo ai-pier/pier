@@ -1,6 +1,8 @@
 import { storedDelegation } from './callback-state.ts';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
+import { parseStoredContextPacks } from './context-pack.ts';
+import { parseStoredDeliveryReceipt } from './delivery-receipt.ts';
 import {
   delegationStatuses,
   matterContextModes,
@@ -178,6 +180,14 @@ export function mapMatter(row: MatterRow): Matter {
     typeof row.auto_wake_supervisors === 'boolean'
       ? row.auto_wake_supervisors
       : Number(row.auto_wake_supervisors) === 1;
+  const rawBatchWindow = Number(row.callback_batch_window_ms ?? 0);
+  const callbackBatchWindowMs =
+    Number.isInteger(rawBatchWindow) &&
+    rawBatchWindow > 0 &&
+    rawBatchWindow <= matterLimits.maxCallbackBatchWindowMs
+      ? rawBatchWindow
+      : undefined;
+  const contextPacks = parseStoredContextPacks(row.context_packs_json);
   return {
     id: row.id,
     parentId: row.parent_id,
@@ -192,13 +202,16 @@ export function mapMatter(row: MatterRow): Matter {
       defaultMaxAutoRounds: Number(row.default_max_auto_rounds),
       autoWakeSupervisors: autoWake,
       ...(defaultPermissionMode && { defaultPermissionMode }),
+      ...(callbackBatchWindowMs !== undefined && { callbackBatchWindowMs }),
     },
+    ...(contextPacks && { contextPacks }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
 export function mapBinding(row: BindingRow): MatterSessionBinding {
+  const receipt = parseStoredDeliveryReceipt(row.receipt_json);
   return {
     sessionId: row.session_id,
     matterId: row.matter_id,
@@ -213,6 +226,7 @@ export function mapBinding(row: BindingRow): MatterSessionBinding {
     workState: row.work_state,
     ...(row.summary && { summary: row.summary }),
     ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
+    ...(receipt && { receipt }),
     ...(row.last_digest && { lastDigest: row.last_digest }),
     ...(row.last_reply_at && { lastReplyAt: row.last_reply_at }),
     ...(row.last_reply_preview && { lastReplyPreview: row.last_reply_preview }),
@@ -382,6 +396,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     typeof row.pending_callback === 'boolean'
       ? row.pending_callback
       : Number(row.pending_callback) === 1;
+  const receipt = parseStoredDeliveryReceipt(row.receipt_json);
   return storedDelegation(row, {
     id: row.id,
     matterId: row.matter_id,
@@ -396,14 +411,42 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
       lastChildActivity: row.last_child_activity as MatterDelegation['lastChildActivity'],
     }),
     ...(row.last_summary && { lastSummary: row.last_summary }),
+    ...(receipt && { receipt }),
     ...(escalation && { escalation }),
     escalationRevision,
     ...(pendingEscalationClaim && { pendingEscalationClaim }),
     pendingCallback,
+    ...(pendingCallback && row.pending_since && { pendingSince: row.pending_since }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.completed_at && { completedAt: row.completed_at }),
   });
+}
+
+export function buildEscalationPayload(input: {
+  reason: string;
+  options?: readonly string[];
+  raisedBy?: string;
+}): MatterEscalation {
+  const reason = input.reason.trim();
+  if (!reason || reason.length > matterLimits.escalationReasonChars) {
+    throw new PierError(
+      'invalid_request',
+      `升级原因不能为空且不超过 ${matterLimits.escalationReasonChars} 字。`,
+      400,
+    );
+  }
+  const cleanOptions = (input.options ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, matterLimits.maxEscalationOptions)
+    .map((item) => item.slice(0, matterLimits.escalationOptionChars));
+  return {
+    reason,
+    ...(cleanOptions.length && { options: cleanOptions }),
+    raisedBy: input.raisedBy?.trim() || 'coordinator',
+    raisedAt: new Date().toISOString(),
+  };
 }
 
 export function hasDelegationCycleFromEdges(

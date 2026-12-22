@@ -256,6 +256,7 @@ export function handoverCoordinatorSqlite(
       `UPDATE matter_delegations
        SET status = 'completed',
            pending_callback = 0,
+           pending_since = NULL,
            callback_revision = ?,
            callback_json = ?,
            last_summary = COALESCE(last_summary, ?),
@@ -280,6 +281,7 @@ export function handoverCoordinatorSqlite(
       `UPDATE matter_delegations
        SET supervisor_session_id = ?,
            pending_callback = ?,
+           pending_since = ?,
            callback_revision = ?,
            callback_json = ?,
            updated_at = ?
@@ -294,9 +296,15 @@ export function handoverCoordinatorSqlite(
         delegation,
         matter.policy.autoWakeSupervisors,
       );
+      const nextPendingSince = nextPending
+        ? delegation.pendingCallback
+          ? (delegation.pendingSince ?? now)
+          : now
+        : null;
       const updatedRow = transferStmt.get(
         toSessionId,
         nextPending ? 1 : 0,
+        nextPendingSince,
         callback(delegation).revision + 1,
         encodePreservingChildOnly(delegation),
         now,
@@ -505,6 +513,7 @@ export async function handoverCoordinatorPostgres(
         `UPDATE ${tables.delegations}
             SET status = 'completed',
                 pending_callback = FALSE,
+                pending_since = NULL,
                 callback_revision = $1,
                 callback_json = $2,
                 last_summary = COALESCE(last_summary, $3),
@@ -530,18 +539,25 @@ export async function handoverCoordinatorPostgres(
         delegation,
         matter.policy.autoWakeSupervisors,
       );
+      const nextPendingSince = nextPending
+        ? delegation.pendingCallback
+          ? (delegation.pendingSince ?? now)
+          : now
+        : null;
       const res = await tx.query<DelegationRow>(
         `UPDATE ${tables.delegations}
             SET supervisor_session_id = $1,
                 pending_callback = $2,
-                callback_revision = $3,
-                callback_json = $4,
-                updated_at = $5
-          WHERE id = $6
+                pending_since = $3,
+                callback_revision = $4,
+                callback_json = $5,
+                updated_at = $6
+          WHERE id = $7
          RETURNING *`,
         [
           toSessionId,
           nextPending,
+          nextPendingSince,
           callback(delegation).revision + 1,
           encodePreservingChildOnly(delegation),
           now,

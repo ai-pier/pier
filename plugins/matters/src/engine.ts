@@ -1,5 +1,10 @@
 import { CallbackDelivery } from './callback-delivery.ts';
 import {
+  CallbackFlushScheduler,
+  groupPendingBySupervisor,
+  resolveSupervisorBatchDelayMs,
+} from './callback-batching.ts';
+import {
   PierError,
   extractMentionDigest,
   type Activity,
@@ -15,7 +20,8 @@ import {
   isTerminalActivityState,
   eventActivityState,
 } from './child-round.ts';
-import { matterLimits, type MatterDelegation } from './model.ts';
+import { type MatterDelegation } from './model.ts';
+import { buildEscalationPayload } from './store-logic.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
@@ -37,10 +43,11 @@ export class RecursiveDelegationEngine {
   private readonly children: ChildReviews;
   private readonly replies: SessionReplies;
   private readonly sessionEventSeq = new Map<string, number>();
-  private readonly flushTimers = new Map<string, { timer: NodeJS.Timeout; dueAt: number }>();
+  private readonly flushScheduler: CallbackFlushScheduler;
   // A timer that matures during a flush owes one more pass after it completes.
   private readonly flushing = new Map<string, boolean>();
-  private readonly onCallbackReleased = (supervisor: string) => this.scheduleFlush(supervisor);
+  private readonly onCallbackReleased = (supervisor: string) =>
+    this.scheduleCallbackFlush(supervisor);
   private readonly callbacks: CallbackDelivery;
   private readonly humanSendPendingSince = new Map<string, number>();
   private eventQueue: Promise<void> = Promise.resolve();
@@ -65,11 +72,23 @@ export class RecursiveDelegationEngine {
       options?.transientRetryMaxMs ?? TRANSIENT_WAKE_MAX_DELAY_MS,
     );
     this.transientRetryLimit = options?.transientRetryLimit ?? TRANSIENT_WAKE_RETRY_LIMIT;
+    this.flushScheduler = new CallbackFlushScheduler((supervisorSessionId) => {
+      if (this.flushing.has(supervisorSessionId)) {
+        this.flushing.set(supervisorSessionId, true);
+        return;
+      }
+      void this.flushSupervisor(supervisorSessionId).catch((error) => {
+        this.host.log('error', 'pier.matters.callback_flush_failed', {
+          supervisorSessionId,
+          code: error instanceof PierError ? error.code : 'flush_failed',
+        });
+      });
+    });
     this.replies = new SessionReplies(store, host, () => this.closed);
     this.children = new ChildReviews(store, host, {
       read: (id) => this.replies.read(id),
       latest: (id) => this.activityBySession.get(id),
-      schedule: (supervisor) => this.scheduleFlush(supervisor),
+      schedule: (supervisor, opts) => this.scheduleCallbackFlush(supervisor, opts),
       stopped: () => this.closed,
     });
     this.callbacks = new CallbackDelivery(store, host, {
@@ -124,8 +143,7 @@ export class RecursiveDelegationEngine {
   close() {
     this.closed = true;
     this.store.callbackReleases.off('released', this.onCallbackReleased);
-    for (const entry of this.flushTimers.values()) clearTimeout(entry.timer);
-    this.flushTimers.clear();
+    this.flushScheduler.clear();
     this.humanSendPendingSince.clear();
     this.sessionEventSeq.clear();
     this.activityBySession.clear();
@@ -286,6 +304,7 @@ export class RecursiveDelegationEngine {
         onlyOpen: true,
       });
       let changed = false;
+      const supervisors = new Set<string>();
       for (const delegation of incoming) {
         if (
           delegation.status === 'active' ||
@@ -311,9 +330,11 @@ export class RecursiveDelegationEngine {
               : '用户已手动接管该子会话，已暂停自动回调。',
             ...(resolvedEscalation && { escalation: resolvedEscalation }),
           });
+          supervisors.add(delegation.supervisorSessionId);
           changed = true;
         }
       }
+      for (const supervisor of supervisors) this.reevaluateBatchWait(supervisor);
       if (changed) this.host.notifyWorkspaceChange();
     });
   }
@@ -374,7 +395,7 @@ export class RecursiveDelegationEngine {
           onlyPendingCallbacks: true,
         });
         if (queued.length > 0) {
-          this.scheduleFlush(sessionId);
+          this.scheduleCallbackFlush(sessionId, { pending: queued });
         }
         // 1c. Record substantive user-facing reply preview for coordinator sessions only.
         const finishedTurn =
@@ -400,29 +421,10 @@ export class RecursiveDelegationEngine {
     },
   ): Promise<MatterDelegation> {
     const delegation = await this.store.requireDelegation(delegationId);
-    const reason = input.reason.trim();
-    if (!reason || reason.length > matterLimits.escalationReasonChars) {
-      throw new PierError(
-        'invalid_request',
-        `升级原因不能为空且不超过 ${matterLimits.escalationReasonChars} 字。`,
-        400,
-      );
-    }
-    const cleanOptions = (input.options ?? [])
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .slice(0, matterLimits.maxEscalationOptions)
-      .map((item) => item.slice(0, matterLimits.escalationOptionChars));
-    const escalation = {
-      reason,
-      ...(cleanOptions.length && { options: cleanOptions }),
-      raisedBy: input.raisedBy?.trim() || 'coordinator',
-      raisedAt: new Date().toISOString(),
-    };
-    const toHuman = input.toHuman !== false;
+    const escalation = buildEscalationPayload(input);
     const matter = await this.store.getMatter(delegation.matterId);
     const canWakeSupervisor =
-      !toHuman &&
+      input.toHuman === false &&
       (matter?.policy.autoWakeSupervisors ?? true) &&
       delegation.autoRounds < delegation.maxAutoRounds;
 
@@ -430,46 +432,57 @@ export class RecursiveDelegationEngine {
       expected: delegation,
       status: canWakeSupervisor ? 'reviewing' : 'needs-human',
       ...(canWakeSupervisor && { autoRounds: delegation.autoRounds + 1 }),
-      lastSummary: reason,
+      lastSummary: escalation.reason,
       escalation,
       bumpEscalationRevision: true,
       pendingCallback: canWakeSupervisor,
     });
     if (!updated) throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
-    if (canWakeSupervisor) {
-      emitFollowup(this.host, updated);
-      this.scheduleFlush(updated.supervisorSessionId);
-    }
+    if (canWakeSupervisor) emitFollowup(this.host, updated);
+    this.scheduleCallbackFlush(updated.supervisorSessionId, { urgent: true });
     await emitTransition(this.host, this.store, 'delegation.escalated', updated);
     this.host.notifyWorkspaceChange();
     return updated;
   }
 
+  scheduleCallbackFlush(
+    supervisorSessionId: string,
+    opts?: { urgent?: boolean; batchWindowMs?: number; pending?: readonly MatterDelegation[] },
+  ) {
+    if (this.closed) return;
+    if (opts?.urgent) return this.scheduleFlush(supervisorSessionId, 0);
+    if (opts?.batchWindowMs !== undefined && opts.batchWindowMs <= this.coalesceMs) {
+      return this.scheduleFlush(supervisorSessionId, this.coalesceMs);
+    }
+    void resolveSupervisorBatchDelayMs(
+      this.store,
+      supervisorSessionId,
+      this.activityBySession,
+      this.coalesceMs,
+      () => this.closed,
+      opts?.pending,
+    )
+      .then((delayMs) => {
+        if (delayMs !== undefined && !this.closed) this.scheduleFlush(supervisorSessionId, delayMs);
+      })
+      .catch((error) => {
+        if (this.closed) return;
+        this.host.log('warn', 'pier.matters.batch_delay_resolve_failed', {
+          supervisorSessionId,
+          code: error instanceof PierError ? error.code : 'batch_delay_failed',
+        });
+        this.scheduleFlush(supervisorSessionId, this.coalesceMs);
+      });
+  }
+
+  reevaluateBatchWait(supervisorSessionId: string) {
+    if (this.closed || !this.flushScheduler.has(supervisorSessionId)) return;
+    this.scheduleCallbackFlush(supervisorSessionId);
+  }
+
   scheduleFlush(supervisorSessionId: string, delayMs = this.coalesceMs) {
     if (this.closed) return;
-    const normalizedDelay = Math.max(0, delayMs);
-    const dueAt = Date.now() + normalizedDelay;
-    const existing = this.flushTimers.get(supervisorSessionId);
-    if (existing) {
-      if (existing.dueAt <= dueAt) return;
-      clearTimeout(existing.timer);
-      this.flushTimers.delete(supervisorSessionId);
-    }
-    const timer = setTimeout(() => {
-      this.flushTimers.delete(supervisorSessionId);
-      if (this.flushing.has(supervisorSessionId)) {
-        this.flushing.set(supervisorSessionId, true);
-        return;
-      }
-      void this.flushSupervisor(supervisorSessionId).catch((error) => {
-        this.host.log('error', 'pier.matters.callback_flush_failed', {
-          supervisorSessionId,
-          code: error instanceof PierError ? error.code : 'flush_failed',
-        });
-      });
-    }, normalizedDelay);
-    timer.unref();
-    this.flushTimers.set(supervisorSessionId, { timer, dueAt });
+    this.flushScheduler.schedule(supervisorSessionId, delayMs);
   }
 
   async recordCoordinatorReply(sessionId: string) {
@@ -479,10 +492,8 @@ export class RecursiveDelegationEngine {
   async recoverCallbacks(): Promise<void> {
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
-    for (const supervisor of new Set(
-      work.filter((d) => d.pendingCallback).map((d) => d.supervisorSessionId),
-    )) {
-      this.scheduleFlush(supervisor);
+    for (const [supervisor, pending] of groupPendingBySupervisor(work)) {
+      this.scheduleCallbackFlush(supervisor, { pending });
     }
   }
 
@@ -577,7 +588,7 @@ export class RecursiveDelegationEngine {
     } finally {
       const requested = this.flushing.get(supervisorSessionId);
       this.flushing.delete(supervisorSessionId);
-      if (requested && !this.flushTimers.has(supervisorSessionId))
+      if (requested && !this.flushScheduler.has(supervisorSessionId))
         this.scheduleFlush(supervisorSessionId, 0);
     }
   }

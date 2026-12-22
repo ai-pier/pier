@@ -250,6 +250,66 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV6 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 6`,
+    );
+    if (!appliedV6.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.matters}
+           ADD COLUMN IF NOT EXISTS callback_batch_window_ms INTEGER NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.matters}
+           ADD COLUMN IF NOT EXISTS context_packs_json TEXT`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.sessions}
+           ADD COLUMN IF NOT EXISTS receipt_json TEXT`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS receipt_json TEXT`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 6, '006_matters_context_receipt_batching')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV7 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 7`,
+    );
+    if (!appliedV7.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS pending_since TEXT`,
+      );
+      await tx.query(
+        `UPDATE ${tables.delegations}
+            SET pending_since = updated_at
+          WHERE pending_callback = TRUE AND pending_since IS NULL`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 7, '007_matters_delegation_pending_since')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV8 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 8`,
+    );
+    if (!appliedV8.rows.length) {
+      await tx.query(
+        `UPDATE ${tables.delegations}
+            SET pending_since = updated_at
+          WHERE pending_callback = TRUE AND pending_since IS NULL`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 8, '008_matters_pending_since_backfill')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

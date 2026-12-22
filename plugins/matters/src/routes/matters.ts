@@ -9,6 +9,13 @@ import {
   type CreateMatterInput,
   type UpdateMatterInput,
 } from '../model.ts';
+import {
+  cleanContextPackContent,
+  cleanContextPackRole,
+  contextPackLimits,
+  contextPackRolePattern,
+  contextPacksPatchJsonSchema,
+} from '../context-pack.ts';
 import type { MatterRouteContext } from './context.ts';
 import {
   uuidParam,
@@ -24,6 +31,7 @@ export function registerMatterRoutes(
   {
     host,
     store,
+    matterGrants,
     canAccessMatter,
     assertMatterAccess,
     assertNoMatterGrant,
@@ -155,6 +163,7 @@ export function registerMatterRoutes(
               anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 128 }],
             },
             policy: createMatterProperties.policy,
+            contextPacks: contextPacksPatchJsonSchema,
           },
         },
       },
@@ -256,6 +265,111 @@ export function registerMatterRoutes(
         throw new PierError('grant_not_found', '该事项授权凭证不存在。', 404);
       }
       return { ok: true };
+    },
+  );
+
+  api.get<{ Params: { matterId: string } }>(
+    '/matters/:matterId/context-packs',
+    { schema: { params: matterIdParams } },
+    async (req) => {
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'read', matter);
+      const principal = host.getRequestPrincipal(req);
+      const isGrant = Boolean(req && typeof req === 'object' && matterGrants.has(req));
+      const ancestors = isGrant ? [] : await store.ancestorChain(matter.id);
+      const inherited: Array<{
+        matterId: string;
+        matterTitle: string;
+        contextPacks: Record<string, string>;
+      }> = [];
+      for (const ancestor of ancestors) {
+        if (!ancestor.contextPacks || Object.keys(ancestor.contextPacks).length === 0) continue;
+        if (
+          !principal ||
+          principal.role === 'admin' ||
+          (await canAccessMatter(req, 'read', ancestor))
+        ) {
+          inherited.push({
+            matterId: ancestor.id,
+            matterTitle: ancestor.title,
+            contextPacks: ancestor.contextPacks,
+          });
+        }
+      }
+      return {
+        matterId: matter.id,
+        contextPacks: matter.contextPacks ?? {},
+        inherited,
+      };
+    },
+  );
+
+  api.put<{ Params: { matterId: string; role: string }; Body: { content: string } }>(
+    '/matters/:matterId/context-packs/:role',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['matterId', 'role'],
+          properties: {
+            matterId: uuidParam,
+            role: { type: 'string', pattern: contextPackRolePattern.source },
+          },
+        },
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['content'],
+          properties: {
+            content: { type: 'string', minLength: 1, maxLength: contextPackLimits.maxPackChars },
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', matter);
+      const role = cleanContextPackRole(req.params.role);
+      const content = cleanContextPackContent(req.body.content);
+      const updated = await store.upsertContextPack(matter.id, role, content);
+      host.notifyWorkspaceChange();
+      return {
+        matterId: updated.id,
+        role,
+        content,
+        contextPacks: updated.contextPacks ?? {},
+      };
+    },
+  );
+
+  api.delete<{ Params: { matterId: string; role: string } }>(
+    '/matters/:matterId/context-packs/:role',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['matterId', 'role'],
+          properties: {
+            matterId: uuidParam,
+            role: { type: 'string', pattern: contextPackRolePattern.source },
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', matter);
+      const role = cleanContextPackRole(req.params.role);
+      const { matter: updated, deleted } = await store.deleteContextPack(matter.id, role);
+      if (deleted) host.notifyWorkspaceChange();
+      return {
+        deleted,
+        matterId: updated.id,
+        role,
+        contextPacks: updated.contextPacks ?? {},
+      };
     },
   );
 }

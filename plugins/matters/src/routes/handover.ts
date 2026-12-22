@@ -7,7 +7,14 @@ import { matterIdParams } from './schemas.ts';
 
 export function registerHandoverRoute(
   api: FastifyInstance,
-  { host, store, engine, assertMatterAccess, assertNoMatterGrant }: MatterRouteContext,
+  {
+    host,
+    store,
+    engine,
+    assertMatterAccess,
+    assertNoMatterGrant,
+    buildEffectiveMemoryForRequest,
+  }: MatterRouteContext,
 ) {
   api.post<{
     Params: { matterId: string };
@@ -40,7 +47,16 @@ export function registerHandoverRoute(
         if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
       }
 
-      return executeCoordinatorHandover({ store, host, wake: engine }, matterId, parsed.data);
+      return executeCoordinatorHandover(
+        {
+          store,
+          host,
+          wake: engine,
+          loadEffectiveMemory: (id) => buildEffectiveMemoryForRequest(id, req),
+        },
+        matterId,
+        parsed.data,
+      );
     },
   );
 }

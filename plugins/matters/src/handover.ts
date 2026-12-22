@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { PierError, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import { memoryPointers } from './events.ts';
-import type { MatterSessionBinding } from './model.ts';
+import type { DeliveryReceipt } from './delivery-receipt.ts';
+import type { EffectiveMatterMemory, MatterMemoryEntry, MatterSessionBinding } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import {
   formatHandoverCard,
@@ -10,8 +11,54 @@ import {
   handoverLimits,
   type HandoverCoordinatorInput,
   type HandoverCoordinatorResult,
+  type HandoverMemorySummary,
   type HandoverNotificationStatus,
 } from './handover-types.ts';
+
+const HIGH_PRIORITY_MEMORY_KEYS = new Map<string, number>([
+  ['preferences', 0],
+  ['decisions', 1],
+  ['status', 2],
+  ['progress', 3],
+  ['context', 4],
+  ['architecture', 5],
+]);
+
+function selectHandoverMemorySummaries(memory: EffectiveMatterMemory): HandoverMemorySummary[] {
+  const rank = (entry: MatterMemoryEntry) => HIGH_PRIORITY_MEMORY_KEYS.get(entry.key) ?? 99;
+  const ownSorted = [...memory.own].sort(
+    (a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt),
+  );
+  const seen = new Set<string>();
+  const summaries: HandoverMemorySummary[] = [];
+  for (const entry of ownSorted) {
+    if (summaries.length >= handoverLimits.maxMemorySummariesInCard) break;
+    seen.add(entry.key);
+    summaries.push({
+      key: entry.key,
+      title: entry.title,
+      preview: entry.content,
+      inherited: false,
+    });
+  }
+  for (const group of [...memory.ancestors].reverse()) {
+    const sorted = [...group.entries].sort(
+      (a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt),
+    );
+    for (const entry of sorted) {
+      if (summaries.length >= handoverLimits.maxMemorySummariesInCard) break;
+      if (seen.has(entry.key)) continue;
+      seen.add(entry.key);
+      summaries.push({
+        key: entry.key,
+        title: entry.title,
+        preview: entry.content,
+        inherited: true,
+      });
+    }
+  }
+  return summaries;
+}
 
 export interface HandoverWake {
   scheduleFlush(supervisorSessionId: string, delayMs?: number): void;
@@ -21,6 +68,7 @@ export interface CoordinatorHandoverDeps {
   store: MattersStoreLike;
   host: PierPluginServerHost;
   wake?: HandoverWake;
+  loadEffectiveMemory?: (matterId: string) => Promise<EffectiveMatterMemory>;
 }
 
 /**
@@ -139,14 +187,28 @@ export async function executeCoordinatorHandover(
     }
 
     let memoryKeys: string[] = [];
+    let memorySummaries: HandoverMemorySummary[] = [];
     try {
-      memoryKeys = memoryPointers(await store.effectiveMemory(matterId)).memoryKeys;
-    } catch {
+      const effectiveMemory = deps.loadEffectiveMemory
+        ? await deps.loadEffectiveMemory(matterId)
+        : await store.effectiveMemory(matterId);
+      memoryKeys = memoryPointers(effectiveMemory).memoryKeys;
+      memorySummaries = selectHandoverMemorySummaries(effectiveMemory);
+    } catch (error) {
+      host.log('warn', 'pier.matters.handover_memory_unavailable', {
+        matterId,
+        code: error instanceof PierError ? error.code : 'memory_failed',
+      });
       memoryKeys = [];
+      memorySummaries = [];
     }
 
     const demotedSet = new Set(storeResult.demotedCoordinatorIds);
     const bindings = await store.listBindings(matterId);
+    const childReceipts = new Map<string, DeliveryReceipt>();
+    for (const b of bindings) {
+      if (b.receipt) childReceipts.set(b.sessionId, b.receipt);
+    }
     const recentCompletedMembers = bindings
       .filter(
         (b) =>
@@ -162,12 +224,26 @@ export async function executeCoordinatorHandover(
         summary: b.summary,
         lastDigest: b.lastDigest,
         workState: b.workState,
+        ...(b.receipt && { receipt: b.receipt }),
       }));
 
     const childTitles = new Map<string, string>();
+    const derivedWorktrees = new Set<string>(input.worktrees ?? []);
+    const derivedArtifacts = new Set<string>(input.activeArtifacts ?? []);
     for (const d of storeResult.transferredDelegations) {
-      const title = sessionsById.get(d.childSessionId)?.title;
-      if (title) childTitles.set(d.childSessionId, title);
+      const session = sessionsById.get(d.childSessionId);
+      if (session?.title) childTitles.set(d.childSessionId, session.title);
+      if (session?.cwd && derivedWorktrees.size < handoverLimits.maxWorktrees) {
+        derivedWorktrees.add(session.cwd);
+      }
+      const receipt = d.receipt ?? childReceipts.get(d.childSessionId);
+      if (receipt?.branch && derivedWorktrees.size < handoverLimits.maxWorktrees) {
+        derivedWorktrees.add(`branch:${receipt.branch}`);
+      }
+      for (const art of receipt?.artifacts ?? []) {
+        if (derivedArtifacts.size >= handoverLimits.maxActiveArtifacts) break;
+        derivedArtifacts.add(art.note ? `${art.path} (${art.note})` : art.path);
+      }
     }
 
     const cardText = formatHandoverCard({
@@ -177,9 +253,15 @@ export async function executeCoordinatorHandover(
       toSessionId: storeResult.toSessionId,
       demotedCoordinatorIds: storeResult.demotedCoordinatorIds,
       memoryKeys,
+      memorySummaries,
       transferredDelegations: storeResult.transferredDelegations,
       childTitles,
+      childReceipts,
       recentCompletedMembers,
+      openDecisions: input.openDecisions,
+      activeArtifacts: [...derivedArtifacts],
+      worktrees: [...derivedWorktrees],
+      maxCardChars: input.maxCardChars,
       note: input.note,
     });
     notifications.push(
