@@ -40,12 +40,12 @@ _不再在十几扇终端、多台机器和聊天窗口间充当“人肉路由�
 
 大多数多 Agent 工具要么把你锁死在单一模型厂商，要么把产品骨架焊死在 `Git Repo → Worktree → PR`（离开写代码就难以运转）。**AI Pier** 从底座出发，提供 4 个截然不同的工程优势：
 
-| 核心差异 | AI Pier 怎么做 | 带给你的直接收益 |
-| --- | --- | --- |
-| **1. 不止写代码（Matter-First）** | 核心底座默认 **0 插件、100% 领域无关**；以「递归事项 + Pull-first 继承记忆 + 托管回调 + Handover 2.0 原子交接」组织任意长周期工作，`git`/`terminal`/`preview` 插件在非代码目录自动隐藏 | 一套工作台同时推进**软件研发、深度调研、方案文档、定时巡检与跨部门事项**，换主控不丢活 |
-| **2. 零入侵保原味（Zero-Hijack）** | 原生运行时始终是唯一事实源；独立会话与纯归类会话 **0 提示词注入**，绝不篡改或隔离 `~/.codex` / `~/.claude`；Pinned WSS 多机联邦直连原设备 | 100% 保留模型原生推理质量与高 Prompt 缓存命中率，随时无感切回原生终端或客户端 |
-| **3. 实证智能路由与配额保护** | 提供只读 `quota_read` / `route_recommend`，合并同账号多端共享额度池，在派发前阻断子会话隐式继承主控 `xhigh`，支持策略包 + 自然语言个人/事项偏好覆盖 | 告别额度黑盒与隐式高档烧额，低余量自动保护分流，开箱零心智负担 |
-| **4. 把复杂藏在 AI 后面 + 手机秒开** | 全平台内置 **AI 原生主控代配**（一句话配定时任务、通知、同步与规则，敏感凭据本地 `0600` 隔离）；移动端冷启动同步 JS 瘦身 **54.5%**（`581.9 KB`）+ `2 KB` 零闪白骨架 | 告别配置表单墙；手机零安装秒开即用，支持裸路径文件链接与 `.pdf` 安全产物预览 |
+| 核心差异                             | AI Pier 怎么做                                                                                                                                                                         | 带给你的直接收益                                                                       |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| **1. 不止写代码（Matter-First）**    | 核心底座默认 **0 插件、100% 领域无关**；以「递归事项 + Pull-first 继承记忆 + 托管回调 + Handover 2.0 原子交接」组织任意长周期工作，`git`/`terminal`/`preview` 插件在非代码目录自动隐藏 | 一套工作台同时推进**软件研发、深度调研、方案文档、定时巡检与跨部门事项**，换主控不丢活 |
+| **2. 零入侵保原味（Zero-Hijack）**   | 原生运行时始终是唯一事实源；独立会话与纯归类会话 **0 提示词注入**，绝不篡改或隔离 `~/.codex` / `~/.claude`；Pinned WSS 多机联邦直连原设备                                              | 100% 保留模型原生推理质量与高 Prompt 缓存命中率，随时无感切回原生终端或客户端          |
+| **3. 实证智能路由与配额保护**        | 提供只读 `quota_read` / `route_recommend`，合并同账号多端共享额度池，在派发前阻断子会话隐式继承主控 `xhigh`，支持策略包 + 自然语言个人/事项偏好覆盖                                    | 告别额度黑盒与隐式高档烧额，低余量自动保护分流，开箱零心智负担                         |
+| **4. 把复杂藏在 AI 后面 + 手机秒开** | 全平台内置 **AI 原生主控代配**（一句话配定时任务、通知、同步与规则，敏感凭据本地 `0600` 隔离）；移动端冷启动同步 JS 瘦身 **54.5%**（`581.9 KB`）+ `2 KB` 零闪白骨架                    | 告别配置表单墙；手机零安装秒开即用，支持裸路径文件链接与 `.pdf` 安全产物预览           |
 
 ---
 
@@ -337,7 +337,7 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 | **CLI、MCP 与 HTTP 接口参考**       | [docs/api.md](./docs/api.md)                                     | [docs/api.en.md](./docs/api.en.md)                                     |
 | **Agent CLI 技能（`ai-pier`）**     | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   |
 | **架构设计、生命周期与嵌入指南**    | [docs/integration.md](./docs/integration.md)                     | [docs/architecture.md](./docs/architecture.md)                         |
-| **PierPlugin v1 与 10 大官方插件**   | [docs/plugins.md](./docs/plugins.md)                             | [docs/plugins.en.md](./docs/plugins.en.md)                             |
+| **PierPlugin v1 与 10 大官方插件**  | [docs/plugins.md](./docs/plugins.md)                             | [docs/plugins.en.md](./docs/plugins.en.md)                             |
 | **运行时扩展（协议 v1）**           | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       |
 | **代理网关与 CLI 插件扩展指南**     | [docs/extensions.md](./docs/extensions.md)                       | [docs/extensions.en.md](./docs/extensions.en.md)                       |
 | **开发、测试、打包与免密发包**      | [docs/development.md](./docs/development.md)                     | [docs/development.en.md](./docs/development.en.md)                     |
