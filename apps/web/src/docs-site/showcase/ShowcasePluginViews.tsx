@@ -6,6 +6,7 @@ import type {
   SidebarSessionPill,
   SidebarSessionRowHandle,
 } from '@ai-pier/core/plugin';
+import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
 import {
   getShowcaseCronJobs,
   getShowcaseUsageData,
@@ -18,10 +19,64 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
   const isEn = ctx.isEn;
   const [jobs, setJobs] = useState<ShowcaseCronJob[]>(() => getShowcaseCronJobs(ctx.locale));
   const [lastTriggeredId, setLastTriggeredId] = useState('');
+  const [assistNotice, setAssistNotice] = useState('');
 
   useEffect(() => {
     setJobs(getShowcaseCronJobs(ctx.locale));
   }, [ctx.locale]);
+
+  const assistPresets: readonly PierAssistPreset[] = useMemo(
+    () => [
+      {
+        id: 'weekly-brief',
+        label: isEn ? 'Weekday 09:00 Digest' : '每天早 9 点汇总事项进展',
+        icon: 'clock',
+        intent: isEn
+          ? 'Schedule a weekday 09:00 digest summarizing all active matters without spamming chat.'
+          : '帮我加一条工作日早 9 点定时任务，汇总所有活跃事项进展与阻塞。',
+      },
+      {
+        id: 'quota-guard',
+        label: isEn ? 'Check Shared Quota' : '每晚检查共享额度余量',
+        icon: 'shield',
+        intent: isEn
+          ? 'Add an evening check to report remaining shared quota pools across devices.'
+          : '每晚 20:00 自动检查同账号共享额度余量，低于 20% 提醒我。',
+      },
+    ],
+    [isEn],
+  );
+
+  const handleSimulatedAssist = (request: { intent: string }) => {
+    const newId = `cron-assist-${Date.now()}`;
+    setJobs((prev) => [
+      {
+        id: newId,
+        name: isEn ? 'AI-Assisted Schedule (Created in 1 Line)' : '主控代配定时任务（一句话创建）',
+        kind: 'cron',
+        schedule: '0 9 * * 1-5',
+        timezone: 'Asia/Shanghai',
+        targetDevice: isEn ? 'Center Hub' : '本机中控',
+        targetAgent: 'Codex',
+        prompt: request.intent,
+        enabled: true,
+        lastStatus: 'scheduled',
+        lastRunAt: isEn ? 'Just created' : '刚由主控代配',
+        nextRunAt: isEn ? 'Tomorrow 09:00' : '明天 09:00',
+      },
+      ...prev,
+    ]);
+    setAssistNotice(
+      isEn
+        ? 'Coordinator parsed your sentence and added the schedule without a form.'
+        : '主控已根据你的大白话自动落盘定时任务，无需手填 Cron 表单。',
+    );
+    return {
+      outcome: 'routed' as const,
+      sessionId: SHOWCASE_MATTER_LEAD_SESSION_ID,
+      message: isEn ? 'Schedule added by coordinator.' : '已由主控代配新增定时任务。',
+    };
+  };
 
   const toggleJob = (id: string) => {
     setJobs((prev) => prev.map((job) => (job.id === id ? { ...job, enabled: !job.enabled } : job)));
@@ -56,6 +111,31 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
           </div>
           <code className="sc-cli-hint">pier cron add &quot;0 9 * * 1-5&quot; --session ...</code>
         </header>
+
+        <PierAssistBar
+          variant="compact"
+          testId="showcase-cron-assist-bar"
+          capability="cron"
+          locale={ctx.locale}
+          title={
+            isEn
+              ? 'Tell your coordinator what to schedule in plain language — zero form wall'
+              : 'AI 原生主控代配：用一句话加定时巡检，告别 Cron 表单墙'
+          }
+          presets={assistPresets}
+          placeholder={
+            isEn
+              ? 'e.g. Summarize active matters every weekday at 9am'
+              : '例：每天早 9 点汇总所有事项进展并发给我'
+          }
+          submitLabel={isEn ? 'Ask Coordinator' : '交给主控代配'}
+          onAssist={handleSimulatedAssist}
+        />
+        {assistNotice && (
+          <div className="sc-preview-toast" role="status" data-testid="showcase-cron-assist-notice">
+            {assistNotice}
+          </div>
+        )}
 
         <div className="sc-cron-list">
           {jobs.map((job) => (
@@ -310,7 +390,7 @@ export function ShowcaseMatterSidebar({
         <div className="sc-matter-sb-title">
           <span className="sc-matter-kicker">{isEn ? 'Matter' : '事项'}</span>
           <strong>
-            {isEn ? 'Payment Gateway v0.11 Reliability' : '支付网关 v0.11 稳定性专项'}
+            {isEn ? 'v0.16 Release & Gateway Reliability' : 'v0.16 发布与支付网关专项'}
           </strong>
         </div>
         <button
@@ -324,7 +404,7 @@ export function ShowcaseMatterSidebar({
         </button>
       </div>
       <div className="sc-matter-bootstrap-hint">
-        <code>pier matter start &quot;{isEn ? 'Gateway v0.11' : '支付网关专项'}&quot;</code>
+        <code>pier matter start &quot;{isEn ? 'v0.16 Release' : 'v0.16 发布专项'}&quot;</code>
       </div>
       <ul className="session-list sc-matter-list">
         {visibleSessions.map((session) => (
@@ -420,7 +500,7 @@ export function ShowcaseDecisionCard({
             </span>
           </div>
           <code className="sc-decision-cmd">
-            pier matter start &quot;{isEn ? 'Payment Gateway v0.11' : '支付网关 v0.11 稳定性专项'}
+            pier matter start &quot;{isEn ? 'v0.16 Release & Gateway' : 'v0.16 发布与支付网关专项'}
             &quot;
           </code>
         </div>

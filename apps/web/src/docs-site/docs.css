@@ -4,6 +4,8 @@
 @import '../design-system.css';
 @import './docs-shell.css';
 @import './docs-landing.css';
+@import './matter-simulator.css';
+@import './matter-simulator-extras.css';
 @import './docs-reader.css';
 @import './docs-responsive.css';
 @import './architecture-views.css';

@@ -1,0 +1,284 @@
+/* ==========================================================================
+   60-Second Matter Simulator — Telemetry, Benchmarks, Recommender & Responsive
+   ========================================================================== */
+
+.msim-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.msim-metrics-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.msim-metric-cell {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.msim-metric-label {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.msim-metric-compare {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.msim-metric-compare .is-old {
+  color: var(--ink-muted);
+  text-decoration: line-through;
+}
+
+.msim-metric-compare .is-good {
+  font-size: 14px;
+  color: var(--ink-primary);
+}
+
+.msim-metric-arrow {
+  color: var(--ink-muted);
+}
+
+.msim-benchmarks {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.msim-bench-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.msim-bench-kicker {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.msim-bench-evidence {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.msim-bench-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.msim-bench-pill {
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.msim-bench-pill.is-active {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.msim-bench-pill strong {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--ink-primary);
+}
+
+.msim-bench-pill span {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+/* 3-Question Setup Recommender */
+.msim-recommender {
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.msim-rec-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.msim-rec-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.msim-rec-head p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.msim-rec-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.msim-rec-demo-btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  text-decoration: none;
+}
+
+.msim-rec-questions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.msim-rec-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.msim-rec-q-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.msim-rec-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.msim-chip {
+  padding: 5px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.msim-chip.is-active {
+  background: var(--accent);
+  color: var(--ink-inverse);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.msim-rec-output {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.msim-rec-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.msim-mod-tag {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.msim-rec-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+
+.msim-rec-cmd-row code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  overflow-x: auto;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Responsive */
+@media (max-width: 900px) {
+  .msim-scenario-tabs,
+  .msim-metrics-bar,
+  .msim-bench-grid,
+  .msim-rec-questions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .msim-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .msim-scenario-tabs,
+  .msim-metrics-bar,
+  .msim-bench-grid,
+  .msim-rec-questions,
+  .msim-stepper {
+    grid-template-columns: 1fr;
+  }
+  .msim-stage-frame,
+  .msim-stage-frame.is-mobile-viewport {
+    padding: 12px;
+    border-radius: 14px;
+  }
+  .msim-rec-cmd-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .msim-rec-cmd-row code {
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+}

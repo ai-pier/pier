@@ -36,7 +36,7 @@ export function ShowcaseGuide({
       <div className="showcase-strip-top">
         <div className="showcase-strip-intro">
           <span className="showcase-kicker">
-            {isEn ? 'AI Pier v0.11 Showcase' : 'AI Pier v0.11 能力样板间'}
+            {isEn ? 'AI Pier v0.16 Showcase' : 'AI Pier v0.16 能力样板间'}
           </span>
           <span className="showcase-tagline">{showcaseTaglineByLocale[locale]}</span>
         </div>
@@ -76,6 +76,13 @@ export function ShowcaseGuide({
           </button>
           {isStandaloneShowcase() ? (
             <>
+              <a
+                className="btn btn-primary"
+                href={`${appBase()}?lang=${locale}#quick-start-tabs`}
+                style={{ height: 26, fontSize: 12 }}
+              >
+                {isEn ? 'Install in 1 Min →' : '1 分钟装到本机 →'}
+              </a>
               <a
                 className="btn"
                 href={`${appBase()}?lang=${locale}`}

@@ -11,7 +11,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import { editorRawValue } from './fixtures/editor.ts';
 
 test(
-  'public v0.11 showcase renders @context, workbench tools (with Git watchVisibility), Matters decision card, multi-reply timeline, plugins, Cron, Usage, and gateways without contacting private APIs',
+  'public v0.16 showcase renders @context, workbench tools (with Git watchVisibility), Matters decision card, multi-reply timeline, plugins, Cron, Usage, and gateways without contacting private APIs',
   { timeout: 90_000 },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'pier-examples-'));
@@ -64,10 +64,10 @@ test(
     });
     page.on('pageerror', (error) => errors.push(error.message));
 
-    // 1. Default landing: aligned 1:1 with v0.11.0 (no Mesh, no left-rail API/Protocol tab)
+    // 1. Default landing: aligned 1:1 with v0.16 (no Mesh, no left-rail API/Protocol tab)
     await page.goto(new URL(examplesPath, address).href);
     const card01 = page.getByTestId('showcase-card-context');
-    await card01.getByText('跨设备 @ 上下文与右侧工作台').waitFor();
+    await card01.getByText('通用跨事项零 Git 噪音与 @ 上下文').waitFor();
     assert.equal(await card01.getAttribute('aria-current'), 'page');
     await page.getByTestId('thread-title').getByText('支付回调流式输出超时修复').waitFor();
 
@@ -207,7 +207,7 @@ test(
     await decisionCard.getByTestId('decision-resolved-banner').waitFor();
     await page.clock.fastForward(3000);
 
-    // 6. Card 03 -> Dedicated Plugins page (8 official + pure CLI plugin badge), Cron, More -> Usage, Gateways
+    // 6. Card 03 -> Dedicated Plugins page (10 official + pure CLI plugin badge), Cron, More -> Usage, Gateways
     await page.getByTestId('showcase-card-ecosystem').click();
     const pluginsMain = page.getByRole('main', { name: '插件管理' });
     await pluginsMain.getByTestId('plugin-matters').waitFor();
@@ -220,6 +220,8 @@ test(
     await nav.getByRole('tab', { name: /定时任务/ }).click();
     await page.getByTestId('showcase-cron-view').getByText('工作日网关回归巡检').waitFor();
     await page.getByTestId('showcase-cron-view').getByText('一次性触发', { exact: true }).waitFor();
+    await page.getByTestId('showcase-cron-assist-bar').getByText('每天早 9 点汇总事项进展').click();
+    await page.getByTestId('showcase-cron-assist-notice').waitFor();
 
     await nav.getByTestId('nav-more-views-trigger').click();
     await page
@@ -255,6 +257,7 @@ test(
     await page.getByRole('button', { name: '查看底层原语' }).click();
     const protocolDialog = page.getByRole('dialog', { name: '开放能力底座' });
     await protocolDialog.getByText('设计初心：能力底座开放，插件与界面可拆可换').waitFor();
+    await protocolDialog.getByText('AI Pier v0.16 · 开放能力底座原语映射').waitFor();
     await protocolDialog.getByRole('button', { name: '关闭' }).click();
 
     await page.getByTestId('locale-en').click();
@@ -262,7 +265,7 @@ test(
     await page.getByTestId('showcase-card-context').click();
     await page
       .getByTestId('showcase-card-context')
-      .getByText('Cross-Device @Context & Side Workbench')
+      .getByText('General Non-Git Matters & @Context')
       .waitFor();
     await page.getByTestId('locale-zh').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'zh');
