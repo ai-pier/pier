@@ -458,12 +458,28 @@ export class QuotaFederation {
       if (mode === 'write' && !(await this.allowed(request, device, 'write', sibling.target))) {
         continue;
       }
+      // Re-verify the current mirror record AFTER async authorization so a concurrent
+      // account switch or unverified transition is never overwritten with a stale scope.
+      const expectedSiblingKey = quotaTargetKey(sibling.target);
+      const currentSibling = (await this.store.readDevice(device.id)).find(
+        (item) =>
+          item.target.sourceBindingId === sibling.target.sourceBindingId &&
+          quotaOwnerKey(item.target.owner) === quotaOwnerKey(sibling.target.owner),
+      );
+      if (
+        !currentSibling ||
+        quotaTargetKey(currentSibling.target) !== expectedSiblingKey ||
+        (currentSibling.current.kind === 'unavailable' &&
+          currentSibling.current.reason === 'scope-unverified')
+      ) {
+        continue;
+      }
       if (mode === 'read') {
         const siblingObsMs = Date.parse(
-          (sibling.current.kind === 'available'
-            ? sibling.current.snapshot.observedAt
-            : sibling.lastSnapshot?.observedAt) ??
-            sibling.fetchedAt ??
+          (currentSibling.current.kind === 'available'
+            ? currentSibling.current.snapshot.observedAt
+            : currentSibling.lastSnapshot?.observedAt) ??
+            currentSibling.fetchedAt ??
             '',
         );
         if (
@@ -474,16 +490,16 @@ export class QuotaFederation {
         }
       }
       const priorLabel =
-        sibling.current.kind === 'available'
-          ? sibling.current.snapshot.label
-          : sibling.lastSnapshot?.label;
+        currentSibling.current.kind === 'available'
+          ? currentSibling.current.snapshot.label
+          : currentSibling.lastSnapshot?.label;
       const projectedCurrent =
         updated.current.kind === 'available'
           ? {
               kind: 'available' as const,
               snapshot: {
                 ...updated.current.snapshot,
-                target: sibling.target,
+                target: currentSibling.target,
                 ...(priorLabel ? { label: priorLabel } : {}),
               },
             }
@@ -494,13 +510,13 @@ export class QuotaFederation {
           : updated.lastSnapshot
             ? {
                 ...updated.lastSnapshot,
-                target: sibling.target,
+                target: currentSibling.target,
                 ...(priorLabel ? { label: priorLabel } : {}),
               }
-            : sibling.lastSnapshot;
+            : currentSibling.lastSnapshot;
       const projected: QuotaView = {
-        target: sibling.target,
-        ...(sibling.capabilities && { capabilities: sibling.capabilities }),
+        target: currentSibling.target,
+        ...(currentSibling.capabilities && { capabilities: currentSibling.capabilities }),
         current: projectedCurrent,
         ...(projectedLastSnapshot && { lastSnapshot: projectedLastSnapshot }),
         freshness: updated.freshness,
@@ -508,7 +524,11 @@ export class QuotaFederation {
         ...(updated.fetchedAt && { fetchedAt: updated.fetchedAt }),
         ...(updated.nextRefreshAt && { nextRefreshAt: updated.nextRefreshAt }),
       };
-      await this.store.write(projected);
+      if (this.store.writeIfTargetUnchanged) {
+        await this.store.writeIfTargetUnchanged(projected, expectedSiblingKey);
+      } else {
+        await this.store.write(projected);
+      }
     }
   }
 }

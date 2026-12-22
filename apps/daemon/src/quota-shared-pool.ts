@@ -112,18 +112,33 @@ export async function findVerifiedPoolSiblings(
   return siblings;
 }
 
-function viewTimestamp(view: QuotaView): number {
-  const iso =
-    view.fetchedAt ??
-    (view.current.kind === 'available'
+function viewSnapshotTimestamp(view: QuotaView): number {
+  const snapshotIso =
+    view.current.kind === 'available'
       ? view.current.snapshot.observedAt
-      : view.lastSnapshot?.observedAt);
+      : view.lastSnapshot?.observedAt;
+  const iso = snapshotIso ?? view.fetchedAt;
   const parsed = iso ? Date.parse(iso) : Number.NaN;
   return Number.isFinite(parsed) ? parsed : -1;
 }
 
-function viewHasSnapshot(view: QuotaView): boolean {
-  return view.current.kind === 'available' || Boolean(view.lastSnapshot);
+function viewDataTier(view: QuotaView): number {
+  if (view.current.kind === 'available') return 2;
+  if (view.lastSnapshot) return 1;
+  return 0;
+}
+
+function isBetterPoolCandidate(candidate: QuotaView, current: QuotaView): boolean {
+  const candTier = viewDataTier(candidate);
+  const currTier = viewDataTier(current);
+  // Both carry real snapshots: compare by actual snapshot.observedAt first, then prefer available over failed.
+  if (candTier > 0 && currTier > 0) {
+    const timeDiff = viewSnapshotTimestamp(candidate) - viewSnapshotTimestamp(current);
+    if (timeDiff !== 0) return timeDiff > 0;
+    return candTier > currTier;
+  }
+  if (candTier !== currTier) return candTier > currTier;
+  return viewSnapshotTimestamp(candidate) > viewSnapshotTimestamp(current);
 }
 
 function pickLatestIso(values: readonly (string | undefined)[]): string | undefined {
@@ -161,15 +176,7 @@ export function resolveSharedCachedView(
     cooldowns.push(store.nextAllowed(quotaFlightKey(sibling.target)));
     const stored = store.read(quotaRecordKey(sibling.binding.sourceBindingId, sibling.owner));
     if (!stored || !sameTarget(stored.target, sibling.target)) continue;
-    if (!best) {
-      best = { view: stored, fromSibling: true };
-      continue;
-    }
-    const storedHasData = viewHasSnapshot(stored);
-    const bestHasData = viewHasSnapshot(best.view);
-    if (storedHasData && !bestHasData) {
-      best = { view: stored, fromSibling: true };
-    } else if (storedHasData === bestHasData && viewTimestamp(stored) > viewTimestamp(best.view)) {
+    if (!best || isBetterPoolCandidate(stored, best.view)) {
       best = { view: stored, fromSibling: true };
     }
   }

@@ -1,4 +1,5 @@
 import {
+  abortable,
   quotaFlightKey,
   sameTarget,
   snapshotFresh,
@@ -51,19 +52,6 @@ export interface QuotaServiceOptions {
   timeoutMs?: number;
   diagnostic?: (fields: QuotaDiagnosticFields) => void;
 }
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted();
-  let listener: () => void = () => undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    listener = () => reject(signal.reason);
-    signal.addEventListener('abort', listener, { once: true });
-  });
-  try {
-    return await Promise.race([operation, aborted]);
-  } finally {
-    signal.removeEventListener('abort', listener);
-  }
-}
 /** The only committing owner for this device; plugins consume it through the read-only Core facade. */
 export class DeviceQuotaService implements LocalQuotaService {
   private readonly inFlight = new Map<string, Promise<QuotaView>>();
@@ -101,18 +89,26 @@ export class DeviceQuotaService implements LocalQuotaService {
       ? this.binding(target.sourceBindingId, target.owner).quotaCapabilities
       : this.options.providers.capabilities(target.owner.providerId);
   }
-  private async target(source: string, owner: QuotaOwner): Promise<QuotaTarget> {
-    const binding = this.binding(source, owner);
-    const live =
+  private async liveScopeOf(
+    source: string,
+    owner: QuotaOwner,
+  ): Promise<LocalQuotaScope | undefined> {
+    const raw =
       owner.kind === 'runtime'
-        ? await binding.quotaScope()
+        ? await this.binding(source, owner).quotaScope()
         : await this.options.providers.scope(owner.providerId, source);
+    return raw && !this.options.store.isScopeDetached(raw) ? raw : undefined;
+  }
+  private async target(source: string, owner: QuotaOwner): Promise<QuotaTarget> {
+    this.binding(source, owner);
+    const live = await this.liveScopeOf(source, owner);
     const persisted = this.options.store.read(quotaRecordKey(source, owner))?.target;
     const prior =
       persisted &&
       persisted.deviceId === this.options.deviceId &&
       persisted.sourceBindingId === source &&
-      quotaRecordKey(source, persisted.owner) === quotaRecordKey(source, owner)
+      quotaRecordKey(source, persisted.owner) === quotaRecordKey(source, owner) &&
+      !this.options.store.isScopeDetached(persisted)
         ? { quotaScopeId: persisted.quotaScopeId, accountGeneration: persisted.accountGeneration }
         : undefined;
     // A cold source may not prove the current account yet. Keep the historical scope only for
@@ -123,11 +119,11 @@ export class DeviceQuotaService implements LocalQuotaService {
     return { deviceId: this.options.deviceId, sourceBindingId: source, owner, ...scope };
   }
   /**
-   * Whether `scope` is this owner's canonical never-established placeholder.
-   * The daemon owns that synthetic identity; plugins and the Hub only observe
-   * the canonical `scope-unverified` projection, never the key convention.
+   * Whether `scope` is this owner's canonical never-established placeholder or a
+   * durably detached scope whose verified account identity was lost.
    */
   private isUnverifiedScope(source: string, owner: QuotaOwner, scope: LocalQuotaScope): boolean {
+    if (this.options.store.isScopeDetached(scope)) return true;
     const canonical = this.options.store.peekScope(unverifiedScopeSource(source, owner));
     return (
       canonical !== undefined &&
@@ -140,18 +136,11 @@ export class DeviceQuotaService implements LocalQuotaService {
     const previous = this.options.store.read(key);
     let valid = previous && sameTarget(previous.target, target) ? previous : undefined;
     const binding = this.binding(target.sourceBindingId, target.owner);
-    const live =
-      target.owner.kind === 'runtime'
-        ? await binding.quotaScope()
-        : await this.options.providers.scope(target.owner.providerId, target.sourceBindingId);
+    const live = await this.liveScopeOf(target.sourceBindingId, target.owner);
     const verified =
       live &&
       live.quotaScopeId === target.quotaScopeId &&
       live.accountGeneration === target.accountGeneration;
-    // A canonical placeholder has never proven an account, so every outcome
-    // recorded against it (including a historical failed probe) is an
-    // establishment state, not a verified-account fact. Project the single
-    // scope-unverified semantics the federation/UI establishment flow keys on.
     const placeholder = this.isUnverifiedScope(target.sourceBindingId, target.owner, target);
     const capabilities = this.capabilities(target);
     let nextRefreshAt = this.options.store.nextAllowed(quotaFlightKey(target));
@@ -180,11 +169,13 @@ export class DeviceQuotaService implements LocalQuotaService {
       reason: 'not-observed',
     };
     const snapshot = current.kind === 'available' ? current.snapshot : valid?.lastSnapshot;
+    // Any unverified observation (including historical available/failed/not-observed states)
+    // projects canonically as `scope-unverified` so detached/cold channels never rejoin a pool.
     const displayedCurrent: QuotaReadResult =
       !verified &&
       (current.kind === 'available' ||
-        (current.kind === 'unavailable' && current.reason === 'not-observed') ||
-        (current.kind === 'failed' && placeholder))
+        current.kind === 'failed' ||
+        (current.kind === 'unavailable' && current.reason === 'not-observed'))
         ? { kind: 'unavailable', reason: 'scope-unverified' }
         : current;
     return {
@@ -412,6 +403,17 @@ export class DeviceQuotaService implements LocalQuotaService {
     const key = quotaRecordKey(target.sourceBindingId, target.owner);
     const flightKey = quotaFlightKey(target);
     const binding = this.binding(target.sourceBindingId, target.owner);
+    // Block unauthenticated refreshes on durably detached sources before touching external CLIs.
+    const preLive = await this.liveScopeOf(target.sourceBindingId, target.owner);
+    if (!preLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner)) {
+      return {
+        target,
+        capabilities: this.capabilities(target),
+        current: { kind: 'unavailable', reason: 'scope-unverified' },
+        freshness: 'stale',
+        connectivity: 'online',
+      };
+    }
     const reserveKeys = await buildPoolReserveKeys({
       deviceId: this.options.deviceId,
       target,
@@ -450,10 +452,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         };
       } else if (result.data.kind === 'available') {
         const { scope, ...snapshot } = result.data.snapshot;
-        const liveScope =
-          target.owner.kind === 'runtime'
-            ? await binding.quotaScope()
-            : await this.options.providers.scope(target.owner.providerId, target.sourceBindingId);
+        const liveScope = await this.liveScopeOf(target.sourceBindingId, target.owner);
         const expectedIsPlaceholder =
           readOptions.expectedScope !== undefined &&
           this.isUnverifiedScope(target.sourceBindingId, target.owner, readOptions.expectedScope);
@@ -465,6 +464,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         if (
           expectedMismatch ||
           !liveScope ||
+          this.options.store.isScopeDetached(scope) ||
           scope.quotaScopeId !== liveScope.quotaScopeId ||
           scope.accountGeneration !== liveScope.accountGeneration
         )

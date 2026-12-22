@@ -8,6 +8,8 @@ export interface QuotaMirrorStore {
   readDevice(deviceId: string): Promise<QuotaView[]>;
   replaceDevice(deviceId: string, views: readonly QuotaView[]): Promise<void>;
   write(view: QuotaView): Promise<void>;
+  /** Conditional CAS write: commits only if the stored view for this `(sourceBindingId, owner)` still has `expectedTargetKey` and is not `scope-unverified`. */
+  writeIfTargetUnchanged?(view: QuotaView, expectedTargetKey: string): Promise<boolean>;
   pruneDevices(authorizedDeviceIds: readonly string[]): Promise<void>;
   close(): void | Promise<void>;
 }
@@ -70,6 +72,42 @@ export class QuotaStore implements QuotaMirrorStore {
     try {
       this.writeSync(view);
       this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  async writeIfTargetUnchanged(view: QuotaView, expectedTargetKey: string): Promise<boolean> {
+    quotaViewSchema.parse(view);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare('SELECT target_key,payload FROM quota_mirror WHERE device_id=?')
+        .all(view.target.deviceId);
+      const match = existing.find((row) => {
+        const parsed = quotaViewSchema.parse(JSON.parse(String(row.payload)));
+        return (
+          parsed.target.sourceBindingId === view.target.sourceBindingId &&
+          quotaOwnerKey(parsed.target.owner) === quotaOwnerKey(view.target.owner)
+        );
+      });
+      if (!match || String(match.target_key) !== expectedTargetKey) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      const currentStored = quotaViewSchema.parse(JSON.parse(String(match.payload)));
+      if (
+        currentStored.current.kind === 'unavailable' &&
+        currentStored.current.reason === 'scope-unverified'
+      ) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.db
+        .prepare('INSERT OR REPLACE INTO quota_mirror(target_key,device_id,payload) VALUES(?,?,?)')
+        .run(quotaTargetKey(view.target), view.target.deviceId, JSON.stringify(view));
+      this.db.exec('COMMIT');
+      return true;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;

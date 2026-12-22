@@ -18,7 +18,11 @@ import { QuotaStore, quotaRecordKey } from '../apps/daemon/src/quota-store.ts';
 import { createProviderQuotaReader } from '../apps/daemon/src/provider-quota.ts';
 import { QuotaFederation } from '../plugins/usage/src/quota-federation.ts';
 import { quotaTargetKey, type QuotaNodeResponse } from '../plugins/usage/src/quota-model.ts';
-import type { QuotaMirrorStore } from '../plugins/usage/src/quota-store.ts';
+import {
+  QuotaStore as MirrorQuotaStore,
+  type QuotaMirrorStore,
+} from '../plugins/usage/src/quota-store.ts';
+import { quotaFlightKey } from '../apps/daemon/src/quota-observations.ts';
 
 const t0 = Date.parse('2026-12-21T00:00:00.000Z');
 const t1 = Date.parse('2026-12-22T02:00:00.000Z');
@@ -1028,4 +1032,437 @@ test('P1-5 & P2-2: QuotaFederation skips scope-unverified siblings, enforces wri
     kind: 'unavailable',
     reason: 'scope-unverified',
   });
+});
+
+test('P0-1 restart: durable detached state survives fresh QuotaStore + DeviceQuotaService restart, blocks unauthenticated refresh, and isolates re-login to account B', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-shared-quota-restart-detached-'));
+  let cliIdentity: string | undefined = 'antigravity:unified:alice@example.com';
+  let appIdentity: string | undefined = 'antigravity:unified:alice@example.com';
+  let appCliCalls = 0;
+
+  const buildInstance = (store: QuotaStore) => {
+    const cliAdapter = makeAdapter({
+      agent: 'agy',
+      label: 'Agy CLI',
+      scope: () => {
+        const s = store.scope('agy:/isolated/cli', cliIdentity);
+        return cliIdentity ? s : undefined;
+      },
+      read: async () => ({
+        kind: 'available',
+        snapshot: {
+          version: 1,
+          scope: store.scope('agy:/isolated/cli', cliIdentity),
+          label: 'Agy CLI',
+          observedAt: iso(t1),
+          completeness: 'complete',
+          windows: [percentWindow(83, t1)],
+        },
+      }),
+    });
+    const appAdapter = makeAdapter({
+      agent: 'agy-app',
+      label: 'Agy App',
+      scope: () => {
+        const s = store.scope('agy-app:/isolated/app', appIdentity);
+        return appIdentity ? s : undefined;
+      },
+      read: async () => {
+        appCliCalls++;
+        return {
+          kind: 'available',
+          snapshot: {
+            version: 1,
+            scope: store.scope('agy-app:/isolated/app', appIdentity),
+            label: 'Agy App',
+            observedAt: iso(t1),
+            completeness: 'complete',
+            windows: [percentWindow(19, t1)],
+          },
+        };
+      },
+    });
+    const service = new PierService(
+      [
+        { source: '/isolated/cli', label: 'Agy CLI', adapter: cliAdapter },
+        { source: '/isolated/app', label: 'Agy App', adapter: appAdapter },
+      ],
+      () => true,
+    );
+    const quota = new DeviceQuotaService({
+      deviceId: 'dev-1',
+      service,
+      store,
+      providers: emptyProviders,
+      clock: () => t1,
+    });
+    return { service, quota };
+  };
+
+  let store = new QuotaStore(dir);
+  try {
+    // Process 1: establish shared account A pool with 83% snapshot.
+    const p1 = buildInstance(store);
+    const [cliB, appB] = p1.service.quotaBindings();
+    const cliOwner = { kind: 'runtime' as const, agent: 'agy' };
+    const appOwner = { kind: 'runtime' as const, agent: 'agy-app' };
+    const refreshed = await p1.quota.read(cliB.sourceBindingId, cliOwner, { mode: 'refresh' });
+    assert.equal(refreshed.current.kind, 'available');
+
+    // App logs out -> durably transitions to detached in SQLite.
+    appIdentity = undefined;
+    const appAfterLogout = await p1.quota.read(appB.sourceBindingId, appOwner, { mode: 'cached' });
+    assert.deepEqual(appAfterLogout.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(store.isDetached('agy-app:/isolated/app'), true);
+    store.close();
+
+    // Process 2 (fresh restart with zero in-memory state): app still has no identity.
+    store = new QuotaStore(dir);
+    assert.equal(store.isDetached('agy-app:/isolated/app'), true);
+    const p2 = buildInstance(store);
+    const restartedCached = await p2.quota.read(appB.sourceBindingId, appOwner, { mode: 'cached' });
+    assert.deepEqual(restartedCached.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(restartedCached.lastSnapshot, undefined, 'stale A snapshot purged on detach');
+
+    // Unauthenticated refresh on detached source is blocked BEFORE calling external CLI.
+    const blockedRefresh = await p2.quota.read(appB.sourceBindingId, appOwner, { mode: 'refresh' });
+    assert.deepEqual(blockedRefresh.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(appCliCalls, 0, 'detached source never invokes external CLI without identity');
+
+    // CLI's account A pool remains intact at 83%.
+    const cliIntact = await p2.quota.read(cliB.sourceBindingId, cliOwner, { mode: 'cached' });
+    assert.equal(cliIntact.current.kind, 'available');
+
+    // App signs into new account B -> transitions detached -> verified with brand new scope and zero inherited snapshots.
+    appIdentity = 'antigravity:unified:bob@example.com';
+    const bobCached = await p2.quota.read(appB.sourceBindingId, appOwner, { mode: 'cached' });
+    assert.equal(store.isDetached('agy-app:/isolated/app'), false);
+    assert.notEqual(bobCached.target.quotaScopeId, refreshed.target.quotaScopeId);
+    assert.deepEqual(bobCached.current, { kind: 'unavailable', reason: 'not-observed' });
+    assert.equal(bobCached.lastSnapshot, undefined);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2 & P1-5: legacy migration preserves attempts/outcomes, prefers fresher snapshot.observedAt over newer failed fetchedAt, and projects unverified failed as scope-unverified', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-shared-quota-p12-p15-'));
+  // Seed a pre-migration DB schema WITHOUT the identity_state column to verify ALTER TABLE upgrade.
+  const rawDb = new DatabaseSync(join(dir, 'provider-quota.sqlite'));
+  const oldCliScope = { quotaScopeId: 'legacy-cli-id', accountGeneration: 'legacy-cli-gen' };
+  const oldAppScope = { quotaScopeId: 'legacy-app-id', accountGeneration: 'legacy-app-gen' };
+  rawDb.exec(`CREATE TABLE quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT);
+    CREATE TABLE quota_views (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE quota_attempts (key TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, allowed_at TEXT NOT NULL);
+    CREATE TABLE quota_provenance (session_id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE quota_active_outcomes (scope_key TEXT PRIMARY KEY, failed INTEGER NOT NULL CHECK(failed IN (0,1)));`);
+
+  const tmpSvc = new PierService(
+    [
+      {
+        source: '/isolated/cli',
+        label: 'Agy CLI',
+        adapter: makeAdapter({
+          agent: 'agy',
+          label: 'Agy CLI',
+          scope: () => oldCliScope,
+          read: async () => ({ kind: 'unavailable', reason: 'not-observed' }),
+        }),
+      },
+      {
+        source: '/isolated/app',
+        label: 'Agy App',
+        adapter: makeAdapter({
+          agent: 'agy-app',
+          label: 'Agy App',
+          scope: () => oldAppScope,
+          read: async () => ({ kind: 'unavailable', reason: 'not-observed' }),
+        }),
+      },
+    ],
+    () => true,
+  );
+  const [cliB, appB] = tmpSvc.quotaBindings();
+  const cliTarget = {
+    deviceId: 'dev-1',
+    sourceBindingId: cliB.sourceBindingId,
+    owner: { kind: 'runtime' as const, agent: 'agy' },
+    ...oldCliScope,
+  };
+  const appTarget = {
+    deviceId: 'dev-1',
+    sourceBindingId: appB.sourceBindingId,
+    owner: { kind: 'runtime' as const, agent: 'agy-app' },
+    ...oldAppScope,
+  };
+  const cliCooldownAllowed = iso(t1 + 45_000);
+  rawDb
+    .prepare('INSERT INTO quota_scopes(source,scope,identity_digest) VALUES(?,?,NULL)')
+    .run('agy:/isolated/cli', JSON.stringify(oldCliScope));
+  rawDb
+    .prepare('INSERT INTO quota_scopes(source,scope,identity_digest) VALUES(?,?,NULL)')
+    .run('agy-app:/isolated/app', JSON.stringify(oldAppScope));
+  // CLI has fresher available snapshot (observedAt=t1, 83%) + active cooldown + active_outcome=0.
+  rawDb.prepare('INSERT INTO quota_views(key,value) VALUES(?,?)').run(
+    quotaRecordKey(cliB.sourceBindingId, cliTarget.owner),
+    JSON.stringify({
+      target: cliTarget,
+      capabilities: { passive: false, active: 'supported' },
+      current: {
+        kind: 'available',
+        snapshot: {
+          version: 1,
+          target: cliTarget,
+          label: 'Agy CLI',
+          observedAt: iso(t1),
+          completeness: 'complete',
+          windows: [percentWindow(83, t1)],
+        },
+      },
+      lastSnapshot: {
+        version: 1,
+        target: cliTarget,
+        label: 'Agy CLI',
+        observedAt: iso(t1),
+        completeness: 'complete',
+        windows: [percentWindow(83, t1)],
+      },
+      freshness: 'fresh',
+      connectivity: 'online',
+      fetchedAt: iso(t1),
+    }),
+  );
+  rawDb
+    .prepare('INSERT INTO quota_attempts(key,attempted_at,allowed_at) VALUES(?,?,?)')
+    .run(quotaFlightKey(cliTarget), iso(t1), cliCooldownAllowed);
+  rawDb
+    .prepare('INSERT INTO quota_active_outcomes(scope_key,failed) VALUES(?,?)')
+    .run(quotaFlightKey(cliTarget), 1);
+
+  // App has a NEWER failed fetchedAt (t1+5000) but an OLDER lastSnapshot (observedAt=t0, 89%).
+  rawDb.prepare('INSERT INTO quota_views(key,value) VALUES(?,?)').run(
+    quotaRecordKey(appB.sourceBindingId, appTarget.owner),
+    JSON.stringify({
+      target: appTarget,
+      capabilities: { passive: false, active: 'supported' },
+      current: { kind: 'failed', code: 'upstream-error' },
+      lastSnapshot: {
+        version: 1,
+        target: appTarget,
+        label: 'Agy App',
+        observedAt: iso(t0),
+        completeness: 'complete',
+        windows: [percentWindow(89, t0)],
+      },
+      freshness: 'stale',
+      connectivity: 'online',
+      fetchedAt: iso(t1 + 5_000),
+    }),
+  );
+  rawDb.close();
+
+  const store = new QuotaStore(dir);
+  try {
+    const id = 'antigravity:unified:alice@example.com';
+    // App upgrades first, CLI migrates second onto App's legacy scope.
+    const appScope = store.scope('agy-app:/isolated/app', id);
+    const cliScope = store.scope('agy:/isolated/cli', id);
+    assert.deepEqual(cliScope, appScope);
+
+    // Migrated cooldown & active outcome survive on the new flight key.
+    const migratedCliTarget = { ...cliTarget, ...cliScope };
+    assert.equal(store.nextAllowed(quotaFlightKey(migratedCliTarget)), cliCooldownAllowed);
+    assert.equal(store.activeFailure(quotaFlightKey(migratedCliTarget)), true);
+
+    let appLive: LocalQuotaScope | undefined = appScope;
+    const svc = new PierService(
+      [
+        {
+          source: '/isolated/cli',
+          label: 'Agy CLI',
+          adapter: makeAdapter({
+            agent: 'agy',
+            label: 'Agy CLI',
+            scope: () => cliScope,
+            read: async () => ({ kind: 'unavailable', reason: 'not-observed' }),
+          }),
+        },
+        {
+          source: '/isolated/app',
+          label: 'Agy App',
+          adapter: makeAdapter({
+            agent: 'agy-app',
+            label: 'Agy App',
+            scope: () => appLive,
+            read: async () => ({ kind: 'unavailable', reason: 'not-observed' }),
+          }),
+        },
+      ],
+      () => true,
+    );
+    const quota = new DeviceQuotaService({
+      deviceId: 'dev-1',
+      service: svc,
+      store,
+      providers: emptyProviders,
+      clock: () => t1 + 5_000,
+    });
+
+    // Both resolve the fresher available 83% snapshot (observedAt=t1), NOT the older 89% failed view.
+    const appView = await quota.read(appB.sourceBindingId, appTarget.owner, { mode: 'cached' });
+    assert.equal(appView.current.kind, 'available');
+    if (appView.current.kind === 'available') {
+      assert.equal(
+        appView.current.snapshot.windows[0]!.metric.kind === 'percent' &&
+          appView.current.snapshot.windows[0]!.metric.remainingPercent,
+        83,
+      );
+    }
+    assert.equal(appView.nextRefreshAt, cliCooldownAllowed);
+
+    // P1-5: When app loses live verification while holding a historical `failed` view, cached()
+    // must project `scope-unverified` (never leak stale `failed` into shared-pool grouping).
+    appLive = undefined;
+    const unverifiedFailed = await quota.read(appB.sourceBindingId, appTarget.owner, {
+      mode: 'cached',
+    });
+    assert.deepEqual(unverifiedFailed.current, { kind: 'unavailable', reason: 'scope-unverified' });
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('QuotaFederation.syncSharedMirrorSiblings aborts stale sibling write when sibling switches scope during async authorization', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-mirror-race-'));
+  const mirror = new MirrorQuotaStore(dir);
+  const oldScope = { quotaScopeId: 'pool-old', accountGeneration: 'gen-old' };
+  const newScope = { quotaScopeId: 'pool-new', accountGeneration: 'gen-new' };
+  const cliTarget = {
+    deviceId: 'node-a',
+    sourceBindingId: 'agy.aaaaaaaaaaaaaaaaaaaaaaaa',
+    owner: { kind: 'runtime' as const, agent: 'agy' },
+    ...oldScope,
+  };
+  const appOldTarget = {
+    deviceId: 'node-a',
+    sourceBindingId: 'agy-app.bbbbbbbbbbbbbbbbbbbbbbbb',
+    owner: { kind: 'runtime' as const, agent: 'agy-app' },
+    ...oldScope,
+  };
+  const appNewTarget = {
+    deviceId: 'node-a',
+    sourceBindingId: 'agy-app.bbbbbbbbbbbbbbbbbbbbbbbb',
+    owner: { kind: 'runtime' as const, agent: 'agy-app' },
+    ...newScope,
+  };
+  const makeView = (
+    target: typeof cliTarget | typeof appOldTarget | typeof appNewTarget,
+    label: string,
+    remaining: number,
+    ts: number,
+  ): QuotaView => ({
+    target,
+    capabilities: { passive: false, active: 'supported' },
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target,
+        label,
+        observedAt: iso(ts),
+        completeness: 'complete',
+        windows: [percentWindow(remaining, ts)],
+      },
+    },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: iso(ts),
+  });
+
+  try {
+    await mirror.write(makeView(cliTarget, 'Agy CLI', 80, t0));
+    await mirror.write(makeView(appOldTarget, 'Agy App', 80, t0));
+
+    let switched = false;
+    const deviceInfo: PierPluginDeviceInfo = {
+      id: 'node-a',
+      name: 'Node A',
+      role: 'node',
+      local: false,
+      online: true,
+      ownerId: 'owner-a',
+      plugins: [
+        {
+          id: 'usage',
+          version: '1',
+          methods: ['usage.quota.list', 'usage.quota.read', 'usage.quota.refresh'],
+        },
+      ],
+      capabilities: { pluginCall: true },
+    };
+    const serverHost = {
+      captureSubject: () => ({ id: 'u1', role: 'user' as const }),
+      getRequestPrincipal: () => ({ id: 'u1', role: 'user' as const }),
+      listDevices: async () => [deviceInfo],
+      authorizeResource: async (
+        _req: unknown,
+        action: string,
+        resource: { id: string; scopeKey?: string },
+      ) => {
+        // Simulate concurrent account switch of sibling while async write authorization is in flight.
+        if (action === 'write' && resource.scopeKey === appOldTarget.sourceBindingId && !switched) {
+          switched = true;
+          await mirror.write(makeView(appNewTarget, 'Agy App', 55, t1 + 1_000));
+        }
+        return true;
+      },
+      callDevicePlugin: async (
+        _id: string,
+        _plugin: string,
+        method: string,
+      ): Promise<QuotaNodeResponse> => ({
+        version: 1,
+        deviceId: 'node-a',
+        sources: [cliTarget.sourceBindingId],
+        views: [
+          method === 'usage.quota.read'
+            ? makeView(cliTarget, 'Agy CLI', 80, t0)
+            : makeView(cliTarget, 'Agy CLI', 72, t1),
+        ],
+      }),
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const federation = new QuotaFederation(serverHost, mirror, () => t1);
+    await federation.refresh(
+      {},
+      {
+        version: 1,
+        deviceId: 'node-a',
+        sourceBindingId: cliTarget.sourceBindingId,
+        owner: cliTarget.owner,
+      },
+    );
+    assert.equal(switched, true);
+    const finalViews = await mirror.readDevice('node-a');
+    const finalApp = finalViews.find(
+      (v) => v.target.sourceBindingId === appNewTarget.sourceBindingId,
+    );
+    assert.equal(
+      finalApp?.target.quotaScopeId,
+      newScope.quotaScopeId,
+      'stale sibling sync never overwrites concurrently switched new scope',
+    );
+    assert.equal(
+      finalApp?.current.kind === 'available' &&
+        finalApp.current.snapshot.windows[0]!.metric.kind === 'percent' &&
+        finalApp.current.snapshot.windows[0]!.metric.remainingPercent,
+      55,
+    );
+  } finally {
+    mirror.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

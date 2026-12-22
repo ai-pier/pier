@@ -3,8 +3,32 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { LocalQuotaScope, QuotaOwner, QuotaView } from '@ai-pier/core';
-import { sameTarget, mergeSnapshot, snapshotFresh } from './quota-observations.ts';
+import { quotaFlightKey, sameTarget, mergeSnapshot, snapshotFresh } from './quota-observations.ts';
 import { quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
+
+export type QuotaIdentityState = 'legacy' | 'verified' | 'detached';
+
+function derivedRuntimeBindingId(source: string): string | undefined {
+  const sep = source.indexOf(':');
+  if (sep <= 0) return undefined;
+  const agent = source.slice(0, sep);
+  const profilePath = source.slice(sep + 1);
+  if (!profilePath) return undefined;
+  return agent + '.' + createHash('sha256').update(profilePath).digest('hex').slice(0, 24);
+}
+
+function runtimePoolKeyFor(deviceId: string, scope: LocalQuotaScope): string {
+  return JSON.stringify([deviceId, 'runtime-pool', scope.quotaScopeId, scope.accountGeneration]);
+}
+
+function snapshotObservedMs(view: QuotaView): number {
+  const iso =
+    view.current.kind === 'available'
+      ? view.current.snapshot.observedAt
+      : view.lastSnapshot?.observedAt;
+  const parsed = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : -1;
+}
 
 export function quotaOwnerKey(owner: QuotaOwner): string {
   return owner.kind === 'runtime' ? 'runtime:' + owner.agent : 'provider:' + owner.providerId;
@@ -31,12 +55,26 @@ export class QuotaStore {
     chmodSync(file, 0o600);
     this.db.exec(`PRAGMA busy_timeout=5000;
       PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT);
+      CREATE TABLE IF NOT EXISTS quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT, identity_state TEXT NOT NULL DEFAULT 'legacy');
       CREATE INDEX IF NOT EXISTS quota_scopes_identity ON quota_scopes(identity_digest);
       CREATE TABLE IF NOT EXISTS quota_views (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_attempts (key TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, allowed_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_provenance (session_id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_active_outcomes (scope_key TEXT PRIMARY KEY, failed INTEGER NOT NULL CHECK(failed IN (0,1)));`);
+    this.ensureIdentityStateColumn();
+  }
+  private ensureIdentityStateColumn(): void {
+    const columns = this.db.prepare('PRAGMA table_info(quota_scopes)').all() as Array<{
+      name?: string;
+    }>;
+    if (!columns.some((col) => col.name === 'identity_state')) {
+      this.db.exec(
+        "ALTER TABLE quota_scopes ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
+      );
+    }
+    this.db.exec(
+      "UPDATE quota_scopes SET identity_state='verified' WHERE identity_digest IS NOT NULL AND identity_state='legacy'",
+    );
   }
   private scopeIdUsedByOtherSource(quotaScopeId: string, excludeSource: string): boolean {
     const rows = this.db
@@ -48,12 +86,43 @@ export class QuotaStore {
     }
     return false;
   }
+  private deleteStaleViewsForDetached(
+    source: string,
+    scope: LocalQuotaScope,
+    exclusiveToSource: boolean,
+  ): void {
+    const derivedBinding = derivedRuntimeBindingId(source);
+    const rows = this.db.prepare('SELECT key, value FROM quota_views').all();
+    const remove = this.db.prepare('DELETE FROM quota_views WHERE key=?');
+    for (const row of rows) {
+      const view = quotaViewSchema.parse(JSON.parse(String(row.value)));
+      if (
+        view.target.quotaScopeId !== scope.quotaScopeId ||
+        view.target.accountGeneration !== scope.accountGeneration
+      ) {
+        continue;
+      }
+      if (exclusiveToSource || (derivedBinding && view.target.sourceBindingId === derivedBinding)) {
+        remove.run(String(row.key));
+      }
+    }
+  }
+  private upsertLatestAttemptInTx(key: string, attemptedAt: string, allowedAt: string): void {
+    const existing = this.nextAllowed(key);
+    const effectiveAllowed =
+      existing && Date.parse(existing) > Date.parse(allowedAt) ? existing : allowedAt;
+    this.db
+      .prepare(
+        'INSERT INTO quota_attempts(key,attempted_at,allowed_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET attempted_at=excluded.attempted_at,allowed_at=excluded.allowed_at',
+      )
+      .run(key, attemptedAt, effectiveAllowed);
+  }
   /**
-   * When a legacy row (`identity_digest IS NULL`) converges onto an already-upgraded
-   * sibling's shared scope, re-project its persisted views in the same transaction so
-   * neither startup order drops the sole or fresher historical snapshot.
+   * When a legacy row (`identity_state = 'legacy'`) converges onto an already-upgraded
+   * sibling's shared scope, migrate its views, cooldown attempts, and active outcomes
+   * in the same transaction so neither startup order drops persisted facts.
    */
-  private migrateLegacyViewsToScope(from: LocalQuotaScope, to: LocalQuotaScope): void {
+  private migrateLegacyScopeFacts(from: LocalQuotaScope, to: LocalQuotaScope): void {
     if (from.quotaScopeId === to.quotaScopeId && from.accountGeneration === to.accountGeneration) {
       return;
     }
@@ -66,11 +135,13 @@ export class QuotaStore {
       ) {
         continue;
       }
+      const oldFlightKey = quotaFlightKey(view.target);
       const nextTarget = {
         ...view.target,
         quotaScopeId: to.quotaScopeId,
         accountGeneration: to.accountGeneration,
       };
+      const newFlightKey = quotaFlightKey(nextTarget);
       const migrated: QuotaView = {
         ...view,
         target: nextTarget,
@@ -86,9 +157,40 @@ export class QuotaStore {
         }),
       };
       quotaViewSchema.parse(migrated);
-      this.db
-        .prepare('UPDATE quota_views SET value=? WHERE key=?')
-        .run(JSON.stringify(migrated), String(row.key));
+      // Guard against overwriting an already-fresher target snapshot at the same key.
+      const existingAtKey = this.read(String(row.key));
+      if (
+        !existingAtKey ||
+        !sameTarget(existingAtKey.target, nextTarget) ||
+        snapshotObservedMs(migrated) >= snapshotObservedMs(existingAtKey)
+      ) {
+        this.db
+          .prepare('UPDATE quota_views SET value=? WHERE key=?')
+          .run(JSON.stringify(migrated), String(row.key));
+      }
+      // Migrate cooldown lease (keeping the later allowed_at) to both source and shared pool keys.
+      const oldAttempt = this.db
+        .prepare('SELECT attempted_at, allowed_at FROM quota_attempts WHERE key=?')
+        .get(oldFlightKey) as { attempted_at?: string; allowed_at?: string } | undefined;
+      if (oldAttempt?.attempted_at && oldAttempt?.allowed_at) {
+        this.upsertLatestAttemptInTx(newFlightKey, oldAttempt.attempted_at, oldAttempt.allowed_at);
+        if (nextTarget.owner.kind === 'runtime') {
+          this.upsertLatestAttemptInTx(
+            runtimePoolKeyFor(nextTarget.deviceId, to),
+            oldAttempt.attempted_at,
+            oldAttempt.allowed_at,
+          );
+        }
+      }
+      // Migrate active outcome when the destination key does not already have one.
+      const oldOutcome = this.db
+        .prepare('SELECT failed FROM quota_active_outcomes WHERE scope_key=?')
+        .get(oldFlightKey) as { failed?: number } | undefined;
+      if (oldOutcome?.failed === 0 || oldOutcome?.failed === 1) {
+        this.db
+          .prepare('INSERT OR IGNORE INTO quota_active_outcomes(scope_key,failed) VALUES(?,?)')
+          .run(newFlightKey, oldOutcome.failed);
+      }
     }
   }
   scope(source: string, accountIdentity?: string): LocalQuotaScope {
@@ -99,55 +201,78 @@ export class QuotaStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db
-        .prepare('SELECT scope,identity_digest FROM quota_scopes WHERE source=?')
+        .prepare('SELECT scope,identity_digest,identity_state FROM quota_scopes WHERE source=?')
         .get(source);
       const previous = row ? quotaScopeSchema.parse(JSON.parse(String(row.scope))) : undefined;
       const previousDigest =
         row && row.identity_digest !== null && row.identity_digest !== undefined
           ? String(row.identity_digest)
           : undefined;
+      const previousState: QuotaIdentityState =
+        row?.identity_state === 'verified' || row?.identity_state === 'detached'
+          ? row.identity_state
+          : previousDigest !== undefined
+            ? 'verified'
+            : 'legacy';
       let scope: LocalQuotaScope;
       let nextDigest: string | null = digest ?? null;
+      let nextState: QuotaIdentityState;
       if (digest === undefined) {
-        if (previousDigest !== undefined) {
-          // Previously verified account lost identity (logout / unreadable / mismatch):
-          // immediately detach from any shared pool, clear identity_digest, and rotate generation.
-          const reuseScopeId =
-            previous && !this.scopeIdUsedByOtherSource(previous.quotaScopeId, source)
-              ? previous.quotaScopeId
-              : randomUUID();
+        if (previousState === 'verified') {
+          // Previously verified account lost identity: detach durably, clear digest, rotate generation,
+          // and purge stale views belonging to this source's prior verified scope.
+          const shared = previous
+            ? this.scopeIdUsedByOtherSource(previous.quotaScopeId, source)
+            : false;
+          if (previous) this.deleteStaleViewsForDetached(source, previous, !shared);
+          const reuseScopeId = previous && !shared ? previous.quotaScopeId : randomUUID();
           scope = { quotaScopeId: reuseScopeId, accountGeneration: randomUUID() };
           nextDigest = null;
-        } else {
-          // Never bound to an accountIdentity (e.g. runtimes that do not supply identity).
+          nextState = 'detached';
+        } else if (previousState === 'detached') {
+          // Stay durably detached across process restarts until a verified identity returns.
           scope = previous ?? { quotaScopeId: randomUUID(), accountGeneration: randomUUID() };
           nextDigest = null;
+          nextState = 'detached';
+        } else {
+          // Never bound to an accountIdentity (legacy/non-identity runtime).
+          scope = previous ?? { quotaScopeId: randomUUID(), accountGeneration: randomUUID() };
+          nextDigest = null;
+          nextState = 'legacy';
         }
-      } else if (previous && previousDigest === digest) {
+      } else if (previous && previousState === 'verified' && previousDigest === digest) {
         scope = previous;
+        nextState = 'verified';
       } else {
+        nextState = 'verified';
+        if (previous && previousState === 'detached') {
+          // Never inherit or migrate any view created while detached into a newly verified account.
+          this.deleteStaleViewsForDetached(source, previous, true);
+        }
         const peer = this.db
           .prepare(
-            'SELECT scope FROM quota_scopes WHERE identity_digest=? AND source!=? ORDER BY rowid ASC LIMIT 1',
+            "SELECT scope FROM quota_scopes WHERE identity_state='verified' AND identity_digest=? AND source!=? ORDER BY rowid ASC LIMIT 1",
           )
           .get(digest, source);
         if (peer) {
           // Verified identical account identity across sources on this device converges to one shared pool.
           scope = quotaScopeSchema.parse(JSON.parse(String(peer.scope)));
-          if (previous && previousDigest === undefined) {
-            this.migrateLegacyViewsToScope(previous, scope);
+          if (previous && previousState === 'legacy') {
+            this.migrateLegacyScopeFacts(previous, scope);
           }
         } else if (
           previous &&
-          previousDigest === undefined &&
+          previousState === 'legacy' &&
           !this.scopeIdUsedByOtherSource(previous.quotaScopeId, source)
         ) {
-          // Legacy row upgrade (NULL -> digest): preserve durable scope & generation so existing snapshots survive.
+          // Legacy row upgrade (legacy -> verified): preserve durable scope & generation so existing snapshots survive.
           scope = previous;
         } else {
-          // Account changed or brand new source; mint a fresh scopeId if the previous one is still shared by another source.
+          // Account changed, re-login from detached, or brand new source.
           const reuseScopeId =
-            previous && !this.scopeIdUsedByOtherSource(previous.quotaScopeId, source)
+            previous &&
+            previousState !== 'detached' &&
+            !this.scopeIdUsedByOtherSource(previous.quotaScopeId, source)
               ? previous.quotaScopeId
               : randomUUID();
           scope = { quotaScopeId: reuseScopeId, accountGeneration: randomUUID() };
@@ -155,15 +280,53 @@ export class QuotaStore {
       }
       this.db
         .prepare(
-          'INSERT INTO quota_scopes(source,scope,identity_digest) VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET scope=excluded.scope,identity_digest=excluded.identity_digest',
+          'INSERT INTO quota_scopes(source,scope,identity_digest,identity_state) VALUES(?,?,?,?) ON CONFLICT(source) DO UPDATE SET scope=excluded.scope,identity_digest=excluded.identity_digest,identity_state=excluded.identity_state',
         )
-        .run(source, JSON.stringify(scope), nextDigest);
+        .run(source, JSON.stringify(scope), nextDigest, nextState);
       this.db.exec('COMMIT');
       return scope;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+  /** Durable detachment state for a source key (survives daemon restarts). */
+  isDetached(source: string): boolean {
+    const row = this.db
+      .prepare('SELECT identity_state FROM quota_scopes WHERE source=?')
+      .get(source) as { identity_state?: string } | undefined;
+    return row?.identity_state === 'detached';
+  }
+  /** Whether a concrete `(quotaScopeId, accountGeneration)` belongs to a durably detached source. */
+  isScopeDetached(scope: LocalQuotaScope): boolean {
+    const rows = this.db
+      .prepare("SELECT scope FROM quota_scopes WHERE identity_state='detached'")
+      .all();
+    for (const row of rows) {
+      const parsed = quotaScopeSchema.parse(JSON.parse(String(row.scope)));
+      if (
+        parsed.quotaScopeId === scope.quotaScopeId &&
+        parsed.accountGeneration === scope.accountGeneration
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  /** Whether a runtime `sourceBindingId` currently maps to a durably detached scope row. */
+  isBindingDetached(sourceBindingId: string, owner: QuotaOwner): boolean {
+    if (owner.kind !== 'runtime') return false;
+    const prefix = owner.agent + ':';
+    const rows = this.db
+      .prepare("SELECT source FROM quota_scopes WHERE identity_state='detached'")
+      .all() as Array<{ source?: string }>;
+    for (const row of rows) {
+      const source = String(row.source ?? '');
+      if (source.startsWith(prefix) && derivedRuntimeBindingId(source) === sourceBindingId) {
+        return true;
+      }
+    }
+    return false;
   }
   /** Read-only lookup; never creates a placeholder while classifying a target. */
   peekScope(source: string): LocalQuotaScope | undefined {
