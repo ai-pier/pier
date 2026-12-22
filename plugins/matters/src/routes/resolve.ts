@@ -9,6 +9,7 @@ import {
 import {
   matterLimits,
   normalizeCustomEscalationText,
+  type DelegationInput,
   type ResolveDelegationEscalationInput,
 } from '../model.ts';
 import type { MatterRouteContext } from './context.ts';
@@ -59,8 +60,30 @@ function isQueuedDelivery(
   delivery: TurnDelivery | undefined,
 ): boolean {
   if (receipt?.turnStatus === 'failed') return false;
-  const rawTurnStatus: string | undefined = receipt?.turnStatus;
-  return Boolean(receipt?.queuedId || rawTurnStatus === 'queued' || delivery?.mode === 'queue');
+  return Boolean(receipt?.queuedId || delivery?.mode === 'queue');
+}
+
+function buildResolvedChildInput(
+  requestId: string,
+  optionText: string,
+  receipt: Receipt | undefined,
+  delivery: TurnDelivery | undefined,
+): DelegationInput | undefined {
+  if (receipt?.turnStatus === 'failed' && !receipt?.queuedId) {
+    return undefined;
+  }
+  const mode: DelegationInput['delivery'] =
+    delivery?.mode ?? (receipt?.queuedId ? 'queue' : 'start');
+  const turnId = receipt?.turnId ?? (mode === 'steer' ? delivery?.turnId : undefined);
+  return {
+    requestId,
+    state: 'delivered',
+    delivery: mode,
+    ...(turnId && { turnId }),
+    ...(receipt?.queuedId && { queuedId: receipt.queuedId }),
+    clientMessageId: receipt?.clientMessageId ?? requestId,
+    textPreview: `人工拍板决定：${optionText}`.slice(0, 240),
+  };
 }
 
 export function registerResolveRoute(
@@ -155,6 +178,15 @@ export function registerResolveRoute(
         delivery?: TurnDelivery,
       ) => {
         const savedSeq = pendingClaimSeqBeforeSend.get(decisionInput.requestId);
+        const childInput =
+          decisionInput.target === 'child'
+            ? buildResolvedChildInput(
+                decisionInput.requestId,
+                decisionInput.optionText,
+                receipt,
+                delivery,
+              )
+            : undefined;
         const { delegation: resolved, settled } = await store.completeEscalationResolution(
           existing.id,
           {
@@ -164,6 +196,7 @@ export function registerResolveRoute(
             optionIndex: decisionInput.optionIndex,
             customText: decisionInput.customText,
             optionText: decisionInput.optionText,
+            ...(childInput && { childInput }),
           },
         );
         pendingClaimSeqBeforeSend.delete(decisionInput.requestId);
@@ -173,7 +206,11 @@ export function registerResolveRoute(
               resolved,
               receipt?.turnStatus,
               savedSeq ?? engine.sessionEventSequence(resolved.childSessionId),
-              { queued: isQueuedDelivery(receipt, delivery) },
+              {
+                queued: isQueuedDelivery(receipt, delivery),
+                requestId: decisionInput.requestId,
+                turnId: childInput?.turnId,
+              },
             );
           }
           host.notifyWorkspaceChange();
@@ -297,16 +334,25 @@ export function registerResolveRoute(
       if (target === 'child') {
         pendingClaimSeqBeforeSend.set(requestId, seqBeforeSend);
       }
-      const releaseCurrentClaim = async () => {
+      const releaseCurrentClaimSafely = async (phase: 'preflight' | 'delivery') => {
         pendingClaimSeqBeforeSend.delete(requestId);
-        await store.releaseEscalationClaim(
-          existing.id,
-          escalationRevision,
-          requestId,
-          target,
-          decision,
-        );
-        host.notifyWorkspaceChange();
+        try {
+          await store.releaseEscalationClaim(
+            existing.id,
+            escalationRevision,
+            requestId,
+            target,
+            decision,
+          );
+          host.notifyWorkspaceChange();
+        } catch (releaseError) {
+          host.log('error', 'pier.matters.escalation_claim_release_failed', {
+            requestId,
+            delegationId: existing.id,
+            phase,
+            code: releaseError instanceof PierError ? releaseError.code : 'release_failed',
+          });
+        }
       };
       let delivery: TurnDelivery | undefined;
       try {
@@ -317,7 +363,7 @@ export function registerResolveRoute(
         });
         delivery = resolveTargetDelivery(targetDetail);
       } catch (error) {
-        await releaseCurrentClaim();
+        await releaseCurrentClaimSafely('preflight');
         throw error;
       }
       let receipt: Receipt | undefined;
@@ -339,18 +385,23 @@ export function registerResolveRoute(
           try {
             op = await readOperation(requestId);
           } catch {
-            throw error;
+            host.notifyWorkspaceChange();
+            return replyUnknownClaim({ requestId, target, ...decision });
           }
-          if (op?.state === 'completed') {
+          if (op.state === 'completed') {
             receipt = op.receipt;
-          } else {
+          } else if (op.state === 'failed') {
+            await releaseCurrentClaimSafely('delivery');
             throw error;
+          } else {
+            host.notifyWorkspaceChange();
+            return replyUnknownClaim({ requestId, target, ...decision });
           }
         } else if (error instanceof PierError && error.code === 'delivery_unknown') {
           host.notifyWorkspaceChange();
           return replyUnknownClaim({ requestId, target, ...decision });
         } else {
-          await releaseCurrentClaim();
+          await releaseCurrentClaimSafely('delivery');
           if (error instanceof PierError && error.code === 'turn_changed') {
             throw new PierError(
               'turn_changed',

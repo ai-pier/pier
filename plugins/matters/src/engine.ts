@@ -176,20 +176,33 @@ export class RecursiveDelegationEngine {
 
   /**
    * Reconcile child state after resolving an escalation by sending a decision message to the child.
-   * Preserves synchronous failures/completions observed during send instead of overwriting them with running.
+   * Preserves synchronous failures/completions observed during send and guards active transitions
+   * with `expected` so newer turn completions are never overwritten.
    */
   async observeEscalationResolvedChild(
     delegation: MatterDelegation,
     turnStatus: Receipt['turnStatus'] | undefined,
     seqBeforeSend: number,
-    options?: { queued?: boolean },
+    options?: { queued?: boolean; requestId?: string; turnId?: string },
   ): Promise<MatterDelegation> {
     if (this.closed) return delegation;
     const childId = delegation.childSessionId;
-    const rawTurnStatus: string | undefined = turnStatus;
-    if ((options?.queued || rawTurnStatus === 'queued') && turnStatus !== 'failed') {
-      await this.markChildRunning(delegation.id, childId);
+    const markRunningConditionally = async (): Promise<MatterDelegation> => {
+      const updated = await this.store.transitionDelegation(delegation.id, {
+        expected: delegation,
+        status: 'active',
+        lastChildActivity: 'running',
+        pendingCallback: false,
+      });
+      if (updated) {
+        this.activityBySession.set(childId, { state: 'running' });
+        this.bumpSessionEventSeq(childId);
+        return updated;
+      }
       return (await this.store.getDelegation(delegation.id)) ?? delegation;
+    };
+    if (options?.queued && turnStatus !== 'failed') {
+      return markRunningConditionally();
     }
     const observed = this.sessionEventSequence(childId) > seqBeforeSend;
     const activity =
@@ -212,11 +225,23 @@ export class RecursiveDelegationEngine {
           })) ?? delegation
         );
       }
-      return this.children.reconcile(delegation, activity);
+      const terminalEvent =
+        options?.requestId || options?.turnId
+          ? {
+              type:
+                activity.state === 'failed'
+                  ? ('turn.failed' as const)
+                  : activity.state === 'interrupted'
+                    ? ('turn.interrupted' as const)
+                    : ('turn.completed' as const),
+              ...(options.requestId && { requestId: options.requestId }),
+              ...(options.turnId && { turnId: options.turnId }),
+            }
+          : undefined;
+      return this.children.reconcile(delegation, activity, terminalEvent);
     }
 
-    await this.markChildRunning(delegation.id, childId);
-    return (await this.store.getDelegation(delegation.id)) ?? delegation;
+    return markRunningConditionally();
   }
 
   /** Sync initial activity if a delegation is attached to an already-running child session. */

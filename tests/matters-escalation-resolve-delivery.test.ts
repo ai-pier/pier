@@ -12,9 +12,12 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   PierError,
   type Adapter,
+  type Message,
+  type NativeChange,
   type NativeSession,
   type Receipt,
   type TurnDelivery,
+  type TurnSummary,
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/client.ts';
@@ -23,6 +26,8 @@ import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
 interface SessionSimState {
   session: NativeSession;
+  messages: Message[];
+  turns: TurnSummary[];
   steerableTurnId?: string;
   queueableTurnId?: string;
   interruptibleTurnId?: string;
@@ -40,41 +45,61 @@ interface RecordedSend {
   delivery?: TurnDelivery;
 }
 
-async function createDeliveryFixture(t: TestContext, opts?: { withWeb?: boolean }) {
+async function waitForCondition(
+  fn: () => Promise<boolean>,
+  timeoutMs = 5_000,
+  intervalMs = 25,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
+async function createDeliveryFixture(
+  t: TestContext,
+  opts?: { withWeb?: boolean; coalesceMs?: number },
+) {
   const root = await mkdtemp(join(tmpdir(), 'pier-matters-resolve-delivery-'));
   const supNativeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const childNativeId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const baseTime = '2026-12-22T22:00:00.000Z';
+
+  const makeDefaultState = (nativeId: string, title: string): SessionSimState => ({
+    session: {
+      nativeId,
+      title,
+      activity: { state: 'idle' },
+      cwd: root,
+      updatedAt: baseTime,
+    },
+    messages: [
+      {
+        id: `${nativeId}-m1`,
+        turnId: 'turn-0',
+        role: 'user',
+        text: '请推进当前任务并在需要确认时发起拍板。',
+        at: baseTime,
+      },
+      {
+        id: `${nativeId}-m2`,
+        turnId: 'turn-0',
+        role: 'assistant',
+        text: '已整理候选方案并等待你的拍板决定。',
+        at: baseTime,
+      },
+    ],
+    turns: [{ id: 'turn-0', status: 'completed' }],
+  });
 
   const states = new Map<string, SessionSimState>([
-    [
-      supNativeId,
-      {
-        session: {
-          nativeId: supNativeId,
-          title: '主控会话（Agy CLI）',
-          activity: { state: 'idle' },
-          cwd: root,
-          updatedAt: '2026-12-22T22:00:00.000Z',
-        },
-      },
-    ],
-    [
-      childNativeId,
-      {
-        session: {
-          nativeId: childNativeId,
-          title: '子任务执行会话',
-          activity: { state: 'idle' },
-          cwd: root,
-          updatedAt: '2026-12-22T22:00:00.000Z',
-        },
-      },
-    ],
+    [supNativeId, makeDefaultState(supNativeId, '主控会话（Agy CLI）')],
+    [childNativeId, makeDefaultState(childNativeId, '子任务执行会话')],
   ]);
   const sends: RecordedSend[] = [];
-  const listeners = new Set<
-    (event: { nativeId: string; scope: 'messages' | 'session'; changedTurn?: string }) => void
-  >();
+  const listeners = new Set<(change: NativeChange) => void>();
 
   const adapter: Adapter = {
     agent: 'codex',
@@ -91,33 +116,15 @@ async function createDeliveryFixture(t: TestContext, opts?: { withWeb?: boolean 
       const state = states.get(nativeId);
       if (!state) throw new PierError('session_not_found', 'not found', 404);
       const isRunning = state.session.activity?.state === 'running';
+      const activeTurnId = state.steerableTurnId ?? state.queueableTurnId ?? 'turn-running';
+      const hasActiveTurn = state.turns.some((turn) => turn.id === activeTurnId);
       return {
         session: state.session,
-        messages: [
-          {
-            id: `${nativeId}-m1`,
-            turnId: 'turn-0',
-            role: 'user',
-            text: '请推进当前任务并在需要确认时发起拍板。',
-            at: state.session.updatedAt,
-          },
-          {
-            id: `${nativeId}-m2`,
-            turnId: 'turn-0',
-            role: 'assistant',
-            text: '已整理候选方案并等待你的拍板决定。',
-            at: state.session.updatedAt,
-          },
-        ],
+        messages: [...state.messages],
         turns: [
-          { id: 'turn-0', status: 'completed' },
-          ...(isRunning
-            ? [
-                {
-                  id: state.steerableTurnId ?? state.queueableTurnId ?? 'turn-running',
-                  status: 'running' as const,
-                },
-              ]
+          ...state.turns,
+          ...(isRunning && !hasActiveTurn
+            ? [{ id: activeTurnId, status: 'running' as const }]
             : []),
         ],
         access: { mode: 'reply' },
@@ -170,7 +177,7 @@ async function createDeliveryFixture(t: TestContext, opts?: { withWeb?: boolean 
     service,
     journal,
     providers,
-    plugins: [createMattersPlugin({ coalesceMs: 60_000 })],
+    plugins: [createMattersPlugin({ coalesceMs: opts?.coalesceMs ?? 60_000 })],
     ...(opts?.withWeb && {
       webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
     }),
@@ -205,19 +212,71 @@ async function createDeliveryFixture(t: TestContext, opts?: { withWeb?: boolean 
     await rm(root, { recursive: true, force: true });
   });
 
-  const emitIdle = (nativeId: string, changedTurn?: string) => {
+  const emitChange = (change: NativeChange) => {
+    for (const listener of listeners) {
+      listener(change);
+    }
+  };
+
+  const setRunning = (
+    nativeId: string,
+    turnId: string,
+    caps?: { queueableTurnId?: string; steerableTurnId?: string; interruptibleTurnId?: string },
+  ) => {
     const state = states.get(nativeId)!;
-    state.session = {
-      ...state.session,
-      activity: { state: 'idle' },
-      updatedAt: new Date().toISOString(),
-    };
+    const now = new Date().toISOString();
+    state.session = { ...state.session, activity: { state: 'running' }, updatedAt: now };
+    state.queueableTurnId = caps?.queueableTurnId;
+    state.steerableTurnId = caps?.steerableTurnId;
+    state.interruptibleTurnId = caps?.interruptibleTurnId;
+    if (!state.turns.some((turn) => turn.id === turnId)) {
+      state.turns.push({ id: turnId, status: 'running' });
+    }
+    emitChange({
+      nativeId,
+      scope: 'session',
+      transition: { type: 'turn.started', turnId },
+    });
+  };
+
+  const emitIdle = (
+    nativeId: string,
+    turnId: string,
+    extra?: { userMessage?: { text: string; sourceMessageId?: string }; assistantText?: string },
+  ) => {
+    const state = states.get(nativeId)!;
+    const now = new Date().toISOString();
+    if (extra?.userMessage) {
+      state.messages.push({
+        id: `${nativeId}-u-${turnId}`,
+        turnId,
+        role: 'user',
+        text: extra.userMessage.text,
+        sourceMessageId: extra.userMessage.sourceMessageId,
+        at: now,
+      });
+    }
+    if (extra?.assistantText) {
+      state.messages.push({
+        id: `${nativeId}-a-${turnId}`,
+        turnId,
+        role: 'assistant',
+        text: extra.assistantText,
+        at: now,
+      });
+    }
+    const existingTurn = state.turns.find((turn) => turn.id === turnId);
+    if (existingTurn) existingTurn.status = 'completed';
+    else state.turns.push({ id: turnId, status: 'completed' });
+    state.session = { ...state.session, activity: { state: 'idle' }, updatedAt: now };
     state.steerableTurnId = undefined;
     state.queueableTurnId = undefined;
     state.interruptibleTurnId = undefined;
-    for (const listener of listeners) {
-      listener({ nativeId, scope: 'session', changedTurn });
-    }
+    emitChange({
+      nativeId,
+      scope: 'messages',
+      transition: { type: 'turn.completed', turnId },
+    });
   };
 
   return {
@@ -232,7 +291,9 @@ async function createDeliveryFixture(t: TestContext, opts?: { withWeb?: boolean 
     childSessionId,
     states,
     sends,
+    setRunning,
     emitIdle,
+    emitChange,
   };
 }
 
@@ -256,25 +317,18 @@ async function createEscalatedDelegation(
   });
 }
 
-test('resolve route selects queue/steer/start delivery by target capability, handles turn_changed race, and keeps queued child active', async (t) => {
-  const f = await createDeliveryFixture(t);
+test('resolve route selects queue/steer/start delivery, guards queued old-turn idle across drained eventQueue, and advances on queued turn completion', async (t) => {
+  // Small coalesceMs so any stale/erroneous supervisor callback would fire immediately and be caught.
+  const f = await createDeliveryFixture(t, { coalesceMs: 25 });
 
-  // 1. Target running + queueableTurnId & steerableTurnId -> prefers queue, and child target with queued receipt stays active even if old turn idles mid-send
+  // 1. Target running + queueableTurnId & steerableTurnId -> prefers queue, registers delegation input,
+  //    blocks premature review on old turn idle even after eventQueue drains, then advances cleanly on queued turn completion.
   {
     const childState = f.states.get(f.childNativeId)!;
-    childState.session = { ...childState.session, activity: { state: 'running' } };
-    childState.queueableTurnId = 'turn-queue-1';
-    childState.steerableTurnId = 'turn-steer-1';
-    childState.sendHandler = async ({ requestId }) => {
-      // Simulate the previous running turn completing while the queued decision is being accepted.
-      f.emitIdle(f.childNativeId, 'turn-queue-1');
-      return {
-        nativeId: f.childNativeId,
-        queuedId: 'queued-decision-1',
-        clientMessageId: requestId,
-      };
-    };
-
+    f.setRunning(f.childNativeId, 'turn-queue-1', {
+      queueableTurnId: 'turn-queue-1',
+      steerableTurnId: 'turn-steer-1',
+    });
     const escalated = await createEscalatedDelegation(
       f.matters,
       f.matterId,
@@ -282,12 +336,25 @@ test('resolve route selects queue/steer/start delivery by target capability, han
       f.childSessionId,
     );
     const reqId = randomUUID();
+    childState.sendHandler = async ({ requestId }) => {
+      // Simulate the older turn finishing with its own stale assistant reply while the queued decision is being accepted.
+      f.emitIdle(f.childNativeId, 'turn-queue-1', {
+        assistantText: '旧轮次 turn-queue-1 的阶段性输出（尚未处理拍板决定）。',
+      });
+      return {
+        nativeId: f.childNativeId,
+        queuedId: 'queued-decision-1',
+        clientMessageId: requestId,
+      };
+    };
+
     const res = await f.matters.resolveDelegationEscalation(escalated.id, {
       requestId: reqId,
       escalationRevision: escalated.escalationRevision,
       target: 'child',
       optionIndex: 0,
     });
+    childState.sendHandler = undefined;
 
     assert.equal(f.sends.length, 1);
     assert.deepEqual(f.sends[0]!.delivery, { mode: 'queue', turnId: 'turn-queue-1' });
@@ -296,7 +363,53 @@ test('resolve route selects queue/steer/start delivery by target capability, han
     assert.equal(res.delegation.status, 'active');
     assert.equal(res.delegation.lastChildActivity, 'running');
     assert.equal(res.delegation.pendingEscalationClaim, undefined);
-    childState.sendHandler = undefined;
+
+    // Emit another idle edge for the completed old turn AFTER resolve settles, then wait for eventQueue + coalesce to drain.
+    f.emitChange({ nativeId: f.childNativeId, scope: 'session' });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    const wsAfterOldTurn = await f.matters.mattersWorkspace();
+    const afterOldTurn = wsAfterOldTurn.delegations.find((d) => d.id === escalated.id)!;
+    assert.equal(
+      afterOldTurn.status,
+      'active',
+      'old turn idle must NOT prematurely transition queued escalation resolve to reviewing/needs-human',
+    );
+    assert.equal(
+      afterOldTurn.pendingCallback,
+      false,
+      'must NOT schedule stale supervisor callback',
+    );
+    assert.equal(afterOldTurn.autoRounds, 0);
+    assert.equal(
+      f.sends.filter((s) => s.nativeId === f.supNativeId).length,
+      0,
+      'must NOT wake supervisor before queued turn runs',
+    );
+
+    // Now the queued decision starts a fresh turn (turn-queue-2), consumes the decision, and completes.
+    f.setRunning(f.childNativeId, 'turn-queue-2');
+    f.emitIdle(f.childNativeId, 'turn-queue-2', {
+      userMessage: {
+        text: '人工拍板决定：方案 A：立即推进',
+        sourceMessageId: reqId,
+      },
+      assistantText: '已按方案 A 完成全部改动并通过验证。',
+    });
+
+    await waitForCondition(async () => {
+      const ws = await f.matters.mattersWorkspace();
+      const current = ws.delegations.find((d) => d.id === escalated.id);
+      const supSends = f.sends.filter((s) => s.nativeId === f.supNativeId);
+      return current?.status === 'reviewing' && supSends.length === 1;
+    });
+
+    const wsAfterQueuedTurn = await f.matters.mattersWorkspace();
+    const reviewed = wsAfterQueuedTurn.delegations.find((d) => d.id === escalated.id)!;
+    assert.equal(reviewed.status, 'reviewing');
+    assert.equal(reviewed.autoRounds, 1);
+    const supCallback = f.sends.find((s) => s.nativeId === f.supNativeId)!;
+    assert.match(supCallback.text, /已按方案 A 完成全部改动并通过验证/);
   }
 
   // 2. Target running + only steerableTurnId (Agy CLI running turn) -> sends steer delivery
@@ -313,6 +426,7 @@ test('resolve route selects queue/steer/start delivery by target capability, han
       f.supSessionId,
       f.childSessionId,
     );
+    const sendsBefore = f.sends.length;
     const reqId = randomUUID();
     const res = await f.matters.resolveDelegationEscalation(escalated.id, {
       requestId: reqId,
@@ -321,9 +435,9 @@ test('resolve route selects queue/steer/start delivery by target capability, han
       optionIndex: 1,
     });
 
-    assert.equal(f.sends.length, 2);
-    assert.deepEqual(f.sends[1]!.delivery, { mode: 'steer', turnId: 'turn-steer-only' });
-    assert.equal(f.sends[1]!.requestId, reqId);
+    assert.equal(f.sends.length, sendsBefore + 1);
+    assert.deepEqual(f.sends.at(-1)!.delivery, { mode: 'steer', turnId: 'turn-steer-only' });
+    assert.equal(f.sends.at(-1)!.requestId, reqId);
     assert.equal(res.delegation.escalation?.resolvedTarget, 'supervisor');
     assert.equal(res.delegation.pendingEscalationClaim, undefined);
   }
@@ -464,7 +578,10 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
     longOptions,
   );
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+  });
   t.after(async () => {
     await browser.close();
   });
@@ -516,7 +633,7 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
         `${tag}: expected zero horizontal overflow`,
       );
 
-      // 2. Bounded, scrollable strip that never overlaps composer / running bar
+      // 2. Bounded, scrollable strip that never overlaps running bar or composer
       const metrics = await strip.evaluate((el) => {
         const style = getComputedStyle(el);
         return {
@@ -540,9 +657,18 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
       const composerBox = await composer.boundingBox();
       const runningBox = await runningBar.boundingBox();
       assert.ok(stripBox && composerBox && runningBox, `${tag}: missing container boxes`);
+      const stripBottom = stripBox.y + stripBox.height;
       assert.ok(
-        stripBox.y + stripBox.height <= composerBox.y + 1,
-        `${tag}: escalation strip overlaps composer (${stripBox.y + stripBox.height} > ${composerBox.y})`,
+        stripBottom <= runningBox.y + 1,
+        `${tag}: escalation strip overlaps running bar (${stripBottom} > ${runningBox.y})`,
+      );
+      assert.ok(
+        stripBottom <= composerBox.y + 1,
+        `${tag}: escalation strip overlaps composer (${stripBottom} > ${composerBox.y})`,
+      );
+      assert.ok(
+        runningBox.y + runningBox.height <= vp.height + 1,
+        `${tag}: running bar pushed outside viewport (${runningBox.y + runningBox.height} > ${vp.height})`,
       );
       assert.ok(
         composerBox.y + composerBox.height <= vp.height + 1,
@@ -564,7 +690,6 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
       assert.ok(lastOptBox && customBox && cancelBox, `${tag}: missing bottom control boxes`);
 
       const stripTop = stripBox.y;
-      const stripBottom = stripBox.y + stripBox.height;
       for (const [name, box] of [
         ['lastOption', lastOptBox],
         ['customInput', customBox],
@@ -573,6 +698,10 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
         assert.ok(
           box.y >= stripTop - 1 && box.y + box.height <= stripBottom + 1,
           `${tag}: ${name} must be visible inside scrolled strip (${box.y}..${box.y + box.height} vs ${stripTop}..${stripBottom})`,
+        );
+        assert.ok(
+          box.y + box.height <= runningBox.y + 1,
+          `${tag}: ${name} must not overlap running bar (${box.y + box.height} > ${runningBox.y})`,
         );
         assert.ok(
           box.y + box.height <= composerBox.y + 1,

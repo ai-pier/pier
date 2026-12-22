@@ -236,14 +236,6 @@
   margin-left: auto;
 }
 
-@media (hover: hover) {
-  .matter-esc-collapse-btn:hover {
-    background: var(--pier-hover-fill, var(--bg-hover));
-    border-color: var(--pier-border, var(--border-default));
-    color: var(--pier-text, var(--ink-primary));
-  }
-}
-
 .matter-esc-goal {
   margin: 0;
   display: flex;
@@ -419,24 +411,6 @@
     transform 130ms ease;
 }
 
-@media (hover: hover) {
-  .matter-esc-option-btn:hover:not(:disabled) {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 8%, var(--pier-preset-canvas, var(--bg-canvas)));
-    box-shadow: var(--pier-shadow-sm, var(--shadow-sm));
-  }
-
-  .matter-esc-option-btn:hover:not(:disabled) .matter-esc-option-key {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--ink-inverse);
-  }
-
-  .matter-esc-option-btn:hover:not(:disabled) .matter-esc-option-cta {
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-  }
-}
-
 .matter-esc-option-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -497,26 +471,10 @@
   color: var(--ink-secondary);
 }
 
-@media (hover: hover) {
-  .matter-esc-btn:hover:not(:disabled) {
-    background: var(--pier-hover-fill, var(--bg-hover));
-    border-color: var(--border-strong);
-    color: var(--pier-text, var(--ink-primary));
-  }
-}
-
 .matter-esc-btn.is-primary {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--ink-inverse);
-}
-
-@media (hover: hover) {
-  .matter-esc-btn.is-primary:hover:not(:disabled) {
-    background: var(--accent-strong);
-    border-color: var(--accent-strong);
-    color: var(--ink-inverse);
-  }
 }
 
 .matter-esc-btn.is-danger {
@@ -526,56 +484,37 @@
 }
 
 @media (hover: hover) {
+  .matter-esc-collapse-btn:hover {
+    background: var(--pier-hover-fill, var(--bg-hover));
+    border-color: var(--pier-border, var(--border-default));
+    color: var(--pier-text, var(--ink-primary));
+  }
+  .matter-esc-option-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--pier-preset-canvas, var(--bg-canvas)));
+    box-shadow: var(--pier-shadow-sm, var(--shadow-sm));
+  }
+  .matter-esc-option-btn:hover:not(:disabled) .matter-esc-option-key {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--ink-inverse);
+  }
+  .matter-esc-option-btn:hover:not(:disabled) .matter-esc-option-cta {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  .matter-esc-btn:hover:not(:disabled) {
+    background: var(--pier-hover-fill, var(--bg-hover));
+    border-color: var(--border-strong);
+    color: var(--pier-text, var(--ink-primary));
+  }
+  .matter-esc-btn.is-primary:hover:not(:disabled) {
+    background: var(--accent-strong);
+    border-color: var(--accent-strong);
+    color: var(--ink-inverse);
+  }
   .matter-esc-btn.is-danger:hover:not(:disabled) {
     background: var(--pier-danger-bg, var(--tone-danger-bg));
     border-color: var(--pier-danger-border, var(--tone-danger-border));
-    color: var(--pier-error, var(--tone-danger));
-  }
-}
-
-@media (max-width: 760px) {
-  .matter-escalation-strip {
-    padding: 8px 12px 10px;
-    max-height: min(calc(var(--pier-vv-height, 100dvh) * 0.46), 360px);
-  }
-  .matter-escalation-card {
-    padding: 10px 11px;
-    gap: 7px;
-  }
-  .matter-escalation-card.is-collapsed {
-    padding: 7px 10px;
-  }
-  .matter-esc-child-link,
-  .matter-esc-matter-link {
-    max-width: 170px;
-  }
-  .matter-esc-head-tail {
-    margin-left: auto;
-  }
-  .matter-esc-goal span {
-    white-space: normal;
-    word-break: break-word;
-  }
-  .matter-esc-decision-box {
-    padding: 8px 9px 9px;
-  }
-  .matter-esc-option-btn {
-    min-height: 42px;
-    padding: 8px 10px;
-    gap: 8px;
-  }
-  .matter-esc-option-text {
-    font-size: 13px;
-  }
-  .matter-esc-btn {
-    height: 30px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-}
-
-@media (max-width: 760px) and (max-height: 700px) {
-  .matter-escalation-strip {
-    max-height: min(calc(var(--pier-vv-height, 100dvh) * 0.44), 296px);
+    color: var(--pier-danger, var(--pier-error, var(--tone-danger)));
   }
 }

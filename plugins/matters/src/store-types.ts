@@ -442,6 +442,7 @@ export interface MattersStoreLike {
       optionIndex?: number;
       customText?: string;
       optionText: string;
+      childInput?: DelegationInput;
     },
   ): MaybePromise<{ delegation: MatterDelegation; settled: boolean }>;
   deleteDelegation(id: string): MaybePromise<boolean>;

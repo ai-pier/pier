@@ -914,6 +914,7 @@ export abstract class PostgresMattersDelegationsBase {
       optionIndex?: number;
       customText?: string;
       optionText: string;
+      childInput?: DelegationInput;
     },
   ): Promise<{ delegation: MatterDelegation; settled: boolean }> {
     this.ensureOpen();
@@ -972,6 +973,7 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = 'active',
                 auto_rounds = 0,
                 pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                input_rev = input_rev + $7,
                 last_summary = $1,
                 escalation_json = $2,
                 escalation_claim_request_id = NULL,
@@ -989,10 +991,14 @@ export abstract class PostgresMattersDelegationsBase {
           id,
           input.escalationRevision,
           claimToken,
+          Number(Boolean(input.childInput)),
         ],
       );
       if (!res.rows[0]) {
         throw new PierError('escalation_already_resolved', '该升级项状态已变更。', 409);
+      }
+      if (input.childInput) {
+        await this.upsertDelegationInput(id, input.childInput, tx);
       }
       return { delegation: mapDelegation(res.rows[0]), settled: true };
     });
