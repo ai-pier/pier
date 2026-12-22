@@ -17,14 +17,22 @@ In a second terminal, run `pnpm open` to open the authenticated workspace, or vi
 ## Building Distribution Packages
 
 ```sh
-# Pack all 17 @ai-pier/* distribution tarballs into dist/packages/
+# Pack all 17 @ai-pier/* distribution tarballs into dist/packages/ (release & public package gates)
 PIER_PACKAGE_VERSION=0.11.0 pnpm pack:distribution
+
+# Pack only cli + all 10 official plugins into dist/local-packages/ for local deploys (skips external libraries & .d.ts; blocked in CI)
+PIER_PACKAGE_VERSION=0.11.0-local.1 pnpm pack:local
+
+# Skip duplicate tsc when `pnpm build` already passed
+PIER_PACKAGE_VERSION=0.11.0-local.1 PIER_PACK_SKIP_TYPECHECK=1 pnpm pack:local
 
 # Build standalone portable Vue component package into packages/vue/dist/
 pnpm --filter @ai-pier/vue pack:portable
 ```
 
 `pnpm pack:distribution` packs all 17 `@ai-pier/*` distribution packages (`core`, `sdk`, `hub`, `react`, `vue`, `cli`, `setup`, `plugin-matters`, `plugin-terminal`, `plugin-preview`, `plugin-usage`, `plugin-files`, `plugin-git`, `plugin-screen`, `plugin-cron`, `plugin-notify`, `plugin-sync`) into `dist/packages/` with the `repository`, `homepage`, and `bugs` metadata required by npm Sigstore Provenance.
+
+`pnpm pack:local` is strictly for local machine deploys: it always builds all plugin web assets first, then bundles `cli` (inlining `core/sdk/react/vue` sources and fresh Web assets) plus all 10 official plugins into an isolated `dist/local-packages/` directory (clearing stale `.tgz` archives before writing), while skipping external library packages (`core/sdk/hub/react/vue/setup`) and `.d.ts` declaration bundling. Because `--local` bypasses the React/Vue export and external dependency gates, it fails closed when `CI=true` or `GITHUB_ACTIONS=true`; run the full `pnpm pack:distribution` before releasing or changing public package exports.
 
 The `matters` plugin includes automatic grouping, dispatch presets, role prompts and Git worktree isolation. These experimental features are off by default. Enable them in the plugin settings.
 

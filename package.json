@@ -32,6 +32,7 @@
     "build:core": "node scripts/build-core.mjs",
     "build:pages": "pnpm typecheck && pnpm --filter @ai-pier/web exec node build.mjs ../../dist/pages --showcase --base /pier/ --no-sourcemaps",
     "pack:distribution": "pnpm --filter \"./plugins/*\" build && node scripts/build-distributions.mjs",
+    "pack:local": "pnpm --filter \"./plugins/*\" build && node scripts/build-distributions.mjs --local",
     "typecheck": "tsc -p tsconfig.json",
     "start": "node apps/daemon/src/cli.ts serve",
     "open": "node apps/daemon/src/cli.ts open",

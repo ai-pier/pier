@@ -25,7 +25,15 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 // Bundled public plugin contracts include Core's Zod-inferred routing types.
 const coreManifest = JSON.parse(await readFile(join(root, 'packages/core/package.json'), 'utf8'));
 const zod = coreManifest.dependencies.zod;
-const output = join(root, 'dist/packages');
+const localOnly = process.argv.includes('--local');
+const isTruthyEnv = (value) =>
+  Boolean(value && value !== '0' && value.trim().toLowerCase() !== 'false');
+if (localOnly && (isTruthyEnv(process.env.CI) || isTruthyEnv(process.env.GITHUB_ACTIONS))) {
+  throw new Error(
+    '--local distribution packing is forbidden in CI/release environments; run full pack:distribution instead.',
+  );
+}
+const output = join(root, localOnly ? 'dist/local-packages' : 'dist/packages');
 await mkdir(output, { recursive: true });
 const staging = await mkdtemp(join(output, 'build-'));
 const version = process.env.PIER_PACKAGE_VERSION || '0.1.0';
@@ -46,6 +54,19 @@ const repoMeta = (directory) => ({
   homepage: 'https://github.com/ai-pier/pier#readme',
   bugs: { url: 'https://github.com/ai-pier/pier/issues' },
 });
+const exportEntry = (importPath, typesPath) =>
+  localOnly ? { import: importPath } : { types: typesPath, import: importPath };
+
+async function readPluginWebInputs(targetRoot, dir) {
+  const inputsPath = join(targetRoot, 'dist/web-inputs.json');
+  const webDir = join(targetRoot, 'dist/web');
+  if (!existsSync(inputsPath) || !existsSync(webDir)) {
+    throw new Error(
+      `Missing built web assets in ${dir}/dist/. Run \`pnpm --filter "./plugins/*" build\` first (or use \`pnpm pack:local\`).`,
+    );
+  }
+  return JSON.parse(await readFile(inputsPath, 'utf8'));
+}
 
 function run(command, args, cwd, env = process.env) {
   const result = spawnSync(command, args, { cwd, env, stdio: 'inherit' });
@@ -91,104 +112,108 @@ async function includeNotices(inputs, baseDir, targetDir) {
   }
 }
 
-const sdkEntries = ['index', 'plugins', 'lifecycle', 'local'];
-await build({
-  absWorkingDir: root,
-  entryPoints: Object.fromEntries(sdkEntries.map((name) => [name, `packages/sdk/src/${name}.ts`])),
-  outdir: sdk,
-  external: ['eventsource', 'node:*'],
-  bundle: true,
-  splitting: true,
-  format: 'esm',
-  platform: 'neutral',
-  target: 'es2022',
-});
-await build({
-  absWorkingDir: root,
-  entryPoints: ['packages/sdk/src/vite.ts'],
-  outfile: join(sdk, 'vite.js'),
-  external: ['node:*'],
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node24',
-});
-const [indexTypes, sdkPluginTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
-  [
-    {
-      filePath: join(root, 'packages/sdk/src/index.ts'),
-      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
-    },
-    {
-      filePath: join(root, 'packages/sdk/src/plugins.ts'),
-      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
-      output: { exportReferencedTypes: false },
-    },
-    {
-      filePath: join(root, 'packages/sdk/src/lifecycle.ts'),
-      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
-    },
-    {
-      filePath: join(root, 'packages/sdk/src/vite.ts'),
-      libraries: {
-        inlinedLibraries: [],
-        importedLibraries: ['node:http'],
-        allowedTypesLibraries: [],
+if (!localOnly) {
+  const sdkEntries = ['index', 'plugins', 'lifecycle', 'local'];
+  await build({
+    absWorkingDir: root,
+    entryPoints: Object.fromEntries(
+      sdkEntries.map((name) => [name, `packages/sdk/src/${name}.ts`]),
+    ),
+    outdir: sdk,
+    external: ['eventsource', 'node:*'],
+    bundle: true,
+    splitting: true,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+  });
+  await build({
+    absWorkingDir: root,
+    entryPoints: ['packages/sdk/src/vite.ts'],
+    outfile: join(sdk, 'vite.js'),
+    external: ['node:*'],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+  });
+  const [indexTypes, sdkPluginTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
+    [
+      {
+        filePath: join(root, 'packages/sdk/src/index.ts'),
+        libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
       },
-    },
-  ],
-  { preferredConfigPath: join(root, 'packages/sdk/tsconfig.package.json') },
-);
-await writeFile(join(sdk, 'index.d.ts'), indexTypes);
-await writeFile(join(sdk, 'plugins.d.ts'), sdkPluginTypes);
-await writeFile(join(sdk, 'lifecycle.d.ts'), lifecycleTypes);
-await writeFile(join(sdk, 'vite.d.ts'), viteTypes);
-await writeFile(
-  join(sdk, 'local.d.ts'),
-  `import type { PierClient } from './index.js';
+      {
+        filePath: join(root, 'packages/sdk/src/plugins.ts'),
+        libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+        output: { exportReferencedTypes: false },
+      },
+      {
+        filePath: join(root, 'packages/sdk/src/lifecycle.ts'),
+        libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+      },
+      {
+        filePath: join(root, 'packages/sdk/src/vite.ts'),
+        libraries: {
+          inlinedLibraries: [],
+          importedLibraries: ['node:http'],
+          allowedTypesLibraries: [],
+        },
+      },
+    ],
+    { preferredConfigPath: join(root, 'packages/sdk/tsconfig.package.json') },
+  );
+  await writeFile(join(sdk, 'index.d.ts'), indexTypes);
+  await writeFile(join(sdk, 'plugins.d.ts'), sdkPluginTypes);
+  await writeFile(join(sdk, 'lifecycle.d.ts'), lifecycleTypes);
+  await writeFile(join(sdk, 'vite.d.ts'), viteTypes);
+  await writeFile(
+    join(sdk, 'local.d.ts'),
+    `import type { PierClient } from './index.js';
 export declare function openLocalPier(env?: Record<string, string | undefined>): PierClient;
 `,
-);
-await buildHtmlRuntime(sdk);
-const sdkReactRequire = createRequire(join(root, 'packages/react/package.json'));
-await includeNotices(
-  [
-    sdkReactRequire.resolve('quickjs-emscripten-core'),
-    sdkReactRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
-  ],
-  join(root, 'packages/react'),
-  sdk,
-);
-await cp(join(root, 'packages/sdk/README.md'), join(sdk, 'README.md'));
-await writeFile(
-  join(sdk, 'package.json'),
-  JSON.stringify(
-    {
-      name: '@ai-pier/sdk',
-      version,
-      license: 'MIT',
-      ...repoMeta('packages/sdk'),
-      type: 'module',
-      description:
-        'Typed SDK and framework-agnostic lifecycle for AI Pier — discover, stream, orchestrate, and share multi-device native agent sessions',
-      exports: {
-        ...Object.fromEntries(
-          [...sdkEntries, 'vite'].map((name) => [
-            name === 'index' ? '.' : './' + name,
-            {
-              types: `./${name}.d.ts`,
-              import: `./${name}.js`,
-            },
-          ]),
-        ),
-        './assets/pier-html/*': './assets/pier-html/*',
+  );
+  await buildHtmlRuntime(sdk);
+  const sdkReactRequire = createRequire(join(root, 'packages/react/package.json'));
+  await includeNotices(
+    [
+      sdkReactRequire.resolve('quickjs-emscripten-core'),
+      sdkReactRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
+    ],
+    join(root, 'packages/react'),
+    sdk,
+  );
+  await cp(join(root, 'packages/sdk/README.md'), join(sdk, 'README.md'));
+  await writeFile(
+    join(sdk, 'package.json'),
+    JSON.stringify(
+      {
+        name: '@ai-pier/sdk',
+        version,
+        license: 'MIT',
+        ...repoMeta('packages/sdk'),
+        type: 'module',
+        description:
+          'Typed SDK and framework-agnostic lifecycle for AI Pier — discover, stream, orchestrate, and share multi-device native agent sessions',
+        exports: {
+          ...Object.fromEntries(
+            [...sdkEntries, 'vite'].map((name) => [
+              name === 'index' ? '.' : './' + name,
+              {
+                types: `./${name}.d.ts`,
+                import: `./${name}.js`,
+              },
+            ]),
+          ),
+          './assets/pier-html/*': './assets/pier-html/*',
+        },
+        dependencies: { eventsource: '4.1.0', '@tanstack/query-core': '5.90.20', zod },
       },
-      dependencies: { eventsource: '4.1.0', '@tanstack/query-core': '5.90.20', zod },
-    },
-    null,
-    2,
-  ) + '\n',
-);
+      null,
+      2,
+    ) + '\n',
+  );
+}
 
 const runtimeDependencies = {};
 for (const name of ['packages/sdk', 'apps/daemon']) {
@@ -232,67 +257,69 @@ await writeFile(
   ) + '\n',
 );
 
-await buildCorePackage(root, core, version);
+if (!localOnly) {
+  await buildCorePackage(root, core, version);
 
-const daemonManifest = JSON.parse(await readFile(join(root, 'apps/daemon/package.json'), 'utf8'));
-const hubDependencies = {
-  ...runtimeDependencies,
-  ...(daemonManifest.devDependencies?.['@types/ws'] && {
-    '@types/ws': daemonManifest.devDependencies['@types/ws'],
-  }),
-};
-await build({
-  absWorkingDir: root,
-  entryPoints: { index: 'packages/hub/src/index.ts' },
-  outdir: hubPkg,
-  external: Object.keys(runtimeDependencies),
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node24',
-  banner: {
-    js: 'import { createRequire as createBundleRequire } from "node:module"; const require = createBundleRequire(import.meta.url);',
-  },
-});
-const [hubTypes] = generateDtsBundle(
-  [
-    {
-      filePath: join(root, 'packages/hub/src/index.ts'),
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['fastify', 'ws', 'zod', 'node:sqlite'],
-        allowedTypesLibraries: [],
-      },
+  const daemonManifest = JSON.parse(await readFile(join(root, 'apps/daemon/package.json'), 'utf8'));
+  const hubDependencies = {
+    ...runtimeDependencies,
+    ...(daemonManifest.devDependencies?.['@types/ws'] && {
+      '@types/ws': daemonManifest.devDependencies['@types/ws'],
+    }),
+  };
+  await build({
+    absWorkingDir: root,
+    entryPoints: { index: 'packages/hub/src/index.ts' },
+    outdir: hubPkg,
+    external: Object.keys(runtimeDependencies),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+    banner: {
+      js: 'import { createRequire as createBundleRequire } from "node:module"; const require = createBundleRequire(import.meta.url);',
     },
-  ],
-  { preferredConfigPath: join(root, 'packages/hub/tsconfig.package.json') },
-);
-await writeFile(join(hubPkg, 'index.d.ts'), hubTypes);
-await cp(join(root, 'packages/hub/README.md'), join(hubPkg, 'README.md'));
-await writeFile(
-  join(hubPkg, 'package.json'),
-  JSON.stringify(
-    {
-      name: '@ai-pier/hub',
-      version,
-      license: 'MIT',
-      ...repoMeta('packages/hub'),
-      type: 'module',
-      description:
-        'Embeddable multi-user AI Pier Hub server with pluggable auth policy, device enrollment, capability grants, and real-time event hooks',
-      exports: {
-        '.': {
-          types: './index.d.ts',
-          import: './index.js',
+  });
+  const [hubTypes] = generateDtsBundle(
+    [
+      {
+        filePath: join(root, 'packages/hub/src/index.ts'),
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries: ['fastify', 'ws', 'zod', 'node:sqlite'],
+          allowedTypesLibraries: [],
         },
       },
-      engines: { node: '>=24.12' },
-      dependencies: hubDependencies,
-    },
-    null,
-    2,
-  ) + '\n',
-);
+    ],
+    { preferredConfigPath: join(root, 'packages/hub/tsconfig.package.json') },
+  );
+  await writeFile(join(hubPkg, 'index.d.ts'), hubTypes);
+  await cp(join(root, 'packages/hub/README.md'), join(hubPkg, 'README.md'));
+  await writeFile(
+    join(hubPkg, 'package.json'),
+    JSON.stringify(
+      {
+        name: '@ai-pier/hub',
+        version,
+        license: 'MIT',
+        ...repoMeta('packages/hub'),
+        type: 'module',
+        description:
+          'Embeddable multi-user AI Pier Hub server with pluggable auth policy, device enrollment, capability grants, and real-time event hooks',
+        exports: {
+          '.': {
+            types: './index.d.ts',
+            import: './index.js',
+          },
+        },
+        engines: { node: '>=24.12' },
+        dependencies: hubDependencies,
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+}
 
 const pluginRoot = join(root, 'plugins/matters');
 const pluginPkg = join(staging, 'plugin-matters');
@@ -333,7 +360,7 @@ for (const out of Object.values(pluginUiMetafile.outputs)) {
     if (dep.external && !pluginUiExternals.has(dep.path))
       throw new Error('Unbundled plugin UI runtime dependency: ' + dep.path);
 }
-const webInputs = JSON.parse(await readFile(join(pluginRoot, 'dist/web-inputs.json'), 'utf8'));
+const webInputs = await readPluginWebInputs(pluginRoot, 'plugins/matters');
 await includeNotices(
   [
     ...Object.keys(pluginMetafile.inputs),
@@ -343,31 +370,33 @@ await includeNotices(
   root,
   pluginPkg,
 );
-const [pluginTypes, pluginUiTypes] = generateDtsBundle(
-  [
-    {
-      filePath: pluginEntry,
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['node:sqlite', 'zod', 'node:events'],
-        allowedTypesLibraries: [],
+if (!localOnly) {
+  const [pluginTypes, pluginUiTypes] = generateDtsBundle(
+    [
+      {
+        filePath: pluginEntry,
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries: ['node:sqlite', 'zod', 'node:events'],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
       },
-      output: { exportReferencedTypes: false },
-    },
-    {
-      filePath: pluginUiEntry,
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['react', 'zod'],
-        allowedTypesLibraries: [],
+      {
+        filePath: pluginUiEntry,
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries: ['react', 'zod'],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
       },
-      output: { exportReferencedTypes: false },
-    },
-  ],
-  { preferredConfigPath: join(pluginRoot, 'tsconfig.package.json') },
-);
-await writeFile(join(pluginPkg, 'dist/index.d.ts'), pluginTypes);
-await writeFile(join(pluginPkg, 'dist/ui/index.d.ts'), pluginUiTypes);
+    ],
+    { preferredConfigPath: join(pluginRoot, 'tsconfig.package.json') },
+  );
+  await writeFile(join(pluginPkg, 'dist/index.d.ts'), pluginTypes);
+  await writeFile(join(pluginPkg, 'dist/ui/index.d.ts'), pluginUiTypes);
+}
 await cp(join(pluginRoot, 'dist/web'), join(pluginPkg, 'web'), { recursive: true });
 await copyFile(join(pluginRoot, 'SKILL.md'), join(pluginPkg, 'SKILL.md'));
 await copyFile(join(pluginRoot, 'README.md'), join(pluginPkg, 'README.md'));
@@ -384,8 +413,8 @@ await writeFile(
       type: 'module',
       pierWeb: '../web/',
       exports: {
-        '.': { types: './dist/index.d.ts', import: './dist/index.js' },
-        './ui': { types: './dist/ui/index.d.ts', import: './dist/ui/index.js' },
+        '.': exportEntry('./dist/index.js', './dist/index.d.ts'),
+        './ui': exportEntry('./dist/ui/index.js', './dist/ui/index.d.ts'),
         './ui.css': './dist/ui/matter-panel.css',
       },
       peerDependencies: { react: '^19.0.0' },
@@ -425,9 +454,7 @@ async function buildOfficialPlugin({
       js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url); const __dirname=import.meta.dirname; const __filename=import.meta.filename;',
     },
   });
-  const targetWebInputs = JSON.parse(
-    await readFile(join(targetRoot, 'dist/web-inputs.json'), 'utf8'),
-  );
+  const targetWebInputs = await readPluginWebInputs(targetRoot, dir);
   await includeNotices(
     [
       ...Object.keys(targetMetafile.inputs),
@@ -436,21 +463,23 @@ async function buildOfficialPlugin({
     root,
     targetPkg,
   );
-  const [targetTypes] = generateDtsBundle(
-    [
-      {
-        filePath: targetEntry,
-        libraries: {
-          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-          importedLibraries: [...importedLibraries, 'zod'],
-          allowedTypesLibraries: [],
+  if (!localOnly) {
+    const [targetTypes] = generateDtsBundle(
+      [
+        {
+          filePath: targetEntry,
+          libraries: {
+            inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+            importedLibraries: [...importedLibraries, 'zod'],
+            allowedTypesLibraries: [],
+          },
+          output: { exportReferencedTypes: false },
         },
-        output: { exportReferencedTypes: false },
-      },
-    ],
-    { preferredConfigPath: join(targetRoot, 'tsconfig.package.json') },
-  );
-  await writeFile(join(targetPkg, 'dist/index.d.ts'), targetTypes);
+      ],
+      { preferredConfigPath: join(targetRoot, 'tsconfig.package.json') },
+    );
+    await writeFile(join(targetPkg, 'dist/index.d.ts'), targetTypes);
+  }
   await cp(join(targetRoot, 'dist/web'), join(targetPkg, 'web'), { recursive: true });
   let hasSkillAsset = false;
   if (existsSync(join(targetRoot, 'SKILL.md'))) {
@@ -476,7 +505,7 @@ async function buildOfficialPlugin({
         description: description ?? targetManifest.description,
         type: 'module',
         pierWeb: '../web/',
-        exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        exports: { '.': exportEntry('./dist/index.js', './dist/index.d.ts') },
         dependencies: { zod },
         ...(targetManifest.peerDependencies
           ? { peerDependencies: targetManifest.peerDependencies }
@@ -601,7 +630,7 @@ for (const out of Object.values(usageVueMetafile.outputs)) {
     if (dep.external && dep.path !== 'vue')
       throw new Error('Unbundled usage Vue runtime dependency: ' + dep.path);
 }
-const usageWebInputs = JSON.parse(await readFile(join(usageRoot, 'dist/web-inputs.json'), 'utf8'));
+const usageWebInputs = await readPluginWebInputs(usageRoot, 'plugins/usage');
 await includeNotices(
   [
     ...Object.keys(usageMetafile.inputs),
@@ -612,41 +641,43 @@ await includeNotices(
   root,
   usagePkg,
 );
-const [usageTypes, usageUiTypes, usageVueTypes] = generateDtsBundle(
-  [
-    {
-      filePath: usageEntry,
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['node:sqlite', 'zod'],
-        allowedTypesLibraries: [],
+if (!localOnly) {
+  const [usageTypes, usageUiTypes, usageVueTypes] = generateDtsBundle(
+    [
+      {
+        filePath: usageEntry,
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries: ['node:sqlite', 'zod'],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
       },
-      output: { exportReferencedTypes: false },
-    },
-    {
-      filePath: usageUiEntry,
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['react'],
-        allowedTypesLibraries: [],
+      {
+        filePath: usageUiEntry,
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries: ['react'],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
       },
-      output: { exportReferencedTypes: false },
-    },
-    {
-      filePath: usageVueEntry,
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk', '@types/react', 'csstype'],
-        importedLibraries: ['vue'],
-        allowedTypesLibraries: [],
+      {
+        filePath: usageVueEntry,
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk', '@types/react', 'csstype'],
+          importedLibraries: ['vue'],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
       },
-      output: { exportReferencedTypes: false },
-    },
-  ],
-  { preferredConfigPath: join(usageRoot, 'tsconfig.package.json') },
-);
-await writeFile(join(usagePkg, 'dist/index.d.ts'), usageTypes);
-await writeFile(join(usagePkg, 'dist/ui/index.d.ts'), usageUiTypes);
-await writeFile(join(usagePkg, 'dist/vue/index.d.ts'), usageVueTypes);
+    ],
+    { preferredConfigPath: join(usageRoot, 'tsconfig.package.json') },
+  );
+  await writeFile(join(usagePkg, 'dist/index.d.ts'), usageTypes);
+  await writeFile(join(usagePkg, 'dist/ui/index.d.ts'), usageUiTypes);
+  await writeFile(join(usagePkg, 'dist/vue/index.d.ts'), usageVueTypes);
+}
 await cp(join(usageRoot, 'dist/web'), join(usagePkg, 'web'), { recursive: true });
 await copyFile(join(usageRoot, 'SKILL.md'), join(usagePkg, 'SKILL.md'));
 await copyFile(join(usageRoot, 'README.md'), join(usagePkg, 'README.md'));
@@ -662,9 +693,9 @@ await writeFile(
       type: 'module',
       pierWeb: '../web/',
       exports: {
-        '.': { types: './dist/index.d.ts', import: './dist/index.js' },
-        './ui': { types: './dist/ui/index.d.ts', import: './dist/ui/index.js' },
-        './vue': { types: './dist/vue/index.d.ts', import: './dist/vue/index.js' },
+        '.': exportEntry('./dist/index.js', './dist/index.d.ts'),
+        './ui': exportEntry('./dist/ui/index.js', './dist/ui/index.d.ts'),
+        './vue': exportEntry('./dist/vue/index.js', './dist/vue/index.d.ts'),
         './ui.css': './dist/ui/usage.css',
       },
       peerDependencies: usageManifest.peerDependencies,
@@ -676,179 +707,209 @@ await writeFile(
     2,
   ) + '\n',
 );
-const reactRoot = join(root, 'packages/react');
-const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'), 'utf8'));
-const reactExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
-const { metafile: reactMetafile } = await build({
-  absWorkingDir: reactRoot,
-  entryPoints: { index: 'src/index.ts', styles: 'src/flow.css', primitives: 'src/primitives.css' },
-  outdir: reactPkg,
-  bundle: true,
-  format: 'esm',
-  splitting: true,
-  chunkNames: 'chunks/[name]-[hash]',
-  platform: 'browser',
-  target: 'es2020',
-  jsx: 'automatic',
-  external: [...reactExternals],
-  minify: true,
-  legalComments: 'linked',
-  metafile: true,
-  define: { 'process.env.NODE_ENV': '"production"' },
-});
-for (const out of Object.values(reactMetafile.outputs)) {
-  for (const dep of out.imports)
-    if (dep.external && !reactExternals.has(dep.path))
-      throw new Error('Unbundled React runtime dependency: ' + dep.path);
-}
-const [reactTypes] = generateDtsBundle(
-  [
-    {
-      filePath: join(reactRoot, 'src/index.ts'),
-      libraries: {
-        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['react', 'zod'],
-        allowedTypesLibraries: [],
-      },
-      output: { exportReferencedTypes: false },
+let vuePkg;
+if (!localOnly) {
+  const reactRoot = join(root, 'packages/react');
+  const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'), 'utf8'));
+  const reactExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
+  const { metafile: reactMetafile } = await build({
+    absWorkingDir: reactRoot,
+    entryPoints: {
+      index: 'src/index.ts',
+      styles: 'src/flow.css',
+      primitives: 'src/primitives.css',
     },
-  ],
-  { preferredConfigPath: join(reactRoot, 'tsconfig.package.json') },
-);
-await writeFile(join(reactPkg, 'index.d.ts'), reactTypes);
-await buildHtmlRuntime(reactPkg);
-await copyFile(
-  join(root, 'packages/vue/copy-html-runtime.mjs'),
-  join(reactPkg, 'build-html-runtime.mjs'),
-);
-await writeFile(
-  join(reactPkg, 'build-html-runtime.d.mts'),
-  'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
-);
-await copyFile(join(sdk, 'vite.js'), join(reactPkg, 'vite.mjs'));
-await copyFile(join(sdk, 'vite.d.ts'), join(reactPkg, 'vite.d.mts'));
-await cp(join(reactRoot, 'licenses'), join(reactPkg, 'licenses'), { recursive: true });
-const reactRequire = createRequire(join(reactRoot, 'package.json'));
-await includeNotices(
-  [
-    ...Object.keys(reactMetafile.inputs),
-    reactRequire.resolve('quickjs-emscripten-core'),
-    reactRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
-  ],
-  reactRoot,
-  reactPkg,
-);
-await copyFile(join(reactRoot, 'README.md'), join(reactPkg, 'README.md'));
-await writeFile(
-  join(reactPkg, 'package.json'),
-  JSON.stringify(
-    {
-      name: reactManifest.name,
-      version,
-      license: 'MIT',
-      ...repoMeta('packages/react'),
-      description: reactManifest.description,
-      type: 'module',
-      main: './index.js',
-      module: './index.js',
-      types: './index.d.ts',
-      exports: {
-        '.': { types: './index.d.ts', import: './index.js' },
-        './styles.css': './styles.css',
-        './primitives.css': './primitives.css',
-        './build-html-runtime': {
-          types: './build-html-runtime.d.mts',
-          import: './build-html-runtime.mjs',
+    outdir: reactPkg,
+    bundle: true,
+    format: 'esm',
+    splitting: true,
+    chunkNames: 'chunks/[name]-[hash]',
+    platform: 'browser',
+    target: 'es2020',
+    jsx: 'automatic',
+    external: [...reactExternals],
+    minify: true,
+    legalComments: 'linked',
+    metafile: true,
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  for (const out of Object.values(reactMetafile.outputs)) {
+    for (const dep of out.imports)
+      if (dep.external && !reactExternals.has(dep.path))
+        throw new Error('Unbundled React runtime dependency: ' + dep.path);
+  }
+  const [reactTypes] = generateDtsBundle(
+    [
+      {
+        filePath: join(reactRoot, 'src/index.ts'),
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries: ['react', 'zod'],
+          allowedTypesLibraries: [],
         },
-        './vite': {
-          types: './vite.d.mts',
-          import: './vite.mjs',
-        },
-        './assets/pier-html/*': './assets/pier-html/*',
+        output: { exportReferencedTypes: false },
       },
-      dependencies: { zod },
-      peerDependencies: reactManifest.peerDependencies,
-    },
-    null,
-    2,
-  ) + '\n',
-);
+    ],
+    { preferredConfigPath: join(reactRoot, 'tsconfig.package.json') },
+  );
+  await writeFile(join(reactPkg, 'index.d.ts'), reactTypes);
+  await buildHtmlRuntime(reactPkg);
+  await copyFile(
+    join(root, 'packages/vue/copy-html-runtime.mjs'),
+    join(reactPkg, 'build-html-runtime.mjs'),
+  );
+  await writeFile(
+    join(reactPkg, 'build-html-runtime.d.mts'),
+    'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
+  );
+  await copyFile(join(sdk, 'vite.js'), join(reactPkg, 'vite.mjs'));
+  await copyFile(join(sdk, 'vite.d.ts'), join(reactPkg, 'vite.d.mts'));
+  await cp(join(reactRoot, 'licenses'), join(reactPkg, 'licenses'), { recursive: true });
+  const reactRequire = createRequire(join(reactRoot, 'package.json'));
+  await includeNotices(
+    [
+      ...Object.keys(reactMetafile.inputs),
+      reactRequire.resolve('quickjs-emscripten-core'),
+      reactRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
+    ],
+    reactRoot,
+    reactPkg,
+  );
+  await copyFile(join(reactRoot, 'README.md'), join(reactPkg, 'README.md'));
+  await writeFile(
+    join(reactPkg, 'package.json'),
+    JSON.stringify(
+      {
+        name: reactManifest.name,
+        version,
+        license: 'MIT',
+        ...repoMeta('packages/react'),
+        description: reactManifest.description,
+        type: 'module',
+        main: './index.js',
+        module: './index.js',
+        types: './index.d.ts',
+        exports: {
+          '.': { types: './index.d.ts', import: './index.js' },
+          './styles.css': './styles.css',
+          './primitives.css': './primitives.css',
+          './build-html-runtime': {
+            types: './build-html-runtime.d.mts',
+            import: './build-html-runtime.mjs',
+          },
+          './vite': {
+            types: './vite.d.mts',
+            import: './vite.mjs',
+          },
+          './assets/pier-html/*': './assets/pier-html/*',
+        },
+        dependencies: { zod },
+        peerDependencies: reactManifest.peerDependencies,
+      },
+      null,
+      2,
+    ) + '\n',
+  );
 
-const vueRoot = join(root, 'packages/vue');
-run(node, ['build-package.mjs'], vueRoot, { ...process.env, PIER_PACKAGE_VERSION: version });
-const vuePkg = join(vueRoot, 'dist/package');
+  const vueRoot = join(root, 'packages/vue');
+  run(node, ['build-package.mjs'], vueRoot, { ...process.env, PIER_PACKAGE_VERSION: version });
+  vuePkg = join(vueRoot, 'dist/package');
 
-// Fail before packing if either public entry loses the sidebar or its scoped styles.
-for (const [pkg, framework] of [
-  [reactPkg, 'react'],
-  [vuePkg, 'vue'],
-]) {
-  const declarations = await readFile(join(pkg, 'index.d.ts'), 'utf8');
-  for (const name of [
-    'PierSessionSidebar',
-    'PierSessionSidebarProps',
-    'PierSessionSidebarClient',
-    ...(framework === 'vue' ? ['PierSessionSidebarSlots'] : []),
+  // Fail before packing if either public entry loses the sidebar or its scoped styles.
+  for (const [pkg, framework] of [
+    [reactPkg, 'react'],
+    [vuePkg, 'vue'],
   ]) {
-    if (!new RegExp('\\b' + name + '\\b').test(declarations)) {
-      throw new Error('@ai-pier/' + framework + ' missing declaration for ' + name);
+    const declarations = await readFile(join(pkg, 'index.d.ts'), 'utf8');
+    for (const name of [
+      'PierSessionSidebar',
+      'PierSessionSidebarProps',
+      'PierSessionSidebarClient',
+      ...(framework === 'vue' ? ['PierSessionSidebarSlots'] : []),
+    ]) {
+      if (!new RegExp('\\b' + name + '\\b').test(declarations)) {
+        throw new Error('@ai-pier/' + framework + ' missing declaration for ' + name);
+      }
+    }
+    for (const file of ['styles.css', 'primitives.css']) {
+      const css = await readFile(join(pkg, file), 'utf8');
+      if (!css.includes('.pier-session-sidebar')) {
+        throw new Error('@ai-pier/' + framework + '/' + file + ' missing session sidebar');
+      }
     }
   }
-  for (const file of ['styles.css', 'primitives.css']) {
-    const css = await readFile(join(pkg, file), 'utf8');
-    if (!css.includes('.pier-session-sidebar')) {
-      throw new Error('@ai-pier/' + framework + '/' + file + ' missing session sidebar');
-    }
-  }
-}
 
-const setupRoot = join(root, 'packages/setup');
-const setupManifest = JSON.parse(await readFile(join(setupRoot, 'package.json'), 'utf8'));
-await mkdir(join(setupPkg, 'bin'), { recursive: true });
-for (const file of setupManifest.files) await copyFile(join(setupRoot, file), join(setupPkg, file));
-if (process.platform !== 'win32') {
-  await chmod(join(setupPkg, 'bin/pier-setup.mjs'), 0o755);
-  await chmod(join(setupPkg, 'install.sh'), 0o755);
+  const setupRoot = join(root, 'packages/setup');
+  const setupManifest = JSON.parse(await readFile(join(setupRoot, 'package.json'), 'utf8'));
+  await mkdir(join(setupPkg, 'bin'), { recursive: true });
+  for (const file of setupManifest.files)
+    await copyFile(join(setupRoot, file), join(setupPkg, file));
+  if (process.platform !== 'win32') {
+    await chmod(join(setupPkg, 'bin/pier-setup.mjs'), 0o755);
+    await chmod(join(setupPkg, 'install.sh'), 0o755);
+  }
+  await writeFile(
+    join(setupPkg, 'package.json'),
+    JSON.stringify(
+      {
+        name: setupManifest.name,
+        version,
+        license: setupManifest.license || 'MIT',
+        ...repoMeta('packages/setup'),
+        type: 'module',
+        description: setupManifest.description,
+        bin: setupManifest.bin,
+        engines: setupManifest.engines,
+        files: [...setupManifest.files, 'LICENSE'],
+      },
+      null,
+      2,
+    ) + '\n',
+  );
 }
-await writeFile(
-  join(setupPkg, 'package.json'),
-  JSON.stringify(
-    {
-      name: setupManifest.name,
-      version,
-      license: setupManifest.license || 'MIT',
-      ...repoMeta('packages/setup'),
-      type: 'module',
-      description: setupManifest.description,
-      bin: setupManifest.bin,
-      engines: setupManifest.engines,
-      files: [...setupManifest.files, 'LICENSE'],
-    },
-    null,
-    2,
-  ) + '\n',
-);
 
 try {
-  for (const packageDir of [
-    pluginPkg,
-    terminalPluginPkg,
-    previewPluginPkg,
-    usagePkg,
-    filesPluginPkg,
-    gitPluginPkg,
-    screenPluginPkg,
-    cronPluginPkg,
-    notifyPluginPkg,
-    syncPluginPkg,
-    core,
-    sdk,
-    hubPkg,
-    reactPkg,
-    vuePkg,
-    cli,
-    setupPkg,
-  ]) {
+  if (localOnly) {
+    // Clear stale local tarballs before writing fresh ones so prior versions or
+    // misplaced full-distribution tarballs can never linger in dist/local-packages/.
+    for (const entry of await readdir(output)) {
+      if (entry.endsWith('.tgz')) await rm(join(output, entry), { force: true });
+    }
+  }
+  const packageDirs = localOnly
+    ? [
+        pluginPkg,
+        terminalPluginPkg,
+        previewPluginPkg,
+        usagePkg,
+        filesPluginPkg,
+        gitPluginPkg,
+        screenPluginPkg,
+        cronPluginPkg,
+        notifyPluginPkg,
+        syncPluginPkg,
+        cli,
+      ]
+    : [
+        pluginPkg,
+        terminalPluginPkg,
+        previewPluginPkg,
+        usagePkg,
+        filesPluginPkg,
+        gitPluginPkg,
+        screenPluginPkg,
+        cronPluginPkg,
+        notifyPluginPkg,
+        syncPluginPkg,
+        core,
+        sdk,
+        hubPkg,
+        reactPkg,
+        vuePkg,
+        cli,
+        setupPkg,
+      ];
+  for (const packageDir of packageDirs) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
     if (packageDir === cli) {
       // Keep the web installer's allowlisted plugins on the exact CLI build, including offline.
