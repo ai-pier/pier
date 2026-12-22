@@ -56,24 +56,24 @@ const gitRepoFiles: readonly MockFileNode[] = [
 
 const scratchNotesFiles: readonly MockFileNode[] = [
   {
-    path: 'release-checklist.md',
-    name: 'release-checklist.md',
+    path: 'launch-plan.md',
+    name: 'launch-plan.md',
     dir: './',
     lang: 'markdown',
-    content: `# Local Release Scratchpad (Non-Git Folder)
+    content: `# Q2 Launch Plan & Positioning (Non-Git Folder)
 
-- [x] Verify runtime --upgrade preserves existing options
-- [x] Confirm Git tool auto-hides when cwd is outside a Git repo
-- [ ] Publish release notes and verify 4-quadrant visual layout`,
+- [x] Finalize 3 core story pillars & competitor comparison table
+- [x] Confirm Git tools stay hidden automatically in non-code folders
+- [ ] Sync final hero copy with the frontend polish session`,
   },
   {
-    path: 'notes.txt',
-    name: 'notes.txt',
+    path: 'competitor-brief.md',
+    name: 'competitor-brief.md',
     dir: './',
-    lang: 'text',
-    content: `Directory: /Users/dev/scratch-notes
-Notice that this workspace has no .git directory.
-Pier's Git side-pane plugin uses watchVisibility() to stay cleanly hidden.`,
+    lang: 'markdown',
+    content: `Directory: /Users/alex/q2-launch-docs
+This is a plain document folder with no .git directory.
+Git tools stay hidden automatically so planning and writing remain distraction-free.`,
   },
 ];
 

@@ -329,9 +329,20 @@ test(
       'memory_saved',
     );
 
-    // Viewport toggle + metric click + 3 trust cards
+    // Viewport toggle + single-canvas mobile tabs + auto-scroll to bottom + metric click + 3 trust cards
     await desktopPage.getByTestId('lw-viewport-toggle').click();
     assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-viewport'), 'mobile');
+    await desktopPage.getByTestId('lw-mobile-tabs').waitFor();
+    await desktopPage.getByTestId('lw-mobile-tab-rail').click();
+    await desktopPage.getByTestId('lw-memory-new').waitFor();
+    await desktopPage.getByTestId('lw-mobile-tab-chat').click();
+    const scrolledToBottom = await desktopPage.evaluate(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const feed = document.querySelector<HTMLElement>('[data-testid="lw-feed"]');
+      if (!feed) return false;
+      return feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 4;
+    });
+    assert.equal(scrolledToBottom, true, 'Mobile chat tab must auto-scroll to latest message');
     await desktopPage.getByTestId('lw-viewport-toggle').click();
     await desktopPage.getByTestId('lw-metric-cache-hit').click();
     await desktopPage.getByTestId('lw-metric-evidence').waitFor();
@@ -376,6 +387,16 @@ test(
       waitUntil: 'networkidle',
     });
     await mobilePage.getByTestId('showcase-card-context').waitFor();
+    const mobileStripHeight = await mobilePage.evaluate(() =>
+      Math.round(
+        document.querySelector('[data-testid="showcase-strip"]')?.getBoundingClientRect().height ??
+          999,
+      ),
+    );
+    assert.ok(
+      mobileStripHeight <= 88,
+      `Mobile /demo/ topbar height ${mobileStripHeight}px exceeds 88px`,
+    );
     await mobilePage.getByTestId('showcase-card-matters').click();
     await mobilePage.getByTestId('showcase-decision-card').waitFor();
     await assertNoHorizontalOverflow(mobilePage, 'mobile /demo/');

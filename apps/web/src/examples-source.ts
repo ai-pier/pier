@@ -26,87 +26,19 @@ import { getDemoScenario, type DemoScenarioId } from './demo-scenarios.ts';
 import type { UiLocale } from './i18n.tsx';
 import { createShowcasePlugins } from './docs-site/showcase/showcase-plugins.tsx';
 import {
+  createShowcaseDemoSeeds,
+  createShowcasePrimaryTurns,
+  drawShowcaseProgressChart,
+  SHOWCASE_PREVIEW_HTML,
+  type ShowcaseExampleAgent,
+  type ShowcaseSessionSeed,
+} from './docs-site/showcase/showcase-demo-seeds.ts';
+import {
   createShowcaseLeadMessages,
-  createShowcaseLeadSessionMeta,
   createShowcasePluginsInventory,
   isShowcaseGitSession,
-  SHOWCASE_NON_GIT_SESSION_ID,
   SHOWCASE_PRIMARY_SESSION_ID,
 } from './docs-site/showcase/showcase-scenarios.ts';
-
-const previewHtmlZh = `<style>
-  body{margin:0;padding:16px;font:14px/1.5 Inter,system-ui,sans-serif;color:#0f172a;background:#f8fafc}
-  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:12px}
-  .kpi{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px}
-  .kpi strong{display:block;font-size:22px;color:#4338ca}
-  .kpi span{font-size:12px;color:#64748b}
-  button{padding:7px 12px;border-radius:8px;border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;font-weight:600;cursor:pointer}
-</style>
-<div class="grid">
-  <div class="kpi"><strong id="latency">42 ms</strong><span id="label">当前版本 · P99 路由延迟</span></div>
-  <div class="kpi"><strong id="throughput">1,280 /s</strong><span>并发会话吞吐</span></div>
-</div>
-<button onclick="document.getElementById('latency').textContent='74 ms';document.getElementById('throughput').textContent='640 /s';document.getElementById('label').textContent='优化前基线 · P99 路由延迟'">对比优化前基线</button>`;
-
-const previewHtmlEn = `<style>
-  body{margin:0;padding:16px;font:14px/1.5 Inter,system-ui,sans-serif;color:#0f172a;background:#f8fafc}
-  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:12px}
-  .kpi{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px}
-  .kpi strong{display:block;font-size:22px;color:#4338ca}
-  .kpi span{font-size:12px;color:#64748b}
-  button{padding:7px 12px;border-radius:8px;border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;font-weight:600;cursor:pointer}
-</style>
-<div class="grid">
-  <div class="kpi"><strong id="latency">42 ms</strong><span id="label">Current Fix · P99 Routing Latency</span></div>
-  <div class="kpi"><strong id="throughput">1,280 /s</strong><span>Concurrent Session Throughput</span></div>
-</div>
-<button onclick="document.getElementById('latency').textContent='74 ms';document.getElementById('throughput').textContent='640 /s';document.getElementById('label').textContent='Pre-Fix Baseline · P99 Routing Latency'">Compare Baseline</button>`;
-
-const actionCardZh =
-  '```persona-view\n' +
-  JSON.stringify({
-    title: '通过互动卡片触发下一步编排',
-    fallback: '将决策直接发回主控会话。',
-    sections: [
-      {
-        items: [
-          {
-            type: 'button',
-            title: '补充跨设备压测对比说明',
-            action: {
-              id: 'benchmark-note',
-              reply: '请补充跨设备压测的 P99 延迟和内存对比说明。',
-              confirm: '将这次指令发送到示例主控会话？',
-            },
-          },
-        ],
-      },
-    ],
-  }) +
-  '\n```';
-
-const actionCardEn =
-  '```persona-view\n' +
-  JSON.stringify({
-    title: 'Trigger Next Step via Interactive Card',
-    fallback: 'Send the action back to the active session.',
-    sections: [
-      {
-        items: [
-          {
-            type: 'button',
-            title: 'Add Cross-Device Benchmark Notes',
-            action: {
-              id: 'benchmark-note',
-              reply: 'Please add a P99 latency and memory comparison across devices.',
-              confirm: 'Send this action to the showcase session?',
-            },
-          },
-        ],
-      },
-    ],
-  }) +
-  '\n```';
 
 function showcaseDevices(locale: UiLocale) {
   const isEn = locale === 'en';
@@ -114,7 +46,7 @@ function showcaseDevices(locale: UiLocale) {
     center: { id: 'demo-center', name: isEn ? 'Center Hub' : '本机中控', online: true },
     mac: { id: 'demo-mac', name: isEn ? 'Mac Workstation' : 'Mac 工作站', online: true },
     linux: { id: 'demo-linux', name: isEn ? 'Linux Devbox' : 'Linux 开发机', online: true },
-    bench: { id: 'demo-bench', name: isEn ? 'Load-Test Node' : '压测节点', online: true },
+    bench: { id: 'demo-bench', name: isEn ? 'QA Node' : '压测节点', online: true },
   };
 }
 
@@ -138,7 +70,7 @@ const exampleRuntimes = [
   { id: 'workflow', label: 'Workflow', canCreate: true },
 ] as const satisfies readonly RuntimeSource[];
 
-type ExampleAgent = (typeof exampleRuntimes)[number]['id'];
+type ExampleAgent = ShowcaseExampleAgent;
 
 function exampleRuntime(agent: Agent) {
   const runtime = exampleRuntimes.find(({ id }) => id === agent);
@@ -148,179 +80,19 @@ function exampleRuntime(agent: Agent) {
 
 const at = (offset = 0) => new Date(Date.now() + offset).toISOString();
 
-interface DemoSessionSeed {
-  id: string;
-  agent: ExampleAgent;
-  title: string;
-  cwd: string;
-  device?: { id: string; name: string; online: boolean };
-  pierMcp?: PierMcpAccess;
-  activity?: Activity;
-  rich?: boolean;
-  multiSegment?: boolean;
-  updatedOffsetMs?: number;
-  intro: string;
-  userAsk?: string;
-}
-
-function makeDetail(seed: DemoSessionSeed, locale: UiLocale): Detail {
+function makeDetail(seed: ShowcaseSessionSeed, locale: UiLocale): Detail {
   const isEn = locale === 'en';
   const stamp = at(seed.updatedOffsetMs ?? -120_000);
   const turnId = seed.id + '-turn-0';
+  const richBundle = seed.rich ? createShowcasePrimaryTurns(seed, locale, at) : null;
   const messages: Message[] = seed.multiSegment
-    ? createShowcaseLeadMessages(seed.id, locale, at)
-    : seed.rich
-      ? [
-          {
-            id: seed.id + '-ask',
-            role: 'user',
-            at: stamp,
-            text:
-              seed.userAsk ??
-              (isEn
-                ? 'Summarize cross-device collaboration status and performance baseline with an interactive dashboard.'
-                : '整理当前多设备协作状态与性能基线，并输出可交互验收看板。'),
-          },
-          {
-            id: seed.id + '-reason',
-            role: 'assistant',
-            text: isEn
-              ? 'Pulled root-cause context from Linux Devbox Agy App (stream buffer waited for 64KB before flush). Reproducing and fixing locally on Mac.'
-              : '已读取开发机 Agy App 会话上下文（流式帧缓冲未按 chunk flush），开始在 Mac 本地复现并修复。',
-            presentation: { kind: 'reasoning' },
-          },
-          {
-            id: seed.id + '-plan',
-            role: 'assistant',
-            text: isEn ? 'Cross-Device Context Handoff Fix Plan' : '跨设备上下文接力修复计划',
-            presentation: {
-              kind: 'plan',
-              steps: isEn
-                ? [
-                    {
-                      text: 'Adopt root cause & stack trace from Linux Devbox Agy App session',
-                      status: 'completed',
-                    },
-                    {
-                      text: 'Flush chunks immediately and verify P99 latency on the load-test node',
-                      status: 'completed',
-                    },
-                  ]
-                : [
-                    { text: '承接 Linux 开发机 Agy App 定位的根因与堆栈', status: 'completed' },
-                    { text: '修复流式 flush 并在压测节点回归 P99 延迟指标', status: 'completed' },
-                  ],
-            },
-          },
-          {
-            id: seed.id + '-read',
-            role: 'tool',
-            text: '',
-            presentation: {
-              kind: 'tool',
-              name: 'session_read',
-              actionKind: 'read',
-              readPath: 'benchmarks/p99-summary.json',
-              status: 'completed',
-            },
-          },
-          {
-            id: seed.id + '-cmd',
-            role: 'tool',
-            text: '',
-            presentation: {
-              kind: 'tool',
-              name: 'shell',
-              callId: 'verify-suite',
-              actionKind: 'command',
-              command: { text: 'pnpm verify:mesh && pnpm build' },
-              status: 'completed',
-              input: { concurrency: 1 },
-              output: 'All 18 checks passed · P99=42ms',
-              durationMs: 620,
-              exitCode: 0,
-            },
-          },
-          {
-            id: seed.id + '-diff',
-            role: 'tool',
-            text: '',
-            presentation: {
-              kind: 'tool',
-              name: isEn ? 'Update streaming flush contract' : '拆分 Stack PR 契约',
-              status: 'completed',
-              changes: [
-                {
-                  path: 'packages/core/src/route.ts',
-                  kind: 'update',
-                  diff: '@@ -12,2 +12,3 @@\n- batchSize: 100\n+ batchSize: 256\n+ stackPrBoundary: true',
-                },
-              ],
-            },
-          },
-          {
-            id: seed.id + '-chart',
-            role: 'assistant',
-            text: '',
-            presentation: {
-              kind: 'attachment',
-              imageSource: 'generated',
-              imageKey: 'chart',
-              mediaType: 'image/png',
-              name: isEn ? 'Multi-Node Throughput & Latency' : '多节点吞吐与延迟对比',
-            },
-          },
-          {
-            id: seed.id + '-result',
-            sourceMessageId: seed.id + '-summary',
-            role: 'assistant',
-            phase: 'final_answer',
-            text:
-              seed.intro +
-              (isEn
-                ? '\n\n| Device | Runtime | Session Role | Metric |\n| --- | --- | --- | ---: |\n| Mac Workstation | Codex | Streaming flush fix & local verification | 60 fps |\n| Linux Devbox | Agy App | Production stack trace & root cause | P99 42ms |\n| Linux Devbox | Claude Code | Gateway idempotency & chunked uploads | 100% pass |\n| Load-Test Node | Agy CLI | 1,000+ session load test & SSE resync | 1,280 req/s |'
-                : '\n\n| 设备 | 运行时 | 会话职责 | 指标 |\n| --- | --- | --- | ---: |\n| Mac 工作站 | Codex | 流式输出修复与本地联调 | 60 fps |\n| Linux 开发机 | Agy App | 线上堆栈与根因定位 | P99 42ms |\n| Linux 开发机 | Claude Code | 网关幂等键与大附件分片 | 100% pass |\n| 压测节点 | Agy CLI | 千级会话压测与断线补读 | 1,280 req/s |'),
-          },
-          {
-            id: seed.id + '-viz',
-            sourceMessageId: seed.id + '-summary',
-            role: 'assistant',
-            phase: 'final_answer',
-            text: '',
-            presentation: {
-              kind: 'visualization',
-              htmlKey: 'report',
-              mode: 'regular',
-              title: isEn
-                ? 'Multi-Device Verification · Interactive HTML Dashboard'
-                : '多端交付验收 · HTML 交互看板',
-            },
-          },
-          {
-            id: seed.id + '-card',
-            role: 'assistant',
-            text: '',
-            presentation: {
-              kind: 'card',
-              card: {
-                type: 'pier.mission',
-                version: 1,
-                summary: isEn ? 'Open Substrate Verification Passed' : '开放底座能力验证通过',
-                data: { protocol: 'HTTP + SSE + MCP', ownership: 'native-first' },
-              },
-            },
-          },
-          {
-            id: seed.id + '-action',
-            sourceMessageId: seed.id + '-summary',
-            role: 'assistant',
-            phase: 'final_answer',
-            text: isEn ? actionCardEn : actionCardZh,
-          },
-        ]
+    ? createShowcaseLeadMessages(seed.id, locale, at).map((m) => ({ ...m, turnId }))
+    : richBundle
+      ? richBundle.messages
       : [
           {
             id: seed.id + '-ask',
+            turnId,
             role: 'user',
             at: stamp,
             text:
@@ -331,6 +103,7 @@ function makeDetail(seed: DemoSessionSeed, locale: UiLocale): Detail {
           },
           {
             id: seed.id + '-ans',
+            turnId,
             role: 'assistant',
             phase: 'final_answer',
             text: seed.intro,
@@ -352,20 +125,22 @@ function makeDetail(seed: DemoSessionSeed, locale: UiLocale): Detail {
     },
     access: { mode: 'reply' },
     acceptsImages: true,
-    canReview: true,
+    canReview: seed.activity?.state === 'waiting-approval',
     canConfigureReply: true,
     canFork: seed.agent === 'codex' || seed.agent === 'claude',
     forkRequiresPrompt: seed.agent === 'claude',
-    turns: [
-      {
-        id: turnId,
-        status: 'completed',
-        startedAt: stamp,
-        completedAt: at(-107_000),
-        durationMs: 13_000,
-      },
-    ],
-    messages: messages.map((m) => ({ ...m, turnId })),
+    turns: richBundle
+      ? richBundle.turns
+      : [
+          {
+            id: turnId,
+            status: 'completed',
+            startedAt: stamp,
+            completedAt: at(-107_000),
+            durationMs: 13_000,
+          },
+        ],
+    messages,
   };
 }
 
@@ -382,196 +157,8 @@ export function createExampleSource(
   const isEn = locale === 'en';
   const scenario = getDemoScenario(scenarioId, locale);
   const { center, mac, linux, bench } = showcaseDevices(locale);
-  const previewHtml = isEn ? previewHtmlEn : previewHtmlZh;
-
-  const crossDevicePrompt = formatMentionEnvelope(
-    isEn
-      ? 'Fix the payment callback streaming timeout here on Mac using the root cause found on the devbox, and add a latency comparison.'
-      : '按开发机上刚定位的根因，在 Mac 这边直接修一下支付回调流式输出超时，并补充压测对比。',
-    [
-      {
-        sessionId: 'demo-devbox-agy',
-        title: isEn ? 'Investigate Payment Callback Timeout' : '排查支付回调超时与堆栈定位',
-        agent: 'agy-app',
-        deviceName: linux.name,
-        cwd: '/workspace/payment-gateway',
-        hasSummary: false,
-      },
-    ],
-  );
-
-  const leadMeta = createShowcaseLeadSessionMeta(locale);
-
-  const seeds: DemoSessionSeed[] = isEn
-    ? [
-        {
-          id: SHOWCASE_PRIMARY_SESSION_ID,
-          agent: 'codex',
-          title: 'Fix Payment Callback Streaming Timeout',
-          cwd: '/Users/dev/payment-gateway',
-          device: mac,
-          pierMcp: 'read-write',
-          rich: true,
-          updatedOffsetMs: -10_000,
-          intro:
-            '**Fixed using live context from the Linux Devbox Agy App session.** Zero manual copy-paste — pulled the exact stack trace and root cause via cross-device `@mention`, switched to immediate per-chunk flush, and verified regressions across devices.',
-          userAsk: crossDevicePrompt,
-        },
-        {
-          id: leadMeta.id,
-          agent: 'claude',
-          title: leadMeta.title,
-          cwd: '/workspace/ai-pier-gateway',
-          device: linux,
-          pierMcp: 'read-write',
-          multiSegment: true,
-          updatedOffsetMs: -15_000,
-          intro: leadMeta.intro,
-        },
-        {
-          id: 'demo-devbox-agy',
-          agent: 'agy-app',
-          title: 'Investigate Payment Callback Timeout',
-          cwd: '/workspace/payment-gateway',
-          device: linux,
-          pierMcp: 'read-write',
-          updatedOffsetMs: -35_000,
-          intro:
-            'Root cause isolated: `stream-writer.ts` buffered chunks up to 64KB before calling `flush()`, causing an 8.2s TTFB timeout on slow links. Flushing per chunk and disabling upstream proxy buffering resolves it.',
-          userAsk:
-            'Investigate intermittent first-byte timeouts on the payment callback streaming endpoint.',
-        },
-        {
-          id: 'demo-devbox-claude',
-          agent: 'claude',
-          title: 'Gateway Idempotency & Chunked Uploads',
-          cwd: '/workspace/ai-pier-gateway',
-          device: linux,
-          pierMcp: 'read-write',
-          activity: { state: 'running', since: at(-45_000) },
-          updatedOffsetMs: -45_000,
-          intro:
-            'Implementing idempotent WSS delivery and cross-device chunked attachment caching. 18 edge unit tests passing; running flaky-network retry regression.',
-        },
-        {
-          id: 'demo-mac-agy',
-          agent: 'agy-app',
-          title: 'Mobile Triage & Filter UX Polish',
-          cwd: '/Users/dev/ai-pier-web',
-          device: mac,
-          pierMcp: 'read-write',
-          activity: { state: 'waiting-approval', since: at(-20_000) },
-          updatedOffsetMs: -55_000,
-          intro:
-            'Completed 390px touch layout, attention triage sidebar, and cross-device `@mention` popover polish. Waiting for approval to merge.',
-        },
-        {
-          id: SHOWCASE_NON_GIT_SESSION_ID,
-          agent: 'codex',
-          title: 'Scratch Release Notes (Non-Git Dir)',
-          cwd: '/Users/dev/scratch-notes',
-          device: mac,
-          updatedOffsetMs: -65_000,
-          intro:
-            'This session runs in `/Users/dev/scratch-notes`, which is **not a Git repository**. Open **Tools ⌄** in the top bar: Files, Terminal, Preview, and Screen remain available while **Git automatically hides via `watchVisibility()`**.',
-          userAsk: 'Draft local release checklist in a plain non-Git folder.',
-        },
-        {
-          id: 'demo-bench-agy',
-          agent: 'agy',
-          title: '1,000+ Session Load Test & SSE Resync',
-          cwd: '/workspace/ai-pier-bench',
-          device: bench,
-          pierMcp: 'read-write',
-          updatedOffsetMs: -85_000,
-          intro:
-            '1,005 concurrent session filter average: 11 ms. P99 routing latency dropped from 74 ms to 42 ms, and Last-Event-ID disconnect resync passed.',
-        },
-      ]
-    : [
-        {
-          id: SHOWCASE_PRIMARY_SESSION_ID,
-          agent: 'codex',
-          title: '支付回调流式输出超时修复',
-          cwd: '/Users/dev/payment-gateway',
-          device: mac,
-          pierMcp: 'read-write',
-          rich: true,
-          updatedOffsetMs: -10_000,
-          intro:
-            '**已直接承接 Linux 开发机 Agy App 的排查上下文完成修复。** 未做任何手动复制粘贴，通过跨设备 `@` 引用直接拿到堆栈与根因，已改为按块即时 flush 并通过多端回归验收。',
-          userAsk: crossDevicePrompt,
-        },
-        {
-          id: leadMeta.id,
-          agent: 'claude',
-          title: leadMeta.title,
-          cwd: '/workspace/ai-pier-gateway',
-          device: linux,
-          pierMcp: 'read-write',
-          multiSegment: true,
-          updatedOffsetMs: -15_000,
-          intro: leadMeta.intro,
-        },
-        {
-          id: 'demo-devbox-agy',
-          agent: 'agy-app',
-          title: '排查支付回调超时与堆栈定位',
-          cwd: '/workspace/payment-gateway',
-          device: linux,
-          pierMcp: 'read-write',
-          updatedOffsetMs: -35_000,
-          intro:
-            '根因已定位：`stream-writer.ts` 在缓冲阈值达到 64KB 前未触发 `flush()`，导致 SSE 首字节在弱网下超时 8.2s；改为按 chunk 立即 flush 并在响应头关闭代理缓冲即可消除。',
-          userAsk: '在开发机排查线上支付回调流式接口偶尔首字节超时的根因和堆栈。',
-        },
-        {
-          id: 'demo-devbox-claude',
-          agent: 'claude',
-          title: '网关幂等键与大附件分片改造',
-          cwd: '/workspace/ai-pier-gateway',
-          device: linux,
-          pierMcp: 'read-write',
-          activity: { state: 'running', since: at(-45_000) },
-          updatedOffsetMs: -45_000,
-          intro:
-            '正在落地 WSS 幂等投递与跨设备大附件分片缓存，已通过 18 项边界单测，正在跑弱网重试回归。',
-        },
-        {
-          id: 'demo-mac-agy',
-          agent: 'agy-app',
-          title: '移动端注意力分流与筛选交互调优',
-          cwd: '/Users/dev/ai-pier-web',
-          device: mac,
-          pierMcp: 'read-write',
-          activity: { state: 'waiting-approval', since: at(-20_000) },
-          updatedOffsetMs: -55_000,
-          intro:
-            '已完成移动端 390px 触控布局、注意力分流侧栏与跨设备 `@` 提及弹窗交互优化，等待放行合并。',
-        },
-        {
-          id: SHOWCASE_NON_GIT_SESSION_ID,
-          agent: 'codex',
-          title: '本地发布备忘（非 Git 目录）',
-          cwd: '/Users/dev/scratch-notes',
-          device: mac,
-          updatedOffsetMs: -65_000,
-          intro:
-            '当前会话工作目录 `/Users/dev/scratch-notes` **不是 Git 仓库**。点开顶栏「**工具 ⌄**」可见：文件、终端、预览、屏幕正常显示，而 **Git 项已通过 `watchVisibility()` 自动隐藏**。',
-          userAsk: '在非 Git 临时目录整理发版备忘清单。',
-        },
-        {
-          id: 'demo-bench-agy',
-          agent: 'agy',
-          title: '千级会话筛选与 SSE 断线补读压测',
-          cwd: '/workspace/ai-pier-bench',
-          device: bench,
-          pierMcp: 'read-write',
-          updatedOffsetMs: -85_000,
-          intro:
-            '1,005 条并发会话检索均值 11ms，P99 路由延迟从 74ms 降至 42ms，断线后 Last-Event-ID 补读回归通过。',
-        },
-      ];
+  const previewHtml = SHOWCASE_PREVIEW_HTML[locale];
+  const seeds = createShowcaseDemoSeeds(locale, { mac, linux, bench }, at);
 
   const primarySessionId = SHOWCASE_PRIMARY_SESSION_ID;
   const records = new Map<string, Detail>(seeds.map((seed) => [seed.id, makeDetail(seed, locale)]));
@@ -709,6 +296,7 @@ export function createExampleSource(
       {
         ...detail,
         session: { ...detail.session, activity },
+        canReview: approval || detail.canReview,
         interruptibleTurnId: id,
         turns: [...detail.turns!, { id, status: 'running', startedAt: activity.since }],
         messages: [
@@ -746,7 +334,9 @@ export function createExampleSource(
             : `已收到并同步至当前节点：${text.slice(0, 60)}`;
           if (
             sessionId === primarySessionId &&
-            /根因|压测|验证|修复|root cause|benchmark|verify|fix/i.test(text)
+            /根因|压测|验证|修复|延迟|收尾|对齐|root cause|benchmark|verify|fix|latency|sign-off/i.test(
+              text,
+            )
           ) {
             answer = scenario.report;
           }
@@ -786,34 +376,7 @@ export function createExampleSource(
       canvas.height = 196 * scale;
       const ctx = canvas.getContext('2d')!;
       ctx.scale(scale, scale);
-      ctx.fillStyle = '#f8fafc';
-      ctx.fillRect(0, 0, 360, 196);
-      ctx.fillStyle = '#0f172a';
-      ctx.font = '600 15px Inter, system-ui';
-      ctx.fillText(
-        isEn ? 'Multi-Node Throughput & P99 Latency' : '多节点吞吐与 P99 延迟对比',
-        20,
-        30,
-      );
-      ctx.font = '12px Inter, system-ui';
-      const rows = isEn
-        ? [
-            { label: 'Pre-Fix Baseline', value: 74, text: '74 ms', color: '#94a3b8' },
-            { label: 'Chunk Flush Fix', value: 42, text: '42 ms (-42%)', color: '#4338ca' },
-          ]
-        : [
-            { label: '优化前基线', value: 74, text: '74 ms', color: '#94a3b8' },
-            { label: 'v2.0 多端协同', value: 42, text: '42 ms (-42%)', color: '#4338ca' },
-          ];
-      rows.forEach((row, index) => {
-        const y = 64 + 54 * index;
-        ctx.fillStyle = '#334155';
-        ctx.fillText(row.label, 20, y + 14);
-        ctx.fillStyle = row.color;
-        ctx.fillRect(118, y, row.value * 2.2, 20);
-        ctx.fillStyle = '#0f172a';
-        ctx.fillText(row.text, 126 + row.value * 2.2, y + 14);
-      });
+      drawShowcaseProgressChart(ctx, isEn);
       return new Promise<Blob>((resolve, reject) =>
         canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('无法生成示例图片')))),
       );

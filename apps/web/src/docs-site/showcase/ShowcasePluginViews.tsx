@@ -120,7 +120,7 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
           title={
             isEn
               ? 'Tell your coordinator what to schedule in plain language — zero form wall'
-              : 'AI 原生主控代配：用一句话加定时巡检，告别 Cron 表单墙'
+              : '一句话加定时任务：用大白话描述巡检需求，告别复杂 Cron 表单'
           }
           presets={assistPresets}
           placeholder={
@@ -389,9 +389,7 @@ export function ShowcaseMatterSidebar({
       <div className="sc-matter-sb-head">
         <div className="sc-matter-sb-title">
           <span className="sc-matter-kicker">{isEn ? 'Matter' : '事项'}</span>
-          <strong>
-            {isEn ? 'v0.16 Release & Gateway Reliability' : 'v0.16 发布与支付网关专项'}
-          </strong>
+          <strong>{isEn ? 'Q2 Product Launch & Research' : 'Q2 产品发布与跨端调研'}</strong>
         </div>
         <button
           type="button"
@@ -404,7 +402,7 @@ export function ShowcaseMatterSidebar({
         </button>
       </div>
       <div className="sc-matter-bootstrap-hint">
-        <code>pier matter start &quot;{isEn ? 'v0.16 Release' : 'v0.16 发布专项'}&quot;</code>
+        <code>pier matter start &quot;{isEn ? 'Q2 Launch' : 'Q2 产品发布'}&quot;</code>
       </div>
       <ul className="session-list sc-matter-list">
         {visibleSessions.map((session) => (
@@ -433,24 +431,24 @@ interface DecisionOption {
 const decisionOptions: readonly DecisionOption[] = [
   {
     letter: 'A',
-    titleZh: '立即全量开启按块 flush（推荐）',
-    titleEn: 'Roll out per-chunk flush to 100% now (Recommended)',
-    noteZh: '压测已验证 P99 降至 42ms，零错误，收益最大。',
-    noteEn: 'Load test verified P99 at 42ms with 0 errors.',
+    titleZh: '立即全量上线新发布页（推荐）',
+    titleEn: 'Launch the updated page to 100% now (Recommended)',
+    noteZh: '跨模型复核与弱网测试全部通过，首屏等待已减半。',
+    noteEn: 'Cross-review and slow-link checks passed with faster first paint.',
   },
   {
     letter: 'B',
     titleZh: '先按 25% 灰度观察 30 分钟后自动全量',
     titleEn: 'Canary at 25% for 30m, then promote via Cron',
-    noteZh: '配合一次性 Cron 触发复核错误预算，风险最低。',
-    noteEn: 'Pair with a one-shot Cron trigger to check error budget.',
+    noteZh: '配合一次性定时复核检查错误率，节奏更稳妥。',
+    noteEn: 'Pair with a one-shot schedule to confirm error budget.',
   },
   {
     letter: 'C',
-    titleZh: '暂缓发布，先补齐慢消费者背压压测',
-    titleEn: 'Hold rollout until slow-consumer backpressure benchmark finishes',
-    noteZh: '在 Linux 压测机补充 10KB/s 慢链路用例后再放行。',
-    noteEn: 'Add 10KB/s slow-link tests on the load-test node first.',
+    titleZh: '暂缓上线，先补充海外弱网实测',
+    titleEn: 'Hold launch until extra slow-network checks complete',
+    noteZh: '先在压测节点补跑弱网场景再放行发布。',
+    noteEn: 'Run one more slow-link pass before shipping.',
   },
 ];
 
@@ -500,15 +498,15 @@ export function ShowcaseDecisionCard({
             </span>
           </div>
           <code className="sc-decision-cmd">
-            pier matter start &quot;{isEn ? 'v0.16 Release & Gateway' : 'v0.16 发布与支付网关专项'}
+            pier matter start &quot;{isEn ? 'Q2 Product Launch' : 'Q2 产品发布与跨端调研'}
             &quot;
           </code>
         </div>
 
         <h3 className="sc-decision-title">
           {isEn
-            ? 'Streaming flush fix passed load tests — choose rollout strategy for production'
-            : '流式按块 flush 修复已通过压测，请拍板生产发布策略'}
+            ? 'Pre-launch cross-review passed — choose your rollout pace'
+            : '发布前交叉复核已通过，请拍板上线节奏'}
         </h3>
 
         <div className="sc-decision-rationale-wrap">
@@ -530,8 +528,8 @@ export function ShowcaseDecisionCard({
           {showRationale && (
             <p className="sc-decision-rationale" data-testid="decision-rationale-body">
               {isEn
-                ? 'Mac Codex fixed the 64KB chunk flush bottleneck found by Linux Agy App, cutting P99 TTFB from 74ms to 42ms across 1,005 sessions. Because disabling proxy buffering increases small-packet write frequency by ~18%, the coordinator escalated the rollout pace for your one-click sign-off.'
-                : 'Mac Codex 已根据 Linux 开发机 Agy App 定位的 64KB 缓冲根因完成修复，1,005 并发会话 P99 首字节从 74ms 降至 42ms。由于关闭代理缓冲后小包写频率上升约 18%，主控会话将灰度节奏升级请你一键拍板，确认后自动通知成员会话继续执行。'}
+                ? 'Mac finished the streaming fix traced on Linux, cutting slow-network first-paint wait in half and matching the non-Git Launch Plan brief. Because disabling upstream buffering sends smaller chunks more often, the coordinator escalated the rollout pace for your one-click sign-off.'
+                : 'Mac 会话已承接 Linux 开发机的排查根因完成修复，弱网首屏等待减半且文案与非 Git 目录的发布会方案完全一致。由于按块输出会略微增加小包发送频次，主控将上线节奏升级请你一键拍板，确认后自动通知各条子线收尾。'}
             </p>
           )}
         </div>

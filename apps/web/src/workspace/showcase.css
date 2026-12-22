@@ -1,9 +1,11 @@
 /* ==========================================================================
-   Showcase Narrative Guide Strip (/examples/ ONLY — Crisp Philosophy Clarity)
+   Showcase Topbar & Expandable Guide (/demo/ and /examples/)
+   Desktop: compact single-line bar <= 48px (85%+ viewport goes to workspace)
+   Mobile: <= 84px two-row header + soft scroll fade + bottom FAB list clearance
    ========================================================================== */
 .showcase-strip {
   flex-shrink: 0;
-  padding: 12px 24px 12px;
+  padding: 8px 16px;
   background: var(--bg-rail);
   border-bottom: 1px solid var(--border-default);
   display: flex;
@@ -11,20 +13,20 @@
   gap: 10px;
 }
 
-.showcase-strip-top {
+.showcase-strip-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
+  gap: 12px;
+  min-height: 30px;
 }
 
-.showcase-strip-intro {
+.showcase-strip-left {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .showcase-kicker {
@@ -32,19 +34,96 @@
   font-weight: 700;
   color: var(--ink-primary);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.showcase-tagline {
+.showcase-pills-wrap {
+  position: relative;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.showcase-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.showcase-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.showcase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
   font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    color 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.showcase-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.showcase-pill.is-active {
+  border-color: var(--ink-primary);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.showcase-pill-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
   color: var(--ink-muted);
+}
+
+.showcase-pill.is-active .showcase-pill-num {
+  color: var(--ink-primary);
+}
+
+.showcase-pill-label-mobile {
+  display: none;
 }
 
 .showcase-strip-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
-  flex-wrap: wrap;
+}
+
+.showcase-action-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.showcase-guide-btn {
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .lang-switch {
@@ -55,6 +134,7 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .lang-switch button {
@@ -80,21 +160,32 @@
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
+/* Expanded Guide Drawer */
+.showcase-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .showcase-cards {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+  align-items: stretch;
 }
 
 .showcase-card {
-  padding: 10px 13px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  cursor: pointer;
 }
 
 .showcase-card:hover {
@@ -109,7 +200,7 @@
 .showcase-card-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
 }
 
 .showcase-card-num {
@@ -138,57 +229,121 @@
 
 .showcase-card-principle {
   font-size: 12px;
+  line-height: 1.42;
   font-weight: 550;
-  color: var(--ink-secondary);
+  color: var(--ink-primary);
 }
 
-.showcase-card-desc {
-  margin: 0;
+.showcase-card-hint {
+  margin: auto 0 0;
   font-size: 11.5px;
-  line-height: 1.45;
+  line-height: 1.42;
   color: var(--ink-muted);
 }
 
-.showcase-walkthrough {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 11.5px;
-  color: var(--ink-secondary);
-  padding-top: 2px;
-}
-
-.walkthrough-label {
-  font-weight: 600;
-  color: var(--ink-primary);
-  white-space: nowrap;
-}
-
-.showcase-walkthrough ol {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-}
-
-.showcase-walkthrough li span {
-  font-family: var(--font-mono);
-  font-weight: 650;
-  color: var(--ink-primary);
-}
-
-.showcase-compact-bar {
+.showcase-drawer-foot {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
 }
 
-.showcase-compact-note {
-  margin-left: 8px;
-  font-size: 12px;
-  color: var(--ink-muted);
+@media (max-width: 960px) {
+  .showcase-cards {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .showcase-strip {
+    padding: 6px 10px 7px;
+    gap: 6px;
+  }
+
+  .showcase-strip-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'brand actions'
+      'pills pills';
+    align-items: center;
+    row-gap: 6px;
+    column-gap: 6px;
+  }
+
+  .showcase-strip-left {
+    display: contents;
+  }
+
+  .showcase-kicker {
+    grid-area: brand;
+    font-size: 12px;
+  }
+
+  .showcase-strip-actions {
+    grid-area: actions;
+    gap: 4px;
+  }
+
+  .showcase-pills-wrap {
+    grid-area: pills;
+    margin: 0 -2px;
+  }
+
+  .showcase-pills-wrap::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 24px;
+    pointer-events: none;
+    background: linear-gradient(to right, transparent, var(--bg-rail));
+  }
+
+  .showcase-pills {
+    padding-right: 18px;
+    gap: 5px;
+  }
+
+  .showcase-pill {
+    height: 26px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
+  .showcase-pill-label-desktop {
+    display: none;
+  }
+
+  .showcase-pill-label-mobile {
+    display: inline;
+  }
+
+  .showcase-action-btn {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  .showcase-guide-btn {
+    height: 24px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
+
+  .lang-switch button {
+    height: 18px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  /* Ensure mobile floating "+ New chat" FAB never overlaps the last session row */
+  .app-frame[data-mobile-layer='list'] .sidebar .side-scroll {
+    padding-bottom: calc(96px + var(--pier-safe-bottom, 0px));
+  }
+
+  .app-frame[data-mobile-layer='list'] .sidebar .side-footer {
+    padding-right: 132px;
+  }
 }

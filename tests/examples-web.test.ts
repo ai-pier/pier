@@ -64,12 +64,19 @@ test(
     });
     page.on('pageerror', (error) => errors.push(error.message));
 
-    // 1. Default landing: aligned 1:1 with v0.16 (no Mesh, no left-rail API/Protocol tab)
+    // 1. Default landing: compact single-line topbar <= 56px & Strategy A default thread
     await page.goto(new URL(examplesPath, address).href);
     const card01 = page.getByTestId('showcase-card-context');
-    await card01.getByText('通用跨事项零 Git 噪音与 @ 上下文').waitFor();
+    await card01.getByText('通用多线协同').waitFor();
     assert.equal(await card01.getAttribute('aria-current'), 'page');
-    await page.getByTestId('thread-title').getByText('支付回调流式输出超时修复').waitFor();
+    const stripHeight = await page.evaluate(() =>
+      Math.round(
+        document.querySelector('[data-testid="showcase-strip"]')?.getBoundingClientRect().height ??
+          999,
+      ),
+    );
+    assert.ok(stripHeight <= 56, `Desktop showcase topbar ${stripHeight}px exceeds 56px`);
+    await page.getByTestId('thread-title').getByText('前端体验与接口收尾').waitFor();
 
     const nav = page.getByRole('navigation', { name: '主导航' });
     assert.equal(await nav.getByRole('tab', { name: /协作网|Mesh/ }).count(), 0);
@@ -133,7 +140,7 @@ test(
 
     // 3. Cross-device @mention chip slide-over preview + rich native thread features
     const chip = page.getByTestId('message-mention').first();
-    await chip.getByText('@排查支付回调超时与堆栈定位').waitFor();
+    await chip.getByText('@排查发布页首屏加载与接口延迟').waitFor();
     await chip.click();
     const sidePane = page.getByTestId('pier-side-pane');
     await sidePane.getByText('stream-writer.ts', { exact: false }).waitFor();
@@ -148,19 +155,19 @@ test(
     await page.keyboard.press('Escape');
     await replyInput.fill('');
 
-    await page.getByRole('table').getByText('1,280 req/s', { exact: true }).waitFor();
+    await page.getByRole('table').getByText('发布会方案与竞品纪要', { exact: true }).waitFor();
     await page.getByRole('button', { name: '已工作 13s' }).click();
-    await page.getByText('已读取开发机 Agy App 会话上下文', { exact: false }).waitFor();
-    await page.getByRole('button', { name: '查看 多节点吞吐与延迟对比' }).click();
+    await page.getByText('已读取开发机定位的流式缓冲根因', { exact: false }).waitFor();
+    await page.getByRole('button', { name: '查看 发布跨端协同进度与体验对比' }).click();
     await page
       .getByRole('dialog', { name: '图片预览' })
-      .getByRole('img', { name: '多节点吞吐与延迟对比' })
+      .getByRole('img', { name: '发布跨端协同进度与体验对比' })
       .waitFor();
     await page.keyboard.press('Escape');
-    await page.getByText('多端交付验收 · HTML 交互看板', { exact: true }).scrollIntoViewIfNeeded();
-    const frame = page.frameLocator('iframe[title="多端交付验收 · HTML 交互看板"]');
-    await frame.getByRole('button', { name: '对比优化前基线' }).click();
-    await frame.getByText('74 ms', { exact: true }).waitFor();
+    await page.getByText('Q2 发布验收清单 · 交互看板', { exact: true }).scrollIntoViewIfNeeded();
+    const frame = page.frameLocator('iframe[title="Q2 发布验收清单 · 交互看板"]');
+    await frame.getByRole('button', { name: '对比优化前状态' }).click();
+    await frame.getByText('优化前 · 需等待整包加载', { exact: true }).waitFor();
 
     // ETag cache & disconnect/resync verification
     await page.getByText('演示数据 · 连接与缓存', { exact: true }).click();
@@ -169,26 +176,29 @@ test(
     await page.getByRole('button', { name: '读最近 2 轮' }).click();
     await page.getByText('版本未变，已复用缓存。').waitFor();
 
-    await page.getByRole('button', { name: '跨设备接力验证修复' }).click();
+    await page.getByRole('button', { name: '跨设备接力核对收尾' }).click();
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await page.getByRole('button', { name: /中断/ }).waitFor();
     await page.getByRole('button', { name: '断开事件' }).click();
     await page.getByRole('button', { name: '重连并补读' }).waitFor();
     await page.clock.fastForward(3000);
-    const summary = page.getByText('已承接开发机 Agy App 会话上下文并完成修复验证', {
+    const summary = page.getByText('已承接开发机定位上下文并完成发布前收尾', {
       exact: false,
     });
     assert.equal(await summary.count(), 0);
     await page.getByRole('button', { name: '重连并补读' }).click();
     await summary.waitFor();
 
-    // 4. Non-Git directory session: Git tool MUST auto-hide in "工具 ⌄" via watchVisibility
+    // 4. Non-Git directory session: Git tool MUST auto-hide in "工具 ⌄"
     const sidebar = page.getByRole('complementary', { name: '会话列表' });
     await sidebar
       .getByTestId('session-row')
-      .filter({ hasText: '本地发布备忘（非 Git 目录）' })
+      .filter({ hasText: '发布会方案与竞品纪要（非 Git 目录）' })
       .click();
-    await page.getByTestId('thread-title').getByText('本地发布备忘（非 Git 目录）').waitFor();
+    await page
+      .getByTestId('thread-title')
+      .getByText('发布会方案与竞品纪要（非 Git 目录）')
+      .waitFor();
     await toolsBtn.click();
     const nonGitMenu = page.getByTestId('plugin-sidepane-tools-menu');
     await nonGitMenu.getByRole('menuitem', { name: '文件' }).waitFor();
@@ -198,8 +208,8 @@ test(
     // 5. Card 02: Matters Lead + upgraded A/B/C Decision Card + Multi-segment final_answer timeline
     await page.getByTestId('showcase-card-matters').click();
     await page.locator('[data-testid="showcase-card-matters"][aria-current="page"]').waitFor();
-    await page.getByText('阶段一 · 根因确认与跨设备派发', { exact: false }).waitFor();
-    await page.getByText('阶段二 · 压测回归全绿', { exact: false }).waitFor();
+    await page.getByText('阶段一 · 多线并行推进与省额护盘', { exact: false }).waitFor();
+    await page.getByText('阶段二 · 交叉复核全绿', { exact: false }).waitFor();
     const decisionCard = page.getByTestId('showcase-decision-card');
     await decisionCard.getByTestId('decision-rationale-toggle').click();
     await decisionCard.getByTestId('decision-rationale-body').waitFor();
@@ -218,7 +228,7 @@ test(
       .waitFor();
 
     await nav.getByRole('tab', { name: /定时任务/ }).click();
-    await page.getByTestId('showcase-cron-view').getByText('工作日网关回归巡检').waitFor();
+    await page.getByTestId('showcase-cron-view').getByText('工作日发布健康巡检').waitFor();
     await page.getByTestId('showcase-cron-view').getByText('一次性触发', { exact: true }).waitFor();
     await page.getByTestId('showcase-cron-assist-bar').getByText('每天早 9 点汇总事项进展').click();
     await page.getByTestId('showcase-cron-assist-notice').waitFor();
@@ -253,20 +263,20 @@ test(
     await providersDialog.getByTestId('dual-template-custom').waitFor();
     await providersDialog.getByRole('button', { name: '关闭' }).click();
 
-    // 7. Open Substrate X-Ray modal from top ShowcaseGuide bar & EN locale switch
+    // 7. Expand Guide Drawer -> Open Substrate X-Ray modal & EN locale switch
+    await page.getByTestId('showcase-guide-toggle').click();
+    await page.getByTestId('showcase-guide-drawer').waitFor();
     await page.getByRole('button', { name: '查看底层原语' }).click();
     const protocolDialog = page.getByRole('dialog', { name: '开放能力底座' });
     await protocolDialog.getByText('设计初心：能力底座开放，插件与界面可拆可换').waitFor();
     await protocolDialog.getByText('AI Pier v0.16 · 开放能力底座原语映射').waitFor();
     await protocolDialog.getByRole('button', { name: '关闭' }).click();
+    await page.getByTestId('showcase-guide-toggle').click();
 
     await page.getByTestId('locale-en').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'en');
     await page.getByTestId('showcase-card-context').click();
-    await page
-      .getByTestId('showcase-card-context')
-      .getByText('General Non-Git Matters & @Context')
-      .waitFor();
+    await page.getByTestId('showcase-card-context').getByText('Multi-Track').first().waitFor();
     await page.getByTestId('locale-zh').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'zh');
 
