@@ -245,6 +245,9 @@ export interface MattersStoreLike {
     },
   ): MaybePromise<AtomicAssignSessionResult>;
   getHabitLearningState(matterId: string): MaybePromise<MatterHabitLearningRecord | undefined>;
+  findHabitLearningBySessionId(
+    sessionId: string,
+  ): MaybePromise<MatterHabitLearningRecord | undefined>;
   claimHabitLearning(
     matterId: string,
     input: { operationId: string; nowIso: string; staleStartingMs: number },
@@ -257,7 +260,7 @@ export interface MattersStoreLike {
     operationId: string,
     sessionId: string,
     nowIso: string,
-  ): MaybePromise<MatterHabitLearningRecord | undefined>;
+  ): MaybePromise<boolean>;
   settleHabitLearning(
     matterId: string,
     operationId: string,

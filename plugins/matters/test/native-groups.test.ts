@@ -189,6 +189,28 @@ test('discoverNativeGroups isolates profiles, native/folder vs directory keys, o
   assert.ok(winRepo);
   assert.equal(winRepo.name, 'payments');
   assert.equal(winRepo.sessionCount, 2);
+
+  // P2-3: Custom Windows local homeDir (e.g. D:\Profiles\alice) must be excluded, while its subdir is grouped.
+  const winCustomLocal = discoverNativeGroups({
+    sessions: [
+      makeSession({ id: `${PROFILE_A}.wloc1`, cwd: 'D:\\Profiles\\alice' }),
+      makeSession({ id: `${PROFILE_A}.wloc2`, cwd: 'D:/Profiles/alice/' }),
+      makeSession({ id: `${PROFILE_A}.wsub1`, cwd: 'D:\\Profiles\\alice\\my-app' }),
+      makeSession({ id: `${PROFILE_A}.wsub2`, cwd: 'D:\\Profiles\\alice\\my-app\\' }),
+    ],
+    bindings: [],
+    matters: [],
+    includeDirectories: true,
+    homeDir: 'D:\\Profiles\\alice',
+  });
+  assert.equal(
+    winCustomLocal.some((g) => g.name.toLowerCase() === 'alice'),
+    false,
+  );
+  assert.equal(
+    winCustomLocal.some((g) => g.name === 'my-app'),
+    true,
+  );
 });
 
 test('buildHabitLearningPrompt isolates untrusted metadata inside a JSON fence and restricts tools', () => {
@@ -212,7 +234,8 @@ test('buildHabitLearningPrompt isolates untrusted metadata inside a JSON fence a
   assert.match(prompt, /<<<UNTRUSTED_DATA_JSON>>>/);
   assert.match(prompt, /<<<END_UNTRUSTED_DATA_JSON>>>/);
   assert.match(prompt, /不可信待分析数据/);
-  assert.match(prompt, /仅允许调用只读 `session_read` 与 `matter_memory_upsert`/);
+  assert.match(prompt, /pierMcp: "read"/);
+  assert.match(prompt, /已提炼用户习惯与仓库规范建议/);
   // Untrusted newlines/bidi chars inside metadata must be flattened inside JSON.
   assert.equal(prompt.includes('\u202E'), false);
 });
@@ -225,6 +248,7 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
     agent: string;
     cwd: string;
     text: string;
+    pierMcp?: string;
     settings?: Record<string, unknown>;
   }> = [];
 
@@ -265,6 +289,10 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
 
   let nextCreatedIndex = 1;
   let createDelayMs = 0;
+  let listSessionsDropId: string | undefined;
+  const eventHandlers: Array<
+    (event: { type: string; sessionId: string; activity?: { state: string } }) => void
+  > = [];
   const sessionCreatedHandlers: Array<
     (info: {
       sessionId: string;
@@ -293,7 +321,10 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
     registerSendPromptContributor() {},
     registerRoutingScopeAuthorizer() {},
     registerDefaultPermissionModeResolver() {},
-    onEvent() {
+    onEvent(
+      handler: (event: { type: string; sessionId: string; activity?: { state: string } }) => void,
+    ) {
+      eventHandlers.push(handler);
       return () => {};
     },
     onHumanSend() {
@@ -312,6 +343,7 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
     },
     notifyWorkspaceChange() {},
     emitPluginEvent() {},
+    log() {},
     async readOperation() {
       return undefined;
     },
@@ -330,7 +362,12 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
       return { pierMcp: true };
     },
     async listSessions() {
-      return { sessions, issues: [] };
+      return {
+        sessions: listSessionsDropId
+          ? sessions.filter((s) => s.id !== listSessionsDropId)
+          : sessions,
+        issues: [],
+      };
     },
     async listSessionsForRequest(req: unknown) {
       const headers = (req as { headers?: Record<string, string | undefined> })?.headers;
@@ -356,6 +393,7 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
       cwd: string;
       text: string;
       requestId?: string;
+      pierMcp?: string;
       settings?: Record<string, unknown>;
       pluginData?: Record<string, unknown>;
     }) {
@@ -366,6 +404,7 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
         agent: input.agent,
         cwd: input.cwd,
         text: input.text,
+        pierMcp: input.pierMcp,
         settings: input.settings,
       });
       const sessionId = `${PROFILE_A}.coord${nextCreatedIndex++}`;
@@ -443,6 +482,17 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
     assert.equal(preview.items[1].skippedCount, 1);
     assert.equal((await client.listMatters()).length, 1);
 
+    // P2-4: dryRun + reassign=true across overlapping groups must STILL count shared s1 only once!
+    const previewReassign = await client.importNativeGroups({
+      groupKeys: [secCoreKey, projCoreKey],
+      dryRun: true,
+      reassign: true,
+    });
+    assert.equal(previewReassign.assignedSessions, 3); // s1 + s2 + s3 (s1 NOT double-counted in projCoreKey)
+    assert.equal(previewReassign.items[0].assignedCount, 3);
+    assert.equal(previewReassign.items[1].assignedCount, 0);
+    assert.equal(previewReassign.items[1].skippedCount, 1);
+
     // 3. Concurrent imports of the SAME group must create ONLY ONE matter and never double-assign!
     const [impA, impB] = await Promise.all([
       client.importNativeGroups({ groupKeys: [secCoreKey] }),
@@ -470,6 +520,8 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
     assert.equal(startedList.length, 1);
     assert.equal(blockedList.length, 1);
     assert.equal(createdCalls.length, 1);
+    // P1-4: Execution-layer read-only MCP enforcement (strictly 'read', NEVER 'read-write')!
+    assert.equal(createdCalls[0].pierMcp, 'read');
     assert.equal(createdCalls[0].settings?.effort, undefined);
     assert.match(createdCalls[0].text, /<<<UNTRUSTED_DATA_JSON>>>/);
 
@@ -478,15 +530,28 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
     assert.equal(whileRunning.status, 'already_running');
     assert.equal(whileRunning.existingCoordinatorSessionId, startedList[0].coordinatorSessionId);
 
-    // 6. Once native coordinator transitions to `idle` -> converges to completed and allows explicit re-trigger!
+    // 5b. P1-3: If running session temporarily disappears from listSessions() (cold-start / offline device),
+    //     it MUST stay already_running inside grace window and NOT double-spawn!
+    listSessionsDropId = startedList[0].coordinatorSessionId;
+    const whileTemporarilyMissing = await client.learnMatterHabits(importedMatterId);
+    assert.equal(whileTemporarilyMissing.status, 'already_running');
+    assert.equal(createdCalls.length, 1);
+    listSessionsDropId = undefined;
+
+    // 6. P1-3: Real-time event convergence settles running habit-learning immediately when turn.completed fires!
     const coordSession = sessions.find((s) => s.id === startedList[0].coordinatorSessionId)!;
     coordSession.activity = { state: 'idle' };
+    for (const h of eventHandlers) {
+      h({ type: 'turn.completed', sessionId: coordSession.id });
+    }
+    await new Promise((r) => setTimeout(r, 25));
     const reTriggered = await client.learnMatterHabits(importedMatterId, {
       maxHistorySessions: 2,
     });
     assert.equal(reTriggered.status, 'started');
     assert.notEqual(reTriggered.coordinatorSessionId, startedList[0].coordinatorSessionId);
     assert.equal(createdCalls.length, 2);
+    assert.equal(createdCalls[1].pierMcp, 'read');
 
     // 7. > 100 native groups with allNative=true must be rejected with HTTP 400!
     const extraSessions: Session[] = Array.from({ length: 102 }, (_, idx) =>
@@ -521,6 +586,128 @@ test('HTTP/MCP/CLI: concurrent import, dryRun dedup, >100 cap, anti-stealing, an
   } finally {
     await handle?.close?.();
     await app.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('triggerMatterHabitLearning handles lost claim without overwriting binding and recovers stale starting via readOperation', async () => {
+  const { MattersStore, triggerMatterHabitLearning } = await import('../src/index.ts');
+  const stateDir = mkdtempSync(join(tmpdir(), 'matters-hl-edge-'));
+  const store = new MattersStore(stateDir);
+  try {
+    const matter = store.createMatter({ title: 'Edge Matter' });
+    store.assignSession(matter.id, {
+      sessionId: `${PROFILE_A}.m1`,
+      role: 'member',
+      contextMode: 'organize',
+    });
+    const sessions: Session[] = [
+      makeSession({
+        id: `${PROFILE_A}.m1`,
+        cwd: '/workspace/edge',
+        updatedAt: '2026-12-22T10:00:00.000Z',
+      }),
+    ];
+
+    // Case A: markHabitLearningRunning returns false (claim lost concurrently) -> throws 409 & does NOT bind new session!
+    const fakeHostLostClaim = {
+      listRuntimeRoots: () => [
+        {
+          agent: 'codex',
+          label: 'Codex',
+          sourcePrefix: PROFILE_A,
+          rootDir: '/tmp',
+          identityNamespace: 'codex',
+        },
+      ],
+      creationCapabilities: async () => ({ pierMcp: true }),
+      listSessions: async () => ({ sessions, issues: [] }),
+      listSessionsForRequest: async () => ({ sessions, issues: [] }),
+      readOperation: async () => undefined,
+      createSession: async () => {
+        // Simulate another request settling/taking over our claim while createSession was in flight.
+        const current = store.getHabitLearningState(matter.id)!;
+        store.settleHabitLearning(
+          matter.id,
+          current.operationId,
+          'failed',
+          '2026-12-22T12:00:01.000Z',
+          'taken_over',
+        );
+        return { nativeId: 'orphan1', sessionId: `${PROFILE_A}.orphan1` };
+      },
+    } as unknown as PierPluginServerHost;
+
+    await assert.rejects(
+      () =>
+        triggerMatterHabitLearning({
+          host: fakeHostLostClaim,
+          store,
+          resolvePierMcp: async (mode) => mode,
+          req: {},
+          matter,
+          now: () => new Date('2026-12-22T12:00:00.000Z'),
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'habit_learning_claim_lost',
+    );
+    assert.equal(store.getBinding(`${PROFILE_A}.orphan1`), undefined);
+
+    // Case B: stale 'starting' whose operationId actually completed in host.readOperation -> recovers instead of spawning a duplicate!
+    const staleOpId = '11111111-1111-4111-8111-111111111111';
+    store.claimHabitLearning(matter.id, {
+      operationId: staleOpId,
+      nowIso: '2026-12-22T11:00:00.000Z',
+      staleStartingMs: 60_000,
+    });
+    let spawned = 0;
+    const recoveredId = `${PROFILE_A}.recovered1`;
+    sessions.push(
+      makeSession({
+        id: recoveredId,
+        cwd: '/workspace/edge',
+        activity: { state: 'running' },
+        updatedAt: '2026-12-22T11:00:05.000Z',
+      }),
+    );
+    const fakeHostRecover = {
+      listRuntimeRoots: () => [
+        {
+          agent: 'codex',
+          label: 'Codex',
+          sourcePrefix: PROFILE_A,
+          rootDir: '/tmp',
+          identityNamespace: 'codex',
+        },
+      ],
+      creationCapabilities: async () => ({ pierMcp: true }),
+      listSessions: async () => ({ sessions, issues: [] }),
+      listSessionsForRequest: async () => ({ sessions, issues: [] }),
+      readOperation: async (id: string) =>
+        id === staleOpId
+          ? { state: 'completed', receipt: { nativeId: 'recovered1', sessionId: recoveredId } }
+          : undefined,
+      createSession: async () => {
+        spawned += 1;
+        return { nativeId: 'dup', sessionId: `${PROFILE_A}.dup` };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const recovered = await triggerMatterHabitLearning({
+      host: fakeHostRecover,
+      store,
+      resolvePierMcp: async (mode) => mode,
+      req: {},
+      matter,
+      staleStartingMs: 60_000,
+      now: () => new Date('2026-12-22T12:00:00.000Z'),
+    });
+    assert.equal(recovered.status, 'already_running');
+    assert.equal(recovered.existingCoordinatorSessionId, recoveredId);
+    assert.equal(spawned, 0);
+    assert.equal(store.getHabitLearningState(matter.id)?.status, 'running');
+    assert.equal(store.getHabitLearningState(matter.id)?.sessionId, recoveredId);
+  } finally {
+    store.close();
     rmSync(stateDir, { recursive: true, force: true });
   }
 });

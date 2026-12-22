@@ -132,9 +132,9 @@ export const matterNativeGroupTools: readonly PluginAgentToolDefinition[] = [
   },
   {
     name: 'matter_learn_habits',
-    title: '为事项启动历史习惯学习主控',
+    title: '为事项启动只读历史习惯学习主控',
     description:
-      '为已有事项创建一个独立的主控会话，只读梳理最近有界 N 条历史成员会话并沉淀结构化共享习惯记忆（含防重入检查）。',
+      '为已有事项创建一个严格只读权限（pierMcp="read"）的独立主控会话，梳理最近有界 N 条历史成员会话并输出结构化习惯建议供用户审阅确认（含防重入检查）。',
     access: 'read-write',
     annotations: {
       readOnlyHint: false,

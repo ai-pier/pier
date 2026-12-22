@@ -149,6 +149,13 @@ export function isGenericExcludedDirectory(
   if (isWindowsPath(normalizedPath)) {
     if (WINDOWS_USER_HOME_RE.test(normalizedPath)) return true;
     if (WINDOWS_GENERIC_ROOT_RE.test(normalizedPath)) return true;
+    if (!options.isRemote && options.localHomeDir) {
+      const pathLower = normalizedPath.toLowerCase();
+      const homeLower = options.localHomeDir.toLowerCase();
+      if (pathLower === homeLower || homeLower.startsWith(pathLower + '\\')) {
+        return true;
+      }
+    }
     const segments = normalizedPath.split('\\').filter(Boolean);
     if (segments.length < 3) return true;
     return false;

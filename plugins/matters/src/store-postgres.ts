@@ -33,6 +33,7 @@ import { handoverCoordinatorPostgres } from './store-handover.ts';
 import {
   assignSessionIfEligiblePostgres,
   claimHabitLearningPostgres,
+  findHabitLearningBySessionPostgres,
   findMatterBySourceGroupPostgres,
   findOrCreateMatterBySourceGroupPostgres,
   getHabitLearningPostgres,
@@ -148,6 +149,13 @@ export class PostgresMattersStore
     return getHabitLearningPostgres(this.db, this.tables, matterId);
   }
 
+  async findHabitLearningBySessionId(
+    sessionId: string,
+  ): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return findHabitLearningBySessionPostgres(this.db, this.tables, sessionId);
+  }
+
   async claimHabitLearning(
     matterId: string,
     input: { operationId: string; nowIso: string; staleStartingMs: number },
@@ -161,7 +169,7 @@ export class PostgresMattersStore
     operationId: string,
     sessionId: string,
     nowIso: string,
-  ): Promise<MatterHabitLearningRecord | undefined> {
+  ): Promise<boolean> {
     this.ensureOpen();
     return markHabitLearningRunningPostgres(
       this.db,

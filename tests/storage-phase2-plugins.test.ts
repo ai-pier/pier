@@ -384,14 +384,31 @@ async function runMattersStoreContract(
     ]);
     assert.equal([claim1, claim2].filter((c) => c.acquired).length, 1);
     const winnerOp = claim1.acquired ? hlOp1 : hlOp2;
-    const runningRec = await store.markHabitLearningRunning(
+    const wrongOpMark = await store.markHabitLearningRunning(
+      root.id,
+      randomUUID(),
+      'codex.hl.wrong',
+      '2026-01-01T00:00:04.000Z',
+    );
+    assert.equal(wrongOpMark, false);
+    const markedRunning = await store.markHabitLearningRunning(
       root.id,
       winnerOp,
       'codex.hl.coord1',
       '2026-01-01T00:00:05.000Z',
     );
-    assert.equal(runningRec?.status, 'running');
-    assert.equal(runningRec?.sessionId, 'codex.hl.coord1');
+    assert.equal(markedRunning, true);
+    // Calling markHabitLearningRunning a second time once already 'running' must return false.
+    const duplicateMark = await store.markHabitLearningRunning(
+      root.id,
+      winnerOp,
+      'codex.hl.coord2',
+      '2026-01-01T00:00:06.000Z',
+    );
+    assert.equal(duplicateMark, false);
+    const foundBySession = await store.findHabitLearningBySessionId('codex.hl.coord1');
+    assert.equal(foundBySession?.matterId, root.id);
+    assert.equal(foundBySession?.status, 'running');
     await store.deleteMatter(raceResults[0].matter.id);
     await store.deleteMatter(otherOwnerMatter.matter.id);
     const child = await store.createMatter({

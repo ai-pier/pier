@@ -26,6 +26,7 @@ import { registerDispatchRoute } from './routes/dispatch.ts';
 import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
 import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
+import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
 
 export { dispatchTarget } from './routes/dispatch.ts';
 export { MattersStore, SqliteMatterMemoryStore, type MatterMemoryStore } from './store.ts';
@@ -163,7 +164,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       });
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
-      unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
+      unsubscribes.push(
+        host.onEvent((event) => {
+          void reconcileHabitLearningOnEvent(store, event).catch(() => {});
+          return engine.handleEvent(event);
+        }),
+      );
       unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
 
       // A request can rebuild its envelope. Keep only its final counts until creation succeeds.

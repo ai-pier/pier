@@ -77,6 +77,7 @@ import { handoverCoordinatorSqlite } from './store-handover.ts';
 import {
   assignSessionIfEligibleSqlite,
   claimHabitLearningSqlite,
+  findHabitLearningBySessionSqlite,
   findMatterBySourceGroupSqlite,
   findOrCreateMatterBySourceGroupSqlite,
   getHabitLearningSqlite,
@@ -596,6 +597,10 @@ export class MattersStore {
     return getHabitLearningSqlite(this.db, matterId);
   }
 
+  findHabitLearningBySessionId(sessionId: string): MatterHabitLearningRecord | undefined {
+    return findHabitLearningBySessionSqlite(this.db, sessionId);
+  }
+
   claimHabitLearning(
     matterId: string,
     input: { operationId: string; nowIso: string; staleStartingMs: number },
@@ -608,7 +613,7 @@ export class MattersStore {
     operationId: string,
     sessionId: string,
     nowIso: string,
-  ): MatterHabitLearningRecord | undefined {
+  ): boolean {
     return markHabitLearningRunningSqlite(this.db, matterId, operationId, sessionId, nowIso);
   }
 

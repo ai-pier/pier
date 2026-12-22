@@ -199,6 +199,7 @@ export function registerNativeGroupsRoutes(
       const bindingBySession = new Map<string, Pick<MatterSessionBinding, 'matterId'>>(
         bindings.map((b) => [b.sessionId, { matterId: b.matterId }]),
       );
+      const simulatedAssignedThisBatch = new Set<string>();
       const items: ImportNativeGroupItemResult[] = [];
       let createdMatters = 0;
       let reusedMatters = 0;
@@ -221,6 +222,10 @@ export function registerNativeGroupsRoutes(
           const plannedSessionIds: string[] = [];
           let skipped = 0;
           for (const session of group.sessions) {
+            if (simulatedAssignedThisBatch.has(session.id)) {
+              skipped += 1;
+              continue;
+            }
             const currentBinding = bindingBySession.get(session.id);
             if (currentBinding) {
               if (currentBinding.matterId === simulatedMatterId) {
@@ -247,6 +252,7 @@ export function registerNativeGroupsRoutes(
               }
             }
             plannedSessionIds.push(session.id);
+            simulatedAssignedThisBatch.add(session.id);
             // Update simulated state so shared sessions across multiple groups are never double-counted.
             bindingBySession.set(session.id, { matterId: simulatedMatterId });
           }
