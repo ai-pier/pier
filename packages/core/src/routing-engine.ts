@@ -18,15 +18,19 @@ import type {
 } from './routing-schema.ts';
 import {
   assessCandidateQuota,
+  classifyBudgetEligibility,
   formatQuotaSummary,
   normalizeRoutingProvider,
   routingModelMatchesId,
+  type RoutingBudgetEligibility,
   type RoutingQuotaAssessment,
 } from './routing-quota.ts';
 import {
+  computeAllowedEfforts,
   findForbidViolation,
   policyEntryMatches,
   preferenceRuleMatchesCandidate,
+  resolveEffortCap,
   ruleHasAnyMatcher,
   ruleMatchesRole,
   selectEffortForModel,
@@ -34,6 +38,7 @@ import {
 
 export interface RoutingCatalogChannel {
   deviceId: string;
+  sourceBindingId?: string;
   agent: string;
   provider: string;
   catalog: ReplyModels;
@@ -56,7 +61,9 @@ export interface RoutingEngineInput {
   channels: readonly RoutingCatalogChannel[];
   quotaDevice?: RoutingQuotaDeviceSnapshot;
   policy?: RoutingPolicyPack;
+  /** Personal workspace preference rules (strictly higher precedence than scoped rules). */
   workspacePreferences?: readonly RoutingPreferenceRule[];
+  /** Shared/scoped preference rules ordered nearest-first (current scope before ancestors). */
   scopedPreferences?: readonly RoutingPreferenceRule[];
   revisions: {
     catalog: string;
@@ -73,7 +80,9 @@ interface Candidate {
   effort?: string;
   quota: RoutingQuotaAssessment;
   weeklyReserveThreshold?: number;
+  budgetEligibility: RoutingBudgetEligibility;
   belowWeeklyReserve: boolean;
+  satisfiesScopedRequire: boolean;
   preferenceRank: number;
   policyRank: number;
   rolePresetMatch: boolean;
@@ -104,9 +113,41 @@ function computeValiditySeconds(
   return Math.max(0, ttl);
 }
 
+function extractRequiredEffort(rules: readonly RoutingPreferenceRule[]): string | undefined {
+  for (const rule of rules) {
+    if (rule.action === 'require' && rule.effort) return rule.effort;
+  }
+  return undefined;
+}
+
+function rulesSatisfiedByModel(
+  rules: readonly RoutingPreferenceRule[],
+  candidate: {
+    role: string;
+    agent: string;
+    provider: string;
+    model: ReplyModel;
+    rawModel: string;
+    availableEfforts: readonly string[];
+  },
+): RoutingPreferenceRule | undefined {
+  return rules.find(
+    (rule) =>
+      !preferenceRuleMatchesCandidate(rule, {
+        role: candidate.role,
+        agent: candidate.agent,
+        provider: candidate.provider,
+        model: candidate.model,
+        rawModel: candidate.rawModel,
+        availableEfforts: candidate.availableEfforts,
+      }),
+  );
+}
+
 /**
  * Pure deterministic model + effort routing resolver.
- * Never mutates state, never performs network I/O, never fabricates quota.
+ * Precedence: explicit (this turn) > workspace (personal) > scoped (shared) > policy pack > neutral default.
+ * Global hard `forbid` rules across all scopes can never be relaxed by any lower or shared rule.
  */
 export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecision {
   const nowMs = input.nowMs ?? Date.now();
@@ -118,12 +159,21 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
   const explicit = input.explicit ?? {};
   const workspaceRules = input.workspacePreferences ?? [];
   const scopedRules = input.scopedPreferences ?? [];
+
+  // Hard forbid rules apply globally across workspace and shared scopes.
   const allForbidRules = [...workspaceRules, ...scopedRules].filter((r) => r.action === 'forbid');
-  const activeRequireRules = [...scopedRules, ...workspaceRules].filter(
+  // Strict precedence: personal workspace > shared scoped rules.
+  const workspaceRequireRules = workspaceRules.filter(
     (r) => r.action === 'require' && ruleMatchesRole(r, role) && ruleHasAnyMatcher(r),
   );
-  const orderedPreferRules = [...scopedRules, ...workspaceRules].filter(
+  const scopedRequireRules = scopedRules.filter(
+    (r) => r.action === 'require' && ruleMatchesRole(r, role) && ruleHasAnyMatcher(r),
+  );
+  const orderedPreferRules = [...workspaceRules, ...scopedRules].filter(
     (r) => r.action === 'prefer' && ruleMatchesRole(r, role) && ruleHasAnyMatcher(r),
+  );
+  const allCapRules = [...workspaceRules, ...scopedRules].filter(
+    (r) => r.action === 'capEffort' && ruleMatchesRole(r, role) && Boolean(r.effort),
   );
   const rolePolicyEntries = [
     ...(input.policy?.roles[role] ?? []),
@@ -210,26 +260,9 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         effort: explicit.effort,
       });
       if (forbidViolation) {
-        firstBlocked ??= { code: 'route_forbidden', message: forbidViolation.reason };
-        continue;
-      }
-
-      const failedRequire = activeRequireRules.find(
-        (rule) =>
-          !preferenceRuleMatchesCandidate(rule, {
-            role,
-            agent: channel.agent,
-            provider,
-            model,
-            rawModel: explicit.model ?? model.id,
-            effort: explicit.effort ?? rule.effort,
-          }),
-      );
-      if (failedRequire) {
-        firstBlocked ??= {
-          code: 'requirement_not_met',
-          message: `Candidate does not satisfy ${failedRequire.scope} require rule`,
-        };
+        if (!firstBlocked || firstBlocked.code === 'requirement_not_met') {
+          firstBlocked = { code: 'route_forbidden', message: forbidViolation.reason };
+        }
         continue;
       }
 
@@ -241,6 +274,65 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         continue;
       }
 
+      const effortCap = resolveEffortCap(allCapRules, {
+        role,
+        agent: channel.agent,
+        provider,
+        model,
+      });
+      const effortCapsInfo = computeAllowedEfforts(model, channel.catalog, {
+        role,
+        allowLongRun,
+        forbidRules: allForbidRules,
+        effortCap,
+        agent: channel.agent,
+        provider,
+      });
+
+      // Workspace `require` rules always enforce hard eligibility first.
+      const failedWorkspaceRequire = rulesSatisfiedByModel(workspaceRequireRules, {
+        role,
+        agent: channel.agent,
+        provider,
+        model,
+        rawModel: explicit.model ?? model.id,
+        availableEfforts: effortCapsInfo.availableIds,
+      });
+      if (failedWorkspaceRequire) {
+        firstBlocked ??= {
+          code: 'requirement_not_met',
+          message: `Candidate does not satisfy ${failedWorkspaceRequire.scope} require rule`,
+        };
+        continue;
+      }
+
+      const failedScopedRequire = rulesSatisfiedByModel(scopedRequireRules, {
+        role,
+        agent: channel.agent,
+        provider,
+        model,
+        rawModel: explicit.model ?? model.id,
+        availableEfforts: effortCapsInfo.availableIds,
+      });
+      const satisfiesScopedRequire = failedScopedRequire === undefined;
+
+      // When no workspace require rules exist, scoped require rules are hard constraints immediately.
+      if (workspaceRequireRules.length === 0 && !satisfiesScopedRequire) {
+        firstBlocked ??= {
+          code: 'requirement_not_met',
+          message: `Candidate does not satisfy ${failedScopedRequire.scope} require rule`,
+        };
+        continue;
+      }
+
+      const workspaceReqEffort = extractRequiredEffort(workspaceRequireRules);
+      const scopedReqEffort = satisfiesScopedRequire
+        ? extractRequiredEffort(scopedRequireRules)
+        : undefined;
+      const requiredEffort = workspaceReqEffort ?? scopedReqEffort;
+
+      // P1-3: match `prefer` rules WITH effort capability awareness so `(model, effort)`
+      // preferences boost both model ranking and effort selection simultaneously.
       const matchingPreferIndex = orderedPreferRules.findIndex((rule) =>
         preferenceRuleMatchesCandidate(rule, {
           role,
@@ -248,6 +340,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
           provider,
           model,
           rawModel: model.id,
+          availableEfforts: effortCapsInfo.allowedIds,
         }),
       );
       const matchingPolicyIndex = rolePolicyEntries.findIndex((entry) =>
@@ -257,7 +350,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         matchingPolicyIndex >= 0 ? rolePolicyEntries[matchingPolicyIndex] : undefined;
 
       const preferredEfforts: string[] = [];
-      for (const rule of [...activeRequireRules, ...orderedPreferRules]) {
+      for (const rule of orderedPreferRules) {
         if (
           rule.effort &&
           preferenceRuleMatchesCandidate(rule, {
@@ -266,7 +359,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
             provider,
             model,
             rawModel: model.id,
-            effort: rule.effort,
+            availableEfforts: effortCapsInfo.allowedIds,
           })
         ) {
           preferredEfforts.push(rule.effort);
@@ -287,7 +380,9 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         role,
         risk,
         explicitEffort: explicit.effort,
+        requiredEffort,
         preferredEfforts,
+        effortCap,
         allowLongRun,
         forbidRules: allForbidRules,
         agent: channel.agent,
@@ -298,6 +393,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         continue;
       }
 
+      // Final verification of forbid and hard require with the resolved concrete effort.
       const effortForbid = findForbidViolation(allForbidRules, {
         role,
         agent: channel.agent,
@@ -308,6 +404,14 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
       });
       if (effortForbid) {
         firstBlocked ??= { code: 'route_forbidden', message: effortForbid.reason };
+        continue;
+      }
+
+      if (requiredEffort && effortSelection.effort !== requiredEffort) {
+        firstBlocked ??= {
+          code: 'requirement_not_met',
+          message: `Resolved effort does not satisfy required effort "${requiredEffort}"`,
+        };
         continue;
       }
 
@@ -325,11 +429,11 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         input.budget?.weeklyReservePercent ??
         matchingPolicyEntry?.weeklyReservePercent ??
         input.policy?.defaults?.weeklyReservePercent;
-      const belowWeeklyReserve =
-        quota.state === 'fresh' &&
-        weeklyReserveThreshold !== undefined &&
-        quota.weeklyRemainingPercent !== undefined &&
-        quota.weeklyRemainingPercent <= weeklyReserveThreshold;
+      const budgetEligibility = classifyBudgetEligibility(quota, {
+        requireFreshQuota: input.budget?.requireFreshQuota,
+        weeklyReservePercent: weeklyReserveThreshold,
+      });
+      const belowWeeklyReserve = budgetEligibility === 'verified_below_reserve';
 
       const reasons: string[] = [];
       if (explicit.model || explicit.agent || explicit.provider) {
@@ -337,6 +441,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
       }
       if (matchingPreferIndex >= 0) pushUnique(reasons, 'preference_matched');
       else if (matchingPolicyIndex >= 0) pushUnique(reasons, 'policy_matched');
+      if (effortCap && !explicit.effort) pushUnique(reasons, 'effort_capped');
       if (needsImages) pushUnique(reasons, 'image_supported');
       if (quota.state === 'fresh') {
         if (belowWeeklyReserve) pushUnique(reasons, 'weekly_below_reserve');
@@ -369,7 +474,9 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         effort: effortSelection.effort,
         quota,
         weeklyReserveThreshold,
+        budgetEligibility,
         belowWeeklyReserve,
+        satisfiesScopedRequire,
         preferenceRank: matchingPreferIndex >= 0 ? matchingPreferIndex : Number.MAX_SAFE_INTEGER,
         policyRank: matchingPolicyIndex >= 0 ? matchingPolicyIndex : Number.MAX_SAFE_INTEGER,
         rolePresetMatch,
@@ -387,36 +494,49 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     );
   }
 
+  // P0-2: if workspace + scoped require both exist, satisfy both when non-empty;
+  // if mutually exclusive, personal workspace wins rather than emptying all candidates.
+  let pool = candidates;
+  if (workspaceRequireRules.length > 0 && scopedRequireRules.length > 0) {
+    const both = candidates.filter((c) => c.satisfiesScopedRequire);
+    if (both.length > 0) pool = both;
+  }
+
+  // P0-1: hard budget constraints strictly filter the eligible winner pool to `verified_ok`.
   const hasHardQuotaConstraint = Boolean(
     input.budget?.requireFreshQuota === true || input.budget?.weeklyReservePercent !== undefined,
   );
   if (hasHardQuotaConstraint) {
-    const freshHealthy = candidates.filter(
-      (c) => c.quota.state === 'fresh' && !c.belowWeeklyReserve,
-    );
-    if (freshHealthy.length === 0) {
-      const unobserved = candidates.find((c) => c.quota.state !== 'fresh');
-      if (unobserved) {
+    const verifiedOk = pool.filter((c) => c.budgetEligibility === 'verified_ok');
+    if (verifiedOk.length === 0) {
+      const missing = pool.find((c) => c.budgetEligibility === 'missing_observation');
+      if (missing) {
+        const missingReason =
+          missing.quota.state === 'fresh'
+            ? 'quota_weekly_window_missing'
+            : `quota_${missing.quota.state}`;
         return {
           status: 'needs_observation',
-          reasons: ['quota_observation_required', `quota_${unobserved.quota.state}`],
-          quota: formatQuotaSummary(unobserved.quota),
+          observationNeeded: true,
+          reasons: ['quota_observation_required', missingReason],
+          quota: formatQuotaSummary(missing.quota),
           revision: input.revisions,
           validForSeconds: 0,
           observationHint:
-            'Quota state is not fresh/verified for a budget-gated decision. Inspect with `pier quota` or refresh explicitly via POST /api/plugins/usage/quota/refresh.',
+            'Fresh verified quota observation covering required windows is needed before applying hard budget constraints.',
         };
       }
-      const sample = candidates[0]!;
+      const sample = pool[0]!;
       return blocked(
         'weekly_reserve_reached',
         `All eligible pools are at or below the ${sample.weeklyReserveThreshold}% weekly reserve`,
         sample.quota,
       );
     }
+    pool = verifiedOk;
   }
 
-  candidates.sort((a, b) => {
+  pool.sort((a, b) => {
     if (a.belowWeeklyReserve !== b.belowWeeklyReserve) return a.belowWeeklyReserve ? 1 : -1;
     if (a.preferenceRank !== b.preferenceRank) return a.preferenceRank - b.preferenceRank;
     if (a.rolePresetMatch !== b.rolePresetMatch) return a.rolePresetMatch ? -1 : 1;
@@ -425,6 +545,9 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     const aDefault = a.model.isDefault ? 0 : 1;
     const bDefault = b.model.isDefault ? 0 : 1;
     if (aDefault !== bDefault) return aDefault - bDefault;
+    const aDefaultGw = a.channel.isDefaultGateway ? 0 : 1;
+    const bDefaultGw = b.channel.isDefaultGateway ? 0 : 1;
+    if (aDefaultGw !== bDefaultGw) return aDefaultGw - bDefaultGw;
     const aNative = normalizeRoutingProvider(a.channel.provider) === nativeProviderId ? 0 : 1;
     const bNative = normalizeRoutingProvider(b.channel.provider) === nativeProviderId ? 0 : 1;
     if (aNative !== bNative) return aNative - bNative;
@@ -435,7 +558,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     );
   });
 
-  const winner = candidates[0]!;
+  const winner = pool[0]!;
   const settings: ReplySettings = {
     provider: normalizeRoutingProvider(winner.channel.provider),
     model: winner.model.id,

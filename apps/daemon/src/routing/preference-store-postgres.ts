@@ -4,12 +4,14 @@ import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/
 import { routingPreferenceRuleSchema, type RoutingPreferenceRule } from '@ai-pier/core/routing';
 import {
   computePreferenceRevision,
+  isPreferenceRuleContentEqual,
   preferenceMatcherKey,
   rowToPreferenceRule,
   type ListRoutingPreferencesFilter,
   type ResetRoutingPreferencesInput,
   type ResetRoutingPreferencesResult,
   type RoutingPreferenceScopeRef,
+  type RoutingPreferenceSnapshot,
   type RoutingPreferenceStoreLike,
   type SetRoutingPreferenceInput,
 } from './preference-store-types.ts';
@@ -77,6 +79,30 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
     );
   }
 
+  private async readSnapshotTx(
+    tx: PluginSqlExecutor,
+    scopes: readonly RoutingPreferenceScopeRef[],
+  ): Promise<RoutingPreferenceSnapshot> {
+    if (scopes.length === 0) return { rules: [], revision: 'pref:0' };
+    const seqs: Array<{ scope: string; scopeId: string; seq: number }> = [];
+    const rules: RoutingPreferenceRule[] = [];
+    for (const ref of scopes) {
+      const meta = await tx.query(
+        `SELECT seq FROM ${this.metaTable} WHERE scope = $1 AND scope_id = $2`,
+        [ref.scope, ref.scopeId],
+      );
+      if (meta.rows[0]?.seq !== undefined) {
+        seqs.push({ scope: ref.scope, scopeId: ref.scopeId, seq: Number(meta.rows[0].seq) });
+      }
+      const res = await tx.query(
+        `SELECT * FROM ${this.table} WHERE scope = $1 AND scope_id = $2 ORDER BY updated_at DESC, id ASC`,
+        [ref.scope, ref.scopeId],
+      );
+      for (const row of res.rows) rules.push(rowToPreferenceRule(row));
+    }
+    return { rules, revision: computePreferenceRevision(seqs, rules) };
+  }
+
   async list(filter: ListRoutingPreferencesFilter = {}): Promise<RoutingPreferenceRule[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -122,22 +148,98 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
         400,
       );
     }
+    if (input.action === 'capEffort' && !input.effort) {
+      throw new PierError('invalid_request', 'capEffort rule must specify effort ceiling.', 400);
+    }
     const nowIso = input.nowIso ?? new Date().toISOString();
     const matcherKey = preferenceMatcherKey(input);
     return this.db.transaction(async (tx) => {
-      const byId = input.id
-        ? (await tx.query(`SELECT * FROM ${this.table} WHERE id = $1`, [input.id])).rows[0]
-        : undefined;
-      const byMatcher = (
-        await tx.query(`SELECT * FROM ${this.table} WHERE matcher_key = $1`, [matcherKey])
+      // Atomic upsert on `matcher_key` when `input.id` is omitted avoids concurrent
+      // check-then-insert unique-constraint races and guarantees monotonic versions.
+      if (!input.id) {
+        const candidateId = randomUUID();
+        const candidateRule = routingPreferenceRuleSchema.parse({
+          id: candidateId,
+          scope: input.scope,
+          scopeId: input.scopeId,
+          action: input.action,
+          ...(input.role !== undefined && { role: input.role }),
+          ...(input.agent !== undefined && { agent: input.agent }),
+          ...(input.provider !== undefined && { provider: input.provider }),
+          ...(input.model !== undefined && { model: input.model }),
+          ...(input.effort !== undefined && { effort: input.effort }),
+          ...(input.note !== undefined && { note: input.note }),
+          version: 1,
+          previousVersion: null,
+          updatedAt: nowIso,
+          updatedBy: input.updatedBy,
+        });
+        const { rows } = await tx.query<Record<string, unknown>>(
+          `INSERT INTO ${this.table} (
+            id, scope, scope_id, action, role, agent, provider, model, effort, note,
+            matcher_key, version, previous_version, updated_at, updated_by
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, NULL, $12, $13)
+          ON CONFLICT(matcher_key) DO UPDATE SET
+            note = excluded.note,
+            version = ${this.table}.version + 1,
+            previous_version = ${this.table}.version,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by
+          WHERE (${this.table}.note IS DISTINCT FROM excluded.note)
+          RETURNING *`,
+          [
+            candidateRule.id,
+            candidateRule.scope,
+            candidateRule.scopeId,
+            candidateRule.action,
+            candidateRule.role ?? null,
+            candidateRule.agent ?? null,
+            candidateRule.provider ?? null,
+            candidateRule.model ?? null,
+            candidateRule.effort ?? null,
+            candidateRule.note ?? null,
+            matcherKey,
+            candidateRule.updatedAt,
+            candidateRule.updatedBy,
+          ],
+        );
+        if (rows[0]) {
+          const saved = rowToPreferenceRule(rows[0]);
+          await this.bumpScopeSeq(tx, saved.scope, saved.scopeId, saved.updatedAt);
+          return saved;
+        }
+        // Content was identical (WHERE skipped the update): return existing row unchanged (idempotent).
+        const existing = (
+          await tx.query<Record<string, unknown>>(
+            `SELECT * FROM ${this.table} WHERE matcher_key = $1`,
+            [matcherKey],
+          )
+        ).rows[0]!;
+        return rowToPreferenceRule(existing);
+      }
+
+      const byId = (
+        await tx.query(`SELECT * FROM ${this.table} WHERE id = $1 FOR UPDATE`, [input.id])
       ).rows[0];
+      const byMatcher = (
+        await tx.query(`SELECT * FROM ${this.table} WHERE matcher_key = $1 FOR UPDATE`, [
+          matcherKey,
+        ])
+      ).rows[0];
+
+      const existingRow = byId ?? byMatcher;
+      if (existingRow && (!byId || !byMatcher || String(byId.id) === String(byMatcher.id))) {
+        const existingRule = rowToPreferenceRule(existingRow);
+        if (isPreferenceRuleContentEqual(existingRule, input)) {
+          return existingRule;
+        }
+      }
 
       if (byId && byMatcher && String(byId.id) !== String(byMatcher.id)) {
         await tx.query(`DELETE FROM ${this.table} WHERE id = $1`, [String(byMatcher.id)]);
       }
-      const existing = byId ?? byMatcher;
-      const id = existing ? String(existing.id) : (input.id ?? randomUUID());
-      const previousVersion = existing ? Number(existing.version) : null;
+      const id = existingRow ? String(existingRow.id) : input.id;
+      const previousVersion = existingRow ? Number(existingRow.version) : null;
       const version = previousVersion === null ? 1 : previousVersion + 1;
 
       const rule = routingPreferenceRuleSchema.parse({
@@ -202,7 +304,7 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
 
   async delete(id: string): Promise<RoutingPreferenceRule | undefined> {
     return this.db.transaction(async (tx) => {
-      const { rows } = await tx.query(`SELECT * FROM ${this.table} WHERE id = $1`, [id]);
+      const { rows } = await tx.query(`SELECT * FROM ${this.table} WHERE id = $1 FOR UPDATE`, [id]);
       const existing = rows[0];
       if (!existing) return undefined;
       const rule = rowToPreferenceRule(existing);
@@ -214,42 +316,33 @@ export class PostgresRoutingPreferenceStore implements RoutingPreferenceStoreLik
 
   async reset(input: ResetRoutingPreferencesInput): Promise<ResetRoutingPreferencesResult> {
     const nowIso = input.nowIso ?? new Date().toISOString();
-    const deletedCount = await this.db.transaction(async (tx) => {
+    return this.db.transaction(async (tx) => {
       const res = await tx.query(`DELETE FROM ${this.table} WHERE scope = $1 AND scope_id = $2`, [
         input.scope,
         input.scopeId,
       ]);
       await this.bumpScopeSeq(tx, input.scope, input.scopeId, nowIso);
-      return Number(res.rowCount ?? 0);
+      const snapshot = await this.readSnapshotTx(tx, [
+        { scope: input.scope, scopeId: input.scopeId },
+      ]);
+      return {
+        deletedCount: Number(res.rowCount ?? 0),
+        scope: input.scope,
+        scopeId: input.scopeId,
+        revision: snapshot.revision,
+      };
     });
-    const revision = await this.revision([{ scope: input.scope, scopeId: input.scopeId }]);
-    return {
-      deletedCount,
-      scope: input.scope,
-      scopeId: input.scopeId,
-      revision,
-    };
+  }
+
+  async snapshotForScopes(
+    scopes: readonly RoutingPreferenceScopeRef[],
+  ): Promise<RoutingPreferenceSnapshot> {
+    if (scopes.length === 0) return { rules: [], revision: 'pref:0' };
+    return this.db.transaction((tx) => this.readSnapshotTx(tx, scopes));
   }
 
   async revision(scopes: readonly RoutingPreferenceScopeRef[]): Promise<string> {
-    if (scopes.length === 0) return 'pref:0';
-    const seqs: Array<{ scope: string; scopeId: string; seq: number }> = [];
-    const rules: RoutingPreferenceRule[] = [];
-    for (const ref of scopes) {
-      const meta = await this.db.query(
-        `SELECT seq FROM ${this.metaTable} WHERE scope = $1 AND scope_id = $2`,
-        [ref.scope, ref.scopeId],
-      );
-      if (meta.rows[0]?.seq !== undefined) {
-        seqs.push({ scope: ref.scope, scopeId: ref.scopeId, seq: Number(meta.rows[0].seq) });
-      }
-      const res = await this.db.query(
-        `SELECT * FROM ${this.table} WHERE scope = $1 AND scope_id = $2`,
-        [ref.scope, ref.scopeId],
-      );
-      for (const row of res.rows) rules.push(rowToPreferenceRule(row));
-    }
-    return computePreferenceRevision(seqs, rules);
+    return (await this.snapshotForScopes(scopes)).revision;
   }
 
   close(): void {

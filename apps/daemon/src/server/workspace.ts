@@ -58,6 +58,7 @@ export function registerWorkspaceRoutes(
     extensionHost,
     permissionDefaultResolvers,
     workspacePermissionSettings,
+    routingService,
     app,
   }: ServerContext,
 ) {
@@ -339,6 +340,14 @@ export function registerWorkspaceRoutes(
           }
         : undefined;
     const permissionMode = effectiveSettings?.permissionMode;
+    await routingService.assertDispatchRouteAllowed(req, {
+      ...(isTargetRemote && { deviceId }),
+      agent: creation.agent,
+      cwd: creation.cwd,
+      provider: effectiveSettings?.provider,
+      model: effectiveSettings?.model,
+      effort: effectiveSettings?.effort,
+    });
     const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
       mentions?.length
         ? await resolveAndFormatMentions({

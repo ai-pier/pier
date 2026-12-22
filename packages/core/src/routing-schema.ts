@@ -25,13 +25,14 @@ export const routingStandardRoles = [
   'debug',
 ] as const;
 
-export const routingPreferenceActions = ['forbid', 'require', 'prefer'] as const;
+export const routingPreferenceActions = ['forbid', 'require', 'prefer', 'capEffort'] as const;
 export type RoutingPreferenceAction = (typeof routingPreferenceActions)[number];
 
 export const routingQuotaStates = [
   'fresh',
   'stale',
   'unknown',
+  'ambiguous',
   'offline',
   'unverified',
   'unsupported',
@@ -45,6 +46,12 @@ export type RoutingQuotaBinding = (typeof routingQuotaBindings)[number];
 
 export const routingDecisionStatuses = ['recommended', 'blocked', 'needs_observation'] as const;
 export type RoutingDecisionStatus = (typeof routingDecisionStatuses)[number];
+
+export const effortKindsSchema = z.record(
+  z.string().min(1).max(32),
+  z.enum(['standard', 'auto-delegate', 'persistent']),
+);
+export const modelDefaultSourceSchema = z.enum(['native', 'inferred']);
 
 export const routingRolePattern = /^[a-z][a-z0-9_-]{0,31}$/;
 export const routingScopePattern = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -70,6 +77,10 @@ export const routingPolicyRoleEntrySchema = z.strictObject({
 });
 export type RoutingPolicyRoleEntry = z.infer<typeof routingPolicyRoleEntrySchema>;
 
+/**
+ * Forward-compatible declarative rate-group metadata carried by policy packs.
+ * Note: P1 surfaces this metadata without claiming distributed RPM enforcement.
+ */
 export const routingRateGroupSchema = z.strictObject({
   id: z.string().min(1).max(64),
   agents: z.array(z.string().regex(agentIdPattern)).max(16).optional(),
@@ -84,7 +95,6 @@ export type RoutingRateGroup = z.infer<typeof routingRateGroupSchema>;
 export const routingPolicyDefaultsSchema = z.strictObject({
   weeklyReservePercent: z.number().finite().min(0).max(100).optional(),
   allowLongRun: z.boolean().optional(),
-  allowPaidOverage: z.boolean().optional(),
 });
 export type RoutingPolicyDefaults = z.infer<typeof routingPolicyDefaultsSchema>;
 
@@ -100,6 +110,7 @@ export const routingPolicyPackSchema = z.strictObject({
   expiresAt: z.iso.datetime().optional(),
   defaults: routingPolicyDefaultsSchema.optional(),
   roles: z.record(routingRoleSchema, z.array(routingPolicyRoleEntrySchema).max(32)),
+  /** Declarative rate-group metadata only (not runtime-enforced RPM limiting in P1). */
   rateGroups: z.array(routingRateGroupSchema).max(64).optional(),
 });
 export type RoutingPolicyPack = z.infer<typeof routingPolicyPackSchema>;
@@ -123,7 +134,6 @@ export const routingPreferenceRuleSchema = z.strictObject({
 export type RoutingPreferenceRule = z.infer<typeof routingPreferenceRuleSchema>;
 
 export const routingBudgetSchema = z.strictObject({
-  allowPaidOverage: z.boolean().optional(),
   allowLongRun: z.boolean().optional(),
   weeklyReservePercent: z.number().finite().min(0).max(100).optional(),
   requireFreshQuota: z.boolean().optional(),
@@ -171,6 +181,7 @@ export const routingDecisionSchema = z.strictObject({
     preference: z.string().min(1).max(128),
   }),
   validForSeconds: z.number().int().min(0),
+  observationNeeded: z.boolean().optional(),
   blockedReason: z.string().max(240).optional(),
   observationHint: z.string().max(240).optional(),
 });

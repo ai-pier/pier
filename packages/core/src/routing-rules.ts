@@ -15,6 +15,30 @@ export interface RoutingForbidViolation {
 const riskOrder: Record<RoutingRiskLevel, number> = { low: 0, medium: 1, high: 2 };
 const highAutoAvoidEfforts = new Set(['xhigh', 'max', 'ultra', 'persistent']);
 
+const effortIntensityRank: Readonly<Record<string, number>> = {
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+  persistent: 8,
+};
+
+export function effortRank(effortId: string): number | undefined {
+  return Object.hasOwn(effortIntensityRank, effortId) ? effortIntensityRank[effortId] : undefined;
+}
+
+export function isEffortWithinCap(effortId: string, capEffortId: string): boolean {
+  if (effortId === capEffortId) return true;
+  const rank = effortRank(effortId);
+  const capRank = effortRank(capEffortId);
+  if (rank === undefined || capRank === undefined) return false;
+  return rank <= capRank;
+}
+
 export function ruleMatchesRole(rule: RoutingPreferenceRule, role?: string): boolean {
   if (!rule.role) return true;
   if (!role) return false;
@@ -39,6 +63,8 @@ export function preferenceRuleMatchesCandidate(
     model?: ReplyModel;
     rawModel?: string;
     effort?: string;
+    availableEfforts?: readonly string[];
+    ignoreEffort?: boolean;
   },
 ): boolean {
   if (!ruleHasAnyMatcher(rule)) return false;
@@ -57,7 +83,15 @@ export function preferenceRuleMatchesCandidate(
     const matchedRaw = candidate.rawModel ? candidate.rawModel === rule.model : false;
     if (!matchedCanonical && !matchedRaw) return false;
   }
-  if (rule.effort && rule.effort !== candidate.effort) return false;
+  if (!candidate.ignoreEffort && rule.effort) {
+    if (candidate.effort !== undefined) {
+      if (rule.effort !== candidate.effort) return false;
+    } else if (candidate.availableEfforts) {
+      if (!candidate.availableEfforts.includes(rule.effort)) return false;
+    } else {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -96,6 +130,48 @@ export function findForbidViolation(
   return undefined;
 }
 
+/**
+ * Resolve the strictest applicable `capEffort` ceiling for a candidate model.
+ * Rules are checked against `(role, agent, provider, model)` ignoring `rule.effort`
+ * because `rule.effort` carries the ceiling value itself.
+ */
+export function resolveEffortCap(
+  capRules: readonly RoutingPreferenceRule[],
+  candidate: {
+    role?: string;
+    agent: string;
+    provider: string;
+    model: ReplyModel;
+  },
+): string | undefined {
+  let strictest: string | undefined;
+  let strictestRank = Number.POSITIVE_INFINITY;
+  for (const rule of capRules) {
+    if (rule.action !== 'capEffort' || !rule.effort) continue;
+    if (
+      !preferenceRuleMatchesCandidate(rule, {
+        role: candidate.role,
+        agent: candidate.agent,
+        provider: candidate.provider,
+        model: candidate.model,
+        rawModel: candidate.model.id,
+        ignoreEffort: true,
+      })
+    ) {
+      continue;
+    }
+    const rank = effortRank(rule.effort);
+    if (strictest === undefined) {
+      strictest = rule.effort;
+      strictestRank = rank ?? Number.POSITIVE_INFINITY;
+    } else if (rank !== undefined && rank < strictestRank) {
+      strictest = rule.effort;
+      strictestRank = rank;
+    }
+  }
+  return strictest;
+}
+
 export function policyEntryMatches(
   entry: RoutingPolicyRoleEntry,
   channel: { agent: string; provider: string },
@@ -118,6 +194,42 @@ export function policyEntryMatches(
   return true;
 }
 
+export function computeAllowedEfforts(
+  model: ReplyModel,
+  catalog: ReplyModels,
+  options: {
+    role: string;
+    allowLongRun: boolean;
+    forbidRules: readonly RoutingPreferenceRule[];
+    effortCap?: string;
+    agent: string;
+    provider: string;
+  },
+): { controlEnabled: boolean; availableIds: string[]; allowedIds: string[] } {
+  const controlEnabled = catalog.controls?.effort !== false && model.efforts.length > 0;
+  if (!controlEnabled) return { controlEnabled: false, availableIds: [], allowedIds: [] };
+  const availableIds = model.efforts.map((entry) => entry.id);
+  const allowedIds = availableIds.filter((effortId) => {
+    if (
+      findForbidViolation(options.forbidRules, {
+        role: options.role,
+        agent: options.agent,
+        provider: options.provider,
+        model,
+        rawModel: model.id,
+        effort: effortId,
+      })
+    ) {
+      return false;
+    }
+    const kind = model.effortKinds?.[effortId] ?? 'standard';
+    if (!options.allowLongRun && kind !== 'standard') return false;
+    if (options.effortCap && !isEffortWithinCap(effortId, options.effortCap)) return false;
+    return true;
+  });
+  return { controlEnabled: true, availableIds, allowedIds };
+}
+
 export function selectEffortForModel(
   model: ReplyModel,
   catalog: ReplyModels,
@@ -125,15 +237,27 @@ export function selectEffortForModel(
     role: string;
     risk: RoutingRiskLevel;
     explicitEffort?: string;
+    requiredEffort?: string;
     preferredEfforts: readonly string[];
+    effortCap?: string;
     allowLongRun: boolean;
     forbidRules: readonly RoutingPreferenceRule[];
     agent: string;
     provider: string;
   },
-): { ok: true; effort?: string } | { ok: false; code: string; message: string } {
-  const effortControlEnabled = catalog.controls?.effort !== false && model.efforts.length > 0;
-  if (!effortControlEnabled) {
+):
+  | { ok: true; effort?: string; allowedIds: string[] }
+  | { ok: false; code: string; message: string } {
+  const { controlEnabled, availableIds, allowedIds } = computeAllowedEfforts(model, catalog, {
+    role: options.role,
+    allowLongRun: options.allowLongRun,
+    forbidRules: options.forbidRules,
+    effortCap: options.effortCap,
+    agent: options.agent,
+    provider: options.provider,
+  });
+
+  if (!controlEnabled) {
     if (options.explicitEffort) {
       return {
         ok: false,
@@ -141,9 +265,16 @@ export function selectEffortForModel(
         message: `Model ${model.id} does not support effort selection`,
       };
     }
-    return { ok: true, effort: undefined };
+    if (options.requiredEffort) {
+      return {
+        ok: false,
+        code: 'requirement_not_met',
+        message: `Model ${model.id} does not support required effort "${options.requiredEffort}"`,
+      };
+    }
+    return { ok: true, effort: undefined, allowedIds: [] };
   }
-  const availableIds = model.efforts.map((entry) => entry.id);
+
   const isForbiddenEffort = (effortId: string) =>
     Boolean(
       findForbidViolation(options.forbidRules, {
@@ -156,6 +287,7 @@ export function selectEffortForModel(
       }),
     );
 
+  // Explicit effort from caller wins over soft preferences/caps, but still respects catalog & forbid.
   if (options.explicitEffort) {
     if (!availableIds.includes(options.explicitEffort)) {
       return {
@@ -171,26 +303,55 @@ export function selectEffortForModel(
         message: `Effort "${options.explicitEffort}" on ${model.id} is forbidden by preference rule`,
       };
     }
-    return { ok: true, effort: options.explicitEffort };
+    if (options.requiredEffort && options.explicitEffort !== options.requiredEffort) {
+      return {
+        ok: false,
+        code: 'requirement_not_met',
+        message: `Explicit effort "${options.explicitEffort}" conflicts with required effort "${options.requiredEffort}"`,
+      };
+    }
+    return { ok: true, effort: options.explicitEffort, allowedIds };
   }
 
-  const allowedIds = availableIds.filter((effortId) => {
-    if (isForbiddenEffort(effortId)) return false;
-    const kind = model.effortKinds?.[effortId] ?? 'standard';
-    if (!options.allowLongRun && kind !== 'standard') return false;
-    return true;
-  });
+  // Hard `require` effort locks the candidate to that exact effort (or disqualifies the candidate).
+  if (options.requiredEffort) {
+    if (!availableIds.includes(options.requiredEffort)) {
+      return {
+        ok: false,
+        code: 'requirement_not_met',
+        message: `Model ${model.id} does not support required effort "${options.requiredEffort}"`,
+      };
+    }
+    if (isForbiddenEffort(options.requiredEffort)) {
+      return {
+        ok: false,
+        code: 'route_forbidden',
+        message: `Required effort "${options.requiredEffort}" on ${model.id} is forbidden`,
+      };
+    }
+    if (options.effortCap && !isEffortWithinCap(options.requiredEffort, options.effortCap)) {
+      return {
+        ok: false,
+        code: 'effort_capped',
+        message: `Required effort "${options.requiredEffort}" exceeds capEffort "${options.effortCap}"`,
+      };
+    }
+    return { ok: true, effort: options.requiredEffort, allowedIds };
+  }
+
   if (allowedIds.length === 0) {
     return {
       ok: false,
-      code: 'no_allowed_effort',
-      message: `No allowed effort level remains for ${model.id}`,
+      code: options.effortCap ? 'effort_capped' : 'no_allowed_effort',
+      message: options.effortCap
+        ? `No effort level for ${model.id} fits within capEffort "${options.effortCap}"`
+        : `No allowed effort level remains for ${model.id}`,
     };
   }
 
   for (const preferred of options.preferredEfforts) {
     if (allowedIds.includes(preferred)) {
-      return { ok: true, effort: preferred };
+      return { ok: true, effort: preferred, allowedIds };
     }
   }
 
@@ -218,9 +379,15 @@ export function selectEffortForModel(
   }
   for (const candidateEffort of desiredOrder) {
     if (allowedIds.includes(candidateEffort)) {
-      return { ok: true, effort: candidateEffort };
+      return { ok: true, effort: candidateEffort, allowedIds };
     }
   }
   const safeStandard = allowedIds.find((id) => !highAutoAvoidEfforts.has(id));
-  return { ok: true, effort: safeStandard ?? allowedIds[0] };
+  if (safeStandard) return { ok: true, effort: safeStandard, allowedIds };
+  // Never silently auto-select `xhigh`/`max`/`ultra`/`persistent` when no lower effort exists unless explicitly requested.
+  return {
+    ok: false,
+    code: 'no_standard_effort',
+    message: `Model ${model.id} exposes only high-cost effort tiers requiring explicit selection`,
+  };
 }

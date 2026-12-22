@@ -494,3 +494,259 @@ test('Explicit unsupported effort, unknown model, or image-incapable model block
   assert.equal(noImages.status, 'blocked');
   assert.equal(noImages.reasons[0], 'image_unsupported');
 });
+
+test('P0-1 & P0-4: hard budget filters winner to verified_ok only, detects missing weekly window, and avoids plugin paths', () => {
+  const chPreferred = makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })]);
+  const chHealthy = makeChannel('runtime-b', [makeModel({ id: 'model-beta', isDefault: true })]);
+
+  // High-preference runtime-a has unverified/unknown quota; runtime-b has fresh healthy quota (60% 7d).
+  // Under hard budget constraint, ONLY verified_ok candidate (runtime-b) is eligible to win!
+  const mixed = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { weeklyReservePercent: 20 },
+    workspacePreferences: [
+      makeRule({ action: 'prefer', agent: 'runtime-a', model: 'model-alpha' }),
+    ],
+    channels: [chPreferred, chHealthy],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [makeQuotaView({ agent: 'runtime-b', shortRemaining: 90, weeklyRemaining: 60 })],
+    },
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(mixed.status, 'recommended');
+  assert.equal(mixed.agent, 'runtime-b');
+  assert.equal(mixed.quota.state, 'fresh');
+
+  // Candidate with fresh 5h window ONLY (missing 7d weekly window) under weeklyReservePercent:
+  // MUST be classified as missing_observation -> needs_observation (never treated as belowWeeklyReserve=false)!
+  const missingWeekly = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { weeklyReservePercent: 20 },
+    channels: [chPreferred],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [makeQuotaView({ agent: 'runtime-a', shortRemaining: 95 })],
+    },
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(missingWeekly.status, 'needs_observation');
+  assert.equal(missingWeekly.observationNeeded, true);
+  assert.ok(missingWeekly.reasons.includes('quota_weekly_window_missing'));
+  // P0-4: core must never hardcode concrete plugin HTTP/CLI paths
+  assert.doesNotMatch(missingWeekly.observationHint ?? '', /\/api\/plugins\/|pier quota/i);
+});
+
+test('P0-2: workspace > scoped > policy-pack > builtin precedence & require/forbid conflict matrix', () => {
+  const ch = makeChannel('runtime-a', [
+    makeModel({ id: 'model-alpha', isDefault: true }),
+    makeModel({ id: 'model-beta' }),
+    makeModel({ id: 'model-gamma' }),
+  ]);
+
+  // 1. workspace prefer beats scoped prefer
+  const preferConflict = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-p', scope: 'workspace', action: 'prefer', model: 'model-beta' }),
+    ],
+    scopedPreferences: [
+      makeRule({
+        id: 'sc-p',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'prefer',
+        model: 'model-gamma',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(preferConflict.status, 'recommended');
+  assert.equal(preferConflict.settings?.model, 'model-beta');
+
+  // 2. workspace require wins over mutually exclusive scoped require (does NOT empty all candidates)
+  const requireConflict = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-r', scope: 'workspace', action: 'require', model: 'model-beta' }),
+    ],
+    scopedPreferences: [
+      makeRule({
+        id: 'sc-r',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'require',
+        model: 'model-gamma',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(requireConflict.status, 'recommended');
+  assert.equal(requireConflict.settings?.model, 'model-beta');
+
+  // 3. scoped forbid still globally blocks even if workspace prefers that model
+  const scopedForbid = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [ch],
+    workspacePreferences: [
+      makeRule({ id: 'ws-r', scope: 'workspace', action: 'require', model: 'model-beta' }),
+    ],
+    scopedPreferences: [
+      makeRule({
+        id: 'sc-f',
+        scope: 'group',
+        scopeId: 'g-1',
+        action: 'forbid',
+        model: 'model-beta',
+      }),
+    ],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(scopedForbid.status, 'blocked');
+  assert.equal(scopedForbid.reasons[0], 'route_forbidden');
+});
+
+test('P1-1: quota matching uses sourceBindingId and marks multi-profile ambiguity cleanly', () => {
+  const v1 = makeQuotaView({ agent: 'runtime-a', shortRemaining: 90, weeklyRemaining: 80 });
+  v1.target.sourceBindingId = 'runtime-a.111111111111111111111111';
+  const v2 = makeQuotaView({ agent: 'runtime-a', shortRemaining: 90, weeklyRemaining: 10 });
+  v2.target.sourceBindingId = 'runtime-a.222222222222222222222222';
+  const quotaDevice: RoutingQuotaDeviceSnapshot = {
+    deviceId: 'device-a',
+    status: 'ready',
+    views: [v1, v2],
+  };
+
+  // Without sourceBindingId -> ambiguous (never blindly grabs v1!)
+  const ambiguous = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })])],
+    quotaDevice,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(ambiguous.quota.state, 'ambiguous');
+
+  // With exact sourceBindingId -> binds cleanly to v2 (10% weekly)
+  const exactChannel: RoutingCatalogChannel = {
+    ...makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })]),
+    sourceBindingId: 'runtime-a.222222222222222222222222',
+  };
+  const exact = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [exactChannel],
+    quotaDevice,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(exact.quota.state, 'fresh');
+  assert.equal(exact.quota.weeklyRemainingPercent, 10);
+});
+
+test('P1-2, P1-3, P1-4, capEffort, and xhigh-only auto avoidance', () => {
+  const limitedModel = makeModel({
+    id: 'model-limited',
+    isDefault: true,
+    efforts: [
+      { id: 'low', description: 'Low' },
+      { id: 'medium', description: 'Medium' },
+    ],
+  });
+  const fullModel = makeModel({
+    id: 'model-full',
+    efforts: [
+      { id: 'low', description: 'Low' },
+      { id: 'medium', description: 'Medium' },
+      { id: 'high', description: 'High' },
+    ],
+  });
+
+  // P1-2: require effort='high' disqualifies model-limited and selects model-full at high
+  const reqHigh = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [makeChannel('runtime-a', [limitedModel, fullModel])],
+    workspacePreferences: [makeRule({ action: 'require', effort: 'high' })],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(reqHigh.status, 'recommended');
+  assert.equal(reqHigh.settings?.model, 'model-full');
+  assert.equal(reqHigh.settings?.effort, 'high');
+
+  // P1-3: prefer (model-full, effort='high') boosts BOTH model ranking and effort
+  const preferPair = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [makeChannel('runtime-a', [limitedModel, fullModel])],
+    workspacePreferences: [makeRule({ action: 'prefer', model: 'model-full', effort: 'high' })],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(preferPair.status, 'recommended');
+  assert.equal(preferPair.settings?.model, 'model-full');
+  assert.equal(preferPair.settings?.effort, 'high');
+
+  // capEffort caps high-risk review from high down to medium
+  const capped = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'review',
+    risk: 'high',
+    channels: [makeChannel('runtime-a', [fullModel])],
+    workspacePreferences: [makeRule({ action: 'capEffort', effort: 'medium' })],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(capped.status, 'recommended');
+  assert.equal(capped.settings?.effort, 'medium');
+
+  // P1-4: isDefaultGateway breaks tie cleanly over non-default provider
+  const nativeCh = makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })], {
+    provider: 'native',
+  });
+  const gwCh: RoutingCatalogChannel = {
+    ...makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })], {
+      provider: 'gw-default',
+    }),
+    isDefaultGateway: true,
+  };
+  const gwWin = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [nativeCh, gwCh],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(gwWin.settings?.provider, 'gw-default');
+
+  // Model with ONLY xhigh effort is never auto-selected without explicit effort
+  const xhighOnly = makeModel({
+    id: 'model-xhigh-only',
+    efforts: [{ id: 'xhigh', description: 'Extra high' }],
+  });
+  const blockedAutoXhigh = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [makeChannel('runtime-a', [xhighOnly])],
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(blockedAutoXhigh.status, 'blocked');
+  assert.equal(blockedAutoXhigh.reasons[0], 'no_standard_effort');
+});

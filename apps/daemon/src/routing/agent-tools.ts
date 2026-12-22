@@ -17,17 +17,21 @@ import {
 } from '@ai-pier/core/routing';
 
 export const routingAgentToolInputs = {
-  route_recommend: z.strictObject({
-    operation: z.enum(routingOperations).default('create'),
-    role: routingRoleSchema.optional(),
-    risk: z.enum(routingRiskLevels).optional(),
-    needs: z.array(z.enum(routingNeeds)).max(4).optional(),
-    budget: routingBudgetSchema.optional(),
-    explicit: routingExplicitSchema.optional(),
-    target: routingTargetSchema.optional(),
-    scope: routingScopeSchema.optional(),
-    scopeId: routingScopeIdSchema.optional(),
-  }),
+  route_recommend: z
+    .strictObject({
+      operation: z.enum(routingOperations).default('create'),
+      role: routingRoleSchema.optional(),
+      risk: z.enum(routingRiskLevels).optional(),
+      needs: z.array(z.enum(routingNeeds)).max(4).optional(),
+      budget: routingBudgetSchema.optional(),
+      explicit: routingExplicitSchema.optional(),
+      target: routingTargetSchema.optional(),
+      scope: routingScopeSchema.optional(),
+      scopeId: routingScopeIdSchema.optional(),
+    })
+    .refine((value) => value.operation === 'create' || Boolean(value.target?.sessionId), {
+      message: 'operation "reply" or "fork" requires target.sessionId',
+    }),
   route_preference_list: z.strictObject({
     scope: routingScopeSchema.optional(),
     scopeId: routingScopeIdSchema.optional(),
@@ -173,7 +177,7 @@ export function registerRoutingMcpTools(
     {
       title: '只读模型与思考深度路由推荐',
       description:
-        '根据授权实时目录、只读配额状态、版本化策略包与持久化偏好（本次明示 > 共享作用域 > 个人工作区 > 策略包 > 中立默认）返回紧凑的模型/档位推荐，不触发上游配额刷新。',
+        '根据授权实时目录、只读配额状态、版本化策略包与持久化偏好（本次明示 > 个人工作区 > 共享作用域 > 策略包 > 中立默认）返回紧凑的模型/档位推荐，不触发上游配额刷新。',
       inputSchema: routingAgentToolInputs.route_recommend,
       annotations: readOnly,
     },
@@ -194,7 +198,7 @@ export function registerRoutingMcpTools(
     {
       title: '设置模型路由偏好或禁用规则',
       description:
-        '持久化保存一条版本化路由规则（forbid / require / prefer）。未显式指定共享作用域时默认写入个人工作区（scope="workspace"），绝不污染共享记忆或仓库配置；仅当用户明确要求团队或分组共享时才传自定义 scope 与 scopeId。',
+        '持久化保存一条版本化路由规则（forbid / require / prefer / capEffort）。未显式指定共享作用域时默认写入个人工作区（scope="workspace"），绝不污染共享记忆或仓库配置；仅当用户明确要求团队或分组共享时才传自定义 scope 与 scopeId。',
       inputSchema: routingAgentToolInputs.route_preference_set,
       annotations: {
         readOnlyHint: false,

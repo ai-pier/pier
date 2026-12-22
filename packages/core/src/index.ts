@@ -35,6 +35,8 @@ export interface RuntimeSource {
   canListModels?: boolean;
   canFork?: boolean;
   supportedWireApis?: readonly ProviderWireApi[];
+  /** Unique source binding ID when this agent has an unambiguous creation binding on the device. */
+  sourceBindingId?: string;
 }
 export interface DirectoryEntry {
   path: string;

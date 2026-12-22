@@ -274,12 +274,17 @@ export class FederatedService extends PierService {
       if (agent === 'claude') return ['anthropic-messages'];
       return undefined;
     };
+    const agentCounts = new Map<string, number>();
+    for (const source of sources) {
+      agentCounts.set(source.agent, (agentCounts.get(source.agent) ?? 0) + 1);
+    }
     return sources.map((source) => {
       const supportedWireApis = defaultWireFor(source.agent);
       return {
         id: source.agent,
         label: agentName(source.agent, source.label),
         canCreate: true,
+        ...(agentCounts.get(source.agent) === 1 && { sourceBindingId: source.source }),
         ...(supportsControls && { canListModels: true }),
         ...(supportsControls && supportedWireApis?.length && { canFork: true }),
         ...(supportedWireApis?.length && { supportedWireApis }),

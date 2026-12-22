@@ -12,6 +12,7 @@ import {
   loadRoutingPolicyPack,
   routingPolicyDir,
 } from '../apps/daemon/src/routing/policy-loader.ts';
+import { ModelCatalogCache } from '../apps/daemon/src/model-catalog-cache.ts';
 import { SqliteRoutingPreferenceStore } from '../apps/daemon/src/routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from '../apps/daemon/src/routing/preference-store-postgres.ts';
 import type { RoutingPreferenceStoreLike } from '../apps/daemon/src/routing/preference-store-types.ts';
@@ -150,7 +151,22 @@ async function runPreferenceStoreContract(
     assert.equal(r1.version, 1, label);
     assert.equal(r1.previousVersion, null, label);
 
-    // Updating the same matcher increments version & records previousVersion
+    // True idempotency: setting identical content does not increment version or change updatedAt
+    const r1Idempotent = await current.set({
+      scope: 'workspace',
+      scopeId: 'default',
+      action: 'forbid',
+      provider: 'gw-forbidden',
+      note: 'Do not use proxy',
+      updatedBy: 'admin:local',
+      nowIso: '2026-12-22T02:00:30.000Z',
+    });
+    assert.equal(r1Idempotent.id, r1.id, label);
+    assert.equal(r1Idempotent.version, 1, label);
+    assert.equal(r1Idempotent.previousVersion, null, label);
+    assert.equal(r1Idempotent.updatedAt, r1.updatedAt, label);
+
+    // Updating the same matcher with a new note increments version & records previousVersion
     const r1Updated = await current.set({
       scope: 'workspace',
       scopeId: 'default',
@@ -164,6 +180,16 @@ async function runPreferenceStoreContract(
     assert.equal(r1Updated.version, 2, label);
     assert.equal(r1Updated.previousVersion, 1, label);
     assert.equal(r1Updated.note, 'Updated reason', label);
+
+    // Atomic snapshot read returns matching rules and revision from a single snapshot
+    const snap = await current.snapshotForScopes([{ scope: 'workspace', scopeId: 'default' }]);
+    assert.equal(snap.rules.length, 1, label);
+    assert.equal(snap.rules[0]?.id, r1.id, label);
+    assert.equal(
+      snap.revision,
+      await current.revision([{ scope: 'workspace', scopeId: 'default' }]),
+      label,
+    );
 
     // Shared matter-scoped preference rule stays isolated from workspace
     const r2 = await current.set({
@@ -239,22 +265,131 @@ test('Routing preference store contract: SQLite and PostgreSQL strict symmetry',
     };
   });
 
-  await runPreferenceStoreContract('postgres', async () => {
-    const db = new PGlite();
-    await db.waitReady;
+  // File-backed PGlite: closes and reopens a truly fresh Postgres instance from disk!
+  await runPreferenceStoreContract('postgres-file-restart', async () => {
+    const pgDir = await mkdtemp(join(tmpdir(), 'pier-routing-pg-'));
     const schema = 'routing_test';
-    await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
-    const pluginDb = makeDirectPluginDb(db, schema);
-    const store = new PostgresRoutingPreferenceStore(pluginDb);
-    await store.init();
+    const openPg = async () => {
+      const db = new PGlite(pgDir);
+      await db.waitReady;
+      await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+      const pluginDb = makeDirectPluginDb(db, schema);
+      const store = new PostgresRoutingPreferenceStore(pluginDb);
+      await store.init();
+      return { db, store };
+    };
+    let active = await openPg();
     return {
-      store,
+      store: active.store,
       reopen: async () => {
-        const reopened = new PostgresRoutingPreferenceStore(pluginDb);
-        await reopened.init();
-        return reopened;
+        await active.db.close();
+        active = await openPg();
+        return active.store;
       },
-      cleanup: () => db.close(),
+      cleanup: async () => {
+        await active.db.close();
+        await rm(pgDir, { recursive: true, force: true });
+      },
     };
   });
+});
+
+test('P1-5: PostgreSQL concurrent atomic set on identical matcher never throws unique conflict', async () => {
+  const db = new PGlite();
+  await db.waitReady;
+  try {
+    const schema = 'routing_conc';
+    await db.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+    const store = new PostgresRoutingPreferenceStore(makeDirectPluginDb(db, schema));
+    await store.init();
+    const results = await Promise.all([
+      store.set({
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'prefer',
+        model: 'model-alpha',
+        note: 'note-1',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:00:01.000Z',
+      }),
+      store.set({
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'prefer',
+        model: 'model-alpha',
+        note: 'note-2',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:00:02.000Z',
+      }),
+      store.set({
+        scope: 'workspace',
+        scopeId: 'default',
+        action: 'prefer',
+        model: 'model-alpha',
+        note: 'note-3',
+        updatedBy: 'admin:local',
+        nowIso: '2026-12-22T02:00:03.000Z',
+      }),
+    ]);
+    const rows = await store.list({ scope: 'workspace', scopeId: 'default' });
+    assert.equal(rows.length, 1);
+    assert.ok(results.every((r) => r.id === rows[0]!.id));
+    assert.equal(rows[0]!.version, 3);
+  } finally {
+    await db.close();
+  }
+});
+
+test('P1-8: ModelCatalogCache preserves effortKinds, defaultSource, and quotaGroupRef across cache & restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-catalog-meta-'));
+  try {
+    const sampleCatalog = {
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'model-alpha',
+          name: 'Model Alpha',
+          defaultEffort: 'medium',
+          defaultSource: 'native' as const,
+          quotaGroupRef: 'group-primary',
+          acceptsImages: true,
+          efforts: [
+            { id: 'medium', description: 'Medium' },
+            { id: 'auto-runner', description: 'Auto delegate' },
+          ],
+          effortKinds: {
+            medium: 'standard' as const,
+            'auto-runner': 'auto-delegate' as const,
+          },
+        },
+      ],
+    };
+    const cache1 = new ModelCatalogCache(dir, () => {});
+    const cold = await cache1.read(['create', 'runtime-a'], async () => sampleCatalog);
+    assert.deepEqual(cold.models[0]?.effortKinds, sampleCatalog.models[0]!.effortKinds);
+    assert.equal(cold.models[0]?.defaultSource, 'native');
+    assert.equal(cold.models[0]?.quotaGroupRef, 'group-primary');
+
+    const hot = await cache1.read(['create', 'runtime-a'], async () => {
+      throw new Error('should serve from cache');
+    });
+    assert.deepEqual(hot.models[0]?.effortKinds, sampleCatalog.models[0]!.effortKinds);
+    assert.equal(hot.models[0]?.defaultSource, 'native');
+    assert.equal(hot.models[0]?.quotaGroupRef, 'group-primary');
+
+    await new Promise((r) => setTimeout(r, 150));
+    cache1.close();
+
+    // Fresh ModelCatalogCache instance reading persisted disk snapshot
+    const cache2 = new ModelCatalogCache(dir, () => {});
+    const restarted = await cache2.read(['create', 'runtime-a'], async () => {
+      throw new Error('should load persisted snapshot');
+    });
+    assert.deepEqual(restarted.models[0]?.effortKinds, sampleCatalog.models[0]!.effortKinds);
+    assert.equal(restarted.models[0]?.defaultSource, 'native');
+    assert.equal(restarted.models[0]?.quotaGroupRef, 'group-primary');
+    cache2.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

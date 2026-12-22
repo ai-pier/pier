@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import { z } from 'zod';
 import {
@@ -26,6 +25,11 @@ import {
   routingAgentToolUnionMembers,
   routingReadTools,
 } from './routing/agent-tools.ts';
+import {
+  executeProviderUpsertTool,
+  executeProvidersListTool,
+  executeSessionShareCreateTool,
+} from './agent-tools-helpers.ts';
 
 const sessionId = z.string().min(1).max(200).describe('sessions_find 返回的完整会话 ID。');
 const mentionSchema = z.strictObject({
@@ -52,12 +56,6 @@ const revision = z
   .string()
   .regex(/^[a-f0-9]{64}$/)
   .optional();
-
-function generateSharePassword(length = 12) {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  const bytes = randomBytes(length);
-  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
-}
 
 export const agentToolInputs = {
   workspace_devices: z.strictObject({ ifRevision: revision }),
@@ -340,95 +338,13 @@ export function createAgentToolExecutor(
       const ifRevision = 'ifRevision' in call.args ? call.args.ifRevision : undefined;
 
       if (call.tool === 'provider_upsert') {
-        const { id, verify, setDefault, ...body } = call.args;
-        if (verify) {
-          const probeRes = await callInternal<{ ok: boolean; error?: string }>({
-            method: 'POST',
-            url: '/api/providers/probe',
-            payload: {
-              wireApi: body.wireApi,
-              baseUrl: body.baseUrl,
-              ...(body.publicHeaders && { publicHeaders: body.publicHeaders }),
-              ...(body.apiKeyEnv && { apiKeyEnv: body.apiKeyEnv }),
-              ...(body.apiKey !== undefined && { apiKey: body.apiKey }),
-              existingId: id,
-            },
-          });
-          if (!probeRes.data.ok) {
-            throw new PierError(
-              'provider_verification_failed',
-              `网关验证未通过：${probeRes.data.error ?? '无法连接上游网关'}`,
-              422,
-            );
-          }
-        }
-        const saved = await callInternal<Record<string, unknown>>({
-          method: 'PUT',
-          url: '/api/providers/' + encodeURIComponent(id),
-          payload: body,
-        });
-        let provider = saved.data;
-        let defaults: Record<string, string> | undefined;
-        if (setDefault === true) {
-          const updated = await callInternal<{ defaults: Record<string, string> }>({
-            method: 'PUT',
-            url: '/api/providers/defaults/' + encodeURIComponent(body.wireApi),
-            payload: { providerId: id },
-          });
-          defaults = updated.data.defaults;
-          provider = { ...provider, isDefault: true };
-        } else if (setDefault === false && provider.isDefault === true) {
-          const updated = await callInternal<{ defaults: Record<string, string> }>({
-            method: 'PUT',
-            url: '/api/providers/defaults/' + encodeURIComponent(body.wireApi),
-            payload: { providerId: null },
-          });
-          defaults = updated.data.defaults;
-          provider = { ...provider, isDefault: false };
-        }
-        return {
-          provider,
-          verified: verify,
-          ...(defaults !== undefined && { defaults }),
-        };
+        return executeProviderUpsertTool(call.args, callInternal);
       }
-
       if (call.tool === 'providers_list') {
-        const params = new URLSearchParams();
-        if (call.args.agent) params.set('agent', call.args.agent);
-        if (call.args.wireApi) params.set('wireApi', call.args.wireApi);
-        const [listRes, defaultsRes] = await Promise.all([
-          callInternal<unknown[]>({
-            method: 'GET',
-            url: '/api/providers' + (params.size ? '?' + params : ''),
-          }),
-          callInternal<{ defaults: Record<string, string> }>({
-            method: 'GET',
-            url: '/api/providers/defaults',
-          }),
-        ]);
-        return { providers: listRes.data, defaults: defaultsRes.data.defaults };
+        return executeProvidersListTool(call.args, callInternal);
       }
-
       if (call.tool === 'session_share_create') {
-        const { sessionId: id, password: given, mode, ttlHours, origin } = call.args;
-        const generated = !given;
-        const password = given ?? generateSharePassword();
-        const created = await callInternal<{ id: string } & Record<string, unknown>>({
-          method: 'POST',
-          url: '/api/sessions/' + encodeURIComponent(id) + '/shares',
-          payload: {
-            password,
-            mode,
-            ...(ttlHours !== undefined && { ttlHours }),
-          },
-        });
-        const url = origin ? origin.replace(/\/+$/, '') + '/#share=' + created.data.id : undefined;
-        return {
-          share: created.data,
-          ...(generated && { password }),
-          ...(url && { url }),
-        };
+        return executeSessionShareCreateTool(call.args, callInternal);
       }
 
       let request: InjectOptions;

@@ -11,12 +11,15 @@ import {
   type ReplySettings,
 } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import type { RoutingDecision } from '@ai-pier/core/routing';
+import {
+  mergeRoutedReplySettings,
+  nonInheritableSupervisorEfforts,
+  resolveOrchestratedChildRoute,
+} from '@ai-pier/core/routing';
+import { supportsIntake } from './intake.ts';
 import type { MatterSettings } from './model.ts';
 import type { dispatchSchema } from './schemas.ts';
 import { prepareWorktree } from './worktree.ts';
-
-const nonInheritableEfforts = new Set(['xhigh', 'max', 'ultra', 'persistent']);
 
 export async function resolveDispatch(
   host: PierPluginServerHost,
@@ -27,6 +30,7 @@ export async function resolveDispatch(
   options?: {
     request?: unknown;
     ancestorScopeIds?: readonly string[];
+    restrictedMcp?: boolean;
   },
 ) {
   const mode = input.mode ?? 'work';
@@ -68,53 +72,37 @@ export async function resolveDispatch(
 
   // Resolve routing before merging so explicit inputs stay separated from
   // unspecified fields, and supervisor `xhigh` effort is never implicitly copied.
-  let routed: RoutingDecision | undefined;
-  if (host.resolveRoute) {
-    const decision = await host.resolveRoute(options?.request, {
-      operation: 'create',
-      role: mode,
-      explicit: explicitSelection,
-      ...(defaults && {
-        rolePreset: {
-          ...(defaults.agent && { agent: defaults.agent }),
-          ...(defaults.model && { model: defaults.model }),
-          ...(defaults.effort && { effort: defaults.effort }),
-        },
-      }),
-      ...(inheritedHint && { inherited: inheritedHint }),
-      target: {
-        ...(deviceId && { deviceId }),
-        cwd,
+  const routed = await resolveOrchestratedChildRoute(host, options?.request, {
+    role: mode,
+    explicit: explicitSelection,
+    ...(defaults && {
+      rolePreset: {
+        ...(defaults.agent && { agent: defaults.agent }),
+        ...(defaults.model && { model: defaults.model }),
+        ...(defaults.effort && { effort: defaults.effort }),
       },
-      scope: 'matter',
-      scopeId: input.matterId,
-      ancestorScopeIds: options?.ancestorScopeIds,
-    });
-    if (decision.status === 'recommended') {
-      routed = decision;
-    } else if (decision.status === 'needs_observation') {
-      throw new PierError(
-        'needs_observation',
-        decision.observationHint ?? '配额状态未验证或已过期，请刷新配额后再派发。',
-        409,
-      );
-    } else if (decision.status === 'blocked' && decision.reasons[0] !== 'no_available_channel') {
-      const code = decision.reasons[0] ?? 'route_blocked';
-      const status = code === 'route_forbidden' ? 403 : 409;
-      throw new PierError(code, decision.blockedReason ?? '路由约束阻塞派发。', status);
-    }
-  }
+    }),
+    ...(inheritedHint && { inherited: inheritedHint }),
+    deviceId,
+    cwd,
+    scope: 'matter',
+    scopeId: input.matterId,
+    ancestorScopeIds: options?.ancestorScopeIds,
+  });
 
   const hasRouted = routed?.status === 'recommended' && Boolean(routed.agent);
   const agent =
     input.agent ?? (hasRouted ? routed!.agent : undefined) ?? defaults?.agent ?? lead.session.agent;
 
-  const reply: ReplySettings = {};
+  // P1-7: Validate restricted-MCP intake compatibility BEFORE creating any worktree
+  // so unsupported agents never leave orphan worktrees behind.
+  if (options?.restrictedMcp && !supportsIntake(agent)) {
+    throw new PierError('pier_mcp_unavailable', '受限派发需要本机 Codex 或 Agy CLI。', 409);
+  }
+
+  let reply: ReplySettings = {};
   if (hasRouted && routed?.settings) {
-    if (routed.settings.provider) reply.provider = routed.settings.provider;
-    if (routed.settings.model) reply.model = routed.settings.model;
-    if (routed.settings.effort) reply.effort = routed.settings.effort;
-    Object.assign(reply, explicit);
+    reply = mergeRoutedReplySettings(explicit, routed);
   } else {
     // Providers belong to a runtime on one device, and effort belongs to a model.
     const sameRuntime = agent === lead.session.agent && sameDevice;
@@ -134,7 +122,7 @@ export async function resolveDispatch(
         !explicit.model &&
         inherited?.model === model &&
         inherited?.effort &&
-        !nonInheritableEfforts.has(inherited.effort)
+        !nonInheritableSupervisorEfforts.has(inherited.effort)
           ? inherited.effort
           : undefined;
       const effort = profileEffort ?? safeInheritedEffort;

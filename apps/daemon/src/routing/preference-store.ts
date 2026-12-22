@@ -6,12 +6,14 @@ import { PierError } from '@ai-pier/core';
 import { routingPreferenceRuleSchema, type RoutingPreferenceRule } from '@ai-pier/core/routing';
 import {
   computePreferenceRevision,
+  isPreferenceRuleContentEqual,
   preferenceMatcherKey,
   rowToPreferenceRule,
   type ListRoutingPreferencesFilter,
   type ResetRoutingPreferencesInput,
   type ResetRoutingPreferencesResult,
   type RoutingPreferenceScopeRef,
+  type RoutingPreferenceSnapshot,
   type RoutingPreferenceStoreLike,
   type SetRoutingPreferenceInput,
 } from './preference-store-types.ts';
@@ -121,6 +123,9 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
         400,
       );
     }
+    if (input.action === 'capEffort' && !input.effort) {
+      throw new PierError('invalid_request', 'capEffort rule must specify effort ceiling.', 400);
+    }
     const nowIso = input.nowIso ?? new Date().toISOString();
     const matcherKey = preferenceMatcherKey(input);
     this.db.exec('BEGIN IMMEDIATE');
@@ -134,12 +139,20 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
         .prepare('SELECT * FROM routing_preferences WHERE matcher_key = ?')
         .get(matcherKey) as Record<string, unknown> | undefined;
 
+      const existingRow = byId ?? byMatcher;
+      if (existingRow && (!byId || !byMatcher || String(byId.id) === String(byMatcher.id))) {
+        const existingRule = rowToPreferenceRule(existingRow);
+        if (isPreferenceRuleContentEqual(existingRule, input)) {
+          this.db.exec('COMMIT');
+          return existingRule;
+        }
+      }
+
       if (byId && byMatcher && String(byId.id) !== String(byMatcher.id)) {
         this.db.prepare('DELETE FROM routing_preferences WHERE id = ?').run(String(byMatcher.id));
       }
-      const existing = byId ?? byMatcher;
-      const id = existing ? String(existing.id) : (input.id ?? randomUUID());
-      const previousVersion = existing ? Number(existing.version) : null;
+      const id = existingRow ? String(existingRow.id) : (input.id ?? randomUUID());
+      const previousVersion = existingRow ? Number(existingRow.version) : null;
       const version = previousVersion === null ? 1 : previousVersion + 1;
 
       const rule = routingPreferenceRuleSchema.parse({
@@ -236,13 +249,13 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
         .prepare('DELETE FROM routing_preferences WHERE scope = ? AND scope_id = ?')
         .run(input.scope, input.scopeId);
       this.bumpScopeSeqSync(input.scope, input.scopeId, nowIso);
+      const snapshot = this.readSnapshotSync([{ scope: input.scope, scopeId: input.scopeId }]);
       this.db.exec('COMMIT');
-      const revision = await this.revision([{ scope: input.scope, scopeId: input.scopeId }]);
       return {
         deletedCount: Number(deleted.changes ?? 0),
         scope: input.scope,
         scopeId: input.scopeId,
-        revision,
+        revision: snapshot.revision,
       };
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -250,8 +263,10 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
     }
   }
 
-  async revision(scopes: readonly RoutingPreferenceScopeRef[]): Promise<string> {
-    if (scopes.length === 0) return 'pref:0';
+  private readSnapshotSync(
+    scopes: readonly RoutingPreferenceScopeRef[],
+  ): RoutingPreferenceSnapshot {
+    if (scopes.length === 0) return { rules: [], revision: 'pref:0' };
     const seqs: Array<{ scope: string; scopeId: string; seq: number }> = [];
     const rules: RoutingPreferenceRule[] = [];
     for (const ref of scopes) {
@@ -262,11 +277,32 @@ export class SqliteRoutingPreferenceStore implements RoutingPreferenceStoreLike 
         seqs.push({ scope: ref.scope, scopeId: ref.scopeId, seq: Number(meta.seq) });
       }
       const rows = this.db
-        .prepare('SELECT * FROM routing_preferences WHERE scope = ? AND scope_id = ?')
+        .prepare(
+          'SELECT * FROM routing_preferences WHERE scope = ? AND scope_id = ? ORDER BY updated_at DESC, id ASC',
+        )
         .all(ref.scope, ref.scopeId) as Record<string, unknown>[];
       for (const row of rows) rules.push(rowToPreferenceRule(row));
     }
-    return computePreferenceRevision(seqs, rules);
+    return { rules, revision: computePreferenceRevision(seqs, rules) };
+  }
+
+  async snapshotForScopes(
+    scopes: readonly RoutingPreferenceScopeRef[],
+  ): Promise<RoutingPreferenceSnapshot> {
+    if (scopes.length === 0) return { rules: [], revision: 'pref:0' };
+    this.db.exec('BEGIN');
+    try {
+      const snap = this.readSnapshotSync(scopes);
+      this.db.exec('COMMIT');
+      return snap;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async revision(scopes: readonly RoutingPreferenceScopeRef[]): Promise<string> {
+    return (await this.snapshotForScopes(scopes)).revision;
   }
 
   close(): void {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { nativeProviderId, type ModelCatalogRead, type ReplyModels } from '@ai-pier/core';
+import { effortKindsSchema, modelDefaultSourceSchema } from '@ai-pier/core/routing';
 import { LRUCache } from 'lru-cache';
 import { z } from 'zod';
 
@@ -11,7 +12,7 @@ export const modelCatalogMaxAgeMs = 24 * 60 * 60_000;
 const maxEntries = 256;
 const maxBytes = 8 * 1024 * 1024;
 const text = z.string();
-const catalogSchema = z.object({
+export const replyModelsCatalogSchema = z.object({
   models: z.array(
     z.object({
       id: text,
@@ -22,10 +23,14 @@ const catalogSchema = z.object({
       defaultEffort: text.optional(),
       acceptsImages: z.boolean().optional(),
       efforts: z.array(z.object({ id: text, description: text })),
+      effortKinds: effortKindsSchema.optional(),
+      defaultSource: modelDefaultSourceSchema.optional(),
+      quotaGroupRef: text.optional(),
     }),
   ),
   controls: z.object({ model: z.boolean(), effort: z.boolean() }).optional(),
 });
+const catalogSchema = replyModelsCatalogSchema;
 const snapshotSchema = z.object({
   key: z.string().regex(/^[a-f0-9]{64}$/),
   updatedAt: z.number().nonnegative(),

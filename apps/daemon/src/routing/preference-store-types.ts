@@ -47,6 +47,11 @@ export interface RoutingPreferenceScopeRef {
   scopeId: string;
 }
 
+export interface RoutingPreferenceSnapshot {
+  rules: RoutingPreferenceRule[];
+  revision: string;
+}
+
 export interface RoutingPreferenceStoreLike {
   list(filter?: ListRoutingPreferencesFilter): Promise<RoutingPreferenceRule[]>;
   get(id: string): Promise<RoutingPreferenceRule | undefined>;
@@ -54,6 +59,10 @@ export interface RoutingPreferenceStoreLike {
   delete(id: string): Promise<RoutingPreferenceRule | undefined>;
   reset(input: ResetRoutingPreferencesInput): Promise<ResetRoutingPreferencesResult>;
   revision(scopes: readonly RoutingPreferenceScopeRef[]): Promise<string>;
+  /** Atomically read both rules and revision for the given scopes from one snapshot. */
+  snapshotForScopes(
+    scopes: readonly RoutingPreferenceScopeRef[],
+  ): Promise<RoutingPreferenceSnapshot>;
   close(): void | Promise<void>;
 }
 
@@ -77,6 +86,23 @@ export function preferenceMatcherKey(input: {
     input.model ?? '',
     input.effort ?? '',
   ]);
+}
+
+export function isPreferenceRuleContentEqual(
+  existing: RoutingPreferenceRule,
+  input: SetRoutingPreferenceInput,
+): boolean {
+  return (
+    existing.scope === input.scope &&
+    existing.scopeId === input.scopeId &&
+    existing.action === input.action &&
+    existing.role === input.role &&
+    existing.agent === input.agent &&
+    existing.provider === input.provider &&
+    existing.model === input.model &&
+    existing.effort === input.effort &&
+    existing.note === input.note
+  );
 }
 
 export function rowToPreferenceRule(row: Record<string, unknown>): RoutingPreferenceRule {

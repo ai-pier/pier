@@ -122,6 +122,16 @@ export function createPluginBindings({
           }
         }
       }
+      if (input.request) {
+        await routingService.assertDispatchRouteAllowed(input.request, {
+          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
+          agent: input.agent,
+          cwd: input.cwd,
+          provider: resolvedSettings?.provider,
+          model: resolvedSettings?.model,
+          effort: resolvedSettings?.effort,
+        });
+      }
       const text = await applyCreatePromptContributors(
         input.text,
         input.pierMcp,

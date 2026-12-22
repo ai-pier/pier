@@ -27,7 +27,6 @@ import {
 } from './model.ts';
 import { MattersStore } from './store.ts';
 import { buildCoordinatorColdStartPrompt } from './cold-start.ts';
-import { supportsIntake } from './intake.ts';
 import { Grouping, type IntakeRecord } from './grouping.ts';
 import { DelegationEngine } from './engine.ts';
 import { emitDelegation, emitMemoryUpserted } from './events.ts';
@@ -182,10 +181,8 @@ export async function registerMattersServer(
       settings,
       lead,
       worktreeBase,
-      { request, ancestorScopeIds },
+      { request, ancestorScopeIds, restrictedMcp },
     );
-    if (restrictedMcp && !supportsIntake(target.agent))
-      throw new PierError('pier_mcp_unavailable', '受限派发需要本机 Codex 或 Agy CLI。', 409);
     const collisionWarning =
       input.worktree === 'none' &&
       store

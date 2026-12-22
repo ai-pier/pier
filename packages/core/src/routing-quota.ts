@@ -19,6 +19,11 @@ export interface RoutingQuotaAssessment {
   extraUsageEnabled?: boolean;
 }
 
+export type RoutingBudgetEligibility =
+  | 'verified_ok'
+  | 'verified_below_reserve'
+  | 'missing_observation';
+
 export function normalizeRoutingProvider(provider?: string): string {
   const trimmed = provider?.trim();
   return trimmed || nativeProviderId;
@@ -69,7 +74,7 @@ export function isQuotaWindowExhausted(window: QuotaWindow): boolean {
   return false;
 }
 
-function quotaViewMatchesChannel(
+function quotaViewMatchesOwner(
   view: QuotaView,
   channel: { deviceId: string; agent: string; provider: string },
 ): boolean {
@@ -81,8 +86,32 @@ function quotaViewMatchesChannel(
   return view.target.owner.kind === 'provider' && view.target.owner.providerId === provider;
 }
 
+/**
+ * Resolve the unique quota view for a channel on one device.
+ * Matches `(deviceId, sourceBindingId, owner)` when `sourceBindingId` is known;
+ * if multiple views share `(deviceId, owner)` without a disambiguating `sourceBindingId`,
+ * returns `'ambiguous'` rather than blindly picking the first view.
+ */
+function resolveQuotaViewForChannel(
+  views: readonly QuotaView[],
+  channel: { deviceId: string; sourceBindingId?: string; agent: string; provider: string },
+): { kind: 'matched'; view: QuotaView } | { kind: 'none' } | { kind: 'ambiguous' } {
+  const ownerMatches = views.filter((item) => quotaViewMatchesOwner(item, channel));
+  if (ownerMatches.length === 0) return { kind: 'none' };
+  if (channel.sourceBindingId) {
+    const exact = ownerMatches.filter(
+      (item) => item.target.sourceBindingId === channel.sourceBindingId,
+    );
+    if (exact.length === 1) return { kind: 'matched', view: exact[0]! };
+    if (exact.length > 1) return { kind: 'ambiguous' };
+    return { kind: 'none' };
+  }
+  if (ownerMatches.length === 1) return { kind: 'matched', view: ownerMatches[0]! };
+  return { kind: 'ambiguous' };
+}
+
 export function assessCandidateQuota(
-  channel: { deviceId: string; agent: string; provider: string },
+  channel: { deviceId: string; sourceBindingId?: string; agent: string; provider: string },
   model: ReplyModel,
   quotaDevice: RoutingQuotaDeviceSnapshot | undefined,
   nowMs: number,
@@ -94,10 +123,14 @@ export function assessCandidateQuota(
   if (quotaDevice.status !== 'ready') {
     return { state: quotaDevice.status, binding: 'none', exhausted: false };
   }
-  const view = quotaDevice.views.find((item) => quotaViewMatchesChannel(item, channel));
-  if (!view) {
+  const resolved = resolveQuotaViewForChannel(quotaDevice.views, channel);
+  if (resolved.kind === 'none') {
     return { state: 'unknown', binding: 'none', exhausted: false };
   }
+  if (resolved.kind === 'ambiguous') {
+    return { state: 'ambiguous', binding: 'none', exhausted: false };
+  }
+  const { view } = resolved;
   if (view.connectivity === 'offline') {
     return { state: 'offline', binding: 'none', exhausted: false };
   }
@@ -181,6 +214,24 @@ export function assessCandidateQuota(
       extraUsageEnabled: snapshot.extraUsage.enabled,
     }),
   };
+}
+
+/**
+ * Classify a candidate against hard/soft budget requirements without conflating
+ * missing weekly windows with healthy weekly headroom.
+ */
+export function classifyBudgetEligibility(
+  quota: RoutingQuotaAssessment,
+  options: { requireFreshQuota?: boolean; weeklyReservePercent?: number },
+): RoutingBudgetEligibility {
+  if (quota.state !== 'fresh') return 'missing_observation';
+  if (options.weeklyReservePercent !== undefined) {
+    if (quota.weeklyRemainingPercent === undefined) return 'missing_observation';
+    if (quota.weeklyRemainingPercent <= options.weeklyReservePercent) {
+      return 'verified_below_reserve';
+    }
+  }
+  return 'verified_ok';
 }
 
 export function formatQuotaSummary(assessment: RoutingQuotaAssessment): RoutingDecision['quota'] {

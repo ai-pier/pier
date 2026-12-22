@@ -101,7 +101,6 @@ export function registerRouteCommands(cli: CliContext): void {
     .option('--weekly-reserve <percent>', '周余量硬门槛百分比（如 20）')
     .option('--require-fresh-quota', '要求新鲜已验证配额')
     .option('--allow-long-run', '允许自动委派或持续运行档位')
-    .option('--allow-paid-overage', '允许付费超额')
     .option('--json', '输出结构化 JSON')
     .action(
       async (opts: {
@@ -121,7 +120,6 @@ export function registerRouteCommands(cli: CliContext): void {
         weeklyReserve?: string;
         requireFreshQuota?: boolean;
         allowLongRun?: boolean;
-        allowPaidOverage?: boolean;
         json?: boolean;
       }) => {
         if (opts.agent && !agentIdPattern.test(opts.agent)) {
@@ -130,9 +128,20 @@ export function registerRouteCommands(cli: CliContext): void {
         if (opts.provider && !providerIdPattern.test(opts.provider)) {
           throw new InvalidArgumentError('无效的模型通道 ID');
         }
-        const needs = opts.needs.filter((n): n is RoutingNeed =>
-          (routingNeeds as readonly string[]).includes(n),
-        );
+        if ((opts.operation === 'reply' || opts.operation === 'fork') && !opts.session) {
+          throw new InvalidArgumentError(
+            `--operation ${opts.operation} 必须同时提供 --session <sessionId>`,
+          );
+        }
+        const needs: RoutingNeed[] = [];
+        for (const rawNeed of opts.needs) {
+          if (!(routingNeeds as readonly string[]).includes(rawNeed)) {
+            throw new InvalidArgumentError(
+              `未知的 --needs 值 "${rawNeed}"（仅支持：${routingNeeds.join(', ')}）`,
+            );
+          }
+          if (!needs.includes(rawNeed as RoutingNeed)) needs.push(rawNeed as RoutingNeed);
+        }
         const explicit: Record<string, string> = {};
         if (opts.agent) explicit.agent = opts.agent;
         if (opts.provider) explicit.provider = opts.provider;
@@ -154,7 +163,6 @@ export function registerRouteCommands(cli: CliContext): void {
         }
         if (opts.requireFreshQuota) budget.requireFreshQuota = true;
         if (opts.allowLongRun) budget.allowLongRun = true;
-        if (opts.allowPaidOverage !== undefined) budget.allowPaidOverage = opts.allowPaidOverage;
 
         const payload: Record<string, unknown> = {
           operation: opts.operation,

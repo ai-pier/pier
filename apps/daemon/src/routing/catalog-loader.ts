@@ -140,9 +140,11 @@ export async function loadAuthorizedChannels(
       toolBodies: 'on-demand',
     });
     const catalog = await deps.service.replyModels(input.target.sessionId, { refresh: false });
+    const runtime = deps.service.runtimeSources().find((r) => r.id === detail.session.agent);
     return [
       {
         deviceId: detail.session.device?.id ?? deps.localDeviceId,
+        ...(runtime?.sourceBindingId && { sourceBindingId: runtime.sourceBindingId }),
         agent: detail.session.agent,
         provider: normalizeRoutingProvider(
           detail.provider ?? detail.session.provider ?? detail.replySelection?.provider,
@@ -158,30 +160,22 @@ export async function loadAuthorizedChannels(
   const { runtimes, providers, defaults } = await loadRuntimeInventory(deps, request, deviceId);
   const creatable = runtimes.filter((r) => r.canCreate);
   const agentFilter = input.explicit?.agent;
-  const providerFilter = input.explicit?.provider
-    ? normalizeRoutingProvider(input.explicit.provider)
-    : undefined;
 
   const channels: RoutingCatalogChannel[] = [];
   for (const runtime of creatable) {
     if (agentFilter && runtime.id !== agentFilter) continue;
     const defaultGw = defaultGatewayForRuntime(runtime, providers, defaults);
-    const providerIds: string[] = [];
-    if (!providerFilter || providerFilter === nativeProviderId) {
-      providerIds.push(nativeProviderId);
-    }
-    for (const provider of providers) {
-      if (provider.mode !== 'proxy') continue;
-      if (
-        provider.wireApi &&
-        runtime.supportedWireApis?.length &&
-        !runtime.supportedWireApis.includes(provider.wireApi)
-      ) {
-        continue;
+    const providerIds: string[] = [nativeProviderId];
+    const supportsProxy = Boolean(runtime.supportedWireApis?.length);
+    if (supportsProxy) {
+      for (const provider of providers) {
+        if (provider.mode !== 'proxy') continue;
+        if (!provider.wireApi || !runtime.supportedWireApis!.includes(provider.wireApi)) {
+          continue;
+        }
+        if (!providerAllowsAgent(provider, runtime.id)) continue;
+        providerIds.push(provider.id);
       }
-      if (!providerAllowsAgent(provider, runtime.id)) continue;
-      if (providerFilter && provider.id !== providerFilter) continue;
-      providerIds.push(provider.id);
     }
     for (const providerId of providerIds) {
       const catalog = await readCreateCatalog(
@@ -194,6 +188,7 @@ export async function loadAuthorizedChannels(
       if (!catalog || catalog.models.length === 0) continue;
       channels.push({
         deviceId,
+        ...(runtime.sourceBindingId && { sourceBindingId: runtime.sourceBindingId }),
         agent: runtime.id,
         provider: providerId,
         catalog,
