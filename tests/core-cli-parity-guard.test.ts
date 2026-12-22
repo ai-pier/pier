@@ -344,7 +344,13 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'GET /api/system/auto-update': ['pier auto-update status'],
   'PATCH /api/system/auto-update': ['pier auto-update enable', 'pier auto-update disable'],
   'POST /api/system/auto-update/check': ['pier auto-update check'],
-  'POST /api/system/auto-update/apply': ['pier auto-update now'],
+  'POST /api/system/auto-update/apply': ['pier auto-update now', 'pier auto-update apply'],
+  'GET /api/devices/:deviceId/auto-update': ['pier auto-update status'],
+  'POST /api/devices/:deviceId/auto-update/check': ['pier auto-update check'],
+  'POST /api/devices/:deviceId/auto-update/apply': [
+    'pier auto-update apply',
+    'pier auto-update now',
+  ],
 
   // Agent/MCP bridge routes consumed by pier CLI & stdio MCP server
   'GET /api/agent/tools': ['pier mcp'],

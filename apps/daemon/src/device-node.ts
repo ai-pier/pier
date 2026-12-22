@@ -1,6 +1,9 @@
 import type { ModelCatalogCache } from './model-catalog-cache.ts';
 import { deviceNodeIdentity } from './device-node-identity.ts';
+import { registerDeviceAutoUpdateHandlers } from './device-auto-update-rpc.ts';
 import { registerDeviceQuotaHandler } from './device-node-quota.ts';
+import type { AutoUpdateScheduler } from './auto-update-scheduler.ts';
+import type { WorkspaceRestartManager } from './workspace-restart.ts';
 import type { LocalQuotaService } from '@ai-pier/core';
 import { localNotice } from './upgrade-state.ts';
 import { canonicalEventRows } from './event-session-ownership.ts';
@@ -79,6 +82,8 @@ const MIN_NODE_ACTIVITY_TIMEOUT_MS = 50;
 
 export interface DeviceNodeOptions {
   quota?: LocalQuotaService;
+  autoUpdateScheduler?: AutoUpdateScheduler;
+  workspaceRestart?: WorkspaceRestartManager;
   plugins?: readonly PierPlugin[];
   pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   maxStreams?: number;
@@ -94,6 +99,8 @@ export interface DeviceNodeOptions {
 /** A node connects outward; all source operations still run in its own local service and journal. */
 export class DeviceNode {
   private quota?: LocalQuotaService;
+  private autoUpdateScheduler?: AutoUpdateScheduler;
+  private workspaceRestart?: WorkspaceRestartManager;
   private readonly store: DevicesStorage;
   private readonly service: PierService;
   private readonly journal: JournalStorage;
@@ -152,6 +159,8 @@ export class DeviceNode {
     options?: DeviceNodeOptions,
   ) {
     this.quota = options?.quota;
+    this.autoUpdateScheduler = options?.autoUpdateScheduler;
+    this.workspaceRestart = options?.workspaceRestart;
     this.store = asDevicesStorage(store);
     this.service = service;
     this.journal = asJournalStorage(journal);
@@ -190,6 +199,17 @@ export class DeviceNode {
     if (this.quota && this.quota !== quota)
       throw new Error('Device already has a different quota owner');
     this.quota = quota;
+  }
+  hasAutoUpdateScheduler(): boolean {
+    return Boolean(this.autoUpdateScheduler);
+  }
+  bindAutoUpdate(scheduler: AutoUpdateScheduler, workspaceRestart?: WorkspaceRestartManager): void {
+    if (this.started)
+      throw new Error('Auto-update dependency must be bound before the device starts');
+    if (this.autoUpdateScheduler && this.autoUpdateScheduler !== scheduler)
+      throw new Error('Device already has a different auto-update scheduler');
+    this.autoUpdateScheduler = scheduler;
+    if (workspaceRestart) this.workspaceRestart = workspaceRestart;
   }
   bindNodePlugins(runtime: NodePluginRuntime) {
     this.nodePlugins = runtime;
@@ -559,7 +579,17 @@ export class DeviceNode {
         this.nodePlugins?.descriptors() ?? [],
         !!this.modelCatalog,
         notice,
+        Boolean(this.autoUpdateScheduler),
       );
+    });
+
+    registerDeviceAutoUpdateHandlers(serve, {
+      getScheduler: () => this.autoUpdateScheduler,
+      getWorkspaceRestart: () => this.workspaceRestart,
+      logError: (error) =>
+        this.logFn?.('error', 'pier.auto_update.rpc_apply_trigger_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
     });
 
     registerDevicePluginHandlers(serve, {

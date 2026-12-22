@@ -8,14 +8,27 @@ import {
 } from './auto-update-limits.ts';
 import { isLocalDaemonReachable } from './daemon-probe.ts';
 
+export type AutoUpdateCliClient = Pick<PierClient, 'requestJson'> &
+  Partial<
+    Pick<PierClient, 'deviceAutoUpdateStatus' | 'checkDeviceAutoUpdate' | 'applyDeviceAutoUpdate'>
+  >;
+
 export interface AutoUpdateCliContext {
   program: Command;
   config: { state: string; port: number };
   cliVersion: string;
   entryScript?: string;
-  client(): Pick<PierClient, 'requestJson'>;
+  client(): AutoUpdateCliClient;
   output(value: unknown): void;
   isReachable?: (port: number) => Promise<boolean>;
+}
+
+function parseDeviceOption(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new InvalidArgumentError('--device 必须提供有效的非空设备 ID');
+  }
+  return trimmed;
 }
 
 function parseIntOption(name: string, min: number, max: number) {
@@ -76,8 +89,21 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
 
   cmd
     .command('status')
-    .description('查看当前自动更新开关、版本检查结果、资格状态与退避信息')
-    .action(async () => {
+    .description('查看当前或指定远端设备的自动更新开关、版本检查结果、资格状态与退避信息')
+    .option(
+      '--device <deviceId>',
+      '查询指定已配对设备（或 Hub 本机 ID）的自动更新状态',
+      parseDeviceOption,
+    )
+    .action(async (opts: { device?: string }) => {
+      if (opts.device) {
+        const api = client();
+        if (!api.deviceAutoUpdateStatus) {
+          throw new Error('当前 CLI 客户端不支持跨设备自动更新查询。');
+        }
+        output(await api.deviceAutoUpdateStatus(opts.device));
+        return;
+      }
       if (await checkReachable(config.port)) {
         output(await client().requestJson('/api/system/auto-update'));
         return;
@@ -142,8 +168,21 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
 
   cmd
     .command('check')
-    .description('立即检查 CLI 与已装插件/运行时是否有可用稳定更新')
-    .action(async () => {
+    .description('立即检查本机或指定远端设备的 CLI 与已装插件/运行时是否有可用稳定更新')
+    .option(
+      '--device <deviceId>',
+      '触发指定已配对设备（或 Hub 本机 ID）立即检查更新',
+      parseDeviceOption,
+    )
+    .action(async (opts: { device?: string }) => {
+      if (opts.device) {
+        const api = client();
+        if (!api.checkDeviceAutoUpdate) {
+          throw new Error('当前 CLI 客户端不支持跨设备自动更新检查。');
+        }
+        output(await api.checkDeviceAutoUpdate(opts.device));
+        return;
+      }
       if (await checkReachable(config.port)) {
         output(
           await client().requestJson('/api/system/auto-update/check', {
@@ -174,9 +213,23 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
 
   cmd
     .command('now')
+    .alias('apply')
     .description('立即执行更新并安全重启后台守护进程（失败自动回滚）')
-    .option('--force', '忽略失败退避窗口强制执行更新')
-    .action(async (opts: { force?: boolean }) => {
+    .option(
+      '--device <deviceId>',
+      '触发指定已配对设备（或 Hub 本机 ID）执行更新与安全重启',
+      parseDeviceOption,
+    )
+    .option('--force', '忽略闲时检查与失败退避窗口强制执行更新')
+    .action(async (opts: { device?: string; force?: boolean }) => {
+      if (opts.device) {
+        const api = client();
+        if (!api.applyDeviceAutoUpdate) {
+          throw new Error('当前 CLI 客户端不支持跨设备触发自动更新。');
+        }
+        output(await api.applyDeviceAutoUpdate(opts.device, { force: Boolean(opts.force) }));
+        return;
+      }
       if (!(await checkReachable(config.port))) {
         throw new Error(
           '本机 Pier 后台守护进程未运行，无法通过自动更新接口重启。请先运行 pier connect 或使用 pier upgrade。',

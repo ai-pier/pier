@@ -70,6 +70,7 @@ export const deviceCapabilitiesSchema = z
     modelCatalogRefresh: z.boolean().optional(),
     pluginCall: z.boolean().optional(),
     deviceStream: z.boolean().optional(),
+    autoUpdateRpc: z.boolean().optional(),
   })
   .passthrough();
 export const pluginCallSchema = z

@@ -21,6 +21,7 @@ import { pluginServer } from './plugin-server.ts';
 import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
 import { createWorkspaceRestart } from './workspace-restart.ts';
 import { attachAutoUpdateToServer, registerAutoUpdateRoutes } from './auto-update-routes.ts';
+import { registerDeviceAutoUpdateRoutes } from './device-auto-update-routes.ts';
 import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
@@ -487,6 +488,12 @@ export function buildServer(dependencies: ServerDependencies) {
   const host = { ...routingCtx, ...createPluginHost(routingCtx) };
   const context = { ...host, ...createPluginBindings(host) };
   const resolvedAutoUpdateScheduler = attachAutoUpdateToServer(context);
+  if (
+    context.node &&
+    (!context.node.hasAutoUpdateScheduler() || dependencies.autoUpdateScheduler)
+  ) {
+    context.node.bindAutoUpdate(resolvedAutoUpdateScheduler, context.workspaceRestart);
+  }
   const isUpdatingForRestart = () => resolvedAutoUpdateScheduler.isUpdatingForRestart();
   registerPublicRoutes(context);
   registerResponseCompression(context.app);
@@ -524,6 +531,7 @@ export function buildServer(dependencies: ServerDependencies) {
         resolvedAutoUpdateScheduler,
         context.workspaceRestart,
       );
+      registerDeviceAutoUpdateRoutes(api, context, resolvedAutoUpdateScheduler);
       await registerPluginRoutes(api, context, isUpdatingForRestart);
     },
     { prefix: '/api' },

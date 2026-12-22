@@ -7,6 +7,7 @@ import {
   type AutoUpdateApplyPlan,
   type AutoUpdateScheduler,
 } from './auto-update-scheduler.ts';
+import { executeAutoUpdateApply } from './device-auto-update-rpc.ts';
 import {
   detectSelfRestart,
   type SelfRestartEvidence,
@@ -31,6 +32,13 @@ export interface AttachAutoUpdateServerContext {
   autoUpdateScheduler?: AutoUpdateScheduler;
 }
 
+const DEVICE_AUTO_UPDATE_PATH_RE = /^\/api\/devices\/[^/]+\/auto-update(?:\/(?:check|apply))?$/;
+const DEVICE_AUTO_UPDATE_STATUS_PATH_RE = /^\/api\/devices\/[^/]+\/auto-update$/;
+
+function isAutoUpdateApiPath(path: string): boolean {
+  return path.startsWith('/api/system/auto-update') || DEVICE_AUTO_UPDATE_PATH_RE.test(path);
+}
+
 function isPassivePollingOrStaticUrl(rawUrl: string): boolean {
   const path = rawUrl.split('?')[0] ?? rawUrl;
   return (
@@ -38,7 +46,7 @@ function isPassivePollingOrStaticUrl(rawUrl: string): boolean {
     path === '/readyz' ||
     path === '/api/events' ||
     path === '/api/access/password/status' ||
-    path.startsWith('/api/system/auto-update') ||
+    isAutoUpdateApiPath(path) ||
     !path.startsWith('/api/')
   );
 }
@@ -51,7 +59,8 @@ function isUpdateAdmissionExemptUrl(rawUrl: string, method: string): boolean {
     path === '/readyz' ||
     path === '/api/access/password/status' ||
     path === '/api/plugins/diagnostics' ||
-    (upper === 'GET' && path === '/api/system/auto-update') ||
+    (upper === 'GET' &&
+      (path === '/api/system/auto-update' || DEVICE_AUTO_UPDATE_STATUS_PATH_RE.test(path))) ||
     !path.startsWith('/api/')
   );
 }
@@ -143,7 +152,8 @@ export function attachAutoUpdateToServer(
       );
     }
 
-    if (isWrite && !request.url.startsWith('/api/system/auto-update')) {
+    const path = request.url.split('?')[0] ?? request.url;
+    if (isWrite && !isAutoUpdateApiPath(path)) {
       trackedWrites.add(request);
       activeWrites += 1;
       scheduler.notifyActivity();
@@ -241,73 +251,22 @@ export function registerAutoUpdateRoutes(
       throw new PierError('invalid_request', '立即更新请求参数无效。', 400);
     }
 
-    const status = await scheduler.getStatus();
-    if (!status.eligible) {
-      throw new PierError(
-        status.ineligibleReason ?? 'auto_update_ineligible',
-        status.ineligibleMessage ?? '当前运行方式不支持自动更新与重启。',
-        409,
-      );
-    }
-
-    let prepared;
-    try {
-      prepared = await scheduler.prepareApply({
-        force: parsed.data?.force === true,
-        onAborted: () => workspaceRestart.releaseClaim(),
-      });
-    } catch (error) {
-      throw new PierError(
-        'auto_update_failed',
-        error instanceof Error ? error.message : String(error),
-        409,
-      );
-    }
-
-    if (!prepared.applied || !prepared.trigger) {
-      if (prepared.reason === 'backed_off') {
-        throw new PierError(
-          'auto_update_backed_off',
-          `上次更新失败正处于退避保护期（至 ${prepared.pausedUntil ?? ''}），如需立即重试请使用强制更新（--force）。`,
-          409,
-        );
-      }
-      if (prepared.reason === 'daemon_busy') {
-        throw new PierError(
-          'daemon_busy',
-          '当前有活跃任务或交互流正在运行，暂缓更新重启；如需立即打断请使用强制更新（--force）。',
-          409,
-        );
-      }
-      return {
-        updating: false,
-        reason: prepared.reason ?? 'up_to_date',
-        status: prepared.status,
-      };
-    }
-
-    const claim = await workspaceRestart.claim();
-    if (!claim.ok) {
-      throw new PierError(claim.code, claim.message, claim.status);
-    }
-
-    reply.code(202);
-    reply.send({
-      updating: true,
-      expectedReturnSec: prepared.expectedReturnSec,
-      targetVersion: prepared.targetVersion,
-      pendingExtensions: prepared.pendingExtensions,
-    });
-
-    const trigger = prepared.trigger;
-    setImmediate(() => {
-      void workspaceRestart.runCustomTrigger(trigger).catch((error: unknown) => {
+    const execution = await executeAutoUpdateApply(scheduler, workspaceRestart, {
+      force: parsed.data?.force === true,
+      onTriggerError: (error) => {
         api.log.error(
           { error: error instanceof Error ? error.message : String(error) },
           'pier.auto_update.apply_trigger_failed',
         );
-      });
+      },
     });
+    if (!execution.applied) {
+      return execution.payload;
+    }
+
+    reply.code(202);
+    reply.send(execution.payload);
+    execution.schedule?.();
     return reply;
   });
 }
