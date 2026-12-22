@@ -1,5 +1,10 @@
 import type { FastifyBaseLogger } from 'fastify';
-import { PierError, type NativeLiveText, type Session } from '@ai-pier/core';
+import {
+  PierError,
+  normalizeSourceIssueSeverity,
+  type NativeLiveText,
+  type Session,
+} from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote } from './device-hub.ts';
 import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
@@ -18,6 +23,7 @@ export class NativeObserver {
   private observing?: Promise<() => void>;
   private closed = false;
   private catalogDue = 0;
+  private readonly activeSourceIssues = new Map<string, { agent: string; code: string }>();
   private readonly store: EventStorage;
   private readonly service: PierService;
   private readonly log: FastifyBaseLogger;
@@ -221,9 +227,40 @@ export class NativeObserver {
     const mode = reconcile ? 'reconcile' : 'indexed';
     const started = performance.now();
     const { list, excludedIds } = await this.service.localCatalogScan(mode);
+    const scanDurationMs = Math.round(performance.now() - started);
     this.catalogDue = Date.now() + this.interval;
-    for (const issue of list.issues)
-      this.log.debug({ agent: issue.agent, code: issue.code }, 'pier.events.source_unavailable');
+    const currentErrorIssues = new Set<string>();
+    for (const issue of list.issues) {
+      if (normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error') {
+        const key = `${issue.agent}\0${issue.code}`;
+        currentErrorIssues.add(key);
+        if (!this.activeSourceIssues.has(key)) {
+          this.activeSourceIssues.set(key, { agent: issue.agent, code: issue.code });
+          this.log.warn(
+            { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
+            'pier.events.source_unavailable',
+          );
+        } else {
+          this.log.debug(
+            { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
+            'pier.events.source_unavailable',
+          );
+        }
+      } else {
+        this.log.debug(
+          { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
+          'pier.events.source_unavailable',
+        );
+      }
+    }
+    for (const [key, issue] of [...this.activeSourceIssues]) {
+      if (currentErrorIssues.has(key)) continue;
+      this.activeSourceIssues.delete(key);
+      this.log.info?.(
+        { agent: issue.agent, code: issue.code, mode, durationMs: scanDurationMs },
+        'pier.events.source_recovered',
+      );
+    }
     await this.store.catalog(
       list,
       (id, cwd) => this.service.visibleRecord(id, cwd),

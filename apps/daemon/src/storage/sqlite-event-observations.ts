@@ -1,5 +1,6 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
+  isIncompleteCatalogIssue,
   normalizeSourceIssueSeverity,
   waitingSignature,
   type Activity,
@@ -297,6 +298,11 @@ export class SqliteEventObservations {
             (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
           ),
       );
+      const complete = new Set(
+        agents.filter(
+          (a) => !list.issues.some((i) => i.agent === a && isIncompleteCatalogIssue(i)),
+        ),
+      );
       const purged = new Set<string>();
       for (const s of list.sessions) {
         if (
@@ -355,9 +361,10 @@ export class SqliteEventObservations {
       // unverified sessions omitted by an indexed scan keep their durable baselines.
       const canRemoveMissing = scan?.mode !== 'indexed';
       for (const s of previous.values()) {
+        const canPruneAgent = canRemoveMissing && complete.has(s.agent);
         const revoked =
           scan?.excludedIds?.has(s.id) ||
-          (canRemoveMissing || !scan?.isRevoked
+          (canPruneAgent || !scan?.isRevoked
             ? !visible(s.id, s.cwd) || !this.context.visible(s.id, s.cwd)
             : scan.isRevoked(s.id, s.cwd));
         if (revoked) {
@@ -365,7 +372,7 @@ export class SqliteEventObservations {
           changed += this.purgeInvisibleSession(s.id);
           continue;
         }
-        if (!canRemoveMissing || !healthy.includes(s.agent)) continue;
+        if (!canPruneAgent) continue;
         this.context.emit(s, { type: 'session.removed' });
         this.db.prepare('DELETE FROM marks WHERE session=?').run(s.id);
         this.markBaselines.delete(s.id);

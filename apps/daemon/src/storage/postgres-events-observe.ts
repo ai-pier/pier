@@ -7,7 +7,11 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
-import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
+import {
+  isIncompleteCatalogIssue,
+  normalizeSourceIssueSeverity,
+  waitingSignature,
+} from '@ai-pier/core';
 import {
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
@@ -206,6 +210,11 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
             (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
           ),
       );
+      const complete = new Set(
+        agents.filter(
+          (a) => !list.issues.some((i) => i.agent === a && isIncompleteCatalogIssue(i)),
+        ),
+      );
 
       const purged = new Set<string>();
       for (const s of list.sessions) {
@@ -255,9 +264,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       // unverified sessions omitted by an indexed scan keep their durable baselines.
       const canRemoveMissing = scan?.mode !== 'indexed';
       for (const s of previous.values()) {
+        const canPruneAgent = canRemoveMissing && complete.has(s.agent);
         const revoked =
           scan?.excludedIds?.has(s.id) ||
-          (canRemoveMissing || !scan?.isRevoked
+          (canPruneAgent || !scan?.isRevoked
             ? !visible(s.id, s.cwd) || !this.isSessionVisible(s.id, s.cwd)
             : scan.isRevoked(s.id, s.cwd));
         if (revoked) {
@@ -265,7 +275,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           changed += await this.purgeInvisibleSessionInTx(tx, s.id);
           continue;
         }
-        if (!canRemoveMissing || !healthy.includes(s.agent)) continue;
+        if (!canPruneAgent) continue;
         await this.emitInTx(tx, batch, s, { type: 'session.removed' });
         await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1`, [s.id]);
         await tx.query(`DELETE FROM ${this.tables.historyCheckpoints} WHERE session = $1`, [s.id]);
