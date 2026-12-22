@@ -332,11 +332,58 @@
   font-size: 12.5px;
   line-height: 1.45;
   cursor: pointer;
+  user-select: none;
 }
 
-.matter-handover-escape-check input {
-  margin-top: 2px;
+.matter-handover-escape-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
   flex-shrink: 0;
+  border-radius: 4px;
+  border: 1.5px solid var(--pier-border, var(--border-default, rgba(128, 128, 128, 0.55)));
+  background: var(--pier-input-bg, var(--pier-surface, transparent));
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.matter-handover-escape-checkbox:hover:not(:disabled) {
+  border-color: var(--pier-focus-border, var(--accent, #2563eb));
+}
+
+.matter-handover-escape-checkbox:focus-visible {
+  outline: none;
+  border-color: var(--pier-focus-border, var(--accent, #2563eb));
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.28);
+}
+
+.matter-handover-escape-checkbox:checked {
+  border-color: var(--pier-focus-border, var(--accent, #2563eb));
+  background: var(--pier-focus-border, var(--accent, #2563eb));
+}
+
+.matter-handover-escape-checkbox:checked::after {
+  content: '';
+  width: 4px;
+  height: 8px;
+  margin-top: -1px;
+  border-right: 2px solid #fff;
+  border-bottom: 2px solid #fff;
+  transform: rotate(45deg);
+}
+
+.matter-handover-escape-checkbox:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .matter-handover-escape-field {

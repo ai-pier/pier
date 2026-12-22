@@ -137,8 +137,11 @@ function collectCommanderPaths(root: Command, prefix: string[] = []): Set<string
 }
 
 test('HTTP-to-CLI parity guard: every plugin-matters HTTP route maps to a real Commander command or documented allowlist', async () => {
-  // 1. Ensure no new route file in src/routes/ escaped the guard.
-  const routeFiles = (await readdir(new URL('../src/routes/', import.meta.url)))
+  // 1. Ensure no new route file in src/routes/ (including subdirectories) escaped the guard.
+  const routeFiles = (
+    await readdir(new URL('../src/routes/', import.meta.url), { recursive: true })
+  )
+    .map((file) => String(file).replaceAll('\\', '/'))
     .filter((file) => file.endsWith('.ts') && !ROUTE_HELPER_FILES.has(file))
     .sort();
   assert.deepEqual(

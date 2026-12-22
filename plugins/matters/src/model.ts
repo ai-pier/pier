@@ -750,6 +750,8 @@ function cleanInline(value: string, maxChars: number): string {
   const cleaned = value
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\|/g, '／')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/\s+/g, ' ')
     .trim();
   if (cleaned.length <= maxChars) return cleaned;

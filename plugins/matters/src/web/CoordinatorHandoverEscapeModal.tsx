@@ -393,6 +393,7 @@ export function CoordinatorHandoverEscapeModal({
           <label className="matter-handover-escape-check">
             <input
               type="checkbox"
+              className="matter-handover-escape-checkbox"
               checked={includeInstruction}
               disabled={submitting || Boolean(createdSessionId)}
               data-testid="matter-handover-escape-include-instruction"
