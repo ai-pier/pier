@@ -41,7 +41,13 @@ export function registerMatterRoutes(
       },
     };
     const principal = host.getRequestPrincipal(req);
-    if (!principal || principal.role === 'admin') return snapshot;
+    if (principal?.role === 'admin')
+      return {
+        ...snapshot,
+        experimental: await store.getExperimentalSettings(),
+        intakes: await store.listActiveIntakes(),
+      };
+    if (!principal) return snapshot;
     const visibleMatters: Matter[] = [];
     for (const matter of snapshot.matters) {
       if (await canAccessMatter(req, 'read', matter)) visibleMatters.push(matter);

@@ -10,6 +10,8 @@ import type {
   CreateMatterInput,
   DelegationInput,
   MatterExperimentalSettings,
+  MatterProjectRoot,
+  MatterIntakeRecord,
   DelegationStatus,
   EffectiveMatterMemory,
   IssueMatterGrantInput,
@@ -171,7 +173,40 @@ export interface MatterMemoryStoreLike {
   countByMatter(): MaybePromise<Record<string, number>>;
 }
 
+export interface IntakePlacement {
+  parentId?: string | null;
+  summary: string;
+  roots: Pick<MatterProjectRoot, 'rootKey' | 'displayPath'>[];
+}
+export interface MatterRootBinding {
+  matter: Matter;
+  addedByRequestId?: string;
+  createdByIntake: boolean;
+}
 export interface MattersStoreLike {
+  listIntakeMembers(matterId: string): MaybePromise<MatterSessionBinding[]>;
+  listProjectRoots(matterId: string): MaybePromise<MatterProjectRoot[]>;
+  addProjectRoot(
+    matterId: string,
+    rootKey: string,
+    displayPath: string,
+    addedByRequestId?: string,
+  ): MaybePromise<MatterProjectRoot>;
+  removeProjectRoot(matterId: string, rootKey: string): MaybePromise<boolean>;
+  listRootBindingsByRootKey(rootKey: string): MaybePromise<MatterRootBinding[]>;
+  getIntake(requestId: string): MaybePromise<MatterIntakeRecord | undefined>;
+  getSessionIntake(sessionId: string): MaybePromise<MatterIntakeRecord | undefined>;
+  listActiveIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  listPendingIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  listPendingWakeupIntakes(): MaybePromise<MatterIntakeRecord[]>;
+  startIntake(requestId: string, cwd: string): MaybePromise<MatterIntakeRecord>;
+  saveIntake(
+    record: MatterIntakeRecord,
+    placement?: IntakePlacement,
+  ): MaybePromise<MatterIntakeRecord>;
+  markIntakeManualOverride(sessionId: string): MaybePromise<void>;
+  canUndoIntake(record: MatterIntakeRecord): MaybePromise<boolean>;
+  undoIntake(record: MatterIntakeRecord): MaybePromise<MatterIntakeRecord>;
   readonly callbackReleases: CallbackReleases;
   readonly memory: MatterMemoryStoreLike;
   readonly revision: number;

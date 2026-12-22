@@ -1,3 +1,4 @@
+import { needsConfirmation } from '../grouping.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -129,15 +130,28 @@ export function registerDispatchRoute(
         maxAutoRounds,
         requestId = randomUUID(),
       } = req.body;
+      const trustedCallerId = host.getTrustedCallerSession?.(req)?.sessionId;
+      async function checkConfirmation(id: string) {
+        if (needsConfirmation(await store.getSessionIntake(id)))
+          throw new PierError(
+            'intake_confirmation_required',
+            '当前会话正在等待用户确认重复任务或归组建议，请先停手等待用户确认后再派发子任务。',
+            409,
+          );
+      }
+      const candidateCallerIds = [
+        ...new Set(
+          [trustedCallerId, callerSessionId, supervisorSessionId].filter((id): id is string =>
+            Boolean(id),
+          ),
+        ),
+      ];
+      for (const id of candidateCallerIds) await checkConfirmation(id);
       const matter = await store.requireMatter(matterId);
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
         throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
       const bindings = await store.listBindings(matterId);
-      const trustedCallerId = host.getTrustedCallerSession?.(req)?.sessionId;
-      const candidateCallerIds = [trustedCallerId, callerSessionId, supervisorSessionId].filter(
-        (id): id is string => Boolean(id),
-      );
       if (candidateCallerIds.length > 0) {
         assertNotDemotedCoordinator(bindings, candidateCallerIds);
       }
@@ -156,6 +170,8 @@ export function registerDispatchRoute(
           );
         }
       }
+      if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
+        await checkConfirmation(effectiveSupervisorId);
       let lead: SupervisorConfiguration | undefined;
       if (effectiveSupervisorId) {
         try {

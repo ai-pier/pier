@@ -1,0 +1,561 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { type Adapter, type NativeDetail, type PierMcpAccess } from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
+import {
+  createMattersPlugin,
+  MattersClient,
+  parseIntakeEnvelope,
+  parseIntakeWakeupEnvelope,
+  Grouping,
+  MattersStore,
+} from '../plugins/matters/src/index.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-intake-'));
+  const journal = new SendJournal(dir);
+  const sessions = new Map<string, NativeDetail>();
+  const launches = new Map<string, { text: string; pierMcp?: PierMcpAccess }>();
+  function adapter(agent: string, supportsPierMcp: boolean): Adapter {
+    const own = new Set<string>();
+    return {
+      agent,
+      supportsPierMcp,
+      async permissionModes() {
+        return ['full-access', 'read-only', 'plan'].map((id) => ({
+          id,
+          label: id,
+          description: id,
+        }));
+      },
+      async list() {
+        return [...own].map((id) => sessions.get(id)!.session);
+      },
+      async lookup(id) {
+        return sessions.get(id)!.session;
+      },
+      async read(id) {
+        return structuredClone(sessions.get(id)!);
+      },
+      async create(cwd, text, _images, _settings, input) {
+        const nativeId = randomUUID();
+        own.add(nativeId);
+        launches.set(input!.requestId!, { text, pierMcp: input?.pierMcp });
+        sessions.set(nativeId, {
+          session: {
+            nativeId,
+            cwd,
+            title: 'fixture',
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' },
+          messages: [],
+          turns: [],
+        });
+        return { nativeId, turnId: randomUUID() };
+      },
+      async send(nativeId, text) {
+        sessions.get(nativeId)!.messages.push({ role: 'user', id: randomUUID(), text });
+        return { nativeId, turnId: randomUUID() };
+      },
+    };
+  }
+  const service = new PierService(
+    ['claude', 'acp', 'codex', 'agy', 'pi', 'zcode', 'agy-app', 'future'].map((agent, n) => ({
+      adapter: adapter(agent, n < 4),
+      source: dir,
+    })),
+    () => true,
+  );
+  const server = buildServer({ journal, service, plugins: [createMattersPlugin()] });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const base = await server.listen({ host: '127.0.0.1', port: 0 });
+  assert.deepEqual(await call('GET', 'plugins/diagnostics').then((r) => r.failures), []);
+  async function call(
+    method: 'GET' | 'PATCH' | 'POST' | 'DELETE',
+    path: string,
+    payload?: object,
+    status = 200,
+    token = journal.token,
+  ) {
+    const res = await server.inject({
+      method,
+      url: '/api/' + path,
+      headers: { authorization: 'Bearer ' + token },
+      payload,
+    });
+    assert.equal(res.statusCode, status, res.body);
+    return res.json();
+  }
+  async function create(agent: string, cwd = dir, permissionMode?: string, mode = 'auto') {
+    const requestId = randomUUID();
+    const { sessionId } = await call('POST', 'sessions', {
+      requestId,
+      agent,
+      cwd,
+      text: 'Task',
+      ...(permissionMode && { settings: { permissionMode } }),
+      pluginData: { matters: { mode } },
+    });
+    return { requestId, sessionId: sessionId as string, ...launches.get(requestId)! };
+  }
+  return {
+    dir,
+    base,
+    journal,
+    create,
+    call,
+    sessions,
+    client: new MattersClient(new PierClient({ baseUrl: base, token: journal.token })),
+  };
+}
+
+test('automatic intake follows creation capabilities for all local runtimes, gated by settings and permission', async (t) => {
+  const { create, client, call } = await fixture(t);
+  const disabled = await create('claude');
+  assert.equal(disabled.text, 'Task');
+  await call('GET', 'matters/intake/candidates?intakeId=' + disabled.requestId, undefined, 409);
+  await assert.rejects(client.routeIntake(disabled.requestId, { decision: 'standalone' }), {
+    code: 'experimental_disabled',
+  });
+  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: false });
+  const optedOut = await create('future');
+  assert.equal(optedOut.text, 'Task');
+  await client.updateExperimentalSettings({ autoGroupEnabled: true });
+  await assert.rejects(client.intakeCandidates(optedOut.requestId), { code: 'intake_not_found' });
+  for (const agent of ['claude', 'acp', 'codex', 'agy']) {
+    const launch = await create(agent);
+    assert.equal(launch.pierMcp, 'read-write');
+    assert.match(launch.text, /matter_intake_candidates/);
+    assert.ok(launch.text.includes(launch.requestId));
+  }
+  for (const agent of ['pi', 'zcode', 'agy-app', 'future']) {
+    const launch = await create(agent);
+    assert.equal(launch.pierMcp, undefined);
+    assert.ok(launch.text.includes('pier matter intake candidates ' + launch.requestId));
+    assert.ok(launch.text.includes('pier matter intake route ' + launch.requestId));
+  }
+  for (const mode of ['read-only', 'plan'])
+    assert.equal((await create('claude', undefined, mode)).text, 'Task');
+  for (const mode of ['organize', 'standalone'])
+    assert.equal((await create('pi', undefined, undefined, mode)).text, 'Task');
+});
+
+const execute = promisify(execFile);
+test('Git worktrees share identity, requirements inherit only a unique manual parent and can span repositories', async (t) => {
+  const { dir, create, client, call } = await fixture(t);
+  const repo = join(dir, 'repo'),
+    second = join(dir, 'second'),
+    linked = join(dir, 'linked');
+  for (const path of [repo, second]) {
+    await mkdir(path);
+    await execute('git', ['init', '-q', path]);
+  }
+  await execute('git', [
+    '-C',
+    repo,
+    '-c',
+    'user.name=test',
+    '-c',
+    'user.email=test@example.org',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'init',
+  ]);
+  await execute('git', ['-C', repo, 'worktree', 'add', '--detach', linked]);
+  await client.updateExperimentalSettings({ enabled: true });
+  const project = await client.createMatter({ title: 'Project' });
+  await client.upsertMatterMemory(project.id, { key: 'memo', title: 'Memo', content: 'inherited' });
+  const root = await client.addProjectRoot(project.id, repo);
+  const { requestId, sessionId, text } = await create('claude', linked);
+  assert.equal(parseIntakeEnvelope(text + '\nappendix').intakeId, requestId);
+  assert.match(parseIntakeEnvelope(text + '\nappendix').text, /appendix$/);
+  const matches = await client.intakeCandidates(requestId);
+  assert.equal(matches.parentProjectMatter?.id, project.id);
+  assert.equal(matches.repoRoot, repo);
+  assert.equal(matches.projectName, 'repo');
+  assert.equal(matches.rootKey, root.rootKey);
+  const created = await client.routeIntake(requestId, {
+    decision: 'create_matter',
+    title: 'New requirement',
+    goal: 'Goal',
+    projectPaths: [second],
+  });
+  const child = await client.getMatter(created.createdMatterId!);
+  assert.equal(child.matter.parentId, project.id);
+  assert.equal(child.memory.ancestors[0].entries[0].content, 'inherited');
+  assert.equal(child.members[0].role, 'coordinator');
+  assert.equal(child.members[0].contextMode, 'collaborate');
+  assert.equal(child.members[0].sessionId, sessionId);
+  assert.equal((await client.listProjectRoots(child.matter.id)).length, 2);
+  const workspace = await client.mattersWorkspace();
+  assert.equal(workspace.experimental?.enabled, true);
+  assert.equal(workspace.intakes?.[0].canUndo, true);
+  for (const cwd of [dir, repo, second]) {
+    const other = await create('pi', cwd);
+    const c = await client.intakeCandidates(other.requestId);
+    assert.equal(c.matchingMatters[0].matterId, child.matter.id);
+    assert.equal(c.matchingMatters[0].coordinators[0].goal, 'Goal');
+    if (cwd !== repo) assert.equal(c.parentProjectMatter, undefined);
+  }
+  const grant = await client.issueMatterGrant(project.id);
+  await call('GET', 'matters/' + project.id + '/roots', undefined, 403, grant.token);
+  await call('GET', 'matters/sessions/' + sessionId + '/intake', undefined, 403, grant.token);
+  await call('GET', 'matters/workspace', undefined, 403, grant.token);
+  await client.undoIntake(sessionId);
+  assert.equal((await client.getSessionIntake(sessionId)).lockedStandalone, true);
+  await assert.rejects(client.getMatter(child.matter.id), { status: 404 });
+  const another = await client.createMatter({ title: 'another' });
+  await client.addProjectRoot(another.id, repo);
+  const fresh = await create('future', repo);
+  const flat = await client.routeIntake(fresh.requestId, {
+    decision: 'create_matter',
+    title: 'Flat',
+  });
+  assert.equal((await client.getMatter(flat.targetMatterId!)).matter.parentId, null);
+  await client.addProjectRoot(flat.targetMatterId!, repo);
+  assert.equal((await client.getSessionIntake(fresh.sessionId)).canUndo, false);
+  assert.equal((await client.removeProjectRoot(another.id, root.rootKey)).deleted, true);
+  assert.equal(
+    (await client.intakeCandidates((await create('future', repo)).requestId)).parentProjectMatter
+      ?.id,
+    project.id,
+  );
+});
+
+test('duplicate and suggested tasks block dispatch and self-confirmation, then wake exactly once after the card', async (t) => {
+  const { create, client, call, sessions } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true });
+  const lead = await create('pi');
+  const matter = await client.routeIntake(lead.requestId, {
+    decision: 'create_matter',
+    title: 'Existing',
+  });
+  const matterId = matter.targetMatterId!;
+  sessions.get(lead.sessionId.split('.').at(-1)!)!.session.activity = { state: 'running' };
+  for (const decision of ['duplicate_in_progress', 'suggest_only'] as const) {
+    for (const action of ['join_as_coordinator', 'create_matter', 'dismiss'] as const) {
+      const { sessionId, requestId } = await create('acp');
+      const waiting = await client.routeIntake(
+        requestId,
+        decision === 'duplicate_in_progress'
+          ? { decision, duplicateSessionId: lead.sessionId }
+          : { decision, matterId },
+      );
+      assert.equal(waiting.status, 'waiting_user_confirmation');
+      assert.match(waiting.instruction!, /停手/);
+      assert.equal(waiting.targetMatterId, matterId);
+      await assert.rejects(client.routeIntake(requestId, { decision: 'standalone' }), {
+        code: 'intake_stale',
+      });
+      const err = await call(
+        'POST',
+        'matters/dispatch',
+        { matterId, supervisorSessionId: sessionId, text: 'work', goal: 'goal' },
+        409,
+      );
+      assert.equal(err.error.code, 'intake_confirmation_required');
+      const done =
+        action === 'dismiss'
+          ? await client.dismissIntake(sessionId)
+          : await client.applyIntake(sessionId, { decision: action, title: 'Different' });
+      assert.equal(done.decision, action === 'dismiss' ? 'standalone' : action);
+      assert.equal(done.pendingWakeup, undefined);
+      if (action === 'join_as_coordinator') assert.equal(done.targetMatterId, matterId);
+      const messages = sessions.get(sessionId.split('.').at(-1)!)!.messages;
+      assert.equal(messages.length, 1);
+      assert.equal(
+        parseIntakeWakeupEnvelope(messages[0].text + '\nmore').kind,
+        action === 'dismiss' ? 'dismiss' : 'coordinator',
+      );
+      await assert.rejects(client.dismissIntake(sessionId), { code: 'intake_stale' });
+      assert.equal(messages.length, 1);
+    }
+  }
+});
+
+test('registered MCP and CLI accept the same public creation ID', async (t) => {
+  const { base, dir, journal, create, client } = await fixture(t);
+  const api = new PierClient({ baseUrl: base, token: journal.token });
+  const env = { ...process.env, PIER_STATE_DIR: dir, HOME: dir, PIER_PORT: new URL(base).port };
+  const cli = async (...args: string[]) =>
+    (await execute(process.execPath, [resolve('apps/daemon/src/cli.ts'), ...args], { env })).stdout;
+  await cli('plugin', 'add', resolve('plugins/matters'));
+  await client.updateExperimentalSettings({ enabled: true });
+  const a = await create('claude');
+  const candidates = await api.callPluginAgentTool(
+    'matter_intake_candidates',
+    { intakeId: a.requestId },
+    'read',
+  );
+  assert.deepEqual(candidates, await client.intakeCandidates(a.requestId));
+  const route = { intakeId: a.requestId, decision: 'create_matter', title: 'MCP' };
+  await assert.rejects(api.callPluginAgentTool('matter_route', route, 'read'), { status: 403 });
+  await api.callPluginAgentTool('matter_route', route, 'read-write');
+  const id = (await client.getSessionIntake(a.sessionId)).targetMatterId!;
+  const b = await create('future');
+  const matter = async (...args: string[]) => JSON.parse(await cli('matter', ...args));
+  const found = await matter('intake', 'candidates', b.requestId);
+  assert.equal(found.matchingMatters[0].matterId, id);
+  await matter(
+    'intake',
+    'route',
+    b.requestId,
+    '--decision',
+    'join_as_coordinator',
+    '--matter-id',
+    id,
+  );
+  assert.equal((await matter('intake', 'show', b.sessionId)).canUndo, true);
+  await matter('intake', 'undo', b.sessionId);
+  assert.ok((await client.getSessionIntake(b.sessionId)).undoneAt);
+  const root = await matter('roots', id, '--add', dir);
+  assert.equal((await matter('roots', id))[0].rootKey, root.rootKey);
+  assert.ok((await matter('roots', id, '--remove', root.rootKey)).deleted);
+});
+
+async function lifecycle(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-observe-'));
+  const store = new MattersStore(dir);
+  store.updateExperimentalSettings({ enabled: true });
+  const sent: string[] = [];
+  const detail: NativeDetail = {
+    session: {
+      nativeId: 'native',
+      cwd: dir,
+      title: 'session',
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    },
+    messages: [],
+    turns: [{ id: 'one', status: 'completed' }],
+    access: { mode: 'reply' },
+  };
+  const host = {
+    notifyWorkspaceChange() {},
+    log() {},
+    async readSession() {
+      return detail;
+    },
+    async readSessionConfiguration(id: string) {
+      return { session: { ...detail.session, id } };
+    },
+    async readOperation() {
+      return undefined;
+    },
+    async sendSystemMessage(_id: string, text: string) {
+      sent.push(text);
+      return { nativeId: 'native' };
+    },
+  } as unknown as PierPluginServerHost;
+  const grouping = new Grouping(store, host);
+  t.after(async () => {
+    await grouping.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  async function start(sessionId: string) {
+    const requestId = randomUUID();
+    store.startIntake(requestId, dir);
+    await grouping.created(requestId, sessionId);
+    return requestId;
+  }
+  const idle = (sessionId: string) =>
+    grouping.handleEvent({
+      sessionId,
+      type: 'turn.completed',
+      turnId: 'one',
+      source: 'native',
+      cursor: 2,
+      observedAt: new Date().toISOString(),
+      agent: 'future',
+    });
+  return { dir, store, sent, detail, host, grouping, start, idle };
+}
+
+test('only a delivered human reply or a consumed queued user message releases the route guard', async (t) => {
+  const { start, grouping, detail } = await lifecycle(t);
+  for (const delivery of ['queue', 'start', 'steer'] as const) {
+    const sessionId = delivery;
+    const intakeId = await start(sessionId);
+    await grouping.route(intakeId, { decision: 'suggest_only' });
+    const requestId = randomUUID();
+    const route = () => grouping.route(intakeId, { decision: 'standalone' });
+    await grouping.handleHumanSend({
+      sessionId,
+      requestId,
+      phase: 'dispatching',
+      delivery,
+      textPreview: 'continue',
+    });
+    await assert.rejects(route(), { code: 'intake_stale' });
+    await grouping.handleHumanSend({
+      sessionId,
+      requestId,
+      phase: 'delivered',
+      delivery,
+      receipt: { nativeId: 'native', clientMessageId: requestId },
+    });
+    if (delivery === 'queue') {
+      detail.messages.push({
+        role: 'user',
+        sourceMessageId: requestId,
+        provisional: true,
+        id: 'x',
+        text: 'continue',
+      });
+      await assert.rejects(route(), { code: 'intake_stale' });
+      detail.messages[0].provisional = false;
+    }
+    await assert.rejects(grouping.dismiss(sessionId), { code: 'intake_stale' });
+    assert.equal((await route()).decision, 'standalone');
+    await assert.rejects(route(), { code: 'intake_stale' });
+  }
+});
+
+test('completed writes and timeline changes prompt after a turn, without waking on confirmation', async (t) => {
+  const { grouping, detail, sent, idle, start } = await lifecycle(t);
+  await start('question');
+  await idle('question');
+  assert.equal((await grouping.show('question')).decision, undefined);
+  for (const name of [
+    'apply_patch',
+    'Write',
+    'MultiEdit',
+    'write_file',
+    'replace_file_content',
+    'edit',
+    'patch',
+    '修改文件',
+  ]) {
+    await start(name);
+    await grouping.handleEvent({
+      sessionId: name,
+      source: 'native',
+      turnId: 'one',
+      type: 'tool.completed',
+      agent: 'third-party',
+      cursor: 1,
+      observedAt: new Date().toISOString(),
+      tool: { name, status: 'completed' },
+    });
+    assert.equal((await grouping.show(name)).decision, undefined);
+    await idle(name);
+    assert.equal((await grouping.show(name)).suggestion?.initiatedBy, 'after_turn');
+    await grouping.dismiss(name);
+  }
+  await start('timeline');
+  detail.messages.push({
+    id: 'file',
+    turnId: 'one',
+    role: 'tool',
+    text: '',
+    presentation: {
+      kind: 'tool',
+      status: 'completed',
+      name: 'custom',
+      changes: [{ path: 'index.ts' }],
+    },
+  });
+  await idle('timeline');
+  assert.equal((await grouping.show('timeline')).decision, 'suggest_only');
+  await grouping.apply('timeline', { decision: 'create_matter', title: 'Task' });
+  assert.deepEqual(sent, []);
+});
+
+test('manual changes cancel pending actions, busy wakeups recover without duplicate delivery', async (t) => {
+  const { store, start, grouping, detail, sent, host, idle, dir } = await lifecycle(t);
+  const pending = randomUUID();
+  store.startIntake(pending, dir);
+  const early = await grouping.route(pending, { decision: 'suggest_only' });
+  assert.equal(early.status, 'waiting_user_confirmation');
+  await grouping.created(pending, 'busy');
+  await grouping.created(pending, 'busy');
+  detail.session.activity = { state: 'running' };
+  const done = await grouping.dismiss('busy');
+  assert.ok(done.pendingWakeup);
+  assert.equal(sent.length, 0);
+  detail.session.activity = { state: 'idle' };
+  const restart = new Grouping(store, host);
+  await restart.recover();
+  await restart.close();
+  await idle('busy');
+  assert.equal(sent.length, 1);
+  detail.session.activity = { state: 'running' };
+  await grouping.route(await start('changed'), { decision: 'suggest_only' });
+  const bound = await grouping.apply('changed', { decision: 'create_matter', title: 'Test' });
+  assert.ok(bound.pendingWakeup);
+  store.unassignSession('changed');
+  const changed = await grouping.show('changed');
+  assert.equal(changed.manualOverride, true);
+  assert.equal(changed.pendingWakeup, undefined);
+  detail.session.activity = { state: 'idle' };
+  await idle('changed');
+  assert.equal(sent.length, 1);
+  await grouping.route(await start('wait'), { decision: 'suggest_only' });
+  detail.session.activity = { state: 'running' };
+  await grouping.dismiss('wait');
+  detail.session.activity = { state: 'idle' };
+  await Promise.all([idle('wait'), idle('wait')]);
+  assert.equal(sent.length, 2);
+});
+
+test('rejects invalid, inactive and self targets before committing any grouping', async (t) => {
+  const { grouping, start, detail, store, dir } = await lifecycle(t);
+  const id = await start('self');
+  const duplicate = (duplicateSessionId: string) =>
+    grouping.route(id, { decision: 'duplicate_in_progress', duplicateSessionId });
+  await assert.rejects(duplicate('idle'), { code: 'invalid_target' });
+  detail.session.activity = { state: 'running' };
+  await assert.rejects(duplicate('self'), { code: 'invalid_target' });
+  await assert.rejects(grouping.route(id, { decision: 'create_matter', title: ' ' }), {
+    code: 'invalid_request',
+  });
+  await assert.rejects(
+    grouping.route(id, {
+      decision: 'create_matter',
+      title: 'Invalid',
+      projectPaths: [join(dir, 'missing')],
+    }),
+    { code: 'invalid_root' },
+  );
+  assert.equal(store.listMatters().length, 0);
+  const archived = store.createMatter({ title: 'Old' });
+  store.updateMatter(archived.id, { status: 'archived' });
+  await assert.rejects(
+    grouping.route(id, { decision: 'join_as_coordinator', matterId: archived.id }),
+    { code: 'matter_inactive' },
+  );
+  assert.equal(store.getIntake(id)?.decision, undefined);
+  assert.equal(store.getBinding('self'), undefined);
+});
+
+test('unknown wakeup delivery survives restart and never resends', async (t) => {
+  const { grouping, store, host, start, detail, sent, idle } = await lifecycle(t);
+  detail.session.activity = { state: 'running' };
+  await grouping.route(await start('interrupted'), { decision: 'suggest_only' });
+  const i = await grouping.dismiss('interrupted');
+  store.saveIntake({ ...i, pendingWakeup: { ...i.pendingWakeup!, sending: true } });
+  detail.session.activity = { state: 'idle' };
+  const restart = new Grouping(store, host);
+  await restart.recover();
+  await restart.close();
+  await idle('interrupted');
+  assert.ok(store.getSessionIntake('interrupted')?.pendingWakeup?.failed?.deliveryUnknown);
+  assert.equal(sent.length, 0);
+});

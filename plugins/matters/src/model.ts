@@ -400,7 +400,94 @@ export interface MatterWorkspaceCapabilities {
   serverEscalationResolve: boolean;
 }
 
+export interface MatterProjectRoot {
+  matterId: string;
+  rootKey: string;
+  displayPath: string;
+  addedAt: string;
+  addedByRequestId?: string;
+}
+
+export const intakeDecisions = [
+  'create_matter',
+  'join_as_coordinator',
+  'duplicate_in_progress',
+  'suggest_only',
+  'standalone',
+] as const;
+export type MatterIntakeDecision = (typeof intakeDecisions)[number];
+export const intakeRouteSchema = z.strictObject({
+  intakeId: z.uuid().optional(),
+  decision: z.enum(intakeDecisions),
+  matterId: z.uuid().optional(),
+  matterIds: z.array(z.uuid()).max(20).optional(),
+  parentId: z.uuid().nullable().optional(),
+  duplicateSessionId: z.string().trim().min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(matterLimits.titleChars).optional(),
+  goal: z.string().trim().min(1).max(matterLimits.goalChars).optional(),
+  reason: z.string().trim().min(1).max(1000).optional(),
+  projectPaths: z.array(z.string().min(1).max(4096)).max(12).optional(),
+});
+export type MatterIntakeRouteInput = z.infer<typeof intakeRouteSchema>;
+export type MatterIntakeSuggestion = Omit<MatterIntakeRouteInput, 'intakeId' | 'decision'> & {
+  initiatedBy: 'agent' | 'after_turn';
+  suggestedInputRev: number;
+  queuedClientMessageIds?: string[];
+};
+export interface PendingIntakeWakeup {
+  requestId: string;
+  mode: 'apply' | 'dismiss';
+  inputRev: number;
+  sending?: boolean;
+  failed?: { reason: string; deliveryUnknown: boolean };
+}
+export interface MatterIntakeRecord {
+  requestId: string;
+  sessionId?: string;
+  cwd: string;
+  rootKey?: string;
+  decision?: MatterIntakeDecision;
+  pending?: MatterIntakeRouteInput;
+  targetMatterId?: string;
+  duplicateSessionId?: string;
+  createdMatterId?: string;
+  createdTitle?: string;
+  suggestion?: MatterIntakeSuggestion;
+  suggestionShownAt?: string;
+  suggestionDismissedAt?: string;
+  undoneAt?: string;
+  lockedStandalone: boolean;
+  inputRev: number;
+  manualOverride: boolean;
+  pendingWakeup?: PendingIntakeWakeup;
+  createdAt: string;
+  updatedAt: string;
+  canUndo?: boolean;
+  projectName?: string;
+}
+export interface MatterIntakeCandidates {
+  intakeId: string;
+  cwd: string;
+  projectName?: string;
+  repoRoot?: string;
+  rootKey?: string;
+  parentProjectMatter?: Matter;
+  matchingMatters: Array<{
+    matterId: string;
+    title: string;
+    summary: string;
+    coordinators: Array<{ sessionId: string; goal: string }>;
+    runningSessions: Array<{ sessionId: string; goal: string }>;
+  }>;
+}
+export type MatterIntakeResult = MatterIntakeRecord & {
+  status?: 'waiting_user_confirmation';
+  instruction?: string;
+};
+
 export interface MatterWorkspaceSnapshot {
+  experimental?: MatterExperimentalSettings;
+  intakes?: MatterIntakeRecord[];
   enabled: true;
   revision: number;
   matters: Matter[];
@@ -792,6 +879,14 @@ const matterContextSchema = z
   .optional();
 
 export function readMatterContext(data?: Record<string, unknown>): CreateMatterContext | undefined {
+  const value = data?.matters;
+  if (
+    value &&
+    typeof value === 'object' &&
+    'mode' in value &&
+    (value.mode === 'auto' || value.mode === 'standalone' || value.mode === 'organize')
+  )
+    return;
   const result = matterContextSchema.safeParse(data?.matters);
   if (!result.success) throw new PierError('invalid_request', 'Invalid pluginData.matters', 400);
   return result.data;

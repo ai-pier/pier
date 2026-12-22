@@ -2,6 +2,22 @@
 
 Matters provide arbitrary-depth recursive grouping (`parentId`), ancestor-inherited shared memory, and non-blocking multi-coordinator delegation in an isolated `matters.sqlite` database.
 
+### Automatic grouping for local sessions
+
+Only follow this flow when the first message contains a `<pier-intake>` envelope. Its public `intakeId` identifies the creation request. Answer questions and research requests directly. When work begins, query `matter_intake_candidates({ intakeId })` and submit `matter_route({ intakeId, decision, ... })`. Without session MCP, use the same ID with the CLI.
+
+```sh
+pier matter intake candidates "$INTAKE_ID"
+pier matter intake route "$INTAKE_ID" --decision create_matter --title "$REQUIREMENT" --goal "$GOAL"
+pier matter intake show "$SESSION_ID"
+```
+
+- Create one matter per requirement. A unique manually bound project becomes the parent. Supply additional repositories via `projectPaths` or `--project-paths`.
+- Choose `join_as_coordinator` with `matterId` for parallel work on an existing requirement, or `standalone` to stay independent.
+- Report a running duplicate with `duplicate_in_progress` and `duplicateSessionId`. Use `suggest_only` with candidate `matterIds` when unsure. On `waiting_user_confirmation`, stop editing and dispatching, explain briefly and wait for the user's reply or a `<pier-intake-wakeup>` confirmation.
+
+Admins can manage project bindings with `pier matter roots <matterId> [--add <path>] [--remove <rootKey>]` and undo an untouched grouping with `pier matter intake undo <sessionId>`.
+
 ### Playbook 0: Zero-Friction Bootstrap from Any Session
 
 Whenever the user asks in **any** ordinary/standalone session to spin up a Matter and have you drive it as Coordinator (e.g. "围绕 XX 开个事项并由你当主控推进" / "Start a Matter for XX and coordinate it from here"):

@@ -15,6 +15,11 @@ import type {
   MatterContextSnapshot,
   MatterDelegation,
   MatterExperimentalSettings,
+  MatterIntakeRecord,
+  MatterIntakeCandidates,
+  MatterIntakeRouteInput,
+  MatterIntakeResult,
+  MatterProjectRoot,
   MatterGrantSummary,
   MatterMemoryEntry,
   MatterSessionBinding,
@@ -34,6 +39,84 @@ export class MattersClient {
   private readonly api: JsonClient;
   constructor(api: JsonClient) {
     this.api = api;
+  }
+  async listProjectRoots(matterId: string, options: { signal?: AbortSignal } = {}) {
+    const response = await this.api.requestJson<{ roots: MatterProjectRoot[] }>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/roots',
+      options,
+    );
+    return response.roots;
+  }
+  addProjectRoot(matterId: string, path: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterProjectRoot>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/roots',
+      {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      },
+    );
+  }
+  removeProjectRoot(matterId: string, rootKey: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{ deleted: boolean }>(
+      '/api/matters/' +
+        encodeURIComponent(matterId) +
+        '/roots?rootKey=' +
+        encodeURIComponent(rootKey),
+      { ...options, method: 'DELETE' },
+    );
+  }
+  intakeCandidates(intakeId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterIntakeCandidates>(
+      '/api/matters/intake/candidates?intakeId=' + encodeURIComponent(intakeId),
+      options,
+    );
+  }
+  routeIntake(
+    intakeId: string,
+    input: MatterIntakeRouteInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<MatterIntakeResult>('/api/matters/intake/route', {
+      ...options,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...input, intakeId }),
+    });
+  }
+  getSessionIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterIntakeRecord>(
+      '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake',
+      options,
+    );
+  }
+  applyIntake(
+    sessionId: string,
+    input: MatterIntakeRouteInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<MatterIntakeRecord>(
+      '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake/apply',
+      {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+  dismissIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterIntakeRecord>(
+      '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake/dismiss',
+      { ...options, method: 'POST' },
+    );
+  }
+  undoIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterIntakeRecord>(
+      '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake/undo',
+      { ...options, method: 'POST' },
+    );
   }
   getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<MatterExperimentalSettings>('/api/matters/settings', options);

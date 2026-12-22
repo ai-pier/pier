@@ -4,6 +4,7 @@ import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier
 import { coldStartLocales } from './cold-start.ts';
 import { matterHandoverTool } from './tools-handover.ts';
 import {
+  intakeRouteSchema,
   delegationStatuses,
   matterDefaultPermissionModes,
   matterLimits,
@@ -29,6 +30,8 @@ const readOnly = {
 };
 
 const inputs = {
+  matter_intake_candidates: z.strictObject({ intakeId: z.uuid() }),
+  matter_route: intakeRouteSchema.extend({ intakeId: z.uuid() }),
   matters_list: z.strictObject({
     parentId: z
       .string()
@@ -271,6 +274,21 @@ const inputs = {
 };
 
 const metadata = {
+  matter_intake_candidates: {
+    title: '查询自动归组候选',
+    description: '用首条消息中的公开 intakeId 查询项目、同仓需求主控与在办会话。',
+    annotations: readOnly,
+  },
+  matter_route: {
+    title: '提交自动归组决定',
+    description: '按需求新建事项或作为并行主控加入。发现重复或不确定时上报并停手，等待用户确认。',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
   matters_list: {
     title: '列出多级事项分组',
     description: '列出工作区中的多级事项分组树（与独立会话平级存在，支持按 parentId 筛选）。',
@@ -425,6 +443,13 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
 
   let request: Parameters<PluginAgentToolContext['request']>[0];
   switch (call.tool) {
+    case 'matter_intake_candidates':
+      return {
+        method: 'GET',
+        url: '/api/matters/intake/candidates?intakeId=' + encodeURIComponent(call.args.intakeId),
+      };
+    case 'matter_route':
+      return { method: 'POST', url: '/api/matters/intake/route', payload: call.args };
     case 'matters_list': {
       const params = new URLSearchParams();
       if (call.args.parentId !== undefined) params.set('parentId', call.args.parentId);

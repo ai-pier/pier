@@ -1,9 +1,12 @@
+import { Grouping } from './grouping.ts';
+import { formatIntakePrompt } from './intake.ts';
+import { registerGroupingRoutes } from './routes/grouping.ts';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { registerCli } from './cli.ts';
 import { matterTools } from './tools.ts';
 import type { FastifyInstance } from 'fastify';
-import { PierError, type AttentionItem } from '@ai-pier/core';
+import { isReadOnlyPermissionMode, PierError, type AttentionItem } from '@ai-pier/core';
 import {
   readMatterContext,
   formatMatterEnvelope,
@@ -27,6 +30,8 @@ import { registerDispatchRoute } from './routes/dispatch.ts';
 import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
 
+export * from './intake.ts';
+export { Grouping } from './grouping.ts';
 export { dispatchTarget } from './routes/dispatch.ts';
 export { MattersStore, SqliteMatterMemoryStore, type MatterMemoryStore } from './store.ts';
 export { PostgresMatterMemoryStore, PostgresMattersStore } from './store-postgres.ts';
@@ -36,6 +41,13 @@ export { RecursiveDelegationEngine } from './engine.ts';
 export interface MattersPluginOptions {
   memoryStore?: MatterMemoryStore;
   coalesceMs?: number;
+}
+
+function automatic(pluginData?: Record<string, unknown>) {
+  const selection = pluginData?.matters;
+  return (
+    !!selection && typeof selection === 'object' && 'mode' in selection && selection.mode === 'auto'
+  );
 }
 
 export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlugin {
@@ -73,6 +85,29 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       }
       const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
 
+      const grouping = new Grouping(store, host);
+      host.registerSessionCreationHook?.(
+        async ({ text, requestId, cwd, pluginData, settings, supportsPierMcp, pierMcp }) => {
+          if (!automatic(pluginData) || isReadOnlyPermissionMode(settings?.permissionMode)) return;
+          const exp = await store.getExperimentalSettings();
+          if (!exp.enabled || !exp.autoGroupEnabled) return;
+          await store.startIntake(requestId, cwd);
+          return {
+            text: formatIntakePrompt(text, requestId, { hasMcp: supportsPierMcp }),
+            ...(supportsPierMcp && { pierMcp: pierMcp ?? 'read-write' }),
+          };
+        },
+      );
+      unsubscribes.push(
+        host.onEvent((event) => {
+          void grouping.handleEvent(event);
+        }),
+      );
+      unsubscribes.push(
+        host.onHumanSendLifecycle((event) => {
+          void grouping.handleHumanSend(event);
+        }),
+      );
       const context = createMatterRouteContext(host, store, engine);
       const { matterGrants, assertMatterAccess, pendingClaimSeqBeforeSend } = context;
 
@@ -225,6 +260,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(
         host.onSessionCreated(async ({ sessionId, requestId, agent, pluginData }) => {
+          if (automatic(pluginData)) {
+            await grouping.created(requestId, sessionId);
+            return;
+          }
           const matterContext = readMatterContext(pluginData);
           if (!matterContext) return;
           const role = matterContext.role ?? 'member';
@@ -297,6 +336,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         (rawApi) => {
           const api = rawApi as FastifyInstance;
 
+          registerGroupingRoutes(api, context, grouping);
           registerSettingsRoutes(api, context);
           registerMatterRoutes(api, context);
           registerBootstrapRoute(api, context);
@@ -329,11 +369,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         },
       );
       await engine.recoverCallbacks();
+      await grouping.recover();
       return {
         async close() {
           pendingClaimSeqBeforeSend.clear();
           for (const stop of unsubscribes.splice(0)) stop();
           engine.close();
+          await grouping.close();
           await store.close();
         },
       };

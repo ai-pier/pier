@@ -305,6 +305,14 @@ export async function migrateMattersPostgresSchema(
         VALUES ('matters', 6, '006_matters_experimental_settings_and_inputs')`);
     }
     await tx.query(
+      `CREATE INDEX IF NOT EXISTS pier_matters_intake_created ON ${tables.intakes}(created_matter_id)`,
+    );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS pier_matters_intake_refs ON ${tables.intakeRoots}(matter_id,root_key)`,
+    );
+    await tx.query(`CREATE INDEX IF NOT EXISTS pier_matters_intake_active ON ${tables.intakes}(updated_at)
+      WHERE NOT manual_override AND undone_at IS NULL AND decision IS NOT NULL`);
+    await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,
       [randomBytes(32).toString('base64url')],

@@ -23,6 +23,7 @@ import {
 } from '../plugins/cron/src/index.ts';
 import {
   MattersStore,
+  Grouping,
   PostgresMattersStore,
   createMattersPlugin,
   type MattersStoreLike,
@@ -247,6 +248,94 @@ async function runCronStoreContract(
   } finally {
     await closeInitial();
   }
+}
+
+async function groupingContract(store: MattersStoreLike) {
+  const project = await store.createMatter({ title: 'Project' });
+  const id = project.id;
+  await store.addProjectRoot(id, 'manual', '/manual');
+  const host = {
+    notifyWorkspaceChange() {},
+    async readOperation(requestId: string) {
+      return { requestId, state: 'completed', receipt: { sessionId: 'recovered' } };
+    },
+  } as unknown as PierPluginServerHost;
+  const grouping = new Grouping(store, host);
+  const begin = async (sessionId: string) => {
+    const requestId = randomUUID();
+    await store.startIntake(requestId, process.cwd());
+    await grouping.created(requestId, sessionId);
+    return requestId;
+  };
+  const joinSession = async (sessionId: string) =>
+    grouping.route(await begin(sessionId), { decision: 'join_as_coordinator', matterId: id });
+  const pending = randomUUID();
+  await store.startIntake(pending, process.cwd());
+  await grouping.route(pending, { decision: 'create_matter', title: 'Child', parentId: id });
+  assert.equal((await store.listPendingIntakes())[0].pending?.title, 'Child');
+  await grouping.recover();
+  const child = (await store.getIntake(pending))!;
+  assert.equal(child.sessionId, 'recovered');
+  assert.equal((await store.requireMatter(child.createdMatterId!)).parentId, id);
+  assert.equal((await store.listRootBindingsByRootKey(child.rootKey!))[0].createdByIntake, true);
+  assert.equal((await store.listActiveIntakes())[0].canUndo, true);
+  const grant = await store.issueMatterGrant(child.createdMatterId!);
+  assert.equal(await store.canUndoIntake(child), false);
+  await assert.rejects(async () => store.undoIntake(child), { code: 'intake_undo_unsafe' });
+  await store.revokeMatterGrant(child.createdMatterId!, grant.grantId);
+  assert.equal((await grouping.undo('recovered')).lockedStandalone, true);
+  assert.equal(await store.getMatter(child.createdMatterId!), undefined);
+  const first = await joinSession('join-1');
+  const second = await joinSession('join-2');
+  await grouping.undo('join-1');
+  assert.equal(
+    (await store.listProjectRoots(id)).find((r) => r.rootKey === first.rootKey)?.addedByRequestId,
+    second.requestId,
+  );
+  await grouping.undo('join-2');
+  assert.deepEqual(
+    (await store.listProjectRoots(id)).map((r) => r.rootKey),
+    ['manual'],
+  );
+  const third = await joinSession('join-3');
+  await store.addProjectRoot(id, third.rootKey!, process.cwd());
+  await grouping.undo('join-3');
+  assert.equal((await store.listProjectRoots(id)).length, 2);
+  assert.ok(await store.removeProjectRoot(id, third.rootKey!));
+  const override = await joinSession('override');
+  await store.assignSession(id, { sessionId: 'override', role: 'coordinator' });
+  assert.equal((await store.getIntake(override.requestId))?.manualOverride, true);
+  await assert.rejects(async () => store.undoIntake(override), { code: 'intake_undo_unsafe' });
+  const unbound = await joinSession('unbound');
+  await store.unassignSession('unbound');
+  assert.equal((await store.getIntake(unbound.requestId))?.manualOverride, true);
+  const old = await joinSession('old');
+  const next = await joinSession('next');
+  await store.handoverCoordinator(id, { fromSessionId: 'old', toSessionId: 'next' });
+  for (const i of [next, old])
+    assert.equal((await store.getIntake(i.requestId))?.manualOverride, true);
+  const writer = await joinSession('writer');
+  await store.upsertMemory(id, { key: 'memo', title: 'Memo', content: 'x', updatedBy: 'writer' });
+  assert.equal(await store.canUndoIntake(writer), false);
+  const lead = await joinSession('lead-test');
+  await store.createDelegation({
+    matterId: id,
+    supervisorSessionId: 'lead-test',
+    childSessionId: 'worker-test',
+    goal: 'check',
+  });
+  assert.equal(await store.canUndoIntake(lead), false);
+  const race = await begin('race');
+  const other = new Grouping(store, host);
+  const decisions = await Promise.allSettled(
+    [grouping, other].map((g) => g.route(race, { decision: 'create_matter', title: 'race' })),
+  );
+  assert.equal(decisions.filter((d) => d.status === 'fulfilled').length, 1);
+  assert.equal((await store.listMatters()).filter((m) => m.title === 'race').length, 1);
+  await grouping.undo('race');
+  await other.close();
+  await grouping.close();
+  await store.deleteMatter(id);
 }
 
 async function runMattersStoreContract(
@@ -633,6 +722,7 @@ async function runMattersStoreContract(
       assert.equal(await reopened.getMatter(root.id), undefined);
       // ON DELETE SET NULL promotes direct children to root matters cleanly
       assert.equal((await reopened.getMatter(child.id))?.parentId, null);
+      await groupingContract(reopened);
     } finally {
       await reopened.close();
     }

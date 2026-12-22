@@ -374,6 +374,10 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
     [aliceMatter.id],
   );
   const bobWorkspace = await bobMatters.mattersWorkspace();
+  assert.equal(bobWorkspace.experimental, undefined);
+  assert.equal(bobWorkspace.intakes, undefined);
+  await assert.rejects(bobMatters.listProjectRoots(bobMatter.id), { status: 403 });
+  await assert.rejects(bobMatters.intakeCandidates(randomUUID()), { status: 403 });
   assert.deepEqual(
     bobWorkspace.matters.map((m) => m.id),
     [bobMatter.id],

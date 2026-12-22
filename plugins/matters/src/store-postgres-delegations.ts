@@ -1,3 +1,4 @@
+import { manualOverrideSQL } from './store-intake.ts';
 import {
   CallbackReleases,
   callbackAfterEdit,
@@ -951,9 +952,13 @@ export abstract class PostgresMattersDelegationsBase {
     this.ensureOpen();
     const cancelDelegations = options.cancelDelegations !== false;
     const binding = await this.getBinding(sessionId);
-    if (!binding) return { unbound: false, cancelledDelegations: [] };
+    if (!binding) {
+      await this.db.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
+      return { unbound: false, cancelledDelegations: [] };
+    }
     const now = new Date().toISOString();
     const cancelledIds = await this.db.transaction(async (tx) => {
+      await tx.query(manualOverrideSQL(this.tables.intakes), [sessionId]);
       const del = await tx.query(`DELETE FROM ${this.tables.sessions} WHERE session_id = $1`, [
         sessionId,
       ]);

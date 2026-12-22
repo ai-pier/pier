@@ -1,4 +1,18 @@
 import {
+  intakeSQL,
+  manualOverrideSQL,
+  mapIntake,
+  mapRoot,
+  mapRootBinding,
+  requireUndoable,
+  stale,
+  intakeValues,
+  undone,
+  sqliteTables,
+} from './store-intake.ts';
+import type { IntakePlacement } from './store-types.ts';
+import type { MatterIntakeRecord } from './model.ts';
+import {
   CallbackReleases,
   callbackAfterEdit,
   claimable,
@@ -75,6 +89,7 @@ import type {
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 
+const sql = intakeSQL(sqliteTables);
 export const mattersDatabase = 'matters.sqlite';
 
 /** Pluggable memory persistence contract so external/custom memory backends can replace SQLite. */
@@ -460,6 +475,10 @@ export class MattersStore {
         matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
         root_key TEXT NOT NULL, PRIMARY KEY(request_id, matter_id, root_key)
       );
+      CREATE INDEX IF NOT EXISTS matter_intake_created ON matter_intakes(created_matter_id);
+      CREATE INDEX IF NOT EXISTS matter_intake_refs ON matter_intake_roots(matter_id,root_key);
+      CREATE INDEX IF NOT EXISTS matter_intake_active ON matter_intakes(updated_at)
+        WHERE NOT manual_override AND undone_at IS NULL AND decision IS NOT NULL;
       CREATE TABLE IF NOT EXISTS matter_delegation_inputs (
         delegation_id TEXT NOT NULL REFERENCES matter_delegations(id) ON DELETE CASCADE,
         request_id TEXT NOT NULL, state TEXT NOT NULL, delivery TEXT, turn_id TEXT,
@@ -582,6 +601,129 @@ export class MattersStore {
 
   close() {
     this.db.close();
+  }
+
+  private transaction<T>(operation: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = operation();
+      this.db.exec('COMMIT');
+      this.touch();
+      return value;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  listIntakeMembers(matterId: string) {
+    const rows = this.db.prepare(sql.members).all({ $1: matterId }) as unknown as BindingRow[];
+    return rows.map(mapBinding);
+  }
+  listProjectRoots(matterId: string) {
+    return this.db.prepare(sql.roots).all({ $1: matterId }).map(mapRoot);
+  }
+  listRootBindingsByRootKey(rootKey: string) {
+    return this.db.prepare(sql.bindings).all({ $1: rootKey }).map(mapRootBinding);
+  }
+  private putRoot(matterId: string, rootKey: string, displayPath: string, requestId?: string) {
+    const row = this.db.prepare(sql.addRoot).get({
+      $1: matterId,
+      $2: rootKey,
+      $3: displayPath,
+      $4: new Date().toISOString(),
+      $5: requestId ?? null,
+    });
+    if (requestId) this.db.prepare(sql.link).run({ $1: requestId, $2: matterId, $3: rootKey });
+    return mapRoot(row!);
+  }
+  addProjectRoot(matterId: string, rootKey: string, displayPath: string, requestId?: string) {
+    return this.transaction(() => this.putRoot(matterId, rootKey, displayPath, requestId));
+  }
+  removeProjectRoot(matterId: string, rootKey: string) {
+    return this.transaction(() => {
+      this.db
+        .prepare('DELETE FROM matter_intake_roots WHERE matter_id=? AND root_key=?')
+        .run(matterId, rootKey);
+      return Boolean(this.db.prepare(sql.removeRoot).run({ $1: matterId, $2: rootKey }).changes);
+    });
+  }
+  getIntake(requestId: string) {
+    const row = this.db.prepare('SELECT * FROM matter_intakes WHERE request_id=?').get(requestId);
+    return row && mapIntake(row);
+  }
+  getSessionIntake(sessionId: string) {
+    const row = this.db.prepare('SELECT * FROM matter_intakes WHERE session_id=?').get(sessionId);
+    return row && mapIntake(row);
+  }
+  listActiveIntakes() {
+    return this.db.prepare(sql.active).all().map(mapIntake);
+  }
+  listPendingIntakes() {
+    return this.db.prepare(sql.pending).all().map(mapIntake);
+  }
+  listPendingWakeupIntakes() {
+    return this.db.prepare(sql.wakeups).all().map(mapIntake);
+  }
+  startIntake(requestId: string, cwd: string) {
+    this.db.prepare(sql.start).run({ $1: requestId, $2: cwd, $3: new Date().toISOString() });
+    const record = this.getIntake(requestId)!;
+    if (record.cwd !== cwd) stale();
+    return record;
+  }
+  markIntakeManualOverride(sessionId: string) {
+    this.db.prepare(manualOverrideSQL(sqliteTables.intakes)).run({ $1: sessionId });
+  }
+  private writeIntake(record: MatterIntakeRecord) {
+    const values = Object.fromEntries(
+      intakeValues(record).map((v, n) => ['$' + (n + 1), typeof v === 'boolean' ? Number(v) : v]),
+    );
+    const row = this.db.prepare(sql.save).get(values);
+    if (!row) stale();
+    return mapIntake(row);
+  }
+  saveIntake(record: MatterIntakeRecord, placement?: IntakePlacement) {
+    return this.transaction(() => {
+      const saved = this.writeIntake(record);
+      if (placement) {
+        const { createdMatterId, createdTitle, sessionId, targetMatterId, requestId, updatedAt } =
+          saved;
+        if (createdMatterId)
+          this.db.prepare(sql.create).run({
+            $1: createdMatterId,
+            $2: createdTitle!,
+            $3: placement.parentId ?? null,
+            $4: updatedAt,
+          });
+        if (
+          !this.db
+            .prepare(sql.bind)
+            .get({ $1: sessionId!, $2: targetMatterId!, $3: placement.summary, $4: updatedAt })
+        )
+          stale();
+        for (const r of placement.roots)
+          this.putRoot(targetMatterId!, r.rootKey, r.displayPath, requestId);
+        this.db
+          .prepare('UPDATE matters SET updated_at=? WHERE id=?')
+          .run(updatedAt, targetMatterId!);
+      }
+      return saved;
+    });
+  }
+  canUndoIntake(record: MatterIntakeRecord) {
+    return Boolean(this.db.prepare(sql.canUndo).get({ $1: record.requestId }));
+  }
+  undoIntake(record: MatterIntakeRecord) {
+    return this.transaction(() => {
+      const i = requireUndoable(this.db.prepare(sql.canUndo).get({ $1: record.requestId }));
+      this.db.prepare('DELETE FROM matter_sessions WHERE session_id=?').run(i.sessionId!);
+      this.db.prepare(sql.unlink).run({ $1: i.requestId });
+      this.db.prepare(sql.transfer).run({ $1: i.requestId, $2: i.targetMatterId! });
+      this.db.prepare(sql.cleanup).run({ $1: i.requestId, $2: i.targetMatterId! });
+      if (i.createdMatterId)
+        this.db.prepare('DELETE FROM matters WHERE id=?').run(i.createdMatterId);
+      return this.writeIntake(undone(i));
+    });
   }
 
   listMatters(options?: { parentId?: string | null; includeArchived?: boolean }): Matter[] {
@@ -741,6 +883,9 @@ export class MattersStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const updated = this.updateMatterLocked(id, input);
+      this.db
+        .prepare(manualOverrideSQL(sqliteTables.intakes, 'created_matter_id=$1'))
+        .run({ $1: id });
       this.db.exec('COMMIT');
       this.touch();
       return updated;
@@ -856,8 +1001,12 @@ export class MattersStore {
   }
 
   assignSession(matterId: string, input: AssignMatterSessionInput): MatterSessionBinding {
+    return this.transaction(() => this.assignSessionLocked(matterId, input));
+  }
+  private assignSessionLocked(matterId: string, input: AssignMatterSessionInput) {
     this.requireMatter(matterId);
     const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
+    this.markIntakeManualOverride(sessionId);
     const existing = this.getBinding(sessionId);
     const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
     const contextMode = input.contextMode ?? defaultMatterContextMode(role);
@@ -907,7 +1056,6 @@ export class MattersStore {
         now,
       );
     this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
-    this.touch();
     return this.getBinding(sessionId)!;
   }
 
@@ -1127,11 +1275,15 @@ export class MattersStore {
   ): { unbound: boolean; matterId?: string; cancelledDelegations: MatterDelegation[] } {
     const cancelDelegations = options.cancelDelegations !== false;
     const binding = this.getBinding(sessionId);
-    if (!binding) return { unbound: false, cancelledDelegations: [] };
+    if (!binding) {
+      this.markIntakeManualOverride(sessionId);
+      return { unbound: false, cancelledDelegations: [] };
+    }
     const now = new Date().toISOString();
     let cancelledIds: string[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.markIntakeManualOverride(sessionId);
       const res = this.db
         .prepare('DELETE FROM matter_sessions WHERE session_id = ?')
         .run(sessionId);
@@ -1204,6 +1356,11 @@ export class MattersStore {
   upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry {
     this.requireMatter(matterId);
     const entry = this.memory.upsert(matterId, input);
+    if (!(this.memory instanceof SqliteMatterMemoryStore)) {
+      this.db
+        .prepare(manualOverrideSQL(sqliteTables.intakes, 'target_matter_id=$1'))
+        .run({ $1: matterId });
+    }
     this.db
       .prepare('UPDATE matters SET updated_at = ? WHERE id = ?')
       .run(new Date().toISOString(), matterId);
