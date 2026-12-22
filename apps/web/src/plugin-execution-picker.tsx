@@ -86,8 +86,9 @@ function PluginExecutionPicker({
   const emit = (next: PluginExecutionPickerValue) => {
     const cleaned: PluginExecutionPickerValue = {
       ...(next.agent?.trim() && { agent: next.agent.trim() }),
-      ...(next.provider?.trim() &&
-        next.provider !== nativeProviderId && { provider: next.provider.trim() }),
+      // Preserve explicit provider (including nativeProviderId) so a preset pinned to native
+      // is never silently overridden by a proxy provider inherited from the lead session.
+      ...(next.provider?.trim() && { provider: next.provider.trim() }),
       ...(next.model?.trim() && { model: next.model.trim() }),
       ...(next.effort?.trim() && { effort: next.effort.trim() }),
     };
@@ -123,7 +124,7 @@ function PluginExecutionPicker({
             ? (profile) =>
                 emit({
                   agent: effectiveAgent,
-                  provider: profile.id === nativeProviderId ? undefined : profile.id,
+                  provider: profile.id,
                   model: profile.mode === 'proxy' ? profile.defaultModel : undefined,
                 })
             : undefined
@@ -142,7 +143,7 @@ function PluginExecutionPicker({
         onChangeModel={(settings) =>
           emit({
             agent: effectiveAgent,
-            provider: activeProviderId === nativeProviderId ? undefined : activeProviderId,
+            ...(value?.provider?.trim() && { provider: value.provider.trim() }),
             model: settings?.model,
             effort: settings?.effort,
           })

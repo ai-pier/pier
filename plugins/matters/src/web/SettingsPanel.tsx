@@ -158,6 +158,8 @@ export function SettingsPanel({
 }) {
   const { isEn, mountExecutionPicker } = context;
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -172,6 +174,7 @@ export function SettingsPanel({
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setLoaded(false);
     setError('');
     client
       .getExperimentalSettings()
@@ -188,9 +191,11 @@ export function SettingsPanel({
         if (data.defaultRolePrompts) {
           setDefaultRolePrompts(data.defaultRolePrompts);
         }
+        setLoaded(true);
       })
       .catch((err) => {
         if (!active) return;
+        setLoaded(false);
         setError(
           err instanceof Error
             ? err.message
@@ -205,9 +210,10 @@ export function SettingsPanel({
     return () => {
       active = false;
     };
-  }, [client, isEn]);
+  }, [client, isEn, reloadNonce]);
 
   async function save(next: MatterExperimentalSettings) {
+    if (!loaded || saving) return;
     setSaving(true);
     setError('');
     setNotice('');
@@ -259,6 +265,34 @@ export function SettingsPanel({
     return (
       <div className="matter-settings" role="status">
         {isEn ? 'Loading Matters settings…' : '正在加载事项设置…'}
+      </div>
+    );
+  }
+
+  if (!loaded) {
+    return (
+      <div className="matter-settings" data-testid="matters-settings-panel">
+        <section className="matter-settings-card">
+          <div className="matter-settings-copy">
+            <strong>{isEn ? 'Unable to load Matters settings' : '暂时无法加载事项实验设置'}</strong>
+            <p className="matter-intake-error" role="alert" data-testid="matters-settings-error">
+              {error ||
+                (isEn
+                  ? 'Please retry before making changes.'
+                  : '请先重试加载后再修改，避免覆盖已有配置。')}
+            </p>
+          </div>
+          <div className="matter-settings-footer">
+            <button
+              type="button"
+              className="btn primary"
+              data-testid="matters-settings-retry"
+              onClick={() => setReloadNonce((n) => n + 1)}
+            >
+              {isEn ? 'Retry loading' : '重试加载'}
+            </button>
+          </div>
+        </section>
       </div>
     );
   }

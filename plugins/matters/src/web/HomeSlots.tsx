@@ -60,6 +60,8 @@ export function HomeContextPillSlot({
   const explicitMatterId =
     typeof raw?.matterId === 'string' && raw.matterId.trim() ? raw.matterId.trim() : '';
   const explicitRole: MatterSessionRole = raw?.role === 'member' ? 'member' : 'coordinator';
+  const explicitContextMode: 'organize' | 'collaborate' =
+    raw?.contextMode === 'organize' ? 'organize' : 'collaborate';
   const rawMode = typeof raw?.mode === 'string' ? raw.mode : undefined;
 
   const exp = workspace.experimental;
@@ -94,7 +96,7 @@ export function HomeContextPillSlot({
 
   if (!canAutoGroup && activeMatters.length === 0) return null;
 
-  const scopeValue = explicitMatterId ? explicitMatterId : isAuto ? '__auto__' : '__standalone__';
+  const scopeValue = explicitMatterId ? explicitMatterId : isAuto ? '__auto__' : '';
 
   const scopeOptions = [
     ...(canAutoGroup
@@ -115,7 +117,7 @@ export function HomeContextPillSlot({
         ]
       : []),
     {
-      value: '__standalone__',
+      value: '',
       label: isEn ? 'Standalone chat' : '独立会话',
       description: isEn
         ? 'Run independently without assigning to a matter'
@@ -134,9 +136,12 @@ export function HomeContextPillSlot({
     }),
   ];
 
-  // New user-initiated chats in a matter can lead it or simply be filed as a member (organize-only);
-  // never auto-create as a subordinate delegated child of another lead.
-  const membershipMode: MatterSessionRole = explicitRole === 'member' ? 'member' : 'coordinator';
+  // Reflect both role and contextMode honestly: a member pre-filled with collaborate
+  // (e.g. from MatterDrawer "New child session") injects collaboration context, whereas
+  // an organize-only member files under the matter with zero prompt injection.
+  const isCollaboratingMember = explicitRole === 'member' && explicitContextMode === 'collaborate';
+  const membershipMode =
+    explicitRole === 'coordinator' ? 'coordinator' : isCollaboratingMember ? 'member' : 'member';
   const membershipOptions = [
     {
       value: 'coordinator',
@@ -148,11 +153,32 @@ export function HomeContextPillSlot({
     },
     {
       value: 'member',
-      label: isEn ? 'Member (filed only)' : '普通成员（仅归类）',
-      description: isEn
-        ? 'Group under this matter with zero prompt injection'
-        : '仅放在事项下整理归档，不注入任何协作提示',
+      label: isCollaboratingMember
+        ? isEn
+          ? 'Member'
+          : '协作成员'
+        : isEn
+          ? 'Filed only'
+          : '仅归类',
+      description: isCollaboratingMember
+        ? isEn
+          ? 'Collaborate in this matter with inherited shared memory'
+          : '作为事项协作成员运行，按需拉取共享记忆'
+        : isEn
+          ? 'Group under this matter with zero prompt injection'
+          : '仅放在事项下整理归档，不注入任何协作提示',
     },
+    ...(isCollaboratingMember
+      ? [
+          {
+            value: 'organize',
+            label: isEn ? 'Filed only' : '仅归类',
+            description: isEn
+              ? 'Group under this matter with zero prompt injection'
+              : '仅放在事项下整理归档，不注入任何协作提示',
+          },
+        ]
+      : []),
   ];
 
   const envSummary = selectedMatter
@@ -171,7 +197,7 @@ export function HomeContextPillSlot({
       setPluginData({ mode: 'auto' });
       return;
     }
-    if (next === '__standalone__') {
+    if (next === '') {
       setPluginData(canAutoGroup ? { mode: 'standalone' } : undefined);
       return;
     }
@@ -186,12 +212,19 @@ export function HomeContextPillSlot({
 
   const handleMembershipChange = (next: string) => {
     if (!explicitMatterId) return;
-    if (next === 'member') {
+    if (next === 'organize') {
       setPluginData({
         matterId: explicitMatterId,
         role: 'member',
         contextMode: 'organize',
       } satisfies CreateMatterContext);
+    } else if (next === 'member') {
+      setPluginData({
+        matterId: explicitMatterId,
+        role: 'member',
+        contextMode: isCollaboratingMember ? 'collaborate' : 'organize',
+      } satisfies CreateMatterContext);
+      if (isCollaboratingMember) enableMcp();
     } else {
       setPluginData({
         matterId: explicitMatterId,
@@ -212,7 +245,7 @@ export function HomeContextPillSlot({
       <div className="launch-matter-select">
         <PierSelect
           ariaLabel={isEn ? 'Matter scope' : '所属事项'}
-          title={isEn ? 'Select matter scope' : '选择事项归属'}
+          title={isEn ? 'Select linked matter' : '选择关联事项'}
           testId="new-session-matter-select"
           leading={<Icon name="layers" size={14} />}
           className="launch-matter-select-trigger"
@@ -247,7 +280,7 @@ export function HomeContextPillSlot({
               : '走本机 CLI 通道 · 纯问答保持独立，干活自动按需求归组'}
         </small>
       )}
-      {selectedMatter && membershipMode === 'coordinator' && (
+      {selectedMatter && (membershipMode === 'coordinator' || isCollaboratingMember) && (
         <small className="launch-matter-hint">
           {isEn
             ? 'Collaborates using this matter’s inherited shared memory'

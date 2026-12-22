@@ -56,10 +56,9 @@ function IntakeSuggestionCard({
     ? activeMattersById.get(intake.targetMatterId)
     : selectedMatter;
 
-  // Hide stale grouping buttons only when the user already sent a reply/queued message
-  // and the assistant is actively processing that reply (matches b13a7da).
-  const awaitingChatResolution = Boolean(
-    isActive &&
+  // Once the user has replied in chat (or queued a reply), the server marks this suggestion stale
+  // and rejects card clicks with 409 intake_stale. Never render broken buttons after a user reply.
+  const supersededByReply = Boolean(
     suggestion?.initiatedBy === 'agent' &&
     (intake.inputRev > (suggestion.suggestedInputRev ?? 0) ||
       Boolean(suggestion.queuedClientMessageIds?.length)),
@@ -107,9 +106,18 @@ function IntakeSuggestionCard({
 
       {suggestion?.reason && <p className="matter-intake-reason">{suggestion.reason}</p>}
 
-      {awaitingChatResolution ? (
-        <p className="matter-intake-hint" data-testid="matter-intake-pending-reply">
-          {isEn ? 'Updating matter grouping based on your reply…' : '正在按你的回复处理归组…'}
+      {supersededByReply ? (
+        <p
+          className="matter-intake-hint"
+          data-testid={isActive ? 'matter-intake-pending-reply' : 'matter-intake-superseded-hint'}
+        >
+          {isActive
+            ? isEn
+              ? 'Updating matter grouping based on your reply…'
+              : '正在按你的回复处理归组…'
+            : isEn
+              ? 'You already replied in chat — continue there or assign this session from the header menu.'
+              : '你已在对话中回复，请继续对话确认或从顶部菜单手动归组。'}
         </p>
       ) : duplicateSessionId ? (
         <div className="matter-intake-controls" data-testid="matter-intake-duplicate-actions">
