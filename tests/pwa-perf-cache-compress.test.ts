@@ -730,18 +730,25 @@ test('built sw.js enforces strict static-asset allowlist, Cache-First hits, resp
   await subpathAssetPromise;
 });
 
-test('manifest.webmanifest declares stable id and separates any and maskable icon purposes', async () => {
+test('manifest.webmanifest declares stable id, desktop launch/shortcuts metadata, and separated icon purposes', async () => {
   const manifest = JSON.parse(
     await readFile(resolve('apps/web/dist/manifest.webmanifest'), 'utf8'),
   ) as {
     id?: string;
     start_url?: string;
     scope?: string;
+    launch_handler?: { client_mode?: string[] };
+    shortcuts?: Array<{ name: string; url: string }>;
     icons: Array<{ src: string; sizes: string; type: string; purpose?: string }>;
   };
   assert.equal(manifest.id, './');
   assert.equal(manifest.start_url, './');
   assert.equal(manifest.scope, './');
+  assert.deepEqual(manifest.launch_handler?.client_mode, ['focus-existing', 'auto']);
+  assert.deepEqual(
+    manifest.shortcuts?.map((s) => s.url),
+    ['./#compose=1', './?view=plugins', './?view=settings'],
+  );
   for (const icon of manifest.icons) {
     assert.notEqual(icon.purpose, 'any maskable');
   }

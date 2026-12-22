@@ -188,6 +188,25 @@ export function Workspace({
     }
   }, [catalog.error]);
 
+  useEffect(() => {
+    if (demo) return;
+    if (view === 'settings') {
+      document.title = isEn ? 'Settings · AI Pier' : '设置 · AI Pier';
+      return;
+    }
+    if (view === 'plugins') {
+      document.title = isEn ? 'Plugins · AI Pier' : '插件管理 · AI Pier';
+      return;
+    }
+    const sessionTitle = selectedSession?.title?.trim();
+    if (view === 'console' && sessionTitle) {
+      const clamped = sessionTitle.length > 60 ? `${sessionTitle.slice(0, 59)}…` : sessionTitle;
+      document.title = `${clamped} · AI Pier`;
+      return;
+    }
+    document.title = isEn ? 'AI Pier' : 'Pier · Agent 指挥作战工作台';
+  }, [demo, isEn, selectedSession?.title, view]);
+
   if (catalog.error instanceof PierClientError && catalog.error.status === 401)
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
@@ -424,6 +443,7 @@ export function Workspace({
                   workspacePermission={workspacePermission}
                   isAdmin={isAdmin}
                   showAutoUpdate={!demo}
+                  showDesktopApp={!demo}
                 />
               </Suspense>
             )}
@@ -555,6 +575,7 @@ export function Workspace({
             sessions={sessions}
             dismissals={dismissals}
             api={api}
+            demo={!!demo}
             theme={theme}
             onToggleTheme={onToggleTheme}
             onViewTap={navigateView}

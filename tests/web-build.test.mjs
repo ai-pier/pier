@@ -539,6 +539,7 @@ test(
     const html = await readFile(join(output, 'index.html'), 'utf8');
     assert.ok(html.includes('href="/manifest.webmanifest"'));
     assert.equal(html.match(/rel="manifest"/g)?.length, 1);
+    assert.ok(html.includes('<meta name="application-name" content="AI Pier"'));
     assert.ok(html.includes('<meta name="mobile-web-app-capable" content="yes"'));
     assert.ok(html.includes('href="/icons/icon.svg"'));
     assert.ok(html.includes('href="/icons/icon-192.png"'));
@@ -548,23 +549,40 @@ test(
     assert.equal(manifest.start_url, './');
     assert.equal(manifest.scope, './');
     assert.equal(manifest.display, 'standalone');
+    assert.deepEqual(manifest.display_override, ['standalone', 'minimal-ui']);
+    assert.deepEqual(manifest.launch_handler, { client_mode: ['focus-existing', 'auto'] });
+    assert.equal(manifest.prefer_related_applications, false);
+    assert.ok(Array.isArray(manifest.categories) && manifest.categories.includes('developer'));
     assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 5);
     for (const icon of manifest.icons) {
       assert.notEqual(icon.purpose, 'any maskable');
       assert.ok(icon.purpose === 'any' || icon.purpose === 'maskable');
       await access(join(output, icon.src.replace(/^\//, '')));
     }
+    assert.ok(Array.isArray(manifest.shortcuts) && manifest.shortcuts.length >= 3);
+    for (const shortcut of manifest.shortcuts) {
+      assert.ok(shortcut.url.startsWith('./'), `shortcut url must stay relative: ${shortcut.url}`);
+      for (const icon of shortcut.icons ?? []) {
+        await access(join(output, icon.src.replace(/^\//, '')));
+      }
+    }
     const png192 = await readFile(join(output, 'icons/icon-192.png'));
     const png512 = await readFile(join(output, 'icons/icon-512.png'));
     assert.deepEqual(png192.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
     assert.deepEqual(png512.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
 
-    // Verify build-time Brotli + Gzip precompression for main JS, CSS, index.html, and sw.js
+    // Verify build-time Brotli + Gzip precompression for main JS, CSS, index.html, manifest, and sw.js
     const mainScript = html.match(/src="(\/assets\/main-[^"]+\.js)"/)?.[1];
     const appStyles = html.match(/href="(\/assets\/app-[^"]+\.css)"/)?.[1];
     assert.ok(mainScript, 'index.html must reference hashed main script');
     assert.ok(appStyles, 'index.html must reference hashed app stylesheet');
-    for (const rel of [mainScript.slice(1), appStyles.slice(1), 'index.html', 'sw.js']) {
+    for (const rel of [
+      mainScript.slice(1),
+      appStyles.slice(1),
+      'index.html',
+      'manifest.webmanifest',
+      'sw.js',
+    ]) {
       const raw = await readFile(join(output, rel));
       const br = await readFile(join(output, `${rel}.br`));
       const gz = await readFile(join(output, `${rel}.gz`));
@@ -575,7 +593,6 @@ test(
     }
     // Small assets (< 1024 B) and source maps must never get precompressed variants.
     await assert.rejects(access(join(output, 'icons/icon.svg.br')), { code: 'ENOENT' });
-    await assert.rejects(access(join(output, 'manifest.webmanifest.br')), { code: 'ENOENT' });
     await assert.rejects(access(join(output, `${mainScript.slice(1)}.map`)), { code: 'ENOENT' });
     await assert.rejects(access(join(output, `${mainScript.slice(1)}.map.br`)), {
       code: 'ENOENT',
@@ -615,6 +632,13 @@ test(
     for (const icon of manifest.icons) {
       assert.ok(new URL(icon.src, manifestUrl).pathname.startsWith('/pier-hub/icons/'));
       await access(join(output, icon.src));
+    }
+    for (const shortcut of manifest.shortcuts) {
+      assert.equal(new URL(shortcut.url, manifestUrl).pathname, '/pier-hub/');
+      for (const icon of shortcut.icons ?? []) {
+        assert.ok(new URL(icon.src, manifestUrl).pathname.startsWith('/pier-hub/icons/'));
+        await access(join(output, icon.src));
+      }
     }
   },
 );

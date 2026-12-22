@@ -1,6 +1,7 @@
 @import './workspace/navigation.css';
 @import './workspace/connection-banner.css';
 @import './workspace/settings.css';
+@import './workspace/pwa-install.css';
 @import './workspace/showcase.css';
 @import './workspace/thread.css';
 @import './workspace/skeletons.css';

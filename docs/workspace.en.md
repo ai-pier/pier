@@ -12,6 +12,7 @@ Run `pier open` (or `pnpm open` from source) on the machine running Pier. By def
   - **Workspace Password**: Auto-generated on first boot; view it with `pier password` (or inside **Devices**). Sessions persist for 30 days.
   - **One-Time Invite Link**: Run `pier open --origin https://pier.example --print` (valid 10 minutes, single-use).
 - **Zero-Dependency Showcase**: Visit `/examples/` anytime to explore cross-device `@session` context handoff, the 1,000+ session console, and all-to-all Mesh collaboration with simulated multi-device sessions and zero private API calls.
+- **Desktop Standalone App (PWA)**: Opening the live workbench over `http://127.0.0.1` or any HTTPS origin automatically registers the Service Worker and supports installing AI Pier as a standalone desktop app. When the browser exposes an install prompt, one-click install entries appear in the left rail, Command Palette (`⌘K` / `Ctrl+K`), and **Settings → General → Desktop App** (in macOS Safari, use **File → Add to Dock**). Installed desktop windows support taskbar/dock jump-list shortcuts (New Session, Plugins, Settings), single-window focus reuse (`launch_handler`), and persistent sign-in with local approval or password login.
 
 ## Navigate on a phone
 

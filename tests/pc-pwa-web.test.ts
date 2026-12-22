@@ -1,0 +1,532 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { chromium } from 'playwright';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  derivePwaInstallState,
+  detectBrowserInstallHint,
+  resolveLaunchNavigation,
+  resolveSwRegistrationTarget,
+} from '../apps/web/src/pwa-install.ts';
+import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+
+test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, browser hints, and install states', () => {
+  // 1. SW target resolution
+  assert.deepEqual(
+    resolveSwRegistrationTarget('/manifest.webmanifest', 'https://pier.example.com/#session=s1'),
+    {
+      scriptUrl: 'https://pier.example.com/sw.js',
+      scope: '/',
+    },
+  );
+  assert.deepEqual(
+    resolveSwRegistrationTarget(
+      '/pier-hub/manifest.webmanifest',
+      'https://pier.example.com/pier-hub/?view=settings',
+    ),
+    {
+      scriptUrl: 'https://pier.example.com/pier-hub/sw.js',
+      scope: '/pier-hub/',
+    },
+  );
+  assert.deepEqual(
+    resolveSwRegistrationTarget('./manifest.webmanifest', 'http://127.0.0.1:3847/'),
+    {
+      scriptUrl: 'http://127.0.0.1:3847/sw.js',
+      scope: '/',
+    },
+  );
+  assert.equal(
+    resolveSwRegistrationTarget(
+      'https://other.example.com/manifest.webmanifest',
+      'https://pier.example.com/',
+    ),
+    null,
+  );
+  assert.equal(resolveSwRegistrationTarget(null, 'https://pier.example.com/'), null);
+
+  // 2. launchQueue navigation resolution
+  const rootScope = 'https://pier.example.com/';
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/',
+      'https://pier.example.com/#session=abc',
+      rootScope,
+    ),
+    null,
+    'bare start URL must preserve active session when focusing existing desktop window',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/index.html',
+      'https://pier.example.com/#session=abc',
+      rootScope,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/?view=settings',
+      'https://pier.example.com/#session=abc',
+      rootScope,
+    ),
+    'https://pier.example.com/?view=settings#session=abc',
+    'view shortcut preserves active session hash for Back navigation',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/#compose=1',
+      'https://pier.example.com/?view=settings#session=abc',
+      rootScope,
+    ),
+    'https://pier.example.com/#compose=1',
+    'compose shortcut clears view query and opens new-session composer',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/#session=next',
+      'https://pier.example.com/?view=plugins#session=old',
+      rootScope,
+    ),
+    'https://pier.example.com/#session=next',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/?view=settings',
+      'https://pier.example.com/?view=settings',
+      rootScope,
+    ),
+    null,
+    'identical cold-launch URL must be a no-op',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/?view=settings',
+      'https://pier.example.com/#share=guest-token',
+      rootScope,
+    ),
+    null,
+    'guest share window must never be hijacked by launchQueue',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/examples/?view=settings',
+      'https://pier.example.com/',
+      rootScope,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://evil.example.com/?view=settings',
+      'https://pier.example.com/',
+      rootScope,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/pier-hub/?view=plugins',
+      'https://pier.example.com/pier-hub/#session=s1',
+      'https://pier.example.com/pier-hub/',
+    ),
+    'https://pier.example.com/pier-hub/?view=plugins#session=s1',
+  );
+  assert.equal(
+    resolveLaunchNavigation(
+      'https://pier.example.com/?view=plugins',
+      'https://pier.example.com/pier-hub/',
+      'https://pier.example.com/pier-hub/',
+    ),
+    null,
+  );
+
+  // 3. Browser install hint classification
+  assert.equal(
+    detectBrowserInstallHint(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15',
+      'MacIntel',
+      0,
+    ),
+    'safari-macos',
+  );
+  assert.equal(
+    detectBrowserInstallHint(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      'iPhone',
+      5,
+    ),
+    'safari-ios',
+  );
+  assert.equal(
+    detectBrowserInstallHint(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+      'MacIntel',
+      5,
+    ),
+    'safari-ios',
+  );
+  assert.equal(
+    detectBrowserInstallHint(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'MacIntel',
+      0,
+    ),
+    'chromium-or-other',
+  );
+
+  // 4. State derivation precedence
+  const baseInput = {
+    hasManifest: true,
+    isShowcase: false,
+    isSecureContext: true,
+    isStandalone: false,
+    appInstalled: false,
+    hasDeferredPrompt: false,
+    prompting: false,
+    lastOutcome: null as 'accepted' | 'dismissed' | null,
+    browserHint: 'chromium-or-other' as const,
+  };
+  assert.equal(derivePwaInstallState({ ...baseInput, hasManifest: false }).status, 'unavailable');
+  assert.equal(derivePwaInstallState({ ...baseInput, isShowcase: true }).status, 'unavailable');
+  assert.equal(derivePwaInstallState({ ...baseInput, isStandalone: true }).status, 'installed');
+  assert.equal(derivePwaInstallState({ ...baseInput, appInstalled: true }).status, 'installed');
+  assert.equal(derivePwaInstallState({ ...baseInput, isSecureContext: false }).status, 'insecure');
+  assert.equal(
+    derivePwaInstallState({ ...baseInput, hasDeferredPrompt: true }).status,
+    'prompt-ready',
+  );
+  assert.equal(derivePwaInstallState(baseInput).status, 'manual');
+});
+
+async function desktopFixture(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'pier-pc-pwa-'));
+  const session: NativeSession = {
+    nativeId: '22222222-2222-4222-8222-222222222222',
+    title: 'PC 桌面 PWA 验收会话',
+    activity: { state: 'idle' },
+    cwd: directory,
+    updatedAt: new Date().toISOString(),
+  };
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [session];
+    },
+    async lookup() {
+      return session;
+    },
+    async read() {
+      return {
+        session,
+        messages: [
+          { id: 'pc-1', role: 'user', text: '检查桌面 PWA 安装能力' },
+          { id: 'pc-2', role: 'assistant', text: '桌面独立窗口与快捷方式就绪。' },
+        ],
+        access: { mode: 'reply' },
+      };
+    },
+    async send() {
+      assert.fail('Read-only PC PWA E2E must not send');
+    },
+  };
+  const service = new PierService([{ adapter, source: 'pc-pwa' }], () => true);
+  const id = (await service.list()).sessions[0].id;
+  const journal = new SendJournal(directory);
+  const server = buildServer({ service, journal, webRoot: resolve('apps/web/dist') });
+  const base = await server.listen({ host: '127.0.0.1', port: 0 });
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const thread = base + '/#token=' + journal.token + '&session=' + encodeURIComponent(id);
+  return { browser, base, thread, id, token: journal.token };
+}
+
+test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries, and handles launchQueue shortcuts in-place', async (t) => {
+  const { browser, base, thread, id } = await desktopFixture(t);
+
+  await t.test(
+    'auto SW registration, beforeinstallprompt install flow, and dynamic titles',
+    async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      t.after(() => context.close());
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+
+      await page.goto(thread);
+      await page.locator('.transcript [data-message-id]').first().waitFor();
+
+      // 1. SW is registered automatically on the real workbench without notify plugin
+      const swReg = await page.waitForFunction(async () => {
+        if (!('serviceWorker' in navigator)) return null;
+        const reg = await navigator.serviceWorker.getRegistration();
+        const scriptUrl =
+          reg?.active?.scriptURL || reg?.installing?.scriptURL || reg?.waiting?.scriptURL;
+        return reg && scriptUrl ? { scope: reg.scope, scriptUrl } : null;
+      });
+      const swInfo = (await swReg.jsonValue()) as { scope: string; scriptUrl: string };
+      assert.equal(swInfo.scope, base + '/');
+      assert.equal(swInfo.scriptUrl, base + '/sw.js');
+
+      // 2. Dynamic desktop window title tracks session & views
+      assert.equal(await page.title(), 'PC 桌面 PWA 验收会话 · AI Pier');
+
+      // 3. Before beforeinstallprompt, rail has no install button; Settings shows manual install guidance
+      assert.equal(await page.getByTestId('nav-install-pwa-btn').count(), 0);
+      await page.getByRole('button', { name: '设置' }).click();
+      const settingsStatus = page.getByTestId('settings-pwa-status');
+      await settingsStatus.waitFor();
+      assert.equal(await settingsStatus.getAttribute('data-status'), 'manual');
+      assert.equal(await page.title(), '设置 · AI Pier');
+
+      // Searchable in Settings
+      await page.getByRole('searchbox', { name: '搜索设置' }).fill('PWA');
+      await settingsStatus.waitFor();
+      await page.getByRole('searchbox', { name: '搜索设置' }).fill('');
+      await page.getByRole('button', { name: '返回应用' }).click();
+      await page.locator('.transcript [data-message-id]').first().waitFor();
+
+      // 4. Fire beforeinstallprompt: rail install button, Command Palette command, and Settings button all activate
+      await page.evaluate(() => {
+        const w = window as unknown as { __promptCalls?: number; __resolveChoice?: () => void };
+        w.__promptCalls = 0;
+        const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
+          prompt(): Promise<void>;
+          userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+        };
+        evt.prompt = async () => {
+          w.__promptCalls = (w.__promptCalls ?? 0) + 1;
+        };
+        evt.userChoice = new Promise((resolve) => {
+          w.__resolveChoice = () => resolve({ outcome: 'accepted' });
+        });
+        window.dispatchEvent(evt);
+      });
+
+      const railInstallBtn = page.getByTestId('nav-install-pwa-btn');
+      await railInstallBtn.waitFor();
+
+      // Command Palette includes host:install-pwa command when prompt-ready
+      await page.getByTestId('command-palette-trigger').click();
+      const paletteInstallItem = page.locator(
+        '[data-testid="plugin-command-item"][data-plugin="host"][data-command-id="install-pwa"]',
+      );
+      await paletteInstallItem.waitFor();
+      await page.keyboard.press('Escape');
+
+      // Trigger install via rail button and accept
+      await railInstallBtn.click();
+      await page.evaluate(() => {
+        const w = window as unknown as { __resolveChoice?: () => void };
+        w.__resolveChoice?.();
+        window.dispatchEvent(new Event('appinstalled'));
+      });
+
+      await railInstallBtn.waitFor({ state: 'detached' });
+      assert.equal(
+        await page.evaluate(() => (window as unknown as { __promptCalls?: number }).__promptCalls),
+        1,
+      );
+
+      // Settings now reports installed state
+      await page.getByRole('button', { name: '设置' }).click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="settings-pwa-status"]')
+            ?.getAttribute('data-status') === 'installed',
+      );
+      assert.deepEqual(errors, []);
+    },
+  );
+
+  await t.test(
+    'dismissed install prompt returns to manual guidance and standalone mode reports installed',
+    async () => {
+      const dismissContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      t.after(() => dismissContext.close());
+      const page = await dismissContext.newPage();
+      await page.goto(thread);
+      await page.locator('.transcript [data-message-id]').first().waitFor();
+
+      await page.evaluate(() => {
+        const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
+          prompt(): Promise<void>;
+          userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+        };
+        evt.prompt = async () => {};
+        evt.userChoice = Promise.resolve({ outcome: 'dismissed' });
+        window.dispatchEvent(evt);
+      });
+
+      await page.getByRole('button', { name: '设置' }).click();
+      const settingsInstallBtn = page.getByTestId('settings-install-pwa-btn');
+      await settingsInstallBtn.waitFor();
+      await settingsInstallBtn.click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="settings-pwa-status"]')
+            ?.getAttribute('data-status') === 'manual',
+      );
+      const hintText = await page.getByTestId('settings-pwa-status').innerText();
+      assert.match(hintText, /已取消|dismissed/i);
+
+      const standaloneContext = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+      });
+      t.after(() => standaloneContext.close());
+      await standaloneContext.addInitScript(() => {
+        const origMatchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query: string) => {
+          if (query === '(display-mode: standalone)') {
+            return {
+              matches: true,
+              media: query,
+              onchange: null,
+              addEventListener() {},
+              removeEventListener() {},
+              addListener() {},
+              removeListener() {},
+              dispatchEvent: () => false,
+            } as MediaQueryList;
+          }
+          return origMatchMedia(query);
+        };
+      });
+      const standalonePage = await standaloneContext.newPage();
+      await standalonePage.goto(thread);
+      await standalonePage.locator('.transcript [data-message-id]').first().waitFor();
+      assert.equal(await standalonePage.getByTestId('nav-install-pwa-btn').count(), 0);
+      await standalonePage.getByRole('button', { name: '设置' }).click();
+      const standaloneStatus = standalonePage.getByTestId('settings-pwa-status');
+      await standaloneStatus.waitFor();
+      assert.equal(await standaloneStatus.getAttribute('data-status'), 'installed');
+    },
+  );
+
+  await t.test(
+    'launchQueue focus-existing handles desktop shortcuts in-place without reloading',
+    async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      t.after(() => context.close());
+      await context.addInitScript(() => {
+        const w = window as unknown as {
+          launchQueue?: { setConsumer(fn: (params: { targetURL?: string }) => void): void };
+          __launchConsumer?: (params: { targetURL?: string }) => void;
+        };
+        const stub = {
+          setConsumer(fn: (params: { targetURL?: string }) => void) {
+            w.__launchConsumer = fn;
+          },
+        };
+        if (w.launchQueue) {
+          Object.defineProperty(w.launchQueue, 'setConsumer', {
+            configurable: true,
+            writable: true,
+            value: stub.setConsumer,
+          });
+        } else {
+          Object.defineProperty(window, 'launchQueue', {
+            configurable: true,
+            writable: true,
+            value: stub,
+          });
+        }
+      });
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+
+      await page.goto(thread);
+      await page.locator('.transcript [data-message-id]').first().waitFor();
+      const registeredConsumer = await page.evaluate(
+        () =>
+          typeof (window as unknown as { __launchConsumer?: unknown }).__launchConsumer ===
+          'function',
+      );
+      assert.equal(registeredConsumer, true, 'initPwaRuntime must register launchQueue consumer');
+      await page.evaluate(() => {
+        (window as unknown as { __spaSentinel?: string }).__spaSentinel = 'alive';
+      });
+
+      // Bare start URL preserves open session without reloading
+      await page.evaluate((url) => {
+        (
+          window as unknown as { __launchConsumer?: (p: { targetURL: string }) => void }
+        ).__launchConsumer?.({ targetURL: url });
+      }, base + '/');
+      assert.equal(
+        await page.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('session')),
+        id,
+      );
+      assert.equal(
+        await page.evaluate(() => (window as unknown as { __spaSentinel?: string }).__spaSentinel),
+        'alive',
+      );
+
+      // Settings shortcut navigates in-place and preserves session hash for Back
+      await page.evaluate((url) => {
+        (
+          window as unknown as { __launchConsumer?: (p: { targetURL: string }) => void }
+        ).__launchConsumer?.({ targetURL: url });
+      }, base + '/?view=settings');
+      await page.getByTestId('settings-pwa-status').waitFor();
+      assert.equal(
+        await page.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('session')),
+        id,
+      );
+      assert.equal(
+        await page.evaluate(() => (window as unknown as { __spaSentinel?: string }).__spaSentinel),
+        'alive',
+      );
+
+      // New Session shortcut switches to console home composer in-place
+      await page.evaluate((url) => {
+        (
+          window as unknown as { __launchConsumer?: (p: { targetURL: string }) => void }
+        ).__launchConsumer?.({ targetURL: url });
+      }, base + '/#compose=1');
+      await page.getByTestId('home-composer').waitFor();
+      assert.equal(
+        await page.evaluate(() => (window as unknown as { __spaSentinel?: string }).__spaSentinel),
+        'alive',
+      );
+      assert.deepEqual(errors, []);
+    },
+  );
+
+  await t.test('examples showcase never registers SW or renders install UI', async () => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    await page.goto(base + '/examples/');
+    await page.locator('.nav-rail').waitFor();
+    await page.evaluate(() => {
+      const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
+        prompt(): Promise<void>;
+        userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+      };
+      evt.prompt = async () => {};
+      evt.userChoice = Promise.resolve({ outcome: 'dismissed' });
+      window.dispatchEvent(evt);
+    });
+    assert.equal(await page.getByTestId('nav-install-pwa-btn').count(), 0);
+    const reg = await page.evaluate(async () => {
+      if (!('serviceWorker' in navigator)) return null;
+      return (await navigator.serviceWorker.getRegistration()) ?? null;
+    });
+    assert.equal(reg, null);
+  });
+});

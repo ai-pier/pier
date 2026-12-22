@@ -7,6 +7,8 @@ import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode, useEditorMarkdown, useSendMode } from './orchestration.ts';
 import { useCoordinatorAssistBridge, type CoordinatorAssistHandler } from './plugin-host.ts';
+import { PwaInstallControl } from './PwaInstallSettings.tsx';
+import { usePwaInstall } from './pwa-install.ts';
 import type { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 
 interface SettingChoice {
@@ -67,6 +69,7 @@ export function SettingsPage({
   workspacePermission,
   isAdmin = true,
   showAutoUpdate = true,
+  showDesktopApp = true,
   onAssist,
 }: {
   client?: PierClient;
@@ -79,9 +82,11 @@ export function SettingsPage({
   workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
   isAdmin?: boolean;
   showAutoUpdate?: boolean;
+  showDesktopApp?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
+  const pwa = usePwaInstall({ disabled: !showDesktopApp });
   const bridgeAssist = useCoordinatorAssistBridge();
   const handleAssist = onAssist ?? bridgeAssist;
   const [section, setSection] = useState('general');
@@ -135,6 +140,28 @@ export function SettingsPage({
             },
           ],
         },
+        ...(showDesktopApp && pwa.status !== 'unavailable'
+          ? [
+              {
+                id: 'desktop-app',
+                title: pick('桌面应用', 'Desktop App'),
+                items: [
+                  {
+                    id: 'pwa-install',
+                    kind: 'custom' as const,
+                    title: pick('独立应用窗口（PWA）', 'Standalone desktop app (PWA)'),
+                    description: pick(
+                      '作为独立桌面窗口运行，支持固定到任务栏/程序坞、右键快捷入口与单窗口聚焦。本机 127.0.0.1 授权或开启远程密码登录可在重开窗口时自动保持登录态。',
+                      'Run AI Pier in its own desktop window with Dock/Taskbar pinning, jump-list shortcuts, and single-window focus. Local 127.0.0.1 authorization or password login persists sessions across restarts.',
+                    ),
+                    keywords:
+                      'pwa 桌面 应用 安装 独立窗口 快捷方式 程序坞 任务栏 standalone desktop app install dock taskbar',
+                    control: <PwaInstallControl pwa={pwa} />,
+                  },
+                ],
+              },
+            ]
+          : []),
         ...(client
           ? [
               {

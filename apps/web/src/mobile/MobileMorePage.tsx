@@ -6,6 +6,7 @@ import { useAutoUpdateStatus } from '../AutoUpdateSettings.tsx';
 import { useLocale } from '../i18n.tsx';
 import { hasIconName, Icon } from '../Icon.tsx';
 import type { ThemeMode } from '../orchestration.ts';
+import { usePwaInstall } from '../pwa-install.ts';
 import { localizedText } from '../useWorkspaceViewPartition.ts';
 import { MOBILE_TAB_PRIMARY_LIMIT } from './MobileTabBar.tsx';
 
@@ -14,6 +15,7 @@ export interface MobileMorePageProps {
   primaryViews: readonly RegisteredWorkspaceView[];
   secondaryViews: readonly RegisteredWorkspaceView[];
   api: PierClient;
+  demo?: boolean;
   theme: ThemeMode;
   onToggleTheme(): void;
   onViewTap(viewKey: string): void;
@@ -75,6 +77,7 @@ export function MobileMorePage({
   primaryViews,
   secondaryViews,
   api,
+  demo,
   theme,
   onToggleTheme,
   onViewTap,
@@ -84,6 +87,7 @@ export function MobileMorePage({
   onOpenSettings,
 }: MobileMorePageProps) {
   const { isEn } = useLocale();
+  const pwa = usePwaInstall({ disabled: demo });
   const access = useWorkspaceAccess(api);
   const devicesQuery = useQuery({
     queryKey: ['devices'],
@@ -184,6 +188,15 @@ export function MobileMorePage({
             summary={hasPendingUpdate ? (isEn ? 'Update available' : '有可用更新') : undefined}
             onClick={onOpenSettings}
           />
+          {pwa.status === 'prompt-ready' && (
+            <MoreRow
+              icon="download"
+              title={isEn ? 'Install app' : '安装独立应用'}
+              summary={isEn ? 'Add to home screen / desktop' : '以独立窗口快速启动'}
+              testId="mobile-install-pwa-btn"
+              onClick={() => void pwa.install()}
+            />
+          )}
         </div>
       </div>
     </section>

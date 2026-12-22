@@ -37,6 +37,7 @@ import {
   forgetPasswordSession,
 } from './environment.ts';
 import { Workspace } from './Workspace.tsx';
+import { initPwaRuntime } from './pwa-install.ts';
 
 const NodeRedirectView = lazy(() =>
   import('./NodeRedirectView.tsx').then((mod) => ({ default: mod.NodeRedirectView })),
@@ -337,6 +338,7 @@ if (
   }
   root.render(<DemoWorkspace />);
 } else {
+  initPwaRuntime();
   root.render(
     <LocaleProvider syncTitle={false}>
       <ConfirmDialogProvider>

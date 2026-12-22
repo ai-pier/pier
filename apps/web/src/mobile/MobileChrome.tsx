@@ -24,6 +24,7 @@ export interface MobileChromeProps {
   sessions: readonly Session[];
   dismissals?: Readonly<Record<string, string>>;
   api: PierClient;
+  demo?: boolean;
   theme: ThemeMode;
   onToggleTheme(): void;
   onViewTap(viewKey: string): void;
@@ -47,6 +48,7 @@ export function MobileChrome({
   sessions,
   dismissals,
   api,
+  demo,
   theme,
   onToggleTheme,
   onViewTap,
@@ -84,6 +86,7 @@ export function MobileChrome({
             primaryViews={primaryPluginViews}
             secondaryViews={secondaryPluginViews}
             api={api}
+            demo={demo}
             theme={theme}
             onToggleTheme={onToggleTheme}
             onViewTap={onViewTap}

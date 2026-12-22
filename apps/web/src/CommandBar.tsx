@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
+import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { BrandMark } from './AgentLogo.tsx';
 import { useAutoUpdateStatus } from './AutoUpdateSettings.tsx';
@@ -8,6 +9,7 @@ import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
 import { isAttentionSession, isRunningSession, type ThemeMode } from './orchestration.ts';
+import { usePwaInstall } from './pwa-install.ts';
 import { RailMoreViewsMenu, RailMoreViewsTrigger } from './RailMoreViewsMenu.tsx';
 import { useRailMoreViewsMenu } from './useRailMoreViewsMenu.ts';
 import { localizedText, useWorkspaceViewPartition } from './useWorkspaceViewPartition.ts';
@@ -49,7 +51,28 @@ export function CommandBar({
   const { primaryPluginViews, secondaryPluginViews, isSecondaryViewActive } =
     useWorkspaceViewPartition(view);
   const more = useRailMoreViewsMenu(secondaryPluginViews.length);
-  const paletteCommands = usePaletteCommands(secondaryPluginViews, onChangeView);
+  const pwa = usePwaInstall({ disabled: demo });
+  const basePaletteCommands = usePaletteCommands(secondaryPluginViews, onChangeView);
+  const { status: pwaStatus, install: installPwa } = pwa;
+  const paletteCommands = useMemo<readonly PierRegisteredCommand[]>(() => {
+    if (pwaStatus !== 'prompt-ready') return basePaletteCommands;
+    return [
+      ...basePaletteCommands,
+      {
+        id: 'install-pwa',
+        key: 'host:install-pwa',
+        pluginId: 'host',
+        title: isEn ? 'Install desktop app' : '安装桌面应用',
+        subtitle: isEn
+          ? 'Open AI Pier as a standalone desktop window'
+          : '将 AI Pier 安装为独立桌面应用窗口',
+        group: isEn ? 'App' : '应用',
+        run: () => {
+          void installPwa();
+        },
+      },
+    ];
+  }, [basePaletteCommands, installPwa, isEn, pwaStatus]);
   const autoUpdateQuery = useAutoUpdateStatus(api, !demo && Boolean(api) && isAdmin);
   const hasPendingUpdate = Boolean(autoUpdateQuery.data?.hasUpdate);
   const settingsLabel = isEn ? 'Settings' : '设置';
@@ -173,6 +196,21 @@ export function CommandBar({
           <Icon name="device" size={16} />
           <span className="rail-label">{isEn ? 'Devices' : '设备'}</span>
         </button>
+
+        {pwa.status === 'prompt-ready' && (
+          <button
+            type="button"
+            className="rail-btn"
+            disabled={pwa.prompting}
+            onClick={() => void pwa.install()}
+            aria-label={isEn ? 'Install desktop app' : '安装桌面应用'}
+            title={isEn ? 'Install AI Pier as a desktop app' : '将 AI Pier 安装为独立桌面应用'}
+            data-testid="nav-install-pwa-btn"
+          >
+            <Icon name="download" size={16} />
+            <span className="rail-label">{isEn ? 'Install' : '安装'}</span>
+          </button>
+        )}
 
         <span className="rail-divider" aria-hidden="true" />
 

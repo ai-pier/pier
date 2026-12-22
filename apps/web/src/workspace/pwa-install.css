@@ -1,0 +1,81 @@
+.pwa-install-control {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex: 0 1 280px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pwa-install-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--ink-inverse);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 120ms ease;
+}
+
+.pwa-install-btn:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.pwa-install-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.pwa-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.pwa-status-pill.is-installed {
+  border-color: var(--tone-success-border, var(--border-strong));
+  color: var(--tone-success, var(--ink-primary));
+}
+
+.pwa-status-pill.is-warn {
+  border-color: var(--status-waiting, #b45309);
+  color: var(--status-waiting, #b45309);
+}
+
+.pwa-install-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 540px) {
+  .pwa-install-control {
+    align-items: flex-start;
+    flex-basis: auto;
+    width: 100%;
+  }
+
+  .pwa-install-hint {
+    text-align: left;
+  }
+}
