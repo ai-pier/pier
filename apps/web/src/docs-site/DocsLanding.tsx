@@ -126,7 +126,7 @@ export function DocsLanding({
           </h1>
           <p className="hero-lead">
             {isEn ? (
-              'Unify Codex, Claude Code, and Agy across machines — lighter long chats and mobile continuity from day one, grouped into Matters as work grows, switch back anytime.'
+              'Unify Codex, Claude Code, and Agy across machines — fewer window switches, faster long chats, and mobile continuity from day one; grow into Matters and switch back anytime.'
             ) : (
               <>
                 <span className="hero-phrase">统一多机 Codex / Claude / Agy：单聊少切窗口、</span>

@@ -243,7 +243,7 @@ npx -y @ai-pier/setup --minimal
 # 方案 A：局域网 / 自托管一键 HTTPS 配对 — 在中心机运行，自动配置 HTTPS 并签发带指纹校验的 1 行接入命令
 pier expose lan
 # 在第二台机器粘贴输出的 1 行命令（新机器无需预装 Node 24 或 Pier，一步装好并入网）：
-npx -y @ai-pier/setup --hub https://<your-lan-host>:4477 --pair <CODE> --tls-fingerprint <SHA256>
+npx -y @ai-pier/setup --hub https://<your-lan-ip>:4477 --pair <CODE> --pin <PIN>
 
 # 方案 B：个人免配置（Tailscale Serve）— 在常开中心机运行，自动开启私有 HTTPS 并签发配对码
 pier expose tailscale

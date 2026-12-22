@@ -227,7 +227,7 @@ Choose whichever networking mode fits your setup — **LAN / self-hosted HTTPS p
 # Sets up HTTPS on your LAN/self-hosted address and prints a fingerprint-verified 1-line join command:
 pier expose lan
 # Paste the printed command on your second machine (works even on a fresh box without Node 24 or Pier):
-npx -y @ai-pier/setup --hub https://<your-lan-host>:4477 --pair <CODE> --tls-fingerprint <SHA256>
+npx -y @ai-pier/setup --hub https://<your-lan-ip>:4477 --pair <CODE> --pin <PIN>
 
 # Option B — Zero-Config Personal Hub (Tailscale Serve): run on your always-on Hub
 pier expose tailscale

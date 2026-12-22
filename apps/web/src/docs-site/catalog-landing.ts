@@ -58,7 +58,7 @@ npx -y @ai-pier/setup`,
     code: {
       zh: `# 方案 A：局域网 / 自托管一键 HTTPS 配对（中心机自动签发带指纹校验的 1 行接入命令）
 pier expose lan
-npx -y @ai-pier/setup --hub https://<your-lan-host>:4477 --pair <CODE> --tls-fingerprint <SHA256>
+npx -y @ai-pier/setup --hub https://<your-lan-ip>:4477 --pair <CODE> --pin <PIN>
 
 # 方案 B：个人免配置 Tailscale Serve（零公网服务器，手机浏览器随时直开）
 pier expose tailscale
@@ -66,7 +66,7 @@ npx -y @ai-pier/setup --hub https://<your-node>.tailnet.ts.net --pair <CODE>
 pier open --tailscale --print`,
       en: `# Option A — LAN / self-hosted one-command HTTPS pairing (prints a fingerprint-verified 1-line join command)
 pier expose lan
-npx -y @ai-pier/setup --hub https://<your-lan-host>:4477 --pair <CODE> --tls-fingerprint <SHA256>
+npx -y @ai-pier/setup --hub https://<your-lan-ip>:4477 --pair <CODE> --pin <PIN>
 
 # Option B — Zero-config personal Hub via Tailscale Serve (phone-ready anywhere)
 pier expose tailscale

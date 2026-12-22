@@ -400,7 +400,7 @@ test(
     await desktopPage.getByTestId('lw-node-s2r-cross-review').waitFor();
     assert.match(await desktopPage.getByTestId('lw-verify-banner').innerText(), /跨模型/);
 
-    // Try other rule -> Rule B (blocked xhigh -> medium)
+    // Try other rule -> Rule B (auto-downshift routine children to balanced effort)
     await desktopPage.getByTestId('lw-try-another-rule').click();
     await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
