@@ -53,6 +53,7 @@ import { registerProvidersCommands } from './cli-providers.ts';
 import { registerSharingCommands } from './cli-sharing.ts';
 import { registerPluginsCommands } from './cli-plugins.ts';
 import { registerRouteCommands } from './cli-route.ts';
+import { registerDoctorReportSubcommand, runDoctorReport } from './cli-doctor-report.ts';
 function readCliVersion(): string {
   for (const rel of ['../../../package.json', '../package.json']) {
     try {
@@ -374,50 +375,69 @@ registerProvidersCommands(cli);
 registerSharingCommands(cli);
 registerPluginsCommands(cli);
 registerRouteCommands(cli);
-program
+const doctorCmd = program
   .command('doctor')
+  .enablePositionalOptions()
   .description('检查连接和来源发现，不输出对话内容')
-  .action(async () => {
-    if (await reportOfflineMaintenance(cli)) return;
-    const local = client();
-    const [workspace, list, runtimes, pluginDiagnostics, runtimeDiagnostics] = await Promise.all([
-      local.devices(),
-      local.list(),
-      local.runtimes(),
-      local
-        .requestJson<{
-          loaded: string[];
-          failures: PluginLoadFailure[];
-        }>('/api/plugins/diagnostics')
-        .catch(() => undefined),
-      local
-        .requestJson<{ runtimeFailures: RuntimeLoadFailure[] }>('/api/doctor')
-        .catch(() => undefined),
-    ]);
-    const pluginIssues = pluginDiagnostics?.failures ?? [];
-    const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
-    output({
-      url: base,
-      upgrade: readUpgrade(config.state),
-      maintenance: workspace.maintenance,
-      devices: workspace.devices,
-      runtimes,
-      projects: config.roots,
-      counts: Object.fromEntries(
-        runtimes.map(({ id }) => [id, list.sessions.filter((s) => s.agent === id).length]),
-      ),
-      issues: list.issues,
-      pluginIssues,
-      runtimeFailures,
-      ...(runtimes.length === 0 &&
-        runtimeFailures.length === 0 && {
-          hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
-        }),
-    });
-    if (doctorHasBlockingFailure(list.issues, pluginIssues, runtimeFailures)) {
-      process.exitCode = 1;
-    }
-  });
+  .option('--report', '输出脱敏排查线索摘要（等价于 `pier doctor report`）')
+  .option('--session <id>', '配合 --report 聚焦指定会话元数据与日志')
+  .option('--request-id <id>', '配合 --report 精准匹配指定 requestId 相关日志')
+  .option('--out <file>', '配合 --report 将脱敏诊断包写出到指定 .json 文件（权限 0600）')
+  .option('--json', '配合 --report 以 JSON 格式输出脱敏诊断包')
+  .action(
+    async (opts: {
+      report?: boolean;
+      session?: string;
+      requestId?: string;
+      out?: string;
+      json?: boolean;
+    }) => {
+      if (opts.report) {
+        await runDoctorReport(cli, opts);
+        return;
+      }
+      if (await reportOfflineMaintenance(cli)) return;
+      const local = client();
+      const [workspace, list, runtimes, pluginDiagnostics, runtimeDiagnostics] = await Promise.all([
+        local.devices(),
+        local.list(),
+        local.runtimes(),
+        local
+          .requestJson<{
+            loaded: string[];
+            failures: PluginLoadFailure[];
+          }>('/api/plugins/diagnostics')
+          .catch(() => undefined),
+        local
+          .requestJson<{ runtimeFailures: RuntimeLoadFailure[] }>('/api/doctor')
+          .catch(() => undefined),
+      ]);
+      const pluginIssues = pluginDiagnostics?.failures ?? [];
+      const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
+      output({
+        url: base,
+        upgrade: readUpgrade(config.state),
+        maintenance: workspace.maintenance,
+        devices: workspace.devices,
+        runtimes,
+        projects: config.roots,
+        counts: Object.fromEntries(
+          runtimes.map(({ id }) => [id, list.sessions.filter((s) => s.agent === id).length]),
+        ),
+        issues: list.issues,
+        pluginIssues,
+        runtimeFailures,
+        ...(runtimes.length === 0 &&
+          runtimeFailures.length === 0 && {
+            hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
+          }),
+      });
+      if (doctorHasBlockingFailure(list.issues, pluginIssues, runtimeFailures)) {
+        process.exitCode = 1;
+      }
+    },
+  );
+registerDoctorReportSubcommand(doctorCmd, cli);
 
 function formatPluginCliErrorPayload(err: {
   code: string;

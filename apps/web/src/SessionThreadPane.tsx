@@ -14,6 +14,7 @@ import { SubmissionHandoff } from './SubmissionHandoff.tsx';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
+import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { Composer } from './Composer.tsx';
 import { preloadMarkdownEditor } from './MarkdownEditor.tsx';
 import { SessionCards } from './SessionCards.tsx';
@@ -143,6 +144,7 @@ export function SessionThreadPane({
   );
   const plugins = usePlugins();
   const pane = useRef<HTMLElement>(null);
+  const [forkRequestSeq, setForkRequestSeq] = useState(0);
   const mobile = useMobileViewport();
   const attentionCount = useMemo(() => {
     if (!mobile || !onOpenSidebar) return 0;
@@ -258,11 +260,21 @@ export function SessionThreadPane({
         connectionDegraded={disconnected}
       />
       {transportError && !offline && !suppressNetworkError && (
-        <div role="alert" className="detail-error problem">
-          {problem(transportError, isEn ? 'en' : 'zh')}{' '}
-          <button type="button" className="text-button" onClick={onRefresh}>
-            {isEn ? 'Refresh' : '刷新'}
-          </button>
+        <div role="alert" className="detail-error problem problem-with-diagnostic">
+          <span>
+            {problem(transportError, isEn ? 'en' : 'zh')}{' '}
+            <button type="button" className="text-button" onClick={onRefresh}>
+              {isEn ? 'Refresh' : '刷新'}
+            </button>
+          </span>
+          <DiagnosticCopyButton
+            client={api}
+            sessionId={selected || undefined}
+            errorMessage={problem(transportError, isEn ? 'en' : 'zh')}
+            variant="inline"
+            showDownload
+            testId="thread-error-diagnostic-copy"
+          />
         </div>
       )}
       {session && (
@@ -313,6 +325,8 @@ export function SessionThreadPane({
                   client={api}
                   disabled={disconnected}
                   cards={current.approvals}
+                  canFork={current.canFork === true && !(current.session.device && offline)}
+                  onFork={() => setForkRequestSeq((seq) => seq + 1)}
                 />
               )}
               <Composer
@@ -327,6 +341,7 @@ export function SessionThreadPane({
                 stale={stale}
                 offline={offline}
                 connectionDisconnected={disconnected}
+                externalForkRequestSeq={forkRequestSeq}
                 operationOptions={lifecycle.operationOptions}
                 client={api}
                 shortcutsActive={shortcutsActive}

@@ -415,6 +415,7 @@ export function Workspace({
             {view === 'settings' && (
               <Suspense fallback={null}>
                 <SettingsPage
+                  client={api}
                   sendMode={sendMode}
                   editorMarkdown={editorMarkdown}
                   theme={theme}
@@ -430,14 +431,9 @@ export function Workspace({
                 />
               </Suspense>
             )}
-
             <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
               <div
-                className={
-                  'shell' +
-                  (selected ? ' has-selection' : '') +
-                  (sidePaneOpen ? ' has-side-pane' : '')
-                }
+                className={`shell${selected ? ' has-selection' : ''}${sidePaneOpen ? ' has-side-pane' : ''}`}
               >
                 <Sidebar
                   client={api}
