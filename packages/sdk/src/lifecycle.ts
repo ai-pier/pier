@@ -133,6 +133,17 @@ function containsInput(snapshot: unknown, turnId: string, inputId: string) {
   );
 }
 
+function readCatalogRevision(snapshot: unknown): number | undefined {
+  if (!snapshot || typeof snapshot !== 'object' || !('catalog' in snapshot)) return undefined;
+  const meta = (snapshot as { catalog?: unknown }).catalog;
+  if (!meta || typeof meta !== 'object') return undefined;
+  const record = meta as { revision?: unknown; refreshState?: unknown };
+  if (record.refreshState === 'stale') return undefined;
+  return typeof record.revision === 'number' && Number.isSafeInteger(record.revision)
+    ? record.revision
+    : undefined;
+}
+
 function httpStatus(error: unknown) {
   return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
     ? error.status
@@ -373,16 +384,32 @@ export function createPierLifecycle<Snapshot, Catalog>(
       if (!disposed && timer === undefined) timer = setTimeout(drain, batchMs);
     }
 
-    function resync() {
-      if (source.list) {
-        catalog = true;
-        catalogImmediate = true;
-        clearTimeout(catalogTimer);
-        catalogTimer = undefined;
-      }
+    let stopPendingCatalogCheck: (() => void) | undefined;
+
+    function cancelPendingCatalogCheck() {
+      stopPendingCatalogCheck?.();
+      stopPendingCatalogCheck = undefined;
+    }
+
+    function resyncCatalog() {
+      if (!source.list) return;
+      catalog = true;
+      catalogImmediate = true;
+      clearTimeout(catalogTimer);
+      catalogTimer = undefined;
+      schedule();
+    }
+
+    function resyncSessions() {
       if (session) sessions.add(session);
       else all = true;
       schedule();
+    }
+
+    function resync() {
+      cancelPendingCatalogCheck();
+      resyncCatalog();
+      resyncSessions();
     }
 
     let hasConnected = false;
@@ -465,26 +492,59 @@ export function createPierLifecycle<Snapshot, Catalog>(
           catalog = true;
           scheduleCatalog();
         },
-        onReady: (cursor, reset) => {
+        onReady: (cursor, reset, meta) => {
           if (disposed) return;
           const isInitialReady = !hasConnected && !reset;
           hasConnected = true;
-          if (isInitialReady) {
-            // On the very first SSE handshake (not a reconnect or cursor reset),
-            // avoid invalidating a catalog that is already in-flight or freshly
-            // populated during bootstrap so cold start never fires a duplicate
-            // /api/sessions round-trip immediately after mount.
+          const readyCatalogRevision =
+            typeof meta?.catalogRevision === 'number' && Number.isSafeInteger(meta.catalogRevision)
+              ? meta.catalogRevision
+              : undefined;
+          const hasPendingCatalogDirt = catalog || catalogTimer !== undefined;
+
+          if (
+            !isInitialReady ||
+            !source.list ||
+            hasPendingCatalogDirt ||
+            readyCatalogRevision === undefined
+          ) {
+            resync();
+          } else {
+            // Keep active session detail queries synced independently of catalog proof.
+            resyncSessions();
             const catalogQuery = cache
               .getQueryCache()
               .find({ queryKey: keys.catalog, exact: true });
-            const catalogFresh =
-              catalogQuery !== undefined &&
-              (catalogQuery.state.fetchStatus === 'fetching' ||
-                (catalogQuery.state.status === 'success' &&
-                  Date.now() - catalogQuery.state.dataUpdatedAt < 1500));
-            if (!catalogFresh) resync();
-          } else {
-            resync();
+            if (catalogQuery && catalogQuery.state.fetchStatus === 'fetching') {
+              // Wait for the in-flight catalog request to settle, then compare its
+              // authoritative server revision against the SSE ready baseline.
+              cancelPendingCatalogCheck();
+              stopPendingCatalogCheck = cache.getQueryCache().subscribe((event) => {
+                if (disposed || event.query !== catalogQuery) return;
+                if (event.type === 'removed') {
+                  cancelPendingCatalogCheck();
+                  resyncCatalog();
+                  return;
+                }
+                if (catalogQuery.state.fetchStatus === 'fetching') return;
+                cancelPendingCatalogCheck();
+                const settledRevision =
+                  catalogQuery.state.status === 'success'
+                    ? readCatalogRevision(catalogQuery.state.data)
+                    : undefined;
+                if (settledRevision === undefined || settledRevision < readyCatalogRevision) {
+                  resyncCatalog();
+                }
+              });
+            } else {
+              const snapshotRevision =
+                catalogQuery?.state.status === 'success'
+                  ? readCatalogRevision(catalogQuery.state.data)
+                  : undefined;
+              if (snapshotRevision === undefined || snapshotRevision < readyCatalogRevision) {
+                resyncCatalog();
+              }
+            }
           }
           notify('onConnection', onConnection, { state: 'connected', cursor, reset });
         },
@@ -501,6 +561,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
     return () => {
       if (disposed) return;
       disposed = true;
+      cancelPendingCatalogCheck();
       clearTimeout(timer);
       clearTimeout(catalogTimer);
       stop();

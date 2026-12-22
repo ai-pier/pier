@@ -347,6 +347,28 @@ test(
         }
         await route.continue();
       });
+      // Verify server SSE ready frame includes authoritative catalogRevision
+      const readyStream = await fetch(`${baseUrl}/api/events`, {
+        headers: {
+          authorization: `Bearer ${journal.token}`,
+          accept: 'text/event-stream',
+        },
+      });
+      assert.equal(readyStream.status, 200);
+      const reader = readyStream.body!.getReader();
+      const firstChunk = new TextDecoder().decode((await reader.read()).value);
+      await reader.cancel();
+      const readyDataLine = firstChunk.split('\n').find((line) => line.startsWith('data: '));
+      assert.ok(readyDataLine, `SSE ready frame must include data line: ${firstChunk}`);
+      const readyPayload = JSON.parse(readyDataLine.slice('data: '.length)) as {
+        cursor?: unknown;
+        catalogRevision?: unknown;
+      };
+      assert.equal(
+        typeof readyPayload.catalogRevision,
+        'number',
+        'SSE ready frame must carry numeric catalogRevision',
+      );
 
       await page.goto(`${baseUrl}/#token=${encodeURIComponent(journal.token)}`);
       await page.getByTestId('session-row').filter({ hasText: '移动端冷启动性能主控' }).waitFor();

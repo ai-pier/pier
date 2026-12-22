@@ -90,7 +90,7 @@ export function eventRoutes(
       await reply.sse.send({
         event: page.reset === undefined ? 'ready' : 'reset',
         id: String(cursor),
-        data: { cursor },
+        data: { cursor, catalogRevision: directoryRevision },
       });
       const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
         if (!signal.aborted && reply.sse.isConnected)
@@ -144,7 +144,12 @@ export function eventRoutes(
           page = await store.replay(cursor, req.query.session);
           if (page.reset !== undefined) {
             cursor = page.reset;
-            await reply.sse.send({ event: 'reset', id: String(cursor), data: { cursor } });
+            directoryRevision = await store.directoryRevision();
+            await reply.sse.send({
+              event: 'reset',
+              id: String(cursor),
+              data: { cursor, catalogRevision: directoryRevision },
+            });
           }
         }
       } catch (error) {
