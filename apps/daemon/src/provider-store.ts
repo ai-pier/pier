@@ -1,9 +1,11 @@
 import {
   assembleProviderModels,
+  parseDiscoveredProviderModels,
   providerCatalogScope,
   resolveValidProviderEffort,
   sanitizeProxyReplySettings,
   stripEffortSetting,
+  type DiscoveredProviderModel,
 } from './provider-models.ts';
 import { FencedProviderModelCache } from './provider-model-cache.ts';
 import { createProviderQuotaReader } from './provider-quota.ts';
@@ -39,7 +41,6 @@ import {
 } from '@ai-pier/core';
 import type {
   ExtensionProviderDefinition,
-  ProviderCatalogModel,
   ProviderExtensionContribution,
 } from '@ai-pier/core/runtime';
 
@@ -174,45 +175,7 @@ function normalizeProvider(input: UpsertProviderInput, existing?: StoredProvider
 
 const MODEL_CACHE_TTL_MS = 60_000;
 
-interface DiscoveredModel extends ProviderCatalogModel {
-  id: string;
-  name: string;
-}
-
-function parseDiscoveredModels(payload: unknown): DiscoveredModel[] {
-  const seen = new Map<string, DiscoveredModel>();
-  const add = (item: unknown) => {
-    if (typeof item === 'string' && item.trim()) {
-      const id = item.trim();
-      if (!seen.has(id)) seen.set(id, { id, name: id });
-      return;
-    }
-    if (!item || typeof item !== 'object') return;
-    const record = item as { id?: unknown; name?: unknown; display_name?: unknown };
-    const id =
-      typeof record.id === 'string' && record.id.trim()
-        ? record.id.trim()
-        : typeof record.name === 'string' && record.name.trim()
-          ? record.name.trim()
-          : undefined;
-    if (!id || seen.has(id)) return;
-    const label =
-      typeof record.display_name === 'string' && record.display_name.trim()
-        ? record.display_name.trim()
-        : typeof record.name === 'string' && record.name.trim()
-          ? record.name.trim()
-          : id;
-    seen.set(id, { id, name: label });
-  };
-  if (Array.isArray(payload)) {
-    for (const entry of payload) add(entry);
-  } else if (payload && typeof payload === 'object') {
-    const obj = payload as { data?: unknown; models?: unknown };
-    if (Array.isArray(obj.data)) for (const entry of obj.data) add(entry);
-    if (Array.isArray(obj.models)) for (const entry of obj.models) add(entry);
-  }
-  return [...seen.values()].slice(0, 200);
-}
+type DiscoveredModel = DiscoveredProviderModel;
 
 interface RegisteredExtensionProvider {
   extensionId: string;
@@ -740,7 +703,7 @@ export class ProviderStore {
           };
         }
         const payload = await response.json().catch(() => ({}));
-        const discovered = parseDiscoveredModels(payload);
+        const discovered = parseDiscoveredProviderModels(payload);
         return {
           ok: true,
           latencyMs,

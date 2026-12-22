@@ -14,8 +14,8 @@ export interface DemoScenarioSpec {
 export const demoScenarios = {
   context: {
     id: 'context',
-    label: '场景 1 · 通用跨事项零 Git 噪音与 @ 上下文直供（v0.16）',
-    title: '通用跨事项协同（研发 × 调研 × 文档零 Git 噪音）',
+    label: '场景 1 · 通用多线工作流零 Git 噪音与 @ 上下文直供（v0.16）',
+    title: '通用多线工作流协同（研发 × 调研 × 文档零 Git 噪音）',
     eyebrow: 'v0.16 General Orchestration · Non-Git Auto-Hide + Cross-Device @Context',
     goal: '在同一工作台并行推进研发收尾与非代码调研/文档会话：非 Git 目录自动隐藏 Git 噪音，通过跨设备 @session 零粘贴引用父会话上下文并预览本地报告产物。',
     action: '跨设备接力验证修复',

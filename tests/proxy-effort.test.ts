@@ -16,6 +16,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import {
   assembleProviderModels,
+  parseDiscoveredProviderModels,
   sanitizeProxyReplySettings,
 } from '../apps/daemon/src/provider-models.ts';
 import { FencedProviderModelCache } from '../apps/daemon/src/provider-model-cache.ts';
@@ -749,4 +750,56 @@ test('P2-1: resolveValidatedForkEffort loads cold target catalog and strips stal
     }),
     undefined,
   );
+});
+
+test('parseDiscoveredProviderModels parses strict tri-state capabilities.reasoning and Codex reasoning levels', () => {
+  const models = parseDiscoveredProviderModels({
+    data: [
+      {
+        id: 'm-supported',
+        name: 'Supported Model',
+        capabilities: {
+          reasoning: {
+            support: 'supported',
+            efforts: ['low', 'medium', 'high'],
+            default_effort: 'medium',
+          },
+        },
+      },
+      {
+        id: 'm-unsupported',
+        capabilities: {
+          reasoning: { support: 'unsupported', efforts: ['high'] },
+        },
+        supported_reasoning_levels: [{ effort: 'high', description: 'Must not leak' }],
+      },
+      {
+        id: 'm-unverified',
+        capabilities: {
+          reasoning: { support: 'unverified', efforts: ['high'] },
+        },
+      },
+      {
+        id: 'm-codex-legacy',
+        supported_reasoning_levels: [
+          { effort: 'medium', description: 'Balanced' },
+          { effort: 'xhigh', description: 'Deep' },
+        ],
+        default_reasoning_level: 'medium',
+      },
+    ],
+  });
+  const byId = new Map(models.map((m) => [m.id, m]));
+  assert.deepEqual(
+    byId.get('m-supported')?.efforts?.map((e) => e.id),
+    ['low', 'medium', 'high'],
+  );
+  assert.equal(byId.get('m-supported')?.defaultEffort, 'medium');
+  assert.equal(byId.get('m-unsupported')?.efforts, undefined);
+  assert.equal(byId.get('m-unverified')?.efforts, undefined);
+  assert.deepEqual(
+    byId.get('m-codex-legacy')?.efforts?.map((e) => e.id),
+    ['medium', 'xhigh'],
+  );
+  assert.equal(byId.get('m-codex-legacy')?.defaultEffort, 'medium');
 });

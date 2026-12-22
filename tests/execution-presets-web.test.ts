@@ -40,7 +40,19 @@ async function fixture(t: TestContext) {
       JSON.stringify(
         req.url?.endsWith('/models')
           ? {
-              data: [{ id: 'atlas-proxy', name: 'Atlas Relay' }],
+              data: [
+                {
+                  id: 'atlas-proxy',
+                  name: 'Atlas Relay',
+                  capabilities: {
+                    reasoning: {
+                      support: 'supported',
+                      efforts: ['medium', 'high'],
+                      default_effort: 'medium',
+                    },
+                  },
+                },
+              ],
             }
           : { id: 'local-model' },
       ),

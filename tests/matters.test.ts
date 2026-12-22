@@ -48,6 +48,7 @@ import {
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createMattersPlugin,
@@ -1158,9 +1159,25 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const leadRec = mock.addSession('CLI Lead Session', { activity: 'idle' });
   const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
   const journal = new SendJournal(dir);
+  const providers = new ProviderStore(dir, {});
+  providers.registerExtension('test-gateway', {
+    providers: [
+      {
+        id: 'gateway',
+        label: 'Gateway',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        defaultModel: 'alpha',
+        listModels: async () => [
+          { id: 'alpha', name: 'Alpha', efforts: [{ id: 'medium', description: '' }] },
+        ],
+      },
+    ],
+  });
   const daemon = buildServer({
     service,
     journal,
+    providers,
     plugins: [createMattersPlugin({ coalesceMs: 60 })],
   });
   const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
