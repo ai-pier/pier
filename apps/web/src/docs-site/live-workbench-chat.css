@@ -12,8 +12,8 @@
   overflow-y: auto;
   padding: 12px 14px 16px;
   scroll-padding-top: 10px;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 100%);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 8px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%);
   display: flex;
   flex-direction: column;
   gap: 10px;

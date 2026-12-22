@@ -530,8 +530,49 @@ test(
     await mobilePage.getByTestId('lw-stage1-reassure').waitFor({ timeout: 3000 });
     await mobilePage.getByTestId('lw-stage-pill-2').click();
     await mobilePage.getByTestId('lw-rule-chip-concise_and_review').click();
+    await mobilePage.getByTestId('lw-msg-s2-ack-concise_and_review').waitFor({ timeout: 3000 });
     await assertNoTextInputFocused(mobilePage, 'mobile rule chip click');
     await assertNoHorizontalOverflow(mobilePage, 'mobile after interaction');
+
+    // Mobile 390x844 P1 guard: bounded .lw-frame keeps composer dock & send button in viewport and auto-scrolls .lw-feed
+    await mobilePage.getByTestId('lw-frame').scrollIntoViewIfNeeded();
+    const mobileWorkbenchMetrics = await mobilePage.evaluate(() => {
+      const frame = document.querySelector('[data-testid="lw-frame"]');
+      const feed = document.querySelector('[data-testid="lw-feed"]');
+      const dock = document.querySelector('[data-testid="lw-composer-dock"]');
+      const send = document.querySelector('[data-testid="lw-send-btn"]');
+      if (!frame || !feed || !dock || !send) return null;
+      const frameRect = frame.getBoundingClientRect();
+      const dockRect = dock.getBoundingClientRect();
+      const sendRect = send.getBoundingClientRect();
+      return {
+        frameHeight: Math.round(frameRect.height),
+        dockBottom: Math.round(dockRect.bottom),
+        sendBottom: Math.round(sendRect.bottom),
+        viewportHeight: window.innerHeight,
+        feedOverflowY: getComputedStyle(feed).overflowY,
+        feedScrollGap: Math.round(feed.scrollHeight - (feed.scrollTop + feed.clientHeight)),
+      };
+    });
+    assert.ok(mobileWorkbenchMetrics, 'mobile workbench layout elements must exist');
+    assert.ok(
+      mobileWorkbenchMetrics.frameHeight <= 644,
+      `mobile .lw-frame height ${mobileWorkbenchMetrics.frameHeight}px must stay bounded <= 644px`,
+    );
+    assert.ok(
+      mobileWorkbenchMetrics.dockBottom <= mobileWorkbenchMetrics.viewportHeight &&
+        mobileWorkbenchMetrics.sendBottom <= mobileWorkbenchMetrics.viewportHeight,
+      `mobile Stage 2 composer dock/send must remain inside 844px viewport: ${JSON.stringify(mobileWorkbenchMetrics)}`,
+    );
+    assert.equal(
+      mobileWorkbenchMetrics.feedOverflowY,
+      'auto',
+      'mobile .lw-feed must remain scrollable with overflow-y: auto',
+    );
+    assert.ok(
+      mobileWorkbenchMetrics.feedScrollGap <= 24,
+      `mobile .lw-feed must auto-scroll near bottom (gap=${mobileWorkbenchMetrics.feedScrollGap}px)`,
+    );
 
     await mobilePage.goto(`${publicSite.origin}${BASE_PREFIX}demo/?lang=zh`, {
       waitUntil: 'networkidle',
