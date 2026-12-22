@@ -391,13 +391,14 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         continue;
       }
 
+      const hardWeeklyReserveThreshold = input.budget?.weeklyReservePercent;
       const weeklyReserveThreshold =
-        input.budget?.weeklyReservePercent ??
+        hardWeeklyReserveThreshold ??
         matchingPolicyEntry?.weeklyReservePercent ??
         input.policy?.defaults?.weeklyReservePercent;
       const budgetEligibility = classifyBudgetEligibility(quota, {
         requireFreshQuota: input.budget?.requireFreshQuota,
-        weeklyReservePercent: weeklyReserveThreshold,
+        weeklyReservePercent: hardWeeklyReserveThreshold,
       });
 
       rawCandidates.push({
@@ -408,9 +409,10 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         quota,
         weeklyReserveThreshold,
         budgetEligibility,
-        belowWeeklyReserve: hasHardQuotaConstraint
-          ? budgetEligibility === 'verified_below_reserve'
-          : isBelowSoftWeeklyReserve(quota, weeklyReserveThreshold),
+        belowWeeklyReserve:
+          hardWeeklyReserveThreshold !== undefined
+            ? budgetEligibility === 'verified_below_reserve'
+            : isBelowSoftWeeklyReserve(quota, weeklyReserveThreshold),
         matchingPolicyIndex,
         rolePresetMatch: matchesSelectionHint(input.rolePreset, channel.agent, provider, model),
         inheritedMatch: matchesSelectionHint(input.inherited, channel.agent, provider, model),
@@ -538,7 +540,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
       const sample = pool[0]!;
       return blocked(
         'weekly_reserve_reached',
-        `All eligible pools are at or below the ${sample.weeklyReserveThreshold}% weekly reserve`,
+        `All eligible pools are at or below the ${input.budget?.weeklyReservePercent ?? sample.weeklyReserveThreshold}% weekly reserve`,
         sample.quota,
       );
     }

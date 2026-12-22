@@ -66,7 +66,9 @@ export function quotaWindowMatchesModel(
     return match.modelIds.some((id) => routingModelMatchesId(model, id)) ? 'model' : undefined;
   }
   if (match.kind === 'group') {
-    if (model.quotaGroupRef && match.groupId === model.quotaGroupRef) return 'group';
+    if (model.quotaGroupRef) {
+      return match.groupId === model.quotaGroupRef ? 'group' : undefined;
+    }
     if (match.modelIds?.some((id) => routingModelMatchesId(model, id))) return 'group';
     return undefined;
   }

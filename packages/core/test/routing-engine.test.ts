@@ -1481,3 +1481,149 @@ test('Windows whose resetsAt <= nowMs never trigger exhaustion or weekly reserve
   assert.equal(afterWeeklyReset.agent, 'runtime-a');
   assert.equal(afterWeeklyReset.quota.state, 'stale');
 });
+
+test('R1 P1-5 & P1-6: quotaGroupRef strictly takes precedence over modelIds; requireFreshQuota never upgrades soft policy reserve into hard block', () => {
+  // 1. Strict quotaGroupRef precedence prevents cross-pool bleed even if another group mentions a shared alias.
+  const modelInGemini = makeModel({
+    id: 'gemini-pro',
+    aliases: ['shared-alias'],
+    isDefault: true,
+    quotaGroupRef: 'Gemini Models',
+  });
+  const agyChannel = makeChannel('agy', [modelInGemini]);
+  const target = {
+    deviceId: 'device-a',
+    sourceBindingId: 'agy.012345678901234567890123',
+    owner: { kind: 'runtime' as const, agent: 'agy' },
+    quotaScopeId: 'scope-agy',
+    accountGeneration: 'gen-agy',
+  };
+  const crossPoolView: QuotaView = {
+    target,
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target,
+        label: 'Agy CLI',
+        observedAt: FRESH_OBS,
+        completeness: 'complete',
+        windows: [
+          {
+            id: 'Gemini Models:weekly',
+            label: 'Gemini Models · Weekly',
+            modelMatch: { kind: 'group', groupId: 'Gemini Models' },
+            metric: { kind: 'percent', usedPercent: 22, remainingPercent: 78 },
+            windowSeconds: 7 * 24 * 3600,
+            observedAt: FRESH_OBS,
+            source: 'active',
+          },
+          {
+            id: 'Claude and GPT models:weekly',
+            label: 'Claude and GPT models · Weekly',
+            modelMatch: {
+              kind: 'group',
+              groupId: 'Claude and GPT models',
+              modelIds: ['shared-alias'],
+            },
+            metric: { kind: 'percent', usedPercent: 89, remainingPercent: 11 },
+            windowSeconds: 7 * 24 * 3600,
+            observedAt: FRESH_OBS,
+            source: 'active',
+          },
+        ],
+      },
+    },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: FRESH_OBS,
+  };
+  const isolated = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [agyChannel],
+    quotaDevice: { deviceId: 'device-a', status: 'ready', views: [crossPoolView] },
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(isolated.status, 'recommended');
+  assert.equal(isolated.quota.binding, 'group');
+  assert.equal(isolated.quota.weeklyRemainingPercent, 78);
+
+  // 2. budget={ requireFreshQuota: true } without budget.weeklyReservePercent + policy default 20%:
+  //    must NOT upgrade soft policy reserve into a hard weekly_reserve_reached block!
+  const chLow = makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })]);
+  const chHealthy = makeChannel('runtime-b', [makeModel({ id: 'model-beta', isDefault: true })]);
+  const softPolicy: RoutingPolicyPack = routingPolicyPackSchema.parse({
+    schemaVersion: 1,
+    packId: 'soft-policy-pack',
+    packVersion: '1.0.0',
+    minProtocolVersion: 1,
+    defaults: { weeklyReservePercent: 20 },
+    roles: {
+      work: [
+        { agent: 'runtime-a', model: 'model-alpha', effort: 'medium' },
+        { agent: 'runtime-b', model: 'model-beta', effort: 'medium' },
+      ],
+    },
+  });
+
+  const soloFreshLow = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { requireFreshQuota: true },
+    channels: [chLow],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [makeQuotaView({ agent: 'runtime-a', weeklyRemaining: 17 })],
+    },
+    policy: softPolicy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(soloFreshLow.status, 'recommended');
+  assert.equal(soloFreshLow.agent, 'runtime-a');
+  assert.equal(soloFreshLow.quota.weeklyRemainingPercent, 17);
+  assert.ok(soloFreshLow.reasons.includes('weekly_below_reserve'));
+
+  // With a healthy fresh sibling, requireFreshQuota=true + soft policy still reroutes to healthy channel.
+  const multiFreshReroute = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { requireFreshQuota: true },
+    channels: [chLow, chHealthy],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [
+        makeQuotaView({ agent: 'runtime-a', weeklyRemaining: 17 }),
+        makeQuotaView({ agent: 'runtime-b', weeklyRemaining: 78 }),
+      ],
+    },
+    policy: softPolicy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(multiFreshReroute.status, 'recommended');
+  assert.equal(multiFreshReroute.agent, 'runtime-b');
+  assert.equal(multiFreshReroute.quota.weeklyRemainingPercent, 78);
+
+  // Explicit hard budget.weeklyReservePercent=20 STILL strictly blocks when all fresh channels <= 20%.
+  const explicitHardBlock = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { requireFreshQuota: true, weeklyReservePercent: 20 },
+    channels: [chLow],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [makeQuotaView({ agent: 'runtime-a', weeklyRemaining: 17 })],
+    },
+    policy: softPolicy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(explicitHardBlock.status, 'blocked');
+  assert.equal(explicitHardBlock.reasons[0], 'weekly_reserve_reached');
+});
