@@ -329,26 +329,15 @@ export function MatterDrawer({
 
   const upsertMemoryMutation = useMutation({
     mutationFn: () => {
-      const existingKeys = new Set((detailQuery.data?.memory.own ?? []).map((e) => e.key));
-      const baseSlug =
-        memTitle
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9._-]+/g, '-')
-          .replace(/^-+|-+$/g, '')
-          .slice(0, 48) || 'note';
-      let autoKey = /^[a-z0-9]/.test(baseSlug) ? baseSlug : `n-${baseSlug}`;
-      let suffix = 2;
-      while (existingKeys.has(autoKey)) {
-        autoKey = `${baseSlug.slice(0, 44)}-${suffix++}`;
-      }
-      const finalKey = memKey.trim().toLowerCase() || autoKey;
-      return client.upsertMatterMemory(matterId, {
-        key: finalKey,
+      const explicitKey = memKey.trim().toLowerCase();
+      const payload = {
         title: memTitle.trim(),
         content: memContent.trim(),
         updatedBy: 'user',
-      });
+      };
+      return explicitKey
+        ? client.upsertMatterMemory(matterId, { key: explicitKey, ...payload })
+        : client.createMatterMemory(matterId, payload);
     },
     onSuccess: () => {
       setError('');
