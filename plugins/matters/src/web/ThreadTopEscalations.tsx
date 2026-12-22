@@ -85,17 +85,10 @@ export function ThreadTopEscalations({
     return [...childItems, ...supItems];
   }, [matterModel, session.id]);
 
-  type DelegationWithOptionalWorktree = MatterDelegation & {
-    dispatchMode?: 'work' | 'plan' | 'review';
-    worktreeManaged?: boolean;
-    worktreeBranch?: string;
-    worktreePath?: string;
-  };
-
-  const compactDelegation = useMemo<DelegationWithOptionalWorktree | undefined>(() => {
+  const compactDelegation = useMemo(() => {
     const childAll = workspace.delegations
       .filter((d) => d.childSessionId === session.id)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) as DelegationWithOptionalWorktree[];
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const openChild = childAll.find(
       (d) => d.status !== 'completed' && d.status !== 'cancelled' && d.status !== 'needs-human',
     );
@@ -258,16 +251,7 @@ export function ThreadTopEscalations({
       } else if (kind === 'resume') {
         await client.resumeDelegation(compactDelegation.id);
       } else {
-        await host.request(
-          '/api/matters/delegations/' +
-            encodeURIComponent(compactDelegation.id) +
-            '/worktree/cleanup',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-          },
-        );
+        await client.cleanupDelegationWorktree(compactDelegation.id);
       }
       await refreshWorkspaceNow();
     } catch (err) {
@@ -306,11 +290,7 @@ export function ThreadTopEscalations({
     : '';
 
   return (
-    <section
-      className="matter-escalation-strip"
-      data-testid="thread-escalation-strip"
-      aria-label={isEn ? 'Delegation & escalations' : '事项托管与待拍板'}
-    >
+    <>
       {compactDelegation && (
         <div className="matter-delegation-compact" data-testid="thread-delegation-compact">
           <button
@@ -395,76 +375,90 @@ export function ThreadTopEscalations({
         </div>
       )}
       {entries.length > 0 && (
-        <div className="matter-escalation-stack">
-          {actionError && (
-            <div className="matter-esc-error" role="alert">
-              <span>{actionError}</span>
-              <button
-                type="button"
-                className="matter-esc-error-close"
-                aria-label={isEn ? 'Dismiss error' : '关闭提示'}
-                onClick={() => setActionError('')}
-              >
-                <Icon name="close" size={12} />
-              </button>
-            </div>
-          )}
-          {entries.map(({ delegation: d, viewRole }) => {
-            const isBusy = busyId === d.id;
-            const matter = matterModel.matterById.get(d.matterId);
-            const childSession = sessionsById.get(d.childSessionId);
-            const childTitle = cleanSessionTitle(childSession?.title, d.childSessionId.slice(-12));
-            const pendingCardEntry = findPendingCardEntry(d, pendingResolves);
-            const pendingDecision: EscalationDecisionRef | undefined = pendingCardEntry
-              ? pendingCardEntry.customText !== undefined
-                ? { customText: pendingCardEntry.customText }
-                : { optionIndex: pendingCardEntry.optionIndex }
-              : undefined;
-            return (
-              <EscalationCard
-                key={d.id}
-                d={d}
-                viewRole={viewRole}
-                isEn={isEn}
-                canReply={canReply}
-                serverResolveSupported={serverResolveSupported}
-                busy={isBusy}
-                busyDecisionKey={busyDecisionKey}
-                reasonExpanded={!!expandedReasons[d.id]}
-                collapsed={!!collapsedCards[d.id]}
-                pendingEntry={pendingCardEntry}
-                matterTitle={matter?.title}
-                childTitle={childTitle}
-                onToggleCollapsed={() =>
-                  setCollapsedCards((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
-                }
-                onToggleReason={() =>
-                  setExpandedReasons((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
-                }
-                onOpenChild={() => host.selectSession(d.childSessionId)}
-                onOpenMatter={() => open(d.matterId)}
-                onOptionDecision={(optionIndex) =>
-                  void handleDecision(d, viewRole, { optionIndex }, `${d.id}:option:${optionIndex}`)
-                }
-                onCustomDecision={(text) =>
-                  void handleDecision(d, viewRole, { customText: text }, `${d.id}:custom`)
-                }
-                onVerify={() => {
-                  if (!pendingCardEntry || !pendingDecision) return;
-                  void handleDecision(
-                    d,
-                    pendingCardEntry.target,
-                    pendingDecision,
-                    `${d.id}:verify`,
-                    pendingCardEntry.requestId,
-                  );
-                }}
-                onStatusAction={(next) => void handleStatusAction(d, next)}
-              />
-            );
-          })}
-        </div>
+        <section
+          className="matter-escalation-strip"
+          data-testid="thread-escalation-strip"
+          aria-label={isEn ? 'Matter escalations requiring decision' : '事项待拍板队列'}
+        >
+          <div className="matter-escalation-stack">
+            {actionError && (
+              <div className="matter-esc-error" role="alert">
+                <span>{actionError}</span>
+                <button
+                  type="button"
+                  className="matter-esc-error-close"
+                  aria-label={isEn ? 'Dismiss error' : '关闭提示'}
+                  onClick={() => setActionError('')}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+            )}
+            {entries.map(({ delegation: d, viewRole }) => {
+              const isBusy = busyId === d.id;
+              const matter = matterModel.matterById.get(d.matterId);
+              const childSession = sessionsById.get(d.childSessionId);
+              const childTitle = cleanSessionTitle(
+                childSession?.title,
+                d.childSessionId.slice(-12),
+              );
+              const pendingCardEntry = findPendingCardEntry(d, pendingResolves);
+              const pendingDecision: EscalationDecisionRef | undefined = pendingCardEntry
+                ? pendingCardEntry.customText !== undefined
+                  ? { customText: pendingCardEntry.customText }
+                  : { optionIndex: pendingCardEntry.optionIndex }
+                : undefined;
+              return (
+                <EscalationCard
+                  key={d.id}
+                  d={d}
+                  viewRole={viewRole}
+                  isEn={isEn}
+                  canReply={canReply}
+                  serverResolveSupported={serverResolveSupported}
+                  busy={isBusy}
+                  busyDecisionKey={busyDecisionKey}
+                  reasonExpanded={!!expandedReasons[d.id]}
+                  collapsed={!!collapsedCards[d.id]}
+                  pendingEntry={pendingCardEntry}
+                  matterTitle={matter?.title}
+                  childTitle={childTitle}
+                  onToggleCollapsed={() =>
+                    setCollapsedCards((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
+                  }
+                  onToggleReason={() =>
+                    setExpandedReasons((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
+                  }
+                  onOpenChild={() => host.selectSession(d.childSessionId)}
+                  onOpenMatter={() => open(d.matterId)}
+                  onOptionDecision={(optionIndex) =>
+                    void handleDecision(
+                      d,
+                      viewRole,
+                      { optionIndex },
+                      `${d.id}:option:${optionIndex}`,
+                    )
+                  }
+                  onCustomDecision={(text) =>
+                    void handleDecision(d, viewRole, { customText: text }, `${d.id}:custom`)
+                  }
+                  onVerify={() => {
+                    if (!pendingCardEntry || !pendingDecision) return;
+                    void handleDecision(
+                      d,
+                      pendingCardEntry.target,
+                      pendingDecision,
+                      `${d.id}:verify`,
+                      pendingCardEntry.requestId,
+                    );
+                  }}
+                  onStatusAction={(next) => void handleStatusAction(d, next)}
+                />
+              );
+            })}
+          </div>
+        </section>
       )}
-    </section>
+    </>
   );
 }

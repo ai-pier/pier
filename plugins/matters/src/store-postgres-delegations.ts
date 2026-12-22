@@ -345,7 +345,7 @@ export abstract class PostgresMattersDelegationsBase {
         maxAutoRounds,
         now,
         now,
-        ...dispatchValues(input),
+        ...dispatchValues(input, { booleanManaged: true }),
       ],
     );
     const supBinding = await this.getBinding(supervisor);

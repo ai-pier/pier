@@ -58,11 +58,36 @@ export function mergeExperimentalSettings(
   input: Partial<MatterExperimentalSettings>,
 ) {
   const patch = experimentalSettingsPatch.parse(input);
+  const dispatchProfiles: MatterExperimentalSettings['dispatchProfiles'] = {};
+  for (const mode of ['work', 'plan', 'review'] as const) {
+    const raw =
+      patch.dispatchProfiles && mode in patch.dispatchProfiles
+        ? patch.dispatchProfiles[mode]
+        : current.dispatchProfiles[mode];
+    if (raw) {
+      const cleaned = {
+        ...(raw.agent?.trim() && { agent: raw.agent.trim() }),
+        ...(raw.provider?.trim() && { provider: raw.provider.trim() }),
+        ...(raw.model?.trim() && { model: raw.model.trim() }),
+        ...(raw.effort?.trim() && { effort: raw.effort.trim() }),
+      };
+      if (Object.keys(cleaned).length > 0) dispatchProfiles[mode] = cleaned;
+    }
+  }
+  const rolePrompts: MatterExperimentalSettings['rolePrompts'] = {};
+  for (const role of ['coordinator', 'work', 'plan', 'review'] as const) {
+    const raw =
+      patch.rolePrompts && role in patch.rolePrompts
+        ? patch.rolePrompts[role]
+        : current.rolePrompts[role];
+    const trimmed = raw?.trim();
+    if (trimmed) rolePrompts[role] = trimmed;
+  }
   return {
     ...current,
     ...patch,
-    dispatchProfiles: { ...current.dispatchProfiles, ...patch.dispatchProfiles },
-    rolePrompts: { ...current.rolePrompts, ...patch.rolePrompts },
+    dispatchProfiles,
+    rolePrompts,
   };
 }
 
@@ -435,13 +460,24 @@ export function isSameEscalationDecision(
   return a.optionIndex === b.optionIndex;
 }
 
-export function dispatchValues(input: StoredDelegationInput) {
+export function dispatchValues(
+  input: StoredDelegationInput,
+  options: { booleanManaged: true },
+): (string | number | boolean | null)[];
+export function dispatchValues(
+  input: StoredDelegationInput,
+  options?: { booleanManaged?: false },
+): (string | number | null)[];
+export function dispatchValues(
+  input: StoredDelegationInput,
+  options: { booleanManaged?: boolean } = {},
+) {
   return [
     input.dispatchMode ?? 'work',
     input.cwd ?? null,
     input.deviceId ?? null,
     input.targetDelegationId ?? null,
-    Number(!!input.worktreeManaged),
+    options.booleanManaged ? Boolean(input.worktreeManaged) : Number(!!input.worktreeManaged),
     input.worktreePath ?? null,
     input.worktreeBranch ?? null,
     input.worktreeRepoRoot ?? null,

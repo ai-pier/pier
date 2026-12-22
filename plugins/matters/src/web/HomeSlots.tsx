@@ -60,8 +60,6 @@ export function HomeContextPillSlot({
   const explicitMatterId =
     typeof raw?.matterId === 'string' && raw.matterId.trim() ? raw.matterId.trim() : '';
   const explicitRole: MatterSessionRole = raw?.role === 'member' ? 'member' : 'coordinator';
-  const explicitContextMode: 'organize' | 'collaborate' =
-    raw?.contextMode === 'organize' ? 'organize' : 'collaborate';
   const rawMode = typeof raw?.mode === 'string' ? raw.mode : undefined;
 
   const exp = workspace.experimental;
@@ -136,14 +134,9 @@ export function HomeContextPillSlot({
     }),
   ];
 
-  // New user-initiated chats in a matter can lead it or simply be filed for organization;
-  // never auto-create as a subordinate child of another lead.
-  const membershipMode =
-    explicitRole === 'coordinator'
-      ? 'coordinator'
-      : explicitContextMode === 'organize'
-        ? 'organize'
-        : 'coordinator';
+  // New user-initiated chats in a matter can lead it or simply be filed as a member (organize-only);
+  // never auto-create as a subordinate delegated child of another lead.
+  const membershipMode: MatterSessionRole = explicitRole === 'member' ? 'member' : 'coordinator';
   const membershipOptions = [
     {
       value: 'coordinator',
@@ -154,8 +147,8 @@ export function HomeContextPillSlot({
       badge: 'Lead',
     },
     {
-      value: 'organize',
-      label: isEn ? 'Filed only' : '仅归类（不注入协作）',
+      value: 'member',
+      label: isEn ? 'Member (filed only)' : '普通成员（仅归类）',
       description: isEn
         ? 'Group under this matter with zero prompt injection'
         : '仅放在事项下整理归档，不注入任何协作提示',
@@ -193,7 +186,7 @@ export function HomeContextPillSlot({
 
   const handleMembershipChange = (next: string) => {
     if (!explicitMatterId) return;
-    if (next === 'organize') {
+    if (next === 'member') {
       setPluginData({
         matterId: explicitMatterId,
         role: 'member',

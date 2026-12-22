@@ -354,14 +354,14 @@ async function runMattersStoreContract(
     const work = { agent: 'demo', provider: 'local', model: 'small', effort: 'high' };
     await store.updateExperimentalSettings({
       enabled: true,
-      dispatchProfiles: { work },
-      rolePrompts: { work: 'Check' },
+      dispatchProfiles: { work, plan: { agent: 'temp' } },
+      rolePrompts: { work: 'Check', plan: 'Old' },
     });
     const merged = await store.updateExperimentalSettings({
       dispatchProfiles: { plan: {} },
-      rolePrompts: { review: 'Report' },
+      rolePrompts: { review: 'Report', plan: '' },
     });
-    assert.deepEqual(merged.dispatchProfiles, { work, plan: {} });
+    assert.deepEqual(merged.dispatchProfiles, { work });
     assert.deepEqual(merged.rolePrompts, { work: 'Check', review: 'Report' });
 
     const archive = await store.createMatter({ title: 'Archive' });
