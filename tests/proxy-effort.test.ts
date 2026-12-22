@@ -18,12 +18,16 @@ import {
   assembleProviderModels,
   sanitizeProxyReplySettings,
 } from '../apps/daemon/src/provider-models.ts';
+import { FencedProviderModelCache } from '../apps/daemon/src/provider-model-cache.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
+import { catalogDigest } from '../apps/daemon/src/routing/catalog-loader.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   resolveCatalogEffortState,
   resolveEffortForModelChange,
+  sanitizeModelSettingsForCatalog,
 } from '../apps/web/src/execution-labels.ts';
+import { resolveCreationExecutionOptions } from '../apps/web/src/new-session-draft.ts';
 
 test('normalizeReplyEffortId / normalizeReplyEfforts / normalizeEffortKinds sanitize and deduplicate', () => {
   assert.equal(normalizeReplyEffortId('  high  '), 'high');
@@ -343,6 +347,173 @@ test('ProviderStore preserves extension listModels efforts even after probe() an
   assert.equal(f2.statusCode, 200);
   assert.equal(forkSettings[1]?.model, 'proxy-plain');
   assert.equal(forkSettings[1]?.effort, undefined);
+
+  // 5. P1-2: Cross-provider fork (native session with non-reasoning model -> reasoning-gw WITHOUT explicit model)
+  // MUST validate against reasoning-gw's defaultModel ('proxy-reasoner'), NOT source's 'native-plain'!
+  const nativeSession = await app.inject({
+    method: 'POST',
+    url: '/api/sessions',
+    headers: authHeaders,
+    payload: {
+      agent: 'codex',
+      cwd,
+      text: 'native seed',
+      requestId: randomUUID(),
+      settings: { provider: 'native' },
+    },
+  });
+  assert.equal(nativeSession.statusCode, 200);
+  const nativeSessionId = nativeSession.json().sessionId as string;
+  // Override adapter.read so nativeSession reports replySelection.model = 'native-plain'
+  const origRead = adapter.read.bind(adapter);
+  let failReadId: string | undefined;
+  adapter.read = async (id) => {
+    if (id === failReadId) throw new Error('simulated transient read error');
+    const res = await origRead(id);
+    if (id === nativeSessionId.split('.').at(-1)) {
+      return { ...res, replySelection: { model: 'native-plain' } };
+    }
+    return res;
+  };
+  const crossFork = await app.inject({
+    method: 'POST',
+    url: `/api/sessions/${encodeURIComponent(nativeSessionId)}/fork`,
+    headers: authHeaders,
+    payload: {
+      text: 'cross-provider default model fork',
+      requestId: randomUUID(),
+      settings: { provider: 'reasoning-gw', effort: 'high' },
+    },
+  });
+  assert.equal(crossFork.statusCode, 200);
+  assert.equal(forkSettings.at(-1)?.provider, 'reasoning-gw');
+  assert.equal(forkSettings.at(-1)?.effort, 'high');
+
+  // 6. P2-3: When session read fails on send, fail closed (strip unverified effort, never silently pass through)
+  failReadId = sessionId.split('.').at(-1);
+  const mFailRead = await app.inject({
+    method: 'POST',
+    url: `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+    headers: authHeaders,
+    payload: {
+      text: 'send when read fails',
+      requestId: randomUUID(),
+      settings: { model: 'proxy-reasoner', effort: 'high' },
+    },
+  });
+  failReadId = undefined;
+  assert.equal(mFailRead.statusCode, 200);
+  assert.equal(sendSettings.at(-1)?.effort, undefined);
+});
+
+test('P2-2: FencedProviderModelCache and ProviderStore fence slow earlier fetches against newer refreshes', async (t) => {
+  // Pure cache generation fencing unit check
+  const cache = new FencedProviderModelCache<{ id: string }>();
+  const gen1 = cache.begin('gw');
+  const gen2 = cache.begin('gw');
+  const c2 = cache.commit('gw', gen2, 'fp', [{ id: 'new-model' }], 2000);
+  assert.equal(c2.committed, true);
+  const c1 = cache.commit('gw', gen1, 'fp', [{ id: 'stale-model' }], 5000);
+  assert.equal(c1.committed, false);
+  assert.deepEqual(c1.models, [{ id: 'new-model' }]);
+  assert.deepEqual(cache.getFresh('gw', 'fp', 60_000, 3000), [{ id: 'new-model' }]);
+  // TTL must NOT have been extended to t=5000 by the stale gen1 commit
+  assert.equal(cache.getFresh('gw', 'fp', 2000, 4100), undefined);
+
+  // ProviderStore concurrent listModels fencing integration check
+  const dir = await mkdtemp(join(tmpdir(), 'pier-provider-fence-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let resolveSlow!: (v: Array<{ id: string; name?: string }>) => void;
+  let callCount = 0;
+  const providers = new ProviderStore(join(dir, 'state'), {});
+  providers.registerExtension('fence-ext', {
+    providers: [
+      {
+        id: 'fence-gw',
+        label: 'Fence GW',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:19999/v1',
+        defaultModel: 'm1',
+        listModels: async () => {
+          callCount += 1;
+          if (callCount === 1) {
+            return new Promise((resolve) => {
+              resolveSlow = resolve;
+            });
+          }
+          return [
+            {
+              id: 'm1',
+              name: 'M1',
+              efforts: [{ id: 'high', description: '' }],
+              defaultEffort: 'high',
+            },
+          ];
+        },
+      },
+    ],
+  });
+
+  const slowPromise = providers.replyModels('fence-gw', { refresh: false });
+  const fastResult = await providers.replyModels('fence-gw', { refresh: true });
+  assert.equal(fastResult.controls?.effort, true);
+  resolveSlow([{ id: 'm1', name: 'M1 Legacy' }]);
+  const slowResult = await slowPromise;
+  // Stale slow fetch must not downgrade the cached catalog
+  assert.equal(slowResult.controls?.effort, true);
+  const cachedAfter = await providers.replyModels('fence-gw', { refresh: false });
+  assert.equal(cachedAfter.controls?.effort, true);
+  assert.equal(cachedAfter.models[0].defaultEffort, 'high');
+});
+
+test('P2-4: catalogDigest reflects changes to defaultEffort and effortKinds', () => {
+  const baseChannel = {
+    deviceId: 'local',
+    agent: 'codex',
+    provider: 'gw',
+    catalog: {
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'm1',
+          name: 'M1',
+          defaultEffort: 'medium',
+          efforts: [
+            { id: 'medium', description: '' },
+            { id: 'high', description: '' },
+          ],
+          effortKinds: { medium: 'standard' as const, high: 'standard' as const },
+        },
+      ],
+    },
+  };
+  const d1 = catalogDigest([baseChannel]);
+  const dDefaultChanged = catalogDigest([
+    {
+      ...baseChannel,
+      catalog: {
+        ...baseChannel.catalog,
+        models: [{ ...baseChannel.catalog.models[0], defaultEffort: 'high' }],
+      },
+    },
+  ]);
+  const dKindChanged = catalogDigest([
+    {
+      ...baseChannel,
+      catalog: {
+        ...baseChannel.catalog,
+        models: [
+          {
+            ...baseChannel.catalog.models[0],
+            effortKinds: { medium: 'standard' as const, high: 'persistent' as const },
+          },
+        ],
+      },
+    },
+  ]);
+  assert.notEqual(d1, dDefaultChanged);
+  assert.notEqual(d1, dKindChanged);
+  assert.notEqual(dDefaultChanged, dKindChanged);
 });
 
 test('Web effort helpers handle proxy model switching, fallback to defaultEffort, and clearing on non-reasoning models', () => {
@@ -406,4 +577,34 @@ test('Web effort helpers handle proxy model switching, fallback to defaultEffort
   });
   assert.equal(legacyProxyState.canSelectEffort, false);
   assert.equal(legacyProxyState.effort, undefined);
+
+  // P2-1: sanitizeModelSettingsForCatalog & resolveCreationExecutionOptions purge stale effort
+  assert.deepEqual(
+    sanitizeModelSettingsForCatalog({
+      catalog: { controls: { model: true, effort: true }, models: [limitedReasoner, plainModel] },
+      isProxy: true,
+      selectedModel: limitedReasoner,
+      value: { model: 'm-limited', effort: 'xhigh' },
+    }),
+    { model: 'm-limited' },
+  );
+  assert.equal(
+    sanitizeModelSettingsForCatalog({
+      catalog: { controls: { model: true, effort: true }, models: [plainModel] },
+      isProxy: true,
+      selectedModel: plainModel,
+      value: { effort: 'high' },
+    }),
+    undefined,
+  );
+  const createdOpts = resolveCreationExecutionOptions({
+    usingProxy: true,
+    defaultCompatibleProvider: false,
+    activeProviderId: 'gw',
+    proxyModel: 'm-plain',
+    catalog: { controls: { model: true, effort: true }, models: [fullReasoner, plainModel] },
+    modelSettings: { effort: 'xhigh' },
+    effectivePierMcp: false,
+  });
+  assert.deepEqual(createdOpts.effectiveSettings, { provider: 'gw', model: 'm-plain' });
 });

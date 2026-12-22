@@ -5,6 +5,7 @@ import {
   PierError,
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
+  nativeProviderId,
   replyImageLimits,
   resolvePermissionModeForCeiling,
   type Detail,
@@ -14,6 +15,7 @@ import {
   type SessionMention,
   type SessionVisibility,
 } from '@ai-pier/core';
+import { stripEffortSetting } from '../provider-models.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
@@ -257,23 +259,42 @@ export function registerForkRoutes(
       }
 
       if (!isRemoteSource && effectiveSettings?.effort) {
-        let targetProviderId = effectiveSettings.provider;
-        let fallbackModel: string | undefined;
-        if (!targetProviderId || !effectiveSettings.model) {
-          const forkSource =
-            sourceDetail ??
-            (await service
-              .read(sourceId, { recentTurns: 1, toolBodies: 'on-demand' })
-              .catch(() => undefined));
-          targetProviderId ??= forkSource?.provider ?? forkSource?.session.provider;
-          fallbackModel = forkSource?.replySelection?.model;
-        }
-        if (targetProviderId) {
+        const explicitProvider = effectiveSettings.provider;
+        const explicitModel = effectiveSettings.model;
+        if (explicitProvider && explicitProvider !== nativeProviderId && explicitModel) {
           effectiveSettings = await providerStore.sanitizeProxySettings(
-            targetProviderId,
+            explicitProvider,
             effectiveSettings,
-            fallbackModel,
           );
+        } else if (explicitProvider !== nativeProviderId) {
+          try {
+            const forkSource =
+              sourceDetail ??
+              (await service.read(sourceId, { recentTurns: 1, toolBodies: 'on-demand' }));
+            const sourceProviderId =
+              forkSource.provider ?? forkSource.session.provider ?? nativeProviderId;
+            const targetProviderId = explicitProvider ?? sourceProviderId;
+            if (targetProviderId !== nativeProviderId) {
+              const sameProvider = targetProviderId === sourceProviderId;
+              effectiveSettings = await providerStore.sanitizeProxySettings(
+                targetProviderId,
+                effectiveSettings,
+                sameProvider ? forkSource.replySelection?.model : undefined,
+              );
+            }
+          } catch (error) {
+            req.log.warn(
+              {
+                sourceSession: sourceId,
+                operationId: requestId,
+                code: error instanceof PierError ? error.code : 'session_read_failed',
+              },
+              'pier.fork.proxy_effort_context_unavailable',
+            );
+            effectiveSettings = explicitProvider
+              ? await providerStore.sanitizeProxySettings(explicitProvider, effectiveSettings)
+              : stripEffortSetting(effectiveSettings);
+          }
         }
       }
 

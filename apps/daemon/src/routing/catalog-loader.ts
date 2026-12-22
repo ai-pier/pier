@@ -100,7 +100,12 @@ export function catalogDigest(channels: readonly RoutingCatalogChannel[]): strin
       `${ch.deviceId}:${ch.agent}:${ch.provider}:${ch.catalog.controls?.effort === false ? 0 : 1}:`,
     );
     hash.update(
-      ch.catalog.models.map((m) => `${m.id}(${m.efforts.map((e) => e.id).join('/')})`).join(','),
+      ch.catalog.models
+        .map((m) => {
+          const efforts = m.efforts.map((e) => `${e.id}:${m.effortKinds?.[e.id] ?? ''}`).join('/');
+          return `${m.id}(${efforts}|default=${m.defaultEffort ?? ''})`;
+        })
+        .join(','),
     );
     hash.update('\n');
   }

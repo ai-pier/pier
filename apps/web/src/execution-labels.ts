@@ -1,4 +1,4 @@
-import type { ReplyModel, ReplyModels } from '@ai-pier/core';
+import type { ReplyModel, ReplyModels, ReplySettings } from '@ai-pier/core';
 
 export const effortNamesEn: Record<string, string> = {
   none: 'None',
@@ -77,4 +77,26 @@ export function resolveCatalogEffortState(input: {
       (!selectedModel ? !isProxy : selectedModel.efforts.some((entry) => entry.id === rawEffort)));
   const effort = rawEffort && effortValidForModel ? rawEffort : undefined;
   return { canSelectEffort, inheritedEffort, effort };
+}
+
+/**
+ * Strip a stale/unsupported `effort` from staged settings once a fresh model catalog is known
+ * (e.g. after catalog refresh, restored draft, or applied preset).
+ */
+export function sanitizeModelSettingsForCatalog(input: {
+  catalog?: Pick<ReplyModels, 'controls' | 'models'>;
+  isProxy: boolean;
+  selectedModel?: ReplyModel;
+  value?: ReplySettings;
+}): ReplySettings | undefined {
+  const { catalog, isProxy, selectedModel, value } = input;
+  if (!catalog || !value?.effort) return value;
+  const catalogAllowsEffort =
+    catalog.controls?.effort !== false && (!isProxy || catalog.controls?.effort === true);
+  const valid =
+    catalogAllowsEffort &&
+    (selectedModel ? selectedModel.efforts.some((entry) => entry.id === value.effort) : !isProxy);
+  if (valid) return value;
+  const { effort: _dropped, ...rest } = value;
+  return Object.keys(rest).length > 0 ? rest : undefined;
 }

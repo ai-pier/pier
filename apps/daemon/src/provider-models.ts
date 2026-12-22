@@ -10,12 +10,18 @@ import {
 } from '@ai-pier/core';
 import type { ProviderCatalogModel } from '@ai-pier/core/runtime';
 
+export function stripEffortSetting(settings: ReplySettings | undefined): ReplySettings | undefined {
+  if (!settings?.effort) return settings;
+  const { effort: _dropped, ...rest } = settings;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 export function resolveValidProviderEffort(
   catalog: ReplyModels,
   modelId: string | undefined,
   effort: string | undefined,
 ): string | undefined {
-  if (catalog.controls?.effort !== true) return undefined;
+  if (catalog.controls?.effort !== true || catalog.models.length === 0) return undefined;
   const normalized = normalizeReplyEffortId(effort);
   if (!normalized) return undefined;
   const active =
@@ -39,9 +45,9 @@ export function sanitizeProxyReplySettings(
     settings.effort,
   );
   if (validEffort === settings.effort) return settings;
-  const { effort: _dropped, ...rest } = settings;
-  const next: ReplySettings = { ...rest, ...(validEffort && { effort: validEffort }) };
-  return Object.keys(next).length > 0 ? next : undefined;
+  const base = stripEffortSetting(settings);
+  if (!validEffort) return base;
+  return { ...base, effort: validEffort };
 }
 
 export function assembleProviderModels(

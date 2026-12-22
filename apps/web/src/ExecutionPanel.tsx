@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -34,7 +34,12 @@ import {
 } from './PermissionModePicker.tsx';
 
 import { useModelCatalog } from './model-catalog-cache.ts';
-import { effortNames, effortNamesEn, resolveCatalogEffortState } from './execution-labels.ts';
+import {
+  effortNames,
+  effortNamesEn,
+  resolveCatalogEffortState,
+  sanitizeModelSettingsForCatalog,
+} from './execution-labels.ts';
 import { type RuntimeChoice } from './execution-preset-selection.ts';
 import { ExecutionPresetsBar, type PresetControls } from './ExecutionPresetsBar.tsx';
 import { ExecutionPanelPresets } from './ExecutionPanelPresets.tsx';
@@ -180,6 +185,18 @@ export function ExecutionPanel({
     nativeEffort,
     showLastUsed,
   });
+  useEffect(() => {
+    if (!catalogData || !modelValue?.effort || !onChangeModel) return;
+    const sanitized = sanitizeModelSettingsForCatalog({
+      catalog: catalogData,
+      isProxy: isProxy || proxyActive,
+      selectedModel,
+      value: modelValue,
+    });
+    if (sanitized?.effort !== modelValue.effort) {
+      onChangeModel(sanitized);
+    }
+  }, [catalogData, isProxy, proxyActive, selectedModel, modelValue, onChangeModel]);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;

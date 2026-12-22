@@ -1,13 +1,16 @@
 import {
   agentIdPattern,
+  findReplyModel,
   isReadOnlyPermissionMode,
   nativeProviderId,
   type Agent,
   type PierMcpAccess,
+  type ReplyModels,
   type ReplySettings,
   type Session,
   type SessionMention,
 } from '@ai-pier/core';
+import { sanitizeModelSettingsForCatalog } from './execution-labels.ts';
 import type { PierClient } from '@ai-pier/sdk';
 import type { RecentDirectory } from './DirectoryPicker.tsx';
 import type { DraftImage } from './draft-images.ts';
@@ -390,6 +393,8 @@ export function resolveCreationExecutionOptions(input: {
   defaultCompatibleProvider: boolean;
   activeProviderId: string;
   proxyModel: string;
+  providerDefaultModel?: string;
+  catalog?: Pick<ReplyModels, 'controls' | 'models'>;
   modelSettings?: ReplySettings;
   effectivePermissionMode?: string;
   effectivePierMcp: boolean;
@@ -403,12 +408,14 @@ export function resolveCreationExecutionOptions(input: {
     defaultCompatibleProvider,
     activeProviderId,
     proxyModel,
+    providerDefaultModel,
+    catalog,
     modelSettings,
     effectivePermissionMode,
     effectivePierMcp,
   } = input;
   const explicitNative = !usingProxy && defaultCompatibleProvider;
-  const effectiveSettings: ReplySettings | undefined = usingProxy
+  const rawSettings: ReplySettings | undefined = usingProxy
     ? {
         provider: activeProviderId,
         ...(proxyModel.trim() && { model: proxyModel.trim() }),
@@ -422,6 +429,22 @@ export function resolveCreationExecutionOptions(input: {
           ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
         }
       : undefined;
+  const resolvedModel =
+    catalog && rawSettings?.effort
+      ? findReplyModel(
+          catalog.models,
+          rawSettings.model ?? providerDefaultModel ?? catalog.models.find((m) => m.isDefault)?.id,
+        )
+      : undefined;
+  const effectiveSettings =
+    catalog && rawSettings?.effort
+      ? sanitizeModelSettingsForCatalog({
+          catalog,
+          isProxy: usingProxy,
+          selectedModel: resolvedModel,
+          value: rawSettings,
+        })
+      : rawSettings;
   const readOnlyPermission = isReadOnlyPermissionMode(effectivePermissionMode);
   const localMcpAccess: PierMcpAccess | undefined = effectivePierMcp
     ? readOnlyPermission

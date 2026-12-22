@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -25,6 +25,7 @@ import {
   effortNames,
   resolveCatalogEffortState,
   resolveEffortForModelChange,
+  sanitizeModelSettingsForCatalog,
 } from './execution-labels.ts';
 
 export function ReplyModelPicker({
@@ -97,6 +98,18 @@ export function ReplyModelPicker({
     nativeEffort,
     showLastUsed,
   });
+  useEffect(() => {
+    if (!data || !value?.effort) return;
+    const sanitized = sanitizeModelSettingsForCatalog({
+      catalog: data,
+      isProxy: useProviderCatalog,
+      selectedModel: selected,
+      value,
+    });
+    if (sanitized?.effort !== value.effort) {
+      onChange(sanitized);
+    }
+  }, [data, useProviderCatalog, selected, value, onChange]);
   const showEffortColumn = !useProviderCatalog || canSelectEffort;
   const interactive = canSelectModel || canSelectEffort || (useProviderCatalog && allowManualModel);
   const canOpen = interactive || (configurable && !!value);
