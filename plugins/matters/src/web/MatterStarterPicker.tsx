@@ -16,7 +16,10 @@ export interface MatterStarterPickerProps {
   templates: readonly MatterStarterTemplate[];
   selectedTemplateId: string | null;
   memories: readonly EditableTemplateMemory[];
+  /** Undefined when active plugin status is unknown or could not be queried (distinct from empty set). */
   activePluginIds?: ReadonlySet<string>;
+  loadError?: boolean;
+  onRetryLoad?(): void;
   isEn: boolean;
   onSelectTemplate(template: MatterStarterTemplate | null): void;
   onChangeMemory(key: string, patch: { title?: string; content?: string }): void;
@@ -41,6 +44,8 @@ export function MatterStarterPicker({
   selectedTemplateId,
   memories,
   activePluginIds,
+  loadError = false,
+  onRetryLoad,
   isEn,
   onSelectTemplate,
   onChangeMemory,
@@ -49,7 +54,31 @@ export function MatterStarterPicker({
 }: MatterStarterPickerProps) {
   const [memoriesExpanded, setMemoriesExpanded] = useState(false);
 
-  if (templates.length === 0) return null;
+  if (templates.length === 0) {
+    if (!loadError) return null;
+    return (
+      <div className="matter-starter-error-banner" role="status" data-testid="matter-starter-error">
+        <span className="matter-starter-error-text">
+          <Icon name="alert" size={13} />
+          <span>
+            {isEn
+              ? 'Could not load starter templates. You can still create the matter manually.'
+              : '起手模板加载失败，不影响直接手动创建事项。'}
+          </span>
+        </span>
+        {onRetryLoad && (
+          <button
+            type="button"
+            className="matter-starter-retry-btn"
+            data-testid="matter-starter-retry"
+            onClick={onRetryLoad}
+          >
+            {isEn ? 'Retry' : '重试'}
+          </button>
+        )}
+      </div>
+    );
+  }
 
   const locale = isEn ? 'en' : 'zh';
   const selectedTemplate = selectedTemplateId
@@ -138,30 +167,37 @@ export function MatterStarterPicker({
                     : `${tpl.memorySkeletons.length} 条记忆`}
                 </span>
                 {tpl.recommendedPlugins.map((pluginId) => {
-                  const installed = activePluginIds?.has(pluginId) ?? false;
+                  const status =
+                    activePluginIds === undefined
+                      ? 'unknown'
+                      : activePluginIds.has(pluginId)
+                        ? 'installed'
+                        : 'optional';
                   return (
                     <span
                       key={pluginId}
-                      className={
-                        'matter-starter-plugin-badge' +
-                        (installed ? ' is-installed' : ' is-optional')
-                      }
+                      className={`matter-starter-plugin-badge is-${status}`}
+                      data-plugin-status={status}
                       data-testid={`matter-starter-plugin-${tpl.id}-${pluginId}`}
                       title={
-                        installed
+                        status === 'installed'
                           ? isEn
                             ? `${pluginId} plugin enabled`
                             : `已启用 ${pluginId} 插件`
-                          : isEn
-                            ? `Optional enhancement: ${pluginId} (not required)`
-                            : `可选增强：${pluginId}（未安装不影响创建）`
+                          : status === 'unknown'
+                            ? isEn
+                              ? `Suggested plugin: ${pluginId} (optional)`
+                              : `推荐搭配插件：${pluginId}（可选，不影响创建）`
+                            : isEn
+                              ? `Optional enhancement: ${pluginId} (not installed; not required)`
+                              : `可选增强：${pluginId}（未安装不影响创建）`
                       }
                     >
-                      {installed
-                        ? pluginId
-                        : isEn
+                      {status === 'optional'
+                        ? isEn
                           ? `${pluginId} · optional`
-                          : `${pluginId} · 可选增强`}
+                          : `${pluginId} · 可选增强`
+                        : pluginId}
                     </span>
                   );
                 })}

@@ -542,5 +542,79 @@ test(
     assert.deepEqual(consoleErrors, []);
     assert.deepEqual(pageErrors, []);
     await context.close();
+
+    // 4. Non-blocking error surface & unknown-vs-uninstalled plugin badge distinction (P2-1 & P2-2).
+    const errContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const errPage = await errContext.newPage();
+    const errPageErrors: string[] = [];
+    const errWarnings: string[] = [];
+    errPage.on('pageerror', (err) => errPageErrors.push(err.message));
+    errPage.on('console', (msg) => {
+      if (msg.type() === 'warning') errWarnings.push(msg.text());
+    });
+    let failTemplates = true;
+    await errPage.route(`${baseUrl}/__harness__`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: makeHtml({
+          theme: 'light',
+          lang: 'zh',
+          baseUrl,
+          token: journal.token,
+          workDir,
+          css,
+          js,
+        }),
+      }),
+    );
+    await errPage.route(`${baseUrl}/api/matters/templates`, (route) => {
+      if (failTemplates) {
+        return route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'templates_unavailable' }),
+        });
+      }
+      return route.continue();
+    });
+    await errPage.route(`${baseUrl}/api/plugins`, (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'plugins_unavailable' }),
+      }),
+    );
+
+    await errPage.goto(`${baseUrl}/__harness__`, { waitUntil: 'load' });
+    await errPage.waitForSelector('[data-testid="matter-starter-error"]');
+    assert.ok(
+      errWarnings.some((w) => w.includes('failed to load starter templates')),
+      'templates query failure must emit console.warn instead of silently vanishing',
+    );
+    assert.ok(
+      errWarnings.some((w) => w.includes('failed to inspect active plugins')),
+      'active plugins query failure must emit console.warn instead of swallowing',
+    );
+
+    // Manual creation still works even while templates failed to load.
+    await errPage.fill('[data-testid="matter-create-title"]', '模板降级手动建事项');
+    await errPage.click('[data-testid="matter-create-submit"]');
+    await errPage.waitForFunction(
+      () =>
+        ((window as unknown as { __RESULTS__: { created: unknown[] } }).__RESULTS__.created
+          .length ?? 0) >= 1,
+    );
+
+    // Retry recovers templates; with /api/plugins still failing, plugin badges show "unknown" rather than "optional/uninstalled".
+    failTemplates = false;
+    await errPage.click('[data-testid="matter-starter-retry"]');
+    await errPage.waitForSelector('[data-testid="matter-starter-card-parallel_engineering"]');
+    const badgeStatus = await errPage
+      .locator('[data-testid="matter-starter-plugin-parallel_engineering-git"]')
+      .getAttribute('data-plugin-status');
+    assert.equal(badgeStatus, 'unknown');
+    assert.deepEqual(errPageErrors, []);
+    await errContext.close();
   },
 );

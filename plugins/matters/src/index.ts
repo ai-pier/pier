@@ -27,7 +27,11 @@ import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
 import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
 import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
-import { resolveStarterTemplates, type MatterStarterTemplateOverlay } from './starter-templates.ts';
+import {
+  resolveStarterTemplates,
+  resolveStarterTemplatesFaultIsolated,
+  type MatterStarterTemplateOverlay,
+} from './starter-templates.ts';
 import { BUILTIN_STARTER_TEMPLATES } from './starter-templates-data.ts';
 
 export { dispatchTarget } from './routes/dispatch.ts';
@@ -43,12 +47,10 @@ export interface MattersPluginOptions {
 }
 
 export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlugin {
-  if (options.starterTemplates !== undefined) {
-    if (!Array.isArray(options.starterTemplates)) {
-      throw new Error('Invalid starterTemplates: expected an array of template overlays');
-    }
-    resolveStarterTemplates(BUILTIN_STARTER_TEMPLATES, options.starterTemplates);
-  }
+  const programmaticStarterTemplates =
+    options.starterTemplates !== undefined
+      ? resolveStarterTemplates(BUILTIN_STARTER_TEMPLATES, options.starterTemplates)
+      : undefined;
   return {
     protocolVersion: pluginProtocolVersion,
     id: 'matters',
@@ -73,14 +75,19 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         (typeof coalesceMs !== 'number' || !Number.isFinite(coalesceMs) || coalesceMs < 0)
       )
         throw new Error('Invalid coalesceMs');
-      const rawStarterTemplates = options.starterTemplates ?? host.options.starterTemplates;
-      if (rawStarterTemplates !== undefined && !Array.isArray(rawStarterTemplates)) {
-        throw new Error('Invalid starterTemplates: expected an array of template overlays');
-      }
-      const starterTemplates = resolveStarterTemplates(
-        BUILTIN_STARTER_TEMPLATES,
-        rawStarterTemplates as readonly MatterStarterTemplateOverlay[] | undefined,
-      );
+      const starterTemplates =
+        programmaticStarterTemplates ??
+        resolveStarterTemplatesFaultIsolated(
+          BUILTIN_STARTER_TEMPLATES,
+          host.options.starterTemplates,
+          ({ index, id, reason }) => {
+            host.log('error', 'matters.starter_template_overlay_invalid', {
+              index,
+              ...(id !== undefined && { id }),
+              reason,
+            });
+          },
+        );
       let store: MattersStoreLike;
       if (host.database) {
         const pgStore = new PostgresMattersStore(host.database, options.memoryStore);

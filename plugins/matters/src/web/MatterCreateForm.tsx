@@ -94,20 +94,26 @@ export function MatterCreateForm({
   });
   const activePluginsQuery = useQuery({
     queryKey: ['matters-active-plugins'],
-    queryFn: async ({ signal }) => {
-      if (typeof client.listActivePluginIds !== 'function') return [];
+    queryFn: async ({ signal }): Promise<string[] | null> => {
+      if (typeof client.listActivePluginIds !== 'function') return null;
       try {
         return await client.listActivePluginIds({ signal });
-      } catch {
-        return [];
+      } catch (err) {
+        console.warn('[matters] failed to inspect active plugins for starter template badges', err);
+        return null;
       }
     },
     staleTime: 60_000,
     retry: false,
   });
+  useEffect(() => {
+    if (templatesQuery.isError && templatesQuery.error) {
+      console.warn('[matters] failed to load starter templates', templatesQuery.error);
+    }
+  }, [templatesQuery.isError, templatesQuery.error]);
   const templates = templatesQuery.data ?? [];
   const activePluginIds = useMemo(
-    () => (activePluginsQuery.data ? new Set(activePluginsQuery.data) : undefined),
+    () => (Array.isArray(activePluginsQuery.data) ? new Set(activePluginsQuery.data) : undefined),
     [activePluginsQuery.data],
   );
   const selectedTemplate = useMemo(
@@ -357,6 +363,8 @@ export function MatterCreateForm({
             selectedTemplateId={selectedTemplateId}
             memories={templateMemories}
             activePluginIds={activePluginIds}
+            loadError={templatesQuery.isError}
+            onRetryLoad={() => void templatesQuery.refetch()}
             isEn={isEn}
             onSelectTemplate={handleSelectTemplate}
             onChangeMemory={(key, patch) =>

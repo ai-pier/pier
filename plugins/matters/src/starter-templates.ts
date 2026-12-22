@@ -134,9 +134,82 @@ function parseValidatedTemplate(candidate: unknown): MatterStarterTemplate {
   return parsed;
 }
 
+export interface StarterTemplateOverlayFailure {
+  readonly index: number;
+  readonly id?: string;
+  readonly reason: string;
+}
+
+function safeOverlayId(rawOverlay: unknown): string | undefined {
+  if (!rawOverlay || typeof rawOverlay !== 'object' || Array.isArray(rawOverlay)) return undefined;
+  const rawId = (rawOverlay as Record<string, unknown>).id;
+  if (typeof rawId !== 'string') return undefined;
+  const trimmed = rawId.trim();
+  return trimmed ? trimmed.slice(0, 64) : undefined;
+}
+
+function summarizeOverlayError(error: unknown): string {
+  if (error instanceof z.ZodError) {
+    return error.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join('.') || 'overlay'}: ${issue.code}`)
+      .join('; ');
+  }
+  return error instanceof Error ? error.message : 'invalid_overlay';
+}
+
+function applyStarterTemplateOverlay(
+  map: Map<string, MatterStarterTemplate>,
+  rawOverlay: unknown,
+  seenOverlayIds: Set<string>,
+): void {
+  const overlay = starterTemplateOverlayEnvelopeSchema.parse(rawOverlay);
+  if (seenOverlayIds.has(overlay.id)) {
+    throw new Error(`Duplicate starter template overlay id "${overlay.id}"`);
+  }
+  const existing = map.get(overlay.id);
+  if (existing && overlay.mode === 'append') {
+    throw new Error(
+      `Starter template overlay "${overlay.id}" with mode="append" collides with an existing template`,
+    );
+  }
+  if (existing) {
+    const overridePolicy =
+      overlay.template.defaultPolicy !== undefined &&
+      typeof overlay.template.defaultPolicy === 'object' &&
+      overlay.template.defaultPolicy !== null &&
+      !Array.isArray(overlay.template.defaultPolicy)
+        ? (overlay.template.defaultPolicy as Record<string, unknown>)
+        : undefined;
+    const merged: Record<string, unknown> = {
+      ...existing,
+      ...overlay.template,
+      id: existing.id,
+      defaultPolicy:
+        overlay.template.defaultPolicy === undefined
+          ? existing.defaultPolicy
+          : overridePolicy
+            ? { ...existing.defaultPolicy, ...overridePolicy }
+            : overlay.template.defaultPolicy,
+    };
+    map.set(existing.id, parseValidatedTemplate(merged));
+  } else {
+    const candidate: Record<string, unknown> = { ...overlay.template, id: overlay.id };
+    map.set(overlay.id, parseValidatedTemplate(candidate));
+  }
+  seenOverlayIds.add(overlay.id);
+}
+
+function sortTemplates(map: Map<string, MatterStarterTemplate>): readonly MatterStarterTemplate[] {
+  return [...map.values()].sort(
+    (a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id),
+  );
+}
+
 /**
  * Merge built-in starter templates with optional external overlays.
- * Pure, deterministic, and fail-fast at plugin startup: invalid schemas or oversized hints throw explicitly.
+ * Pure, deterministic, and fail-fast: invalid schemas, oversized hints, duplicate overlay IDs,
+ * or append ID collisions throw explicitly.
  */
 export function resolveStarterTemplates(
   builtins: readonly MatterStarterTemplate[],
@@ -155,38 +228,58 @@ export function resolveStarterTemplates(
     map.set(validated.id, validated);
   }
 
+  const seenOverlayIds = new Set<string>();
   for (const rawOverlay of overlays) {
-    const overlay = starterTemplateOverlayEnvelopeSchema.parse(rawOverlay);
-    const existing = map.get(overlay.id);
-    if (existing && overlay.mode !== 'append') {
-      const overridePolicy =
-        overlay.template.defaultPolicy !== undefined &&
-        typeof overlay.template.defaultPolicy === 'object' &&
-        overlay.template.defaultPolicy !== null &&
-        !Array.isArray(overlay.template.defaultPolicy)
-          ? (overlay.template.defaultPolicy as Record<string, unknown>)
-          : undefined;
-      const merged: Record<string, unknown> = {
-        ...existing,
-        ...overlay.template,
-        id: existing.id,
-        defaultPolicy:
-          overlay.template.defaultPolicy === undefined
-            ? existing.defaultPolicy
-            : overridePolicy
-              ? { ...existing.defaultPolicy, ...overridePolicy }
-              : overlay.template.defaultPolicy,
-      };
-      map.set(existing.id, parseValidatedTemplate(merged));
-    } else {
-      const candidate: Record<string, unknown> = { ...overlay.template, id: overlay.id };
-      map.set(overlay.id, parseValidatedTemplate(candidate));
+    applyStarterTemplateOverlay(map, rawOverlay, seenOverlayIds);
+  }
+
+  return sortTemplates(map);
+}
+
+/**
+ * Fault-isolated overlay merger for host-level operational config (`host.options.starterTemplates`).
+ * Built-ins are still validated strictly; each bad overlay entry is skipped and reported structurally
+ * without taking down the plugin or leaking template body content into logs.
+ */
+export function resolveStarterTemplatesFaultIsolated(
+  builtins: readonly MatterStarterTemplate[],
+  rawOverlays: unknown,
+  onInvalidOverlay: (failure: StarterTemplateOverlayFailure) => void,
+): readonly MatterStarterTemplate[] {
+  if (!Array.isArray(builtins)) {
+    throw new Error('Starter template builtins must be an array');
+  }
+  const map = new Map<string, MatterStarterTemplate>();
+  for (const item of builtins) {
+    const validated = parseValidatedTemplate(item);
+    map.set(validated.id, validated);
+  }
+  if (rawOverlays === undefined) {
+    return sortTemplates(map);
+  }
+  if (!Array.isArray(rawOverlays)) {
+    onInvalidOverlay({
+      index: -1,
+      reason: 'starterTemplates option must be an array',
+    });
+    return sortTemplates(map);
+  }
+
+  const seenOverlayIds = new Set<string>();
+  for (let index = 0; index < rawOverlays.length; index++) {
+    const rawOverlay = rawOverlays[index];
+    try {
+      applyStarterTemplateOverlay(map, rawOverlay, seenOverlayIds);
+    } catch (error) {
+      onInvalidOverlay({
+        index,
+        ...(safeOverlayId(rawOverlay) !== undefined && { id: safeOverlayId(rawOverlay) }),
+        reason: summarizeOverlayError(error),
+      });
     }
   }
 
-  return [...map.values()].sort(
-    (a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id),
-  );
+  return sortTemplates(map);
 }
 
 export function localizeText(text: LocalizedText, locale?: ColdStartLocale): string {

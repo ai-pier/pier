@@ -28,9 +28,11 @@ import {
   matterStarterTemplateSchema,
   matterTools,
   resolveStarterTemplates,
+  resolveStarterTemplatesFaultIsolated,
   starterHintAddonMaxChars,
   type MatterStarterTemplate,
   type MatterStarterTemplateOverlay,
+  type StarterTemplateOverlayFailure,
 } from '../src/index.ts';
 import { matterMemoryKeyPattern } from '../src/model.ts';
 
@@ -360,6 +362,35 @@ test('resolveStarterTemplates supports override/append and fails fast on invalid
       },
     ]),
   );
+  // Append colliding with an existing template ID fails closed.
+  assert.throws(
+    () =>
+      resolveStarterTemplates(BUILTIN_STARTER_TEMPLATES, [
+        {
+          id: 'parallel_engineering',
+          mode: 'append',
+          template: BUILTIN_STARTER_TEMPLATES[0],
+        },
+      ]),
+    /collides with an existing template/,
+  );
+  // Duplicate overlay IDs within the same batch fail closed (no silent last-wins).
+  assert.throws(
+    () =>
+      resolveStarterTemplates(BUILTIN_STARTER_TEMPLATES, [
+        {
+          id: 'inbox_triage_and_ops',
+          mode: 'override',
+          template: { title: { zh: '覆盖一', en: 'Override One' } },
+        },
+        {
+          id: 'inbox_triage_and_ops',
+          mode: 'override',
+          template: { title: { zh: '覆盖二', en: 'Override Two' } },
+        },
+      ]),
+    /Duplicate starter template overlay id/,
+  );
   // Append with incomplete template fails fast.
   assert.throws(() =>
     resolveStarterTemplates(BUILTIN_STARTER_TEMPLATES, [
@@ -374,8 +405,8 @@ test('resolveStarterTemplates supports override/append and fails fast on invalid
   );
 });
 
-test('plugin startup fails fast when invalid starterTemplates overlay is supplied', async (t) => {
-  // 1. Direct plugin option construction fails synchronously and explicitly.
+test('programmatic starterTemplates fails fast while host.options isolates bad overlays and logs structurally', async (t) => {
+  // 1. Programmatic plugin option construction still fails synchronously and explicitly.
   assert.throws(() =>
     createMattersPlugin({
       starterTemplates: [
@@ -389,33 +420,222 @@ test('plugin startup fails fast when invalid starterTemplates overlay is supplie
       ],
     }),
   );
+  assert.throws(() =>
+    createMattersPlugin({
+      starterTemplates: [
+        {
+          id: 'parallel_engineering',
+          mode: 'append',
+          template: BUILTIN_STARTER_TEMPLATES[0],
+        },
+      ],
+    }),
+  );
+  assert.throws(() =>
+    createMattersPlugin({
+      starterTemplates: [
+        {
+          id: 'inbox_triage_and_ops',
+          mode: 'override',
+          template: { title: { zh: '一', en: 'One' } },
+        },
+        {
+          id: 'inbox_triage_and_ops',
+          mode: 'override',
+          template: { title: { zh: '二', en: 'Two' } },
+        },
+      ],
+    }),
+  );
 
-  // 2. Host-level plugin options (e.g. plugins.json) fail explicitly during server(host) init.
-  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-tpl-invalid-'));
+  // 2. Unit-level fault isolation helper skips bad entries and keeps builtins + valid overlays intact.
+  const secretBody = 'PRIVATE_PROMPT_BODY_SHOULD_NEVER_LOG';
+  const failures: StarterTemplateOverlayFailure[] = [];
+  const isolated = resolveStarterTemplatesFaultIsolated(
+    BUILTIN_STARTER_TEMPLATES,
+    [
+      // Valid override
+      {
+        id: 'inbox_triage_and_ops',
+        mode: 'override',
+        template: { title: { zh: '合法覆写分诊', en: 'Valid Override Triage' } },
+      },
+      // Bad #1: oversized hint + secret prompt body
+      {
+        id: 'parallel_engineering',
+        mode: 'override',
+        template: {
+          coordinatorHintAddon: { zh: '超'.repeat(85), en: 'ok' },
+          starterPrompt: { zh: secretBody, en: secretBody },
+        },
+      },
+      // Bad #2: mode='append' collides with built-in ID
+      {
+        id: 'deep_research_and_docs',
+        mode: 'append',
+        template: BUILTIN_STARTER_TEMPLATES[1],
+      },
+      // Bad #3: duplicate overlay ID in same batch
+      {
+        id: 'inbox_triage_and_ops',
+        mode: 'override',
+        template: { title: { zh: '重复覆写', en: 'Duplicate Override' } },
+      },
+      // Valid append
+      {
+        id: 'custom_review_board',
+        mode: 'append',
+        template: {
+          id: 'custom_review_board',
+          category: 'personal_ops',
+          order: 25,
+          audience: { zh: '负责人', en: 'Leads' },
+          title: { zh: '决策评审板', en: 'Decision Board' },
+          subtitle: { zh: '汇总提案与决议结论', en: 'Collect proposals and decisions' },
+          memorySkeletons: [
+            {
+              key: 'decision-log',
+              title: { zh: '决议台账', en: 'Decision Log' },
+              content: { zh: '记录议题、选项与最终结论。', en: 'Log topic, options, and outcome.' },
+            },
+          ],
+          defaultPolicy: { defaultMaxAutoRounds: 6, autoWakeSupervisors: true },
+          coordinatorHintAddon: {
+            zh: '整理决策议题与利弊选项，待拍板前不擅自执行。',
+            en: 'Summarize decision options clearly; wait for approval.',
+          },
+          starterPrompt: {
+            zh: '请先读取决议台账共享记忆。',
+            en: 'Read the decision log shared memory first.',
+          },
+          recommendedPlugins: ['notify'],
+        },
+      },
+    ],
+    (failure) => failures.push(failure),
+  );
+  assert.equal(isolated.length, 5);
+  assert.equal(
+    isolated.find((item) => item.id === 'inbox_triage_and_ops')?.title.en,
+    'Valid Override Triage',
+  );
+  assert.ok(isolated.some((item) => item.id === 'custom_review_board'));
+  assert.deepEqual(
+    failures.map((f) => ({ index: f.index, id: f.id })),
+    [
+      { index: 1, id: 'parallel_engineering' },
+      { index: 2, id: 'deep_research_and_docs' },
+      { index: 3, id: 'inbox_triage_and_ops' },
+    ],
+  );
+  for (const failure of failures) {
+    assert.equal(failure.reason.includes(secretBody), false, 'failure reason must never leak body');
+  }
+
+  // 3. Real plugin activation via host.options.starterTemplates isolates bad entries without breaking Matters.
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-tpl-host-isolate-'));
   const workDir = join(dir, 'repo');
   mkdirSync(workDir, { recursive: true });
   t.after(async () => {
     await rm(dir, { recursive: true, force: true });
   });
+  const logged: Array<{ level: string; event: string; meta?: Record<string, unknown> }> = [];
+  const registeredRoutes: Array<(api: unknown) => void> = [];
   const plugin = createMattersPlugin();
-  await assert.rejects(async () => {
-    await plugin.server!({
-      stateDir: dir,
-      options: {
-        starterTemplates: [
-          {
-            id: 'parallel_engineering',
-            mode: 'override',
-            template: {
-              coordinatorHintAddon: { zh: 'x'.repeat(85), en: 'ok' },
-            },
+  const handle = await plugin.server!({
+    stateDir: dir,
+    options: {
+      starterTemplates: [
+        {
+          id: 'inbox_triage_and_ops',
+          mode: 'override',
+          template: { title: { zh: '宿主合法覆写', en: 'Host Valid Override' } },
+        },
+        {
+          id: 'parallel_engineering',
+          mode: 'override',
+          template: {
+            coordinatorHintAddon: { zh: 'x'.repeat(85), en: 'ok' },
+            starterPrompt: { zh: secretBody, en: secretBody },
           },
-        ],
-      },
-      readOperation: async () => undefined,
-      registerAgentTool: () => {},
-    } as never);
+        },
+        {
+          id: 'deep_research_and_docs',
+          mode: 'append',
+          template: BUILTIN_STARTER_TEMPLATES[1],
+        },
+        {
+          id: 'inbox_triage_and_ops',
+          mode: 'override',
+          template: { title: { zh: '重复条目', en: 'Duplicate Entry' } },
+        },
+      ],
+    },
+    log(level: string, event: string, meta?: Record<string, unknown>) {
+      logged.push({ level, event, meta });
+    },
+    readOperation: async () => undefined,
+    registerAgentTool: () => {},
+    registerRoutingScopeAuthorizer: () => {},
+    registerDefaultPermissionModeResolver: () => {},
+    registerAttentionProvider: () => {},
+    registerCreatePromptContributor: () => {},
+    registerSendPromptContributor: () => {},
+    onEvent: () => () => {},
+    onHumanSend: () => () => {},
+    onSessionCreated: () => () => {},
+    registerRoutes: (fn: (api: unknown) => void) => {
+      registeredRoutes.push(fn);
+    },
+    notifyWorkspaceChange: () => {},
+    getRequestPrincipal: () => undefined,
+    authorizeResource: async () => true,
+    listSessions: async () => ({ sessions: [] }),
+  } as never);
+  t.after(async () => {
+    await handle?.close?.();
   });
+
+  // Plugin activated cleanly, registered routes, and emitted 3 structured error logs without leaking content.
+  assert.equal(registeredRoutes.length, 1);
+  const overlayLogs = logged.filter(
+    (entry) =>
+      entry.level === 'error' && entry.event === 'matters.starter_template_overlay_invalid',
+  );
+  assert.equal(overlayLogs.length, 3);
+  assert.deepEqual(
+    overlayLogs.map((entry) => ({ index: entry.meta?.index, id: entry.meta?.id })),
+    [
+      { index: 1, id: 'parallel_engineering' },
+      { index: 2, id: 'deep_research_and_docs' },
+      { index: 3, id: 'inbox_triage_and_ops' },
+    ],
+  );
+  assert.equal(JSON.stringify(overlayLogs).includes(secretBody), false);
+
+  // Verify the registered GET /matters/templates handler serves all 4 built-ins with the valid override applied.
+  let templatesHandler:
+    | ((req: unknown) => Promise<{ templates: MatterStarterTemplate[] }>)
+    | undefined;
+  const fakeApi = {
+    get(path: string, ...handlers: unknown[]) {
+      if (path === '/matters/templates') {
+        templatesHandler = handlers.at(-1) as typeof templatesHandler;
+      }
+    },
+    post() {},
+    patch() {},
+    put() {},
+    delete() {},
+  };
+  registeredRoutes[0](fakeApi);
+  assert.ok(templatesHandler);
+  const served = await templatesHandler({});
+  assert.equal(served.templates.length, 4);
+  assert.equal(
+    served.templates.find((item) => item.id === 'inbox_triage_and_ops')?.title.en,
+    'Host Valid Override',
+  );
 });
 
 test(
