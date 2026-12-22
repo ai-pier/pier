@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { formatCompactReceiptInline, type DeliveryReceipt } from './delivery-receipt.ts';
 import type { MatterContextMode, MatterDelegation, MatterMemberSummary } from './model.ts';
 
 export const handoverLimits = {
@@ -6,6 +7,17 @@ export const handoverLimits = {
   maxRecentCompletedMembers: 8,
   maxDelegationsInCard: 20,
   maxMemoryKeysInCard: 16,
+  maxMemorySummariesInCard: 6,
+  memoryPreviewChars: 220,
+  maxOpenDecisions: 10,
+  openDecisionChars: 240,
+  maxActiveArtifacts: 12,
+  activeArtifactChars: 200,
+  maxWorktrees: 8,
+  worktreeChars: 200,
+  defaultCardMaxChars: 4800,
+  minCardMaxChars: 800,
+  maxCardMaxChars: 12_000,
 } as const;
 
 export const handoverCoordinatorRequestSchema = z.strictObject({
@@ -22,6 +34,28 @@ export const handoverCoordinatorRequestSchema = z.strictObject({
     .max(handoverLimits.noteChars)
     .optional()
     .describe('可选交接备注，将写入发给新主控的交接卡。'),
+  openDecisions: z
+    .array(z.string().trim().min(1).max(handoverLimits.openDecisionChars))
+    .max(handoverLimits.maxOpenDecisions)
+    .optional()
+    .describe('可选待拍板决策清单，将在交接卡中优先展示。'),
+  activeArtifacts: z
+    .array(z.string().trim().min(1).max(handoverLimits.activeArtifactChars))
+    .max(handoverLimits.maxActiveArtifacts)
+    .optional()
+    .describe('可选活跃产物路径/说明摘要。'),
+  worktrees: z
+    .array(z.string().trim().min(1).max(handoverLimits.worktreeChars))
+    .max(handoverLimits.maxWorktrees)
+    .optional()
+    .describe('可选活跃工作树/分支目录摘要。'),
+  maxCardChars: z
+    .number()
+    .int()
+    .min(handoverLimits.minCardMaxChars)
+    .max(handoverLimits.maxCardMaxChars)
+    .optional()
+    .describe('可选交接卡总字符预算上限（默认 4800，范围 800-12000）。'),
   notify: z
     .boolean()
     .default(true)
@@ -37,6 +71,10 @@ export type HandoverCoordinatorInput = {
   toSessionId: string;
   fromSessionId?: string;
   note?: string;
+  openDecisions?: string[];
+  activeArtifacts?: string[];
+  worktrees?: string[];
+  maxCardChars?: number;
   notify?: boolean;
   askBrief?: boolean;
   requestId?: string;
@@ -117,6 +155,13 @@ export function formatHandoverOldCoordinatorNotice(input: {
   return lines.join('\n');
 }
 
+export interface HandoverMemorySummary {
+  key: string;
+  title?: string;
+  preview: string;
+  inherited?: boolean;
+}
+
 export interface HandoverCardInput {
   matterId: string;
   matterTitle: string;
@@ -124,16 +169,37 @@ export interface HandoverCardInput {
   toSessionId: string;
   demotedCoordinatorIds: readonly string[];
   memoryKeys: readonly string[];
+  memorySummaries?: readonly HandoverMemorySummary[];
   transferredDelegations: readonly MatterDelegation[];
   childTitles?: ReadonlyMap<string, string>;
+  childReceipts?: ReadonlyMap<string, DeliveryReceipt>;
   recentCompletedMembers: readonly Pick<
     MatterMemberSummary,
-    'sessionId' | 'title' | 'summary' | 'lastDigest' | 'workState'
+    'sessionId' | 'title' | 'summary' | 'lastDigest' | 'workState' | 'receipt'
   >[];
+  openDecisions?: readonly string[];
+  activeArtifacts?: readonly string[];
+  worktrees?: readonly string[];
+  maxCardChars?: number;
   note?: string;
 }
 
 export function formatHandoverCard(input: HandoverCardInput): string {
+  const maxChars = Math.min(
+    handoverLimits.maxCardMaxChars,
+    Math.max(
+      handoverLimits.minCardMaxChars,
+      input.maxCardChars ?? handoverLimits.defaultCardMaxChars,
+    ),
+  );
+  const footer = [
+    HANDOVER_CLOSE,
+    '',
+    '你已接任本事项主控会话（Coordinator）。以上为当前接管的非终态托管单、高优共享记忆与近期交付摘要，请勿重复派发已完成任务。',
+    '如需完整背景请按需调用 matter_context 或 pier matter show；处于 reviewing 的托管单将自动回调给你验收。',
+  ];
+  const footerChars = footer.join('\n').length + 1;
+
   const header = [
     `matter=${cleanInline(input.matterTitle, 100)}`,
     `id=${input.matterId}`,
@@ -145,7 +211,7 @@ export function formatHandoverCard(input: HandoverCardInput): string {
   const lines: string[] = [HANDOVER_OPEN, header];
 
   if (input.matterSummary?.trim()) {
-    lines.push(`goal=${cleanInline(input.matterSummary, 300)}`);
+    lines.push(`goal=${cleanInline(input.matterSummary, 260)}`);
   }
   if (input.memoryKeys.length > 0) {
     lines.push(
@@ -153,52 +219,120 @@ export function formatHandoverCard(input: HandoverCardInput): string {
     );
   }
   if (input.note?.trim()) {
-    lines.push(`note=${cleanInline(input.note, 600)}`);
+    lines.push(`note=${cleanInline(input.note, 500)}`);
+  }
+
+  let usedChars = lines.join('\n').length + footerChars;
+  const truncationMarker = '  ... (truncated to fit budget)';
+  let truncated = false;
+
+  const tryPush = (line: string): boolean => {
+    const cost = line.length + 1;
+    if (usedChars + cost + truncationMarker.length + 1 > maxChars) {
+      truncated = true;
+      return false;
+    }
+    lines.push(line);
+    usedChars += cost;
+    return true;
+  };
+
+  const decisions = (input.openDecisions ?? [])
+    .map((d) => cleanInline(d, handoverLimits.openDecisionChars))
+    .filter(Boolean)
+    .slice(0, handoverLimits.maxOpenDecisions);
+  if (decisions.length > 0 && tryPush(`open_decisions=${decisions.length}`)) {
+    for (const decision of decisions) {
+      if (!tryPush(`  - ${decision}`)) break;
+    }
   }
 
   const delegations = input.transferredDelegations.slice(0, handoverLimits.maxDelegationsInCard);
-  lines.push(`transferred_delegations=${input.transferredDelegations.length}`);
-  if (delegations.length > 0) {
+  if (tryPush(`transferred_delegations=${input.transferredDelegations.length}`)) {
+    let added = 0;
     for (const d of delegations) {
       const childTitle = input.childTitles?.get(d.childSessionId) || d.childSessionId;
+      const receipt = d.receipt ?? input.childReceipts?.get(d.childSessionId);
       const parts = [
         `  - delegationId=${d.id}`,
         `child=${cleanInline(childTitle, 60)}`,
         `childSessionId=${d.childSessionId}`,
         `status=${d.status}`,
         `rounds=${d.autoRounds}/${d.maxAutoRounds}`,
-        `goal=${JSON.stringify(cleanInline(d.goal, 180))}`,
+        `goal=${JSON.stringify(cleanInline(d.goal, 160))}`,
       ];
-      if (d.lastSummary) {
-        parts.push(`summary=${JSON.stringify(cleanInline(d.lastSummary, 160))}`);
+      if (receipt) {
+        parts.push(`receipt=${JSON.stringify(formatCompactReceiptInline(receipt, 180))}`);
+      } else if (d.lastSummary) {
+        parts.push(`summary=${JSON.stringify(cleanInline(d.lastSummary, 140))}`);
       }
-      lines.push(parts.join(' | '));
+      if (!tryPush(parts.join(' | '))) break;
+      added += 1;
     }
-    if (input.transferredDelegations.length > delegations.length) {
-      lines.push(`  ... (+${input.transferredDelegations.length - delegations.length} more)`);
+    const omitted = input.transferredDelegations.length - added;
+    if (omitted > 0 && !truncated) {
+      tryPush(`  ... (+${omitted} more)`);
+    }
+  }
+
+  const memSummaries = (input.memorySummaries ?? []).slice(
+    0,
+    handoverLimits.maxMemorySummariesInCard,
+  );
+  if (
+    memSummaries.length > 0 &&
+    !truncated &&
+    tryPush(`memory_highlights=${memSummaries.length}`)
+  ) {
+    for (const item of memSummaries) {
+      const label = item.title ? `${item.key} (${cleanInline(item.title, 48)})` : item.key;
+      const tag = item.inherited ? ' [inherited]' : '';
+      const preview = cleanInline(item.preview, handoverLimits.memoryPreviewChars);
+      if (!tryPush(`  - ${label}${tag}: ${preview}`)) break;
+    }
+  }
+
+  const worktrees = (input.worktrees ?? [])
+    .map((w) => cleanInline(w, handoverLimits.worktreeChars))
+    .filter(Boolean)
+    .slice(0, handoverLimits.maxWorktrees);
+  if (worktrees.length > 0 && !truncated && tryPush(`worktrees=${worktrees.length}`)) {
+    for (const wt of worktrees) {
+      if (!tryPush(`  - ${wt}`)) break;
+    }
+  }
+
+  const artifacts = (input.activeArtifacts ?? [])
+    .map((a) => cleanInline(a, handoverLimits.activeArtifactChars))
+    .filter(Boolean)
+    .slice(0, handoverLimits.maxActiveArtifacts);
+  if (artifacts.length > 0 && !truncated && tryPush(`active_artifacts=${artifacts.length}`)) {
+    for (const artifact of artifacts) {
+      if (!tryPush(`  - ${artifact}`)) break;
     }
   }
 
   const recent = input.recentCompletedMembers.slice(0, handoverLimits.maxRecentCompletedMembers);
-  if (recent.length > 0) {
-    lines.push(`recent_completed_members=${recent.length}`);
+  if (recent.length > 0 && !truncated && tryPush(`recent_completed_members=${recent.length}`)) {
     for (const m of recent) {
-      const digest = m.summary || m.lastDigest || '';
       const parts = [
         `  - sessionId=${m.sessionId}`,
         `title=${cleanInline(m.title, 60)}`,
         `workState=${m.workState}`,
       ];
-      if (digest) parts.push(`summary=${JSON.stringify(cleanInline(digest, 180))}`);
-      lines.push(parts.join(' | '));
+      if (m.receipt) {
+        parts.push(`receipt=${JSON.stringify(formatCompactReceiptInline(m.receipt, 160))}`);
+      } else {
+        const digest = m.summary || m.lastDigest || '';
+        if (digest) parts.push(`summary=${JSON.stringify(cleanInline(digest, 160))}`);
+      }
+      if (!tryPush(parts.join(' | '))) break;
     }
   }
 
-  lines.push(HANDOVER_CLOSE);
-  lines.push(
-    '',
-    '你已接任本事项主控会话（Coordinator）。以上为当前接管的非终态托管单与近期已完成子会话摘要，请勿重复派发已完成的任务。',
-    '如需完整背景请调用 matter_context 或 pier matter show 读取共享记忆与花名册；处于 reviewing 的托管单将自动回调给你验收。',
-  );
+  if (truncated) {
+    lines.push(truncationMarker);
+  }
+  lines.push(...footer);
   return lines.join('\n');
 }

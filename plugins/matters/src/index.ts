@@ -359,6 +359,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 }
 export * from './cold-start.ts';
 export * from './model.ts';
+export * from './delivery-receipt.ts';
+export * from './context-pack.ts';
+export * from './callback-batching.ts';
 export * from './handover-types.ts';
 export { executeCoordinatorHandover, assertNotDemotedCoordinator } from './handover.ts';
 export * from './client.ts';

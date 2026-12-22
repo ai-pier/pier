@@ -131,6 +131,14 @@ export class CallbackDelivery {
     });
     if (!claimed.length || this.options.stopped()) return false;
     const digests = new Map(selected.map((c) => [c.delegation.id, c.digest]));
+    const receipts = new Map(
+      await Promise.all(
+        claimed.map(async (d) => {
+          const receipt = d.receipt ?? (await this.store.getBinding(d.childSessionId))?.receipt;
+          return [d.id, receipt] as const;
+        }),
+      ),
+    );
     const text = formatMatterCallbackEnvelope(
       claimed.map((d) => ({
         delegationId: d.id,
@@ -143,6 +151,7 @@ export class CallbackDelivery {
         autoRounds: d.autoRounds,
         maxAutoRounds: d.maxAutoRounds,
         digest: digests.get(d.id) ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
+        receipt: receipts.get(d.id),
         escalationReason: d.escalation?.reason,
         escalationOptions: d.escalation?.options,
       })),

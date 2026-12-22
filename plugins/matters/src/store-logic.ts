@@ -1,6 +1,9 @@
 import { storedDelegation } from './callback-state.ts';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
+import { cleanContextPacks, mergeContextPacks, parseStoredContextPacks } from './context-pack.ts';
+import { parseStoredDeliveryReceipt } from './delivery-receipt.ts';
+import { clampCallbackBatchWindowMs } from './callback-batching.ts';
 import {
   delegationStatuses,
   matterContextModes,
@@ -10,6 +13,7 @@ import {
   matterMemoryKeyPattern,
   matterSessionRoles,
   matterStatuses,
+  type CreateMatterInput,
   type DelegationStatus,
   type Matter,
   type MatterContextMode,
@@ -19,9 +23,11 @@ import {
   type MatterGrantMode,
   type MatterGrantSummary,
   type MatterMemoryEntry,
+  type MatterPolicy,
   type MatterSessionBinding,
   type MatterSessionRole,
   type MatterStatus,
+  type UpdateMatterInput,
 } from './model.ts';
 import type {
   BindingRow,
@@ -178,6 +184,14 @@ export function mapMatter(row: MatterRow): Matter {
     typeof row.auto_wake_supervisors === 'boolean'
       ? row.auto_wake_supervisors
       : Number(row.auto_wake_supervisors) === 1;
+  const rawBatchWindow = Number(row.callback_batch_window_ms ?? 0);
+  const callbackBatchWindowMs =
+    Number.isInteger(rawBatchWindow) &&
+    rawBatchWindow > 0 &&
+    rawBatchWindow <= matterLimits.maxCallbackBatchWindowMs
+      ? rawBatchWindow
+      : undefined;
+  const contextPacks = parseStoredContextPacks(row.context_packs_json);
   return {
     id: row.id,
     parentId: row.parent_id,
@@ -192,13 +206,16 @@ export function mapMatter(row: MatterRow): Matter {
       defaultMaxAutoRounds: Number(row.default_max_auto_rounds),
       autoWakeSupervisors: autoWake,
       ...(defaultPermissionMode && { defaultPermissionMode }),
+      ...(callbackBatchWindowMs !== undefined && { callbackBatchWindowMs }),
     },
+    ...(contextPacks && { contextPacks }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
 export function mapBinding(row: BindingRow): MatterSessionBinding {
+  const receipt = parseStoredDeliveryReceipt(row.receipt_json);
   return {
     sessionId: row.session_id,
     matterId: row.matter_id,
@@ -213,6 +230,7 @@ export function mapBinding(row: BindingRow): MatterSessionBinding {
     workState: row.work_state,
     ...(row.summary && { summary: row.summary }),
     ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
+    ...(receipt && { receipt }),
     ...(row.last_digest && { lastDigest: row.last_digest }),
     ...(row.last_reply_at && { lastReplyAt: row.last_reply_at }),
     ...(row.last_reply_preview && { lastReplyPreview: row.last_reply_preview }),
@@ -382,6 +400,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     typeof row.pending_callback === 'boolean'
       ? row.pending_callback
       : Number(row.pending_callback) === 1;
+  const receipt = parseStoredDeliveryReceipt(row.receipt_json);
   return storedDelegation(row, {
     id: row.id,
     matterId: row.matter_id,
@@ -396,6 +415,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
       lastChildActivity: row.last_child_activity as MatterDelegation['lastChildActivity'],
     }),
     ...(row.last_summary && { lastSummary: row.last_summary }),
+    ...(receipt && { receipt }),
     ...(escalation && { escalation }),
     escalationRevision,
     ...(pendingEscalationClaim && { pendingEscalationClaim }),
@@ -404,6 +424,111 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     updatedAt: row.updated_at,
     ...(row.completed_at && { completedAt: row.completed_at }),
   });
+}
+
+export function prepareCreateMatterValues(input: CreateMatterInput) {
+  const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
+  const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
+  const parentId = input.parentId ?? null;
+  const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
+  const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
+  const defaultMaxAutoRounds = clampRounds(
+    input.policy?.defaultMaxAutoRounds,
+    matterLimits.defaultMaxAutoRounds,
+  );
+  const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
+  const defaultPermissionMode = cleanDefaultPermissionMode(
+    input.policy?.defaultPermissionMode,
+    undefined,
+  );
+  const callbackBatchWindowMs = clampCallbackBatchWindowMs(input.policy?.callbackBatchWindowMs, 0);
+  const contextPacks = cleanContextPacks(input.contextPacks);
+  return {
+    title,
+    summary,
+    parentId,
+    ownerId,
+    scopeKey,
+    defaultMaxAutoRounds,
+    autoWakeSupervisors,
+    defaultPermissionMode: defaultPermissionMode ?? null,
+    callbackBatchWindowMs,
+    contextPacksJson: contextPacks ? JSON.stringify(contextPacks) : null,
+  };
+}
+
+export function prepareUpdateMatterValues(current: Matter, input: UpdateMatterInput) {
+  const title =
+    input.title !== undefined
+      ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
+      : current.title;
+  const summary =
+    input.summary !== undefined
+      ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
+      : current.summary;
+  const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
+  const status = input.status ?? current.status;
+  if (!matterStatuses.includes(status)) {
+    throw new PierError('invalid_request', '事项状态无效。', 400);
+  }
+  const scopeKey =
+    input.scopeKey !== undefined
+      ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
+      : (current.scopeKey ?? null);
+  const defaultPermissionMode = cleanDefaultPermissionMode(
+    input.policy?.defaultPermissionMode,
+    current.policy.defaultPermissionMode,
+  );
+  const callbackBatchWindowMs = clampCallbackBatchWindowMs(
+    input.policy?.callbackBatchWindowMs,
+    current.policy.callbackBatchWindowMs ?? 0,
+  );
+  const contextPacks = mergeContextPacks(current.contextPacks, input.contextPacks);
+  const policy: MatterPolicy = {
+    defaultMaxAutoRounds: clampRounds(
+      input.policy?.defaultMaxAutoRounds,
+      current.policy.defaultMaxAutoRounds,
+    ),
+    autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
+    ...(defaultPermissionMode && { defaultPermissionMode }),
+    ...(callbackBatchWindowMs > 0 && { callbackBatchWindowMs }),
+  };
+  return {
+    title,
+    summary,
+    parentId,
+    status,
+    scopeKey,
+    policy,
+    callbackBatchWindowMs,
+    contextPacksJson: contextPacks ? JSON.stringify(contextPacks) : null,
+  };
+}
+
+export function buildEscalationPayload(input: {
+  reason: string;
+  options?: readonly string[];
+  raisedBy?: string;
+}): MatterEscalation {
+  const reason = input.reason.trim();
+  if (!reason || reason.length > matterLimits.escalationReasonChars) {
+    throw new PierError(
+      'invalid_request',
+      `升级原因不能为空且不超过 ${matterLimits.escalationReasonChars} 字。`,
+      400,
+    );
+  }
+  const cleanOptions = (input.options ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, matterLimits.maxEscalationOptions)
+    .map((item) => item.slice(0, matterLimits.escalationOptionChars));
+  return {
+    reason,
+    ...(cleanOptions.length && { options: cleanOptions }),
+    raisedBy: input.raisedBy?.trim() || 'coordinator',
+    raisedAt: new Date().toISOString(),
+  };
 }
 
 export function hasDelegationCycleFromEdges(

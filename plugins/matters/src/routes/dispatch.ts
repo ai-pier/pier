@@ -12,13 +12,21 @@ import {
   mergeRoutedReplySettings,
   nonInheritableSupervisorEfforts,
   resolveOrchestratedChildRoute,
+  routingNeeds,
+  routingRiskLevels,
+  routingRolePattern,
+  type RoutingBudget,
   type RoutingDecision,
+  type RoutingNeed,
+  type RoutingRiskLevel,
 } from '@ai-pier/core/routing';
 import { matterLimits, matterSessionRoles, type MatterDelegation } from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
 import { assertNotDemotedCoordinator } from '../handover.ts';
+import { dispatchContextRefsJsonSchema, type DispatchContextRefs } from '../context-pack.ts';
+import { applyDispatchContextPreamble } from './dispatch-context.ts';
 
 type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
@@ -69,10 +77,8 @@ export function dispatchTarget(
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
 }
 
-export function registerDispatchRoute(
-  api: FastifyInstance,
-  { host, store, assertMatterAccess, assertNoMatterGrant, resolvePierMcp }: MatterRouteContext,
-) {
+export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteContext) {
+  const { host, store, assertMatterAccess, assertNoMatterGrant, resolvePierMcp } = ctx;
   api.post<{
     Body: {
       matterId: string;
@@ -85,6 +91,12 @@ export function registerDispatchRoute(
       goal: string;
       acceptanceCriteria?: string;
       childRole?: 'member' | 'coordinator';
+      role?: string;
+      risk?: RoutingRiskLevel;
+      needs?: RoutingNeed[];
+      budget?: RoutingBudget;
+      useContextPack?: boolean;
+      contextRefs?: DispatchContextRefs;
       deviceId?: string;
       settings?: ReplySettings;
       pierMcp?: PierMcpAccess;
@@ -113,6 +125,24 @@ export function registerDispatchRoute(
               maxLength: matterLimits.acceptanceChars,
             },
             childRole: { type: 'string', enum: [...matterSessionRoles] },
+            role: { type: 'string', pattern: routingRolePattern.source },
+            risk: { type: 'string', enum: [...routingRiskLevels] },
+            needs: {
+              type: 'array',
+              maxItems: 8,
+              items: { type: 'string', enum: [...routingNeeds] },
+            },
+            budget: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                allowLongRun: { type: 'boolean' },
+                weeklyReservePercent: { type: 'number', minimum: 0, maximum: 100 },
+                requireFreshQuota: { type: 'boolean' },
+              },
+            },
+            useContextPack: { type: 'boolean' },
+            contextRefs: dispatchContextRefsJsonSchema,
             deviceId: { type: 'string', minLength: 1, maxLength: 128 },
             settings: {
               type: 'object',
@@ -146,10 +176,18 @@ export function registerDispatchRoute(
         goal,
         acceptanceCriteria,
         childRole = 'member',
+        role: routingRole,
+        risk,
+        needs,
+        budget,
+        useContextPack = true,
+        contextRefs,
         pierMcp,
         maxAutoRounds,
         requestId = randomUUID(),
       } = req.body;
+      const effectiveRole = routingRole ?? 'work';
+      const normalizedNeeds = needs?.length ? [...new Set(needs)] : undefined;
       const matter = await store.requireMatter(matterId);
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
@@ -219,7 +257,10 @@ export function registerDispatchRoute(
           : undefined;
 
         routed = await resolveOrchestratedChildRoute(host, req, {
-          role: 'work',
+          role: effectiveRole,
+          ...(risk && { risk }),
+          ...(normalizedNeeds && { needs: normalizedNeeds }),
+          ...(budget && { budget }),
           explicit: explicitSelection,
           ...(inheritedHint && { inherited: inheritedHint }),
           deviceId: targetDeviceId,
@@ -232,7 +273,7 @@ export function registerDispatchRoute(
 
       const target = dispatchTarget(req.body, lead, routed);
       await host.assertDispatchRouteAllowed?.(req, {
-        role: 'work',
+        role: effectiveRole,
         deviceId: target.deviceId,
         cwd: target.cwd,
         agent: target.agent,
@@ -243,10 +284,18 @@ export function registerDispatchRoute(
         scopeId: matterId,
         ancestorScopeIds,
       });
+      const finalText = await applyDispatchContextPreamble(ctx, req, {
+        matter,
+        ancestors,
+        role: effectiveRole,
+        text,
+        useContextPack,
+        contextRefs,
+      });
       const effectivePierMcp = await resolvePierMcp(pierMcp, target.agent, target.deviceId);
       const receipt = await host.createSession({
         ...target,
-        text,
+        text: finalText,
         requestId,
         request: req,
         ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),

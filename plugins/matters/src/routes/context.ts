@@ -202,6 +202,7 @@ export function createMatterRouteContext(
           matterTitle: titles.get(b.matterId),
           summary: b.summary,
           tags: b.tags,
+          ...(b.receipt && { receipt: b.receipt }),
           lastDigest: b.lastDigest,
           workState: b.workState,
           indexedAt: b.indexedAt,

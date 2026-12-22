@@ -55,12 +55,17 @@ import {
 } from './model.ts';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
+  mapBinding,
   mapDelegation,
+  mapMatter,
+  prepareCreateMatterValues,
+  prepareUpdateMatterValues,
   buildEscalationClaimToken,
   isSameEscalationDecision,
   parseEscalationClaimToken,
   resolveEscalationDecision,
 } from './store-logic.ts';
+import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { handoverCoordinatorSqlite } from './store-handover.ts';
 import type {
   StoreHandoverCoordinatorInput,
@@ -96,6 +101,8 @@ interface MatterRow {
   default_max_auto_rounds: number;
   auto_wake_supervisors: number;
   default_permission_mode: string | null;
+  callback_batch_window_ms?: number | null;
+  context_packs_json?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -117,6 +124,7 @@ interface BindingRow {
   context_mode: string;
   summary: string | null;
   tags_json: string | null;
+  receipt_json?: string | null;
   work_state: MatterSessionBinding['workState'];
   last_digest: string | null;
   last_reply_at: string | null;
@@ -210,62 +218,6 @@ function mapMatterGrant(row: MatterGrantRow): MatterGrantSummary {
     ...(row.issued_by && { issuedBy: row.issued_by }),
     expiresAt: new Date(row.expires).toISOString(),
     createdAt: row.created_at,
-  };
-}
-
-function mapMatter(row: MatterRow): Matter {
-  const defaultPermissionMode =
-    row.default_permission_mode &&
-    matterDefaultPermissionModes.includes(
-      row.default_permission_mode as MatterDefaultPermissionMode,
-    )
-      ? (row.default_permission_mode as MatterDefaultPermissionMode)
-      : undefined;
-  return {
-    id: row.id,
-    parentId: row.parent_id,
-    title: row.title,
-    summary: row.summary,
-    status: (matterStatuses.includes(row.status as MatterStatus)
-      ? row.status
-      : 'active') as MatterStatus,
-    ...(row.owner_id && { ownerId: row.owner_id }),
-    ...(row.scope_key && { scopeKey: row.scope_key }),
-    policy: {
-      defaultMaxAutoRounds: row.default_max_auto_rounds,
-      autoWakeSupervisors: row.auto_wake_supervisors === 1,
-      ...(defaultPermissionMode && { defaultPermissionMode }),
-    },
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function mapBinding(row: BindingRow): MatterSessionBinding {
-  return {
-    sessionId: row.session_id,
-    matterId: row.matter_id,
-    role: (matterSessionRoles.includes(row.role as MatterSessionRole)
-      ? row.role
-      : 'member') as MatterSessionRole,
-    contextMode: (matterContextModes.includes(row.context_mode as MatterContextMode)
-      ? row.context_mode
-      : 'organize') as MatterContextMode,
-    ...(row.introduced_signature && { introducedSignature: row.introduced_signature }),
-    ...(row.handed_over_to && { handedOverTo: row.handed_over_to }),
-    workState: row.work_state,
-    ...(row.summary && { summary: row.summary }),
-    ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
-    ...(row.last_digest && { lastDigest: row.last_digest }),
-    ...(row.last_reply_at && { lastReplyAt: row.last_reply_at }),
-    ...(row.last_reply_preview && { lastReplyPreview: row.last_reply_preview }),
-    ...(row.indexed_session_updated_at && {
-      indexedSessionUpdatedAt: row.indexed_session_updated_at,
-    }),
-    ...(row.indexed_at && { indexedAt: row.indexed_at }),
-    ...(row.indexed_by && { indexedBy: row.indexed_by }),
-    joinedAt: row.joined_at,
-    updatedAt: row.updated_at,
   };
 }
 
@@ -448,6 +400,14 @@ export class MattersStore {
     if (!matterCols.has('scope_key')) {
       this.db.exec('ALTER TABLE matters ADD COLUMN scope_key TEXT');
     }
+    if (!matterCols.has('callback_batch_window_ms')) {
+      this.db.exec(
+        'ALTER TABLE matters ADD COLUMN callback_batch_window_ms INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!matterCols.has('context_packs_json')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN context_packs_json TEXT');
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS matters_owner ON matters(owner_id)');
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
@@ -475,6 +435,7 @@ export class MattersStore {
       indexed_at: 'TEXT',
       indexed_by: 'TEXT',
       handed_over_to: 'TEXT',
+      receipt_json: 'TEXT',
     };
     for (const [name, type] of Object.entries(columns)) {
       if (!bindingCols.has(name))
@@ -496,6 +457,9 @@ export class MattersStore {
     }
     if (!delegationCols.has('escalation_claim_request_id')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN escalation_claim_request_id TEXT');
+    }
+    if (!delegationCols.has('receipt_json')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN receipt_json TEXT');
     }
     // Idempotent backfill for databases that already had escalation_revision but were
     // migrated by the narrower historical statement (escalation_json IS NOT NULL only),
@@ -623,38 +587,27 @@ export class MattersStore {
   }
 
   createMatter(input: CreateMatterInput): Matter {
-    const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
-    const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
-    const parentId = input.parentId ?? null;
-    this.assertValidParent(undefined, parentId);
-    const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
-    const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
-    const defaultMaxAutoRounds = clampRounds(
-      input.policy?.defaultMaxAutoRounds,
-      matterLimits.defaultMaxAutoRounds,
-    );
-    const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      undefined,
-    );
+    const v = prepareCreateMatterValues(input);
+    this.assertValidParent(undefined, v.parentId);
     const id = randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, callback_batch_window_ms, context_packs_json, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
-        parentId,
-        title,
-        summary,
-        ownerId,
-        scopeKey,
-        defaultMaxAutoRounds,
-        autoWakeSupervisors ? 1 : 0,
-        defaultPermissionMode ?? null,
+        v.parentId,
+        v.title,
+        v.summary,
+        v.ownerId,
+        v.scopeKey,
+        v.defaultMaxAutoRounds,
+        v.autoWakeSupervisors ? 1 : 0,
+        v.defaultPermissionMode,
+        v.callbackBatchWindowMs,
+        v.contextPacksJson,
         now,
         now,
       );
@@ -664,54 +617,28 @@ export class MattersStore {
 
   updateMatter(id: string, input: UpdateMatterInput): Matter {
     const current = this.requireMatter(id);
-    const title =
-      input.title !== undefined
-        ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
-        : current.title;
-    const summary =
-      input.summary !== undefined
-        ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
-        : current.summary;
-    const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
-    if (parentId !== current.parentId) {
-      this.assertValidParent(id, parentId);
+    const v = prepareUpdateMatterValues(current, input);
+    if (v.parentId !== current.parentId) {
+      this.assertValidParent(id, v.parentId);
     }
-    const status = input.status ?? current.status;
-    if (!matterStatuses.includes(status)) {
-      throw new PierError('invalid_request', '事项状态无效。', 400);
-    }
-    const scopeKey =
-      input.scopeKey !== undefined
-        ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
-        : (current.scopeKey ?? null);
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      current.policy.defaultPermissionMode,
-    );
-    const policy: MatterPolicy = {
-      defaultMaxAutoRounds: clampRounds(
-        input.policy?.defaultMaxAutoRounds,
-        current.policy.defaultMaxAutoRounds,
-      ),
-      autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
-      ...(defaultPermissionMode && { defaultPermissionMode }),
-    };
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE matters
-         SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, updated_at = ?
+         SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, context_packs_json = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
-        parentId,
-        title,
-        summary,
-        status,
-        scopeKey,
-        policy.defaultMaxAutoRounds,
-        policy.autoWakeSupervisors ? 1 : 0,
-        policy.defaultPermissionMode ?? null,
+        v.parentId,
+        v.title,
+        v.summary,
+        v.status,
+        v.scopeKey,
+        v.policy.defaultMaxAutoRounds,
+        v.policy.autoWakeSupervisors ? 1 : 0,
+        v.policy.defaultPermissionMode ?? null,
+        v.callbackBatchWindowMs,
+        v.contextPacksJson,
         now,
         id,
       );
@@ -854,21 +781,46 @@ export class MattersStore {
         seen.add(key);
       }
     }
+    const receipt =
+      input.receipt === undefined
+        ? binding.receipt
+        : input.receipt === null
+          ? undefined
+          : normalizeDeliveryReceipt(input.receipt);
+    const receiptJson = receipt ? JSON.stringify(receipt) : null;
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        'UPDATE matter_sessions SET summary=?,tags_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
-      )
-      .run(
-        summary || null,
-        tags ? JSON.stringify(tags) : null,
-        workState,
-        (summary && watermark) || null,
-        now,
-        indexedBy ?? null,
-        now,
-        sessionId,
-      );
+    this.db.exec('SAVEPOINT matters_session_index');
+    try {
+      this.db
+        .prepare(
+          'UPDATE matter_sessions SET summary=?,tags_json=?,receipt_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
+        )
+        .run(
+          summary || null,
+          tags ? JSON.stringify(tags) : null,
+          receiptJson,
+          workState,
+          (summary && watermark) || null,
+          now,
+          indexedBy ?? null,
+          now,
+          sessionId,
+        );
+      if (input.receipt !== undefined) {
+        this.db
+          .prepare(
+            `UPDATE matter_delegations
+               SET receipt_json = ?, updated_at = ?
+             WHERE child_session_id = ? AND status NOT IN ('completed', 'cancelled')`,
+          )
+          .run(receiptJson, now, sessionId);
+      }
+      this.db.exec('RELEASE SAVEPOINT matters_session_index');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO SAVEPOINT matters_session_index');
+      this.db.exec('RELEASE SAVEPOINT matters_session_index');
+      throw error;
+    }
     this.touch();
     return this.getBinding(sessionId)!;
   }
@@ -1332,6 +1284,13 @@ export class MattersStore {
         input.lastSummary !== undefined
           ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
           : (current.lastSummary ?? null);
+      const receipt =
+        input.receipt === undefined
+          ? current.receipt
+          : input.receipt === null
+            ? undefined
+            : normalizeDeliveryReceipt(input.receipt);
+      const receiptJson = receipt ? JSON.stringify(receipt) : null;
       let sanitizedInputEscalation: MatterEscalation | undefined;
       if (input.escalation !== undefined && input.escalation !== null) {
         const {
@@ -1415,7 +1374,7 @@ export class MattersStore {
         .prepare(
           `UPDATE matter_delegations
          SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
-             auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, escalation_json = ?,
+             auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, receipt_json = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
              pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
          WHERE id = ?`,
@@ -1428,6 +1387,7 @@ export class MattersStore {
           autoRounds,
           maxAutoRounds,
           lastSummary,
+          receiptJson,
           escalation ? JSON.stringify(escalation) : null,
           escalationRevision,
           clearClaim ? 1 : 0,

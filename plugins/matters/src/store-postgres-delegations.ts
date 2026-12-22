@@ -43,6 +43,7 @@ import {
   verifyMatterGrantSignature,
 } from './store-logic.ts';
 import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
+import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import type {
   DelegationRow,
   DelegationTransitionPatch,
@@ -394,6 +395,13 @@ export abstract class PostgresMattersDelegationsBase {
         input.lastSummary !== undefined
           ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
           : (current.lastSummary ?? null);
+      const receipt =
+        input.receipt === undefined
+          ? current.receipt
+          : input.receipt === null
+            ? undefined
+            : normalizeDeliveryReceipt(input.receipt);
+      const receiptJson = receipt ? JSON.stringify(receipt) : null;
       let sanitizedInputEscalation: MatterEscalation | undefined;
       if (input.escalation !== undefined && input.escalation !== null) {
         const {
@@ -474,11 +482,11 @@ export abstract class PostgresMattersDelegationsBase {
       await tx.query(
         `UPDATE ${this.tables.delegations}
             SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3, status = $4,
-                auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
-                escalation_revision = $9,
-                escalation_claim_request_id = CASE WHEN $10 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $11, updated_at = $12, completed_at = $13, callback_revision = $14, callback_json = $15
-          WHERE id = $16`,
+                auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, receipt_json = $8, escalation_json = $9,
+                escalation_revision = $10,
+                escalation_claim_request_id = CASE WHEN $11 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $12, updated_at = $13, completed_at = $14, callback_revision = $15, callback_json = $16
+          WHERE id = $17`,
         [
           supervisor,
           goal,
@@ -487,6 +495,7 @@ export abstract class PostgresMattersDelegationsBase {
           autoRounds,
           maxAutoRounds,
           lastSummary,
+          receiptJson,
           escalation ? JSON.stringify(escalation) : null,
           escalationRevision,
           clearClaim,

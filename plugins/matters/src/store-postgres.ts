@@ -8,14 +8,12 @@ import {
   matterLimits,
   matterSessionRoles,
   matterSessionWorkStates,
-  matterStatuses,
   type AssignMatterSessionInput,
   type CreateMatterInput,
   type EffectiveMatterMemory,
   type InheritedMemoryGroup,
   type Matter,
   type MatterMemoryEntry,
-  type MatterPolicy,
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
   type UpdateMatterInput,
@@ -23,15 +21,15 @@ import {
   type UpsertMatterMemoryInput,
 } from './model.ts';
 import {
-  clampRounds,
-  cleanDefaultPermissionMode,
   cleanOptional,
-  cleanOptionalId,
   cleanRequired,
   cleanSessionTags,
   mapBinding,
   mapMatter,
+  prepareCreateMatterValues,
+  prepareUpdateMatterValues,
 } from './store-logic.ts';
+import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { PostgresMattersDelegationsBase } from './store-postgres-delegations.ts';
 import {
   migrateMattersPostgresSchema,
@@ -172,40 +170,29 @@ export class PostgresMattersStore
 
   async createMatter(input: CreateMatterInput): Promise<Matter> {
     this.ensureOpen();
-    const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
-    const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
-    const parentId = input.parentId ?? null;
-    await this.assertValidParent(undefined, parentId);
-    const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
-    const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
-    const defaultMaxAutoRounds = clampRounds(
-      input.policy?.defaultMaxAutoRounds,
-      matterLimits.defaultMaxAutoRounds,
-    );
-    const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      undefined,
-    );
+    const v = prepareCreateMatterValues(input);
+    await this.assertValidParent(undefined, v.parentId);
     const id = randomUUID();
     const now = new Date().toISOString();
     const res = await this.db.query<MatterRow>(
       `INSERT INTO ${this.tables.matters} (
         id, parent_id, title, summary, status, owner_id, scope_key,
         default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
-        created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11)
+        callback_batch_window_ms, context_packs_json, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING *`,
       [
         id,
-        parentId,
-        title,
-        summary,
-        ownerId,
-        scopeKey,
-        defaultMaxAutoRounds,
-        autoWakeSupervisors,
-        defaultPermissionMode ?? null,
+        v.parentId,
+        v.title,
+        v.summary,
+        v.ownerId,
+        v.scopeKey,
+        v.defaultMaxAutoRounds,
+        v.autoWakeSupervisors,
+        v.defaultPermissionMode,
+        v.callbackBatchWindowMs,
+        v.contextPacksJson,
         now,
         now,
       ],
@@ -217,55 +204,30 @@ export class PostgresMattersStore
   async updateMatter(id: string, input: UpdateMatterInput): Promise<Matter> {
     this.ensureOpen();
     const current = await this.requireMatter(id);
-    const title =
-      input.title !== undefined
-        ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
-        : current.title;
-    const summary =
-      input.summary !== undefined
-        ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
-        : current.summary;
-    const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
-    if (parentId !== current.parentId) {
-      await this.assertValidParent(id, parentId);
+    const v = prepareUpdateMatterValues(current, input);
+    if (v.parentId !== current.parentId) {
+      await this.assertValidParent(id, v.parentId);
     }
-    const status = input.status ?? current.status;
-    if (!matterStatuses.includes(status)) {
-      throw new PierError('invalid_request', '事项状态无效。', 400);
-    }
-    const scopeKey =
-      input.scopeKey !== undefined
-        ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
-        : (current.scopeKey ?? null);
-    const defaultPermissionMode = cleanDefaultPermissionMode(
-      input.policy?.defaultPermissionMode,
-      current.policy.defaultPermissionMode,
-    );
-    const policy: MatterPolicy = {
-      defaultMaxAutoRounds: clampRounds(
-        input.policy?.defaultMaxAutoRounds,
-        current.policy.defaultMaxAutoRounds,
-      ),
-      autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
-      ...(defaultPermissionMode && { defaultPermissionMode }),
-    };
     const now = new Date().toISOString();
     const res = await this.db.query<MatterRow>(
       `UPDATE ${this.tables.matters}
           SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
               default_max_auto_rounds = $6, auto_wake_supervisors = $7,
-              default_permission_mode = $8, updated_at = $9
-        WHERE id = $10
+              default_permission_mode = $8, callback_batch_window_ms = $9,
+              context_packs_json = $10, updated_at = $11
+        WHERE id = $12
        RETURNING *`,
       [
-        parentId,
-        title,
-        summary,
-        status,
-        scopeKey,
-        policy.defaultMaxAutoRounds,
-        policy.autoWakeSupervisors,
-        policy.defaultPermissionMode ?? null,
+        v.parentId,
+        v.title,
+        v.summary,
+        v.status,
+        v.scopeKey,
+        v.policy.defaultMaxAutoRounds,
+        v.policy.autoWakeSupervisors,
+        v.policy.defaultPermissionMode ?? null,
+        v.callbackBatchWindowMs,
+        v.contextPacksJson,
         now,
         id,
       ],
@@ -405,26 +367,45 @@ export class PostgresMattersStore
         ? binding.indexedSessionUpdatedAt
         : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
     const tags = input.tags !== undefined ? cleanSessionTags(input.tags) : binding.tags;
+    const receipt =
+      input.receipt === undefined
+        ? binding.receipt
+        : input.receipt === null
+          ? undefined
+          : normalizeDeliveryReceipt(input.receipt);
+    const receiptJson = receipt ? JSON.stringify(receipt) : null;
     const now = new Date().toISOString();
-    const res = await this.db.query<BindingRow>(
-      `UPDATE ${this.tables.sessions}
-          SET summary = $1, tags_json = $2, work_state = $3,
-              indexed_session_updated_at = $4, indexed_at = $5, indexed_by = $6, updated_at = $7
-        WHERE session_id = $8
-       RETURNING *`,
-      [
-        summary || null,
-        tags ? JSON.stringify(tags) : null,
-        workState,
-        (summary && watermark) || null,
-        now,
-        indexedBy ?? null,
-        now,
-        sessionId,
-      ],
-    );
+    const row = await this.db.transaction(async (tx) => {
+      const res = await tx.query<BindingRow>(
+        `UPDATE ${this.tables.sessions}
+            SET summary = $1, tags_json = $2, receipt_json = $3, work_state = $4,
+                indexed_session_updated_at = $5, indexed_at = $6, indexed_by = $7, updated_at = $8
+          WHERE session_id = $9
+         RETURNING *`,
+        [
+          summary || null,
+          tags ? JSON.stringify(tags) : null,
+          receiptJson,
+          workState,
+          (summary && watermark) || null,
+          now,
+          indexedBy ?? null,
+          now,
+          sessionId,
+        ],
+      );
+      if (input.receipt !== undefined) {
+        await tx.query(
+          `UPDATE ${this.tables.delegations}
+              SET receipt_json = $1, updated_at = $2
+            WHERE child_session_id = $3 AND status NOT IN ('completed', 'cancelled')`,
+          [receiptJson, now, sessionId],
+        );
+      }
+      return res.rows[0];
+    });
     this.touch();
-    return mapBinding(res.rows[0]);
+    return mapBinding(row);
   }
 
   async recordSessionDigest(sessionId: string, digest: string): Promise<void> {

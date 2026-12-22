@@ -9,6 +9,7 @@ import {
   type UpdateDelegationInput,
 } from '../model.ts';
 import { emitDispatched, emitTransition } from '../events.ts';
+import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam, flag, delegationIdParams } from './schemas.ts';
 
@@ -157,6 +158,7 @@ export function registerDelegationRoutes(
               maximum: matterLimits.maxAutoRounds,
             },
             lastSummary: { type: 'string', maxLength: 2000 },
+            receipt: { anyOf: [{ type: 'null' }, deliveryReceiptJsonSchema] },
             resetAutoRounds: { type: 'boolean' },
             escalation: {
               anyOf: [
@@ -225,6 +227,9 @@ export function registerDelegationRoutes(
         delegation.supervisorSessionId !== previous.supervisorSessionId
       ) {
         engine.scheduleFlush(delegation.supervisorSessionId);
+      }
+      if (previous.status === 'active' && delegation.status !== 'active') {
+        engine.reevaluateBatchWait(delegation.supervisorSessionId);
       }
       const escalationRevisionChanged =
         delegation.status === 'needs-human' &&

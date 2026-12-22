@@ -98,6 +98,7 @@ export function registerBootstrapRoute(
         summary,
         scopeKey,
         policy,
+        contextPacks,
         coordinatorSessionId: rawCoordinatorSessionId,
         prompt: rawPrompt,
         launchCoordinator,
@@ -277,6 +278,7 @@ export function registerBootstrapRoute(
         ownerId,
         scopeKey,
         policy,
+        contextPacks,
       });
       let memory: MatterMemoryEntry | undefined;
       try {

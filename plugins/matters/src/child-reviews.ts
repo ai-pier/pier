@@ -15,7 +15,8 @@ import { emitFollowup, emitTransition } from './events.ts';
 interface Options {
   latest(sessionId: string): Activity | undefined;
   read(sessionId: string): Promise<Detail | undefined>;
-  schedule(supervisor: string): void;
+  schedule(supervisor: string, urgent?: boolean): void;
+  reevaluateBatchWait?(supervisor: string): void;
   stopped(): boolean;
 }
 
@@ -127,7 +128,7 @@ export class ChildReviews {
       pendingCallback,
       child: { ...callback(d).child, waiting: false },
     });
-    if (updated && pendingCallback) this.options.schedule(updated.supervisorSessionId);
+    if (updated && pendingCallback) this.options.schedule(updated.supervisorSessionId, true);
     return updated;
   }
 
@@ -225,7 +226,10 @@ export class ChildReviews {
       },
       bumpEscalationRevision: true,
     });
-    if (escalated) await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
+    if (escalated) {
+      await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
+      this.options.reevaluateBatchWait?.(escalated.supervisorSessionId);
+    }
     return escalated;
   }
 }
