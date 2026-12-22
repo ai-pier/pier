@@ -6,8 +6,48 @@ import {
   buildUserMessageExcerpt,
   type MessageExcerpt,
 } from './message-excerpt.ts';
+import { messageExcerptKey } from './message-multiselect.ts';
 import { MessageActionBar } from './MessageActionBar.tsx';
+import { CheckIcon } from './MessageActionIcons.tsx';
+import type { MessageActionsResolver } from './TextSelectionActionPopover.tsx';
 import { useLongPress } from './useLongPress.ts';
+
+function SelectCheckbox({
+  checked,
+  isEn,
+  onToggle,
+}: {
+  checked: boolean;
+  isEn: boolean;
+  onToggle(): void;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={
+        checked
+          ? isEn
+            ? 'Deselect message'
+            : '取消选择此消息'
+          : isEn
+            ? 'Select message'
+            : '选择此消息'
+      }
+      className={'flow-msg-select-box' + (checked ? ' is-checked' : '')}
+      data-testid="message-select-checkbox"
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggle();
+      }}
+    >
+      <span className="flow-msg-select-indicator" aria-hidden="true">
+        {checked && <CheckIcon size={12} />}
+      </span>
+    </button>
+  );
+}
 
 export interface UserMessageBlockProps {
   sessionId: string;
@@ -15,11 +55,16 @@ export interface UserMessageBlockProps {
   pinnedTime?: boolean;
   isEn: boolean;
   attachments?: ReactNode;
+  multiSelectActive?: boolean;
+  selectedMessageKeys?: ReadonlySet<string>;
   onPreviewSession?: (sessionId: string) => void;
   onOpenMention?: (mention: ParsedSessionMention) => void;
   onQuote?: (excerpt: MessageExcerpt) => void;
   onForward?: (excerpt: MessageExcerpt) => void;
+  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
+  onToggleMultiSelect?: (excerpt: MessageExcerpt) => void;
   onOpenSheet: (excerpt: MessageExcerpt) => void;
+  resolveMessageActions?: MessageActionsResolver;
 }
 
 export function UserMessageBlock({
@@ -28,17 +73,29 @@ export function UserMessageBlock({
   pinnedTime,
   isEn,
   attachments,
+  multiSelectActive = false,
+  selectedMessageKeys,
   onPreviewSession,
   onOpenMention,
   onQuote,
   onForward,
+  onEnterMultiSelect,
+  onToggleMultiSelect,
   onOpenSheet,
+  resolveMessageActions,
 }: UserMessageBlockProps) {
   const transform = useContext(BubbleTransformer);
   const excerpt = useMemo(
     () => buildUserMessageExcerpt(sessionId, messages, transform),
     [sessionId, messages, transform],
   );
+  const isSelected = Boolean(
+    multiSelectActive && excerpt && selectedMessageKeys?.has(messageExcerptKey(excerpt)),
+  );
+  const handleToggle = () => {
+    if (excerpt) onToggleMultiSelect?.(excerpt);
+  };
+
   return (
     <UserBubble
       messages={messages}
@@ -46,15 +103,26 @@ export function UserMessageBlock({
       onPreviewSession={onPreviewSession}
       onOpenMention={onOpenMention}
       attachments={attachments}
-      onLongPress={excerpt ? () => onOpenSheet(excerpt) : undefined}
+      selectableMessage={Boolean(excerpt)}
+      multiSelectActive={multiSelectActive && Boolean(excerpt)}
+      multiSelected={isSelected}
+      onToggleMultiSelect={multiSelectActive && excerpt ? handleToggle : undefined}
+      selectControl={
+        multiSelectActive && excerpt ? (
+          <SelectCheckbox checked={isSelected} isEn={isEn} onToggle={handleToggle} />
+        ) : undefined
+      }
+      onLongPress={!multiSelectActive && excerpt ? () => onOpenSheet(excerpt) : undefined}
       actionSlot={
-        excerpt ? (
+        !multiSelectActive && excerpt ? (
           <MessageActionBar
             excerpt={excerpt}
             isEn={isEn}
             onQuote={onQuote}
             onForward={onForward}
+            onEnterMultiSelect={onEnterMultiSelect}
             onOpenSheet={onOpenSheet}
+            resolveMessageActions={resolveMessageActions}
           />
         ) : undefined
       }
@@ -67,9 +135,14 @@ export interface AnswerMessageArticleProps {
   message: Message;
   isStreaming: boolean;
   isEn: boolean;
+  multiSelectActive?: boolean;
+  selectedMessageKeys?: ReadonlySet<string>;
   onQuote?: (excerpt: MessageExcerpt) => void;
   onForward?: (excerpt: MessageExcerpt) => void;
+  onEnterMultiSelect?: (excerpt: MessageExcerpt) => void;
+  onToggleMultiSelect?: (excerpt: MessageExcerpt) => void;
   onOpenSheet: (excerpt: MessageExcerpt) => void;
+  resolveMessageActions?: MessageActionsResolver;
   children: ReactNode;
 }
 
@@ -78,38 +151,65 @@ export function AnswerMessageArticle({
   message,
   isStreaming,
   isEn,
+  multiSelectActive = false,
+  selectedMessageKeys,
   onQuote,
   onForward,
+  onEnterMultiSelect,
+  onToggleMultiSelect,
   onOpenSheet,
+  resolveMessageActions,
   children,
 }: AnswerMessageArticleProps) {
   const excerpt = useMemo(
     () => (isStreaming ? null : buildAssistantMessageExcerpt(sessionId, message)),
     [isStreaming, sessionId, message],
   );
+  const canSelect = Boolean(multiSelectActive && excerpt);
+  const isSelected = Boolean(canSelect && selectedMessageKeys?.has(messageExcerptKey(excerpt!)));
   const longPress = useLongPress({
-    enabled: Boolean(excerpt),
+    enabled: Boolean(excerpt && !multiSelectActive),
     onLongPress: () => {
       if (excerpt) onOpenSheet(excerpt);
     },
   });
 
+  const handleToggle = () => {
+    if (excerpt) onToggleMultiSelect?.(excerpt);
+  };
+
   return (
     <article
-      className="entry entry-assistant"
+      className={
+        'entry entry-assistant' +
+        (canSelect ? ' is-multiselect' : '') +
+        (isSelected ? ' is-selected' : '')
+      }
       data-testid="message"
       data-role={message.role}
       data-message-id={message.id}
+      data-selectable-message={excerpt ? 'true' : undefined}
+      data-selected={isSelected ? 'true' : undefined}
+      onClick={canSelect ? handleToggle : undefined}
       {...longPress}
     >
-      {children}
-      {excerpt && (
+      {canSelect ? (
+        <>
+          <SelectCheckbox checked={isSelected} isEn={isEn} onToggle={handleToggle} />
+          <div className="flow-msg-select-body">{children}</div>
+        </>
+      ) : (
+        children
+      )}
+      {!multiSelectActive && excerpt && (
         <MessageActionBar
           excerpt={excerpt}
           isEn={isEn}
           onQuote={onQuote}
           onForward={onForward}
+          onEnterMultiSelect={onEnterMultiSelect}
           onOpenSheet={onOpenSheet}
+          resolveMessageActions={resolveMessageActions}
         />
       )}
     </article>

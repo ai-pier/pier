@@ -1,0 +1,212 @@
+/* ==========================================================================
+   MessageFlow multi-select mode, plugin action accents & selection popover
+   ========================================================================== */
+
+:where([data-pier-ui]) .flow-msg-actions-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--border-subtle, var(--pier-border, rgba(17, 24, 39, 0.14)));
+}
+
+:where([data-pier-ui]) .flow-msg-action-btn.is-primary {
+  color: var(--link-color, var(--pier-focus, #2563eb));
+}
+
+:where([data-pier-ui]) .flow-msg-action-btn.is-danger {
+  color: var(--tone-danger, var(--pier-error, #dc2626));
+}
+
+:where([data-pier-ui]) .flow-msg-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+:where([data-pier-ui]) .flow-msg-sheet-item.is-primary {
+  color: var(--link-color, var(--pier-focus, #2563eb));
+}
+
+:where([data-pier-ui]) .flow-msg-sheet-item.is-danger {
+  color: var(--tone-danger, var(--pier-error, #dc2626));
+}
+
+:where([data-pier-ui]) .flow-msg-sheet-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Multi-select message rows & checkboxes */
+:where([data-pier-ui]) .entry-assistant.is-multiselect {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px 6px 2px;
+  border-radius: 10px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+
+:where([data-pier-ui]) .entry-assistant.is-multiselect .flow-msg-select-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .flow-user.is-multiselect {
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 6px 6px 48px;
+  border-radius: 10px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+
+:where([data-pier-ui]) .flow-user.is-multiselect > .flow-user-bubble {
+  max-width: min(100%, 440px);
+}
+
+:where([data-pier-ui]) .flow-user.is-multiselect > .flow-msg-select-box {
+  position: absolute;
+  inset-inline-start: 2px;
+  top: 4px;
+}
+
+:where([data-pier-ui]) :is(.entry-assistant, .flow-user).is-multiselect:hover {
+  background: var(--bg-subtle, var(--pier-subtle-fill, rgba(17, 24, 39, 0.04)));
+}
+
+:where([data-pier-ui]) :is(.entry-assistant, .flow-user).is-multiselect.is-selected {
+  background: var(--bg-active, rgba(37, 99, 235, 0.08));
+  box-shadow: inset 0 0 0 1px var(--border-strong, rgba(37, 99, 235, 0.28));
+}
+
+:where([data-pier-ui]) .flow-msg-select-box {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where([data-pier-ui]) .flow-msg-select-box:focus-visible {
+  outline: 2px solid var(--link-color, var(--pier-focus, #2563eb));
+  outline-offset: 1px;
+}
+
+:where([data-pier-ui]) .flow-msg-select-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border-strong, var(--pier-border, rgba(17, 24, 39, 0.35)));
+  background: var(--bg-canvas, var(--pier-surface-elevated, #ffffff));
+  color: var(--ink-inverse, #ffffff);
+  transition:
+    background-color 110ms ease,
+    border-color 110ms ease;
+}
+
+:where([data-pier-ui]) .flow-msg-select-box.is-checked .flow-msg-select-indicator {
+  border-color: var(--accent, var(--link-color, #2563eb));
+  background: var(--accent, var(--link-color, #2563eb));
+}
+
+@media (max-width: 760px) {
+  :where([data-pier-ui]) .flow-msg-select-box {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  :where([data-pier-ui]) .flow-user.is-multiselect {
+    padding-left: 50px;
+  }
+}
+
+/* Partial text selection floating popover */
+:where([data-pier-ui]).flow-msg-selection-popover {
+  position: fixed;
+  z-index: 980;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-width: calc(100vw - 20px);
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, var(--pier-border, rgba(17, 24, 39, 0.14)));
+  background: var(--bg-elevated, var(--pier-surface-elevated, #ffffff));
+  color: var(--ink-primary, var(--pier-text, #111827));
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(15, 23, 42, 0.16));
+}
+
+:where([data-pier-ui]) .flow-msg-selection-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-primary, var(--pier-text, #111827));
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+:where([data-pier-ui]) .flow-msg-selection-btn:hover:not(:disabled) {
+  background: var(--bg-hover, var(--pier-tool-hover, rgba(17, 24, 39, 0.06)));
+}
+
+:where([data-pier-ui]) .flow-msg-selection-btn:focus-visible {
+  outline: 2px solid var(--link-color, var(--pier-focus, #2563eb));
+  outline-offset: 1px;
+}
+
+:where([data-pier-ui]) .flow-msg-selection-btn.is-primary {
+  color: var(--link-color, var(--pier-focus, #2563eb));
+}
+
+:where([data-pier-ui]) .flow-msg-selection-btn.is-danger {
+  color: var(--tone-danger, var(--pier-error, #dc2626));
+}
+
+:where([data-pier-ui]) .flow-msg-selection-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+@media (max-width: 760px) {
+  :where([data-pier-ui]) .flow-msg-selection-btn {
+    min-height: 40px;
+    padding: 0 11px;
+    font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where([data-pier-ui]) :is(.entry-assistant, .flow-user).is-multiselect,
+  :where([data-pier-ui]) .flow-msg-select-indicator,
+  :where([data-pier-ui]) .flow-msg-selection-btn {
+    transition: none;
+  }
+}

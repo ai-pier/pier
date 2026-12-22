@@ -221,6 +221,12 @@ export function useMentionPlugins() {
   return useMemo(() => host && { ranks: host.ranks }, [host, version]);
 }
 
+export function useMessageActionPlugins() {
+  const host = usePierPluginHost(true);
+  const version = host?.getSnapshot().version;
+  return useMemo(() => host && { messageActions: host.messageActions, version }, [host, version]);
+}
+
 export type CoordinatorAssistHandler = (
   request: PierCoordinatorAssistRequest,
 ) => void | PierCoordinatorAssistResult | Promise<void | PierCoordinatorAssistResult>;

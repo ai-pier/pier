@@ -30,6 +30,7 @@ import { Header } from './SessionFields.tsx';
 import { ThreadTopEscalations } from './ThreadTopEscalations.tsx';
 import { CoordinatorHandoverEscape } from './CoordinatorHandoverEscape.tsx';
 import { MatterOverlayHost } from './MatterOverlayHost.tsx';
+import { createSaveMemoryController } from './message-memory-action.ts';
 import { registerMentionRanker } from './mentions.ts';
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
 const TOAST_EXIT_MS = 220;
@@ -44,6 +45,7 @@ export function register(host: PierWebPluginHost) {
   });
   let workspace: MatterWorkspaceSnapshot | undefined;
   let active = '';
+  let activeInitialTab: 'overview' | 'memory' | 'members' | undefined;
   let parent: string | null = null;
   let promoteTarget: Session | null = null;
   let importGroupsOpen = false;
@@ -188,8 +190,9 @@ export function register(host: PierWebPluginHost) {
     }, delay);
   }
 
-  function open(id: string) {
+  function open(id: string, initialTab?: 'overview' | 'memory' | 'members') {
     active = id;
+    activeInitialTab = id ? initialTab : undefined;
     if (id) {
       promoteTarget = null;
       importGroupsOpen = false;
@@ -248,6 +251,11 @@ export function register(host: PierWebPluginHost) {
   }
 
   const getWorkspace = () => workspace;
+  const saveMemoryCtrl = createSaveMemoryController({
+    host,
+    getWorkspace,
+    onInvalidate: () => host.invalidate(),
+  });
   const scope = createSidebarScope(host, getWorkspace, refresh);
   const { syncCoordReadCursors, recordSessionForScope } = scope;
   const unregisterCoordinatorResolver =
@@ -431,12 +439,16 @@ export function register(host: PierWebPluginHost) {
       errorClosing={errorClosing}
       isConnectionOffline={isConnectionOffline()}
       quickPromoteToast={quickPromoteCtrl.getToast()}
+      savedMemoryToast={saveMemoryCtrl.getToast()}
+      saveMemoryDraft={saveMemoryCtrl.getDraft()}
       active={active}
+      activeInitialTab={activeInitialTab}
       parent={parent}
       promoteTarget={promoteTarget}
       importGroupsOpen={importGroupsOpen}
       dismissError={dismissError}
       dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
+      dismissSavedMemoryToast={saveMemoryCtrl.dismissToast}
       undoQuickPromote={() => void quickPromoteCtrl.undoQuickPromote()}
       clearActionError={clearActionError}
       showActionError={showActionError}
@@ -444,6 +456,11 @@ export function register(host: PierWebPluginHost) {
       openImportGroups={openImportGroups}
       closeImportGroups={closeImportGroups}
       closePromoteModal={closePromoteModal}
+      closeSaveMemoryModal={saveMemoryCtrl.closeModal}
+      onMemorySaved={async (saved) => {
+        saveMemoryCtrl.notifySaved(saved);
+        await refreshWorkspaceNow();
+      }}
       createSession={createSession}
       focusBootstrappedMatter={focusBootstrappedMatter}
       refreshWorkspaceNow={refreshWorkspaceNow}
@@ -542,6 +559,7 @@ export function register(host: PierWebPluginHost) {
 
   return () => {
     disposed = true;
+    saveMemoryCtrl.dispose();
     quickPromoteCtrl.dispose();
     clearErrorTimers();
     clearQueryRetryTimer();

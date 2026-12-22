@@ -151,6 +151,7 @@ export function MatterDrawer({
   runtimes = [],
   isEn = false,
   matterId,
+  initialTab,
   createParentId,
   onClose,
   onSelectMatter,
@@ -167,6 +168,7 @@ export function MatterDrawer({
   runtimes?: readonly RuntimeSource[];
   isEn?: boolean;
   matterId: string;
+  initialTab?: DrawerTab;
   createParentId?: string | null;
   onClose(): void;
   onSelectMatter(matterId: string): void;
@@ -178,7 +180,7 @@ export function MatterDrawer({
 }) {
   const cache = useQueryClient();
   const isCreateMode = matterId === '__create__';
-  const [tab, setTab] = useState<DrawerTab>('overview');
+  const [tab, setTab] = useState<DrawerTab>(initialTab ?? 'overview');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [quickBindKey, setQuickBindKey] = useState('');

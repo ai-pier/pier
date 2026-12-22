@@ -1,0 +1,174 @@
+/* ==========================================================================
+   Multi-select docked bottom thumb bar & forward error wrapper
+   ========================================================================== */
+
+.fwd-error-wrap {
+  flex: none;
+  padding: 0 16px 8px;
+}
+
+.fwd-toast.is-error {
+  border-color: var(--tone-danger-border);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+}
+
+.thread[data-multiselect='true'] .composer {
+  display: none;
+}
+
+.msel-bar {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-md, 0 -4px 16px rgba(15, 23, 42, 0.08));
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  z-index: 20;
+}
+
+.msel-bar-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.msel-bar-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.msel-bar-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.msel-bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.msel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 110ms ease,
+    border-color 110ms ease,
+    color 110ms ease;
+}
+
+.msel-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.msel-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.msel-btn.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--ink-inverse);
+}
+
+.msel-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+
+.msel-btn.is-accent {
+  border-color: var(--link-color);
+  color: var(--link-color);
+  background: var(--bg-canvas);
+}
+
+.msel-btn.is-danger {
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
+  background: var(--tone-danger-bg);
+}
+
+.msel-btn.is-copied {
+  border-color: var(--tone-running, #047857);
+  color: var(--tone-running, #047857);
+}
+
+.msel-btn.is-error {
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
+}
+
+.msel-btn.is-cancel {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.msel-btn.is-cancel:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+@media (max-width: 760px) {
+  .fwd-error-wrap {
+    padding: 0 14px 8px;
+  }
+
+  .msel-bar {
+    padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .msel-bar-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .msel-bar-head {
+    justify-content: space-between;
+  }
+
+  .msel-bar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .msel-btn {
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+
+  .msel-bar-actions .msel-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}

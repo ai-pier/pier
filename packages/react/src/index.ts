@@ -14,6 +14,20 @@ export {
   type FormatQuoteOptions,
   type MessageExcerpt,
 } from './flow/message-excerpt.ts';
+export {
+  formatMergedCopyText,
+  formatMergedForwardedExcerpts,
+  formatMergedQuotedExcerpts,
+} from './flow/message-excerpt-batch.ts';
+export { messageExcerptKey, sortExcerptsByTimeline } from './flow/message-multiselect.ts';
+export {
+  computeSelectionPopoverPosition,
+  extractSelectionExcerptFromDom,
+  type ExtractedSelectionState,
+  type SelectionPopoverPosition,
+  type SelectionRectLike,
+} from './flow/selection-excerpt.ts';
+export type { MessageActionsResolver } from './flow/TextSelectionActionPopover.tsx';
 export { acquireBodyScrollLock } from './flow/scroll-lock.ts';
 export {
   PierSessionPicker,

@@ -190,6 +190,7 @@ export function SessionThreadPane({
   const messageActions = useThreadMessageActions({
     sessionId: selected,
     sourceSession: session,
+    messages: transcript?.messages,
     sessions: catalogSessions,
     client: api,
     canReply,
@@ -228,6 +229,7 @@ export function SessionThreadPane({
     <main
       ref={pane}
       className="thread"
+      data-multiselect={messageActions.multiSelectActive ? 'true' : undefined}
       aria-label={ariaLabel || '当前会话'}
       onFocusCapture={onActivatePane}
       onPointerDownCapture={onActivatePane}
@@ -327,8 +329,7 @@ export function SessionThreadPane({
                       : undefined
                   }
                   onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
-                  onQuoteMessage={messageActions.onQuoteMessage}
-                  onForwardMessage={messageActions.onForwardMessage}
+                  messageActions={messageActions.flowProps}
                 />
               </SessionCards>
               {(current.canReview || !!current.approvals?.length) && !stale && (
@@ -367,6 +368,7 @@ export function SessionThreadPane({
                     : undefined
                 }
               />
+              {messageActions.bottomBar}
             </>
           )}
         </SubmissionHandoff>

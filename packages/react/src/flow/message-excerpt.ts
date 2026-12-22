@@ -8,6 +8,7 @@ export interface MessageExcerpt {
   role: 'user' | 'assistant';
   text: string;
   at?: string;
+  isPartialSelection?: boolean;
 }
 
 export interface FormatQuoteOptions {
@@ -32,11 +33,11 @@ const LEGACY_SESSION_MENTIONS_BLOCK =
 const STANDALONE_MENTION_ENVELOPE = /\n*<pier-mentions>[\s\S]*?<\/pier-mentions>\s*$/g;
 const LEADING_PEER_ENVELOPE = /^<pier-peer-message\b[^>]*>[\s\S]*?<\/pier-peer-message>\s*/;
 
-function normalizeLineEndings(value: string): string {
+export function normalizeLineEndings(value: string): string {
   return value.replace(/\r\n?/g, '\n');
 }
 
-function stripInternalEnvelopes(raw: string): string {
+export function stripInternalEnvelopes(raw: string): string {
   const normalized = normalizeLineEndings(raw);
   const parsed = parsePromptEnvelopes(normalized);
   return parsed.text
@@ -46,7 +47,7 @@ function stripInternalEnvelopes(raw: string): string {
     .trim();
 }
 
-function clipExcerptBody(text: string, maxChars: number, isEn: boolean): string {
+export function clipExcerptBody(text: string, maxChars: number, isEn: boolean): string {
   const limit = Math.max(64, Math.floor(maxChars));
   if (text.length <= limit) return text;
   const suffix = isEn ? '\n… (truncated)' : '\n…（已截断）';
@@ -54,14 +55,14 @@ function clipExcerptBody(text: string, maxChars: number, isEn: boolean): string 
   return text.slice(0, keep).trimEnd() + suffix;
 }
 
-function toMarkdownBlockquote(text: string): string {
+export function toMarkdownBlockquote(text: string): string {
   return text
     .split('\n')
     .map((line) => (line.length > 0 ? `> ${line}` : '>'))
     .join('\n');
 }
 
-function sanitizeSourceTitle(raw: string | undefined): string {
+export function sanitizeSourceTitle(raw: string | undefined): string {
   if (!raw) return '';
   return raw
     .replace(/[\r\n\t]+/g, ' ')
