@@ -194,16 +194,12 @@ export function Workspace({
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
     setManualRefreshEpoch((n) => n + 1);
-    if (selected) {
-      void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
-    }
+    if (selected) void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
   };
-
   const handleConnectionRetry = () => {
     retryConnection();
     refresh();
   };
-
   const openMobileOverlay = (kind: 'devices' | 'providers') =>
     kind === 'devices' ? setShowDevices(true) : setShowProviders(true);
 
@@ -220,9 +216,7 @@ export function Workspace({
     const forceDevice = opts?.deviceId !== undefined;
     const preserveForm =
       !forceDevice && !opts?.loadFromHomeDraft && !opts?.sourceSessionId && !selected;
-    if (opts?.loadFromHomeDraft) {
-      setHomeResetKey((n) => n + 1);
-    }
+    if (opts?.loadFromHomeDraft) setHomeResetKey((n) => n + 1);
     openNewSessionHome({
       ...(sourceContext ?? {}),
       ...(forceDevice ? { deviceId: opts.deviceId } : {}),

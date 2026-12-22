@@ -16,8 +16,22 @@ import {
 import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/runtime';
 import type { Binding } from '@ai-pier/core/service';
 import { z } from 'zod';
+import {
+  readRuntimePackageMetadata,
+  upsertRuntimePackage,
+  type RuntimePackageMetadata,
+} from './runtime-package-metadata.ts';
 
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
+const DEFAULT_RUNTIME_INSTALL_TIMEOUT_MS = 120_000;
+
+function resolveRuntimeInstallTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const raw = env.PIER_RUNTIME_INSTALL_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_RUNTIME_INSTALL_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 600_000) return parsed;
+  return DEFAULT_RUNTIME_INSTALL_TIMEOUT_MS;
+}
 export const NPM_SPEC_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
 
@@ -296,10 +310,13 @@ async function runNpmInstall(
   if (registry) baseArgs.push('--registry', registry);
   baseArgs.push(spec);
 
+  const timeout = resolveRuntimeInstallTimeoutMs(env);
   try {
     await npmRunner(baseArgs, {
       env,
       maxBuffer: 10 * 1024 * 1024,
+      timeout,
+      killSignal: 'SIGKILL',
     });
   } catch (error) {
     const stderr = String((error as { stderr?: string })?.stderr ?? '');
@@ -323,6 +340,8 @@ async function runNpmInstall(
         await npmRunner(retryArgs, {
           env,
           maxBuffer: 10 * 1024 * 1024,
+          timeout,
+          killSignal: 'SIGKILL',
         });
         return;
       } catch (retryError) {
@@ -590,6 +609,16 @@ export async function addRuntimeEntries(
   }
 
   await writeRuntimeEntries(file, entries);
+  const existingMeta: RuntimePackageMetadata = await readRuntimePackageMetadata(stateDir).catch(
+    (): RuntimePackageMetadata => ({}),
+  );
+  const explicitRegistry = opts.registry?.trim() || undefined;
+  for (const item of added) {
+    if (!item.packageName) continue;
+    if (item.installedFrom && looksLikeLocalPath(item.installedFrom)) continue;
+    const effectiveRegistry = explicitRegistry ?? existingMeta[item.packageName]?.registry;
+    await upsertRuntimePackage(stateDir, item.packageName, effectiveRegistry);
+  }
   return { file, added, restartRequired: true };
 }
 

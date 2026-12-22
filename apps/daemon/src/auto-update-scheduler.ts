@@ -1,185 +1,70 @@
-import type { Session } from '@ai-pier/core';
 import {
   AUTO_UPDATE_FAILURE_BACKOFF_MS,
+  appendSkippedVersions,
   evaluateAutoUpdateEligibility,
+  hasInProgressUpgrade,
+  isTransientUpgradeFailure,
   patchAutoUpdateConfig,
   readAutoUpdateState,
   reconcilePostRestartUpgradeState,
-  writeAutoUpdateState,
+  updateAutoUpdateRuntimeState,
   type AutoUpdateConfigPatch,
   type AutoUpdateEligibility,
   type AutoUpdateState,
-  type PendingExtensionUpdate,
 } from './auto-update-config.ts';
+import { checkForUpdates, type CheckUpdatesResult } from './auto-update-checker.ts';
 import {
-  checkForUpdates,
-  isSafeAutoUpdateVersion,
-  type CheckUpdatesResult,
-  type FetchLike,
-} from './auto-update-checker.ts';
-import type { SelfRestartEvidence } from './workspace-restart.ts';
+  hasPendingCliUpdate,
+  isBackedOff,
+  isDaemonIdleForUpdate,
+  type AutoUpdateApplyPlan,
+  type AutoUpdateApplyResult,
+  type AutoUpdateLogger,
+  type AutoUpdateScheduler,
+  type AutoUpdateSchedulerDeps,
+  type AutoUpdateStatusSnapshot,
+  type IdleCheckDeps,
+  type IdleCheckResult,
+} from './auto-update-idle.ts';
+
+export {
+  isDaemonIdleForUpdate,
+  type AutoUpdateApplyPlan,
+  type AutoUpdateApplyResult,
+  type AutoUpdateLogger,
+  type AutoUpdateScheduler,
+  type AutoUpdateSchedulerDeps,
+  type AutoUpdateStatusSnapshot,
+  type IdleCheckDeps,
+  type IdleCheckResult,
+};
 
 export const AUTO_UPDATE_BUSY_RETRY_MS = 60_000;
+export const AUTO_UPDATE_IN_PROGRESS_RETRY_MS = 5_000;
+export const AUTO_UPDATE_POST_RESTART_RECONCILE_DELAY_MS = 3_000;
 export const AUTO_UPDATE_INITIAL_DELAY_MIN_MS = 30_000;
 export const AUTO_UPDATE_INITIAL_DELAY_MAX_MS = 90_000;
 export const AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC = 180;
-
-export interface IdleCheckDeps {
-  listLocalSessions: () => Promise<readonly Session[] | undefined>;
-  hasActiveInteractions?: () => boolean;
-}
-
-export interface IdleCheckResult {
-  idle: boolean;
-  reason?: 'sessions_unavailable' | 'session_running' | 'session_waiting' | 'active_interactions';
-  runningCount: number;
-  waitingCount: number;
-}
-
-export async function isDaemonIdleForUpdate(deps: IdleCheckDeps): Promise<IdleCheckResult> {
-  if (deps.hasActiveInteractions?.()) {
-    return {
-      idle: false,
-      reason: 'active_interactions',
-      runningCount: 0,
-      waitingCount: 0,
-    };
-  }
-  let sessions: readonly Session[] | undefined;
-  try {
-    sessions = await deps.listLocalSessions();
-  } catch {
-    return {
-      idle: false,
-      reason: 'sessions_unavailable',
-      runningCount: 0,
-      waitingCount: 0,
-    };
-  }
-  if (!sessions) {
-    return {
-      idle: false,
-      reason: 'sessions_unavailable',
-      runningCount: 0,
-      waitingCount: 0,
-    };
-  }
-  let runningCount = 0;
-  let waitingCount = 0;
-  for (const session of sessions) {
-    if (session.activity?.state === 'running') runningCount += 1;
-    if (Array.isArray(session.activity?.waiting) && session.activity.waiting.length > 0) {
-      waitingCount += 1;
-    }
-  }
-  if (runningCount > 0) {
-    return { idle: false, reason: 'session_running', runningCount, waitingCount };
-  }
-  if (waitingCount > 0) {
-    return { idle: false, reason: 'session_waiting', runningCount, waitingCount };
-  }
-  return { idle: true, runningCount: 0, waitingCount: 0 };
-}
-
-export interface AutoUpdateApplyPlan {
-  entryScript: string;
-  targetVersion?: string;
-  pendingExtensions: readonly PendingExtensionUpdate[];
-}
-
-export interface AutoUpdateStatusSnapshot extends AutoUpdateState {
-  currentVersion: string;
-  eligible: boolean;
-  ineligibleReason: AutoUpdateEligibility['ineligibleReason'];
-  ineligibleMessage: string | null;
-  canSelfRestart: boolean;
-  hasUpdate: boolean;
-  expectedReturnSec: number;
-}
-
-export interface AutoUpdateApplyResult {
-  applied: boolean;
-  reason?: 'up_to_date';
-  expectedReturnSec: number;
-  targetVersion: string | null;
-  pendingExtensions: PendingExtensionUpdate[];
-  trigger?: () => Promise<void>;
-  status: AutoUpdateStatusSnapshot;
-}
-
-export interface AutoUpdateLogger {
-  info?(fields: Record<string, unknown>, message: string): void;
-  warn?(fields: Record<string, unknown>, message: string): void;
-  error?(fields: Record<string, unknown>, message: string): void;
-}
-
-export interface AutoUpdateSchedulerDeps {
-  stateDir: string;
-  currentVersion: string;
-  env?: NodeJS.ProcessEnv;
-  entryScript?: string;
-  cliRegistry?: string;
-  npmrcPath?: string;
-  listLocalSessions: () => Promise<readonly Session[] | undefined>;
-  hasActiveInteractions?: () => boolean;
-  isDraining?: () => boolean;
-  /** Runs the guarded upgrade (extensions + optional CLI + restart/rollback). */
-  triggerUpgrade: (plan: AutoUpdateApplyPlan) => Promise<void>;
-  /** Optional eligibility overrides for embedders and tests. */
-  getSelfRestart?: () => SelfRestartEvidence;
-  isControlLockHeld?: () => Promise<boolean>;
-  /** Test seams. */
-  fetchImpl?: FetchLike;
-  checkUpdatesImpl?: typeof checkForUpdates;
-  now?: () => number;
-  random?: () => number;
-  busyRetryMs?: number;
-  initialDelayMs?: number;
-  log?: AutoUpdateLogger;
-}
-
-export interface AutoUpdateScheduler {
-  start(): void;
-  close(): void;
-  notifyActivity(): void;
-  getStatus(): Promise<AutoUpdateStatusSnapshot>;
-  updateConfig(patch: AutoUpdateConfigPatch): Promise<AutoUpdateStatusSnapshot>;
-  checkNow(): Promise<AutoUpdateStatusSnapshot>;
-  prepareApply(options?: { force?: boolean }): Promise<AutoUpdateApplyResult>;
-  /** Exposed for deterministic unit testing of one scheduling tick. */
-  runCycleNow(): Promise<void>;
-}
-
-function hasPendingCliUpdate(state: AutoUpdateState, currentVersion: string): boolean {
-  return isSafeAutoUpdateVersion(
-    currentVersion,
-    state.lastKnownLatest,
-    state.skippedVersions,
-    '@ai-pier/cli',
-  );
-}
-
-function isBackedOff(state: AutoUpdateState, nowMs: number): boolean {
-  if (!state.pausedUntil) return false;
-  const ts = Date.parse(state.pausedUntil);
-  return Number.isFinite(ts) && ts > nowMs;
-}
 
 export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUpdateScheduler {
   const now = deps.now ?? (() => Date.now());
   const random = deps.random ?? Math.random;
   const busyRetryMs = deps.busyRetryMs ?? AUTO_UPDATE_BUSY_RETRY_MS;
+  const reconcileDelayMs =
+    deps.postRestartReconcileDelayMs ?? AUTO_UPDATE_POST_RESTART_RECONCILE_DELAY_MS;
   const checkImpl = deps.checkUpdatesImpl ?? checkForUpdates;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let started = false;
   let idleSinceMs: number | null = null;
+  let updatingForRestart = false;
   let inFlightCheck: Promise<AutoUpdateStatusSnapshot> | undefined;
   let inFlightCycle: Promise<void> | undefined;
   let abortController = new AbortController();
 
-  function clearTimer() {
+  function clearCycleTimer() {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
@@ -188,19 +73,31 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
 
   function scheduleNext(delayMs: number) {
     if (closed || !started) return;
-    clearTimer();
-    const safeDelay = Math.max(10, Math.round(delayMs));
-    timer = setTimeout(() => {
-      timer = undefined;
-      void runCycleNow();
-    }, safeDelay);
+    clearCycleTimer();
+    timer = setTimeout(
+      () => {
+        timer = undefined;
+        void runCycleNow();
+      },
+      Math.max(10, Math.round(delayMs)),
+    );
     timer.unref();
   }
 
   function computeJitteredIntervalMs(intervalMin: number): number {
-    const baseMs = intervalMin * 60_000;
-    const jitterFactor = 0.9 + random() * 0.2;
-    return Math.max(1000, Math.round(baseMs * jitterFactor));
+    return Math.max(1000, Math.round(intervalMin * 60_000 * (0.9 + random() * 0.2)));
+  }
+
+  function reconcileState(): AutoUpdateState {
+    try {
+      return reconcilePostRestartUpgradeState(deps.stateDir, deps.currentVersion, now());
+    } catch (error) {
+      deps.log?.warn?.(
+        { error: error instanceof Error ? error.message : String(error) },
+        'pier.auto_update.reconcile_failed',
+      );
+      return readAutoUpdateState(deps.stateDir);
+    }
   }
 
   async function evaluateEligibility(): Promise<AutoUpdateEligibility> {
@@ -217,10 +114,12 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     state: AutoUpdateState,
     eligibility: AutoUpdateEligibility,
   ): AutoUpdateStatusSnapshot {
-    const cliHasUpdate = hasPendingCliUpdate(state, deps.currentVersion);
-    const hasUpdate = cliHasUpdate || state.pendingExtensions.length > 0;
+    const effectivePending = state.includeExtensions ? state.pendingExtensions : [];
+    const hasUpdate =
+      hasPendingCliUpdate(state, deps.currentVersion) || effectivePending.length > 0;
     return {
       ...state,
+      pendingExtensions: effectivePending,
       currentVersion: deps.currentVersion,
       eligible: eligibility.eligible,
       ineligibleReason: eligibility.ineligibleReason,
@@ -232,17 +131,12 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   }
 
   async function getStatus(): Promise<AutoUpdateStatusSnapshot> {
-    const state = readAutoUpdateState(deps.stateDir);
-    const eligibility = await evaluateEligibility();
-    return buildSnapshot(state, eligibility);
+    return buildSnapshot(reconcileState(), await evaluateEligibility());
   }
 
   async function executeCheck(): Promise<AutoUpdateStatusSnapshot> {
-    const before = readAutoUpdateState(deps.stateDir);
-    writeAutoUpdateState(deps.stateDir, {
-      ...before,
-      phase: 'checking',
-    });
+    const before = reconcileState();
+    updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({ ...latest, phase: 'checking' }));
 
     let result: CheckUpdatesResult;
     try {
@@ -258,37 +152,38 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
         signal: abortController.signal,
       });
     } catch (error) {
-      const latestState = readAutoUpdateState(deps.stateDir);
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 512);
-      const failed = writeAutoUpdateState(deps.stateDir, {
-        ...latestState,
+      const failed = updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
+        ...latest,
         lastCheckedAt: new Date(now()).toISOString(),
         phase: 'failed',
         lastError: message,
-      });
+      }));
       deps.log?.warn?.({ error: message }, 'pier.auto_update.check_failed');
       return buildSnapshot(failed, await evaluateEligibility());
     }
 
-    const latestState = readAutoUpdateState(deps.stateDir);
     const partialError = result.errors.length > 0 ? result.errors.join('; ').slice(0, 512) : null;
-    const nextPhase = result.hasUpdate
-      ? latestState.phase === 'deferred_busy'
-        ? 'deferred_busy'
-        : 'update_available'
-      : partialError && !result.cliLatest && result.pendingExtensions.length === 0
-        ? 'failed'
-        : 'idle';
-
-    const updated = writeAutoUpdateState(deps.stateDir, {
-      ...latestState,
-      lastCheckedAt: result.checkedAt,
-      lastKnownLatest: result.cliLatest,
-      pendingExtensions: result.pendingExtensions,
-      phase: nextPhase,
-      lastError: partialError,
+    const updated = updateAutoUpdateRuntimeState(deps.stateDir, (latest) => {
+      const filteredExtensions = latest.includeExtensions ? result.pendingExtensions : [];
+      const hasEffectiveUpdate = result.cliUpdateAvailable || filteredExtensions.length > 0;
+      const nextPhase = hasEffectiveUpdate
+        ? latest.phase === 'deferred_busy' && latest.enabled
+          ? 'deferred_busy'
+          : 'update_available'
+        : partialError && !result.cliLatest && filteredExtensions.length === 0
+          ? 'failed'
+          : 'idle';
+      return {
+        ...latest,
+        lastCheckedAt: result.checkedAt,
+        lastKnownLatest: result.cliLatest,
+        pendingExtensions: filteredExtensions,
+        phase: nextPhase,
+        lastError: partialError,
+      };
     });
-    if (!result.hasUpdate) idleSinceMs = null;
+    if (!updated.lastKnownLatest && updated.pendingExtensions.length === 0) idleSinceMs = null;
     return buildSnapshot(updated, await evaluateEligibility());
   }
 
@@ -301,11 +196,12 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   }
 
   async function updateConfig(patch: AutoUpdateConfigPatch): Promise<AutoUpdateStatusSnapshot> {
+    reconcileState();
     const next = patchAutoUpdateConfig(deps.stateDir, patch);
     const eligibility = await evaluateEligibility();
     if (!next.enabled) {
       idleSinceMs = null;
-      clearTimer();
+      clearCycleTimer();
     } else if (started && eligibility.eligible) {
       scheduleNext(computeJitteredIntervalMs(next.checkIntervalMin));
     }
@@ -313,23 +209,42 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   }
 
   async function triggerUpgradeAndRecord(plan: AutoUpdateApplyPlan): Promise<void> {
-    const current = readAutoUpdateState(deps.stateDir);
-    writeAutoUpdateState(deps.stateDir, {
-      ...current,
+    updatingForRestart = true;
+    updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
+      ...latest,
       phase: 'updating',
       lastAttemptAt: new Date(now()).toISOString(),
       lastError: null,
-    });
+    }));
     try {
       await deps.triggerUpgrade(plan);
     } catch (error) {
+      updatingForRestart = false;
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 512);
-      const after = readAutoUpdateState(deps.stateDir);
-      writeAutoUpdateState(deps.stateDir, {
-        ...after,
-        phase: 'failed',
-        lastError: message,
-        pausedUntil: new Date(now() + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString(),
+      const shouldBlacklist = !isTransientUpgradeFailure(message);
+      updateAutoUpdateRuntimeState(deps.stateDir, (latest) => {
+        const additions: string[] = [];
+        if (shouldBlacklist) {
+          if (plan.targetVersion && plan.targetVersion !== deps.currentVersion) {
+            additions.push(plan.targetVersion);
+          } else {
+            for (const ext of plan.pendingExtensions) {
+              additions.push(`${ext.packageName}@${ext.latestVersion}`);
+            }
+          }
+        }
+        const skippedVersions = appendSkippedVersions(latest.skippedVersions, additions);
+        return {
+          ...latest,
+          phase: 'failed',
+          lastError: message,
+          pausedUntil: new Date(now() + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString(),
+          skippedVersions,
+          lastKnownLatest:
+            plan.targetVersion && skippedVersions.includes(plan.targetVersion)
+              ? null
+              : latest.lastKnownLatest,
+        };
       });
       idleSinceMs = null;
       deps.log?.error?.({ error: message }, 'pier.auto_update.apply_failed');
@@ -339,16 +254,29 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
 
   async function prepareApply(options: { force?: boolean } = {}): Promise<AutoUpdateApplyResult> {
     const force = options.force === true;
+    reconcileState();
     const eligibility = await evaluateEligibility();
     if (!eligibility.eligible || !eligibility.entryScript) {
       throw new Error(eligibility.ineligibleMessage ?? '当前环境不支持自动更新与重启。');
     }
 
     let snapshot = await getStatus();
-    if (!snapshot.hasUpdate && !snapshot.lastCheckedAt) {
+    if (!force && isBackedOff(snapshot, now())) {
+      return {
+        applied: false,
+        reason: 'backed_off',
+        pausedUntil: snapshot.pausedUntil,
+        expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
+        targetVersion: null,
+        pendingExtensions: [],
+        status: snapshot,
+      };
+    }
+
+    if (!snapshot.hasUpdate && (!snapshot.lastCheckedAt || force)) {
       snapshot = await checkNow();
     }
-    if (!snapshot.hasUpdate && !force) {
+    if (!snapshot.hasUpdate) {
       return {
         applied: false,
         reason: 'up_to_date',
@@ -359,12 +287,16 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       };
     }
 
-    if (force && !snapshot.hasUpdate) {
-      snapshot = await checkNow();
-      if (!snapshot.hasUpdate) {
+    if (!force) {
+      const idleCheck = await isDaemonIdleForUpdate({
+        listLocalSessions: deps.listLocalSessions,
+        hasActiveInteractions: deps.hasActiveInteractions,
+      });
+      if (!idleCheck.idle) {
         return {
           applied: false,
-          reason: 'up_to_date',
+          reason: 'daemon_busy',
+          busyReason: idleCheck.reason,
           expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
           targetVersion: null,
           pendingExtensions: [],
@@ -373,26 +305,39 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       }
     }
 
-    const cliTarget = hasPendingCliUpdate(snapshot, deps.currentVersion)
-      ? (snapshot.lastKnownLatest ?? undefined)
+    const latestConfig = readAutoUpdateState(deps.stateDir);
+    const effectiveExtensions = latestConfig.includeExtensions ? snapshot.pendingExtensions : [];
+    const cliTarget = hasPendingCliUpdate(latestConfig, deps.currentVersion)
+      ? (latestConfig.lastKnownLatest ?? undefined)
       : undefined;
+    if (!cliTarget && effectiveExtensions.length === 0) {
+      return {
+        applied: false,
+        reason: 'up_to_date',
+        expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
+        targetVersion: null,
+        pendingExtensions: [],
+        status: buildSnapshot(latestConfig, eligibility),
+      };
+    }
+
     const plan: AutoUpdateApplyPlan = {
       entryScript: eligibility.entryScript,
       ...(cliTarget ? { targetVersion: cliTarget } : {}),
-      pendingExtensions: snapshot.pendingExtensions,
+      pendingExtensions: effectiveExtensions,
     };
 
     return {
       applied: true,
       expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
       targetVersion: cliTarget ?? null,
-      pendingExtensions: [...snapshot.pendingExtensions],
+      pendingExtensions: [...effectiveExtensions],
       trigger: async () => {
         if (force) {
-          writeAutoUpdateState(deps.stateDir, {
-            ...readAutoUpdateState(deps.stateDir),
+          updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
+            ...latest,
             pausedUntil: null,
-          });
+          }));
         }
         await triggerUpgradeAndRecord(plan);
       },
@@ -402,7 +347,12 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
 
   async function runCycleInternal(): Promise<void> {
     if (closed || deps.isDraining?.()) return;
-    let state = readAutoUpdateState(deps.stateDir);
+    if (hasInProgressUpgrade(deps.stateDir)) {
+      scheduleNext(AUTO_UPDATE_IN_PROGRESS_RETRY_MS);
+      return;
+    }
+
+    let state = reconcileState();
     if (!state.enabled) {
       idleSinceMs = null;
       return;
@@ -428,21 +378,25 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
 
     const intervalMs = state.checkIntervalMin * 60_000;
     const lastCheckedMs = state.lastCheckedAt ? Date.parse(state.lastCheckedAt) : 0;
-    const needsCheck =
-      !lastCheckedMs || !Number.isFinite(lastCheckedMs) || currentNow - lastCheckedMs >= intervalMs;
-
-    if (needsCheck) {
+    if (
+      !lastCheckedMs ||
+      !Number.isFinite(lastCheckedMs) ||
+      currentNow - lastCheckedMs >= intervalMs
+    ) {
       const checked = await checkNow();
       state = readAutoUpdateState(deps.stateDir);
+      if (!state.enabled) {
+        idleSinceMs = null;
+        return;
+      }
       if (!checked.hasUpdate) {
         scheduleNext(computeJitteredIntervalMs(state.checkIntervalMin));
         return;
       }
     }
 
-    const cliHasUpdate = hasPendingCliUpdate(state, deps.currentVersion);
-    const hasUpdate = cliHasUpdate || state.pendingExtensions.length > 0;
-    if (!hasUpdate) {
+    const effectiveExtensions = state.includeExtensions ? state.pendingExtensions : [];
+    if (!hasPendingCliUpdate(state, deps.currentVersion) && effectiveExtensions.length === 0) {
       idleSinceMs = null;
       scheduleNext(computeJitteredIntervalMs(state.checkIntervalMin));
       return;
@@ -455,10 +409,10 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     if (!idleCheck.idle) {
       idleSinceMs = null;
       if (state.phase !== 'deferred_busy') {
-        writeAutoUpdateState(deps.stateDir, {
-          ...state,
+        updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
+          ...latest,
           phase: 'deferred_busy',
-        });
+        }));
       }
       deps.log?.info?.(
         {
@@ -477,32 +431,71 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     if (idleSinceMs === null) {
       idleSinceMs = checkNowMs;
       if (state.phase !== 'update_available') {
-        writeAutoUpdateState(deps.stateDir, {
-          ...state,
+        updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
+          ...latest,
           phase: 'update_available',
-        });
+        }));
       }
       scheduleNext(Math.min(graceMs, busyRetryMs));
       return;
     }
-
-    const elapsedIdleMs = checkNowMs - idleSinceMs;
-    if (elapsedIdleMs < graceMs) {
-      scheduleNext(Math.min(graceMs - elapsedIdleMs, busyRetryMs));
+    if (checkNowMs - idleSinceMs < graceMs) {
+      scheduleNext(Math.min(graceMs - (checkNowMs - idleSinceMs), busyRetryMs));
       return;
     }
 
-    // Re-check eligibility right before applying.
+    // Atomic pre-handoff gate: re-read config/eligibility, acquire restart mutex, and re-verify idle.
+    const capturedIdleSince = idleSinceMs;
     const latestEligibility = await evaluateEligibility();
-    if (!latestEligibility.eligible || !latestEligibility.entryScript) {
+    const latestState = readAutoUpdateState(deps.stateDir);
+    if (
+      !latestState.enabled ||
+      !latestEligibility.eligible ||
+      !latestEligibility.entryScript ||
+      hasInProgressUpgrade(deps.stateDir)
+    ) {
       idleSinceMs = null;
+      return;
+    }
+
+    const finalExtensions = latestState.includeExtensions ? latestState.pendingExtensions : [];
+    const finalCliTarget = hasPendingCliUpdate(latestState, deps.currentVersion)
+      ? (latestState.lastKnownLatest ?? undefined)
+      : undefined;
+    if (!finalCliTarget && finalExtensions.length === 0) {
+      idleSinceMs = null;
+      scheduleNext(computeJitteredIntervalMs(latestState.checkIntervalMin));
+      return;
+    }
+
+    if (deps.claimRestart) {
+      const claim = await deps.claimRestart();
+      if (!claim.ok) {
+        deps.log?.info?.({ code: claim.code }, 'pier.auto_update.deferred_restart_busy');
+        scheduleNext(busyRetryMs);
+        return;
+      }
+    }
+
+    const finalIdle = await isDaemonIdleForUpdate({
+      listLocalSessions: deps.listLocalSessions,
+      hasActiveInteractions: deps.hasActiveInteractions,
+    });
+    if (idleSinceMs !== capturedIdleSince || !finalIdle.idle || closed || deps.isDraining?.()) {
+      deps.releaseRestartClaim?.();
+      idleSinceMs = null;
+      updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
+        ...latest,
+        phase: 'deferred_busy',
+      }));
+      scheduleNext(busyRetryMs);
       return;
     }
 
     const plan: AutoUpdateApplyPlan = {
       entryScript: latestEligibility.entryScript,
-      ...(cliHasUpdate && state.lastKnownLatest ? { targetVersion: state.lastKnownLatest } : {}),
-      pendingExtensions: state.pendingExtensions,
+      ...(finalCliTarget ? { targetVersion: finalCliTarget } : {}),
+      pendingExtensions: finalExtensions,
     };
     deps.log?.info?.(
       {
@@ -511,11 +504,11 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       },
       'pier.auto_update.applying',
     );
+    const execute = () => triggerUpgradeAndRecord(plan);
     try {
-      await triggerUpgradeAndRecord(plan);
+      await (deps.runClaimedTrigger ? deps.runClaimedTrigger(execute) : execute());
     } catch {
-      const after = readAutoUpdateState(deps.stateDir);
-      scheduleNext(computeJitteredIntervalMs(after.checkIntervalMin));
+      scheduleNext(computeJitteredIntervalMs(readAutoUpdateState(deps.stateDir).checkIntervalMin));
     }
   }
 
@@ -531,14 +524,13 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     if (closed || started) return;
     started = true;
     abortController = new AbortController();
-    try {
-      reconcilePostRestartUpgradeState(deps.stateDir, deps.currentVersion, now());
-    } catch (error) {
-      deps.log?.warn?.(
-        { error: error instanceof Error ? error.message : String(error) },
-        'pier.auto_update.reconcile_failed',
-      );
-    }
+    reconcileState();
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined;
+      if (!closed) reconcileState();
+    }, reconcileDelayMs);
+    reconcileTimer.unref();
+
     let state: AutoUpdateState;
     try {
       state = readAutoUpdateState(deps.stateDir);
@@ -559,18 +551,22 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     closed = true;
     started = false;
     idleSinceMs = null;
-    clearTimer();
+    updatingForRestart = false;
+    clearCycleTimer();
+    if (reconcileTimer !== undefined) {
+      clearTimeout(reconcileTimer);
+      reconcileTimer = undefined;
+    }
     abortController.abort();
-  }
-
-  function notifyActivity() {
-    idleSinceMs = null;
   }
 
   return {
     start,
     close,
-    notifyActivity,
+    notifyActivity: () => {
+      idleSinceMs = null;
+    },
+    isUpdatingForRestart: () => updatingForRestart,
     getStatus,
     updateConfig,
     checkNow,

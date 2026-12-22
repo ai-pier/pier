@@ -77,6 +77,7 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
     'idle' | 'submitting' | 'waiting' | 'recovered' | 'error'
   >('idle');
   const [applyError, setApplyError] = useState('');
+  const [confirmForceReason, setConfirmForceReason] = useState<string | null>(null);
   const runIdRef = useRef(0);
   const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
@@ -117,7 +118,10 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
     });
   }
 
-  async function waitForRecovery(runId: number) {
+  async function waitForRecovery(
+    runId: number,
+    before: { version: string; skipped: ReadonlySet<string>; lastUpgradedAt: string | null },
+  ) {
     const startedAt = Date.now();
     let delay = FIRST_POLL_DELAY_MS;
     let observedOutage = false;
@@ -137,9 +141,43 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
       try {
         const snapshot = await api.requestJson<AutoUpdateStatusInfo>('/api/system/auto-update');
         if (runId !== runIdRef.current) return;
-        if (observedOutage || snapshot.phase !== 'updating') {
+        const addedSkip = snapshot.skippedVersions.some((v) => !before.skipped.has(v));
+        if (snapshot.phase === 'failed' || addedSkip) {
           cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setApplyPhase('recovered');
+          setApplyPhase('error');
+          setApplyError(
+            snapshot.lastError ||
+              pick(
+                '更新失败并已自动回滚至原版本，已加入跳过列表以避免循环重启。',
+                'Update failed and rolled back automatically; the failing version was skipped.',
+              ),
+          );
+          return;
+        }
+        const versionChanged = snapshot.currentVersion !== before.version;
+        const upgradeCompleted =
+          snapshot.phase === 'idle' &&
+          !snapshot.lastError &&
+          snapshot.lastUpgradedAt !== null &&
+          snapshot.lastUpgradedAt !== before.lastUpgradedAt;
+        if (
+          (observedOutage && snapshot.phase !== 'updating') ||
+          versionChanged ||
+          upgradeCompleted
+        ) {
+          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
+          if (versionChanged || upgradeCompleted) {
+            setApplyPhase('recovered');
+          } else {
+            setApplyPhase('error');
+            setApplyError(
+              snapshot.lastError ||
+                pick(
+                  '服务已恢复，但版本未更新，请检查更新日志或稍后重试。',
+                  'Service recovered, but the version did not change. Check logs or retry later.',
+                ),
+            );
+          }
           return;
         }
         delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
@@ -162,10 +200,17 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
     }
   }
 
-  async function handleApplyNow() {
+  async function handleApplyNow(force = false) {
+    const currentStatus = query.data;
+    const before = {
+      version: currentStatus?.currentVersion ?? '',
+      skipped: new Set(currentStatus?.skippedVersions ?? []),
+      lastUpgradedAt: currentStatus?.lastUpgradedAt ?? null,
+    };
     const runId = runIdRef.current + 1;
     runIdRef.current = runId;
     setApplyError('');
+    setConfirmForceReason(null);
     setApplyPhase('submitting');
     try {
       const res = await api.requestJson<{ updating?: boolean; status?: AutoUpdateStatusInfo }>(
@@ -173,7 +218,7 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({}),
+          body: JSON.stringify({ force }),
         },
       );
       if (runId !== runIdRef.current) return;
@@ -189,6 +234,21 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
         error.code === 'restart_in_progress'
       ) {
         // Another restart/upgrade is already in progress; join recovery polling.
+      } else if (
+        !force &&
+        error instanceof PierClientError &&
+        error.status === 409 &&
+        (error.code === 'daemon_busy' || error.code === 'auto_update_backed_off')
+      ) {
+        setApplyPhase('idle');
+        setConfirmForceReason(
+          error.message ||
+            pick(
+              '当前存在活跃任务或处于退避保护期，确认要强制更新并重启吗？',
+              'Active tasks or failure backoff detected. Force update and restart anyway?',
+            ),
+        );
+        return;
       } else {
         setApplyPhase('error');
         setApplyError(
@@ -201,7 +261,7 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
     }
     if (runId !== runIdRef.current) return;
     setApplyPhase('waiting');
-    await waitForRecovery(runId);
+    await waitForRecovery(runId, before);
   }
 
   const status = query.data;
@@ -362,6 +422,26 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
           </p>
         )}
 
+        {confirmForceReason && (
+          <div className="auto-update-confirm" role="alert" data-testid="auto-update-force-confirm">
+            <p className="auto-update-notice is-error">{confirmForceReason}</p>
+            <div className="auto-update-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="auto-update-force-apply-btn"
+                disabled={busy}
+                onClick={() => void handleApplyNow(true)}
+              >
+                {pick('仍要强制更新并重启', 'Force update & restart anyway')}
+              </button>
+              <button type="button" className="btn" onClick={() => setConfirmForceReason(null)}>
+                {pick('取消', 'Cancel')}
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="auto-update-actions">
           <button
             type="button"
@@ -382,7 +462,7 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
               className="btn btn-primary"
               data-testid="auto-update-apply-btn"
               disabled={busy || !status.hasUpdate}
-              onClick={() => void handleApplyNow()}
+              onClick={() => void handleApplyNow(false)}
             >
               {applying
                 ? pick('正在更新并重启…', 'Updating & restarting…')

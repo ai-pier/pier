@@ -166,22 +166,91 @@ export function patchAutoUpdateConfig(
 ): AutoUpdateState {
   const parsed = autoUpdateConfigPatchSchema.parse(patch);
   const current = readAutoUpdateState(stateDir);
+  const nextIncludeExtensions =
+    parsed.includeExtensions !== undefined ? parsed.includeExtensions : current.includeExtensions;
+  const nextPendingExtensions = nextIncludeExtensions ? current.pendingExtensions : [];
+  const nextEnabled = parsed.enabled !== undefined ? parsed.enabled : current.enabled;
+  const hasAnyPending = Boolean(current.lastKnownLatest) || nextPendingExtensions.length > 0;
+  let nextPhase = current.phase;
+  if (parsed.enabled === false && current.phase === 'deferred_busy') {
+    nextPhase = hasAnyPending ? 'update_available' : 'idle';
+  } else if (
+    parsed.includeExtensions === false &&
+    !current.lastKnownLatest &&
+    (current.phase === 'update_available' || current.phase === 'deferred_busy')
+  ) {
+    nextPhase = 'idle';
+  }
   const next: AutoUpdateState = {
     ...current,
-    ...(parsed.enabled !== undefined && { enabled: parsed.enabled }),
+    enabled: nextEnabled,
     ...(parsed.checkIntervalMin !== undefined && { checkIntervalMin: parsed.checkIntervalMin }),
     ...(parsed.idleGraceSec !== undefined && { idleGraceSec: parsed.idleGraceSec }),
-    ...(parsed.includeExtensions !== undefined && { includeExtensions: parsed.includeExtensions }),
-    ...(parsed.enabled === false && current.phase === 'deferred_busy'
-      ? {
-          phase:
-            current.lastKnownLatest || current.pendingExtensions.length > 0
-              ? 'update_available'
-              : 'idle',
-        }
-      : {}),
+    includeExtensions: nextIncludeExtensions,
+    pendingExtensions: nextPendingExtensions,
+    phase: nextPhase,
   };
   return writeAutoUpdateState(stateDir, next);
+}
+
+/**
+ * Atomically merges runtime status updates against the latest persisted config
+ * on disk so an in-flight async check or cycle never clobbers concurrent user
+ * config edits (`enabled`, `checkIntervalMin`, `idleGraceSec`, `includeExtensions`).
+ */
+export function updateAutoUpdateRuntimeState(
+  stateDir: string,
+  updater: (
+    latest: AutoUpdateState,
+  ) => Omit<AutoUpdateState, 'enabled' | 'checkIntervalMin' | 'idleGraceSec' | 'includeExtensions'>,
+): AutoUpdateState {
+  const latest = readAutoUpdateState(stateDir);
+  const runtime = updater(latest);
+  const pendingExtensions = latest.includeExtensions ? runtime.pendingExtensions : [];
+  let phase = runtime.phase;
+  if (!latest.enabled && phase === 'deferred_busy') {
+    phase = runtime.lastKnownLatest || pendingExtensions.length > 0 ? 'update_available' : 'idle';
+  }
+  if (
+    !latest.includeExtensions &&
+    !runtime.lastKnownLatest &&
+    (phase === 'update_available' || phase === 'deferred_busy')
+  ) {
+    phase = 'idle';
+  }
+  return writeAutoUpdateState(stateDir, {
+    enabled: latest.enabled,
+    checkIntervalMin: latest.checkIntervalMin,
+    idleGraceSec: latest.idleGraceSec,
+    includeExtensions: latest.includeExtensions,
+    ...runtime,
+    pendingExtensions,
+    phase,
+  });
+}
+
+const IN_PROGRESS_UPGRADE_PHASES = new Set<UpgradeState['phase']>([
+  'preparing',
+  'installing',
+  'restarting',
+  'verifying',
+  'rolling_back',
+]);
+
+export function hasInProgressUpgrade(stateDir: string): boolean {
+  try {
+    const upgrade = readUpgrade(stateDir);
+    return Boolean(upgrade && IN_PROGRESS_UPGRADE_PHASES.has(upgrade.phase));
+  } catch {
+    return false;
+  }
+}
+
+const TRANSIENT_FAILURE_RE =
+  /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ERR_SOCKET_TIMEOUT|EPIPE|HTTP\s+5\d{2}|HTTP\s+429)\b|network timeout|fetch failed|timed out|socket hang up/i;
+
+export function isTransientUpgradeFailure(message: string): boolean {
+  return TRANSIENT_FAILURE_RE.test(message);
 }
 
 export function isLocalGitSourceWorkspace(entryScript: string): boolean {
@@ -325,9 +394,9 @@ export function appendSkippedVersions(
 }
 
 /**
- * Inspects `upgrade-state.json` after a restart. If a guarded upgrade rolled back,
- * automatically blacklists the failing target version(s) in `skippedVersions` and
- * applies a 6-hour backoff (`pausedUntil`) to prevent infinite upgrade/restart loops.
+ * Idempotently reconciles `auto-update.json` against terminal `upgrade-state.json`
+ * outcomes (`completed`, `rolled_back`, `failed`). Safe to call repeatedly across
+ * startup, post-restart timers, status queries, checks, and scheduler ticks.
  */
 export function reconcilePostRestartUpgradeState(
   stateDir: string,
@@ -348,7 +417,7 @@ export function reconcilePostRestartUpgradeState(
   }
   if (!upgrade || upgrade.kind !== 'upgrade') return state;
 
-  if (upgrade.phase === 'rolled_back') {
+  if (upgrade.phase === 'rolled_back' || upgrade.phase === 'failed') {
     const alreadyRecorded =
       state.lastAttemptAt === upgrade.updatedAt &&
       state.phase === 'failed' &&
@@ -357,11 +426,16 @@ export function reconcilePostRestartUpgradeState(
     if (alreadyRecorded) return state;
 
     const toSkip: string[] = [];
-    if (upgrade.targetVersion !== currentVersion) {
-      toSkip.push(upgrade.targetVersion);
-    } else {
-      for (const ext of state.pendingExtensions) {
-        toSkip.push(`${ext.packageName}@${ext.latestVersion}`);
+    const errorText = upgrade.lastError ?? '';
+    const shouldBlacklist =
+      upgrade.phase === 'rolled_back' || !isTransientUpgradeFailure(errorText);
+    if (shouldBlacklist) {
+      if (upgrade.targetVersion !== currentVersion) {
+        toSkip.push(upgrade.targetVersion);
+      } else {
+        for (const ext of state.pendingExtensions) {
+          toSkip.push(`${ext.packageName}@${ext.latestVersion}`);
+        }
       }
     }
     const skippedVersions = appendSkippedVersions(state.skippedVersions, toSkip);
@@ -370,36 +444,38 @@ export function reconcilePostRestartUpgradeState(
       upgrade.lastError ??
       `升级到 ${upgrade.targetVersion} 失败，已自动回退至 ${upgrade.rollbackVersion ?? currentVersion}`
     ).slice(0, 512);
-    return writeAutoUpdateState(stateDir, {
-      ...state,
+    return updateAutoUpdateRuntimeState(stateDir, (latest) => ({
+      ...latest,
       phase: 'failed',
       lastAttemptAt: upgrade.updatedAt,
       lastError,
       pausedUntil,
       skippedVersions,
-      ...(upgrade.targetVersion !== currentVersion &&
-      state.lastKnownLatest === upgrade.targetVersion
-        ? { lastKnownLatest: null }
-        : {}),
-      ...(upgrade.targetVersion === currentVersion ? { pendingExtensions: [] } : {}),
-    });
+      lastKnownLatest:
+        upgrade.targetVersion !== currentVersion && latest.lastKnownLatest === upgrade.targetVersion
+          ? null
+          : latest.lastKnownLatest,
+      pendingExtensions: upgrade.targetVersion === currentVersion ? [] : latest.pendingExtensions,
+    }));
   }
 
   if (
     upgrade.phase === 'completed' &&
     upgrade.targetVersion === currentVersion &&
-    (!state.lastUpgradedAt || upgrade.updatedAt > state.lastUpgradedAt)
+    (!state.lastUpgradedAt ||
+      upgrade.updatedAt > state.lastUpgradedAt ||
+      state.phase === 'updating')
   ) {
-    return writeAutoUpdateState(stateDir, {
-      ...state,
+    return updateAutoUpdateRuntimeState(stateDir, (latest) => ({
+      ...latest,
       phase: 'idle',
       lastUpgradedAt: upgrade.updatedAt,
       lastUpgradedVersion: upgrade.targetVersion,
       lastError: null,
       pausedUntil: null,
       pendingExtensions: [],
-      ...(state.lastKnownLatest === currentVersion ? { lastKnownLatest: null } : {}),
-    });
+      lastKnownLatest: latest.lastKnownLatest === currentVersion ? null : latest.lastKnownLatest,
+    }));
   }
 
   return state;

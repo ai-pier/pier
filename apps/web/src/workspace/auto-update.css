@@ -103,6 +103,16 @@
   white-space: nowrap;
 }
 
+.auto-update-confirm {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--status-error, #b91c1c);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .auto-update-actions {
   display: flex;
   flex-wrap: wrap;

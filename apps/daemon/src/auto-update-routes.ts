@@ -19,8 +19,10 @@ export interface AttachAutoUpdateServerContext {
   journal: { directory: string };
   serverVersion: string;
   shutdownPhases: ShutdownPhases;
+  workspaceRestart: WorkspaceRestartManager;
   events: {
     catalogAfter(cursor: number): Promise<{ list: { sessions: readonly Session[] } } | undefined>;
+    subscribe?(listener: (entry: { event?: { sessionId?: string } }) => void): () => void;
   };
   activePluginWsConnections: { readonly size: number };
   isDraining(): boolean;
@@ -29,11 +31,37 @@ export interface AttachAutoUpdateServerContext {
   autoUpdateScheduler?: AutoUpdateScheduler;
 }
 
+function isPassivePollingOrStaticUrl(rawUrl: string): boolean {
+  const path = rawUrl.split('?')[0] ?? rawUrl;
+  return (
+    path === '/healthz' ||
+    path === '/readyz' ||
+    path === '/api/events' ||
+    path === '/api/access/password/status' ||
+    path.startsWith('/api/system/auto-update') ||
+    !path.startsWith('/api/')
+  );
+}
+
+function isActiveBusinessStreamRequest(request: FastifyRequest): boolean {
+  if (request.method.toUpperCase() !== 'GET') return false;
+  if (isPassivePollingOrStaticUrl(request.url)) return false;
+  const accept = String(request.headers.accept ?? '').toLowerCase();
+  const upgrade = String(request.headers.upgrade ?? '').toLowerCase();
+  return (
+    accept.includes('text/event-stream') ||
+    upgrade === 'websocket' ||
+    request.url.includes('/stream')
+  );
+}
+
 export function attachAutoUpdateToServer(
   context: AttachAutoUpdateServerContext,
 ): AutoUpdateScheduler {
   let activeWrites = 0;
+  let activeBusinessStreams = 0;
   const trackedWrites = new WeakSet<object>();
+  const trackedStreams = new WeakSet<object>();
 
   const getSelfRestart: (() => SelfRestartEvidence) | undefined =
     context.canSelfRestart !== undefined
@@ -49,8 +77,12 @@ export function attachAutoUpdateToServer(
       stateDir: context.journal.directory,
       currentVersion: context.serverVersion,
       listLocalSessions: async () => (await context.events.catalogAfter(0))?.list.sessions,
-      hasActiveInteractions: () => activeWrites > 0 || context.activePluginWsConnections.size > 0,
+      hasActiveInteractions: () =>
+        activeWrites > 0 || activeBusinessStreams > 0 || context.activePluginWsConnections.size > 0,
       isDraining: context.isDraining,
+      claimRestart: () => context.workspaceRestart.claim(),
+      releaseRestartClaim: () => context.workspaceRestart.releaseClaim(),
+      runClaimedTrigger: (trigger) => context.workspaceRestart.runCustomTrigger(trigger),
       getSelfRestart,
       triggerUpgrade:
         context.triggerAutoUpdate ??
@@ -60,26 +92,54 @@ export function attachAutoUpdateToServer(
       log: context.app.log,
     });
 
-  context.app.addHook('onRequest', async (request) => {
-    const method = request.method.toUpperCase();
-    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
-    if (request.url.startsWith('/api/system/auto-update')) return;
-    trackedWrites.add(request);
-    activeWrites += 1;
-    scheduler.notifyActivity();
+  // Subscribe to native/session event stream so short native bursts between polls reset idle grace.
+  const unsubscribeEvents = context.events.subscribe?.((entry) => {
+    if (entry?.event?.sessionId) scheduler.notifyActivity();
   });
 
-  const releaseWrite = (request: FastifyRequest) => {
-    if (!trackedWrites.has(request)) return;
-    trackedWrites.delete(request);
-    activeWrites = Math.max(0, activeWrites - 1);
+  context.app.addHook('onRequest', async (request) => {
+    const method = request.method.toUpperCase();
+    const isWrite = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+
+    if (isWrite && !request.url.startsWith('/api/system/auto-update')) {
+      if (scheduler.isUpdatingForRestart()) {
+        throw new PierError(
+          'daemon_restarting_for_update',
+          '服务正在执行自动更新并重启，请稍后重试。',
+          503,
+        );
+      }
+      trackedWrites.add(request);
+      activeWrites += 1;
+      scheduler.notifyActivity();
+      return;
+    }
+
+    if (isActiveBusinessStreamRequest(request)) {
+      trackedStreams.add(request);
+      activeBusinessStreams += 1;
+      scheduler.notifyActivity();
+    }
+  });
+
+  const releaseTracked = (request: FastifyRequest) => {
+    if (trackedWrites.has(request)) {
+      trackedWrites.delete(request);
+      activeWrites = Math.max(0, activeWrites - 1);
+      scheduler.notifyActivity();
+    }
+    if (trackedStreams.has(request)) {
+      trackedStreams.delete(request);
+      activeBusinessStreams = Math.max(0, activeBusinessStreams - 1);
+      scheduler.notifyActivity();
+    }
   };
 
   context.app.addHook('onResponse', async (request) => {
-    releaseWrite(request);
+    releaseTracked(request);
   });
   context.app.addHook('onError', async (request) => {
-    releaseWrite(request);
+    releaseTracked(request);
   });
 
   context.app.addHook('onReady', async () => {
@@ -90,6 +150,7 @@ export function attachAutoUpdateToServer(
     'beforeTransport',
     'auto-update-scheduler',
     () => {
+      unsubscribeEvents?.();
       scheduler.close();
     },
     15,
@@ -98,6 +159,7 @@ export function attachAutoUpdateToServer(
   return scheduler;
 }
 
+const checkBodySchema = z.strictObject({}).optional();
 const applyBodySchema = z
   .strictObject({
     force: z.boolean().optional(),
@@ -130,6 +192,10 @@ export function registerAutoUpdateRoutes(
 
   api.post('/system/auto-update/check', async (request) => {
     requireAdmin(request);
+    const parsed = checkBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new PierError('invalid_request', '检查更新请求参数无效。', 400);
+    }
     return scheduler.checkNow();
   });
 
@@ -161,6 +227,20 @@ export function registerAutoUpdateRoutes(
     }
 
     if (!prepared.applied || !prepared.trigger) {
+      if (prepared.reason === 'backed_off') {
+        throw new PierError(
+          'auto_update_backed_off',
+          `上次更新失败正处于退避保护期（至 ${prepared.pausedUntil ?? ''}），如需立即重试请使用强制更新（--force）。`,
+          409,
+        );
+      }
+      if (prepared.reason === 'daemon_busy') {
+        throw new PierError(
+          'daemon_busy',
+          '当前有活跃任务或交互流正在运行，暂缓更新重启；如需立即打断请使用强制更新（--force）。',
+          409,
+        );
+      }
       return {
         updating: false,
         reason: prepared.reason ?? 'up_to_date',

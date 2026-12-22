@@ -24,9 +24,9 @@ export interface ParsedSemver {
   readonly raw: string;
 }
 
-const STABLE_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
+const STABLE_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
-/** Parses strict stable SemVer (`major.minor.patch`). Prereleases and build tags return null. */
+/** Parses strict SemVer 2.0.0 stable versions (`major.minor.patch`, no leading zeros or prerelease). */
 export function parseStableSemver(raw: string | null | undefined): ParsedSemver | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.trim();
@@ -142,29 +142,99 @@ export function resolvePackageRegistry(
   return DEFAULT_NPM_REGISTRY;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)
+  );
+}
+
+function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    lower === '0.0.0.0' ||
+    lower === '::' ||
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata.goog' ||
+    lower === 'instance-data' ||
+    lower === 'fd00:ec2::254'
+  ) {
+    return true;
+  }
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(lower)) return true;
+  return false;
+}
+
+/**
+ * Validates registry URLs against SSRF:
+ * - Rejects link-local / cloud metadata addresses (e.g. 169.254.169.254, fe80::, metadata.google.internal).
+ * - Requires HTTPS for remote registries; allows plain HTTP only for explicit loopback hosts.
+ */
+export function assertSafeRegistryUrl(raw: string): string {
+  const safe = sanitizeRegistryUrl(raw);
+  const parsed = new URL(safe);
+  if (isBlockedMetadataOrLinkLocalHost(parsed.hostname)) {
+    throw new Error(`Unsafe registry host rejected: ${parsed.hostname}`);
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(`Insecure non-loopback HTTP registry rejected: ${parsed.origin}`);
+  }
+  return safe;
+}
+
 export type FetchLike = (
   input: string | URL,
   init?: RequestInit,
-) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+) => Promise<{
+  ok: boolean;
+  status: number;
+  headers?: { get?(name: string): string | null };
+  json(): Promise<unknown>;
+}>;
 
 export async function fetchLatestRegistryVersion(
   packageName: string,
   registry: string,
   options: { fetchImpl?: FetchLike; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<string | null> {
-  const safeRegistry = sanitizeRegistryUrl(registry).replace(/\/+$/, '');
+  const safeRegistry = assertSafeRegistryUrl(registry).replace(/\/+$/, '');
+  const initialOrigin = new URL(safeRegistry).origin;
   const encoded = encodeURIComponent(packageName);
-  const url = `${safeRegistry}/${encoded}/latest`;
+  let url = `${safeRegistry}/${encoded}/latest`;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? REGISTRY_QUERY_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 
-  const response = await fetchImpl(url, {
-    headers: { accept: 'application/json' },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Registry query failed for ${packageName}: HTTP ${response.status}`);
+  let response: Awaited<ReturnType<FetchLike>> | undefined;
+  for (let hop = 0; hop <= 2; hop++) {
+    response = await fetchImpl(url, {
+      headers: { accept: 'application/json' },
+      redirect: 'manual',
+      signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers?.get?.('location');
+      if (!location || hop === 2) {
+        throw new Error(`Registry redirect rejected for ${packageName}: HTTP ${response.status}`);
+      }
+      const nextUrl = new URL(location, url);
+      assertSafeRegistryUrl(nextUrl.href);
+      if (nextUrl.origin !== initialOrigin) {
+        throw new Error(
+          `Registry cross-origin redirect rejected for ${packageName}: ${nextUrl.origin}`,
+        );
+      }
+      url = nextUrl.href;
+      continue;
+    }
+    break;
+  }
+  if (!response || !response.ok) {
+    throw new Error(`Registry query failed for ${packageName}: HTTP ${response?.status ?? 0}`);
   }
   const body = (await response.json()) as Record<string, unknown> | null;
   if (!body || typeof body !== 'object') return null;
@@ -303,6 +373,36 @@ async function discoverInstalledExtensions(
       currentVersion: diskVersion,
       registry,
       ...(recordedRegistry ? { recordedRegistry } : {}),
+    });
+  }
+
+  // 3. Fallback discovery for legacy CLI-installed runtimes under runtime-packages/node_modules/
+  //    that predate metadata.json recording.
+  const runtimeNodeModulesPrefix = `${packagesRoot}/node_modules/`;
+  for (const entry of runtimeConfig.entries) {
+    const normalized = entry.module.replaceAll('\\', '/');
+    const idx = normalized.indexOf(runtimeNodeModulesPrefix);
+    if (idx < 0) continue;
+    const rest = normalized.slice(idx + runtimeNodeModulesPrefix.length);
+    const parts = rest.split('/').filter(Boolean);
+    const packageName = rest.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+    if (!packageName || !NPM_SPEC_PATTERN.test(packageName)) continue;
+    const key = `runtime:${packageName}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const registry = resolvePackageRegistry(packageName, undefined, env, npmrcPath);
+    const pkgDir = join(runtimePackagesDir(stateDir), 'node_modules', ...packageName.split('/'));
+    const diskVersion = await readInstalledPackageVersionNear(
+      join(pkgDir, 'index.js'),
+      packageName,
+    );
+    targets.push({
+      kind: 'runtime',
+      id: packageName,
+      packageName,
+      currentVersion: diskVersion,
+      registry,
     });
   }
 

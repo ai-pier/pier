@@ -8,6 +8,7 @@ import {
   evaluateAutoUpdateEligibility,
   patchAutoUpdateConfig,
   readAutoUpdateState,
+  reconcilePostRestartUpgradeState,
   writeAutoUpdateState,
 } from './auto-update-config.ts';
 import { checkForUpdates, isSafeAutoUpdateVersion } from './auto-update-checker.ts';
@@ -38,7 +39,7 @@ function parseIntOption(name: string, min: number, max: number) {
 }
 
 async function buildOfflineStatus(ctx: AutoUpdateCliContext) {
-  const state = readAutoUpdateState(ctx.config.state);
+  const state = reconcilePostRestartUpgradeState(ctx.config.state, ctx.cliVersion);
   const eligibility = await evaluateAutoUpdateEligibility({
     stateDir: ctx.config.state,
     entryScript: ctx.entryScript ?? process.argv[1],

@@ -71,7 +71,17 @@ export function runRestartHandoff(
       cliInstall || extensions.length > 0
         ? async () => {
             if (extensions.length > 0) {
-              await upgradePendingExtensions(options.stateDir, extensions, { env: process.env });
+              const extResults = await upgradePendingExtensions(options.stateDir, extensions, {
+                env: process.env,
+              });
+              const failed = extResults.filter((r) => r.error);
+              for (const item of failed) {
+                console.warn('pier.auto_update.extension_failed', item.packageName, item.error);
+              }
+              if (!cliInstall && extResults.every((r) => !r.upgraded)) {
+                const detail = failed.map((f) => `${f.packageName}: ${f.error}`).join('; ');
+                throw new Error(detail || '扩展升级未成功完成。');
+              }
             }
             if (cliInstall) return cliInstall();
             return { entry: entryScript, version };
