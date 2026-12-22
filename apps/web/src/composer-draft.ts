@@ -1,4 +1,4 @@
-import type { Session } from '@ai-pier/core';
+import type { Session, SessionMention } from '@ai-pier/core';
 import { sessionMentionLimits } from '@ai-pier/core';
 import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-pier/core/plugin';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
@@ -271,6 +271,42 @@ export async function appendComposerDraft(
   }
 
   if (payload.focus !== false) {
+    requestComposerFocus(id);
+  }
+}
+
+/**
+ * Append forwarded message text and an optional source-session mention anchor
+ * into a target session's local draft without ever auto-sending.
+ */
+export function appendForwardDraft(
+  sessionId: string,
+  options: { text: string; mention?: SessionMention; focus?: boolean },
+): void {
+  const id = sessionId.trim();
+  if (!id) throw new Error('未选择目标会话，无法写入转发草稿。');
+  const text = options.text.trim();
+  if (!text) return;
+  if (text.length > MAX_CONTEXT_TEXT_LENGTH) {
+    throw new Error('转发草稿内容超过长度限制。');
+  }
+  const latest = loadDraft(id);
+  const nextText = combineDraftText(latest.text, text);
+  const existingMentions = latest.mentions ?? [];
+  const nextMentions =
+    options.mention && !existingMentions.some((m) => m.sessionId === options.mention!.sessionId)
+      ? [...existingMentions, options.mention].slice(0, sessionMentionLimits.count)
+      : existingMentions;
+  writeComposerDraft(id, {
+    ...latest,
+    text: nextText,
+    ...(nextMentions.length ? { mentions: nextMentions } : {}),
+    requestId: undefined,
+    requestSettings: undefined,
+    requestDelivery: undefined,
+    failedSend: undefined,
+  });
+  if (options.focus) {
     requestComposerFocus(id);
   }
 }

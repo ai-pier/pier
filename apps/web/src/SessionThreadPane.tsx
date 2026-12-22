@@ -24,6 +24,7 @@ import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.t
 import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import { ThreadSkeleton } from './ThreadSkeleton.tsx';
+import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
 import { isAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
@@ -186,6 +187,15 @@ export function SessionThreadPane({
   const session = current?.session ?? listed ?? handoffSession;
   const renameDialog = useSessionRenameDialog(api, locale, theme, session);
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
+  const messageActions = useThreadMessageActions({
+    sessionId: selected,
+    sourceSession: session,
+    sessions: catalogSessions,
+    client: api,
+    canReply,
+    locale,
+    isEn,
+  });
   const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
   const directSend = useMutation({
     mutationKey: ['reply', selected],
@@ -317,6 +327,8 @@ export function SessionThreadPane({
                       : undefined
                   }
                   onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
+                  onQuoteMessage={messageActions.onQuoteMessage}
+                  onForwardMessage={messageActions.onForwardMessage}
                 />
               </SessionCards>
               {(current.canReview || !!current.approvals?.length) && !stale && (
@@ -393,6 +405,7 @@ export function SessionThreadPane({
         </div>
       )}
       {renameDialog.dialog}
+      {messageActions.overlay}
     </main>
   );
 }
