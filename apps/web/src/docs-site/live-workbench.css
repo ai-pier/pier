@@ -427,6 +427,10 @@
   .lw-nongit-pill {
     display: none;
   }
+  .lw-top-btn {
+    min-height: 32px;
+    padding: 0 11px;
+  }
   .lw-body {
     grid-template-columns: 1fr;
   }

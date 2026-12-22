@@ -166,6 +166,19 @@
   }
 }
 
+@media (max-width: 640px) {
+  .landing-hero h1 {
+    font-size: 21px;
+    line-height: 1.24;
+    text-wrap: balance;
+  }
+  .hero-lead {
+    font-size: 13.5px;
+    line-height: 1.55;
+    text-wrap: balance;
+  }
+}
+
 .landing-section {
   display: flex;
   flex-direction: column;

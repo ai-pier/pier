@@ -10,7 +10,10 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: 16px 16px 14px;
+  scroll-padding-top: 14px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 100%);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -384,7 +387,12 @@
     background-color 0.14s ease;
 }
 
-.lw-rule-chip:hover {
+.lw-rule-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.lw-rule-chip:hover:not(:disabled) {
   border-color: var(--link-color);
 }
 
@@ -502,6 +510,19 @@
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lw-send-btn.is-ready,
+  .lw-memory-item.is-new {
+    animation: none;
+  }
+  .lw-frame,
+  .lw-memory-block,
+  .lw-rule-chip,
+  .lw-metric-cell {
+    transition: none;
   }
 }
 

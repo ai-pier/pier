@@ -44,8 +44,10 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
   const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
   const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
   const [activeMetricId, setActiveMetricId] = useState<string | null>(null);
+  const [rulePending, setRulePending] = useState(false);
 
   const timersRef = useRef<number[]>([]);
+  const rulePendingRef = useRef(false);
   const feedRef = useRef<HTMLDivElement | null>(null);
 
   const clearTimers = useCallback(() => {
@@ -62,6 +64,15 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
   }, []);
 
   useEffect(() => () => clearTimers(), [clearTimers]);
+
+  useEffect(() => {
+    if (!pdfPreviewOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPdfPreviewOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pdfPreviewOpen]);
 
   const activeRule: LiveRuleOption =
     ruleOptions.find((r) => r.id === selectedRuleId) ?? ruleOptions[0];
@@ -83,6 +94,8 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
 
   const resetAll = useCallback(() => {
     clearTimers();
+    rulePendingRef.current = false;
+    setRulePending(false);
     setStage('ready_round_1');
     setNodes(createInitialNodes());
     setMemories([BASELINE_MEMORY]);
@@ -95,6 +108,8 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
 
   const retryAnotherRule = useCallback(() => {
     clearTimers();
+    rulePendingRef.current = false;
+    setRulePending(false);
     setStage('done_round_1');
     setNodes(createRound1DoneNodes());
     setMemories([BASELINE_MEMORY]);
@@ -108,6 +123,8 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
 
   const runRound1 = useCallback(() => {
     clearTimers();
+    rulePendingRef.current = false;
+    setRulePending(false);
     setStage('running_round_1');
     setDraftText('');
     setPdfPreviewOpen(false);
@@ -159,6 +176,9 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
 
   const applyRuleSteer = useCallback(
     (rule: LiveRuleOption, midRun: boolean) => {
+      if (rulePendingRef.current) return;
+      rulePendingRef.current = true;
+      setRulePending(true);
       clearTimers();
       setSelectedRuleId(rule.id);
       setDraftText('');
@@ -175,6 +195,8 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
       ]);
 
       schedule(() => {
+        rulePendingRef.current = false;
+        setRulePending(false);
         setNodes(createRound1DoneNodes());
         setMemories([
           BASELINE_MEMORY,
@@ -208,6 +230,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
   const runRound2 = useCallback(
     (rule: LiveRuleOption) => {
       clearTimers();
+      setMemoryFlash(false);
       const plan = buildRound2Plan(rule);
       setStage('running_round_2');
       setDraftText('');
@@ -254,7 +277,9 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
     else if (stage === 'memory_saved') runRound2(activeRule);
   }, [stage, runRound1, applyRuleSteer, activeRule, runRound2]);
 
-  const canSend = stage === 'ready_round_1' || stage === 'done_round_1' || stage === 'memory_saved';
+  const canSend =
+    !rulePending &&
+    (stage === 'ready_round_1' || stage === 'done_round_1' || stage === 'memory_saved');
   const showRuleChips = stage === 'running_round_1' || stage === 'done_round_1';
   const activeMetric = VERIFIED_METRICS.find((m) => m.id === activeMetricId) ?? null;
 
@@ -417,6 +442,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
                           (rule.kind === 'overlay' ? ' is-overlay' : '')
                         }
                         data-testid={`lw-rule-chip-${rule.id}`}
+                        disabled={rulePending}
                         onClick={() => applyRuleSteer(rule, stage === 'running_round_1')}
                       >
                         {rule.chipHint && (

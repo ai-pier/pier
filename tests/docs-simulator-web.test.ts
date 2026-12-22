@@ -278,16 +278,30 @@ test(
       );
     }
 
-    // Act 1 -> .pdf preview -> Act 2 Rule A -> Act 3 Rule A
+    // Act 1 -> .pdf preview (including Escape close) -> Act 2 Rule A (rapid double-click dedupe) -> Act 3 Rule A
     await setTheme(desktopPage, 'light');
     await desktopPage.getByTestId('lw-send-btn').click();
     await desktopPage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
     await desktopPage.getByTestId('lw-artifact-chip').click();
     await desktopPage.getByTestId('lw-artifact-preview').waitFor();
-    await desktopPage.getByTestId('lw-artifact-chip').click();
+    await desktopPage.keyboard.press('Escape');
+    await desktopPage.getByTestId('lw-artifact-preview').waitFor({ state: 'detached' });
 
-    await desktopPage.getByTestId('lw-rule-chip-concise_and_review').click();
+    // Rapidly click Rule A + Rule B within the 240ms window to verify re-entry guard deduplicates bubbles
+    await desktopPage.evaluate(() => {
+      const chipA = document.querySelector<HTMLButtonElement>(
+        '[data-testid="lw-rule-chip-concise_and_review"]',
+      );
+      const chipB = document.querySelector<HTMLButtonElement>(
+        '[data-testid="lw-rule-chip-save_quota_no_xhigh"]',
+      );
+      chipA?.click();
+      chipA?.click();
+      chipB?.click();
+    });
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
+    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-rule-"]').count(), 1);
+    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-ack-"]').count(), 1);
     await desktopPage.getByTestId('lw-send-btn').click();
     await desktopPage.getByTestId('lw-round2-bullets').waitFor({ timeout: 5000 });
     assert.equal(await desktopPage.locator('[data-testid="lw-round2-bullets"] li').count(), 3);
