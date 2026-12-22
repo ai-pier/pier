@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { historyLimits, PierError, type PierEvent, type Detail } from '@ai-pier/core';
 import type { HumanSendLifecycleEvent, PierPluginServerHost } from '@ai-pier/core/plugin';
 import { blocksReview, eventActivityState, isTerminalActivityState } from './child-round.ts';
+import { emitMemoryInjected, memoryPointers, type MemoryCounts } from './events.ts';
 import {
   intakeRouteSchema,
   matterLimits,
@@ -15,6 +16,7 @@ import {
   type MatterIntakeResult,
   type MatterIntakeRouteInput,
 } from './model.ts';
+import { collaborationPrompt, DEFAULT_ROLE_PROMPTS } from './prompts.ts';
 import { stale } from './store-intake.ts';
 import type { IntakePlacement, MattersStoreLike } from './store-types.ts';
 
@@ -336,13 +338,59 @@ export class Grouping {
         m.role === 'user' && !m.provisional && m.sourceMessageId && ids.includes(m.sourceMessageId),
     );
   }
-  async route(intakeId: string, input: unknown) {
+  private async sessionSupportsMcp(
+    sessionId?: string,
+    session?: { agent?: string; device?: { id?: string } },
+  ) {
+    if (typeof this.host.creationCapabilities !== 'function') return false;
+    let agent = session?.agent;
+    const deviceId = session?.device?.id;
+    if (!agent && sessionId) {
+      const parts = sessionId.split('.');
+      if (parts.length >= 3) agent = parts[0];
+    }
+    if (!agent) return false;
+    try {
+      return Boolean((await this.host.creationCapabilities(agent, deviceId)).pierMcp);
+    } catch {
+      return false;
+    }
+  }
+  private async coordinatorPrompt(
+    matterId: string,
+    hasMcp: boolean,
+    baseText = '',
+  ): Promise<{ prompt: string; counts: MemoryCounts } | undefined> {
+    const matter = await this.store.getMatter(matterId);
+    if (!matter || matter.status !== 'active') return undefined;
+    const [ancestors, memory, experimental] = await Promise.all([
+      this.store.ancestorChain(matter.id),
+      this.store.effectiveMemory(matter.id),
+      this.store.getExperimentalSettings(),
+    ]);
+    const { memoryKeys, counts } = memoryPointers(memory);
+    const prompt = collaborationPrompt(
+      baseText,
+      {
+        matterId: matter.id,
+        matterTitle: matter.title,
+        ancestorTitles: ancestors.map((a) => a.title),
+        role: 'coordinator',
+        memoryKeys,
+        hasMcp,
+      },
+      { experimental },
+      false,
+    );
+    return { prompt, counts };
+  }
+  async route(intakeId: string, input: unknown, options?: { hasMcp?: boolean }) {
     const choice = parseChoice(input);
     return this.run(intakeId, async () => {
       const i = await this.byId(intakeId);
       if (i.pending || (choice.intakeId && choice.intakeId !== intakeId)) stale();
       if (!observing(i) && (!needsConfirmation(i) || !(await this.humanReplied(i)))) stale();
-      return this.decide(i, choice, 'agent');
+      return this.decide(i, choice, 'agent', options);
     });
   }
   async apply(sessionId: string, input: unknown) {
@@ -379,7 +427,8 @@ export class Grouping {
   private async decide(
     i: MatterIntakeRecord,
     choice: MatterIntakeRouteInput,
-    source: 'agent' | 'card' | 'after_turn',
+    source: 'agent' | 'card' | 'after_turn' | 'pending',
+    options?: { hasMcp?: boolean },
   ) {
     if (i.sessionId && (await this.store.getBinding(i.sessionId))) stale();
     const { decision } = choice;
@@ -398,6 +447,23 @@ export class Grouping {
     if (decision === 'suggest_only') for (const id of choice.matterIds ?? []) await this.active(id);
     if (!i.sessionId) {
       const pending = await this.store.saveIntake({ ...i, pending: choice });
+      if (source === 'agent' && decision === 'join_as_coordinator' && matterId) {
+        const intro = await this.coordinatorPrompt(
+          matterId,
+          Boolean(options?.hasMcp),
+          '已登记加入本事项担任主控（会话初始化完成后自动落库），请立即按以下协议与角色要求推进：',
+        );
+        if (intro) return { ...pending, instruction: intro.prompt };
+      }
+      if (source === 'agent' && decision === 'create_matter') {
+        const exp = await this.store.getExperimentalSettings();
+        const rolePrompt =
+          (exp.enabled && exp.rolePrompts.coordinator?.trim()) || DEFAULT_ROLE_PROMPTS.coordinator;
+        return {
+          ...pending,
+          instruction: `已登记创建事项「${title}」并由你担任主控（会话初始化完成后自动落库），请立即按以下主控角色要求推进：\n\n${rolePrompt}`,
+        };
+      }
       return result(pending);
     }
     const now = new Date().toISOString();
@@ -471,6 +537,29 @@ export class Grouping {
         mode: decision === 'standalone' ? 'dismiss' : 'apply',
       };
     const saved = await this.store.saveIntake(next, placement);
+    if (
+      source === 'agent' &&
+      !saved.pendingWakeup &&
+      (decision === 'create_matter' || decision === 'join_as_coordinator') &&
+      matterId
+    ) {
+      const hasMcp = Boolean(options?.hasMcp) || (await this.sessionSupportsMcp(i.sessionId));
+      const intro = await this.coordinatorPrompt(
+        matterId,
+        hasMcp,
+        '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：',
+      );
+      if (intro) {
+        const targetSig = `${matterId}:coordinator`;
+        const prevIntro = await this.store.getIntroductionState(i.sessionId);
+        await this.store.markSessionIntroduced(i.sessionId, targetSig, i.requestId);
+        if (prevIntro.signature !== targetSig && typeof this.host.emitPluginEvent === 'function') {
+          emitMemoryInjected(this.host, i.sessionId, matterId, 'coordinator', intro.counts);
+        }
+        this.host.notifyWorkspaceChange();
+        return { ...saved, instruction: intro.prompt };
+      }
+    }
     this.host.notifyWorkspaceChange();
     return result(saved.pendingWakeup ? await this.flush(saved) : saved);
   }
@@ -489,7 +578,7 @@ export class Grouping {
         const exp = await this.store.getExperimentalSettings();
         if (!exp.enabled || !exp.autoGroupEnabled) return;
         try {
-          await this.decide(i, i.pending, 'agent');
+          await this.decide(i, i.pending, 'pending');
         } catch (error) {
           if (!(error instanceof PierError) || error.status >= 500) throw error;
           // A target can disappear between the first tool call and the native receipt.
@@ -527,8 +616,16 @@ export class Grouping {
           const wake = current.pendingWakeup;
           if (!wake || wake.failed) return;
           const op = await this.host.readOperation(wake.requestId);
-          if (op?.state === 'completed') await this.finishWake(current);
-          else if (op || wake.sending) await this.finishWake(current, op?.state !== 'failed');
+          if (op?.state === 'completed') {
+            if (wake.mode === 'apply' && current.sessionId && current.targetMatterId) {
+              await this.store.markSessionIntroduced(
+                current.sessionId,
+                `${current.targetMatterId}:coordinator`,
+                wake.requestId,
+              );
+            }
+            await this.finishWake(current);
+          } else if (op || wake.sending) await this.finishWake(current, op?.state !== 'failed');
           else await this.flush(current);
         });
       } catch (err) {
@@ -608,14 +705,25 @@ export class Grouping {
       ...i,
       pendingWakeup: { ...wake, sending: true },
     });
-    const text =
+    const baseText =
       wake.mode === 'apply'
         ? `用户已确认，你是事项 ${i.targetMatterId} 的主控。请先查询事项上下文，继续完成上一轮任务。`
         : '用户已确认在这里独立继续，请继续完成上一轮任务，无需再次归组。';
+    let body = baseText;
+    let intro: { prompt: string; counts: MemoryCounts } | undefined;
+    if (wake.mode === 'apply' && i.targetMatterId) {
+      const hasMcp = await this.sessionSupportsMcp(sessionId, session);
+      intro = await this.coordinatorPrompt(i.targetMatterId, hasMcp, baseText);
+      if (intro) body = intro.prompt;
+    }
+    const safeBody = body.replace(
+      /<\/?pier-intake-wakeup\b[^>]*>/gi,
+      (tag) => '&lt;' + tag.slice(1),
+    );
     try {
       await this.host.sendSystemMessage(
         sessionId,
-        `<pier-intake-wakeup kind="${wake.mode === 'apply' ? 'coordinator' : 'dismiss'}">\n${text}\n</pier-intake-wakeup>`,
+        `<pier-intake-wakeup kind="${wake.mode === 'apply' ? 'coordinator' : 'dismiss'}">\n${safeBody}\n</pier-intake-wakeup>`,
         wake.requestId,
       );
     } catch (error) {
@@ -624,6 +732,14 @@ export class Grouping {
         claimed,
         !(error instanceof PierError) || error.code === 'delivery_unknown',
       );
+    }
+    if (wake.mode === 'apply' && i.targetMatterId && intro) {
+      const targetSig = `${i.targetMatterId}:coordinator`;
+      const prevIntro = await this.store.getIntroductionState(sessionId);
+      await this.store.markSessionIntroduced(sessionId, targetSig, wake.requestId);
+      if (prevIntro.signature !== targetSig && typeof this.host.emitPluginEvent === 'function') {
+        emitMemoryInjected(this.host, sessionId, i.targetMatterId, 'coordinator', intro.counts);
+      }
     }
     return this.finishWake(claimed);
   }

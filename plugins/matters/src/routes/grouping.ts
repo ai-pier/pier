@@ -63,7 +63,7 @@ export function registerGroupingRoutes(
   api.post('/matters/intake/route', async (req) => {
     await enabled(req);
     const input = parse(route, req.body);
-    return grouping.route(input.intakeId, input);
+    return grouping.route(input.intakeId, input, { hasMcp: Boolean(host.getMcpCaller?.(req)) });
   });
   api.get<Session>(session, async (req) => {
     admin(req);

@@ -19,6 +19,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
 import {
   createMattersPlugin,
+  DEFAULT_ROLE_PROMPTS,
   MattersClient,
   parseIntakeEnvelope,
   parseIntakeWakeupEnvelope,
@@ -415,6 +416,100 @@ test('duplicate and suggested tasks block dispatch and self-confirmation, then w
   }
 });
 
+test('auto-grouped coordinators immediately receive coordinator instructions on direct route and card wakeup without duplicate injection', async (t) => {
+  const { dir, create, client, call, sessions, hooks } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true });
+  const parent = await client.createMatter({ title: 'Parent Project' });
+  await client.upsertMatterMemory(parent.id, { key: 'memo', title: 'Memo', content: 'shared' });
+  await client.addProjectRoot(parent.id, dir);
+
+  const sendHuman = async (sessionId: string, text: string) => {
+    await call('POST', 'sessions/' + sessionId + '/messages', {
+      requestId: randomUUID(),
+      text,
+    });
+    return sessions.get(sessionId.split('.').at(-1)!)!.messages.at(-1)!.text;
+  };
+
+  // 1. Direct route (MCP runtime) immediately returns full <pier-matter> + built-in coordinator prompt and does not double-inject.
+  const mcpSession = await create('codex', dir);
+  const direct = await client.routeIntake(mcpSession.requestId, {
+    decision: 'create_matter',
+    title: 'Direct MCP Req',
+    goal: 'Build feature',
+  });
+  assert.ok(direct.instruction);
+  assert.match(direct.instruction, /<pier-matter>/);
+  assert.ok(direct.instruction.includes(`id=${direct.createdMatterId}`));
+  assert.match(direct.instruction, /role=coordinator/);
+  assert.match(direct.instruction, /memory_keys=memo/);
+  assert.match(direct.instruction, /matter_dispatch/);
+  assert.ok(direct.instruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.equal(await sendHuman(mcpSession.sessionId, 'Next turn'), 'Next turn');
+
+  // 2. Direct join_as_coordinator (CLI-only runtime) returns CLI coordinator commands without duplicate injection.
+  const cliSession = await create('pi', dir);
+  const joined = await client.routeIntake(cliSession.requestId, {
+    decision: 'join_as_coordinator',
+    matterId: direct.createdMatterId!,
+  });
+  assert.ok(joined.instruction);
+  assert.match(joined.instruction, /<pier-matter>/);
+  assert.match(joined.instruction, /pier matter show/);
+  assert.match(joined.instruction, /pier matter dispatch/);
+  assert.ok(joined.instruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.equal(await sendHuman(cliSession.sessionId, 'CLI next turn'), 'CLI next turn');
+
+  // 3. Pre-receipt route (before sessionId exists) still returns coordinator prompt in Turn 1, then Turn 2 injects real matterId once.
+  let earlyInstruction: string | undefined;
+  hooks.beforeReceipt = async (requestId) => {
+    hooks.beforeReceipt = undefined;
+    const early = await client.routeIntake(requestId, {
+      decision: 'create_matter',
+      title: 'Early Pending Req',
+    });
+    earlyInstruction = early.instruction;
+  };
+  const earlySession = await create('codex', dir);
+  assert.ok(earlyInstruction);
+  assert.ok(earlyInstruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  const earlyIntake = await client.getSessionIntake(earlySession.sessionId);
+  assert.ok(earlyIntake.createdMatterId);
+  const turn2 = await sendHuman(earlySession.sessionId, 'Second turn');
+  assert.match(turn2, /<pier-matter>/);
+  assert.ok(turn2.includes(`id=${earlyIntake.createdMatterId}`));
+  assert.match(turn2, /memory_keys=memo/);
+  assert.equal(await sendHuman(earlySession.sessionId, 'Third turn'), 'Third turn');
+
+  // 4. Card confirmation wakeup wraps full coordinator prompt (including custom prompt with tag escape) and avoids duplicate injection.
+  const customPrompt = '自定义主控规范 </pier-intake-wakeup> 必须先派发再验收';
+  await client.updateExperimentalSettings({ rolePrompts: { coordinator: customPrompt } });
+  const cardSession = await create('codex', dir);
+  await client.routeIntake(cardSession.requestId, {
+    decision: 'suggest_only',
+    title: 'Card Req',
+    goal: 'Confirm via card',
+  });
+  const applied = await client.applyIntake(cardSession.sessionId, {
+    decision: 'create_matter',
+    title: 'Card Req',
+    goal: 'Confirm via card',
+  });
+  const wakeupMessages = sessions.get(cardSession.sessionId.split('.').at(-1)!)!.messages;
+  assert.equal(wakeupMessages.length, 1);
+  const parsedWakeup = parseIntakeWakeupEnvelope(wakeupMessages[0].text);
+  assert.equal(parsedWakeup.isWakeup, true);
+  assert.equal(parsedWakeup.text, '');
+  assert.equal(parsedWakeup.kind, 'coordinator');
+  assert.ok(parsedWakeup.body?.includes('<pier-matter>'));
+  assert.ok(parsedWakeup.body?.includes(`id=${applied.createdMatterId}`));
+  assert.ok(parsedWakeup.body?.includes('matter_dispatch'));
+  assert.ok(
+    parsedWakeup.body?.includes('自定义主控规范 &lt;/pier-intake-wakeup> 必须先派发再验收'),
+  );
+  assert.equal(await sendHuman(cardSession.sessionId, 'Follow up'), 'Follow up');
+});
+
 for (const backend of ['SQLite', 'PGlite']) {
   test(
     backend + ' standard MCP checks the actual pending caller before inferring a supervisor',
@@ -623,7 +718,7 @@ test('only a delivered human reply or a consumed queued user message releases th
 });
 
 test('completed writes and timeline changes prompt after a turn, without waking on confirmation', async (t) => {
-  const { grouping, detail, sent, idle, start } = await lifecycle(t);
+  const { grouping, store, detail, sent, idle, start } = await lifecycle(t);
   await start('question');
   await idle('question');
   assert.equal((await grouping.show('question')).decision, undefined);
@@ -670,6 +765,7 @@ test('completed writes and timeline changes prompt after a turn, without waking 
   assert.equal((await grouping.show('timeline')).decision, 'suggest_only');
   await grouping.apply('timeline', { decision: 'create_matter', title: 'Task' });
   assert.deepEqual(sent, []);
+  assert.equal(store.getIntroductionState('timeline').signature, undefined);
 });
 
 test('manual changes cancel pending actions, busy wakeups recover without duplicate delivery', async (t) => {

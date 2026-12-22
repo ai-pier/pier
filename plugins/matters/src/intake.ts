@@ -6,7 +6,7 @@ export function formatIntakePrompt(text: string, intakeId: string, options: { ha
   return `${text}\n\n<pier-intake intakeId="${intakeId}">
 纯问答或调研直接回答。首次转入实际工作时，先查候选再决定归属，${channel}。
 一需求一事项。新需求用 create_matter，title 写需求名，goal 写目标。唯一手动绑定的项目会自动成为父事项；在非 Git 父目录或跨仓工作时，传目标仓库的 projectPaths（或参考候选中的 candidateParentMatters 传 parentId）即可自动挂到对应父项目。补充已有需求用 join_as_coordinator 和 matterId。独立工作用 standalone。
-已有会话在做同一任务用 duplicate_in_progress 和 duplicateSessionId，拿不准用 suggest_only 和候选 matterIds。两者都须立即停手，不改代码、不派任务，简述原因并等待用户点击卡片或回复。用户回复后再提交决定。成为主控后查询事项上下文，按需派发并验收。
+已有会话在做同一任务用 duplicate_in_progress 和 duplicateSessionId，拿不准用 suggest_only 和候选 matterIds。两者都须立即停手，不改代码、不派任务，简述原因并等待用户点击卡片或回复。用户回复后再提交决定。成为主控后严格遵循返回的主控协议与角色要求：先查询事项上下文，按分工原则统筹派发与独立验收。
 </pier-intake>`;
 }
 
