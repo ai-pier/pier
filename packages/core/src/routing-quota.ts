@@ -8,6 +8,8 @@ import type {
   RoutingQuotaState,
 } from './routing-schema.ts';
 
+export const defaultSoftWeeklyTtlSeconds = 30 * 60;
+
 export interface RoutingQuotaAssessment {
   state: RoutingQuotaState;
   binding: RoutingQuotaBinding;
@@ -16,6 +18,13 @@ export interface RoutingQuotaAssessment {
   exhausted: boolean;
   weeklyRemainingPercent?: number;
   shortWindowRemainingPercent?: number;
+  /**
+   * Recent cached weekly remaining percent within the soft weekly cache window
+   * and before `resetsAt`. Used only for soft policy reserve avoidance when
+   * `state === 'stale'`; never satisfies hard budget constraints or leaks into
+   * `RoutingDecision.quota.weeklyRemainingPercent`.
+   */
+  cachedWeeklyRemainingPercent?: number;
   extraUsageEnabled?: boolean;
 }
 
@@ -57,19 +66,52 @@ export function quotaWindowMatchesModel(
     return match.modelIds.some((id) => routingModelMatchesId(model, id)) ? 'model' : undefined;
   }
   if (match.kind === 'group') {
-    if (model.quotaGroupRef && match.groupId === model.quotaGroupRef) return 'group';
+    if (model.quotaGroupRef) {
+      return match.groupId === model.quotaGroupRef ? 'group' : undefined;
+    }
     if (match.modelIds?.some((id) => routingModelMatchesId(model, id))) return 'group';
     return undefined;
   }
   return undefined;
 }
 
-export function isQuotaWindowExhausted(window: QuotaWindow): boolean {
+export function isQuotaWindowReset(window: QuotaWindow, nowMs: number): boolean {
+  if (!window.resetsAt) return false;
+  const resetMs = Date.parse(window.resetsAt);
+  return Number.isFinite(resetMs) && resetMs <= nowMs;
+}
+
+/**
+ * Optional add-on credit balances (such as unpurchased or overflow credit wallets)
+ * are distinct from primary subscription rate-limit / spend-control windows and
+ * must never mark a healthy subscription exhausted when their balance is zero.
+ */
+export function isOptionalAddOnQuotaWindow(window: QuotaWindow): boolean {
+  if (window.upstreamActive === false) return true;
+  return (
+    window.metric.kind === 'amount' &&
+    window.metric.unit === 'credits' &&
+    window.metric.limit === undefined &&
+    /(^|[-_:])credits$/i.test(window.id)
+  );
+}
+
+export function isQuotaWindowExhausted(window: QuotaWindow, nowMs?: number): boolean {
+  if (nowMs !== undefined && isQuotaWindowReset(window, nowMs)) return false;
+  if (window.upstreamActive === false) return false;
   if (window.state === 'exhausted' || window.state === 'disabled') return true;
+  if (isOptionalAddOnQuotaWindow(window)) return false;
   if (window.metric.kind === 'percent') return window.metric.remainingPercent <= 0;
-  if (window.metric.kind === 'amount' && window.metric.remaining !== undefined) {
-    const remaining = Number(window.metric.remaining);
-    if (Number.isFinite(remaining) && remaining <= 0) return true;
+  if (window.metric.kind === 'amount') {
+    if (window.metric.remaining !== undefined) {
+      const remaining = Number(window.metric.remaining);
+      if (Number.isFinite(remaining) && remaining <= 0) return true;
+    }
+    if (window.metric.limit !== undefined && window.metric.used !== undefined) {
+      const limit = Number(window.metric.limit);
+      const used = Number(window.metric.used);
+      if (Number.isFinite(limit) && Number.isFinite(used) && used >= limit) return true;
+    }
   }
   return false;
 }
@@ -116,6 +158,7 @@ export function assessCandidateQuota(
   quotaDevice: RoutingQuotaDeviceSnapshot | undefined,
   nowMs: number,
   ttlSeconds: number,
+  softWeeklyTtlSeconds = defaultSoftWeeklyTtlSeconds,
 ): RoutingQuotaAssessment {
   if (!quotaDevice || quotaDevice.deviceId !== channel.deviceId) {
     return { state: 'unknown', binding: 'none', exhausted: false };
@@ -157,36 +200,82 @@ export function assessCandidateQuota(
   }
   const matched: Array<{ window: QuotaWindow; binding: RoutingQuotaBinding }> = [];
   for (const window of snapshot.windows) {
+    if (
+      isOptionalAddOnQuotaWindow(window) &&
+      window.state !== 'exhausted' &&
+      window.state !== 'disabled'
+    ) {
+      continue;
+    }
     const binding = quotaWindowMatchesModel(window, model);
     if (binding) matched.push({ window, binding });
   }
   if (matched.length === 0) {
     return { state: 'unverified', binding: 'none', exhausted: false };
   }
+  const binding: RoutingQuotaBinding = matched.some((m) => m.binding === 'model')
+    ? 'model'
+    : matched.some((m) => m.binding === 'group')
+      ? 'group'
+      : 'all';
+  const activeMatched = matched.filter(({ window }) => !isQuotaWindowReset(window, nowMs));
+  const timeSource = activeMatched.length > 0 ? activeMatched : matched;
   const observedTimes = [
     Date.parse(snapshot.observedAt),
-    ...matched.map(({ window }) => Date.parse(window.observedAt)),
+    ...timeSource.map(({ window }) => Date.parse(window.observedAt)),
   ];
   const oldestObservedMs = Math.min(...observedTimes);
   if (!Number.isFinite(oldestObservedMs)) {
     return { state: 'unverified', binding: 'none', exhausted: false };
   }
   const ageSeconds = Math.max(0, Math.floor((nowMs - oldestObservedMs) / 1000));
+  if (activeMatched.length === 0) {
+    return {
+      state: 'stale',
+      binding,
+      ageSeconds,
+      exhausted: false,
+      ...(snapshot.extraUsage?.enabled !== undefined && {
+        extraUsageEnabled: snapshot.extraUsage.enabled,
+      }),
+    };
+  }
   const ttlMs = ttlSeconds * 1000;
-  const fresh = view.freshness === 'fresh' && nowMs - oldestObservedMs < ttlMs;
-  const binding: RoutingQuotaBinding = matched.some((m) => m.binding === 'model')
-    ? 'model'
-    : matched.some((m) => m.binding === 'group')
-      ? 'group'
-      : 'all';
+  const fresh =
+    view.freshness === 'fresh' && nowMs >= oldestObservedMs && nowMs - oldestObservedMs < ttlMs;
+  const effectiveSoftWeeklyTtlMs = Math.max(ttlSeconds, softWeeklyTtlSeconds) * 1000;
+  let cachedWeeklyRemainingPercent: number | undefined;
+  for (const { window } of activeMatched) {
+    if (window.metric.kind !== 'percent' || classifyQuotaWindowKind(window) !== 'weekly') continue;
+    const windowObservedMs = Date.parse(window.observedAt);
+    if (
+      Number.isFinite(windowObservedMs) &&
+      nowMs >= windowObservedMs &&
+      nowMs - windowObservedMs < effectiveSoftWeeklyTtlMs
+    ) {
+      cachedWeeklyRemainingPercent =
+        cachedWeeklyRemainingPercent === undefined
+          ? window.metric.remainingPercent
+          : Math.min(cachedWeeklyRemainingPercent, window.metric.remainingPercent);
+    }
+  }
   if (!fresh) {
-    return { state: 'stale', binding, ageSeconds, exhausted: false };
+    return {
+      state: 'stale',
+      binding,
+      ageSeconds,
+      exhausted: false,
+      ...(cachedWeeklyRemainingPercent !== undefined && { cachedWeeklyRemainingPercent }),
+      ...(snapshot.extraUsage?.enabled !== undefined && {
+        extraUsageEnabled: snapshot.extraUsage.enabled,
+      }),
+    };
   }
   let exhausted = false;
   let weeklyRemainingPercent: number | undefined;
   let shortWindowRemainingPercent: number | undefined;
-  for (const { window } of matched) {
-    if (isQuotaWindowExhausted(window)) exhausted = true;
+  for (const { window } of activeMatched) {
+    if (isQuotaWindowExhausted(window, nowMs)) exhausted = true;
     if (window.metric.kind === 'percent') {
       const kind = classifyQuotaWindowKind(window);
       if (kind === 'weekly') {
@@ -210,10 +299,20 @@ export function assessCandidateQuota(
     exhausted,
     ...(weeklyRemainingPercent !== undefined && { weeklyRemainingPercent }),
     ...(shortWindowRemainingPercent !== undefined && { shortWindowRemainingPercent }),
+    ...(cachedWeeklyRemainingPercent !== undefined && { cachedWeeklyRemainingPercent }),
     ...(snapshot.extraUsage?.enabled !== undefined && {
       extraUsageEnabled: snapshot.extraUsage.enabled,
     }),
   };
+}
+
+export function isBelowSoftWeeklyReserve(
+  quota: RoutingQuotaAssessment,
+  weeklyReserveThreshold: number | undefined,
+): boolean {
+  if (weeklyReserveThreshold === undefined) return false;
+  const effectiveWeekly = quota.weeklyRemainingPercent ?? quota.cachedWeeklyRemainingPercent;
+  return effectiveWeekly !== undefined && effectiveWeekly <= weeklyReserveThreshold;
 }
 
 /**
@@ -246,4 +345,21 @@ export function formatQuotaSummary(assessment: RoutingQuotaAssessment): RoutingD
       shortWindowRemainingPercent: assessment.shortWindowRemainingPercent,
     }),
   };
+}
+
+export function computeDecisionValiditySeconds(
+  assessment: RoutingQuotaAssessment,
+  policyExpiresAt: string | undefined,
+  nowMs: number,
+  defaultDecisionTtlSeconds: number,
+): number {
+  let ttl = defaultDecisionTtlSeconds;
+  if (assessment.remainingTtlSeconds !== undefined) {
+    ttl = Math.min(ttl, assessment.remainingTtlSeconds);
+  }
+  if (policyExpiresAt) {
+    const remaining = Math.floor((Date.parse(policyExpiresAt) - nowMs) / 1000);
+    if (Number.isFinite(remaining)) ttl = Math.min(ttl, Math.max(0, remaining));
+  }
+  return Math.max(0, ttl);
 }
