@@ -2,11 +2,16 @@
 
 **English** · [简体中文](./matters.md) · [Docs Home](./README.md) · [CLI, MCP & HTTP Reference](./api.en.md)
 
-Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (10 read or 30 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
+A **Matter** is a dedicated long-lived workspace for **an entire product or ongoing theme**, built to carry work continuously across days and sessions. Inside any Matter, you only need to understand **two things**:
 
-### Zero-Friction Start (No Manual Matter or Coordinator Setup)
+1. **Long-Lived Shared Memory**: strictly isolated across different products or directions, accumulating decisions, facts, and conventions over time and loaded on demand when needed.
+2. **Interconnected Collaborating Sessions**: different Matters have their own coordinators, and **a single Matter can also attach multiple coordinators side-by-side by phase or track**. You can click into any active execution session anytime to chat details directly, and whenever an everyday thread grows bigger, promote it in place into a new Matter or coordinator with one sentence.
 
-Skip the old three-step ceremony of manually creating a Matter, launching a Coordinator, and wiring roles. Pick any of the three one-step paths below and start shipping immediately:
+Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing `@ai-pier/plugin-matters` (`pier plugin add matters`) and restarting the daemon unlocks Matter workspaces, shared memory, a searchable session roster, and multi-coordinator collaboration — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
+
+### Start From Any Ordinary Chat, Promote In Place When It Grows
+
+No upfront setup ceremony or template checklist required. Chat naturally in any standalone thread, and when the work grows into something larger, use any of the three one-step paths below to promote it into a Matter and Coordinator:
 
 - **Option 1 (Recommended): Send one sentence to any ongoing Agent session to self-bootstrap in place**
 
@@ -46,7 +51,7 @@ flowchart TB
   C["Coordinator<br/>Decompose · Deduplicate · Integrate"]
   POOL["Parallel Child Sessions (Isolated git worktrees)<br/>Child A: Backend API · worktree 1<br/>Child B: Frontend UI · worktree 2<br/>Child C: Cross-Model Audit · remote box"]
 
-  subgraph CTX["Matter Context (matters.sqlite · Pull-First)"]
+  subgraph CTX["Matter Context (matters.sqlite · On-Demand)"]
     MEM["Inherited Shared Memory<br/>repos / principles / e2e / release"]
     ROS["Session Roster<br/>active / fresh / stale / done"]
   end
@@ -63,13 +68,13 @@ flowchart TB
 
 ### Coordinator vs. Child Session Responsibilities
 
-| Dimension                  | Coordinator (`coordinator`)                                                                                         | Execution Child (`member`)                                                                                      |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| **Primary Role**           | Understands goals, deduplicates active threads, splits work, broadcasts conflicts, reviews results, and integrates  | Focuses deeply on one concrete deliverable, runs full self-verification, and leaves a clean local commit        |
-| **Conversation Cadence**   | **Always non-blocking**: answers quick questions directly and dispatches heavy work immediately                     | Runs long multi-step execution and automatically wakes the Coordinator upon completion                          |
-| **Workspace & Git Scope**  | Orchestrates branches and merges; avoids getting bogged down in large multi-file edits                              | Owns an isolated `git worktree` and explicit file write boundaries; commits locally only, never `git push`      |
-| **Shared Memory & Roster** | Persists decisions via `matter_memory_upsert` and maintains roster notes via `matter_session_note`                  | Pulls inherited memory on demand via `matter_context` / `pier matter show`; surfaces clear blockers and options |
-| **Recursive Composition**  | Multiple coordinators can share one Matter; complex tracks can spawn a sub-coordinator (`childRole: "coordinator"`) | Automatically transitions to `done` when its last open delegation completes                                     |
+| Dimension                       | Coordinator (`coordinator`)                                                                                                                                       | Execution Child (`member`)                                                                                                             |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| **Primary Role**                | Understands goals, deduplicates active threads, splits work, broadcasts conflicts, reviews results, and integrates                                                | Focuses deeply on one concrete deliverable, runs full self-verification, and leaves a clean local commit                               |
+| **Conversation Cadence**        | **Always non-blocking**: answers quick questions directly and dispatches heavy work immediately                                                                   | Runs long multi-step execution and automatically wakes the Coordinator upon completion                                                 |
+| **Workspace & Git Scope**       | Orchestrates branches and merges; avoids getting bogged down in large multi-file edits                                                                            | Owns an isolated `git worktree` and explicit file write boundaries; commits locally only, never `git push`                             |
+| **Shared Memory & Roster**      | Persists decisions via `matter_memory_upsert` and maintains roster notes via `matter_session_note`                                                                | Pulls inherited memory on demand via `matter_context` / `pier matter show`; surfaces clear blockers and options                        |
+| **Multi-Coordinator & Nesting** | **A single Matter can attach multiple coordinators side-by-side by phase or track**; complex tracks can also spawn a sub-coordinator (`childRole: "coordinator"`) | Open any execution child anytime to chat details directly; automatically transitions to `done` when its last open delegation completes |
 
 ### Formal Matter Child Sessions vs. Private Runtime Subagents
 
@@ -87,10 +92,10 @@ Keeping this boundary strict is essential for visibility and reliability:
 ### Zero-Pollution, Minimal-Intrusion & Pluggable Design
 
 - **Zero Interference & Seamless Native Switching**: Standalone and organize-only (`organize`) sessions receive **zero injected context** — prompts pass through verbatim to native runtimes so model quality and context budgets stay completely untouched, letting you move freely between native CLIs/apps and AI Pier without friction.
-- **Pull-First Collaboration Without Prompt Bloat**: Collaborative (`collaborate`) sessions receive only a compact, one-time `<pier-matter>` role pointer on initial turn (or first Pier send after binding); promoting an existing session in-place as coordinator returns a concise single-line `coordinatorHint` on the tool/CLI response itself. Full memory and session rosters stay strictly pull-based via MCP/CLI with zero runtime-adapter coupling.
+- **On-Demand Collaboration Without Prompt Bloat**: Collaborative (`collaborate`) sessions receive only a compact, one-time `<pier-matter>` role pointer on initial turn (or first Pier send after binding); promoting an existing session in-place as coordinator returns a concise single-line `coordinatorHint` on the tool/CLI response itself. Full memory and session rosters stay strictly loaded on demand via MCP/CLI with zero runtime-adapter coupling.
 - **Strict State Isolation**: All Matter trees, shared memory, session roster notes, and delegations live in an isolated `<stateDir>/matters.sqlite` database. Pier never touches `pier.sqlite` or native agent files; running `pier plugin remove matters` and restarting cleanly disables the entire feature.
 - **Matters & Standalone Coexist Side-by-Side**: You never have to force every chat into a Matter. With zero active Matters, the Sidebar adds no extra chrome.
-- **Strict Injection Boundary**: Standalone sessions receive **zero injection**. Sessions assigned in `organize` mode (the default for ordinary members) receive **zero injection**. Only sessions in `collaborate` mode (default for coordinators and dispatched children) receive a compact, **one-time** `<pier-matter>` pointer (automatically rendered as a clean pill in the Web UI) on creation or on the next reply after promotion; full memory remains pull-first.
+- **Strict Injection Boundary**: Standalone sessions receive **zero injection**. Sessions assigned in `organize` mode (the default for ordinary members) receive **zero injection**. Only sessions in `collaborate` mode (default for coordinators and dispatched children) receive a compact, **one-time** `<pier-matter>` pointer (automatically rendered as a clean pill in the Web UI) on creation or on the next reply after promotion; full memory stays on-demand.
 - **Arbitrary Depth & Cycle Guards**: Matters nest to arbitrary depth (`parentId`, guarded by `409 matter_cycle`; deleting an intermediate Matter promotes its children and returns sessions to standalone). Multi-coordinator delegation enforces a strict DAG (`409 delegation_cycle`).
 
 ---
@@ -135,7 +140,7 @@ pier matter create "Release v1.0" \
 # 3. Designate a Coordinator (or click "+ New" in Web UI Matter header)
 pier matter assign "$ROOT_ID" "$LEAD_SESSION_ID" --role coordinator
 
-# 4. Seed initial shared memory (see Section 3 for all 5 templates)
+# 4. Seed optional shared memory as you go (see Section 3 for common examples)
 pier matter memory "$ROOT_ID" \
   --set repos \
   --title "Repository Paths & Worktree Isolation" \
@@ -177,28 +182,28 @@ _Figure 2: Focused `Web Platform / v1.0` workspace — sticky Standalone pill + 
 
 - **Instant `file://` Artifact Preview**: Click any `file://` inline chip in chat messages to inspect Markdown, source code (with line-range jump), images, or sandboxed HTML artifacts directly inside `PierSidePane` (across local and federated remote devices, with Preview/Source toggle, Refresh, and Copy Path).
 - **Side-by-Side `@session` Peek**: Click any `@session` chip to dock a peer session alongside your Coordinator thread without losing your place.
-- **Collapsible "Tools ⌄" Workbench with Multi-Plugin Tabs**: With `@ai-pier/plugin-terminal`, `@ai-pier/plugin-preview`, `@ai-pier/plugin-files`, `@ai-pier/plugin-git`, or `@ai-pier/plugin-screen` enabled, the thread header collapses 2+ available tabs into a single **"Tools ⌄"** dropdown (`git` hides automatically on non-Git directories), opens at a balanced **40%** default split (with a one-click **~60%** expanded split), and lets every tool attach terminal output, picked elements, screenshots, file quotes, or Git diff comments straight into the Composer draft without auto-sending.
+- **Collapsible "Tools ⌄" Workbench with Multi-Plugin Tabs**: With `@ai-pier/plugin-terminal`, `@ai-pier/plugin-preview`, `@ai-pier/plugin-files`, `@ai-pier/plugin-git`, or `@ai-pier/plugin-screen` enabled, the thread header collapses 2+ available tabs into a single **"Tools ⌄"** dropdown, opens at a balanced **40%** default split (with a one-click **~60%** expanded split), and lets every tool attach terminal output, picked elements, screenshots, file quotes, or Git diff comments straight into the Composer draft without auto-sending.
 
 ---
 
-## 3. Shared Memory Playbook & Copy-Ready Templates
+## 3. Long-Lived Shared Memory & Optional Examples
 
-### Ancestor Inheritance, Child Specialization & Pull-First Discipline
+### Ancestor Inheritance, Child Specialization & On-Demand Loading
 
-Each Matter stores concise Markdown entries keyed by lowercase slug (`^[a-z0-9][a-z0-9._-]{0,63}$`, up to 16,000 characters per entry):
+Each Matter stores concise Markdown entries keyed by lowercase slug (`^[a-z0-9][a-z0-9._-]{0,63}$`, up to 16,000 characters per entry). You never have to fill these out upfront — simply let your coordinator record settled decisions as your work evolves:
 
 - **Automatic Ancestor Inheritance**: Inspecting any child Matter (`MatterDrawer` → Shared Memory tab, `pier matter show`, `pier matter memory`, or MCP `matter_context`) returns read-only ancestor groups (`ancestors`, ordered root → parent) alongside the Matter's own mutable entries (`own`).
 - **Child-Level Key Override**: Setting an entry with the same `key` on a child Matter (for example, specializing `repos` or `release-branches` inside `Release v1.0`) narrows or overrides the parent convention for that branch while leaving the root Matter untouched for sibling sub-Matters.
-- **Pull-First Token Discipline**: The one-time `<pier-matter>` envelope lists only deduplicated `memory_keys` (up to 12 keys) — never dumping megabytes into every prompt. Agents pull full Markdown on demand and update settled decisions via `matter_memory_upsert` / `pier matter memory --set`.
+- **On-Demand Token Discipline**: The one-time `<pier-matter>` envelope lists only deduplicated `memory_keys` (up to 12 keys) — never dumping megabytes into every prompt. Agents load full Markdown on demand and update settled decisions via `matter_memory_upsert` / `pier matter memory --set`.
 - **Pluggable Storage**: Persistence sits behind the `MatterMemoryStore` interface (defaulting to `SqliteMatterMemoryStore`), so embedded Hubs can swap in a vector store or internal wiki via `createMattersPlugin({ memoryStore })`.
 
 ![MatterDrawer Shared Memory tab showing inherited ancestor entries and child-level overrides](./images/matters-drawer-memory.en.png)
 
-_Figure 3: `MatterDrawer` Shared Memory tab on child Matter `Web Platform / v1.0` — read-only inherited root policies (`repos`, `principles`, `real-e2e-verification`) sit cleanly above the child Matter's own specialized entry (`release-branches`), ready for pull-first lookup on turn 1._
+_Figure 3: `MatterDrawer` Shared Memory tab on child Matter `Web Platform / v1.0` — read-only inherited root policies (`repos`, `principles`, `real-e2e-verification`) sit cleanly above the child Matter's own specialized entry (`release-branches`), ready for on-demand lookup on turn 1._
 
-### 5 Highest-Leverage Memory Templates (Copy-Ready)
+### Common Shared Memory Examples (Optional Reference)
 
-Seeding these five keys on your root Matter aligns every freshly dispatched child on turn 1 — eliminating repetitive mega-prompts.
+Starting with a single `context` entry is plenty. Once a Matter grows into multi-track parallel work, these example keys can serve as optional inspiration:
 
 #### 1. `repos` — Repository Paths, Branches & Isolation Rules
 
@@ -383,16 +388,16 @@ With parallel coding agents shipping multiple tracks simultaneously, halting eve
 
 ### One-Click Coordinator Handover (Matter Handover)
 
-When a Matter's Coordinator runs out of quota, needs a model switch, or steps away temporarily, hand over ownership atomically via the Matter Drawer **Hand over** button, `pier matter handover`, or MCP `matter_handover`:
+When a Matter's Coordinator hits quota limits, gets rate-throttled, needs a model switch, or steps away temporarily, hand the active Matter over to a fresh Coordinator in one click via the Matter Drawer **Hand over** button, `pier matter handover`, or MCP `matter_handover`:
 
 - **Single-Transaction Atomicity (SQLite & PostgreSQL)**: Demotes the outgoing Coordinator (or consolidates all other active Coordinators when `--from` is omitted) to `member / done` while preserving history, promotes the target session to active `coordinator`, and rebinds every open delegation (`active`, `reviewing`, `waiting-approval`, `needs-human`, `paused-by-human`) to the incoming Coordinator with rounds and summaries intact. Replaying the same `--to` is naturally idempotent.
 - **Immediate Callback Rebinding**: Wakes the incoming Coordinator right away for any transferred `reviewing` or pending-callback delegations so in-flight reviews never drop or double-deliver to the demoted lead.
 - **Stale-Coordinator Dispatch Guardrail**: Once demoted, any dispatch attempt by a former Coordinator via `POST /api/matters/dispatch`, `matter_dispatch`, or `pier matter dispatch` is rejected with **`409 coordinator_handed_over`** naming the active Coordinator ID.
 - **Fail-Open Notifications & Structured Handover Card**: Sends a concise stop notice to outgoing leads (with optional `--ask-brief` reminder to log unsettled notes into shared memory) and delivers a `<pier-matter-handover>` card (goal, shared memory keys, transferred open delegations, and recent completed child summaries) to the incoming lead. Delivery failures are reported in `notifications` without rolling back the committed handover.
 
-### Continue work after a fork or runtime switch
+### Seamless Provider/Model Switching When Hitting Quota or Rate Limits
 
-Use `pier fork <session>` for a native fork. To change runtimes, run `pier fork <session> --agent <id>` with a different target. The HTTP agent tool `session_fork` accepts the same target in `agent`. The stdio MCP tool only exposes the native fork. A switch starts a session with the source ID, title and a short excerpt from the latest assistant reply. Add essential instructions with `--text`.
+When a model hits quota limits or rate throttling, you can either hand the active Matter over to a fresh Coordinator or switch providers/models in one click while carrying your session context forward. From the CLI, use `pier fork <session>` for a native fork or `pier fork <session> --agent <id>` to continue on a different runtime. The HTTP agent tool `session_fork` accepts the same target in `agent`, while the stdio MCP tool exposes the native fork. Switching starts a new session with the source ID, title, and a short excerpt from the latest assistant reply; add extra instructions with `--text`.
 
 Matters uses `onSessionCreated` to carry over the source matter, context mode and open delegations on either side of the handoff. If the source was coordinator, the successor takes over and the original remains a member with its history. A standalone session has no matter to inherit.
 
