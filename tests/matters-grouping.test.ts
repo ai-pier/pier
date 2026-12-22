@@ -265,6 +265,105 @@ test('Git worktrees share identity, requirements inherit only a unique manual pa
   );
 });
 
+test('non-Git parent directory exposes child repo parent candidates and derives unique parent from projectPaths', async (t) => {
+  const { dir, create, client } = await fixture(t);
+  const pierRepo = join(dir, 'pier');
+  const extRepo = join(dir, 'runtime-extensions');
+  const otherRepo = join(dir, 'other-repo');
+  const unboundRepo = join(dir, 'my-blog');
+  for (const r of [pierRepo, extRepo, otherRepo, unboundRepo]) {
+    await mkdir(r, { recursive: true });
+    await execute('git', ['init', r]);
+  }
+  await client.updateExperimentalSettings({ enabled: true });
+  const aiPier = await client.createMatter({ title: 'AI Pier', summary: 'Main project' });
+  await client.upsertMatterMemory(aiPier.id, {
+    key: 'arch',
+    title: 'Arch',
+    content: 'pier-memory',
+  });
+  await client.addProjectRoot(aiPier.id, pierRepo);
+  await client.addProjectRoot(aiPier.id, extRepo);
+  const otherProject = await client.createMatter({ title: 'Other Project' });
+  await client.addProjectRoot(otherProject.id, otherRepo);
+
+  // 1. Candidates from non-Git parent dir expose child repo parent projects without setting cwd parentProjectMatter
+  const s1 = await create('codex', dir);
+  const cand = await client.intakeCandidates(s1.requestId);
+  assert.equal(cand.parentProjectMatter, undefined);
+  const aiPierCand = cand.candidateParentMatters?.find((c) => c.matterId === aiPier.id);
+  assert.ok(aiPierCand);
+  assert.deepEqual(new Set(aiPierCand.matchedPaths), new Set([pierRepo, extRepo]));
+  assert.ok(cand.candidateParentMatters?.some((c) => c.matterId === otherProject.id));
+
+  // 2. Explicit projectPaths matching a unique parent auto-nests and inherits memory (single or multi-repo under same parent)
+  const nested = await client.routeIntake(s1.requestId, {
+    decision: 'create_matter',
+    title: 'PC PWA enhancement',
+    goal: 'Improve desktop PWA',
+    projectPaths: [pierRepo, extRepo],
+  });
+  const nestedDetail = await client.getMatter(nested.createdMatterId!);
+  assert.equal(nestedDetail.matter.parentId, aiPier.id);
+  assert.equal(nestedDetail.memory.ancestors[0].entries[0].content, 'pier-memory');
+
+  // 3. No projectPaths in non-Git parent stays root (never blindly adopts child repo parent)
+  const sNoPaths = await create('codex', dir);
+  const noPaths = await client.routeIntake(sNoPaths.requestId, {
+    decision: 'create_matter',
+    title: 'General scratch work',
+    goal: 'Scratch',
+  });
+  assert.equal((await client.getMatter(noPaths.createdMatterId!)).matter.parentId, null);
+
+  // 4. Unbound repo in projectPaths stays root (no false adoption)
+  const sUnbound = await create('codex', dir);
+  const unbound = await client.routeIntake(sUnbound.requestId, {
+    decision: 'create_matter',
+    title: 'Blog post',
+    goal: 'Write blog',
+    projectPaths: [unboundRepo],
+  });
+  assert.equal((await client.getMatter(unbound.createdMatterId!)).matter.parentId, null);
+
+  // 5. Cross-project projectPaths (two distinct parent projects) stays root (no forced nesting)
+  const sCross = await create('codex', dir);
+  const cross = await client.routeIntake(sCross.requestId, {
+    decision: 'create_matter',
+    title: 'Cross project integration',
+    goal: 'Bridge both',
+    projectPaths: [pierRepo, otherRepo],
+  });
+  assert.equal((await client.getMatter(cross.createdMatterId!)).matter.parentId, null);
+
+  // 6. Explicit parentId: null overrides projectPaths parent derivation
+  const sExplicitNull = await create('codex', dir);
+  const explicitNull = await client.routeIntake(sExplicitNull.requestId, {
+    decision: 'create_matter',
+    title: 'Standalone root',
+    goal: 'Keep root',
+    parentId: null,
+    projectPaths: [pierRepo],
+  });
+  assert.equal((await client.getMatter(explicitNull.createdMatterId!)).matter.parentId, null);
+
+  // 7. Card confirm (suggest_only -> apply) carrying suggestion.projectPaths also derives unique parent
+  const sCard = await create('codex', dir);
+  await client.routeIntake(sCard.requestId, {
+    decision: 'suggest_only',
+    title: 'Card confirmed requirement',
+    goal: 'Confirm via card',
+    projectPaths: [pierRepo],
+  });
+  const applied = await client.applyIntake(sCard.sessionId, {
+    decision: 'create_matter',
+    title: 'Card confirmed requirement',
+    goal: 'Confirm via card',
+    projectPaths: [pierRepo],
+  });
+  assert.equal((await client.getMatter(applied.createdMatterId!)).matter.parentId, aiPier.id);
+});
+
 test('duplicate and suggested tasks block dispatch and self-confirmation, then wake exactly once after the card', async (t) => {
   const { create, client, call, sessions } = await fixture(t);
   await client.updateExperimentalSettings({ enabled: true });

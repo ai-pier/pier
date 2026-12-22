@@ -203,17 +203,48 @@ export class Grouping {
   }
   private async matches(roots: Root[]) {
     const matched = new Map<string, Matter>();
+    const candidateParents = new Map<string, { matter: Matter; matchedPaths: Set<string> }>();
     let parentProjectMatter;
+    let primaryParentCount = 0;
     for (const [index, root] of roots.entries()) {
       const bindings = await this.store.listRootBindingsByRootKey(root.rootKey);
       const parents = bindings.filter((b) => !b.addedByRequestId && !b.createdByIntake);
-      if (index === 0 && parents.length === 1) parentProjectMatter = parents[0].matter;
+      if (index === 0) {
+        primaryParentCount = parents.length;
+        if (parents.length === 1) parentProjectMatter = parents[0].matter;
+      }
+      if (index > 0) {
+        for (const p of parents) {
+          const existing = candidateParents.get(p.matter.id);
+          if (existing) {
+            existing.matchedPaths.add(root.displayPath);
+          } else if (candidateParents.size < 20) {
+            candidateParents.set(p.matter.id, {
+              matter: p.matter,
+              matchedPaths: new Set([root.displayPath]),
+            });
+          }
+        }
+      }
       for (const b of bindings) {
         if ((b.addedByRequestId || b.createdByIntake) && matched.size < 20)
           matched.set(b.matter.id, b.matter);
       }
     }
-    return { parentProjectMatter, matched: [...matched.values()] };
+    const candidateParentMatters = [...candidateParents.values()].map(
+      ({ matter, matchedPaths }) => ({
+        matterId: matter.id,
+        title: matter.title,
+        summary: matter.summary,
+        matchedPaths: [...matchedPaths],
+      }),
+    );
+    return {
+      parentProjectMatter,
+      primaryParentCount,
+      candidateParentMatters,
+      matched: [...matched.values()],
+    };
   }
   async candidates(intakeId: string): Promise<MatterIntakeCandidates> {
     const i = await this.byId(intakeId);
@@ -224,7 +255,7 @@ export class Grouping {
       stale();
     const roots = await this.roots(i.cwd, i.suggestion?.projectPaths, true);
     const { rootKey, repoRoot, projectName } = roots[0];
-    const { parentProjectMatter, matched } = await this.matches(roots);
+    const { parentProjectMatter, candidateParentMatters, matched } = await this.matches(roots);
     const matchingMatters: MatterIntakeCandidates['matchingMatters'] = [];
     const rosters = [];
     const ids = new Set<string>();
@@ -264,6 +295,7 @@ export class Grouping {
       repoRoot,
       projectName,
       parentProjectMatter,
+      ...(candidateParentMatters.length > 0 && { candidateParentMatters }),
       matchingMatters,
     };
   }
@@ -404,8 +436,17 @@ export class Grouping {
       } else {
         let parentId = choice.parentId === undefined ? suggested?.parentId : choice.parentId;
         if (decision === 'create_matter') {
-          if (parentId === undefined)
-            parentId = (await this.matches([roots[0]])).parentProjectMatter?.id;
+          if (parentId === undefined) {
+            const matchedRoots = await this.matches(roots);
+            parentId = matchedRoots.parentProjectMatter?.id;
+            if (
+              parentId === undefined &&
+              matchedRoots.primaryParentCount === 0 &&
+              matchedRoots.candidateParentMatters.length === 1
+            ) {
+              parentId = matchedRoots.candidateParentMatters[0].matterId;
+            }
+          }
           if (parentId) {
             await this.active(parentId);
             if ((await this.store.ancestorChain(parentId)).length + 1 >= matterLimits.maxDepth)

@@ -544,6 +544,12 @@ export interface MatterIntakeCandidates {
   repoRoot?: string;
   rootKey?: string;
   parentProjectMatter?: Matter;
+  candidateParentMatters?: Array<{
+    matterId: string;
+    title: string;
+    summary: string;
+    matchedPaths: string[];
+  }>;
   matchingMatters: Array<{
     matterId: string;
     title: string;
