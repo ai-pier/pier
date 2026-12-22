@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import {
   PierError,
@@ -33,41 +33,156 @@ interface ScannedRoute {
   line: number;
 }
 
-const ROUTE_FILES = [
-  ...readdirSync('apps/daemon/src/server')
-    .filter((name) => name.endsWith('.ts'))
-    .sort()
-    .map((name) => `apps/daemon/src/server/${name}`),
-  'apps/daemon/src/auto-update-routes.ts',
-  'apps/daemon/src/workspace-restart-routes.ts',
-  'apps/daemon/src/agent-routes.ts',
-  'apps/daemon/src/event-stream.ts',
-  'apps/daemon/src/session-images.ts',
-];
+interface UnresolvedRouteCall {
+  file: string;
+  line: number;
+  receiver: string;
+  method: string;
+  expr: string;
+}
 
-const IGNORED_RECEIVERS = new Set([
-  'map',
-  'Map',
-  'set',
-  'Set',
-  'headers',
-  'params',
-  'searchParams',
-  'query',
-  'store',
-  'cache',
-  'registry',
-  'principals',
-  'shareGrants',
-  'env',
-  'process',
-  'url',
-  'res',
-  'req',
-  'reply',
-  'pluginRouteAuthenticators',
-  'pluginWsRoutes',
+interface RouteScanResult {
+  routes: ScannedRoute[];
+  unresolved: UnresolvedRouteCall[];
+}
+
+/**
+ * The sole genuinely runtime-dynamic route registration in Core: mounting
+ * plugin-declared WebSocket paths loaded from external PierPlugin manifests.
+ */
+const KNOWN_DYNAMIC_PLUGIN_DISPATCHERS = new Set([
+  'apps/daemon/src/server/plugins.ts:api.GET:wsReg.path',
 ]);
+
+const BASE_FASTIFY_RECEIVERS = new Set(['api', 'app', 'wsScope', 'fastify', 'extApi']);
+
+function discoverDaemonSourceFiles(): string[] {
+  return readdirSync('apps/daemon/src', { recursive: true, encoding: 'utf8' })
+    .map((entry) => entry.replaceAll('\\', '/'))
+    .filter((entry) => entry.endsWith('.ts') && !entry.endsWith('.test.ts'))
+    .sort()
+    .map((entry) => `apps/daemon/src/${entry}`);
+}
+
+function collectFastifyReceivers(source: string): Set<string> {
+  const receivers = new Set<string>(BASE_FASTIFY_RECEIVERS);
+  for (const match of source.matchAll(/\b([a-zA-Z_$][\w$]*)\s*:\s*FastifyInstance\b/g)) {
+    receivers.add(match[1]!);
+  }
+  for (const match of source.matchAll(/\bconst\s+([a-zA-Z_$][\w$]*)\s*=\s*Fastify\s*\(/g)) {
+    receivers.add(match[1]!);
+  }
+  return receivers;
+}
+
+function extractStringArrayLiterals(rawList: string): string[] | undefined {
+  const items: string[] = [];
+  const trimmed = rawList.trim();
+  if (!trimmed) return undefined;
+  let cursor = 0;
+  while (cursor < trimmed.length) {
+    while (cursor < trimmed.length && /[\s,]/.test(trimmed[cursor]!)) cursor++;
+    if (cursor >= trimmed.length) break;
+    const quote = trimmed[cursor]!;
+    if (quote !== "'" && quote !== '"' && quote !== '`') return undefined;
+    const end = trimmed.indexOf(quote, cursor + 1);
+    if (end === -1) return undefined;
+    items.push(trimmed.slice(cursor + 1, end));
+    cursor = end + 1;
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+function collectImportedStringArrays(file: string, source: string): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  const importRegex = /import\s*\{([\s\S]*?)\}\s*from\s*(['"])(\.[^'"]+\.ts)\2/g;
+  for (const match of source.matchAll(importRegex)) {
+    const specifiers = match[1]!;
+    const relPath = match[3]!;
+    const targetPath = resolve(dirname(file), relPath);
+    let targetSource: string;
+    try {
+      targetSource = readFileSync(targetPath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const rawSpec of specifiers.split(',')) {
+      const cleaned = rawSpec.replace(/\btype\s+/, '').trim();
+      if (!cleaned) continue;
+      const parts = cleaned.split(/\s+as\s+/);
+      const exportedName = parts[0]!.trim();
+      const localName = (parts[1] ?? parts[0])!.trim();
+      const exportRe = new RegExp(
+        `export\\s+const\\s+${exportedName}\\s*=\\s*\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?\\s*;`,
+      );
+      const exportMatch = exportRe.exec(targetSource);
+      if (!exportMatch) continue;
+      const values = extractStringArrayLiterals(exportMatch[1]!);
+      if (values) out.set(localName, values);
+    }
+  }
+  return out;
+}
+
+function collectLoopStringVars(
+  source: string,
+  importedArrays: ReadonlyMap<string, readonly string[]>,
+): Map<string, readonly string[]> {
+  const vars = new Map<string, readonly string[]>();
+  // Matches: for (const action of ['install', 'enable', 'disable', 'remove'] as const)
+  for (const match of source.matchAll(
+    /for\s*\(\s*const\s+([a-zA-Z_$][\w$]*)\s+of\s+\[([\s\S]*?)\](?:\s+as\s+const)?\s*\)/g,
+  )) {
+    const values = extractStringArrayLiterals(match[2]!);
+    if (values) vars.set(match[1]!, values);
+  }
+  // Matches: for (const [i, path] of assetRoutes.entries()) or for (const path of assetRoutes)
+  for (const match of source.matchAll(
+    /for\s*\(\s*const\s+(?:\[\s*[a-zA-Z_$][\w$]*\s*,\s*([a-zA-Z_$][\w$]*)\s*\]|([a-zA-Z_$][\w$]*))\s+of\s+([a-zA-Z_$][\w$]*)(?:\.entries\(\))?\s*\)/g,
+  )) {
+    const varName = match[1] ?? match[2];
+    const sourceArr = importedArrays.get(match[3]!);
+    if (varName && sourceArr) vars.set(varName, sourceArr);
+  }
+  return vars;
+}
+
+function resolvePathExpression(
+  argExpr: string,
+  stringConstants: ReadonlyMap<string, string>,
+  loopVars: ReadonlyMap<string, readonly string[]>,
+): string[] | undefined {
+  const parts = argExpr
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return undefined;
+
+  let candidates: string[] = [''];
+  for (const part of parts) {
+    let options: readonly string[] | undefined;
+    const literalMatch = /^(['"`])([^'"`\n]*)\1$/.exec(part);
+    if (literalMatch) {
+      options = [literalMatch[2]!];
+    } else if (/^[a-zA-Z_$][\w$]*$/.test(part)) {
+      if (stringConstants.has(part)) {
+        options = [stringConstants.get(part)!];
+      } else if (loopVars.has(part)) {
+        options = loopVars.get(part)!;
+      }
+    }
+    if (!options || options.length === 0) return undefined;
+    const next: string[] = [];
+    for (const prefix of candidates) {
+      for (const suffix of options) {
+        next.push(prefix + suffix);
+      }
+    }
+    candidates = next;
+  }
+
+  return candidates.every((p) => p.startsWith('/')) ? candidates : undefined;
+}
 
 function normalizeRoutePath(receiver: string, rawPath: string): string {
   if (receiver === 'api') {
@@ -77,54 +192,67 @@ function normalizeRoutePath(receiver: string, rawPath: string): string {
   return rawPath;
 }
 
-function scanHttpRoutesFromSource(file: string, source: string): ScannedRoute[] {
+function scanHttpRoutesFromSource(file: string, source: string): RouteScanResult {
+  const routes: ScannedRoute[] = [];
+  const unresolved: UnresolvedRouteCall[] = [];
+  if (
+    !/FastifyInstance|Fastify\s*\(|wsScope\.|api\.(?:get|post|put|patch|delete|head|options|all|route)\b|app\.(?:get|post|put|patch|delete|head|options|all|route)\b/.test(
+      source,
+    )
+  ) {
+    return { routes, unresolved };
+  }
+
+  const receivers = collectFastifyReceivers(source);
   const stringConstants = new Map<string, string>();
   for (const match of source.matchAll(
     /\bconst\s+([a-zA-Z_$][\w$]*)\s*=\s*(['"`])(\/[^'"`\n]*)\2\s*;/g,
   )) {
     stringConstants.set(match[1]!, match[3]!);
   }
+  const importedArrays = collectImportedStringArrays(file, source);
+  const loopVars = collectLoopStringVars(source, importedArrays);
 
-  const routes: ScannedRoute[] = [];
   const callRegex =
-    /\b([a-zA-Z_$][\w$]*)\.(get|post|put|patch|delete|head|options|all)\s*(?:<[\s\S]*?>)?\s*\(\s*([^,)\n]+)/g;
+    /\b([a-zA-Z_$][\w$]*)\.(get|post|put|patch|delete|head|options|all|route)\s*(?:<[\s\S]*?>)?\s*\(\s*([^,)\n]+)/g;
   for (const match of source.matchAll(callRegex)) {
     const receiver = match[1]!;
-    if (IGNORED_RECEIVERS.has(receiver)) continue;
+    if (!receivers.has(receiver)) continue;
     const method = match[2]!.toUpperCase();
     const argExpr = match[3]!.trim();
+    const line = source.slice(0, match.index).split('\n').length;
 
-    let resolvedPath: string | undefined;
-    const literalMatch = /^(['"`])(\/[^'"`\n]*)\1$/.exec(argExpr);
-    if (literalMatch) {
-      resolvedPath = literalMatch[2]!;
-    } else {
-      const concatMatch = /^([a-zA-Z_$][\w$]*)\s*\+\s*(['"`])(\/[^'"`\n]*)\2$/.exec(argExpr);
-      if (concatMatch && stringConstants.has(concatMatch[1]!)) {
-        resolvedPath = stringConstants.get(concatMatch[1]!)! + concatMatch[3]!;
-      } else if (/^[a-zA-Z_$][\w$]*$/.test(argExpr) && stringConstants.has(argExpr)) {
-        resolvedPath = stringConstants.get(argExpr)!;
-      }
+    const dispatcherKey = `${file}:${receiver}.${method}:${argExpr}`;
+    if (KNOWN_DYNAMIC_PLUGIN_DISPATCHERS.has(dispatcherKey)) continue;
+
+    const resolvedPaths =
+      method === 'ROUTE' ? undefined : resolvePathExpression(argExpr, stringConstants, loopVars);
+    if (!resolvedPaths || resolvedPaths.length === 0) {
+      unresolved.push({ file, line, receiver, method, expr: argExpr });
+      continue;
     }
 
-    if (!resolvedPath) continue;
-    const line = source.slice(0, match.index).split('\n').length;
-    routes.push({
-      method,
-      path: normalizeRoutePath(receiver, resolvedPath),
-      file,
-      line,
-    });
+    for (const rawPath of resolvedPaths) {
+      routes.push({
+        method,
+        path: normalizeRoutePath(receiver, rawPath),
+        file,
+        line,
+      });
+    }
   }
-  return routes;
+  return { routes, unresolved };
 }
 
-function scanAllCoreRoutes(): ScannedRoute[] {
-  const all: ScannedRoute[] = [];
-  for (const file of ROUTE_FILES) {
-    all.push(...scanHttpRoutesFromSource(file, readFileSync(file, 'utf8')));
+function scanAllCoreRoutes(): RouteScanResult {
+  const routes: ScannedRoute[] = [];
+  const unresolved: UnresolvedRouteCall[] = [];
+  for (const file of discoverDaemonSourceFiles()) {
+    const res = scanHttpRoutesFromSource(file, readFileSync(file, 'utf8'));
+    routes.push(...res.routes);
+    unresolved.push(...res.unresolved);
   }
-  return all;
+  return { routes, unresolved };
 }
 
 /**
@@ -213,6 +341,17 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'PATCH /api/system/auto-update': ['pier auto-update enable', 'pier auto-update disable'],
   'POST /api/system/auto-update/check': ['pier auto-update check'],
   'POST /api/system/auto-update/apply': ['pier auto-update now'],
+
+  // Agent/MCP bridge routes consumed by pier CLI & stdio MCP server
+  'GET /api/agent/tools': ['pier mcp'],
+  'POST /api/agent-tools': [
+    'pier workspace-devices',
+    'pier find',
+    'pier read',
+    'pier create',
+    'pier mcp',
+  ],
+  'POST /api/agent/tools/:toolName': ['pier mcp'],
 };
 
 /**
@@ -226,8 +365,14 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
   'GET /api/access/password/status': 'Browser login screen local password and approval state',
   'POST /api/access/password/login': 'Browser login screen password authentication cookie flow',
   'POST /api/access/redeem': 'Browser one-time pier open invite link redemption flow',
+  'GET /api/access/local':
+    'Browser loopback capability probe for macOS desktop OS-dialog local approval',
+  'POST /api/access/local':
+    'Browser loopback macOS desktop OS-dialog interactive local approval flow',
+  'POST /api/access/local/restore':
+    'Browser loopback restoration of a granted local browser authorization',
   'GET /api/access/password/generated':
-    'Web UI settings display (CLI reads directly via `pier password`)',
+    'Web UI display of auto-generated workspace password (CLI reads persisted password directly from local storage.journal via `pier password`, not over HTTP)',
   'GET /share/:shareId': 'Browser share landing HTML page',
   'GET /api/shares/:shareId/status': 'Browser guest share status check',
   'POST /api/shares/:shareId/login': 'Browser guest share password login flow',
@@ -255,6 +400,34 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
   'POST /api/workspace/execution-presets/record': 'Web UI composer MRU preset recorder',
   'PATCH /api/workspace/execution-presets/:id': 'Web UI composer preset pin/label update',
   'DELETE /api/workspace/execution-presets/:id': 'Web UI composer preset deletion',
+  'GET /api/plugins':
+    'Web/SDK active plugin manifest listing and HttpOnly plugin-asset cookie issuance (CLI lists local config via `pier plugin list`)',
+  'GET /api/plugins/:id/web/entry.js': 'Browser plugin ES module bundle asset stream',
+  'GET /api/plugins/:id/web/style.css': 'Browser plugin stylesheet asset stream',
+  'GET /api/runtime-management':
+    'Web admin runtime-management panel HTTP mirror (CLI manages local runtimes directly via `pier runtime list`)',
+  'POST /api/runtime-management/install':
+    'Web admin runtime-management install HTTP mirror (CLI installs local runtimes directly via `pier runtime add`)',
+  'POST /api/runtime-management/:id/reinstall':
+    'Web admin runtime-management reinstall HTTP mirror (CLI upgrades/reinstalls local runtimes via `pier runtime add --upgrade`)',
+  'POST /api/runtime-management/:id/remove':
+    'Web admin runtime-management remove HTTP mirror (CLI removes local runtimes directly via `pier runtime remove`)',
+  'GET /api/plugin-management':
+    'Web admin plugin-management panel HTTP mirror (CLI inspects local plugins directly via `pier plugin list` and `pier plugin source list`)',
+  'POST /api/plugin-management/sources':
+    'Web admin plugin source registration HTTP mirror (CLI writes local catalog directly via `pier plugin source add`)',
+  'DELETE /api/plugin-management/sources/:sourceId':
+    'Web admin plugin source removal HTTP mirror (CLI updates local catalog directly via `pier plugin source remove`)',
+  'POST /api/plugin-management/sources/refresh':
+    'Web admin plugin source refresh HTTP mirror (CLI refreshes local catalog directly via `pier plugin source refresh`)',
+  'POST /api/plugin-management/:id/install':
+    'Web admin plugin install HTTP mirror (CLI installs local plugins directly via `pier plugin add`)',
+  'POST /api/plugin-management/:id/enable':
+    'Web admin plugin enable HTTP mirror (CLI toggles local plugins directly via `pier plugin enable`)',
+  'POST /api/plugin-management/:id/disable':
+    'Web admin plugin disable HTTP mirror (CLI toggles local plugins directly via `pier plugin disable`)',
+  'POST /api/plugin-management/:id/remove':
+    'Web admin plugin remove HTTP mirror (CLI removes local plugins directly via `pier plugin remove`)',
 };
 
 type CliCommandNode = ReturnType<typeof createCoreCliProgram>;
@@ -278,29 +451,54 @@ function hasActionHandler(cmd: CliCommandNode): boolean {
   return typeof internal._actionHandler === 'function';
 }
 
-test('static route scanner detects literal and prefix-concatenated Fastify routes', () => {
+test('static route scanner detects literals, multi-segment loops, and fails closed on unresolved expressions', () => {
   const synthetic = `
     const route = '/workspace/example';
     api.get(route, async () => ({}));
     api.post<{ Body: { ok: boolean } }>(route + '/run', async () => ({}));
+    for (const action of ['install', 'remove'] as const) {
+      api.post<{ Params: { id: string } }>(route + '/:id/' + action, async () => ({}));
+    }
     api.delete('/items/:id', async () => ({}));
     app.get('/healthz', async () => ({}));
   `;
   const scanned = scanHttpRoutesFromSource('synthetic.ts', synthetic);
+  assert.deepEqual(scanned.unresolved, []);
   assert.deepEqual(
-    scanned.map((r) => `${r.method} ${r.path}`),
+    scanned.routes.map((r) => `${r.method} ${r.path}`),
     [
       'GET /api/workspace/example',
       'POST /api/workspace/example/run',
+      'POST /api/workspace/example/:id/install',
+      'POST /api/workspace/example/:id/remove',
       'DELETE /api/items/:id',
       'GET /healthz',
     ],
   );
+
+  // Fail-closed: dynamic/unresolvable route expressions must be surfaced as unresolved, never silently skipped.
+  const dynamicSample = `
+    function registerDynamic(router: FastifyInstance) {
+      router.post(computePath(), async () => ({}));
+    }
+  `;
+  const dynamicScan = scanHttpRoutesFromSource('dynamic.ts', dynamicSample);
+  assert.equal(dynamicScan.routes.length, 0);
+  assert.equal(dynamicScan.unresolved.length, 1);
+  assert.equal(dynamicScan.unresolved[0]!.receiver, 'router');
+  assert.equal(dynamicScan.unresolved[0]!.method, 'POST');
 });
 
 test('Core HTTP <-> CLI parity guard: every Core HTTP route is covered by a real CLI action or explicit whitelist', () => {
-  const scanned = scanAllCoreRoutes();
-  assert.ok(scanned.length >= 60, `Expected at least 60 Core routes, got ${scanned.length}`);
+  const { routes: scanned, unresolved } = scanAllCoreRoutes();
+  assert.deepEqual(
+    unresolved,
+    [],
+    `Unresolvable Fastify route registrations found (scanner fails closed):\n${unresolved
+      .map((u) => `${u.file}:${u.line} ${u.receiver}.${u.method}(${u.expr})`)
+      .join('\n')}`,
+  );
+  assert.ok(scanned.length >= 100, `Expected at least 100 Core routes, got ${scanned.length}`);
 
   const discoveredKeys = new Set(scanned.map((r) => `${r.method} ${r.path}`));
   const missing: string[] = [];
