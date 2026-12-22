@@ -1,4 +1,4 @@
-import { useDeferredValue, useMemo, useRef, useState, useEffect } from 'react';
+import { useCallback, useDeferredValue, useMemo, useRef, useState, useEffect } from 'react';
 import {
   agentName,
   isAttentionSession,
@@ -35,6 +35,8 @@ const unpartitioned = {
   labels: new Map<string, string>(),
   groups: false,
   suppressStandalone: false,
+  standaloneFocused: false,
+  suppressEmptyState: false,
 };
 
 // Plugin partitions build fresh sets on every catalog pass. Return the
@@ -224,6 +226,14 @@ export function useSidebarModel(
       });
   }, [standaloneActive, groupMode, dismissals, partition.attention, isEn, centerLabel]);
 
+  const clearFilters = useCallback(() => {
+    setSearch('');
+    setTriage('all');
+    setAgent('');
+    setDevice('all');
+    setShown(100);
+  }, []);
+
   return {
     groupMode,
     setGroupMode,
@@ -238,6 +248,7 @@ export function useSidebarModel(
     search,
     deferredSearch,
     setSearch,
+    clearFilters,
     shown,
     setShown,
     sourceNames,

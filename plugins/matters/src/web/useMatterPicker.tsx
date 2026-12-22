@@ -10,28 +10,27 @@ import {
   type SubtreeStats,
   computeSubtreeStats,
 } from './sidebar-model.ts';
-import type { SidebarScope } from './sidebar-scope.ts';
 type SidebarContext = PierWebSlotContexts['sidebar.top'];
 
 export function useMatterPicker(
-  { isEn, dismissals, hasActiveFilter, grouped }: SidebarContext,
+  { isEn, dismissals, grouped }: SidebarContext,
   {
     matterModel,
     allById,
     orderedRoots,
-    effectiveScope,
-    effectiveDrill,
+    selectedScope,
+    selectedDrill,
     standaloneAllCount,
-    setScope,
+    onSelectScope,
     create,
   }: {
     matterModel: MatterModel;
     allById: ReadonlyMap<string, Session>;
     orderedRoots: Matter[];
-    effectiveScope: string;
-    effectiveDrill: string;
+    selectedScope: string;
+    selectedDrill: string;
     standaloneAllCount: number;
-    setScope: SidebarScope['setScope'];
+    onSelectScope(rootId: string, drillId: string): void;
     create(): void;
   },
 ) {
@@ -68,9 +67,10 @@ export function useMatterPicker(
       const st = computeSubtreeStats(matterModel, m.id, allById, dismissals);
       const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
       const isSelected =
-        !hasActiveFilter &&
-        ((depth === 0 && effectiveScope === m.id && !effectiveDrill) ||
-          (depth > 0 && effectiveDrill === m.id));
+        Boolean(selectedScope) &&
+        selectedScope !== STANDALONE_SCOPE &&
+        ((depth === 0 && selectedScope === m.id && !selectedDrill) ||
+          (depth > 0 && selectedDrill === m.id));
       return [
         {
           key: m.id,
@@ -95,20 +95,11 @@ export function useMatterPicker(
         depth: 0,
         rootId: STANDALONE_SCOPE,
         drillId: '',
-        isSelected: !hasActiveFilter && effectiveScope === STANDALONE_SCOPE,
+        isSelected: selectedScope === STANDALONE_SCOPE,
       });
     }
     return out;
-  }, [
-    pickerSearch,
-    orderedRoots,
-    matterModel,
-    allById,
-    dismissals,
-    hasActiveFilter,
-    effectiveScope,
-    effectiveDrill,
-  ]);
+  }, [pickerSearch, orderedRoots, matterModel, allById, dismissals, selectedScope, selectedDrill]);
 
   function openPicker() {
     const rect = scopeBarRef.current?.getBoundingClientRect();
@@ -129,7 +120,7 @@ export function useMatterPicker(
   }
 
   function selectPickerOption(opt: FlatPickerOption) {
-    setScope(opt.rootId, opt.drillId, { autoSelect: true });
+    onSelectScope(opt.rootId, opt.drillId);
     setPickerOpen(false);
   }
 

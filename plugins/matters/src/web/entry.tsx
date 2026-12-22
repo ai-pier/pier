@@ -13,12 +13,7 @@ import {
 import { MattersClient } from '../client.ts';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { Icon } from './Icon.tsx';
-import {
-  STANDALONE_SCOPE,
-  COORDINATORS_SCOPE,
-  isFocusVisibleSession,
-  model,
-} from './sidebar-model.ts';
+import { isFocusVisibleSession, model } from './sidebar-model.ts';
 import {
   type MatterErrorTitle,
   type MatterErrorState,
@@ -236,7 +231,7 @@ export function register(host: PierWebPluginHost) {
 
   const getWorkspace = () => workspace;
   const scope = createSidebarScope(host, getWorkspace, refresh);
-  const { syncCoordReadCursors, recordSessionForScope, resolveEffectiveScope } = scope;
+  const { syncCoordReadCursors, recordSessionForScope } = scope;
   const unregisterCoordinatorResolver =
     host.registerCoordinatorResolver?.((context) => scope.resolveActiveCoordinator(context)) ??
     (() => {});
@@ -290,24 +285,15 @@ export function register(host: PierWebPluginHost) {
   host.registerSidebarPartitioner((allSessions, filterCtx) => {
     if (!workspace) return { hiddenSessionIds: [] };
     const m = model(workspace);
-    const hasRoots = (m.childrenByParent.get('__root__')?.length ?? 0) > 0;
-    const hostState = host.getState();
-    const effective = resolveEffectiveScope(
-      m,
-      allSessions,
-      hostState.selectedSessionId,
-      hostState.dismissals,
-    );
-    const suppressStandalone =
-      hasRoots &&
-      !filterCtx?.hasActiveFilter &&
-      effective !== STANDALONE_SCOPE &&
-      (effective === COORDINATORS_SCOPE || m.matterById.has(effective));
+    const { suppressStandalone, standaloneFocused, suppressEmptyState } =
+      scope.resolveSidebarPartition(m, allSessions, filterCtx);
     return {
       hiddenSessionIds: m.bindingBySession.keys(),
       attentionSessionIds: m.needsHumanSessionIds,
       hasGroups: m.activeMatters.length > 0,
       suppressStandalone,
+      standaloneFocused,
+      suppressEmptyState,
       searchLabels: new Map(
         [...m.bindingBySession].map(([id, b]) => [id, m.matterById.get(b.matterId)!.title]),
       ),

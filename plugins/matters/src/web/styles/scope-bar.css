@@ -88,12 +88,6 @@
   overflow: hidden;
 }
 
-.matter-scope-bar.is-global-filter .matter-scope-standalone-btn,
-.matter-scope-bar.is-global-filter .matter-scope-coordinators-btn,
-.matter-scope-bar.is-global-filter .matter-scope-dropdown {
-  opacity: 0.72;
-}
-
 .matter-scope-standalone-btn,
 .matter-scope-coordinators-btn {
   flex: 0 0 auto;

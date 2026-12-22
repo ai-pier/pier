@@ -108,6 +108,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const {
     triage,
     deferredSearch,
+    clearFilters,
     hasActiveFilter,
     groupMode,
     filtered,
@@ -241,6 +242,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       search: deferredSearch,
       triage,
       hasActiveFilter,
+      clearFilters,
       isEn,
       grouped,
       dismissals,
@@ -253,6 +255,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       deferredSearch,
       triage,
       hasActiveFilter,
+      clearFilters,
       isEn,
       grouped,
       dismissals,
@@ -266,9 +269,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   useEffect(() => {
     if (!hasActiveFilter) setStandaloneFilterCollapsed(undefined);
   }, [hasActiveFilter]);
-  const standaloneCollapsedEffective = hasActiveFilter
-    ? (standaloneFilterCollapsed ?? false)
-    : standaloneCollapsed;
+  const standaloneFocused = partitioned && partition.standaloneFocused;
+  const standaloneCollapsedEffective = standaloneFocused
+    ? false
+    : hasActiveFilter
+      ? (standaloneFilterCollapsed ?? false)
+      : standaloneCollapsed;
   function toggleStandalone() {
     if (hasActiveFilter) {
       setStandaloneFilterCollapsed((prev) => !(prev ?? false));
@@ -380,56 +386,67 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           />
         )}
 
-        {!filtered.length && (!partitioned || hasActiveFilter) && (
-          <p role="status" className="empty">
-            {loading
-              ? isEn
-                ? 'Loading sessions…'
-                : '正在读取会话…'
-              : sessions.length
-                ? triage === 'attention'
-                  ? isEn
-                    ? 'No sessions need attention.'
-                    : '暂无待介入会话。'
-                  : triage === 'running'
+        {!filtered.length &&
+          (!partitioned || (hasActiveFilter && !partition.suppressEmptyState)) && (
+            <p role="status" className="empty">
+              {loading
+                ? isEn
+                  ? 'Loading sessions…'
+                  : '正在读取会话…'
+                : sessions.length
+                  ? triage === 'attention'
                     ? isEn
-                      ? 'No running sessions.'
-                      : '暂无运行中会话。'
+                      ? 'No sessions need attention.'
+                      : '暂无待介入会话。'
+                    : triage === 'running'
+                      ? isEn
+                        ? 'No running sessions.'
+                        : '暂无运行中会话。'
+                      : isEn
+                        ? 'No matching sessions.'
+                        : '没有匹配的会话。'
+                  : failure || hasBlockingIssues
+                    ? isEn
+                      ? 'No sessions available.'
+                      : '当前没有可展示的会话。'
                     : isEn
-                      ? 'No matching sessions.'
-                      : '没有匹配的会话。'
-                : failure || hasBlockingIssues
-                  ? isEn
-                    ? 'No sessions available.'
-                    : '当前没有可展示的会话。'
-                  : isEn
-                    ? 'No native sessions discovered yet.'
-                    : '尚未发现原生会话。'}
-          </p>
-        )}
+                      ? 'No native sessions discovered yet.'
+                      : '尚未发现原生会话。'}
+            </p>
+          )}
         {partitioned ? (
           <>
             {!partition.suppressStandalone && standaloneActive.length > 0 && (
               <section
-                className="standalone-zone"
+                className={'standalone-zone' + (standaloneFocused ? ' is-standalone-focused' : '')}
+                data-standalone-focused={standaloneFocused ? 'true' : undefined}
                 aria-label={isEn ? 'Standalone sessions' : '独立会话'}
               >
-                <button
-                  type="button"
-                  className="session-section-toggle"
-                  data-testid="standalone-section-toggle"
-                  aria-expanded={!standaloneCollapsedEffective}
-                  onClick={toggleStandalone}
-                >
-                  <span className="session-section-toggle-label">
-                    <span>{isEn ? 'Standalone Sessions' : '独立会话'}</span>
-                    <small className="session-group-count">{standaloneActive.length}</small>
-                  </span>
-                  <Icon
-                    name={standaloneCollapsedEffective ? 'chevronRight' : 'chevronDown'}
-                    size={12}
-                  />
-                </button>
+                {standaloneFocused ? (
+                  !hasActiveFilter && (
+                    <div className="session-section-divider">
+                      <span>{isEn ? 'Standalone Sessions' : '独立会话'}</span>
+                      <small>{standaloneActive.length}</small>
+                    </div>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    className="session-section-toggle"
+                    data-testid="standalone-section-toggle"
+                    aria-expanded={!standaloneCollapsedEffective}
+                    onClick={toggleStandalone}
+                  >
+                    <span className="session-section-toggle-label">
+                      <span>{isEn ? 'Standalone Sessions' : '独立会话'}</span>
+                      <small className="session-group-count">{standaloneActive.length}</small>
+                    </span>
+                    <Icon
+                      name={standaloneCollapsedEffective ? 'chevronRight' : 'chevronDown'}
+                      size={12}
+                    />
+                  </button>
+                )}
                 {!standaloneCollapsedEffective && (
                   <ul className="session-list">
                     {standaloneActive.slice(0, shown).map((s) => renderSessionItem(s))}
