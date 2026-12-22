@@ -2,6 +2,7 @@ import type { UiLocale } from '../i18n.tsx';
 import type { DocGroup, DocGroupId, DocSlug, QuickStartTab } from './catalog.ts';
 
 export type OverlayPosition = 'start' | 'end';
+export type OverlayMatterScope = 'matter_a' | 'matter_b';
 
 export interface OverlayDocGroup extends DocGroup {
   position?: OverlayPosition;
@@ -23,6 +24,7 @@ export type TrustCardId = 'native_switch' | 'zero_hijack' | 'clean_exit';
 
 export interface OverlayLiveWorkbenchRule {
   id: string;
+  targetMatterId?: OverlayMatterScope;
   chipLabel: Record<UiLocale, string>;
   chipHint?: Record<UiLocale, string>;
   userPrompt: Record<UiLocale, string>;
@@ -44,6 +46,59 @@ export interface OverlayLiveWorkbenchConfig {
   extraRules: readonly OverlayLiveWorkbenchRule[];
 }
 
+export interface OverlayDemoChannelTodo {
+  id: string;
+  title: Record<UiLocale, string>;
+  source: Record<UiLocale, string>;
+  statusBadge: Record<UiLocale, string>;
+  statusTone?: 'warn' | 'good' | 'info';
+  detail: Record<UiLocale, string>;
+  actionLabel?: Record<UiLocale, string>;
+  targetSessionId?: string;
+}
+
+export interface OverlayDemoChannelRule {
+  id: string;
+  title: Record<UiLocale, string>;
+  modeBadge: Record<UiLocale, string>;
+  summary: Record<UiLocale, string>;
+  triggerLabel: Record<UiLocale, string>;
+  targetSessionId?: string;
+  targetMatterId?: OverlayMatterScope;
+  simulatedEvent: {
+    title: Record<UiLocale, string>;
+    detail: Record<UiLocale, string>;
+    statusBadge: Record<UiLocale, string>;
+    resolvedBadge: Record<UiLocale, string>;
+    coordinatorContext: Record<UiLocale, string>;
+    jumpLabel?: Record<UiLocale, string>;
+  };
+}
+
+export interface OverlayDemoChannelActivity {
+  id: string;
+  time: Record<UiLocale, string>;
+  title: Record<UiLocale, string>;
+  detail: Record<UiLocale, string>;
+  badge?: Record<UiLocale, string>;
+}
+
+export interface OverlayDemoChannelTab {
+  id: string;
+  tabLabel: Record<UiLocale, string>;
+  pageTitle: Record<UiLocale, string>;
+  pageSubtitle: Record<UiLocale, string>;
+  safetyBanner?: Record<UiLocale, string>;
+  subTabLabels: {
+    todos: Record<UiLocale, string>;
+    rules: Record<UiLocale, string>;
+    activity: Record<UiLocale, string>;
+  };
+  todos: readonly OverlayDemoChannelTodo[];
+  rules: readonly OverlayDemoChannelRule[];
+  activities: readonly OverlayDemoChannelActivity[];
+}
+
 export interface DocsOverlayManifest {
   siteBadge?: Record<UiLocale, string>;
   extraGroups?: OverlayDocGroup[];
@@ -52,6 +107,7 @@ export interface DocsOverlayManifest {
   hiddenQuickStartTabIds?: string[];
   replaceQuickStartTabs?: boolean;
   liveWorkbenchOverlay?: OverlayLiveWorkbenchConfig;
+  demoChannelTab?: OverlayDemoChannelTab;
   trustCardNotes?: Partial<Record<TrustCardId, Record<UiLocale, string>>>;
 }
 
@@ -96,6 +152,10 @@ function readPosition(value: unknown): OverlayPosition {
   return value === 'end' ? 'end' : 'start';
 }
 
+function readMatterScope(value: unknown): OverlayMatterScope | undefined {
+  return value === 'matter_a' || value === 'matter_b' ? value : undefined;
+}
+
 const VALID_RULE_ID = /^[a-z0-9][a-z0-9_-]{1,48}$/;
 const VALID_TRUST_CARD_IDS = new Set<TrustCardId>(['native_switch', 'zero_hijack', 'clean_exit']);
 
@@ -107,6 +167,7 @@ function sanitizeLiveWorkbenchOverlay(input: unknown): OverlayLiveWorkbenchConfi
     if (!isRecord(rawRule) || typeof rawRule.id !== 'string') continue;
     const id = rawRule.id.trim();
     if (!VALID_RULE_ID.test(id) || seen.has(id)) continue;
+    const targetMatterId = readMatterScope(rawRule.targetMatterId);
     const chipLabel = readLocalizedText(rawRule.chipLabel);
     const chipHint = readLocalizedText(rawRule.chipHint);
     const userPrompt = readLocalizedText(rawRule.userPrompt);
@@ -143,6 +204,7 @@ function sanitizeLiveWorkbenchOverlay(input: unknown): OverlayLiveWorkbenchConfi
     seen.add(id);
     extraRules.push({
       id,
+      ...(targetMatterId ? { targetMatterId } : {}),
       chipLabel,
       ...(chipHint ? { chipHint } : {}),
       userPrompt,
@@ -161,6 +223,127 @@ function sanitizeLiveWorkbenchOverlay(input: unknown): OverlayLiveWorkbenchConfi
     });
   }
   return extraRules.length > 0 ? { extraRules } : undefined;
+}
+
+function sanitizeDemoChannelTab(input: unknown): OverlayDemoChannelTab | undefined {
+  if (!isRecord(input) || typeof input.id !== 'string') return undefined;
+  const id = input.id.trim();
+  if (!VALID_RULE_ID.test(id)) return undefined;
+  const tabLabel = readLocalizedText(input.tabLabel);
+  const pageTitle = readLocalizedText(input.pageTitle);
+  const pageSubtitle = readLocalizedText(input.pageSubtitle);
+  const safetyBanner = readLocalizedText(input.safetyBanner);
+  if (!tabLabel || !pageTitle || !pageSubtitle || !isRecord(input.subTabLabels)) return undefined;
+  const todosLabel = readLocalizedText(input.subTabLabels.todos);
+  const rulesLabel = readLocalizedText(input.subTabLabels.rules);
+  const activityLabel = readLocalizedText(input.subTabLabels.activity);
+  if (!todosLabel || !rulesLabel || !activityLabel) return undefined;
+
+  const todos: OverlayDemoChannelTodo[] = [];
+  if (Array.isArray(input.todos)) {
+    for (const raw of input.todos) {
+      if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) continue;
+      const title = readLocalizedText(raw.title);
+      const source = readLocalizedText(raw.source);
+      const statusBadge = readLocalizedText(raw.statusBadge);
+      const detail = readLocalizedText(raw.detail);
+      if (!title || !source || !statusBadge || !detail) continue;
+      const actionLabel = readLocalizedText(raw.actionLabel);
+      const statusTone =
+        raw.statusTone === 'warn' || raw.statusTone === 'good' || raw.statusTone === 'info'
+          ? raw.statusTone
+          : undefined;
+      const targetSessionId =
+        typeof raw.targetSessionId === 'string' && raw.targetSessionId.trim()
+          ? raw.targetSessionId.trim()
+          : undefined;
+      todos.push({
+        id: raw.id.trim(),
+        title,
+        source,
+        statusBadge,
+        ...(statusTone ? { statusTone } : {}),
+        detail,
+        ...(actionLabel ? { actionLabel } : {}),
+        ...(targetSessionId ? { targetSessionId } : {}),
+      });
+    }
+  }
+
+  const rules: OverlayDemoChannelRule[] = [];
+  if (Array.isArray(input.rules)) {
+    for (const raw of input.rules) {
+      if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) continue;
+      const title = readLocalizedText(raw.title);
+      const modeBadge = readLocalizedText(raw.modeBadge);
+      const summary = readLocalizedText(raw.summary);
+      const triggerLabel = readLocalizedText(raw.triggerLabel);
+      if (!title || !modeBadge || !summary || !triggerLabel || !isRecord(raw.simulatedEvent)) {
+        continue;
+      }
+      const evTitle = readLocalizedText(raw.simulatedEvent.title);
+      const evDetail = readLocalizedText(raw.simulatedEvent.detail);
+      const evStatus = readLocalizedText(raw.simulatedEvent.statusBadge);
+      const evResolved = readLocalizedText(raw.simulatedEvent.resolvedBadge);
+      const evContext = readLocalizedText(raw.simulatedEvent.coordinatorContext);
+      const evJump = readLocalizedText(raw.simulatedEvent.jumpLabel);
+      if (!evTitle || !evDetail || !evStatus || !evResolved || !evContext) continue;
+      const targetSessionId =
+        typeof raw.targetSessionId === 'string' && raw.targetSessionId.trim()
+          ? raw.targetSessionId.trim()
+          : undefined;
+      const targetMatterId = readMatterScope(raw.targetMatterId);
+      rules.push({
+        id: raw.id.trim(),
+        title,
+        modeBadge,
+        summary,
+        triggerLabel,
+        ...(targetSessionId ? { targetSessionId } : {}),
+        ...(targetMatterId ? { targetMatterId } : {}),
+        simulatedEvent: {
+          title: evTitle,
+          detail: evDetail,
+          statusBadge: evStatus,
+          resolvedBadge: evResolved,
+          coordinatorContext: evContext,
+          ...(evJump ? { jumpLabel: evJump } : {}),
+        },
+      });
+    }
+  }
+
+  const activities: OverlayDemoChannelActivity[] = [];
+  if (Array.isArray(input.activities)) {
+    for (const raw of input.activities) {
+      if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) continue;
+      const time = readLocalizedText(raw.time);
+      const title = readLocalizedText(raw.title);
+      const detail = readLocalizedText(raw.detail);
+      if (!time || !title || !detail) continue;
+      const badge = readLocalizedText(raw.badge);
+      activities.push({
+        id: raw.id.trim(),
+        time,
+        title,
+        detail,
+        ...(badge ? { badge } : {}),
+      });
+    }
+  }
+
+  if (rules.length === 0) return undefined;
+  return {
+    id,
+    tabLabel,
+    pageTitle,
+    pageSubtitle,
+    ...(safetyBanner ? { safetyBanner } : {}),
+    subTabLabels: { todos: todosLabel, rules: rulesLabel, activity: activityLabel },
+    todos,
+    rules,
+    activities,
+  };
 }
 
 function sanitizeTrustCardNotes(
@@ -252,6 +435,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
   const liveWorkbenchOverlay = sanitizeLiveWorkbenchOverlay(input.liveWorkbenchOverlay);
+  const demoChannelTab = sanitizeDemoChannelTab(input.demoChannelTab);
   const trustCardNotes = sanitizeTrustCardNotes(input.trustCardNotes);
 
   return {
@@ -262,6 +446,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
     ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
     ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
+    ...(demoChannelTab ? { demoChannelTab } : {}),
     ...(trustCardNotes ? { trustCardNotes } : {}),
   };
 }

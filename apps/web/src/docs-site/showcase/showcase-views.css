@@ -1,3 +1,4 @@
+@import './showcase-live.css';
 /* Full workspace plugin pages (Cron & Usage) */
 .sc-page-wide {
   max-width: 920px;
@@ -467,32 +468,6 @@
 }
 
 @media (max-width: 760px) {
-  .showcase-tagline,
-  .showcase-compact-note {
-    display: none;
-  }
-  .showcase-strip {
-    padding: 8px 12px;
-    gap: 6px;
-  }
-  .showcase-strip-top {
-    gap: 6px;
-  }
-  .showcase-strip-actions {
-    gap: 5px;
-  }
-  .showcase-compact-bar {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .showcase-compact-bar::-webkit-scrollbar {
-    display: none;
-  }
-  .showcase-compact-bar .triage-tab {
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
   .sc-files-split {
     grid-template-columns: 1fr;
   }

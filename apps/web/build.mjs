@@ -143,10 +143,13 @@ try {
       /<title>.*?<\/title>/,
       '<title>AI Pier — Zero-Hijack Multi-Device Agent Command & Matter Substrate</title>',
     );
+    const demoMeta = docsOverlay
+      ? [baseMeta, `<meta name="pier-demo-extensions" content="1" />`].join('\n    ')
+      : baseMeta;
     const demoHtml = page(
       'src/main.tsx',
       'src/app.css',
-      [iconHead, baseMeta].join('\n    '),
+      [iconHead, demoMeta].join('\n    '),
     ).replace(/<title>.*?<\/title>/, '<title>AI Pier — Interactive Showcase</title>');
     await writeFile(staging + '/index.html', portalHtml);
     await writeFile(staging + '/404.html', portalHtml);
