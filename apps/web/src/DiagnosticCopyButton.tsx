@@ -81,21 +81,26 @@ export function DiagnosticCopyButton({
   const timerRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
   const cacheKey = `${sessionId ?? ''}\u0000${requestId ?? ''}\u0000${errorMessage ?? ''}`;
+  const epochRef = useRef(0);
   const cachedRef = useRef<{ key: string; payload: DiagnosticBundlePayload } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      epochRef.current += 1;
       cachedRef.current = null;
       if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
     };
   }, []);
 
   useEffect(() => {
+    epochRef.current += 1;
     if (cachedRef.current && cachedRef.current.key !== cacheKey) {
       cachedRef.current = null;
     }
+    setBusyAction(null);
+    setFeedback({ kind: 'idle' });
   }, [cacheKey]);
 
   function scheduleClear() {
@@ -105,7 +110,7 @@ export function DiagnosticCopyButton({
     }, 3000);
   }
 
-  async function fetchBundle(): Promise<DiagnosticBundlePayload> {
+  async function fetchBundle(epoch: number): Promise<DiagnosticBundlePayload> {
     const resolvedSessionId = sessionId?.trim() || undefined;
     const resolvedRequestId = requestId?.trim() || extractRequestIdFromError(errorMessage);
     const resolvedError = errorMessage?.trim() ? errorMessage.trim().slice(0, 1000) : undefined;
@@ -121,18 +126,22 @@ export function DiagnosticCopyButton({
         }),
       },
     );
-    cachedRef.current = { key: cacheKey, payload };
+    if (mountedRef.current && epochRef.current === epoch) {
+      cachedRef.current = { key: cacheKey, payload };
+    }
     return payload;
   }
 
   async function handleCopy() {
     if (busyAction) return;
+    const epoch = epochRef.current;
     setBusyAction('copy');
     setFeedback({ kind: 'idle' });
     try {
-      const payload = await fetchBundle();
+      const payload = await fetchBundle(epoch);
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       const ok = await writeClipboardSafely(payload.markdown);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       if (ok) {
         setFeedback({ kind: 'copied' });
         scheduleClear();
@@ -140,29 +149,30 @@ export function DiagnosticCopyButton({
         setFeedback({ kind: 'clipboard-failed' });
       }
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       setFeedback({ kind: 'error', message: problem(error, isEn ? 'en' : 'zh') });
     } finally {
-      if (mountedRef.current) setBusyAction(null);
+      if (mountedRef.current && epochRef.current === epoch) setBusyAction(null);
     }
   }
 
   async function handleDownload() {
     if (busyAction) return;
+    const epoch = epochRef.current;
     setBusyAction('download');
     setFeedback({ kind: 'idle' });
     try {
       const cached = cachedRef.current?.key === cacheKey ? cachedRef.current.payload : undefined;
-      const payload = cached ?? (await fetchBundle());
-      if (!mountedRef.current) return;
+      const payload = cached ?? (await fetchBundle(epoch));
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       triggerJsonDownload(payload);
       setFeedback({ kind: 'downloaded' });
       scheduleClear();
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       setFeedback({ kind: 'error', message: problem(error, isEn ? 'en' : 'zh') });
     } finally {
-      if (mountedRef.current) setBusyAction(null);
+      if (mountedRef.current && epochRef.current === epoch) setBusyAction(null);
     }
   }
 

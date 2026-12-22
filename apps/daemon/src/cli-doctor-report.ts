@@ -162,8 +162,8 @@ export function writeDiagnosticBundleFile(
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow;
   const fd = openSync(target, flags, 0o600);
   try {
-    writeFileSync(fd, JSON.stringify(report, null, 2) + '\n', 'utf8');
     fchmodSync(fd, 0o600);
+    writeFileSync(fd, JSON.stringify(report, null, 2) + '\n', 'utf8');
   } finally {
     closeSync(fd);
   }

@@ -212,45 +212,63 @@ export async function readTailLines(
   maxBytes = DEFAULT_LOG_TAIL_BYTES,
 ): Promise<TailReadResult> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let result: TailReadResult;
   try {
     handle = await open(filePath, 'r');
     const info = await handle.stat();
     if (!info.isFile()) {
-      return { lines: [], status: 'read_error', errorCode: 'NOT_A_FILE' };
+      result = { lines: [], status: 'read_error', errorCode: 'NOT_A_FILE' };
+    } else if (info.size <= 0) {
+      result = { lines: [], status: 'empty' };
+    } else {
+      const bytesToRead = Math.min(info.size, Math.max(1024, maxBytes));
+      const startOffset = info.size - bytesToRead;
+      const buffer = Buffer.allocUnsafe(bytesToRead);
+      let offset = 0;
+      while (offset < bytesToRead) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          offset,
+          bytesToRead - offset,
+          startOffset + offset,
+        );
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      const text = buffer.subarray(0, offset).toString('utf8');
+      const lines = text.split(/\r?\n/);
+      if (startOffset > 0 && lines.length > 0) lines.shift();
+      const nonEmpty = lines.filter((line) => line.trim().length > 0);
+      result = { lines: nonEmpty, status: nonEmpty.length > 0 ? 'ok' : 'empty' };
     }
-    if (info.size <= 0) {
-      return { lines: [], status: 'empty' };
-    }
-    const bytesToRead = Math.min(info.size, Math.max(1024, maxBytes));
-    const startOffset = info.size - bytesToRead;
-    const buffer = Buffer.allocUnsafe(bytesToRead);
-    let offset = 0;
-    while (offset < bytesToRead) {
-      const { bytesRead } = await handle.read(
-        buffer,
-        offset,
-        bytesToRead - offset,
-        startOffset + offset,
-      );
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-    }
-    const text = buffer.subarray(0, offset).toString('utf8');
-    const lines = text.split(/\r?\n/);
-    if (startOffset > 0 && lines.length > 0) lines.shift();
-    const nonEmpty = lines.filter((line) => line.trim().length > 0);
-    return { lines: nonEmpty, status: nonEmpty.length > 0 ? 'ok' : 'empty' };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return { lines: [], status: 'missing' };
-    return {
-      lines: [],
-      status: 'read_error',
-      errorCode: typeof code === 'string' && code ? code : 'READ_ERROR',
-    };
+    if (code === 'ENOENT') {
+      result = { lines: [], status: 'missing' };
+    } else {
+      result = {
+        lines: [],
+        status: 'read_error',
+        errorCode: typeof code === 'string' && code ? code : 'READ_ERROR',
+      };
+    }
   } finally {
-    await handle?.close().catch(() => {});
+    if (handle) {
+      try {
+        await handle.close();
+      } catch (closeError) {
+        const closeCode = (closeError as NodeJS.ErrnoException).code;
+        if (result! && result.status !== 'read_error') {
+          result = {
+            lines: result.lines,
+            status: 'read_error',
+            errorCode: typeof closeCode === 'string' && closeCode ? closeCode : 'CLOSE_ERROR',
+          };
+        }
+      }
+    }
   }
+  return result!;
 }
 
 export async function collectFocusedLogSlices(options: {
