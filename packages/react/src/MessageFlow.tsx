@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode, memo, useMemo } from 'react';
+import { createContext, useContext, type ReactNode, memo, useMemo, useState } from 'react';
 import type {
   Agent,
   LiveMessage,
@@ -18,6 +18,9 @@ import { parseFileLink, type FileLinkRef } from './flow/file-link.ts';
 import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 import { UserBubble } from './flow/UserBubble.tsx';
 import { UnlinkedOutputs } from './flow/UnlinkedOutputs.tsx';
+import { AnswerMessageArticle, UserMessageBlock } from './flow/AnswerMessageArticle.tsx';
+import { MessageActionSheet } from './flow/MessageActionSheet.tsx';
+import type { MessageExcerpt } from './flow/message-excerpt.ts';
 import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
 import { sectionDuration } from './flow/run-presentation.ts';
@@ -50,6 +53,7 @@ export interface MessageRenderers {
 }
 type FlowScope = FlowContext & {
   hideClock?: boolean;
+  isEn: boolean;
   client?: PierImageLoader & Partial<PierHtmlLoader>;
   toolBodyLoader?: PierToolBodyLoader;
   renderers?: MessageRenderers;
@@ -57,6 +61,9 @@ type FlowScope = FlowContext & {
   onPreviewSession?: (sessionId: string) => void;
   onOpenMention?: (mention: ParsedSessionMention) => void;
   onOpenFile?: (ref: FileLinkRef) => void;
+  onQuoteMessage?: (excerpt: MessageExcerpt) => void;
+  onForwardMessage?: (excerpt: MessageExcerpt) => void;
+  onOpenSheet: (excerpt: MessageExcerpt) => void;
 };
 const Scope = createContext<FlowScope | null>(null);
 function useScope() {
@@ -267,11 +274,16 @@ function Exchange() {
           renderers?.user,
           scope,
           { messages: prompt },
-          <UserBubble
+          <UserMessageBlock
+            sessionId={scope.sessionId}
             messages={prompt}
             pinnedTime={exchange.lastInput}
+            isEn={scope.isEn}
             onPreviewSession={scope.onPreviewSession}
             onOpenMention={scope.onOpenMention}
+            onQuote={scope.onQuoteMessage}
+            onForward={scope.onForwardMessage}
+            onOpenSheet={scope.onOpenSheet}
             attachments={
               inputAttachments.length ? <Attachments items={inputAttachments} /> : undefined
             }
@@ -319,13 +331,17 @@ function Exchange() {
           );
         }
         const m = entry.message;
+        const isStreaming = Boolean((live && m.id === answer.at(-1)?.id) || m.provisional);
         return (
-          <article
-            className="entry entry-assistant"
-            data-testid="message"
-            data-role={m.role}
-            data-message-id={m.id}
+          <AnswerMessageArticle
             key={m.id}
+            sessionId={scope.sessionId}
+            message={m}
+            isStreaming={isStreaming}
+            isEn={scope.isEn}
+            onQuote={scope.onQuoteMessage}
+            onForward={scope.onForwardMessage}
+            onOpenSheet={scope.onOpenSheet}
           >
             {slot(
               renderers?.answer,
@@ -359,7 +375,7 @@ function Exchange() {
                     : '正在同步记录…'}
               </span>
             )}
-          </article>
+          </AnswerMessageArticle>
         );
       })}
     </section>
@@ -393,6 +409,12 @@ export interface MessageFlowProps {
   onOpenMention?: (mention: ParsedSessionMention) => void;
   /** Invoked when the user clicks a `file://` inline artifact chip. */
   onOpenFile?: (ref: FileLinkRef) => void;
+  /** Invoked when the user chooses to quote a message into the current composer. */
+  onQuoteMessage?: (excerpt: MessageExcerpt) => void;
+  /** Invoked when the user chooses to forward a message to another session. */
+  onForwardMessage?: (excerpt: MessageExcerpt) => void;
+  /** Locale flag for built-in message action labels. Falls back to `<html lang>`. */
+  isEn?: boolean;
 }
 export function MessageFlow({
   messages,
@@ -412,7 +434,15 @@ export function MessageFlow({
   onPreviewSession,
   onOpenMention,
   onOpenFile,
+  onQuoteMessage,
+  onForwardMessage,
+  isEn,
 }: MessageFlowProps) {
+  const [sheetExcerpt, setSheetExcerpt] = useState<MessageExcerpt | null>(null);
+  const resolvedIsEn =
+    isEn ??
+    (typeof document !== 'undefined' &&
+      document.documentElement.lang.toLowerCase().startsWith('en'));
   const groups = useMemo(
     () => selectExchanges(messages, { start, turns, active }),
     [messages, start, turns, active],
@@ -434,10 +464,14 @@ export function MessageFlow({
                   exchange,
                   renderers,
                   hideClock,
+                  isEn: resolvedIsEn,
                   imagePreviews,
                   onPreviewSession,
                   onOpenMention,
                   onOpenFile,
+                  onQuoteMessage,
+                  onForwardMessage,
+                  onOpenSheet: setSheetExcerpt,
                 }}
               >
                 <Exchange />
@@ -447,6 +481,13 @@ export function MessageFlow({
               <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
             )}
           </div>
+          <MessageActionSheet
+            excerpt={sheetExcerpt}
+            isEn={resolvedIsEn}
+            onClose={() => setSheetExcerpt(null)}
+            onQuote={onQuoteMessage}
+            onForward={onForwardMessage}
+          />
         </CardHistory>
       </FileLinkHandler.Provider>
     </HtmlRuntimeAssets.Provider>

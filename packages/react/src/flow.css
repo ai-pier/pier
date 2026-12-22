@@ -4,6 +4,7 @@
 @import './side-pane.css';
 @import './flow-content.css';
 @import './flow-transcript.css';
+@import './flow/message-actions.css';
 @import './flow-waiting.css';
 @import './flow-pending.css';
 @import './primitives/pier-select.css';

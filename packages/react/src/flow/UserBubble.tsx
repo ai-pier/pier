@@ -18,6 +18,7 @@ import { HighlightedCode } from './HighlightedCode.tsx';
 import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
+import { useLongPress } from './useLongPress.ts';
 import { webLink } from './view-data.ts';
 
 export { BubbleTransformer, UserBubbleMarkdown };
@@ -327,6 +328,8 @@ export function UserBubble({
   onPreviewSession,
   onOpenMention,
   pinnedTime = false,
+  actionSlot,
+  onLongPress,
 }: {
   messages: readonly Message[];
   attachments?: ReactNode;
@@ -334,6 +337,8 @@ export function UserBubble({
   onPreviewSession?(sessionId: string): void;
   onOpenMention?(mention: ParsedSessionMention): void;
   pinnedTime?: boolean;
+  actionSlot?: ReactNode;
+  onLongPress?(): void;
 }) {
   const markdownEnabled = useContext(UserBubbleMarkdown);
   const text = messages
@@ -411,6 +416,11 @@ export function UserBubble({
     return () => observer.disconnect();
   }, [body, markdownEnabled]);
 
+  const longPress = useLongPress({
+    enabled: Boolean(onLongPress),
+    onLongPress: () => onLongPress?.(),
+  });
+
   const first = messages[0];
   return (
     <article
@@ -418,6 +428,7 @@ export function UserBubble({
       data-testid="message"
       data-role="user"
       data-message-id={first.id}
+      {...longPress}
     >
       {(parsed.peer || body || trailingMentions.length > 0) && (
         <div className="flow-user-bubble">
@@ -517,6 +528,7 @@ export function UserBubble({
         )}
         {first.at && <Stamp at={first.at} pinned={pinnedTime} />}
       </div>
+      {actionSlot}
     </article>
   );
 }

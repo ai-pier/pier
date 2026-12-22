@@ -1,6 +1,21 @@
 export { maintenanceLabel, type DeviceMaintenance } from '@ai-pier/core';
 export { MessageFlow } from './MessageFlow.tsx';
 export {
+  buildAssistantMessageExcerpt,
+  buildUserMessageExcerpt,
+  copyExcerptText,
+  DEFAULT_MAX_EXCERPT_CHARS,
+  extractAssistantExcerptText,
+  extractUserExcerptText,
+  formatForwardedExcerpt,
+  formatQuotedExcerpt,
+  type CopyExcerptResult,
+  type FormatForwardOptions,
+  type FormatQuoteOptions,
+  type MessageExcerpt,
+} from './flow/message-excerpt.ts';
+export { acquireBodyScrollLock } from './flow/scroll-lock.ts';
+export {
   PierSessionPicker,
   type PierSessionPickerClient,
   type PierSessionPickerProps,

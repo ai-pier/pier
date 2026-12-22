@@ -12,6 +12,7 @@ import {
   MessageFlow,
   SubmissionPreview,
   type FileLinkRef,
+  type MessageExcerpt,
   type PierToolBodyLoader,
   type MessageRenderers,
 } from '@ai-pier/react';
@@ -72,6 +73,8 @@ export function Transcript({
   initialSubmission,
   onOpenMention,
   onOpenFile,
+  onQuoteMessage,
+  onForwardMessage,
 }: {
   prompts: Prompts;
   detail: Detail;
@@ -84,6 +87,8 @@ export function Transcript({
   initialSubmission?: InitialSubmissionPreview;
   onOpenMention?(mention: ParsedSessionMention): void;
   onOpenFile?(ref: FileLinkRef): void;
+  onQuoteMessage?(excerpt: MessageExcerpt): void;
+  onForwardMessage?(excerpt: MessageExcerpt): void;
 }) {
   const { isEn } = useLocale();
   const { messages, session } = detail;
@@ -324,8 +329,11 @@ export function Transcript({
             start={start}
             agent={session.agent}
             active={session.activity?.state === 'running'}
+            isEn={isEn}
             onOpenMention={onOpenMention}
             onOpenFile={onOpenFile}
+            onQuoteMessage={onQuoteMessage}
+            onForwardMessage={onForwardMessage}
           />
           {initialSubmission && !messages.some((m) => m.role === 'user') && (
             <SubmissionPreview

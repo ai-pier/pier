@@ -25,4 +25,5 @@
 @import './workspace/home.css';
 @import './workspace/home-env.css';
 @import './workspace/coordinator-assist.css';
+@import './workspace/forward-message-modal.css';
 @import './workspace/responsive.css';

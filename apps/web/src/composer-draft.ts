@@ -1,4 +1,4 @@
-import type { Session } from '@ai-pier/core';
+import type { Session, SessionMention } from '@ai-pier/core';
 import { sessionMentionLimits } from '@ai-pier/core';
 import type { PierComposerContextImage, PierComposerContextPayload } from '@ai-pier/core/plugin';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
@@ -9,13 +9,24 @@ import {
   readToken,
   type Draft,
 } from './environment.ts';
-import { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
+import {
+  combineDraftText,
+  composerFocusEvent,
+  draftEvent,
+  MAX_CONTEXT_TEXT_LENGTH,
+  writeComposerDraft,
+} from './draft-events.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
 import { insertMentionIntoText, sessionToMention } from './mention-text.ts';
 
-export { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
+export {
+  combineDraftText,
+  composerFocusEvent,
+  draftEvent,
+  MAX_CONTEXT_TEXT_LENGTH,
+  writeComposerDraft,
+} from './draft-events.ts';
 
-const MAX_CONTEXT_TEXT_LENGTH = 64_000;
 const supportedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const dataUrlPattern = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
 
@@ -206,14 +217,6 @@ function decodeContextImage(image: PierComposerContextImage, index: number): Fil
   return new File([bytes], safeName, { type: declaredMime });
 }
 
-export function combineDraftText(existing: string, addition: string): string {
-  if (!addition) return existing;
-  if (!existing) return addition;
-  if (existing.endsWith('\n\n')) return existing + addition;
-  if (existing.endsWith('\n')) return existing + '\n' + addition;
-  return existing + '\n\n' + addition;
-}
-
 /**
  * Safely append draft text/markdown and/or draft image attachments to a session's Composer.
  * Strictly updates the local draft and optionally focuses the input — NEVER auto-sends.
@@ -271,6 +274,42 @@ export async function appendComposerDraft(
   }
 
   if (payload.focus !== false) {
+    requestComposerFocus(id);
+  }
+}
+
+/**
+ * Append forwarded message text and an optional source-session mention anchor
+ * into a target session's local draft without ever auto-sending.
+ */
+export function appendForwardDraft(
+  sessionId: string,
+  options: { text: string; mention?: SessionMention; focus?: boolean },
+): void {
+  const id = sessionId.trim();
+  if (!id) throw new Error('未选择目标会话，无法写入转发草稿。');
+  const text = options.text.trim();
+  if (!text) return;
+  if (text.length > MAX_CONTEXT_TEXT_LENGTH) {
+    throw new Error('转发草稿内容超过长度限制。');
+  }
+  const latest = loadDraft(id);
+  const nextText = combineDraftText(latest.text, text);
+  const existingMentions = latest.mentions ?? [];
+  const nextMentions =
+    options.mention && !existingMentions.some((m) => m.sessionId === options.mention!.sessionId)
+      ? [...existingMentions, options.mention].slice(0, sessionMentionLimits.count)
+      : existingMentions;
+  writeComposerDraft(id, {
+    ...latest,
+    text: nextText,
+    ...(nextMentions.length ? { mentions: nextMentions } : {}),
+    requestId: undefined,
+    requestSettings: undefined,
+    requestDelivery: undefined,
+    failedSend: undefined,
+  });
+  if (options.focus) {
     requestComposerFocus(id);
   }
 }
