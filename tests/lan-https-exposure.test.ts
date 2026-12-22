@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir, type NetworkInterfaceInfo } from 'node:os';
@@ -24,11 +25,17 @@ import { hubOrigin } from '../apps/daemon/src/device-wire.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import {
   createHubOriginResolver,
+  createHubPublicPinResolver,
   isLoopbackOriginUrl,
   resolveForwardedHttpsOrigin,
 } from '../apps/daemon/src/hub-origin-suggest.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
-import { detectLanIpv4, ensureLanCertificate, LanTlsManager } from '../apps/daemon/src/lan-tls.ts';
+import {
+  detectLanIpv4,
+  ensureLanCertificate,
+  LanTlsManager,
+  normalizeLanBindHost,
+} from '../apps/daemon/src/lan-tls.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -170,27 +177,71 @@ test('detectLanIpv4 filters loopback/link-local/CGNAT/virtual bridges and prefer
     '172.20.1.9',
   );
 
-  // Only loopback/virtual/CGNAT returns undefined
+  // Only loopback/virtual/CGNAT/public returns undefined (RFC1918-only auto-detect)
   assert.equal(
     detectLanIpv4({
       lo: [makeIfInfo('127.0.0.1', true)],
       docker0: [makeIfInfo('172.17.0.1')],
       tailscale0: [makeIfInfo('100.64.0.5')],
       eth0: [makeIfInfo('169.254.1.1')],
+      eth1: [makeIfInfo('203.0.113.55')],
     }),
     undefined,
   );
 });
 
-test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, reuses on match, reissues on IP change, and preserves custom certs', async (t) => {
+test('normalizeLanBindHost rejects all IPv4/IPv6 unspecified, multicast, broadcast, and IPv4-mapped wildcard forms', () => {
+  const disallowed = [
+    '0.0.0.0',
+    '0.1.2.3',
+    '224.0.0.1',
+    '239.255.255.250',
+    '255.255.255.255',
+    '::',
+    '::0',
+    '0:0:0:0:0:0:0:0',
+    '0000:0000:0000:0000:0000:0000:0000:0000',
+    '::ffff:0.0.0.0',
+    '0:0:0:0:0:ffff:0.0.0.0',
+    '0:0:0:0:0:ffff:0:0',
+    '0000:0000:0000:0000:0000:ffff:0000:0000',
+    '::ffff:224.0.0.1',
+    '::ffff:255.255.255.255',
+    'ff02::1',
+    'ff00::',
+    'fe80::1%eth0',
+    'not-an-ip',
+  ];
+  for (const bad of disallowed) {
+    assert.throws(
+      () => normalizeLanBindHost(bad),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_lan_host',
+      `expected normalizeLanBindHost(${JSON.stringify(bad)}) to reject`,
+    );
+  }
+  assert.equal(normalizeLanBindHost('192.168.1.50'), '192.168.1.50');
+  assert.equal(normalizeLanBindHost('203.0.113.55'), '203.0.113.55');
+  assert.equal(normalizeLanBindHost('[fd00::1]'), 'fd00::1');
+  assert.equal(normalizeLanBindHost('::1'), '::1');
+});
+
+test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, tightens managed dir to 0700, reuses on match, reissues on IP change, and preserves custom certs', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-lan-cert-'));
+  const managedDir = join(dir, 'lan-tls');
+  const externalDir = join(dir, 'custom-certs');
+  await mkdir(managedDir, { mode: 0o755 });
+  await chmod(managedDir, 0o755);
+  await mkdir(externalDir, { mode: 0o755 });
+  await chmod(externalDir, 0o755);
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  const first = await ensureLanCertificate(dir, '192.168.10.25');
+  const first = await ensureLanCertificate(managedDir, '192.168.10.25');
   assert.equal(first.regenerated, true);
   assert.match(first.pin, /^[A-Za-z0-9_-]{43}$/);
 
   if (process.platform !== 'win32') {
+    const dirStat = await stat(managedDir);
+    assert.equal(dirStat.mode & 0o777, 0o700);
     const keyStat = await stat(first.keyPath);
     assert.equal(keyStat.mode & 0o777, 0o600);
   }
@@ -206,7 +257,7 @@ test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, reuses on 
   );
 
   // Same IP reuses existing certificate without regenerating
-  const reused = await ensureLanCertificate(dir, '192.168.10.25', {
+  const reused = await ensureLanCertificate(managedDir, '192.168.10.25', {
     certPath: first.certPath,
     keyPath: first.keyPath,
   });
@@ -214,7 +265,7 @@ test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, reuses on 
   assert.equal(reused.pin, first.pin);
 
   // Changed IP reissues certificate and updates SPKI pin
-  const rotated = await ensureLanCertificate(dir, '10.0.0.42', {
+  const rotated = await ensureLanCertificate(managedDir, '10.0.0.42', {
     certPath: first.certPath,
     keyPath: first.keyPath,
   });
@@ -222,18 +273,22 @@ test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, reuses on 
   assert.notEqual(rotated.pin, first.pin);
   assert.equal(new X509Certificate(rotated.certPem).checkIP('10.0.0.42'), '10.0.0.42');
 
-  // Custom user-provided cert/key files outside defaults are never overwritten or deleted
-  const customCert = join(dir, 'custom.crt');
-  const customKey = join(dir, 'custom.key');
+  // Custom user-provided cert/key files outside defaults are never overwritten, deleted, or chmodded
+  const customCert = join(externalDir, 'custom.crt');
+  const customKey = join(externalDir, 'custom.key');
   await writeFile(customCert, first.certPem);
   await writeFile(customKey, first.keyPem);
-  const afterCustom = await ensureLanCertificate(dir, '172.16.4.9', {
+  const afterCustom = await ensureLanCertificate(managedDir, '172.16.4.9', {
     certPath: customCert,
     keyPath: customKey,
   });
   assert.equal(afterCustom.regenerated, true);
   assert.equal(await readFile(customCert, 'utf8'), first.certPem);
   assert.equal(await readFile(customKey, 'utf8'), first.keyPem);
+  if (process.platform !== 'win32') {
+    const extDirStat = await stat(externalDir);
+    assert.equal(extDirStat.mode & 0o777, 0o755);
+  }
 });
 
 test('hubOrigin HTTPS redline, PIER_PUBLIC_ORIGIN, 4-tier origin priority, and pair-code loopback warning', async () => {
@@ -327,6 +382,85 @@ test('hubOrigin HTTPS redline, PIER_PUBLIC_ORIGIN, 4-tier origin priority, and p
   });
 });
 
+test('origin-bound SPKI pin matrix prevents cross-origin pin leakage across pair-code and invitation routes', async (t) => {
+  const lanPin = 'L'.repeat(43);
+  const staticPin = 'S'.repeat(43);
+  const activeLan = {
+    origin: () => 'https://192.168.1.50:4477',
+    publicPin: () => lanPin,
+  };
+
+  // Matrix A: LAN active, no PIER_PUBLIC_CERT -> LAN gets lanPin; Tailscale & external get no pin
+  const pinA = createHubPublicPinResolver({ lanTls: activeLan });
+  assert.equal(pinA('https://192.168.1.50:4477', 'lan-https'), lanPin);
+  assert.equal(pinA('https://box.tail42.ts.net', 'tailscale'), undefined);
+  assert.equal(pinA('https://box.tail42.ts.net'), undefined);
+  assert.equal(pinA('https://hub.example.test'), undefined);
+  assert.equal(pinA('http://127.0.0.1:4477'), undefined);
+
+  // Matrix B: PIER_PUBLIC_CERT + PIER_PUBLIC_ORIGIN + LAN active -> each origin gets ONLY its own pin
+  const pinB = createHubPublicPinResolver({
+    staticPublicPin: staticPin,
+    publicOrigin: 'https://hub.example.test/pier',
+    lanTls: activeLan,
+  });
+  assert.equal(pinB('https://192.168.1.50:4477'), lanPin);
+  assert.equal(pinB('https://hub.example.test/pier'), staticPin);
+  assert.equal(pinB('https://other.example.test'), undefined);
+  assert.equal(pinB('https://box.tail42.ts.net'), undefined);
+
+  // Matrix C: PIER_PUBLIC_CERT without PIER_PUBLIC_ORIGIN + LAN active -> LAN gets lanPin, custom proxy gets staticPin, Tailscale gets no pin
+  const pinC = createHubPublicPinResolver({
+    staticPublicPin: staticPin,
+    lanTls: activeLan,
+  });
+  assert.equal(pinC('https://192.168.1.50:4477'), lanPin);
+  assert.equal(pinC('https://custom-proxy.example.test:8443'), staticPin);
+  assert.equal(pinC('https://box.tail42.ts.net'), undefined);
+
+  // Matrix D: Explicit PIER_PUBLIC_ORIGIN pointing to a .ts.net host with PIER_PUBLIC_CERT honors staticPin
+  const pinD = createHubPublicPinResolver({
+    staticPublicPin: staticPin,
+    publicOrigin: 'https://box.tail42.ts.net',
+  });
+  assert.equal(pinD('https://box.tail42.ts.net'), staticPin);
+
+  // Live HTTP verification of both POST /api/devices/pair-code and POST /api/devices/invitation
+  const dir = await mkdtemp(join(tmpdir(), 'pier-pin-matrix-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { mode: 0o700 });
+  const journal = new SendJournal(stateDir);
+  const store = new DevicesStore(stateDir, 'pin-matrix-hub');
+  const hub = new DeviceHub(store, pinB);
+  const service = new FederatedService([], () => true, hub, journal);
+  const app = buildServer({ service, journal, hub });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const client = new PierClient({ baseUrl, token: journal.token });
+
+  const lanPair = await client.createDevicePairCode({ origin: 'https://192.168.1.50:4477' });
+  assert.equal(lanPair.pin, lanPin);
+  assert.ok(lanPair.command?.includes(`--pin ${lanPin}`));
+  const lanInv = await client.deviceInvitation('https://192.168.1.50:4477');
+  assert.equal(new URL(lanInv.link).searchParams.get('pin'), lanPin);
+
+  const cfgPair = await client.createDevicePairCode({ origin: 'https://hub.example.test/pier' });
+  assert.equal(cfgPair.pin, staticPin);
+  assert.ok(cfgPair.command?.includes(`--pin ${staticPin}`));
+  const cfgInv = await client.deviceInvitation('https://hub.example.test/pier');
+  assert.equal(new URL(cfgInv.link).searchParams.get('pin'), staticPin);
+
+  const tsPair = await client.createDevicePairCode({ origin: 'https://box.tail42.ts.net' });
+  assert.equal(tsPair.pin, undefined);
+  assert.equal(tsPair.command?.includes('--pin'), false);
+  const tsInv = await client.deviceInvitation('https://box.tail42.ts.net');
+  assert.equal(new URL(tsInv.link).searchParams.get('pin'), null);
+});
+
 test(
   'LanTlsManager hot-enables HTTPS/SSE/WSS, updates dynamic DeviceHub pin, pairs real DeviceNode with --pin, and handles EADDRINUSE cleanly',
   { timeout: 30_000 },
@@ -348,7 +482,7 @@ test(
     });
     const hubJournal = new SendJournal(hubState);
     const hubStore = new DevicesStore(hubState, 'lan-hub');
-    const hub = new DeviceHub(hubStore, () => lanTls.publicPin());
+    const hub = new DeviceHub(hubStore, createHubPublicPinResolver({ lanTls }));
     const hubService = new FederatedService([], () => true, hub, hubJournal);
 
     const app = buildServer({
@@ -464,7 +598,7 @@ test(
     const disabled = await client.disableLanExposure();
     assert.equal(disabled.enabled, false);
     assert.equal(disabled.active, false);
-    assert.equal(hub.publicPin, undefined);
+    assert.equal(hub.publicPinForOrigin(enabled.origin!), undefined);
 
     // Verify startIfEnabled with occupied port records error without throwing
     const lanConfigPath = join(hubState, 'lan-tls', 'config.json');
@@ -489,6 +623,74 @@ test(
     assert.equal(startupProbe.status().active, false);
     assert.match(startupProbe.status().error ?? '', /已被占用/);
     await startupProbe.close();
+  },
+);
+
+test(
+  'LanTlsManager overrides spoofed forwarded headers and survives mid-stream upstream reset or client abort',
+  { timeout: 20_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-lan-proxy-hardening-'));
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const backend = createHttpServer((req, res) => {
+      if (req.url === '/echo-headers') {
+        seenHeaders = { ...req.headers };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/reset-midstream') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.write('partial-chunk');
+        setTimeout(() => req.socket.destroy(), 20);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+    await new Promise<void>((resolve, reject) => {
+      backend.once('error', reject);
+      backend.listen(0, '127.0.0.1', () => resolve());
+    });
+    const backendAddr = backend.address();
+    assert.ok(backendAddr && typeof backendAddr === 'object');
+
+    const bindIp = detectLanIpv4() ?? '127.0.0.1';
+    const tlsPort = await freePort(bindIp);
+    const manager = new LanTlsManager({
+      stateDir: dir,
+      defaultPort: tlsPort,
+      getTargetPort: () => backendAddr.port,
+      detectIp: () => bindIp,
+    });
+    t.after(async () => {
+      await manager.close();
+      await new Promise<void>((resolve) => backend.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const st = await manager.enable({ host: bindIp, port: tlsPort });
+    assert.ok(st.origin && st.pin);
+
+    // 1. Spoofed X-Forwarded-Host / X-Forwarded-Proto are overwritten with authoritative values
+    const echoRes = await pinnedGetText(`${st.origin}/echo-headers`, st.pin, {
+      'x-forwarded-host': 'evil.example.test',
+      'x-forwarded-proto': 'http',
+      'x-forwarded-for': '203.0.113.9',
+    });
+    assert.equal(echoRes.status, 200);
+    assert.equal(seenHeaders['x-forwarded-proto'], 'https');
+    assert.equal(seenHeaders['x-forwarded-host'], `${bindIp}:${tlsPort}`);
+    assert.equal(typeof seenHeaders['x-forwarded-for'], 'string');
+    assert.ok(String(seenHeaders['x-forwarded-for']).startsWith('203.0.113.9, '));
+
+    // 2. Upstream abrupt socket reset mid-response must not crash the process
+    await assert.rejects(() => pinnedGetText(`${st.origin}/reset-midstream`, st.pin!));
+
+    // 3. Proxy remains completely healthy after upstream reset
+    const afterReset = await pinnedGetText(`${st.origin}/ok`, st.pin);
+    assert.equal(afterReset.status, 200);
+    assert.equal(afterReset.body, 'ok');
   },
 );
 
@@ -645,7 +847,7 @@ test(
     });
     const journal = new SendJournal(stateDir);
     const store = new DevicesStore(stateDir, 'web-lan-hub');
-    const hub = new DeviceHub(store, () => lanTls.publicPin());
+    const hub = new DeviceHub(store, createHubPublicPinResolver({ lanTls }));
     const service = new FederatedService([], () => true, hub, journal);
     const app = buildServer({ service, journal, hub, lanTls, webRoot });
     const hubUrl = await app.listen({ host: '127.0.0.1', port: 0 });

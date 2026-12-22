@@ -41,6 +41,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
+import { createHubPublicPinResolver } from './hub-origin-suggest.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { LanTlsManager, type LanTlsLogger } from './lan-tls.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
@@ -145,7 +146,14 @@ program
       const staticPublicPin = config.publicCert
         ? certificatePin(readFileSync(config.publicCert))
         : undefined;
-      const hub = new DeviceHub(devices, () => staticPublicPin ?? lanTls?.publicPin());
+      const hub = new DeviceHub(
+        devices,
+        createHubPublicPinResolver({
+          staticPublicPin,
+          publicOrigin: config.publicOrigin,
+          lanTls,
+        }),
+      );
       const servers: SessionMcpProvider['servers'] = (access, scope) =>
         pierMcpServers({
           sessionId: scope?.sessionId,

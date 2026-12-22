@@ -33,7 +33,7 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
           return;
         }
         console.error(
-          '当前未检测到其他设备可访问的 HTTPS 入口。请先执行 `pier expose lan`（局域网/内网开发机）或 `pier expose tailscale`，或通过 `--origin https://...` 指定地址。',
+          '当前未检测到其他设备可访问的 HTTPS 入口。请先执行 `pier expose lan`（局域网开发机）或 `pier expose tailscale`，或通过 `--origin https://...` 指定地址。',
         );
         process.exitCode = 1;
         return;
@@ -53,7 +53,7 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
       }
 
       console.log(
-        '当前仅本机回环监听，请先执行 `pier expose lan`（局域网/内网开发机）或 `pier expose tailscale` 或传 `--origin https://...`。',
+        '当前仅本机回环监听，请先执行 `pier expose lan`（局域网开发机）或 `pier expose tailscale` 或传 `--origin https://...`。',
       );
       console.log(`一次性短配对码（${minutes} 分钟内有效）：${result.code}`);
     });

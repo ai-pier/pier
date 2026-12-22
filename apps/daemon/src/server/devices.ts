@@ -105,7 +105,7 @@ export function registerDeviceRoutes(
             normalizedOrigin,
             hub.store.id,
             await hub.store.issueInvitation(ownerId),
-            normalizedOrigin.startsWith('https:') ? hub.publicPin : undefined,
+            hub.publicPinForOrigin(normalizedOrigin),
           ),
           expiresIn: 600,
         };
@@ -195,7 +195,9 @@ export function registerDeviceRoutes(
             originSource = resolved.source;
           }
         }
-        const pin = normalizedOrigin?.startsWith('https:') ? hub.publicPin : undefined;
+        const pin = normalizedOrigin
+          ? hub.publicPinForOrigin(normalizedOrigin, originSource)
+          : undefined;
         const pinFlag = pin ? ` --pin ${pin}` : '';
         const isLoopback = normalizedOrigin ? isLoopbackOriginUrl(normalizedOrigin) : false;
         return {

@@ -1,13 +1,14 @@
-import { mkdir } from 'node:fs/promises';
+import { chmod, mkdir } from 'node:fs/promises';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
-import { connect as netConnect, isIP } from 'node:net';
+import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { PierError, type EnableLanExposureInput, type LanExposureStatus } from '@ai-pier/core';
 import {
   detectLanIpv4,
   ensureLanCertificate,
+  formatLanAuthority,
   formatLanHttpsOrigin,
   normalizeLanBindHost,
   readExistingLanConfig,
@@ -19,11 +20,15 @@ import {
 export {
   detectLanIpv4,
   ensureLanCertificate,
+  formatLanAuthority,
   formatLanHttpsOrigin,
   normalizeLanBindHost,
   type EnsuredLanCertificate,
   type LanTlsConfigFile,
 };
+
+const HEADER_CTRL_PATTERN = /[\r\n\u0000-\u001f\u007f]/;
+const VALID_HTTP_METHOD_PATTERN = /^[A-Z][A-Z0-9_-]{0,15}$/;
 
 export interface LanTlsLogger {
   info?(obj: Record<string, unknown>, msg: string): void;
@@ -38,58 +43,102 @@ export interface LanTlsManagerOptions {
   detectIp?: () => string | undefined;
 }
 
+function sanitizeHeaderSegment(value: string): string {
+  return value.replace(/[\r\n\u0000-\u001f\u007f]/g, '').trim();
+}
+
+function buildSingleForwardedFor(
+  existing: string | string[] | undefined,
+  remoteAddr: string | undefined,
+): string | undefined {
+  const parts: string[] = [];
+  const rawList = Array.isArray(existing) ? existing : existing ? [existing] : [];
+  for (const item of rawList) {
+    for (const hop of item.split(',')) {
+      const clean = sanitizeHeaderSegment(hop);
+      if (clean) parts.push(clean);
+    }
+  }
+  if (remoteAddr) {
+    const cleanRemote = sanitizeHeaderSegment(remoteAddr);
+    if (cleanRemote) parts.push(cleanRemote);
+  }
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
 function buildForwardedHeaders(
   req: IncomingMessage,
-  fallbackHost: string,
+  authoritativeHost: string,
 ): Record<string, string | string[] | undefined> {
-  const headers: Record<string, string | string[] | undefined> = { ...req.headers };
-  const host =
-    typeof req.headers.host === 'string' && req.headers.host.trim()
+  const headers: Record<string, string | string[] | undefined> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    const lower = key.toLowerCase();
+    if (
+      lower === 'x-forwarded-proto' ||
+      lower === 'x-forwarded-host' ||
+      lower === 'x-forwarded-for'
+    ) {
+      continue;
+    }
+    headers[key] = value;
+  }
+  const cleanHost =
+    typeof req.headers.host === 'string' && !HEADER_CTRL_PATTERN.test(req.headers.host)
       ? req.headers.host.trim()
-      : fallbackHost;
-  headers.host = host;
+      : '';
+  headers.host = cleanHost || authoritativeHost;
   headers['x-forwarded-proto'] = 'https';
-  headers['x-forwarded-host'] = host;
-  const remoteAddr = req.socket.remoteAddress;
-  if (remoteAddr) {
-    const prior = req.headers['x-forwarded-for'];
-    const priorText = Array.isArray(prior) ? prior.join(', ') : prior;
-    headers['x-forwarded-for'] = priorText ? `${priorText}, ${remoteAddr}` : remoteAddr;
+  headers['x-forwarded-host'] = authoritativeHost;
+  const forwardedFor = buildSingleForwardedFor(
+    req.headers['x-forwarded-for'],
+    req.socket.remoteAddress,
+  );
+  if (forwardedFor) {
+    headers['x-forwarded-for'] = forwardedFor;
   }
   return headers;
 }
 
-function formatUpgradeRequestHead(req: IncomingMessage, fallbackHost: string): string {
-  const lines: string[] = [`${req.method ?? 'GET'} ${req.url ?? '/'} HTTP/1.1`];
-  const host =
-    typeof req.headers.host === 'string' && req.headers.host.trim()
-      ? req.headers.host.trim()
-      : fallbackHost;
+function isValidUpgradeRequestTarget(method: string | undefined, url: string | undefined): boolean {
+  if (!method || !VALID_HTTP_METHOD_PATTERN.test(method)) return false;
+  if (!url || !url.startsWith('/') || HEADER_CTRL_PATTERN.test(url)) return false;
+  return true;
+}
+
+function formatUpgradeRequestHead(req: IncomingMessage, authoritativeHost: string): string {
+  const method = req.method ?? 'GET';
+  const url = req.url ?? '/';
+  const lines: string[] = [`${method} ${url} HTTP/1.1`];
+  const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  const safeHost = rawHost && !HEADER_CTRL_PATTERN.test(rawHost) ? rawHost : authoritativeHost;
   let sawHost = false;
-  let sawForwardedFor = false;
-  const remoteAddr = req.socket.remoteAddress;
+  const existingXff: string[] = [];
+
   for (let i = 0; i < req.rawHeaders.length; i += 2) {
     const rawKey = req.rawHeaders[i]!;
     const rawVal = req.rawHeaders[i + 1] ?? '';
+    if (HEADER_CTRL_PATTERN.test(rawKey) || HEADER_CTRL_PATTERN.test(rawVal)) continue;
     const lower = rawKey.toLowerCase();
     if (lower === 'x-forwarded-proto' || lower === 'x-forwarded-host') continue;
-    if (lower === 'host') {
-      sawHost = true;
-      lines.push(`Host: ${host}`);
+    if (lower === 'x-forwarded-for') {
+      existingXff.push(rawVal);
       continue;
     }
-    if (lower === 'x-forwarded-for' && remoteAddr) {
-      sawForwardedFor = true;
-      lines.push(`X-Forwarded-For: ${rawVal ? `${rawVal}, ${remoteAddr}` : remoteAddr}`);
+    if (lower === 'host') {
+      if (!sawHost) {
+        sawHost = true;
+        lines.push(`Host: ${safeHost}`);
+      }
       continue;
     }
     lines.push(`${rawKey}: ${rawVal}`);
   }
-  if (!sawHost) lines.push(`Host: ${host}`);
+  if (!sawHost) lines.push(`Host: ${safeHost}`);
   lines.push('X-Forwarded-Proto: https');
-  lines.push(`X-Forwarded-Host: ${host}`);
-  if (!sawForwardedFor && remoteAddr) {
-    lines.push(`X-Forwarded-For: ${remoteAddr}`);
+  lines.push(`X-Forwarded-Host: ${authoritativeHost}`);
+  const mergedXff = buildSingleForwardedFor(existingXff, req.socket.remoteAddress);
+  if (mergedXff) {
+    lines.push(`X-Forwarded-For: ${mergedXff}`);
   }
   lines.push('', '');
   return lines.join('\r\n');
@@ -264,6 +313,7 @@ export class LanTlsManager {
       const stored = readExistingLanConfig(this.configPath);
       if (stored || this.bindHost) {
         await mkdir(this.dir, { recursive: true, mode: 0o700 });
+        await chmod(this.dir, 0o700);
         const nextConfig: LanTlsConfigFile = {
           enabled: false,
           bindHost: this.bindHost ?? stored?.bindHost ?? '',
@@ -293,16 +343,16 @@ export class LanTlsManager {
   ): Promise<void> {
     await this.stopListener();
     const cert = await ensureLanCertificate(this.dir, bindHost, stored);
-    const fallbackHost = isIP(bindHost) === 6 ? `[${bindHost}]:${port}` : `${bindHost}:${port}`;
+    let authoritativeHost = formatLanAuthority(bindHost, port);
 
     const server = createHttpsServer({ key: cert.keyPem, cert: cert.certPem });
     server.on('connection', (socket) => {
       this.activeSockets.add(socket);
       socket.once('close', () => this.activeSockets.delete(socket));
     });
-    server.on('request', (req, res) => this.proxyHttpRequest(req, res, fallbackHost));
+    server.on('request', (req, res) => this.proxyHttpRequest(req, res, authoritativeHost));
     server.on('upgrade', (req, clientSocket, head) =>
-      this.proxyWebSocketUpgrade(req, clientSocket, head, fallbackHost),
+      this.proxyWebSocketUpgrade(req, clientSocket, head, authoritativeHost),
     );
 
     await new Promise<void>((resolveListen, rejectListen) => {
@@ -321,6 +371,7 @@ export class LanTlsManager {
 
     const boundAddress = server.address();
     const actualPort = boundAddress && typeof boundAddress === 'object' ? boundAddress.port : port;
+    authoritativeHost = formatLanAuthority(bindHost, actualPort);
     this.server = server;
     this.enabled = true;
     this.active = true;
@@ -367,9 +418,13 @@ export class LanTlsManager {
     });
   }
 
-  private proxyHttpRequest(req: IncomingMessage, res: ServerResponse, fallbackHost: string): void {
+  private proxyHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    authoritativeHost: string,
+  ): void {
     const targetPort = this.getTargetPort();
-    const headers = buildForwardedHeaders(req, fallbackHost);
+    const headers = buildForwardedHeaders(req, authoritativeHost);
     const upstreamReq = httpRequest(
       {
         hostname: '127.0.0.1',
@@ -387,18 +442,33 @@ export class LanTlsManager {
           res.setTimeout(0);
           upstreamReq.setTimeout(0);
         }
+        upstreamRes.once('error', () => {
+          if (!res.destroyed) res.destroy();
+        });
+        if (res.destroyed || res.headersSent) {
+          upstreamRes.destroy();
+          return;
+        }
         res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
         if (isSse) res.flushHeaders();
         upstreamRes.pipe(res);
       },
     );
 
-    const cleanupUpstream = () => {
-      if (!res.writableEnded) upstreamReq.destroy();
+    const destroyUpstream = () => {
+      if (!upstreamReq.destroyed) upstreamReq.destroy();
     };
-    res.once('close', cleanupUpstream);
+    req.once('error', () => {
+      destroyUpstream();
+      if (!res.destroyed) res.destroy();
+    });
+    res.once('error', destroyUpstream);
+    res.once('close', () => {
+      if (!res.writableEnded) destroyUpstream();
+    });
 
     upstreamReq.once('error', () => {
+      if (res.destroyed) return;
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'application/json' });
         res.end(
@@ -418,8 +488,16 @@ export class LanTlsManager {
     req: IncomingMessage,
     clientSocket: Duplex,
     head: Buffer,
-    fallbackHost: string,
+    authoritativeHost: string,
   ): void {
+    if (!isValidUpgradeRequestTarget(req.method, req.url)) {
+      if (!clientSocket.destroyed) {
+        clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        clientSocket.destroy();
+      }
+      return;
+    }
+
     const targetPort = this.getTargetPort();
     const upstreamSocket = netConnect({ host: '127.0.0.1', port: targetPort });
     this.activeSockets.add(clientSocket);
@@ -444,7 +522,7 @@ export class LanTlsManager {
       }
       upstreamSocket.setNoDelay(true);
       upstreamSocket.setTimeout(0);
-      upstreamSocket.write(formatUpgradeRequestHead(req, fallbackHost));
+      upstreamSocket.write(formatUpgradeRequestHead(req, authoritativeHost));
       if (head.length > 0) upstreamSocket.write(head);
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);

@@ -173,3 +173,65 @@ export function createHubOriginResolver(
     return undefined;
   };
 }
+
+export interface HubPublicPinResolverOptions {
+  /** Static SPKI pin loaded from `PIER_PUBLIC_CERT`, if configured. */
+  staticPublicPin?: string;
+  /** Explicit configured `PIER_PUBLIC_ORIGIN`, if set. */
+  publicOrigin?: string;
+  /** Live built-in LAN HTTPS origin & pin getters. */
+  lanTls?: {
+    origin(): string | undefined;
+    publicPin(): string | undefined;
+  };
+}
+
+/**
+ * Resolve the exact SPKI certificate pin bound to a target pairing `origin`.
+ * Prevents cross-origin pin mismatches when LAN HTTPS, Tailscale Serve, and
+ * `PIER_PUBLIC_CERT` / `PIER_PUBLIC_ORIGIN` are combined on the same Hub.
+ */
+export function createHubPublicPinResolver(
+  options: HubPublicPinResolverOptions,
+): (origin: string, originSource?: SuggestedOriginSource) => string | undefined {
+  const normalizedPublicOrigin = options.publicOrigin ? hubOrigin(options.publicOrigin) : undefined;
+
+  return (rawOrigin: string, originSource?: SuggestedOriginSource): string | undefined => {
+    let normalized: string;
+    try {
+      normalized = hubOrigin(rawOrigin);
+    } catch {
+      return undefined;
+    }
+    if (!normalized.startsWith('https:')) return undefined;
+
+    const activeLanOrigin = options.lanTls?.origin();
+    if (activeLanOrigin) {
+      try {
+        if (hubOrigin(activeLanOrigin) === normalized) {
+          return options.lanTls?.publicPin();
+        }
+      } catch {
+        /* ignore invalid active LAN origin */
+      }
+    }
+
+    let hostname = '';
+    try {
+      hostname = new URL(normalized).hostname.toLowerCase();
+    } catch {
+      return undefined;
+    }
+    const isTailscaleOrigin = originSource === 'tailscale' || hostname.endsWith('.ts.net');
+
+    if (options.staticPublicPin) {
+      if (normalizedPublicOrigin) {
+        return normalized === normalizedPublicOrigin ? options.staticPublicPin : undefined;
+      }
+      if (isTailscaleOrigin) return undefined;
+      return options.staticPublicPin;
+    }
+
+    return undefined;
+  };
+}
