@@ -24,25 +24,8 @@ export const BUILTIN_DOC_SOURCES = {
 
 const BUILTIN_GROUP_IDS = new Set(['start', 'multidevice', 'customize', 'platform']);
 const BUILTIN_QUICK_START_TAB_IDS = new Set(['agent', 'single', 'multidevice', 'platform']);
-const SIMULATOR_SCENARIO_IDS = new Set([
-  'general_matter',
-  'mobile_parallel_dev',
-  'ai_native_observe',
-]);
-const SIMULATOR_NODE_STATUSES = new Set([
-  'idle',
-  'running',
-  'needs_decision',
-  'done',
-  'blocked_guard',
-]);
-const SIMULATOR_CTA_KINDS = new Set([
-  'approve_decision',
-  'preview_artifact',
-  'open_mention',
-  'trigger_handover',
-  'next',
-]);
+const RULE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,48}$/;
+const TRUST_CARD_IDS = new Set(['native_switch', 'zero_hijack', 'clean_exit']);
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 function isPlainObject(value) {
@@ -154,116 +137,72 @@ async function readOverlayMarkdownFile(overlayDir, relPath, field) {
   return readFile(realTarget, 'utf8');
 }
 
-function parseSimulatorStepOverride(step, prefix) {
-  if (!isPlainObject(step)) {
-    throw new Error(`Overlay field "${prefix}" must be an object.`);
-  }
-  if (typeof step.id !== 'string' || !step.id.trim()) {
-    throw new Error(`Overlay field "${prefix}.id" must be a non-empty string.`);
-  }
-  const out = { id: step.id.trim() };
-  if (step.label !== undefined) out.label = parseLocalizedText(step.label, `${prefix}.label`);
-  if (step.headline !== undefined) {
-    out.headline = parseLocalizedText(step.headline, `${prefix}.headline`);
-  }
-  if (step.detail !== undefined) out.detail = parseLocalizedText(step.detail, `${prefix}.detail`);
-  if (step.activeNodes !== undefined) {
-    if (!Array.isArray(step.activeNodes)) {
-      throw new Error(`Overlay field "${prefix}.activeNodes" must be an array.`);
-    }
-    out.activeNodes = step.activeNodes.map((node, nodeIdx) => {
-      const nodePrefix = `${prefix}.activeNodes[${nodeIdx}]`;
-      if (!isPlainObject(node)) {
-        throw new Error(`Overlay field "${nodePrefix}" must be an object.`);
-      }
-      if (typeof node.id !== 'string' || !node.id.trim()) {
-        throw new Error(`Overlay field "${nodePrefix}.id" must be a non-empty string.`);
-      }
-      if (typeof node.status !== 'string' || !SIMULATOR_NODE_STATUSES.has(node.status)) {
-        throw new Error(`Overlay field "${nodePrefix}.status" has invalid status.`);
-      }
-      return {
-        id: node.id.trim(),
-        title: parseLocalizedText(node.title, `${nodePrefix}.title`),
-        badge: parseLocalizedText(node.badge, `${nodePrefix}.badge`),
-        status: node.status,
-      };
-    });
-  }
-  if (step.cta !== undefined) {
-    if (!isPlainObject(step.cta)) {
-      throw new Error(`Overlay field "${prefix}.cta" must be an object.`);
-    }
-    if (typeof step.cta.kind !== 'string' || !SIMULATOR_CTA_KINDS.has(step.cta.kind)) {
-      throw new Error(`Overlay field "${prefix}.cta.kind" has invalid kind.`);
-    }
-    let postActionNodePatch;
-    if (step.cta.postActionNodePatch !== undefined) {
-      const p = step.cta.postActionNodePatch;
-      const pPrefix = `${prefix}.cta.postActionNodePatch`;
-      if (!isPlainObject(p) || typeof p.nodeId !== 'string' || !p.nodeId.trim()) {
-        throw new Error(`Overlay field "${pPrefix}.nodeId" must be a non-empty string.`);
-      }
-      if (typeof p.status !== 'string' || !SIMULATOR_NODE_STATUSES.has(p.status)) {
-        throw new Error(`Overlay field "${pPrefix}.status" has invalid status.`);
-      }
-      postActionNodePatch = {
-        nodeId: p.nodeId.trim(),
-        badge: parseLocalizedText(p.badge, `${pPrefix}.badge`),
-        status: p.status,
-      };
-    }
-    out.cta = {
-      kind: step.cta.kind,
-      label: parseLocalizedText(step.cta.label, `${prefix}.cta.label`),
-      feedback: parseLocalizedText(step.cta.feedback, `${prefix}.cta.feedback`),
-      ...(postActionNodePatch ? { postActionNodePatch } : {}),
-    };
-  }
-  return out;
-}
+const LIVE_RULE_REQUIRED_TEXT_FIELDS = [
+  'chipLabel',
+  'userPrompt',
+  'coordinatorAck',
+  'memoryTitle',
+  'memoryDetail',
+  'round2Prompt',
+  'round2InboundBubble',
+  'round2InboundMeta',
+  'round2AckAttached',
+  'round2AckRevoked',
+  'round2ChildNodeTitle',
+  'round2ChildNodeDoneBadge',
+  'round2CoordinatorSummary',
+  'round2VerifyBanner',
+];
 
-function parseSimulatorOverrides(rawOverrides) {
-  if (rawOverrides === undefined) return undefined;
-  if (!isPlainObject(rawOverrides)) {
-    throw new Error('Overlay field "simulatorOverrides" must be an object.');
+function parseLiveWorkbenchOverlay(rawOverlay) {
+  if (rawOverlay === undefined) return undefined;
+  if (!isPlainObject(rawOverlay)) {
+    throw new Error('Overlay field "liveWorkbenchOverlay" must be an object.');
   }
-  const overrides = {};
-  for (const [scenarioId, rawOverride] of Object.entries(rawOverrides)) {
-    if (!SIMULATOR_SCENARIO_IDS.has(scenarioId)) {
-      throw new Error(`Overlay simulatorOverrides has unknown scenario id "${scenarioId}".`);
-    }
-    const prefix = `simulatorOverrides.${scenarioId}`;
-    if (!isPlainObject(rawOverride)) {
+  if (!Array.isArray(rawOverlay.extraRules)) {
+    throw new Error('Overlay field "liveWorkbenchOverlay.extraRules" must be an array.');
+  }
+  const extraRules = [];
+  const seenIds = new Set();
+  for (let i = 0; i < rawOverlay.extraRules.length; i++) {
+    const rawRule = rawOverlay.extraRules[i];
+    const prefix = `liveWorkbenchOverlay.extraRules[${i}]`;
+    if (!isPlainObject(rawRule)) {
       throw new Error(`Overlay field "${prefix}" must be an object.`);
     }
-    const entry = {};
-    if (rawOverride.title !== undefined) {
-      entry.title = parseLocalizedText(rawOverride.title, `${prefix}.title`);
+    if (typeof rawRule.id !== 'string' || !RULE_ID_PATTERN.test(rawRule.id.trim())) {
+      throw new Error(`Overlay field "${prefix}.id" must match /^[a-z0-9][a-z0-9_-]{1,48}$/.`);
     }
-    if (rawOverride.subtitle !== undefined) {
-      entry.subtitle = parseLocalizedText(rawOverride.subtitle, `${prefix}.subtitle`);
+    const id = rawRule.id.trim();
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate liveWorkbenchOverlay rule id "${id}".`);
     }
-    if (rawOverride.badge !== undefined) {
-      entry.badge = parseLocalizedText(rawOverride.badge, `${prefix}.badge`);
+    seenIds.add(id);
+    const parsed = { id };
+    if (rawRule.chipHint !== undefined) {
+      parsed.chipHint = parseLocalizedText(rawRule.chipHint, `${prefix}.chipHint`);
     }
-    if (rawOverride.assistPrompt !== undefined) {
-      entry.assistPrompt = parseLocalizedText(rawOverride.assistPrompt, `${prefix}.assistPrompt`);
+    for (const field of LIVE_RULE_REQUIRED_TEXT_FIELDS) {
+      parsed[field] = parseLocalizedText(rawRule[field], `${prefix}.${field}`);
     }
-    if (rawOverride.observeNote !== undefined) {
-      entry.observeNote = parseLocalizedText(rawOverride.observeNote, `${prefix}.observeNote`);
-    }
-    if (rawOverride.steps !== undefined) {
-      if (!Array.isArray(rawOverride.steps)) {
-        throw new Error(`Overlay field "${prefix}.steps" must be an array.`);
-      }
-      entry.steps = rawOverride.steps.map((step, idx) =>
-        parseSimulatorStepOverride(step, `${prefix}.steps[${idx}]`),
-      );
-    }
-    overrides[scenarioId] = entry;
+    extraRules.push(parsed);
   }
-  return Object.keys(overrides).length > 0 ? overrides : undefined;
+  return extraRules.length > 0 ? { extraRules } : undefined;
+}
+
+function parseTrustCardNotes(rawNotes) {
+  if (rawNotes === undefined) return undefined;
+  if (!isPlainObject(rawNotes)) {
+    throw new Error('Overlay field "trustCardNotes" must be an object.');
+  }
+  const notes = {};
+  for (const [cardId, rawValue] of Object.entries(rawNotes)) {
+    if (!TRUST_CARD_IDS.has(cardId)) {
+      throw new Error(`Overlay trustCardNotes has unknown card id "${cardId}".`);
+    }
+    notes[cardId] = parseLocalizedText(rawValue, `trustCardNotes.${cardId}`);
+  }
+  return Object.keys(notes).length > 0 ? notes : undefined;
 }
 
 export async function loadDocsOverlay(overlayInput) {
@@ -516,7 +455,8 @@ export async function loadDocsOverlay(overlayInput) {
     }
   }
 
-  const simulatorOverrides = parseSimulatorOverrides(raw.simulatorOverrides);
+  const liveWorkbenchOverlay = parseLiveWorkbenchOverlay(raw.liveWorkbenchOverlay);
+  const trustCardNotes = parseTrustCardNotes(raw.trustCardNotes);
 
   let imagesDir;
   if (raw.extraImagesDir !== undefined) {
@@ -550,7 +490,8 @@ export async function loadDocsOverlay(overlayInput) {
       extraQuickStartTabs,
       ...(hiddenQuickStartTabIds ? { hiddenQuickStartTabIds } : {}),
       ...(replaceQuickStartTabs ? { replaceQuickStartTabs } : {}),
-      ...(simulatorOverrides ? { simulatorOverrides } : {}),
+      ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
+      ...(trustCardNotes ? { trustCardNotes } : {}),
     },
     extraBundle,
     imagesDir,

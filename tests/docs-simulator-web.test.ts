@@ -103,10 +103,10 @@ async function assertNoTextInputFocused(page: Page, label: string): Promise<void
 }
 
 test(
-  'docs landing MatterSimulator and /demo/ pass 4-quadrant QA (desktop/mobile x light/dark) and overlay override',
+  'docs landing LiveWorkbench v2.2 and /demo/ pass 1440x900 fold, 3-act branches, EN zero-ZH, 4-quadrant QA & overlay',
   { timeout: 120_000 },
   async (t) => {
-    const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-simulator-qa-'));
+    const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-workbench-qa-'));
     t.after(() => rm(workDir, { recursive: true, force: true }));
 
     // 1. Build public showcase site
@@ -118,7 +118,7 @@ test(
     );
     assert.equal(builtPublic.status, 0, builtPublic.stderr);
 
-    // 2. Build overlay showcase site overriding scenario 3
+    // 2. Build overlay showcase site adding a custom 3rd rule & trust card note
     const overlayDoc = join(workDir, 'custom-guide.md');
     await writeFile(overlayDoc, '# Custom Org Guide\n\nHello overlay.\n');
     const overlayManifestPath = join(workDir, 'overlay.json');
@@ -136,29 +136,59 @@ test(
             files: { zh: './custom-guide.md', en: './custom-guide.md' },
           },
         ],
-        simulatorOverrides: {
-          ai_native_observe: {
-            title: { zh: '组织专属 IM 闭环覆盖测试', en: 'Org Custom IM Loop Override' },
-            badge: { zh: '组织专属回执', en: 'Org Ack Loop' },
-            steps: [
-              {
-                id: 'ao-ack',
-                headline: {
-                  zh: '覆盖验证：源消息已贴自定义处理回执',
-                  en: 'Override verified: custom ack attached',
-                },
-                cta: {
-                  kind: 'approve_decision',
-                  label: { zh: '查看结论并撤回自定义回执', en: 'Inspect & Clear Custom Ack' },
-                  feedback: { zh: '自定义回执已撤回。', en: 'Custom ack cleared.' },
-                  postActionNodePatch: {
-                    nodeId: 'ao-channel',
-                    badge: { zh: '自定义回执已撤', en: 'Custom Cleared' },
-                    status: 'done',
-                  },
-                },
+        liveWorkbenchOverlay: {
+          extraRules: [
+            {
+              id: 'custom_org_observe',
+              chipHint: { zh: '组织扩展', en: 'Org' },
+              chipLabel: {
+                zh: '组织群 30s 静默聚合 + 自定义回执',
+                en: 'Org 30s silent observe + custom ack',
               },
-            ],
+              userPrompt: {
+                zh: '开启组织群 30s 静默聚合与处理中表情回执，排查直达主控不刷屏。',
+                en: 'Enable 30s silent org group observation with reaction ack straight into coordinator.',
+              },
+              coordinatorAck: {
+                zh: '已配置组织群 30s 静默聚合监听与自动贴撤回执。',
+                en: 'Configured 30s silent observation and auto-revoked ack for the org channel.',
+              },
+              memoryTitle: {
+                zh: '组织群静默直达主控（自动贴撤）',
+                en: 'Org silent observe → Coordinator',
+              },
+              memoryDetail: { zh: '本地运行 · 写操作确认护栏', en: 'Local host · write guard' },
+              round2Prompt: {
+                zh: '[模拟组织群入站] 2 条带图报错已聚合，请排查！',
+                en: '[Simulate Org Burst] 2 error screenshots merged — please inspect!',
+              },
+              round2InboundBubble: {
+                zh: '组织答疑群（2 条带图报错）：回调超时，请帮忙看下！',
+                en: 'Org Support Channel (2 burst screenshots): callback timeout — please check!',
+              },
+              round2InboundMeta: {
+                zh: '30s 聚合 2 条带图消息 → 直达主控上下文',
+                en: '30s merged 2 screenshot messages → Coordinator context',
+              },
+              round2AckAttached: { zh: '处理中回执已贴上', en: 'Ack Attached' },
+              round2AckRevoked: { zh: '处理中回执已撤回', en: 'Ack Auto-Revoked' },
+              round2ChildNodeTitle: { zh: '组织群 · 静默入站', en: 'Org Channel · Inbound' },
+              round2ChildNodeDoneBadge: { zh: '回执已撤回', en: 'Ack Cleared' },
+              round2CoordinatorSummary: {
+                zh: '已复用本事项上下文定位超时根因并生成待确认草稿。',
+                en: 'Reused Matter context to isolate timeout root cause and prepared draft reply.',
+              },
+              round2VerifyBanner: {
+                zh: '✓ 组织群直达主控上下文 · 回执已自动撤回 · 零群刷屏',
+                en: '✓ Org channel routed to Coordinator · ack auto-revoked · zero spam',
+              },
+            },
+          ],
+        },
+        trustCardNotes: {
+          clean_exit: {
+            zh: '组织附注：个人通道仅跑本机并受写操作确认保护。',
+            en: 'Org note: personal channel runs locally with write confirmation guard.',
           },
         },
       }),
@@ -205,111 +235,182 @@ test(
       });
     };
 
-    const viewports = [
-      { name: 'desktop', width: 1280, height: 800 },
-      { name: 'mobile', width: 390, height: 844 },
-    ] as const;
+    // A. Desktop 1440x900: Above-the-fold hard assertion + full 3-act branches + EN zero-Chinese check
+    const desktopPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    bindErrors(desktopPage, 'public-desktop');
+    await desktopPage.goto(`${publicSite.origin}${BASE_PREFIX}?lang=zh`, {
+      waitUntil: 'networkidle',
+    });
 
-    for (const vp of viewports) {
-      const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height } });
-      bindErrors(page, `public-${vp.name}`);
-      await page.goto(`${publicSite.origin}${BASE_PREFIX}?lang=zh`, { waitUntil: 'networkidle' });
+    const eyebrowText = await desktopPage.getByTestId('hero-eyebrow').innerText();
+    assert.match(eyebrowText, /v0\.16/);
+    assert.match(eyebrowText, /10 大官方插件/);
+    assert.equal(await desktopPage.locator('select, datalist').count(), 0);
+    assert.equal(await desktopPage.locator('[data-testid="hero-cta-row"] > *').count(), 2);
 
-      // Verify updated v0.16 Hero & zero native <select>/<datalist>
-      const eyebrowText = await page.getByTestId('hero-eyebrow').innerText();
-      assert.match(eyebrowText, /v0\.16/);
-      assert.match(eyebrowText, /10 大官方跨设备插件/);
-      assert.equal(await page.locator('select, datalist').count(), 0);
-
-      for (const theme of ['light', 'dark'] as const) {
-        await setTheme(page, theme);
-        await assertNoHorizontalOverflow(page, `${vp.name} ${theme} landing`);
-
-        // Scenario 1: General Matter + @session + .pdf preview + Handover 2.0 Easter egg
-        await page.getByTestId('msim-scenario-general_matter').click();
-        await page.getByTestId('msim-nongit-note').waitFor();
-        await page.getByTestId('msim-step-2').click();
-        await page.getByTestId('msim-cta-open_mention').click();
-        await page.getByTestId('msim-mention-preview').waitFor();
-
-        await page.getByTestId('msim-step-3').click();
-        await page.getByTestId('msim-cta-preview_artifact').click();
-        await page.getByTestId('msim-artifact-preview').waitFor();
-
-        await page.getByTestId('msim-step-4').click();
-        await page.getByTestId('msim-cta-trigger_handover').click();
-        await page.getByTestId('msim-handover-card').waitFor();
-        assert.match(
-          await page.getByTestId('msim-handover-card').innerText(),
-          /coordinator_handed_over/,
-        );
-
-        // Scenario 2: Mobile 4-track + Smart routing xhigh guard + Approve decision
-        await page.getByTestId('msim-scenario-mobile_parallel_dev').click();
-        assert.equal(
-          await page.getByTestId('msim-stage-frame').getAttribute('data-viewport'),
-          'mobile',
-        );
-        await page.getByTestId('msim-step-2').click();
-        await page.getByTestId('msim-routing-proof-toggle').click();
-        await page.getByTestId('msim-routing-proof').waitFor();
-        await page.getByTestId('msim-step-3').click();
-        await page.getByTestId('msim-cta-approve_decision').click();
-        await page.getByTestId('msim-cta-feedback').waitFor();
-
-        // Scenario 3: AI-native observe + recommender interaction
-        await page.getByTestId('msim-scenario-ai_native_observe').click();
-        await page.getByTestId('msim-assist-mock').waitFor();
-        await page.getByTestId('msim-step-3').click();
-        await page.getByTestId('msim-cta-approve_decision').click();
-        await page.getByTestId('msim-q-role-research').click();
-        await page.getByTestId('msim-q-pain-quota').click();
-        assert.match(await page.getByTestId('msim-rec-cmd').innerText(), /@ai-pier\/setup/);
-
-        if (vp.name === 'mobile') {
-          await assertNoTextInputFocused(page, `mobile ${theme} simulator`);
-        }
-        await assertNoHorizontalOverflow(page, `${vp.name} ${theme} after simulator clicks`);
-      }
-
-      // Verify /demo/ in both desktop & 390px mobile
-      await page.goto(`${publicSite.origin}${BASE_PREFIX}demo/?lang=zh`, {
-        waitUntil: 'networkidle',
+    for (const theme of ['light', 'dark'] as const) {
+      await setTheme(desktopPage, theme);
+      await assertNoHorizontalOverflow(desktopPage, `desktop ${theme} initial`);
+      const fold = await desktopPage.evaluate(() => {
+        const hero = document
+          .querySelector('[data-testid="landing-hero"]')
+          ?.getBoundingClientRect();
+        const frame = document.querySelector('[data-testid="lw-frame"]')?.getBoundingClientRect();
+        const sendBtn = document
+          .querySelector('[data-testid="lw-send-btn"]')
+          ?.getBoundingClientRect();
+        const metrics = document
+          .querySelector('[data-testid="lw-metrics-strip"]')
+          ?.getBoundingClientRect();
+        return {
+          heroHeight: hero ? Math.round(hero.height) : 9999,
+          frameBottom: frame ? Math.round(frame.bottom) : 9999,
+          sendBottom: sendBtn ? Math.round(sendBtn.bottom) : 9999,
+          metricsBottom: metrics ? Math.round(metrics.bottom) : 9999,
+        };
       });
-      await page.getByTestId('showcase-card-context').waitFor();
-      await page.getByTestId('showcase-card-matters').click();
-      await page.getByTestId('showcase-decision-card').waitFor();
-      await page.getByTestId('showcase-card-ecosystem').click();
-      await assertNoHorizontalOverflow(page, `${vp.name} /demo/`);
-      if (vp.name === 'mobile') {
-        await assertNoTextInputFocused(page, 'mobile /demo/');
-      }
-
-      await page.close();
+      assert.ok(fold.heroHeight <= 234, `Hero height ${fold.heroHeight}px exceeds 26% of 900px`);
+      assert.ok(fold.frameBottom <= 900, `Workbench bottom ${fold.frameBottom}px overflows 900px`);
+      assert.ok(fold.sendBottom <= 900, `Send button bottom ${fold.sendBottom}px overflows 900px`);
+      assert.ok(
+        fold.metricsBottom <= 900,
+        `Metrics strip bottom ${fold.metricsBottom}px overflows 900px`,
+      );
     }
 
-    // 3. Verify overlay build overrides Scenario 3 cleanly
-    const overlayPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    // Act 1 -> .pdf preview (including Escape close) -> Act 2 Rule A (rapid double-click dedupe) -> Act 3 Rule A
+    await setTheme(desktopPage, 'light');
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
+    await desktopPage.getByTestId('lw-artifact-chip').click();
+    await desktopPage.getByTestId('lw-artifact-preview').waitFor();
+    await desktopPage.keyboard.press('Escape');
+    await desktopPage.getByTestId('lw-artifact-preview').waitFor({ state: 'detached' });
+
+    // Rapidly click Rule A + Rule B within the 240ms window to verify re-entry guard deduplicates bubbles
+    await desktopPage.evaluate(() => {
+      const chipA = document.querySelector<HTMLButtonElement>(
+        '[data-testid="lw-rule-chip-concise_and_review"]',
+      );
+      const chipB = document.querySelector<HTMLButtonElement>(
+        '[data-testid="lw-rule-chip-save_quota_no_xhigh"]',
+      );
+      chipA?.click();
+      chipA?.click();
+      chipB?.click();
+    });
+    await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
+    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-rule-"]').count(), 1);
+    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-ack-"]').count(), 1);
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-round2-bullets').waitFor({ timeout: 5000 });
+    assert.equal(await desktopPage.locator('[data-testid="lw-round2-bullets"] li').count(), 3);
+    await desktopPage.getByTestId('lw-node-r3-cross-review').waitFor();
+    assert.match(await desktopPage.getByTestId('lw-verify-banner').innerText(), /无长表格/);
+
+    // Try another rule -> Rule B (blocked xhigh -> medium)
+    await desktopPage.getByTestId('lw-try-another-rule').click();
+    await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
+    await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-r3-b-done').waitFor({ timeout: 5000 });
+    assert.match(
+      await desktopPage.getByTestId('lw-msg-r3-b-dispatch').innerText(),
+      /xhigh → medium/,
+    );
+
+    // Mid-run non-blocking steer during running_round_1
+    await desktopPage.getByTestId('lw-reset-btn').click();
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
+    await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
+    assert.equal(
+      await desktopPage.getByTestId('lw-frame').getAttribute('data-stage'),
+      'memory_saved',
+    );
+
+    // Viewport toggle + metric click + 3 trust cards
+    await desktopPage.getByTestId('lw-viewport-toggle').click();
+    assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-viewport'), 'mobile');
+    await desktopPage.getByTestId('lw-viewport-toggle').click();
+    await desktopPage.getByTestId('lw-metric-cache-hit').click();
+    await desktopPage.getByTestId('lw-metric-evidence').waitFor();
+    for (const cardId of ['native_switch', 'zero_hijack', 'clean_exit']) {
+      await desktopPage.getByTestId(`trust-card-${cardId}`).waitFor();
+    }
+
+    // Strict English (?lang=en) zero-Chinese check across Hero, Live Workbench, Metrics & Trust Cards
+    await desktopPage.goto(`${publicSite.origin}${BASE_PREFIX}?lang=en`, {
+      waitUntil: 'networkidle',
+    });
+    const enFoldText = await desktopPage.evaluate(() => {
+      const ids = ['landing-hero', 'live-workbench', 'trust-cards-section'];
+      return ids
+        .map((id) => document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '')
+        .join('\n');
+    });
+    assert.doesNotMatch(
+      enFoldText,
+      /[\u4e00-\u9fff]/,
+      `English landing must contain zero Chinese characters, found: ${enFoldText.match(/[\u4e00-\u9fff]+/g)?.join(', ')}`,
+    );
+    await desktopPage.close();
+
+    // B. Mobile 390x844 light & dark QA + zero autofocus + /demo/
+    const mobilePage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    bindErrors(mobilePage, 'public-mobile');
+    await mobilePage.goto(`${publicSite.origin}${BASE_PREFIX}?lang=zh`, {
+      waitUntil: 'networkidle',
+    });
+    for (const theme of ['light', 'dark'] as const) {
+      await setTheme(mobilePage, theme);
+      await assertNoHorizontalOverflow(mobilePage, `mobile ${theme} landing`);
+    }
+    await mobilePage.getByTestId('lw-send-btn').click();
+    await mobilePage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
+    await mobilePage.getByTestId('lw-rule-chip-concise_and_review').click();
+    await assertNoTextInputFocused(mobilePage, 'mobile rule chip click');
+    await assertNoHorizontalOverflow(mobilePage, 'mobile after interaction');
+
+    await mobilePage.goto(`${publicSite.origin}${BASE_PREFIX}demo/?lang=zh`, {
+      waitUntil: 'networkidle',
+    });
+    await mobilePage.getByTestId('showcase-card-context').waitFor();
+    await mobilePage.getByTestId('showcase-card-matters').click();
+    await mobilePage.getByTestId('showcase-decision-card').waitFor();
+    await assertNoHorizontalOverflow(mobilePage, 'mobile /demo/');
+    await assertNoTextInputFocused(mobilePage, 'mobile /demo/');
+    await mobilePage.close();
+
+    // C. Overlay build verifies extra rule (inbound burst + ack attach -> revoke) & trust card note
+    const overlayPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     bindErrors(overlayPage, 'overlay-desktop');
     await overlayPage.goto(`${overlaySite.origin}${BASE_PREFIX}?lang=zh`, {
       waitUntil: 'networkidle',
     });
     await overlayPage.getByTestId('site-overlay-badge').waitFor();
-    await overlayPage.getByTestId('msim-scenario-ai_native_observe').click();
-    assert.match(
-      await overlayPage.getByTestId('msim-stage-frame').innerText(),
-      /组织专属 IM 闭环覆盖测试/,
+    assert.match(await overlayPage.getByTestId('trust-note-clean_exit').innerText(), /组织附注/);
+
+    await overlayPage.getByTestId('lw-send-btn').click();
+    await overlayPage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
+    await overlayPage.getByTestId('lw-rule-chip-custom_org_observe').click();
+    await overlayPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
+    await overlayPage.getByTestId('lw-send-btn').click();
+
+    await overlayPage.getByTestId('lw-inbound-ack-badge').waitFor({ timeout: 3000 });
+    assert.equal(
+      await overlayPage.getByTestId('lw-inbound-ack-badge').getAttribute('data-ack-state'),
+      'attached',
     );
-    await overlayPage.getByTestId('msim-step-3').click();
-    assert.match(
-      await overlayPage.getByTestId('msim-step-headline').innerText(),
-      /覆盖验证：源消息已贴自定义处理回执/,
+    await overlayPage.getByTestId('lw-msg-r3-overlay-done').waitFor({ timeout: 5000 });
+    assert.equal(
+      await overlayPage.getByTestId('lw-inbound-ack-badge').getAttribute('data-ack-state'),
+      'revoked',
     );
-    await overlayPage.getByTestId('msim-cta-approve_decision').click();
-    assert.match(await overlayPage.getByTestId('msim-tree').innerText(), /自定义回执已撤/);
+    assert.match(await overlayPage.getByTestId('lw-verify-banner').innerText(), /回执已自动撤回/);
     await overlayPage.close();
 
-    // 4. Verify overlay markdown containment rejects path escape
+    // D. Overlay markdown containment rejects path escape
     const badManifestPath = join(workDir, 'bad-escape-overlay.json');
     await writeFile(
       badManifestPath,

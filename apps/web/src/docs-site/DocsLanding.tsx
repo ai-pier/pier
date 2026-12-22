@@ -10,7 +10,8 @@ import {
   type DocsOverlayManifest,
   type QuickStartTab,
 } from './catalog.ts';
-import { MatterSimulator } from './MatterSimulator.tsx';
+import { LiveWorkbench } from './LiveWorkbench.tsx';
+import { TRUST_CARDS } from './live-workbench-data.ts';
 
 function CopySnippetBox({
   code,
@@ -62,7 +63,6 @@ export function DocsLanding({
   mergedQuickStartTabs,
   demoHref,
   onNavigateDoc,
-  onNavigateArchitecture,
 }: {
   locale: UiLocale;
   isEn: boolean;
@@ -72,7 +72,6 @@ export function DocsLanding({
   mergedQuickStartTabs: readonly QuickStartTab[];
   demoHref: (view?: 'console' | 'mesh') => string;
   onNavigateDoc: (slug: DocSlug) => void;
-  onNavigateArchitecture: () => void;
 }) {
   const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
   const imgSrc = (name: string) => `${base}images/${name}${isEn ? '.en.png' : '.png'}`;
@@ -99,74 +98,100 @@ export function DocsLanding({
   const quickTabNote = quickTab.note?.[locale]?.trim() ?? '';
   const quickTabDocSlug = quickTab.docSlug;
 
+  const jumpToQuickStart = () => {
+    document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' });
+  };
+
   return (
     <main className="landing-main">
-      {/* Hero */}
-      <section className="landing-hero">
-        <div className="hero-eyebrow" data-testid="hero-eyebrow">
-          <span>v0.16</span>
-          <span>·</span>
-          <span>{isEn ? '10 Official Cross-Device Plugins' : '10 大官方跨设备插件'}</span>
-          <span>·</span>
-          <span>npx -y @ai-pier/setup</span>
-          <span>·</span>
-          <span>HTTP / SSE / MCP / WSS</span>
-          <span>·</span>
-          <span>MIT Open Source</span>
+      {/* Compact First-Screen Hero + Live AI Pier Workbench + 1-Line Verified Metrics */}
+      <div className="landing-above-fold">
+        <section className="landing-hero" data-testid="landing-hero">
+          <div className="hero-eyebrow" data-testid="hero-eyebrow">
+            <span>v0.16</span>
+            <span>·</span>
+            <span>{isEn ? '10 Official Plugins' : '10 大官方插件'}</span>
+            <span>·</span>
+            <span>MIT Open Source</span>
+          </div>
+          <h1>
+            {isEn ? (
+              'Zero-Hijack Multi-Device Agent Matter Workbench'
+            ) : (
+              <>
+                <span className="hero-phrase">零入侵的多设备</span>
+                <span className="hero-phrase">通用 Agent 事项指挥底座</span>
+              </>
+            )}
+          </h1>
+          <p className="hero-lead">
+            {isEn ? (
+              'Orchestrate your existing Codex, Claude Code, and Agy sessions into persistent Matters — beyond coding, and switch back to native anytime.'
+            ) : (
+              <>
+                <span className="hero-phrase">围绕「事项」把已有的 Codex / Claude / Agy </span>
+                <span className="hero-phrase">编排成小队——不止写代码，随时无感切回原生。</span>
+              </>
+            )}
+          </p>
+          <div className="hero-cta-row" data-testid="hero-cta-row">
+            <button
+              type="button"
+              className="btn btn-primary hero-btn-lg"
+              data-testid="hero-install-cta"
+              onClick={jumpToQuickStart}
+            >
+              <span>{isEn ? '1-Minute Local Install ↓' : '1 分钟立即安装 ↓'}</span>
+            </button>
+            <a href={demoHref()} className="btn hero-btn-lg" data-testid="hero-demo-cta">
+              <Icon name="sparkles" size={14} />
+              <span>{isEn ? 'Open Fullscreen /demo/ →' : '全屏打开 /demo/ →'}</span>
+            </a>
+          </div>
+        </section>
+
+        <LiveWorkbench
+          locale={locale}
+          isEn={isEn}
+          overlay={overlay}
+          onJumpQuickStart={jumpToQuickStart}
+        />
+      </div>
+
+      {/* 3 Minimalist Trust Cards: Low Intrusion & Seamless Native Switching */}
+      <section className="landing-section trust-section" data-testid="trust-cards-section">
+        <div className="trust-section-head">
+          <h2>
+            {isEn ? 'Low Intrusion · Seamless Switch Back to Native' : '低入侵 · 原生无感互切'}
+          </h2>
+          <p>
+            {isEn
+              ? 'Adopt AI Pier with zero lock-in — your native directories, prompt caches, and default Node stay untouched.'
+              : '打消装新工具前的最后一厘米顾虑：不改原生目录、不劫持提示词、不绑架环境。'}
+          </p>
         </div>
-        <h1>
-          {isEn
-            ? 'Zero-Hijack Multi-Device Agent Command & Matter Substrate'
-            : '零入侵的多设备通用 Agent 事项指挥底座'}
-        </h1>
-        <p className="hero-lead">
-          {isEn
-            ? 'Stop acting as a human router across terminals, machines, and chat tabs. AI Pier attaches to your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions with zero prompt hijacking — organizing software engineering, deep research, docs, and automations into persistent Matters across desktop and mobile, or embedding directly via SDK and React/Vue primitives.'
-            : '不再在几十扇终端、多台机器和聊天窗口间当“人肉路由器”。AI Pier 零入侵接管你已有的 Codex、Claude Code、Agy、Gemini/OpenCode 等原生 Agent，以「事项（Matter）+ 继承记忆 + 跨机委派」统一推进研发、调研、文档与自动化工作流——手机和电脑一样顺手，随时无缝切回原生客户端，亦可拆成 SDK 与 React/Vue 组件嵌入自有平台。'}
-        </p>
-        <div className="hero-cta-row">
-          <a href={demoHref()} className="btn btn-primary hero-btn-lg" data-testid="hero-demo-cta">
-            <Icon name="sparkles" size={14} />
-            <span>{isEn ? 'Launch Interactive Demo →' : '打开在线交互 Demo →'}</span>
-          </a>
-          <button
-            type="button"
-            className="btn hero-btn-lg"
-            data-testid="hero-arch-cta"
-            onClick={onNavigateArchitecture}
-          >
-            <Icon name="layers" size={14} />
-            <span>{isEn ? 'Interactive Architecture' : '交互式架构总览'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn hero-btn-lg"
-            onClick={() => onNavigateDoc('quick-start')}
-          >
-            <span>{isEn ? 'Read Quick Start' : '阅读快速开始文档'}</span>
-          </button>
-          <a
-            href="https://github.com/ai-pier/pier"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn hero-btn-lg"
-          >
-            <span>{isEn ? 'Star on GitHub' : 'GitHub 仓库'}</span>
-          </a>
+        <div className="trust-cards-grid">
+          {TRUST_CARDS.map((card) => {
+            const overlayNote = overlay?.trustCardNotes?.[card.id]?.[locale];
+            return (
+              <article key={card.id} className="trust-card" data-testid={`trust-card-${card.id}`}>
+                <div className="trust-card-head">
+                  <span className="trust-card-icon" aria-hidden="true">
+                    <Icon name={card.icon} size={15} />
+                  </span>
+                  <h3>{card.title[locale]}</h3>
+                </div>
+                <p>{card.body[locale]}</p>
+                {overlayNote && (
+                  <p className="trust-card-overlay-note" data-testid={`trust-note-${card.id}`}>
+                    {overlayNote}
+                  </p>
+                )}
+              </article>
+            );
+          })}
         </div>
       </section>
-
-      {/* 60-Second Interactive Matter Simulator */}
-      <MatterSimulator
-        locale={locale}
-        isEn={isEn}
-        overlay={overlay}
-        quickStartTabs={mergedQuickStartTabs}
-        demoHref={demoHref}
-        onJumpQuickStart={() =>
-          document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' })
-        }
-      />
 
       {/* Interactive 4-Scenario Quick Start Terminal */}
       <section className="landing-section" id="quick-start-tabs">
