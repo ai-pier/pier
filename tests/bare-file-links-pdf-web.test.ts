@@ -455,6 +455,12 @@ test(
         'drawer',
     );
     await pdfPreview.waitFor();
+    // Wait for the drawer's 180ms slide-in transform (translateX(28px) -> 0) to settle before measuring rect bounds.
+    await page.evaluate(async () => {
+      const pane = document.querySelector<HTMLElement>('[data-testid="pier-side-pane"]');
+      if (!pane || typeof pane.getAnimations !== 'function') return;
+      await Promise.allSettled(pane.getAnimations().map((anim) => anim.finished));
+    });
     await assertNoHorizontalOverflow('mobile-dark');
 
     // 9. Mobile 390x844 Light Theme -> verify no overflow in drawer AND on transcript file chips
