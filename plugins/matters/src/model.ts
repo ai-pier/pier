@@ -126,6 +126,8 @@ export interface UpdateMatterSessionIndexInput {
   workState?: MatterSessionWorkState;
   receipt?: DeliveryReceipt | null;
   delegationId?: string;
+  /** Optional optimistic guard: reject if the session was rebound to a different matter. */
+  expectedMatterId?: string;
   indexedSessionUpdatedAt?: string;
   indexedBy?: string;
 }

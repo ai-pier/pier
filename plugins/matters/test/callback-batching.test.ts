@@ -475,3 +475,161 @@ test('needs-human transition immediately flushes existing batched callbacks even
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('cross-matter waiting-approval with pendingCallback=false immediately flushes supervisor batch, and zero-window recovery skips open-sibling queries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-batch-cross-urgent-'));
+  const store = new MattersStore(dir);
+  try {
+    const matterA = store.createMatter({
+      title: 'Batched Matter A',
+      policy: { callbackBatchWindowMs: 15_000, autoWakeSupervisors: true },
+    });
+    const matterB = store.createMatter({
+      title: 'Silent Approval Matter B',
+      policy: { callbackBatchWindowMs: 0, autoWakeSupervisors: false },
+    });
+    const states = new Map<string, Activity>([
+      ['sup', { state: 'idle' }],
+      ['c1', { state: 'running' }],
+      ['c2', { state: 'running' }],
+      ['c3', { state: 'running' }],
+    ]);
+    const sent: string[] = [];
+    const mkSession = (id: string): Session => ({
+      id,
+      nativeId: id,
+      cwd: dir,
+      agent: 'codex',
+      updatedAt: '2026-12-22T05:00:00.000Z',
+      activity: states.get(id) ?? { state: 'idle' },
+      title: id,
+    });
+    const host: Partial<PierPluginServerHost> = {
+      async listSessions() {
+        return { sessions: ['sup', 'c1', 'c2', 'c3'].map(mkSession), issues: [] };
+      },
+      async readSession(id) {
+        return {
+          session: mkSession(id),
+          acceptsImages: false,
+          access: { mode: 'reply' },
+          messages: [{ id: `msg-${id}`, role: 'assistant', text: `${id} done` }],
+        };
+      },
+      async sendSystemMessage(_sessionId, text) {
+        sent.push(text);
+        return { nativeId: 'sup', turnId: `turn-${sent.length}` };
+      },
+      emitPluginEvent() {},
+      notifyWorkspaceChange() {},
+      log() {},
+    };
+    const d1 = store.createDelegation({
+      matterId: matterA.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'c1',
+      goal: 'Matter A Task 1',
+    });
+    const d2 = store.createDelegation({
+      matterId: matterA.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'c2',
+      goal: 'Matter A Task 2 (stays running)',
+    });
+    const d3 = store.createDelegation({
+      matterId: matterB.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'c3',
+      goal: 'Matter B Task (autoWakeSupervisors=false)',
+    });
+
+    const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+      coalesceMs: 20,
+    });
+    try {
+      await engine.markChildRunning(d1.id, 'c1');
+      await engine.markChildRunning(d2.id, 'c2');
+      await engine.markChildRunning(d3.id, 'c3');
+
+      // c1 finishes in Matter A while c2 is still running -> held in 15s batch window
+      states.set('c1', { state: 'idle' });
+      await engine.handleEvent({
+        cursor: 1,
+        agent: 'codex',
+        source: 'native',
+        observedAt: new Date().toISOString(),
+        type: 'turn.completed',
+        sessionId: 'c1',
+        turnId: 't1',
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(sent.length, 0);
+
+      // c3 in Matter B (autoWakeSupervisors=false -> pendingCallback=false!) enters waiting-approval
+      states.set('c3', { state: 'waiting-approval' });
+      const tBeforeApproval = Date.now();
+      await engine.handleEvent({
+        cursor: 2,
+        agent: 'codex',
+        source: 'native',
+        observedAt: new Date().toISOString(),
+        type: 'session.activity',
+        sessionId: 'c3',
+        activity: { state: 'waiting-approval' },
+      });
+      assert.equal(store.requireDelegation(d3.id).status, 'waiting-approval');
+      assert.equal(store.requireDelegation(d3.id).pendingCallback, false);
+
+      // Existing batched c1 for the same supervisor MUST flush immediately despite c2 still running!
+      await waitFor(() => sent.length === 1, 1500);
+      assert.ok(Date.now() - tBeforeApproval < 1000);
+      const parsed = parseMatterCallbackEnvelope(sent[0]);
+      assert.deepEqual(
+        parsed.items.map((i) => i.childSessionId),
+        ['c1'],
+      );
+    } finally {
+      engine.close();
+    }
+
+    // P2-03: zero-window recovery fast path skips querying onlyOpen delegations
+    const zeroMatter = store.createMatter({ title: 'Zero Window' });
+    const dz = store.createDelegation({
+      matterId: zeroMatter.id,
+      supervisorSessionId: 'sup-zero',
+      childSessionId: 'cz',
+      goal: 'Fast path check',
+    });
+    store.transitionDelegation(dz.id, {
+      status: 'reviewing',
+      pendingCallback: true,
+      lastChildActivity: 'idle',
+      autoRounds: 1,
+    });
+    let onlyOpenQueries = 0;
+    const origListDelegations = store.listDelegations.bind(store);
+    const spyStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listDelegations(filter?: Parameters<typeof store.listDelegations>[0]) {
+        if (filter?.onlyOpen) onlyOpenQueries += 1;
+        return origListDelegations(filter);
+      },
+    }) as MattersStore;
+    const zeroEngine = new RecursiveDelegationEngine(spyStore, host as PierPluginServerHost, {
+      coalesceMs: 5000,
+    });
+    try {
+      await zeroEngine.recoverCallbacks();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(
+        onlyOpenQueries,
+        0,
+        'zero-window recovery must not query onlyOpen sibling delegations',
+      );
+    } finally {
+      zeroEngine.close();
+    }
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

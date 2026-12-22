@@ -487,6 +487,51 @@ test('contextPacks inherit role -> default and contextRefs enforce strict matter
     });
     assert.equal(exactLimitRes.statusCode, 200, exactLimitRes.body);
     assert.equal(h.createCalls.at(-1)!.text, exactLimitText);
+
+    // 9. P1-02: Marking session done via PATCH /matters/sessions/:id/index must NOT close reviewing delegation in another matter
+    const foreignDel = h.store.createDelegation({
+      matterId: otherMatter.id,
+      supervisorSessionId: 'lead-1',
+      childSessionId: 'child-review',
+      goal: 'Foreign reviewing task',
+    });
+    h.store.transitionDelegation(foreignDel.id, {
+      status: 'reviewing',
+      pendingCallback: false,
+      lastChildActivity: 'idle',
+      autoRounds: 1,
+    });
+    const ownDel = h.store.createDelegation({
+      matterId: sub.id,
+      supervisorSessionId: 'lead-1',
+      childSessionId: 'child-review',
+      goal: 'Own reviewing task',
+    });
+    h.store.transitionDelegation(ownDel.id, {
+      status: 'reviewing',
+      pendingCallback: false,
+      lastChildActivity: 'idle',
+      autoRounds: 1,
+    });
+    // Ensure child-review is bound to sub
+    h.store.assignSession(sub.id, {
+      sessionId: 'child-review',
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const markDoneRes = await h.app.inject({
+      method: 'PATCH',
+      url: '/matters/sessions/child-review/index',
+      headers: { 'x-test-user': 'alice' },
+      payload: { workState: 'done' },
+    });
+    assert.equal(markDoneRes.statusCode, 200, markDoneRes.body);
+    assert.equal(h.store.requireDelegation(ownDel.id).status, 'completed');
+    assert.equal(
+      h.store.requireDelegation(foreignDel.id).status,
+      'reviewing',
+      'marking session done in sub must never close reviewing delegation in otherMatter',
+    );
   } finally {
     await h.close();
   }

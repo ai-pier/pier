@@ -3,11 +3,7 @@ import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
-  defaultMatterContextMode,
-  matterContextModes,
   matterLimits,
-  matterSessionRoles,
-  matterSessionWorkStates,
   type AssignMatterSessionInput,
   type CreateMatterInput,
   type EffectiveMatterMemory,
@@ -20,8 +16,9 @@ import {
   type UpdateMatterSessionIndexInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
-import { cleanRequired, mapBinding, mapMatter } from './store-logic.ts';
+import { mapBinding, mapMatter } from './store-logic.ts';
 import {
+  assignSessionPostgres,
   mutateContextPackPostgres,
   prepareCreateMatterValues,
   prepareSessionIndexUpdateValues,
@@ -312,72 +309,9 @@ export class PostgresMattersStore
     input: AssignMatterSessionInput,
   ): Promise<MatterSessionBinding> {
     this.ensureOpen();
-    await this.requireMatter(matterId);
-    const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
-    const prevRes = await this.db.query<BindingRow>(
-      `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1`,
-      [sessionId],
-    );
-    const prevRow = prevRes.rows[0];
-    const existing = prevRow ? mapBinding(prevRow) : undefined;
-    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
-    if (!matterSessionRoles.includes(role)) {
-      throw new PierError('invalid_request', '会话角色无效。', 400);
-    }
-    if (!matterContextModes.includes(contextMode)) {
-      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
-    }
-    const now = new Date().toISOString();
-    const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
-    const expectedSig = `${matterId}:${role}`;
-    const keepIntro =
-      contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
-    const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
-    const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
-    const handedOverTo =
-      role === 'coordinator' || existing?.matterId !== matterId
-        ? null
-        : (prevRow?.handed_over_to ?? null);
-    const receiptJson = existing?.matterId === matterId ? (prevRow?.receipt_json ?? null) : null;
-    const saved = await this.db.transaction(async (tx) => {
-      const res = await tx.query<BindingRow>(
-        `INSERT INTO ${this.tables.sessions} (
-           session_id, matter_id, role, context_mode, introduced_signature,
-           introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         ON CONFLICT (session_id) DO UPDATE SET
-           matter_id = EXCLUDED.matter_id,
-           role = EXCLUDED.role,
-           context_mode = EXCLUDED.context_mode,
-           introduced_signature = EXCLUDED.introduced_signature,
-           introduced_request_id = EXCLUDED.introduced_request_id,
-           handed_over_to = EXCLUDED.handed_over_to,
-           receipt_json = EXCLUDED.receipt_json,
-           joined_at = EXCLUDED.joined_at,
-           updated_at = EXCLUDED.updated_at
-         RETURNING *`,
-        [
-          sessionId,
-          matterId,
-          role,
-          contextMode,
-          introducedSignature,
-          introducedRequestId,
-          handedOverTo,
-          receiptJson,
-          joinedAt,
-          now,
-        ],
-      );
-      await tx.query(`UPDATE ${this.tables.matters} SET updated_at = $1 WHERE id = $2`, [
-        now,
-        matterId,
-      ]);
-      return res.rows[0];
-    });
+    const binding = await assignSessionPostgres(this.db, this.tables, matterId, input);
     this.touch();
-    return mapBinding(saved);
+    return binding;
   }
 
   async updateSessionIndex(
@@ -394,6 +328,9 @@ export class PostgresMattersStore
         throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
       }
       const binding = mapBinding(curRes.rows[0]);
+      if (input.expectedMatterId && binding.matterId !== input.expectedMatterId) {
+        throw new PierError('matter_session_changed', '会话所属事项已变更，请刷新后重试。', 409);
+      }
       const v = prepareSessionIndexUpdateValues(binding, input);
       const now = new Date().toISOString();
       const res = await tx.query<BindingRow>(

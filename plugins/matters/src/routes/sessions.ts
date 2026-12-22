@@ -89,9 +89,13 @@ export function registerSessionRoutes(
           );
         input.indexedSessionUpdatedAt = live.updatedAt;
       }
-      const binding = await store.updateSessionIndex(sessionId, input);
+      const binding = await store.updateSessionIndex(sessionId, {
+        ...input,
+        expectedMatterId: existingBinding.matterId,
+      });
       if (input.workState === 'done' || input.workState === 'archived') {
         const reviewingDelegations = await store.listDelegations({
+          matterId: binding.matterId,
           childSessionId: sessionId,
           statuses: ['reviewing'],
         });

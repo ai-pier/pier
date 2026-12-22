@@ -285,8 +285,28 @@ export async function migrateMattersPostgresSchema(
            ADD COLUMN IF NOT EXISTS pending_since TEXT`,
       );
       await tx.query(
+        `UPDATE ${tables.delegations}
+            SET pending_since = updated_at
+          WHERE pending_callback = TRUE AND pending_since IS NULL`,
+      );
+      await tx.query(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name)
          VALUES ('matters', 7, '007_matters_delegation_pending_since')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV8 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 8`,
+    );
+    if (!appliedV8.rows.length) {
+      await tx.query(
+        `UPDATE ${tables.delegations}
+            SET pending_since = updated_at
+          WHERE pending_callback = TRUE AND pending_since IS NULL`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 8, '008_matters_pending_since_backfill')
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }

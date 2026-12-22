@@ -127,8 +127,7 @@ export class ChildReviews {
       pendingCallback,
       child: { ...callback(d).child, waiting: false },
     });
-    if (updated && pendingCallback)
-      this.options.schedule(updated.supervisorSessionId, { urgent: true });
+    if (updated) this.options.schedule(updated.supervisorSessionId, { urgent: true });
     return updated;
   }
 

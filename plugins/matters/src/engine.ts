@@ -1,5 +1,9 @@
 import { CallbackDelivery } from './callback-delivery.ts';
-import { CallbackFlushScheduler, resolveSupervisorBatchDelayMs } from './callback-batching.ts';
+import {
+  CallbackFlushScheduler,
+  groupPendingBySupervisor,
+  resolveSupervisorBatchDelayMs,
+} from './callback-batching.ts';
 import {
   PierError,
   extractMentionDigest,
@@ -391,7 +395,7 @@ export class RecursiveDelegationEngine {
           onlyPendingCallbacks: true,
         });
         if (queued.length > 0) {
-          this.scheduleCallbackFlush(sessionId);
+          this.scheduleCallbackFlush(sessionId, { pending: queued });
         }
         // 1c. Record substantive user-facing reply preview for coordinator sessions only.
         const finishedTurn =
@@ -418,11 +422,9 @@ export class RecursiveDelegationEngine {
   ): Promise<MatterDelegation> {
     const delegation = await this.store.requireDelegation(delegationId);
     const escalation = buildEscalationPayload(input);
-    const reason = escalation.reason;
-    const toHuman = input.toHuman !== false;
     const matter = await this.store.getMatter(delegation.matterId);
     const canWakeSupervisor =
-      !toHuman &&
+      input.toHuman === false &&
       (matter?.policy.autoWakeSupervisors ?? true) &&
       delegation.autoRounds < delegation.maxAutoRounds;
 
@@ -430,7 +432,7 @@ export class RecursiveDelegationEngine {
       expected: delegation,
       status: canWakeSupervisor ? 'reviewing' : 'needs-human',
       ...(canWakeSupervisor && { autoRounds: delegation.autoRounds + 1 }),
-      lastSummary: reason,
+      lastSummary: escalation.reason,
       escalation,
       bumpEscalationRevision: true,
       pendingCallback: canWakeSupervisor,
@@ -445,16 +447,12 @@ export class RecursiveDelegationEngine {
 
   scheduleCallbackFlush(
     supervisorSessionId: string,
-    opts?: { urgent?: boolean; batchWindowMs?: number },
+    opts?: { urgent?: boolean; batchWindowMs?: number; pending?: readonly MatterDelegation[] },
   ) {
     if (this.closed) return;
-    if (opts?.urgent) {
-      this.scheduleFlush(supervisorSessionId, 0);
-      return;
-    }
+    if (opts?.urgent) return this.scheduleFlush(supervisorSessionId, 0);
     if (opts?.batchWindowMs !== undefined && opts.batchWindowMs <= this.coalesceMs) {
-      this.scheduleFlush(supervisorSessionId, this.coalesceMs);
-      return;
+      return this.scheduleFlush(supervisorSessionId, this.coalesceMs);
     }
     void resolveSupervisorBatchDelayMs(
       this.store,
@@ -462,6 +460,7 @@ export class RecursiveDelegationEngine {
       this.activityBySession,
       this.coalesceMs,
       () => this.closed,
+      opts?.pending,
     )
       .then((delayMs) => {
         if (delayMs !== undefined && !this.closed) this.scheduleFlush(supervisorSessionId, delayMs);
@@ -493,10 +492,8 @@ export class RecursiveDelegationEngine {
   async recoverCallbacks(): Promise<void> {
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
-    for (const supervisor of new Set(
-      work.filter((d) => d.pendingCallback).map((d) => d.supervisorSessionId),
-    )) {
-      this.scheduleCallbackFlush(supervisor);
+    for (const [supervisor, pending] of groupPendingBySupervisor(work)) {
+      this.scheduleCallbackFlush(supervisor, { pending });
     }
   }
 

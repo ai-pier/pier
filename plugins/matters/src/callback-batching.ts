@@ -78,10 +78,7 @@ export function computeCallbackBatchDelay(
     return { delayMs: baseCoalesceMs, reason: 'empty' };
   }
   const pendingMatterIds = new Set(pending.map((d) => d.matterId));
-  if (
-    pending.some(isUrgentDelegation) ||
-    openForSupervisor.some((d) => pendingMatterIds.has(d.matterId) && isUrgentDelegation(d))
-  ) {
+  if (pending.some(isUrgentDelegation) || openForSupervisor.some(isUrgentDelegation)) {
     return { delayMs: 0, reason: 'urgent' };
   }
   if (pending.some((d) => callback(d).delivery?.phase === 'busy')) {
@@ -130,11 +127,14 @@ export async function resolveSupervisorBatchDelayMs(
   activityBySession: ReadonlyMap<string, Activity>,
   baseCoalesceMs: number,
   stopped: () => boolean,
+  prefetchedPending?: readonly MatterDelegation[],
 ): Promise<number | undefined> {
-  const pending = await store.listDelegations({
-    supervisorSessionId,
-    onlyPendingCallbacks: true,
-  });
+  const pending =
+    prefetchedPending ??
+    (await store.listDelegations({
+      supervisorSessionId,
+      onlyPendingCallbacks: true,
+    }));
   if (stopped() || !pending.length) return undefined;
   if (pending.some(isUrgentDelegation)) return 0;
   if (pending.some((d) => callback(d).delivery?.phase === 'busy')) return baseCoalesceMs;
@@ -168,6 +168,19 @@ export async function resolveSupervisorBatchDelayMs(
     activityBySession,
     baseCoalesceMs,
   }).delayMs;
+}
+
+export function groupPendingBySupervisor(
+  delegations: readonly MatterDelegation[],
+): Map<string, MatterDelegation[]> {
+  const bySupervisor = new Map<string, MatterDelegation[]>();
+  for (const d of delegations) {
+    if (!d.pendingCallback) continue;
+    const list = bySupervisor.get(d.supervisorSessionId);
+    if (list) list.push(d);
+    else bySupervisor.set(d.supervisorSessionId, [d]);
+  }
+  return bySupervisor;
 }
 
 export class CallbackFlushScheduler {

@@ -10,9 +10,13 @@ import {
 } from './context-pack.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import {
+  defaultMatterContextMode,
+  matterContextModes,
   matterLimits,
+  matterSessionRoles,
   matterSessionWorkStates,
   matterStatuses,
+  type AssignMatterSessionInput,
   type CreateMatterInput,
   type Matter,
   type MatterPolicy,
@@ -27,10 +31,11 @@ import {
   cleanOptionalId,
   cleanRequired,
   cleanSessionTags,
+  mapBinding,
   mapMatter,
 } from './store-logic.ts';
 import type { PostgresMattersTables } from './store-postgres-schema.ts';
-import type { MatterRow } from './store-types.ts';
+import type { BindingRow, MatterRow } from './store-types.ts';
 
 export function prepareCreateMatterValues(input: CreateMatterInput) {
   const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
@@ -213,4 +218,82 @@ export async function mutateContextPackPostgres(
     );
     return { matter: mapMatter(res.rows[0]), existed };
   });
+}
+
+export async function assignSessionPostgres(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+  matterId: string,
+  input: AssignMatterSessionInput,
+): Promise<MatterSessionBinding> {
+  const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
+  const saved = await db.transaction(async (tx) => {
+    const matterRes = await tx.query<{ id: string }>(
+      `SELECT id FROM ${tables.matters} WHERE id = $1`,
+      [matterId],
+    );
+    if (!matterRes.rows[0]) {
+      throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+    }
+    const prevRes = await tx.query<BindingRow>(
+      `SELECT * FROM ${tables.sessions} WHERE session_id = $1 FOR UPDATE`,
+      [sessionId],
+    );
+    const prevRow = prevRes.rows[0];
+    const existing = prevRow ? mapBinding(prevRow) : undefined;
+    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
+    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
+    if (!matterSessionRoles.includes(role)) {
+      throw new PierError('invalid_request', '会话角色无效。', 400);
+    }
+    if (!matterContextModes.includes(contextMode)) {
+      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
+    }
+    const now = new Date().toISOString();
+    const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
+    const expectedSig = `${matterId}:${role}`;
+    const keepIntro =
+      contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
+    const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
+    const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+    const handedOverTo =
+      role === 'coordinator' || existing?.matterId !== matterId
+        ? null
+        : (prevRow?.handed_over_to ?? null);
+    const res = await tx.query<BindingRow>(
+      `INSERT INTO ${tables.sessions} (
+         session_id, matter_id, role, context_mode, introduced_signature,
+         introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9)
+       ON CONFLICT (session_id) DO UPDATE SET
+         matter_id = EXCLUDED.matter_id,
+         role = EXCLUDED.role,
+         context_mode = EXCLUDED.context_mode,
+         introduced_signature = EXCLUDED.introduced_signature,
+         introduced_request_id = EXCLUDED.introduced_request_id,
+         handed_over_to = EXCLUDED.handed_over_to,
+         receipt_json = CASE
+           WHEN ${tables.sessions}.matter_id = EXCLUDED.matter_id
+             THEN ${tables.sessions}.receipt_json
+           ELSE NULL
+         END,
+         joined_at = EXCLUDED.joined_at,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        sessionId,
+        matterId,
+        role,
+        contextMode,
+        introducedSignature,
+        introducedRequestId,
+        handedOverTo,
+        joinedAt,
+        now,
+      ],
+    );
+    await tx.query(`UPDATE ${tables.matters} SET updated_at = $1 WHERE id = $2`, [now, matterId]);
+    return res.rows[0];
+  });
+  return mapBinding(saved);
 }

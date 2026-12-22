@@ -468,6 +468,10 @@ export class MattersStore {
     if (!delegationCols.has('pending_since')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN pending_since TEXT');
     }
+    this.db.exec(
+      `UPDATE matter_delegations SET pending_since = updated_at
+        WHERE pending_callback = 1 AND pending_since IS NULL`,
+    );
     // Idempotent backfill for databases that already had escalation_revision but were
     // migrated by the narrower historical statement (escalation_json IS NOT NULL only),
     // which left bare needs-human rows (e.g. direct matter_delegate status transitions) at revision 0.
@@ -712,60 +716,75 @@ export class MattersStore {
   }
 
   assignSession(matterId: string, input: AssignMatterSessionInput): MatterSessionBinding {
-    this.requireMatter(matterId);
     const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
-    const existing = this.getBinding(sessionId);
-    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
-    if (!matterSessionRoles.includes(role)) {
-      throw new PierError('invalid_request', '会话角色无效。', 400);
+    const ownTx = !this.db.isTransaction;
+    this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_assign_session');
+    try {
+      this.requireMatter(matterId);
+      const prevRow = this.db
+        .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
+        .get(sessionId) as unknown as BindingRow | undefined;
+      const existing = prevRow ? mapBinding(prevRow) : undefined;
+      const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
+      const contextMode = input.contextMode ?? defaultMatterContextMode(role);
+      if (!matterSessionRoles.includes(role)) {
+        throw new PierError('invalid_request', '会话角色无效。', 400);
+      }
+      if (!matterContextModes.includes(contextMode)) {
+        throw new PierError('invalid_request', '上下文协作模式无效。', 400);
+      }
+      const now = new Date().toISOString();
+      const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
+      const expectedSig = `${matterId}:${role}`;
+      const keepIntro =
+        contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
+      const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
+      const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+      const handedOverTo =
+        role === 'coordinator' || existing?.matterId !== matterId
+          ? null
+          : (prevRow?.handed_over_to ?? null);
+      this.db
+        .prepare(
+          `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET
+             matter_id = excluded.matter_id,
+             role = excluded.role,
+             context_mode = excluded.context_mode,
+             introduced_signature = excluded.introduced_signature,
+             introduced_request_id = excluded.introduced_request_id,
+             handed_over_to = excluded.handed_over_to,
+             receipt_json = CASE
+               WHEN matter_sessions.matter_id = excluded.matter_id
+                 THEN matter_sessions.receipt_json
+               ELSE NULL
+             END,
+             joined_at = excluded.joined_at,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          sessionId,
+          matterId,
+          role,
+          contextMode,
+          introducedSignature,
+          introducedRequestId,
+          handedOverTo,
+          joinedAt,
+          now,
+        );
+      this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
+      this.db.exec(ownTx ? 'COMMIT' : 'RELEASE SAVEPOINT matters_assign_session');
+    } catch (error) {
+      if (ownTx) {
+        this.db.exec('ROLLBACK');
+      } else {
+        this.db.exec('ROLLBACK TO SAVEPOINT matters_assign_session');
+        this.db.exec('RELEASE SAVEPOINT matters_assign_session');
+      }
+      throw error;
     }
-    if (!matterContextModes.includes(contextMode)) {
-      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
-    }
-    const now = new Date().toISOString();
-    const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
-    const prevRow = this.db
-      .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
-      .get(sessionId) as unknown as BindingRow | undefined;
-    const expectedSig = `${matterId}:${role}`;
-    const keepIntro =
-      contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
-    const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
-    const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
-    const handedOverTo =
-      role === 'coordinator' || existing?.matterId !== matterId
-        ? null
-        : (prevRow?.handed_over_to ?? null);
-    const receiptJson = existing?.matterId === matterId ? (prevRow?.receipt_json ?? null) : null;
-    this.db
-      .prepare(
-        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_id) DO UPDATE SET
-           matter_id = excluded.matter_id,
-           role = excluded.role,
-           context_mode = excluded.context_mode,
-           introduced_signature = excluded.introduced_signature,
-           introduced_request_id = excluded.introduced_request_id,
-           handed_over_to = excluded.handed_over_to,
-           receipt_json = excluded.receipt_json,
-           joined_at = excluded.joined_at,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        sessionId,
-        matterId,
-        role,
-        contextMode,
-        introducedSignature,
-        introducedRequestId,
-        handedOverTo,
-        receiptJson,
-        joinedAt,
-        now,
-      );
-    this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
     this.touch();
     return this.getBinding(sessionId)!;
   }
@@ -774,10 +793,14 @@ export class MattersStore {
     sessionId: string,
     input: UpdateMatterSessionIndexInput,
   ): MatterSessionBinding {
-    this.db.exec('SAVEPOINT matters_session_index');
+    const ownTx = !this.db.isTransaction;
+    this.db.exec(ownTx ? 'BEGIN IMMEDIATE' : 'SAVEPOINT matters_session_index');
     try {
       const binding = this.getBinding(sessionId);
       if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+      if (input.expectedMatterId && binding.matterId !== input.expectedMatterId) {
+        throw new PierError('matter_session_changed', '会话所属事项已变更，请刷新后重试。', 409);
+      }
       const v = prepareSessionIndexUpdateValues(binding, input);
       const now = new Date().toISOString();
       this.db
@@ -828,10 +851,14 @@ export class MattersStore {
             .run(v.receiptJson, now, binding.matterId, sessionId);
         }
       }
-      this.db.exec('RELEASE SAVEPOINT matters_session_index');
+      this.db.exec(ownTx ? 'COMMIT' : 'RELEASE SAVEPOINT matters_session_index');
     } catch (error) {
-      this.db.exec('ROLLBACK TO SAVEPOINT matters_session_index');
-      this.db.exec('RELEASE SAVEPOINT matters_session_index');
+      if (ownTx) {
+        this.db.exec('ROLLBACK');
+      } else {
+        this.db.exec('ROLLBACK TO SAVEPOINT matters_session_index');
+        this.db.exec('RELEASE SAVEPOINT matters_session_index');
+      }
       throw error;
     }
     this.touch();

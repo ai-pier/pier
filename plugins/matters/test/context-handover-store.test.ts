@@ -219,6 +219,16 @@ async function runSymmetricStoreContract(
     assert.deepEqual((await store.requireDelegation(delInA.id)).receipt, receiptA);
 
     // Rebind child-rebind to matterB -> old receipt from matter A MUST be cleared on binding
+    const sameMatterAssign = await store.assignSession(created.id, {
+      sessionId: 'child-rebind',
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    assert.deepEqual(
+      sameMatterAssign.receipt,
+      receiptA,
+      'same-matter re-assign must preserve existing receipt_json via SQL CASE',
+    );
     const rebound = await store.assignSession(matterB.id, {
       sessionId: 'child-rebind',
       role: 'member',
@@ -226,6 +236,16 @@ async function runSymmetricStoreContract(
     });
     assert.equal(rebound.matterId, matterB.id);
     assert.equal(rebound.receipt, undefined);
+
+    // Passing stale expectedMatterId after rebind must reject with 409 matter_session_changed
+    await assert.rejects(
+      async () =>
+        store.updateSessionIndex('child-rebind', {
+          summary: 'Stale write for old matter',
+          expectedMatterId: created.id,
+        }),
+      { code: 'matter_session_changed', status: 409 },
+    );
 
     // Updating receipt in matterB must NOT overwrite delInA (which belongs to matter A)
     const receiptB: DeliveryReceipt = {
@@ -353,6 +373,13 @@ test('SQLite migrates legacy matters.sqlite safely without losing existing rows'
         VALUES('m-legacy', 'Legacy Matter', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
       INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, joined_at, updated_at)
         VALUES('s-legacy', 'm-legacy', 'member', 'collaborate', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+      INSERT INTO matter_delegations(
+        id, matter_id, supervisor_session_id, child_session_id, goal, status,
+        auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
+      ) VALUES(
+        'del-legacy-pending', 'm-legacy', 'sup-legacy', 's-legacy', 'Legacy pending task', 'reviewing',
+        1, 20, 1, '2026-12-01T00:00:00.000Z', '2026-12-01T01:23:45.000Z'
+      );
     `);
     legacyDb.close();
 
@@ -362,6 +389,11 @@ test('SQLite migrates legacy matters.sqlite safely without losing existing rows'
       assert.equal(legacy.title, 'Legacy Matter');
       assert.equal(legacy.policy.callbackBatchWindowMs, undefined);
       assert.equal(legacy.contextPacks, undefined);
+
+      // P1-03: historical pending_callback=1 row must have pending_since backfilled to historical updated_at
+      const migratedPending = store.requireDelegation('del-legacy-pending');
+      assert.equal(migratedPending.pendingCallback, true);
+      assert.equal(migratedPending.pendingSince, '2026-12-01T01:23:45.000Z');
 
       const updated = store.updateMatter('m-legacy', {
         policy: { callbackBatchWindowMs: 5000 },
@@ -374,6 +406,12 @@ test('SQLite migrates legacy matters.sqlite safely without losing existing rows'
         receipt: { outcome: 'ready', testStatus: 'passed' },
       });
       assert.equal(binding.receipt?.outcome, 'ready');
+      store.updateDelegation('del-legacy-pending', { lastSummary: 'Edited after migration' });
+
+      // Subsequent receipt sync & summary edit must NOT shift the backfilled pending_since deadline!
+      const afterEdits = store.requireDelegation('del-legacy-pending');
+      assert.equal(afterEdits.pendingSince, '2026-12-01T01:23:45.000Z');
+      assert.notEqual(afterEdits.updatedAt, '2026-12-01T01:23:45.000Z');
     } finally {
       store.close();
     }
