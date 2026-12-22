@@ -201,7 +201,7 @@ export interface MatterExperimentalSettings {
 
 ### 5.2 MCP 工具与 CLI
 
-- **MCP 工具（10 → 12 个）**：保留原版全部 10 个工具与语义（含 `matter_handover`、`matter_delegate` 原语义），仅新增 2 个归组工具：
+- **MCP 工具（12 → 14 个）**：保留原版全部 12 个工具与语义（含 `matter_assign`、`matter_handover`、`matter_delegate` 原语义），仅新增 2 个归组工具：
   - `matter_intake_candidates({ intakeId })`（只读）
   - `matter_route({ intakeId, decision, matterId?, matterIds?, duplicateSessionId?, title?, goal?, reason?, projectPaths? })`（读写）
   - `matter_dispatch` 扩展可选字段 `mode`、`targetDelegationId`、`worktree`、`baseBranch`。
