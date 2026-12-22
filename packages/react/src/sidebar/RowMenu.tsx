@@ -106,6 +106,19 @@ export function useRowMenu(isEn: boolean, theme?: PierTheme) {
     }
   }, [openRowMenu?.sessionId, submenuDepth, isSheet]);
 
+  // Prevent background page scroll bleed while mobile Bottom Sheet is open.
+  useEffect(() => {
+    if (!openRowMenu || !isSheet || typeof document === 'undefined') return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevRootOverscroll = document.documentElement.style.overscrollBehaviorY;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overscrollBehaviorY = 'contain';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overscrollBehaviorY = prevRootOverscroll;
+    };
+  }, [Boolean(openRowMenu), isSheet]);
+
   // Re-measure after entering a submenu or narrowing the result list on desktop.
   useLayoutEffect(() => {
     const el = rowMenuRef.current;
@@ -144,6 +157,7 @@ export function useRowMenu(isEn: boolean, theme?: PierTheme) {
         data-pier-theme={theme}
         data-presentation={openRowMenu.isSheet ? 'sheet' : 'popover'}
         role="menu"
+        aria-modal={openRowMenu.isSheet ? 'true' : undefined}
         data-testid="session-context-menu"
         style={openRowMenu.isSheet ? undefined : { top: openRowMenu.y, left: openRowMenu.x }}
       >

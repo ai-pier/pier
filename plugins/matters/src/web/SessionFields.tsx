@@ -13,6 +13,7 @@ export function Header({
   create: onCreateMatter,
   assign: onAssignMatter,
   setSessionRole: onSetSessionRole,
+  isRoleUpdating,
   openPromoteModal,
   quickPromote,
   isQuickPromoting,
@@ -22,6 +23,7 @@ export function Header({
   create(): void;
   assign(sessionId: string, matterId: string | null): Promise<void>;
   setSessionRole(matterId: string, sessionId: string, role: MatterSessionRole): Promise<void>;
+  isRoleUpdating(sessionId: string): boolean;
   openPromoteModal(session: Session): void;
   quickPromote(session: Session, isEn: boolean): Promise<void>;
   isQuickPromoting(sessionId: string): boolean;
@@ -45,6 +47,7 @@ export function Header({
       )
     : false;
   const promoting = isQuickPromoting(session.id);
+  const roleUpdating = isRoleUpdating(session.id);
 
   return (
     <>
@@ -105,8 +108,10 @@ export function Header({
             <>
               <button
                 type="button"
+                disabled={roleUpdating}
                 data-testid="thread-toggle-matter-role"
                 onClick={() => {
+                  if (roleUpdating) return;
                   matterMenu.current!.open = false;
                   void onSetSessionRole(
                     sessionMatter.id,
@@ -130,7 +135,7 @@ export function Header({
                           ? 'Set as Lead'
                           : '设为主控'}
                   </span>
-                  {!isCoordinator && (
+                  {!isCoordinator && hasExistingLead && (
                     <em className="matter-entry-item-desc">
                       {isEn ? 'Work alongside current lead' : '可与现有主控并行协同'}
                     </em>

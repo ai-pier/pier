@@ -276,8 +276,9 @@ export function register(host: PierWebPluginHost) {
     openPromoteModal,
     quickPromote: quickPromoteCtrl.quickPromote,
     isQuickPromoting: quickPromoteCtrl.isPromoting,
+    onStateChange: () => host.invalidate(),
   });
-  const { buildSessionMenuItems, assign, setSessionRole } = actions;
+  const { buildSessionMenuItems, assign, setSessionRole, isRoleUpdating } = actions;
   host.registerBubbleTransformer(transformMatterBubble);
 
   registerMentionRanker(host, getWorkspace);
@@ -394,6 +395,7 @@ export function register(host: PierWebPluginHost) {
           create,
           assign,
           setSessionRole,
+          isRoleUpdating,
           openPromoteModal,
           quickPromote: quickPromoteCtrl.quickPromote,
           isQuickPromoting: quickPromoteCtrl.isPromoting,

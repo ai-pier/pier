@@ -20,6 +20,7 @@ export function createSessionActions({
   openPromoteModal,
   quickPromote,
   isQuickPromoting,
+  onStateChange,
 }: {
   client: MattersClient;
   getWorkspace(): MatterWorkspaceSnapshot | undefined;
@@ -29,7 +30,12 @@ export function createSessionActions({
   openPromoteModal(session: Session): void;
   quickPromote(session: Session, isEn: boolean): Promise<void>;
   isQuickPromoting(sessionId: string): boolean;
+  onStateChange?(): void;
 }) {
+  const pendingRoleSessionIds = new Set<string>();
+  function isRoleUpdating(sessionId: string): boolean {
+    return pendingRoleSessionIds.has(sessionId);
+  }
   async function resolveNeedsHumanInSidebar(session: Session, dismissCore?: (s: Session) => void) {
     const targets = (getWorkspace()?.delegations ?? []).filter(
       (d) => d.status === 'needs-human' && d.childSessionId === session.id,
@@ -140,6 +146,9 @@ export function createSessionActions({
     }
   }
   async function setSessionRole(matterId: string, sessionId: string, role: MatterSessionRole) {
+    if (pendingRoleSessionIds.has(sessionId)) return;
+    pendingRoleSessionIds.add(sessionId);
+    onStateChange?.();
     try {
       await client.assignSessionMatter(matterId, {
         sessionId,
@@ -153,6 +162,9 @@ export function createSessionActions({
         zh: '更新事项角色失败',
         en: 'Failed to update matter role',
       });
+    } finally {
+      pendingRoleSessionIds.delete(sessionId);
+      onStateChange?.();
     }
   }
   async function bulkSetSessionWorkState(
@@ -343,6 +355,7 @@ export function createSessionActions({
           }),
         icon: 'star',
         dividerBefore: true,
+        disabled: pendingRoleSessionIds.has(s.id),
         onSelect: () =>
           void setSessionRole(
             binding.matterId,
@@ -376,6 +389,7 @@ export function createSessionActions({
     buildSessionMenuItems,
     resolveNeedsHumanInSidebar,
     setSessionRole,
+    isRoleUpdating,
     setSessionWorkState,
     settleAndSetWorkState,
     bulkSetSessionWorkState,

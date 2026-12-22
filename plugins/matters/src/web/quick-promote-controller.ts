@@ -1,5 +1,5 @@
 import type { Session } from '@ai-pier/core';
-import { matterLimits, type BootstrapMatterResult, type MatterContextSnapshot } from '../model.ts';
+import { matterLimits, type BootstrapMatterResult } from '../model.ts';
 import type { MattersClient } from '../client.ts';
 import type { MatterErrorTitle } from './web-errors.ts';
 
@@ -10,6 +10,7 @@ export interface QuickPromoteToastState {
   matterId: string;
   matterTitle: string;
   sessionId: string;
+  expectedUpdatedAt: string;
   undoing: boolean;
 }
 
@@ -29,22 +30,17 @@ function isMatterNotFoundError(err: unknown): boolean {
   return candidate.status === 404 || candidate.code === 'matter_not_found';
 }
 
-function isMatterSafeToUndoDelete(snapshot: MatterContextSnapshot, sessionId: string): boolean {
-  if (snapshot.children.length > 0) return false;
-  if (snapshot.memory.own.length > 0) return false;
-  if (snapshot.delegations.length > 0) return false;
-  if (snapshot.members.some((m) => m.sessionId !== sessionId)) return false;
-  if (snapshot.matter.contextPacks && Object.keys(snapshot.matter.contextPacks).length > 0) {
-    return false;
-  }
-  return true;
+function isUndoNotEmptyConflict(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { status?: unknown; code?: unknown };
+  return candidate.status === 409 || candidate.code === 'matter_undo_not_empty';
 }
 
 export type QuickPromoteController = ReturnType<typeof createQuickPromoteController>;
 
 /**
  * Coordinates one-click zero-form session promotion, duplicate-click guards,
- * status toast lifecycle, and safe non-destructive undo.
+ * status toast lifecycle, and server-verified atomic non-destructive undo.
  */
 export function createQuickPromoteController({
   client,
@@ -123,6 +119,7 @@ export function createQuickPromoteController({
         matterId: result.matter.id,
         matterTitle: result.matter.title,
         sessionId: session.id,
+        expectedUpdatedAt: result.matter.updatedAt,
         undoing: false,
       };
       scheduleDismiss(id);
@@ -147,27 +144,29 @@ export function createQuickPromoteController({
     invalidate();
 
     try {
-      let snapshot: MatterContextSnapshot;
-      try {
-        snapshot = await client.getMatter(current.matterId);
-      } catch (err) {
-        if (isMatterNotFoundError(err)) {
-          if (toast?.id === current.id) toast = null;
-          clearActionError();
-          onUndoRestored();
-          await refreshWorkspaceNow();
-          return;
-        }
-        throw err;
+      await client.deleteMatter(current.matterId, {
+        ifUnusedForSession: current.sessionId,
+        expectedUpdatedAt: current.expectedUpdatedAt,
+      });
+      if (toast?.id === current.id) toast = null;
+      clearActionError();
+      onUndoRestored();
+      await refreshWorkspaceNow();
+    } catch (err) {
+      if (isMatterNotFoundError(err)) {
+        if (toast?.id === current.id) toast = null;
+        clearActionError();
+        onUndoRestored();
+        await refreshWorkspaceNow();
+        return;
       }
-
-      if (!isMatterSafeToUndoDelete(snapshot, current.sessionId)) {
+      if (isUndoNotEmptyConflict(err)) {
         if (toast?.id === current.id) toast = null;
         showActionError(
           new Error(
             isEn
-              ? 'This matter already has new members, shared memory, or delegations. Nothing was deleted; manage or remove the session in the matter drawer.'
-              : '该事项已产生新成员、共享记忆或托管记录；为避免误删数据未删除事项，请前往事项面板手动管理或移出。',
+              ? 'This matter has new changes. Nothing was deleted; manage it in the matter drawer.'
+              : '该事项已产生新变更或数据；为避免误删未删除事项，请前往事项面板手动管理或移出。',
           ),
           {
             zh: '无法自动撤销新建事项',
@@ -177,13 +176,6 @@ export function createQuickPromoteController({
         await refreshWorkspaceNow();
         return;
       }
-
-      await client.deleteMatter(current.matterId);
-      if (toast?.id === current.id) toast = null;
-      clearActionError();
-      onUndoRestored();
-      await refreshWorkspaceNow();
-    } catch (err) {
       if (!disposed && toast?.id === current.id) {
         toast = { ...current, undoing: false };
         scheduleDismiss(current.id);

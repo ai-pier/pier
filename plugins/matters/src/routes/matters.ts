@@ -194,17 +194,54 @@ export function registerMatterRoutes(
     },
   );
 
-  api.delete<{ Params: { matterId: string } }>(
+  api.delete<{
+    Params: { matterId: string };
+    Querystring: { ifUnusedForSession?: string; expectedUpdatedAt?: string };
+  }>(
     '/matters/:matterId',
     {
       schema: {
         params: matterIdParams,
+        querystring: {
+          type: 'object',
+          properties: {
+            ifUnusedForSession: { type: 'string', maxLength: 200 },
+            expectedUpdatedAt: { type: 'string', maxLength: 80 },
+          },
+        },
       },
     },
     async (req) => {
       assertNoMatterGrant(req);
       const existing = await store.requireMatter(req.params.matterId);
       await assertMatterAccess(req, 'manage', existing);
+      const sessionGuard = req.query.ifUnusedForSession?.trim() ?? '';
+      const updatedGuard = req.query.expectedUpdatedAt?.trim() ?? '';
+      if (Boolean(sessionGuard) !== Boolean(updatedGuard)) {
+        throw new PierError(
+          'invalid_request',
+          '原子撤销删除必须同时提供 ifUnusedForSession 与 expectedUpdatedAt。',
+          400,
+        );
+      }
+      if (sessionGuard && updatedGuard) {
+        const result = await store.deleteMatterIfUnused(req.params.matterId, {
+          ifUnusedForSession: sessionGuard,
+          expectedUpdatedAt: updatedGuard,
+        });
+        if (!result.deleted) {
+          if (result.reason === 'not_found') {
+            throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+          }
+          throw new PierError(
+            'matter_undo_not_empty',
+            '该事项已产生新变更或数据，为避免误删未执行撤销。',
+            409,
+          );
+        }
+        host.notifyWorkspaceChange();
+        return { deleted: true, matterId: req.params.matterId };
+      }
       const deleted = await store.deleteMatter(req.params.matterId);
       if (!deleted) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
       host.notifyWorkspaceChange();

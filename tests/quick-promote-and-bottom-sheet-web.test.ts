@@ -20,6 +20,8 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
+import { PostgresMattersStore } from '../plugins/matters/src/store-postgres.ts';
+import { deleteMatterIfUnusedPostgres } from '../plugins/matters/src/store-undo-delete.ts';
 import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 type Turn = NonNullable<Detail['turns']>[number];
@@ -122,6 +124,8 @@ test(
     const quickOne = fake.addSession('Quick Promote Undo Chat');
     const quickTwo = fake.addSession('Header Quick Promote Chat');
     const quickProtected = fake.addSession('Protected Memory Promote Chat');
+    const quickRenameGuard = fake.addSession('Rename Guard Promote Chat');
+    const soloMember = fake.addSession('Solo Member No Lead Chat');
     const modalTarget = fake.addSession('Advanced Modal Chat');
 
     const service = new PierService(
@@ -152,7 +156,8 @@ test(
 
     // Seed 7 active matters so the RowMenu "Assign to Matter…" submenu shows the filter input (> 6 items).
     const alpha = await matters.createMatter({ title: 'Alpha Core Initiative' });
-    for (let i = 1; i <= 6; i += 1) {
+    const noLeadMatter = await matters.createMatter({ title: 'No Lead Yet Matter' });
+    for (let i = 1; i <= 5; i += 1) {
       await matters.createMatter({ title: `Extra Matter ${i}` });
     }
     await matters.assignSessionMatter(alpha.id, {
@@ -162,6 +167,11 @@ test(
     });
     await matters.assignSessionMatter(alpha.id, {
       sessionId: sid(existingMember.nativeId),
+      role: 'member',
+      contextMode: 'organize',
+    });
+    await matters.assignSessionMatter(noLeadMatter.id, {
+      sessionId: sid(soloMember.nativeId),
       role: 'member',
       contextMode: 'organize',
     });
@@ -216,6 +226,9 @@ test(
         });
 
         assert.equal(await menu.getAttribute('data-presentation'), 'sheet');
+        assert.equal(await menu.getAttribute('aria-modal'), 'true');
+        const bodyOverflowOpen = await page.evaluate(() => document.body.style.overflow);
+        assert.equal(bodyOverflowOpen, 'hidden', 'Bottom Sheet must lock body scroll while open');
         const label = `mobile-${vp.width}x${vp.height}-${theme}`;
         await assertNoHorizontalOverflow(page, label);
 
@@ -296,9 +309,15 @@ test(
         await assertNoHorizontalOverflow(page, `${label}-submenu`);
         await page.getByTestId('session-context-menu-back').click();
 
-        // Dismiss via Cancel button.
+        // Dismiss via Cancel button and verify body scroll lock is cleanly restored.
         await cancelBtn.click();
         await menu.waitFor({ state: 'detached' });
+        const bodyOverflowClosed = await page.evaluate(() => document.body.style.overflow);
+        assert.notEqual(
+          bodyOverflowClosed,
+          'hidden',
+          'Closing Bottom Sheet must restore body scroll',
+        );
 
         // Reopen and dismiss via backdrop tap (top edge above sheet).
         await standaloneRow.getByTestId('session-menu-btn').click();
@@ -427,6 +446,47 @@ test(
     assert.equal(protectedSnap.members.length, 1);
     await page.getByTestId('matter-error-toast-close').click();
 
+    // 2d-2. Safe Undo Guard (P1-1): Quick promote -> open drawer via badge -> rename & save -> Undo -> 409 rejects and keeps renamed matter.
+    await page.getByTestId('matter-scope-standalone').click();
+    await page.locator(`[data-session-id="${sid(quickRenameGuard.nativeId)}"]`).click();
+    await page.getByTestId('thread-matter-menu').click();
+    await page.getByTestId('thread-quick-promote-matter').click();
+    await toast.waitFor({ state: 'visible' });
+    const renameGuardMatterId = (await toast.getAttribute('data-matter-id')) ?? '';
+    assert.ok(renameGuardMatterId);
+
+    // Open MatterDrawer via header badge (keeps quick-promote Toast alive), edit title and save.
+    await page.getByTestId('thread-matter-badge').click();
+    await drawer.waitFor({ state: 'visible' });
+    await drawer.getByRole('button', { name: '编辑', exact: true }).click();
+    const editTitleInput = drawer
+      .locator('label.matter-field', { hasText: '标题' })
+      .locator('input');
+    await editTitleInput.fill('重命名后受保护事项');
+    await drawer.getByRole('button', { name: '保存修改', exact: true }).click();
+    await waitFor(async () => {
+      const m = await matters.getMatter(renameGuardMatterId);
+      return m.matter.title === '重命名后受保护事项';
+    });
+    await drawer
+      .locator('button[aria-label="关闭"], button[aria-label="关闭事项面板"]')
+      .first()
+      .click();
+    await drawer.waitFor({ state: 'detached' });
+
+    // Click Toast Undo -> server 409 rejects atomically, renamed title & matter stay intact.
+    await page.getByTestId('matter-quick-promote-undo').click();
+    await toast.waitFor({ state: 'detached' });
+    await page.getByTestId('matter-error-toast').waitFor({ state: 'visible' });
+    assert.match(
+      (await page.getByTestId('matter-error-toast-title').textContent()) ?? '',
+      /无法自动撤销新建事项/,
+    );
+    const renamedSnap = await matters.getMatter(renameGuardMatterId);
+    assert.equal(renamedSnap.matter.title, '重命名后受保护事项');
+    assert.equal(renamedSnap.members.length, 1);
+    await page.getByTestId('matter-error-toast-close').click();
+
     // 2e. Secondary menu items still open the full PromoteSessionModal (sidebar & thread header).
     await page.getByTestId('matter-scope-standalone').click();
     const modalRow = page.locator(
@@ -493,8 +553,225 @@ test(
       async () => (await page.getByTestId('thread-matter-badge').locator('em').count()) === 0,
     );
 
-    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    // 2g. Header role toggle on a matter WITHOUT an existing lead shows "设为主控" and omits the co-lead subtitle (P2-2).
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${noLeadMatter.id}"]`)
+      .click();
+    await page.locator(`[data-session-id="${sid(soloMember.nativeId)}"]`).click();
+    await page.getByTestId('thread-matter-menu').click();
+    await roleToggle.waitFor({ state: 'visible' });
+    const soloPromoteText = (await roleToggle.textContent()) ?? '';
+    assert.match(soloPromoteText, /设为主控/);
+    assert.doesNotMatch(soloPromoteText, /可与现有主控并行协同/);
+    await page.getByTestId('thread-matter-menu').click();
+
+    // Both 2d (memory guard) and 2d-2 (rename guard) intentionally trigger HTTP 409 Conflict on undo.
+    const unexpectedConsoleErrors = consoleErrors.filter(
+      (msg) => !msg.includes('status of 409 (Conflict)'),
+    );
+    assert.equal(
+      consoleErrors.length - unexpectedConsoleErrors.length,
+      2,
+      'Expected exactly two 409 Conflict network logs from the two guarded undo checks',
+    );
+    assert.deepEqual(
+      unexpectedConsoleErrors,
+      [],
+      `Unexpected console errors: ${unexpectedConsoleErrors.join('; ')}`,
+    );
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     await page.close();
+  },
+);
+
+test(
+  'Server atomic undo-delete guard (DELETE /api/matters/:id?ifUnusedForSession&expectedUpdatedAt) rejects modified/non-empty matters with 409 and deletes pristine ones',
+  { timeout: 60_000 },
+  async (t) => {
+    const state = await mkdtemp(join(tmpdir(), 'pier-atomic-undo-delete-'));
+    const projectDir = join(state, 'demo-project');
+    mkdirSync(projectDir, { recursive: true });
+    t.after(() => rm(state, { recursive: true, force: true }));
+
+    const fake = createFixture(projectDir);
+    const sPristine = fake.addSession('Pristine Promote');
+    const sRename = fake.addSession('Rename Guard');
+    const sGrant = fake.addSession('Grant Guard');
+    const sRoot = fake.addSession('Root Guard');
+    const sMem = fake.addSession('Memory Guard');
+    const sMemberLead = fake.addSession('Member Guard Lead');
+    const sMemberExtra = fake.addSession('Member Guard Extra');
+    const sIndex = fake.addSession('Index Guard');
+
+    const service = new PierService(
+      [{ adapter: fake.adapter, source: projectDir, label: 'Codex' }],
+      () => true,
+    );
+    const journal = new SendJournal(state);
+    const devices = new DevicesStore(state, 'atomic-undo-hub');
+    const hub = new DeviceHub(devices);
+    const server = buildServer({
+      service,
+      journal,
+      hub,
+      plugins: [createMattersPlugin({ coalesceMs: 20 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      await server.close();
+      devices.close();
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const listed = (await client.list()).sessions;
+    const sid = (nativeId: string) => listed.find((s) => s.nativeId === nativeId)!.id;
+
+    // 1. Pristine newly bootstrapped matter deletes atomically & restores session to standalone.
+    const pristine = await matters.bootstrapMatter({
+      title: 'Pristine Promote',
+      coordinatorSessionId: sid(sPristine.nativeId),
+    });
+    // Half-specified guard query params must fail closed with 400.
+    await assert.rejects(
+      () =>
+        matters.deleteMatter(pristine.matter.id, {
+          ifUnusedForSession: sid(sPristine.nativeId),
+        }),
+      (err: { status?: number; code?: string }) =>
+        err.status === 400 && err.code === 'invalid_request',
+    );
+    const deletedRes = await matters.deleteMatter(pristine.matter.id, {
+      ifUnusedForSession: sid(sPristine.nativeId),
+      expectedUpdatedAt: pristine.matter.updatedAt,
+    });
+    assert.equal(deletedRes.deleted, true);
+    const wsAfterPristine = await matters.mattersWorkspace();
+    assert.equal(
+      wsAfterPristine.matters.some((m) => m.id === pristine.matter.id),
+      false,
+    );
+    assert.equal(
+      wsAfterPristine.bindings.some((b) => b.sessionId === sid(sPristine.nativeId)),
+      false,
+    );
+
+    const expectUndoConflict = async (
+      matterId: string,
+      sessionId: string,
+      expectedUpdatedAt: string,
+      label: string,
+    ) => {
+      await assert.rejects(
+        () =>
+          matters.deleteMatter(matterId, {
+            ifUnusedForSession: sessionId,
+            expectedUpdatedAt,
+          }),
+        (err: { status?: number; code?: string }) =>
+          err.status === 409 && err.code === 'matter_undo_not_empty',
+        `${label}: expected 409 matter_undo_not_empty`,
+      );
+    };
+
+    // 2. Rename via PATCH /matters/:id -> 409 and new title preserved.
+    const renamedBoot = await matters.bootstrapMatter({
+      title: 'Original Title',
+      coordinatorSessionId: sid(sRename.nativeId),
+    });
+    await matters.updateMatter(renamedBoot.matter.id, { title: 'Renamed Title' });
+    await expectUndoConflict(
+      renamedBoot.matter.id,
+      sid(sRename.nativeId),
+      renamedBoot.matter.updatedAt,
+      'renamed matter',
+    );
+    assert.equal((await matters.getMatter(renamedBoot.matter.id)).matter.title, 'Renamed Title');
+
+    // 3. Issued grant -> 409 and matter preserved.
+    const grantBoot = await matters.bootstrapMatter({
+      title: 'Grant Guard',
+      coordinatorSessionId: sid(sGrant.nativeId),
+    });
+    await matters.issueMatterGrant(grantBoot.matter.id, { mode: 'read-only' });
+    await expectUndoConflict(
+      grantBoot.matter.id,
+      sid(sGrant.nativeId),
+      grantBoot.matter.updatedAt,
+      'matter with grant',
+    );
+    assert.equal((await matters.listMatterGrants(grantBoot.matter.id)).length, 1);
+
+    // 4. Added project root -> 409 and matter preserved.
+    const rootBoot = await matters.bootstrapMatter({
+      title: 'Root Guard',
+      coordinatorSessionId: sid(sRoot.nativeId),
+    });
+    await matters.addProjectRoot(rootBoot.matter.id, projectDir);
+    await expectUndoConflict(
+      rootBoot.matter.id,
+      sid(sRoot.nativeId),
+      rootBoot.matter.updatedAt,
+      'matter with project root',
+    );
+    assert.equal((await matters.listProjectRoots(rootBoot.matter.id)).length, 1);
+
+    // 5. Written shared memory -> 409 and memory preserved.
+    const memBoot = await matters.bootstrapMatter({
+      title: 'Memory Guard',
+      coordinatorSessionId: sid(sMem.nativeId),
+    });
+    await matters.upsertMatterMemory(memBoot.matter.id, {
+      key: 'k1',
+      title: 'Note',
+      content: 'Must survive undo',
+    });
+    await expectUndoConflict(
+      memBoot.matter.id,
+      sid(sMem.nativeId),
+      memBoot.matter.updatedAt,
+      'matter with memory',
+    );
+    assert.equal((await matters.getMatter(memBoot.matter.id)).memory.own.length, 1);
+
+    // 6. Additional member joined -> 409 and both members preserved.
+    const memberBoot = await matters.bootstrapMatter({
+      title: 'Member Guard',
+      coordinatorSessionId: sid(sMemberLead.nativeId),
+    });
+    await matters.assignSessionMatter(memberBoot.matter.id, {
+      sessionId: sid(sMemberExtra.nativeId),
+      role: 'member',
+      contextMode: 'organize',
+    });
+    await expectUndoConflict(
+      memberBoot.matter.id,
+      sid(sMemberLead.nativeId),
+      memberBoot.matter.updatedAt,
+      'matter with extra member',
+    );
+    assert.equal((await matters.getMatter(memberBoot.matter.id)).members.length, 2);
+
+    // 7. Coordinator session binding metadata updated (summary/tags/workState) -> 409 and preserved.
+    const idxBoot = await matters.bootstrapMatter({
+      title: 'Index Guard',
+      coordinatorSessionId: sid(sIndex.nativeId),
+    });
+    await matters.updateMatterSessionIndex(sid(sIndex.nativeId), {
+      summary: 'Important session note',
+      tags: ['p1'],
+    });
+    await expectUndoConflict(
+      idxBoot.matter.id,
+      sid(sIndex.nativeId),
+      idxBoot.matter.updatedAt,
+      'matter with updated session binding',
+    );
+    assert.equal((await matters.getMatter(idxBoot.matter.id)).matter.title, 'Index Guard');
+
+    // 8. Structural parity: Postgres store exposes symmetric transactional deleteMatterIfUnused.
+    assert.equal(typeof PostgresMattersStore.prototype.deleteMatterIfUnused, 'function');
+    assert.equal(typeof deleteMatterIfUnusedPostgres, 'function');
   },
 );
