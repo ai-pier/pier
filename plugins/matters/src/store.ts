@@ -1449,7 +1449,7 @@ export class MattersStore {
     }
     if (filter?.onlyDispatching) {
       clauses.push(
-        `id IN (SELECT delegation_id FROM matter_delegation_inputs WHERE state='dispatching')`,
+        `id IN (SELECT delegation_id FROM matter_delegation_inputs WHERE state IN ('dispatching','unknown'))`,
       );
     }
     if (filter?.onlyCallbacks) {
@@ -1692,11 +1692,12 @@ export class MattersStore {
         row.escalation_claim_request_id &&
         (supervisorChanged ||
           (optionsChanged && !clearingEscalationOnExit) ||
-          (status === 'needs-human' && isNewEscalation))
+          (status === 'needs-human' && isNewEscalation) ||
+          (status !== current.status && (status === 'active' || status === 'paused-by-human')))
       ) {
         throw new PierError(
           'escalation_resolve_in_progress',
-          '当前升级项正在拍板处理中，暂不可转交主控或修改拍板选项。',
+          '当前升级项正在拍板处理中，暂不可转交主控、修改拍板选项或变更恢复状态。',
           409,
         );
       }
@@ -1751,6 +1752,13 @@ export class MattersStore {
           edited.json,
           id,
         );
+      if (current.status !== 'active' && status === 'active') {
+        this.db
+          .prepare(
+            "DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state!='dispatching'",
+          )
+          .run(id);
+      }
       if (status === 'completed' && current.status !== 'completed') {
         const childSessionId = current.childSessionId;
         if (input.lastSummary && lastSummary) this.recordSessionDigest(childSessionId, lastSummary);
@@ -1917,11 +1925,17 @@ export class MattersStore {
       if (patch.consumedInputs?.length)
         this.db
           .prepare(
-            `DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state='delivered'
+            `DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state IN ('dispatching','delivered','unknown')
           AND request_id IN (SELECT value FROM json_each(?))`,
           )
           .run(id, JSON.stringify(patch.consumedInputs));
       if (patch.clearInputs) this.clearDelegationInputs(id);
+      if (patch.clearSettledInputs)
+        this.db
+          .prepare(
+            "DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state!='dispatching'",
+          )
+          .run(id);
       if (patch.clearUnknown)
         this.db
           .prepare("DELETE FROM matter_delegation_inputs WHERE delegation_id=? AND state='unknown'")

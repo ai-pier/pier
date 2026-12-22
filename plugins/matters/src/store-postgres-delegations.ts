@@ -234,7 +234,7 @@ export abstract class PostgresMattersDelegationsBase {
     }
     if (filter?.onlyDispatching) {
       clauses.push(
-        `id IN (SELECT delegation_id FROM ${this.tables.delegationInputs} WHERE state='dispatching')`,
+        `id IN (SELECT delegation_id FROM ${this.tables.delegationInputs} WHERE state IN ('dispatching','unknown'))`,
       );
     }
     if (filter?.onlyCallbacks) {
@@ -475,11 +475,12 @@ export abstract class PostgresMattersDelegationsBase {
         row.escalation_claim_request_id &&
         (supervisorChanged ||
           (optionsChanged && !clearingEscalationOnExit) ||
-          (status === 'needs-human' && isNewEscalation))
+          (status === 'needs-human' && isNewEscalation) ||
+          (status !== current.status && (status === 'active' || status === 'paused-by-human')))
       ) {
         throw new PierError(
           'escalation_resolve_in_progress',
-          '当前升级项正在拍板处理中，暂不可转交主控或修改拍板选项。',
+          '当前升级项正在拍板处理中，暂不可转交主控、修改拍板选项或变更恢复状态。',
           409,
         );
       }
@@ -532,6 +533,12 @@ export abstract class PostgresMattersDelegationsBase {
           id,
         ],
       );
+      if (current.status !== 'active' && status === 'active') {
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state!='dispatching'`,
+          [id],
+        );
+      }
       if (status === 'completed' && current.status !== 'completed') {
         completedChildSessionId = current.childSessionId;
         completedLastSummary = input.lastSummary ? lastSummary : null;
@@ -696,11 +703,16 @@ export abstract class PostgresMattersDelegationsBase {
       );
       if (patch.consumedInputs?.length)
         await tx.query(
-          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state='delivered'
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state IN ('dispatching','delivered','unknown')
           AND request_id = ANY($2::text[])`,
           [id, patch.consumedInputs],
         );
       if (patch.clearInputs) await this.clearDelegationInputs(id, tx);
+      if (patch.clearSettledInputs)
+        await tx.query(
+          `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state!='dispatching'`,
+          [id],
+        );
       if (patch.clearUnknown)
         await tx.query(
           `DELETE FROM ${this.tables.delegationInputs} WHERE delegation_id=$1 AND state='unknown'`,

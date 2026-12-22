@@ -249,31 +249,63 @@ export async function prepareWorktree(input: {
   if (existing) {
     authorize?.(path);
     // The prefix locates the checkout. The private per-worktree Git directory
-    // records its full owner and disappears with git worktree remove.
+    // records its full owner and original dispatch facts, and disappears with git worktree remove.
+    const rawMarker = await readFile(await marker(), 'utf8').catch(() => undefined);
+    let saved:
+      | { requestId?: string; cwd?: string; baseBranch?: string; baseCommit?: string }
+      | undefined;
+    if (rawMarker) {
+      try {
+        saved = JSON.parse(rawMarker) as typeof saved;
+      } catch {
+        saved = { requestId: rawMarker };
+      }
+    }
+    const effectiveBaseCommit = saved?.baseCommit ?? baseCommit;
     if (
       existing.branch !== 'refs/heads/' + branch ||
-      (!input.hasOperation && existing.head !== baseCommit) ||
+      (!input.hasOperation && existing.head !== effectiveBaseCommit) ||
       (await realpath(path)) !== path ||
       (await commonDir(path)) !== (await commonDir(root)) ||
-      (await readFile(await marker(), 'utf8').catch(() => undefined)) !== input.requestId
+      saved?.requestId !== input.requestId
     )
       throw new PierError('worktree_conflict', '同名工作副本不属于本次派发或基线已变化。', 409);
-  } else {
-    if (input.hasOperation)
-      throw new PierError('worktree_unavailable', '该请求已有操作记录，原工作副本不可用。', 409);
-    await git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
-    try {
-      await writeFile(await marker(), input.requestId, { flag: 'wx', mode: 0o600 });
-    } catch (error) {
-      await cleanupWorktree(info, { cancel: true, authorizeDirectory: authorize });
-      throw error;
-    }
+    const savedCwd =
+      saved.cwd && (saved.cwd === path || saved.cwd.startsWith(path + sep))
+        ? saved.cwd
+        : (() => {
+            const target = join(path, subdir);
+            return subdir && target.startsWith(path + sep) ? target : path;
+          })();
+    return {
+      created: false,
+      cwd: savedCwd,
+      worktree: {
+        ...info,
+        baseBranch: saved.baseBranch ?? baseBranch,
+        baseCommit: effectiveBaseCommit,
+      },
+    };
   }
+  if (input.hasOperation)
+    throw new PierError('worktree_unavailable', '该请求已有操作记录，原工作副本不可用。', 409);
+  await git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
   const target = join(path, subdir);
   const child = subdir && (await realpath(target).catch(() => undefined));
+  const resolvedCwd = child && child.startsWith(path + sep) ? child : path;
+  try {
+    await writeFile(
+      await marker(),
+      JSON.stringify({ requestId: input.requestId, cwd: resolvedCwd, baseBranch, baseCommit }),
+      { flag: 'wx', mode: 0o600 },
+    );
+  } catch (error) {
+    await cleanupWorktree(info, { cancel: true, authorizeDirectory: authorize });
+    throw error;
+  }
   return {
-    created: !existing,
-    cwd: child && child.startsWith(path + sep) ? child : path,
+    created: true,
+    cwd: resolvedCwd,
     worktree: info,
   };
 }

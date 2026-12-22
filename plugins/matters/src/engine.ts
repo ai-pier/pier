@@ -328,6 +328,10 @@ export class RecursiveDelegationEngine {
                 state:
                   event.deliveryUnknown || event.code === 'delivery_unknown' ? 'unknown' : 'failed',
               };
+        const terminalDelivery =
+          event.phase === 'delivered' &&
+          event.receipt.turnStatus === 'failed' &&
+          !event.receipt.queuedId;
         const restore =
           input.state === 'failed' &&
           child?.deferredReview !== undefined &&
@@ -336,7 +340,7 @@ export class RecursiveDelegationEngine {
         const delivered = input.state === 'delivered';
         const updated = await this.store.transitionDelegation(d.id, {
           expected: d,
-          input,
+          ...(terminalDelivery ? { consumedInputs: [requestId] } : { input }),
           bumpInputRev: delivered,
           clearUnknown: delivered,
           ...(restore && { status: 'reviewing', pendingCallback: child.deferredReview }),
@@ -358,13 +362,51 @@ export class RecursiveDelegationEngine {
         if (!updated) continue;
         this.humanSendPendingSince.delete(sessionId);
         if (updated.pendingCallback) this.scheduleFlush(updated.supervisorSessionId);
+        if (restore && !updated.pendingCallback) {
+          await this.callbacks.reconcile([updated]);
+          const delivery = callback(updated).delivery;
+          if (delivery?.phase === 'delivered' && delivery.turnId) {
+            try {
+              const detail = await this.host.readSession(updated.supervisorSessionId, 4);
+              const turn = detail.turns?.find((t) => t.id === delivery.turnId);
+              if (
+                turn &&
+                (turn.status === 'completed' ||
+                  turn.status === 'failed' ||
+                  turn.status === 'interrupted')
+              ) {
+                await this.callbacks.terminal(updated.supervisorSessionId, {
+                  type:
+                    turn.status === 'completed'
+                      ? 'turn.completed'
+                      : turn.status === 'failed'
+                        ? 'turn.failed'
+                        : 'turn.interrupted',
+                  turnId: delivery.turnId,
+                });
+              }
+            } catch {
+              // Supervisor history unavailable; live events or next recovery will settle it.
+            }
+          }
+        }
         if (
           updated.status === 'active' &&
-          (child?.terminalDuringSend || (recovering && delivered)) &&
+          (child?.terminalDuringSend || (recovering && delivered) || terminalDelivery) &&
           !(await this.store.hasOpenChildDelegations(sessionId))
         ) {
           if (recovering && delivered)
             await this.children.recover(updated, child?.terminalDuringSend);
+          else if (terminalDelivery)
+            await this.children.reconcile(
+              updated,
+              { state: 'failed' },
+              {
+                type: 'turn.failed',
+                requestId,
+                turnId: event.receipt.turnId,
+              },
+            );
           else if (child?.terminalDuringSend)
             await this.children.reconcile(
               updated,
@@ -540,10 +582,10 @@ export class RecursiveDelegationEngine {
     const pending = await this.store.listDelegations({ onlyOpen: true, onlyDispatching: true });
     for (const d of pending) {
       for (const { requestId, state } of await this.store.listDelegationInputs(d.id)) {
-        if (state !== 'dispatching') continue;
+        if (state !== 'dispatching' && state !== 'unknown') continue;
         const sessionId = d.childSessionId;
         try {
-          const op = await this.host.readOperation(requestId);
+          const op = await this.host.readOperation?.(requestId);
           if (!op || op.requestId !== requestId || op.sessionId !== sessionId) continue;
           if (
             op.state === 'completed' &&
@@ -554,9 +596,17 @@ export class RecursiveDelegationEngine {
               { sessionId, requestId, phase: 'delivered', receipt: op.receipt },
               true,
             );
-          } else if (op.state === 'failed' && op.error?.code !== 'delivery_unknown') {
+          } else if (op.state === 'failed' || op.state === 'unknown') {
+            const deliveryUnknown = op.state === 'unknown' || op.error?.code === 'delivery_unknown';
+            if (deliveryUnknown && state === 'unknown') continue;
             await this.handleHumanSendLifecycle(
-              { sessionId, requestId, phase: 'failed', code: op.error?.code ?? 'send_failed' },
+              {
+                sessionId,
+                requestId,
+                phase: 'failed',
+                code: op.error?.code ?? (deliveryUnknown ? 'delivery_unknown' : 'send_failed'),
+                ...(deliveryUnknown && { deliveryUnknown: true }),
+              },
               true,
             );
           }

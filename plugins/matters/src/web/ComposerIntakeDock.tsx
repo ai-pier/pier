@@ -57,9 +57,9 @@ function IntakeSuggestionCard({
     : selectedMatter;
 
   // Once the user has replied in chat (or queued a reply), the server marks this suggestion stale
-  // and rejects card clicks with 409 intake_stale. Never render broken buttons after a user reply.
+  // (for both agent and after_turn suggestions) and rejects card clicks with 409 intake_stale.
   const supersededByReply = Boolean(
-    suggestion?.initiatedBy === 'agent' &&
+    suggestion &&
     (intake.inputRev > (suggestion.suggestedInputRev ?? 0) ||
       Boolean(suggestion.queuedClientMessageIds?.length)),
   );

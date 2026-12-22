@@ -1,5 +1,6 @@
 import { sep } from 'node:path';
 import { z } from 'zod';
+import { isTerminalActivityState, waitingOnActors } from '../child-round.ts';
 import { cleanupWorktree } from '../worktree.ts';
 import type { FastifyInstance } from 'fastify';
 import { PierError, type Session } from '@ai-pier/core';
@@ -158,7 +159,7 @@ export function registerDelegationRoutes(
           status: resume ? 'active' : 'paused-by-human',
           pendingCallback: false,
           lastSummary: resume ? '用户已恢复自动托管。' : '用户已手动接管该子会话，已暂停自动回调。',
-          ...(resume && { autoRounds: 0, escalation: null, clearUnknown: true, child: {} }),
+          ...(resume && { autoRounds: 0, escalation: null, clearSettledInputs: true, child: {} }),
         });
         if (!current)
           throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
@@ -201,7 +202,7 @@ export function registerDelegationRoutes(
             }
           }
           const active = (s: Session) =>
-            s.activity.state !== 'idle' && s.activity.state !== 'failed';
+            !isTerminalActivityState(s.activity.state) || waitingOnActors(s.activity);
           const busy =
             (child && active(child)) ||
             sessions.some(

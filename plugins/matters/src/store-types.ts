@@ -147,6 +147,7 @@ export interface DelegationTransitionPatch {
   bumpInputRev?: boolean;
   consumedInputs?: string[];
   clearInputs?: boolean;
+  clearSettledInputs?: boolean;
   clearUnknown?: boolean;
   observation?: CallbackSignal;
   child?: ChildRound;

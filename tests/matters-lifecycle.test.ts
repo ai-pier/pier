@@ -142,7 +142,7 @@ for (const backend of ['SQLite', 'PGlite']) {
           assert.equal((await f.inputs())[0].state, 'dispatching');
           f.host.readOperation = async () => ({ ...f.input, state: 'unknown' });
           await engine.recoverCallbacks();
-          assert.equal((await f.inputs())[0].state, 'dispatching');
+          assert.equal((await f.inputs())[0].state, 'unknown');
           f.host.readOperation = async (requestId) => ({
             ...f.input,
             requestId,
@@ -228,6 +228,88 @@ for (const backend of ['SQLite', 'PGlite']) {
         assert.deepEqual(
           new Set((await f.store.listPendingIntakes()).map((i) => i.requestId)),
           new Set([unknown, failed, fresh]),
+        );
+      },
+    );
+    await t.test(
+      'turnStatus=failed receipt without turnId does not stall reviewing',
+      async (ctx) => {
+        const f = await setup(ctx);
+        await f.engine.handleHumanSendLifecycle({
+          ...f.input,
+          phase: 'delivered',
+          receipt: { nativeId: f.input.sessionId, turnStatus: 'failed' },
+        });
+        assert.equal((await f.store.listDelegationInputs(f.id)).length, 0);
+        assert.equal(await f.status(f.id), 'reviewing');
+      },
+    );
+    await t.test(
+      'failed human send settles reviewing when supervisor finished during dispatching',
+      async (ctx) => {
+        const f = await setup(ctx);
+        const read = f.host.readSession!;
+        const parentTurn = f.delivery?.turnId;
+        f.host.readSession = async (id, turns) =>
+          id === 'parent'
+            ? {
+                ...(await read(id, turns)),
+                session: {
+                  ...(await read(id, turns)).session,
+                  activity: { state: 'idle' },
+                },
+                turns: parentTurn ? [{ id: parentTurn, status: 'completed' }] : [],
+                messages: [
+                  { id: 's-u', role: 'user', turnId: parentTurn, text: 'callback' },
+                  { id: 's-a', role: 'assistant', turnId: parentTurn, text: 'accepted' },
+                ],
+              }
+            : read(id, turns);
+        await f.engine.handleHumanSendLifecycle({
+          ...f.input,
+          phase: 'failed',
+          code: 'send_failed',
+        });
+        assert.equal(await f.status(f.id), 'completed');
+      },
+    );
+    await t.test(
+      'recovery marks unknown operation as unknown and PATCH resume rejects active escalation claim',
+      async (ctx) => {
+        const f = await setup(ctx);
+        f.host.readOperation = async (requestId) =>
+          requestId === f.input.requestId
+            ? { requestId, sessionId: f.input.sessionId, state: 'unknown' }
+            : undefined;
+        await f.engine.recoverCallbacks();
+        assert.equal((await f.store.listDelegationInputs(f.id))[0]?.state, 'unknown');
+        await f.store.updateDelegation(f.id, {
+          status: 'needs-human',
+          escalation: {
+            reason: 'need decision',
+            options: ['A'],
+            raisedBy: 'system',
+            raisedAt: new Date().toISOString(),
+          },
+        });
+        const escalated = await f.get(f.id);
+        await f.store.claimEscalationResolution(f.id, {
+          requestId: randomUUID(),
+          escalationRevision: escalated.escalationRevision,
+          target: 'child',
+          optionIndex: 0,
+        });
+        await assert.rejects(
+          async () => await f.store.updateDelegation(f.id, { status: 'active' }),
+          {
+            code: 'escalation_resolve_in_progress',
+          },
+        );
+        await assert.rejects(
+          async () => await f.store.updateDelegation(f.id, { status: 'paused-by-human' }),
+          {
+            code: 'escalation_resolve_in_progress',
+          },
         );
       },
     );
