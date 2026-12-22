@@ -12,6 +12,9 @@ import {
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import type { RoutingDecision } from '../packages/core/src/routing.ts';
+import { DeviceQuotaService } from '../apps/daemon/src/quota-service.ts';
+import { QuotaStore } from '../apps/daemon/src/quota-store.ts';
+import { createProviderQuotaReader } from '../apps/daemon/src/provider-quota.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
@@ -43,6 +46,9 @@ class RoutingMockAdapter implements Adapter {
     requestId: string;
   }> = [];
   readonly models: ReplyModels;
+  quotaCapabilities?: Adapter['quotaCapabilities'];
+  quotaScope?: Adapter['quotaScope'];
+  readQuota?: Adapter['readQuota'];
   private counter = 0;
 
   constructor(agent: string, models: ReplyModels) {
@@ -636,4 +642,269 @@ test('usage quota_read MCP tool is strictly read-only GET and CLI formatters avo
     canRefresh: false,
   });
   assert.match(hiddenSession, /Visibility: hidden/);
+});
+
+test('Read-only route_recommend ingests passive quota update, avoids low weekly pool after 60s, and enforces requireFreshQuota', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-routing-quota-e2e-'));
+  const workDir = await mkdtemp(join(tmpdir(), 'pier-routing-quota-cwd-'));
+  const polDir = routingPolicyDir(stateDir);
+  await mkdir(polDir, { recursive: true });
+  await writeFile(
+    join(polDir, 'active.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      packId: 'quota-e2e-pack',
+      packVersion: '1.0.0',
+      minProtocolVersion: 1,
+      defaults: { weeklyReservePercent: 20 },
+      roles: {
+        work: [
+          { agent: 'codex', model: 'codex-default', effort: 'medium' },
+          { agent: 'agy', model: 'partner-opus', effort: 'medium' },
+          { agent: 'agy', model: 'alpha-pro', effort: 'medium' },
+        ],
+      },
+    }),
+  );
+
+  const store = new QuotaStore(stateDir);
+  const codexScope = store.scope('codex-source', 'acct-codex');
+  const agyScope = store.scope('agy-source', 'acct-agy');
+  let nowMs = Date.parse('2026-12-22T02:00:00.000Z');
+  const futureReset = '2026-12-28T03:30:29.000Z';
+
+  let codexActiveRefreshes = 0;
+  let agyActiveRefreshes = 0;
+  let codexUsedPercent = 69;
+  let codexObservedIso = new Date(nowMs).toISOString();
+
+  const codexAdapter = new RoutingMockAdapter('codex', {
+    controls: { model: true, effort: true },
+    models: [
+      {
+        id: 'codex-default',
+        name: 'Codex Default',
+        isDefault: true,
+        defaultEffort: 'medium',
+        efforts: [{ id: 'medium', description: 'Medium' }],
+        acceptsImages: true,
+      },
+    ],
+  });
+  codexAdapter.quotaCapabilities = { active: 'supported', passive: true };
+  codexAdapter.quotaScope = async () => codexScope;
+  codexAdapter.readQuota = async (opts) => {
+    if (opts.mode === 'refresh') codexActiveRefreshes++;
+    return {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        scope: codexScope,
+        label: 'Codex',
+        observedAt: codexObservedIso,
+        completeness: opts.mode === 'refresh' ? 'complete' : 'partial',
+        windows: [
+          {
+            id: 'codex:primary',
+            label: 'codex · 7d窗',
+            modelMatch: { kind: 'all' },
+            metric: {
+              kind: 'percent',
+              usedPercent: codexUsedPercent,
+              remainingPercent: 100 - codexUsedPercent,
+            },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: futureReset,
+            observedAt: codexObservedIso,
+            source: opts.mode === 'refresh' ? 'active' : 'history',
+          },
+          {
+            id: 'codex:credits',
+            label: 'Credits',
+            modelMatch: { kind: 'unknown' },
+            metric: { kind: 'amount', unit: 'credits', remaining: '0' },
+            observedAt: codexObservedIso,
+            source: opts.mode === 'refresh' ? 'active' : 'history',
+            upstreamActive: false,
+          },
+        ],
+        plan: { id: 'prolite' },
+        extraUsage: {
+          enabled: false,
+          metric: { kind: 'amount', unit: 'credits', remaining: '0' },
+        },
+      },
+    };
+  };
+
+  const agyAdapter = new RoutingMockAdapter('agy', {
+    controls: { model: true, effort: true },
+    models: [
+      {
+        id: 'partner-opus',
+        name: 'Partner Opus',
+        isDefault: true,
+        defaultEffort: 'medium',
+        efforts: [{ id: 'medium', description: 'Medium' }],
+        acceptsImages: true,
+        quotaGroupRef: 'Partner Models',
+      },
+      {
+        id: 'alpha-pro',
+        name: 'Alpha Pro',
+        defaultEffort: 'medium',
+        efforts: [{ id: 'medium', description: 'Medium' }],
+        acceptsImages: true,
+        quotaGroupRef: 'Primary Models',
+      },
+    ],
+  });
+  agyAdapter.quotaCapabilities = { active: 'supported', passive: false };
+  agyAdapter.quotaScope = async () => agyScope;
+  agyAdapter.readQuota = async (opts) => {
+    if (opts.mode === 'refresh') agyActiveRefreshes++;
+    const obs = new Date(nowMs).toISOString();
+    return {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        scope: agyScope,
+        label: 'Agy CLI',
+        observedAt: obs,
+        completeness: 'complete',
+        windows: [
+          {
+            id: 'Primary Models:primary-weekly',
+            label: 'Primary Models · Weekly Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Primary Models', modelIds: ['alpha-pro'] },
+            metric: { kind: 'percent', usedPercent: 22, remainingPercent: 78 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: futureReset,
+            observedAt: obs,
+            source: 'active',
+          },
+          {
+            id: 'Partner Models:partner-weekly',
+            label: 'Partner Models · Weekly Limit Remaining',
+            modelMatch: { kind: 'group', groupId: 'Partner Models', modelIds: ['partner-opus'] },
+            metric: { kind: 'percent', usedPercent: 89, remainingPercent: 11 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: futureReset,
+            observedAt: obs,
+            source: 'active',
+          },
+        ],
+      },
+    };
+  };
+
+  const service = new PierService(
+    [
+      { adapter: codexAdapter, source: join(stateDir, 'codex-src') },
+      { adapter: agyAdapter, source: join(stateDir, 'agy-src') },
+    ],
+    () => true,
+  );
+  const journal = new SendJournal(stateDir);
+  const providers = new ProviderStore(stateDir, {});
+  const quota = new DeviceQuotaService({
+    deviceId: 'local-dev',
+    service,
+    store,
+    providers: createProviderQuotaReader(
+      () => [],
+      () => undefined,
+    ),
+    clock: () => nowMs,
+  });
+  const prefStore = new SqliteRoutingPreferenceStore(stateDir);
+  const routing = new RoutingService({
+    stateDir,
+    localDeviceId: 'local-dev',
+    service,
+    providerStore: providers,
+    quota,
+    preferenceStore: prefStore,
+    quotaOverviewProviders: [],
+    scopeAuthorizers: [],
+    getPrincipal: () => ({ id: 'admin', role: 'admin' }),
+    isRemoteDevice: () => false,
+    assertDeviceOwner: async () => {},
+    requireAdmin: () => {},
+    clock: () => nowMs,
+  });
+
+  try {
+    // Prime active baselines once at T=0.
+    const bindings = service.quotaBindings();
+    const codexBinding = bindings.find((b) => b.agent === 'codex')!;
+    const agyBinding = bindings.find((b) => b.agent === 'agy')!;
+    await quota.read(
+      codexBinding.sourceBindingId,
+      { kind: 'runtime', agent: 'codex' },
+      { mode: 'refresh' },
+    );
+    await quota.read(
+      agyBinding.sourceBindingId,
+      { kind: 'runtime', agent: 'agy' },
+      { mode: 'refresh' },
+    );
+    assert.equal(codexActiveRefreshes, 1);
+    assert.equal(agyActiveRefreshes, 1);
+
+    // At T=0 (Codex 31% > 20%), Codex stays recommended.
+    const initialDecision = await routing.recommend(
+      {},
+      { operation: 'create', role: 'work', target: { cwd: workDir } },
+    );
+    assert.equal(initialDecision.status, 'recommended');
+    assert.equal(initialDecision.agent, 'codex');
+    assert.equal(initialDecision.quota.weeklyRemainingPercent, 31);
+
+    // Advance 5 minutes (300s > 60s fresh TTL, < 30m soft TTL).
+    // Passive Codex update drops remaining quota to 17% (83% used) while Agy stays cached at 5m old.
+    nowMs += 300_000;
+    codexUsedPercent = 83;
+    codexObservedIso = new Date(nowMs - 120_000).toISOString();
+
+    // Soft recommend is strictly read-only (zero active refreshes), picks up passive 17%,
+    // avoids Codex (17% <= 20%) AND Agy Partner group (11% <= 20%), and selects Agy Primary (78%)!
+    const rerouted = await routing.recommend(
+      {},
+      { operation: 'create', role: 'work', target: { cwd: workDir } },
+    );
+    assert.equal(rerouted.status, 'recommended');
+    assert.equal(rerouted.agent, 'agy');
+    assert.equal(rerouted.settings?.model, 'alpha-pro');
+    assert.equal(rerouted.quota.state, 'stale');
+    assert.equal(rerouted.quota.ageSeconds, 300);
+    assert.equal(
+      codexActiveRefreshes,
+      1,
+      'route_recommend must never trigger active Codex refresh',
+    );
+    assert.equal(agyActiveRefreshes, 1, 'route_recommend must never trigger active Agy refresh');
+
+    // Hard requireFreshQuota=true strictly returns needs_observation on >60s cached snapshots.
+    const strict = await routing.recommend(
+      {},
+      {
+        operation: 'create',
+        role: 'work',
+        budget: { requireFreshQuota: true },
+        target: { cwd: workDir },
+      },
+    );
+    assert.equal(strict.status, 'needs_observation');
+    assert.equal(strict.observationNeeded, true);
+    assert.equal(codexActiveRefreshes, 1);
+    assert.equal(agyActiveRefreshes, 1);
+  } finally {
+    await routing.close();
+    await providers.close();
+    journal.close();
+    store.close();
+    await rm(stateDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
+  }
 });

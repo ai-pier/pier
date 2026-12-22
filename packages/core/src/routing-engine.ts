@@ -19,7 +19,9 @@ import type {
 import {
   assessCandidateQuota,
   classifyBudgetEligibility,
+  computeDecisionValiditySeconds,
   formatQuotaSummary,
+  isBelowSoftWeeklyReserve,
   normalizeRoutingProvider,
   routingModelMatchesId,
   type RoutingBudgetEligibility,
@@ -80,6 +82,7 @@ export interface RoutingEngineInput {
   };
   nowMs?: number;
   quotaTtlSeconds?: number;
+  softWeeklyTtlSeconds?: number;
 }
 
 interface RawCandidate {
@@ -121,22 +124,6 @@ function pushUnique(target: string[], code: string): void {
   if (target.length < 3 && !target.includes(code)) target.push(code);
 }
 
-function computeValiditySeconds(
-  assessment: RoutingQuotaAssessment,
-  policy: RoutingPolicyPack | undefined,
-  nowMs: number,
-): number {
-  let ttl = defaultDecisionTtlSeconds;
-  if (assessment.remainingTtlSeconds !== undefined) {
-    ttl = Math.min(ttl, assessment.remainingTtlSeconds);
-  }
-  if (policy?.expiresAt) {
-    const remaining = Math.floor((Date.parse(policy.expiresAt) - nowMs) / 1000);
-    if (Number.isFinite(remaining)) ttl = Math.min(ttl, Math.max(0, remaining));
-  }
-  return Math.max(0, ttl);
-}
-
 function matchesSelectionHint(
   hint: { agent?: string; provider?: string; model?: string } | undefined,
   agent: string,
@@ -158,6 +145,9 @@ function matchesSelectionHint(
 export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecision {
   const nowMs = input.nowMs ?? Date.now();
   const ttlSeconds = input.quotaTtlSeconds ?? defaultQuotaTtlSeconds;
+  const hasHardQuotaConstraint = Boolean(
+    input.budget?.requireFreshQuota === true || input.budget?.weeklyReservePercent !== undefined,
+  );
   const role = input.role?.trim() || 'work';
   const risk: RoutingRiskLevel = input.risk ?? 'medium';
   const needsImages = Boolean(input.needs?.includes('images'));
@@ -384,7 +374,14 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         }
       }
 
-      const quota = assessCandidateQuota(channel, model, input.quotaDevice, nowMs, ttlSeconds);
+      const quota = assessCandidateQuota(
+        channel,
+        model,
+        input.quotaDevice,
+        nowMs,
+        ttlSeconds,
+        input.softWeeklyTtlSeconds,
+      );
       if (quota.state === 'fresh' && quota.exhausted) {
         firstBlocked = recordBlockedReason(firstBlocked, {
           code: 'quota_exhausted',
@@ -411,7 +408,9 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
         quota,
         weeklyReserveThreshold,
         budgetEligibility,
-        belowWeeklyReserve: budgetEligibility === 'verified_below_reserve',
+        belowWeeklyReserve: hasHardQuotaConstraint
+          ? budgetEligibility === 'verified_below_reserve'
+          : isBelowSoftWeeklyReserve(quota, weeklyReserveThreshold),
         matchingPolicyIndex,
         rolePresetMatch: matchesSelectionHint(input.rolePreset, channel.agent, provider, model),
         inheritedMatch: matchesSelectionHint(input.inherited, channel.agent, provider, model),
@@ -494,6 +493,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
       }
     } else {
       pushUnique(reasons, `quota_${raw.quota.state}`);
+      if (raw.belowWeeklyReserve) pushUnique(reasons, 'weekly_below_reserve');
     }
     if (reasons.length === 0) pushUnique(reasons, `role_${role}_default`);
 
@@ -515,9 +515,6 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
   });
 
   // P0-1: Hard budget constraints strictly filter the eligible winner pool to `verified_ok`.
-  const hasHardQuotaConstraint = Boolean(
-    input.budget?.requireFreshQuota === true || input.budget?.weeklyReservePercent !== undefined,
-  );
   if (hasHardQuotaConstraint) {
     const verifiedOk = pool.filter((c) => c.budgetEligibility === 'verified_ok');
     if (verifiedOk.length === 0) {
@@ -585,6 +582,11 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     reasons: winner.reasons.slice(0, 3),
     quota: formatQuotaSummary(winner.quota),
     revision: input.revisions,
-    validForSeconds: computeValiditySeconds(winner.quota, input.policy, nowMs),
+    validForSeconds: computeDecisionValiditySeconds(
+      winner.quota,
+      input.policy?.expiresAt,
+      nowMs,
+      defaultDecisionTtlSeconds,
+    ),
   };
 }

@@ -4,6 +4,9 @@ import type { QuotaView, ReplyModel, ReplyModels } from '../src/index.ts';
 import {
   evaluateRoutingDecision,
   findForbidViolation,
+  isOptionalAddOnQuotaWindow,
+  isQuotaWindowExhausted,
+  isQuotaWindowReset,
   routingPolicyPackSchema,
   type RoutingCatalogChannel,
   type RoutingPolicyPack,
@@ -996,4 +999,485 @@ test('R3 P0-1: unrelated workspace rule never silences scoped same-layer conflic
   });
   assert.equal(unrelatedWsVsLongRun.status, 'blocked');
   assert.equal(unrelatedWsVsLongRun.reasons[0], 'requirement_not_met');
+});
+
+test('Codex 17% <= 20% reroutes to healthy channel and optional credits=0 never misclassifies subscription exhausted', () => {
+  const codexChannel = makeChannel('codex', [makeModel({ id: 'codex-model', isDefault: true })]);
+  const healthyChannel = makeChannel('runtime-b', [
+    makeModel({ id: 'healthy-model', isDefault: true }),
+  ]);
+  const futureReset = '2026-12-27T03:47:42.000Z';
+
+  const makeCodexTarget = () => ({
+    deviceId: 'device-a',
+    sourceBindingId: 'codex.012345678901234567890123',
+    owner: { kind: 'runtime' as const, agent: 'codex' },
+    quotaScopeId: 'scope-codex',
+    accountGeneration: 'gen-codex',
+  });
+
+  // Even a legacy snapshot where codex:credits has modelMatch={kind:'all'} and remaining='0' must NOT exhaust!
+  const legacyCreditsWindow = {
+    id: 'codex:credits',
+    label: 'Credits',
+    modelMatch: { kind: 'all' as const },
+    metric: { kind: 'amount' as const, unit: 'credits' as const, remaining: '0' },
+    observedAt: FRESH_OBS,
+    source: 'active' as const,
+  };
+  assert.equal(isOptionalAddOnQuotaWindow(legacyCreditsWindow), true);
+  assert.equal(isQuotaWindowExhausted(legacyCreditsWindow, NOW_MS), false);
+
+  const codexView: QuotaView = {
+    target: makeCodexTarget(),
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target: makeCodexTarget(),
+        label: 'Codex',
+        observedAt: FRESH_OBS,
+        completeness: 'complete',
+        windows: [
+          {
+            id: 'codex:primary',
+            label: 'codex · 7d窗',
+            modelMatch: { kind: 'all' },
+            metric: { kind: 'percent', usedPercent: 83, remainingPercent: 17 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: futureReset,
+            observedAt: FRESH_OBS,
+            source: 'active',
+          },
+          legacyCreditsWindow,
+        ],
+        plan: { id: 'prolite' },
+        extraUsage: {
+          enabled: false,
+          metric: { kind: 'amount', unit: 'credits', remaining: '0' },
+        },
+      },
+    },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: FRESH_OBS,
+  };
+
+  const policy: RoutingPolicyPack = routingPolicyPackSchema.parse({
+    schemaVersion: 1,
+    packId: 'quota-reroute-pack',
+    packVersion: '1.0.0',
+    minProtocolVersion: 1,
+    defaults: { weeklyReservePercent: 20 },
+    roles: {
+      work: [
+        { agent: 'codex', model: 'codex-model', effort: 'medium' },
+        { agent: 'runtime-b', model: 'healthy-model', effort: 'medium' },
+      ],
+    },
+  });
+
+  // 1. When Codex is the ONLY channel, credits=0 MUST NOT block it as quota_exhausted!
+  const soloCodex = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [codexChannel],
+    quotaDevice: { deviceId: 'device-a', status: 'ready', views: [codexView] },
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(soloCodex.status, 'recommended');
+  assert.equal(soloCodex.agent, 'codex');
+  assert.equal(soloCodex.quota.state, 'fresh');
+  assert.equal(soloCodex.quota.binding, 'all');
+  assert.equal(soloCodex.quota.weeklyRemainingPercent, 17);
+  assert.ok(soloCodex.reasons.includes('weekly_below_reserve'));
+
+  // 2. When a healthy channel is available, Codex 17% <= 20% automatically reroutes to healthyChannel.
+  const rerouted = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [codexChannel, healthyChannel],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [
+        codexView,
+        makeQuotaView({
+          agent: 'runtime-b',
+          shortRemaining: 95,
+          weeklyRemaining: 78,
+        }),
+      ],
+    },
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(rerouted.status, 'recommended');
+  assert.equal(rerouted.agent, 'runtime-b');
+  assert.equal(rerouted.quota.weeklyRemainingPercent, 78);
+});
+
+test('Agy dual quota groups (78% vs 11%) isolate strictly with zero cross-pool pollution', () => {
+  const modelPrimary = makeModel({
+    id: 'alpha-pro',
+    aliases: ['alpha-pro-high'],
+    quotaGroupRef: 'Primary Models',
+  });
+  const modelPartner = makeModel({
+    id: 'partner-opus',
+    aliases: ['partner-opus-high'],
+    isDefault: true,
+    quotaGroupRef: 'Partner Models',
+  });
+  const agyChannel = makeChannel('agy', [modelPartner, modelPrimary]);
+
+  const target = {
+    deviceId: 'device-a',
+    sourceBindingId: 'agy.012345678901234567890123',
+    owner: { kind: 'runtime' as const, agent: 'agy' },
+    quotaScopeId: 'scope-agy',
+    accountGeneration: 'gen-agy',
+  };
+  const agyView: QuotaView = {
+    target,
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target,
+        label: 'Agy CLI',
+        observedAt: FRESH_OBS,
+        completeness: 'complete',
+        windows: [
+          {
+            id: 'Primary Models:primary-weekly',
+            label: 'Primary Models · Weekly Limit Remaining',
+            modelMatch: {
+              kind: 'group',
+              groupId: 'Primary Models',
+              modelIds: ['alpha-pro', 'alpha-pro-high'],
+            },
+            metric: { kind: 'percent', usedPercent: 22, remainingPercent: 78 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: '2026-12-28T03:30:29.000Z',
+            observedAt: FRESH_OBS,
+            source: 'active',
+          },
+          {
+            id: 'Partner Models:partner-weekly',
+            label: 'Partner Models · Weekly Limit Remaining',
+            modelMatch: {
+              kind: 'group',
+              groupId: 'Partner Models',
+              modelIds: ['partner-opus', 'partner-opus-high'],
+            },
+            metric: { kind: 'percent', usedPercent: 89, remainingPercent: 11 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: '2026-12-26T03:33:26.000Z',
+            observedAt: FRESH_OBS,
+            source: 'active',
+          },
+        ],
+      },
+    },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: FRESH_OBS,
+  };
+  const policy: RoutingPolicyPack = routingPolicyPackSchema.parse({
+    schemaVersion: 1,
+    packId: 'dual-group-pack',
+    packVersion: '1.0.0',
+    minProtocolVersion: 1,
+    defaults: { weeklyReservePercent: 20 },
+    roles: {
+      work: [
+        { agent: 'agy', model: 'partner-opus', effort: 'medium' },
+        { agent: 'agy', model: 'alpha-pro', effort: 'medium' },
+      ],
+    },
+  });
+  const quotaDevice: RoutingQuotaDeviceSnapshot = {
+    deviceId: 'device-a',
+    status: 'ready',
+    views: [agyView],
+  };
+
+  // Partner group (11% <= 20%) is automatically deprioritized in favor of Primary group (78%).
+  const auto = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [agyChannel],
+    quotaDevice,
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(auto.status, 'recommended');
+  assert.equal(auto.settings?.model, 'alpha-pro');
+  assert.equal(auto.quota.binding, 'group');
+  assert.equal(auto.quota.weeklyRemainingPercent, 78);
+
+  // Explicit Partner model reports 11% (not polluted by 78%).
+  const explicitPartner = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    explicit: { agent: 'agy', model: 'partner-opus' },
+    channels: [agyChannel],
+    quotaDevice,
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(explicitPartner.status, 'recommended');
+  assert.equal(explicitPartner.quota.weeklyRemainingPercent, 11);
+  assert.ok(explicitPartner.reasons.includes('weekly_below_reserve'));
+});
+
+test('Soft weekly cache window avoids low-quota pools beyond 60s, ignores >30m stale data, and keeps requireFreshQuota strict', () => {
+  const chA = makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })]);
+  const chB = makeChannel('runtime-b', [makeModel({ id: 'model-beta', isDefault: true })]);
+  const policy: RoutingPolicyPack = routingPolicyPackSchema.parse({
+    schemaVersion: 1,
+    packId: 'soft-ttl-pack',
+    packVersion: '1.0.0',
+    minProtocolVersion: 1,
+    defaults: { weeklyReservePercent: 20 },
+    roles: {
+      work: [
+        { agent: 'runtime-a', model: 'model-alpha', effort: 'medium' },
+        { agent: 'runtime-b', model: 'model-beta', effort: 'medium' },
+      ],
+    },
+  });
+
+  // 10 minutes old (600s > 60s fresh TTL, < 1800s soft weekly TTL):
+  const cached10m: RoutingQuotaDeviceSnapshot = {
+    deviceId: 'device-a',
+    status: 'ready',
+    views: [
+      makeQuotaView({
+        agent: 'runtime-a',
+        freshness: 'stale',
+        observedAt: STALE_OBS,
+        weeklyRemaining: 15,
+      }),
+      makeQuotaView({
+        agent: 'runtime-b',
+        freshness: 'stale',
+        observedAt: STALE_OBS,
+        weeklyRemaining: 80,
+      }),
+    ],
+  };
+
+  // Soft policy reserve switches away from runtime-a (15% <= 20%) to runtime-b (80%)!
+  const softReroute = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [chA, chB],
+    quotaDevice: cached10m,
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(softReroute.status, 'recommended');
+  assert.equal(softReroute.agent, 'runtime-b');
+  assert.equal(softReroute.quota.state, 'stale');
+  assert.equal(softReroute.quota.ageSeconds, 600);
+
+  // Hard requireFreshQuota=true MUST still return needs_observation!
+  const strictFresh = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    budget: { requireFreshQuota: true },
+    channels: [chA, chB],
+    quotaDevice: cached10m,
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(strictFresh.status, 'needs_observation');
+  assert.equal(strictFresh.observationNeeded, true);
+  assert.equal(strictFresh.quota.state, 'stale');
+
+  // 40 minutes old (> 30m soft weekly cache window) must NOT reroute using expired data!
+  const veryOldObs = '2026-12-22T01:20:00.000Z';
+  const expiredCache: RoutingQuotaDeviceSnapshot = {
+    deviceId: 'device-a',
+    status: 'ready',
+    views: [
+      makeQuotaView({
+        agent: 'runtime-a',
+        freshness: 'stale',
+        observedAt: veryOldObs,
+        weeklyRemaining: 5,
+      }),
+      makeQuotaView({
+        agent: 'runtime-b',
+        freshness: 'stale',
+        observedAt: veryOldObs,
+        weeklyRemaining: 90,
+      }),
+    ],
+  };
+  const tooOld = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [chA, chB],
+    quotaDevice: expiredCache,
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(tooOld.status, 'recommended');
+  assert.equal(tooOld.agent, 'runtime-a');
+  assert.equal(tooOld.quota.state, 'stale');
+  assert.equal(tooOld.quota.ageSeconds, 2400);
+});
+
+test('Windows whose resetsAt <= nowMs never trigger exhaustion or weekly reserve avoidance', () => {
+  const chA = makeChannel('runtime-a', [makeModel({ id: 'model-alpha', isDefault: true })]);
+  const chB = makeChannel('runtime-b', [makeModel({ id: 'model-beta', isDefault: true })]);
+  const policy: RoutingPolicyPack = routingPolicyPackSchema.parse({
+    schemaVersion: 1,
+    packId: 'reset-pack',
+    packVersion: '1.0.0',
+    minProtocolVersion: 1,
+    defaults: { weeklyReservePercent: 20 },
+    roles: {
+      work: [
+        { agent: 'runtime-a', model: 'model-alpha', effort: 'medium' },
+        { agent: 'runtime-b', model: 'model-beta', effort: 'medium' },
+      ],
+    },
+  });
+
+  const pastReset = '2026-12-22T01:59:55.000Z';
+  const futureReset = '2026-12-28T03:30:29.000Z';
+  const targetA = {
+    deviceId: 'device-a',
+    sourceBindingId: 'runtime-a.012345678901234567890123',
+    owner: { kind: 'runtime' as const, agent: 'runtime-a' },
+    quotaScopeId: 'scope-a',
+    accountGeneration: 'gen-a',
+  };
+
+  // Case 1: 5h window hit 0% exhausted, but resetsAt <= nowMs; 7d is healthy (80%, future reset).
+  const resetShortWindow = {
+    id: '5h',
+    label: '5-hour window',
+    modelMatch: { kind: 'all' as const },
+    metric: { kind: 'percent' as const, usedPercent: 100, remainingPercent: 0 },
+    windowSeconds: 5 * 3600,
+    resetsAt: pastReset,
+    observedAt: FRESH_OBS,
+    source: 'active' as const,
+    state: 'exhausted' as const,
+  };
+  assert.equal(isQuotaWindowReset(resetShortWindow, NOW_MS), true);
+  assert.equal(isQuotaWindowExhausted(resetShortWindow, NOW_MS), false);
+
+  const viewResetShort: QuotaView = {
+    target: targetA,
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target: targetA,
+        label: 'Runtime A',
+        observedAt: FRESH_OBS,
+        completeness: 'complete',
+        windows: [
+          resetShortWindow,
+          {
+            id: 'weekly',
+            label: 'Weekly window',
+            modelMatch: { kind: 'all' },
+            metric: { kind: 'percent', usedPercent: 20, remainingPercent: 80 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: futureReset,
+            observedAt: FRESH_OBS,
+            source: 'active',
+          },
+        ],
+      },
+    },
+    freshness: 'fresh',
+    connectivity: 'online',
+    fetchedAt: FRESH_OBS,
+  };
+
+  const afterShortReset = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [chA, chB],
+    quotaDevice: { deviceId: 'device-a', status: 'ready', views: [viewResetShort] },
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(afterShortReset.status, 'recommended');
+  assert.equal(afterShortReset.agent, 'runtime-a');
+  assert.equal(afterShortReset.quota.state, 'fresh');
+  assert.equal(afterShortReset.quota.weeklyRemainingPercent, 80);
+  assert.equal(afterShortReset.quota.shortWindowRemainingPercent, undefined);
+
+  // Case 2: Weekly window at 5% whose resetsAt <= nowMs -> treated as reset/stale, NOT below reserve!
+  const viewResetWeekly: QuotaView = {
+    target: targetA,
+    current: {
+      kind: 'available',
+      snapshot: {
+        version: 1,
+        target: targetA,
+        label: 'Runtime A',
+        observedAt: STALE_OBS,
+        completeness: 'complete',
+        windows: [
+          {
+            id: 'weekly',
+            label: 'Weekly window',
+            modelMatch: { kind: 'all' },
+            metric: { kind: 'percent', usedPercent: 95, remainingPercent: 5 },
+            windowSeconds: 7 * 24 * 3600,
+            resetsAt: pastReset,
+            observedAt: STALE_OBS,
+            source: 'active',
+          },
+        ],
+      },
+    },
+    freshness: 'stale',
+    connectivity: 'online',
+    fetchedAt: STALE_OBS,
+  };
+
+  const afterWeeklyReset = evaluateRoutingDecision({
+    operation: 'create',
+    role: 'work',
+    channels: [chA, chB],
+    quotaDevice: {
+      deviceId: 'device-a',
+      status: 'ready',
+      views: [
+        viewResetWeekly,
+        makeQuotaView({
+          agent: 'runtime-b',
+          freshness: 'stale',
+          observedAt: STALE_OBS,
+          weeklyRemaining: 80,
+        }),
+      ],
+    },
+    policy,
+    revisions: baseRevisions,
+    nowMs: NOW_MS,
+  });
+  assert.equal(afterWeeklyReset.status, 'recommended');
+  assert.equal(afterWeeklyReset.agent, 'runtime-a');
+  assert.equal(afterWeeklyReset.quota.state, 'stale');
 });
