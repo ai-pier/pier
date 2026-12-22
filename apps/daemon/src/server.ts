@@ -1,5 +1,6 @@
 import { QuotaStore } from './quota-store.ts';
 import { DeviceQuotaService } from './quota-service.ts';
+import { createServerQuotaExhaustions, type QuotaExhaustionStore } from './quota-exhaustion.ts';
 import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -84,6 +85,7 @@ import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 export interface ServerDependencies {
   quota?: LocalQuotaService;
+  quotaExhaustions?: QuotaExhaustionStore;
   service: PierService;
   journal: JournalStoreInput;
   /** Optional Hub storage container owned by this server (checked by `/readyz` and closed on shutdown). */
@@ -153,6 +155,7 @@ function readDefaultServerVersion(): string {
 
 function createRuntime({
   quota: quotaInput,
+  quotaExhaustions: quotaExhaustionsInput,
   service,
   journal: journalInput,
   storage,
@@ -263,18 +266,16 @@ function createRuntime({
     source.subscribe(listener);
     return () => source.unsubscribe(listener);
   });
-  const historyDiagnostics = channel('ai-pier.claude.history');
-  const logHistory = (event: unknown) => app.log.debug({ event }, 'pier.claude.history');
-  historyDiagnostics.subscribe(logHistory);
-  nativeDiagnostics.push(() => historyDiagnostics.unsubscribe(logHistory));
-  const operationDiagnostics = channel('ai-pier.operation');
-  const logOperation = (event: unknown) => app.log.warn({ event }, 'pier.operation.unconfirmed');
-  operationDiagnostics.subscribe(logOperation);
-  nativeDiagnostics.push(() => operationDiagnostics.unsubscribe(logOperation));
-  const deviceDiagnostics = channel('ai-pier.device.link');
-  const logDevice = (event: unknown) => app.log.warn({ event }, 'pier.device.handshake_failed');
-  deviceDiagnostics.subscribe(logDevice);
-  nativeDiagnostics.push(() => deviceDiagnostics.unsubscribe(logDevice));
+  for (const [ch, level, msg] of [
+    ['ai-pier.claude.history', 'debug', 'pier.claude.history'],
+    ['ai-pier.operation', 'warn', 'pier.operation.unconfirmed'],
+    ['ai-pier.device.link', 'warn', 'pier.device.handshake_failed'],
+  ] as const) {
+    const src = channel(ch);
+    const fn = (event: unknown) => app.log[level]({ event }, msg);
+    src.subscribe(fn);
+    nativeDiagnostics.push(() => src.unsubscribe(fn));
+  }
   const ownsEvents = !eventsInput && !storage?.events;
   const events = asEventStorage(
     eventsInput ?? storage?.events ?? new EventStore(journal.directory),
@@ -308,7 +309,6 @@ function createRuntime({
       ),
     };
   }
-
   const directory = new SessionDirectory(events, service, shutdown.signal, (list) =>
     annotateCatalog(list),
   );
@@ -322,10 +322,14 @@ function createRuntime({
       service,
       store: quotaStore!,
       providers: providerStore.quotaReader(),
-      diagnostic(fields) {
-        app.log.warn(fields, 'pier.quota.read_failed');
-      },
+      diagnostic: (fields) => app.log.warn(fields, 'pier.quota.read_failed'),
     });
+  const quotaExhaustionState = createServerQuotaExhaustions({
+    directory: journal.directory,
+    events,
+    override: quotaExhaustionsInput,
+    quotaBindings: () => service.quotaBindings(),
+  });
   const localNodeRuntime = new NodePluginRuntime({
     quota,
     deviceId: localDeviceId,
@@ -460,6 +464,9 @@ function createRuntime({
     onPreClose,
     shutdownPhases,
     quotaStore,
+    quotaExhaustions: quotaExhaustionState.store,
+    ownsQuotaExhaustions: quotaExhaustionState.ownsStore,
+    unsubscribeQuotaExhaustions: quotaExhaustionState.unsubscribe,
     journal,
     serverVersion,
     maintenanceListeners: new Set<
@@ -519,6 +526,7 @@ export function buildServer(dependencies: ServerDependencies) {
     service: hooks.service,
     providerStore: hooks.providerStore,
     quota: hooks.quota,
+    quotaExhaustions: hooks.quotaExhaustions,
     preferenceStore,
     ...(pgPrefStore && { initStore: () => pgPrefStore.init() }),
     quotaOverviewProviders: hooks.quotaOverviewProviders,

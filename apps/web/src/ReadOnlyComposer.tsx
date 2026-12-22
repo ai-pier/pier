@@ -78,11 +78,14 @@ export function ReadOnlyComposer({
         <SessionEscapeActions
           client={client}
           sessionId={id}
+          detail={detail}
+          runtimes={runtimes}
           canFork={canEscapeFork}
           disabled={connectionDisconnected || stale}
           isEn={isEn}
           reasonText={reasonText}
           onFork={() => setForkTarget(currentProvider)}
+          onForkProvider={(provider) => setForkTarget(provider)}
           testIdPrefix="readonly"
         />
       )}

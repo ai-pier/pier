@@ -15,7 +15,9 @@ import {
 import {
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
+  extractStoredSessionFailure,
   isWorkingActivityState,
+  sessionFailedEmission,
   sessionSummaryHash,
   TOOL_STATUS_EVENTS,
   validateHistoryCoverage,
@@ -154,6 +156,11 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         type: 'session.activity',
         activity,
         previousState: old.state as Activity['state'],
+        ...(activity.state === 'failed' &&
+          session.lastFailure && {
+            lastFailure: session.lastFailure,
+            payload: { lastFailure: session.lastFailure },
+          }),
       });
     }
     if (old.summary !== signature) {
@@ -228,17 +235,27 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           changed += await this.purgeInvisibleSessionInTx(tx, s.id);
           continue;
         }
-        changed += await this.saveSummaryInTx(tx, s);
+        let summarySession = s;
+        if (s.activity.state === 'failed' && !s.lastFailure) {
+          const priorCat = await tx.query<{ payload: unknown }>(
+            `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1`,
+            [s.id],
+          );
+          const preservedFailure = extractStoredSessionFailure(priorCat.rows[0]?.payload);
+          if (preservedFailure) summarySession = { ...s, lastFailure: preservedFailure };
+        }
+        changed += await this.saveSummaryInTx(tx, summarySession);
         const old = previous.get(s.id);
         previous.delete(s.id);
-        const signature = sessionSummaryHash(s);
-        const activity = s.activity;
+        const signature = sessionSummaryHash(summarySession);
+        const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
-        const fresh = !old && known.has(s.agent);
-        await this.announceSummaryInTx(tx, batch, s, old, signature, waitSig);
+        const fresh = !old && known.has(summarySession.agent);
+        await this.announceSummaryInTx(tx, batch, summarySession, old, signature, waitSig);
         const pending = Boolean(
           fresh ||
           isWorkingActivityState(activity.state) ||
+          (activity.state === 'failed' && !summarySession.lastFailure) ||
           (old &&
             (old.summary !== signature ||
               old.state !== activity.state ||
@@ -369,6 +386,11 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       // Rebuild silently and emit one coarse reload instead of replaying every
       // message as synthetic message.added events (mirrors the SQLite store).
       const coarseResync = Number(obsRes.rows[0].marks_resync ?? 0) === 1;
+      const priorCat = await tx.query<{ payload: unknown }>(
+        `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1`,
+        [session.id],
+      );
+      const priorFailure = extractStoredSessionFailure(priorCat.rows[0]?.payload);
       const activity = session.activity;
       if (!session.device && (await this.saveSummaryInTx(tx, session))) {
         await this.bumpCatalogInTx(tx, batch);
@@ -376,6 +398,8 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       const signature = sessionSummaryHash(session);
       const waitSig = waitingSignature(activity.waiting);
       await this.announceSummaryInTx(tx, batch, session, observed, signature, waitSig);
+      const failedEvent = sessionFailedEmission(detail, priorFailure);
+      if (failedEvent) await this.emitInTx(tx, batch, session, failedEvent);
 
       const caps = detailCapabilitiesHash(detail);
       const capRes = await tx.query<{ digest: string }>(

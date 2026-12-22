@@ -121,10 +121,15 @@ export function registerCreateRoutes(
         pluginData?: Record<string, unknown>;
       };
       const trustedCaller = trustedCallers.get(req as object);
+      const normalizedSourceId = normalizeSessionReference(sourceSessionId);
       const chainCallerSessionId =
         normalizeSessionReference(callerSessionId) ??
-        normalizeSessionReference(trustedCaller?.sessionId);
+        normalizeSessionReference(trustedCaller?.sessionId) ??
+        normalizedSourceId;
       const chainSupervisorSessionId = normalizeSessionReference(supervisorSessionId);
+      const sourceLock = normalizedSourceId
+        ? await journal.sessionPermissionLock(normalizedSourceId)
+        : undefined;
       const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
         agent: rest.agent,
         cwd: rest.cwd,
@@ -134,7 +139,19 @@ export function registerCreateRoutes(
         ...(chainSupervisorSessionId && { supervisorSessionId: chainSupervisorSessionId }),
         ...(pluginData && { pluginData }),
       });
-      const trimmedMaxMode = maxPermissionMode?.trim() || undefined;
+      const requestedMaxMode = maxPermissionMode?.trim() || undefined;
+      if (
+        sourceLock &&
+        requestedMaxMode &&
+        !isPermissionModeWithinCeiling(requestedMaxMode, sourceLock.maxPermissionMode)
+      ) {
+        throw new PierError(
+          'permission_locked',
+          '源会话已锁定权限上限，新建接续会话不得突破该上限。',
+          403,
+        );
+      }
+      const trimmedMaxMode = requestedMaxMode ?? sourceLock?.maxPermissionMode;
       let effectiveMaxMode = trimmedMaxMode;
       let effectiveSettings = resolvedSettings;
       if (trimmedMaxMode) {

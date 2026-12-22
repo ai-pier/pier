@@ -281,6 +281,7 @@ const eventType = z.enum([
   'session.updated',
   'session.capabilities',
   'session.activity',
+  'session.failed',
   'session.removed',
   'transcript.changed',
   'message.added',
@@ -324,6 +325,25 @@ export const eventBatchSchema = z
             nativeType: z.string().max(128).optional(),
             activity: activitySchema.optional(),
             previousState: activityState.optional(),
+            lastFailure: z
+              .object({
+                kind: z.enum([
+                  'quota_exhausted',
+                  'rate_limited',
+                  'auth_required',
+                  'context_overflow',
+                  'unknown',
+                ]),
+                code: z.string().max(128).optional(),
+                detail: z.string().max(512),
+                resetsAt: z.string().max(100).optional(),
+                retryable: z.boolean(),
+                observedAt: z.string().max(100).optional(),
+                agent: z.string().regex(agentIdPattern).optional(),
+                providerId: z.string().max(128).optional(),
+              })
+              .optional(),
+            payload: z.record(z.string(), z.unknown()).optional(),
             tool: z
               .object({
                 name: z.string().max(512),

@@ -3,6 +3,7 @@ import type { ProviderWireApi } from './providers.ts';
 import type { ActivityWaitItem } from './waiting.ts';
 import type { SessionNativeGroup } from './native-groups.ts';
 import type { SourceIssueSeverity } from './issues.ts';
+import type { SessionTurnFailure } from './turn-failure.ts';
 export * from './error.ts';
 export * from './issues.ts';
 export * from './maintenance.ts';
@@ -20,6 +21,7 @@ export * from './quota-binding.ts';
 export * from './file-types.ts';
 export * from './file-link.ts';
 export * from './native-groups.ts';
+export * from './turn-failure.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
@@ -200,6 +202,8 @@ export interface Session extends NativeSession {
     sourceUnavailable?: boolean;
   };
   activity: Activity;
+  /** Structured failure fact derived from the latest failed turn outcome, when applicable. */
+  lastFailure?: SessionTurnFailure;
   id: string;
   agent: Agent;
   agentLabel?: string;
@@ -297,6 +301,7 @@ export type EventKind =
   | 'session.updated'
   | 'session.capabilities'
   | 'session.activity'
+  | 'session.failed'
   | 'session.removed'
   | 'transcript.changed'
   | 'message.added'
@@ -337,6 +342,7 @@ export interface PierObservation {
   inputId?: string;
   activity?: Activity;
   previousState?: Activity['state'];
+  lastFailure?: SessionTurnFailure;
   messageId?: string;
   sourceMessageId?: string;
   nativeType?: string;
@@ -534,6 +540,7 @@ export interface SessionStatusSummary {
   cwd?: string;
   updatedAt?: string;
   activity?: Activity;
+  lastFailure?: SessionTurnFailure;
   visibility?: SessionVisibility;
   ephemeral?: boolean;
   maxPermissionMode?: string;

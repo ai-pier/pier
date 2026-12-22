@@ -28,6 +28,9 @@ export function registerServerShutdown(context: ServerContext): void {
     observer,
     providerStore,
     quotaStore,
+    quotaExhaustions,
+    ownsQuotaExhaustions,
+    unsubscribeQuotaExhaustions,
     localNodeRuntime,
     registry,
     nativeDiagnostics,
@@ -156,6 +159,14 @@ export function registerServerShutdown(context: ServerContext): void {
     60,
   );
 
+  shutdownPhases.register(
+    'afterTransport',
+    'unsubscribe-quota-exhaustions',
+    () => {
+      unsubscribeQuotaExhaustions();
+    },
+    69,
+  );
   if (quotaStore) {
     shutdownPhases.register(
       'afterTransport',
@@ -164,6 +175,16 @@ export function registerServerShutdown(context: ServerContext): void {
         quotaStore.close();
       },
       70,
+    );
+  }
+  if (ownsQuotaExhaustions) {
+    shutdownPhases.register(
+      'afterTransport',
+      'quota-exhaustions',
+      () => {
+        quotaExhaustions.close();
+      },
+      71,
     );
   }
 

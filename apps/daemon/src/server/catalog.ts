@@ -31,6 +31,7 @@ export function registerCatalogRoutes(
     events,
     directory,
     observer,
+    quotaExhaustions,
     detailForRequest,
     archiveScopeForPrincipal,
     resolveSessionForRename,
@@ -135,6 +136,7 @@ export function registerCatalogRoutes(
           cwd: found.cwd,
           updatedAt: found.updatedAt,
           activity: found.activity,
+          ...(found.lastFailure && { lastFailure: found.lastFailure }),
           ...(archivedIds.has(id) && { archived: true }),
           ...(meta && { visibility: meta.visibility }),
           ...(meta?.ephemeral && { ephemeral: true }),
@@ -173,6 +175,7 @@ export function registerCatalogRoutes(
         req,
         await events.read(req.params.id, () => service.read(req.params.id, options)),
       );
+      quotaExhaustions.observeDetail(detail);
       req.log.debug(
         {
           agent: detail.session.agent,

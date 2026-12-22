@@ -8,6 +8,7 @@
 @import './workspace/transcript.css';
 @import './workspace/composer.css';
 @import './workspace/diagnostics.css';
+@import './workspace/escape-continuation.css';
 @import './workspace/failed-send.css';
 @import './workspace/settings-conflict.css';
 @import './workspace/composer-actions.css';

@@ -23,7 +23,9 @@ import {
 } from '../mark-baseline-cache.ts';
 import {
   detailCapabilitiesHash,
+  extractStoredSessionFailure,
   isWorkingActivityState as working,
+  sessionFailedEmission,
   sessionSummaryHash as summaryHash,
   TOOL_STATUS_EVENTS as toolEvent,
   validateHistoryCoverage,
@@ -226,6 +228,10 @@ export class SqliteEventObservations {
       } as SessionList,
     };
   }
+  private readStoredFailure(id: string): Session['lastFailure'] {
+    const row = this.db.prepare('SELECT payload FROM local_catalog WHERE id=?').get(id);
+    return extractStoredSessionFailure(row?.payload);
+  }
   private saveSummary(session: Session) {
     this.context.assertPublication(session.id);
     if (!this.context.visible(session.id, session.cwd)) return 0;
@@ -315,17 +321,25 @@ export class SqliteEventObservations {
           changed += this.purgeInvisibleSession(s.id);
           continue;
         }
-        changed += Number(this.saveSummary(s));
+        const preservedFailure =
+          s.activity.state === 'failed' && !s.lastFailure
+            ? this.readStoredFailure(s.id)
+            : undefined;
+        const summarySession: Session = preservedFailure
+          ? { ...s, lastFailure: preservedFailure }
+          : s;
+        changed += Number(this.saveSummary(summarySession));
         const old = previous.get(s.id);
         previous.delete(s.id);
-        const signature = summaryHash(s);
-        const activity = s.activity;
+        const signature = summaryHash(summarySession);
+        const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
-        const fresh = !old && known.has(s.agent);
-        this.announceSummary(s, old, signature, waitSig);
+        const fresh = !old && known.has(summarySession.agent);
+        this.announceSummary(summarySession, old, signature, waitSig);
         const pending = !!(
           fresh ||
           working(activity.state) ||
+          (activity.state === 'failed' && !summarySession.lastFailure) ||
           (old &&
             (old.summary !== signature ||
               old.state !== activity.state ||
@@ -424,6 +438,11 @@ export class SqliteEventObservations {
         type: 'session.activity',
         activity,
         previousState: old.state as Activity['state'],
+        ...(activity.state === 'failed' &&
+          s.lastFailure && {
+            lastFailure: s.lastFailure,
+            payload: { lastFailure: s.lastFailure },
+          }),
       });
     if (old.summary !== signature) this.context.emit(s, { type: 'session.updated' });
   }
@@ -461,11 +480,14 @@ export class SqliteEventObservations {
       // Rebuild silently and emit one coarse reload instead of replaying every
       // message as synthetic `message.added` events.
       const coarseResync = Number(observed.marks_resync ?? 0) === 1;
+      const priorFailure = this.readStoredFailure(session.id);
       const activity = session.activity;
       if (!session.device && this.saveSummary(session)) this.bumpCatalog();
       const signature = summaryHash(session);
       const waitSig = waitingSignature(activity.waiting);
       this.announceSummary(session, observed, signature, waitSig);
+      const failedEvent = sessionFailedEmission(detail, priorFailure);
+      if (failedEvent) this.context.emit(session, failedEvent);
       const caps = detailCapabilitiesHash(detail);
       const priorCaps = this.db
         .prepare('SELECT digest FROM capabilities WHERE session=?')

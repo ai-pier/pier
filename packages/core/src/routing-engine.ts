@@ -1,3 +1,4 @@
+import type { ChannelQuotaExhaustion } from './quota.ts';
 import { nativeProviderId } from './providers.ts';
 import {
   findReplyModel,
@@ -17,6 +18,7 @@ import type {
   RoutingRiskLevel,
 } from './routing-schema.ts';
 import {
+  applyObservedExhaustionFilter,
   assessCandidateQuota,
   classifyBudgetEligibility,
   computeDecisionValiditySeconds,
@@ -51,6 +53,7 @@ export interface RoutingCatalogChannel {
   provider: string;
   catalog: ReplyModels;
   isDefaultGateway?: boolean;
+  observedExhaustion?: ChannelQuotaExhaustion;
 }
 
 export interface RoutingEngineInput {
@@ -163,18 +166,18 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     ...(role !== 'general' ? (input.policy?.roles.general ?? []) : []),
   ];
 
-  const defaultQuota: RoutingQuotaAssessment = input.quotaDevice
-    ? {
-        state: input.quotaDevice.status === 'ready' ? 'unknown' : input.quotaDevice.status,
-        binding: 'none',
-        exhausted: false,
-      }
-    : { state: 'unknown', binding: 'none', exhausted: false };
-
+  const defaultQuota: RoutingQuotaAssessment = {
+    state:
+      input.quotaDevice?.status && input.quotaDevice.status !== 'ready'
+        ? input.quotaDevice.status
+        : 'unknown',
+    binding: 'none',
+    exhausted: false,
+  };
   const blocked = (
     reasonCode: string,
     blockedReason: string,
-    quota: RoutingQuotaAssessment = defaultQuota,
+    quota = defaultQuota,
   ): RoutingDecision => ({
     status: 'blocked',
     reasons: [reasonCode],
@@ -183,15 +186,13 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
     validForSeconds: 0,
     blockedReason,
   });
-
   if (input.channels.length === 0) {
-    if (input.explicitChannelRejected) {
-      return blocked(
-        'explicit_channel_unavailable',
-        'Requested agent or provider is not available in the authorized catalog',
-      );
-    }
-    return blocked('no_available_channel', 'No authorized executable model catalog is available');
+    return input.explicitChannelRejected
+      ? blocked(
+          'explicit_channel_unavailable',
+          'Requested agent or provider is not available in the authorized catalog',
+        )
+      : blocked('no_available_channel', 'No authorized executable model catalog is available');
   }
 
   const workspaceReqEffortRes = resolveLayerRequiredEffort(
@@ -515,6 +516,10 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
       reasons,
     };
   });
+
+  const exhaustionRes = applyObservedExhaustionFilter(pool, explicit, nowMs);
+  if (!exhaustionRes.ok) return blocked(exhaustionRes.code, exhaustionRes.message);
+  pool = exhaustionRes.pool;
 
   // P0-1: Hard budget constraints strictly filter the eligible winner pool to `verified_ok`.
   if (hasHardQuotaConstraint) {

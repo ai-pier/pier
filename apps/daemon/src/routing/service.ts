@@ -24,6 +24,7 @@ import {
 } from '@ai-pier/core/routing';
 import { parseRemote } from '../device-hub.ts';
 import type { ProviderStore } from '../provider-store.ts';
+import type { QuotaExhaustionStore } from '../quota-exhaustion.ts';
 import {
   catalogDigest,
   defaultGatewayForRuntime,
@@ -55,6 +56,7 @@ export interface RoutingServiceDeps {
   service: PierService;
   providerStore: ProviderStore;
   quota?: LocalQuotaService;
+  quotaExhaustions?: QuotaExhaustionStore;
   preferenceStore: RoutingPreferenceStoreLike;
   initStore?: () => Promise<void>;
   quotaOverviewProviders: readonly { pluginId: string; provider: PluginQuotaOverviewProvider }[];

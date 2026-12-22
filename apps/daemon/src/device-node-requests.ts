@@ -8,6 +8,7 @@ import {
   nativeProviderId,
   providerIdPattern,
   providerWireApis,
+  resolvePermissionModeForCeiling,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
@@ -76,11 +77,63 @@ export function registerDeviceSessionHandlers(
     async (input) => {
       const { session: expectedSession, ...creation } = input;
       if (!node.events) throw new Error('The node event store is required');
+      const rawSource = creation.sourceSessionId?.trim();
+      const localSource =
+        rawSource && localSessionId.safeParse(rawSource).success
+          ? rawSource
+          : rawSource?.startsWith('device.')
+            ? rawSource.split('.').slice(2).join('.')
+            : undefined;
+      const sourceLock =
+        localSource && localSessionId.safeParse(localSource).success
+          ? await node.journal.sessionPermissionLock(localSource)
+          : undefined;
+      let effectiveMaxMode = creation.maxPermissionMode?.trim() || undefined;
+      let effectiveSettings = creation.settings;
+      if (sourceLock) {
+        if (
+          effectiveMaxMode &&
+          !isPermissionModeWithinCeiling(effectiveMaxMode, sourceLock.maxPermissionMode)
+        ) {
+          throw new PierError(
+            'permission_locked',
+            '源会话已锁定权限上限，新建接续会话不得突破该上限。',
+            403,
+          );
+        }
+        effectiveMaxMode ??= sourceLock.maxPermissionMode;
+      }
+      if (effectiveMaxMode) {
+        if (
+          effectiveSettings?.permissionMode &&
+          !isPermissionModeWithinCeiling(effectiveSettings.permissionMode, effectiveMaxMode)
+        ) {
+          throw new PierError(
+            'permission_locked',
+            '所选权限模式超出该会话的 maxPermissionMode 上限。',
+            403,
+          );
+        }
+        const availableModes = await node.service.permissionModes(creation.agent).catch(() => []);
+        const resolvedCeiling =
+          resolvePermissionModeForCeiling(effectiveMaxMode, availableModes) ?? effectiveMaxMode;
+        effectiveMaxMode = resolvedCeiling;
+        if (
+          !effectiveSettings?.permissionMode ||
+          !isPermissionModeWithinCeiling(effectiveSettings.permissionMode, resolvedCeiling)
+        ) {
+          effectiveSettings = { ...effectiveSettings, permissionMode: resolvedCeiling };
+        }
+      }
       return createNativeSession(
         node.service,
         node.journal,
         node.events,
-        creation,
+        {
+          ...creation,
+          ...(effectiveMaxMode && { maxPermissionMode: effectiveMaxMode }),
+          ...(effectiveSettings && { settings: effectiveSettings }),
+        },
         expectedSession,
         node.providers,
       );

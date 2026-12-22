@@ -2,13 +2,21 @@ import { listLocalDirectories } from '../directories.ts';
 import {
   PierError,
   agentIdPattern,
+  nativeProviderId,
+  providerAllowsAgent,
   providerWireApis,
   type Agent,
+  type CreateCatalogChannel,
+  type CreateCatalogSnapshot,
   type ProbeProviderDraftInput,
+  type ProviderDefaults,
+  type ProviderProfile,
   type ProviderWireApi,
+  type RuntimeSource,
   type UpsertProviderInput,
 } from '@ai-pier/core';
 import { FederatedService } from '../federated-service.ts';
+import { defaultGatewayForRuntime } from '../routing/catalog-loader.ts';
 import {
   providerIdParams,
   providerWireApiParams,
@@ -24,11 +32,94 @@ export function registerProviderRoutes(
     service,
     journal,
     providerStore,
+    quotaExhaustions,
+    localDeviceId,
     requireAdmin,
     isRemoteDevice,
     assertDeviceOwner,
   }: ServerContext,
 ) {
+  api.get<{ Querystring: { deviceId?: string } }>(
+    '/create/catalog',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+        },
+      },
+    },
+    async (req): Promise<CreateCatalogSnapshot> => {
+      const requestedDeviceId = req.query.deviceId;
+      const remote = isRemoteDevice(requestedDeviceId);
+      let runtimes: RuntimeSource[];
+      let providers: ProviderProfile[];
+      let defaults: ProviderDefaults;
+      let targetDeviceId: string;
+      if (remote && requestedDeviceId) {
+        await assertDeviceOwner(req, requestedDeviceId);
+        if (!(service instanceof FederatedService))
+          throw new PierError('device_not_found', '设备不存在。', 404);
+        targetDeviceId = requestedDeviceId;
+        [runtimes, providers, defaults] = await Promise.all([
+          service.remoteRuntimes(requestedDeviceId),
+          service.remoteProviders(requestedDeviceId),
+          service.remoteProviderDefaults(requestedDeviceId),
+        ]);
+      } else {
+        requireAdmin(req);
+        targetDeviceId = localDeviceId;
+        runtimes = service.runtimeSources();
+        providers = providerStore.list();
+        defaults = providerStore.getDefaults();
+      }
+      const exhaustions = remote ? [] : quotaExhaustions.listActive();
+      const exhaustionByKey = new Map(
+        exhaustions.map((item) => [`${item.agent}:${item.providerId}`, item]),
+      );
+      const channels: CreateCatalogChannel[] = [];
+      const nativeProfile = providers.find((p) => p.id === nativeProviderId);
+      for (const runtime of runtimes) {
+        if (!runtime.canCreate) continue;
+        const defaultGw = defaultGatewayForRuntime(runtime, providers, defaults);
+        const nativeEx = exhaustionByKey.get(`${runtime.id}:${nativeProviderId}`);
+        channels.push({
+          agent: runtime.id,
+          agentLabel: runtime.label,
+          providerId: nativeProviderId,
+          providerLabel: nativeProfile?.label ?? '原生（默认）',
+          mode: 'native',
+          canCreate: runtime.canCreate,
+          ...(runtime.canFork !== undefined && { canFork: runtime.canFork }),
+          isDefaultGateway: !defaultGw,
+          ...(nativeEx && { exhaustion: nativeEx }),
+        });
+        if (!runtime.supportedWireApis?.length) continue;
+        for (const profile of providers) {
+          if (profile.mode !== 'proxy') continue;
+          if (!profile.wireApi || !runtime.supportedWireApis.includes(profile.wireApi)) continue;
+          if (!providerAllowsAgent(profile, runtime.id)) continue;
+          const ex = exhaustionByKey.get(`${runtime.id}:${profile.id}`);
+          channels.push({
+            agent: runtime.id,
+            agentLabel: runtime.label,
+            providerId: profile.id,
+            providerLabel: profile.label,
+            mode: 'proxy',
+            canCreate: runtime.canCreate,
+            ...(runtime.canFork !== undefined && { canFork: runtime.canFork }),
+            ...(profile.defaultModel && { defaultModel: profile.defaultModel }),
+            isDefaultGateway: defaultGw === profile.id,
+            ...(ex && { exhaustion: ex }),
+          });
+        }
+      }
+      return { deviceId: targetDeviceId, runtimes, providers, defaults, exhaustions, channels };
+    },
+  );
   api.get<{ Querystring: { deviceId?: string } }>(
     '/runtimes',
     {

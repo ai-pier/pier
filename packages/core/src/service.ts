@@ -41,6 +41,7 @@ import type {
 import {
   agentIdPattern,
   agentName,
+  attachScopedDetailFailure,
   PierError,
   historyLimits,
   nativeIdPattern,
@@ -516,14 +517,13 @@ export class PierService {
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(detail.session)) return notFound();
     detail = this.ownership.detail(id, detail);
-    const session = this.summary(id, adapter, detail.session);
+    const scoped = attachScopedDetailFailure(detail, this.summary(id, adapter, detail.session));
     return {
-      ...detail,
-      session,
+      ...scoped,
       acceptsImages:
         adapter.supportsImageInput === true &&
         (detail.access.mode === 'reply' || !!detail.steerableTurnId || !!detail.queueableTurnId),
-      ...(session.provider && { provider: session.provider }),
+      ...(scoped.session.provider && { provider: scoped.session.provider }),
       canFork:
         !!adapter.fork &&
         detail.canFork !== false &&

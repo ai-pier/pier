@@ -9,6 +9,7 @@ import type {
   NativeLiveText,
   PierEvent,
   Session,
+  SessionTurnFailure,
 } from '@ai-pier/core';
 import { liveHistory } from '@ai-pier/core/live';
 import type { ObservationWork, PluginEventPublishInput, StoredEventRow } from './event-types.ts';
@@ -84,6 +85,51 @@ export function eventHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+export function failureSignature(failure?: SessionTurnFailure): string {
+  if (!failure) return '';
+  return eventHash([
+    failure.kind,
+    failure.code ?? null,
+    failure.detail,
+    failure.resetsAt ?? null,
+    failure.observedAt ?? null,
+  ]);
+}
+
+export function detailFailedTurnId(detail: Detail): string | undefined {
+  const latest = detail.turns?.at(-1);
+  return latest?.status === 'failed' ? latest.id : undefined;
+}
+
+export function extractStoredSessionFailure(payload: unknown): SessionTurnFailure | undefined {
+  if (typeof payload === 'string') {
+    try {
+      return (JSON.parse(payload) as Partial<Session>).lastFailure;
+    } catch {
+      return undefined;
+    }
+  }
+  return payload && typeof payload === 'object'
+    ? (payload as Partial<Session>).lastFailure
+    : undefined;
+}
+
+export function sessionFailedEmission(
+  detail: Detail,
+  priorFailure: SessionTurnFailure | undefined,
+): EventEmission | undefined {
+  if (!detail.lastFailure) return undefined;
+  if (failureSignature(detail.lastFailure) === failureSignature(priorFailure)) return undefined;
+  const failedTurnId = detailFailedTurnId(detail);
+  return {
+    type: 'session.failed',
+    activity: detail.session.activity,
+    ...(failedTurnId && { turnId: failedTurnId }),
+    lastFailure: detail.lastFailure,
+    payload: { lastFailure: detail.lastFailure },
+  };
+}
+
 export function sessionSummaryHash(session: Session): string {
   return eventHash([
     session.title,
@@ -95,6 +141,7 @@ export function sessionSummaryHash(session: Session): string {
     session.device?.maintenance,
     ...(session.pierMcp ? [session.pierMcp] : []),
     ...(session.nativeGroups?.length ? [['nativeGroups', session.nativeGroups]] : []),
+    ...(session.lastFailure ? [['lastFailure', failureSignature(session.lastFailure)]] : []),
   ]);
 }
 
