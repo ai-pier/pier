@@ -266,12 +266,23 @@ async function runMattersStoreContract(
       summary: 'Top level',
       ownerId: 'alice',
       scopeKey: 'team-alpha',
+      sourceGroupKey: 'codex:section:sec_root',
       policy: {
         defaultMaxAutoRounds: 4,
         autoWakeSupervisors: true,
         defaultPermissionMode: 'auto',
       },
     });
+    assert.equal(root.sourceGroupKey, 'codex:section:sec_root');
+    assert.equal(
+      (await store.findMatterBySourceGroupKey('codex:section:sec_root', 'alice'))?.id,
+      root.id,
+    );
+    assert.equal(
+      await store.findMatterBySourceGroupKey('codex:section:sec_root', 'bob'),
+      undefined,
+    );
+    assert.equal(await store.findMatterBySourceGroupKey('codex:section:sec_root', null), undefined);
     const child = await store.createMatter({
       title: 'Child Workstream',
       parentId: root.id,
@@ -541,6 +552,11 @@ async function runMattersStoreContract(
     const reopened = await reopen();
     try {
       assert.equal((await reopened.getMatter(root.id))?.scopeKey, 'team-alpha');
+      assert.equal((await reopened.getMatter(root.id))?.sourceGroupKey, 'codex:section:sec_root');
+      assert.equal(
+        (await reopened.findMatterBySourceGroupKey('codex:section:sec_root', 'alice'))?.id,
+        root.id,
+      );
       assert.equal((await reopened.resolveMatterGrant(grant.token))?.grantId, grant.grantId);
       assert.equal(await reopened.revokeMatterGrant(root.id, grant.grantId), true);
       assert.equal(await reopened.resolveMatterGrant(grant.token), undefined);
@@ -1100,6 +1116,7 @@ test(
         { plugin_id: 'matters', version: 6 },
         { plugin_id: 'matters', version: 7 },
         { plugin_id: 'matters', version: 8 },
+        { plugin_id: 'matters', version: 9 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

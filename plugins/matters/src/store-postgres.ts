@@ -104,6 +104,33 @@ export class PostgresMattersStore
     return this.getMatterWith(this.db, id);
   }
 
+  async findMatterBySourceGroupKey(
+    sourceGroupKey: string,
+    ownerId?: string | null,
+  ): Promise<Matter | undefined> {
+    this.ensureOpen();
+    const key = sourceGroupKey.trim();
+    if (!key) return undefined;
+    const owner = ownerId?.trim() || null;
+    const res =
+      owner === null
+        ? await this.db.query<MatterRow>(
+            `SELECT * FROM ${this.tables.matters}
+              WHERE source_group_key = $1 AND owner_id IS NULL
+              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
+              LIMIT 1`,
+            [key],
+          )
+        : await this.db.query<MatterRow>(
+            `SELECT * FROM ${this.tables.matters}
+              WHERE source_group_key = $1 AND owner_id = $2
+              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
+              LIMIT 1`,
+            [key, owner],
+          );
+    return res.rows[0] ? mapMatter(res.rows[0]) : undefined;
+  }
+
   async requireMatter(id: string): Promise<Matter> {
     const matter = await this.getMatter(id);
     if (!matter) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
@@ -182,10 +209,10 @@ export class PostgresMattersStore
     const now = new Date().toISOString();
     const res = await this.db.query<MatterRow>(
       `INSERT INTO ${this.tables.matters} (
-        id, parent_id, title, summary, status, owner_id, scope_key,
+        id, parent_id, title, summary, status, owner_id, scope_key, source_group_key,
         default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
         callback_batch_window_ms, context_packs_json, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       RETURNING *`,
       [
         id,
@@ -194,6 +221,7 @@ export class PostgresMattersStore
         v.summary,
         v.ownerId,
         v.scopeKey,
+        v.sourceGroupKey,
         v.defaultMaxAutoRounds,
         v.autoWakeSupervisors,
         v.defaultPermissionMode,

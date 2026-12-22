@@ -174,7 +174,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 14);
+  assert.equal(summary.capabilities.mcpTools, 17);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },
@@ -214,13 +214,13 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
   const tools = await discover('read');
-  assert.equal(tools.length, 12);
+  assert.equal(tools.length, 13);
   assert.deepEqual(
     tools
       .map((t) => t.name)
       .filter((n) => n.startsWith('matter'))
       .sort(),
-    ['matter_context', 'matter_context_pack_get', 'matters_list'],
+    ['matter_context', 'matter_context_pack_get', 'matter_native_groups_list', 'matters_list'],
   );
 });
 test('plugin management persists module options, survives missing modules and installs isolated tarballs', async (t) => {

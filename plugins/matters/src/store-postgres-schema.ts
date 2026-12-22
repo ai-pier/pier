@@ -310,6 +310,24 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV9 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 9`,
+    );
+    if (!appliedV9.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.matters}
+           ADD COLUMN IF NOT EXISTS source_group_key TEXT`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_source_group_key
+           ON ${tables.matters}(source_group_key)`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 9, '009_matters_source_group_key')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

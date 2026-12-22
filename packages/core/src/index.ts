@@ -1,6 +1,7 @@
 import type { Detail, NativeTransition, PierMcpAccess, Receipt } from './adapter.ts';
 import type { ProviderWireApi } from './providers.ts';
 import type { ActivityWaitItem } from './waiting.ts';
+import type { SessionNativeGroup } from './native-groups.ts';
 import type { SourceIssueSeverity } from './issues.ts';
 export * from './error.ts';
 export * from './issues.ts';
@@ -18,6 +19,7 @@ export * from './quota-attribution.ts';
 export * from './quota-binding.ts';
 export * from './file-types.ts';
 export * from './file-link.ts';
+export * from './native-groups.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
@@ -155,6 +157,7 @@ export interface NativeSession {
   title: string;
   cwd: string;
   updatedAt: string;
+  nativeGroups?: readonly SessionNativeGroup[];
 }
 export const sessionVisibilities = ['normal', 'hidden'] as const;
 export type SessionVisibility = (typeof sessionVisibilities)[number];

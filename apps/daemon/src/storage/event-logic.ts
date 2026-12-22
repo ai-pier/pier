@@ -94,6 +94,7 @@ export function sessionSummaryHash(session: Session): string {
     session.device?.online,
     session.device?.maintenance,
     ...(session.pierMcp ? [session.pierMcp] : []),
+    ...(session.nativeGroups?.length ? [['nativeGroups', session.nativeGroups]] : []),
   ]);
 }
 

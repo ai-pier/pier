@@ -25,6 +25,7 @@ import { registerDelegationRoutes } from './routes/delegations.ts';
 import { registerDispatchRoute } from './routes/dispatch.ts';
 import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
+import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
 
 export { dispatchTarget } from './routes/dispatch.ts';
 export { MattersStore, SqliteMatterMemoryStore, type MatterMemoryStore } from './store.ts';
@@ -322,6 +323,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerDispatchRoute(api, context);
           registerHandoverRoute(api, context);
           registerResolveRoute(api, context);
+          registerNativeGroupsRoutes(api, context);
         },
         {
           allowUserPrincipals: true,
@@ -363,6 +365,8 @@ export * from './delivery-receipt.ts';
 export * from './context-pack.ts';
 export * from './callback-batching.ts';
 export * from './handover-types.ts';
+export * from './native-groups.ts';
+export * from './habit-learning.ts';
 export { executeCoordinatorHandover, assertNotDemotedCoordinator } from './handover.ts';
 export * from './client.ts';
 export * from './tools.ts';

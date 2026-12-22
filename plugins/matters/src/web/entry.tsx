@@ -28,6 +28,7 @@ import { SidebarTree } from './SidebarTree.tsx';
 import { Header, Fields } from './SessionFields.tsx';
 import { ThreadTopEscalations } from './ThreadTopEscalations.tsx';
 import { PromoteSessionModal } from './PromoteSessionModal.tsx';
+import { ImportGroupsModal } from './ImportGroupsModal.tsx';
 import { registerMentionRanker } from './mentions.ts';
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
 const TOAST_EXIT_MS = 220;
@@ -44,6 +45,7 @@ export function register(host: PierWebPluginHost) {
   let active = '';
   let parent: string | null = null;
   let promoteTarget: Session | null = null;
+  let importGroupsOpen = false;
   let error: MatterErrorState | null = null;
   let errorClosing = false;
   let errorSeq = 0;
@@ -187,15 +189,30 @@ export function register(host: PierWebPluginHost) {
 
   function open(id: string) {
     active = id;
-    if (id) promoteTarget = null;
+    if (id) {
+      promoteTarget = null;
+      importGroupsOpen = false;
+    }
     host.invalidate();
   }
   function create(parentId: string | null = null) {
     parent = parentId;
     open('__create__');
   }
+  function openImportGroups() {
+    active = '';
+    promoteTarget = null;
+    importGroupsOpen = true;
+    host.invalidate();
+  }
+  function closeImportGroups() {
+    if (!importGroupsOpen) return;
+    importGroupsOpen = false;
+    host.invalidate();
+  }
   function openPromoteModal(session: Session) {
     active = '';
+    importGroupsOpen = false;
     promoteTarget = session;
     host.invalidate();
   }
@@ -341,7 +358,10 @@ export function register(host: PierWebPluginHost) {
   mount('sidebar.top', (ctx) => {
     lastSlotIsEn = ctx.isEn;
     return workspace ? (
-      <SidebarTree {...ctx} {...{ workspace, host, scope, actions, open, create, createSession }} />
+      <SidebarTree
+        {...ctx}
+        {...{ workspace, host, scope, actions, open, create, createSession, openImportGroups }}
+      />
     ) : null;
   });
   mount('session.header.actions', (ctx) => {
@@ -436,6 +456,18 @@ export function register(host: PierWebPluginHost) {
             onCreateSessionInMatter={createSession}
             onBootstrapped={focusBootstrappedMatter}
             onAssist={host.configureWithCoordinator}
+            onOpenImportGroups={openImportGroups}
+          />
+        )}
+        {importGroupsOpen && workspace && (
+          <ImportGroupsModal
+            client={client}
+            runtimes={host.getState().runtimes}
+            isEn={isEn}
+            onClose={closeImportGroups}
+            onImported={async () => {
+              await refreshWorkspaceNow();
+            }}
           />
         )}
         {promoteTarget && workspace && (

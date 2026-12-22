@@ -43,6 +43,7 @@ export function prepareCreateMatterValues(input: CreateMatterInput) {
   const parentId = input.parentId ?? null;
   const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
   const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
+  const sourceGroupKey = cleanOptionalId(input.sourceGroupKey, '来源分组标识', 512) ?? null;
   const defaultMaxAutoRounds = clampRounds(
     input.policy?.defaultMaxAutoRounds,
     matterLimits.defaultMaxAutoRounds,
@@ -60,6 +61,7 @@ export function prepareCreateMatterValues(input: CreateMatterInput) {
     parentId,
     ownerId,
     scopeKey,
+    sourceGroupKey,
     defaultMaxAutoRounds,
     autoWakeSupervisors,
     defaultPermissionMode: defaultPermissionMode ?? null,

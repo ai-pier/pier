@@ -110,6 +110,7 @@ export interface Matter {
   status: MatterStatus;
   ownerId?: string;
   scopeKey?: string;
+  sourceGroupKey?: string;
   policy: MatterPolicy;
   contextPacks?: MatterContextPacks;
   createdAt: string;
@@ -403,6 +404,7 @@ export interface CreateMatterInput {
   summary?: string;
   ownerId?: string;
   scopeKey?: string;
+  sourceGroupKey?: string;
   policy?: MatterPolicyInput;
   contextPacks?: MatterContextPacks;
 }

@@ -102,6 +102,7 @@ interface MatterRow {
   status: string;
   owner_id: string | null;
   scope_key: string | null;
+  source_group_key?: string | null;
   default_max_auto_rounds: number;
   auto_wake_supervisors: number;
   default_permission_mode: string | null;
@@ -412,7 +413,13 @@ export class MattersStore {
     if (!matterCols.has('context_packs_json')) {
       this.db.exec('ALTER TABLE matters ADD COLUMN context_packs_json TEXT');
     }
+    if (!matterCols.has('source_group_key')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN source_group_key TEXT');
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS matters_owner ON matters(owner_id)');
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS matters_source_group_key ON matters(source_group_key)',
+    );
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -537,6 +544,32 @@ export class MattersStore {
     return row ? mapMatter(row) : undefined;
   }
 
+  findMatterBySourceGroupKey(sourceGroupKey: string, ownerId?: string | null): Matter | undefined {
+    const key = sourceGroupKey.trim();
+    if (!key) return undefined;
+    const owner = ownerId?.trim() || null;
+    const row = (
+      owner === null
+        ? this.db
+            .prepare(
+              `SELECT * FROM matters
+               WHERE source_group_key = ? AND owner_id IS NULL
+               ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
+               LIMIT 1`,
+            )
+            .get(key)
+        : this.db
+            .prepare(
+              `SELECT * FROM matters
+               WHERE source_group_key = ? AND owner_id = ?
+               ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
+               LIMIT 1`,
+            )
+            .get(key, owner)
+    ) as MatterRow | undefined;
+    return row ? mapMatter(row) : undefined;
+  }
+
   requireMatter(id: string): Matter {
     const matter = this.getMatter(id);
     if (!matter) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
@@ -604,8 +637,8 @@ export class MattersStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, callback_batch_window_ms, context_packs_json, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, source_group_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, callback_batch_window_ms, context_packs_json, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -614,6 +647,7 @@ export class MattersStore {
         v.summary,
         v.ownerId,
         v.scopeKey,
+        v.sourceGroupKey,
         v.defaultMaxAutoRounds,
         v.autoWakeSupervisors ? 1 : 0,
         v.defaultPermissionMode,

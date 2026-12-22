@@ -35,6 +35,7 @@ export type MatterRow = {
   status: string;
   owner_id: string | null;
   scope_key: string | null;
+  source_group_key?: string | null;
   default_max_auto_rounds: number | string;
   auto_wake_supervisors: number | boolean;
   default_permission_mode: string | null;
@@ -179,6 +180,10 @@ export interface MattersStoreLike {
     includeArchived?: boolean;
   }): MaybePromise<Matter[]>;
   getMatter(id: string): MaybePromise<Matter | undefined>;
+  findMatterBySourceGroupKey(
+    sourceGroupKey: string,
+    ownerId?: string | null,
+  ): MaybePromise<Matter | undefined>;
   requireMatter(id: string): MaybePromise<Matter>;
   ancestorChain(matterId: string): MaybePromise<Matter[]>;
   subtreeIds(matterId: string): MaybePromise<Set<string>>;

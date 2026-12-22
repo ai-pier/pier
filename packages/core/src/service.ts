@@ -45,6 +45,7 @@ import {
   historyLimits,
   nativeIdPattern,
   nativeProviderId,
+  normalizeNativeGroups,
   normalizeSourceIssueSeverity,
 } from './index.ts';
 import { selectLatestPlan } from './timeline.ts';
@@ -299,8 +300,11 @@ export class PierService {
     const provider =
       assignedProvider && assignedProvider !== nativeProviderId ? assignedProvider : undefined;
     const label = this.labels.get(adapter.agent);
+    const nativeGroups = normalizeNativeGroups(session.nativeGroups);
+    const { nativeGroups: _rawGroups, ...rest } = session;
     return {
-      ...session,
+      ...rest,
+      ...(nativeGroups && { nativeGroups }),
       agent: adapter.agent,
       ...(label && { agentLabel: label }),
       id,

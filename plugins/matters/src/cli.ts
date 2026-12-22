@@ -29,6 +29,7 @@ import {
   type DeliveryReceiptTestStatus,
 } from './delivery-receipt.ts';
 import { registerHandoverCli } from './cli-handover.ts';
+import { registerNativeGroupsCli } from './cli-native-groups.ts';
 import {
   defaultMaxRoundsHint,
   maxRoundsRange,
@@ -581,4 +582,5 @@ export function registerCli(ctx: PierPluginCliContext) {
   registerDelegationCli(matterCommand, client, output);
   registerHandoverCli(matterCommand, client, output);
   registerContextPackCli(matterCommand, client, output);
+  registerNativeGroupsCli(matterCommand, client, output);
 }
