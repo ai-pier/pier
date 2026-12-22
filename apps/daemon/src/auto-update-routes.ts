@@ -43,6 +43,32 @@ function isPassivePollingOrStaticUrl(rawUrl: string): boolean {
   );
 }
 
+function isUpdateAdmissionExemptUrl(rawUrl: string): boolean {
+  const path = rawUrl.split('?')[0] ?? rawUrl;
+  return (
+    path === '/healthz' ||
+    path === '/readyz' ||
+    path === '/api/access/password/status' ||
+    path === '/api/plugins/diagnostics' ||
+    path.startsWith('/api/system/auto-update') ||
+    !path.startsWith('/api/')
+  );
+}
+
+function isAnyStreamOrUpgradeRequest(request: FastifyRequest): boolean {
+  const path = (request.url.split('?')[0] ?? request.url).toLowerCase();
+  const accept = String(request.headers.accept ?? '').toLowerCase();
+  const upgrade = String(request.headers.upgrade ?? '').toLowerCase();
+  return (
+    path === '/api/events' ||
+    path === '/api/device-link' ||
+    path === '/api/device-stream' ||
+    accept.includes('text/event-stream') ||
+    upgrade === 'websocket' ||
+    path.includes('/stream')
+  );
+}
+
 function isActiveBusinessStreamRequest(request: FastifyRequest): boolean {
   if (request.method.toUpperCase() !== 'GET') return false;
   if (isPassivePollingOrStaticUrl(request.url)) return false;
@@ -100,15 +126,23 @@ export function attachAutoUpdateToServer(
   context.app.addHook('onRequest', async (request) => {
     const method = request.method.toUpperCase();
     const isWrite = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+    const isStreamOrWs = isAnyStreamOrUpgradeRequest(request);
+
+    // P0-2: During irreversible update handoff window, freeze new writes, SSE/event streams,
+    // and WebSocket upgrades with retryable 503 while keeping health/status probes open.
+    if (
+      scheduler.isUpdatingForRestart() &&
+      !isUpdateAdmissionExemptUrl(request.url) &&
+      (isWrite || isStreamOrWs)
+    ) {
+      throw new PierError(
+        'daemon_restarting_for_update',
+        '服务正在执行自动更新并重启，请稍后重试。',
+        503,
+      );
+    }
 
     if (isWrite && !request.url.startsWith('/api/system/auto-update')) {
-      if (scheduler.isUpdatingForRestart()) {
-        throw new PierError(
-          'daemon_restarting_for_update',
-          '服务正在执行自动更新并重启，请稍后重试。',
-          503,
-        );
-      }
       trackedWrites.add(request);
       activeWrites += 1;
       scheduler.notifyActivity();
@@ -217,7 +251,10 @@ export function registerAutoUpdateRoutes(
 
     let prepared;
     try {
-      prepared = await scheduler.prepareApply({ force: parsed.data?.force === true });
+      prepared = await scheduler.prepareApply({
+        force: parsed.data?.force === true,
+        onAborted: () => workspaceRestart.releaseClaim(),
+      });
     } catch (error) {
       throw new PierError(
         'auto_update_failed',

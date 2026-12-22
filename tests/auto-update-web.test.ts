@@ -177,12 +177,70 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
   assert.notEqual(darkCheck.cardBg, darkCheck.titleColor);
 
   // Click Update & restart now (no window.confirm, triggers POST /apply -> 202)
+  // P2-1: Intercept recovery poll so first response reports currentVersion=0.16.13 while phase is still 'updating'
+  // (simulating the 2s verify window) -> UI MUST NOT declare success yet; only once phase='idle' +
+  // lastUpgradedVersion='0.16.13' + lastUpgradedAt arrives does it report completion!
+  let recoveryPolls = 0;
+  await page.route('**/api/system/auto-update', async (route) => {
+    if (route.request().method() !== 'GET' || applyCount === 0) {
+      await route.continue();
+      return;
+    }
+    recoveryPolls += 1;
+    const baseSnapshot = {
+      ...readAutoUpdateState(stateDir),
+      currentVersion: '0.16.13',
+      eligible: true,
+      ineligibleReason: null,
+      ineligibleMessage: null,
+      canSelfRestart: true,
+      hasUpdate: false,
+      expectedReturnSec: 180,
+    };
+    if (recoveryPolls === 1) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ...baseSnapshot, phase: 'updating', lastUpgradedVersion: null }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...baseSnapshot,
+        phase: 'idle',
+        lastUpgradedVersion: '0.16.13',
+        lastUpgradedAt: new Date().toISOString(),
+        lastError: null,
+      }),
+    });
+  });
+
   const applyReq = page.waitForRequest(
     (req) => req.method() === 'POST' && req.url().includes('/api/system/auto-update/apply'),
   );
   await page.locator('[data-testid="auto-update-apply-btn"]').click();
   await applyReq;
-  await new Promise((r) => setTimeout(r, 100));
+
+  // Wait for first poll (phase='updating' with version already 0.16.13): MUST NOT show recovered yet!
+  await page.waitForFunction(() => true);
+  await new Promise((r) => setTimeout(r, 1900));
+  assert.equal(recoveryPolls >= 1, true);
+  if (recoveryPolls === 1) {
+    assert.equal((await section.innerText()).includes('更新重启已完成'), false);
+  }
+
+  // Wait for second poll (persisted completed reconciliation): NOW shows recovered!
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="auto-update-settings"]')
+        ?.textContent?.includes('更新重启已完成') === true,
+    undefined,
+    { timeout: 10_000 },
+  );
   assert.equal(applyCount, 1);
 
   assert.deepEqual(pageErrors, []);

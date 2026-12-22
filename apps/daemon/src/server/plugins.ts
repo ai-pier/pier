@@ -34,6 +34,7 @@ export async function registerPluginRoutes(
     publishWorkspaceInfo,
     pluginBindings,
   }: ServerContext,
+  isUpdatingForRestart?: () => boolean,
 ) {
   async function dispatchCore(body: unknown, req: FastifyRequest) {
     const call = parseAgentToolCall(body);
@@ -139,6 +140,10 @@ export async function registerPluginRoutes(
   for (const wsReg of extensionWebSocketRegistrations) {
     pluginWsRoutes.set(wsReg.fullUrl, wsReg);
     api.get(wsReg.path, { websocket: true }, (socket, req) => {
+      if (isUpdatingForRestart?.()) {
+        socket.close(1012, 'daemon_restarting_for_update');
+        return;
+      }
       const principal = principals.get(req);
       const ticket = wsConsumedTickets.get(req);
       if (!principal) {

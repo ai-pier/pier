@@ -539,6 +539,7 @@ export function buildServer(dependencies: ServerDependencies) {
   const host = { ...routingCtx, ...createPluginHost(routingCtx) };
   const context = { ...host, ...createPluginBindings(host) };
   const resolvedAutoUpdateScheduler = attachAutoUpdateToServer(context);
+  const isUpdatingForRestart = () => resolvedAutoUpdateScheduler.isUpdatingForRestart();
   registerPublicRoutes(context);
   registerResponseCompression(context.app);
 
@@ -575,7 +576,7 @@ export function buildServer(dependencies: ServerDependencies) {
         resolvedAutoUpdateScheduler,
         context.workspaceRestart,
       );
-      await registerPluginRoutes(api, context);
+      await registerPluginRoutes(api, context, isUpdatingForRestart);
     },
     { prefix: '/api' },
   );

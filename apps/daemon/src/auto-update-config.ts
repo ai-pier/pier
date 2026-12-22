@@ -85,6 +85,7 @@ export const autoUpdateStateSchema = z.strictObject({
   lastAttemptAt: z.iso.datetime().nullable().default(null),
   lastUpgradedAt: z.iso.datetime().nullable().default(null),
   lastUpgradedVersion: versionSchema.nullable().default(null),
+  lastConsumedUpgradeKey: z.string().max(256).nullable().default(null),
   lastError: z.string().max(512).nullable().default(null),
   pausedUntil: z.iso.datetime().nullable().default(null),
   skippedVersions: z
@@ -203,12 +204,13 @@ export function updateAutoUpdateRuntimeState(
   updater: (
     latest: AutoUpdateState,
   ) => Omit<AutoUpdateState, 'enabled' | 'checkIntervalMin' | 'idleGraceSec' | 'includeExtensions'>,
+  options: { allowDeferredWhenDisabled?: boolean } = {},
 ): AutoUpdateState {
   const latest = readAutoUpdateState(stateDir);
   const runtime = updater(latest);
   const pendingExtensions = latest.includeExtensions ? runtime.pendingExtensions : [];
   let phase = runtime.phase;
-  if (!latest.enabled && phase === 'deferred_busy') {
+  if (!latest.enabled && !options.allowDeferredWhenDisabled && phase === 'deferred_busy') {
     phase = runtime.lastKnownLatest || pendingExtensions.length > 0 ? 'update_available' : 'idle';
   }
   if (
@@ -416,15 +418,18 @@ export function reconcilePostRestartUpgradeState(
     }
   }
   if (!upgrade || upgrade.kind !== 'upgrade') return state;
+  if (
+    upgrade.phase !== 'completed' &&
+    upgrade.phase !== 'rolled_back' &&
+    upgrade.phase !== 'failed'
+  ) {
+    return state;
+  }
+
+  const upgradeKey = `${upgrade.startedAt}|${upgrade.phase}|${upgrade.targetVersion}|${upgrade.updatedAt}`;
+  if (state.lastConsumedUpgradeKey === upgradeKey) return state;
 
   if (upgrade.phase === 'rolled_back' || upgrade.phase === 'failed') {
-    const alreadyRecorded =
-      state.lastAttemptAt === upgrade.updatedAt &&
-      state.phase === 'failed' &&
-      (upgrade.targetVersion === currentVersion ||
-        state.skippedVersions.includes(upgrade.targetVersion));
-    if (alreadyRecorded) return state;
-
     const toSkip: string[] = [];
     const errorText = upgrade.lastError ?? '';
     const shouldBlacklist =
@@ -439,7 +444,9 @@ export function reconcilePostRestartUpgradeState(
       }
     }
     const skippedVersions = appendSkippedVersions(state.skippedVersions, toSkip);
-    const pausedUntil = new Date(nowMs + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString();
+    const failureTs = Date.parse(upgrade.updatedAt);
+    const backoffBaseMs = Number.isFinite(failureTs) ? failureTs : nowMs;
+    const pausedUntil = new Date(backoffBaseMs + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString();
     const lastError = (
       upgrade.lastError ??
       `升级到 ${upgrade.targetVersion} 失败，已自动回退至 ${upgrade.rollbackVersion ?? currentVersion}`
@@ -448,6 +455,7 @@ export function reconcilePostRestartUpgradeState(
       ...latest,
       phase: 'failed',
       lastAttemptAt: upgrade.updatedAt,
+      lastConsumedUpgradeKey: upgradeKey,
       lastError,
       pausedUntil,
       skippedVersions,
@@ -459,18 +467,13 @@ export function reconcilePostRestartUpgradeState(
     }));
   }
 
-  if (
-    upgrade.phase === 'completed' &&
-    upgrade.targetVersion === currentVersion &&
-    (!state.lastUpgradedAt ||
-      upgrade.updatedAt > state.lastUpgradedAt ||
-      state.phase === 'updating')
-  ) {
+  if (upgrade.phase === 'completed' && upgrade.targetVersion === currentVersion) {
     return updateAutoUpdateRuntimeState(stateDir, (latest) => ({
       ...latest,
       phase: 'idle',
       lastUpgradedAt: upgrade.updatedAt,
       lastUpgradedVersion: upgrade.targetVersion,
+      lastConsumedUpgradeKey: upgradeKey,
       lastError: null,
       pausedUntil: null,
       pendingExtensions: [],

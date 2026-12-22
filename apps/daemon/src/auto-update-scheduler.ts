@@ -14,9 +14,12 @@ import {
 } from './auto-update-config.ts';
 import { checkForUpdates, type CheckUpdatesResult } from './auto-update-checker.ts';
 import {
-  hasPendingCliUpdate,
+  buildSkippedAdditionsForFailure,
+  buildStatusSnapshot,
+  computeJitteredIntervalMs,
   isBackedOff,
   isDaemonIdleForUpdate,
+  resolveExecutablePlan,
   type AutoUpdateApplyPlan,
   type AutoUpdateApplyResult,
   type AutoUpdateLogger,
@@ -84,8 +87,8 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     timer.unref();
   }
 
-  function computeJitteredIntervalMs(intervalMin: number): number {
-    return Math.max(1000, Math.round(intervalMin * 60_000 * (0.9 + random() * 0.2)));
+  function nextIntervalMs(intervalMin: number): number {
+    return computeJitteredIntervalMs(intervalMin, random);
   }
 
   function reconcileState(): AutoUpdateState {
@@ -114,20 +117,12 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     state: AutoUpdateState,
     eligibility: AutoUpdateEligibility,
   ): AutoUpdateStatusSnapshot {
-    const effectivePending = state.includeExtensions ? state.pendingExtensions : [];
-    const hasUpdate =
-      hasPendingCliUpdate(state, deps.currentVersion) || effectivePending.length > 0;
-    return {
-      ...state,
-      pendingExtensions: effectivePending,
-      currentVersion: deps.currentVersion,
-      eligible: eligibility.eligible,
-      ineligibleReason: eligibility.ineligibleReason,
-      ineligibleMessage: eligibility.ineligibleMessage,
-      canSelfRestart: eligibility.canSelfRestart,
-      hasUpdate,
-      expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
-    };
+    return buildStatusSnapshot(
+      state,
+      deps.currentVersion,
+      eligibility,
+      AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
+    );
   }
 
   async function getStatus(): Promise<AutoUpdateStatusSnapshot> {
@@ -203,7 +198,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       idleSinceMs = null;
       clearCycleTimer();
     } else if (started && eligibility.eligible) {
-      scheduleNext(computeJitteredIntervalMs(next.checkIntervalMin));
+      scheduleNext(nextIntervalMs(next.checkIntervalMin));
     }
     return buildSnapshot(next, eligibility);
   }
@@ -223,16 +218,11 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 512);
       const shouldBlacklist = !isTransientUpgradeFailure(message);
       updateAutoUpdateRuntimeState(deps.stateDir, (latest) => {
-        const additions: string[] = [];
-        if (shouldBlacklist) {
-          if (plan.targetVersion && plan.targetVersion !== deps.currentVersion) {
-            additions.push(plan.targetVersion);
-          } else {
-            for (const ext of plan.pendingExtensions) {
-              additions.push(`${ext.packageName}@${ext.latestVersion}`);
-            }
-          }
-        }
+        const additions = buildSkippedAdditionsForFailure(
+          plan,
+          deps.currentVersion,
+          shouldBlacklist,
+        );
         const skippedVersions = appendSkippedVersions(latest.skippedVersions, additions);
         return {
           ...latest,
@@ -252,7 +242,9 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     }
   }
 
-  async function prepareApply(options: { force?: boolean } = {}): Promise<AutoUpdateApplyResult> {
+  async function prepareApply(
+    options: { force?: boolean; onAborted?: () => void } = {},
+  ): Promise<AutoUpdateApplyResult> {
     const force = options.force === true;
     reconcileState();
     const eligibility = await evaluateEligibility();
@@ -306,11 +298,8 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     }
 
     const latestConfig = readAutoUpdateState(deps.stateDir);
-    const effectiveExtensions = latestConfig.includeExtensions ? snapshot.pendingExtensions : [];
-    const cliTarget = hasPendingCliUpdate(latestConfig, deps.currentVersion)
-      ? (latestConfig.lastKnownLatest ?? undefined)
-      : undefined;
-    if (!cliTarget && effectiveExtensions.length === 0) {
+    const plan = resolveExecutablePlan(latestConfig, deps.currentVersion, eligibility.entryScript);
+    if (!plan) {
       return {
         applied: false,
         reason: 'up_to_date',
@@ -321,25 +310,49 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       };
     }
 
-    const plan: AutoUpdateApplyPlan = {
-      entryScript: eligibility.entryScript,
-      ...(cliTarget ? { targetVersion: cliTarget } : {}),
-      pendingExtensions: effectiveExtensions,
-    };
-
     return {
       applied: true,
       expectedReturnSec: AUTO_UPDATE_UPGRADE_EXPECTED_RETURN_SEC,
-      targetVersion: cliTarget ?? null,
-      pendingExtensions: [...effectiveExtensions],
+      targetVersion: plan.targetVersion ?? null,
+      pendingExtensions: [...plan.pendingExtensions],
       trigger: async () => {
+        const abort = () => {
+          options.onAborted?.();
+          deps.releaseRestartClaim?.();
+        };
         if (force) {
           updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
             ...latest,
             pausedUntil: null,
           }));
+          await triggerUpgradeAndRecord(plan);
+          return;
         }
-        await triggerUpgradeAndRecord(plan);
+        // P1-5: Non-force manual apply shares the final idle + admission check before handoff.
+        const finalIdle = await isDaemonIdleForUpdate({
+          listLocalSessions: deps.listLocalSessions,
+          hasActiveInteractions: deps.hasActiveInteractions,
+        });
+        if (!finalIdle.idle || closed || deps.isDraining?.()) {
+          abort();
+          idleSinceMs = null;
+          updateAutoUpdateRuntimeState(
+            deps.stateDir,
+            (latest) => ({ ...latest, phase: 'deferred_busy' }),
+            { allowDeferredWhenDisabled: true },
+          );
+          return;
+        }
+        const refreshedPlan = resolveExecutablePlan(
+          readAutoUpdateState(deps.stateDir),
+          deps.currentVersion,
+          plan.entryScript,
+        );
+        if (!refreshedPlan) {
+          abort();
+          return;
+        }
+        await triggerUpgradeAndRecord(refreshedPlan);
       },
       status: snapshot,
     };
@@ -368,10 +381,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     if (isBackedOff(state, currentNow)) {
       const remaining = Date.parse(state.pausedUntil!) - currentNow;
       scheduleNext(
-        Math.min(
-          Math.max(remaining, busyRetryMs),
-          computeJitteredIntervalMs(state.checkIntervalMin),
-        ),
+        Math.min(Math.max(remaining, busyRetryMs), nextIntervalMs(state.checkIntervalMin)),
       );
       return;
     }
@@ -390,15 +400,14 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
         return;
       }
       if (!checked.hasUpdate) {
-        scheduleNext(computeJitteredIntervalMs(state.checkIntervalMin));
+        scheduleNext(nextIntervalMs(state.checkIntervalMin));
         return;
       }
     }
 
-    const effectiveExtensions = state.includeExtensions ? state.pendingExtensions : [];
-    if (!hasPendingCliUpdate(state, deps.currentVersion) && effectiveExtensions.length === 0) {
+    if (!resolveExecutablePlan(state, deps.currentVersion, eligibility.entryScript)) {
       idleSinceMs = null;
-      scheduleNext(computeJitteredIntervalMs(state.checkIntervalMin));
+      scheduleNext(nextIntervalMs(state.checkIntervalMin));
       return;
     }
 
@@ -458,13 +467,9 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       return;
     }
 
-    const finalExtensions = latestState.includeExtensions ? latestState.pendingExtensions : [];
-    const finalCliTarget = hasPendingCliUpdate(latestState, deps.currentVersion)
-      ? (latestState.lastKnownLatest ?? undefined)
-      : undefined;
-    if (!finalCliTarget && finalExtensions.length === 0) {
+    if (!resolveExecutablePlan(latestState, deps.currentVersion, latestEligibility.entryScript)) {
       idleSinceMs = null;
-      scheduleNext(computeJitteredIntervalMs(latestState.checkIntervalMin));
+      scheduleNext(nextIntervalMs(latestState.checkIntervalMin));
       return;
     }
 
@@ -492,11 +497,25 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       return;
     }
 
-    const plan: AutoUpdateApplyPlan = {
-      entryScript: latestEligibility.entryScript,
-      ...(finalCliTarget ? { targetVersion: finalCliTarget } : {}),
-      pendingExtensions: finalExtensions,
-    };
+    // P1-2: Re-read latest persisted config AFTER claim & final idle check so disabling
+    // enabled or includeExtensions during the async handoff window always aborts cleanly.
+    const postClaimState = readAutoUpdateState(deps.stateDir);
+    if (!postClaimState.enabled) {
+      deps.releaseRestartClaim?.();
+      idleSinceMs = null;
+      return;
+    }
+    const plan = resolveExecutablePlan(
+      postClaimState,
+      deps.currentVersion,
+      latestEligibility.entryScript,
+    );
+    if (!plan) {
+      deps.releaseRestartClaim?.();
+      idleSinceMs = null;
+      scheduleNext(nextIntervalMs(postClaimState.checkIntervalMin));
+      return;
+    }
     deps.log?.info?.(
       {
         targetVersion: plan.targetVersion ?? deps.currentVersion,
@@ -508,7 +527,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     try {
       await (deps.runClaimedTrigger ? deps.runClaimedTrigger(execute) : execute());
     } catch {
-      scheduleNext(computeJitteredIntervalMs(readAutoUpdateState(deps.stateDir).checkIntervalMin));
+      scheduleNext(nextIntervalMs(readAutoUpdateState(deps.stateDir).checkIntervalMin));
     }
   }
 

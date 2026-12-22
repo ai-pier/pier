@@ -120,7 +120,12 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
 
   async function waitForRecovery(
     runId: number,
-    before: { version: string; skipped: ReadonlySet<string>; lastUpgradedAt: string | null },
+    before: {
+      version: string;
+      targetVersion: string | null;
+      skipped: ReadonlySet<string>;
+      lastUpgradedAt: string | null;
+    },
   ) {
     const startedAt = Date.now();
     let delay = FIRST_POLL_DELAY_MS;
@@ -154,30 +159,29 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
           );
           return;
         }
-        const versionChanged = snapshot.currentVersion !== before.version;
+        // P2-1: Wait for persisted post-verify `completed` reconciliation rather than
+        // declaring success on transient version change during the 2s verification window.
         const upgradeCompleted =
           snapshot.phase === 'idle' &&
           !snapshot.lastError &&
           snapshot.lastUpgradedAt !== null &&
-          snapshot.lastUpgradedAt !== before.lastUpgradedAt;
-        if (
-          (observedOutage && snapshot.phase !== 'updating') ||
-          versionChanged ||
-          upgradeCompleted
-        ) {
+          snapshot.lastUpgradedAt !== before.lastUpgradedAt &&
+          (!before.targetVersion || snapshot.lastUpgradedVersion === before.targetVersion);
+        if (upgradeCompleted) {
           cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          if (versionChanged || upgradeCompleted) {
-            setApplyPhase('recovered');
-          } else {
-            setApplyPhase('error');
-            setApplyError(
-              snapshot.lastError ||
-                pick(
-                  '服务已恢复，但版本未更新，请检查更新日志或稍后重试。',
-                  'Service recovered, but the version did not change. Check logs or retry later.',
-                ),
-            );
-          }
+          setApplyPhase('recovered');
+          return;
+        }
+        if (observedOutage && snapshot.phase !== 'updating') {
+          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
+          setApplyPhase('error');
+          setApplyError(
+            snapshot.lastError ||
+              pick(
+                '服务已恢复，但未确认升级完成，请检查更新日志或稍后重试。',
+                'Service recovered without confirmed completion. Check logs or retry later.',
+              ),
+          );
           return;
         }
         delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
@@ -204,6 +208,7 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
     const currentStatus = query.data;
     const before = {
       version: currentStatus?.currentVersion ?? '',
+      targetVersion: currentStatus?.lastKnownLatest ?? null,
       skipped: new Set(currentStatus?.skippedVersions ?? []),
       lastUpgradedAt: currentStatus?.lastUpgradedAt ?? null,
     };

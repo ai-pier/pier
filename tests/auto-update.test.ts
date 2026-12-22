@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -22,6 +23,7 @@ import {
 } from '../apps/daemon/src/auto-update-config.ts';
 import {
   assertSafeRegistryUrl,
+  assertSafeRegistryUrlResolved,
   checkForUpdates,
   fetchLatestRegistryVersion,
   isSafeAutoUpdateVersion,
@@ -1110,4 +1112,308 @@ test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault iso
   const wBody = (await writeDuringUpdate.json()) as { error?: { code?: string } };
   assert.equal(wBody.error?.code, 'daemon_restarting_for_update');
   busyFlag = false;
+});
+
+test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-claim abort, DNS metadata SSRF, non-force apply busy abort', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-r3-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  // 1. P0-1: Transient failure (not blacklisted) is consumed exactly once; repeated getStatus() + checkNow() never extends pausedUntil
+  const onceDir = join(dir, 'exact-once');
+  mkdirSync(onceDir, { recursive: true });
+  const failTime = Date.parse('2026-12-22T10:00:00.000Z');
+  const failIso = new Date(failTime).toISOString();
+  saveUpgrade(onceDir, {
+    kind: 'upgrade',
+    phase: 'failed',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: failIso,
+    updatedAt: failIso,
+    expectedReturnSec: 180,
+    lastError: 'installing: ETIMEDOUT',
+    rollbackVersion: null,
+    activePid: 1111,
+  });
+
+  let clock = failTime + 60_000;
+  const onceSched = createAutoUpdateScheduler({
+    stateDir: onceDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => clock,
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date(clock).toISOString(),
+      cliLatest: '0.16.13',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () => {},
+  });
+
+  const st1 = await onceSched.getStatus();
+  assert.equal(st1.phase, 'failed');
+  assert.equal(st1.skippedVersions.length, 0);
+  const expectedPaused = new Date(failTime + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString();
+  assert.equal(st1.pausedUntil, expectedPaused);
+  assert.ok(st1.lastConsumedUpgradeKey);
+
+  // Advance clock by 1 hour, run checkNow() (which changes phase to update_available), then call getStatus() again:
+  // pausedUntil MUST NOT slide forward and upgrade-state.json MUST NOT be re-consumed!
+  clock += 3_600_000;
+  const checked = await onceSched.checkNow();
+  assert.equal(checked.phase, 'update_available');
+  assert.equal(checked.pausedUntil, expectedPaused);
+  clock += 3_600_000;
+  const st2 = await onceSched.getStatus();
+  assert.equal(st2.phase, 'update_available');
+  assert.equal(st2.pausedUntil, expectedPaused);
+
+  // 2. P1-4: DNS resolution returning cloud metadata / link-local IPs is blocked across checker & extension installer
+  for (const badIp of ['169.254.169.254', '::ffff:169.254.169.254', 'fe80::1', '0.0.0.0']) {
+    await assert.rejects(
+      () =>
+        assertSafeRegistryUrlResolved('https://evil-rebind.example.test/', {
+          lookupImpl: async () => [{ address: badIp, family: badIp.includes(':') ? 6 : 4 }],
+        }),
+      /Unsafe registry DNS resolution rejected/,
+    );
+  }
+  await assert.rejects(
+    () =>
+      fetchLatestRegistryVersion('@ai-pier/cli', 'https://evil-rebind.example.test/', {
+        lookupImpl: async () => [{ address: '169.254.169.254', family: 4 }],
+        fetchImpl: async () => {
+          throw new Error('fetch should not be called after DNS SSRF block');
+        },
+      }),
+    /Unsafe registry DNS resolution rejected/,
+  );
+  const extDnsDir = join(dir, 'ext-dns');
+  const extMod = join(
+    extDnsDir,
+    'plugin-packages',
+    'i1',
+    'node_modules',
+    '@acme',
+    'dns',
+    'index.js',
+  );
+  mkdirSync(join(extDnsDir, 'plugin-packages', 'i1', 'node_modules', '@acme', 'dns'), {
+    recursive: true,
+  });
+  writeFileSync(extMod, '');
+  writeFileSync(
+    join(extDnsDir, 'plugins.json'),
+    JSON.stringify([
+      {
+        id: 'dns',
+        module: extMod,
+        source: '@acme/dns',
+        registry: 'https://evil-rebind.example.test/',
+      },
+    ]),
+  );
+  let addPlugCalled = false;
+  const dnsExtRes = await upgradePendingExtensions(
+    extDnsDir,
+    [
+      {
+        kind: 'plugin',
+        id: 'dns',
+        packageName: '@acme/dns',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+      },
+    ],
+    {
+      lookupImpl: async () => [{ address: '169.254.169.254', family: 4 }],
+      addPlugins: async () => {
+        addPlugCalled = true;
+        return { file: join(extDnsDir, 'plugins.json'), added: [], restartRequired: true };
+      },
+    },
+  );
+  assert.equal(addPlugCalled, false);
+  assert.equal(dnsExtRes[0].upgraded, false);
+  assert.match(dnsExtRes[0].error ?? '', /Unsafe registry DNS resolution rejected/);
+
+  // 3. P1-2: Disabling master toggle during claimRestart() aborts stale plan and releases claim
+  const disDir = join(dir, 'disable-post-claim');
+  let disClock = Date.parse('2026-12-22T11:00:00.000Z');
+  patchAutoUpdateConfig(disDir, { enabled: true, idleGraceSec: 60 });
+  writeAutoUpdateState(disDir, {
+    ...readAutoUpdateState(disDir),
+    lastCheckedAt: new Date(disClock).toISOString(),
+    lastKnownLatest: '0.16.13',
+    phase: 'update_available',
+  });
+  let disReleased = 0;
+  let disApplied = 0;
+  const disSched = createAutoUpdateScheduler({
+    stateDir: disDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => disClock,
+    claimRestart: async () => {
+      // User flips enabled: false while claimRestart is awaiting!
+      patchAutoUpdateConfig(disDir, { enabled: false });
+      return { ok: true };
+    },
+    releaseRestartClaim: () => {
+      disReleased += 1;
+    },
+    triggerUpgrade: async () => {
+      disApplied += 1;
+    },
+  });
+  await disSched.runCycleNow();
+  disClock += 65_000;
+  await disSched.runCycleNow();
+  assert.equal(disReleased, 1);
+  assert.equal(disApplied, 0);
+
+  // 4. P1-5 & P0-2: Non-force manual apply becoming busy after 202 aborts + releases claim;
+  //    once irreversible update starts, SSE (/api/events) AND plugin WS upgrade get 503!
+  const srvDir = join(dir, 'srv-r3');
+  let idlePollCount = 0;
+  let srvTriggerCount = 0;
+  let releaseHold: (() => void) | undefined;
+  const srvSched = createAutoUpdateScheduler({
+    stateDir: srvDir,
+    currentVersion: '0.16.12',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => {
+      idlePollCount += 1;
+      // 1st check (during prepareApply before HTTP 202): idle;
+      // 2nd check (inside setImmediate right before handoff): running!
+      return idlePollCount === 1
+        ? [fakeSession()]
+        : [fakeSession({ activity: { state: 'running' } })];
+    },
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date().toISOString(),
+      cliLatest: '0.16.13',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () => {
+      srvTriggerCount += 1;
+      await new Promise<void>((r) => {
+        releaseHold = r;
+      });
+    },
+  });
+  const srvJournal = new SendJournal(srvDir);
+  const srvApp = buildServer({
+    service: new PierService([], () => true),
+    journal: srvJournal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: srvSched,
+    plugins: [
+      {
+        protocolVersion: 1,
+        id: 'ws-guard',
+        name: 'WS Guard',
+        server(host) {
+          host.registerWebSocket('/live', () => {});
+        },
+      },
+    ],
+  });
+  const srvBase = await srvApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    releaseHold?.();
+    await srvApp.close();
+  });
+  const auth = { authorization: `Bearer ${srvJournal.token}` };
+
+  await fetch(srvBase + '/api/system/auto-update/check', { method: 'POST', headers: auth });
+
+  // Non-force apply: idle at prepareApply (returns 202), then busy in setImmediate before handoff!
+  const res202 = await fetch(srvBase + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(res202.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(idlePollCount, 2);
+  assert.equal(
+    srvTriggerCount,
+    0,
+    'Non-force apply must abort when daemon becomes busy before handoff',
+  );
+  assert.equal(readAutoUpdateState(srvDir).phase, 'deferred_busy');
+
+  // Claim must have been released so force apply now succeeds!
+  const force202 = await fetch(srvBase + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(force202.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(srvTriggerCount, 1);
+
+  // P0-2: During irreversible update, SSE (/api/events) AND plugin WS upgrade MUST return 503!
+  const sseBlocked = await fetch(srvBase + '/api/events', {
+    headers: { ...auth, accept: 'text/event-stream' },
+  });
+  assert.equal(sseBlocked.status, 503);
+  assert.equal(
+    ((await sseBlocked.json()) as { error?: { code?: string } }).error?.code,
+    'daemon_restarting_for_update',
+  );
+
+  const wsBlocked = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      srvBase + '/api/plugins/ws-guard/live',
+      {
+        method: 'GET',
+        headers: {
+          ...auth,
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => resolveReq({ status: res.statusCode ?? 0, body }));
+      },
+    );
+    req.on('error', rejectReq);
+    req.end();
+  });
+  assert.equal(wsBlocked.status, 503);
+  assert.equal(
+    (JSON.parse(wsBlocked.body) as { error?: { code?: string } }).error?.code,
+    'daemon_restarting_for_update',
+  );
+
+  // Health & auto-update status remain reachable (200)
+  assert.equal((await fetch(srvBase + '/api/access/password/status')).status, 200);
+  assert.equal((await fetch(srvBase + '/api/system/auto-update', { headers: auth })).status, 200);
 });

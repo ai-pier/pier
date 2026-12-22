@@ -1,6 +1,10 @@
 import { isAbsolute } from 'node:path';
 import type { PendingExtensionUpdate } from './auto-update-config.ts';
-import { assertSafeRegistryUrl } from './auto-update-checker.ts';
+import {
+  assertSafeRegistryUrl,
+  assertSafeRegistryUrlResolved,
+  type LookupLike,
+} from './auto-update-checker.ts';
 import { readEntries } from './plugin-manifest.ts';
 import { addPluginEntries } from './plugins.ts';
 import { readRuntimePackageMetadata, upsertRuntimePackage } from './runtime-package-metadata.ts';
@@ -28,6 +32,7 @@ export interface UpgradeExtensionResult {
 export interface UpgradeExtensionsDeps {
   env?: NodeJS.ProcessEnv;
   installTimeoutMs?: number;
+  lookupImpl?: LookupLike;
   addPlugins?: typeof addPluginEntries;
   addRuntimes?: typeof addRuntimeEntries;
   upsertRuntimeMeta?: typeof upsertRuntimePackage;
@@ -83,7 +88,12 @@ export async function upgradePendingExtensions(
         }
         // Prefer live installed registry from plugins.json over stale cached pending item.
         const rawRegistry = existing.registry ?? item.registry;
-        const registry = rawRegistry ? assertSafeRegistryUrl(rawRegistry) : undefined;
+        const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addPlugins;
+        const registry = rawRegistry
+          ? shouldResolveDns
+            ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
+            : assertSafeRegistryUrl(rawRegistry)
+          : undefined;
         const options =
           existing.options && Object.keys(existing.options).length > 0
             ? existing.options
@@ -134,7 +144,12 @@ export async function upgradePendingExtensions(
 
       // Prefer live recorded registry from runtime-packages/metadata.json over stale cache.
       const rawRegistry = metadata[item.packageName]?.registry ?? item.registry;
-      const registry = rawRegistry ? assertSafeRegistryUrl(rawRegistry) : undefined;
+      const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addRuntimes;
+      const registry = rawRegistry
+        ? shouldResolveDns
+          ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
+          : assertSafeRegistryUrl(rawRegistry)
+        : undefined;
       let preservedAnyOptions = false;
 
       for (let idx = 0; idx < matchingEntries.length; idx++) {

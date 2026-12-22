@@ -1,5 +1,7 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { readEntriesIsolated } from './plugin-manifest.ts';
@@ -152,7 +154,12 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
+export type LookupLike = (
+  hostname: string,
+  options: { all: true; verbatim?: boolean },
+) => Promise<ReadonlyArray<{ address: string; family: number }>>;
+
+export function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     lower === '0.0.0.0' ||
@@ -164,14 +171,17 @@ function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
   ) {
     return true;
   }
-  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  const mappedV4 = lower.startsWith('::ffff:') ? lower.slice('::ffff:'.length) : lower;
+  if (mappedV4 === '0.0.0.0') return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(mappedV4)) return true;
+  if (/^::ffff:a9fe:[0-9a-f]{1,4}$/.test(lower)) return true;
   if (/^fe[89ab][0-9a-f]:/i.test(lower)) return true;
   return false;
 }
 
 /**
  * Validates registry URLs against SSRF:
- * - Rejects link-local / cloud metadata addresses (e.g. 169.254.169.254, fe80::, metadata.google.internal).
+ * - Rejects link-local / cloud metadata addresses (e.g. 169.254.169.254, fe80::, ::ffff:169.254.169.254, metadata.google.internal).
  * - Requires HTTPS for remote registries; allows plain HTTP only for explicit loopback hosts.
  */
 export function assertSafeRegistryUrl(raw: string): string {
@@ -182,6 +192,31 @@ export function assertSafeRegistryUrl(raw: string): string {
   }
   if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
     throw new Error(`Insecure non-loopback HTTP registry rejected: ${parsed.origin}`);
+  }
+  return safe;
+}
+
+/**
+ * Unified async registry SSRF guard shared by both version checking and extension
+ * installation: validates the URL and resolves non-loopback hostnames via DNS to
+ * block hostnames that resolve to cloud metadata / link-local addresses.
+ */
+export async function assertSafeRegistryUrlResolved(
+  raw: string,
+  options: { lookupImpl?: LookupLike } = {},
+): Promise<string> {
+  const safe = assertSafeRegistryUrl(raw);
+  const parsed = new URL(safe);
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isLoopbackHost(bareHost) || isIP(bareHost) !== 0) return safe;
+
+  const lookupFn: LookupLike =
+    options.lookupImpl ?? ((host, opts) => dnsLookup(host, { all: true, verbatim: opts.verbatim }));
+  const records = await lookupFn(bareHost, { all: true, verbatim: true });
+  for (const record of records) {
+    if (isBlockedMetadataOrLinkLocalHost(record.address)) {
+      throw new Error(`Unsafe registry DNS resolution rejected for ${bareHost}: ${record.address}`);
+    }
   }
   return safe;
 }
@@ -199,9 +234,19 @@ export type FetchLike = (
 export async function fetchLatestRegistryVersion(
   packageName: string,
   registry: string,
-  options: { fetchImpl?: FetchLike; timeoutMs?: number; signal?: AbortSignal } = {},
+  options: {
+    fetchImpl?: FetchLike;
+    lookupImpl?: LookupLike;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<string | null> {
-  const safeRegistry = assertSafeRegistryUrl(registry).replace(/\/+$/, '');
+  const shouldResolveDns = Boolean(options.lookupImpl) || !options.fetchImpl;
+  const safeRegistry = (
+    shouldResolveDns
+      ? await assertSafeRegistryUrlResolved(registry, { lookupImpl: options.lookupImpl })
+      : assertSafeRegistryUrl(registry)
+  ).replace(/\/+$/, '');
   const initialOrigin = new URL(safeRegistry).origin;
   const encoded = encodeURIComponent(packageName);
   let url = `${safeRegistry}/${encoded}/latest`;
@@ -222,7 +267,11 @@ export async function fetchLatestRegistryVersion(
         throw new Error(`Registry redirect rejected for ${packageName}: HTTP ${response.status}`);
       }
       const nextUrl = new URL(location, url);
-      assertSafeRegistryUrl(nextUrl.href);
+      if (shouldResolveDns) {
+        await assertSafeRegistryUrlResolved(nextUrl.href, { lookupImpl: options.lookupImpl });
+      } else {
+        assertSafeRegistryUrl(nextUrl.href);
+      }
       if (nextUrl.origin !== initialOrigin) {
         throw new Error(
           `Registry cross-origin redirect rejected for ${packageName}: ${nextUrl.origin}`,

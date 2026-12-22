@@ -92,8 +92,65 @@ export interface AutoUpdateScheduler {
   getStatus(): Promise<AutoUpdateStatusSnapshot>;
   updateConfig(patch: AutoUpdateConfigPatch): Promise<AutoUpdateStatusSnapshot>;
   checkNow(): Promise<AutoUpdateStatusSnapshot>;
-  prepareApply(options?: { force?: boolean }): Promise<AutoUpdateApplyResult>;
+  prepareApply(options?: {
+    force?: boolean;
+    onAborted?: () => void;
+  }): Promise<AutoUpdateApplyResult>;
   runCycleNow(): Promise<void>;
+}
+
+export function resolveExecutablePlan(
+  state: AutoUpdateState,
+  currentVersion: string,
+  entryScript: string,
+): AutoUpdateApplyPlan | null {
+  const pendingExtensions = state.includeExtensions ? state.pendingExtensions : [];
+  const targetVersion = hasPendingCliUpdate(state, currentVersion)
+    ? (state.lastKnownLatest ?? undefined)
+    : undefined;
+  if (!targetVersion && pendingExtensions.length === 0) return null;
+  return {
+    entryScript,
+    ...(targetVersion ? { targetVersion } : {}),
+    pendingExtensions,
+  };
+}
+
+export function computeJitteredIntervalMs(intervalMin: number, random: () => number): number {
+  return Math.max(1000, Math.round(intervalMin * 60_000 * (0.9 + random() * 0.2)));
+}
+
+export function buildSkippedAdditionsForFailure(
+  plan: AutoUpdateApplyPlan,
+  currentVersion: string,
+  shouldBlacklist: boolean,
+): string[] {
+  if (!shouldBlacklist) return [];
+  if (plan.targetVersion && plan.targetVersion !== currentVersion) {
+    return [plan.targetVersion];
+  }
+  return plan.pendingExtensions.map((ext) => `${ext.packageName}@${ext.latestVersion}`);
+}
+
+export function buildStatusSnapshot(
+  state: AutoUpdateState,
+  currentVersion: string,
+  eligibility: AutoUpdateEligibility,
+  expectedReturnSec: number,
+): AutoUpdateStatusSnapshot {
+  const effectivePending = state.includeExtensions ? state.pendingExtensions : [];
+  const hasUpdate = hasPendingCliUpdate(state, currentVersion) || effectivePending.length > 0;
+  return {
+    ...state,
+    pendingExtensions: effectivePending,
+    currentVersion,
+    eligible: eligibility.eligible,
+    ineligibleReason: eligibility.ineligibleReason,
+    ineligibleMessage: eligibility.ineligibleMessage,
+    canSelfRestart: eligibility.canSelfRestart,
+    hasUpdate,
+    expectedReturnSec,
+  };
 }
 
 export async function isDaemonIdleForUpdate(deps: IdleCheckDeps): Promise<IdleCheckResult> {
