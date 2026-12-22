@@ -21,6 +21,7 @@ import { ConfirmDialogProvider } from './ConfirmDialog.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { useTheme, type ThemeMode } from './orchestration.ts';
 import {
+  appBase,
   defaultDraftStore,
   hasUnsavedEphemeralDrafts,
   isStandaloneShowcase,
@@ -299,6 +300,20 @@ if (
   location.pathname === '/examples/index.html'
 ) {
   const { createExampleSource } = await import('./examples-source.ts');
+  let demoOverlay: import('./docs-site/docs-overlay-sanitize.ts').DocsOverlayManifest | null = null;
+  const hasDemoExt =
+    document.querySelector<HTMLMetaElement>('meta[name="pier-demo-extensions"]')?.content === '1';
+  if (hasDemoExt) {
+    try {
+      const [{ sanitizeDocsOverlay }, res] = await Promise.all([
+        import('./docs-site/docs-overlay-sanitize.ts'),
+        fetch(`${appBase()}docs-overlay.json`),
+      ]);
+      if (res.ok) demoOverlay = sanitizeDocsOverlay(await res.json());
+    } catch {
+      /* optional demo overlay */
+    }
+  }
   function DemoWorkspaceInner() {
     useVisualViewport();
     const { locale } = useLocale();
@@ -308,7 +323,10 @@ if (
       const id = params.get('scenario') ?? params.get('view');
       return demoScenarioOptions.find((item) => item.id === id)?.id ?? 'context';
     });
-    const demo = useMemo(() => createExampleSource(scenario, locale), [scenario, locale]);
+    const demo = useMemo(
+      () => createExampleSource(scenario, locale, demoOverlay),
+      [scenario, locale],
+    );
     const queries = useMemo(
       () => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 1500 } } }),
       [demo],

@@ -60,20 +60,19 @@ const scratchNotesFiles: readonly MockFileNode[] = [
     name: 'launch-plan.md',
     dir: './',
     lang: 'markdown',
-    content: `# Q2 Launch Plan & Positioning (Non-Git Folder)
+    content: `# Q1 Launch Plan & Positioning
 
 - [x] Finalize 3 core story pillars & competitor comparison table
-- [x] Confirm Git tools stay hidden automatically in non-code folders
-- [ ] Sync final hero copy with the frontend polish session`,
+- [x] Keep public copy jargon-free with verified first-hand metrics
+- [ ] Export final one-page .pdf executive briefing`,
   },
   {
     path: 'competitor-brief.md',
     name: 'competitor-brief.md',
     dir: './',
     lang: 'markdown',
-    content: `Directory: /Users/alex/q2-launch-docs
-This is a plain document folder with no .git directory.
-Git tools stay hidden automatically so planning and writing remain distraction-free.`,
+    content: `Workspace: /Users/alex/q1-launch-gtm
+Focused planning workspace with isolated shared memory for Q1 Research & Launch GTM.`,
   },
 ];
 

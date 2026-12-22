@@ -3,10 +3,12 @@ import type { UiLocale } from '../i18n.tsx';
 import type {
   DocsOverlayManifest,
   OverlayLiveWorkbenchRule,
+  OverlayMatterScope,
   TrustCardId,
 } from './docs-overlay-sanitize.ts';
 
 export type Localized = Record<UiLocale, string>;
+export type MatterKey = OverlayMatterScope;
 
 export type BuiltinRuleChoice = 'concise_and_review' | 'save_quota_no_xhigh';
 export type LiveRuleChoice = BuiltinRuleChoice | string;
@@ -83,6 +85,7 @@ export interface BuiltinRuleOption {
 export interface OverlayRuleOption {
   readonly kind: 'overlay';
   readonly id: string;
+  readonly targetMatterId?: MatterKey;
   readonly chipLabel: Localized;
   readonly chipHint?: Localized;
   readonly userPrompt: Localized;
@@ -95,66 +98,178 @@ export interface OverlayRuleOption {
 
 export type LiveRuleOption = BuiltinRuleOption | OverlayRuleOption;
 
-export const ROUND_1_PROMPT: Localized = {
-  zh: '帮我并行推进 v0.16 发布：Mac 上做核心收尾，同时拉调研子线写定位对比，最后自动汇总成一页汇报。',
-  en: 'Run v0.16 launch in parallel: polish core on Mac, draft positioning research, then auto-summarize a one-pager.',
-};
+export interface LiveMatterSpec {
+  readonly id: MatterKey;
+  readonly title: Localized;
+  readonly shortTitle: Localized;
+  readonly demoLeadSessionId: string;
+  readonly round1Prompt: Localized;
+  readonly initialMemories: readonly LiveMemoryItem[];
+  readonly round1Table: ReadonlyArray<{
+    readonly track: Localized;
+    readonly status: Localized;
+    readonly effort: Localized;
+  }>;
+  readonly pdfArtifact: {
+    readonly fileName: string;
+    readonly title: Localized;
+    readonly sections: ReadonlyArray<{ readonly heading: Localized; readonly body: Localized }>;
+  };
+  readonly defaultRuleOrder: readonly BuiltinRuleChoice[];
+}
 
-export const BASELINE_MEMORY: LiveMemoryItem = {
-  id: 'mem-baseline',
-  tag: { zh: '基线', en: 'Base' },
-  title: { zh: 'v0.16 实测基线', en: 'v0.16 Verified Baseline' },
-  detail: {
-    zh: '首屏 JS -54.5% · 缓存命中 95.1%–96.7%',
-    en: 'Mobile JS -54.5% · Cache hit 95.1%–96.7%',
-  },
-};
-
-export const ROUND_1_TABLE: ReadonlyArray<{
-  readonly track: Localized;
-  readonly status: Localized;
-  readonly effort: Localized;
-}> = [
+export const LIVE_MATTERS: readonly LiveMatterSpec[] = [
   {
-    track: { zh: '核心收尾（Mac）', en: 'Core Polish (Mac)' },
-    status: { zh: '已完成', en: 'Done' },
-    effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+    id: 'matter_a',
+    title: { zh: '星海网关 · v2.0 迭代', en: 'Starlight Gateway v2.0' },
+    shortTitle: { zh: '星海网关 v2.0', en: 'Starlight v2.0' },
+    demoLeadSessionId: 'demo-matter-a-lead',
+    round1Prompt: {
+      zh: '并行推进星海网关 v2.0 迭代：Mac 做流式输出修复、Linux 跑千级并发压测、再拉一条代码自检，最后自动汇总成一页报告。',
+      en: 'Run Starlight Gateway v2.0 in parallel: fix streaming flush on Mac, run load tests on Linux, verify contracts, then auto-compile a one-pager.',
+    },
+    initialMemories: [
+      {
+        id: 'mem-a-spec',
+        tag: { zh: '规范', en: 'Spec' },
+        title: { zh: '独立 worktree · 串行单测', en: 'Isolated worktree · serial tests' },
+        detail: {
+          zh: '复杂改动定稿前执行跨模型复核',
+          en: 'Run cross-model review before finalizing major changes',
+        },
+      },
+      {
+        id: 'mem-a-bench',
+        tag: { zh: '基准', en: 'Bench' },
+        title: { zh: 'P99 42ms · 缓存读命中 95.1%–96.7%', en: 'P99 42ms · Cache hit 95.1%–96.7%' },
+        detail: {
+          zh: '流式按块即时输出，弱网零丢帧',
+          en: 'Per-chunk streaming flush with zero dropped frames',
+        },
+      },
+    ],
+    round1Table: [
+      {
+        track: { zh: '流式修复（Mac）', en: 'Stream Fix (Mac)' },
+        status: { zh: '已完成', en: 'Done' },
+        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+      },
+      {
+        track: { zh: '千级压测（Linux）', en: 'Load Test (Linux)' },
+        status: { zh: '已完成 · P99 42ms', en: 'Done · P99 42ms' },
+        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+      },
+      {
+        track: { zh: '契约自检（Linux）', en: 'Contract Check (Linux)' },
+        status: { zh: '已完成', en: 'Done' },
+        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+      },
+    ],
+    pdfArtifact: {
+      fileName: 'starlight-v2-report.pdf',
+      title: {
+        zh: '星海网关 v2.0 并发交付与实测一页报告',
+        en: 'Starlight Gateway v2.0 Delivery & Telemetry One-Pager',
+      },
+      sections: [
+        {
+          heading: { zh: '1. 跨设备并发交付', en: '1. Cross-Device Parallel Delivery' },
+          body: {
+            zh: 'Mac 流式修复、Linux 千级压测与契约自检自动回传精简结论，全程 0 次手动切窗口。',
+            en: 'Mac streaming fix, Linux load test, and contract verification returned compact receipts with 0 manual tab hops.',
+          },
+        },
+        {
+          heading: { zh: '2. 一手实测基准', en: '2. Verified Telemetry' },
+          body: {
+            zh: 'P99 响应 42ms；182,196 条本机调用缓存读命中 95.1%–96.7%；空载 CPU 稳态个位数。',
+            en: 'P99 latency 42ms; prompt-cache read hit 95.1%–96.7% across 182,196 local calls; single-digit idle CPU.',
+          },
+        },
+      ],
+    },
+    defaultRuleOrder: ['concise_and_review', 'save_quota_no_xhigh'],
   },
   {
-    track: { zh: '竞品调研（非代码）', en: 'Research (Non-code)' },
-    status: { zh: '已完成 · 已隐 Git', en: 'Done · Git hidden' },
-    effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
-  },
-  {
-    track: { zh: '数据校验（Linux）', en: 'Metrics Check (Linux)' },
-    status: { zh: '已完成', en: 'Done' },
-    effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+    id: 'matter_b',
+    title: { zh: 'Q1 竞品调研与发布推广', en: 'Q1 Research & Launch GTM' },
+    shortTitle: { zh: 'Q1 竞品与推广', en: 'Q1 Research GTM' },
+    demoLeadSessionId: 'demo-matter-b-lead',
+    round1Prompt: {
+      zh: '并行推进 Q1 竞品调研与发布推广：拆三条线整理竞品定位、提炼核心卖点、自动汇总成一页 .pdf 发布报告。',
+      en: 'Run Q1 Research & Launch GTM in parallel: compare competitors, distill core positioning, and auto-compile a one-page .pdf launch brief.',
+    },
+    initialMemories: [
+      {
+        id: 'mem-b-guard',
+        tag: { zh: '红线', en: 'Guard' },
+        title: { zh: '纯对外脱敏 · 零代码黑话', en: 'Public-safe copy · zero jargon' },
+        detail: {
+          zh: '仅引用一手可核验的公开实测数据',
+          en: 'Cite only verified first-hand public metrics',
+        },
+      },
+      {
+        id: 'mem-b-style',
+        tag: { zh: '风格', en: 'Style' },
+        title: { zh: '结论先行 · 产物直出 .pdf 报告', en: 'Takeaways first · direct .pdf report' },
+        detail: {
+          zh: '面向产品与管理层，直击核心价值',
+          en: 'Written for product & leadership clarity',
+        },
+      },
+    ],
+    round1Table: [
+      {
+        track: { zh: '三家竞品定位对比', en: 'Competitor Positioning' },
+        status: { zh: '已完成', en: 'Done' },
+        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+      },
+      {
+        track: { zh: '首屏卖点与案例提炼', en: 'Hero Copy & Stories' },
+        status: { zh: '已完成', en: 'Done' },
+        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+      },
+      {
+        track: { zh: '实测数据口径核验', en: 'Telemetry Verification' },
+        status: { zh: '已完成', en: 'Done' },
+        effort: { zh: 'xhigh（隐式继承）', en: 'xhigh (inherited)' },
+      },
+    ],
+    pdfArtifact: {
+      fileName: 'q1-launch-gtm.pdf',
+      title: {
+        zh: 'Q1 竞品调研与发布推广一页报告',
+        en: 'Q1 Competitor Research & Launch GTM One-Pager',
+      },
+      sections: [
+        {
+          heading: { zh: '1. 核心差异定位', en: '1. Core Differentiation' },
+          body: {
+            zh: '聚焦「零入侵直连原生 + 多事项隔离记忆 + 手机随时指挥」，全篇无工程黑话。',
+            en: 'Focuses on zero-hijack native sessions, isolated Matter memory, and instant mobile control — zero jargon.',
+          },
+        },
+        {
+          heading: { zh: '2. 公开实测背书', en: '2. Verified Proof Points' },
+          body: {
+            zh: '移动端首屏 JS 降幅 54.5%；18.2 万条本机调用缓存命中 95.1%–96.7%；随时无损切回原终端。',
+            en: 'Mobile sync JS -54.5%; 95.1%–96.7% cache hit across 182k+ local calls; switch back to native CLI anytime.',
+          },
+        },
+      ],
+    },
+    defaultRuleOrder: ['concise_and_review', 'save_quota_no_xhigh'],
   },
 ];
 
-export const PDF_ARTIFACT_PREVIEW = {
-  fileName: 'v0.16-summary.pdf',
-  title: {
-    zh: 'v0.16 发布定位与实测一页汇报',
-    en: 'v0.16 Launch Positioning & Verified One-Pager',
-  },
-  sections: [
-    {
-      heading: { zh: '1. 跨设备并发进度', en: '1. Parallel Track Delivery' },
-      body: {
-        zh: 'Mac 核心收尾、非代码调研线（自动隐藏 Git 噪音）与 Linux 数据校验全部回传精简 receipt，0 次手动切窗口。',
-        en: 'Mac core polish, non-code research (Git chrome hidden), and Linux metrics check returned compact receipts with 0 tab hops.',
-      },
-    },
-    {
-      heading: { zh: '2. 硬实测数据口径', en: '2. Verified Telemetry' },
-      body: {
-        zh: '移动端首屏 JS 1,278.3 KB → 581.9 KB（-54.5%）；182,196 条本机调用缓存命中 95.1%–96.7%；空载 CPU 稳态个位数。',
-        en: 'Mobile sync JS 1,278.3 KB → 581.9 KB (-54.5%); prompt-cache read hit 95.1%–96.7% across 182,196 local calls; single-digit idle CPU.',
-      },
-    },
-  ],
-} as const;
+export function getLiveMatter(id: MatterKey): LiveMatterSpec {
+  return LIVE_MATTERS.find((m) => m.id === id) ?? LIVE_MATTERS[0];
+}
+
+export const ROUND_1_PROMPT: Localized = LIVE_MATTERS[0].round1Prompt;
+export const BASELINE_MEMORY: LiveMemoryItem = LIVE_MATTERS[0].initialMemories[0];
+export const PDF_ARTIFACT_PREVIEW = LIVE_MATTERS[0].pdfArtifact;
 
 export const BUILTIN_RULE_OPTIONS: readonly BuiltinRuleOption[] = [
   {
@@ -170,8 +285,8 @@ export const BUILTIN_RULE_OPTIONS: readonly BuiltinRuleOption[] = [
       en: 'Remember: no long tables from now on — always lead with 3 bullet takeaways, and run a cross-family review before finalizing.',
     },
     coordinatorAck: {
-      zh: '已记住，已写入本事项共享记忆 preferences，后续所有派发与子会话自动生效。',
-      en: 'Saved to shared Matter memory (preferences). Every subsequent dispatch and child session will follow it.',
+      zh: '已记住，已写入当前事项的专属共享记忆（不影响其他事项），后续派发自动生效。',
+      en: 'Saved exclusively to this Matter’s shared memory (other Matters stay untouched) and active for upcoming dispatches.',
     },
     memoryTitle: {
       zh: '禁长表格 · 3点结论 + 跨家族复核',
@@ -182,8 +297,8 @@ export const BUILTIN_RULE_OPTIONS: readonly BuiltinRuleOption[] = [
       en: 'Auto-dispatch a different model family for read-only review',
     },
     round2Prompt: {
-      zh: '好，按刚定好的规矩，再并发起草一版对外推广稿和发布检查清单。',
-      en: 'Great — following the new rule, draft the launch post and release checklist in parallel.',
+      zh: '好，按刚定好的规矩，再并发起草一版对外发布说明与上线检查清单。',
+      en: 'Great — following the new rule, draft the release note and launch checklist in parallel.',
     },
   },
   {
@@ -199,8 +314,8 @@ export const BUILTIN_RULE_OPTIONS: readonly BuiltinRuleOption[] = [
       en: 'Remember: stop child tasks from inheriting parent xhigh effort — route routine tracks to medium/high and guard weekly quota.',
     },
     coordinatorAck: {
-      zh: '已记住，已写入共享记忆 preferences 并开启子任务 xhigh 继承拦截，后续派发自动降档省额。',
-      en: 'Saved to shared memory (preferences) with child xhigh inheritance guard enabled for all upcoming dispatches.',
+      zh: '已记住，已写入当前事项的专属共享记忆并开启子任务智能降档护盘（其他事项不受影响）。',
+      en: 'Saved to this Matter’s shared memory with child effort guard enabled (isolated from other Matters).',
     },
     memoryTitle: {
       zh: '阻断子任务 xhigh · 智能降档省额',
@@ -211,20 +326,28 @@ export const BUILTIN_RULE_OPTIONS: readonly BuiltinRuleOption[] = [
       en: '66,364 runs: xhigh costs 2.83× duration & 6.4× reasoning',
     },
     round2Prompt: {
-      zh: '好，按刚定好的规矩，再并发起草一版对外推广稿和发布检查清单。',
-      en: 'Great — following the new rule, draft the launch post and release checklist in parallel.',
+      zh: '好，按刚定好的规矩，再并发起草一版对外发布说明与上线检查清单。',
+      en: 'Great — following the new rule, draft the release note and launch checklist in parallel.',
     },
   },
 ];
 
 export function resolveLiveRuleOptions(
   overlay: DocsOverlayManifest | null,
+  matterId: MatterKey = 'matter_a',
 ): readonly LiveRuleOption[] {
-  const extra = overlay?.liveWorkbenchOverlay?.extraRules ?? [];
-  if (extra.length === 0) return BUILTIN_RULE_OPTIONS;
+  const matter = getLiveMatter(matterId);
+  const orderedBuiltins = matter.defaultRuleOrder
+    .map((id) => BUILTIN_RULE_OPTIONS.find((opt) => opt.id === id))
+    .filter((opt): opt is BuiltinRuleOption => Boolean(opt));
+  const extra = (overlay?.liveWorkbenchOverlay?.extraRules ?? []).filter(
+    (rule) => !rule.targetMatterId || rule.targetMatterId === matterId,
+  );
+  if (extra.length === 0) return orderedBuiltins;
   const mapped: OverlayRuleOption[] = extra.map((rule) => ({
     kind: 'overlay',
     id: rule.id,
+    ...(rule.targetMatterId ? { targetMatterId: rule.targetMatterId } : {}),
     chipLabel: rule.chipLabel,
     ...(rule.chipHint ? { chipHint: rule.chipHint } : {}),
     userPrompt: rule.userPrompt,
@@ -234,7 +357,7 @@ export function resolveLiveRuleOptions(
     round2Prompt: rule.round2Prompt,
     overlayRule: rule,
   }));
-  return [...BUILTIN_RULE_OPTIONS, ...mapped];
+  return [...orderedBuiltins, ...mapped];
 }
 
 export interface VerifiedMetricItem {

@@ -1,5 +1,6 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { parseDemoChannelTab } from './build-overlay-demo.mjs';
 
 export const BUILTIN_DOC_SOURCES = {
   'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
@@ -179,6 +180,14 @@ function parseLiveWorkbenchOverlay(rawOverlay) {
     }
     seenIds.add(id);
     const parsed = { id };
+    if (rawRule.targetMatterId !== undefined) {
+      if (rawRule.targetMatterId !== 'matter_a' && rawRule.targetMatterId !== 'matter_b') {
+        throw new Error(
+          `Overlay field "${prefix}.targetMatterId" must be "matter_a" or "matter_b".`,
+        );
+      }
+      parsed.targetMatterId = rawRule.targetMatterId;
+    }
     if (rawRule.chipHint !== undefined) {
       parsed.chipHint = parseLocalizedText(rawRule.chipHint, `${prefix}.chipHint`);
     }
@@ -456,6 +465,7 @@ export async function loadDocsOverlay(overlayInput) {
   }
 
   const liveWorkbenchOverlay = parseLiveWorkbenchOverlay(raw.liveWorkbenchOverlay);
+  const demoChannelTab = parseDemoChannelTab(raw.demoChannelTab, parseLocalizedText);
   const trustCardNotes = parseTrustCardNotes(raw.trustCardNotes);
 
   let imagesDir;
@@ -491,6 +501,7 @@ export async function loadDocsOverlay(overlayInput) {
       ...(hiddenQuickStartTabIds ? { hiddenQuickStartTabIds } : {}),
       ...(replaceQuickStartTabs ? { replaceQuickStartTabs } : {}),
       ...(liveWorkbenchOverlay ? { liveWorkbenchOverlay } : {}),
+      ...(demoChannelTab ? { demoChannelTab } : {}),
       ...(trustCardNotes ? { trustCardNotes } : {}),
     },
     extraBundle,

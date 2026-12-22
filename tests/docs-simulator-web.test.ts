@@ -185,6 +185,64 @@ test(
             },
           ],
         },
+        demoChannelTab: {
+          id: 'org-channel',
+          tabLabel: { zh: '通道演示', en: 'Channel' },
+          pageTitle: { zh: '外部通道联动演示', en: 'Channel Bridge Demo' },
+          pageSubtitle: {
+            zh: '通过通用 overlay 协议注入的演示页',
+            en: 'Injected via generic overlay schema',
+          },
+          safetyBanner: {
+            zh: '仅运行于个人本机，写操作需人工确认。',
+            en: 'Local personal host only; writes require confirmation.',
+          },
+          subTabLabels: {
+            todos: { zh: '待办', en: 'Inbox' },
+            rules: { zh: '规则', en: 'Rules' },
+            activity: { zh: '动态', en: 'Activity' },
+          },
+          todos: [
+            {
+              id: 'todo-1',
+              title: { zh: '确认草稿回复', en: 'Confirm draft reply' },
+              source: { zh: '答疑群', en: 'Support' },
+              statusBadge: { zh: '待确认', en: 'Pending' },
+              statusTone: 'warn',
+              detail: { zh: '外部群写操作默认拦截待确认。', en: 'External group write gated.' },
+              targetSessionId: 'demo-matter-a-lead',
+            },
+          ],
+          rules: [
+            {
+              id: 'rule-observe',
+              title: { zh: '业务群静默聚合 → 事项 A 主控', en: 'Group observe → Matter A' },
+              modeBadge: { zh: '静默监听', en: 'Observe' },
+              summary: { zh: '30s 静默聚合直达主控。', en: '30s silent aggregation.' },
+              triggerLabel: { zh: '模拟触发 →', en: 'Simulate →' },
+              targetMatterId: 'matter_a',
+              simulatedEvent: {
+                title: { zh: '已聚合 2 条群报错', en: 'Aggregated 2 error bursts' },
+                detail: { zh: '直达星海网关主控上下文。', en: 'Routed to Starlight Lead.' },
+                statusBadge: { zh: '处理中', en: 'In Progress' },
+                resolvedBadge: { zh: '已撤回回执', en: 'Ack Cleared' },
+                coordinatorContext: {
+                  zh: '已收到通道入站上下文：回调超时定位完成。',
+                  en: 'Received channel inbound context: callback timeout isolated.',
+                },
+                jumpLabel: { zh: '进入事项 A 主控 →', en: 'Open Matter A Lead →' },
+              },
+            },
+          ],
+          activities: [
+            {
+              id: 'act-1',
+              time: { zh: '5 分钟前', en: '5m ago' },
+              title: { zh: '已完成静默排查', en: 'Completed silent triage' },
+              detail: { zh: '零群刷屏。', en: 'Zero group spam.' },
+            },
+          ],
+        },
         trustCardNotes: {
           clean_exit: {
             zh: '组织附注：个人通道仅跑本机并受写操作确认保护。',
@@ -278,7 +336,15 @@ test(
       );
     }
 
-    // Act 1 -> .pdf preview (including Escape close) -> Act 2 Rule A (rapid double-click dedupe) -> Act 3 Rule A
+    // Verify zero non-Git/hidden-Git marketing copy in visible homepage workbench
+    const homeWorkbenchText = await desktopPage.getByTestId('live-workbench').innerText();
+    assert.doesNotMatch(
+      homeWorkbenchText,
+      /非代码目录|非 Git|隐藏 Git|隐 Git|Git hidden|Non-Git/i,
+      'Homepage workbench must not advertise non-Git/hidden-Git copy',
+    );
+
+    // Act 1 -> .pdf preview (including Escape close) -> Act 2 Rule A (rapid double-click dedupe) -> Matter isolation -> Act 3
     await setTheme(desktopPage, 'light');
     await desktopPage.getByTestId('lw-send-btn').click();
     await desktopPage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
@@ -302,6 +368,15 @@ test(
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
     assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-rule-"]').count(), 1);
     assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-ack-"]').count(), 1);
+
+    // Dual-matter isolation check: switch to Matter B -> zero NEW contamination; switch back to Matter A -> NEW memory intact
+    await desktopPage.getByTestId('lw-matter-btn-matter_b').click();
+    assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-matter'), 'matter_b');
+    assert.equal(await desktopPage.getByTestId('lw-memory-new').count(), 0);
+    assert.match(await desktopPage.getByTestId('lw-memory-panel').innerText(), /纯对外脱敏/);
+    await desktopPage.getByTestId('lw-matter-btn-matter_a').click();
+    await desktopPage.getByTestId('lw-memory-new').waitFor();
+
     await desktopPage.getByTestId('lw-send-btn').click();
     await desktopPage.getByTestId('lw-round2-bullets').waitFor({ timeout: 5000 });
     assert.equal(await desktopPage.locator('[data-testid="lw-round2-bullets"] li').count(), 3);
@@ -329,20 +404,25 @@ test(
       'memory_saved',
     );
 
-    // Viewport toggle + single-canvas mobile tabs + auto-scroll to bottom + metric click + 3 trust cards
+    // Viewport toggle + mobile light drawers (Matters & Memory) + auto-scroll to bottom + metric click + 3 trust cards
     await desktopPage.getByTestId('lw-viewport-toggle').click();
     assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-viewport'), 'mobile');
-    await desktopPage.getByTestId('lw-mobile-tabs').waitFor();
-    await desktopPage.getByTestId('lw-mobile-tab-rail').click();
-    await desktopPage.getByTestId('lw-memory-new').waitFor();
-    await desktopPage.getByTestId('lw-mobile-tab-chat').click();
+    await desktopPage.getByTestId('lw-mobile-bar').waitFor();
+    await desktopPage.getByTestId('lw-mobile-memory-trigger').click();
+    await desktopPage.getByTestId('lw-mobile-drawer').waitFor();
+    await desktopPage.getByTestId('lw-mobile-drawer-close').click();
+    await desktopPage.getByTestId('lw-mobile-matters-trigger').click();
+    await desktopPage.getByTestId('lw-mobile-matter-btn-matter_b').click();
+    assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-matter'), 'matter_b');
+    await desktopPage.getByTestId('lw-mobile-matters-trigger').click();
+    await desktopPage.getByTestId('lw-mobile-matter-btn-matter_a').click();
     const scrolledToBottom = await desktopPage.evaluate(async () => {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const feed = document.querySelector<HTMLElement>('[data-testid="lw-feed"]');
       if (!feed) return false;
       return feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 4;
     });
-    assert.equal(scrolledToBottom, true, 'Mobile chat tab must auto-scroll to latest message');
+    assert.equal(scrolledToBottom, true, 'Mobile chat stream must auto-scroll to latest message');
     await desktopPage.getByTestId('lw-viewport-toggle').click();
     await desktopPage.getByTestId('lw-metric-cache-hit').click();
     await desktopPage.getByTestId('lw-metric-evidence').waitFor();
@@ -429,6 +509,19 @@ test(
       'revoked',
     );
     assert.match(await overlayPage.getByTestId('lw-verify-banner').innerText(), /回执已自动撤回/);
+
+    // Verify overlay demoChannelTab injects into /demo/ and jumps to coordinator with inbound context
+    await overlayPage.goto(`${overlaySite.origin}${BASE_PREFIX}demo/?lang=zh`, {
+      waitUntil: 'networkidle',
+    });
+    const nav = overlayPage.getByRole('navigation', { name: '主导航' });
+    await nav.getByRole('tab', { name: /通道演示/ }).click();
+    await overlayPage.getByTestId('showcase-channel-view').waitFor();
+    await overlayPage.getByTestId('sc-channel-trigger-rule-observe').click();
+    await overlayPage.getByTestId('sc-channel-sim-result').waitFor();
+    await overlayPage.getByTestId('sc-channel-jump-btn').click();
+    await overlayPage.getByTestId('thread-title').getByText('星海网关 v2.0 · 主控').waitFor();
+    await overlayPage.getByText('已收到通道入站上下文：回调超时定位完成。').waitFor();
     await overlayPage.close();
 
     // D. Overlay markdown containment rejects path escape

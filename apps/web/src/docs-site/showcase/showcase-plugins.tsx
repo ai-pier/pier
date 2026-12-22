@@ -1,12 +1,30 @@
 import { createRoot } from 'react-dom/client';
 import type {
   PierSidePaneContext,
-  PierWebPluginHost,
   PierWebSlotContexts,
   PierWorkspaceViewContext,
 } from '@ai-pier/core/plugin';
 import type { UiLocale } from '../../i18n.tsx';
 import type { BuiltinWebPlugin } from '../../plugin-host.ts';
+import type { DocsOverlayManifest } from '../docs-overlay-sanitize.ts';
+import {
+  getLiveMatter,
+  type LiveMemoryItem,
+  type LiveRuleOption,
+  type MatterKey,
+} from '../live-workbench-data.ts';
+import { ShowcaseChannelView } from './ShowcaseChannelView.tsx';
+import { ShowcaseLiveMatterStrip, ShowcaseMatterSidebar } from './ShowcaseLiveMatterStrip.tsx';
+import {
+  ShowcaseCronView,
+  ShowcaseDecisionCard,
+  ShowcaseUsageView,
+} from './ShowcasePluginViews.tsx';
+import {
+  SHOWCASE_MATTER_A_LEAD_ID,
+  SHOWCASE_MATTER_B_LEAD_ID,
+  SHOWCASE_MATTER_SESSION_IDS,
+} from './showcase-scenarios.ts';
 import {
   ShowcaseFilesPane,
   ShowcaseGitPane,
@@ -14,13 +32,6 @@ import {
   ShowcaseScreenPane,
   ShowcaseTerminalPane,
 } from './ShowcaseWorkbenchPane.tsx';
-import {
-  ShowcaseCronView,
-  ShowcaseDecisionCard,
-  ShowcaseMatterSidebar,
-  ShowcaseUsageView,
-} from './ShowcasePluginViews.tsx';
-import { SHOWCASE_MATTER_SESSION_IDS } from './showcase-scenarios.ts';
 
 function mountReact<Ctx>(
   container: HTMLElement,
@@ -42,17 +53,51 @@ function mountReact<Ctx>(
   };
 }
 
-export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlugin[] {
+export interface ShowcasePluginsOptions {
+  readonly overlay?: DocsOverlayManifest | null;
+  readonly onInjectInboundContext?: (sessionId: string, text: string) => void;
+}
+
+export function createShowcasePlugins(
+  locale: UiLocale,
+  options: ShowcasePluginsOptions = {},
+): readonly BuiltinWebPlugin[] {
   const isEn = locale === 'en';
+  const overlay = options.overlay ?? null;
 
   const mattersPlugin: BuiltinWebPlugin = {
     id: 'matters',
     register(host) {
       let decidedChoice = '';
+      const matterMemories: Record<MatterKey, LiveMemoryItem[]> = {
+        matter_a: [...getLiveMatter('matter_a').initialMemories],
+        matter_b: [...getLiveMatter('matter_b').initialMemories],
+      };
+      const appliedRuleByMatter: Record<MatterKey, string> = {
+        matter_a: '',
+        matter_b: '',
+      };
+
       const rerenders = new Set<() => void>();
       const notify = () => {
         for (const fn of rerenders) fn();
         host.invalidate();
+      };
+
+      const applyLiveRule = (matterId: MatterKey, rule: LiveRuleOption) => {
+        const base = getLiveMatter(matterId).initialMemories;
+        matterMemories[matterId] = [
+          ...base,
+          {
+            id: `demo-mem-${matterId}-${rule.id}`,
+            tag: { zh: 'NEW', en: 'NEW' },
+            title: rule.memoryTitle,
+            detail: rule.memoryDetail,
+            isNew: true,
+          },
+        ];
+        appliedRuleByMatter[matterId] = rule.id;
+        notify();
       };
 
       const offPartition = host.registerSidebarPartitioner((sessions, ctx) => {
@@ -64,7 +109,7 @@ export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlug
           .map((s) => s.id);
         return {
           hiddenSessionIds,
-          attentionSessionIds: decidedChoice ? [] : ['demo-matter-lead'],
+          attentionSessionIds: decidedChoice ? [] : [SHOWCASE_MATTER_A_LEAD_ID],
           hasGroups: hiddenSessionIds.length > 0,
         };
       });
@@ -74,7 +119,11 @@ export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlug
         let latestCtx: PierWebSlotContexts['sidebar.top'] = initialCtx;
         const draw = () =>
           root.render(
-            <ShowcaseMatterSidebar ctx={latestCtx} resolvedDecision={Boolean(decidedChoice)} />,
+            <ShowcaseMatterSidebar
+              ctx={latestCtx}
+              resolvedDecision={Boolean(decidedChoice)}
+              matterMemories={matterMemories}
+            />,
           );
         rerenders.add(draw);
         draw();
@@ -93,21 +142,41 @@ export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlug
       const offThreadTop = host.registerSlot('thread.top', (container, initialCtx) => {
         const root = createRoot(container);
         let latestCtx: PierWebSlotContexts['thread.top'] = initialCtx;
-        const draw = () =>
+        const draw = () => {
+          const sid = latestCtx.session.id;
+          const liveMatterId: MatterKey | null =
+            sid === SHOWCASE_MATTER_A_LEAD_ID
+              ? 'matter_a'
+              : sid === SHOWCASE_MATTER_B_LEAD_ID
+                ? 'matter_b'
+                : null;
           root.render(
-            <ShowcaseDecisionCard
-              ctx={latestCtx}
-              decidedChoice={decidedChoice}
-              onDecide={(choice) => {
-                decidedChoice = choice;
-                notify();
-              }}
-              onReset={() => {
-                decidedChoice = '';
-                notify();
-              }}
-            />,
+            <>
+              <ShowcaseDecisionCard
+                ctx={latestCtx}
+                decidedChoice={decidedChoice}
+                onDecide={(choice) => {
+                  decidedChoice = choice;
+                  notify();
+                }}
+                onReset={() => {
+                  decidedChoice = '';
+                  notify();
+                }}
+              />
+              {liveMatterId && (
+                <ShowcaseLiveMatterStrip
+                  ctx={latestCtx}
+                  matterId={liveMatterId}
+                  overlay={overlay}
+                  memories={matterMemories[liveMatterId]}
+                  appliedRuleId={appliedRuleByMatter[liveMatterId]}
+                  onApplyRule={applyLiveRule}
+                />
+              )}
+            </>,
           );
+        };
         rerenders.add(draw);
         draw();
         return {
@@ -219,7 +288,6 @@ export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlug
   const gitPlugin: BuiltinWebPlugin = {
     id: 'git',
     register(host) {
-      // Mirrors production plugins/git watchVisibility() -> probes /api/plugins/git/status
       const repoCache = new Map<string, boolean>();
       const probeKey = (deviceId?: string, cwd?: string) =>
         cwd?.trim() ? `${deviceId || 'local'}\0${cwd.trim()}` : '';
@@ -327,7 +395,7 @@ export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlug
     },
   };
 
-  return [
+  const basePlugins: BuiltinWebPlugin[] = [
     mattersPlugin,
     cronPlugin,
     usagePlugin,
@@ -337,4 +405,43 @@ export function createShowcasePlugins(locale: UiLocale): readonly BuiltinWebPlug
     previewPlugin,
     screenPlugin,
   ];
+
+  const channelTab = overlay?.demoChannelTab;
+  if (channelTab) {
+    basePlugins.push({
+      id: channelTab.id,
+      register(host) {
+        const offView = host.registerWorkspaceView({
+          id: 'bridge',
+          title: channelTab.tabLabel,
+          description: {
+            zh: `${channelTab.tabLabel.zh} · ${channelTab.pageTitle.zh}`,
+            en: `${channelTab.tabLabel.en} · ${channelTab.pageTitle.en}`,
+          },
+          icon: 'bell',
+          order: 15,
+          mount: (el, ctx) =>
+            mountReact<PierWorkspaceViewContext>(
+              el,
+              (c) => (
+                <ShowcaseChannelView
+                  ctx={c}
+                  tab={channelTab}
+                  onJumpSession={(sessionId, inboundContext) => {
+                    if (inboundContext) {
+                      options.onInjectInboundContext?.(sessionId, inboundContext);
+                    }
+                    host.selectSession(sessionId);
+                  }}
+                />
+              ),
+              ctx,
+            ),
+        });
+        return () => offView();
+      },
+    });
+  }
+
+  return basePlugins;
 }

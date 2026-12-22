@@ -14,14 +14,14 @@ export interface DemoScenarioSpec {
 export const demoScenarios = {
   context: {
     id: 'context',
-    label: '场景 1 · 通用多线协同与非代码目录体验',
-    title: '通用多线协同（方案调研 × 研发收尾）',
-    eyebrow: 'General Multi-Track · Non-Git Auto-Hide + Cross-Device @Context',
-    goal: '在同一工作台并行推进发布方案、竞品纪要与研发收尾：非代码目录自动隐藏 Git 界面，跨设备直接 @ 引用上下文，零手动复制粘贴。',
+    label: '场景 1 · 多线协同与跨设备 @ 上下文',
+    title: '双线协同（产品迭代 × 调研推广）',
+    eyebrow: 'Dual-Track Workbench · Isolated Shared Memory + Cross-Device @Context',
+    goal: '在同一工作台并行推进研发迭代与竞品调研推广：彼此记忆严格隔离，跨设备直接 @ 引用上下文，零手动复制粘贴。',
     action: '跨设备接力核对收尾',
-    task: '结合 Linux 开发机定位的接口延迟原因，汇总发布页修复结果与发布会方案对齐结论。',
+    task: '结合 Linux 开发机定位的接口延迟原因，汇总星海网关 v2.0 修复结果与发布会方案对齐结论。',
     report:
-      '已承接开发机定位上下文并完成发布前收尾：发布页接口改为按块即时输出，弱网首屏等待减半，非代码目录的发布会方案与页面卖点已对齐，断线重连回归全部通过。',
+      '已承接开发机定位上下文并完成星海网关 v2.0 收尾：接口改为按块即时输出，P99 稳定 42ms，与发布会方案口径已核对一致，断线重连回归全部通过。',
   },
   parallel: {
     id: 'parallel',
@@ -50,14 +50,14 @@ export const demoScenarios = {
 export const demoScenariosEn: Record<DemoScenarioId, DemoScenarioSpec> = {
   context: {
     id: 'context',
-    label: 'Scenario 1 · General Multi-Track & Non-Git Folders',
-    title: 'General Multi-Track Collaboration (Briefs × Engineering)',
-    eyebrow: 'General Multi-Track · Non-Git Auto-Hide + Cross-Device @Context',
-    goal: 'Run launch briefs, research, and engineering side by side: Git stays hidden outside code repos while cross-device @ mentions pull live context with zero copy-paste.',
+    label: 'Scenario 1 · Dual-Track & Cross-Device @Context',
+    title: 'Dual-Track Collaboration (Engineering × Launch Research)',
+    eyebrow: 'Dual-Track Workbench · Isolated Shared Memory + Cross-Device @Context',
+    goal: 'Run engineering and launch research side by side with isolated memories and zero-paste cross-device @ mentions.',
     action: 'Verify Cross-Device Sign-Off',
-    task: 'Using the API latency finding from the Linux devbox, summarize the launch page fix and brief alignment.',
+    task: 'Using the API latency finding from the Linux devbox, summarize the Starlight v2.0 fix and brief alignment.',
     report:
-      'Verified launch sign-off across devices: responses now stream per chunk for crisp first paint, copy matches the non-Git launch brief, and reconnect recovery checks all passed.',
+      'Verified Starlight v2.0 sign-off across devices: responses now stream per chunk at P99 42ms, copy matches the launch brief, and reconnect checks all passed.',
   },
   parallel: {
     id: 'parallel',

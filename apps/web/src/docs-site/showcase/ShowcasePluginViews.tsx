@@ -1,17 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Session } from '@ai-pier/core';
-import type {
-  PierWebSlotContexts,
-  PierWorkspaceViewContext,
-  SidebarSessionPill,
-  SidebarSessionRowHandle,
-} from '@ai-pier/core/plugin';
+import { useEffect, useMemo, useState } from 'react';
+import type { PierWebSlotContexts, PierWorkspaceViewContext } from '@ai-pier/core/plugin';
 import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
 import {
   getShowcaseCronJobs,
   getShowcaseUsageData,
-  SHOWCASE_MATTER_LEAD_SESSION_ID,
-  SHOWCASE_MATTER_SESSION_IDS,
+  SHOWCASE_MATTER_A_LEAD_ID,
   type ShowcaseCronJob,
 } from './showcase-scenarios.ts';
 
@@ -73,7 +66,7 @@ export function ShowcaseCronView({ ctx }: { ctx: PierWorkspaceViewContext }) {
     );
     return {
       outcome: 'routed' as const,
-      sessionId: SHOWCASE_MATTER_LEAD_SESSION_ID,
+      sessionId: SHOWCASE_MATTER_A_LEAD_ID,
       message: isEn ? 'Schedule added by coordinator.' : '已由主控代配新增定时任务。',
     };
   };
@@ -319,107 +312,6 @@ export function ShowcaseUsageView({ ctx }: { ctx: PierWorkspaceViewContext }) {
   );
 }
 
-function MountedShowcaseRow({
-  session,
-  mountSessionRow,
-  isLead,
-  isEn,
-  needsDecision,
-}: {
-  session: Session;
-  mountSessionRow: PierWebSlotContexts['sidebar.top']['mountSessionRow'];
-  isLead: boolean;
-  isEn: boolean;
-  needsDecision: boolean;
-}) {
-  const hostRef = useRef<HTMLDivElement>(null);
-  const handleRef = useRef<SidebarSessionRowHandle | undefined>(undefined);
-  const pills = useMemo<SidebarSessionPill[]>(() => {
-    const out: SidebarSessionPill[] = [];
-    if (isLead) out.push({ label: isEn ? 'Lead' : '主控', tone: 'muted' });
-    if (needsDecision) out.push({ label: isEn ? 'Decision' : '待拍板', tone: 'warning' });
-    return out;
-  }, [isLead, needsDecision, isEn]);
-
-  useEffect(() => {
-    const node = hostRef.current;
-    if (!node) return;
-    const handle = mountSessionRow(node, { session, pills });
-    handleRef.current = handle;
-    return () => {
-      handle.dispose();
-      handleRef.current = undefined;
-    };
-  }, [mountSessionRow]);
-
-  useEffect(() => {
-    handleRef.current?.update({ session, pills });
-  }, [session, pills]);
-
-  return (
-    <li className="sc-matter-row-wrap">
-      <div ref={hostRef} />
-    </li>
-  );
-}
-
-export function ShowcaseMatterSidebar({
-  ctx,
-  resolvedDecision,
-}: {
-  ctx: PierWebSlotContexts['sidebar.top'];
-  resolvedDecision: boolean;
-}) {
-  const { isEn, sessions, mountSessionRow } = ctx;
-  const [supervisorOnly, setSupervisorOnly] = useState(false);
-
-  const matterSessions = sessions.filter((s) => SHOWCASE_MATTER_SESSION_IDS.has(s.id));
-  if (matterSessions.length === 0) return null;
-
-  const visibleSessions = supervisorOnly
-    ? matterSessions.filter((s) => s.id === SHOWCASE_MATTER_LEAD_SESSION_ID)
-    : matterSessions;
-
-  return (
-    <section
-      className="sc-matter-sidebar"
-      aria-label={isEn ? 'Matters' : '事项分组'}
-      data-testid="showcase-matter-sidebar"
-    >
-      <div className="sc-matter-sb-head">
-        <div className="sc-matter-sb-title">
-          <span className="sc-matter-kicker">{isEn ? 'Matter' : '事项'}</span>
-          <strong>{isEn ? 'Q2 Product Launch & Research' : 'Q2 产品发布与跨端调研'}</strong>
-        </div>
-        <button
-          type="button"
-          className={'sc-chip-btn' + (supervisorOnly ? ' is-active' : '')}
-          aria-pressed={supervisorOnly}
-          data-testid="showcase-supervisor-toggle"
-          onClick={() => setSupervisorOnly((v) => !v)}
-        >
-          {isEn ? 'Lead View' : '主控视角'}
-        </button>
-      </div>
-      <div className="sc-matter-bootstrap-hint">
-        <code>pier matter start &quot;{isEn ? 'Q2 Launch' : 'Q2 产品发布'}&quot;</code>
-      </div>
-      <ul className="session-list sc-matter-list">
-        {visibleSessions.map((session) => (
-          <MountedShowcaseRow
-            key={session.id}
-            session={session}
-            mountSessionRow={mountSessionRow}
-            isLead={session.id === SHOWCASE_MATTER_LEAD_SESSION_ID}
-            needsDecision={!resolvedDecision && session.id === SHOWCASE_MATTER_LEAD_SESSION_ID}
-            isEn={isEn}
-          />
-        ))}
-      </ul>
-    </section>
-  );
-}
-
 interface DecisionOption {
   letter: 'A' | 'B' | 'C';
   titleZh: string;
@@ -467,7 +359,7 @@ export function ShowcaseDecisionCard({
   const [showRationale, setShowRationale] = useState(false);
   const [busyLetter, setBusyLetter] = useState('');
 
-  if (session.id !== SHOWCASE_MATTER_LEAD_SESSION_ID) return null;
+  if (session.id !== SHOWCASE_MATTER_A_LEAD_ID) return null;
 
   const choose = async (opt: DecisionOption) => {
     if (busyLetter || !canReply) return;
@@ -498,15 +390,15 @@ export function ShowcaseDecisionCard({
             </span>
           </div>
           <code className="sc-decision-cmd">
-            pier matter start &quot;{isEn ? 'Q2 Product Launch' : 'Q2 产品发布与跨端调研'}
+            pier matter start &quot;{isEn ? 'Starlight Gateway v2.0' : '星海网关 · v2.0 迭代'}
             &quot;
           </code>
         </div>
 
         <h3 className="sc-decision-title">
           {isEn
-            ? 'Pre-launch cross-review passed — choose your rollout pace'
-            : '发布前交叉复核已通过，请拍板上线节奏'}
+            ? 'Starlight v2.0 cross-review passed — choose your rollout pace'
+            : '星海网关 v2.0 交叉复核已通过，请拍板上线节奏'}
         </h3>
 
         <div className="sc-decision-rationale-wrap">
@@ -528,8 +420,8 @@ export function ShowcaseDecisionCard({
           {showRationale && (
             <p className="sc-decision-rationale" data-testid="decision-rationale-body">
               {isEn
-                ? 'Mac finished the streaming fix traced on Linux, cutting slow-network first-paint wait in half and matching the non-Git Launch Plan brief. Because disabling upstream buffering sends smaller chunks more often, the coordinator escalated the rollout pace for your one-click sign-off.'
-                : 'Mac 会话已承接 Linux 开发机的排查根因完成修复，弱网首屏等待减半且文案与非 Git 目录的发布会方案完全一致。由于按块输出会略微增加小包发送频次，主控将上线节奏升级请你一键拍板，确认后自动通知各条子线收尾。'}
+                ? 'Mac finished the streaming fix traced on Linux, cutting slow-network first-paint wait in half with P99 holding at 42ms. Because disabling upstream buffering sends smaller chunks more often, the coordinator escalated the rollout pace for your one-click sign-off.'
+                : 'Mac 会话已承接 Linux 开发机的排查根因完成修复，弱网首屏等待减半、P99 稳定 42ms。由于按块输出会略微增加小包发送频次，主控将上线节奏升级请你一键拍板，确认后自动通知各条子线收尾。'}
             </p>
           )}
         </div>

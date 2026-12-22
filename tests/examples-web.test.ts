@@ -64,10 +64,10 @@ test(
     });
     page.on('pageerror', (error) => errors.push(error.message));
 
-    // 1. Default landing: compact single-line topbar <= 56px & Strategy A default thread
+    // 1. Default landing: compact single-line topbar <= 56px & Dual-Matter v3 default thread
     await page.goto(new URL(examplesPath, address).href);
     const card01 = page.getByTestId('showcase-card-context');
-    await card01.getByText('通用多线协同').waitFor();
+    await card01.getByText('双事项多线协同').waitFor();
     assert.equal(await card01.getAttribute('aria-current'), 'page');
     const stripHeight = await page.evaluate(() =>
       Math.round(
@@ -77,6 +77,8 @@ test(
     );
     assert.ok(stripHeight <= 56, `Desktop showcase topbar ${stripHeight}px exceeds 56px`);
     await page.getByTestId('thread-title').getByText('前端体验与接口收尾').waitFor();
+    await page.getByTestId('showcase-matter-group-matter_a').waitFor();
+    await page.getByTestId('showcase-matter-group-matter_b').waitFor();
 
     const nav = page.getByRole('navigation', { name: '主导航' });
     assert.equal(await nav.getByRole('tab', { name: /协作网|Mesh/ }).count(), 0);
@@ -164,8 +166,10 @@ test(
       .getByRole('img', { name: '发布跨端协同进度与体验对比' })
       .waitFor();
     await page.keyboard.press('Escape');
-    await page.getByText('Q2 发布验收清单 · 交互看板', { exact: true }).scrollIntoViewIfNeeded();
-    const frame = page.frameLocator('iframe[title="Q2 发布验收清单 · 交互看板"]');
+    await page
+      .getByText('星海网关 v2.0 验收清单 · 交互看板', { exact: true })
+      .scrollIntoViewIfNeeded();
+    const frame = page.frameLocator('iframe[title="星海网关 v2.0 验收清单 · 交互看板"]');
     await frame.getByRole('button', { name: '对比优化前状态' }).click();
     await frame.getByText('优化前 · 需等待整包加载', { exact: true }).waitFor();
 
@@ -182,40 +186,49 @@ test(
     await page.getByRole('button', { name: '断开事件' }).click();
     await page.getByRole('button', { name: '重连并补读' }).waitFor();
     await page.clock.fastForward(3000);
-    const summary = page.getByText('已承接开发机定位上下文并完成发布前收尾', {
+    const summary = page.getByText('已承接开发机定位上下文并完成星海网关 v2.0 收尾', {
       exact: false,
     });
     assert.equal(await summary.count(), 0);
     await page.getByRole('button', { name: '重连并补读' }).click();
     await summary.waitFor();
 
-    // 4. Non-Git directory session: Git tool MUST auto-hide in "工具 ⌄"
+    // 4. Document workspace session in Matter B: Git tool silently hides in "工具 ⌄"
     const sidebar = page.getByRole('complementary', { name: '会话列表' });
-    await sidebar
-      .getByTestId('session-row')
-      .filter({ hasText: '发布会方案与竞品纪要（非 Git 目录）' })
-      .click();
-    await page
-      .getByTestId('thread-title')
-      .getByText('发布会方案与竞品纪要（非 Git 目录）')
-      .waitFor();
+    await sidebar.getByTestId('sc-matter-mem-toggle-matter_b').click();
+    await sidebar.getByTestId('sc-matter-mem-drawer-matter_b').getByText('纯对外脱敏').waitFor();
+    await sidebar.getByTestId('sc-matter-mem-toggle-matter_b').click();
+    await sidebar.getByTestId('session-row').filter({ hasText: '发布会方案与竞品纪要' }).click();
+    await page.getByTestId('thread-title').getByText('发布会方案与竞品纪要').waitFor();
     await toolsBtn.click();
     const nonGitMenu = page.getByTestId('plugin-sidepane-tools-menu');
     await nonGitMenu.getByRole('menuitem', { name: '文件' }).waitFor();
     assert.equal(await nonGitMenu.getByRole('menuitem', { name: 'Git' }).count(), 0);
     await page.keyboard.press('Escape');
 
-    // 5. Card 02: Matters Lead + upgraded A/B/C Decision Card + Multi-segment final_answer timeline
+    // 5. Card 02: Matter A Lead + A/B/C Decision Card + Live Memory Strip + Multi-segment timeline
     await page.getByTestId('showcase-card-matters').click();
     await page.locator('[data-testid="showcase-card-matters"][aria-current="page"]').waitFor();
     await page.getByText('阶段一 · 多线并行推进与省额护盘', { exact: false }).waitFor();
     await page.getByText('阶段二 · 交叉复核全绿', { exact: false }).waitFor();
+    await page.getByTestId('showcase-live-strip-matter_a').waitFor();
     const decisionCard = page.getByTestId('showcase-decision-card');
     await decisionCard.getByTestId('decision-rationale-toggle').click();
     await decisionCard.getByTestId('decision-rationale-body').waitFor();
     await decisionCard.getByTestId('decision-option-A').click();
     await decisionCard.getByTestId('decision-resolved-banner').waitFor();
     await page.clock.fastForward(3000);
+
+    // Write a live rule to Matter A and confirm Matter B memory stays clean
+    await page.getByTestId('sc-live-rule-matter_a-concise_and_review').click();
+    await page.getByTestId('sc-live-mem-new-matter_a').waitFor();
+    await page.clock.fastForward(3000);
+    await sidebar.getByTestId('sc-matter-mem-toggle-matter_b').click();
+    assert.equal(
+      await sidebar.getByTestId('sc-matter-mem-drawer-matter_b').getByText('NEW').count(),
+      0,
+    );
+    await sidebar.getByTestId('sc-matter-mem-toggle-matter_b').click();
 
     // 6. Card 03 -> Dedicated Plugins page (10 official + pure CLI plugin badge), Cron, More -> Usage, Gateways
     await page.getByTestId('showcase-card-ecosystem').click();
@@ -276,7 +289,7 @@ test(
     await page.getByTestId('locale-en').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'en');
     await page.getByTestId('showcase-card-context').click();
-    await page.getByTestId('showcase-card-context').getByText('Multi-Track').first().waitFor();
+    await page.getByTestId('showcase-card-context').getByText('Dual-Matter').first().waitFor();
     await page.getByTestId('locale-zh').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'zh');
 

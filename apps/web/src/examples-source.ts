@@ -24,6 +24,7 @@ import { selectConversation } from '@ai-pier/core/agent-view';
 import { PierClient, PierClientError, type PierSubscriptionOptions } from '@ai-pier/sdk';
 import { getDemoScenario, type DemoScenarioId } from './demo-scenarios.ts';
 import type { UiLocale } from './i18n.tsx';
+import type { DocsOverlayManifest } from './docs-site/docs-overlay-sanitize.ts';
 import { createShowcasePlugins } from './docs-site/showcase/showcase-plugins.tsx';
 import {
   createShowcaseDemoSeeds,
@@ -153,6 +154,7 @@ type Subscription = {
 export function createExampleSource(
   scenarioId: DemoScenarioId = 'context',
   locale: UiLocale = 'zh',
+  overlay: DocsOverlayManifest | null = null,
 ) {
   const isEn = locale === 'en';
   const scenario = getDemoScenario(scenarioId, locale);
@@ -339,6 +341,14 @@ export function createExampleSource(
             )
           ) {
             answer = scenario.report;
+          } else if (/记住|规矩|Remember|rule/i.test(text)) {
+            answer = isEn
+              ? 'Saved exclusively to this group’s shared memory (other groups remain untouched). Click "Run next round" above to watch it take effect.'
+              : '已写入当前分组的专属共享记忆（其他分组保持独立隔离）。点击上方「发下一轮验证新记忆生效 →」即可观察执行变化。';
+          } else if (/按刚定好的规矩|following the new rule|模拟|Simulate/i.test(text)) {
+            answer = isEn
+              ? '✓ Executed strictly per the newly saved memory: 3 bullet takeaways ready, cross-family review passed with 0 blockers.'
+              : '✓ 已严格遵守刚刚写入的专属记忆：去除冗余格式并完成跨家族只读复核，输出 3 条核心结论且 0 阻塞缺陷。';
           }
           finish(sessionId, 'completed', answer);
         }, 2400),
@@ -976,12 +986,42 @@ export function createExampleSource(
   const client = new PierClient({ fetch: demoFetch });
   client.subscribe = source.subscribe;
 
+  function injectInboundContext(sessionId: string, contextText: string) {
+    const detail = records.get(sessionId);
+    if (!detail) return;
+    const turnId = 'channel-inbound-' + (cursor + 1);
+    const stamp = at();
+    const updated: Detail = {
+      ...detail,
+      session: { ...detail.session, updatedAt: stamp },
+      turns: [
+        ...(detail.turns ?? []),
+        { id: turnId, status: 'completed', startedAt: stamp, completedAt: stamp, durationMs: 420 },
+      ],
+      messages: [
+        ...detail.messages,
+        {
+          id: turnId + '-msg',
+          turnId,
+          role: 'assistant',
+          phase: 'final_answer',
+          at: stamp,
+          text: contextText,
+        },
+      ],
+    };
+    update(updated, 'turn.completed', turnId);
+  }
+
   return {
     client,
     scenarioId,
     scenario,
     primarySessionId,
-    builtinPlugins: createShowcasePlugins(locale),
+    builtinPlugins: createShowcasePlugins(locale, {
+      overlay,
+      onInjectInboundContext: injectInboundContext,
+    }),
     disconnect: source.disconnect,
     reconnect: source.reconnect,
     close: () => {

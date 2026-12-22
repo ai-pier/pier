@@ -1,12 +1,13 @@
 import type { RefObject } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
-import { PDF_ARTIFACT_PREVIEW, type LiveSimMessage } from './live-workbench-data.ts';
+import type { LiveMatterSpec, LiveSimMessage } from './live-workbench-data.ts';
 
 export interface LiveWorkbenchFeedProps {
   readonly locale: UiLocale;
   readonly isEn: boolean;
   readonly messages: readonly LiveSimMessage[];
+  readonly pdfArtifact: LiveMatterSpec['pdfArtifact'];
   readonly pdfPreviewOpen: boolean;
   readonly onTogglePdfPreview: () => void;
   readonly onClosePdfPreview: () => void;
@@ -17,6 +18,7 @@ export function LiveWorkbenchFeed({
   locale,
   isEn,
   messages,
+  pdfArtifact,
   pdfPreviewOpen,
   onTogglePdfPreview,
   onClosePdfPreview,
@@ -175,7 +177,7 @@ export function LiveWorkbenchFeed({
       {pdfPreviewOpen && (
         <div className="lw-pdf-preview" data-testid="lw-artifact-preview">
           <div className="lw-pdf-head">
-            <strong>{PDF_ARTIFACT_PREVIEW.title[locale]}</strong>
+            <strong>{pdfArtifact.title[locale]}</strong>
             <button
               type="button"
               className="lw-pdf-close"
@@ -186,7 +188,7 @@ export function LiveWorkbenchFeed({
             </button>
           </div>
           <div className="lw-pdf-body">
-            {PDF_ARTIFACT_PREVIEW.sections.map((sec) => (
+            {pdfArtifact.sections.map((sec) => (
               <div key={sec.heading.en} className="lw-pdf-sec">
                 <strong>{sec.heading[locale]}</strong>
                 <p>{sec.body[locale]}</p>
