@@ -332,9 +332,7 @@ export function registerMatterRoutes(
       await assertMatterAccess(req, 'write', matter);
       const role = cleanContextPackRole(req.params.role);
       const content = cleanContextPackContent(req.body.content);
-      const updated = await store.updateMatter(matter.id, {
-        contextPacks: { [role]: content },
-      });
+      const updated = await store.upsertContextPack(matter.id, role, content);
       host.notifyWorkspaceChange();
       return {
         matterId: updated.id,
@@ -364,13 +362,10 @@ export function registerMatterRoutes(
       const matter = await store.requireMatter(req.params.matterId);
       await assertMatterAccess(req, 'write', matter);
       const role = cleanContextPackRole(req.params.role);
-      const existed = Boolean(matter.contextPacks?.[role]);
-      const updated = await store.updateMatter(matter.id, {
-        contextPacks: { [role]: null },
-      });
-      if (existed) host.notifyWorkspaceChange();
+      const { matter: updated, deleted } = await store.deleteContextPack(matter.id, role);
+      if (deleted) host.notifyWorkspaceChange();
       return {
-        deleted: existed,
+        deleted,
         matterId: updated.id,
         role,
         contextPacks: updated.contextPacks ?? {},

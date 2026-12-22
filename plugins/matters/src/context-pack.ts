@@ -3,6 +3,8 @@ import { PierError } from '@ai-pier/core';
 import { routingRolePattern } from '@ai-pier/core/routing';
 import { formatCompactReceiptInline, type DeliveryReceipt } from './delivery-receipt.ts';
 
+export const maxDispatchedPromptChars = 64_000;
+
 export const contextPackLimits = {
   maxPacksPerMatter: 12,
   maxPackChars: 2000,
@@ -194,21 +196,44 @@ export function mergeContextPacks(
 
 export function parseStoredContextPacks(
   raw: string | null | undefined,
+  onInvalid?: (reason: string) => void,
 ): MatterContextPacks | undefined {
   if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const out: MatterContextPacks = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (contextPackRolePattern.test(key) && typeof value === 'string' && value.trim()) {
-        out[key] = value.trim().slice(0, contextPackLimits.maxPackChars);
-      }
-    }
-    return Object.keys(out).length > 0 ? out : undefined;
-  } catch {
+  const fail = (reason: string) => {
+    if (onInvalid) onInvalid(reason);
+    else console.warn(`[matters] ignoring invalid stored context_packs_json: ${reason}`);
     return undefined;
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return fail('malformed_json');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return fail('not_object');
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length === 0) return undefined;
+  if (entries.length > contextPackLimits.maxPacksPerMatter) {
+    return fail('too_many_packs');
+  }
+  const out: MatterContextPacks = {};
+  let totalChars = 0;
+  for (const [key, value] of entries) {
+    if (!contextPackRolePattern.test(key)) return fail(`invalid_role:${key}`);
+    if (typeof value !== 'string') return fail(`non_string:${key}`);
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > contextPackLimits.maxPackChars) {
+      return fail(`invalid_length:${key}`);
+    }
+    totalChars += trimmed.length;
+    if (totalChars > contextPackLimits.maxTotalPacksChars) {
+      return fail('total_chars_exceeded');
+    }
+    out[key] = trimmed;
+  }
+  return out;
 }
 
 export interface ResolvedContextPack {
@@ -272,14 +297,102 @@ export interface ResolvedSessionRef {
 
 function truncateText(text: string, maxChars: number): string {
   const cleaned = text.trim();
+  if (maxChars <= 0) return '';
   if (cleaned.length <= maxChars) return cleaned;
-  return cleaned.slice(0, Math.max(1, maxChars - 1)).replace(/[\uD800-\uDBFF]$/, '') + '…';
+  if (maxChars === 1) return '…';
+  return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+const CONTEXT_OPEN = '<pier-matter-context>\n';
+const CONTEXT_CLOSE = '\n</pier-matter-context>\n\n';
+const CONTEXT_WRAPPER_OVERHEAD = CONTEXT_OPEN.length + CONTEXT_CLOSE.length;
+
+function fitPackSection(pack: ResolvedContextPack, budget: number): string | undefined {
+  const scopeTag = pack.inherited ? ` inherited=${pack.matterTitle}` : '';
+  const header = `[pack role=${pack.role}${scopeTag}]\n`;
+  if (budget <= header.length + 12) return undefined;
+  const full = `${header}${pack.content}`;
+  if (full.length <= budget) return full;
+  const body = truncateText(pack.content, budget - header.length);
+  return body ? `${header}${body}` : undefined;
+}
+
+function fitMemoryRefsSection(
+  memoryRefs: readonly ResolvedMemoryRef[],
+  budget: number,
+): string | undefined {
+  const header = '[memory_refs]';
+  if (!memoryRefs.length || budget <= header.length + 24) return undefined;
+  const lines: string[] = [header];
+  let used = header.length;
+  for (const ref of memoryRefs) {
+    const prefix = `- ${ref.key} (${ref.title}${ref.inherited ? ', inherited' : ''}): `;
+    const remaining = budget - used - 1 - prefix.length;
+    if (remaining < 12) break;
+    const body = truncateText(
+      ref.content,
+      Math.min(contextPackLimits.maxRefMemoryPreviewChars, remaining),
+    );
+    if (!body) continue;
+    const line = `${prefix}${body}`;
+    if (used + 1 + line.length > budget) break;
+    lines.push(line);
+    used += 1 + line.length;
+  }
+  return lines.length > 1 ? lines.join('\n') : undefined;
+}
+
+function fitSessionRefsSection(
+  sessionRefs: readonly ResolvedSessionRef[],
+  budget: number,
+): string | undefined {
+  const header = '[session_refs]';
+  if (!sessionRefs.length || budget <= header.length + 24) return undefined;
+  const lines: string[] = [header];
+  let used = header.length;
+  for (const ref of sessionRefs) {
+    const baseParts = [
+      `sessionId=${ref.sessionId}`,
+      ...(ref.title && ref.title !== ref.sessionId ? [`title=${truncateText(ref.title, 60)}`] : []),
+      `state=${ref.workState}`,
+      ...(ref.delegationStatus ? [`delegation=${ref.delegationStatus}`] : []),
+    ];
+    let line = `- ${baseParts.join(' | ')}`;
+    if (used + 1 + line.length > budget) break;
+    if (ref.receipt) {
+      const candidate = `${line} | receipt=${JSON.stringify(formatCompactReceiptInline(ref.receipt, 200))}`;
+      if (used + 1 + candidate.length <= budget) {
+        line = candidate;
+      }
+    }
+    const noteText = ref.summary || ref.lastDigest || ref.delegationGoal;
+    if (noteText) {
+      const notePrefix = ' | note=';
+      const availForJson = budget - used - 1 - line.length - notePrefix.length;
+      // Reserve quotes + possible escape overhead safely by shrinking until exact fit.
+      let targetChars = Math.min(contextPackLimits.maxRefSessionSummaryChars, availForJson - 2);
+      while (targetChars >= 12) {
+        const candidate = `${line}${notePrefix}${JSON.stringify(truncateText(noteText, targetChars))}`;
+        if (used + 1 + candidate.length <= budget) {
+          line = candidate;
+          break;
+        }
+        targetChars -= Math.max(8, Math.ceil(targetChars / 4));
+      }
+    }
+    lines.push(line);
+    used += 1 + line.length;
+  }
+  return lines.length > 1 ? lines.join('\n') : undefined;
 }
 
 /**
  * Assemble a compact `<pier-matter-context>` preamble for dispatched child sessions.
- * Returns the original `text` untouched (zero extra characters) when neither a
- * matching context pack nor any contextRefs are present.
+ * - Always preserves the original `text` untouched.
+ * - Enforces both the optional refs budget (`<= 4000` chars including headers/separators)
+ *   and the hard final prompt ceiling (`<= maxTotalChars`, default `64_000`), trimming
+ *   refs first and context pack second when space is tight.
+ * - Returns `text` verbatim (zero extra characters) when nothing is configured or fits.
  */
 export function prependDispatchContextPreamble(
   text: string,
@@ -287,65 +400,60 @@ export function prependDispatchContextPreamble(
     pack?: ResolvedContextPack;
     memoryRefs?: readonly ResolvedMemoryRef[];
     sessionRefs?: readonly ResolvedSessionRef[];
+    maxTotalChars?: number;
   },
 ): string {
+  const maxTotalChars = input.maxTotalChars ?? maxDispatchedPromptChars;
+  if (text.length > maxTotalChars) {
+    throw new PierError('invalid_request', `派发任务正文长度不能超过 ${maxTotalChars} 字符。`, 400);
+  }
+  const hasAny =
+    Boolean(input.pack) || Boolean(input.memoryRefs?.length) || Boolean(input.sessionRefs?.length);
+  if (!hasAny) return text;
+
+  const innerBudget = maxTotalChars - text.length - CONTEXT_WRAPPER_OVERHEAD;
+  if (innerBudget <= 0) return text;
+
   const sections: string[] = [];
+  let usedInner = 0;
 
+  // Higher retention priority: pack first, then refs (so tight budgets trim/omit refs before pack).
   if (input.pack) {
-    const scopeTag = input.pack.inherited ? ` inherited=${input.pack.matterTitle}` : '';
-    sections.push(`[pack role=${input.pack.role}${scopeTag}]\n${input.pack.content}`);
-  }
-
-  let refBudget = contextPackLimits.maxTotalContextRefsChars;
-
-  if (input.memoryRefs?.length) {
-    const lines: string[] = [];
-    for (const ref of input.memoryRefs) {
-      if (refBudget <= 40) break;
-      const bodyBudget = Math.min(contextPackLimits.maxRefMemoryPreviewChars, refBudget - 32);
-      const body = truncateText(ref.content, bodyBudget);
-      const entry = `- ${ref.key} (${ref.title}${ref.inherited ? ', inherited' : ''}): ${body}`;
-      lines.push(entry);
-      refBudget -= entry.length + 1;
-    }
-    if (lines.length) {
-      sections.push(`[memory_refs]\n${lines.join('\n')}`);
+    const packSection = fitPackSection(input.pack, innerBudget);
+    if (packSection) {
+      sections.push(packSection);
+      usedInner += packSection.length;
     }
   }
 
-  if (input.sessionRefs?.length) {
-    const lines: string[] = [];
-    for (const ref of input.sessionRefs) {
-      if (refBudget <= 40) break;
-      const parts = [
-        `sessionId=${ref.sessionId}`,
-        ...(ref.title && ref.title !== ref.sessionId
-          ? [`title=${truncateText(ref.title, 60)}`]
-          : []),
-        `state=${ref.workState}`,
-      ];
-      if (ref.delegationStatus) parts.push(`delegation=${ref.delegationStatus}`);
-      if (ref.receipt) {
-        parts.push(`receipt=${JSON.stringify(formatCompactReceiptInline(ref.receipt, 200))}`);
-      }
-      const noteText = ref.summary || ref.lastDigest || ref.delegationGoal;
-      if (noteText) {
-        const noteBudget = Math.min(
-          contextPackLimits.maxRefSessionSummaryChars,
-          Math.max(40, refBudget - parts.join(' | ').length - 16),
-        );
-        parts.push(`note=${JSON.stringify(truncateText(noteText, noteBudget))}`);
-      }
-      const entry = `- ${parts.join(' | ')}`;
-      lines.push(entry);
-      refBudget -= entry.length + 1;
+  const sepBeforeRefs = sections.length > 0 ? 2 : 0;
+  let refsRemaining = Math.min(
+    contextPackLimits.maxTotalContextRefsChars,
+    innerBudget - usedInner - sepBeforeRefs,
+  );
+
+  if (input.memoryRefs?.length && refsRemaining > 0) {
+    const memSection = fitMemoryRefsSection(input.memoryRefs, refsRemaining);
+    if (memSection) {
+      sections.push(memSection);
+      usedInner += (sections.length > 1 ? 2 : 0) + memSection.length;
+      refsRemaining -= memSection.length;
     }
-    if (lines.length) {
-      sections.push(`[session_refs]\n${lines.join('\n')}`);
+  }
+
+  if (input.sessionRefs?.length && refsRemaining > 2) {
+    const sepBetweenRefs =
+      input.memoryRefs?.length && sections.some((s) => s.startsWith('[memory_refs]')) ? 2 : 0;
+    const sessSection = fitSessionRefsSection(input.sessionRefs, refsRemaining - sepBetweenRefs);
+    if (sessSection) {
+      sections.push(sessSection);
     }
   }
 
   if (sections.length === 0) return text;
-  const block = `<pier-matter-context>\n${sections.join('\n\n')}\n</pier-matter-context>`;
-  return `${block}\n\n${text}`;
+  const finalText = `${CONTEXT_OPEN}${sections.join('\n\n')}${CONTEXT_CLOSE}${text}`;
+  if (finalText.length > maxTotalChars) {
+    throw new PierError('invalid_request', `派发最终正文超过 ${maxTotalChars} 字符上限。`, 400);
+  }
+  return finalText;
 }

@@ -122,7 +122,9 @@ function cleanInline(value: string, maxChars: number): string {
     .replace(/\|/g, '／')
     .replace(/\s+/g, ' ')
     .trim();
+  if (maxChars <= 0) return '';
   if (cleaned.length <= maxChars) return cleaned;
+  if (maxChars === 1) return '…';
   return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
@@ -192,38 +194,38 @@ export function formatHandoverCard(input: HandoverCardInput): string {
       input.maxCardChars ?? handoverLimits.defaultCardMaxChars,
     ),
   );
-  const footer = [
+  const fullFooter = [
     HANDOVER_CLOSE,
     '',
     '你已接任本事项主控会话（Coordinator）。以上为当前接管的非终态托管单、高优共享记忆与近期交付摘要，请勿重复派发已完成任务。',
     '如需完整背景请按需调用 matter_context 或 pier matter show；处于 reviewing 的托管单将自动回调给你验收。',
   ];
-  const footerChars = footer.join('\n').length + 1;
-
-  const header = [
-    `matter=${cleanInline(input.matterTitle, 100)}`,
-    `id=${input.matterId}`,
-    `to=${input.toSessionId}`,
-    ...(input.demotedCoordinatorIds.length
-      ? [`from=${input.demotedCoordinatorIds.join(',')}`]
-      : []),
-  ].join(' | ');
-  const lines: string[] = [HANDOVER_OPEN, header];
-
-  if (input.matterSummary?.trim()) {
-    lines.push(`goal=${cleanInline(input.matterSummary, 260)}`);
-  }
-  if (input.memoryKeys.length > 0) {
-    lines.push(
-      `memory_keys=${input.memoryKeys.slice(0, handoverLimits.maxMemoryKeysInCard).join(', ')}`,
-    );
-  }
-  if (input.note?.trim()) {
-    lines.push(`note=${cleanInline(input.note, 500)}`);
-  }
-
-  let usedChars = lines.join('\n').length + footerChars;
+  const compactFooter = [
+    HANDOVER_CLOSE,
+    '',
+    '你已接任主控（Coordinator），请按需调用 matter_context 查看完整背景；reviewing 托管单将自动回调。',
+  ];
+  const footer = maxChars <= 1000 ? compactFooter : fullFooter;
+  const footerText = footer.join('\n');
+  const footerChars = footerText.length + 1;
   const truncationMarker = '  ... (truncated to fit budget)';
+
+  const fromList = input.demotedCoordinatorIds.slice(0, 4);
+  const fromSuffix =
+    input.demotedCoordinatorIds.length > fromList.length
+      ? `,+${input.demotedCoordinatorIds.length - fromList.length}`
+      : '';
+  const rawHeader = [
+    `matter=${cleanInline(input.matterTitle, 100)}`,
+    `id=${cleanInline(input.matterId, 128)}`,
+    `to=${cleanInline(input.toSessionId, 120)}`,
+    ...(fromList.length ? [`from=${cleanInline(fromList.join(',') + fromSuffix, 160)}`] : []),
+  ].join(' | ');
+  const maxHeaderChars = Math.max(40, maxChars - HANDOVER_OPEN.length - 1 - footerChars - 1);
+  const header = cleanInline(rawHeader, maxHeaderChars);
+
+  const lines: string[] = [HANDOVER_OPEN, header];
+  let usedChars = lines.join('\n').length + footerChars;
   let truncated = false;
 
   const tryPush = (line: string): boolean => {
@@ -237,18 +239,42 @@ export function formatHandoverCard(input: HandoverCardInput): string {
     return true;
   };
 
+  const tryPushCapped = (prefix: string, rawValue: string, capChars: number) => {
+    const room = maxChars - usedChars - truncationMarker.length - 2 - prefix.length;
+    if (room < 12) {
+      truncated = true;
+      return;
+    }
+    const text = cleanInline(rawValue, Math.min(capChars, room));
+    if (text) tryPush(`${prefix}${text}`);
+  };
+
+  if (input.matterSummary?.trim()) {
+    tryPushCapped('goal=', input.matterSummary, 260);
+  }
+  if (input.memoryKeys.length > 0 && !truncated) {
+    tryPushCapped(
+      'memory_keys=',
+      input.memoryKeys.slice(0, handoverLimits.maxMemoryKeysInCard).join(', '),
+      320,
+    );
+  }
+  if (input.note?.trim() && !truncated) {
+    tryPushCapped('note=', input.note, 500);
+  }
+
   const decisions = (input.openDecisions ?? [])
     .map((d) => cleanInline(d, handoverLimits.openDecisionChars))
     .filter(Boolean)
     .slice(0, handoverLimits.maxOpenDecisions);
-  if (decisions.length > 0 && tryPush(`open_decisions=${decisions.length}`)) {
+  if (decisions.length > 0 && !truncated && tryPush(`open_decisions=${decisions.length}`)) {
     for (const decision of decisions) {
       if (!tryPush(`  - ${decision}`)) break;
     }
   }
 
   const delegations = input.transferredDelegations.slice(0, handoverLimits.maxDelegationsInCard);
-  if (tryPush(`transferred_delegations=${input.transferredDelegations.length}`)) {
+  if (!truncated && tryPush(`transferred_delegations=${input.transferredDelegations.length}`)) {
     let added = 0;
     for (const d of delegations) {
       const childTitle = input.childTitles?.get(d.childSessionId) || d.childSessionId;
@@ -330,7 +356,7 @@ export function formatHandoverCard(input: HandoverCardInput): string {
     }
   }
 
-  if (truncated) {
+  if (truncated && usedChars + truncationMarker.length + 1 <= maxChars) {
     lines.push(truncationMarker);
   }
   lines.push(...footer);

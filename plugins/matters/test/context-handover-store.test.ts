@@ -10,6 +10,7 @@ import { MattersStore, mattersDatabase } from '../src/store.ts';
 import { PostgresMattersStore } from '../src/store-postgres.ts';
 import type { MattersStoreLike } from '../src/store-types.ts';
 import type { DeliveryReceipt } from '../src/delivery-receipt.ts';
+import { parseStoredContextPacks } from '../src/context-pack.ts';
 
 function makePgliteContext(db: PGlite, schema: string): PluginPostgresDatabaseContext {
   const exec: PluginSqlExecutor = {
@@ -173,6 +174,103 @@ async function runSymmetricStoreContract(
     // 7. Clearing receipt via null
     const clearedBinding = await store.updateSessionIndex('child-1', { receipt: null });
     assert.equal(clearedBinding.receipt, undefined);
+
+    // 8. Concurrent atomic upsertContextPack on distinct roles must never overwrite each other
+    await Promise.all([
+      store.upsertContextPack(created.id, 'work', 'Work pack v1'),
+      store.upsertContextPack(created.id, 'review', 'Review pack v1'),
+      store.upsertContextPack(created.id, 'debug', 'Debug pack v1'),
+    ]);
+    const afterConcurrent = await store.requireMatter(created.id);
+    assert.deepEqual(afterConcurrent.contextPacks, {
+      work: 'Work pack v1',
+      review: 'Review pack v1',
+      debug: 'Debug pack v1',
+    });
+    const delRes = await store.deleteContextPack(created.id, 'review');
+    assert.equal(delRes.deleted, true);
+    assert.deepEqual(delRes.matter.contextPacks, {
+      work: 'Work pack v1',
+      debug: 'Debug pack v1',
+    });
+
+    // 9. Rebinding a session to a different matter clears stale receipt_json & prevents cross-matter sync
+    const matterB = await store.createMatter({ title: `Matter B (${label})` });
+    await store.assignSession(created.id, {
+      sessionId: 'child-rebind',
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const delInA = await store.createDelegation({
+      matterId: created.id,
+      supervisorSessionId: 'lead-1',
+      childSessionId: 'child-rebind',
+      goal: 'Task in matter A',
+    });
+    const receiptA: DeliveryReceipt = {
+      outcome: 'ready',
+      commitSha: 'aaaa1111',
+      testStatus: 'passed',
+    };
+    await store.updateSessionIndex('child-rebind', {
+      receipt: receiptA,
+      delegationId: delInA.id,
+    });
+    assert.deepEqual((await store.requireDelegation(delInA.id)).receipt, receiptA);
+
+    // Rebind child-rebind to matterB -> old receipt from matter A MUST be cleared on binding
+    const rebound = await store.assignSession(matterB.id, {
+      sessionId: 'child-rebind',
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    assert.equal(rebound.matterId, matterB.id);
+    assert.equal(rebound.receipt, undefined);
+
+    // Updating receipt in matterB must NOT overwrite delInA (which belongs to matter A)
+    const receiptB: DeliveryReceipt = {
+      outcome: 'ready',
+      commitSha: 'bbbb2222',
+      testStatus: 'passed',
+    };
+    await store.updateSessionIndex('child-rebind', { receipt: receiptB });
+    assert.deepEqual((await store.requireDelegation(delInA.id)).receipt, receiptA);
+
+    // Explicitly passing cross-matter delegationId must fail closed with 400
+    await assert.rejects(
+      async () =>
+        store.updateSessionIndex('child-rebind', {
+          receipt: receiptB,
+          delegationId: delInA.id,
+        }),
+      { code: 'invalid_request' },
+    );
+
+    // 10. Multiple open delegations in same matter: omitting delegationId updates only latest; passing delegationId targets exact row
+    const delB1 = await store.createDelegation({
+      matterId: matterB.id,
+      supervisorSessionId: 'lead-1',
+      childSessionId: 'child-rebind',
+      goal: 'First in B',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const delB2 = await store.createDelegation({
+      matterId: matterB.id,
+      supervisorSessionId: 'lead-1',
+      childSessionId: 'child-rebind',
+      goal: 'Second in B',
+    });
+    const receiptTargeted: DeliveryReceipt = {
+      outcome: 'info',
+      commitSha: 'cccc3333',
+      testStatus: 'passed',
+    };
+    await store.updateSessionIndex('child-rebind', {
+      receipt: receiptTargeted,
+      delegationId: delB1.id,
+    });
+    assert.deepEqual((await store.requireDelegation(delB1.id)).receipt, receiptTargeted);
+    assert.equal((await store.requireDelegation(delB2.id)).receipt, undefined);
   } finally {
     await close();
   }
@@ -282,4 +380,27 @@ test('SQLite migrates legacy matters.sqlite safely without losing existing rows'
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('parseStoredContextPacks fails closed with warning on corrupted or oversized stored JSON', () => {
+  const warnings: string[] = [];
+  const warn = (reason: string) => warnings.push(reason);
+
+  assert.equal(parseStoredContextPacks('{not json', warn), undefined);
+  assert.equal(parseStoredContextPacks(JSON.stringify({ INVALID: 'x' }), warn), undefined);
+  assert.equal(
+    parseStoredContextPacks(JSON.stringify({ work: 'x'.repeat(2001) }), warn),
+    undefined,
+  );
+  assert.equal(
+    parseStoredContextPacks(
+      JSON.stringify(Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`r${i}`, 'ok']))),
+      warn,
+    ),
+    undefined,
+  );
+  assert.equal(warnings.length, 4);
+  assert.deepEqual(parseStoredContextPacks(JSON.stringify({ work: 'valid pack' }), warn), {
+    work: 'valid pack',
+  });
 });

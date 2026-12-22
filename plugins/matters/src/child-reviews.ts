@@ -15,8 +15,7 @@ import { emitFollowup, emitTransition } from './events.ts';
 interface Options {
   latest(sessionId: string): Activity | undefined;
   read(sessionId: string): Promise<Detail | undefined>;
-  schedule(supervisor: string, urgent?: boolean): void;
-  reevaluateBatchWait?(supervisor: string): void;
+  schedule(supervisor: string, opts?: { urgent?: boolean; batchWindowMs?: number }): void;
   stopped(): boolean;
 }
 
@@ -128,7 +127,8 @@ export class ChildReviews {
       pendingCallback,
       child: { ...callback(d).child, waiting: false },
     });
-    if (updated && pendingCallback) this.options.schedule(updated.supervisorSessionId, true);
+    if (updated && pendingCallback)
+      this.options.schedule(updated.supervisorSessionId, { urgent: true });
     return updated;
   }
 
@@ -194,7 +194,8 @@ export class ChildReviews {
     }
     // Explicit resume/decision paths can return to manual review at the cap.
     if (event && d.autoRounds >= d.maxAutoRounds) return this.escalate(d, state);
-    const autoWake = (await this.store.requireMatter(d.matterId)).policy.autoWakeSupervisors;
+    const matter = await this.store.requireMatter(d.matterId);
+    const autoWake = matter.policy.autoWakeSupervisors;
     const pendingCallback = autoWake && d.autoRounds < d.maxAutoRounds;
     const updated = await this.store.transitionDelegation(d.id, {
       expected: d,
@@ -206,7 +207,9 @@ export class ChildReviews {
     });
     if (updated && pendingCallback) {
       emitFollowup(this.host, updated);
-      this.options.schedule(updated.supervisorSessionId);
+      this.options.schedule(updated.supervisorSessionId, {
+        batchWindowMs: matter.policy.callbackBatchWindowMs ?? 0,
+      });
     }
     return updated;
   }
@@ -228,7 +231,7 @@ export class ChildReviews {
     });
     if (escalated) {
       await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
-      this.options.reevaluateBatchWait?.(escalated.supervisorSessionId);
+      this.options.schedule(escalated.supervisorSessionId, { urgent: true });
     }
     return escalated;
   }

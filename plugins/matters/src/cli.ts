@@ -355,6 +355,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--findings <spec>', '回执评审问题计数（如 p0=0,p1=1,p2=2）')
     .option('--artifact <spec...>', '回执产物路径（可用 path::note 附带简短说明，可重复）')
     .option('--next-action <text>', '回执建议下一步动作')
+    .option('--delegation <id>', '可选精准绑定的未终态托管单 ID（配合回执参数）')
     .option('--clear-receipt', '清空结构化交付回执')
     .option('--clear-summary', '清空摘要及水位')
     .option('--clear-tags', '清空标签')
@@ -374,6 +375,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           findings?: string;
           artifact?: string[];
           nextAction?: string;
+          delegation?: string;
           clearReceipt?: boolean;
           clearSummary?: boolean;
           clearTags?: boolean;
@@ -385,6 +387,7 @@ export function registerCli(ctx: PierPluginCliContext) {
             summary: opts.clearSummary ? null : opts.summary,
             tags: opts.clearTags ? [] : opts.tags?.split(','),
             workState: opts.state,
+            ...(opts.delegation && { delegationId: opts.delegation }),
             ...(receipt !== undefined && { receipt }),
           }),
         );

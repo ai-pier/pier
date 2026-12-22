@@ -236,11 +236,23 @@ function cleanCompact(value: string, maxChars: number): string {
   return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
+export function hasCoreDeliveryEvidence(receipt?: DeliveryReceipt): boolean {
+  if (!receipt) return false;
+  return Boolean(
+    receipt.commitSha ||
+    receipt.testStatus ||
+    receipt.findings ||
+    (receipt.artifacts && receipt.artifacts.length > 0) ||
+    receipt.nextAction,
+  );
+}
+
 export function receiptNeedsDeepRead(receipt?: DeliveryReceipt): boolean {
-  if (!receipt) return true;
+  if (!receipt || !receipt.outcome) return true;
   if (receipt.outcome === 'blocked' || receipt.outcome === 'changes_requested') return true;
   if (receipt.testStatus === 'failed') return true;
   if ((receipt.findings?.p0 ?? 0) > 0 || (receipt.findings?.p1 ?? 0) > 0) return true;
+  if (!hasCoreDeliveryEvidence(receipt)) return true;
   return false;
 }
 

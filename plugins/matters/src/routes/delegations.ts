@@ -228,7 +228,9 @@ export function registerDelegationRoutes(
       ) {
         engine.scheduleFlush(delegation.supervisorSessionId);
       }
-      if (previous.status === 'active' && delegation.status !== 'active') {
+      if (delegation.status === 'needs-human' || delegation.status === 'waiting-approval') {
+        engine.scheduleCallbackFlush(delegation.supervisorSessionId, { urgent: true });
+      } else if (previous.status === 'active' && delegation.status !== 'active') {
         engine.reevaluateBatchWait(delegation.supervisorSessionId);
       }
       const escalationRevisionChanged =

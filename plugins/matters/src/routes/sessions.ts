@@ -63,6 +63,7 @@ export function registerSessionRoutes(
             },
             workState: { type: 'string', enum: [...matterSessionWorkStates] },
             receipt: { anyOf: [{ type: 'null' }, deliveryReceiptJsonSchema] },
+            delegationId: uuidParam,
             indexedSessionUpdatedAt: { type: 'string', minLength: 1, maxLength: 100 },
             indexedBy: sessionIdParam,
           },

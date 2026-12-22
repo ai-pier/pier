@@ -20,16 +20,13 @@ import {
   type UpdateMatterSessionIndexInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
+import { cleanRequired, mapBinding, mapMatter } from './store-logic.ts';
 import {
-  cleanOptional,
-  cleanRequired,
-  cleanSessionTags,
-  mapBinding,
-  mapMatter,
+  mutateContextPackPostgres,
   prepareCreateMatterValues,
+  prepareSessionIndexUpdateValues,
   prepareUpdateMatterValues,
-} from './store-logic.ts';
-import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
+} from './store-context-packs.ts';
 import { PostgresMattersDelegationsBase } from './store-postgres-delegations.ts';
 import {
   migrateMattersPostgresSchema,
@@ -203,37 +200,74 @@ export class PostgresMattersStore
 
   async updateMatter(id: string, input: UpdateMatterInput): Promise<Matter> {
     this.ensureOpen();
-    const current = await this.requireMatter(id);
-    const v = prepareUpdateMatterValues(current, input);
-    if (v.parentId !== current.parentId) {
-      await this.assertValidParent(id, v.parentId);
-    }
-    const now = new Date().toISOString();
-    const res = await this.db.query<MatterRow>(
-      `UPDATE ${this.tables.matters}
-          SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
-              default_max_auto_rounds = $6, auto_wake_supervisors = $7,
-              default_permission_mode = $8, callback_batch_window_ms = $9,
-              context_packs_json = $10, updated_at = $11
-        WHERE id = $12
-       RETURNING *`,
-      [
-        v.parentId,
-        v.title,
-        v.summary,
-        v.status,
-        v.scopeKey,
-        v.policy.defaultMaxAutoRounds,
-        v.policy.autoWakeSupervisors,
-        v.policy.defaultPermissionMode ?? null,
-        v.callbackBatchWindowMs,
-        v.contextPacksJson,
-        now,
-        id,
-      ],
+    const row = await this.db.transaction(async (tx) => {
+      const curRes = await tx.query<MatterRow>(
+        `SELECT * FROM ${this.tables.matters} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (!curRes.rows[0]) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+      const current = mapMatter(curRes.rows[0]);
+      const v = prepareUpdateMatterValues(current, input);
+      if (v.parentId !== current.parentId) {
+        await this.assertValidParent(id, v.parentId);
+      }
+      const now = new Date().toISOString();
+      const res = await tx.query<MatterRow>(
+        `UPDATE ${this.tables.matters}
+            SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
+                default_max_auto_rounds = $6, auto_wake_supervisors = $7,
+                default_permission_mode = $8, callback_batch_window_ms = $9,
+                context_packs_json = $10, updated_at = $11
+          WHERE id = $12
+         RETURNING *`,
+        [
+          v.parentId,
+          v.title,
+          v.summary,
+          v.status,
+          v.scopeKey,
+          v.policy.defaultMaxAutoRounds,
+          v.policy.autoWakeSupervisors,
+          v.policy.defaultPermissionMode ?? null,
+          v.callbackBatchWindowMs,
+          v.contextPacksJson,
+          now,
+          id,
+        ],
+      );
+      return res.rows[0];
+    });
+    this.touch();
+    return mapMatter(row);
+  }
+
+  async upsertContextPack(matterId: string, rawRole: string, rawContent: string): Promise<Matter> {
+    this.ensureOpen();
+    const { matter } = await mutateContextPackPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      rawRole,
+      rawContent,
     );
     this.touch();
-    return mapMatter(res.rows[0]);
+    return matter;
+  }
+
+  async deleteContextPack(
+    matterId: string,
+    rawRole: string,
+  ): Promise<{ matter: Matter; deleted: boolean }> {
+    this.ensureOpen();
+    const { matter, existed } = await mutateContextPackPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      rawRole,
+      null,
+    );
+    if (existed) this.touch();
+    return { matter, deleted: existed };
   }
 
   async deleteMatter(id: string): Promise<boolean> {
@@ -305,12 +339,13 @@ export class PostgresMattersStore
       role === 'coordinator' || existing?.matterId !== matterId
         ? null
         : (prevRow?.handed_over_to ?? null);
+    const receiptJson = existing?.matterId === matterId ? (prevRow?.receipt_json ?? null) : null;
     const saved = await this.db.transaction(async (tx) => {
       const res = await tx.query<BindingRow>(
         `INSERT INTO ${this.tables.sessions} (
            session_id, matter_id, role, context_mode, introduced_signature,
-           introduced_request_id, handed_over_to, joined_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (session_id) DO UPDATE SET
            matter_id = EXCLUDED.matter_id,
            role = EXCLUDED.role,
@@ -318,6 +353,7 @@ export class PostgresMattersStore
            introduced_signature = EXCLUDED.introduced_signature,
            introduced_request_id = EXCLUDED.introduced_request_id,
            handed_over_to = EXCLUDED.handed_over_to,
+           receipt_json = EXCLUDED.receipt_json,
            joined_at = EXCLUDED.joined_at,
            updated_at = EXCLUDED.updated_at
          RETURNING *`,
@@ -329,6 +365,7 @@ export class PostgresMattersStore
           introducedSignature,
           introducedRequestId,
           handedOverTo,
+          receiptJson,
           joinedAt,
           now,
         ],
@@ -348,34 +385,17 @@ export class PostgresMattersStore
     input: UpdateMatterSessionIndexInput,
   ): Promise<MatterSessionBinding> {
     this.ensureOpen();
-    const binding = await this.getBinding(sessionId);
-    if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
-    const workState = input.workState === undefined ? binding.workState : input.workState;
-    if (!matterSessionWorkStates.includes(workState)) {
-      throw new PierError('invalid_request', '会话工作状态无效。', 400);
-    }
-    const summary =
-      input.summary === undefined
-        ? binding.summary
-        : cleanOptional(input.summary ?? undefined, '会话摘要', matterLimits.sessionSummaryChars);
-    const indexedBy =
-      input.indexedBy === undefined
-        ? binding.indexedBy
-        : cleanRequired(input.indexedBy, '索引更新者', 200);
-    const watermark =
-      input.indexedSessionUpdatedAt === undefined
-        ? binding.indexedSessionUpdatedAt
-        : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
-    const tags = input.tags !== undefined ? cleanSessionTags(input.tags) : binding.tags;
-    const receipt =
-      input.receipt === undefined
-        ? binding.receipt
-        : input.receipt === null
-          ? undefined
-          : normalizeDeliveryReceipt(input.receipt);
-    const receiptJson = receipt ? JSON.stringify(receipt) : null;
-    const now = new Date().toISOString();
     const row = await this.db.transaction(async (tx) => {
+      const curRes = await tx.query<BindingRow>(
+        `SELECT * FROM ${this.tables.sessions} WHERE session_id = $1 FOR UPDATE`,
+        [sessionId],
+      );
+      if (!curRes.rows[0]) {
+        throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+      }
+      const binding = mapBinding(curRes.rows[0]);
+      const v = prepareSessionIndexUpdateValues(binding, input);
+      const now = new Date().toISOString();
       const res = await tx.query<BindingRow>(
         `UPDATE ${this.tables.sessions}
             SET summary = $1, tags_json = $2, receipt_json = $3, work_state = $4,
@@ -383,24 +403,47 @@ export class PostgresMattersStore
           WHERE session_id = $9
          RETURNING *`,
         [
-          summary || null,
-          tags ? JSON.stringify(tags) : null,
-          receiptJson,
-          workState,
-          (summary && watermark) || null,
+          v.summary,
+          v.tagsJson,
+          v.receiptJson,
+          v.workState,
+          v.watermark,
           now,
-          indexedBy ?? null,
+          v.indexedBy,
           now,
           sessionId,
         ],
       );
       if (input.receipt !== undefined) {
-        await tx.query(
-          `UPDATE ${this.tables.delegations}
-              SET receipt_json = $1, updated_at = $2
-            WHERE child_session_id = $3 AND status NOT IN ('completed', 'cancelled')`,
-          [receiptJson, now, sessionId],
-        );
+        if (v.delegationId) {
+          const delRes = await tx.query(
+            `UPDATE ${this.tables.delegations}
+                SET receipt_json = $1, updated_at = $2
+              WHERE id = $3 AND matter_id = $4 AND child_session_id = $5
+                AND status NOT IN ('completed', 'cancelled')`,
+            [v.receiptJson, now, v.delegationId, binding.matterId, sessionId],
+          );
+          if ((delRes.rowCount ?? 0) !== 1) {
+            throw new PierError(
+              'invalid_request',
+              '指定的托管单不属于当前事项内该会话的未终态托管单。',
+              400,
+            );
+          }
+        } else {
+          await tx.query(
+            `UPDATE ${this.tables.delegations}
+                SET receipt_json = $1, updated_at = $2
+              WHERE id = (
+                SELECT id FROM ${this.tables.delegations}
+                 WHERE matter_id = $3 AND child_session_id = $4
+                   AND status NOT IN ('completed', 'cancelled')
+                 ORDER BY updated_at DESC, created_at DESC
+                 LIMIT 1
+              )`,
+            [v.receiptJson, now, binding.matterId, sessionId],
+          );
+        }
       }
       return res.rows[0];
     });

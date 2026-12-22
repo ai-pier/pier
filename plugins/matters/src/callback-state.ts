@@ -289,6 +289,14 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
   if (patch.bumpEscalationRevision && escalation)
     escalation = { ...escalation, escalationRevision };
   const now = new Date().toISOString();
+  const pending =
+    (status === 'reviewing' || status === 'waiting-approval') &&
+    (patch.pendingCallback ?? current.pendingCallback);
+  const pendingSince = pending
+    ? current.pendingCallback
+      ? (current.pendingSince ?? now)
+      : now
+    : null;
   return {
     status,
     autoRounds: patch.autoRounds ?? current.autoRounds,
@@ -297,9 +305,8 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     escalation: escalation ? JSON.stringify(escalation) : null,
     escalationRevision,
     clearClaim: Boolean(patch.bumpEscalationRevision) || status !== 'needs-human',
-    pending:
-      (status === 'reviewing' || status === 'waiting-approval') &&
-      (patch.pendingCallback ?? current.pendingCallback),
+    pending,
+    pendingSince,
     now,
     completedAt:
       status === 'completed' || status === 'cancelled' ? (current.completedAt ?? now) : null,

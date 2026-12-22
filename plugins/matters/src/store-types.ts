@@ -103,6 +103,7 @@ export type DelegationRow = {
   escalation_revision?: number | string;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
+  pending_since?: string | null;
   callback_revision: number | string;
   callback_json: string | null;
   created_at: string;
@@ -183,6 +184,11 @@ export interface MattersStoreLike {
   subtreeIds(matterId: string): MaybePromise<Set<string>>;
   createMatter(input: CreateMatterInput): MaybePromise<Matter>;
   updateMatter(id: string, input: UpdateMatterInput): MaybePromise<Matter>;
+  upsertContextPack(matterId: string, role: string, content: string): MaybePromise<Matter>;
+  deleteContextPack(
+    matterId: string,
+    role: string,
+  ): MaybePromise<{ matter: Matter; deleted: boolean }>;
   deleteMatter(id: string): MaybePromise<boolean>;
   getBinding(sessionId: string): MaybePromise<MatterSessionBinding | undefined>;
   listBindings(matterId?: string): MaybePromise<MatterSessionBinding[]>;

@@ -39,7 +39,7 @@ export interface CallbackBatchDelayResult {
     | 'batching';
 }
 
-function isUrgentPending(delegation: MatterDelegation): boolean {
+function isUrgentDelegation(delegation: MatterDelegation): boolean {
   return (
     delegation.status === 'waiting-approval' ||
     delegation.status === 'needs-human' ||
@@ -61,13 +61,14 @@ function isRunningSibling(
  * Decide how long to defer a supervisor callback flush for coalescing parallel child completions.
  *
  * Rules:
- * - Immediate (`baseCoalesceMs`) when any pending item is urgent (`waiting-approval`,
- *   `needs-human`, or carries an escalation).
+ * - Immediate (`0` / `baseCoalesceMs`) when any pending item or same-matter sibling is urgent
+ *   (`waiting-approval`, `needs-human`, or carries an escalation).
  * - Immediate (`baseCoalesceMs`) when any pending item's matter disables batching (`0` or unset).
  * - Immediate (`baseCoalesceMs`) when no other sibling delegation in the same matter(s) is
  *   currently `active` + `running` (so single tasks and the final parallel task never stall).
- * - Otherwise wait up to `windowMs` from the earliest pending item's `updatedAt` so the
- *   batch window is strictly bounded and never starves under trickling completions.
+ * - Otherwise wait up to `windowMs` from the earliest pending item's durable `pendingSince`
+ *   (falling back to `updatedAt` only for pre-migration rows) so the deadline stays fixed
+ *   across edits, receipt syncs, handovers, and daemon restarts.
  */
 export function computeCallbackBatchDelay(
   input: CallbackBatchDelayInput,
@@ -76,8 +77,12 @@ export function computeCallbackBatchDelay(
   if (pending.length === 0) {
     return { delayMs: baseCoalesceMs, reason: 'empty' };
   }
-  if (pending.some(isUrgentPending)) {
-    return { delayMs: baseCoalesceMs, reason: 'urgent' };
+  const pendingMatterIds = new Set(pending.map((d) => d.matterId));
+  if (
+    pending.some(isUrgentDelegation) ||
+    openForSupervisor.some((d) => pendingMatterIds.has(d.matterId) && isUrgentDelegation(d))
+  ) {
+    return { delayMs: 0, reason: 'urgent' };
   }
   if (pending.some((d) => callback(d).delivery?.phase === 'busy')) {
     return { delayMs: baseCoalesceMs, reason: 'busy_retry' };
@@ -93,7 +98,6 @@ export function computeCallbackBatchDelay(
   }
 
   const pendingIds = new Set(pending.map((d) => d.id));
-  const pendingMatterIds = new Set(pending.map((d) => d.matterId));
   const hasRunningSibling = openForSupervisor.some(
     (other) =>
       !pendingIds.has(other.id) &&
@@ -107,7 +111,8 @@ export function computeCallbackBatchDelay(
   const nowMs = input.nowMs ?? Date.now();
   let earliestReadyMs = nowMs;
   for (const d of pending) {
-    const parsed = Date.parse(d.updatedAt);
+    const anchor = d.pendingSince ?? d.updatedAt;
+    const parsed = Date.parse(anchor);
     if (!Number.isNaN(parsed) && parsed < earliestReadyMs) {
       earliestReadyMs = parsed;
     }
@@ -126,17 +131,35 @@ export async function resolveSupervisorBatchDelayMs(
   baseCoalesceMs: number,
   stopped: () => boolean,
 ): Promise<number | undefined> {
-  const open = await store.listDelegations({ supervisorSessionId, onlyOpen: true });
-  if (stopped()) return undefined;
-  const pending = open.filter((d) => d.pendingCallback);
-  if (!pending.length) return undefined;
+  const pending = await store.listDelegations({
+    supervisorSessionId,
+    onlyPendingCallbacks: true,
+  });
+  if (stopped() || !pending.length) return undefined;
+  if (pending.some(isUrgentDelegation)) return 0;
+  if (pending.some((d) => callback(d).delivery?.phase === 'busy')) return baseCoalesceMs;
+
   const mattersById = new Map<string, Pick<Matter, 'id' | 'policy'>>();
+  let minWindow = Number.POSITIVE_INFINITY;
   for (const d of pending) {
-    if (!mattersById.has(d.matterId)) {
-      const matter = await store.getMatter(d.matterId);
-      if (matter) mattersById.set(matter.id, matter);
+    let matter = mattersById.get(d.matterId);
+    if (!matter) {
+      const loaded = await store.getMatter(d.matterId);
+      if (loaded) {
+        matter = loaded;
+        mattersById.set(loaded.id, loaded);
+      }
     }
+    const w = matter?.policy.callbackBatchWindowMs ?? 0;
+    if (w < minWindow) minWindow = w;
   }
+  if (stopped()) return undefined;
+  // Fast path: when callbackBatchWindowMs is disabled (default 0), skip querying open siblings.
+  if (!Number.isFinite(minWindow) || minWindow <= baseCoalesceMs) {
+    return baseCoalesceMs;
+  }
+
+  const open = await store.listDelegations({ supervisorSessionId, onlyOpen: true });
   if (stopped()) return undefined;
   return computeCallbackBatchDelay({
     pending,

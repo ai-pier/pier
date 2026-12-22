@@ -194,7 +194,11 @@ export async function executeCoordinatorHandover(
         : await store.effectiveMemory(matterId);
       memoryKeys = memoryPointers(effectiveMemory).memoryKeys;
       memorySummaries = selectHandoverMemorySummaries(effectiveMemory);
-    } catch {
+    } catch (error) {
+      host.log('warn', 'pier.matters.handover_memory_unavailable', {
+        matterId,
+        code: error instanceof PierError ? error.code : 'memory_failed',
+      });
       memoryKeys = [];
       memorySummaries = [];
     }

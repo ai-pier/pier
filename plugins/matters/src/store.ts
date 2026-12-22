@@ -58,13 +58,17 @@ import {
   mapBinding,
   mapDelegation,
   mapMatter,
-  prepareCreateMatterValues,
-  prepareUpdateMatterValues,
   buildEscalationClaimToken,
   isSameEscalationDecision,
   parseEscalationClaimToken,
   resolveEscalationDecision,
 } from './store-logic.ts';
+import {
+  mutateContextPackSqlite,
+  prepareCreateMatterValues,
+  prepareSessionIndexUpdateValues,
+  prepareUpdateMatterValues,
+} from './store-context-packs.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { handoverCoordinatorSqlite } from './store-handover.ts';
 import type {
@@ -461,6 +465,9 @@ export class MattersStore {
     if (!delegationCols.has('receipt_json')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN receipt_json TEXT');
     }
+    if (!delegationCols.has('pending_since')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN pending_since TEXT');
+    }
     // Idempotent backfill for databases that already had escalation_revision but were
     // migrated by the narrower historical statement (escalation_json IS NOT NULL only),
     // which left bare needs-human rows (e.g. direct matter_delegate status transitions) at revision 0.
@@ -616,34 +623,53 @@ export class MattersStore {
   }
 
   updateMatter(id: string, input: UpdateMatterInput): Matter {
-    const current = this.requireMatter(id);
-    const v = prepareUpdateMatterValues(current, input);
-    if (v.parentId !== current.parentId) {
-      this.assertValidParent(id, v.parentId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.requireMatter(id);
+      const v = prepareUpdateMatterValues(current, input);
+      if (v.parentId !== current.parentId) {
+        this.assertValidParent(id, v.parentId);
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE matters
+           SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, context_packs_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          v.parentId,
+          v.title,
+          v.summary,
+          v.status,
+          v.scopeKey,
+          v.policy.defaultMaxAutoRounds,
+          v.policy.autoWakeSupervisors ? 1 : 0,
+          v.policy.defaultPermissionMode ?? null,
+          v.callbackBatchWindowMs,
+          v.contextPacksJson,
+          now,
+          id,
+        );
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE matters
-         SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, context_packs_json = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        v.parentId,
-        v.title,
-        v.summary,
-        v.status,
-        v.scopeKey,
-        v.policy.defaultMaxAutoRounds,
-        v.policy.autoWakeSupervisors ? 1 : 0,
-        v.policy.defaultPermissionMode ?? null,
-        v.callbackBatchWindowMs,
-        v.contextPacksJson,
-        now,
-        id,
-      );
     this.touch();
     return this.requireMatter(id);
+  }
+
+  upsertContextPack(matterId: string, rawRole: string, rawContent: string): Matter {
+    const { matter } = mutateContextPackSqlite(this.db, matterId, rawRole, rawContent);
+    this.touch();
+    return matter;
+  }
+
+  deleteContextPack(matterId: string, rawRole: string): { matter: Matter; deleted: boolean } {
+    const { matter, existed } = mutateContextPackSqlite(this.db, matterId, rawRole, null);
+    if (existed) this.touch();
+    return { matter, deleted: existed };
   }
 
   deleteMatter(id: string): boolean {
@@ -711,10 +737,11 @@ export class MattersStore {
       role === 'coordinator' || existing?.matterId !== matterId
         ? null
         : (prevRow?.handed_over_to ?? null);
+    const receiptJson = existing?.matterId === matterId ? (prevRow?.receipt_json ?? null) : null;
     this.db
       .prepare(
-        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, joined_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            matter_id = excluded.matter_id,
            role = excluded.role,
@@ -722,6 +749,7 @@ export class MattersStore {
            introduced_signature = excluded.introduced_signature,
            introduced_request_id = excluded.introduced_request_id,
            handed_over_to = excluded.handed_over_to,
+           receipt_json = excluded.receipt_json,
            joined_at = excluded.joined_at,
            updated_at = excluded.updated_at`,
       )
@@ -733,6 +761,7 @@ export class MattersStore {
         introducedSignature,
         introducedRequestId,
         handedOverTo,
+        receiptJson,
         joinedAt,
         now,
       );
@@ -745,75 +774,59 @@ export class MattersStore {
     sessionId: string,
     input: UpdateMatterSessionIndexInput,
   ): MatterSessionBinding {
-    const binding = this.getBinding(sessionId);
-    if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
-    const workState = input.workState === undefined ? binding.workState : input.workState;
-    if (!matterSessionWorkStates.includes(workState))
-      throw new PierError('invalid_request', '会话工作状态无效。', 400);
-    const summary =
-      input.summary === undefined
-        ? binding.summary
-        : cleanOptional(input.summary ?? undefined, '会话摘要', matterLimits.sessionSummaryChars);
-    const indexedBy =
-      input.indexedBy === undefined
-        ? binding.indexedBy
-        : cleanRequired(input.indexedBy, '索引更新者', 200);
-    const watermark =
-      input.indexedSessionUpdatedAt === undefined
-        ? binding.indexedSessionUpdatedAt
-        : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
-    let tags = binding.tags;
-    if (input.tags !== undefined) {
-      if (!Array.isArray(input.tags) || input.tags.length > matterLimits.maxSessionTags)
-        throw new PierError('invalid_request', '会话标签数量超限。', 400);
-      const seen = new Set<string>();
-      tags = [];
-      for (const raw of input.tags) {
-        if (typeof raw !== 'string')
-          throw new PierError('invalid_request', '会话标签格式无效。', 400);
-        const tag = cleanRequired(
-          raw.replace(/\s+/g, ' '),
-          '会话标签',
-          matterLimits.sessionTagChars,
-        );
-        const key = tag.toLowerCase();
-        if (!seen.has(key)) tags.push(tag);
-        seen.add(key);
-      }
-    }
-    const receipt =
-      input.receipt === undefined
-        ? binding.receipt
-        : input.receipt === null
-          ? undefined
-          : normalizeDeliveryReceipt(input.receipt);
-    const receiptJson = receipt ? JSON.stringify(receipt) : null;
-    const now = new Date().toISOString();
     this.db.exec('SAVEPOINT matters_session_index');
     try {
+      const binding = this.getBinding(sessionId);
+      if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+      const v = prepareSessionIndexUpdateValues(binding, input);
+      const now = new Date().toISOString();
       this.db
         .prepare(
           'UPDATE matter_sessions SET summary=?,tags_json=?,receipt_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
         )
         .run(
-          summary || null,
-          tags ? JSON.stringify(tags) : null,
-          receiptJson,
-          workState,
-          (summary && watermark) || null,
+          v.summary,
+          v.tagsJson,
+          v.receiptJson,
+          v.workState,
+          v.watermark,
           now,
-          indexedBy ?? null,
+          v.indexedBy,
           now,
           sessionId,
         );
       if (input.receipt !== undefined) {
-        this.db
-          .prepare(
-            `UPDATE matter_delegations
-               SET receipt_json = ?, updated_at = ?
-             WHERE child_session_id = ? AND status NOT IN ('completed', 'cancelled')`,
-          )
-          .run(receiptJson, now, sessionId);
+        if (v.delegationId) {
+          const res = this.db
+            .prepare(
+              `UPDATE matter_delegations
+                 SET receipt_json = ?, updated_at = ?
+               WHERE id = ? AND matter_id = ? AND child_session_id = ?
+                 AND status NOT IN ('completed', 'cancelled')`,
+            )
+            .run(v.receiptJson, now, v.delegationId, binding.matterId, sessionId);
+          if (Number(res.changes) !== 1) {
+            throw new PierError(
+              'invalid_request',
+              '指定的托管单不属于当前事项内该会话的未终态托管单。',
+              400,
+            );
+          }
+        } else {
+          this.db
+            .prepare(
+              `UPDATE matter_delegations
+                 SET receipt_json = ?, updated_at = ?
+               WHERE id = (
+                 SELECT id FROM matter_delegations
+                  WHERE matter_id = ? AND child_session_id = ?
+                    AND status NOT IN ('completed', 'cancelled')
+                  ORDER BY updated_at DESC, created_at DESC
+                  LIMIT 1
+               )`,
+            )
+            .run(v.receiptJson, now, binding.matterId, sessionId);
+        }
       }
       this.db.exec('RELEASE SAVEPOINT matters_session_index');
     } catch (error) {
@@ -1009,7 +1022,7 @@ export class MattersStore {
             .prepare(
               `UPDATE matter_delegations
                SET status = 'cancelled',
-                   pending_callback = 0, callback_revision = callback_revision + 1, callback_json = NULL,
+                   pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                    escalation_claim_request_id = NULL,
                    last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                    updated_at = ?,
@@ -1370,13 +1383,14 @@ export class MattersStore {
         (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback
           ? 1
           : 0;
+      const pendingSince = pendingCallback ? (current.pendingSince ?? null) : null;
       this.db
         .prepare(
           `UPDATE matter_delegations
          SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, receipt_json = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
          WHERE id = ?`,
         )
         .run(
@@ -1392,6 +1406,7 @@ export class MattersStore {
           escalationRevision,
           clearClaim ? 1 : 0,
           pendingCallback,
+          pendingSince,
           now,
           completedAt,
           edited.revision,
@@ -1477,7 +1492,7 @@ export class MattersStore {
       });
       const claims = claimable(batch, current);
       const update = this.db.prepare(`UPDATE matter_delegations SET
-          pending_callback=0, callback_json=?,
+          pending_callback=0, pending_since=NULL, callback_json=?,
           last_summary=COALESCE(?,last_summary), updated_at=? WHERE id=? RETURNING *`);
       const result = claims.map((c) => {
         const row = update.get(
@@ -1515,7 +1530,7 @@ export class MattersStore {
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
          WHERE id = ? RETURNING *`,
         )
         .get(
@@ -1527,6 +1542,7 @@ export class MattersStore {
           v.escalationRevision,
           Number(v.clearClaim),
           Number(v.pending),
+          v.pendingSince,
           v.now,
           v.completedAt,
           v.revision,
@@ -1794,7 +1810,7 @@ export class MattersStore {
           `UPDATE matter_delegations
            SET status = 'active',
                auto_rounds = 0,
-               pending_callback = 0, callback_revision = callback_revision + 1, callback_json = NULL,
+               pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                last_summary = ?,
                escalation_json = ?,
                escalation_claim_request_id = NULL,

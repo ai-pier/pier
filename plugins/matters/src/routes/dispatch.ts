@@ -25,7 +25,11 @@ import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
 import { assertNotDemotedCoordinator } from '../handover.ts';
-import { dispatchContextRefsJsonSchema, type DispatchContextRefs } from '../context-pack.ts';
+import {
+  dispatchContextRefsJsonSchema,
+  maxDispatchedPromptChars,
+  type DispatchContextRefs,
+} from '../context-pack.ts';
 import { applyDispatchContextPreamble } from './dispatch-context.ts';
 
 type SupervisorConfiguration = Awaited<
@@ -292,6 +296,13 @@ export function registerDispatchRoute(api: FastifyInstance, ctx: MatterRouteCont
         useContextPack,
         contextRefs,
       });
+      if (finalText.length > maxDispatchedPromptChars) {
+        throw new PierError(
+          'invalid_request',
+          `派发最终正文长度不能超过 ${maxDispatchedPromptChars} 字符。`,
+          400,
+        );
+      }
       const effectivePierMcp = await resolvePierMcp(pierMcp, target.agent, target.deviceId);
       const receipt = await host.createSession({
         ...target,

@@ -125,6 +125,7 @@ export interface UpdateMatterSessionIndexInput {
   tags?: string[];
   workState?: MatterSessionWorkState;
   receipt?: DeliveryReceipt | null;
+  delegationId?: string;
   indexedSessionUpdatedAt?: string;
   indexedBy?: string;
 }
@@ -292,6 +293,7 @@ export interface MatterDelegation {
   escalationRevision: number;
   pendingEscalationClaim?: MatterPendingEscalationClaim;
   pendingCallback: boolean;
+  pendingSince?: string;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;

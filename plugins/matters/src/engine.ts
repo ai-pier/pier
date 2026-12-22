@@ -84,8 +84,7 @@ export class RecursiveDelegationEngine {
     this.children = new ChildReviews(store, host, {
       read: (id) => this.replies.read(id),
       latest: (id) => this.activityBySession.get(id),
-      schedule: (supervisor, urgent) => this.scheduleCallbackFlush(supervisor, urgent),
-      reevaluateBatchWait: (supervisor) => this.reevaluateBatchWait(supervisor),
+      schedule: (supervisor, opts) => this.scheduleCallbackFlush(supervisor, opts),
       stopped: () => this.closed,
     });
     this.callbacks = new CallbackDelivery(store, host, {
@@ -437,20 +436,23 @@ export class RecursiveDelegationEngine {
       pendingCallback: canWakeSupervisor,
     });
     if (!updated) throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
-    if (canWakeSupervisor) {
-      emitFollowup(this.host, updated);
-      this.scheduleFlush(updated.supervisorSessionId, this.coalesceMs);
-    } else {
-      this.reevaluateBatchWait(updated.supervisorSessionId);
-    }
+    if (canWakeSupervisor) emitFollowup(this.host, updated);
+    this.scheduleCallbackFlush(updated.supervisorSessionId, { urgent: true });
     await emitTransition(this.host, this.store, 'delegation.escalated', updated);
     this.host.notifyWorkspaceChange();
     return updated;
   }
 
-  scheduleCallbackFlush(supervisorSessionId: string, urgent = false) {
+  scheduleCallbackFlush(
+    supervisorSessionId: string,
+    opts?: { urgent?: boolean; batchWindowMs?: number },
+  ) {
     if (this.closed) return;
-    if (urgent) {
+    if (opts?.urgent) {
+      this.scheduleFlush(supervisorSessionId, 0);
+      return;
+    }
+    if (opts?.batchWindowMs !== undefined && opts.batchWindowMs <= this.coalesceMs) {
       this.scheduleFlush(supervisorSessionId, this.coalesceMs);
       return;
     }
@@ -464,14 +466,19 @@ export class RecursiveDelegationEngine {
       .then((delayMs) => {
         if (delayMs !== undefined && !this.closed) this.scheduleFlush(supervisorSessionId, delayMs);
       })
-      .catch(() => {
-        if (!this.closed) this.scheduleFlush(supervisorSessionId, this.coalesceMs);
+      .catch((error) => {
+        if (this.closed) return;
+        this.host.log('warn', 'pier.matters.batch_delay_resolve_failed', {
+          supervisorSessionId,
+          code: error instanceof PierError ? error.code : 'batch_delay_failed',
+        });
+        this.scheduleFlush(supervisorSessionId, this.coalesceMs);
       });
   }
 
   reevaluateBatchWait(supervisorSessionId: string) {
     if (this.closed || !this.flushScheduler.has(supervisorSessionId)) return;
-    this.scheduleCallbackFlush(supervisorSessionId, false);
+    this.scheduleCallbackFlush(supervisorSessionId);
   }
 
   scheduleFlush(supervisorSessionId: string, delayMs = this.coalesceMs) {

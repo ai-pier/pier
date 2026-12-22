@@ -40,6 +40,29 @@ test('delivery receipt normalization, anomaly classification, and compact callba
   assert.equal(receiptNeedsDeepRead({ outcome: 'blocked' }), true);
   assert.equal(receiptNeedsDeepRead({ outcome: 'ready', findings: { p0: 0, p1: 1 } }), true);
   assert.equal(receiptNeedsDeepRead(undefined), true);
+  // P2-04: auxiliary-only receipts (branch only, or outcome without core evidence) must NOT be treated as complete
+  assert.equal(receiptNeedsDeepRead({ branch: 'feat/only-branch' }), true);
+  assert.equal(receiptNeedsDeepRead({ outcome: 'ready', branch: 'feat/no-evidence' }), true);
+  assert.equal(receiptNeedsDeepRead({ outcome: 'ready', changedFilesCount: 3 }), true);
+  assert.equal(receiptNeedsDeepRead({ outcome: 'ready', commitSha: 'abc1234' }), false);
+
+  const branchOnlyEnvelope = formatMatterCallbackEnvelope([
+    {
+      delegationId: 'del-branch-only',
+      childSessionId: 'codex.child-branch',
+      childTitle: 'Branch Only',
+      matterId: 'm1',
+      matterTitle: 'Core',
+      goal: 'Partial update',
+      status: 'reviewing',
+      autoRounds: 1,
+      maxAutoRounds: 5,
+      digest: 'Pushed branch only.',
+      receipt: { branch: 'feat/wip' },
+    },
+  ]);
+  assert.match(branchOnlyEnvelope, /缺回执或有异常\/P0-P1/);
+  assert.doesNotMatch(branchOnlyEnvelope, /回执齐全可直接决策/);
 
   const cleanEnvelope = formatMatterCallbackEnvelope([
     {
@@ -326,6 +349,56 @@ test('Handover 2.0 card embeds rich memory highlights, receipts, decisions, work
     assert.match(bounded, /<pier-matter-handover>/);
     assert.match(bounded, /<\/pier-matter-handover>/);
     assert.match(bounded, /truncated to fit budget/);
+
+    // P2-01: strict total ceiling at minimum budget 800 with long header, many demoted coords, and emoji boundary
+    const minBounded = formatHandoverCard({
+      matterId: 'matter-' + '9'.repeat(60),
+      matterTitle: '🚀'.repeat(30) + ' 超长事项标题测试边界截断',
+      matterSummary: '🧭'.repeat(80) + ' 很长的事项背景说明用于验证总预算上限严格生效',
+      toSessionId: 'codex.new-coordinator-' + 'a'.repeat(50),
+      demotedCoordinatorIds: Array.from(
+        { length: 8 },
+        (_, i) => `codex.old-coordinator-${i}-${'b'.repeat(24)}`,
+      ),
+      memoryKeys: Array.from({ length: 16 }, (_, i) => `very-long-memory-key-name-${i}`),
+      note: '🔥'.repeat(120) + ' 交接备注',
+      openDecisions: ['Decision 🚀 ' + 'z'.repeat(180)],
+      transferredDelegations: [
+        {
+          id: 'del-long-1',
+          matterId: 'm1',
+          supervisorSessionId: 'new-lead',
+          childSessionId: 'child-1',
+          goal: 'Goal ' + 'g'.repeat(160),
+          status: 'active',
+          autoRounds: 1,
+          maxAutoRounds: 10,
+          escalationRevision: 0,
+          pendingCallback: false,
+          createdAt: '2026-12-22T00:00:00.000Z',
+          updatedAt: '2026-12-22T00:00:00.000Z',
+        },
+      ],
+      recentCompletedMembers: [],
+      maxCardChars: 800,
+    });
+    assert.ok(
+      minBounded.length <= 800,
+      `Expected min-budget handover card length <= 800, got ${minBounded.length}`,
+    );
+    assert.match(minBounded, /^<pier-matter-handover>\n/);
+    assert.match(minBounded, /<\/pier-matter-handover>/);
+    // Verify no lone UTF-16 high/low surrogate pair was split
+    for (let i = 0; i < minBounded.length; i++) {
+      const code = minBounded.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = minBounded.charCodeAt(i + 1);
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, `Unpaired high surrogate at index ${i}`);
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        assert.fail(`Unpaired low surrogate at index ${i}`);
+      }
+    }
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

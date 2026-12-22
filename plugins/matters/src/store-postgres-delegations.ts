@@ -478,6 +478,7 @@ export abstract class PostgresMattersDelegationsBase {
       const edited = callbackAfterEdit(current, input);
       const pendingCallback =
         (status === 'reviewing' || status === 'waiting-approval') && current.pendingCallback;
+      const pendingSince = pendingCallback ? (current.pendingSince ?? null) : null;
 
       await tx.query(
         `UPDATE ${this.tables.delegations}
@@ -485,8 +486,8 @@ export abstract class PostgresMattersDelegationsBase {
                 auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, receipt_json = $8, escalation_json = $9,
                 escalation_revision = $10,
                 escalation_claim_request_id = CASE WHEN $11 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $12, updated_at = $13, completed_at = $14, callback_revision = $15, callback_json = $16
-          WHERE id = $17`,
+                pending_callback = $12, pending_since = $13, updated_at = $14, completed_at = $15, callback_revision = $16, callback_json = $17
+          WHERE id = $18`,
         [
           supervisor,
           goal,
@@ -500,6 +501,7 @@ export abstract class PostgresMattersDelegationsBase {
           escalationRevision,
           clearClaim,
           pendingCallback,
+          pendingSince,
           now,
           completedAt,
           edited.revision,
@@ -578,7 +580,7 @@ export abstract class PostgresMattersDelegationsBase {
       const now = new Date().toISOString();
       const updated = await tx.query<DelegationRow>(
         `UPDATE ${this.tables.delegations} d SET
-          pending_callback=FALSE, callback_json=c.json,
+          pending_callback=FALSE, pending_since=NULL, callback_json=c.json,
           last_summary=COALESCE(c.digest,d.last_summary), updated_at=$2
           FROM jsonb_to_recordset($1::jsonb) AS c(id text, digest text, json text)
           WHERE d.id=c.id RETURNING d.*`,
@@ -621,8 +623,8 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $8, updated_at = $9, completed_at = $10, callback_revision = $11, callback_json = $12
-          WHERE id = $13
+                pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11, callback_revision = $12, callback_json = $13
+          WHERE id = $14
          RETURNING *`,
         [
           v.status,
@@ -633,6 +635,7 @@ export abstract class PostgresMattersDelegationsBase {
           v.escalationRevision,
           v.clearClaim,
           v.pending,
+          v.pendingSince,
           v.now,
           v.completedAt,
           v.revision,
@@ -868,7 +871,7 @@ export abstract class PostgresMattersDelegationsBase {
         `UPDATE ${this.tables.delegations}
             SET status = 'active',
                 auto_rounds = 0,
-                pending_callback = FALSE, callback_revision = callback_revision + 1, callback_json = NULL,
+                pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                 last_summary = $1,
                 escalation_json = $2,
                 escalation_claim_request_id = NULL,
@@ -926,7 +929,7 @@ export abstract class PostgresMattersDelegationsBase {
         const openRes = await tx.query<{ id: string }>(
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
-                  pending_callback = FALSE, callback_revision = callback_revision + 1, callback_json = NULL,
+                  pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
                   escalation_claim_request_id = NULL,
                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                   updated_at = $1,

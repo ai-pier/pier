@@ -164,6 +164,12 @@ const inputs = {
       .describe(
         '可选结构化交付回执（outcome/commitSha/branch/testStatus/findings/artifacts/nextAction）；传 null 清除。',
       ),
+    delegationId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('可选目标托管单 ID：写入 receipt 时精准绑定该未终态托管单。'),
     indexedSessionUpdatedAt: z.string().min(1).max(100).optional(),
     indexedBy: z.string().min(1).max(200).optional(),
   }),

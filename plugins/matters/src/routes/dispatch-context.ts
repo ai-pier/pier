@@ -84,8 +84,11 @@ export async function applyDispatchContextPreamble(
     try {
       const catalog = await host.listSessions();
       sessionsById = new Map(catalog.sessions.map((s) => [s.id, s]));
-    } catch {
-      // Fail-open on catalog titles; authoritative authorization & notes come from store.
+    } catch (error) {
+      host.log('warn', 'pier.matters.dispatch_context_catalog_unavailable', {
+        matterId: matter.id,
+        code: error instanceof PierError ? error.code : 'catalog_failed',
+      });
     }
     const matterDelegations = await store.listDelegations({ matterId: matter.id });
     for (const refSessionId of uniqueSessionIds) {

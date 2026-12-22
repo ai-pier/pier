@@ -437,6 +437,56 @@ test('contextPacks inherit role -> default and contextRefs enforce strict matter
     });
     assert.equal(delPack.statusCode, 200);
     assert.equal(delPack.json<{ deleted: boolean }>().deleted, true);
+
+    // 8. P1-01: Near-64_000 original text stays intact and finalText strictly <= 64_000
+    await h.app.inject({
+      method: 'PUT',
+      url: `/matters/${sub.id}/context-packs/work`,
+      headers: { 'x-test-user': 'alice' },
+      payload: { content: 'P'.repeat(1800) },
+    });
+    const nearLimitText = 'TAIL_MARKER_START:' + 'T'.repeat(63_200) + ':TAIL_MARKER_END';
+    const nearLimitRes = await h.app.inject({
+      method: 'POST',
+      url: '/matters/dispatch',
+      headers: { 'x-test-user': 'alice' },
+      payload: {
+        matterId: sub.id,
+        supervisorSessionId: 'lead-1',
+        goal: 'Near-limit prompt test',
+        text: nearLimitText,
+        role: 'work',
+        contextRefs: {
+          memoryKeys: ['architecture'],
+          sessionIds: ['child-review'],
+        },
+      },
+    });
+    assert.equal(nearLimitRes.statusCode, 200, nearLimitRes.body);
+    const sentNearLimit = h.createCalls.at(-1)!.text;
+    assert.ok(
+      sentNearLimit.length <= 64_000,
+      `Expected finalText <= 64000, got ${sentNearLimit.length}`,
+    );
+    assert.ok(sentNearLimit.endsWith(nearLimitText), 'Original task text must remain 100% intact');
+
+    // Exact 64_000 text -> omits optional preamble cleanly without exceeding 64_000
+    const exactLimitText = 'X'.repeat(64_000);
+    const exactLimitRes = await h.app.inject({
+      method: 'POST',
+      url: '/matters/dispatch',
+      headers: { 'x-test-user': 'alice' },
+      payload: {
+        matterId: sub.id,
+        supervisorSessionId: 'lead-1',
+        goal: 'Exact limit prompt',
+        text: exactLimitText,
+        role: 'work',
+        contextRefs: { memoryKeys: ['architecture'] },
+      },
+    });
+    assert.equal(exactLimitRes.statusCode, 200, exactLimitRes.body);
+    assert.equal(h.createCalls.at(-1)!.text, exactLimitText);
   } finally {
     await h.close();
   }

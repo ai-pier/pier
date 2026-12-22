@@ -90,7 +90,7 @@ test('computeCallbackBatchDelay handles disabled, urgent, no_running_siblings, b
       nowMs,
     });
     assert.equal(urgent.reason, 'urgent');
-    assert.equal(urgent.delayMs, 50);
+    assert.equal(urgent.delayMs, 0);
 
     // 4. Window already expired -> immediate (window_expired)
     const expired = computeCallbackBatchDelay({
@@ -316,26 +316,162 @@ test('pending batched callback survives daemon restart without loss or duplicati
       sessionId: 'c1',
       turnId: 't1',
     });
-    // Close engine before the 150ms batch timer fires (simulating daemon restart)
-    h.engine.close();
-    assert.equal(h.sent.length, 0);
-    assert.equal(h.store.requireDelegation(h.d1.id).pendingCallback, true);
+    // Close BOTH engine AND SQLite store to verify full cold-restart recovery
+    const originalPendingSince = h.store.requireDelegation(h.d1.id).pendingSince;
+    assert.ok(originalPendingSince, 'pending_since must be persisted on 0->1 transition');
+    // Updating receipt or delegation metadata while pending must NOT push out pending_since!
+    await new Promise((r) => setTimeout(r, 40));
+    h.store.updateSessionIndex('c1', {
+      summary: 'Receipt updated while pending',
+      receipt: { outcome: 'ready', commitSha: 'abc1234', testStatus: 'passed' },
+      indexedSessionUpdatedAt: new Date().toISOString(),
+    });
+    h.store.updateDelegation(h.d1.id, { lastSummary: 'Edited summary while pending' });
+    assert.equal(
+      h.store.requireDelegation(h.d1.id).pendingSince,
+      originalPendingSince,
+      'receipt sync and summary edits must never slide pending_since forward',
+    );
 
-    // New engine recovers durable pending callback and delivers once when window expires
-    const recovered = new RecursiveDelegationEngine(h.store, h.host as PierPluginServerHost, {
+    h.engine.close();
+    h.store.close();
+    assert.equal(h.sent.length, 0);
+
+    // Brand-new MattersStore + RecursiveDelegationEngine instance recovers from disk
+    const reopenedStore = new MattersStore(dir);
+    const recovered = new RecursiveDelegationEngine(reopenedStore, h.host as PierPluginServerHost, {
       coalesceMs: 20,
     });
     try {
+      assert.equal(reopenedStore.requireDelegation(h.d1.id).pendingCallback, true);
+      assert.equal(reopenedStore.requireDelegation(h.d1.id).pendingSince, originalPendingSince);
       await recovered.recoverCallbacks();
       await waitFor(() => h.sent.length === 1, 1500);
       await new Promise((r) => setTimeout(r, 120));
       assert.equal(h.sent.length, 1, 'must deliver exactly once without duplication');
-      assert.equal(h.store.requireDelegation(h.d1.id).pendingCallback, false);
+      const finalDel = reopenedStore.requireDelegation(h.d1.id);
+      assert.equal(finalDel.pendingCallback, false);
+      assert.equal(finalDel.pendingSince, undefined);
+      assert.match(h.sent[0], /outcome=ready/);
+      assert.match(h.sent[0], /commit=abc1234/);
     } finally {
       recovered.close();
+      reopenedStore.close();
     }
   } finally {
-    h.store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('needs-human transition immediately flushes existing batched callbacks even while a 3rd sibling keeps running', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-batch-3sib-'));
+  const store = new MattersStore(dir);
+  try {
+    const matter = store.createMatter({
+      title: 'Three Parallel Siblings',
+      policy: { callbackBatchWindowMs: 15_000 },
+    });
+    const states = new Map<string, Activity>([
+      ['sup', { state: 'idle' }],
+      ['c1', { state: 'running' }],
+      ['c2', { state: 'running' }],
+      ['c3', { state: 'running' }],
+    ]);
+    const sent: string[] = [];
+    const mkSession = (id: string): Session => ({
+      id,
+      nativeId: id,
+      cwd: dir,
+      agent: 'codex',
+      updatedAt: '2026-12-22T05:00:00.000Z',
+      activity: states.get(id) ?? { state: 'idle' },
+      title: id,
+    });
+    const host: Partial<PierPluginServerHost> = {
+      async listSessions() {
+        return { sessions: ['sup', 'c1', 'c2', 'c3'].map(mkSession), issues: [] };
+      },
+      async readSession(id) {
+        return {
+          session: mkSession(id),
+          acceptsImages: false,
+          access: { mode: 'reply' },
+          messages: [{ id: `msg-${id}`, role: 'assistant', text: `${id} done` }],
+        };
+      },
+      async sendSystemMessage(_sessionId, text) {
+        sent.push(text);
+        return { nativeId: 'sup', turnId: `turn-${sent.length}` };
+      },
+      emitPluginEvent() {},
+      notifyWorkspaceChange() {},
+      log() {},
+    };
+    const d1 = store.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'c1',
+      goal: 'Task 1',
+    });
+    const d2 = store.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'c2',
+      goal: 'Task 2',
+    });
+    const d3 = store.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'c3',
+      goal: 'Task 3 (keeps running)',
+    });
+    const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+      coalesceMs: 20,
+    });
+    try {
+      await engine.markChildRunning(d1.id, 'c1');
+      await engine.markChildRunning(d2.id, 'c2');
+      await engine.markChildRunning(d3.id, 'c3');
+
+      // c1 finishes while c2 and c3 are still running -> held in 15s batch window
+      states.set('c1', { state: 'idle' });
+      await engine.handleEvent({
+        cursor: 1,
+        agent: 'codex',
+        source: 'native',
+        observedAt: new Date().toISOString(),
+        type: 'turn.completed',
+        sessionId: 'c1',
+        turnId: 't1',
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(sent.length, 0);
+
+      // c2 escalates to needs-human (pendingCallback=false) while c3 is STILL running!
+      const tBeforeEscalate = Date.now();
+      const escalated = await engine.escalate(d2.id, {
+        reason: 'Need human approval on DB schema',
+        toHuman: true,
+      });
+      assert.equal(escalated.status, 'needs-human');
+      assert.equal(escalated.pendingCallback, false);
+
+      // Existing batched callback for c1 MUST flush immediately (not wait 15s for c3!)
+      await waitFor(() => sent.length === 1, 1500);
+      assert.ok(
+        Date.now() - tBeforeEscalate < 1000,
+        'expected immediate flush of batched c1 on sibling needs-human escalation',
+      );
+      const parsed = parseMatterCallbackEnvelope(sent[0]);
+      assert.deepEqual(
+        parsed.items.map((i) => i.childSessionId),
+        ['c1'],
+      );
+    } finally {
+      engine.close();
+    }
+  } finally {
+    store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
