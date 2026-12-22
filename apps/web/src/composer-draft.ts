@@ -9,13 +9,24 @@ import {
   readToken,
   type Draft,
 } from './environment.ts';
-import { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
+import {
+  combineDraftText,
+  composerFocusEvent,
+  draftEvent,
+  MAX_CONTEXT_TEXT_LENGTH,
+  writeComposerDraft,
+} from './draft-events.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
 import { insertMentionIntoText, sessionToMention } from './mention-text.ts';
 
-export { composerFocusEvent, draftEvent, writeComposerDraft } from './draft-events.ts';
+export {
+  combineDraftText,
+  composerFocusEvent,
+  draftEvent,
+  MAX_CONTEXT_TEXT_LENGTH,
+  writeComposerDraft,
+} from './draft-events.ts';
 
-const MAX_CONTEXT_TEXT_LENGTH = 64_000;
 const supportedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const dataUrlPattern = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
 
@@ -204,14 +215,6 @@ function decodeContextImage(image: PierComposerContextImage, index: number): Fil
       ? image.name.trim().slice(0, 128)
       : `attachment-${index + 1}.${declaredMime.split('/')[1] || 'png'}`;
   return new File([bytes], safeName, { type: declaredMime });
-}
-
-export function combineDraftText(existing: string, addition: string): string {
-  if (!addition) return existing;
-  if (!existing) return addition;
-  if (existing.endsWith('\n\n')) return existing + addition;
-  if (existing.endsWith('\n')) return existing + '\n' + addition;
-  return existing + '\n\n' + addition;
 }
 
 /**

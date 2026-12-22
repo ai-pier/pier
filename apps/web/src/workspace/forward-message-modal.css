@@ -318,6 +318,11 @@
 
 .fwd-error {
   flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--tone-danger-border);
@@ -326,6 +331,28 @@
   font-size: 12.5px;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+.fwd-error-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.fwd-error-action {
+  flex: none;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--tone-danger-border);
+  background: var(--bg-elevated);
+  color: var(--tone-danger);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.fwd-error-action:hover {
+  background: var(--bg-hover);
 }
 
 .fwd-modal-footer {

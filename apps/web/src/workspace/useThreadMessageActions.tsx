@@ -5,7 +5,7 @@ import type { Session } from '@ai-pier/core';
 import { formatQuotedExcerpt, type MessageExcerpt } from '@ai-pier/react';
 import { shouldAutoFocusInput } from '@ai-pier/react/shell';
 import type { PierClient } from '@ai-pier/sdk';
-import { appendComposerDraft } from '../composer-draft.ts';
+import { appendComposerDraft, hasUnconfirmedComposerSend } from '../composer-draft.ts';
 import { navigate } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
 import { pierKeys } from '../pier-cache.ts';
@@ -28,6 +28,7 @@ export function useThreadMessageActions({
   canReply,
   locale,
   isEn,
+  pluginData,
 }: {
   sessionId: string;
   sourceSession?: Session;
@@ -36,6 +37,7 @@ export function useThreadMessageActions({
   canReply: boolean;
   locale: 'zh' | 'en';
   isEn: boolean;
+  pluginData?: Record<string, unknown>;
 }) {
   const cache = useQueryClient();
   const [forwardExcerpt, setForwardExcerpt] = useState<MessageExcerpt | null>(null);
@@ -72,6 +74,15 @@ export function useThreadMessageActions({
 
   const onQuoteMessage = useCallback(
     (excerpt: MessageExcerpt) => {
+      if (hasUnconfirmedComposerSend(sessionId)) {
+        showNotice(
+          'info',
+          isEn
+            ? 'This session has an unconfirmed send pending verification. Resolve it in the composer before quoting.'
+            : '当前会话有待核对的发送，请先在输入框核对后再引用。',
+        );
+        return;
+      }
       const quoted = formatQuotedExcerpt(excerpt, { isEn });
       if (!quoted) return;
       void appendComposerDraft(sessionId, {
@@ -121,6 +132,11 @@ export function useThreadMessageActions({
     [cache, isEn, showNotice],
   );
 
+  const handleReviewTarget = useCallback((target: Session) => {
+    setForwardExcerpt(null);
+    navigate(target.id);
+  }, []);
+
   const toastPortal =
     notice && typeof document !== 'undefined'
       ? createPortal(
@@ -167,9 +183,11 @@ export function useThreadMessageActions({
         client={client}
         locale={locale}
         isEn={isEn}
+        pluginData={pluginData}
         onClose={() => setForwardExcerpt(null)}
         onPrefilledDraft={handlePrefilledDraft}
         onSent={handleSent}
+        onReviewTarget={handleReviewTarget}
       />
       {toastPortal}
     </>

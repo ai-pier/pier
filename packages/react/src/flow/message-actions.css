@@ -105,6 +105,7 @@
   }
 
   :where([data-pier-ui]) .flow-msg-mobile-trigger {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -117,6 +118,17 @@
     color: var(--pier-muted, #696a73);
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Keep the visual icon compact while guaranteeing a >= 44x44px touch target without edge overflow. */
+  :where([data-pier-ui]) .flow-msg-mobile-trigger::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    inset-inline-end: 0;
+    width: 44px;
+    height: 44px;
+    transform: translateY(-50%);
   }
 
   :where([data-pier-ui]) .flow-msg-mobile-trigger:active,

@@ -7,6 +7,7 @@ import { chromium } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import { PierError } from '../packages/core/src/index.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import {
@@ -17,7 +18,16 @@ import {
   formatForwardedExcerpt,
   formatQuotedExcerpt,
 } from '../packages/react/src/flow/message-excerpt.ts';
-import { PierClient } from '../packages/sdk/src/index.ts';
+import { createLongPressController } from '../packages/react/src/flow/useLongPress.ts';
+import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
+import { MAX_CONTEXT_TEXT_LENGTH } from '../apps/web/src/draft-events.ts';
+import {
+  buildForwardPayloadKey,
+  isAmbiguousForwardError,
+  resolveForwardRequestId,
+  shouldRotateForwardRequestId,
+  validateForwardTextLength,
+} from '../apps/web/src/workspace/forward-send.ts';
 import { editorRawValue } from './fixtures/editor.ts';
 
 interface RecordedSend {
@@ -116,6 +126,156 @@ test('message-excerpt pure helpers strip envelopes, format quotes/forwards, and 
   assert.equal(emptyCopy.ok, false);
 });
 
+test('createLongPressController fires at 450ms and cancels on move >10px, multi-touch, and text selection', () => {
+  const scheduled: Array<{ id: number; fn: () => void; ms: number; cleared: boolean }> = [];
+  let seq = 0;
+  let fired = 0;
+  let selected = false;
+  let externalCancel: (() => void) | null = null;
+
+  const controller = createLongPressController({
+    delayMs: 450,
+    moveThresholdPx: 10,
+    onLongPress: () => {
+      fired += 1;
+    },
+    hasTextSelection: () => selected,
+    attachExternalListeners: (cancel) => {
+      externalCancel = cancel;
+      return () => {
+        externalCancel = null;
+      };
+    },
+    setTimer: (fn, ms) => {
+      const entry = { id: ++seq, fn, ms, cleared: false };
+      scheduled.push(entry);
+      return entry.id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (handle) => {
+      const target = scheduled.find((item) => item.id === (handle as unknown as number));
+      if (target) target.cleared = true;
+    },
+  });
+
+  // 1. Touch down within threshold fires after 450ms
+  controller.pointerDown({
+    pointerId: 1,
+    pointerType: 'touch',
+    isPrimary: true,
+    clientX: 100,
+    clientY: 200,
+  });
+  assert.equal(controller.isPending(), true);
+  assert.equal(scheduled.at(-1)?.ms, 450);
+  controller.pointerMove({ pointerId: 1, clientX: 106, clientY: 206 }); // ~8.5px <= 10px
+  assert.equal(controller.isPending(), true);
+  scheduled.at(-1)?.fn();
+  assert.equal(fired, 1);
+  assert.equal(controller.isPending(), false);
+
+  // 2. Movement > 10px cancels immediately (scrolling / dragging)
+  controller.pointerDown({
+    pointerId: 2,
+    pointerType: 'touch',
+    isPrimary: true,
+    clientX: 100,
+    clientY: 200,
+  });
+  controller.pointerMove({ pointerId: 2, clientX: 100, clientY: 212 });
+  assert.equal(controller.isPending(), false);
+  assert.equal(scheduled.at(-1)?.cleared, true);
+
+  // 3. Second finger down (non-primary pointer) cancels active timer immediately
+  controller.pointerDown({
+    pointerId: 3,
+    pointerType: 'touch',
+    isPrimary: true,
+    clientX: 100,
+    clientY: 200,
+  });
+  assert.equal(controller.isPending(), true);
+  controller.pointerDown({
+    pointerId: 4,
+    pointerType: 'touch',
+    isPrimary: false,
+    clientX: 160,
+    clientY: 220,
+  });
+  assert.equal(controller.isPending(), false);
+  assert.equal(scheduled.at(-1)?.cleared, true);
+
+  // 4. Text selection active blocks firing and external selection/scroll listener cancels
+  controller.pointerDown({
+    pointerId: 5,
+    pointerType: 'touch',
+    isPrimary: true,
+    clientX: 100,
+    clientY: 200,
+  });
+  selected = true;
+  scheduled.at(-1)?.fn();
+  assert.equal(fired, 1);
+  selected = false;
+
+  controller.pointerDown({
+    pointerId: 6,
+    pointerType: 'touch',
+    isPrimary: true,
+    clientX: 100,
+    clientY: 200,
+  });
+  assert.ok(externalCancel);
+  (externalCancel as () => void)();
+  assert.equal(controller.isPending(), false);
+
+  // 5. Mouse pointers and interactive targets are ignored
+  controller.pointerDown({
+    pointerId: 7,
+    pointerType: 'mouse',
+    isPrimary: true,
+    clientX: 10,
+    clientY: 10,
+  });
+  controller.pointerDown({
+    pointerId: 8,
+    pointerType: 'touch',
+    isPrimary: true,
+    clientX: 10,
+    clientY: 10,
+    isInteractiveTarget: true,
+  });
+  assert.equal(controller.isPending(), false);
+  assert.equal(fired, 1);
+});
+
+test('forward-send helpers preserve stable requestId per payload, classify errors, and validate length', () => {
+  let n = 0;
+  const nextId = () => `req-${++n}`;
+  const keyA = buildForwardPayloadKey('s-target', 'hello', 's-src');
+  const keyB = buildForwardPayloadKey('s-target', 'hello edited', 's-src');
+
+  const first = resolveForwardRequestId(null, keyA, nextId);
+  assert.equal(first.requestId, 'req-1');
+  const retrySame = resolveForwardRequestId(first, keyA, nextId);
+  assert.equal(retrySame.requestId, 'req-1');
+  const changedPayload = resolveForwardRequestId(first, keyB, nextId);
+  assert.equal(changedPayload.requestId, 'req-2');
+
+  const ambiguous = new PierClientError('delivery_unknown', 'unknown', 502, 'req-1');
+  const retryable503 = new PierClientError('service_busy', 'busy', 503, 'req-1');
+  const conflict409 = new PierClientError('request_conflict', 'conflict', 409, 'req-1');
+  assert.equal(isAmbiguousForwardError(ambiguous), true);
+  assert.equal(shouldRotateForwardRequestId(ambiguous), false);
+  assert.equal(isAmbiguousForwardError(retryable503), false);
+  assert.equal(shouldRotateForwardRequestId(retryable503), false);
+  assert.equal(isAmbiguousForwardError(conflict409), false);
+  assert.equal(shouldRotateForwardRequestId(conflict409), true);
+
+  assert.equal(validateForwardTextLength('ok', 'note', false), null);
+  assert.ok(validateForwardTextLength('x'.repeat(MAX_CONTEXT_TEXT_LENGTH + 1), '', false));
+  assert.ok(validateForwardTextLength('short', 'y'.repeat(MAX_CONTEXT_TEXT_LENGTH + 1), true));
+});
+
 async function createWebFixture(t: TestContext) {
   const state = await mkdtemp(join(tmpdir(), 'pier-msg-actions-'));
   const pluginEntry = join(state, 'ranker-probe.mjs');
@@ -152,7 +312,7 @@ async function createWebFixture(t: TestContext) {
   ];
 
   const sendCalls: RecordedSend[] = [];
-  let failNextSend = false;
+  let nextSendError: 'none' | 'delivery_unknown' = 'none';
 
   const lookup = async (id: string) => {
     const found = entries.find((s) => s.nativeId === id);
@@ -205,9 +365,9 @@ async function createWebFixture(t: TestContext) {
       };
     },
     async send(id, text) {
-      if (failNextSend) {
-        failNextSend = false;
-        throw new Error('Simulated forward delivery failure');
+      if (nextSendError === 'delivery_unknown') {
+        nextSendError = 'none';
+        throw new PierError('delivery_unknown', 'Simulated delivery unknown receipt', 502);
       }
       sendCalls.push({ nativeId: id, text });
       return { nativeId: id };
@@ -283,8 +443,8 @@ export function register(host) {
     token: journal.token,
     ids: { srcId, reviewId, deployId, soloId },
     sendCalls,
-    setFailNextSend(next: boolean) {
-      failNextSend = next;
+    setNextSendError(mode: 'none' | 'delivery_unknown') {
+      nextSendError = mode;
     },
   };
 }
@@ -470,6 +630,26 @@ test(
       );
       assert.equal(fixture.sendCalls.length, 0);
 
+      // P2-10: verify source session draft was NOT polluted by forwarding to Review Target
+      const sourceDraftAfterForward = await page.evaluate((srcId) => {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('ai-pier.draft.') && key.endsWith(`.${srcId}`)) {
+            return localStorage.getItem(key);
+          }
+        }
+        return null;
+      }, fixture.ids.srcId);
+      assert.ok(sourceDraftAfterForward);
+      assert.ok(
+        !sourceDraftAfterForward.includes('转发自「Origin Analysis」'),
+        'source session draft must not be polluted by cross-session forward',
+      );
+      assert.ok(
+        !sourceDraftAfterForward.includes('请复核基线指标'),
+        'source session draft must not contain target forward note',
+      );
+
       // Navigate back to source session and test Direct Send (POST /api/sessions/:id/messages)
       await page.goto(sessionUrl(fixture.ids.srcId));
       await userMsg.waitFor();
@@ -477,14 +657,60 @@ test(
       await userMsg.getByTestId('message-action-forward').click();
       await modal.waitFor({ state: 'visible' });
 
+      // P2-7: client-side length guard rejects oversized note without hitting server
+      const reqCountBeforeOversize = capturedRequests.length;
       await modal
         .locator(
           `[data-testid="forward-session-option"][data-session-id="${fixture.ids.deployId}"]`,
         )
         .click();
+      await modal.getByTestId('forward-note-input').fill('N'.repeat(MAX_CONTEXT_TEXT_LENGTH + 5));
+      await modal.getByTestId('forward-send-btn').click();
+      await modal.getByTestId('forward-error').waitFor({ state: 'visible' });
+      assert.equal(capturedRequests.length, reqCountBeforeOversize);
+
+      // P1-1: transient 503 failure -> retry reuses exact same requestId and succeeds
+      let failOnceWith503 = true;
+      await page.route('**/api/sessions/*/messages', async (route) => {
+        if (route.request().method() === 'POST' && failOnceWith503) {
+          failOnceWith503 = false;
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: { code: 'service_busy', message: 'Temporarily busy, retry safe' },
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
       await modal.getByTestId('forward-note-input').fill('立即同步给发布通道');
+      const reqStartIndex = capturedRequests.length;
+      await modal.getByTestId('forward-send-btn').click();
+      await modal.getByTestId('forward-error').waitFor({ state: 'visible' });
+      assert.equal(await modal.isVisible(), true);
+      assert.equal(
+        await modal.getByTestId('forward-note-input').inputValue(),
+        '立即同步给发布通道',
+      );
+
+      // Retry same logical payload -> MUST reuse identical requestId
       await modal.getByTestId('forward-send-btn').click();
       await modal.waitFor({ state: 'hidden' });
+      await page.unroute('**/api/sessions/*/messages');
+
+      const retryPair = capturedRequests.slice(reqStartIndex);
+      assert.equal(retryPair.length, 2);
+      assert.ok(
+        typeof retryPair[0].body.requestId === 'string' && retryPair[0].body.requestId.length > 0,
+      );
+      assert.equal(
+        retryPair[1].body.requestId,
+        retryPair[0].body.requestId,
+        'retrying failed forward must reuse the exact same requestId',
+      );
 
       const toast = page.getByTestId('forward-toast');
       await toast.waitFor({ state: 'visible' });
@@ -495,8 +721,7 @@ test(
       assert.ok(fixture.sendCalls[0].text.includes('立即同步给发布通道'));
       assert.ok(!fixture.sendCalls[0].text.includes('id=placeholder'));
 
-      const postReq = capturedRequests.at(-1);
-      assert.ok(postReq);
+      const postReq = retryPair[1];
       assert.ok(postReq.url.includes(encodeURIComponent(fixture.ids.deployId)));
       assert.equal(typeof postReq.body.text, 'string');
       assert.ok(!(postReq.body.text as string).includes('<pier-mentions>'));
@@ -512,27 +737,93 @@ test(
         fixture.ids.deployId,
       );
 
-      // Test send failure keeps modal open, displays visible error, and preserves note
+      // P1-1: delivery_unknown locks target draft recovery anchor, blocks blind resend, and offers jump to review
       await page.goto(sessionUrl(fixture.ids.srcId));
       await assistantMsg.waitFor();
       await assistantMsg.hover();
       await assistantMsg.getByTestId('message-action-forward').click();
       await modal.waitFor({ state: 'visible' });
-      fixture.setFailNextSend(true);
+      fixture.setNextSendError('delivery_unknown');
       await modal
         .locator(`[data-testid="forward-session-option"][data-session-id="${fixture.ids.soloId}"]`)
         .click();
-      await modal.getByTestId('forward-note-input').fill('失败时不能丢失的附言');
+      await modal.getByTestId('forward-note-input').fill('歧义失败时保留并锁定核对锚点');
+      const reqBeforeUnknown = capturedRequests.length;
       await modal.getByTestId('forward-send-btn').click();
 
       const errorBanner = modal.getByTestId('forward-error');
       await errorBanner.waitFor({ state: 'visible' });
-      assert.ok((await errorBanner.innerText()).trim().length > 0);
+      assert.ok((await errorBanner.innerText()).includes('投递结果未确认'));
       assert.equal(await modal.isVisible(), true);
       assert.equal(
         await modal.getByTestId('forward-note-input').inputValue(),
-        '失败时不能丢失的附言',
+        '歧义失败时保留并锁定核对锚点',
       );
+      assert.equal(
+        await modal.getByTestId('forward-send-btn').isDisabled(),
+        true,
+        'send button must be locked after delivery_unknown to prevent duplicate resend',
+      );
+      assert.equal(capturedRequests.length, reqBeforeUnknown + 1);
+      const lockedRequestId = capturedRequests.at(-1)?.body.requestId;
+      assert.ok(typeof lockedRequestId === 'string' && lockedRequestId.length > 0);
+
+      // Verify target session draft persisted recovery lock (requestId + failedSend.code === delivery_unknown)
+      const lockedDraft = await page.evaluate((soloId) => {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('ai-pier.draft.') && key.endsWith(`.${soloId}`)) {
+            const raw = localStorage.getItem(key);
+            return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+          }
+        }
+        return null;
+      }, fixture.ids.soloId);
+      assert.ok(lockedDraft);
+      assert.equal(lockedDraft.requestId, lockedRequestId);
+      assert.equal(
+        (lockedDraft.failedSend as { code?: string; requestId?: string } | undefined)?.code,
+        'delivery_unknown',
+      );
+      assert.equal(
+        (lockedDraft.failedSend as { code?: string; requestId?: string } | undefined)?.requestId,
+        lockedRequestId,
+      );
+
+      // Click one-click review button -> navigates to target session (Solo Notes)
+      await modal.getByTestId('forward-review-target-btn').click();
+      await modal.waitFor({ state: 'hidden' });
+      await page.waitForFunction(
+        (targetId) => location.hash.includes(encodeURIComponent(targetId)),
+        fixture.ids.soloId,
+      );
+
+      // P1-2: Quote must NOT clear or overwrite an existing unconfirmed send recovery lock
+      const soloAssistantMsg = page.locator('[data-message-id="solo-session-a1"]');
+      await soloAssistantMsg.waitFor();
+      await soloAssistantMsg.hover();
+      await soloAssistantMsg.getByTestId('message-action-quote').click();
+      const quoteGuardToast = page.getByTestId('forward-toast');
+      await quoteGuardToast.waitFor({ state: 'visible' });
+      assert.ok((await quoteGuardToast.innerText()).includes('待核对'));
+
+      const draftAfterBlockedQuote = await page.evaluate((soloId) => {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('ai-pier.draft.') && key.endsWith(`.${soloId}`)) {
+            const raw = localStorage.getItem(key);
+            return raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+          }
+        }
+        return null;
+      }, fixture.ids.soloId);
+      assert.ok(draftAfterBlockedQuote);
+      assert.equal(draftAfterBlockedQuote.requestId, lockedRequestId);
+      assert.equal(
+        (draftAfterBlockedQuote.failedSend as { code?: string } | undefined)?.code,
+        'delivery_unknown',
+      );
+      assert.ok(!String(draftAfterBlockedQuote.text ?? '').includes('> Ready in Solo Notes.'));
 
       assert.deepEqual(pageErrors, []);
       await page.close();
@@ -581,10 +872,27 @@ test(
       await assistantMsg.waitFor();
       assert.equal(await page.locator('html').getAttribute('data-theme'), vp.theme);
 
-      // Mobile trigger is visible and desktop floating bar is hidden
+      // Mobile trigger is visible, has >= 44x44px hit target via ::after, and desktop bar is hidden
       const trigger = assistantMsg.getByTestId('message-action-trigger');
       await trigger.waitFor({ state: 'visible' });
       assert.equal(await assistantMsg.getByTestId('message-action-bar').isVisible(), false);
+      const triggerHit = await trigger.evaluate((el) => {
+        const after = getComputedStyle(el, '::after');
+        return {
+          width: parseFloat(after.width),
+          height: parseFloat(after.height),
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      assert.ok(
+        triggerHit.width >= 44,
+        `Expected >= 44px trigger hit width, got ${triggerHit.width}`,
+      );
+      assert.ok(
+        triggerHit.height >= 44,
+        `Expected >= 44px trigger hit height, got ${triggerHit.height}`,
+      );
+      assert.equal(triggerHit.docOverflow, 0);
 
       // Open Bottom Sheet via trigger tap
       await trigger.tap();

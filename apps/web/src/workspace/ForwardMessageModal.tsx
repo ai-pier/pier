@@ -14,6 +14,15 @@ import { sessionToMention } from '../mention-text.ts';
 import { useMobileOverlay } from '../mobile/useMobileNavStack.ts';
 import { projectBasename } from '../orchestration.ts';
 import { useMentionPlugins } from '../plugin-host.ts';
+import {
+  buildForwardPayloadKey,
+  isAmbiguousForwardError,
+  persistForwardRecoveryLock,
+  resolveForwardRequestId,
+  shouldRotateForwardRequestId,
+  validateForwardTextLength,
+  type ForwardAttemptState,
+} from './forward-send.ts';
 
 export interface ForwardMessageModalProps {
   excerpt: MessageExcerpt | null;
@@ -22,9 +31,11 @@ export interface ForwardMessageModalProps {
   client: PierClient;
   locale: 'zh' | 'en';
   isEn: boolean;
+  pluginData?: Record<string, unknown>;
   onClose(): void;
   onPrefilledDraft(target: Session): void;
   onSent(target: Session): void;
+  onReviewTarget?(target: Session): void;
 }
 
 const emptySelectedIds: ReadonlySet<string> = new Set();
@@ -47,15 +58,18 @@ export function ForwardMessageModal({
   client,
   locale,
   isEn,
+  pluginData,
   onClose,
   onPrefilledDraft,
   onSent,
+  onReviewTarget,
 }: ForwardMessageModalProps) {
   const titleId = useId();
   const plugins = useMentionPlugins();
   const searchRef = useRef<HTMLInputElement>(null);
   const pressOnBackdrop = useRef(false);
   const sendingRef = useRef(false);
+  const attemptRef = useRef<ForwardAttemptState | null>(null);
 
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -65,12 +79,14 @@ export function ForwardMessageModal({
   const [previewExpanded, setPreviewExpanded] = useState(false);
   const [sending, setSending] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [recoveryTarget, setRecoveryTarget] = useState<Session | null>(null);
 
   const open = Boolean(excerpt);
   sendingRef.current = sending;
 
   useEffect(() => {
     if (!excerpt) return;
+    attemptRef.current = null;
     setQuery('');
     setSelectedId(null);
     setCollapsed(new Set());
@@ -79,6 +95,7 @@ export function ForwardMessageModal({
     setPreviewExpanded(false);
     setSending(false);
     setErrorText(null);
+    setRecoveryTarget(null);
     const timer = setTimeout(() => focusInputIfDesktop(searchRef.current), 0);
     return () => clearTimeout(timer);
   }, [excerpt]);
@@ -105,8 +122,9 @@ export function ForwardMessageModal({
   }, [open, onClose]);
 
   const ranks = useMemo(
-    () => (open ? plugins?.ranks({ excludeSessionId: sourceSession?.id, isEn }) : undefined),
-    [open, plugins, sourceSession?.id, isEn],
+    () =>
+      open ? plugins?.ranks({ pluginData, excludeSessionId: sourceSession?.id, isEn }) : undefined,
+    [open, plugins, pluginData, sourceSession?.id, isEn],
   );
 
   const searching = Boolean(query.trim());
@@ -167,7 +185,11 @@ export function ForwardMessageModal({
   const isSelfTarget = Boolean(
     selectedTarget && sourceSession && selectedTarget.id === sourceSession.id,
   );
+  const lockedForCurrentTarget = Boolean(
+    selectedTarget && recoveryTarget && recoveryTarget.id === selectedTarget.id,
+  );
   const canAct = Boolean(selectedTarget) && !sending;
+  const canSendNow = canAct && !lockedForCurrentTarget;
 
   function toggleGroup(id: string) {
     setCollapsed((prev) => {
@@ -194,20 +216,28 @@ export function ForwardMessageModal({
     if (!selectedTarget || sending) return;
     setErrorText(null);
     if (hasUnconfirmedComposerSend(selectedTarget.id)) {
+      setRecoveryTarget(selectedTarget);
       setErrorText(
         isEn
-          ? 'Target session has an unconfirmed message pending verification. Please handle it first.'
-          : '目标会话有未确认投递的消息，请先处理后再写入草稿。',
+          ? 'Target session has an unconfirmed message pending verification. Please review it first.'
+          : '目标会话有未确认投递的消息，请先前往目标会话核对后再写入草稿。',
       );
       return;
     }
+    const { formatted, mention } = buildPayload(selectedTarget);
+    const lengthError = validateForwardTextLength(formatted, note, isEn);
+    if (lengthError) {
+      setErrorText(lengthError);
+      return;
+    }
     try {
-      const { formatted, mention } = buildPayload(selectedTarget);
       appendForwardDraft(selectedTarget.id, {
         text: formatted,
         mention,
         focus: shouldAutoFocusInput(),
       });
+      attemptRef.current = null;
+      setRecoveryTarget(null);
       onPrefilledDraft(selectedTarget);
     } catch (err) {
       setErrorText(problem(err, locale));
@@ -215,24 +245,66 @@ export function ForwardMessageModal({
   }
 
   async function handleSendNow() {
-    if (!selectedTarget || sendingRef.current) return;
+    if (!selectedTarget || sendingRef.current || lockedForCurrentTarget) return;
     setErrorText(null);
+    const { formatted, mention } = buildPayload(selectedTarget);
+    const lengthError = validateForwardTextLength(formatted, note, isEn);
+    if (lengthError) {
+      setErrorText(lengthError);
+      return;
+    }
+    if (hasUnconfirmedComposerSend(selectedTarget.id)) {
+      setRecoveryTarget(selectedTarget);
+      setErrorText(
+        isEn
+          ? 'Target session has an unconfirmed message pending verification. Review it before sending again.'
+          : '目标会话有未确认投递的消息，请先前往目标会话核对后再发送。',
+      );
+      return;
+    }
+
+    const payloadKey = buildForwardPayloadKey(selectedTarget.id, formatted, mention?.sessionId);
+    const attempt = resolveForwardRequestId(attemptRef.current, payloadKey);
+    attemptRef.current = attempt;
+    const submittedAt = Date.now();
+
     sendingRef.current = true;
     setSending(true);
     try {
-      const { formatted, mention } = buildPayload(selectedTarget);
       await client.send(
         selectedTarget.id,
         formatted,
-        crypto.randomUUID(),
+        attempt.requestId,
         mention ? { mentions: [mention] } : {},
       );
       sendingRef.current = false;
       setSending(false);
+      attemptRef.current = null;
+      setRecoveryTarget(null);
       onSent(selectedTarget);
     } catch (err) {
       sendingRef.current = false;
       setSending(false);
+      if (isAmbiguousForwardError(err)) {
+        persistForwardRecoveryLock(selectedTarget.id, {
+          text: formatted,
+          mention,
+          requestId: attempt.requestId,
+          submittedAt,
+          error: err,
+          locale,
+        });
+        setRecoveryTarget(selectedTarget);
+        setErrorText(
+          isEn
+            ? 'Delivery could not be confirmed. The verification anchor is locked in the target session and will not be re-sent automatically.'
+            : '投递结果未确认，系统已锁定核对锚点且不会重复发送。',
+        );
+        return;
+      }
+      if (shouldRotateForwardRequestId(err)) {
+        attemptRef.current = null;
+      }
       setErrorText(problem(err, locale));
     }
   }
@@ -364,6 +436,9 @@ export function ForwardMessageModal({
                         onClick={() => {
                           setSelectedId(session.id);
                           setErrorText(null);
+                          if (recoveryTarget && recoveryTarget.id !== session.id) {
+                            setRecoveryTarget(null);
+                          }
                         }}
                       >
                         <AgentLogo
@@ -444,7 +519,17 @@ export function ForwardMessageModal({
 
           {errorText && (
             <div className="fwd-error" role="alert" data-testid="forward-error">
-              {errorText}
+              <span className="fwd-error-text">{errorText}</span>
+              {recoveryTarget && onReviewTarget && (
+                <button
+                  type="button"
+                  className="fwd-error-action"
+                  data-testid="forward-review-target-btn"
+                  onClick={() => onReviewTarget(recoveryTarget)}
+                >
+                  {isEn ? 'Review in target session' : '前往目标会话核对'}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -454,7 +539,7 @@ export function ForwardMessageModal({
             type="button"
             className="fwd-btn-secondary"
             data-testid="forward-send-btn"
-            disabled={!canAct}
+            disabled={!canSendNow}
             onClick={() => void handleSendNow()}
           >
             {sending ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send now' : '立即发送'}
