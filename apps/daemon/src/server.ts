@@ -69,7 +69,7 @@ import { PostgresRoutingPreferenceStore } from './routing/preference-store-postg
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 function readDefaultServerVersion(): string {
-  for (const rel of ['../../../package.json', '../package.json']) {
+  for (const rel of ['../../../package.json', '../../../../package.json', '../package.json']) {
     try {
       const pkg = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8')) as {
         version?: unknown;
@@ -305,6 +305,7 @@ function createRuntime({
     publishBusMessage({ type: 'catalog.changed', revision });
   });
   const unsubscribeBusDeviceStatus = hub?.onDeviceStatusChange(({ deviceId, online, ownerId }) => {
+    directory.invalidateSummary();
     publishBusMessage({
       type: 'device.status',
       deviceId,

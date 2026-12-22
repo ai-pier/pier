@@ -19,26 +19,25 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
 import { buildDaemonLaunchEnv } from './daemon-env.ts';
+import {
+  daemonPaths,
+  isLocalDaemonReachable,
+  isProcessAlive,
+  parseDaemonRecord,
+  readLiveDaemonPid,
+  type BackgroundDaemonPaths,
+  type DaemonOptions,
+} from './daemon-probe.ts';
 import { DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, rotateLogFiles } from './rotating-log.ts';
 
-export interface BackgroundDaemonPaths {
-  pidFile: string;
-  logFile: string;
-}
-
-export interface DaemonOptions {
-  stateDir: string;
-  port: number;
-  host?: string;
-  timeoutMs?: number;
-}
-
-export function daemonPaths(stateDir: string): BackgroundDaemonPaths {
-  return {
-    pidFile: join(stateDir, 'daemon.pid'),
-    logFile: join(stateDir, 'daemon.log'),
-  };
-}
+export {
+  daemonPaths,
+  isLocalDaemonReachable,
+  isProcessAlive,
+  readLiveDaemonPid,
+  type BackgroundDaemonPaths,
+  type DaemonOptions,
+};
 
 /** Rotate a pre-existing oversized daemon log before handing the fd to a new process. */
 export function rotateOversizedLog(
@@ -54,50 +53,8 @@ export function rotateOversizedLog(
   }
 }
 
-export function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    throw error;
-  }
-  if (process.platform === 'linux') {
-    try {
-      const stat = readFileSync('/proc/' + pid + '/stat', 'utf8');
-      const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
-      if (state === 'Z' || state === 'X') return false;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-      throw error;
-    }
-  }
-  return true;
-}
-
-function daemonRecord(
-  stateDir: string,
-  allowSelf = false,
-): { pid: number; shutdownKey?: string } | undefined {
-  const { pidFile } = daemonPaths(stateDir);
-  let raw: string;
-  try {
-    raw = readFileSync(pidFile, 'utf8').trim();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
-  const record =
-    process.platform === 'win32' ? windowsDaemon.parse(JSON.parse(raw)) : { pid: Number(raw) };
-  const { pid } = record;
-  if (
-    !Number.isSafeInteger(pid) ||
-    pid <= 1 ||
-    pid > 0x7fffffff ||
-    (!allowSelf && pid === process.pid)
-  )
-    throw new Error(`无效的 Pier 后台进程 PID 文件：${pidFile}`);
-  return record;
+function daemonRecord(stateDir: string, allowSelf = false) {
+  return parseDaemonRecord(stateDir, allowSelf);
 }
 
 function liveDaemon(stateDir: string) {
@@ -117,23 +74,6 @@ export function currentManagedDaemon(stateDir: string) {
   const record = daemonRecord(stateDir, true);
   if (record?.pid !== process.pid) return;
   return managedOwner(stateDir, record.pid, record.shutdownKey, { adoptLegacy: false });
-}
-
-export function readLiveDaemonPid(stateDir: string): number | undefined {
-  return liveDaemon(stateDir)?.pid;
-}
-
-export async function isLocalDaemonReachable(port: number): Promise<boolean> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/access/password/status`, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(1500),
-    });
-    await res.body?.cancel();
-    return res.status === 200;
-  } catch {
-    return false;
-  }
 }
 
 export function prepareDaemonDirectory(stateDir: string) {

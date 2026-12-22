@@ -110,6 +110,10 @@ export function registerCatalogRoutes(
         journal.archivedSessionIds(archiveScopeForPrincipal(principal)),
       ]);
       const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
+      const deviceCache = new Map<
+        string,
+        Awaited<ReturnType<NonNullable<typeof hub>['store']['get']>>
+      >();
       const statuses: SessionStatusSummary[] = [];
       for (const id of req.body.sessionIds) {
         if (principal?.role === 'user') {
@@ -125,9 +129,15 @@ export function registerCatalogRoutes(
           statuses.push({ sessionId: id, found: false });
           continue;
         }
-        const storedDevice = found.device ? await hub?.store.get(found.device.id) : undefined;
-        const meta = await journal.sessionIsolation(id);
-        const lock = await journal.sessionPermissionLock(id);
+        let storedDevice: Awaited<ReturnType<NonNullable<typeof hub>['store']['get']>> | undefined;
+        if (found.device && hub) {
+          if (deviceCache.has(found.device.id)) {
+            storedDevice = deviceCache.get(found.device.id);
+          } else {
+            storedDevice = await hub.store.get(found.device.id);
+            deviceCache.set(found.device.id, storedDevice);
+          }
+        }
         statuses.push({
           sessionId: id,
           found: true,
@@ -138,9 +148,9 @@ export function registerCatalogRoutes(
           activity: found.activity,
           ...(found.lastFailure && { lastFailure: found.lastFailure }),
           ...(archivedIds.has(id) && { archived: true }),
-          ...(meta && { visibility: meta.visibility }),
-          ...(meta?.ephemeral && { ephemeral: true }),
-          ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
+          ...(found.visibility && { visibility: found.visibility }),
+          ...(found.ephemeral && { ephemeral: true }),
+          ...(found.maxPermissionMode && { maxPermissionMode: found.maxPermissionMode }),
           ...(found.device && {
             device: {
               id: found.device.id,

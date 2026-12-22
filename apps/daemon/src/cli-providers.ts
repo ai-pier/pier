@@ -7,24 +7,8 @@ import {
   type ProviderDefaults,
   type ProviderWireApi,
 } from '@ai-pier/core';
-import {
-  addRuntimeEntries,
-  builtinRuntimeAliases,
-  listRuntimeEntries,
-  removeRuntimeEntry,
-} from './runtimes.ts';
-import { inspectRuntimeBroker, stopRuntimeBroker } from './runtime-broker-client.ts';
-import {
-  addProviderExtensionEntries,
-  listProviderExtensionEntries,
-  removeProviderExtensionEntry,
-} from './provider-extensions.ts';
-import {
-  addCliExtensionEntry,
-  readCliExtensionEntries,
-  removeCliExtensionEntry,
-} from './cli-extensions.ts';
-import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-control.ts';
+import { builtinRuntimeAliases } from './runtime-aliases.ts';
+import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-probe.ts';
 
 import type { CliContext } from './cli.ts';
 import { parseJsonOptions } from './cli-options.ts';
@@ -278,7 +262,10 @@ export function registerProvidersCommands(cli: CliContext) {
   providerExtCommand
     .command('list')
     .description('列出已安装的代理网关扩展模块及元数据')
-    .action(async () => output(await listProviderExtensionEntries(config.state, process.env)));
+    .action(async () => {
+      const { listProviderExtensionEntries } = await import('./provider-extensions.ts');
+      output(await listProviderExtensionEntries(config.state, process.env));
+    });
   providerExtCommand
     .command('add <targets...>')
     .description(
@@ -292,6 +279,7 @@ export function registerProvidersCommands(cli: CliContext) {
         targets: string[],
         opts: { options?: string; registry?: string; upgrade?: boolean },
       ) => {
+        const { addProviderExtensionEntries } = await import('./provider-extensions.ts');
         const result = await addProviderExtensionEntries(config.state, targets, {
           options: parseJsonOptions(opts.options),
           registry: opts.registry,
@@ -313,6 +301,7 @@ export function registerProvidersCommands(cli: CliContext) {
     .command('remove <target>')
     .description('从扩展清单移除指定的代理网关扩展（支持扩展 ID、npm 包名或模块路径）')
     .action(async (target: string) => {
+      const { removeProviderExtensionEntry } = await import('./provider-extensions.ts');
       const result = await removeProviderExtensionEntry(config.state, target, process.env);
       output(result);
       if (await isLocalDaemonReachable(config.port)) {
@@ -332,18 +321,25 @@ export function registerProvidersCommands(cli: CliContext) {
   runtimeCommand
     .command('status')
     .description('查看本机运行时托管进程和活跃会话统计')
-    .action(async () => output(await inspectRuntimeBroker(config.state)));
+    .action(async () => {
+      const { inspectRuntimeBroker } = await import('./runtime-broker-client.ts');
+      output(await inspectRuntimeBroker(config.state));
+    });
   runtimeCommand
     .command('stop')
     .description('停止空闲的本机运行时托管进程')
     .option('--force', '强制停止，包括活跃会话', false)
-    .action(async (opts: { force: boolean }) =>
-      output(await stopRuntimeBroker(config.state, { force: opts.force })),
-    );
+    .action(async (opts: { force: boolean }) => {
+      const { stopRuntimeBroker } = await import('./runtime-broker-client.ts');
+      output(await stopRuntimeBroker(config.state, { force: opts.force }));
+    });
   runtimeCommand
     .command('list')
     .description('列出当前已注册的本机运行时扩展')
-    .action(async () => output(await listRuntimeEntries(config.state, process.env)));
+    .action(async () => {
+      const { listRuntimeEntries } = await import('./runtimes.ts');
+      output(await listRuntimeEntries(config.state, process.env));
+    });
   runtimeCommand
     .command('add <targets...>')
     .description(
@@ -360,6 +356,7 @@ export function registerProvidersCommands(cli: CliContext) {
         targets: string[],
         opts: { options?: string; registry?: string; upgrade?: boolean },
       ) => {
+        const { addRuntimeEntries } = await import('./runtimes.ts');
         const result = await addRuntimeEntries(config.state, targets, {
           options: parseJsonOptions(opts.options),
           registry: opts.registry,
@@ -386,6 +383,7 @@ export function registerProvidersCommands(cli: CliContext) {
     .command('remove <target>')
     .description('从本机运行时清单移除指定扩展（支持简称、ID、包名或模块路径）')
     .action(async (target: string) => {
+      const { removeRuntimeEntry } = await import('./runtimes.ts');
       const result = await removeRuntimeEntry(config.state, target, process.env);
       output(result);
       if (await isLocalDaemonReachable(config.port)) {
@@ -403,12 +401,16 @@ export function registerProvidersCommands(cli: CliContext) {
   cliExtCommand
     .command('list')
     .description('列出已注册的 CLI 扩展模块')
-    .action(async () => output(await readCliExtensionEntries(config.state, process.env)));
+    .action(async () => {
+      const { readCliExtensionEntries } = await import('./cli-extensions.ts');
+      output(await readCliExtensionEntries(config.state, process.env));
+    });
   cliExtCommand
     .command('add <modulePath>')
     .description('校验并注册一个 CLI 扩展模块（立即在 pier 命令中可用）')
     .option('--options <json>', '传递给扩展 register() 的 JSON 对象配置')
-    .action(async (modulePath: string, opts: { options?: string }) =>
+    .action(async (modulePath: string, opts: { options?: string }) => {
+      const { addCliExtensionEntry } = await import('./cli-extensions.ts');
       output(
         await addCliExtensionEntry(
           config.state,
@@ -416,12 +418,13 @@ export function registerProvidersCommands(cli: CliContext) {
           parseJsonOptions(opts.options),
           process.env,
         ),
-      ),
-    );
+      );
+    });
   cliExtCommand
     .command('remove <modulePath>')
     .description('从 CLI 扩展清单移除指定模块')
-    .action(async (modulePath: string) =>
-      output(await removeCliExtensionEntry(config.state, modulePath, process.env)),
-    );
+    .action(async (modulePath: string) => {
+      const { removeCliExtensionEntry } = await import('./cli-extensions.ts');
+      output(await removeCliExtensionEntry(config.state, modulePath, process.env));
+    });
 }

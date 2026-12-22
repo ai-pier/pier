@@ -23,6 +23,7 @@ export * from './file-link.ts';
 export * from './native-groups.ts';
 export * from './turn-failure.ts';
 export * from './device.ts';
+export * from './routing-constants.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;

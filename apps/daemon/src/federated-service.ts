@@ -95,18 +95,24 @@ export class FederatedService extends PierService {
     if (!device) throw new PierError('session_not_found', '设备不存在或已解除配对。', 404);
     return { ...ref, info: device };
   }
-  private decorate(device: import('./storage/types.ts').PairedDevice, s: Session): Session {
+  private decorate(
+    device: import('./storage/types.ts').PairedDevice,
+    s: Session,
+    unavailableAgents?: ReadonlySet<Agent>,
+  ): Session {
     const online = this.hub.online(device.id);
     // A P2 warning (e.g. CLI not installed) still leaves historical sessions
     // readable, and an offline device already reports its offline state rather
     // than stale pre-disconnect source errors.
     const sourceUnavailable =
       online &&
-      device.issues.some(
-        (issue) =>
-          issue.agent === s.agent &&
-          normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
-      );
+      (unavailableAgents
+        ? unavailableAgents.has(s.agent)
+        : device.issues.some(
+            (issue) =>
+              issue.agent === s.agent &&
+              normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+          ));
     return {
       ...s,
       id: remoteSession(device.id, s.id),
@@ -126,22 +132,47 @@ export class FederatedService extends PierService {
   }
   async mergeCatalogAsync(local: SessionList): Promise<SessionList> {
     const devices = await this.hub.store.list();
-    const remote = devices.flatMap((device) =>
-      device.sessions.map((s) => this.decorate(device, s)),
-    );
-    const sessions = [...local.sessions, ...remote].sort(
-      (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
-    );
-    const issues = devices
-      .filter((device) => this.hub.online(device.id))
-      .flatMap((device) =>
-        device.issues.map((issue) => ({
-          ...issue,
-          deviceId: device.id,
-          message: `${device.name}: ${issue.message}`,
-        })),
-      );
-    return { ...local, sessions, issues: [...local.issues, ...issues] };
+    if (devices.length === 0) return local;
+    const remote: Session[] = [];
+    const remoteIssues: SessionList['issues'] = [];
+    for (const device of devices) {
+      const online = this.hub.online(device.id);
+      const unavailableAgents = online
+        ? new Set(
+            device.issues
+              .filter(
+                (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+              )
+              .map((issue) => issue.agent),
+          )
+        : undefined;
+      for (const s of device.sessions) {
+        remote.push(this.decorate(device, s, unavailableAgents));
+      }
+      if (online && device.issues.length > 0) {
+        for (const issue of device.issues) {
+          remoteIssues.push({
+            ...issue,
+            deviceId: device.id,
+            message: `${device.name}: ${issue.message}`,
+          });
+        }
+      }
+    }
+    const sessions =
+      remote.length === 0
+        ? local.sessions
+        : [...local.sessions, ...remote].sort((a, b) =>
+            a.updatedAt !== b.updatedAt
+              ? a.updatedAt < b.updatedAt
+                ? 1
+                : -1
+              : a.id.localeCompare(b.id),
+          );
+    const issues = remoteIssues.length === 0 ? local.issues : [...local.issues, ...remoteIssues];
+    return sessions === local.sessions && issues === local.issues
+      ? local
+      : { ...local, sessions, issues };
   }
   override mergeCatalog(_local: SessionList): SessionList {
     throw new Error('Use mergeCatalogAsync() on FederatedService with async storage');

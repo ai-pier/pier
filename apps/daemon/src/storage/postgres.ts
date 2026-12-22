@@ -53,23 +53,10 @@ export interface PgRunner {
   close(): Promise<void>;
 }
 
-const VALID_PG_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
-const VALID_SSL_MODES = new Set(['disable', 'require', 'verify-ca', 'verify-full', 'no-verify']);
+import { validatePostgresConnectionString } from './postgres-config.ts';
+export { validatePostgresConnectionString };
 
-export function validatePostgresConnectionString(connectionString: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(connectionString);
-  } catch {
-    throw new Error('Invalid PostgreSQL connection string: malformed URL');
-  }
-  if (!VALID_PG_PROTOCOLS.has(parsed.protocol)) {
-    throw new Error(
-      `Invalid PostgreSQL connection string: unsupported protocol "${parsed.protocol}" (expected postgres: or postgresql:)`,
-    );
-  }
-  return parsed;
-}
+const VALID_SSL_MODES = new Set(['disable', 'require', 'verify-ca', 'verify-full', 'no-verify']);
 
 export function redactPostgresUrl(connectionString?: string): string {
   if (!connectionString) return 'postgres://<configured>';

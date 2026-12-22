@@ -180,13 +180,25 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
       nextExpiry = Math.min(nextExpiry, deadline);
       return device;
     }
-    const sessions = rawSessions.map((session) => {
+    let sessionsChanged = false;
+    const nextSessions = rawSessions.map((session) => {
       if (!session.device?.maintenance) return session;
       const device = visible(session.device);
-      return device === session.device ? session : { ...session, device };
+      if (device === session.device) return session;
+      sessionsChanged = true;
+      return { ...session, device };
     });
-    const devices = rawDevices.map(visible);
-    return { sessions, devices, nextExpiry };
+    let devicesChanged = false;
+    const nextDevices = rawDevices.map((device) => {
+      const updated = visible(device);
+      if (updated !== device) devicesChanged = true;
+      return updated;
+    });
+    return {
+      sessions: sessionsChanged ? nextSessions : rawSessions,
+      devices: devicesChanged ? nextDevices : rawDevices,
+      nextExpiry,
+    };
   }, [rawSessions, rawDevices, tick]);
   useEffect(() => {
     if (!Number.isFinite(nextExpiry)) return;

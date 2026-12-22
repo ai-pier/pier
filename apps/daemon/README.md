@@ -18,6 +18,7 @@ pier expose off                                 # Turn off Pier's Tailscale Serv
 pier pair-code [--origin https://pier.example]  # Auto-detects Tailscale origin if --origin omitted
 pier connect --hub https://pier.example --pair ABCD-EFGH
 pier status                                     # Check background node status & tailscaleOrigin
+pier status --fast                              # Sub-100ms status via GET /api/daemon/status (no subprocesses or catalog dump)
 pier disconnect --stop                          # Disconnect and stop background daemon
 pier open --print                               # Print loopback login URL (over SSH, forward 4477 first: ssh -N -L 4477:127.0.0.1:4477 <host>)
 pier open --tailscale --print                   # Print a 10-minute Tailscale HTTPS login link (no port forwarding needed)
@@ -69,6 +70,13 @@ pier mcp --access read-write                    # Start stdio MCP server (16 cor
 
 Run `pier --help` for the full command tree. Programmatic Node.js tools can reuse the same local credentials via `@ai-pier/sdk/local`.
 
+### Lightweight status probes for managed desktop apps
+
+For embedded Electron desktop hosts, menu-bar monitors, or high-frequency local health checks, avoid spawning `pier status` on a tight loop or fetching the full `/api/sessions` catalog just to check daemon/pairing health:
+
+- **Preferred (zero process spawn, ~1–2 ms)**: call `GET /api/daemon/status` with the local Bearer token (or `client.daemonStatus()` via `@ai-pier/sdk/local`). It reads strictly in-memory state (`running`, `version`, `pid`, `deviceId`, `deviceName`, `role`, `paired`, `hub`, `hubOnline`, `deviceCount`, `onlineDeviceCount`, `sessionCount`, `catalogCached`, `issues`, `maintenance`) with zero adapter fan-out, zero subprocesses, and standard Bearer/tenant isolation.
+- **CLI alternative**: run `pier status --fast` to query only `GET /api/daemon/status` (skipping Tailscale detection, `/api/doctor`, and full session list transfers). When running `@ai-pier/cli` under `ELECTRON_RUN_AS_NODE=1`, standard Node argv layout is always enforced.
+
 ---
 
 ## Managed upgrades
@@ -90,7 +98,7 @@ Older records can conflate an explicit permission with a default injected by eit
 **AI Pier** 的主命令行、HTTP/SSE/WSS 服务、多设备汇总/采集节点、按需安装的事项插件、stdio MCP 服务（16 个核心工具）、内置 `ai-pier` Agent Skill 与内置 Web 样板间（需要 Node.js `>= 24.12`，开发机默认 Node 20/22 时可先 `nvm install 24 && nvm use 24` 或使用 [`@ai-pier/setup`](../../packages/setup/README.md)）。
 
 - `pier runtime add codex claude agy-app` / `pier connect --restart`：一键安装并注册本机运行时，若守护进程已运行可用 `--restart` 无损重载（保留既有配对）；`agy-app` 需本机或桌面端开启对应 Sidecar 才能读写活跃会话。
-- `pier start` / `pier connect --hub ... --pair <短配对码>` / `pier status` / `pier disconnect --stop`：开箱即用启动本机工作台，或一条命令后台接入汇总中心。
+- `pier start` / `pier connect --hub ... --pair <短配对码>` / `pier status [--fast]` / `pier disconnect --stop`：开箱即用启动本机工作台，或一条命令后台接入汇总中心；嵌入式 Electron 桌面宿主或高频本地健康探测推荐直接使用携带本机 Bearer Token 的 `GET /api/daemon/status`（~1–2ms 纯内存零子进程，或 SDK `client.daemonStatus()`），命令行场景可用 `pier status --fast`。
 - `pier open --print`：输出 10 分钟一次性本机登录链接；SSH 远程开发机打开前请先将 `4477` 端口转发到本地（`ssh -N -L 4477:127.0.0.1:4477 <user>@<host>` 或开启 IDE 端口转发）。
 - `pier expose tailscale` / `pier expose status` / `pier expose off` / `pier open --tailscale`：零服务器个人多机方案，通过 Tailscale Serve 自动暴露受信任私有 HTTPS 入口（免端口转发）并让 `pair-code` / `invite-device` 自动探测地址（详见[零服务器 Tailscale 指南](../../docs/zero-server-tailscale.md)）。
 - `pier send` / `pier create` / `pier fork`：支持 `--mention <sessionId[:auto|reference|summary]>` 附加原生 `@session` 提及，配合 `pier wait` 事件驱动等待终态。

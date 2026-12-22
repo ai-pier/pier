@@ -1,4 +1,4 @@
-import { type PluginLoadFailure } from './plugins.ts';
+import type { PluginLoadFailure } from './plugins.ts';
 import { InvalidArgumentError } from 'commander';
 
 export function countOption(maximum: number) {

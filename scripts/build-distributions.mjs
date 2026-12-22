@@ -227,13 +227,20 @@ await build({
   outdir: join(cli, 'apps/daemon/src'),
   external: Object.keys(runtimeDependencies),
   bundle: true,
+  splitting: true,
+  chunkNames: 'chunks/[name]-[hash]',
   format: 'esm',
   platform: 'node',
   target: 'node24',
   banner: {
-    js: '#!/usr/bin/env node\nimport { createRequire as createBundleRequire } from "node:module"; const require = createBundleRequire(import.meta.url);',
+    js: 'import { createRequire as createBundleRequire } from "node:module"; const require = createBundleRequire(import.meta.url);',
   },
 });
+const cliEntryOut = join(cli, 'apps/daemon/src/cli.js');
+await writeFile(cliEntryOut, '#!/usr/bin/env node\n' + (await readFile(cliEntryOut, 'utf8')));
+if (process.platform !== 'win32') {
+  await chmod(cliEntryOut, 0o755);
+}
 run(node, ['build.mjs', join(cli, 'apps/web/dist'), '--no-sourcemaps'], join(root, 'apps/web'));
 await cp(join(root, 'skills/ai-pier/SKILL.md'), join(cli, 'skills/ai-pier/SKILL.md'));
 await cp(join(root, 'apps/daemon/README.md'), join(cli, 'README.md'));

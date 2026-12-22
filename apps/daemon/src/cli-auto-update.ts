@@ -5,14 +5,8 @@ import {
   AUTO_UPDATE_MAX_INTERVAL_MIN,
   AUTO_UPDATE_MIN_IDLE_GRACE_SEC,
   AUTO_UPDATE_MIN_INTERVAL_MIN,
-  evaluateAutoUpdateEligibility,
-  patchAutoUpdateConfig,
-  readAutoUpdateState,
-  reconcilePostRestartUpgradeState,
-  writeAutoUpdateState,
-} from './auto-update-config.ts';
-import { checkForUpdates, isSafeAutoUpdateVersion } from './auto-update-checker.ts';
-import { isLocalDaemonReachable } from './daemon-control.ts';
+} from './auto-update-limits.ts';
+import { isLocalDaemonReachable } from './daemon-probe.ts';
 
 export interface AutoUpdateCliContext {
   program: Command;
@@ -39,6 +33,10 @@ function parseIntOption(name: string, min: number, max: number) {
 }
 
 async function buildOfflineStatus(ctx: AutoUpdateCliContext) {
+  const [
+    { evaluateAutoUpdateEligibility, reconcilePostRestartUpgradeState },
+    { isSafeAutoUpdateVersion },
+  ] = await Promise.all([import('./auto-update-config.ts'), import('./auto-update-checker.ts')]);
   const state = reconcilePostRestartUpgradeState(ctx.config.state, ctx.cliVersion);
   const eligibility = await evaluateAutoUpdateEligibility({
     stateDir: ctx.config.state,
@@ -118,6 +116,7 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
         );
         return;
       }
+      const { patchAutoUpdateConfig } = await import('./auto-update-config.ts');
       patchAutoUpdateConfig(config.state, patch);
       output(await buildOfflineStatus(ctx));
     });
@@ -136,6 +135,7 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
         );
         return;
       }
+      const { patchAutoUpdateConfig } = await import('./auto-update-config.ts');
       patchAutoUpdateConfig(config.state, { enabled: false });
       output(await buildOfflineStatus(ctx));
     });
@@ -152,6 +152,8 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
         );
         return;
       }
+      const [{ readAutoUpdateState, writeAutoUpdateState }, { checkForUpdates }] =
+        await Promise.all([import('./auto-update-config.ts'), import('./auto-update-checker.ts')]);
       const before = readAutoUpdateState(config.state);
       const result = await checkForUpdates({
         stateDir: config.state,

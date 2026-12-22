@@ -1,12 +1,10 @@
 import { createPostgresHubStorage, normalizePgSslOption } from './postgres.ts';
+import { parsePostgresSslEnv } from './postgres-config.ts';
 import { validatePostgresSchema } from './postgres-schema.ts';
 import { createSqliteHubStorage } from './sqlite.ts';
-import type {
-  HubDatabaseOptions,
-  PgSslOption,
-  PierHubStorage,
-  PostgresStorageOptions,
-} from './types.ts';
+import type { HubDatabaseOptions, PierHubStorage, PostgresStorageOptions } from './types.ts';
+
+export { parsePostgresSslEnv };
 
 export interface CreateHubStorageInput {
   stateDir: string;
@@ -19,20 +17,6 @@ export interface CreateHubStorageInput {
   database?: HubDatabaseOptions;
   /** Environment variables consulted for `PIER_DATABASE_URL`, `PIER_DATABASE_SCHEMA`, `PIER_DATABASE_SSL`. */
   env?: NodeJS.ProcessEnv;
-}
-
-export function parsePostgresSslEnv(raw?: string): PgSslOption | undefined {
-  if (raw === undefined) return undefined;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return undefined;
-  if (normalized === 'false' || normalized === '0' || normalized === 'disable') return 'disable';
-  if (normalized === 'true' || normalized === '1' || normalized === 'require') return 'require';
-  if (normalized === 'verify-ca' || normalized === 'verify-full' || normalized === 'no-verify') {
-    return normalized;
-  }
-  throw new Error(
-    `Invalid PIER_DATABASE_SSL="${raw}": expected disable, require, verify-ca, verify-full, no-verify, true, or false`,
-  );
 }
 
 /**

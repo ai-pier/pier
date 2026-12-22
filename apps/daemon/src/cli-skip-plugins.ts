@@ -1,0 +1,57 @@
+/**
+ * Core commands that never require loading external plugins at CLI startup.
+ * Deliberately excludes `serve`, `skill`, `mcp`, `help`/`-h`/`--help`, and any
+ * unknown top-level command so plugin CLI registration, skills, and MCP stay intact.
+ */
+export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
+  '-v',
+  '--version',
+  // Workspace & daemon lifecycle
+  'start',
+  'upgrade',
+  'connect',
+  'status',
+  'disconnect',
+  'expose',
+  'pair-code',
+  'invite-device',
+  'join',
+  'devices',
+  'restart',
+  'settings',
+  'permission-default',
+  'revoke-device',
+  'leave-device',
+  'password',
+  'open',
+  // Sessions, turns, approvals & sharing
+  'find',
+  'workspace-devices',
+  'read',
+  'list',
+  'show',
+  'rename',
+  'create',
+  'send',
+  'fork',
+  'interrupt',
+  'approvals',
+  'approve',
+  'answer',
+  'permission',
+  'attention',
+  'events',
+  'wait',
+  'grant',
+  'trace',
+  'share',
+  // Models, providers, runtimes, routing, diagnostics & auto-update
+  'models',
+  'provider',
+  'runtime',
+  'extension',
+  'plugin',
+  'route',
+  'doctor',
+  'auto-update',
+]);

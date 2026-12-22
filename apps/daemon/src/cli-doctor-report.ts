@@ -10,13 +10,11 @@ import {
 import { dirname, resolve } from 'node:path';
 import type { Command } from 'commander';
 import { PierClientError } from '@ai-pier/sdk';
-import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-control.ts';
-import { buildDiagnosticBundle, formatDiagnosticMarkdown } from './diagnostic-bundle.ts';
+import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-probe.ts';
 import type { DiagnosticBundleResponse } from './server/diagnostic-bundle-routes.ts';
 import { doctorHasBlockingFailure } from './doctor-health.ts';
 import type { PluginLoadFailure } from './plugins.ts';
 import type { RuntimeLoadFailure } from './runtime-load.ts';
-import { readUpgrade } from './upgrade-state.ts';
 import type { CliContext } from './cli.ts';
 import { reportOfflineMaintenance } from './cli-workspace.ts';
 
@@ -36,8 +34,9 @@ const UNREACHABLE_CODES = new Set([
   'ETIMEDOUT',
 ]);
 
-function safeReadUpgrade(stateDir: string) {
+async function safeReadUpgrade(stateDir: string) {
   try {
+    const { readUpgrade } = await import('./upgrade-state.ts');
     return readUpgrade(stateDir);
   } catch {
     return undefined;
@@ -124,6 +123,10 @@ export async function collectDoctorReport(
       else daemonError = reason;
     }
 
+    const [{ buildDiagnosticBundle, formatDiagnosticMarkdown }, upgradeState] = await Promise.all([
+      import('./diagnostic-bundle.ts'),
+      safeReadUpgrade(cli.config.state),
+    ]);
     const bundle = await buildDiagnosticBundle({
       stateDir: cli.config.state,
       sessionId,
@@ -138,7 +141,7 @@ export async function collectDoctorReport(
         ...(daemonError && { daemonError }),
         ...(daemonHttpError && { daemonHttpError }),
       },
-      upgradeState: safeReadUpgrade(cli.config.state),
+      upgradeState,
     });
     return {
       bundle,
@@ -259,6 +262,7 @@ export function registerDoctorCommand(cli: CliContext) {
           ]);
         const pluginIssues = pluginDiagnostics?.failures ?? [];
         const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
+        const { readUpgrade } = await import('./upgrade-state.ts');
         output({
           url: base,
           upgrade: readUpgrade(config.state),

@@ -1,9 +1,9 @@
 import { Option, type Command } from 'commander';
-import { pluginCatalog, type SourceChange, type PluginSource } from './plugin-catalog.ts';
-import { loadPluginHost } from './plugins.ts';
+import type { SourceChange, PluginSource } from './plugin-catalog.ts';
 
 export function pluginCommands(plugin: Command, state: string, output: (value: unknown) => void) {
   async function toggle(id: string, enabled: boolean, replaceConflicts?: boolean) {
+    const { loadPluginHost } = await import('./plugins.ts');
     const { pluginManagement } = await loadPluginHost(state);
     const { restartRequired } = await pluginManagement(
       enabled ? { action: 'enable', id, replaceConflicts } : { action: 'disable', id },
@@ -20,6 +20,7 @@ export function pluginCommands(plugin: Command, state: string, output: (value: u
 
   const source = plugin.command('source').description('管理订阅的插件目录');
   async function update(change?: SourceChange) {
+    const { pluginCatalog } = await import('./plugin-catalog.ts');
     const { sources } = await pluginCatalog(state, change);
     output({ sources });
   }

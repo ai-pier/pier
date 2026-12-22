@@ -12,6 +12,7 @@ import { registerPluginsCommands } from './cli-plugins.ts';
 import { registerRouteCommands } from './cli-route.ts';
 import { registerDoctorCommand } from './cli-doctor-report.ts';
 import { registerAutoUpdateCommands } from './cli-auto-update.ts';
+export { CORE_SKIP_PLUGIN_INIT_COMMANDS } from './cli-skip-plugins.ts';
 
 export type DaemonCliConfig = ReturnType<typeof configuration>;
 
@@ -25,31 +26,6 @@ export interface CliContext {
   cliVersion: string;
   readonly plugins: PierPlugin[];
 }
-
-/** Core commands that never require loading external plugins at CLI startup. */
-export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
-  'upgrade',
-  'connect',
-  'devices',
-  'expose',
-  'pair-code',
-  'invite-device',
-  'doctor',
-  'route',
-  'auto-update',
-  'plugin',
-  'extension',
-  'interrupt',
-  'approvals',
-  'approve',
-  'answer',
-  'permission',
-  'models',
-  'attention',
-  'restart',
-  '-v',
-  '--version',
-]);
 
 export function registerCoreCliCommands(cli: CliContext, entryScript?: string): void {
   registerWorkspaceCommands(cli);

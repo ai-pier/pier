@@ -1,13 +1,15 @@
 import { localNotice } from '../upgrade-state.ts';
 import {
   PierError,
+  type DaemonStatus,
+  type DeviceConnectionState,
   type DeviceEnrollInput,
   type DevicePairCodeResult,
   type DevicePairRedeemInput,
   type EnableLanExposureInput,
   type SuggestedOriginSource,
 } from '@ai-pier/core';
-import { hubOrigin } from '../device-wire.ts';
+import { hubOrigin } from '../hub-origin.ts';
 import { isLoopbackOriginUrl } from '../hub-origin-suggest.ts';
 import { enrollWithHub, invitationLink, joinHub, pairWithCode } from '../device-pairing.ts';
 import { nodeEnrollBodySchema, nodePairCodeRedeemSchema } from './schemas.ts';
@@ -21,6 +23,10 @@ export function registerDeviceRoutes(
     lanTls,
     resolveSuggestedOrigin,
     events,
+    directory,
+    localDeviceId,
+    localDeviceName,
+    serverVersion,
     principals,
     requireAdmin,
     syncWorkspaceInfo,
@@ -28,6 +34,59 @@ export function registerDeviceRoutes(
     maintenanceListeners,
   }: ServerContext,
 ) {
+  // Lightweight authenticated local/remote daemon status probe (~1-2ms):
+  // strictly zero directory.read() catalog fan-out, zero tailscale subprocesses,
+  // zero /api/doctor disk probing.
+  api.get('/daemon/status', async (req): Promise<DaemonStatus> => {
+    const principal = principals.get(req);
+    if (!principal) {
+      throw new PierError('unauthorized', '需要有效的身份认证。', 401);
+    }
+    const isAdmin = principal.role === 'admin';
+    const ownerScope = principal.role === 'user' ? principal.id : undefined;
+    const [joined, storedDevices, summary] = await Promise.all([
+      hub ? hub.store.joined() : Promise.resolve(undefined),
+      hub ? hub.store.list(ownerScope) : Promise.resolve([]),
+      directory.freshCachedSummary(),
+    ]);
+    let onlineDeviceCount = 0;
+    for (const device of storedDevices) {
+      if (hub?.online(device.id)) onlineDeviceCount += 1;
+    }
+    const role: 'hub' | 'node' = joined ? 'node' : 'hub';
+    const hubConnection: DeviceConnectionState | undefined = joined
+      ? (node?.status() ?? 'disconnected')
+      : undefined;
+    const ownedIds = !isAdmin ? new Set(storedDevices.map((d) => d.id)) : undefined;
+    const issues = isAdmin
+      ? summary.issues
+      : summary.issues.filter((issue) => Boolean(issue.deviceId && ownedIds!.has(issue.deviceId)));
+    const maintenance = isAdmin ? localNotice(journal.directory) : undefined;
+    return {
+      running: true,
+      version: serverVersion,
+      ...(isAdmin && { pid: process.pid }),
+      deviceId: hub?.store.id ?? localDeviceId,
+      deviceName: hub?.store.name ?? localDeviceName,
+      role,
+      paired: Boolean(joined),
+      ...(joined &&
+        hubConnection && {
+          hub: {
+            id: joined.id,
+            origin: joined.origin,
+            connection: hubConnection,
+          },
+        }),
+      hubOnline: joined ? hubConnection === 'connected' : true,
+      deviceCount: storedDevices.length,
+      onlineDeviceCount,
+      ...(isAdmin && summary.cached && { sessionCount: summary.sessionCount }),
+      catalogCached: summary.cached,
+      issues,
+      ...(maintenance !== undefined && { maintenance }),
+    };
+  });
   if (hub) {
     // Only the local upgrade owner writes the file. Never accept a status from an HTTP body.
     api.post('/devices/maintenance', async (req) => {

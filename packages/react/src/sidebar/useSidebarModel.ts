@@ -204,26 +204,29 @@ export function useSidebarModel(
     if (groupMode === 'none') {
       return standaloneActive.length ? [{ key: 'all', title: '', items: standaloneActive }] : [];
     }
-    const buckets = new Map<string, { title: string; items: Session[] }>();
+    const buckets = new Map<string, { title: string; items: Session[]; live: boolean }>();
     for (const s of standaloneActive) {
       const key =
         groupMode === 'space'
           ? s.cwd || (isEn ? 'No workspace' : '未指定工作区')
           : (s.device?.id ?? 'center');
-      const title =
-        groupMode === 'space' ? basenameOf(s.cwd) || key : (s.device?.name ?? centerLabel);
+      const live = isSessionAttention(s) || isRunningSession(s);
       const existing = buckets.get(key);
-      if (existing) existing.items.push(s);
-      else buckets.set(key, { title, items: [s] });
+      if (existing) {
+        existing.items.push(s);
+        if (live) existing.live = true;
+      } else {
+        const title =
+          groupMode === 'space' ? basenameOf(s.cwd) || key : (s.device?.name ?? centerLabel);
+        buckets.set(key, { title, items: [s], live });
+      }
     }
     return [...buckets.entries()]
-      .map(([key, value]) => ({ key, title: value.title, items: value.items }))
-      .sort((a, b) => {
-        const aLive = a.items.some((s) => isSessionAttention(s) || isRunningSession(s)) ? 1 : 0;
-        const bLive = b.items.some((s) => isSessionAttention(s) || isRunningSession(s)) ? 1 : 0;
-        if (aLive !== bLive) return bLive - aLive;
+      .sort(([, a], [, b]) => {
+        if (a.live !== b.live) return a.live ? -1 : 1;
         return b.items.length - a.items.length;
-      });
+      })
+      .map(([key, value]) => ({ key, title: value.title, items: value.items }));
   }, [standaloneActive, groupMode, dismissals, partition.attention, isEn, centerLabel]);
 
   const clearFilters = useCallback(() => {
