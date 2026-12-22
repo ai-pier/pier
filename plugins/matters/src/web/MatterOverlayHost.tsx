@@ -10,6 +10,8 @@ import { Icon } from './Icon.tsx';
 import { ImportGroupsModal } from './ImportGroupsModal.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { PromoteSessionModal } from './PromoteSessionModal.tsx';
+import { QuickPromoteToast } from './QuickPromoteToast.tsx';
+import type { QuickPromoteToastState } from './quick-promote-controller.ts';
 import { sanitizeErrorReason, type MatterErrorState, type MatterErrorTitle } from './web-errors.ts';
 
 export interface MatterOverlayHostProps {
@@ -20,11 +22,14 @@ export interface MatterOverlayHostProps {
   error: MatterErrorState | null;
   errorClosing: boolean;
   isConnectionOffline: boolean;
+  quickPromoteToast: QuickPromoteToastState | null;
   active: string;
   parent: string | null;
   promoteTarget: Session | null;
   importGroupsOpen: boolean;
   dismissError(): void;
+  dismissQuickPromoteToast(): void;
+  undoQuickPromote(): void;
   clearActionError(): void;
   showActionError(err: unknown, title: MatterErrorTitle): void;
   open(id: string): void;
@@ -44,11 +49,14 @@ export function MatterOverlayHost({
   error,
   errorClosing,
   isConnectionOffline,
+  quickPromoteToast,
   active,
   parent,
   promoteTarget,
   importGroupsOpen,
   dismissError,
+  dismissQuickPromoteToast,
+  undoQuickPromote,
   clearActionError,
   showActionError,
   open,
@@ -114,6 +122,15 @@ export function MatterOverlayHost({
             <Icon name="close" size={13} />
           </button>
         </div>
+      )}
+      {quickPromoteToast && (
+        <QuickPromoteToast
+          toast={quickPromoteToast}
+          isEn={isEn}
+          onOpenMatter={open}
+          onUndo={undoQuickPromote}
+          onDismiss={dismissQuickPromoteToast}
+        />
       )}
       {active && workspace && (
         <MatterDrawer

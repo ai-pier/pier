@@ -1,0 +1,178 @@
+/* ==========================================================================
+   Quick Promote Status Toast (overlay slot — desktop bottom-right / mobile bottom)
+   ========================================================================== */
+@keyframes matter-quick-promote-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.matter-quick-promote-toast {
+  position: fixed;
+  right: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 100;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 10px 10px 10px 12px;
+  border-radius: var(--pier-radius-md, var(--radius-md, 10px));
+  border: 1px solid var(--pier-border-strong, var(--border-default, rgba(17, 24, 39, 0.14)));
+  background: var(--pier-surface-elevated, var(--bg-elevated, #ffffff));
+  color: var(--pier-text, var(--ink-primary, #111827));
+  box-shadow: var(--pier-shadow-md, var(--shadow-lg, 0 14px 36px rgba(17, 24, 39, 0.14)));
+  font-family: var(
+    --pier-font,
+    var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif)
+  );
+  animation: matter-quick-promote-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Lift above the desktop composer stack (including RunningBar). */
+.app-frame:has(.shell.has-selection .composer) .matter-quick-promote-toast {
+  bottom: calc(196px + env(safe-area-inset-bottom, 0px));
+  right: 24px;
+}
+
+.matter-quick-promote-toast-icon {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  background: var(--pier-success-bg, var(--tone-running-bg, #ecfdf5));
+  color: var(--pier-success, var(--tone-running, #047857));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.matter-quick-promote-toast-msg {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.38;
+  color: var(--pier-text, var(--ink-primary, #111827));
+  overflow-wrap: anywhere;
+}
+
+.matter-quick-promote-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.matter-quick-promote-toast-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  border: 1px solid var(--pier-border, var(--border-default, rgba(17, 24, 39, 0.12)));
+  background: var(--pier-subtle-fill, var(--bg-subtle, #f4f5f7));
+  color: var(--pier-text, var(--ink-primary, #111827));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    opacity 120ms ease;
+}
+
+.matter-quick-promote-toast-btn.is-primary {
+  border-color: transparent;
+  background: var(--pier-info-bg, rgba(37, 99, 235, 0.1));
+  color: var(--pier-info, var(--link-color, #2563eb));
+}
+
+.matter-quick-promote-toast-btn:hover:not(:disabled) {
+  background: var(--pier-hover-fill, var(--bg-hover, #eceef2));
+}
+
+.matter-quick-promote-toast-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pier-info, #2563eb) 18%, transparent);
+}
+
+.matter-quick-promote-toast-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.matter-quick-promote-toast-close {
+  appearance: none;
+  -webkit-appearance: none;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  background: transparent;
+  color: var(--pier-muted, var(--ink-muted, #6b7280));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.matter-quick-promote-toast-close:hover:not(:disabled) {
+  background: var(--pier-hover-fill, var(--bg-hover, #eceef2));
+  color: var(--pier-text, var(--ink-primary, #111827));
+}
+
+@media (max-width: 760px) {
+  .matter-quick-promote-toast {
+    left: 12px;
+    right: 12px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-width: none;
+    padding: 10px 10px 10px 12px;
+  }
+
+  .app-frame[data-mobile-layer='list'] .matter-quick-promote-toast,
+  .app-frame[data-mobile-layer='list']:has(.shell.has-selection .composer)
+    .matter-quick-promote-toast {
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: 12px;
+  }
+
+  .app-frame[data-mobile-layer='detail']:has(.composer) .matter-quick-promote-toast {
+    bottom: calc(168px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: 12px;
+  }
+
+  .matter-quick-promote-toast-btn {
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+
+  .matter-quick-promote-toast-close {
+    width: 34px;
+    height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .matter-quick-promote-toast {
+    animation: none;
+  }
+}

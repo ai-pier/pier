@@ -4,18 +4,17 @@ import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react
 import type { Session } from '@ai-pier/core';
 import type { PierWebPluginHost, PierWebSlotContexts, PierWebSlot } from '@ai-pier/core/plugin';
 import {
-  parseMatterEnvelope,
-  parseMatterCallbackEnvelope,
   type BootstrapMatterResult,
   type MatterSessionRole,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
-import { parseIntakeEnvelope, parseIntakeWakeupEnvelope } from '../intake.ts';
+import { transformMatterBubble } from './bubble-transformer.ts';
 import { MattersClient } from '../client.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
-import { isFocusVisibleSession, model } from './sidebar-model.ts';
+import { isFocusVisibleSession, model, STANDALONE_SCOPE } from './sidebar-model.ts';
+import { createQuickPromoteController } from './quick-promote-controller.ts';
 import {
   type MatterErrorTitle,
   type MatterErrorState,
@@ -258,6 +257,16 @@ export function register(host: PierWebPluginHost) {
     host.registerCoordinatorCandidateFilter?.((session) =>
       scope.isCoordinatorCandidateAllowed(session),
     ) ?? (() => {});
+  const quickPromoteCtrl = createQuickPromoteController({
+    client,
+    resolveIsEn,
+    focusBootstrappedMatter,
+    refreshWorkspaceNow,
+    onUndoRestored: () => scope.setScope(STANDALONE_SCOPE, ''),
+    clearActionError,
+    showActionError,
+    invalidate: () => host.invalidate(),
+  });
   const actions = createSessionActions({
     client,
     getWorkspace,
@@ -265,51 +274,11 @@ export function register(host: PierWebPluginHost) {
     clearActionError,
     showActionError,
     openPromoteModal,
+    quickPromote: quickPromoteCtrl.quickPromote,
+    isQuickPromoting: quickPromoteCtrl.isPromoting,
   });
-  const { buildSessionMenuItems, assign } = actions;
-  host.registerBubbleTransformer((text) => {
-    const callback = parseMatterCallbackEnvelope(text);
-    if (callback.isCallback)
-      return {
-        text: '',
-        pills: [
-          { label: '事项自动回调 · ' + callback.items.length + ' 条下级进展' },
-          ...callback.items.map((item) => ({
-            label:
-              (item.childTitle || item.childSessionId) +
-              ' · ' +
-              item.status +
-              (item.rounds ? ' (' + item.rounds + ')' : ''),
-            title: item.matterTitle,
-            sessionId: item.childSessionId,
-          })),
-        ],
-      };
-    const wakeup = parseIntakeWakeupEnvelope(text);
-    if (wakeup.isWakeup && !wakeup.text) {
-      const label =
-        wakeup.kind === 'coordinator'
-          ? '已确认归组 · 主控'
-          : wakeup.kind === 'dismiss'
-            ? '已忽略归组 · 独立继续'
-            : '已确认继续';
-      return { text: '', pills: [{ label }] };
-    }
-    const intakeStripped = parseIntakeEnvelope(wakeup.isWakeup ? wakeup.text : text);
-    const parsed = parseMatterEnvelope(intakeStripped.text);
-    const m = parsed.matter;
-    return {
-      text: parsed.text,
-      pills: m
-        ? [
-            {
-              label: '事项 · ' + m.matterTitle + (m.role === 'coordinator' ? ' · 主控' : ''),
-              title: m.path ?? m.matterTitle,
-            },
-          ]
-        : [],
-    };
-  });
+  const { buildSessionMenuItems, assign, setSessionRole } = actions;
+  host.registerBubbleTransformer(transformMatterBubble);
 
   registerMentionRanker(host, getWorkspace);
   host.registerSidebarPartitioner((allSessions, filterCtx) => {
@@ -417,7 +386,19 @@ export function register(host: PierWebPluginHost) {
   mount('session.header.actions', (ctx) => {
     lastSlotIsEn = ctx.isEn;
     return workspace ? (
-      <Header {...ctx} {...{ workspace, open, create, assign, openPromoteModal }} />
+      <Header
+        {...ctx}
+        {...{
+          workspace,
+          open,
+          create,
+          assign,
+          setSessionRole,
+          openPromoteModal,
+          quickPromote: quickPromoteCtrl.quickPromote,
+          isQuickPromoting: quickPromoteCtrl.isPromoting,
+        }}
+      />
     ) : null;
   });
   mount('thread.top', (ctx) => {
@@ -447,11 +428,14 @@ export function register(host: PierWebPluginHost) {
       error={error}
       errorClosing={errorClosing}
       isConnectionOffline={isConnectionOffline()}
+      quickPromoteToast={quickPromoteCtrl.getToast()}
       active={active}
       parent={parent}
       promoteTarget={promoteTarget}
       importGroupsOpen={importGroupsOpen}
       dismissError={dismissError}
+      dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
+      undoQuickPromote={() => void quickPromoteCtrl.undoQuickPromote()}
       clearActionError={clearActionError}
       showActionError={showActionError}
       open={open}
@@ -556,6 +540,7 @@ export function register(host: PierWebPluginHost) {
 
   return () => {
     disposed = true;
+    quickPromoteCtrl.dispose();
     clearErrorTimers();
     clearQueryRetryTimer();
     if (typeof document !== 'undefined') {
