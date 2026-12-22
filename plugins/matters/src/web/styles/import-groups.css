@@ -170,6 +170,39 @@
   gap: 8px;
 }
 
+.matter-import-summary.is-partial {
+  border-color: var(--status-warn-border, rgba(217, 119, 6, 0.42));
+  background: var(--status-warn-bg, rgba(217, 119, 6, 0.1));
+}
+
+.matter-import-habit-errors {
+  margin: 4px 0 0;
+  padding: 0 0 0 14px;
+  font-size: 11.5px;
+  color: var(--status-danger-ink, #dc2626);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  word-break: break-word;
+}
+
+.matter-import-cap-notice {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--status-warn-border, rgba(217, 119, 6, 0.35));
+  background: var(--status-warn-bg, rgba(217, 119, 6, 0.08));
+  color: var(--ink-primary);
+  font-size: 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.matter-import-card.is-capped {
+  opacity: 0.6;
+}
+
 .matter-import-summary-text {
   display: flex;
   flex-direction: column;

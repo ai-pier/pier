@@ -30,15 +30,27 @@ import {
   PostgresMatterMemoryStore,
 } from './store-postgres-schema.ts';
 import { handoverCoordinatorPostgres } from './store-handover.ts';
+import {
+  assignSessionIfEligiblePostgres,
+  claimHabitLearningPostgres,
+  findMatterBySourceGroupPostgres,
+  findOrCreateMatterBySourceGroupPostgres,
+  getHabitLearningPostgres,
+  markHabitLearningRunningPostgres,
+  settleHabitLearningPostgres,
+} from './store-native-groups.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type {
+  AtomicAssignSessionResult,
   BindingRow,
+  MatterHabitLearningRecord,
   MatterMemoryStoreLike,
   MatterRow,
   MattersStoreLike,
+  SourceGroupScope,
 } from './store-types.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-schema.ts';
@@ -106,29 +118,78 @@ export class PostgresMattersStore
 
   async findMatterBySourceGroupKey(
     sourceGroupKey: string,
-    ownerId?: string | null,
+    scope?: SourceGroupScope,
   ): Promise<Matter | undefined> {
     this.ensureOpen();
-    const key = sourceGroupKey.trim();
-    if (!key) return undefined;
-    const owner = ownerId?.trim() || null;
-    const res =
-      owner === null
-        ? await this.db.query<MatterRow>(
-            `SELECT * FROM ${this.tables.matters}
-              WHERE source_group_key = $1 AND owner_id IS NULL
-              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
-              LIMIT 1`,
-            [key],
-          )
-        : await this.db.query<MatterRow>(
-            `SELECT * FROM ${this.tables.matters}
-              WHERE source_group_key = $1 AND owner_id = $2
-              ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
-              LIMIT 1`,
-            [key, owner],
-          );
-    return res.rows[0] ? mapMatter(res.rows[0]) : undefined;
+    return findMatterBySourceGroupPostgres(this.db, this.tables, sourceGroupKey, scope);
+  }
+
+  async findOrCreateMatterBySourceGroup(
+    input: CreateMatterInput & { sourceGroupKey: string },
+  ): Promise<{ matter: Matter; created: boolean }> {
+    this.ensureOpen();
+    const res = await findOrCreateMatterBySourceGroupPostgres(this.db, this.tables, input);
+    if (res.created) this.touch();
+    return res;
+  }
+
+  async assignSessionIfEligible(
+    matterId: string,
+    input: AssignMatterSessionInput & { reassign?: boolean; expectedPreviousMatterId?: string },
+  ): Promise<AtomicAssignSessionResult> {
+    this.ensureOpen();
+    const res = await assignSessionIfEligiblePostgres(this.db, this.tables, matterId, input);
+    if (res.status === 'assigned') this.touch();
+    return res;
+  }
+
+  async getHabitLearningState(matterId: string): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return getHabitLearningPostgres(this.db, this.tables, matterId);
+  }
+
+  async claimHabitLearning(
+    matterId: string,
+    input: { operationId: string; nowIso: string; staleStartingMs: number },
+  ) {
+    this.ensureOpen();
+    return claimHabitLearningPostgres(this.db, this.tables, matterId, input);
+  }
+
+  async markHabitLearningRunning(
+    matterId: string,
+    operationId: string,
+    sessionId: string,
+    nowIso: string,
+  ): Promise<MatterHabitLearningRecord | undefined> {
+    this.ensureOpen();
+    return markHabitLearningRunningPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      operationId,
+      sessionId,
+      nowIso,
+    );
+  }
+
+  async settleHabitLearning(
+    matterId: string,
+    operationId: string,
+    status: 'completed' | 'failed',
+    nowIso: string,
+    errorMessage?: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return settleHabitLearningPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      operationId,
+      status,
+      nowIso,
+      errorMessage,
+    );
   }
 
   async requireMatter(id: string): Promise<Matter> {

@@ -3,11 +3,16 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import type { RuntimeSource } from '@ai-pier/core';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { MattersClient } from '../client.ts';
-import type { ImportNativeGroupsResult, NativeGroupCandidate } from '../native-groups.ts';
+import {
+  nativeGroupLimits,
+  type ImportNativeGroupsResult,
+  type NativeGroupCandidate,
+} from '../native-groups.ts';
 import { Icon } from './Icon.tsx';
 import { sanitizeErrorReason } from './web-errors.ts';
 
 const HABIT_SESSION_PRESETS = [6, 12, 20] as const;
+const MAX_IMPORT_SELECTION = nativeGroupLimits.maxImportGroupsPerRequest;
 
 export interface ImportGroupsModalProps {
   client: MattersClient;
@@ -33,6 +38,7 @@ export function ImportGroupsModal({
   const [includeDirectories, setIncludeDirectories] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set());
   const [selectionTouched, setSelectionTouched] = useState(false);
+  const [capNotice, setCapNotice] = useState(false);
   const [learnHabits, setLearnHabits] = useState(false);
   const [coordinatorAgent, setCoordinatorAgent] = useState('');
   const [maxHistorySessions, setMaxHistorySessions] = useState<number>(12);
@@ -46,14 +52,15 @@ export function ImportGroupsModal({
 
   const groups = groupsQuery.data?.groups ?? [];
 
-  // Auto-select discovered native groups with unassigned sessions on initial load (never override manual toggles).
+  // Auto-select discovered native groups (bounded by MAX_IMPORT_SELECTION) on initial load.
   useEffect(() => {
     if (selectionTouched || groups.length === 0) return;
     const defaults = groups
       .filter((g) => g.source === 'native' && (!g.alreadyImportedMatterId || g.unassignedCount > 0))
       .map((g) => g.groupKey);
     if (defaults.length > 0) {
-      setSelectedKeys(new Set(defaults));
+      setSelectedKeys(new Set(defaults.slice(0, MAX_IMPORT_SELECTION)));
+      if (defaults.length > MAX_IMPORT_SELECTION) setCapNotice(true);
     }
   }, [groups, selectionTouched]);
 
@@ -98,7 +105,7 @@ export function ImportGroupsModal({
   const importMutation = useMutation({
     mutationFn: () =>
       client.importNativeGroups({
-        groupKeys: [...selectedKeys],
+        groupKeys: [...selectedKeys].slice(0, MAX_IMPORT_SELECTION),
         includeDirectories,
         learnHabits,
         ...(learnHabits && coordinatorAgent && { coordinatorAgent }),
@@ -120,22 +127,39 @@ export function ImportGroupsModal({
     setSelectionTouched(true);
     setSelectedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(groupKey)) next.delete(groupKey);
-      else next.add(groupKey);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+        setCapNotice(false);
+        return next;
+      }
+      if (next.size >= MAX_IMPORT_SELECTION) {
+        setCapNotice(true);
+        return prev;
+      }
+      next.add(groupKey);
       return next;
     });
   }
 
+  const maxSelectableCount = Math.min(groups.length, MAX_IMPORT_SELECTION);
+  const allSelected = maxSelectableCount > 0 && selectedKeys.size >= maxSelectableCount;
+
   function toggleAll() {
     setSelectionTouched(true);
-    if (selectedKeys.size === groups.length && groups.length > 0) {
+    if (allSelected) {
       setSelectedKeys(new Set());
+      setCapNotice(false);
     } else {
-      setSelectedKeys(new Set(groups.map((g) => g.groupKey)));
+      const capped = groups.slice(0, MAX_IMPORT_SELECTION).map((g) => g.groupKey);
+      setSelectedKeys(new Set(capped));
+      setCapNotice(groups.length > MAX_IMPORT_SELECTION);
     }
   }
 
-  const allSelected = groups.length > 0 && selectedKeys.size === groups.length;
+  const habitFailures = useMemo(
+    () => (resultSummary?.items ?? []).filter((item) => Boolean(item.habitLearningError)),
+    [resultSummary],
+  );
   const canImport = selectedKeys.size > 0 && !importMutation.isPending;
 
   return (
@@ -207,14 +231,33 @@ export function ImportGroupsModal({
                 ? isEn
                   ? 'Clear all'
                   : '取消全选'
-                : isEn
-                  ? `Select all (${groups.length})`
-                  : `全选 (${groups.length})`}
+                : groups.length > MAX_IMPORT_SELECTION
+                  ? isEn
+                    ? `Select first ${MAX_IMPORT_SELECTION} of ${groups.length}`
+                    : `选择前 ${MAX_IMPORT_SELECTION} / ${groups.length} 项`
+                  : isEn
+                    ? `Select all (${groups.length})`
+                    : `全选 (${groups.length})`}
             </button>
           )}
         </div>
 
         <div className="matter-import-body">
+          {(capNotice || groups.length > MAX_IMPORT_SELECTION) && (
+            <p
+              role="status"
+              className="matter-import-cap-notice"
+              data-testid="matter-import-cap-notice"
+            >
+              <Icon name="alert" size={13} />
+              <span>
+                {isEn
+                  ? `Up to ${MAX_IMPORT_SELECTION} groups can be imported per batch. Remaining groups can be imported in the next batch.`
+                  : `单次最多选择导入 ${MAX_IMPORT_SELECTION} 个分组，超出部分可分批继续导入。`}
+              </span>
+            </p>
+          )}
+
           {actionError && (
             <p role="alert" className="matter-import-alert" data-testid="matter-import-error">
               <Icon name="alert" size={14} />
@@ -225,25 +268,46 @@ export function ImportGroupsModal({
           {resultSummary && (
             <div
               role="status"
-              className="matter-import-summary"
+              className={'matter-import-summary' + (habitFailures.length > 0 ? ' is-partial' : '')}
               data-testid="matter-import-summary"
+              data-partial={habitFailures.length > 0 ? 'true' : 'false'}
             >
-              <Icon name="check" size={15} />
+              <Icon name={habitFailures.length > 0 ? 'alert' : 'check'} size={15} />
               <div className="matter-import-summary-text">
-                <strong>{isEn ? 'Import complete' : '导入完成'}</strong>
+                <strong>
+                  {habitFailures.length > 0
+                    ? isEn
+                      ? 'Import complete with habit-learning warnings'
+                      : '导入已完成，部分习惯学习主控启动失败'
+                    : isEn
+                      ? 'Import complete'
+                      : '导入完成'}
+                </strong>
                 <span>
                   {isEn
                     ? `Created ${resultSummary.createdMatters}, reused ${resultSummary.reusedMatters}, assigned ${resultSummary.assignedSessions} session(s)${
                         resultSummary.startedHabitLearners > 0
                           ? `, started ${resultSummary.startedHabitLearners} habit-learning lead(s)`
                           : ''
-                      }.`
+                      }${habitFailures.length > 0 ? `, ${habitFailures.length} habit learner(s) failed` : ''}.`
                     : `新建 ${resultSummary.createdMatters} 个事项、复用 ${resultSummary.reusedMatters} 个、纳管 ${resultSummary.assignedSessions} 条会话${
                         resultSummary.startedHabitLearners > 0
                           ? `、启动 ${resultSummary.startedHabitLearners} 个习惯学习主控`
                           : ''
-                      }。`}
+                      }${habitFailures.length > 0 ? `、${habitFailures.length} 个学习主控启动失败` : ''}。`}
                 </span>
+                {habitFailures.length > 0 && (
+                  <ul
+                    className="matter-import-habit-errors"
+                    data-testid="matter-import-habit-errors"
+                  >
+                    {habitFailures.map((item) => (
+                      <li key={item.groupKey}>
+                        <strong>{item.matterTitle}:</strong> {item.habitLearningError}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           )}
@@ -279,10 +343,15 @@ export function ImportGroupsModal({
             <div className="matter-import-list" data-testid="matter-import-list">
               {groups.map((group) => {
                 const checked = selectedKeys.has(group.groupKey);
+                const disabledByCap = !checked && selectedKeys.size >= MAX_IMPORT_SELECTION;
                 return (
                   <label
                     key={group.groupKey}
-                    className={'matter-import-card' + (checked ? ' is-selected' : '')}
+                    className={
+                      'matter-import-card' +
+                      (checked ? ' is-selected' : '') +
+                      (disabledByCap ? ' is-capped' : '')
+                    }
                     data-testid="matter-import-group-card"
                     data-group-key={group.groupKey}
                   >
@@ -290,7 +359,7 @@ export function ImportGroupsModal({
                       type="checkbox"
                       className="matter-import-checkbox"
                       checked={checked}
-                      disabled={importMutation.isPending}
+                      disabled={importMutation.isPending || disabledByCap}
                       onChange={() => toggleGroup(group.groupKey)}
                     />
                     <div className="matter-import-card-main">

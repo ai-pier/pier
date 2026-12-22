@@ -275,14 +275,125 @@ async function runMattersStoreContract(
     });
     assert.equal(root.sourceGroupKey, 'codex:section:sec_root');
     assert.equal(
-      (await store.findMatterBySourceGroupKey('codex:section:sec_root', 'alice'))?.id,
+      (
+        await store.findMatterBySourceGroupKey('codex:section:sec_root', {
+          ownerId: 'alice',
+          scopeKey: 'team-alpha',
+        })
+      )?.id,
       root.id,
     );
     assert.equal(
-      await store.findMatterBySourceGroupKey('codex:section:sec_root', 'bob'),
+      await store.findMatterBySourceGroupKey('codex:section:sec_root', {
+        ownerId: 'bob',
+        scopeKey: 'team-alpha',
+      }),
       undefined,
     );
-    assert.equal(await store.findMatterBySourceGroupKey('codex:section:sec_root', null), undefined);
+    assert.equal(
+      await store.findMatterBySourceGroupKey('codex:section:sec_root', {
+        ownerId: 'alice',
+        scopeKey: 'team-beta',
+      }),
+      undefined,
+    );
+
+    // Concurrent findOrCreateMatterBySourceGroup creates exactly ONE matter for identical scope,
+    // while allowing a separate owner/scope to import the same sourceGroupKey independently.
+    const concurrentKey = 'local|codex.0123456789abcdef01234567|native|section|race_1';
+    const raceResults = await Promise.all([
+      store.findOrCreateMatterBySourceGroup({
+        title: 'Race Group',
+        ownerId: 'alice',
+        scopeKey: 'team-alpha',
+        sourceGroupKey: concurrentKey,
+      }),
+      store.findOrCreateMatterBySourceGroup({
+        title: 'Race Group',
+        ownerId: 'alice',
+        scopeKey: 'team-alpha',
+        sourceGroupKey: concurrentKey,
+      }),
+      store.findOrCreateMatterBySourceGroup({
+        title: 'Race Group',
+        ownerId: 'alice',
+        scopeKey: 'team-alpha',
+        sourceGroupKey: concurrentKey,
+      }),
+    ]);
+    assert.equal(new Set(raceResults.map((r) => r.matter.id)).size, 1);
+    assert.equal(raceResults.filter((r) => r.created).length, 1);
+
+    const otherOwnerMatter = await store.findOrCreateMatterBySourceGroup({
+      title: 'Race Group Bob',
+      ownerId: 'bob',
+      scopeKey: 'team-alpha',
+      sourceGroupKey: concurrentKey,
+    });
+    assert.equal(otherOwnerMatter.created, true);
+    assert.notEqual(otherOwnerMatter.matter.id, raceResults[0].matter.id);
+
+    // Atomic anti-stealing assignSessionIfEligible (reassign=false never overwrites; reassign=true validates expectedPreviousMatterId).
+    const firstBind = await store.assignSessionIfEligible(root.id, {
+      sessionId: 'codex.atomic.s1',
+      role: 'member',
+      contextMode: 'organize',
+      reassign: false,
+    });
+    assert.equal(firstBind.status, 'assigned');
+    const stealAttempt = await store.assignSessionIfEligible(raceResults[0].matter.id, {
+      sessionId: 'codex.atomic.s1',
+      role: 'member',
+      contextMode: 'organize',
+      reassign: false,
+    });
+    assert.equal(stealAttempt.status, 'skipped_conflict');
+    assert.equal(stealAttempt.currentMatterId, root.id);
+    const staleReassign = await store.assignSessionIfEligible(raceResults[0].matter.id, {
+      sessionId: 'codex.atomic.s1',
+      role: 'member',
+      contextMode: 'organize',
+      reassign: true,
+      expectedPreviousMatterId: otherOwnerMatter.matter.id,
+    });
+    assert.equal(staleReassign.status, 'skipped_conflict');
+    const validReassign = await store.assignSessionIfEligible(raceResults[0].matter.id, {
+      sessionId: 'codex.atomic.s1',
+      role: 'member',
+      contextMode: 'organize',
+      reassign: true,
+      expectedPreviousMatterId: root.id,
+    });
+    assert.equal(validReassign.status, 'assigned');
+    assert.equal(validReassign.binding?.matterId, raceResults[0].matter.id);
+
+    // Atomic habit-learning lock claim, conflict rejection, running transition, and reopen persistence.
+    const hlOp1 = randomUUID();
+    const hlOp2 = randomUUID();
+    const [claim1, claim2] = await Promise.all([
+      store.claimHabitLearning(root.id, {
+        operationId: hlOp1,
+        nowIso: '2026-01-01T00:00:00.000Z',
+        staleStartingMs: 60_000,
+      }),
+      store.claimHabitLearning(root.id, {
+        operationId: hlOp2,
+        nowIso: '2026-01-01T00:00:00.000Z',
+        staleStartingMs: 60_000,
+      }),
+    ]);
+    assert.equal([claim1, claim2].filter((c) => c.acquired).length, 1);
+    const winnerOp = claim1.acquired ? hlOp1 : hlOp2;
+    const runningRec = await store.markHabitLearningRunning(
+      root.id,
+      winnerOp,
+      'codex.hl.coord1',
+      '2026-01-01T00:00:05.000Z',
+    );
+    assert.equal(runningRec?.status, 'running');
+    assert.equal(runningRec?.sessionId, 'codex.hl.coord1');
+    await store.deleteMatter(raceResults[0].matter.id);
+    await store.deleteMatter(otherOwnerMatter.matter.id);
     const child = await store.createMatter({
       title: 'Child Workstream',
       parentId: root.id,
@@ -554,9 +665,17 @@ async function runMattersStoreContract(
       assert.equal((await reopened.getMatter(root.id))?.scopeKey, 'team-alpha');
       assert.equal((await reopened.getMatter(root.id))?.sourceGroupKey, 'codex:section:sec_root');
       assert.equal(
-        (await reopened.findMatterBySourceGroupKey('codex:section:sec_root', 'alice'))?.id,
+        (
+          await reopened.findMatterBySourceGroupKey('codex:section:sec_root', {
+            ownerId: 'alice',
+            scopeKey: 'team-alpha',
+          })
+        )?.id,
         root.id,
       );
+      const persistedHl = await reopened.getHabitLearningState(root.id);
+      assert.equal(persistedHl?.status, 'running');
+      assert.equal(persistedHl?.sessionId, 'codex.hl.coord1');
       assert.equal((await reopened.resolveMatterGrant(grant.token))?.grantId, grant.grantId);
       assert.equal(await reopened.revokeMatterGrant(root.id, grant.grantId), true);
       assert.equal(await reopened.resolveMatterGrant(grant.token), undefined);
@@ -1117,6 +1236,7 @@ test(
         { plugin_id: 'matters', version: 7 },
         { plugin_id: 'matters', version: 8 },
         { plugin_id: 'matters', version: 9 },
+        { plugin_id: 'matters', version: 10 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

@@ -65,8 +65,23 @@ async function bundleHarness(): Promise<{ js: string; css: string }> {
                 reusedMatters: 0,
                 assignedSessions: 3,
                 skippedSessions: 1,
-                startedHabitLearners: input.learnHabits ? (input.groupKeys || []).length : 0,
-                items: [],
+                startedHabitLearners: 0,
+                items: (input.groupKeys || []).map((key) => ({
+                  groupKey: key,
+                  source: 'native',
+                  agent: 'codex',
+                  kind: 'section',
+                  name: 'Release Ops & Verification Pipeline',
+                  action: 'create',
+                  matterId: 'matter-rel-1',
+                  matterTitle: 'Release Ops & Verification Pipeline',
+                  assignedCount: 3,
+                  skippedCount: 1,
+                  assignedSessionIds: ['codex.p1.s1'],
+                  ...(input.learnHabits && {
+                    habitLearningError: 'Coordinator runtime unavailable',
+                  }),
+                })),
               };
             },
           };
@@ -200,6 +215,15 @@ test(
         await page.click('[data-testid="matter-import-max-sessions-20"]');
         await page.click('[data-testid="matter-import-submit"]');
         await page.waitForSelector('[data-testid="matter-import-summary"]');
+        await page.waitForSelector('[data-testid="matter-import-habit-errors"]');
+        const isPartial = await page
+          .locator('[data-testid="matter-import-summary"]')
+          .getAttribute('data-partial');
+        assert.equal(isPartial, 'true');
+        const errText = await page
+          .locator('[data-testid="matter-import-habit-errors"]')
+          .innerText();
+        assert.match(errText, /Coordinator runtime unavailable/);
         await page.waitForSelector('[data-testid="matter-import-already-badge"]');
 
         const calls = await page.evaluate(() =>

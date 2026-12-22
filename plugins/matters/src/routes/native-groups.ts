@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import type { FastifyInstance } from 'fastify';
 import { PierError, agentIdPattern, providerIdPattern } from '@ai-pier/core';
 import { coldStartLocales } from '../cold-start.ts';
@@ -18,7 +19,7 @@ import {
   type ImportNativeGroupsResult,
   type NativeGroupsListResponse,
 } from '../native-groups.ts';
-import type { Matter } from '../model.ts';
+import type { Matter, MatterSessionBinding } from '../model.ts';
 import type { MatterRouteContext } from './context.ts';
 import { matterIdParams } from './schemas.ts';
 
@@ -49,7 +50,7 @@ export function registerNativeGroupsRoutes(
     return visible;
   }
 
-  api.get<{ Querystring: { includeDirectories?: string; agent?: string } }>(
+  api.get<{ Querystring: { includeDirectories?: string; agent?: string; scopeKey?: string } }>(
     '/plugins/matters/native-groups',
     {
       schema: {
@@ -59,6 +60,7 @@ export function registerNativeGroupsRoutes(
           properties: {
             includeDirectories: { type: 'string', enum: ['0', '1', 'true', 'false'] },
             agent: { type: 'string', pattern: agentIdPattern.source },
+            scopeKey: { type: 'string', minLength: 1, maxLength: 128 },
           },
         },
       },
@@ -66,6 +68,9 @@ export function registerNativeGroupsRoutes(
     async (req): Promise<NativeGroupsListResponse> => {
       assertNoMatterGrant(req);
       const includeDirectories = parseBoolQuery(req.query.includeDirectories);
+      const principal = host.getRequestPrincipal(req);
+      const ownerId = principal?.role === 'user' ? principal.id : null;
+      const scopeKey = req.query.scopeKey?.trim() || null;
       const [catalog, bindings, matters] = await Promise.all([
         host.listSessionsForRequest(req),
         store.listBindings(),
@@ -76,6 +81,9 @@ export function registerNativeGroupsRoutes(
         bindings,
         matters,
         includeDirectories,
+        ownerId,
+        scopeKey,
+        homeDir: homedir(),
         ...(req.query.agent && { agent: req.query.agent }),
       });
       return {
@@ -106,6 +114,7 @@ export function registerNativeGroupsRoutes(
             allNative: { type: 'boolean' },
             includeDirectories: { type: 'boolean' },
             agent: { type: 'string', pattern: agentIdPattern.source },
+            scopeKey: { type: 'string', minLength: 1, maxLength: 128 },
             reassign: { type: 'boolean' },
             dryRun: { type: 'boolean' },
             learnHabits: { type: 'boolean' },
@@ -142,9 +151,14 @@ export function registerNativeGroupsRoutes(
       const reassign = body.reassign === true;
       const learnHabits = body.learnHabits === true;
       const includeDirectories =
-        body.includeDirectories === true || requestedKeys.some((key) => key.includes(':folder:'));
+        body.includeDirectories === true ||
+        requestedKeys.some((key) => key.includes('|directory|'));
+      const scopeKey = body.scopeKey?.trim() || undefined;
 
-      const { ownerId, principal } = await resolveCreationOwner(req, { title: 'import' });
+      const { ownerId, principal } = await resolveCreationOwner(req, {
+        title: 'import',
+        ...(scopeKey && { scopeKey }),
+      });
       const [catalog, bindings, visibleMatters] = await Promise.all([
         host.listSessionsForRequest(req),
         store.listBindings(),
@@ -156,6 +170,9 @@ export function registerNativeGroupsRoutes(
         bindings,
         matters: visibleMatters,
         includeDirectories,
+        ownerId: ownerId ?? null,
+        scopeKey: scopeKey ?? null,
+        homeDir: homedir(),
         ...(body.agent && { agent: body.agent }),
       });
       const byKey = new Map(discovered.map((g) => [g.groupKey, g]));
@@ -171,7 +188,17 @@ export function registerNativeGroupsRoutes(
             .map((key) => byKey.get(key))
             .filter((g): g is NonNullable<typeof g> => g !== undefined);
 
-      const bindingBySession = new Map(bindings.map((b) => [b.sessionId, b]));
+      if (selectedGroups.length > nativeGroupLimits.maxImportGroupsPerRequest) {
+        throw new PierError(
+          'invalid_request',
+          `单次最多导入 ${nativeGroupLimits.maxImportGroupsPerRequest} 个分组（当前匹配 ${selectedGroups.length} 个），请缩小筛选范围或分批指定 groupKeys。`,
+          400,
+        );
+      }
+
+      const bindingBySession = new Map<string, Pick<MatterSessionBinding, 'matterId'>>(
+        bindings.map((b) => [b.sessionId, { matterId: b.matterId }]),
+      );
       const items: ImportNativeGroupItemResult[] = [];
       let createdMatters = 0;
       let reusedMatters = 0;
@@ -181,47 +208,52 @@ export function registerNativeGroupsRoutes(
       let mutated = false;
 
       for (const group of selectedGroups) {
-        const existingMatter = await store.findMatterBySourceGroupKey(
-          group.groupKey,
-          ownerId ?? null,
-        );
-        if (existingMatter) {
-          await assertMatterAccess(req, 'write', existingMatter);
-        }
-
-        const candidateSessionIds: string[] = [];
-        let skipped = 0;
-        for (const session of group.sessions) {
-          const currentBinding = bindingBySession.get(session.id);
-          if (currentBinding) {
-            if (existingMatter && currentBinding.matterId === existingMatter.id) {
-              skipped += 1;
-              continue;
-            }
-            if (!reassign) {
-              skipped += 1;
-              continue;
-            }
-            const previousMatter = await store.getMatter(currentBinding.matterId);
-            if (previousMatter && !(await canAccessMatter(req, 'write', previousMatter))) {
-              skipped += 1;
-              continue;
-            }
-          }
-          if (principal?.role === 'user') {
-            const allowed = await host.authorizeSession(req, 'reply', session.id);
-            if (!allowed) {
-              skipped += 1;
-              continue;
-            }
-          }
-          candidateSessionIds.push(session.id);
+        const preExistingMatter = await store.findMatterBySourceGroupKey(group.groupKey, {
+          ownerId: ownerId ?? null,
+          scopeKey: scopeKey ?? null,
+        });
+        if (preExistingMatter) {
+          await assertMatterAccess(req, 'write', preExistingMatter);
         }
 
         if (dryRun) {
-          if (existingMatter) reusedMatters += 1;
+          const simulatedMatterId = preExistingMatter?.id ?? `dryrun:${group.groupKey}`;
+          const plannedSessionIds: string[] = [];
+          let skipped = 0;
+          for (const session of group.sessions) {
+            const currentBinding = bindingBySession.get(session.id);
+            if (currentBinding) {
+              if (currentBinding.matterId === simulatedMatterId) {
+                skipped += 1;
+                continue;
+              }
+              if (!reassign) {
+                skipped += 1;
+                continue;
+              }
+              if (!currentBinding.matterId.startsWith('dryrun:')) {
+                const previousMatter = await store.getMatter(currentBinding.matterId);
+                if (previousMatter && !(await canAccessMatter(req, 'write', previousMatter))) {
+                  skipped += 1;
+                  continue;
+                }
+              }
+            }
+            if (principal?.role === 'user') {
+              const allowed = await host.authorizeSession(req, 'reply', session.id);
+              if (!allowed) {
+                skipped += 1;
+                continue;
+              }
+            }
+            plannedSessionIds.push(session.id);
+            // Update simulated state so shared sessions across multiple groups are never double-counted.
+            bindingBySession.set(session.id, { matterId: simulatedMatterId });
+          }
+
+          if (preExistingMatter) reusedMatters += 1;
           else createdMatters += 1;
-          assignedSessions += candidateSessionIds.length;
+          assignedSessions += plannedSessionIds.length;
           skippedSessions += skipped;
           items.push({
             groupKey: group.groupKey,
@@ -229,46 +261,81 @@ export function registerNativeGroupsRoutes(
             agent: group.agent,
             kind: group.kind,
             name: group.name,
-            action: existingMatter ? 'reuse' : 'create',
-            ...(existingMatter && { matterId: existingMatter.id }),
-            matterTitle: existingMatter?.title ?? group.name,
-            assignedCount: candidateSessionIds.length,
+            action: preExistingMatter ? 'reuse' : 'create',
+            ...(preExistingMatter && { matterId: preExistingMatter.id }),
+            matterTitle: preExistingMatter?.title ?? group.name,
+            assignedCount: plannedSessionIds.length,
             skippedCount: skipped,
-            assignedSessionIds: candidateSessionIds,
+            assignedSessionIds: plannedSessionIds,
           });
           continue;
         }
 
-        let targetMatter: Matter;
-        let action: 'create' | 'reuse';
-        if (existingMatter) {
-          targetMatter = existingMatter;
-          action = 'reuse';
+        // Atomic scoped find-or-create: prevents duplicate matters under concurrent imports.
+        const { matter: targetMatter, created } = await store.findOrCreateMatterBySourceGroup({
+          title: group.name,
+          summary: group.suggestedCwd
+            ? `Imported from ${group.agent} ${group.kind} (${group.suggestedCwd})`
+            : `Imported from ${group.agent} ${group.kind}`,
+          ownerId,
+          ...(scopeKey && { scopeKey }),
+          sourceGroupKey: group.groupKey,
+        });
+        if (!created) {
+          await assertMatterAccess(req, 'write', targetMatter);
           reusedMatters += 1;
         } else {
-          targetMatter = await store.createMatter({
-            title: group.name,
-            summary: group.suggestedCwd
-              ? `Imported from ${group.agent} ${group.kind} (${group.suggestedCwd})`
-              : `Imported from ${group.agent} ${group.kind}`,
-            ownerId,
-            sourceGroupKey: group.groupKey,
-          });
-          action = 'create';
           createdMatters += 1;
           mutated = true;
         }
+        const action: 'create' | 'reuse' = created ? 'create' : 'reuse';
 
         const newlyAssigned: string[] = [];
-        for (const sessionId of candidateSessionIds) {
-          const binding = await store.assignSession(targetMatter.id, {
-            sessionId,
+        let skipped = 0;
+        for (const session of group.sessions) {
+          if (principal?.role === 'user') {
+            const allowed = await host.authorizeSession(req, 'reply', session.id);
+            if (!allowed) {
+              skipped += 1;
+              continue;
+            }
+          }
+
+          let expectedPreviousMatterId: string | undefined;
+          if (reassign) {
+            const liveBinding = await store.getBinding(session.id);
+            if (liveBinding) {
+              if (liveBinding.matterId === targetMatter.id) {
+                skipped += 1;
+                continue;
+              }
+              const previousMatter = await store.getMatter(liveBinding.matterId);
+              if (previousMatter && !(await canAccessMatter(req, 'write', previousMatter))) {
+                skipped += 1;
+                continue;
+              }
+              expectedPreviousMatterId = liveBinding.matterId;
+            }
+          }
+
+          // Atomic store-level anti-stealing check eliminates TOCTOU races.
+          const outcome = await store.assignSessionIfEligible(targetMatter.id, {
+            sessionId: session.id,
             role: 'member',
             contextMode: 'organize',
+            reassign,
+            ...(expectedPreviousMatterId && { expectedPreviousMatterId }),
           });
-          bindingBySession.set(sessionId, binding);
-          newlyAssigned.push(sessionId);
-          mutated = true;
+          if (outcome.status === 'assigned') {
+            newlyAssigned.push(session.id);
+            bindingBySession.set(session.id, { matterId: targetMatter.id });
+            mutated = true;
+          } else {
+            skipped += 1;
+            if (outcome.currentMatterId) {
+              bindingBySession.set(session.id, { matterId: outcome.currentMatterId });
+            }
+          }
         }
 
         const importedAt = new Date().toISOString();

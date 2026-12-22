@@ -112,6 +112,39 @@ export type DelegationRow = {
   completed_at: string | null;
 };
 
+export type HabitLearningRow = {
+  matter_id: string;
+  operation_id: string;
+  session_id: string | null;
+  status: string;
+  error_message: string | null;
+  started_at: string;
+  updated_at: string;
+};
+
+export type MatterHabitLearningStatus = 'starting' | 'running' | 'completed' | 'failed';
+
+export interface MatterHabitLearningRecord {
+  matterId: string;
+  operationId: string;
+  sessionId?: string;
+  status: MatterHabitLearningStatus;
+  errorMessage?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface SourceGroupScope {
+  ownerId?: string | null;
+  scopeKey?: string | null;
+}
+
+export interface AtomicAssignSessionResult {
+  status: 'assigned' | 'already_in_target' | 'skipped_conflict';
+  binding?: MatterSessionBinding;
+  currentMatterId?: string;
+}
+
 export interface MatterDelegationFilter {
   matterId?: string;
   supervisorSessionId?: string;
@@ -182,8 +215,11 @@ export interface MattersStoreLike {
   getMatter(id: string): MaybePromise<Matter | undefined>;
   findMatterBySourceGroupKey(
     sourceGroupKey: string,
-    ownerId?: string | null,
+    scope?: SourceGroupScope,
   ): MaybePromise<Matter | undefined>;
+  findOrCreateMatterBySourceGroup(
+    input: CreateMatterInput & { sourceGroupKey: string },
+  ): MaybePromise<{ matter: Matter; created: boolean }>;
   requireMatter(id: string): MaybePromise<Matter>;
   ancestorChain(matterId: string): MaybePromise<Matter[]>;
   subtreeIds(matterId: string): MaybePromise<Set<string>>;
@@ -201,6 +237,34 @@ export interface MattersStoreLike {
     matterId: string,
     input: AssignMatterSessionInput,
   ): MaybePromise<MatterSessionBinding>;
+  assignSessionIfEligible(
+    matterId: string,
+    input: AssignMatterSessionInput & {
+      reassign?: boolean;
+      expectedPreviousMatterId?: string;
+    },
+  ): MaybePromise<AtomicAssignSessionResult>;
+  getHabitLearningState(matterId: string): MaybePromise<MatterHabitLearningRecord | undefined>;
+  claimHabitLearning(
+    matterId: string,
+    input: { operationId: string; nowIso: string; staleStartingMs: number },
+  ): MaybePromise<
+    | { acquired: true; record: MatterHabitLearningRecord }
+    | { acquired: false; existing: MatterHabitLearningRecord }
+  >;
+  markHabitLearningRunning(
+    matterId: string,
+    operationId: string,
+    sessionId: string,
+    nowIso: string,
+  ): MaybePromise<MatterHabitLearningRecord | undefined>;
+  settleHabitLearning(
+    matterId: string,
+    operationId: string,
+    status: 'completed' | 'failed',
+    nowIso: string,
+    errorMessage?: string,
+  ): MaybePromise<boolean>;
   updateSessionIndex(
     sessionId: string,
     input: UpdateMatterSessionIndexInput,

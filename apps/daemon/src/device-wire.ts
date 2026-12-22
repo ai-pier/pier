@@ -5,6 +5,8 @@ import {
   pierMcpAccessModes,
   PierError,
   historyLimits,
+  hasUnsafeControlChars,
+  isValidNativeGroupId,
   nativeIdPattern,
   NATIVE_GROUPS_MAX,
   NATIVE_GROUP_ID_MAX_LENGTH,
@@ -182,8 +184,19 @@ export const imagesSchema = z
   .max(4)
   .optional();
 const nativeGroupSchema = z.object({
-  id: z.string().min(1).max(NATIVE_GROUP_ID_MAX_LENGTH),
-  name: z.string().min(1).max(NATIVE_GROUP_NAME_MAX_LENGTH),
+  id: z
+    .string()
+    .min(1)
+    .max(NATIVE_GROUP_ID_MAX_LENGTH)
+    .refine(isValidNativeGroupId, 'Invalid native group id'),
+  name: z
+    .string()
+    .min(1)
+    .max(NATIVE_GROUP_NAME_MAX_LENGTH)
+    .refine(
+      (value) => value.trim().length > 0 && !hasUnsafeControlChars(value),
+      'Invalid native group name',
+    ),
   kind: z.enum(sessionNativeGroupKinds),
 });
 export const sessionSchema = z

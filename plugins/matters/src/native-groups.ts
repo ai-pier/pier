@@ -1,6 +1,9 @@
-import { homedir } from 'node:os';
-import { basename, isAbsolute } from 'node:path';
-import type { Agent, Session, SessionNativeGroupKind } from '@ai-pier/core';
+import {
+  sanitizeNativeGroupName,
+  type Agent,
+  type Session,
+  type SessionNativeGroupKind,
+} from '@ai-pier/core';
 import {
   compareMatterTimestamps,
   matterLimits,
@@ -57,6 +60,7 @@ export interface ImportNativeGroupsInput {
   allNative?: boolean;
   includeDirectories?: boolean;
   agent?: Agent;
+  scopeKey?: string;
   reassign?: boolean;
   dryRun?: boolean;
   learnHabits?: boolean;
@@ -94,48 +98,123 @@ export interface ImportNativeGroupsResult {
   items: ImportNativeGroupItemResult[];
 }
 
-function normalizeDirectoryPath(raw: string): string {
+const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]?$/;
+const WINDOWS_USER_HOME_RE = /^[A-Za-z]:\\users\\[^\\]+$/i;
+const WINDOWS_GENERIC_ROOT_RE = /^[A-Za-z]:\\(?:users|temp|windows|program files(?: \(x86\))?)$/i;
+const POSIX_HOME_ROOT_RE = /^\/(?:home|users)\/[^/]+$/i;
+const POSIX_DATA_HOME_ROOT_RE = /^\/data\d+\/home\/[^/]+$/i;
+
+const SOURCE_PREFIX_RE = /^([a-z][a-z0-9-]{0,23}\.[a-f0-9]{24})\./;
+const GENERIC_THREE_PART_SOURCE_RE = /^([a-z][a-z0-9-]{0,23}\.[A-Za-z0-9_-]{1,64})\.[^.]+$/;
+
+function normalizeScopePart(value: string | null | undefined): string {
+  return value?.trim() || '';
+}
+
+function isWindowsPath(raw: string): boolean {
+  return WINDOWS_DRIVE_PATH_RE.test(raw) || WINDOWS_DRIVE_ROOT_RE.test(raw);
+}
+
+export function normalizeDirectoryPath(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (/^[A-Za-z]:[\\/]?$/.test(trimmed)) return trimmed.slice(0, 2) + '\\';
-  const stripped = trimmed.replace(/[\\/]+$/, '');
+  if (isWindowsPath(trimmed)) {
+    const unified = trimmed.replace(/\//g, '\\').replace(/\\+$/, '');
+    if (/^[A-Za-z]:$/.test(unified)) return unified + '\\';
+    return unified;
+  }
+  if (!trimmed.startsWith('/')) return '';
+  const stripped = trimmed.replace(/\/+$/, '');
   return stripped || '/';
 }
 
-function isGenericExcludedDirectory(normalizedPath: string, normalizedHome: string): boolean {
+function directoryBasename(normalizedPath: string): string {
+  if (isWindowsPath(normalizedPath)) {
+    const parts = normalizedPath.split('\\').filter(Boolean);
+    return parts.length >= 2 ? parts[parts.length - 1] : '';
+  }
+  const parts = normalizedPath.split('/').filter(Boolean);
+  return parts.length >= 1 ? parts[parts.length - 1] : '';
+}
+
+export function isGenericExcludedDirectory(
+  normalizedPath: string,
+  options: { isRemote: boolean; localHomeDir?: string },
+): boolean {
   if (!normalizedPath) return true;
   if (normalizedPath === '/' || normalizedPath === '.' || normalizedPath === '..') return true;
-  if (/^[A-Za-z]:\\?$/.test(normalizedPath)) return true;
+  if (WINDOWS_DRIVE_ROOT_RE.test(normalizedPath)) return true;
+
+  if (isWindowsPath(normalizedPath)) {
+    if (WINDOWS_USER_HOME_RE.test(normalizedPath)) return true;
+    if (WINDOWS_GENERIC_ROOT_RE.test(normalizedPath)) return true;
+    const segments = normalizedPath.split('\\').filter(Boolean);
+    if (segments.length < 3) return true;
+    return false;
+  }
+
   const lower = normalizedPath.toLowerCase();
-  if (normalizedHome && lower === normalizedHome.toLowerCase()) return true;
   if (
     lower === '/root' ||
     lower === '/home' ||
     lower === '/users' ||
     lower === '/tmp' ||
     lower === '/var/tmp' ||
-    lower === '/private/tmp'
+    lower === '/private/tmp' ||
+    lower === '/data00/home'
   ) {
     return true;
   }
-  // Exclude direct parent of home (e.g. /data00/home or /Users) or single-segment top-level dirs.
-  const segments = normalizedPath.split(/[\\/]+/).filter(Boolean);
+  if (POSIX_HOME_ROOT_RE.test(lower) || POSIX_DATA_HOME_ROOT_RE.test(lower)) {
+    return true;
+  }
+
+  // Only consult the daemon's local homedir for local sessions, never for remote devices.
+  if (!options.isRemote && options.localHomeDir) {
+    const homeLower = options.localHomeDir.toLowerCase();
+    if (lower === homeLower || homeLower.startsWith(lower + '/')) {
+      return true;
+    }
+  }
+
+  const segments = normalizedPath.split('/').filter(Boolean);
   if (segments.length < 2) return true;
-  if (normalizedHome && normalizedHome.toLowerCase().startsWith(lower + '/')) return true;
   return false;
 }
 
+/**
+ * Extract a stable per-profile source identity from a Pier session ID so multiple
+ * profiles of the same agent on one device never collide.
+ */
+export function extractSessionSourceKey(session: Pick<Session, 'id' | 'agent' | 'device'>): string {
+  let localPart = session.id;
+  if (localPart.startsWith('device.')) {
+    const firstDot = localPart.indexOf('.');
+    const secondDot = firstDot >= 0 ? localPart.indexOf('.', firstDot + 1) : -1;
+    if (secondDot > firstDot) {
+      localPart = localPart.slice(secondDot + 1);
+    }
+  }
+  const canonical = SOURCE_PREFIX_RE.exec(localPart);
+  if (canonical) return canonical[1];
+  const threePart = GENERIC_THREE_PART_SOURCE_RE.exec(localPart);
+  if (threePart) return threePart[1];
+  return session.agent;
+}
+
 export function buildNativeGroupKey(params: {
-  agent: Agent;
+  sourceKey: string;
+  source: NativeGroupSource;
   kind: SessionNativeGroupKind;
   id: string;
   deviceId?: string;
 }): string {
-  const { agent, kind, deviceId } = params;
+  const { sourceKey, source, kind, deviceId } = params;
   const rawId = params.id.trim();
   const suffix = rawId.startsWith(`${kind}:`) ? rawId.slice(kind.length + 1) : rawId;
-  const base = `${agent}:${kind}:${suffix}`;
-  return deviceId ? `${deviceId}:${base}` : base;
+  const deviceSegment = deviceId ? `device:${deviceId}` : 'local';
+  return `${deviceSegment}|${sourceKey}|${source}|${kind}|${suffix}`;
 }
 
 function pickMostFrequentCwd(sessions: readonly Session[]): string | undefined {
@@ -176,14 +255,24 @@ export function discoverNativeGroups(params: {
   matters: readonly Matter[];
   includeDirectories?: boolean;
   agent?: Agent;
+  ownerId?: string | null;
+  scopeKey?: string | null;
   homeDir?: string;
 }): DiscoveredNativeGroup[] {
   const { sessions, bindings, matters, includeDirectories = false, agent } = params;
-  const normalizedHome = normalizeDirectoryPath(params.homeDir ?? homedir());
+  const normalizedHome = params.homeDir ? normalizeDirectoryPath(params.homeDir) : '';
+  const targetOwner = normalizeScopePart(params.ownerId);
+  const targetScope = normalizeScopePart(params.scopeKey);
   const bindingBySession = new Map(bindings.map((b) => [b.sessionId, b]));
   const importedMatterByGroupKey = new Map<string, Matter>();
   for (const matter of matters) {
     if (!matter.sourceGroupKey) continue;
+    if (
+      normalizeScopePart(matter.ownerId) !== targetOwner ||
+      normalizeScopePart(matter.scopeKey) !== targetScope
+    ) {
+      continue;
+    }
     const existing = importedMatterByGroupKey.get(matter.sourceGroupKey);
     if (!existing || (existing.status !== 'active' && matter.status === 'active')) {
       importedMatterByGroupKey.set(matter.sourceGroupKey, matter);
@@ -208,9 +297,13 @@ export function discoverNativeGroups(params: {
   for (const session of filteredSessions) {
     const groups = session.nativeGroups;
     if (!groups?.length) continue;
+    const sourceKey = extractSessionSourceKey(session);
     for (const group of groups) {
+      const cleanName = sanitizeNativeGroupName(group.name, matterLimits.titleChars);
+      if (!cleanName) continue;
       const groupKey = buildNativeGroupKey({
-        agent: session.agent,
+        sourceKey,
+        source: 'native',
         kind: group.kind,
         id: group.id,
         deviceId: session.device?.id,
@@ -223,7 +316,7 @@ export function discoverNativeGroups(params: {
           source: 'native',
           agent: session.agent,
           kind: group.kind,
-          name: group.name.trim(),
+          name: cleanName,
           ...(session.device?.id && { deviceId: session.device.id }),
           ...(session.device?.name && { deviceName: session.device.name }),
           sessions: new Map(),
@@ -241,12 +334,24 @@ export function discoverNativeGroups(params: {
       if (session.nativeGroups?.length) continue;
       if (bindingBySession.has(session.id)) continue;
       const normalizedCwd = normalizeDirectoryPath(session.cwd ?? '');
-      if (!isAbsolute(normalizedCwd) && !/^[A-Za-z]:\\/.test(normalizedCwd)) continue;
-      if (isGenericExcludedDirectory(normalizedCwd, normalizedHome)) continue;
-      const name = basename(normalizedCwd).trim();
+      const isRemote = Boolean(session.device?.id);
+      if (
+        isGenericExcludedDirectory(normalizedCwd, {
+          isRemote,
+          localHomeDir: isRemote ? undefined : normalizedHome,
+        })
+      ) {
+        continue;
+      }
+      const name = sanitizeNativeGroupName(
+        directoryBasename(normalizedCwd),
+        matterLimits.titleChars,
+      );
       if (!name) continue;
+      const sourceKey = extractSessionSourceKey(session);
       const groupKey = buildNativeGroupKey({
-        agent: session.agent,
+        sourceKey,
+        source: 'directory',
         kind: 'folder',
         id: normalizedCwd,
         deviceId: session.device?.id,
@@ -290,7 +395,7 @@ export function discoverNativeGroups(params: {
       source: bucket.source,
       agent: bucket.agent,
       kind: bucket.kind,
-      name: bucket.name.slice(0, matterLimits.titleChars),
+      name: bucket.name,
       ...(bucket.deviceId && { deviceId: bucket.deviceId }),
       ...(bucket.deviceName && { deviceName: bucket.deviceName }),
       sessionCount: sortedSessions.length,
@@ -299,7 +404,7 @@ export function discoverNativeGroups(params: {
       ...(suggestedCwd && { suggestedCwd }),
       sampleSessions: sortedSessions.slice(0, nativeGroupLimits.maxSampleSessions).map((s) => ({
         id: s.id,
-        title: (s.customTitle || s.title || s.id).slice(0, 160),
+        title: sanitizeNativeGroupName(s.customTitle || s.title || s.id, 160) || s.id,
         updatedAt: s.updatedAt,
       })),
       sessions: sortedSessions,
@@ -323,6 +428,10 @@ export function toPublicNativeGroupCandidate(group: DiscoveredNativeGroup): Nati
   return candidate;
 }
 
+function escapeInlineMemoryValue(value: string, maxLength = 256): string {
+  return sanitizeNativeGroupName(value, maxLength).replace(/`/g, "'");
+}
+
 export function formatImportedGroupSourceMemory(params: {
   group: Pick<
     NativeGroupCandidate,
@@ -334,16 +443,22 @@ export function formatImportedGroupSourceMemory(params: {
 }): string {
   const { group, assignedCount, totalSessionCount, importedAt } = params;
   const lines = [
-    `- Source: \`${group.source}\` (\`${group.agent}\` · \`${group.kind}\`)`,
-    `- Group Key: \`${group.groupKey}\``,
-    `- Original Name: ${group.name}`,
+    `- Source: \`${escapeInlineMemoryValue(group.source, 32)}\` (\`${escapeInlineMemoryValue(group.agent, 48)}\` · \`${escapeInlineMemoryValue(group.kind, 32)}\`)`,
+    `- Group Key: \`${escapeInlineMemoryValue(group.groupKey, nativeGroupLimits.maxGroupKeyChars)}\``,
+    `- Original Name: ${escapeInlineMemoryValue(group.name, matterLimits.titleChars)}`,
     ...(group.deviceId
       ? [
-          `- Device: ${group.deviceName ? `${group.deviceName} (\`${group.deviceId}\`)` : `\`${group.deviceId}\``}`,
+          `- Device: ${
+            group.deviceName
+              ? `${escapeInlineMemoryValue(group.deviceName, 120)} (\`${escapeInlineMemoryValue(group.deviceId, 128)}\`)`
+              : `\`${escapeInlineMemoryValue(group.deviceId, 128)}\``
+          }`,
         ]
       : []),
-    ...(group.suggestedCwd ? [`- Suggested Working Directory: \`${group.suggestedCwd}\``] : []),
-    `- Last Import Sync: ${importedAt} (newly assigned ${assignedCount}, total visible in group ${totalSessionCount})`,
+    ...(group.suggestedCwd
+      ? [`- Suggested Working Directory: \`${escapeInlineMemoryValue(group.suggestedCwd, 512)}\``]
+      : []),
+    `- Last Import Sync: ${escapeInlineMemoryValue(importedAt, 64)} (newly assigned ${assignedCount}, total visible in group ${totalSessionCount})`,
   ];
   return lines.join('\n');
 }

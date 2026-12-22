@@ -6,9 +6,12 @@ import {
   type CallbackBatch,
 } from './callback-state.ts';
 import type {
+  AtomicAssignSessionResult,
   DelegationRow,
   DelegationTransitionPatch,
   MatterDelegationFilter,
+  MatterHabitLearningRecord,
+  SourceGroupScope,
 } from './store-types.ts';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -71,6 +74,15 @@ import {
 } from './store-context-packs.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { handoverCoordinatorSqlite } from './store-handover.ts';
+import {
+  assignSessionIfEligibleSqlite,
+  claimHabitLearningSqlite,
+  findMatterBySourceGroupSqlite,
+  findOrCreateMatterBySourceGroupSqlite,
+  getHabitLearningSqlite,
+  markHabitLearningRunningSqlite,
+  settleHabitLearningSqlite,
+} from './store-native-groups.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
@@ -420,6 +432,20 @@ export class MattersStore {
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS matters_source_group_key ON matters(source_group_key)',
     );
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS matters_source_group_scoped_uniq
+       ON matters(COALESCE(owner_id, ''), COALESCE(scope_key, ''), source_group_key)
+       WHERE source_group_key IS NOT NULL`,
+    );
+    this.db.exec(`CREATE TABLE IF NOT EXISTS matter_habit_learning (
+      matter_id TEXT PRIMARY KEY REFERENCES matters(id) ON DELETE CASCADE,
+      operation_id TEXT NOT NULL,
+      session_id TEXT,
+      status TEXT NOT NULL CHECK(status IN ('starting','running','completed','failed')),
+      error_message TEXT,
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -544,30 +570,56 @@ export class MattersStore {
     return row ? mapMatter(row) : undefined;
   }
 
-  findMatterBySourceGroupKey(sourceGroupKey: string, ownerId?: string | null): Matter | undefined {
-    const key = sourceGroupKey.trim();
-    if (!key) return undefined;
-    const owner = ownerId?.trim() || null;
-    const row = (
-      owner === null
-        ? this.db
-            .prepare(
-              `SELECT * FROM matters
-               WHERE source_group_key = ? AND owner_id IS NULL
-               ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
-               LIMIT 1`,
-            )
-            .get(key)
-        : this.db
-            .prepare(
-              `SELECT * FROM matters
-               WHERE source_group_key = ? AND owner_id = ?
-               ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at ASC
-               LIMIT 1`,
-            )
-            .get(key, owner)
-    ) as MatterRow | undefined;
-    return row ? mapMatter(row) : undefined;
+  findMatterBySourceGroupKey(sourceGroupKey: string, scope?: SourceGroupScope): Matter | undefined {
+    return findMatterBySourceGroupSqlite(this.db, sourceGroupKey, scope);
+  }
+
+  findOrCreateMatterBySourceGroup(input: CreateMatterInput & { sourceGroupKey: string }): {
+    matter: Matter;
+    created: boolean;
+  } {
+    const res = findOrCreateMatterBySourceGroupSqlite(this.db, input);
+    if (res.created) this.touch();
+    return res;
+  }
+
+  assignSessionIfEligible(
+    matterId: string,
+    input: AssignMatterSessionInput & { reassign?: boolean; expectedPreviousMatterId?: string },
+  ): AtomicAssignSessionResult {
+    const res = assignSessionIfEligibleSqlite(this.db, matterId, input);
+    if (res.status === 'assigned') this.touch();
+    return res;
+  }
+
+  getHabitLearningState(matterId: string): MatterHabitLearningRecord | undefined {
+    return getHabitLearningSqlite(this.db, matterId);
+  }
+
+  claimHabitLearning(
+    matterId: string,
+    input: { operationId: string; nowIso: string; staleStartingMs: number },
+  ) {
+    return claimHabitLearningSqlite(this.db, matterId, input);
+  }
+
+  markHabitLearningRunning(
+    matterId: string,
+    operationId: string,
+    sessionId: string,
+    nowIso: string,
+  ): MatterHabitLearningRecord | undefined {
+    return markHabitLearningRunningSqlite(this.db, matterId, operationId, sessionId, nowIso);
+  }
+
+  settleHabitLearning(
+    matterId: string,
+    operationId: string,
+    status: 'completed' | 'failed',
+    nowIso: string,
+    errorMessage?: string,
+  ): boolean {
+    return settleHabitLearningSqlite(this.db, matterId, operationId, status, nowIso, errorMessage);
   }
 
   requireMatter(id: string): Matter {
