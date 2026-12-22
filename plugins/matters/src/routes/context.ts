@@ -1,3 +1,4 @@
+import type { DispatchPrompt } from '../prompts.ts';
 import { PierError, type Agent, type PierMcpAccess } from '@ai-pier/core';
 import {
   compareMatterTimestamps,
@@ -275,6 +276,12 @@ export function createMatterRouteContext(
     return { ownerId, principal };
   }
 
+  async function matterPermissionMode(matter: Matter) {
+    if (matter.policy.defaultPermissionMode) return matter.policy.defaultPermissionMode;
+    const ancestors = await store.ancestorChain(matter.id);
+    return ancestors.findLast((a) => a.policy.defaultPermissionMode)?.policy.defaultPermissionMode;
+  }
+
   async function permissionModesForInheritance(agent: Agent, deviceId?: string) {
     try {
       return await host.permissionModes(agent, deviceId);
@@ -297,6 +304,8 @@ export function createMatterRouteContext(
     store,
     engine,
     matterGrants,
+    // Only plugin-issued dispatches can claim ownership. Keep prompt snapshots out of the journal.
+    dispatchPrompts: new WeakMap<object, DispatchPrompt>(),
     canAccessMatter,
     assertMatterAccess,
     assertNoMatterGrant,
@@ -305,6 +314,7 @@ export function createMatterRouteContext(
     supportsServerEscalationResolve,
     pendingClaimSeqBeforeSend,
     resolveCreationOwner,
+    matterPermissionMode,
     permissionModesForInheritance,
     resolvePierMcp,
   };

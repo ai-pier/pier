@@ -30,6 +30,7 @@ import {
 import type {
   BindingRow,
   DelegationRow,
+  StoredDelegationInput,
   MatterGrantRow,
   MatterRow,
   MemoryRow,
@@ -434,6 +435,21 @@ export function isSameEscalationDecision(
   return a.optionIndex === b.optionIndex;
 }
 
+export function dispatchValues(input: StoredDelegationInput) {
+  return [
+    input.dispatchMode ?? 'work',
+    input.cwd ?? null,
+    input.deviceId ?? null,
+    input.targetDelegationId ?? null,
+    Number(!!input.worktreeManaged),
+    input.worktreePath ?? null,
+    input.worktreeBranch ?? null,
+    input.worktreeRepoRoot ?? null,
+    input.worktreeBaseBranch ?? null,
+    input.worktreeBaseCommit ?? null,
+  ];
+}
+
 export function mapDelegation(row: DelegationRow): MatterDelegation {
   const rawEscalation = parseEscalation(row.escalation_json);
   const escalationRevision = Number(row.escalation_revision ?? 0);
@@ -465,6 +481,16 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     id: row.id,
     matterId: row.matter_id,
     inputRev: Number(row.input_rev),
+    dispatchMode: row.dispatch_mode,
+    worktreeManaged: Boolean(row.worktree_managed),
+    ...(row.cwd && { cwd: row.cwd }),
+    ...(row.device_id && { deviceId: row.device_id }),
+    ...(row.target_delegation_id && { targetDelegationId: row.target_delegation_id }),
+    ...(row.worktree_path && { worktreePath: row.worktree_path }),
+    ...(row.worktree_branch && { worktreeBranch: row.worktree_branch }),
+    ...(row.worktree_repo_root && { worktreeRepoRoot: row.worktree_repo_root }),
+    ...(row.worktree_base_branch && { worktreeBaseBranch: row.worktree_base_branch }),
+    ...(row.worktree_base_commit && { worktreeBaseCommit: row.worktree_base_commit }),
     supervisorSessionId: row.supervisor_session_id,
     childSessionId: row.child_session_id,
     goal: row.goal,

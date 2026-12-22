@@ -1,0 +1,321 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { PierError } from '@ai-pier/core';
+import type { DispatchMode, WorktreePolicy } from './model.ts';
+
+type Authorize = (dir: string) => void;
+
+export interface WorktreeInfo {
+  managed: boolean;
+  path?: string;
+  branch?: string;
+  repoRoot?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+  warning?: string;
+}
+
+export interface GitBaseline {
+  status: 'git' | 'not-git' | 'remote' | 'error';
+  cwd: string;
+  repoRoot?: string;
+  branch?: string;
+  head?: string;
+  headSubject?: string;
+  changes?: string[];
+  totalChanges?: number;
+}
+
+const execute = promisify(execFile);
+async function git(cwd: string, ...args: string[]) {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')),
+  );
+  try {
+    const { stdout } = await execute(
+      'git',
+      ['--no-replace-objects', '--no-optional-locks', '-c', 'core.quotePath=false', ...args],
+      {
+        cwd,
+        timeout: 15000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' },
+      },
+    );
+    return stdout.replace(/\r?\n$/, '');
+  } catch (error) {
+    const { stderr, code } = error as { stderr?: string; code?: number };
+    if (args[0] === 'merge-base' && code === 1)
+      throw new PierError('worktree_unmerged', '工作副本分支尚未合入目标分支。', 409);
+    if (
+      stderr?.startsWith('fatal: not a git repository') ||
+      stderr?.startsWith('fatal: this operation must be run in a work tree')
+    )
+      throw new PierError('not_a_git_repo', '新建工作副本需要本地 Git 工作目录。');
+    throw new PierError('worktree_git_failed', '无法执行 git ' + args[0] + '。', 409);
+  }
+}
+
+async function repository(cwd: string, authorize?: Authorize) {
+  authorize?.(cwd);
+  const root = await git(cwd, 'rev-parse', '--show-toplevel');
+  authorize?.(root);
+  return root;
+}
+
+export async function collectGitBaseline(cwd: string, authorize?: Authorize): Promise<GitBaseline> {
+  try {
+    const repoRoot = await repository(cwd, authorize);
+    const status = await git(
+      repoRoot,
+      'status',
+      '--porcelain=v2',
+      '--branch',
+      '--untracked-files=normal',
+    );
+    const oid = status.match(/^# branch\.oid (.+)$/m)?.[1];
+    const branch = status.match(/^# branch\.head (.+)$/m)?.[1];
+    const changes = status.split(/\r?\n/).filter((line) => line && !line.startsWith('#'));
+    const head = oid === '(initial)' ? undefined : oid;
+    return {
+      status: 'git',
+      cwd,
+      repoRoot,
+      head,
+      branch: branch === '(detached)' ? undefined : branch,
+      headSubject:
+        head && (await git(repoRoot, 'log', '-1', '--format=%s', head, '--')).slice(0, 500),
+      changes: changes.slice(0, 30),
+      totalChanges: changes.length,
+    };
+  } catch (error) {
+    if (!(error instanceof PierError)) throw error;
+    return { cwd, status: error.code === 'not_a_git_repo' ? 'not-git' : 'error' };
+  }
+}
+
+export async function collectDiffFromCommit(
+  cwd: string,
+  baseCommit: string,
+  authorize?: Authorize,
+) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit)) return;
+  try {
+    const root = await repository(cwd, authorize);
+    const diff = await git(root, 'diff', '--no-ext-diff', '--name-status', baseCommit, '--');
+    const files = diff.split(/\r?\n/).filter(Boolean);
+    return { files: files.slice(0, 30), total: files.length };
+  } catch (error) {
+    if (!(error instanceof PierError)) throw error;
+    return undefined;
+  }
+}
+
+async function worktrees(root: string) {
+  const list = await git(root, 'worktree', 'list', '--porcelain', '-z');
+  return list
+    .split('\0\0')
+    .filter(Boolean)
+    .map((entry) => {
+      const lines = entry.split('\0');
+      const value = (prefix: string) =>
+        lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
+      return { path: value('worktree '), branch: value('branch '), head: value('HEAD ') };
+    });
+}
+
+async function resolveBranch(root: string, name: string) {
+  const invalid = new PierError('invalid_branch', '请指定本地分支或远程跟踪分支。');
+  if (!name || name.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(name)) throw invalid;
+  const ref = await git(root, 'rev-parse', '--verify', '--symbolic-full-name', name);
+  if (!/^refs\/(heads|remotes)\//.test(ref)) throw invalid;
+  return ref;
+}
+
+async function prepareParent(parent: string, authorize?: Authorize) {
+  let existing = parent;
+  while (
+    !(await stat(existing).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+    }))
+  )
+    existing = dirname(existing);
+  authorize?.(await realpath(existing));
+  await mkdir(parent, { recursive: true });
+  const dir = await realpath(parent);
+  authorize?.(dir);
+  return dir;
+}
+
+export async function prepareWorktree(input: {
+  cwd: string;
+  mode: DispatchMode;
+  worktree: WorktreePolicy;
+  baseBranch?: string;
+  worktreeBase?: string;
+  readOnly: boolean;
+  remote: boolean;
+  authorizeDirectory?: Authorize;
+}): Promise<{ cwd: string; worktree: WorktreeInfo }> {
+  const { cwd, mode, worktree, remote, readOnly, authorizeDirectory: authorize } = input;
+  const unchanged = { cwd, worktree: { managed: false } };
+  if (worktree !== 'create' && (remote || readOnly || mode !== 'work')) return unchanged;
+  if (remote) throw new PierError('worktree_remote', '暂不支持在远程设备新建工作副本。');
+  let root: string;
+  try {
+    root = await repository(cwd, authorize);
+  } catch (error) {
+    if (!(error instanceof PierError)) throw error;
+    if (worktree === 'none') return unchanged;
+    if (worktree === 'auto' && error.code === 'not_a_git_repo')
+      return {
+        cwd,
+        worktree: {
+          managed: false,
+          warning: '目标目录不是 Git 仓库，将在原目录工作。请指定具体子仓库 cwd 以隔离修改。',
+        },
+      };
+    throw error;
+  }
+  // Reusing a checkout does not require enumerating the repository's other worktrees.
+  if (worktree === 'none') {
+    try {
+      const [baseCommit, ref] = (
+        await git(root, 'rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD')
+      ).split('\n');
+      return {
+        cwd,
+        worktree: {
+          managed: false,
+          repoRoot: root,
+          baseCommit,
+          baseBranch: ref === 'HEAD' ? undefined : ref,
+        },
+      };
+    } catch (error) {
+      if (!(error instanceof PierError)) throw error;
+      return unchanged; // An unborn branch has no baseline yet.
+    }
+  }
+  const registered = await worktrees(root);
+  const current = registered.find((entry) => entry.path === root);
+  const repoRoot = registered[0]?.path;
+  if (!current || !repoRoot)
+    throw new PierError('worktree_unregistered', '当前目录未在 Git 工作树中登记。', 409);
+  const dirty = await git(root, 'status', '--porcelain', '--untracked-files=normal');
+  if (worktree === 'auto' && root !== repoRoot) {
+    return {
+      cwd,
+      worktree: {
+        managed: false,
+        repoRoot: root,
+        baseBranch: current.branch,
+        ...(dirty && { warning: '复用现有工作副本，目录中有未提交改动。' }),
+        baseCommit: current.head && !/^0+$/.test(current.head) ? current.head : undefined,
+      },
+    };
+  }
+  authorize?.(repoRoot);
+  const baseBranch =
+    input.baseBranch && input.baseBranch !== 'HEAD'
+      ? await resolveBranch(root, input.baseBranch)
+      : current.branch;
+  const baseCommit = await git(root, 'rev-parse', '--verify', (baseBranch ?? 'HEAD') + '^{commit}');
+  const parent = await prepareParent(
+    resolve(input.worktreeBase ?? join(homedir(), '.pier-worktrees'), basename(repoRoot)),
+    authorize,
+  );
+  const subdir = relative(root, await realpath(cwd));
+  const slug = randomUUID().slice(0, 12);
+  const branch = 'pier/' + slug;
+  const path = join(parent, slug);
+  await git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
+  const target = join(path, subdir);
+  const child = subdir && (await realpath(target).catch(() => undefined));
+  return {
+    cwd: child && child.startsWith(path + sep) ? child : path,
+    worktree: {
+      managed: true,
+      path,
+      branch,
+      repoRoot,
+      baseBranch,
+      baseCommit,
+      ...(dirty && { warning: '工作副本基于已提交的代码创建，原目录中的未提交改动未带入。' }),
+    },
+  };
+}
+
+async function commonDir(dir: string) {
+  return realpath(resolve(dir, await git(dir, 'rev-parse', '--git-common-dir')));
+}
+
+export async function cleanupWorktree(
+  info: WorktreeInfo,
+  options: {
+    cancel?: boolean;
+    targetBranch?: string;
+    assertUnused?: () => Promise<void>;
+    authorizeDirectory?: Authorize;
+  } = {},
+): Promise<boolean> {
+  const { path, branch, repoRoot, baseCommit } = info;
+  const unsafe = new PierError('worktree_unmanaged', '该工作副本不属于当前托管单。', 409);
+  try {
+    if (
+      !info.managed ||
+      !path ||
+      !repoRoot ||
+      !baseCommit ||
+      !branch ||
+      branch !== 'pier/' + basename(path) ||
+      !/^pier\/[0-9a-f]{8}-[0-9a-f]{3}$/.test(branch)
+    )
+      throw unsafe;
+    options.authorizeDirectory?.(repoRoot);
+    options.authorizeDirectory?.(path);
+    const ref = 'refs/heads/' + branch;
+    const registered = await worktrees(repoRoot);
+    if (
+      registered[0]?.path !== repoRoot ||
+      !registered.slice(1).some((entry) => entry.path === path && entry.branch === ref) ||
+      registered.some((entry) => entry.path !== path && entry.branch === ref) ||
+      (await git(path, 'rev-parse', '--show-toplevel')) !== path ||
+      (await commonDir(path)) !== (await commonDir(repoRoot)) ||
+      (await git(path, 'symbolic-ref', 'HEAD')) !== ref
+    )
+      throw unsafe;
+    if (
+      await git(
+        path,
+        'status',
+        '--porcelain',
+        '--untracked-files=normal',
+        '--ignored',
+        '--ignore-submodules=none',
+      )
+    )
+      throw new PierError('worktree_dirty', '工作副本存在未提交文件，已保留。', 409);
+    const head = await git(path, 'rev-parse', 'HEAD');
+    if (options.cancel) {
+      if (head !== baseCommit) return false;
+    } else {
+      const target = await resolveBranch(repoRoot, options.targetBranch ?? info.baseBranch ?? '');
+      if (target === ref)
+        throw new PierError('worktree_unmerged', '合入目标不能是工作副本自身分支。', 409);
+      await git(repoRoot, 'merge-base', '--is-ancestor', head, target);
+    }
+    await options.assertUnused?.();
+    await git(repoRoot, 'worktree', 'remove', '--', path);
+    // Compare the old value so an advanced branch is never force-deleted.
+    await git(repoRoot, 'update-ref', '-d', ref, head);
+    return true;
+  } catch (error) {
+    if (options.cancel) return false;
+    throw error;
+  }
+}

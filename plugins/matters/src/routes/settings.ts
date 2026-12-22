@@ -1,3 +1,4 @@
+import { DEFAULT_ROLE_PROMPTS } from '../prompts.ts';
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { experimentalSettingsPatch } from '../model.ts';
@@ -15,7 +16,7 @@ export function registerSettingsRoutes(
 
   api.get('/matters/settings', async (req) => {
     assertAdmin(req);
-    return store.getExperimentalSettings();
+    return { ...(await store.getExperimentalSettings()), defaultRolePrompts: DEFAULT_ROLE_PROMPTS };
   });
   api.patch('/matters/settings', async (req) => {
     assertAdmin(req);

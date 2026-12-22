@@ -292,7 +292,48 @@ export interface EscalationDecision {
   customText?: string;
 }
 
-export interface MatterDelegation {
+export const dispatchModes = ['work', 'plan', 'review'] as const;
+export type DispatchMode = (typeof dispatchModes)[number];
+export const worktreePolicies = ['auto', 'create', 'none'] as const;
+export type WorktreePolicy = (typeof worktreePolicies)[number];
+
+export interface DispatchMatterInput {
+  matterId: string;
+  supervisorSessionId?: string;
+  callerSessionId?: string;
+  delegate?: boolean;
+  agent?: Agent;
+  cwd?: string;
+  text: string;
+  goal: string;
+  acceptanceCriteria?: string;
+  childRole?: MatterSessionRole;
+  deviceId?: string;
+  settings?: ReplySettings;
+  pierMcp?: PierMcpAccess;
+  maxAutoRounds?: number;
+  requestId?: string;
+  mode?: DispatchMode;
+  targetDelegationId?: string;
+  worktree?: WorktreePolicy;
+  baseBranch?: string;
+}
+
+const dispatchFacts = z.strictObject({
+  dispatchMode: z.enum(dispatchModes),
+  targetDelegationId: z.string().optional(),
+  worktreeManaged: z.boolean(),
+  worktreePath: z.string().optional(),
+  worktreeBranch: z.string().optional(),
+  worktreeRepoRoot: z.string().optional(),
+  worktreeBaseBranch: z.string().optional(),
+  worktreeBaseCommit: z.string().optional(),
+});
+export type DispatchFacts = z.infer<typeof dispatchFacts>;
+
+export interface MatterDelegation extends Partial<DispatchFacts> {
+  cwd?: string;
+  deviceId?: string;
   id: string;
   matterId: string;
   supervisorSessionId: string;
@@ -344,6 +385,7 @@ export function normalizeCustomEscalationText(raw: unknown): string {
 }
 
 export interface CreateMatterContext {
+  dispatch?: DispatchFacts;
   matterId: string;
   role?: MatterSessionRole;
   contextMode?: MatterContextMode;
@@ -659,7 +701,11 @@ export function formatCompactCoordinatorHint(matterTitle: string): string {
  * Append a compact, strictly opt-in <pier-matter> pointer ONLY on the initial turn
  * of an actively collaborating session inside a Matter. Full memory stays pull-based via MCP.
  */
-export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): string {
+export function formatMatterEnvelope(
+  text: string,
+  info: MatterEnvelopeInfo,
+  instructions?: { rule?: string; lines: string[] },
+): string {
   const pathParts = [...(info.ancestorTitles ?? []), info.matterTitle].map((t) =>
     cleanInline(t, 80),
   );
@@ -680,7 +726,10 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
       `memory_keys=${info.memoryKeys.slice(0, matterLimits.envelopeMemoryKeys).join(', ')}`,
     );
   }
-  if (info.role === 'coordinator') {
+  if (instructions) {
+    if (instructions.rule) lines.unshift(instructions.rule);
+    lines.push(...instructions.lines);
+  } else if (info.role === 'coordinator') {
     const send = info.hasMcp ? 'session_send' : 'pier send --as-agent';
     const assign = info.hasMcp ? 'matter_assign' : 'pier matter assign';
     const dispatch = info.hasMcp
@@ -708,7 +757,8 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
       `[hint] 你处于事项协作模式（执行成员，当前未挂载 Pier MCP）：需要项目背景或已定决策时可用 \`pier matter show ${info.matterId}\` 按需读取继承记忆；推进当前目标时如发现与既有背景冲突或遇到阻塞/需拍板问题，请明确说明卡点与建议选项。`,
     );
   }
-  const block = `${MATTER_OPEN}\n${lines.join('\n')}\n${MATTER_CLOSE}`;
+  const body = lines.join('\n').replace(/<\/?pier-matter>/gi, (tag) => '&lt;' + tag.slice(1));
+  const block = `${MATTER_OPEN}\n${body}\n${MATTER_CLOSE}`;
   const base = text.trimEnd();
   return base ? `${base}\n\n${block}` : block;
 }
@@ -722,7 +772,7 @@ export function parseMatterEnvelope(rawText: string): {
   }
   const match = MATTER_REGEX.exec(rawText);
   if (!match) return { text: rawText };
-  const firstLine = match[1].split('\n')[0]?.trim() ?? '';
+  const firstLine = match[1].split('\n', 2).find((line) => line.startsWith('matter=')) ?? '';
   let matterId = '';
   let matterTitle = '';
   let role: MatterSessionRole = 'member';
@@ -852,6 +902,7 @@ export function parseMatterCallbackEnvelope(rawText: string): {
 
 const matterContextSchema = z
   .strictObject({
+    dispatch: dispatchFacts.optional(),
     matterId: z.string().min(1).max(128).describe('目标事项分组 ID。'),
     role: z
       .enum(matterSessionRoles)

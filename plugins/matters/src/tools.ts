@@ -6,6 +6,8 @@ import { matterHandoverTool } from './tools-handover.ts';
 import {
   intakeRouteSchema,
   delegationStatuses,
+  dispatchModes,
+  worktreePolicies,
   matterDefaultPermissionModes,
   matterLimits,
   matterMemoryKeyPattern,
@@ -184,6 +186,21 @@ const inputs = {
   }),
   matter_assign: z.strictObject({ matterId: z.string().min(1).max(128), sessionId }),
   matter_dispatch: z.strictObject({
+    mode: z
+      .enum(dispatchModes)
+      .optional()
+      .describe('work 执行（默认），plan 只读出方案，review 只读审查。'),
+    targetDelegationId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('仅 review 可关联同事项同主控的执行或方案单，自动附上改动或方案。'),
+    worktree: z
+      .enum(worktreePolicies)
+      .optional()
+      .describe('auto 自动隔离本机执行，create 要求新建 Git 工作副本，none 复用目录。'),
+    baseBranch: z.string().min(1).max(256).optional().describe('新建工作副本的基线分支。'),
     matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
     supervisorSessionId: z
       .string()
@@ -212,7 +229,7 @@ const inputs = {
       ),
     deviceId: z.string().min(1).max(128).optional().describe('默认继承主控设备。'),
     settings: settingsSchema.optional(),
-    pierMcp: z.enum(pierMcpAccessModes).default('read-write'),
+    pierMcp: z.enum(pierMcpAccessModes).optional(),
     maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
     requestId: requestId.optional(),
   }),

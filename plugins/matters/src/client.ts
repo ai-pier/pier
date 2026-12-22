@@ -1,4 +1,6 @@
-import type { Agent, ReplySettings, PierMcpAccess, Receipt } from '@ai-pier/core';
+import type { WorktreeInfo } from './worktree.ts';
+import type { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
+import type { Receipt } from '@ai-pier/core';
 import type {
   AssignMatterSessionInput,
   AssignMatterSessionResult,
@@ -7,6 +9,7 @@ import type {
   CreateDelegationInput,
   CreateMatterInput,
   DelegationStatus,
+  DispatchMatterInput,
   EffectiveMatterMemory,
   IssueMatterGrantInput,
   IssuedMatterGrant,
@@ -119,7 +122,9 @@ export class MattersClient {
     );
   }
   getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<MatterExperimentalSettings>('/api/matters/settings', options);
+    return this.api.requestJson<
+      MatterExperimentalSettings & { readonly defaultRolePrompts: typeof DEFAULT_ROLE_PROMPTS }
+    >('/api/matters/settings', options);
   }
   updateExperimentalSettings(
     patch: Partial<MatterExperimentalSettings>,
@@ -335,33 +340,36 @@ export class MattersClient {
       body: JSON.stringify(input),
     });
   }
-  dispatchMatterSession(
-    input: {
-      matterId: string;
-      supervisorSessionId?: string;
-      callerSessionId?: string;
-      delegate?: boolean;
-      agent?: Agent;
-      cwd?: string;
-      text: string;
-      goal: string;
-      acceptanceCriteria?: string;
-      childRole?: 'member' | 'coordinator';
-      deviceId?: string;
-      settings?: ReplySettings;
-      pierMcp?: PierMcpAccess;
-      maxAutoRounds?: number;
-      requestId?: string;
-    },
-    options: { signal?: AbortSignal } = {},
+  dispatchMatterSession(input: DispatchMatterInput, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{
+      receipt: Receipt;
+      delegation?: MatterDelegation;
+      worktree?: WorktreeInfo;
+      collisionWarning?: string;
+    }>('/api/matters/dispatch', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  }
+  cancelDelegation(delegationId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterDelegation & { worktreePreserved?: boolean }>(
+      '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/cancel',
+      { method: 'POST', signal: options.signal },
+    );
+  }
+  cleanupDelegationWorktree(
+    delegationId: string,
+    options: { targetBranch?: string; signal?: AbortSignal } = {},
   ) {
-    return this.api.requestJson<{ receipt: Receipt; delegation?: MatterDelegation }>(
-      '/api/matters/dispatch',
+    return this.api.requestJson<MatterDelegation>(
+      '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/worktree/cleanup',
       {
-        signal: options.signal,
         method: 'POST',
+        signal: options.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
+        body: JSON.stringify({ targetBranch: options.targetBranch }),
       },
     );
   }
@@ -370,7 +378,7 @@ export class MattersClient {
     input: UpdateDelegationInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.api.requestJson<MatterDelegation>(
+    return this.api.requestJson<MatterDelegation & { worktreePreserved?: boolean }>(
       '/api/matters/delegations/' + encodeURIComponent(delegationId),
       {
         signal: options.signal,

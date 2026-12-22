@@ -1,0 +1,504 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { promisify } from 'node:util';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  PierError,
+  type Adapter,
+  type NativeDetail,
+  type PierMcpAccess,
+  type ReplySettings,
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { collectGitBaseline, collectDiffFromCommit } from '../plugins/matters/src/worktree.ts';
+import {
+  createMattersPlugin,
+  MattersClient,
+  parseMatterEnvelope,
+} from '../plugins/matters/src/index.ts';
+
+async function git(cwd: string, ...args: string[]) {
+  const { stdout } = await promisify(execFile)(
+    'git',
+    ['-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args],
+    { cwd, timeout: 15_000, env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: '1' } },
+  );
+  return stdout.trim();
+}
+
+async function fixture(t: TestContext, failure?: string) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-dispatch-'));
+  const repo = join(dir, 'repo');
+  const worktreeBase = join(dir, 'copies');
+  await mkdir(repo);
+  await git(repo, 'init', '-b', 'main');
+  await writeFile(join(repo, 'file.txt'), 'original');
+  await git(repo, 'add', '.');
+  await git(repo, 'commit', '-m', 'initial baseline');
+  const journal = new SendJournal(dir);
+  const sessions = new Map<string, NativeDetail>();
+  const launches = new Map<
+    string,
+    { agent: string; cwd: string; text: string; settings?: ReplySettings; pierMcp?: PierMcpAccess }
+  >();
+  function adapter(agent: string, modes: string[], supportsPierMcp = true): Adapter {
+    const own = new Set<string>();
+    return {
+      agent,
+      supportsPierMcp,
+      supportedWireApis: ['openai-responses'],
+      async permissionModes() {
+        return modes.map((id) => ({ id, label: id, description: id }));
+      },
+      async list() {
+        return [...own].map((id) => sessions.get(id)!.session);
+      },
+      async lookup(id) {
+        return sessions.get(id)!.session;
+      },
+      async read(id) {
+        return structuredClone(sessions.get(id)!);
+      },
+      async create(cwd, text, _images, settings, input) {
+        if (failure && text.startsWith('Do task')) throw new PierError(failure, 'test', 500);
+        const nativeId = randomUUID();
+        own.add(nativeId);
+        launches.set(nativeId, { agent, cwd, text, settings, pierMcp: input?.pierMcp });
+        sessions.set(nativeId, {
+          session: {
+            nativeId,
+            cwd,
+            title: 'fixture',
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' },
+          messages: [{ id: randomUUID(), role: 'user', text }],
+          replySelection: settings,
+        });
+        return { nativeId, turnId: randomUUID() };
+      },
+      async send(nativeId) {
+        return { nativeId, turnId: randomUUID() };
+      },
+    };
+  }
+  const service = new PierService(
+    [
+      adapter('source', ['full-access', 'plan', 'read-only']),
+      adapter('other', ['read-only', 'full-access'], false),
+      adapter('plain', [], false),
+    ].map((adapter) => ({ adapter, source: dir })),
+    () => true,
+  );
+  const server = buildServer({
+    journal,
+    service,
+    plugins: [createMattersPlugin({ worktreeBase })],
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+  const api = new PierClient({ baseUrl, token: journal.token });
+  const client = new MattersClient(api);
+  assert.deepEqual(
+    (await api.requestJson<{ failures: unknown[] }>('/api/plugins/diagnostics')).failures,
+    [],
+  );
+  const matterId = (await client.createMatter({ title: 'Example' })).id;
+  const { sessionId, nativeId } = await api.requestJson<{ sessionId: string; nativeId: string }>(
+    '/api/sessions',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        agent: 'source',
+        cwd: repo,
+        text: 'Lead',
+        settings: {
+          provider: 'lead',
+          model: 'original',
+          effort: 'low',
+          permissionMode: 'full-access',
+        },
+        pluginData: { matters: { matterId, role: 'coordinator' } },
+      }),
+    },
+  );
+  const input = {
+    matterId,
+    supervisorSessionId: sessionId,
+    text: 'Do task',
+    goal: 'Goal',
+    acceptanceCriteria: 'Verified',
+  };
+  async function dispatch(
+    extra: Partial<Parameters<MattersClient['dispatchMatterSession']>[0]> = {},
+  ) {
+    const result = await client.dispatchMatterSession({ ...input, ...extra });
+    assert.ok(result.delegation);
+    return {
+      ...result,
+      delegation: result.delegation,
+      launch: launches.get(result.receipt.nativeId)!,
+    };
+  }
+  return {
+    dir,
+    repo,
+    worktreeBase,
+    api,
+    journal,
+    baseUrl,
+    input,
+    client,
+    dispatch,
+    launches,
+    sessions,
+    lead: sessions.get(nativeId)!,
+  };
+}
+
+test('disabled experiments keep ordinary prompts and inheritance, explicit modes are always read-only', async (t) => {
+  const { repo, client, dispatch, launches, lead } = await fixture(t);
+  await client.updateExperimentalSettings({
+    autoWorktreeEnabled: true,
+    dispatchProfiles: { work: { agent: 'other', provider: 'override' } },
+    rolePrompts: { work: 'ignored' },
+  });
+  const work = await dispatch();
+  assert.equal(work.launch.cwd, repo);
+  assert.equal(work.delegation.worktreeManaged, false);
+  assert.equal(work.launch.agent, 'source');
+  assert.deepEqual(work.launch.settings, lead.replySelection);
+  assert.match(work.launch.text, /执行成员/);
+  assert.doesNotMatch(work.launch.text, /ignored/);
+  const before = launches.size;
+  for (const mode of ['review', 'plan'] as const) {
+    await assert.rejects(dispatch({ agent: 'plain', mode }), {
+      code: 'permission_mode_unavailable',
+      status: 409,
+    });
+  }
+  assert.equal(launches.size, before);
+  const plan = await dispatch({
+    mode: 'plan',
+    settings: { permissionMode: 'full-access' },
+    pierMcp: 'read-write',
+  });
+  assert.equal(plan.launch.settings?.permissionMode, 'plan');
+  assert.equal(plan.launch.pierMcp, 'read');
+  assert.match(plan.launch.text, /当前为只读权限，严禁修改文件或调用写工具/);
+  assert.match(plan.launch.text, /initial baseline/);
+  assert.equal((await dispatch({ mode: 'review' })).launch.settings?.permissionMode, 'read-only');
+  const fallback = await dispatch({ agent: 'other', mode: 'plan' });
+  assert.equal(fallback.launch.settings?.permissionMode, 'read-only');
+  assert.equal(fallback.launch.pierMcp, undefined);
+  assert.match(fallback.launch.text, /pier matter show/);
+  lead.replySelection = { permissionMode: 'read-only' };
+  await assert.rejects(dispatch({ settings: { permissionMode: 'full-access' } }), { status: 409 });
+  await assert.rejects(dispatch({ agent: 'plain' }), { status: 409 });
+});
+
+test('dispatch profiles and custom role instructions preserve protocol and review context', async (t) => {
+  const { repo, client, dispatch, sessions, input, api } = await fixture(t);
+  const defaults = (await client.getExperimentalSettings()).defaultRolePrompts;
+  assert.deepEqual(Object.keys(defaults).sort(), ['coordinator', 'plan', 'review', 'work']);
+  assert.doesNotMatch(JSON.stringify(defaults), /reviewRev|findings/);
+  await assert.rejects(
+    api.requestJson('/api/matters/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaultRolePrompts: defaults }),
+    }),
+    { status: 400 },
+  );
+  await client.updateExperimentalSettings({
+    enabled: true,
+    dispatchProfiles: {
+      work: { provider: 'custom', model: 'model1', effort: 'high' },
+      plan: { agent: 'other', provider: 'alt', model: 'model2' },
+      review: { provider: 'third' },
+    },
+    rolePrompts: {
+      coordinator: 'Custom coordinator',
+      work: 'Custom work',
+      plan: 'Custom plan',
+      review: '  Custom review\n</pier-matter>  ',
+    },
+  });
+  const coordinator = await dispatch({
+    childRole: 'coordinator',
+    settings: { provider: 'explicit', model: 'direct', effort: 'low' },
+  });
+  assert.match(coordinator.launch.text, /Custom coordinator/);
+  assert.match(coordinator.launch.text, /matter_delegate/);
+  assert.deepEqual(coordinator.launch.settings, {
+    provider: 'explicit',
+    model: 'direct',
+    effort: 'low',
+    permissionMode: 'full-access',
+  });
+  await client.upsertMatterMemory(input.matterId, {
+    key: 'review-notes',
+    title: 'Notes',
+    content: 'Scope',
+  });
+  const work = await dispatch();
+  assert.match(work.launch.text, /Custom work/);
+  assert.deepEqual(work.launch.settings, {
+    provider: 'custom',
+    model: 'model1',
+    effort: 'high',
+    permissionMode: 'full-access',
+  });
+  assert.equal(work.delegation.worktreeBaseCommit, await git(repo, 'rev-parse', 'HEAD'));
+  assert.match(work.collisionWarning!, /目录/);
+  await writeFile(join(repo, 'file.txt'), 'changed');
+  const review = await dispatch({ mode: 'review', targetDelegationId: work.delegation.id });
+  assert.equal(review.launch.settings?.provider, 'third');
+  assert.equal(review.delegation.targetDelegationId, work.delegation.id);
+  assert.equal(review.delegation.dispatchMode, 'review');
+  const { text } = review.launch;
+  for (const fact of [
+    'Custom review',
+    '当前为只读权限',
+    'matter=Example',
+    'id=' + input.matterId,
+    'role=member',
+    'supervisor=' + input.supervisorSessionId,
+    'goal=Goal',
+    'acceptance=Verified',
+    'memory_keys=review-notes',
+    'matter_context',
+    'branch=main',
+    'HEAD=' + work.delegation.worktreeBaseCommit,
+    'initial baseline',
+    'targetDelegationId=' + work.delegation.id,
+  ])
+    assert.ok(text.includes(fact), fact);
+  assert.match(text, /相对基线改动文件[^]*file.txt/);
+  assert.equal(text.match(/<\/pier-matter>/g)?.length, 1);
+  assert.equal(parseMatterEnvelope(text).text, input.text);
+  assert.ok(!text.includes(defaults.review));
+  const plan = await dispatch({ mode: 'plan' });
+  assert.equal(plan.launch.agent, 'other');
+  assert.equal(plan.launch.settings?.provider, 'alt');
+  assert.match(plan.launch.text, /Custom plan/);
+  sessions.get(plan.receipt.nativeId)!.messages.push({
+    id: randomUUID(),
+    role: 'assistant',
+    text: 'Plan start' + '中'.repeat(20000) + 'Plan end',
+  });
+  const read = await dispatch({ mode: 'review', targetDelegationId: plan.delegation.id });
+  assert.match(read.launch.text, /待审方案[^]*Plan start[^]*截断/);
+  assert.doesNotMatch(read.launch.text, /Plan end/);
+  await assert.rejects(dispatch({ targetDelegationId: work.delegation.id }), { status: 400 });
+  await assert.rejects(dispatch({ mode: 'review', targetDelegationId: review.delegation.id }));
+  const other = await client.createMatter({ title: 'Another' });
+  for (const extra of [
+    { matterId: other.id },
+    { supervisorSessionId: coordinator.receipt.sessionId },
+  ])
+    await assert.rejects(
+      dispatch({ mode: 'review', targetDelegationId: work.delegation.id, ...extra }),
+      { code: 'invalid_review_target' },
+    );
+  await client.updateExperimentalSettings({ rolePrompts: { work: '   ' } });
+  assert.ok((await dispatch()).launch.text.includes(defaults.work));
+  await client.cancelDelegation(plan.delegation.id);
+  await assert.rejects(dispatch({ mode: 'review', targetDelegationId: plan.delegation.id }));
+});
+
+test('automatic copies isolate committed code, preserve subdirectories, and stay alive while a review uses them', async (t) => {
+  const { repo, worktreeBase, client, dispatch } = await fixture(t);
+  await mkdir(join(repo, 'sub'));
+  await writeFile(join(repo, 'sub', 'tracked'), 'first');
+  await git(repo, 'add', '.');
+  await git(repo, 'commit', '-m', 'add subdirectory');
+  await writeFile(join(repo, 'file.txt'), 'uncommitted');
+  await client.updateExperimentalSettings({ enabled: true, autoWorktreeEnabled: true });
+  const task = await dispatch({ cwd: join(repo, 'sub') });
+  const d = task.delegation;
+  assert.equal(d.worktreeManaged, true);
+  assert.match(task.worktree!.warning!, /未提交改动/);
+  assert.match(d.worktreeBranch!, /^pier\/.{12}$/);
+  const path = join(worktreeBase, 'repo', d.worktreeBranch!.slice(5));
+  assert.equal(d.worktreePath, path);
+  assert.equal(d.worktreeRepoRoot, repo);
+  assert.equal(d.worktreeBaseBranch, 'refs/heads/main');
+  assert.equal(d.cwd, join(path, 'sub'));
+  assert.equal(task.launch.cwd, d.cwd);
+  assert.equal(await git(path, 'status', '--porcelain'), '');
+  assert.equal((await dispatch({ worktree: 'none' })).launch.cwd, repo);
+  const nested = await dispatch({ cwd: path });
+  assert.equal(nested.delegation.worktreeManaged, false);
+  assert.equal(nested.launch.cwd, path);
+  await client.cancelDelegation(nested.delegation.id);
+  const review = await dispatch({ mode: 'review', targetDelegationId: d.id });
+  assert.equal(review.launch.cwd, d.cwd);
+  assert.equal(review.delegation.worktreeManaged, false);
+  await assert.rejects(client.cleanupDelegationWorktree(d.id), { code: 'delegation_conflict' });
+  const cancelled = await client.cancelDelegation(d.id);
+  assert.equal(cancelled.worktreePreserved, true);
+  await assert.rejects(client.cleanupDelegationWorktree(d.id), { code: 'worktree_in_use' });
+  await client.cancelDelegation(review.delegation.id);
+  assert.equal((await client.cleanupDelegationWorktree(d.id)).worktreeManaged, false);
+  assert.deepEqual(await readdir(join(worktreeBase, 'repo')), []);
+  assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+});
+
+test('creation failure rolls back and both cancel endpoints only clean empty copies', async (t) => {
+  const { repo, worktreeBase, client, dispatch } = await fixture(t);
+  await assert.rejects(dispatch({ worktree: 'create', agent: 'absent', pierMcp: 'read-write' }));
+  assert.deepEqual(await readdir(join(worktreeBase, 'repo')), []);
+  assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+  for (const patch of [true, false]) {
+    const { delegation: d } = await dispatch({ worktree: 'create' });
+    const result = patch
+      ? await client.updateDelegation(d.id, { status: 'cancelled' })
+      : await client.cancelDelegation(d.id);
+    assert.equal(result.status, 'cancelled');
+    assert.equal(result.worktreeManaged, false);
+    assert.equal(result.worktreePreserved, undefined);
+    assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+  }
+  const { delegation: d } = await dispatch({ worktree: 'create' });
+  const file = join(d.cwd!, 'new.txt');
+  await writeFile(file, 'local work');
+  assert.equal(
+    (await client.updateDelegation(d.id, { status: 'cancelled' })).worktreePreserved,
+    true,
+  );
+  await assert.rejects(client.cleanupDelegationWorktree(d.id), { code: 'worktree_dirty' });
+  await rm(file);
+  await writeFile(join(d.cwd!, 'file.txt'), 'tracked change');
+  await assert.rejects(client.cleanupDelegationWorktree(d.id), { code: 'worktree_dirty' });
+  await git(d.cwd!, 'commit', '-am', 'new commit');
+  assert.equal((await client.cancelDelegation(d.id)).worktreePreserved, true);
+  await assert.rejects(client.cleanupDelegationWorktree(d.id), { code: 'worktree_unmerged' });
+});
+
+test('manual cleanup verifies ownership and the merge target before removing the branch', async (t) => {
+  const { repo, client, dispatch } = await fixture(t);
+  await git(repo, 'branch', 'integration');
+  const { delegation: d } = await dispatch({ worktree: 'create', baseBranch: 'integration' });
+  assert.equal(d.worktreeBaseBranch, 'refs/heads/integration');
+  await writeFile(join(d.cwd!, 'file.txt'), 'done');
+  await git(d.cwd!, 'commit', '-am', 'delivery');
+  await client.updateDelegation(d.id, { status: 'completed' });
+  await assert.rejects(client.cleanupDelegationWorktree(d.id), { code: 'worktree_unmerged' });
+  await assert.rejects(client.cleanupDelegationWorktree(d.id, { targetBranch: d.worktreeBranch }), {
+    code: 'worktree_unmerged',
+  });
+  await git(repo, 'merge', '--ff-only', d.worktreeBranch!);
+  await git(d.cwd!, 'switch', '--detach');
+  await assert.rejects(client.cleanupDelegationWorktree(d.id, { targetBranch: 'main' }), {
+    code: 'worktree_unmanaged',
+  });
+  await git(d.cwd!, 'switch', d.worktreeBranch!);
+  await client.cleanupDelegationWorktree(d.id, { targetBranch: 'main' });
+  assert.equal(
+    (await client.listDelegations()).find((item) => item.id === d.id)?.worktreeManaged,
+    false,
+  );
+  assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+});
+
+test('non-Git directories warn on auto and explicit creation never downgrades', async (t) => {
+  const { dir, dispatch, launches } = await fixture(t);
+  const auto = await dispatch({ cwd: dir, worktree: 'auto' });
+  assert.equal(auto.launch.cwd, dir);
+  assert.match(auto.worktree!.warning!, /不是 Git 仓库/);
+  const count = launches.size;
+  await assert.rejects(dispatch({ cwd: dir, worktree: 'create' }), { code: 'not_a_git_repo' });
+  await assert.rejects(
+    dispatch({ deviceId: 'remote', worktree: 'create', pierMcp: 'read-write' }),
+    { code: 'worktree_remote' },
+  );
+  assert.equal(launches.size, count);
+});
+
+test('Git snapshots are bounded and ignore unrelated Git environment variables', async (t) => {
+  const { repo, dir } = await fixture(t);
+  const head = await git(repo, 'rev-parse', 'HEAD');
+  for (let i = 0; i < 34; i++) await writeFile(join(repo, 'new-' + i), 'contents');
+  await git(repo, 'add', '.');
+  const saved = process.env.GIT_DIR;
+  try {
+    process.env.GIT_DIR = dir;
+    const baseline = await collectGitBaseline(repo);
+    assert.equal(baseline.head, head);
+    assert.equal(baseline.totalChanges, 34);
+    assert.equal(baseline.changes?.length, 30);
+    const diff = await collectDiffFromCommit(repo, head);
+    assert.equal(diff?.total, 34);
+    assert.equal(diff?.files.length, 30);
+    assert.equal(await collectDiffFromCommit(repo, '--help'), undefined);
+  } finally {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  }
+});
+
+test('MCP and CLI expose the same dispatch, role and lifecycle options', async (t) => {
+  const { api, input, dir, baseUrl, journal, launches } = await fixture(t);
+  const env = { ...process.env, PIER_STATE_DIR: dir, HOME: dir, PIER_PORT: new URL(baseUrl).port };
+  const cli = async (...args: string[]) =>
+    (
+      await promisify(execFile)(process.execPath, [resolve('apps/daemon/src/cli.ts'), ...args], {
+        env,
+      })
+    ).stdout;
+  await cli('plugin', 'add', resolve('plugins/matters'));
+  const command = async (...args: string[]) => JSON.parse(await cli('matter', ...args));
+  await command('settings', '--experimental', 'on', '--role-prompts', '{"review":"Check proof"}');
+  const task = await command(
+    'dispatch',
+    input.matterId,
+    '--supervisor',
+    input.supervisorSessionId,
+    '--goal',
+    'Execute',
+    '--mode',
+    'work',
+    '--worktree',
+    'create',
+    '--base-branch',
+    'main',
+  );
+  assert.ok(task.worktree.managed);
+  const review = (await api.callPluginAgentTool(
+    'matter_dispatch',
+    { ...input, mode: 'review', targetDelegationId: task.delegationId, worktree: 'none' },
+    'read-write',
+  )) as { receipt: { nativeId: string }; delegation: { id: string } };
+  const launch = launches.get(review.receipt.nativeId)!;
+  assert.match(launch.text, /Check proof/);
+  assert.equal(launch.pierMcp, 'read');
+  assert.equal(launch.cwd, task.worktree.path);
+  assert.equal((await command('cancel', task.delegationId)).worktreePreserved, true);
+  await command('cancel', review.delegation.id);
+  assert.equal(
+    (await command('cleanup', task.delegationId, '--target-branch', 'main')).worktreeManaged,
+    false,
+  );
+});
+
+test('uncertain delivery and failed binding preserve a potentially live checkout', async (t) => {
+  for (const code of ['delivery_unknown', 'plugin_binding_failed']) {
+    const { worktreeBase, dispatch } = await fixture(t, code);
+    await assert.rejects(dispatch({ worktree: 'create' }), { code });
+    assert.equal((await readdir(join(worktreeBase, 'repo'))).length, 1);
+  }
+});

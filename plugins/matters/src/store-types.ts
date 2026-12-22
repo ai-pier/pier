@@ -9,6 +9,8 @@ import type {
   CreateDelegationInput,
   CreateMatterInput,
   DelegationInput,
+  DispatchMode,
+  DispatchFacts,
   MatterExperimentalSettings,
   MatterProjectRoot,
   MatterIntakeRecord,
@@ -87,6 +89,12 @@ export type MemoryRow = {
   updated_at: string;
 };
 
+// The public delegation endpoint cannot supply filesystem ownership facts.
+export interface StoredDelegationInput extends CreateDelegationInput, Partial<DispatchFacts> {
+  cwd?: string;
+  deviceId?: string;
+}
+
 export type DelegationRow = {
   id: string;
   matter_id: string;
@@ -104,6 +112,16 @@ export type DelegationRow = {
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
   input_rev: number | string;
+  dispatch_mode: DispatchMode;
+  cwd: string | null;
+  device_id: string | null;
+  target_delegation_id: string | null;
+  worktree_managed: number | boolean;
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  worktree_repo_root: string | null;
+  worktree_base_branch: string | null;
+  worktree_base_commit: string | null;
   callback_revision: number | string;
   callback_json: string | null;
   created_at: string;
@@ -279,7 +297,8 @@ export interface MattersStoreLike {
     ignoreDelegationId?: string,
   ): MaybePromise<boolean>;
   hasOpenChildDelegations(supervisorSessionId: string): MaybePromise<boolean>;
-  createDelegation(input: CreateDelegationInput): MaybePromise<MatterDelegation>;
+  markWorktreeCleaned(id: string): MaybePromise<void>;
+  createDelegation(input: StoredDelegationInput): MaybePromise<MatterDelegation>;
   updateDelegation(id: string, input: UpdateDelegationInput): MaybePromise<MatterDelegation>;
   /**
    * Atomically rebind open delegations from a predecessor session to its

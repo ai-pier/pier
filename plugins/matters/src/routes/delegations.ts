@@ -1,3 +1,6 @@
+import { sep } from 'node:path';
+import { z } from 'zod';
+import { cleanupWorktree } from '../worktree.ts';
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import {
@@ -168,6 +171,118 @@ export function registerDelegationRoutes(
     );
   }
 
+  async function clean(delegation: MatterDelegation, cancel: boolean, targetBranch?: string) {
+    const { id, worktreePath: path } = delegation;
+    const cleaned = await cleanupWorktree(
+      {
+        managed: !!delegation.worktreeManaged,
+        path,
+        branch: delegation.worktreeBranch,
+        repoRoot: delegation.worktreeRepoRoot,
+        baseCommit: delegation.worktreeBaseCommit,
+        baseBranch: delegation.worktreeBaseBranch,
+      },
+      {
+        cancel,
+        targetBranch,
+        authorizeDirectory: host.authorizeDirectory?.bind(host),
+        async assertUnused() {
+          const current = await store.requireDelegation(id);
+          if (
+            !current.worktreeManaged ||
+            current.status !== delegation.status ||
+            (await store.listDelegations({ onlyOpen: true })).some(
+              (d) =>
+                d.worktreePath === path ||
+                (!d.deviceId && (d.cwd === path || d.cwd?.startsWith(path + sep))),
+            )
+          )
+            throw new PierError('worktree_in_use', '工作副本仍有开放托管任务或状态已变化。', 409);
+        },
+      },
+    );
+    if (!cleaned) return { ...delegation, worktreePreserved: true };
+    await store.markWorktreeCleaned(id);
+    return store.requireDelegation(id);
+  }
+
+  api.post<{ Params: { delegationId: string } }>(
+    '/matters/delegations/:delegationId/worktree/cleanup',
+    { schema: { params: delegationIdParams } },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const body = z
+        .strictObject({ targetBranch: z.string().min(1).max(256).optional() })
+        .safeParse(req.body ?? {});
+      if (!body.success) throw new PierError('invalid_request', '请指定有效合入分支。');
+      const delegation = await store.requireDelegation(req.params.delegationId);
+      await assertMatterAccess(req, 'write', await store.requireMatter(delegation.matterId));
+      if (delegation.status !== 'completed' && delegation.status !== 'cancelled')
+        throw new PierError('delegation_conflict', '请先验收或取消托管任务。', 409);
+      const result = await clean(delegation, false, body.data.targetBranch);
+      host.notifyWorkspaceChange();
+      return result;
+    },
+  );
+
+  async function update(req: unknown, id: string, body: UpdateDelegationInput) {
+    const previous = await store.requireDelegation(id);
+    await assertMatterAccess(req, 'write', await store.requireMatter(previous.matterId));
+    const sanitizedBody = body.escalation
+      ? {
+          ...body,
+          escalation: (() => {
+            const {
+              escalationRevision: _ignoredRev,
+              resolvedRequestId: _ignoredReqId,
+              resolvedTarget: _ignoredTarget,
+              resolvedOptionIndex: _ignoredOptIdx,
+              ...clientEscalation
+            } = body.escalation;
+            return clientEscalation;
+          })(),
+        }
+      : body;
+    let delegation = await store.updateDelegation(id, sanitizedBody);
+    if (previous.status !== 'active' && delegation.status === 'active') {
+      delegation = await engine.observeDelegationResumed(previous, delegation);
+    }
+    if (
+      delegation.pendingCallback &&
+      delegation.supervisorSessionId !== previous.supervisorSessionId
+    ) {
+      engine.scheduleFlush(delegation.supervisorSessionId);
+    }
+    const escalationRevisionChanged =
+      delegation.status === 'needs-human' &&
+      (delegation.escalation?.escalationRevision ?? 0) !==
+        (previous.escalation?.escalationRevision ?? 0);
+    if (delegation.status !== previous.status || escalationRevisionChanged) {
+      if (delegation.status === 'needs-human') {
+        await emitTransition(host, store, 'delegation.escalated', delegation);
+      } else if (delegation.status === 'completed') {
+        await emitTransition(host, store, 'delegation.completed', delegation);
+      } else if (delegation.status === 'cancelled') {
+        await emitTransition(host, store, 'delegation.cancelled', delegation);
+      }
+    }
+    const result =
+      body.status === 'cancelled' && delegation.worktreeManaged
+        ? await clean(delegation, true)
+        : delegation;
+    host.notifyWorkspaceChange();
+    return result;
+  }
+
+  api.post<{ Params: { delegationId: string } }>(
+    '/matters/delegations/:delegationId/cancel',
+    { schema: { params: delegationIdParams } },
+    async (req) => {
+      assertNoMatterGrant(req);
+      return update(req, req.params.delegationId, { status: 'cancelled' });
+    },
+  );
+
   api.patch<{ Params: { delegationId: string }; Body: UpdateDelegationInput }>(
     '/matters/delegations/:delegationId',
     {
@@ -231,50 +346,7 @@ export function registerDelegationRoutes(
         },
       },
     },
-    async (req) => {
-      const previous = await store.requireDelegation(req.params.delegationId);
-      await assertMatterAccess(req, 'write', await store.requireMatter(previous.matterId));
-      const sanitizedBody = req.body.escalation
-        ? {
-            ...req.body,
-            escalation: (() => {
-              const {
-                escalationRevision: _ignoredRev,
-                resolvedRequestId: _ignoredReqId,
-                resolvedTarget: _ignoredTarget,
-                resolvedOptionIndex: _ignoredOptIdx,
-                ...clientEscalation
-              } = req.body.escalation;
-              return clientEscalation;
-            })(),
-          }
-        : req.body;
-      let delegation = await store.updateDelegation(req.params.delegationId, sanitizedBody);
-      if (previous.status !== 'active' && delegation.status === 'active') {
-        delegation = await engine.observeDelegationResumed(previous, delegation);
-      }
-      if (
-        delegation.pendingCallback &&
-        delegation.supervisorSessionId !== previous.supervisorSessionId
-      ) {
-        engine.scheduleFlush(delegation.supervisorSessionId);
-      }
-      const escalationRevisionChanged =
-        delegation.status === 'needs-human' &&
-        (delegation.escalation?.escalationRevision ?? 0) !==
-          (previous.escalation?.escalationRevision ?? 0);
-      if (delegation.status !== previous.status || escalationRevisionChanged) {
-        if (delegation.status === 'needs-human') {
-          await emitTransition(host, store, 'delegation.escalated', delegation);
-        } else if (delegation.status === 'completed') {
-          await emitTransition(host, store, 'delegation.completed', delegation);
-        } else if (delegation.status === 'cancelled') {
-          await emitTransition(host, store, 'delegation.cancelled', delegation);
-        }
-      }
-      host.notifyWorkspaceChange();
-      return delegation;
-    },
+    async (req) => update(req, req.params.delegationId, req.body),
   );
 
   api.post<{

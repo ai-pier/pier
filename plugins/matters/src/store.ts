@@ -21,6 +21,7 @@ import {
 } from './callback-state.ts';
 import type {
   DelegationRow,
+  StoredDelegationInput,
   DelegationTransitionPatch,
   MatterDelegationFilter,
 } from './store-types.ts';
@@ -43,7 +44,6 @@ import {
   matterSessionRoles,
   matterStatuses,
   type AssignMatterSessionInput,
-  type CreateDelegationInput,
   type CreateMatterInput,
   type DelegationStatus,
   type EffectiveMatterMemory,
@@ -76,6 +76,7 @@ import {
   mergeExperimentalSettings,
   mapDelegationInput,
   delegationInputValues,
+  dispatchValues,
   type DelegationInputRow,
   mapDelegation,
   buildEscalationClaimToken,
@@ -1477,7 +1478,14 @@ export class MattersStore {
     return Boolean(row);
   }
 
-  createDelegation(input: CreateDelegationInput): MatterDelegation {
+  markWorktreeCleaned(id: string) {
+    this.db
+      .prepare('UPDATE matter_delegations SET worktree_managed = 0, updated_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+    this.touch();
+  }
+
+  createDelegation(input: StoredDelegationInput): MatterDelegation {
     const matter = this.requireMatter(input.matterId);
     const supervisor = cleanRequired(input.supervisorSessionId, '主控会话 ID', 200);
     const child = cleanRequired(input.childSessionId, '子会话 ID', 200);
@@ -1501,8 +1509,11 @@ export class MattersStore {
       .prepare(
         `INSERT INTO matter_delegations(
           id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
-          status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
-        ) VALUES(?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?)`,
+          status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at,
+          dispatch_mode, cwd, device_id, target_delegation_id, worktree_managed,
+          worktree_path, worktree_branch, worktree_repo_root, worktree_base_branch, worktree_base_commit
+        ) VALUES(?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1514,6 +1525,7 @@ export class MattersStore {
         maxAutoRounds,
         now,
         now,
+        ...dispatchValues(input),
       );
     // Ensure supervisor is marked coordinator in its matter (if unbound, bind to this matter as coordinator).
     const supBinding = this.getBinding(supervisor);

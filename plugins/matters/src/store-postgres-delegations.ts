@@ -14,7 +14,6 @@ import {
   matterGrantModes,
   matterLimits,
   type AssignMatterSessionInput,
-  type CreateDelegationInput,
   type IssueMatterGrantInput,
   type IssuedMatterGrant,
   type Matter,
@@ -38,6 +37,7 @@ import {
   isSameEscalationDecision,
   mapDelegationInput,
   delegationInputValues,
+  dispatchValues,
   type DelegationInputRow,
   mapDelegation,
   mapMatterGrant,
@@ -50,6 +50,7 @@ import {
 import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
 import type {
   DelegationRow,
+  StoredDelegationInput,
   DelegationTransitionPatch,
   EscalationClaimResult,
   MatterDelegationFilter,
@@ -296,7 +297,16 @@ export abstract class PostgresMattersDelegationsBase {
     return res.rows.length > 0;
   }
 
-  async createDelegation(input: CreateDelegationInput): Promise<MatterDelegation> {
+  async markWorktreeCleaned(id: string) {
+    this.ensureOpen();
+    await this.db.query(
+      `UPDATE ${this.tables.delegations} SET worktree_managed = FALSE, updated_at = $2 WHERE id = $1`,
+      [id, new Date().toISOString()],
+    );
+    this.touch();
+  }
+
+  async createDelegation(input: StoredDelegationInput): Promise<MatterDelegation> {
     this.ensureOpen();
     const matter = await this.requireMatter(input.matterId);
     const supervisor = cleanRequired(input.supervisorSessionId, '主控会话 ID', 200);
@@ -320,9 +330,23 @@ export abstract class PostgresMattersDelegationsBase {
     await this.db.query(
       `INSERT INTO ${this.tables.delegations} (
         id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
-        status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9)`,
-      [id, matter.id, supervisor, child, goal, acceptanceCriteria || null, maxAutoRounds, now, now],
+        status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at,
+          dispatch_mode, cwd, device_id, target_delegation_id, worktree_managed,
+          worktree_path, worktree_branch, worktree_repo_root, worktree_base_branch, worktree_base_commit
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9,
+        $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+      [
+        id,
+        matter.id,
+        supervisor,
+        child,
+        goal,
+        acceptanceCriteria || null,
+        maxAutoRounds,
+        now,
+        now,
+        ...dispatchValues(input),
+      ],
     );
     const supBinding = await this.getBinding(supervisor);
     if (!supBinding) {

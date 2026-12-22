@@ -488,7 +488,20 @@ async function runMattersStoreContract(
     const intro = await store.getIntroductionState('codex.worker');
     assert.equal(intro.signature, `${child.id}:member`);
 
+    const dispatch = {
+      dispatchMode: 'review',
+      targetDelegationId: randomUUID(),
+      cwd: '/copies/task/sub',
+      deviceId: 'device-test',
+      worktreeManaged: true,
+      worktreePath: '/copies/task',
+      worktreeBranch: 'pier/task',
+      worktreeRepoRoot: '/original',
+      worktreeBaseBranch: 'refs/heads/main',
+      worktreeBaseCommit: 'a'.repeat(40),
+    } as const;
     const del = await store.createDelegation({
+      ...dispatch,
       matterId: child.id,
       supervisorSessionId: 'codex.lead',
       childSessionId: 'codex.worker',
@@ -705,6 +718,10 @@ async function runMattersStoreContract(
     const reopened = await reopen();
     try {
       assert.deepEqual(await reopened.getExperimentalSettings(), merged);
+      const restored = await reopened.requireDelegation(del.id);
+      assert.deepEqual(restored, { ...restored, ...dispatch });
+      await reopened.markWorktreeCleaned(del.id);
+      assert.equal((await reopened.requireDelegation(del.id)).worktreeManaged, false);
       assert.equal((await reopened.getMatter(root.id))?.scopeKey, 'team-alpha');
       assert.equal((await reopened.resolveMatterGrant(grant.token))?.grantId, grant.grantId);
       assert.equal(await reopened.revokeMatterGrant(root.id, grant.grantId), true);
