@@ -33,7 +33,7 @@ import {
   createMemoryHubEventBus,
   type HubEventBusMessage,
 } from '../apps/daemon/src/storage/event-bus.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
 const execFile = promisify(execFileCallback);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -137,7 +137,7 @@ test(
     const unsubBus = eventBus.subscribe((msg) => busMessages.push(msg));
     t.after(() => unsubBus());
 
-    const plugin = createMattersNextPlugin({ worktreeBase: join(stateDir, 'worktrees') });
+    const plugin = createMattersPlugin();
     let server = buildServer({ service, journal, eventBus, plugins: [plugin] });
     t.after(() => server.close());
     const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });

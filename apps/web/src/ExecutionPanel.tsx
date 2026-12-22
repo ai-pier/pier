@@ -132,12 +132,9 @@ export function ExecutionPanel({
   const isProxy = activeProvider.mode === 'proxy';
   const proxyActive = useProviderModels && providerId !== nativeProviderId;
 
-  const canQueryModels =
-    !disabled &&
-    !modelDisabled &&
-    modelConfigurable &&
-    !!agent &&
-    (proxyActive || !!sessionId || !!cwd?.trim());
+  // Presets omit cwd to use the server's discovery directory. An empty input is still pending.
+  const needsCwd = mode === 'create' && !proxyActive && cwd?.trim() === '';
+  const canQueryModels = !disabled && !modelDisabled && modelConfigurable && !!agent && !needsCwd;
   const modelCatalog = useModelCatalog(
     { client, deviceId, agent, providerId, sessionId, cwd, proxy: proxyActive },
     canQueryModels,
@@ -480,8 +477,7 @@ export function ExecutionPanel({
 
                     {showModelSection && (
                       <ExecutionPanelModels
-                        mode={mode}
-                        cwd={cwd}
+                        needsCwd={needsCwd}
                         showProviderSection={showProviderSection}
                         proxyActive={proxyActive}
                         modelDisabled={modelDisabled}

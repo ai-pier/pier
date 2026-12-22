@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { chromium } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { type Adapter, type NativeDetail, type PierMcpAccess } from '../packages/core/src/index.ts';
@@ -31,6 +32,18 @@ async function fixture(t: TestContext) {
     return {
       agent,
       supportsPierMcp,
+      async createModels() {
+        return {
+          controls: { model: true, effort: true },
+          models: [
+            {
+              id: agent + '-review',
+              name: agent + ' Review',
+              efforts: [{ id: 'high', description: '' }],
+            },
+          ],
+        };
+      },
       async permissionModes() {
         return ['full-access', 'read-only', 'plan'].map((id) => ({
           id,
@@ -78,7 +91,12 @@ async function fixture(t: TestContext) {
     })),
     () => true,
   );
-  const server = buildServer({ journal, service, plugins: [createMattersPlugin()] });
+  const server = buildServer({
+    journal,
+    service,
+    webRoot: resolve('apps/web/dist'),
+    plugins: [createMattersPlugin()],
+  });
   t.after(async () => {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -558,4 +576,143 @@ test('unknown wakeup delivery survives restart and never resends', async (t) => 
   await idle('interrupted');
   assert.ok(store.getSessionIntake('interrupted')?.pendingWakeup?.failed?.deliveryUnknown);
   assert.equal(sent.length, 0);
+});
+
+async function browserPage(t: TestContext) {
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: 'zh-CN' });
+  page.setDefaultTimeout(8000);
+  return page;
+}
+
+test('Web experiments start disabled and persist grouping, native model and role prompt settings', async (t) => {
+  const { client, base, journal } = await fixture(t);
+  const page = await browserPage(t);
+  await page.goto(`${base}/?view=plugins#token=${encodeURIComponent(journal.token)}`);
+  const configure = page.getByTestId('plugin-matters').getByRole('button', { name: '配置' });
+  await configure.click();
+  const enabled = page.getByTestId('matters-exp-enabled');
+  const picker = page.getByTestId('matters-profile-picker-review');
+  assert.equal(await enabled.isChecked(), false);
+  assert.equal(await picker.count(), 0);
+  await enabled.check();
+  const autoGroup = page.getByTestId('matters-exp-autogroup');
+  assert.equal(await autoGroup.isChecked(), true);
+  await autoGroup.uncheck();
+  const worktree = page.getByTestId('matters-exp-worktree');
+  assert.equal(await worktree.isChecked(), false);
+  await worktree.check();
+  await picker.click();
+  await page.getByTestId('matters-profile-picker-review-clear').waitFor();
+  await picker.click();
+  const panel = page.getByTestId('execution-panel');
+  await panel.getByTestId('exec-runtime-codex').click();
+  await panel.getByText('codex Review', { exact: true }).click();
+  await panel.getByRole('button', { name: '高', exact: true }).click();
+  await page.keyboard.press('Escape');
+  const prompts = page.getByTestId('matters-role-prompts-toggle');
+  await prompts.click();
+  await page.getByTestId('matters-prompt-input-review').fill('Check the evidence');
+  const save = async () => {
+    await page.getByTestId('matters-settings-save').click();
+    await page.getByTestId('matters-settings-saved').waitFor();
+    return client.getExperimentalSettings();
+  };
+  const saved = await save();
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.autoGroupEnabled, false);
+  assert.equal(saved.autoWorktreeEnabled, true);
+  assert.deepEqual(saved.rolePrompts, { review: 'Check the evidence' });
+  assert.deepEqual(saved.dispatchProfiles, {
+    review: { agent: 'codex', model: 'codex-review', effort: 'high' },
+  });
+  await page.reload();
+  await configure.click();
+  await picker.getByText('高', { exact: true }).waitFor();
+  await page.getByTestId('matters-profile-picker-review-clear').click();
+  await prompts.click();
+  await page.getByTestId('matters-prompt-reset-review').click();
+  const reset = await save();
+  assert.deepEqual(reset.dispatchProfiles, {});
+  assert.deepEqual(reset.rolePrompts, {});
+});
+
+test('Web duplicate tasks support viewing, joining with undo, or staying standalone and hide stale actions during replies', async (t) => {
+  const { client, base, journal, create, sessions, call } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true });
+  const lead = await create('codex');
+  const { targetMatterId } = await client.routeIntake(lead.requestId, {
+    decision: 'create_matter',
+    title: 'Reports',
+  });
+  const detail = (id: string) => sessions.get(id.split('.').at(-1)!)!.session;
+  detail(lead.sessionId).activity = { state: 'running' };
+  const duplicate = async () => {
+    const { sessionId, requestId } = await create('acp');
+    await client.routeIntake(requestId, {
+      decision: 'duplicate_in_progress',
+      duplicateSessionId: lead.sessionId,
+    });
+    return sessionId;
+  };
+  const joining = await duplicate();
+  const standalone = await duplicate();
+  const pending = await duplicate();
+  await call('POST', 'sessions/' + pending + '/messages', {
+    requestId: randomUUID(),
+    text: 'Continue independently',
+  });
+  detail(pending).activity = { state: 'running' };
+  const page = await browserPage(t);
+  const open = (id: string) => page.goto(`${base}/#session=${encodeURIComponent(id)}`);
+  await page.goto(
+    `${base}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(joining)}`,
+  );
+  const actions = page.getByTestId('matter-intake-duplicate-actions');
+  await actions.waitFor();
+  assert.equal(await actions.getByRole('button').count(), 3);
+  await actions.getByTestId('matter-intake-view-duplicate').click();
+  await page.waitForURL((url) => url.hash.includes(lead.sessionId));
+  await open(joining);
+  await actions.getByTestId('matter-intake-continue-join').click();
+  await page
+    .getByTestId('matter-intake-undo-bar')
+    .getByText(/Reports/)
+    .waitFor();
+  const binding = async () =>
+    (await client.mattersWorkspace()).bindings.find((b) => b.sessionId === joining);
+  const joined = await binding();
+  assert.equal(joined?.matterId, targetMatterId);
+  assert.equal(joined?.role, 'coordinator');
+  await page.getByTestId('matter-intake-undo-btn').click();
+  await page.getByTestId('matter-intake-dock').waitFor({ state: 'detached' });
+  assert.equal(await binding(), undefined);
+  await open(standalone);
+  await actions.getByTestId('matter-intake-continue-standalone').click();
+  await actions.waitFor({ state: 'detached' });
+  assert.equal((await client.getSessionIntake(standalone)).decision, 'standalone');
+  await open(pending);
+  await page.getByTestId('matter-intake-pending-reply').waitFor();
+  assert.equal(await actions.count(), 0);
+});
+
+test('Web sidebar keeps the last archived matter reachable and restores it from a collapsed list', async (t) => {
+  const { client, base, journal } = await fixture(t);
+  const { id } = await client.createMatter({ title: 'Release' });
+  await client.updateMatter(id, { status: 'archived' });
+  const page = await browserPage(t);
+  await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+  const toggle = page.getByTestId('matter-archived-fold-toggle');
+  const list = page.getByTestId('matter-archived-list');
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await list.count(), 0);
+  await toggle.click();
+  await list.getByText('Release').waitFor();
+  await list.getByTestId('matter-restore-' + id).click();
+  await toggle.waitFor({ state: 'detached' });
+  await page.getByTestId('matter-picker-btn').getByText('Release').waitFor();
+  assert.equal((await client.getMatter(id)).matter.status, 'active');
 });

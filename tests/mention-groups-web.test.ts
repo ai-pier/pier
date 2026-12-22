@@ -10,10 +10,9 @@ import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 import { editorRawValue } from './fixtures/editor.ts';
 
-type Setup = 'none' | 'matters' | 'matters-next';
+type Setup = 'none' | 'matters';
 const deck = '驾驶舱 · ' + 'Workspace overview '.repeat(4).trim();
 const secondary = 'AI Pier';
 const titles = [
@@ -68,12 +67,7 @@ async function fixture(t: TestContext, setup: Setup) {
   };
   const service = new PierService([{ adapter, source: 'picker' }], () => true);
   const journal = new SendJournal(state);
-  const plugins =
-    setup === 'none'
-      ? []
-      : setup === 'matters'
-        ? [createMattersPlugin()]
-        : [createMattersNextPlugin({ worktreeBase: join(state, 'worktrees') })];
+  const plugins = setup === 'none' ? [] : [createMattersPlugin()];
   const server = buildServer({ service, journal, plugins, webRoot: resolve('apps/web/dist') });
   t.after(async () => {
     await server.close();
@@ -88,35 +82,19 @@ async function fixture(t: TestContext, setup: Setup) {
     return session.id;
   });
   if (setup !== 'none') {
-    const legacy = new MattersClient(client);
-    const post = <T>(path: string, data: object) =>
-      client.requestJson<T>('/api/matters-next/' + path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
+    const matters = new MattersClient(client);
     for (const [title, start, end, lead] of [
       [deck, 0, 4, 1],
       [secondary, 4, 17, 4],
     ] as const) {
-      const { id: matterId } =
-        setup === 'matters'
-          ? await legacy.createMatter({ title })
-          : (await post<{ matter: { id: string } }>('matters', { title })).matter;
+      const { id: matterId } = await matters.createMatter({ title });
       for (let i = start; i < end; i++) {
         const role = i === lead ? 'coordinator' : 'member';
-        if (setup === 'matters')
-          await legacy.assignSessionMatter(matterId, {
-            sessionId: ids[i],
-            role,
-            contextMode: 'organize',
-          });
-        else
-          await post('sessions/' + encodeURIComponent(ids[i]) + '/assign', {
-            matterId,
-            role,
-            contextMode: 'organize',
-          });
+        await matters.assignSessionMatter(matterId, {
+          sessionId: ids[i],
+          role,
+          contextMode: 'organize',
+        });
       }
     }
   }
@@ -154,7 +132,7 @@ async function verifyActive(popover: Locator, id: string) {
   );
 }
 
-for (const setup of ['none', 'matters', 'matters-next'] as const) {
+for (const setup of ['none', 'matters'] as const) {
   test(
     'Playwright mention picker on desktop and touch, both themes: ' + setup,
     { timeout: 90_000 },

@@ -17,14 +17,16 @@ In a second terminal, run `pnpm open` to open the authenticated workspace, or vi
 ## Building Distribution Packages
 
 ```sh
-# Pack all 18 @ai-pier/* distribution tarballs into dist/packages/
+# Pack all 17 @ai-pier/* distribution tarballs into dist/packages/
 PIER_PACKAGE_VERSION=0.11.0 pnpm pack:distribution
 
 # Build standalone portable Vue component package into packages/vue/dist/
 pnpm --filter @ai-pier/vue pack:portable
 ```
 
-`pnpm pack:distribution` packs all 18 `@ai-pier/*` distribution packages (`core`, `sdk`, `hub`, `react`, `vue`, `cli`, `setup`, `plugin-matters`, `plugin-matters-next`, `plugin-terminal`, `plugin-preview`, `plugin-usage`, `plugin-files`, `plugin-git`, `plugin-screen`, `plugin-cron`, `plugin-notify`, `plugin-sync`) into `dist/packages/` with the `repository`, `homepage`, and `bugs` metadata required by npm Sigstore Provenance.
+`pnpm pack:distribution` packs all 17 `@ai-pier/*` distribution packages (`core`, `sdk`, `hub`, `react`, `vue`, `cli`, `setup`, `plugin-matters`, `plugin-terminal`, `plugin-preview`, `plugin-usage`, `plugin-files`, `plugin-git`, `plugin-screen`, `plugin-cron`, `plugin-notify`, `plugin-sync`) into `dist/packages/` with the `repository`, `homepage`, and `bugs` metadata required by npm Sigstore Provenance.
+
+The `matters` plugin includes automatic grouping, dispatch presets, role prompts and Git worktree isolation. These experimental features are off by default. Enable them in the plugin settings.
 
 ## Automated OIDC Releases and Collaborator Publishing
 
@@ -36,14 +38,14 @@ Both the main repository (`ai-pier/pier`) and the runtime extensions repository 
 
 ### Published Packages & Versioning Model
 
-| Repository                                                                    | Workflow File                   | Versioning Model                         | Published Packages                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------------------------------------------------------------------- | ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | Unified semver across all 18 packages    | `@ai-pier/core`, `@ai-pier/sdk`, `@ai-pier/hub`, `@ai-pier/react`, `@ai-pier/vue`, `@ai-pier/cli`, `@ai-pier/setup`, `@ai-pier/plugin-matters`, `@ai-pier/plugin-matters-next`, `@ai-pier/plugin-terminal`, `@ai-pier/plugin-preview`, `@ai-pier/plugin-usage`, `@ai-pier/plugin-files`, `@ai-pier/plugin-git`, `@ai-pier/plugin-screen`, `@ai-pier/plugin-cron`, `@ai-pier/plugin-notify`, `@ai-pier/plugin-sync` |
-| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | Independent semver across the 5 packages | `@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, `@ai-pier/runtime-agy-app`, `@ai-pier/runtime-acp`                                                                                                                                                                                                                                                                                    |
+| Repository                                                                    | Workflow File                   | Versioning Model                         | Published Packages                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------- | ------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | Unified semver across all 17 packages    | `@ai-pier/core`, `@ai-pier/sdk`, `@ai-pier/hub`, `@ai-pier/react`, `@ai-pier/vue`, `@ai-pier/cli`, `@ai-pier/setup`, `@ai-pier/plugin-matters`, `@ai-pier/plugin-terminal`, `@ai-pier/plugin-preview`, `@ai-pier/plugin-usage`, `@ai-pier/plugin-files`, `@ai-pier/plugin-git`, `@ai-pier/plugin-screen`, `@ai-pier/plugin-cron`, `@ai-pier/plugin-notify`, `@ai-pier/plugin-sync` |
+| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | Independent semver across the 5 packages | `@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, `@ai-pier/runtime-agy-app`, `@ai-pier/runtime-acp`                                                                                                                                                                                                                                                    |
 
 ### Method 1: Push a Git Tag (Recommended)
 
-#### Main repository `ai-pier/pier` (publishes all 18 packages at one unified version)
+#### Main repository `ai-pier/pier` (publishes all 17 packages at one unified version)
 
 ```sh
 git checkout main

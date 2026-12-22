@@ -355,7 +355,7 @@ const [pluginTypes, pluginUiTypes] = generateDtsBundle(
       filePath: pluginUiEntry,
       libraries: {
         inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-        importedLibraries: ['react'],
+        importedLibraries: ['react', 'zod'],
         allowedTypesLibraries: [],
       },
       output: { exportReferencedTypes: false },
@@ -488,12 +488,6 @@ async function buildOfficialPlugin({
   );
   return targetPkg;
 }
-
-const mattersNextPluginPkg = await buildOfficialPlugin({
-  dir: 'plugins/matters-next',
-  stagingName: 'plugin-matters-next',
-  description: 'AI Pier session grouping, shared memory and versioned delegation reviews',
-});
 
 const terminalPluginPkg = await buildOfficialPlugin({
   dir: 'plugins/terminal',
@@ -833,7 +827,6 @@ await writeFile(
 try {
   for (const packageDir of [
     pluginPkg,
-    mattersNextPluginPkg,
     terminalPluginPkg,
     previewPluginPkg,
     usagePkg,
@@ -856,7 +849,6 @@ try {
       // Keep the web installer's allowlisted plugins on the exact CLI build, including offline.
       for (const [id, dir] of Object.entries({
         matters: pluginPkg,
-        'matters-next': mattersNextPluginPkg,
         terminal: terminalPluginPkg,
         preview: previewPluginPkg,
         usage: usagePkg,

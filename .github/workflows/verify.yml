@@ -73,7 +73,7 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 18
+          test "${count}" -eq 17
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:

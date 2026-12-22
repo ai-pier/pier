@@ -16,7 +16,7 @@ pier skill install --target all
 
 | 短名别名   | npm 包名                   | 定位与核心能力                                                                                                                      | CLI 命令        | MCP 工具与 Skill                                                                     | 跨设备与工作台位置                                                                                                        |
 | ---------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `matters`  | `@ai-pier/plugin-matters`  | 递归多级事项、祖先继承共享记忆、托管验收、零手工自举（`pier matter start` / `matter_bootstrap`）、主控 Tab 与待拍板决策卡           | `pier matter`   | 10 个 `matter_*` MCP 工具（2 读 + 8 写）；合并入 `ai-pier` Skill                     | 全工作区跨设备会话编排；侧栏事项树 + 顶部待拍板行动卡                                                                     |
+| `matters`  | `@ai-pier/plugin-matters`  | 递归多级事项、祖先继承共享记忆、托管验收、零手工自举（`pier matter start` / `matter_bootstrap`）、主控 Tab 与待拍板决策卡           | `pier matter`   | 14 个事项 MCP 工具（3 读 + 11 写）；合并入 `ai-pier` Skill                           | 全工作区跨设备会话编排；侧栏事项树 + 顶部待拍板行动卡                                                                     |
 | `terminal` | `@ai-pier/plugin-terminal` | 基于 `xterm.js` 与零原生 C++ 编译 PTY 桥接的交互式终端，支持将终端输出一键回传输入框草稿                                            | `pier terminal` | 合并入 `ai-pier` Skill                                                               | 支持本地与跨设备（`node()` + 出站 `openDeviceStream`）；右侧工作台「工具」                                                |
 | `preview`  | `@ai-pier/plugin-preview`  | 本地与跨设备 Dev Server 无头 Chromium 浏览器预览（回环防 SSRF + 无 Chromium 沙箱降级）+ 选元素 / 截图一键回传输入框草稿             | `pier preview`  | 5 个 `preview_*` MCP 工具；合并入 `ai-pier` Skill                                    | 支持本地与跨设备（`node()` 代理 + 帧流隧道）；右侧工作台「工具」                                                          |
 | `files`    | `@ai-pier/plugin-files`    | 工作区文件树浏览、全文搜索与安全文本编辑（`realpath` 沙箱防穿越 + `expectedMtimeMs` 乐观锁 + 一键引用行范围进草稿）                 | `pier files`    | 3 个只读 MCP（`files_tree`/`files_read`/`files_search`）；独立 `ai-pier-files` Skill | 支持本地与跨设备（同构 `node()` RPC）；右侧工作台「工具」                                                                 |
@@ -26,6 +26,8 @@ pier skill install --target all
 | `usage`    | `@ai-pier/plugin-usage`    | 覆盖 Claude Code / Codex / Agy 的多通道 & 跨设备联邦 Token 用量统计（零密钥/正文读取，4+2 正交指标）                                | `pier usage`    | 3 个只读 MCP（`usage_summary`/`usage_timeseries`/`usage_session`）；合并入 Skill     | 支持本地与跨设备增量联邦（`node()` RPC）；左栏「更多」与 `⌘K`（`placement: 'secondary'`）+ React `/ui` 与 Vue `/vue` 看板 |
 | `notify`   | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（审批/提问/事项拍板/主控与独立会话终态回复 4 类推送、全 Pier 聚焦静默、PWA Web Push + 飞书长连接交互卡片） | `pier notify`   | 1 个只读 MCP（`notify_status`）；合并入 `ai-pier` Skill                              | 仅在 Hub 激活消费事件与通道推送；设置页 `settings.plugin` + 全工作区聚焦心跳                                              |
 | `sync`     | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心库 + 可选私有 Git 单向备份、三方合并、零污染局部投影、零明文密钥校验与一键回滚）         | `pier sync`     | 2 个只读 MCP（`sync_status`/`sync_plan_get`，写操作走 Web/CLI）；合并入 Skill        | 支持本地与跨设备（同构 `node()` RPC）；设置页 `settings.plugin`                                                           |
+
+自动归组、分工预设、角色提示词与 Git Worktree 隔离已内置在 `matters` 插件中。实验性增强默认关闭，可在插件设置中开启。
 
 ## 安装与迁移
 
@@ -70,12 +72,11 @@ pier matter list
 pier plugin disable matters
 pier plugin list
 pier plugin enable matters
-pier plugin enable matters-next --replace-conflicts
 ```
 
 `pier plugin list` 显示每个条目的 `enabled`。在 `plugins.json` 中省略该字段或写 `true` 表示启用。运行 `pier plugin disable <id>` 会写入 `false`，保留条目、`options`、`source`、`registry`、已下载的包和 `plugin-data/<id>`。停用后新进程跳过插件导入，CLI 子命令立即消失。用 `pier plugin enable <id> [--replace-conflicts]` 恢复。手写停用条目时请同时填写 `id`，以便无需导入就能识别插件。
 
-只有启用的插件参与互斥判断。若两个插件通过 `conflicts` 指向对方，或声明了同一项 `exclusiveCapabilities`，切换前需要确认。以上最后一行假定已安装 Matters Next，会停用互斥的 Matters。切回时运行 `pier plugin enable matters --replace-conflicts`。通过 `PIER_PLUGINS` 注入的模块只读，需先调整外部配置。
+只有启用的插件参与互斥判断。若任一插件通过 `conflicts` 声明与另一插件互斥，或两者声明了同一项 `exclusiveCapabilities`，切换前需要确认。使用 `--replace-conflicts` 会停用冲突插件并保留其数据。通过 `PIER_PLUGINS` 注入的模块只读，需先调整外部配置。
 
 ### 订阅插件目录
 
@@ -189,7 +190,7 @@ export default {
 - `POST /:id/install` 可传 `{ sourceId?, replaceConflicts? }`。内置 ID 保留给 CLI 随附插件。多个源提供同一 ID 时必须指定 `sourceId`。Web 用 `If-Match` 携带确认时的目录条目版本，变更后需要重新确认。
 - `POST /:id/enable` 可传 `{ replaceConflicts?: boolean }`。设为 `true` 时同时停用互斥的受管插件。`POST /:id/disable` 和 `POST /:id/remove` 使用空请求体。普通用户和分享凭据返回 403，修改外部注入的模块返回 409。
 
-插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现已启用插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 9 个、读写 26 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
+插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现已启用插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 10 个、读写 30 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
 
 ## 浏览器宿主接入
 

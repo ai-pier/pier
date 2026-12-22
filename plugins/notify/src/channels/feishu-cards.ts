@@ -319,11 +319,10 @@ export function buildQuestionCard(input: {
 }
 
 export function buildEscalationCard(input: {
-  actionId?: string;
+  actionId: string;
   escalation: NotifyEscalationDetail;
 }): FeishuCardJson {
   const { escalation } = input;
-  const isNext = escalation.source === 'matters-next';
   const elements: Record<string, unknown>[] = [
     {
       tag: 'div',
@@ -337,12 +336,7 @@ export function buildEscalationCard(input: {
     },
   ];
 
-  if (isNext && escalation.options.length > 0) {
-    const options = escalation.options
-      .map((opt, index) => `${index + 1}. ${truncate(scrubSensitiveTokens(opt), 200)}`)
-      .join('\n');
-    elements.push({ tag: 'div', text: { tag: 'lark_md', content: `**备选选项**：\n${options}` } });
-  } else if (escalation.options.length > 0) {
+  if (escalation.options.length > 0) {
     if (!input.actionId) throw new Error('Matters escalation buttons require an action ID.');
     const actions = escalation.options.map((opt, optionIndex) => ({
       tag: 'button',
@@ -351,7 +345,7 @@ export function buildEscalationCard(input: {
       value: { actionId: input.actionId, optionIndex },
     }));
     elements.push({ tag: 'action', actions });
-  } else if (!isNext) {
+  } else {
     elements.push({
       tag: 'note',
       elements: [
@@ -369,9 +363,7 @@ export function buildEscalationCard(input: {
     elements: [
       {
         tag: 'plain_text',
-        content:
-          `子会话：${escalation.childSessionId} · 升级版本 v${escalation.escalationRevision}` +
-          (isNext ? '\n直接回复此卡片话题向子会话发指令，或在 Pier Web 处理。' : ''),
+        content: `子会话：${escalation.childSessionId} · 升级版本 v${escalation.escalationRevision}`,
       },
     ],
   });

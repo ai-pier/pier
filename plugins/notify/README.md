@@ -7,7 +7,7 @@ Official **PierPlugin v1** proactive notification & mobile decision loop plugin 
 - **Anti-disturbance 4-category routing**:
   1. **Native Approvals** (`waiting-approval` verified via `POST /api/sessions/:id/approvals/inspect`, deduped by `sessionId + approval.key`)
   2. **Native Pending Questions** (checks live `pendingQuestions` even while running, deduped by `sessionId + question.key`; ordinary `waiting-input` without questions is never pushed)
-  3. **Matters escalations** from `matters` and `matters-next`, verified against live `needs-human` items and deduplicated by source, delegation ID and revision.
+  3. **Matters escalations** from `matters`, verified against live `needs-human` items and deduplicated by delegation ID and revision.
   4. **Turn results** (`turn_terminal`) for coordinator and standalone sessions, deduplicated by session ID and turn ID. A completed turn needs a persisted final answer. A failed turn can send a failure notice without text. Duration does not affect delivery.
 - **Pier-wide presence** silences all outbound notifications for a user while any of their Pier tabs is visible and focused. Tabs report every 15 seconds and clear presence on blur or hide. Stale reports expire after 45 seconds by default. Pier's Attention list is unaffected, and suppressed notifications are never replayed.
 - **Hub-only execution**: listens to `host.workspace()` / `host.onWorkspaceChange()` and only runs event watching and Feishu `WSClient` when `role === 'hub'`.
@@ -21,7 +21,7 @@ Official **PierPlugin v1** proactive notification & mobile decision loop plugin 
 
 Feishu Card JSON 2.0 shows the current turn's final Markdown answer with common credentials redacted and forwarding disabled. Answers over 600 characters or 12 lines get a preview and a collapsed panel. If the serialized card would exceed 22,000 UTF-8 bytes, the card directs readers to Pier for the rest. Reply to the card to continue the original session. Web Push uses a fixed summary and never includes the answer. Notify keeps answer text out of delivery records, deduplication marks and logs.
 
-For escalations, `matters` cards offer decision buttons when options are available. `matters-next` cards list the options as text. Reply in the card thread to instruct the child session, or handle the escalation in Pier Web.
+For escalations, `matters` cards offer decision buttons when options are available. Reply in the card thread to instruct the child session, or handle the escalation in Pier Web.
 
 ## CLI Commands
 

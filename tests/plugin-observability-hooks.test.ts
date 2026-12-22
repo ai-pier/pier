@@ -25,7 +25,6 @@ import { createFilesPlugin } from '../plugins/files/src/index.ts';
 import { createGitPlugin } from '../plugins/git/src/index.ts';
 import { createTerminalPlugin } from '../plugins/terminal/src/index.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 
 const secret = 'private-test-value';
 const memoryKey = 'private-memory-key';
@@ -280,136 +279,104 @@ test('both HTTP tool routes observe each recognized call exactly once and expose
 
 type Bootstrap = { matter: { id: string } };
 type DelegationResult = {
-  delegation: { id: string; childSessionId: string; reviewRev: number; autoRounds: number };
+  delegation: { id: string; childSessionId: string };
 };
 
-for (const next of [false, true]) {
-  const id = next ? 'matters-next' : 'matters';
-  test(
-    id + ' publishes committed memory and delegation metadata to an independent plugin',
-    async (t) => {
-      const matters = next
-        ? createMattersNextPlugin()
-        : createMattersPlugin({ coalesceMs: 60_000 });
-      const f = await fixture(t, [failing, matters]);
-      const { api, supervisorSessionId } = f;
-      const events = (type: string) =>
-        f.observed.filter((e) => e.type === 'plugin.' + id + '.' + type);
-      const root = '/' + id;
-      const parent = await api<Bootstrap>(root + '/bootstrap', {
-        title: secret,
-        initialMemory: { key: 'parent-key', content: secret },
-      });
-      const {
-        matter: { id: matterId },
-      } = await api<Bootstrap>(root + '/bootstrap', {
-        title: secret,
-        parentId: parent.matter.id,
-        coordinatorSessionId: supervisorSessionId,
-        initialMemory: { key: memoryKey, title: secret, content: secret },
-      });
-      const base = (next ? root + '/matters/' : root + '/') + matterId;
-      await api(
-        base + '/memory/' + memoryKey,
-        { title: secret, content: secret + '-update' },
-        200,
-        'PUT',
-      );
-      assert.deepEqual(
-        events('memory.upserted').map((e) => [e.resourceId, e.payload]),
-        [
-          [parent.matter.id, { matterId: parent.matter.id }],
-          [matterId, { matterId }],
-          [matterId, { matterId }],
-        ],
-      );
-      assert.equal(events('memory.injected').length, 0);
-
-      const send = '/sessions/' + supervisorSessionId + '/messages';
-      const input = { requestId: randomUUID(), text: secret };
-      await api(send, input);
-      await api(send, input);
-      await api(send, { ...input, requestId: randomUUID() });
-      assert.match(f.prompts[0], /<pier-matter>/);
-      assert.doesNotMatch(f.prompts[1], /<pier-matter>/);
-      const dispatch = {
-        matterId,
-        supervisorSessionId,
-        goal: secret,
-        text: secret,
-        acceptanceCriteria: secret,
-        maxAutoRounds: 2,
-        requestId: randomUUID(),
-        ...(next && { worktree: 'none' }),
-      };
-      const { delegation } = await api<DelegationResult>(root + '/dispatch', dispatch);
-      const { id: delegationId, childSessionId } = delegation;
-      await api(root + '/dispatch', dispatch);
-      const common = {
-        matterId,
-        delegationId,
-        childSessionId,
-        supervisorSessionId,
-        maxAutoRounds: 2,
-      };
-      const dispatched = events('delegation.dispatched');
-      assert.equal(dispatched.length, 1);
-      assert.equal(dispatched[0].resourceId, delegationId);
-      assert.equal(dispatched[0].sessionId, childSessionId);
-      assert.deepEqual(dispatched[0].payload, {
-        ...common,
-        agent: 'codex',
-        ...(next && { isCrossDevice: false, isMixedRuntime: false }),
-      });
-      assert.equal(events('delegation.followup').length, 0);
-
-      const injected = events('memory.injected');
-      if (next) {
-        // The role/goal envelope contains no memory. Reading context is pull-based.
-        await api(base + '/context', undefined, 200, 'GET');
-        assert.ok(f.prompts.every((text) => !text.includes(memoryKey)));
-        assert.equal(events('memory.injected').length, 0);
-      } else {
-        assert.ok(f.prompts[0].includes(memoryKey));
-        assert.ok(f.prompts[2].includes(memoryKey));
-        const counts = { matterId, ownCount: 1, inheritedCount: 1, totalCount: 2 };
-        assert.deepEqual(
-          injected.map((e) => [e.resourceId, e.sessionId, e.payload]),
-          [
-            [matterId, supervisorSessionId, { ...counts, role: 'coordinator' }],
-            [matterId, childSessionId, { ...counts, role: 'member' }],
-          ],
-        );
-      }
-
-      await f.finish(childSessionId);
-      const path = root + '/delegations/' + delegationId;
-      if (next) {
-        assert.equal(events('delegation.followup').length, 0);
-        const { delegation: current } = await api<DelegationResult>(path, undefined, 200, 'GET');
-        const review = {
-          decision: 'revise',
-          summary: secret,
-          reviewRev: current.reviewRev,
-          findings: [{ level: 'blocking', title: secret, triggerPath: secret, fix: secret }],
-        };
-        const revised = await api<DelegationResult>(path + '/review', review);
-        assert.equal(revised.delegation.autoRounds, 1);
-        await api(path + '/review', review, 409);
-      } else {
-        await api(path + '/escalate', { reason: secret, options: [secret], raisedBy: secret });
-        assert.equal(events('delegation.escalated').length, 1);
-      }
-      assert.deepEqual(
-        events('delegation.followup').map((e) => [e.resourceId, e.sessionId, e.payload]),
-        [[delegationId, childSessionId, { ...common, round: 1 }]],
-      );
-      assert.ok(f.observed.every((e) => e.source === 'plugin' && e.pluginId === id));
-      assert.ok(f.native.every((e) => e.source !== 'plugin'));
-      f.assertPrivate();
-    },
+test('matters publishes committed memory and delegation metadata to an independent plugin', async (t) => {
+  const matters = createMattersPlugin({ coalesceMs: 60_000 });
+  const f = await fixture(t, [failing, matters]);
+  const { api, supervisorSessionId } = f;
+  const events = (type: string) => f.observed.filter((e) => e.type === 'plugin.matters.' + type);
+  const root = '/matters';
+  const parent = await api<Bootstrap>(root + '/bootstrap', {
+    title: secret,
+    initialMemory: { key: 'parent-key', content: secret },
+  });
+  const {
+    matter: { id: matterId },
+  } = await api<Bootstrap>(root + '/bootstrap', {
+    title: secret,
+    parentId: parent.matter.id,
+    coordinatorSessionId: supervisorSessionId,
+    initialMemory: { key: memoryKey, title: secret, content: secret },
+  });
+  const base = root + '/' + matterId;
+  await api(
+    base + '/memory/' + memoryKey,
+    { title: secret, content: secret + '-update' },
+    200,
+    'PUT',
   );
-}
+  assert.deepEqual(
+    events('memory.upserted').map((e) => [e.resourceId, e.payload]),
+    [
+      [parent.matter.id, { matterId: parent.matter.id }],
+      [matterId, { matterId }],
+      [matterId, { matterId }],
+    ],
+  );
+  assert.equal(events('memory.injected').length, 0);
+
+  const send = '/sessions/' + supervisorSessionId + '/messages';
+  const input = { requestId: randomUUID(), text: secret };
+  await api(send, input);
+  await api(send, input);
+  await api(send, { ...input, requestId: randomUUID() });
+  assert.match(f.prompts[0], /<pier-matter>/);
+  assert.doesNotMatch(f.prompts[1], /<pier-matter>/);
+  const dispatch = {
+    matterId,
+    supervisorSessionId,
+    goal: secret,
+    text: secret,
+    acceptanceCriteria: secret,
+    maxAutoRounds: 2,
+    requestId: randomUUID(),
+  };
+  const { delegation } = await api<DelegationResult>(root + '/dispatch', dispatch);
+  const { id: delegationId, childSessionId } = delegation;
+  await api(root + '/dispatch', dispatch);
+  const common = {
+    matterId,
+    delegationId,
+    childSessionId,
+    supervisorSessionId,
+    maxAutoRounds: 2,
+  };
+  const dispatched = events('delegation.dispatched');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].resourceId, delegationId);
+  assert.equal(dispatched[0].sessionId, childSessionId);
+  assert.deepEqual(dispatched[0].payload, {
+    ...common,
+    agent: 'codex',
+  });
+  assert.equal(events('delegation.followup').length, 0);
+
+  const injected = events('memory.injected');
+  assert.ok(f.prompts[0].includes(memoryKey));
+  assert.ok(f.prompts[2].includes(memoryKey));
+  const counts = { matterId, ownCount: 1, inheritedCount: 1, totalCount: 2 };
+  assert.deepEqual(
+    injected.map((e) => [e.resourceId, e.sessionId, e.payload]),
+    [
+      [matterId, supervisorSessionId, { ...counts, role: 'coordinator' }],
+      [matterId, childSessionId, { ...counts, role: 'member' }],
+    ],
+  );
+
+  await f.finish(childSessionId);
+  const path = root + '/delegations/' + delegationId;
+  await api(path + '/escalate', { reason: secret, options: [secret], raisedBy: secret });
+  assert.equal(events('delegation.escalated').length, 1);
+  assert.deepEqual(
+    events('delegation.followup').map((e) => [e.resourceId, e.sessionId, e.payload]),
+    [[delegationId, childSessionId, { ...common, round: 1 }]],
+  );
+  assert.ok(f.observed.every((e) => e.source === 'plugin' && e.pluginId === 'matters'));
+  assert.ok(f.native.every((e) => e.source !== 'plugin'));
+  f.assertPrivate();
+});
 
 test('cron observes completed executions without job names, prompts or error text', async (t) => {
   const f = await fixture(t, [createCronPlugin()]);

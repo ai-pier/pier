@@ -19,8 +19,8 @@ import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import { createMattersPlugin } from '../plugins/matters/src/index.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 type Turn = NonNullable<Detail['turns']>[number];
@@ -139,7 +139,7 @@ test(
     const journal = new SendJournal(state);
     const devices = new DevicesStore(state, 'archive-web-hub');
     const hub = new DeviceHub(devices);
-    const plugin = createMattersNextPlugin({ worktreeBase: join(state, 'worktrees') });
+    const plugin = createMattersPlugin();
     const server = buildServer({
       journal,
       service,
@@ -152,46 +152,20 @@ test(
       devices.close();
     });
     const base = await server.listen({ host: '127.0.0.1', port: 0 });
-    const auth = { authorization: 'Bearer ' + journal.token };
-
-    const activeMatterRes = await server.inject({
-      method: 'POST',
-      url: '/api/matters-next/matters',
-      headers: auth,
-      payload: { title: '进行中事项' },
+    const matters = new MattersClient(new PierClient({ baseUrl: base, token: journal.token }));
+    const activeMatter = await matters.createMatter({ title: '进行中事项' });
+    await matters.assignSessionMatter(activeMatter.id, {
+      sessionId: matterLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
     });
-    assert.equal(activeMatterRes.statusCode, 200);
-    const activeMatter = (activeMatterRes.json() as { matter: { id: string } }).matter;
-    const assignActiveRes = await server.inject({
-      method: 'POST',
-      url: `/api/matters-next/sessions/${encodeURIComponent(matterLeadId)}/assign`,
-      headers: auth,
-      payload: { matterId: activeMatter.id, role: 'coordinator', contextMode: 'collaborate' },
+    const archivedMatter = await matters.createMatter({ title: '旧项目' });
+    await matters.assignSessionMatter(archivedMatter.id, {
+      sessionId: archivedMatterMemberId,
+      role: 'member',
+      contextMode: 'organize',
     });
-    assert.equal(assignActiveRes.statusCode, 200);
-
-    const archivedMatterRes = await server.inject({
-      method: 'POST',
-      url: '/api/matters-next/matters',
-      headers: auth,
-      payload: { title: '已归档事项' },
-    });
-    assert.equal(archivedMatterRes.statusCode, 200);
-    const archivedMatter = (archivedMatterRes.json() as { matter: { id: string } }).matter;
-    const assignArchivedRes = await server.inject({
-      method: 'POST',
-      url: `/api/matters-next/sessions/${encodeURIComponent(archivedMatterMemberId)}/assign`,
-      headers: auth,
-      payload: { matterId: archivedMatter.id, role: 'member', contextMode: 'organize' },
-    });
-    assert.equal(assignArchivedRes.statusCode, 200);
-    const archiveMatterRes = await server.inject({
-      method: 'PATCH',
-      url: `/api/matters-next/matters/${encodeURIComponent(archivedMatter.id)}`,
-      headers: auth,
-      payload: { status: 'archived' },
-    });
-    assert.equal(archiveMatterRes.statusCode, 200);
+    await matters.updateMatter(archivedMatter.id, { status: 'archived' });
 
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
@@ -218,7 +192,7 @@ test(
     const rowOf = (p: Page, id: string) =>
       p.locator(`.session-item:has([data-session-id="${id}"])`);
 
-    await rowOf(page, matterLeadId).waitFor();
+    await page.getByTestId('matter-scope-standalone').click();
     await rowOf(page, stoppedAId).waitFor();
     await assertNoHorizontalOverflow(page, 'desktop-initial');
 
@@ -272,23 +246,33 @@ test(
     await disabledArchiveItem.getByText('需先停止运行').waitFor();
     await page.keyboard.press('Escape');
 
-    // 3. Matter-bound rows & archived-matter-bound rows do NOT get duplicate Pier archive entries.
+    // 3. Bound sessions use the plugin archive action, including after restoring a matter.
+    await page.getByTestId('matter-scope-coordinators').click();
     const matterRow = rowOf(page, matterLeadId);
     await matterRow.hover();
     await matterRow.getByTestId('session-menu-btn').click();
-    await page.getByTestId('session-menu-item-mn-mark-archived').waitFor();
+    await page.getByTestId('session-menu-item-archive').waitFor();
     assert.equal(await page.getByTestId('session-menu-item-session-archive').count(), 0);
     await page.keyboard.press('Escape');
 
+    const fold = page.getByTestId('matter-archived-fold-toggle');
+    await fold.click();
+    await page.getByTestId('matter-restore-' + archivedMatter.id).click();
+    await fold.waitFor({ state: 'detached' });
+    async function selectMatter(id: string) {
+      await page.getByTestId('matter-picker-btn').click();
+      await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${id}"]`).click();
+    }
+    await selectMatter(archivedMatter.id);
     const archivedMatterRow = rowOf(page, archivedMatterMemberId);
     await archivedMatterRow.hover();
-    assert.equal(await archivedMatterRow.getByTestId('session-quick-archive-btn').count(), 0);
     await archivedMatterRow.getByTestId('session-menu-btn').click();
-    await page.getByTestId('session-menu-item-mn-mark-archived').waitFor();
+    await page.getByTestId('session-menu-item-archive').waitFor();
     assert.equal(await page.getByTestId('session-menu-item-session-archive').count(), 0);
     await page.keyboard.press('Escape');
 
     // 4. Open stoppedA, then archive via hover quick button -> stays selected & moves to collapsed "已归档 1".
+    await page.getByTestId('matter-scope-standalone').click();
     await rowOf(page, stoppedAId).locator('[data-testid="session-row"]').click();
     await page.getByTestId('thread-title').getByText('已停止会话 Alpha').waitFor();
 
@@ -299,6 +283,7 @@ test(
     page2.setDefaultTimeout(10_000);
     attachErrorListeners(page2);
     await page2.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page2.getByTestId('matter-scope-standalone').click();
     await rowOf(page2, stoppedAId).waitFor();
 
     await rowOf(page, stoppedAId).hover();
@@ -367,16 +352,15 @@ test(
     await rowOf(page, stoppedAId).hover();
     await rowOf(page, stoppedAId).getByTestId('session-quick-archive-btn').click();
     await page.getByTestId('archived-section-toggle').getByText('1', { exact: true }).waitFor();
-    const assignArchivedStandaloneRes = await server.inject({
-      method: 'POST',
-      url: `/api/matters-next/sessions/${encodeURIComponent(stoppedAId)}/assign`,
-      headers: auth,
-      payload: { matterId: activeMatter.id, role: 'member', contextMode: 'organize' },
+    await matters.assignSessionMatter(activeMatter.id, {
+      sessionId: stoppedAId,
+      role: 'member',
+      contextMode: 'organize',
     });
-    assert.equal(assignArchivedStandaloneRes.statusCode, 200);
     await page.reload();
+    await selectMatter(activeMatter.id);
     const filedArchivedRow = page
-      .getByTestId('mn-matter-tree')
+      .getByTestId('matter-tree')
       .locator(`.session-item:has([data-session-id="${stoppedAId}"])`);
     await filedArchivedRow.waitFor();
     await filedArchivedRow.hover();
@@ -404,6 +388,7 @@ test(
     });
     await mobile.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
     await openMobileSessionList(mobile);
+    await mobile.getByTestId('matter-scope-standalone').click();
     const mobileBeta = rowOf(mobile, stoppedBId);
     await mobileBeta.waitFor();
     await assertNoHorizontalOverflow(mobile, 'mobile-dark-sidebar');
@@ -442,7 +427,7 @@ test(
     mkdirSync(projectDir, { recursive: true });
     t.after(() => rm(state, { recursive: true, force: true }));
 
-    // Case A: >100 standalone sessions under Matters Next -> collapsing hides "显示更多会话".
+    // Case A: >100 standalone sessions under Matters -> collapsing hides "显示更多会话".
     const fake = createWebFixture(projectDir);
     const matterLead = fake.addSession('事项主控', 'idle');
     for (let i = 1; i <= 105; i++) fake.addSession(`批量独立会话 ${i}`, 'idle');
@@ -456,7 +441,7 @@ test(
     const journal = new SendJournal(state);
     const devices = new DevicesStore(state, 'archive-edge-hub');
     const hub = new DeviceHub(devices);
-    const plugin = createMattersNextPlugin({ worktreeBase: join(state, 'worktrees') });
+    const plugin = createMattersPlugin();
     const server = buildServer({
       journal,
       service,
@@ -469,19 +454,12 @@ test(
       devices.close();
     });
     const base = await server.listen({ host: '127.0.0.1', port: 0 });
-    const auth = { authorization: 'Bearer ' + journal.token };
-    const matterRes = await server.inject({
-      method: 'POST',
-      url: '/api/matters-next/matters',
-      headers: auth,
-      payload: { title: '分页验证事项' },
-    });
-    const matterId = (matterRes.json() as { matter: { id: string } }).matter.id;
-    await server.inject({
-      method: 'POST',
-      url: `/api/matters-next/sessions/${encodeURIComponent(matterLeadId)}/assign`,
-      headers: auth,
-      payload: { matterId, role: 'coordinator', contextMode: 'collaborate' },
+    const matters = new MattersClient(new PierClient({ baseUrl: base, token: journal.token }));
+    const matter = await matters.createMatter({ title: '分页验证事项' });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: matterLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
     });
 
     const browser = await chromium.launch({
@@ -491,6 +469,7 @@ test(
     const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(10_000);
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.getByTestId('matter-scope-standalone').click();
     const moreBtn = page.getByRole('button', { name: '显示更多会话' });
     await moreBtn.waitFor();
     await page.getByTestId('standalone-section-toggle').click();
@@ -536,16 +515,16 @@ test(
     await page2.getByTestId('archived-zone').locator(`[data-session-id="${onlyId}"]`).waitFor();
     await page2.close();
 
-    // Case C: Legacy Matters archived row (menu id 'restore') in grouped view does NOT get duplicate Pier archive entry.
-    const state3 = await mkdtemp(join(tmpdir(), 'pier-archive-legacy-matters-'));
-    const projectDir3 = join(state3, 'legacy');
+    // Case C: Matters archived row (menu id 'restore') in grouped view does NOT get duplicate Pier archive entry.
+    const state3 = await mkdtemp(join(tmpdir(), 'pier-archive-matters-'));
+    const projectDir3 = join(state3, 'grouped');
     mkdirSync(projectDir3, { recursive: true });
     t.after(() => rm(state3, { recursive: true, force: true }));
     const fake3 = createWebFixture(projectDir3);
     const archivedMember = fake3.addSession('旧事项已归档成员', 'idle');
     const standalone3 = fake3.addSession('旧事项旁独立会话', 'idle');
     const service3 = new PierService(
-      [{ adapter: fake3.adapter, source: 'archive-legacy-fixture' }],
+      [{ adapter: fake3.adapter, source: 'archive-grouped-fixture' }],
       () => true,
     );
     const listed3 = (await service3.list()).sessions;
@@ -567,7 +546,7 @@ test(
       method: 'POST',
       url: '/api/matters',
       headers: auth3,
-      payload: { title: '旧版事项' },
+      payload: { title: '已完成事项' },
     });
     assert.equal(mRes.statusCode, 200);
     const mId = (mRes.json() as { id: string }).id;
@@ -595,17 +574,17 @@ test(
     await page3.getByTestId('sidebar-filter-toggle').click();
     await page3.getByTestId('sidebar-group-select').click();
     await page3.getByRole('option', { name: /按项目/ }).click();
-    const groupedLegacyRow = page3.locator(
+    const groupedMemberRow = page3.locator(
       `.session-item:has([data-session-id="${archivedMemberId}"])`,
     );
     const groupedStandaloneRow = page3.locator(
       `.session-item:has([data-session-id="${standalone3Id}"])`,
     );
-    await groupedLegacyRow.waitFor();
+    await groupedMemberRow.waitFor();
     await groupedStandaloneRow.waitFor();
-    await groupedLegacyRow.hover();
-    assert.equal(await groupedLegacyRow.getByTestId('session-quick-archive-btn').count(), 0);
-    await groupedLegacyRow.getByTestId('session-menu-btn').click();
+    await groupedMemberRow.hover();
+    assert.equal(await groupedMemberRow.getByTestId('session-quick-archive-btn').count(), 0);
+    await groupedMemberRow.getByTestId('session-menu-btn').click();
     await page3.getByTestId('session-menu-item-restore').waitFor();
     assert.equal(await page3.getByTestId('session-menu-item-session-archive').count(), 0);
     await page3.keyboard.press('Escape');

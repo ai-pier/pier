@@ -337,20 +337,16 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
       });
     } else if (notification.category === 'escalation' && notification.escalation) {
       const { escalation } = notification;
-      if (escalation.source === 'matters-next') {
-        card = buildEscalationCard({ escalation });
-      } else {
-        const action = this.store.createFeishuAction({
-          principalId: notification.principalId,
-          appId: binding.appId,
-          tenantKey: binding.tenantKey,
-          openId: binding.openId,
-          kind: 'escalation',
-          sessionId: notification.sessionId,
-          payload: { escalation },
-        });
-        card = buildEscalationCard({ actionId: action.actionId, escalation });
-      }
+      const action = this.store.createFeishuAction({
+        principalId: notification.principalId,
+        appId: binding.appId,
+        tenantKey: binding.tenantKey,
+        openId: binding.openId,
+        kind: 'escalation',
+        sessionId: notification.sessionId,
+        payload: { escalation },
+      });
+      card = buildEscalationCard({ actionId: action.actionId, escalation });
     } else if (notification.category === 'turn_terminal' && notification.turnTerminal) {
       card = buildTurnTerminalCard({
         sessionTitle: notification.title,

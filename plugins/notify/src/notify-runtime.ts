@@ -24,7 +24,6 @@ export const WATCHED_EVENT_TYPES = [
   'turn.completed',
   'turn.failed',
   'plugin.matters.delegation.escalated',
-  'plugin.matters-next.delegation.escalated',
 ] as const;
 
 interface EligiblePrincipal {
@@ -250,7 +249,7 @@ export abstract class NotifyRuntime {
     pluginId: string | undefined,
   ): Promise<NotifyTurnTerminalDetail['role'] | undefined> {
     if (pluginId === undefined) return 'standalone';
-    if (pluginId !== 'matters' && pluginId !== 'matters-next') return undefined;
+    if (pluginId !== 'matters') return undefined;
     try {
       const { role, delegated } = await this.host.requestAs<{
         role?: string;

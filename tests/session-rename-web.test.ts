@@ -19,7 +19,8 @@ import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 type Turn = NonNullable<Detail['turns']>[number];
@@ -137,7 +138,7 @@ test(
     const journal = new SendJournal(state);
     const devices = new DevicesStore(state, 'rename-web-hub');
     const hub = new DeviceHub(devices);
-    const plugin = createMattersNextPlugin({ worktreeBase: join(state, 'worktrees') });
+    const plugin = createMattersPlugin();
     const server = buildServer({
       journal,
       service,
@@ -150,22 +151,12 @@ test(
       devices.close();
     });
     const base = await server.listen({ host: '127.0.0.1', port: 0 });
-    const auth = { authorization: 'Bearer ' + journal.token };
-
-    // Create a matter and bind matterSessionId as coordinator; leave standaloneSessionId standalone!
-    const createdMatter = (
-      await server.inject({
-        method: 'POST',
-        url: '/api/matters-next/matters',
-        headers: auth,
-        payload: { title: 'CoDev日常处理' },
-      })
-    ).json() as { id: string };
-    await server.inject({
-      method: 'POST',
-      url: `/api/matters-next/sessions/${encodeURIComponent(matterSessionId)}/assign`,
-      headers: auth,
-      payload: { matterId: createdMatter.id, role: 'coordinator', contextMode: 'collaborate' },
+    const matters = new MattersClient(new PierClient({ baseUrl: base, token: journal.token }));
+    const matter = await matters.createMatter({ title: 'CoDev日常处理' });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: matterSessionId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
     });
 
     const browser = await chromium.launch({
@@ -196,7 +187,6 @@ test(
       `.session-item:has([data-session-id="${standaloneSessionId}"])`,
     );
     await matterRow.waitFor();
-    await standaloneRow.waitFor();
 
     // Open matter session so ThreadHeader displays it.
     await matterRow.locator('[data-testid="session-row"]').click();
@@ -265,6 +255,7 @@ test(
     await page2.close();
 
     // --- 2. Standalone session: `...` button + right-click context menu + over-limit guard + save ---
+    await page.getByTestId('matter-scope-standalone').click();
     await standaloneRow.locator('[data-testid="session-row"]').click();
     await page.getByTestId('thread-title').getByText('独立会话原始标题').waitFor();
 
@@ -293,7 +284,6 @@ test(
 
     // --- 3. Reload persistence ---
     await page.reload();
-    await matterRow.getByText('CoDev 核心协调主控').waitFor();
     await standaloneRow.getByText('独立调研会话 · 已重命名').waitFor();
     await page.getByTestId('thread-title').getByText('独立调研会话 · 已重命名').waitFor();
 
@@ -315,6 +305,8 @@ test(
     await page.getByTestId('thread-title').getByText('独立会话原始标题').waitFor();
 
     // Also verify clearing input & saving empty restores default on matter session.
+    await page.getByTestId('matter-scope-coordinators').click();
+    await matterRow.getByText('CoDev 核心协调主控').waitFor();
     await matterRow.locator('[data-testid="session-row"]').click({ button: 'right' });
     await page.getByTestId('session-menu-item-rename').click();
     await page.getByTestId('session-rename-input').fill('   ');
@@ -324,7 +316,9 @@ test(
 
     // Reload to verify resets persisted.
     await page.reload();
+    await page.getByTestId('matter-scope-coordinators').click();
     await matterRow.getByText('CoDev 原始主控标题').waitFor();
+    await page.getByTestId('matter-scope-standalone').click();
     await standaloneRow.getByText('独立会话原始标题').waitFor();
     await page.close();
 
@@ -338,6 +332,7 @@ test(
 
     await mobile.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
     await openMobileSessionList(mobile);
+    await mobile.getByTestId('matter-scope-standalone').click();
     const mobileStandalone = mobile.locator(
       `.session-item:has([data-session-id="${standaloneSessionId}"])`,
     );

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { chromium } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -101,6 +102,7 @@ async function fixture(t: TestContext, failure?: string) {
   const server = buildServer({
     journal,
     service,
+    webRoot: resolve('apps/web/dist'),
     plugins: [createMattersPlugin({ worktreeBase })],
   });
   t.after(async () => {
@@ -501,4 +503,40 @@ test('uncertain delivery and failed binding preserve a potentially live checkout
     await assert.rejects(dispatch({ worktree: 'create' }), { code });
     assert.equal((await readdir(join(worktreeBase, 'repo'))).length, 1);
   }
+});
+
+test('Web delegation bar starts collapsed, supports takeover and resume, then cleans up a completed worktree', async (t) => {
+  const { baseUrl, journal, client, dispatch, repo } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true, autoWorktreeEnabled: true });
+  const { delegation } = await dispatch();
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ locale: 'zh-CN' });
+  page.setDefaultTimeout(8000);
+  await page.goto(
+    `${baseUrl}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(delegation.childSessionId)}`,
+  );
+  const toggle = page.getByTestId('thread-delegation-compact-toggle');
+  const takeover = page.getByTestId('thread-delegation-takeover');
+  const cleanup = page.getByTestId('thread-delegation-cleanup');
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.ok((await toggle.innerText()).includes(delegation.worktreeBranch!));
+  assert.equal(await takeover.count(), 0);
+  await toggle.click();
+  await takeover.click();
+  const resume = page.getByTestId('thread-delegation-resume');
+  await resume.waitFor();
+  assert.equal((await client.listDelegations())[0].status, 'paused-by-human');
+  await resume.click();
+  await takeover.waitFor();
+  assert.equal(await cleanup.count(), 0);
+  await client.updateDelegation(delegation.id, { status: 'completed' });
+  await page.reload();
+  await toggle.click();
+  await cleanup.click();
+  await toggle.waitFor({ state: 'detached' });
+  assert.equal((await client.listDelegations())[0].worktreeManaged, false);
+  assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
 });

@@ -67,7 +67,6 @@ export type {
 
 const builtinGroupingAliases = {
   matters: '@ai-pier/plugin-matters',
-  'matters-next': '@ai-pier/plugin-matters-next',
 };
 
 // Retire this adapter once all supported built-in versions declare session-grouping.

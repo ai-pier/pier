@@ -11,7 +11,7 @@ import { slotNode, wrapReactComponent } from './bridge.ts';
 export type { PierSessionSidebarClient };
 export type PierSessionSidebarProps = Omit<
   ReactProps,
-  'headerExtra' | 'footerExtra' | 'renderSessionExtra'
+  'headerExtra' | 'footerExtra' | 'renderSessionExtra' | 'beforeScroll' | 'scrollContainerRef'
 >;
 export type PierSessionSidebarSlots = {
   'session-extra'?: (context: { session: Session }) => VNodeChild;

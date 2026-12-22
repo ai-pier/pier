@@ -535,13 +535,13 @@ test('terminal cards use the active Matters role per principal and batch, failin
       }
       const detail = makeDetail(sessionId, 'idle', {
         turns: [
-          { id: 'matters', status: 'completed' },
-          { id: 'matters-next', status: 'completed' },
+          { id: 'first', status: 'completed' },
+          { id: 'second', status: 'completed' },
           { id: 'failed', status: 'failed' },
         ],
         messages: [
-          { id: 'a', role: 'assistant', turnId: 'matters', text: 'FIRST_ANSWER' },
-          { id: 'b', role: 'assistant', turnId: 'matters-next', text: 'SECOND_ANSWER' },
+          { id: 'a', role: 'assistant', turnId: 'first', text: 'FIRST_ANSWER' },
+          { id: 'b', role: 'assistant', turnId: 'second', text: 'SECOND_ANSWER' },
         ],
       });
       if (sessionId === 'hidden') detail.session.visibility = 'hidden';
@@ -565,39 +565,38 @@ test('terminal cards use the active Matters role per principal and batch, failin
     '404',
     '500',
   ];
-  for (const plugin of ['matters', 'matters-next']) {
-    h.setGroupingPlugin(plugin);
-    const before = cards.length;
-    const event = { type: 'turn.completed', source: 'native', turnId: plugin } as const;
-    await h.emitBatch([
-      ...sessionIds.map((sessionId) => ({ ...event, sessionId })),
-      { ...event, sessionId: 'main:id', type: 'turn.failed', turnId: 'failed-' + plugin },
-    ]);
-    const calls = h.requestAsCalls.filter(({ input }) => input.url.startsWith(`/api/${plugin}/`));
-    const mainCalls = calls.filter(
-      ({ input }) => input.url === `/api/${plugin}/sessions/main%3Aid/role`,
-    );
-    assert.deepEqual(mainCalls.map(({ subject }) => subject.id).sort(), ['admin', 'other']);
-    assert.ok(calls.every(({ input }) => input.origin === 'automation' && input.method === 'GET'));
-    assert.ok(!calls.some(({ input }) => /\/(hidden|temp)\//.test(input.url)));
-    for (const status of [403, 404, 500]) {
-      assert.ok(calls.some(({ input }) => input.url.endsWith(`/${status}/role`)));
-    }
-    const sent = cards.slice(before);
-    assert.deepEqual(
-      sent.map((c) => c.openId),
-      ['admin', 'admin', 'admin'],
-    );
-    const answer = plugin === 'matters' ? /FIRST_ANSWER/ : /SECOND_ANSWER/;
-    assert.match(JSON.stringify(sent[0]!.card), /主控会话已回复/);
-    assert.match(JSON.stringify(sent[0]!.card), answer);
-    assert.match(JSON.stringify(sent[1]!.card), /会话已回复/);
-    assert.match(JSON.stringify(sent[1]!.card), answer);
-    assert.doesNotMatch(JSON.stringify(sent[1]!.card), /主控/);
-    assert.match(JSON.stringify(sent[2]!.card), /主控任务执行失败/);
-    assert.doesNotMatch(JSON.stringify(sent[2]!.card), /_ANSWER/);
-    await checkCardReply(h, sent[0]!.messageId, 'main:id');
+  h.setGroupingPlugin('matters');
+  const event = { type: 'turn.completed', source: 'native', turnId: 'first' } as const;
+  await h.emitBatch([
+    ...sessionIds.map((sessionId) => ({ ...event, sessionId })),
+    { ...event, sessionId: 'main:id', type: 'turn.failed', turnId: 'failed-main' },
+  ]);
+  const calls = h.requestAsCalls.filter(({ input }) => input.url.startsWith('/api/matters/'));
+  const mainCalls = calls.filter(
+    ({ input }) => input.url === '/api/matters/sessions/main%3Aid/role',
+  );
+  assert.deepEqual(mainCalls.map(({ subject }) => subject.id).sort(), ['admin', 'other']);
+  assert.ok(calls.every(({ input }) => input.origin === 'automation' && input.method === 'GET'));
+  assert.ok(!calls.some(({ input }) => /\/(hidden|temp)\//.test(input.url)));
+  for (const status of [403, 404, 500]) {
+    assert.ok(calls.some(({ input }) => input.url.endsWith(`/${status}/role`)));
   }
+  assert.deepEqual(
+    cards.map((c) => c.openId),
+    ['admin', 'admin', 'admin'],
+  );
+  assert.match(JSON.stringify(cards[0]!.card), /主控会话已回复/);
+  assert.match(JSON.stringify(cards[0]!.card), /FIRST_ANSWER/);
+  assert.match(JSON.stringify(cards[1]!.card), /会话已回复/);
+  assert.match(JSON.stringify(cards[1]!.card), /FIRST_ANSWER/);
+  assert.doesNotMatch(JSON.stringify(cards[1]!.card), /主控/);
+  assert.match(JSON.stringify(cards[2]!.card), /主控任务执行失败/);
+  assert.doesNotMatch(JSON.stringify(cards[2]!.card), /_ANSWER/);
+  await checkCardReply(h, cards[0]!.messageId, 'main:id');
+
+  h.setGroupingPlugin('custom-grouping');
+  await h.emitBatch([{ ...event, sessionId: 'main:id', turnId: 'second' }]);
+  assert.equal(cards.length, 3);
 
   h.setGroupingPlugin(undefined);
   const before = cards.length;
@@ -649,20 +648,16 @@ test('terminal answers stay out of SQLite and logs even when the transport echoe
   assert.doesNotMatch(JSON.stringify({ logs, deliveries, marks }), /PRIVATE_ANSWER/);
 });
 
-test('Matters Next escalations bind replies to the child without creating legacy actions', async (t) => {
+test('Matters escalations offer decisions, bind replies to the child and deduplicate by revision', async (t) => {
   const h = await createHarness({ feishuAppId: 'cli', feishuAppSecret: 'test' });
   const { store } = h.handle;
-  const db = new DatabaseSync(join(store.dir, notifyDatabase), { readOnly: true });
-  t.after(async () => {
-    db.close();
-    await h.cleanup();
-  });
+  t.after(() => h.cleanup());
   bindFeishu(store);
   const cards = h.transports[0]!.sentCards;
   const at = new Date().toISOString();
-  const next = {
-    id: 'next',
-    source: 'matters-next',
+  const item = {
+    id: 'escalation',
+    source: 'matters',
     reason: 'needs-human',
     severity: 'urgent',
     title: 'Choose release',
@@ -672,36 +667,25 @@ test('Matters Next escalations bind replies to the child without creating legacy
     metadata: { escalationRevision: 2, matterTitle: 'Project', options: ['Ship', 'Hold'] },
     at,
   } as const;
-  const snapshot: AttentionSnapshot = { generatedAt: at, total: 1, items: [next], dismissals: {} };
+  const snapshot: AttentionSnapshot = { generatedAt: at, total: 1, items: [item], dismissals: {} };
   h.setAttention(snapshot);
   const event = { source: 'plugin', resourceId: 'del', sessionId: 'child' } as const;
   await h.emitBatch([{ ...event, type: 'plugin.matters.delegation.escalated' }]);
-  assert.equal(cards.length, 0);
-  await h.emitBatch([{ ...event, type: 'plugin.matters-next.delegation.escalated' }]);
   assert.equal(cards.length, 1);
   const json = JSON.stringify(cards[0]!.card);
-  for (const text of [
-    'Project',
-    'Choose release',
-    'Check rollout',
-    'Ship',
-    'Hold',
-    '回复此卡片话题',
-  ]) {
+  for (const text of ['Project', 'Choose release', 'Check rollout', 'Ship', 'Hold']) {
     assert.ok(json.includes(text));
   }
-  assert.doesNotMatch(json, /"button"|actionId/);
-  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:matters-next:del:2'));
+  assert.match(json, /"button"/);
+  assert.match(json, /actionId/);
+  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:del:2'));
   await checkCardReply(h, cards[0]!.messageId, 'child');
-  snapshot.items = [{ ...next, metadata: { ...next.metadata, escalationRevision: 3 } }];
+  snapshot.items = [{ ...item, metadata: { ...item.metadata, escalationRevision: 3 } }];
   await h.emitBatch([], true);
   assert.equal(cards.length, 2);
-  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:matters-next:del:3'));
-  assert.equal(db.prepare('SELECT count(*) AS n FROM feishu_actions').get()!.n, 0);
-  snapshot.items = [{ ...next, source: 'matters' }];
+  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:del:3'));
   await h.emitBatch([{ ...event, type: 'plugin.matters.delegation.escalated' }]);
-  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:del:2'));
-  assert.match(JSON.stringify(cards.at(-1)!.card), /"button"/);
+  assert.equal(cards.length, 2);
 });
 
 test('terminal Web Push privacy, ordinary waiting-input & reviewing suppression, and reset safety', async (t) => {
@@ -1521,7 +1505,6 @@ test('Hub <-> Node role guard starts/stops event watcher and Feishu WSClient cle
   await h.setWorkspaceRole('hub');
   const { options } = [...h.eventWatchers][0]!;
   assert.equal(options.after, undefined);
-  assert.ok(options.types.includes('plugin.matters-next.delegation.escalated'));
   assert.ok(!options.types.includes('turn.interrupted'));
   assert.equal(h.handle.router.isHubActive(), true);
   assert.equal(h.eventWatchers.size, 1);
