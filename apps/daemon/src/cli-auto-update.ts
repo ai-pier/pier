@@ -1,0 +1,191 @@
+import { Command, InvalidArgumentError } from 'commander';
+import type { PierClient } from '@ai-pier/sdk';
+import {
+  AUTO_UPDATE_MAX_IDLE_GRACE_SEC,
+  AUTO_UPDATE_MAX_INTERVAL_MIN,
+  AUTO_UPDATE_MIN_IDLE_GRACE_SEC,
+  AUTO_UPDATE_MIN_INTERVAL_MIN,
+  evaluateAutoUpdateEligibility,
+  patchAutoUpdateConfig,
+  readAutoUpdateState,
+  reconcilePostRestartUpgradeState,
+  writeAutoUpdateState,
+} from './auto-update-config.ts';
+import { checkForUpdates, isSafeAutoUpdateVersion } from './auto-update-checker.ts';
+import { isLocalDaemonReachable } from './daemon-control.ts';
+
+export interface AutoUpdateCliContext {
+  program: Command;
+  config: { state: string; port: number };
+  cliVersion: string;
+  entryScript?: string;
+  client(): Pick<PierClient, 'requestJson'>;
+  output(value: unknown): void;
+  isReachable?: (port: number) => Promise<boolean>;
+}
+
+function parseIntOption(name: string, min: number, max: number) {
+  return (raw: string): number => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new InvalidArgumentError(`${name} 必须是整数（范围 ${min}..${max}）`);
+    }
+    const num = Number(trimmed);
+    if (!Number.isInteger(num) || num < min || num > max) {
+      throw new InvalidArgumentError(`${name} 必须在 ${min}..${max} 之间`);
+    }
+    return num;
+  };
+}
+
+async function buildOfflineStatus(ctx: AutoUpdateCliContext) {
+  const state = reconcilePostRestartUpgradeState(ctx.config.state, ctx.cliVersion);
+  const eligibility = await evaluateAutoUpdateEligibility({
+    stateDir: ctx.config.state,
+    entryScript: ctx.entryScript ?? process.argv[1],
+  });
+  const cliHasUpdate = isSafeAutoUpdateVersion(
+    ctx.cliVersion,
+    state.lastKnownLatest,
+    state.skippedVersions,
+    '@ai-pier/cli',
+  );
+  return {
+    ...state,
+    currentVersion: ctx.cliVersion,
+    eligible: eligibility.eligible,
+    ineligibleReason: eligibility.ineligibleReason,
+    ineligibleMessage: eligibility.ineligibleMessage,
+    canSelfRestart: eligibility.canSelfRestart,
+    hasUpdate: cliHasUpdate || state.pendingExtensions.length > 0,
+    offline: true,
+  };
+}
+
+export function createAutoUpdateProgram(ctx: Omit<AutoUpdateCliContext, 'program'>): Command {
+  const program = new Command().name('pier').exitOverride();
+  registerAutoUpdateCommands({ ...ctx, program });
+  return program;
+}
+
+export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
+  const { program, config, client, output } = ctx;
+  const checkReachable = ctx.isReachable ?? isLocalDaemonReachable;
+
+  const cmd = program
+    .command('auto-update')
+    .description('管理闲时安全自动更新与无感重启（CLI + 已装插件 + 已装运行时）');
+
+  cmd
+    .command('status')
+    .description('查看当前自动更新开关、版本检查结果、资格状态与退避信息')
+    .action(async () => {
+      if (await checkReachable(config.port)) {
+        output(await client().requestJson('/api/system/auto-update'));
+        return;
+      }
+      output(await buildOfflineStatus(ctx));
+    });
+
+  cmd
+    .command('enable')
+    .description('开启闲时自动更新（空闲无任务时自动升级并无感重启，失败自动回滚）')
+    .option(
+      '--interval <minutes>',
+      `检查间隔分钟数（${AUTO_UPDATE_MIN_INTERVAL_MIN}..${AUTO_UPDATE_MAX_INTERVAL_MIN}，默认 30）`,
+      parseIntOption('--interval', AUTO_UPDATE_MIN_INTERVAL_MIN, AUTO_UPDATE_MAX_INTERVAL_MIN),
+    )
+    .option(
+      '--idle-sec <seconds>',
+      `连续空闲等待秒数（${AUTO_UPDATE_MIN_IDLE_GRACE_SEC}..${AUTO_UPDATE_MAX_IDLE_GRACE_SEC}，默认 120）`,
+      parseIntOption('--idle-sec', AUTO_UPDATE_MIN_IDLE_GRACE_SEC, AUTO_UPDATE_MAX_IDLE_GRACE_SEC),
+    )
+    .option('--no-extensions', '仅检查 CLI，不同步升级已装插件与运行时')
+    .action(async (opts: { interval?: number; idleSec?: number; extensions?: boolean }) => {
+      const patch = {
+        enabled: true,
+        ...(opts.interval !== undefined && { checkIntervalMin: opts.interval }),
+        ...(opts.idleSec !== undefined && { idleGraceSec: opts.idleSec }),
+        ...(opts.extensions === false && { includeExtensions: false }),
+      };
+      if (await checkReachable(config.port)) {
+        output(
+          await client().requestJson('/api/system/auto-update', {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(patch),
+          }),
+        );
+        return;
+      }
+      patchAutoUpdateConfig(config.state, patch);
+      output(await buildOfflineStatus(ctx));
+    });
+
+  cmd
+    .command('disable')
+    .description('关闭闲时自动更新')
+    .action(async () => {
+      if (await checkReachable(config.port)) {
+        output(
+          await client().requestJson('/api/system/auto-update', {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ enabled: false }),
+          }),
+        );
+        return;
+      }
+      patchAutoUpdateConfig(config.state, { enabled: false });
+      output(await buildOfflineStatus(ctx));
+    });
+
+  cmd
+    .command('check')
+    .description('立即检查 CLI 与已装插件/运行时是否有可用稳定更新')
+    .action(async () => {
+      if (await checkReachable(config.port)) {
+        output(
+          await client().requestJson('/api/system/auto-update/check', {
+            method: 'POST',
+          }),
+        );
+        return;
+      }
+      const before = readAutoUpdateState(config.state);
+      const result = await checkForUpdates({
+        stateDir: config.state,
+        currentVersion: ctx.cliVersion,
+        includeExtensions: before.includeExtensions,
+        skippedVersions: before.skippedVersions,
+      });
+      writeAutoUpdateState(config.state, {
+        ...before,
+        lastCheckedAt: result.checkedAt,
+        lastKnownLatest: result.cliLatest,
+        pendingExtensions: result.pendingExtensions,
+        phase: result.hasUpdate ? 'update_available' : result.errors.length ? 'failed' : 'idle',
+        lastError: result.errors.length ? result.errors.join('; ').slice(0, 512) : null,
+      });
+      output(await buildOfflineStatus(ctx));
+    });
+
+  cmd
+    .command('now')
+    .description('立即执行更新并安全重启后台守护进程（失败自动回滚）')
+    .option('--force', '忽略失败退避窗口强制执行更新')
+    .action(async (opts: { force?: boolean }) => {
+      if (!(await checkReachable(config.port))) {
+        throw new Error(
+          '本机 Pier 后台守护进程未运行，无法通过自动更新接口重启。请先运行 pier connect 或使用 pier upgrade。',
+        );
+      }
+      output(
+        await client().requestJson('/api/system/auto-update/apply', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ force: Boolean(opts.force) }),
+        }),
+      );
+    });
+}

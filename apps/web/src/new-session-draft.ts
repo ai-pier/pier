@@ -29,6 +29,7 @@ import {
 export const draftKey = 'ai-pier.draft.new-session';
 const lastAgentKey = 'ai-pier.last-agent';
 const lastPermissionPrefix = 'ai-pier.last-permission.';
+const lastModelPrefix = 'ai-pier.last-model.';
 const lastCwdPrefix = 'ai-pier.last-cwd';
 
 export interface CreatedSessionHandoff {
@@ -101,6 +102,111 @@ export function saveLastUsedPermission(agent: Agent, mode?: string) {
   } catch {
     /* Ignore restricted storage environments. */
   }
+}
+
+function lastModelStorageKey(agent: Agent, providerId = nativeProviderId): string | undefined {
+  if (!agent || !agentIdPattern.test(agent)) return undefined;
+  const provider = providerId.trim() || nativeProviderId;
+  return provider === nativeProviderId
+    ? lastModelPrefix + agent
+    : `${lastModelPrefix}${agent}.${provider}`;
+}
+
+export function readLastUsedModel(
+  agent: Agent,
+  providerId = nativeProviderId,
+): ReplySettings | undefined {
+  const storageKey = lastModelStorageKey(agent, providerId);
+  if (!storageKey) return undefined;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const model = typeof parsed.model === 'string' ? parsed.model.trim() : '';
+    const effort = typeof parsed.effort === 'string' ? parsed.effort.trim() : '';
+    if (!model && !effort) return undefined;
+    return {
+      ...(model && { model }),
+      ...(effort && { effort }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveLastUsedModel(
+  agent: Agent,
+  settings: Pick<ReplySettings, 'model' | 'effort'> | undefined,
+  providerId = nativeProviderId,
+): void {
+  const storageKey = lastModelStorageKey(agent, providerId);
+  if (!storageKey) return;
+  try {
+    const model = typeof settings?.model === 'string' ? settings.model.trim() : '';
+    const effort = typeof settings?.effort === 'string' ? settings.effort.trim() : '';
+    if (!model && !effort) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify({
+        ...(model && { model }),
+        ...(effort && { effort }),
+      }),
+    );
+  } catch {
+    /* Ignore restricted storage environments. */
+  }
+}
+
+/**
+ * Validate remembered model/effort defaults against an optional cached catalog.
+ * Native catalogs are authoritative so obsolete model IDs are dropped, while proxy
+ * free-text models are preserved and only unsupported efforts are stripped.
+ */
+export function resolveRememberedModelSettings(input: {
+  remembered?: Pick<ReplySettings, 'model' | 'effort'>;
+  catalog?: Pick<ReplyModels, 'controls' | 'models' | 'current'>;
+  isProxy: boolean;
+  providerDefaultModel?: string;
+}): ReplySettings | undefined {
+  const { remembered, catalog, isProxy, providerDefaultModel } = input;
+  if (!remembered) return undefined;
+  const model = remembered.model?.trim() || undefined;
+  const effort = remembered.effort?.trim() || undefined;
+  if (!model && !effort) return undefined;
+  if (!catalog) {
+    return {
+      ...(model && { model }),
+      ...(effort && { effort }),
+    };
+  }
+  const hasKnownModels = catalog.models.length > 0;
+  const validModel =
+    !model || isProxy || !hasKnownModels || Boolean(findReplyModel(catalog.models, model))
+      ? model
+      : undefined;
+  const effectiveModelId =
+    validModel ??
+    providerDefaultModel ??
+    catalog.current?.model ??
+    catalog.models.find((m) => m.isDefault)?.id;
+  const selectedModel = findReplyModel(catalog.models, effectiveModelId);
+  const candidate: ReplySettings | undefined =
+    validModel || effort
+      ? {
+          ...(validModel && { model: validModel }),
+          ...(effort && { effort }),
+        }
+      : undefined;
+  return sanitizeModelSettingsForCatalog({
+    catalog,
+    isProxy,
+    selectedModel,
+    value: candidate,
+  });
 }
 
 export type CreationPreset = 'standard' | 'mesh';
@@ -462,8 +568,10 @@ export function rememberCreatedSessionDefaults(input: {
   agent: Agent;
   deviceId: string;
   cwd: string;
+  providerId?: string;
   effectivePermissionMode?: string;
   permissionTouched: boolean;
+  modelTouched?: boolean;
   sessionId: string;
   effectiveSettings?: ReplySettings;
   usingProxy: boolean;
@@ -475,6 +583,17 @@ export function rememberCreatedSessionDefaults(input: {
       saveLastUsedPermission(input.agent, input.effectivePermissionMode);
     } else if (input.permissionTouched) {
       saveLastUsedPermission(input.agent, undefined);
+    }
+    const model = input.effectiveSettings?.model?.trim();
+    const effort = input.effectiveSettings?.effort?.trim();
+    if (model || effort) {
+      saveLastUsedModel(
+        input.agent,
+        { ...(model && { model }), ...(effort && { effort }) },
+        input.providerId,
+      );
+    } else if (input.modelTouched) {
+      saveLastUsedModel(input.agent, undefined, input.providerId);
     }
   }
   if (input.effectiveSettings) {

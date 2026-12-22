@@ -74,3 +74,26 @@ export function shouldShowComposerEscapeStrip({
     Boolean(detail.staleApproval)
   );
 }
+
+export function shouldShowReadOnlyEscapeActions({
+  detail,
+  canEscapeFork,
+  explained,
+}: {
+  detail: Detail;
+  canEscapeFork: boolean;
+  explained: boolean;
+}): boolean {
+  if (canEscapeFork) return true;
+  const state = detail.session.activity.state;
+  const stalledOrBroken =
+    state === 'waiting-approval' ||
+    state === 'waiting-input' ||
+    state === 'failed' ||
+    state === 'unknown' ||
+    Boolean(detail.approvals?.length) ||
+    Boolean(detail.staleApproval);
+  if (stalledOrBroken) return true;
+  if (explained) return false;
+  return detail.access.mode === 'read-only' && detail.access.reason !== 'capability_insufficient';
+}

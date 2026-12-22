@@ -24,8 +24,12 @@ export interface WorkspaceRestartManager {
   readonly canSelfRestart: boolean;
   readonly expectedReturnSec: number;
   claim(): Promise<RestartClaim>;
+  /** Releases a previously claimed slot if handoff was aborted before starting. */
+  releaseClaim(): void;
   /** Runs the detached restart chain. Only invoked after the 202 response is scheduled. */
   runTrigger(): Promise<void>;
+  /** Runs an alternate detached trigger under the same in-flight guard, releasing on error. */
+  runCustomTrigger(trigger: () => Promise<void>): Promise<void>;
 }
 
 export interface CreateWorkspaceRestartDeps {
@@ -121,12 +125,28 @@ export function createWorkspaceRestart(deps: CreateWorkspaceRestartDeps): Worksp
     }
   }
 
+  function releaseClaim(): void {
+    claimedTrigger = undefined;
+    inFlight = false;
+  }
+
+  async function runCustomTrigger(trigger: () => Promise<void>): Promise<void> {
+    try {
+      await trigger();
+    } catch (error) {
+      releaseClaim();
+      throw error;
+    }
+  }
+
   return {
     get canSelfRestart() {
       return deps.canSelfRestart ?? Boolean(resolveTrigger());
     },
     expectedReturnSec,
     claim,
+    releaseClaim,
     runTrigger,
+    runCustomTrigger,
   };
 }

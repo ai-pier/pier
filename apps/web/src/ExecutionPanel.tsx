@@ -183,17 +183,39 @@ export function ExecutionPanel({
     showLastUsed,
   });
   useEffect(() => {
-    if (!catalogData || !modelValue?.effort || !onChangeModel) return;
+    if (!catalogData || !onChangeModel) return;
+    const isProxyMode = isProxy || proxyActive;
+    if (
+      mode === 'create' &&
+      !isProxyMode &&
+      catalogData.models.length > 0 &&
+      modelValue?.model &&
+      !selectedModel
+    ) {
+      const fallbackModel = findReplyModel(
+        catalogData.models,
+        catalogData.current?.model ?? catalogData.models.find((m) => m.isDefault)?.id,
+      );
+      const next = sanitizeModelSettingsForCatalog({
+        catalog: catalogData,
+        isProxy: false,
+        selectedModel: fallbackModel,
+        value: modelValue.effort ? { effort: modelValue.effort } : undefined,
+      });
+      onChangeModel(next);
+      return;
+    }
+    if (!modelValue?.effort) return;
     const sanitized = sanitizeModelSettingsForCatalog({
       catalog: catalogData,
-      isProxy: isProxy || proxyActive,
+      isProxy: isProxyMode,
       selectedModel,
       value: modelValue,
     });
     if (sanitized?.effort !== modelValue.effort) {
       onChangeModel(sanitized);
     }
-  }, [catalogData, isProxy, proxyActive, selectedModel, modelValue, onChangeModel]);
+  }, [catalogData, isProxy, proxyActive, mode, selectedModel, modelValue, onChangeModel]);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;

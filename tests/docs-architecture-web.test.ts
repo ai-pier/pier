@@ -255,12 +255,12 @@ test(
 
     await desktop.close();
 
-    // 2. Mobile (390x844): open via the documentation index, verify light/dark + zh/en + all 4 tabs + zero overflow
+    // 2. Mobile (390x844): open via #architecture deep-link, verify light/dark + zh/en + all 4 tabs + zero overflow
     const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
     bindErrorListeners(mobile, 'mobile');
-    await mobile.goto(`${site.origin}${BASE_PREFIX}?lang=zh`, { waitUntil: 'networkidle' });
-    await mobile.getByRole('button', { name: /^架构设计/ }).click();
-    await mobile.getByTestId('docs-open-interactive-arch').click();
+    await mobile.goto(`${site.origin}${BASE_PREFIX}?lang=zh#architecture`, {
+      waitUntil: 'networkidle',
+    });
     await mobile.locator('[data-testid="arch-interactive-root"]').waitFor();
 
     for (const theme of ['light', 'dark'] as const) {
