@@ -1,10 +1,7 @@
 import { useMemo } from 'react';
-import type { Session } from '@ai-pier/core';
 import type { PierWebPluginHost, PierWebSlotContexts } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
-  type Matter,
-  type MatterSessionBinding,
   type MatterSessionRole,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
@@ -24,8 +21,10 @@ import {
 import type { SidebarScope } from './sidebar-scope.ts';
 import type { SessionActions } from './session-actions.ts';
 import { createSessionRows } from './SidebarSessions.tsx';
+import { SidebarFilteredView, type ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 import { useFocusedMatter } from './useFocusedMatter.tsx';
 import { useMatterPicker } from './useMatterPicker.tsx';
+
 type SidebarContext = PierWebSlotContexts['sidebar.top'];
 
 export interface SidebarProps extends SidebarContext {
@@ -50,18 +49,28 @@ export function SidebarTree(props: SidebarProps) {
     triage,
     isEn,
     hasActiveFilter,
+    clearFilters,
     search,
     grouped,
     dismissals,
   } = props;
   const {
     resolveEffectiveScope,
+    resolveEffectiveFilterScope,
+    syncFilterActive,
+    setFilterScope,
+    toggleFilterScope,
+    clearFilterScope,
     drillMatterId,
     coordReadAt,
     coordReadVersion,
     markCoordinatorRead,
     setScope,
   } = scope;
+
+  // Keep filter-mode state synchronized idempotently even if rendered standalone without partitioner.
+  syncFilterActive(hasActiveFilter);
+
   const matterModel = model(workspace);
   const allSessions = host.getState().sessions;
   const allById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
@@ -82,6 +91,9 @@ export function SidebarTree(props: SidebarProps) {
     findRootMatterId(matterModel, drillMatterId) === effectiveScope
       ? drillMatterId
       : '';
+  const activeFilter = hasActiveFilter
+    ? resolveEffectiveFilterScope(matterModel)
+    : { scope: '', drillId: '' };
 
   const rootStatsMap = useMemo(() => {
     const map = new Map<string, SubtreeStats>();
@@ -90,6 +102,15 @@ export function SidebarTree(props: SidebarProps) {
     }
     return map;
   }, [rootMatters, matterModel, allById, dismissals]);
+
+  const signalRootStatsMap = useMemo(() => {
+    if (!hasActiveFilter) return rootStatsMap;
+    const map = new Map<string, SubtreeStats>();
+    for (const r of rootMatters) {
+      map.set(r.id, computeSubtreeStats(matterModel, r.id, filteredById, dismissals));
+    }
+    return map;
+  }, [hasActiveFilter, rootStatsMap, rootMatters, matterModel, filteredById, dismissals]);
 
   // Prioritize matters needing attention or actively running so live telemetry surfaces first in picker.
   const orderedRoots = useMemo(() => {
@@ -110,31 +131,27 @@ export function SidebarTree(props: SidebarProps) {
     () => allSessions.filter((s) => !matterModel.bindingBySession.has(s.id)),
     [allSessions, matterModel],
   );
+  const standaloneFiltered = useMemo(
+    () => filtered.filter((s) => !matterModel.bindingBySession.has(s.id)),
+    [filtered, matterModel],
+  );
   const standaloneAllCount = standaloneAll.length;
+  const standaloneFilteredCount = standaloneFiltered.length;
+  const standaloneSignalSource = hasActiveFilter ? standaloneFiltered : standaloneAll;
   const standaloneAttentionCount = useMemo(
     () =>
-      standaloneAll.filter((s) => isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals))
-        .length,
-    [standaloneAll, matterModel, dismissals],
+      standaloneSignalSource.filter((s) =>
+        isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals),
+      ).length,
+    [standaloneSignalSource, matterModel, dismissals],
   );
   const standaloneRunningCount = useMemo(
-    () => standaloneAll.filter(isLiveRunning).length,
-    [standaloneAll],
-  );
-  const standaloneFilteredCount = useMemo(
-    () => filtered.filter((s) => !matterModel.bindingBySession.has(s.id)).length,
-    [filtered, matterModel],
+    () => standaloneSignalSource.filter(isLiveRunning).length,
+    [standaloneSignalSource],
   );
 
   const activeCoordinatorEntries = useMemo(() => {
-    const entries: Array<{
-      session: Session;
-      binding: MatterSessionBinding;
-      matter: Matter;
-      attention: boolean;
-      unread: boolean;
-      running: boolean;
-    }> = [];
+    const entries: ActiveCoordinatorEntry[] = [];
     for (const b of matterModel.bindingBySession.values()) {
       if (b.role !== 'coordinator' || b.workState === 'archived') continue;
       const matter = matterModel.matterById.get(b.matterId);
@@ -150,7 +167,7 @@ export function SidebarTree(props: SidebarProps) {
       });
     }
     entries.sort((a, b) => {
-      const tier = (entry: (typeof entries)[number]) =>
+      const tier = (entry: ActiveCoordinatorEntry) =>
         entry.attention ? 0 : entry.unread ? 1 : entry.running ? 2 : 3;
       const tierDiff = tier(a) - tier(b);
       if (tierDiff !== 0) return tierDiff;
@@ -161,33 +178,44 @@ export function SidebarTree(props: SidebarProps) {
     return entries;
   }, [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion]);
 
-  const coordinatorsAttentionCount = useMemo(
-    () => activeCoordinatorEntries.filter((e) => e.attention).length,
-    [activeCoordinatorEntries],
-  );
-  const coordinatorsUnreadCount = useMemo(
-    () => activeCoordinatorEntries.filter((e) => e.unread).length,
-    [activeCoordinatorEntries],
-  );
-  const coordinatorsRunningCount = useMemo(
-    () => activeCoordinatorEntries.filter((e) => e.running).length,
-    [activeCoordinatorEntries],
-  );
   const visibleCoordinatorEntries = useMemo(
     () => activeCoordinatorEntries.filter((e) => filteredById.has(e.session.id)),
     [activeCoordinatorEntries, filteredById],
   );
+  const coordSignalSource = hasActiveFilter ? visibleCoordinatorEntries : activeCoordinatorEntries;
+  const coordinatorsAttentionCount = useMemo(
+    () => coordSignalSource.filter((e) => e.attention).length,
+    [coordSignalSource],
+  );
+  const coordinatorsUnreadCount = useMemo(
+    () => coordSignalSource.filter((e) => e.unread).length,
+    [coordSignalSource],
+  );
+  const coordinatorsRunningCount = useMemo(
+    () => coordSignalSource.filter((e) => e.running).length,
+    [coordSignalSource],
+  );
+
+  const selectedPickerScope = hasActiveFilter ? activeFilter.scope : effectiveScope;
+  const selectedPickerDrill = hasActiveFilter ? activeFilter.drillId : effectiveDrill;
 
   const { scopeBarRef, openPicker, pickerOpen, renderPickerOverlay } = useMatterPicker(props, {
     matterModel,
     allById,
     orderedRoots,
-    effectiveScope,
-    effectiveDrill,
+    selectedScope: selectedPickerScope,
+    selectedDrill: selectedPickerDrill,
     standaloneAllCount,
-    setScope,
+    onSelectScope: (rootId, drillId) => {
+      if (hasActiveFilter) {
+        setFilterScope(rootId, drillId);
+      } else {
+        setScope(rootId, drillId, { autoSelect: true });
+      }
+    },
     create,
   });
+
   const { renderSessionItem, buildMatterSessionLists } = createSessionRows(
     matterModel,
     filteredById,
@@ -201,7 +229,9 @@ export function SidebarTree(props: SidebarProps) {
     effectiveScope,
     buildMatterSessionLists,
   );
+
   if (grouped) return null;
+
   // Zero active matters: render compact header + 1-line hint and separate flat standalone sessions below.
   if (rootMatters.length === 0) {
     return (
@@ -237,73 +267,6 @@ export function SidebarTree(props: SidebarProps) {
     );
   }
 
-  // Render Cross-Matter Global Search / Triage Breakout View
-  function renderGlobalFilteredResults() {
-    const needle = search.trim().toLowerCase();
-    const matchedMatters =
-      needle && triage === 'all'
-        ? matterModel.activeMatters.filter((m) => m.title.toLowerCase().includes(needle))
-        : [];
-    const boundMatches = filtered
-      .filter((s) => matterModel.bindingBySession.has(s.id))
-      .sort((a, b) => {
-        const aAlert = isLiveAttention(a, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
-        const bAlert = isLiveAttention(b, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
-        if (aAlert !== bAlert) return bAlert - aAlert;
-        const aRun = isLiveRunning(a) ? 1 : 0;
-        const bRun = isLiveRunning(b) ? 1 : 0;
-        if (aRun !== bRun) return bRun - aRun;
-        return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
-      });
-
-    if (matchedMatters.length === 0 && boundMatches.length === 0) return null;
-
-    return (
-      <div className="matter-global-results" data-testid="matter-global-results">
-        <div className="matter-global-banner">
-          <span>
-            {isEn
-              ? `Across all matters · ${boundMatches.length} matched`
-              : `跨全部事项 · 命中 ${boundMatches.length} 条`}
-          </span>
-        </div>
-        {matchedMatters.length > 0 && (
-          <div className="matter-quick-jump-list">
-            {matchedMatters.slice(0, 4).map((m) => {
-              const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  className="matter-quick-jump-row"
-                  onClick={() =>
-                    setScope(rootId, m.id === rootId ? '' : m.id, { autoSelect: true })
-                  }
-                >
-                  <Icon name="folder" size={12} />
-                  <span>{m.title}</span>
-                  <Icon name="arrowRight" size={11} />
-                </button>
-              );
-            })}
-          </div>
-        )}
-        {boundMatches.length > 0 && (
-          <ul className="session-list">
-            {boundMatches.map((s) => {
-              const b = matterModel.bindingBySession.get(s.id);
-              const m = b ? matterModel.matterById.get(b.matterId) : undefined;
-              return renderSessionItem(s, {
-                role: b?.role,
-                matterTag: m?.title,
-              });
-            })}
-          </ul>
-        )}
-      </div>
-    );
-  }
-
   function renderCoordinatorsView() {
     if (visibleCoordinatorEntries.length === 0) {
       return (
@@ -332,58 +295,87 @@ export function SidebarTree(props: SidebarProps) {
     );
   }
 
+  function handleJumpToMatter(rootId: string, drillId: string) {
+    if (clearFilters) {
+      setScope(rootId, drillId, { autoSelect: true });
+      clearFilters();
+    } else {
+      setFilterScope(rootId, drillId);
+    }
+  }
+
+  const activeScopeKey = hasActiveFilter ? activeFilter.scope : effectiveScope;
+  const activeDrillKey = hasActiveFilter ? activeFilter.drillId : effectiveDrill;
   const activeMatterTarget =
-    effectiveScope !== STANDALONE_SCOPE && effectiveScope !== COORDINATORS_SCOPE
-      ? matterModel.matterById.get(effectiveDrill || effectiveScope)
+    activeScopeKey && activeScopeKey !== STANDALONE_SCOPE && activeScopeKey !== COORDINATORS_SCOPE
+      ? matterModel.matterById.get(activeDrillKey || activeScopeKey)
       : undefined;
-  const isStandaloneActive = !hasActiveFilter && effectiveScope === STANDALONE_SCOPE;
-  const isCoordinatorsActive = !hasActiveFilter && effectiveScope === COORDINATORS_SCOPE;
-  const isMatterActive =
-    !hasActiveFilter &&
-    effectiveScope !== STANDALONE_SCOPE &&
-    effectiveScope !== COORDINATORS_SCOPE &&
-    !!activeMatterTarget;
+  const isStandaloneActive = activeScopeKey === STANDALONE_SCOPE;
+  const isCoordinatorsActive = activeScopeKey === COORDINATORS_SCOPE;
+  const isMatterActive = Boolean(activeMatterTarget);
 
   let otherAttention = 0;
   let otherRunning = 0;
   let totalMatterAttention = 0;
   let totalMatterRunning = 0;
   for (const r of rootMatters) {
-    const st = rootStatsMap.get(r.id);
+    const st = signalRootStatsMap.get(r.id);
     if (!st) continue;
     totalMatterAttention += st.needsHuman;
     totalMatterRunning += st.running;
-    if (r.id !== effectiveScope) {
+    if (r.id !== activeScopeKey) {
       otherAttention += st.needsHuman;
       otherRunning += st.running;
     }
   }
   const badgeAttention = isMatterActive ? otherAttention : totalMatterAttention;
   const badgeRunning = isMatterActive ? otherRunning : totalMatterRunning;
+  const isRunningTriage = hasActiveFilter && triage === 'running';
+  const showRunningBadge = isRunningTriage
+    ? badgeRunning > 0
+    : badgeAttention === 0 && badgeRunning > 0;
+  const showAttentionBadge = !isRunningTriage && badgeAttention > 0;
+
   const dropdownLabel = activeMatterTarget
     ? activeMatterTarget.title
     : isEn
       ? `Matters (${rootMatters.length})`
       : `事项 (${rootMatters.length})`;
 
-  const coordDotTone =
-    coordinatorsAttentionCount > 0
+  const standaloneDotTone = isStandaloneActive
+    ? null
+    : isRunningTriage
+      ? standaloneRunningCount > 0
+        ? 'live'
+        : null
+      : standaloneAttentionCount > 0
+        ? 'alert'
+        : standaloneRunningCount > 0
+          ? 'live'
+          : null;
+
+  const coordDotTone = isRunningTriage
+    ? coordinatorsRunningCount > 0
+      ? 'live'
+      : null
+    : coordinatorsAttentionCount > 0
       ? 'alert'
-      : coordinatorsUnreadCount > 0
+      : (!hasActiveFilter || triage === 'all') && coordinatorsUnreadCount > 0
         ? 'unread'
         : coordinatorsRunningCount > 0
           ? 'live'
           : null;
+
   const coordBtnTitle =
-    coordinatorsAttentionCount > 0
+    coordDotTone === 'alert'
       ? isEn
         ? `Coordinator sessions across matters (${coordinatorsAttentionCount} needing attention)`
         : `跨事项主控会话（${coordinatorsAttentionCount} 条待介入）`
-      : coordinatorsUnreadCount > 0
+      : coordDotTone === 'unread'
         ? isEn
           ? `Coordinator sessions across matters (${coordinatorsUnreadCount} new repl${coordinatorsUnreadCount > 1 ? 'ies' : 'y'})`
           : `跨事项主控会话（${coordinatorsUnreadCount} 条新回复）`
-        : coordinatorsRunningCount > 0
+        : coordDotTone === 'live'
           ? isEn
             ? `Coordinator sessions across matters (${coordinatorsRunningCount} running)`
             : `跨事项主控会话（${coordinatorsRunningCount} 个运行中）`
@@ -403,15 +395,25 @@ export function SidebarTree(props: SidebarProps) {
           className={'matter-scope-standalone-btn' + (isStandaloneActive ? ' is-active' : '')}
           aria-pressed={isStandaloneActive}
           data-testid="matter-scope-standalone"
-          title={isEn ? 'Standalone sessions' : '未归属任何事项的独立会话'}
-          onClick={() => setScope(STANDALONE_SCOPE, '', { autoSelect: true })}
+          title={
+            hasActiveFilter && isStandaloneActive
+              ? isEn
+                ? 'Click again to show all scopes'
+                : '再次点击返回全部范围'
+              : isEn
+                ? 'Standalone sessions'
+                : '未归属任何事项的独立会话'
+          }
+          onClick={() =>
+            hasActiveFilter
+              ? toggleFilterScope(STANDALONE_SCOPE)
+              : setScope(STANDALONE_SCOPE, '', { autoSelect: true })
+          }
         >
           <span>{isEn ? 'Standalone' : '独立'}</span>
-          {!isStandaloneActive && standaloneAttentionCount > 0 ? (
-            <span className="matter-dot-only is-alert" aria-hidden="true" />
-          ) : !isStandaloneActive && standaloneRunningCount > 0 ? (
-            <span className="matter-dot-only is-live" aria-hidden="true" />
-          ) : null}
+          {standaloneDotTone && (
+            <span className={'matter-dot-only is-' + standaloneDotTone} aria-hidden="true" />
+          )}
         </button>
 
         <button
@@ -419,8 +421,18 @@ export function SidebarTree(props: SidebarProps) {
           className={'matter-scope-coordinators-btn' + (isCoordinatorsActive ? ' is-active' : '')}
           aria-pressed={isCoordinatorsActive}
           data-testid="matter-scope-coordinators"
-          title={coordBtnTitle}
-          onClick={() => setScope(COORDINATORS_SCOPE, '')}
+          title={
+            hasActiveFilter && isCoordinatorsActive
+              ? isEn
+                ? 'Click again to show all scopes'
+                : '再次点击返回全部范围'
+              : coordBtnTitle
+          }
+          onClick={() =>
+            hasActiveFilter
+              ? toggleFilterScope(COORDINATORS_SCOPE)
+              : setScope(COORDINATORS_SCOPE, '')
+          }
         >
           <span>{isEn ? 'Leads' : '主控'}</span>
           {coordDotTone && (
@@ -455,7 +467,7 @@ export function SidebarTree(props: SidebarProps) {
         >
           <Icon name="folder" size={13} />
           <span className="matter-scope-dropdown-label">{dropdownLabel}</span>
-          {badgeAttention > 0 ? (
+          {showAttentionBadge ? (
             <span
               className="matter-signal is-alert"
               data-testid="matter-other-signal"
@@ -472,7 +484,7 @@ export function SidebarTree(props: SidebarProps) {
               <i aria-hidden="true" />
               {badgeAttention}
             </span>
-          ) : badgeRunning > 0 ? (
+          ) : showRunningBadge ? (
             <span
               className="matter-signal is-live"
               data-testid="matter-other-signal"
@@ -508,7 +520,21 @@ export function SidebarTree(props: SidebarProps) {
       </div>
 
       {hasActiveFilter ? (
-        renderGlobalFilteredResults()
+        <SidebarFilteredView
+          matterModel={matterModel}
+          filtered={filtered}
+          search={search}
+          triage={triage}
+          isEn={isEn}
+          dismissals={dismissals}
+          activeFilter={activeFilter}
+          standaloneFilteredCount={standaloneFilteredCount}
+          visibleCoordinatorEntries={visibleCoordinatorEntries}
+          onClearFilterScope={clearFilterScope}
+          onJumpToMatter={handleJumpToMatter}
+          onMarkCoordinatorRead={markCoordinatorRead}
+          renderSessionItem={renderSessionItem}
+        />
       ) : effectiveScope === STANDALONE_SCOPE ? (
         standaloneFilteredCount === 0 ? (
           <p className="matter-node-empty">

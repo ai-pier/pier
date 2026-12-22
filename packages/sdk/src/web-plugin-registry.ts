@@ -391,6 +391,8 @@ export function createPluginRegistry(
           labels = new Map<string, string>();
         let groups = false;
         let suppressStandalone = false;
+        let standaloneFocused = false;
+        let suppressEmptyState = false;
         for (const fn of partitioners) {
           const result = fn(sessions, context);
           for (const id of result.hiddenSessionIds) hidden.add(id);
@@ -398,6 +400,8 @@ export function createPluginRegistry(
           for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
           groups ||= !!result.hasGroups;
           suppressStandalone ||= !!result.suppressStandalone;
+          standaloneFocused ||= !!result.standaloneFocused;
+          suppressEmptyState ||= !!result.suppressEmptyState;
         }
         return {
           hidden,
@@ -405,6 +409,8 @@ export function createPluginRegistry(
           labels,
           groups: groups || !!hidden.size,
           suppressStandalone,
+          standaloneFocused,
+          suppressEmptyState,
         };
       },
       sessionMenuItems(
