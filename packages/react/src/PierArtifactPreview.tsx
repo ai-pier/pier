@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionArtifact } from '@ai-pier/core';
 import type { HLJSApi } from 'highlight.js';
 import { ImageViewport } from './ImageViewport.tsx';
+import { ArtifactPdfView } from './ArtifactPdfView.tsx';
+import { describeArtifactError } from './artifact-error.ts';
 import { RichText } from './flow/RichText.tsx';
 import { formatLineSuffix, type FileLinkRef } from './flow/file-link.ts';
 
@@ -43,137 +45,6 @@ export interface PierArtifactPreviewProps {
   /** Handle nested `file://` links inside Markdown previews. */
   onOpenFile?: (ref: FileLinkRef) => void;
   className?: string;
-}
-
-interface ErrorDetails {
-  status?: number;
-  code?: string;
-  message?: string;
-}
-
-function extractErrorDetails(error: unknown): ErrorDetails {
-  if (!error || typeof error !== 'object') {
-    return { message: typeof error === 'string' ? error : undefined };
-  }
-  const record = error as Record<string, unknown>;
-  return {
-    status: typeof record.status === 'number' ? record.status : undefined,
-    code: typeof record.code === 'string' ? record.code : undefined,
-    message: typeof record.message === 'string' ? record.message : undefined,
-  };
-}
-
-function describeArtifactError(
-  error: unknown,
-  locale: 'zh' | 'en',
-): { title: string; detail: string; status?: number; code?: string; retryable: boolean } {
-  const isEn = locale === 'en';
-  const { status, code, message } = extractErrorDetails(error);
-
-  if (status === 403) {
-    if (code === 'artifact_forbidden') {
-      return {
-        title: isEn ? 'Sensitive file blocked' : '已拦截敏感文件',
-        detail: isEn
-          ? 'Security policy blocks previewing keys, credentials, environment files, and other sensitive paths.'
-          : '出于安全策略，禁止预览密钥、凭据、环境变量等敏感文件。',
-        status,
-        code,
-        retryable: false,
-      };
-    }
-    if (code === 'artifact_not_referenced') {
-      return {
-        title: isEn ? 'File not referenced in session' : '文件未在会话中引用',
-        detail: isEn
-          ? 'Only files explicitly referenced in this session transcript can be previewed.'
-          : '仅允许预览当前会话消息记录中真实引用过的文件路径。',
-        status,
-        code,
-        retryable: false,
-      };
-    }
-    if (code === 'artifact_not_regular_file') {
-      return {
-        title: isEn ? 'Unsupported file target' : '无法预览该路径',
-        detail: isEn
-          ? 'Only regular files can be previewed (directories and special files are blocked).'
-          : '仅支持预览常规文件（不支持目录或特殊设备文件）。',
-        status,
-        code,
-        retryable: false,
-      };
-    }
-    return {
-      title: isEn ? 'Preview not permitted' : '无权预览该产物',
-      detail: isEn
-        ? 'Your current permission level or shared guest session does not allow reading this artifact.'
-        : '当前访问权限或分享访客模式不允许读取该产物文件。',
-      status,
-      code,
-      retryable: false,
-    };
-  }
-
-  if (status === 404) {
-    return {
-      title: isEn ? 'File not found' : '文件不存在或已失效',
-      detail: isEn
-        ? 'The artifact no longer exists on its host device or its symlink is broken.'
-        : '目标产物文件在原设备上不存在、已被移除或软链已失效。',
-      status,
-      code,
-      retryable: true,
-    };
-  }
-
-  if (status === 413 || code === 'artifact_too_large') {
-    return {
-      title: isEn ? 'File exceeds preview limit' : '文件超过预览大小上限',
-      detail: isEn
-        ? 'Files larger than 2 MiB (text/code) or 5 MiB (images) cannot be previewed inline.'
-        : '文本/代码产物上限 2 MiB，图片产物上限 5 MiB，暂不支持在线预览。',
-      status: status ?? 413,
-      code: code ?? 'artifact_too_large',
-      retryable: false,
-    };
-  }
-
-  if (status === 415 || code === 'artifact_unsupported_binary') {
-    return {
-      title: isEn ? 'Binary file not supported' : '暂不支持二进制文件预览',
-      detail: isEn
-        ? 'This file appears to be binary and cannot be rendered as text or an image.'
-        : '检测到该文件为二进制格式，无法作为文本或图片渲染。',
-      status: status ?? 415,
-      code: code ?? 'artifact_unsupported_binary',
-      retryable: false,
-    };
-  }
-
-  if (status === 501 || code === 'artifact_unsupported') {
-    return {
-      title: isEn ? 'Artifact preview unsupported by node' : '远端节点暂不支持产物预览',
-      detail: isEn
-        ? 'The remote device hosting this session runs an older node version. Upgrade it to enable artifact previews.'
-        : '该会话所在设备运行的是旧版节点，请升级节点后再试。',
-      status: status ?? 501,
-      code: code ?? 'artifact_unsupported',
-      retryable: true,
-    };
-  }
-
-  return {
-    title: isEn ? 'Unable to load artifact' : '无法加载产物文件',
-    detail:
-      message ||
-      (isEn
-        ? 'An unexpected error occurred while reading the artifact.'
-        : '读取目标产物时发生异常，请稍后重试。'),
-    status,
-    code,
-    retryable: true,
-  };
 }
 
 const languageFallbackMap: Readonly<Record<string, string>> = {
@@ -674,6 +545,14 @@ export function PierArtifactPreview({
               dataBase64={artifact.dataBase64 ?? ''}
               mimeType={artifact.mimeType}
               name={artifact.name}
+              locale={locale}
+            />
+          ) : artifact.kind === 'pdf' ? (
+            <ArtifactPdfView
+              dataBase64={artifact.dataBase64 ?? ''}
+              mimeType={artifact.mimeType}
+              name={artifact.name}
+              size={artifact.size}
               locale={locale}
             />
           ) : (

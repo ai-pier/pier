@@ -52,6 +52,7 @@ function artifactTabIcon(name: string, kind?: SessionArtifactKind): PierSidePane
   if (kind === 'html') return 'html';
   if (kind === 'markdown') return 'markdown';
   if (kind === 'image') return 'image';
+  if (kind === 'pdf') return 'pdf';
   if (kind === 'code') return 'code';
   return classifyFileLinkIcon(name);
 }

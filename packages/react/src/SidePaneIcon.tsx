@@ -21,6 +21,11 @@ export function SidePaneIcon({ icon, tool }: { icon?: string; tool?: boolean }) 
           <circle cx="8.5" cy="9.5" r="1.5" />
           <path d="m21 16-5-5L6 20" />
         </>
+      ) : kind === 'pdf' ? (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6M8 15h8M8 18h5" />
+        </>
       ) : kind === 'markdown' ? (
         <>
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />

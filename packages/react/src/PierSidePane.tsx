@@ -18,6 +18,7 @@ export type PierSidePaneTabIcon =
   | 'markdown'
   | 'code'
   | 'image'
+  | 'pdf'
   | 'file'
   | 'session'
   | 'terminal'

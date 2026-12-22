@@ -29,8 +29,9 @@ export function registerPublicRoutes({
   authenticateSessionMcp,
 }: ServerContext) {
   // The opaque preview frame renders vetted DOM instructions. Only its dedicated worker runs guest JS.
+  // Allow blob: frames for first-party application/pdf artifact previews created by the web UI.
   const appPolicy =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; frame-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; frame-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
   const previewPolicies = new Map([
     [
       '/assets/pier-html/frame.html',
