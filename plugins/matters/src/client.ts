@@ -34,6 +34,7 @@ import type {
   ImportNativeGroupsResult,
   NativeGroupsListResponse,
 } from './native-groups.ts';
+import type { MatterStarterTemplate } from './starter-templates.ts';
 interface JsonClient {
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
 }
@@ -44,6 +45,20 @@ export class MattersClient {
   }
   mattersWorkspace(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<MatterWorkspaceSnapshot>('/api/matters/workspace', options);
+  }
+  async listTemplates(options: { signal?: AbortSignal } = {}): Promise<MatterStarterTemplate[]> {
+    const res = await this.api.requestJson<{ templates: MatterStarterTemplate[] }>(
+      '/api/matters/templates',
+      options,
+    );
+    return res.templates;
+  }
+  async listActivePluginIds(options: { signal?: AbortSignal } = {}): Promise<string[]> {
+    const res = await this.api.requestJson<Array<{ id?: unknown }>>('/api/plugins', options);
+    if (!Array.isArray(res)) return [];
+    return res
+      .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+      .filter((id) => id.length > 0);
   }
   async listMatters(
     options: { parentId?: string | null; includeArchived?: boolean; signal?: AbortSignal } = {},

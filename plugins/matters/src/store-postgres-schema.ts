@@ -356,6 +356,20 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV11 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 11`,
+    );
+    if (!appliedV11.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.sessions}
+           ADD COLUMN IF NOT EXISTS pending_hint_addon TEXT`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 11, '011_matters_session_pending_hint_addon')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

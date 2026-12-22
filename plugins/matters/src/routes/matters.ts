@@ -31,6 +31,7 @@ export function registerMatterRoutes(
   {
     host,
     store,
+    starterTemplates,
     matterGrants,
     canAccessMatter,
     assertMatterAccess,
@@ -40,6 +41,11 @@ export function registerMatterRoutes(
     resolveCreationOwner,
   }: MatterRouteContext,
 ) {
+  api.get('/matters/templates', async (req) => {
+    assertNoMatterGrant(req);
+    return { templates: [...starterTemplates] };
+  });
+
   api.get('/matters/workspace', async (req) => {
     assertNoMatterGrant(req);
     const snapshot = {

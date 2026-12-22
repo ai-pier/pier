@@ -8,6 +8,8 @@ import { matterContextPackTools } from './tools-context-packs.ts';
 import { matterDispatchTool } from './tools-dispatch.ts';
 import { matterHandoverTool } from './tools-handover.ts';
 import { matterNativeGroupTools } from './tools-native-groups.ts';
+import { matterTemplatesTool } from './tools-templates.ts';
+import { maxBootstrapInitialMemories } from './starter-templates.ts';
 import {
   delegationStatuses,
   matterDefaultPermissionModes,
@@ -74,6 +76,14 @@ const inputs = {
   }),
   matter_bootstrap: z.strictObject({
     title: z.string().min(1).max(matterLimits.titleChars).describe('新事项标题。'),
+    templateId: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        '可选起手模板 ID（先调 matter_templates 获取可用列表）；传入后自动预填记忆骨架、策略与首条 Prompt，显式字段始终覆盖模板默认。',
+      ),
     parentId: z
       .string()
       .min(1)
@@ -150,6 +160,24 @@ const inputs = {
       })
       .optional()
       .describe('可选初始共享记忆，创建事项时同步写入（默认 key 为 "context"）。'),
+    initialMemories: z
+      .array(
+        z.strictObject({
+          key: z.string().regex(matterMemoryKeyPattern).describe('共享记忆主题键。'),
+          title: z.string().min(1).max(matterLimits.memoryTitleChars).describe('共享记忆标题。'),
+          content: z
+            .string()
+            .min(1)
+            .max(matterLimits.memoryContentChars)
+            .describe('共享记忆 Markdown 正文。'),
+          updatedBy: z.string().max(200).optional(),
+        }),
+      )
+      .max(maxBootstrapInitialMemories)
+      .optional()
+      .describe(
+        `可选批量初始共享记忆（最多 ${maxBootstrapInitialMemories} 条）；显式传入时以传入集合为准（覆盖模板默认骨架）。`,
+      ),
   }),
   matter_session_note: z.strictObject({
     sessionId,
@@ -296,7 +324,7 @@ const metadata = {
   matter_bootstrap: {
     title: '一步自举新建事项并绑定/启动主控会话',
     description:
-      '一次调用完成新建事项、可选写入初始共享记忆（默认 key="context"），并原地升格已有会话为主控（coordinatorSessionId）或立即启动全新主控会话（prompt）。当用户在任意普通会话里说「围绕 XX 拉个事项并由你当主控推进」时优先使用。',
+      '一次调用完成新建事项、可选按 templateId 套用起手模板、批量写入初始共享记忆（initialMemories 或 initialMemory），并原地升格已有会话为主控（coordinatorSessionId）或立即启动全新主控会话（prompt / launchCoordinator）。当用户按场景一键建事项或说「围绕 XX 拉个事项并由你当主控推进」时优先使用。',
 
     annotations: {
       readOnlyHint: false,
@@ -535,6 +563,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   }),
   matterDispatchTool,
   matterHandoverTool,
+  matterTemplatesTool,
   ...matterContextPackTools,
   ...matterNativeGroupTools,
 ];

@@ -535,13 +535,14 @@ export class PostgresMattersStore
 
   async getIntroductionState(
     sessionId: string,
-  ): Promise<{ signature?: string; requestId?: string }> {
+  ): Promise<{ signature?: string; requestId?: string; pendingHintAddon?: string }> {
     this.ensureOpen();
     const res = await this.db.query<{
       introduced_signature: string | null;
       introduced_request_id: string | null;
+      pending_hint_addon: string | null;
     }>(
-      `SELECT introduced_signature, introduced_request_id
+      `SELECT introduced_signature, introduced_request_id, pending_hint_addon
          FROM ${this.tables.sessions}
         WHERE session_id = $1`,
       [sessionId],
@@ -550,6 +551,7 @@ export class PostgresMattersStore
     return {
       ...(row?.introduced_signature && { signature: row.introduced_signature }),
       ...(row?.introduced_request_id && { requestId: row.introduced_request_id }),
+      ...(row?.pending_hint_addon && { pendingHintAddon: row.pending_hint_addon }),
     };
   }
 
@@ -561,7 +563,7 @@ export class PostgresMattersStore
     this.ensureOpen();
     const res = await this.db.query(
       `UPDATE ${this.tables.sessions}
-          SET introduced_signature = $1, introduced_request_id = $2, updated_at = $3
+          SET introduced_signature = $1, introduced_request_id = $2, pending_hint_addon = NULL, updated_at = $3
         WHERE session_id = $4`,
       [signature, requestId, new Date().toISOString(), sessionId],
     );

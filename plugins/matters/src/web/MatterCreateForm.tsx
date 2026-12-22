@@ -1,5 +1,5 @@
-import { useEffect, useId, useMemo, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import type { RuntimeSource, Session } from '@ai-pier/core';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import {
@@ -12,11 +12,17 @@ import {
   COORDINATOR_COLDSTART_PREVIEW_EN,
   COORDINATOR_COLDSTART_PREVIEW_ZH,
 } from '../cold-start.ts';
+import { localizeText, type MatterStarterTemplate } from '../starter-templates.ts';
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { MatterBootstrapSection } from './MatterBootstrapSection.tsx';
 import { MatterCreateAdvancedSection } from './MatterCreateAdvancedSection.tsx';
 import { MatterQuickCreateAssist } from './MatterQuickCreateAssist.tsx';
+import {
+  MatterStarterPicker,
+  toInitialMemoriesPayload,
+  type EditableTemplateMemory,
+} from './MatterStarterPicker.tsx';
 import { deriveCreateLaunchDefaults, matterTitlePath } from './matter-create-helpers.ts';
 
 export interface MatterCreateFormProps {
@@ -66,10 +72,133 @@ export function MatterCreateForm({
   const [newMaxRounds, setNewMaxRounds] = useState<number>(matterLimits.defaultMaxAutoRounds);
   const [newAutoWake, setNewAutoWake] = useState(true);
   const [newPermissionMode, setNewPermissionMode] = useState<MatterDefaultPermissionMode | ''>('');
+  const [newCallbackBatchWindowMs, setNewCallbackBatchWindowMs] = useState<number | undefined>(
+    undefined,
+  );
   const [launchCoordinator, setLaunchCoordinator] = useState(false);
   const [launchPrompt, setLaunchPrompt] = useState('');
   const [launchAgent, setLaunchAgent] = useState(defaultAgent);
   const [launchCwd, setLaunchCwd] = useState(defaultCwd);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [templateMemories, setTemplateMemories] = useState<EditableTemplateMemory[]>([]);
+  const lastTemplateSummaryRef = useRef<string | null>(null);
+  const lastTemplatePromptRef = useRef<string | null>(null);
+
+  const locale = isEn ? 'en' : 'zh';
+  const templatesQuery = useQuery({
+    queryKey: ['matters-starter-templates'],
+    queryFn: ({ signal }) =>
+      typeof client.listTemplates === 'function' ? client.listTemplates({ signal }) : [],
+    staleTime: 60_000,
+    retry: false,
+  });
+  const activePluginsQuery = useQuery({
+    queryKey: ['matters-active-plugins'],
+    queryFn: async ({ signal }) => {
+      if (typeof client.listActivePluginIds !== 'function') return [];
+      try {
+        return await client.listActivePluginIds({ signal });
+      } catch {
+        return [];
+      }
+    },
+    staleTime: 60_000,
+    retry: false,
+  });
+  const templates = templatesQuery.data ?? [];
+  const activePluginIds = useMemo(
+    () => (activePluginsQuery.data ? new Set(activePluginsQuery.data) : undefined),
+    [activePluginsQuery.data],
+  );
+  const selectedTemplate = useMemo(
+    () => (selectedTemplateId ? templates.find((t) => t.id === selectedTemplateId) : undefined),
+    [templates, selectedTemplateId],
+  );
+
+  function buildEditableMemories(tpl: MatterStarterTemplate): EditableTemplateMemory[] {
+    return tpl.memorySkeletons.map((skeleton) => ({
+      key: skeleton.key,
+      title: localizeText(skeleton.title, locale),
+      content: localizeText(skeleton.content, locale),
+    }));
+  }
+
+  function handleSelectTemplate(next: MatterStarterTemplate | null) {
+    if (!next) {
+      setSelectedTemplateId(null);
+      setTemplateMemories([]);
+      if (
+        lastTemplateSummaryRef.current !== null &&
+        newSummary === lastTemplateSummaryRef.current
+      ) {
+        setNewSummary('');
+      }
+      if (
+        lastTemplatePromptRef.current !== null &&
+        launchPrompt === lastTemplatePromptRef.current
+      ) {
+        setLaunchPrompt('');
+        setLaunchCoordinator(false);
+      }
+      lastTemplateSummaryRef.current = null;
+      lastTemplatePromptRef.current = null;
+      setNewMaxRounds(matterLimits.defaultMaxAutoRounds);
+      setNewAutoWake(true);
+      setNewPermissionMode('');
+      setNewCallbackBatchWindowMs(undefined);
+      return;
+    }
+
+    const nextSummary = localizeText(next.subtitle, locale);
+    const nextPrompt = localizeText(next.starterPrompt, locale);
+    const shouldReplaceSummary =
+      !newSummary.trim() ||
+      (lastTemplateSummaryRef.current !== null && newSummary === lastTemplateSummaryRef.current);
+    const shouldReplacePrompt =
+      !launchPrompt.trim() ||
+      (lastTemplatePromptRef.current !== null && launchPrompt === lastTemplatePromptRef.current);
+
+    setSelectedTemplateId(next.id);
+    setTemplateMemories(buildEditableMemories(next));
+    if (shouldReplaceSummary) {
+      setNewSummary(nextSummary);
+    }
+    if (shouldReplacePrompt) {
+      setLaunchPrompt(nextPrompt);
+    }
+    lastTemplateSummaryRef.current = nextSummary;
+    lastTemplatePromptRef.current = nextPrompt;
+    setLaunchCoordinator(true);
+    setNewMaxRounds(next.defaultPolicy.defaultMaxAutoRounds ?? matterLimits.defaultMaxAutoRounds);
+    setNewAutoWake(next.defaultPolicy.autoWakeSupervisors ?? true);
+    setNewPermissionMode(next.defaultPolicy.defaultPermissionMode ?? '');
+    setNewCallbackBatchWindowMs(next.defaultPolicy.callbackBatchWindowMs ?? undefined);
+  }
+
+  useEffect(() => {
+    if (!selectedTemplate) return;
+    const nextSummary = localizeText(selectedTemplate.subtitle, locale);
+    const nextPrompt = localizeText(selectedTemplate.starterPrompt, locale);
+    if (lastTemplateSummaryRef.current !== null && newSummary === lastTemplateSummaryRef.current) {
+      setNewSummary(nextSummary);
+    }
+    if (lastTemplatePromptRef.current !== null && launchPrompt === lastTemplatePromptRef.current) {
+      setLaunchPrompt(nextPrompt);
+    }
+    lastTemplateSummaryRef.current = nextSummary;
+    lastTemplatePromptRef.current = nextPrompt;
+    setTemplateMemories((prev) =>
+      prev.map((item) => {
+        const skeleton = selectedTemplate.memorySkeletons.find((s) => s.key === item.key);
+        if (!skeleton) return item;
+        return {
+          ...item,
+          title: item.customTitle ? item.title : localizeText(skeleton.title, locale),
+          content: item.customContent ? item.content : localizeText(skeleton.content, locale),
+        };
+      }),
+    );
+  }, [locale, selectedTemplate?.id]);
 
   useEffect(() => setNewParentId(createParentId ?? ''), [createParentId]);
   useEffect(() => {
@@ -103,17 +232,23 @@ export function MatterCreateForm({
           : undefined;
       return client.bootstrapMatter({
         title: newTitle.trim(),
+        ...(selectedTemplate && {
+          templateId: selectedTemplate.id,
+          locale,
+          initialMemories: toInitialMemoriesPayload(templateMemories),
+        }),
         parentId: newParentId || null,
         summary: newSummary.trim() || undefined,
         policy: {
           defaultMaxAutoRounds: newMaxRounds,
           autoWakeSupervisors: newAutoWake,
           ...(newPermissionMode && { defaultPermissionMode: newPermissionMode }),
+          ...(newCallbackBatchWindowMs !== undefined && {
+            callbackBatchWindowMs: newCallbackBatchWindowMs,
+          }),
         },
         ...(launchCoordinator && {
-          ...(trimmedPrompt
-            ? { prompt: trimmedPrompt }
-            : { launchCoordinator: true, locale: isEn ? 'en' : 'zh' }),
+          ...(trimmedPrompt ? { prompt: trimmedPrompt } : { launchCoordinator: true, locale }),
           ...(launchAgent && { agent: launchAgent }),
           cwd: trimmedCwd,
           ...(inheritedDeviceId && { deviceId: inheritedDeviceId }),
@@ -125,8 +260,13 @@ export function MatterCreateForm({
       setNewTitle('');
       setNewSummary('');
       setNewPermissionMode('');
+      setNewCallbackBatchWindowMs(undefined);
       setLaunchCoordinator(false);
       setLaunchPrompt('');
+      setSelectedTemplateId(null);
+      setTemplateMemories([]);
+      lastTemplateSummaryRef.current = null;
+      lastTemplatePromptRef.current = null;
       onInvalidate();
       if (result.coordinatorSessionId && onBootstrapped) {
         await onBootstrapped(result);
@@ -212,6 +352,40 @@ export function MatterCreateForm({
             </div>
           )}
 
+          <MatterStarterPicker
+            templates={templates}
+            selectedTemplateId={selectedTemplateId}
+            memories={templateMemories}
+            activePluginIds={activePluginIds}
+            isEn={isEn}
+            onSelectTemplate={handleSelectTemplate}
+            onChangeMemory={(key, patch) =>
+              setTemplateMemories((prev) =>
+                prev.map((item) =>
+                  item.key === key
+                    ? {
+                        ...item,
+                        ...(patch.title !== undefined && {
+                          title: patch.title,
+                          customTitle: true,
+                        }),
+                        ...(patch.content !== undefined && {
+                          content: patch.content,
+                          customContent: true,
+                        }),
+                      }
+                    : item,
+                ),
+              )
+            }
+            onRemoveMemory={(key) =>
+              setTemplateMemories((prev) => prev.filter((item) => item.key !== key))
+            }
+            onResetMemories={() => {
+              if (selectedTemplate) setTemplateMemories(buildEditableMemories(selectedTemplate));
+            }}
+          />
+
           <label className="matter-create-field">
             <span className="matter-create-label">{isEn ? 'Title' : '名称'}</span>
             <input
@@ -221,7 +395,13 @@ export function MatterCreateForm({
               className="matter-create-title-input"
               data-testid="matter-create-title"
               placeholder={
-                isEn ? 'e.g. Release prep / Performance tuning' : '例如：发布准备 / 性能优化'
+                selectedTemplate
+                  ? isEn
+                    ? `e.g. ${localizeText(selectedTemplate.title, 'en')}`
+                    : `例如：${localizeText(selectedTemplate.title, 'zh')}`
+                  : isEn
+                    ? 'e.g. Release prep / Performance tuning'
+                    : '例如：发布准备 / 性能优化'
               }
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
@@ -264,9 +444,15 @@ export function MatterCreateForm({
             }}
             onFillTemplate={() => {
               setLaunchCoordinator(true);
-              setLaunchPrompt(
-                isEn ? COORDINATOR_COLDSTART_PREVIEW_EN : COORDINATOR_COLDSTART_PREVIEW_ZH,
-              );
+              const filled = selectedTemplate
+                ? localizeText(selectedTemplate.starterPrompt, locale)
+                : isEn
+                  ? COORDINATOR_COLDSTART_PREVIEW_EN
+                  : COORDINATOR_COLDSTART_PREVIEW_ZH;
+              setLaunchPrompt(filled);
+              if (selectedTemplate) {
+                lastTemplatePromptRef.current = filled;
+              }
             }}
             onAgentChange={setLaunchAgent}
             onCwdChange={setLaunchCwd}

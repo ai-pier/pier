@@ -14,6 +14,8 @@ import {
 import type { PierPluginServerHost, PluginResourceAction } from '@ai-pier/core/runtime';
 import type { RecursiveDelegationEngine } from '../engine.ts';
 import type { MattersStoreLike } from '../store-types.ts';
+import type { MatterStarterTemplate } from '../starter-templates.ts';
+import { BUILTIN_STARTER_TEMPLATES } from '../starter-templates-data.ts';
 
 function running(member: MatterMemberSummary) {
   return member.activity?.state === 'running' || member.activity?.state === 'waiting-approval';
@@ -61,6 +63,7 @@ export function createMatterRouteContext(
   host: PierPluginServerHost,
   store: MattersStoreLike,
   engine: RecursiveDelegationEngine,
+  starterTemplates: readonly MatterStarterTemplate[] = BUILTIN_STARTER_TEMPLATES,
 ) {
   const matterGrants = new WeakMap<object, MatterGrantSummary>();
 
@@ -297,6 +300,7 @@ export function createMatterRouteContext(
     host,
     store,
     engine,
+    starterTemplates,
     matterGrants,
     canAccessMatter,
     assertMatterAccess,

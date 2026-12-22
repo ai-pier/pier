@@ -339,6 +339,7 @@ export interface CreateMatterContext {
   goal?: string;
   acceptanceCriteria?: string;
   maxAutoRounds?: number;
+  coordinatorHintAddon?: string;
 }
 
 export interface MatterMemberSummary extends MatterSessionIndex {
@@ -417,6 +418,8 @@ export interface BootstrapMatterMemoryInput {
 }
 
 export interface BootstrapMatterInput extends CreateMatterInput {
+  /** Optional starter template ID applied as editable defaults during bootstrap. */
+  templateId?: string;
   /** Mode A: promote an existing session in-place as coordinator (`role: 'coordinator'`, `contextMode: 'collaborate'`). */
   coordinatorSessionId?: string;
   /** Mode B: launch a brand-new coordinator session immediately with this initial prompt/goal. */
@@ -437,13 +440,17 @@ export interface BootstrapMatterInput extends CreateMatterInput {
   requestId?: string;
   /** Optional initial shared memory written synchronously when bootstrapping (defaults to key: 'context'). */
   initialMemory?: BootstrapMatterMemoryInput;
+  /** Optional batch of initial shared memories (up to 8 entries); overrides template skeletons when provided. */
+  initialMemories?: UpsertMatterMemoryInput[];
 }
 
 export interface BootstrapMatterResult {
   matter: Matter;
+  templateId?: string;
   coordinatorSessionId?: string;
   binding?: MatterSessionBinding;
   memory?: MatterMemoryEntry;
+  memories?: MatterMemoryEntry[];
   receipt?: Receipt;
   coordinatorHint?: string;
 }
@@ -466,6 +473,8 @@ export interface AssignMatterSessionInput {
   sessionId: string;
   role?: MatterSessionRole;
   contextMode?: MatterContextMode;
+  /** Optional one-time template coordinator hint add-on (<= 80 chars), consumed on first envelope. */
+  pendingHintAddon?: string | null;
 }
 
 export interface UpsertMatterMemoryInput {
@@ -505,6 +514,7 @@ export interface MatterEnvelopeInfo {
   goal?: string;
   acceptanceCriteria?: string;
   memoryKeys?: readonly string[];
+  coordinatorHintAddon?: string;
   hasMcp: boolean;
 }
 
@@ -555,9 +565,11 @@ function cleanInline(value: string, maxChars: number): string {
  * to coordinator in-place (via bootstrap or assign) so mid-turn self-bootstrapping
  * sessions immediately recognize their coordinator role without bloated context.
  */
-export function formatCompactCoordinatorHint(matterTitle: string): string {
+export function formatCompactCoordinatorHint(matterTitle: string, addon?: string): string {
   const title = cleanInline(matterTitle, 80);
-  return `已设为「${title}」主控（Coordinator）：统筹与验收为主、重活优先派发子会话，按需拉取记忆与花名册并沉淀关键决策。`;
+  const base = `已设为「${title}」主控（Coordinator）：统筹与验收为主、重活优先派发子会话，按需拉取记忆与花名册并沉淀关键决策。`;
+  const cleanAddon = addon?.trim() ? cleanInline(addon, 80) : '';
+  return cleanAddon ? `${base} ${cleanAddon}` : base;
 }
 
 /**
@@ -604,6 +616,9 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
         ? '沉淀背景记忆：用 matter_memory_upsert 共享约束和决策。回调后用 session_read 验收，缺漏用 session_send 跟进，达标用 matter_delegate(status="completed") 收口。用 matter_session_note 记录摘要、标签，完结的会话标记 workState="done"。需人工决策时用 matter_escalate。'
         : '用 pier matter memory 记录约束和决策，验收后用 pier matter note 回写摘要和标签，完结的会话标记 --state done。遇到阻塞向用户说明。',
     );
+    if (info.coordinatorHintAddon?.trim()) {
+      lines.push(cleanInline(info.coordinatorHintAddon, 80));
+    }
   } else if (info.hasMcp) {
     lines.push(
       '[hint] 你处于事项协作模式（执行成员）：需要项目背景或已定决策时调用 matter_context 按需读取继承记忆；若发现与组内约束冲突或遇到无法自主决定的阻塞问题，明确说明卡点与选项等待主控或用户决策。',
@@ -788,6 +803,13 @@ const matterContextSchema = z
       .max(matterLimits.maxAutoRounds)
       .optional()
       .describe('自动推进打回上限（防死循环熔断）。'),
+    coordinatorHintAddon: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .optional()
+      .describe('可选一次性模板主控补充提示（<= 80 字符）。'),
   })
   .optional();
 
