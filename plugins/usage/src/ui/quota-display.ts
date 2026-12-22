@@ -1,4 +1,5 @@
 import type { QuotaView, QuotaWindow } from '@ai-pier/core';
+import { quotaTargetKey } from '../quota-model.ts';
 import type { UsageLocale } from './format.ts';
 import { quotaFailureLabel, quotaUnavailableLabel } from './quota-format.ts';
 
@@ -235,4 +236,198 @@ export function headlineWindow(windows: readonly QuotaWindow[]): QuotaWindow | u
       if (a.metric.kind !== 'percent' || b.metric.kind !== 'percent') return 0;
       return a.metric.remainingPercent - b.metric.remainingPercent;
     })[0];
+}
+
+export interface QuotaCardGroup {
+  key: string;
+  primary: QuotaView;
+  members: readonly QuotaView[];
+}
+
+function isScopeUnverifiedView(view: QuotaView): boolean {
+  return view.current.kind === 'unavailable' && view.current.reason === 'scope-unverified';
+}
+
+/**
+ * Only views backed by a server-verified identical runtime account scope on the
+ * same device are eligible to share a card. Any `scope-unverified` view (even if
+ * carrying a stale historical `lastSnapshot`) stays strictly isolated.
+ */
+export function sharedQuotaPoolKey(view: QuotaView): string | undefined {
+  if (view.target.owner.kind !== 'runtime') return undefined;
+  if (isScopeUnverifiedView(view)) return undefined;
+  return `${view.target.deviceId}\0${view.target.quotaScopeId}\0${view.target.accountGeneration}`;
+}
+
+function viewRank(view: QuotaView): number {
+  if (view.current.kind === 'available') return 3;
+  if (view.lastSnapshot) return 2;
+  return quotaCardTier(view) === 'attention' ? 1 : 0;
+}
+
+function viewObservationMs(view: QuotaView): number {
+  const iso =
+    view.fetchedAt ??
+    (view.current.kind === 'available'
+      ? view.current.snapshot.observedAt
+      : view.lastSnapshot?.observedAt);
+  const parsed = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : -1;
+}
+
+function ownerIdForSort(view: QuotaView): string {
+  return view.target.owner.kind === 'runtime'
+    ? view.target.owner.agent
+    : view.target.owner.providerId;
+}
+
+function pickPrimaryView(members: readonly QuotaView[]): QuotaView {
+  return members.toSorted((a, b) => {
+    const rankDiff = viewRank(b) - viewRank(a);
+    if (rankDiff !== 0) return rankDiff;
+    const timeDiff = viewObservationMs(b) - viewObservationMs(a);
+    if (timeDiff !== 0) return timeDiff;
+    const ownerA = ownerIdForSort(a);
+    const ownerB = ownerIdForSort(b);
+    return ownerA.length - ownerB.length || ownerA.localeCompare(ownerB);
+  })[0]!;
+}
+
+/**
+ * Collapse same-device runtime views that share a server-verified account pool
+ * (`quotaScopeId` + `accountGeneration`) into one card group. Distinct accounts
+ * or unverified views always stay separate.
+ */
+export function groupSharedQuotaViews(views: readonly QuotaView[]): QuotaCardGroup[] {
+  const buckets = new Map<string, QuotaView[]>();
+  const order: string[] = [];
+  for (const view of views) {
+    const poolKey = sharedQuotaPoolKey(view);
+    const bucketKey = poolKey ? `pool:${poolKey}` : `single:${quotaTargetKey(view.target)}`;
+    const list = buckets.get(bucketKey);
+    if (list) {
+      list.push(view);
+    } else {
+      buckets.set(bucketKey, [view]);
+      order.push(bucketKey);
+    }
+  }
+  return order.map((bucketKey) => {
+    const members = buckets.get(bucketKey)!;
+    const primary = members.length === 1 ? members[0]! : pickPrimaryView(members);
+    return {
+      key: members.length === 1 ? quotaTargetKey(primary.target) : bucketKey,
+      primary,
+      members,
+    };
+  });
+}
+
+/** Member label prefers a more specific source-provided client label (e.g. `Agy CLI`) when aligned with owner name. */
+export function quotaMemberLabel(view: QuotaView): string {
+  const ownerName = quotaChannelName(view);
+  const snapLabel = (
+    view.current.kind === 'available' ? view.current.snapshot.label : view.lastSnapshot?.label
+  )?.trim();
+  if (
+    snapLabel &&
+    snapLabel.toLowerCase().startsWith(ownerName.toLowerCase() + ' ') &&
+    snapLabel.length > ownerName.length
+  ) {
+    return snapLabel;
+  }
+  return ownerName;
+}
+
+/** Word-level common prefix across shared members (e.g. `Agy` + `Agy App` -> `Agy`). */
+export function sharedGroupTitle(group: QuotaCardGroup): string {
+  if (group.members.length <= 1) return quotaChannelName(group.primary);
+  const wordLists = group.members.map((member) => quotaChannelName(member).split(/\s+/));
+  const prefix: string[] = [];
+  const minLen = Math.min(...wordLists.map((list) => list.length));
+  for (let i = 0; i < minLen; i++) {
+    const candidate = wordLists[0]![i]!;
+    if (wordLists.every((list) => list[i]!.toLowerCase() === candidate.toLowerCase())) {
+      prefix.push(candidate);
+    } else {
+      break;
+    }
+  }
+  return prefix.length > 0 ? prefix.join(' ') : quotaChannelName(group.primary);
+}
+
+/** Localized shared-pool badge listing the collaborating channels. */
+export function sharedGroupBadgeLabel(
+  group: QuotaCardGroup,
+  locale: UsageLocale,
+): string | undefined {
+  if (group.members.length <= 1) return undefined;
+  const names = [...new Set(group.members.map((member) => quotaMemberLabel(member)))].toSorted(
+    (a, b) => a.localeCompare(b),
+  );
+  if (names.length <= 1) return undefined;
+  if (locale === 'en') {
+    const joined =
+      names.length === 2
+        ? `${names[0]} & ${names[1]}`
+        : `${names.slice(0, -1).join(', ')} & ${names[names.length - 1]}`;
+    return `Shared by ${joined}`;
+  }
+  return `${names.join(' + ')} 共用`;
+}
+
+/**
+ * Project a freshly refreshed view onto the refreshed target (including initial
+ * scope establishment where the target key transitions from synthetic to real)
+ * and onto same-device sibling views belonging to the exact same verified pool.
+ */
+export function projectRefreshedQuotaView(
+  existing: QuotaView,
+  updated: QuotaView,
+  refreshedTargetKey?: string,
+): QuotaView {
+  const existingKey = quotaTargetKey(existing.target);
+  if (
+    existingKey === quotaTargetKey(updated.target) ||
+    (refreshedTargetKey !== undefined && existingKey === refreshedTargetKey)
+  ) {
+    return updated;
+  }
+  const existingPool = sharedQuotaPoolKey(existing);
+  const updatedPool = sharedQuotaPoolKey(updated);
+  if (!existingPool || !updatedPool || existingPool !== updatedPool) return existing;
+  const priorLabel =
+    existing.current.kind === 'available'
+      ? existing.current.snapshot.label
+      : existing.lastSnapshot?.label;
+  const current =
+    updated.current.kind === 'available'
+      ? {
+          kind: 'available' as const,
+          snapshot: {
+            ...updated.current.snapshot,
+            target: existing.target,
+            ...(priorLabel ? { label: priorLabel } : {}),
+          },
+        }
+      : updated.current;
+  const lastSnapshot =
+    current.kind === 'available'
+      ? current.snapshot
+      : updated.lastSnapshot
+        ? {
+            ...updated.lastSnapshot,
+            target: existing.target,
+            ...(priorLabel ? { label: priorLabel } : {}),
+          }
+        : existing.lastSnapshot;
+  return {
+    ...existing,
+    current,
+    ...(lastSnapshot && { lastSnapshot }),
+    freshness: updated.freshness,
+    connectivity: updated.connectivity,
+    ...(updated.fetchedAt && { fetchedAt: updated.fetchedAt }),
+    ...(updated.nextRefreshAt && { nextRefreshAt: updated.nextRefreshAt }),
+  };
 }
