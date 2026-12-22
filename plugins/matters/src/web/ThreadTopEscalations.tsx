@@ -382,7 +382,7 @@ export function ThreadTopEscalations({
         >
           <div className="matter-escalation-stack">
             {actionError && (
-              <div className="matter-esc-error" role="alert">
+              <div className="matter-esc-error" role="alert" data-testid="escalation-action-error">
                 <span>{actionError}</span>
                 <button
                   type="button"

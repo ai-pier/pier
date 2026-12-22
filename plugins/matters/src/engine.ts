@@ -182,9 +182,15 @@ export class RecursiveDelegationEngine {
     delegation: MatterDelegation,
     turnStatus: Receipt['turnStatus'] | undefined,
     seqBeforeSend: number,
+    options?: { queued?: boolean },
   ): Promise<MatterDelegation> {
     if (this.closed) return delegation;
     const childId = delegation.childSessionId;
+    const rawTurnStatus: string | undefined = turnStatus;
+    if ((options?.queued || rawTurnStatus === 'queued') && turnStatus !== 'failed') {
+      await this.markChildRunning(delegation.id, childId);
+      return (await this.store.getDelegation(delegation.id)) ?? delegation;
+    }
     const observed = this.sessionEventSequence(childId) > seqBeforeSend;
     const activity =
       turnStatus === 'failed'
