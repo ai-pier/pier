@@ -7,8 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { createPierHub, createPierNode } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
-import { artifactLimits, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
-import { sessionArtifactSchema } from '../apps/daemon/src/federated-service.ts';
+import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
 
 function buildMinimalPdf(title = 'Decision PDF', padBytes = 0): Buffer {
   const safeTitle = title.replace(/[()\\]/g, '');
@@ -57,128 +56,8 @@ async function waitFor<T>(
   throw lastError ?? new Error('Timed out waiting for condition');
 }
 
-test('Federated sessionArtifactSchema discriminatedUnion enforces per-kind bounds and payload shapes', () => {
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/notes.md',
-      name: 'notes.md',
-      kind: 'markdown',
-      mimeType: 'text/markdown',
-      language: 'markdown',
-      size: 12,
-      content: '# Hello world',
-    }).success,
-    true,
-  );
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/report.pdf',
-      name: 'report.pdf',
-      kind: 'pdf',
-      mimeType: 'application/pdf',
-      size: 100,
-      dataBase64: Buffer.from('%PDF-1.4\n').toString('base64'),
-    }).success,
-    true,
-  );
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/chart.png',
-      name: 'chart.png',
-      kind: 'image',
-      mimeType: 'image/png',
-      size: 10,
-      dataBase64: 'iVBORw0KGgo=',
-    }).success,
-    true,
-  );
-
-  // Oversized text artifact (> 2 MiB) MUST be rejected by federated schema
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/huge.txt',
-      name: 'huge.txt',
-      kind: 'text',
-      mimeType: 'text/plain',
-      size: artifactLimits.textBytes + 1,
-      content: 'x',
-    }).success,
-    false,
-  );
-  // Text kind carrying dataBase64 or omitting content MUST be rejected
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/bad.txt',
-      name: 'bad.txt',
-      kind: 'text',
-      mimeType: 'text/plain',
-      size: 4,
-      dataBase64: 'AAAA',
-    }).success,
-    false,
-  );
-  // Image kind with non-image mimeType or > 5 MiB MUST be rejected
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/bad.png',
-      name: 'bad.png',
-      kind: 'image',
-      mimeType: 'application/pdf',
-      size: 4,
-      dataBase64: 'AAAA',
-    }).success,
-    false,
-  );
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/big.png',
-      name: 'big.png',
-      kind: 'image',
-      mimeType: 'image/png',
-      size: artifactLimits.imageBytes + 1,
-      dataBase64: 'AAAA',
-    }).success,
-    false,
-  );
-  // PDF kind with wrong mimeType, content field, or > 20 MiB MUST be rejected
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/bad.pdf',
-      name: 'bad.pdf',
-      kind: 'pdf',
-      mimeType: 'text/html',
-      size: 4,
-      dataBase64: 'AAAA',
-    }).success,
-    false,
-  );
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/bad.pdf',
-      name: 'bad.pdf',
-      kind: 'pdf',
-      mimeType: 'application/pdf',
-      size: 4,
-      content: '%PDF-1.4',
-      dataBase64: 'AAAA',
-    }).success,
-    false,
-  );
-  assert.equal(
-    sessionArtifactSchema.safeParse({
-      path: '/tmp/huge.pdf',
-      name: 'huge.pdf',
-      kind: 'pdf',
-      mimeType: 'application/pdf',
-      size: artifactLimits.pdfBytes + 1,
-      dataBase64: 'AAAA',
-    }).success,
-    false,
-  );
-});
-
 test(
-  'Bare absolute Markdown links (inline styles, ref links, escaped parens) + PDF preview/download/popup/revoke + chunked federated PDF E2E',
+  'Bare absolute Markdown links (inline styles, ref links, multiline escaped parens) + PDF preview/download/popup/revoke + chunked federated PDF E2E',
   { timeout: 90_000 },
   async (t: TestContext) => {
     const root = await mkdtemp(join(tmpdir(), 'pier-bare-pdf-e2e-'));
@@ -253,11 +132,11 @@ test(
     const escapedPdf2 = pdfFile2.replace(/\(/g, '\\(').replace(/\)/g, '\\)');
     const assistantReply = [
       '调研交付物已全部生成：',
-      `[**查看交互式调研报告**](${htmlFile}) · [PDF 决策版][exec-pdf] · [完整技术附录](${mdFile}) · [补充幻灯片](${escapedPdf2})`,
+      `[**查看交互式调研报告**](${htmlFile}) · [PDF 决策版][exec-pdf] · [完整技术附录](${mdFile}) · [补充幻灯片](\n${escapedPdf2})`,
       `关键实现见 [\`engine.ts\`](${tsFile}:3:2)。`,
       '非文件导航示例（绝不能误判为文件芯片）：[设置](/settings) · [会话接口](/api/sessions) · [协议相对链接](//evil.example/report.pdf)',
       '',
-      `[exec-pdf]: ${pdfFile}`,
+      `[exec-pdf]:\n  ${pdfFile}`,
     ].join('\n\n');
 
     const localAdapter: Adapter = {

@@ -2,8 +2,6 @@ import { readFederatedQuotaAttribution } from './federated-quota.ts';
 import type { LocalQuotaService } from '@ai-pier/core';
 import {
   agentName,
-  artifactLimits,
-  imageMimeByExt,
   PierError,
   nativeProviderId,
   normalizeSourceIssueSeverity,
@@ -59,50 +57,8 @@ import { asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStorage, JournalStoreInput } from './storage/types.ts';
 import type { CollaborativeCreation, RemoteCreationSecurity } from './create-session.ts';
 
-const maxImageBase64Length = Math.ceil(artifactLimits.imageBytes / 3) * 4;
-const maxPdfBase64Length = Math.ceil(artifactLimits.pdfBytes / 3) * 4;
-const allowedImageMimeTypes = new Set(Object.values(imageMimeByExt));
-
-const artifactBaseFields = {
-  path: z.string().min(1).max(4096),
-  name: z.string().min(1).max(512),
-  truncated: z.boolean().optional(),
-};
-
-const textArtifactFields = {
-  ...artifactBaseFields,
-  mimeType: z.string().min(1).max(128),
-  language: z.string().min(1).max(64).optional(),
-  size: z.number().int().nonnegative().max(artifactLimits.textBytes),
-  content: z.string().max(artifactLimits.textBytes),
-};
-
-export const sessionArtifactSchema = z.discriminatedUnion('kind', [
-  z.object({ ...textArtifactFields, kind: z.literal('text') }).strict(),
-  z.object({ ...textArtifactFields, kind: z.literal('markdown') }).strict(),
-  z.object({ ...textArtifactFields, kind: z.literal('html') }).strict(),
-  z.object({ ...textArtifactFields, kind: z.literal('code') }).strict(),
-  z
-    .object({
-      ...artifactBaseFields,
-      kind: z.literal('image'),
-      mimeType: z
-        .string()
-        .refine((value) => allowedImageMimeTypes.has(value), 'unsupported image mimeType'),
-      size: z.number().int().nonnegative().max(artifactLimits.imageBytes),
-      dataBase64: z.string().min(1).max(maxImageBase64Length),
-    })
-    .strict(),
-  z
-    .object({
-      ...artifactBaseFields,
-      kind: z.literal('pdf'),
-      mimeType: z.literal('application/pdf'),
-      size: z.number().int().nonnegative().max(artifactLimits.pdfBytes),
-      dataBase64: z.string().min(1).max(maxPdfBase64Length),
-    })
-    .strict(),
-]);
+import { sessionArtifactSchema } from './artifact-schema.ts';
+export { sessionArtifactSchema };
 
 const detailSchema = z
   .object({
