@@ -8,6 +8,7 @@ import {
   type ChannelQuotaExhaustion,
   type Detail,
   type PierEvent,
+  type QuotaBinding,
 } from '@ai-pier/core';
 import type { EventStorage } from './storage/event-types.ts';
 
@@ -96,7 +97,8 @@ export class QuotaExhaustionStore {
         ON channel_quota_exhaustions(expires_at_ms);`);
   }
 
-  record(input: RecordChannelExhaustionInput): ChannelQuotaExhaustion {
+  record(input: RecordChannelExhaustionInput): ChannelQuotaExhaustion | undefined {
+    if (this.closed) return undefined;
     const nowMs = input.nowMs ?? this.now();
     const providerId = normalizeProvider(input.providerId);
     const observedAt =
@@ -108,11 +110,9 @@ export class QuotaExhaustionStore {
     let expiresAtMs = nowMs + this.defaultTtlMs;
     if (input.resetsAt) {
       const parsedReset = Date.parse(input.resetsAt);
-      if (Number.isFinite(parsedReset)) {
+      if (Number.isFinite(parsedReset) && parsedReset > nowMs) {
         resetsAt = new Date(parsedReset).toISOString();
-        if (parsedReset > nowMs) {
-          expiresAtMs = Math.min(parsedReset, nowMs + MAX_QUOTA_EXHAUSTION_TTL_MS);
-        }
+        expiresAtMs = Math.min(parsedReset, nowMs + MAX_QUOTA_EXHAUSTION_TTL_MS);
       }
     }
     const expiresAt = new Date(expiresAtMs).toISOString();
@@ -224,12 +224,15 @@ export class QuotaExhaustionStore {
   }
 }
 
+const MAX_TRACKED_EXHAUSTED_SESSIONS = 2048;
+
 export function bindQuotaExhaustionObserver(options: {
   events: EventStorage;
   exhaustions: QuotaExhaustionStore;
   resolveSessionProvider: (sessionId: string) => string | undefined;
 }): () => void {
   const { events, exhaustions, resolveSessionProvider } = options;
+  const sessionExhaustedProviders = new Map<string, string>();
   return events.subscribe(({ event }: { event: PierEvent }) => {
     if (event.source === 'plugin' || event.sessionId.startsWith('device.')) return;
     const failure = event.lastFailure;
@@ -244,6 +247,11 @@ export function bindQuotaExhaustionObserver(options: {
         detail: failure.detail,
         observedAt: failure.observedAt ?? event.observedAt,
       });
+      if (sessionExhaustedProviders.size >= MAX_TRACKED_EXHAUSTED_SESSIONS) {
+        const oldest = sessionExhaustedProviders.keys().next().value;
+        if (oldest !== undefined) sessionExhaustedProviders.delete(oldest);
+      }
+      sessionExhaustedProviders.set(event.sessionId, normalizeProvider(providerId));
       return;
     }
     if (
@@ -252,8 +260,20 @@ export function bindQuotaExhaustionObserver(options: {
         event.activity?.state === 'idle' &&
         event.previousState === 'running')
     ) {
-      const providerId = resolveSessionProvider(event.sessionId) ?? nativeProviderId;
-      exhaustions.clear(event.agent, providerId);
+      const candidates = new Set<string>([
+        normalizeProvider(resolveSessionProvider(event.sessionId)),
+      ]);
+      const payloadProvider =
+        typeof event.payload?.providerId === 'string' ? event.payload.providerId.trim() : undefined;
+      if (payloadProvider) candidates.add(normalizeProvider(payloadProvider));
+      const rememberedProvider = sessionExhaustedProviders.get(event.sessionId);
+      if (rememberedProvider) {
+        candidates.add(rememberedProvider);
+        sessionExhaustedProviders.delete(event.sessionId);
+      }
+      for (const providerId of candidates) {
+        exhaustions.clear(event.agent, providerId);
+      }
     }
   });
 }
@@ -261,7 +281,7 @@ export function bindQuotaExhaustionObserver(options: {
 export function createServerQuotaExhaustions(options: {
   directory: string;
   events: EventStorage;
-  resolveSessionProvider: (sessionId: string) => string | undefined;
+  quotaBindings: () => readonly QuotaBinding[];
   override?: QuotaExhaustionStore;
 }): { store: QuotaExhaustionStore; ownsStore: boolean; unsubscribe: () => void } {
   const ownsStore = !options.override;
@@ -269,7 +289,14 @@ export function createServerQuotaExhaustions(options: {
   const unsubscribe = bindQuotaExhaustionObserver({
     events: options.events,
     exhaustions: store,
-    resolveSessionProvider: options.resolveSessionProvider,
+    resolveSessionProvider: (sessionId) => {
+      const dot = sessionId.lastIndexOf('.');
+      if (dot <= 0) return undefined;
+      return options
+        .quotaBindings()
+        .find((b) => b.sourceBindingId === sessionId.slice(0, dot))
+        ?.assignedProvider(sessionId.slice(dot + 1));
+    },
   });
   return { store, ownsStore, unsubscribe };
 }

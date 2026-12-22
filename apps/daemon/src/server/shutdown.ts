@@ -159,6 +159,14 @@ export function registerServerShutdown(context: ServerContext): void {
     60,
   );
 
+  shutdownPhases.register(
+    'afterTransport',
+    'unsubscribe-quota-exhaustions',
+    () => {
+      unsubscribeQuotaExhaustions();
+    },
+    69,
+  );
   if (quotaStore) {
     shutdownPhases.register(
       'afterTransport',
@@ -184,7 +192,6 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'unsubscribe-hooks-and-diagnostics',
     () => {
-      unsubscribeQuotaExhaustions();
       unsubscribeOnEvent?.();
       closeSessionHooks();
       unsubscribeBusEvents();

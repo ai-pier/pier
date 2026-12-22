@@ -118,6 +118,51 @@ test('sanitizeFailureDetail redacts secrets and enforces bounded length', () => 
   assert.ok(!sanitized.includes('tok_secret999'));
   assert.match(sanitized, /\[REDACTED\]/);
   assert.ok(sanitized.endsWith('…'));
+
+  // P1-1: JSON double-quoted & single/double-quoted key-value secrets must be redacted.
+  const jsonPayload =
+    'Upstream error: {"password":"hunter2","api_key":"sk-proj-abcdef1234567890","secret":"top-secret"} ' +
+    'and password=\'hunter2\' and auth_token="tok_quoted_secret"';
+  const redactedJson = sanitizeFailureDetail(jsonPayload, 280);
+  assert.ok(!redactedJson.includes('hunter2'), `leaked password: ${redactedJson}`);
+  assert.ok(!redactedJson.includes('sk-proj-abcdef1234567890'), `leaked api_key: ${redactedJson}`);
+  assert.ok(!redactedJson.includes('top-secret'), `leaked secret: ${redactedJson}`);
+  assert.ok(!redactedJson.includes('tok_quoted_secret'), `leaked auth_token: ${redactedJson}`);
+  assert.match(redactedJson, /"password":"\[REDACTED\]"/);
+  assert.match(redactedJson, /"api_key":"\[REDACTED\]"/);
+  assert.match(redactedJson, /password='\[REDACTED\]'/);
+});
+
+test('classifyTurnFailure guards out-of-range numeric timestamps and ignores past prose dates without reset context', () => {
+  const refMs = Date.parse('2026-12-22T10:00:00.000Z');
+
+  // P1-2: Extreme numeric timestamps must never throw RangeError.
+  for (const badTs of [Number.MAX_SAFE_INTEGER, 1e16, 1e20, -100, Number.POSITIVE_INFINITY]) {
+    const out = classifyTurnFailure({
+      text: '本轮执行失败',
+      detail: {
+        code: 'usage_limit_exceeded',
+        resets_at: badTs,
+        retry_after: badTs,
+        message: 'You hit your usage limit.',
+      },
+      nowMs: refMs,
+    });
+    assert.equal(out.kind, 'quota_exhausted');
+    assert.equal(out.resetsAt, undefined, `badTs=${String(badTs)} must not produce resetsAt`);
+  }
+
+  // P1-3: Past prose/log dates without reset cues must not be misparsed as resetsAt.
+  const pastProse = classifyTurnFailure({
+    text: '本轮执行失败',
+    detail: {
+      code: 'usage_limit_exceeded',
+      message: '2026-12-22T09:00:00Z ERROR Account created Jan 5th, 2024 09:00 AM. Quota exceeded.',
+    },
+    nowMs: refMs,
+  });
+  assert.equal(pastProse.kind, 'quota_exhausted');
+  assert.equal(pastProse.resetsAt, undefined);
 });
 
 test('extractLastTurnFailure derives failure only when latest turn is failed and strips mention envelopes for last user text', () => {

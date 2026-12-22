@@ -1,6 +1,19 @@
 const DEFAULT_MAX_DETAIL_CHARS = 280;
 const MAX_EXTRACT_DEPTH = 4;
 const MAX_RELATIVE_RESET_MS = 30 * 24 * 60 * 60 * 1000;
+const MIN_VALID_YEAR = 2000;
+const MAX_VALID_YEAR = 2100;
+
+const SECRET_KEYS =
+  'api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|authorization|cookie';
+const JSON_SECRET_RE = new RegExp(`("(?:${SECRET_KEYS})"\\s*:\\s*")((?:\\\\.|[^"\\\\])+)(")`, 'gi');
+const QUOTED_SECRET_RE = new RegExp(
+  `(['"]?\\b(?:${SECRET_KEYS})\\b['"]?\\s*[:=]\\s*)(['"])((?:\\\\.|[^'"\\\\])+)\\2`,
+  'gi',
+);
+const BARE_SECRET_RE = new RegExp(`\\b(${SECRET_KEYS})\\s*([:=])\\s*([^\\s,;'"}\\]\\)]+)`, 'gi');
+const RESET_CONTEXT_RE =
+  /(?:try again|retry|resets?|available|resume|unlocks?|after|until)\b.{0,32}$/i;
 
 const MONTHS: Readonly<Record<string, number>> = {
   jan: 0,
@@ -36,6 +49,20 @@ export interface ExtractedFailureFields {
   resetsAt?: string;
 }
 
+function toValidatedIso(ms: number): string | undefined {
+  if (!Number.isFinite(ms)) return undefined;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const year = date.getUTCFullYear();
+  if (year < MIN_VALID_YEAR || year > MAX_VALID_YEAR) return undefined;
+  return date.toISOString();
+}
+
+function hasResetCueBefore(raw: string, matchIndex: number): boolean {
+  const prefix = raw.slice(Math.max(0, matchIndex - 48), matchIndex);
+  return RESET_CONTEXT_RE.test(prefix);
+}
+
 export function sanitizeFailureDetail(raw: string, maxChars = DEFAULT_MAX_DETAIL_CHARS): string {
   const limit = Math.max(16, Math.floor(maxChars));
   let cleaned = raw
@@ -44,110 +71,148 @@ export function sanitizeFailureDetail(raw: string, maxChars = DEFAULT_MAX_DETAIL
     .trim();
   if (!cleaned) return '';
   cleaned = cleaned
+    .replace(JSON_SECRET_RE, '$1[REDACTED]$3')
+    .replace(QUOTED_SECRET_RE, '$1$2[REDACTED]$2')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]')
     .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED]')
     .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|authorization|cookie)\s*([:=])\s*([^\s,;'"}\]]+)/gi,
-      '$1$2[REDACTED]',
-    )
+    .replace(BARE_SECRET_RE, '$1$2[REDACTED]')
     .replace(/([?&](?:api_?key|token|key|secret|password|auth)=)[^&\s]+/gi, '$1[REDACTED]');
   if (cleaned.length <= limit) return cleaned;
   return cleaned.slice(0, limit - 1).trimEnd() + '…';
 }
 
-function parseIsoCandidate(raw: string): string | undefined {
-  const isoMatch =
-    /\b(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2}|\s*(?:UTC|GMT))\b/i.exec(
-      raw,
-    );
-  if (!isoMatch) return undefined;
-  const year = Number(isoMatch[1]);
-  const month = Number(isoMatch[2]);
-  const day = Number(isoMatch[3]);
-  const hour = Number(isoMatch[4]);
-  const minute = Number(isoMatch[5]);
-  const second = isoMatch[6] ? Number(isoMatch[6]) : 0;
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
-    return undefined;
+function parseIsoCandidate(
+  raw: string,
+  options?: { requireContextOrFuture?: boolean; referenceMs?: number },
+): string | undefined {
+  const re =
+    /\b(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2}|\s*(?:UTC|GMT))\b/gi;
+  for (const isoMatch of raw.matchAll(re)) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const hour = Number(isoMatch[4]);
+    const minute = Number(isoMatch[5]);
+    const second = isoMatch[6] ? Number(isoMatch[6]) : 0;
+    if (
+      year < MIN_VALID_YEAR ||
+      year > MAX_VALID_YEAR ||
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
+    ) {
+      continue;
+    }
+    let tz = isoMatch[7].trim().toUpperCase();
+    if (tz === 'UTC' || tz === 'GMT') tz = 'Z';
+    else if (/^[+-]\d{4}$/.test(tz)) tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
+    const normalized = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}T${isoMatch[4]}:${isoMatch[5]}:${String(second).padStart(2, '0')}${tz}`;
+    const parsed = new Date(normalized);
+    if (Number.isNaN(parsed.getTime())) continue;
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      continue;
+    }
+    const iso = toValidatedIso(parsed.getTime());
+    if (!iso) continue;
+    if (options?.requireContextOrFuture) {
+      const refMs = options.referenceMs ?? Date.now();
+      const idx = isoMatch.index ?? 0;
+      if (parsed.getTime() <= refMs && !hasResetCueBefore(raw, idx)) continue;
+    }
+    return iso;
   }
-  let tz = isoMatch[7].trim().toUpperCase();
-  if (tz === 'UTC' || tz === 'GMT') tz = 'Z';
-  else if (/^[+-]\d{4}$/.test(tz)) tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
-  const normalized = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}T${isoMatch[4]}:${isoMatch[5]}:${String(second).padStart(2, '0')}${tz}`;
-  const parsed = new Date(normalized);
-  if (Number.isNaN(parsed.getTime())) return undefined;
-  const check = new Date(Date.UTC(year, month - 1, day));
-  if (
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== month - 1 ||
-    check.getUTCDate() !== day
-  ) {
-    return undefined;
-  }
-  return parsed.toISOString();
+  return undefined;
 }
 
-function parseHumanMonthDate(raw: string): string | undefined {
-  const match =
-    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,|\s)+\s*(\d{4})(?:,?\s*(?:at\s+)?)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?(?:\s*(UTC|GMT|[+-]\d{2}:?\d{2}))?\b/i.exec(
-      raw,
-    );
-  if (!match) return undefined;
-  const monthIndex = MONTHS[match[1].toLowerCase()];
-  if (monthIndex === undefined) return undefined;
-  const day = Number(match[2]);
-  const year = Number(match[3]);
-  let hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = match[6] ? Number(match[6]) : 0;
-  const meridiem = match[7]?.toUpperCase();
-  const tzRaw = match[8]?.trim().toUpperCase();
-  if (year < 2000 || year > 2100 || day < 1 || day > 31 || minute > 59 || second > 59) {
-    return undefined;
-  }
-  if (meridiem) {
-    if (hour < 1 || hour > 12) return undefined;
-    if (meridiem === 'AM') hour = hour === 12 ? 0 : hour;
-    else hour = hour === 12 ? 12 : hour + 12;
-  } else if (hour > 23) {
-    return undefined;
-  }
-  if (tzRaw) {
-    let offsetMinutes = 0;
-    if (tzRaw !== 'UTC' && tzRaw !== 'GMT') {
-      const sign = tzRaw.startsWith('-') ? -1 : 1;
-      const digits = tzRaw.slice(1).replace(':', '');
-      const oh = Number(digits.slice(0, 2));
-      const om = Number(digits.slice(2, 4));
-      if (oh > 14 || om > 59) return undefined;
-      offsetMinutes = sign * (oh * 60 + om);
-    }
-    const utcMs = Date.UTC(year, monthIndex, day, hour, minute, second) - offsetMinutes * 60_000;
-    const verify = new Date(Date.UTC(year, monthIndex, day));
+function parseHumanMonthDate(
+  raw: string,
+  options?: { requireContextOrFuture?: boolean; referenceMs?: number },
+): string | undefined {
+  const re =
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,|\s)+\s*(\d{4})(?:,?\s*(?:at\s+)?)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?(?:\s*(UTC|GMT|[+-]\d{2}:?\d{2}))?\b/gi;
+  for (const match of raw.matchAll(re)) {
+    const monthIndex = MONTHS[match[1].toLowerCase()];
+    if (monthIndex === undefined) continue;
+    const day = Number(match[2]);
+    const year = Number(match[3]);
+    let hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] ? Number(match[6]) : 0;
+    const meridiem = match[7]?.toUpperCase();
+    const tzRaw = match[8]?.trim().toUpperCase();
     if (
-      verify.getUTCFullYear() !== year ||
-      verify.getUTCMonth() !== monthIndex ||
-      verify.getUTCDate() !== day
+      year < MIN_VALID_YEAR ||
+      year > MAX_VALID_YEAR ||
+      day < 1 ||
+      day > 31 ||
+      minute > 59 ||
+      second > 59
     ) {
-      return undefined;
+      continue;
     }
-    return new Date(utcMs).toISOString();
+    if (meridiem) {
+      if (hour < 1 || hour > 12) continue;
+      if (meridiem === 'AM') hour = hour === 12 ? 0 : hour;
+      else hour = hour === 12 ? 12 : hour + 12;
+    } else if (hour > 23) {
+      continue;
+    }
+    let timestampMs: number;
+    if (tzRaw) {
+      let offsetMinutes = 0;
+      if (tzRaw !== 'UTC' && tzRaw !== 'GMT') {
+        const sign = tzRaw.startsWith('-') ? -1 : 1;
+        const digits = tzRaw.slice(1).replace(':', '');
+        const oh = Number(digits.slice(0, 2));
+        const om = Number(digits.slice(2, 4));
+        if (oh > 14 || om > 59) continue;
+        offsetMinutes = sign * (oh * 60 + om);
+      }
+      const verify = new Date(Date.UTC(year, monthIndex, day));
+      if (
+        verify.getUTCFullYear() !== year ||
+        verify.getUTCMonth() !== monthIndex ||
+        verify.getUTCDate() !== day
+      ) {
+        continue;
+      }
+      timestampMs = Date.UTC(year, monthIndex, day, hour, minute, second) - offsetMinutes * 60_000;
+    } else {
+      const local = new Date(year, monthIndex, day, hour, minute, second, 0);
+      if (
+        Number.isNaN(local.getTime()) ||
+        local.getFullYear() !== year ||
+        local.getMonth() !== monthIndex ||
+        local.getDate() !== day ||
+        local.getHours() !== hour ||
+        local.getMinutes() !== minute
+      ) {
+        continue;
+      }
+      timestampMs = local.getTime();
+    }
+    const iso = toValidatedIso(timestampMs);
+    if (!iso) continue;
+    if (options?.requireContextOrFuture) {
+      const refMs = options.referenceMs ?? Date.now();
+      const idx = match.index ?? 0;
+      if (timestampMs <= refMs && !hasResetCueBefore(raw, idx)) continue;
+    }
+    return iso;
   }
-  const local = new Date(year, monthIndex, day, hour, minute, second, 0);
-  if (
-    Number.isNaN(local.getTime()) ||
-    local.getFullYear() !== year ||
-    local.getMonth() !== monthIndex ||
-    local.getDate() !== day ||
-    local.getHours() !== hour ||
-    local.getMinutes() !== minute
-  ) {
-    return undefined;
-  }
-  return local.toISOString();
+  return undefined;
 }
 
 function parseRelativeReset(raw: string, referenceMs: number): string | undefined {
@@ -172,16 +237,17 @@ function parseRelativeReset(raw: string, referenceMs: number): string | undefine
     else if (unit.startsWith('s')) totalMs += value * 1000;
   }
   if (totalMs <= 0 || totalMs > MAX_RELATIVE_RESET_MS) return undefined;
-  return new Date(referenceMs + totalMs).toISOString();
+  return toValidatedIso(referenceMs + totalMs);
 }
 
 export function parseResetTimestamp(text: string, referenceMs?: number): string | undefined {
   if (!text) return undefined;
-  const iso = parseIsoCandidate(text);
-  if (iso) return iso;
-  const human = parseHumanMonthDate(text);
-  if (human) return human;
   const ref = referenceMs ?? Date.now();
+  const scanOpts = { requireContextOrFuture: true, referenceMs: ref };
+  const iso = parseIsoCandidate(text, scanOpts);
+  if (iso) return iso;
+  const human = parseHumanMonthDate(text, scanOpts);
+  if (human) return human;
   return Number.isFinite(ref) ? parseRelativeReset(text, ref) : undefined;
 }
 
@@ -193,14 +259,14 @@ function parseExplicitTimestamp(value: unknown, refMs: number): string | undefin
     if (direct) return direct;
     const num = Number(trimmed);
     if (Number.isFinite(num) && num > 0 && num <= MAX_RELATIVE_RESET_MS / 1000) {
-      return new Date(refMs + num * 1000).toISOString();
+      return toValidatedIso(refMs + num * 1000);
     }
     return undefined;
   }
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    if (value >= 1e12) return new Date(value).toISOString();
-    if (value >= 1e9) return new Date(value * 1000).toISOString();
-    if (value <= MAX_RELATIVE_RESET_MS / 1000) return new Date(refMs + value * 1000).toISOString();
+    if (value >= 1e12) return toValidatedIso(value);
+    if (value >= 1e9) return toValidatedIso(value * 1000);
+    if (value <= MAX_RELATIVE_RESET_MS / 1000) return toValidatedIso(refMs + value * 1000);
   }
   return undefined;
 }

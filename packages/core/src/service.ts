@@ -41,7 +41,7 @@ import type {
 import {
   agentIdPattern,
   agentName,
-  extractLastTurnFailure,
+  attachScopedDetailFailure,
   PierError,
   historyLimits,
   nativeIdPattern,
@@ -226,14 +226,6 @@ export class PierService {
     return [...this.bindings].map(([sourceBindingId, adapter]) =>
       createQuotaBinding(sourceBindingId, adapter, this.roots.get(sourceBindingId)!.label),
     );
-  }
-
-  /** Read the adapter-owned provider assignment for a local session ID without listing history. */
-  sessionProvider(id: string): string | undefined {
-    const dot = id.lastIndexOf('.');
-    if (dot <= 0) return undefined;
-    const adapter = this.bindings.get(id.slice(0, dot));
-    return adapter?.sessionProvider?.(id.slice(dot + 1));
   }
 
   /** Resolve an existing public ID directly, including source visibility, without listing history. */
@@ -525,26 +517,13 @@ export class PierService {
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(detail.session)) return notFound();
     detail = this.ownership.detail(id, detail);
-    const baseSession = this.summary(id, adapter, detail.session);
-    const lastFailure =
-      detail.lastFailure ??
-      extractLastTurnFailure({
-        messages: detail.messages,
-        turns: detail.turns,
-        session: baseSession,
-        provider: baseSession.provider ?? detail.provider,
-        replySelection: detail.replySelection,
-      });
-    const { lastFailure: _rawFailure, ...restDetail } = detail;
-    const session: Session = lastFailure ? { ...baseSession, lastFailure } : baseSession;
+    const scoped = attachScopedDetailFailure(detail, this.summary(id, adapter, detail.session));
     return {
-      ...restDetail,
-      session,
-      ...(lastFailure && { lastFailure }),
+      ...scoped,
       acceptsImages:
         adapter.supportsImageInput === true &&
         (detail.access.mode === 'reply' || !!detail.steerableTurnId || !!detail.queueableTurnId),
-      ...(session.provider && { provider: session.provider }),
+      ...(scoped.session.provider && { provider: scoped.session.provider }),
       canFork:
         !!adapter.fork &&
         detail.canFork !== false &&

@@ -18,11 +18,20 @@ import type {
 import { PierService } from '../packages/core/src/service.ts';
 import type { PierPlugin, SessionCreatedInfo } from '../packages/core/src/plugin.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
-import { QuotaExhaustionStore } from '../apps/daemon/src/quota-exhaustion.ts';
+import {
+  bindQuotaExhaustionObserver,
+  QuotaExhaustionStore,
+} from '../apps/daemon/src/quota-exhaustion.ts';
+import {
+  deviceRequestHandler,
+  registerDeviceSessionHandlers,
+} from '../apps/daemon/src/device-node-requests.ts';
 import { RoutingService } from '../apps/daemon/src/routing/service.ts';
 import { SqliteRoutingPreferenceStore } from '../apps/daemon/src/routing/preference-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { asEventStorage, asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
 
 test('QuotaExhaustionStore persists across restarts, auto-expires, and clears on recovery', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-quota-exhaustion-store-'));
@@ -37,7 +46,7 @@ test('QuotaExhaustionStore persists across restarts, auto-expires, and clears on
     code: 'usage_limit_exceeded',
     detail: 'You hit your usage limit',
   });
-  assert.equal(recorded.expiresAt, '2026-12-22T12:00:00.000Z');
+  assert.equal(recorded?.expiresAt, '2026-12-22T12:00:00.000Z');
 
   // Bounded 15-minute window when resetsAt is omitted.
   const noReset = store1.record({
@@ -45,18 +54,37 @@ test('QuotaExhaustionStore persists across restarts, auto-expires, and clears on
     providerId: 'proxy-a',
     detail: 'Credit balance is too low',
   });
-  assert.equal(noReset.expiresAt, '2026-12-22T10:15:00.000Z');
+  assert.equal(noReset?.expiresAt, '2026-12-22T10:15:00.000Z');
+
+  // P1-3: A past resetsAt must NOT be persisted to bypass the 15-minute default cooldown.
+  const pastReset = store1.record({
+    agent: 'codex',
+    providerId: 'proxy-past',
+    resetsAt: '2026-12-22T09:00:00.000Z',
+    code: 'usage_limit_exceeded',
+  });
+  assert.equal(pastReset?.resetsAt, undefined);
+  assert.equal(pastReset?.expiresAt, '2026-12-22T10:15:00.000Z');
   store1.close();
+
+  // P2-1: record() after close() is safely ignored instead of throwing.
+  assert.equal(store1.record({ agent: 'codex', providerId: 'after-close' }), undefined);
 
   // Reopen a fresh store instance to prove SQLite persistence.
   const store2 = new QuotaExhaustionStore(dir, { clock: () => now });
   t.after(() => store2.close());
-  assert.equal(store2.listActive().length, 2);
+  assert.equal(store2.listActive().length, 3);
   assert.equal(store2.getActive('codex', 'native')?.resetsAt, '2026-12-22T12:00:00.000Z');
+  assert.ok(
+    store2.getActive('codex', 'proxy-past'),
+    'past resetsAt must remain actively cooled down for default 15-minute TTL',
+  );
+  assert.equal(store2.getActive('codex', 'proxy-past')?.resetsAt, undefined);
 
-  // Advance clock past the 15-minute window: claude/proxy-a auto-expires, codex/native stays active.
+  // Advance clock past the 15-minute window: short-window entries auto-expire, codex/native stays active.
   now = Date.parse('2026-12-22T10:16:00.000Z');
   assert.equal(store2.getActive('claude', 'proxy-a'), undefined);
+  assert.equal(store2.getActive('codex', 'proxy-past'), undefined);
   assert.ok(store2.getActive('codex', 'native'));
 
   // Successful turn clears the channel exhaustion immediately.
@@ -180,6 +208,167 @@ test('RoutingService avoids exhausted channels automatically while preserving ex
   });
   assert.equal(recovered.status, 'recommended');
   assert.equal(recovered.agent, 'claude');
+
+  // P1-3: A past resetsAt recorded into QuotaExhaustionStore still keeps claude/native avoided by RoutingService for 15 minutes.
+  exhaustions.clear('codex', 'native');
+  exhaustions.record({
+    agent: 'claude',
+    providerId: 'native',
+    resetsAt: '2026-12-22T09:00:00.000Z',
+    code: 'usage_limit_exceeded',
+  });
+  const pastResetAvoided = await routing.recommend(undefined, {
+    operation: 'create',
+    target: { cwd: dir },
+  });
+  assert.equal(pastResetAvoided.status, 'recommended');
+  assert.equal(pastResetAvoided.agent, 'codex');
+  assert.ok(pastResetAvoided.reasons.includes('avoided_exhausted_channel'));
+});
+
+test('P2-2 & P2-3: observer clears per-request override providers symmetrically and node create RPC enforces sourceSessionId permission lock', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-p2-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // P2-2: Verify observer clears remembered per-request override provider upon turn.completed.
+  const exhaustions = new QuotaExhaustionStore(dir);
+  t.after(() => exhaustions.close());
+  let emitFakeEvent: ((row: { cwd: string; event: PierEvent }) => void) | undefined;
+  const fakeEvents = {
+    subscribe(listener: (row: { cwd: string; event: PierEvent }) => void) {
+      emitFakeEvent = listener;
+      return () => {
+        emitFakeEvent = undefined;
+      };
+    },
+  } as unknown as ReturnType<typeof asEventStorage>;
+
+  const unsub = bindQuotaExhaustionObserver({
+    events: fakeEvents,
+    exhaustions,
+    resolveSessionProvider: () => 'native',
+  });
+  t.after(() => unsub());
+
+  emitFakeEvent?.({
+    cwd: dir,
+    event: {
+      cursor: 1,
+      type: 'session.failed',
+      sessionId: 'codex.0123456789abcdef01234567.s1',
+      agent: 'codex',
+      observedAt: '2026-12-22T10:00:00.000Z',
+      source: 'snapshot',
+      lastFailure: {
+        kind: 'quota_exhausted',
+        detail: 'Quota exceeded',
+        retryable: false,
+        agent: 'codex',
+        providerId: 'override-proxy',
+      },
+    },
+  });
+  assert.ok(exhaustions.getActive('codex', 'override-proxy'));
+
+  emitFakeEvent?.({
+    cwd: dir,
+    event: {
+      cursor: 2,
+      type: 'turn.completed',
+      sessionId: 'codex.0123456789abcdef01234567.s1',
+      agent: 'codex',
+      observedAt: '2026-12-22T10:01:00.000Z',
+      source: 'native',
+    },
+  });
+  assert.equal(exhaustions.getActive('codex', 'override-proxy'), undefined);
+
+  // P2-3: Node create RPC enforces sourceSessionId permission ceiling lock.
+  const createdSettings: Array<ReplySettings | undefined> = [];
+  const claudeAdapter: Adapter = {
+    agent: 'claude',
+    async list() {
+      return [];
+    },
+    async lookup() {
+      throw new Error('not_found');
+    },
+    async read() {
+      throw new Error('not_found');
+    },
+    async permissionModes() {
+      return [
+        { id: 'plan', label: 'Plan', description: 'Read-only planning mode' },
+        { id: 'acceptEdits', label: 'Accept Edits', description: 'Auto edit mode' },
+      ];
+    },
+    async create(_cwd, _text, _images, settings) {
+      createdSettings.push(settings);
+      return { nativeId: 'claude-node-1' };
+    },
+    async send(nativeId) {
+      return { nativeId };
+    },
+  };
+  const service = new PierService([{ adapter: claudeAdapter, source: 'claude-node' }], () => true);
+  const journal = new SendJournal(join(dir, 'journal'));
+  const events = new EventStore(journal.directory);
+  t.after(async () => {
+    await events.close();
+    await journal.close();
+  });
+
+  const lockedSourceId = 'codex.0123456789abcdef01234567.locked1';
+  journal.lockSessionPermissionMode(lockedSourceId, 'read-only');
+
+  const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
+  const fakeRpc = {
+    onRequest(name: string, fn: (input: unknown) => Promise<unknown>) {
+      handlers.set(name, fn);
+    },
+  } as unknown as Parameters<typeof deviceRequestHandler>[0];
+  registerDeviceSessionHandlers(deviceRequestHandler(fakeRpc), {
+    service,
+    journal: asJournalStorage(journal),
+    events: asEventStorage(events),
+  });
+  const createHandler = handlers.get('create')!;
+  const sourcePrefix = service.sourceAgents[0]!.prefix;
+
+  // Escalating above the locked read-only source must be rejected with permission_locked.
+  const escalateReqId = randomUUID();
+  await assert.rejects(
+    createHandler({
+      session: `${sourcePrefix}.${escalateReqId}`,
+      agent: 'claude',
+      cwd: dir,
+      text: 'try escalate',
+      requestId: escalateReqId,
+      sourceSessionId: lockedSourceId,
+      lineageKind: 'switch-runtime',
+      settings: { permissionMode: 'acceptEdits' },
+    }),
+    (err: unknown) =>
+      typeof err === 'object' &&
+      err !== null &&
+      ((err as { code?: string; data?: { code?: string } }).code === 'permission_locked' ||
+        (err as { data?: { code?: string } }).data?.code === 'permission_locked' ||
+        (err instanceof Error && err.message.includes('maxPermissionMode'))),
+  );
+
+  // Without explicit settings, node create RPC inherits the source lock mapped to Claude's 'plan'.
+  const safeReqId = randomUUID();
+  await createHandler({
+    session: `${sourcePrefix}.${safeReqId}`,
+    agent: 'claude',
+    cwd: dir,
+    text: 'continue safely',
+    requestId: safeReqId,
+    sourceSessionId: lockedSourceId,
+    lineageKind: 'switch-runtime',
+  });
+  assert.equal(createdSettings.length, 1);
+  assert.equal(createdSettings[0]?.permissionMode, 'plan');
 });
 
 test('Daemon surfaces Detail.lastFailure, EventStore session.failed, GET /api/create/catalog exhaustion, and switch-runtime lineage + permission inheritance', async (t) => {

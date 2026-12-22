@@ -328,7 +328,7 @@ function createRuntime({
     directory: journal.directory,
     events,
     override: quotaExhaustionsInput,
-    resolveSessionProvider: (sessionId) => service.sessionProvider(sessionId),
+    quotaBindings: () => service.quotaBindings(),
   });
   const localNodeRuntime = new NodePluginRuntime({
     quota,

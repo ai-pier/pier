@@ -1,4 +1,4 @@
-import type { Agent, Detail, Message, TurnSummary } from './index.ts';
+import type { Agent, Detail, Message, NativeDetail, Session, TurnSummary } from './index.ts';
 import { parsePromptEnvelopes } from './mentions.ts';
 import {
   collectFailureFields,
@@ -260,4 +260,28 @@ export function extractLastFailedUserText(
     }
   }
   return undefined;
+}
+
+export function attachScopedDetailFailure(
+  detail: NativeDetail,
+  baseSession: Session,
+): Omit<NativeDetail, 'session' | 'lastFailure'> & {
+  session: Session;
+  lastFailure?: SessionTurnFailure;
+} {
+  const lastFailure =
+    detail.lastFailure ??
+    extractLastTurnFailure({
+      messages: detail.messages,
+      turns: detail.turns,
+      session: baseSession,
+      provider: baseSession.provider ?? detail.provider,
+      replySelection: detail.replySelection,
+    });
+  const { lastFailure: _rawFailure, ...restDetail } = detail;
+  return {
+    ...restDetail,
+    session: lastFailure ? { ...baseSession, lastFailure } : baseSession,
+    ...(lastFailure && { lastFailure }),
+  };
 }
