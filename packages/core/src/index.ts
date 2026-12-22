@@ -22,6 +22,7 @@ export * from './file-types.ts';
 export * from './file-link.ts';
 export * from './native-groups.ts';
 export * from './turn-failure.ts';
+export * from './device.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
@@ -502,33 +503,6 @@ export interface SessionWaitResult {
   reason?: string;
   activity: Activity;
   cursor: number;
-}
-
-export interface DeviceEnrollInput {
-  origin: string;
-  authToken: string;
-  pin?: string;
-  name?: string;
-}
-
-export interface DeviceEnrollResult {
-  hubId: string;
-  origin: string;
-  ownerId?: string;
-}
-
-export interface DevicePairCodeResult {
-  code: string;
-  hubId: string;
-  expiresIn: number;
-  command?: string;
-}
-
-export interface DevicePairRedeemInput {
-  origin: string;
-  code: string;
-  pin?: string;
-  name?: string;
 }
 
 export interface SessionStatusSummary {

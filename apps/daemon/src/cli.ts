@@ -41,7 +41,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
+import { createHubPublicPinResolver } from './hub-origin-suggest.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
+import { LanTlsManager, type LanTlsLogger } from './lan-tls.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
 
 import { warnPluginFailures } from './cli-options.ts';
@@ -124,14 +126,33 @@ program
     await storage.init();
     let ownership: SqliteSessionOwnershipStore | undefined;
     let brokerClient: RuntimeBrokerClient | undefined;
+    let lanTls: LanTlsManager | undefined;
     try {
       const journal = storage.journal;
       const devices = storage.devices;
       const providers = new ProviderStore(config.state, process.env);
       await loadProviderExtensions(config.state, process.env, providers);
+      let resolvedListenPort = config.port;
+      let lanTlsLog: LanTlsLogger | undefined;
+      lanTls = new LanTlsManager({
+        stateDir: config.state,
+        defaultPort: config.port,
+        getTargetPort: () => resolvedListenPort,
+        log: {
+          info: (obj, msg) => lanTlsLog?.info?.(obj, msg),
+          warn: (obj, msg) => lanTlsLog?.warn?.(obj, msg),
+        },
+      });
+      const staticPublicPin = config.publicCert
+        ? certificatePin(readFileSync(config.publicCert))
+        : undefined;
       const hub = new DeviceHub(
         devices,
-        config.publicCert ? certificatePin(readFileSync(config.publicCert)) : undefined,
+        createHubPublicPinResolver({
+          staticPublicPin,
+          publicOrigin: config.publicOrigin,
+          lanTls,
+        }),
       );
       const servers: SessionMcpProvider['servers'] = (access, scope) =>
         pierMcpServers({
@@ -279,6 +300,8 @@ program
         isShuttingDown: () => shuttingDown,
         shutdownPhases,
         onPreClose: () => brokerClient?.detachForShutdown(),
+        publicOrigin: config.publicOrigin,
+        lanTls,
         publicBasePath: config.publicBasePath,
         trustForwardedPrefix: config.trustForwardedPrefix,
         localBrowserApproval: platformBrowserApproval(),
@@ -287,6 +310,7 @@ program
         ...(onEvent && { onEvent }),
         webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
       });
+      lanTlsLog = app.log;
       quotaDiagnosticLog = (fields) => app.log.warn(fields, 'pier.quota.read_failed');
       shutdownPhases.register(
         'afterTransport',
@@ -343,6 +367,13 @@ program
       for (const signal of ['SIGINT', 'SIGTERM'] as const)
         process.once(signal, () => gracefulShutdown(signal));
       await app.listen({ host: config.host, port: config.port });
+      const serverAddr = app.server.address();
+      if (serverAddr && typeof serverAddr === 'object') {
+        resolvedListenPort = serverAddr.port;
+      }
+      if (!(await devices.joined())) {
+        await lanTls.startIfEnabled();
+      }
       await node.start();
       if (process.platform === 'win32' && process.send)
         control = await listenForWindowsShutdown(() => gracefulShutdown('shutdown'));
@@ -364,6 +395,7 @@ program
       }
     } catch (error) {
       try {
+        await lanTls?.close().catch(() => {});
         await brokerClient?.detachForShutdown();
         await ownership?.close();
       } finally {

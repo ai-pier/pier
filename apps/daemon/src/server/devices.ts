@@ -4,8 +4,11 @@ import {
   type DeviceEnrollInput,
   type DevicePairCodeResult,
   type DevicePairRedeemInput,
+  type EnableLanExposureInput,
+  type SuggestedOriginSource,
 } from '@ai-pier/core';
 import { hubOrigin } from '../device-wire.ts';
+import { isLoopbackOriginUrl } from '../hub-origin-suggest.ts';
 import { enrollWithHub, invitationLink, joinHub, pairWithCode } from '../device-pairing.ts';
 import { nodeEnrollBodySchema, nodePairCodeRedeemSchema } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
@@ -15,7 +18,8 @@ export function registerDeviceRoutes(
   {
     hub,
     node,
-    suggestOrigin,
+    lanTls,
+    resolveSuggestedOrigin,
     events,
     principals,
     requireAdmin,
@@ -41,14 +45,21 @@ export function registerDeviceRoutes(
       const principal = principals.get(req);
       const ownerScope = principal?.role === 'user' ? principal.id : undefined;
       const joined = await hub.store.joined();
-      const suggestedOrigin =
-        !joined && suggestOrigin ? await suggestOrigin().catch(() => undefined) : undefined;
+      const suggested = !joined
+        ? await resolveSuggestedOrigin(req).catch(() => undefined)
+        : undefined;
+      const lanExposure =
+        !joined && lanTls && principal?.role === 'admin' ? lanTls.status() : undefined;
       return {
         maintenance: localNotice(journal.directory),
         id: hub.store.id,
         name: hub.store.name,
         role: joined ? 'node' : 'hub',
-        ...(suggestedOrigin && { suggestedOrigin }),
+        ...(suggested && {
+          suggestedOrigin: suggested.origin,
+          suggestedOriginSource: suggested.source,
+        }),
+        ...(lanExposure && { lanExposure }),
         ...(joined && {
           hub: {
             id: joined.id,
@@ -94,13 +105,70 @@ export function registerDeviceRoutes(
             normalizedOrigin,
             hub.store.id,
             await hub.store.issueInvitation(ownerId),
-            normalizedOrigin.startsWith('https:') ? hub.publicPin : undefined,
+            hub.publicPinForOrigin(normalizedOrigin),
           ),
           expiresIn: 600,
         };
       },
     );
-    api.post<{ Body: { origin?: string } }>(
+    api.get('/devices/lan-exposure', async (req) => {
+      requireAdmin(req);
+      if (await hub.store.joined()) {
+        throw new PierError('node_not_hub', '此设备不是汇总中心，无法管理局域网 HTTPS 入口。', 409);
+      }
+      if (!lanTls) {
+        return { enabled: false, active: false };
+      }
+      return lanTls.status();
+    });
+    api.post<{ Body?: EnableLanExposureInput }>(
+      '/devices/lan-exposure',
+      {
+        schema: {
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              host: { type: 'string', minLength: 1, maxLength: 128 },
+              port: { type: 'integer', minimum: 1, maximum: 65535 },
+            },
+          },
+        },
+      },
+      async (req) => {
+        requireAdmin(req);
+        if (await hub.store.joined()) {
+          throw new PierError(
+            'node_not_hub',
+            '此设备不是汇总中心，无法开启局域网 HTTPS 入口。',
+            409,
+          );
+        }
+        if (!lanTls) {
+          throw new PierError(
+            'lan_exposure_unavailable',
+            '当前运行模式未启用内置局域网 HTTPS 暴露。',
+            501,
+          );
+        }
+        return lanTls.enable(req.body ?? {});
+      },
+    );
+    api.delete('/devices/lan-exposure', async (req) => {
+      requireAdmin(req);
+      if (await hub.store.joined()) {
+        throw new PierError('node_not_hub', '此设备不是汇总中心，无法关闭局域网 HTTPS 入口。', 409);
+      }
+      if (!lanTls) {
+        throw new PierError(
+          'lan_exposure_unavailable',
+          '当前运行模式未启用内置局域网 HTTPS 暴露。',
+          501,
+        );
+      }
+      return lanTls.disable();
+    });
+    api.post<{ Body?: { origin?: string } }>(
       '/devices/pair-code',
       {
         schema: {
@@ -115,16 +183,34 @@ export function registerDeviceRoutes(
         const principal = principals.get(req);
         const ownerId = principal?.role === 'user' ? principal.id : undefined;
         const code = await hub.store.issueInvitation(ownerId);
-        const normalizedOrigin = req.body?.origin ? hubOrigin(req.body.origin) : undefined;
-        const pinFlag =
-          normalizedOrigin?.startsWith('https:') && hub.publicPin ? ` --pin ${hub.publicPin}` : '';
+        const explicitOrigin = req.body?.origin?.trim();
+        let normalizedOrigin: string | undefined;
+        let originSource: SuggestedOriginSource | undefined;
+        if (explicitOrigin) {
+          normalizedOrigin = hubOrigin(explicitOrigin);
+        } else {
+          const resolved = await resolveSuggestedOrigin(req).catch(() => undefined);
+          if (resolved) {
+            normalizedOrigin = hubOrigin(resolved.origin);
+            originSource = resolved.source;
+          }
+        }
+        const pin = normalizedOrigin
+          ? hub.publicPinForOrigin(normalizedOrigin, originSource)
+          : undefined;
+        const pinFlag = pin ? ` --pin ${pin}` : '';
+        const isLoopback = normalizedOrigin ? isLoopbackOriginUrl(normalizedOrigin) : false;
         return {
           code,
           hubId: hub.store.id,
           expiresIn: 600,
+          ...(normalizedOrigin && { origin: normalizedOrigin }),
+          ...(originSource && { originSource }),
+          ...(pin && { pin }),
           ...(normalizedOrigin && {
             command: `pier connect --hub ${normalizedOrigin} --pair ${code}${pinFlag}`,
           }),
+          ...(isLoopback && { warning: 'loopback_origin' as const }),
         };
       },
     );

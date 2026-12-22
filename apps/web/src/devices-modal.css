@@ -1,0 +1,95 @@
+/* LAN HTTPS exposure controls and loopback origin guard inside the Devices modal */
+.devices-panel .device-origin-warning {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 45%, var(--border-default));
+  background: color-mix(in srgb, var(--warn, #d97706) 11%, var(--bg-subtle));
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.devices-panel .device-origin-hint {
+  margin: 6px 0 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.devices-panel .device-origin-hint code,
+.devices-panel .device-lan-bar code {
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.devices-panel .device-lan-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.devices-panel .device-lan-meta {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.devices-panel .device-lan-primary {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--ink-inverse);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.devices-panel .device-lan-secondary {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface, var(--bg-subtle));
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.devices-panel .device-invite-actions button:disabled,
+.devices-panel .device-lan-primary:disabled,
+.devices-panel .device-lan-secondary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.devices-panel .device-invitation textarea {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.devices-panel .device-pair-copy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.devices-panel .device-pair-pin-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}

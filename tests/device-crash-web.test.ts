@@ -110,15 +110,21 @@ test(
     const invite = sourceJournal.issueAccessLink();
     sourceJournal.close();
     await sourcePage.goto(source.url + '/?open=1#invite=' + invite);
-    await page.getByRole('button', { name: '设备', exact: true }).click();
-    await page.getByRole('button', { name: '生成设备配对链接' }).click();
-    const pairing = await page.getByLabel('设备配对链接', { exact: true }).inputValue();
+    const inviteRes = await fetch(url + '/api/devices/invitation', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + journal.token,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ origin: url }),
+    });
+    assert.equal(inviteRes.status, 200);
+    const { link: pairing } = (await inviteRes.json()) as { link: string };
     await sourcePage.getByRole('button', { name: '设备', exact: true }).click();
     await sourcePage.getByLabel('输入设备配对链接').fill(pairing);
     await sourcePage.getByRole('button', { name: '加入工作区' }).click();
     await sourcePage.getByText('已加入工作区：', { exact: false }).waitFor();
     await sourcePage.close();
-    await page.getByRole('button', { name: '关闭' }).click();
     await page.getByTestId('session-row').filter({ hasText: 'Crash fixture laptop' }).click();
     const input = page.getByTestId('reply-input');
     const transcript = page.getByTestId('transcript');

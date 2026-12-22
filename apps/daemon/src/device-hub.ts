@@ -10,6 +10,7 @@ import {
   type ProviderWireApi,
   type Session,
   type SessionList,
+  type SuggestedOriginSource,
 } from '@ai-pier/core';
 import {
   pluginIdPattern,
@@ -32,6 +33,7 @@ import {
   pierCreationSource,
   eventBatchSchema,
   fromRpc,
+  hubOrigin,
   listSchema,
   localSessionId,
   rpcError,
@@ -103,6 +105,11 @@ export interface DeviceCallOptions {
   signal?: AbortSignal;
 }
 
+export type DeviceHubPublicPinResolver = (
+  origin: string,
+  originSource?: SuggestedOriginSource,
+) => string | undefined;
+
 export class DeviceHub {
   private readonly links = new Map<string, Link>();
   private readonly disconnectListeners = new Set<(deviceId: string) => void>();
@@ -112,17 +119,35 @@ export class DeviceHub {
   private readonly pendingStreams = new Map<string, PendingDeviceStream>();
   private readonly activeStreams = new Map<string, Set<WebSocketDeviceStream>>();
   readonly store: DevicesStorage;
-  readonly publicPin?: string;
+  private readonly publicPinSource?: string | DeviceHubPublicPinResolver;
   readonly maxStreamsPerDevice: number;
   private events?: EventStorage;
   constructor(
     store: DevicesStoreInput,
-    publicPin?: string,
+    publicPin?: string | DeviceHubPublicPinResolver,
     maxStreamsPerDevice = DEFAULT_MAX_STREAMS_PER_DEVICE,
   ) {
     this.store = asDevicesStorage(store);
-    this.publicPin = publicPin;
+    this.publicPinSource = publicPin;
     this.maxStreamsPerDevice = maxStreamsPerDevice;
+  }
+  /** Static SPKI pin when configured globally; origin-scoped resolvers require `publicPinForOrigin`. */
+  get publicPin(): string | undefined {
+    return typeof this.publicPinSource === 'string' ? this.publicPinSource : undefined;
+  }
+  /** Resolve the exact SPKI pin bound to `origin`, or `undefined` when no pin applies. */
+  publicPinForOrigin(origin: string, originSource?: SuggestedOriginSource): string | undefined {
+    if (!this.publicPinSource) return undefined;
+    let normalized: string;
+    try {
+      normalized = hubOrigin(origin);
+    } catch {
+      return undefined;
+    }
+    if (!normalized.startsWith('https:')) return undefined;
+    return typeof this.publicPinSource === 'function'
+      ? this.publicPinSource(normalized, originSource)
+      : this.publicPinSource;
   }
   bindEvents(events: EventStoreInput) {
     this.events = asEventStorage(events);

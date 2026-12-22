@@ -166,14 +166,20 @@ test(
     const nodePage = await browser.newPage();
     await page.goto(center.url + '/#invite=' + center.journal.issueAccessLink());
     await nodePage.goto(device.url + '/#invite=' + device.journal.issueAccessLink());
-    await page.getByRole('button', { name: '设备', exact: true }).click();
-    await page.getByRole('button', { name: '生成设备配对链接' }).click();
-    const invitation = await page.getByLabel('设备配对链接', { exact: true }).inputValue();
+    const inviteRes = await fetch(center.url + '/api/devices/invitation', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + center.journal.token,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ origin: center.url }),
+    });
+    assert.equal(inviteRes.status, 200);
+    const { link: invitation } = (await inviteRes.json()) as { link: string };
     await nodePage.getByRole('button', { name: '设备', exact: true }).click();
     await nodePage.getByLabel('输入设备配对链接').fill(invitation);
     await nodePage.getByRole('button', { name: '加入工作区' }).click();
     await nodePage.getByText('已加入工作区：', { exact: false }).waitFor();
-    await page.getByRole('button', { name: '关闭' }).click();
     const home = page.getByTestId('home-composer');
     await home.waitFor();
     await home.getByTestId('home-env-summary').click();

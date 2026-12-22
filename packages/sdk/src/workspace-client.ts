@@ -1,8 +1,6 @@
 import type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
 import { openPierEventStream } from './sse-stream.ts';
 import type {
-  CollaborationFilter,
-  Conversation,
   SessionMatches,
   WorkspaceDeviceInventory,
   WorkspaceDiscovery,
@@ -16,6 +14,8 @@ import type {
   DeviceEnrollResult,
   DevicePairCodeResult,
   DevicePairRedeemInput,
+  EnableLanExposureInput,
+  LanExposureStatus,
   PierMcpAccess,
   DirectoryListing,
   ProbeProviderDraftInput,
@@ -29,74 +29,34 @@ import type {
   RuntimeSource,
   PermissionMode,
   SessionList,
-  SessionMention,
   UpsertProviderInput,
 } from '@ai-pier/core';
 import { PierTransport, PierClientError } from './transport.ts';
 import type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
-export type ConversationRead =
-  | { changed: true; revision: string; conversation: Conversation }
-  | { changed: false; revision: string };
-
-export interface PierDevice {
-  id: string;
-  name: string;
-  ownerId?: string;
-  platform?: string;
-  nodeVersion?: string;
-  lastSeen?: string;
-  online: boolean;
-  maintenance?: import('@ai-pier/core').DeviceMaintenance;
-}
-export interface PierWorkspace {
-  maintenance?: import('@ai-pier/core').DeviceMaintenance;
-  id: string;
-  name: string;
-  role: 'hub' | 'node';
-  /** Auto-detected private HTTPS origin (e.g. from local `tailscale serve`) when running as a hub. */
-  suggestedOrigin?: string;
-  hub?: {
-    id: string;
-    origin: string;
-    connection: 'disconnected' | 'connecting' | 'connected' | 'revoked';
-  };
-  devices: PierDevice[];
-}
-export interface WorkspaceAccessInfo {
-  /** Authenticated principal id (absent for scoped share credentials). */
-  id?: string;
-  role: 'admin' | 'user';
-  isAdmin: boolean;
-}
-
-export interface PierHealth {
-  ok: boolean;
-  status: string;
-  version?: string;
-}
-
-export interface DeviceInvitation {
-  link: string;
-  expiresIn: number;
-}
-export interface DeviceRegistration {
-  hubId: string;
-  origin: string;
-}
-
-export interface WorkspacePermissionDefault {
-  defaultDispatchPermissionMode: 'full-access' | 'auto' | 'ask' | 'read-only' | null;
-}
-
-export interface WorkspaceSearchOptions {
-  agent?: Agent;
-  deviceId?: string;
-  collaboration?: CollaborationFilter;
-  limit?: number;
-  cursor?: string;
-  ifRevision?: string;
-  signal?: AbortSignal;
-}
+import type {
+  ConversationRead,
+  DeviceInvitation,
+  DeviceRegistration,
+  PierHealth,
+  PierSubscriptionOptions,
+  PierWorkspace,
+  WorkspaceAccessInfo,
+  WorkspacePermissionDefault,
+  WorkspaceSearchOptions,
+} from './workspace-types.ts';
+export type {
+  ConversationRead,
+  DeviceInvitation,
+  DeviceRegistration,
+  PierDevice,
+  PierHealth,
+  PierReadyMeta,
+  PierSubscriptionOptions,
+  PierWorkspace,
+  WorkspaceAccessInfo,
+  WorkspacePermissionDefault,
+  WorkspaceSearchOptions,
+} from './workspace-types.ts';
 
 type AgentTool =
   | 'workspace_devices'
@@ -120,34 +80,6 @@ type AgentTool =
   | 'route_preference_set'
   | 'route_preference_delete'
   | 'route_preference_reset';
-
-export interface PierReadyMeta {
-  /** Authoritative workspace directory revision captured at the SSE ready/reset baseline. */
-  catalogRevision?: number;
-}
-
-export interface PierSubscriptionOptions {
-  after?: number;
-  session?: string;
-  onReady?: (cursor: number, reset: boolean, meta?: PierReadyMeta) => void;
-  onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
-  onCatalog?: (revision: number) => void;
-  onPluginEvent?: (event: PierEvent) => void;
-  onError?: (message: string, closed: boolean, status?: number) => void;
-  /**
-   * Optional async hook invoked once on an SSE handshake HTTP 401 before the
-   * stream surfaces a terminal auth error. Returning a fresh token retries the
-   * handshake transparently with the new Bearer credential.
-   */
-  onTokenExpired?: () =>
-    | Promise<string | null | undefined | void>
-    | string
-    | null
-    | undefined
-    | void;
-  /** A daemon liveness frame, independent of conversation events and replay cursors. */
-  onHeartbeat?: () => void;
-}
 
 export class WorkspaceClient extends PierTransport {
   private catalog?: { etag: string; data: SessionList };
@@ -313,6 +245,26 @@ export class WorkspaceClient extends PierTransport {
   }
   devices(options: { signal?: AbortSignal } = {}) {
     return this.request<PierWorkspace>('/api/devices', options);
+  }
+  lanExposure(options: { signal?: AbortSignal } = {}) {
+    return this.request<LanExposureStatus>('/api/devices/lan-exposure', options);
+  }
+  enableLanExposure(input: EnableLanExposureInput = {}, options: { signal?: AbortSignal } = {}) {
+    return this.request<LanExposureStatus>('/api/devices/lan-exposure', {
+      ...options,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(input.host !== undefined && { host: input.host }),
+        ...(input.port !== undefined && { port: input.port }),
+      }),
+    });
+  }
+  disableLanExposure(options: { signal?: AbortSignal } = {}) {
+    return this.request<LanExposureStatus>('/api/devices/lan-exposure', {
+      ...options,
+      method: 'DELETE',
+    });
   }
   getWorkspacePermissionDefault(options: { signal?: AbortSignal } = {}) {
     return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', options);

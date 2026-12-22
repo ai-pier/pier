@@ -126,6 +126,9 @@ export type {
   DeviceEnrollResult,
   DevicePairCodeResult,
   DevicePairRedeemInput,
+  EnableLanExposureInput,
+  LanExposureStatus,
+  SuggestedOriginSource,
 } from '@ai-pier/core';
 
 export type {

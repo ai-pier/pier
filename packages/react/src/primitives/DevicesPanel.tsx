@@ -30,6 +30,9 @@ export type PierDevicesPanelClient = Pick<PierClient, 'devices'> &
       | 'runtimes'
       | 'createDevicePairCode'
       | 'deviceInvitation'
+      | 'lanExposure'
+      | 'enableLanExposure'
+      | 'disableLanExposure'
       | 'revokeDevice'
       | 'renameDevice'
       | 'pruneOfflineDevices'
@@ -103,6 +106,8 @@ export function PierDevicesPanel({
   const [originTouched, setOriginTouched] = useState(Boolean(defaultOrigin));
   const [pairResult, setPairResult] = useState<DevicePairCodeResult | null>(null);
   const [generatingPair, setGeneratingPair] = useState(false);
+  const [enablingLan, setEnablingLan] = useState(false);
+  const [disablingLan, setDisablingLan] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState('');
   const [revokingId, setRevokingId] = useState('');
   const [editing, setEditing] = useState<RemoteDeviceEditState | null>(null);
@@ -218,12 +223,15 @@ export function PierDevicesPanel({
   }, [workspace, live, load]);
 
   const handleGeneratePairCode = async () => {
-    if (!client.createDevicePairCode || generatingPair) return;
+    const trimmed = origin.trim();
+    if (!client.createDevicePairCode || generatingPair || !trimmed || isLoopbackOrigin(trimmed)) {
+      return;
+    }
     setGeneratingPair(true);
     setError('');
     try {
       const result = await client.createDevicePairCode({
-        origin: origin.trim() || undefined,
+        origin: trimmed,
       });
       setPairResult(result);
       onPairCodeCreated?.(result);
@@ -235,6 +243,46 @@ export function PierDevicesPanel({
       onError?.(err);
     } finally {
       setGeneratingPair(false);
+    }
+  };
+
+  const handleEnableLan = async () => {
+    if (!client.enableLanExposure || enablingLan) return;
+    setEnablingLan(true);
+    setError('');
+    try {
+      const status = await client.enableLanExposure();
+      if (status.origin) {
+        setOrigin(status.origin);
+        setOriginTouched(false);
+      }
+      await load(true);
+    } catch (cause) {
+      const err = new Error(
+        formatError(cause, isEn ? 'Failed to enable LAN HTTPS' : '开启局域网 HTTPS 入口失败'),
+      );
+      setError(err.message);
+      onError?.(err);
+    } finally {
+      setEnablingLan(false);
+    }
+  };
+
+  const handleDisableLan = async () => {
+    if (!client.disableLanExposure || disablingLan) return;
+    setDisablingLan(true);
+    setError('');
+    try {
+      await client.disableLanExposure();
+      await load(true);
+    } catch (cause) {
+      const err = new Error(
+        formatError(cause, isEn ? 'Failed to disable LAN HTTPS' : '关闭局域网 HTTPS 入口失败'),
+      );
+      setError(err.message);
+      onError?.(err);
+    } finally {
+      setDisablingLan(false);
     }
   };
 
@@ -454,14 +502,20 @@ export function PierDevicesPanel({
             <DevicePairCodeBox
               origin={origin}
               suggestedOrigin={workspace.suggestedOrigin}
+              suggestedOriginSource={workspace.suggestedOriginSource}
+              lanExposure={workspace.lanExposure}
               pairResult={pairResult}
               generating={generatingPair}
+              enablingLan={enablingLan}
+              disablingLan={disablingLan}
               locale={locale}
               onOriginChange={(next) => {
                 setOriginTouched(true);
                 setOrigin(next);
               }}
               onGenerate={() => void handleGeneratePairCode()}
+              onEnableLan={client.enableLanExposure ? () => void handleEnableLan() : undefined}
+              onDisableLan={client.disableLanExposure ? () => void handleDisableLan() : undefined}
             />
           )}
         </div>

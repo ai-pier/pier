@@ -1,0 +1,943 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { createServer as createNetServer } from 'node:net';
+import { tmpdir, type NetworkInterfaceInfo } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { chromium } from 'playwright';
+import { PierError } from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { configuration } from '../apps/daemon/src/config.ts';
+import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { DeviceNode } from '../apps/daemon/src/device-node.ts';
+import { pairWithCode } from '../apps/daemon/src/device-pairing.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { pinnedAgent } from '../apps/daemon/src/device-tls.ts';
+import { hubOrigin } from '../apps/daemon/src/device-wire.ts';
+import { FederatedService } from '../apps/daemon/src/federated-service.ts';
+import {
+  createHubOriginResolver,
+  createHubPublicPinResolver,
+  isLoopbackOriginUrl,
+  resolveForwardedHttpsOrigin,
+} from '../apps/daemon/src/hub-origin-suggest.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import {
+  detectLanIpv4,
+  ensureLanCertificate,
+  LanTlsManager,
+  normalizeLanBindHost,
+} from '../apps/daemon/src/lan-tls.ts';
+
+const execFileAsync = promisify(execFile);
+const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
+
+function makeIfInfo(address: string, internal = false): NetworkInterfaceInfo {
+  return {
+    address,
+    netmask: '255.255.255.0',
+    family: 'IPv4',
+    mac: '00:11:22:33:44:55',
+    internal,
+    cidr: `${address}/24`,
+  };
+}
+
+async function freePort(host = '127.0.0.1'): Promise<number> {
+  const srv = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, host, () => resolve());
+  });
+  const addr = srv.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const { port } = addr;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+async function until(predicate: () => boolean, label: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+async function pinnedGetText(
+  url: string,
+  pin: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: string }> {
+  const agent = pinnedAgent(pin);
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = httpsRequest(url, { method: 'GET', agent, headers, timeout: 8000 }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('error', reject);
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+        );
+      });
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      req.end();
+    });
+  } finally {
+    agent.destroy();
+  }
+}
+
+async function pinnedSseFirstEvent(
+  url: string,
+  pin: string,
+  token: string,
+): Promise<{ status: number; chunk: string }> {
+  const agent = pinnedAgent(pin);
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = httpsRequest(
+        url,
+        {
+          method: 'GET',
+          agent,
+          headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' },
+        },
+        (res) => {
+          let buf = '';
+          const timer = setTimeout(() => {
+            req.destroy();
+            reject(new Error(`Timed out waiting for SSE frame; received: ${buf}`));
+          }, 8000);
+          res.setEncoding('utf8');
+          res.on('data', (part: string) => {
+            buf += part;
+            if (buf.includes('event: ready') || buf.includes('\n\n')) {
+              clearTimeout(timer);
+              const status = res.statusCode ?? 0;
+              req.destroy();
+              resolve({ status, chunk: buf });
+            }
+          });
+          res.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        },
+      );
+      req.on('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') return;
+        reject(err);
+      });
+      req.end();
+    });
+  } finally {
+    agent.destroy();
+  }
+}
+
+test('detectLanIpv4 filters loopback/link-local/CGNAT/virtual bridges and prefers RFC1918 physical NICs', () => {
+  const picked = detectLanIpv4({
+    lo: [makeIfInfo('127.0.0.1', true)],
+    docker0: [makeIfInfo('172.17.0.1')],
+    'br-abc123': [makeIfInfo('172.18.0.1')],
+    veth99: [makeIfInfo('10.200.0.1')],
+    virbr0: [makeIfInfo('192.168.122.1')],
+    utun3: [makeIfInfo('100.88.1.2')],
+    tailscale0: [makeIfInfo('100.100.10.1')],
+    eth9: [makeIfInfo('169.254.12.34')],
+    pub0: [makeIfInfo('203.0.113.55')],
+    en0: [makeIfInfo('192.168.50.12')],
+  });
+  assert.equal(picked, '192.168.50.12');
+
+  // Prefers RFC1918 10.x / 172.16-31.x over public IPv4
+  assert.equal(
+    detectLanIpv4({
+      eth0: [makeIfInfo('198.51.100.7')],
+      ens3: [makeIfInfo('10.42.8.15')],
+    }),
+    '10.42.8.15',
+  );
+  assert.equal(
+    detectLanIpv4({
+      eth0: [makeIfInfo('172.20.1.9')],
+    }),
+    '172.20.1.9',
+  );
+
+  // Only loopback/virtual/CGNAT/public returns undefined (RFC1918-only auto-detect)
+  assert.equal(
+    detectLanIpv4({
+      lo: [makeIfInfo('127.0.0.1', true)],
+      docker0: [makeIfInfo('172.17.0.1')],
+      tailscale0: [makeIfInfo('100.64.0.5')],
+      eth0: [makeIfInfo('169.254.1.1')],
+      eth1: [makeIfInfo('203.0.113.55')],
+    }),
+    undefined,
+  );
+});
+
+test('normalizeLanBindHost rejects all IPv4/IPv6 unspecified, multicast, broadcast, and IPv4-mapped wildcard forms', () => {
+  const disallowed = [
+    '0.0.0.0',
+    '0.1.2.3',
+    '224.0.0.1',
+    '239.255.255.250',
+    '255.255.255.255',
+    '::',
+    '::0',
+    '0:0:0:0:0:0:0:0',
+    '0000:0000:0000:0000:0000:0000:0000:0000',
+    '::ffff:0.0.0.0',
+    '0:0:0:0:0:ffff:0.0.0.0',
+    '0:0:0:0:0:ffff:0:0',
+    '0000:0000:0000:0000:0000:ffff:0000:0000',
+    '::ffff:224.0.0.1',
+    '::ffff:255.255.255.255',
+    'ff02::1',
+    'ff00::',
+    'fe80::1%eth0',
+    'not-an-ip',
+  ];
+  for (const bad of disallowed) {
+    assert.throws(
+      () => normalizeLanBindHost(bad),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_lan_host',
+      `expected normalizeLanBindHost(${JSON.stringify(bad)}) to reject`,
+    );
+  }
+  assert.equal(normalizeLanBindHost('192.168.1.50'), '192.168.1.50');
+  assert.equal(normalizeLanBindHost('203.0.113.55'), '203.0.113.55');
+  assert.equal(normalizeLanBindHost('[fd00::1]'), 'fd00::1');
+  assert.equal(normalizeLanBindHost('::1'), '::1');
+});
+
+test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, tightens managed dir to 0700, reuses on match, reissues on IP change, and preserves custom certs', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-lan-cert-'));
+  const managedDir = join(dir, 'lan-tls');
+  const externalDir = join(dir, 'custom-certs');
+  await mkdir(managedDir, { mode: 0o755 });
+  await chmod(managedDir, 0o755);
+  await mkdir(externalDir, { mode: 0o755 });
+  await chmod(externalDir, 0o755);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const first = await ensureLanCertificate(managedDir, '192.168.10.25');
+  assert.equal(first.regenerated, true);
+  assert.match(first.pin, /^[A-Za-z0-9_-]{43}$/);
+
+  if (process.platform !== 'win32') {
+    const dirStat = await stat(managedDir);
+    assert.equal(dirStat.mode & 0o777, 0o700);
+    const keyStat = await stat(first.keyPath);
+    assert.equal(keyStat.mode & 0o777, 0o600);
+  }
+
+  const cert = new X509Certificate(first.certPem);
+  assert.equal(cert.checkIP('192.168.10.25'), '192.168.10.25');
+  assert.equal(cert.checkIP('127.0.0.1'), '127.0.0.1');
+  assert.equal(cert.checkIP('10.0.0.42'), undefined);
+  const validityDays = (Date.parse(cert.validTo) - Date.parse(cert.validFrom)) / 86_400_000;
+  assert.ok(
+    validityDays >= 820 && validityDays <= 830,
+    `unexpected validity days: ${validityDays}`,
+  );
+
+  // Same IP reuses existing certificate without regenerating
+  const reused = await ensureLanCertificate(managedDir, '192.168.10.25', {
+    certPath: first.certPath,
+    keyPath: first.keyPath,
+  });
+  assert.equal(reused.regenerated, false);
+  assert.equal(reused.pin, first.pin);
+
+  // Changed IP reissues certificate and updates SPKI pin
+  const rotated = await ensureLanCertificate(managedDir, '10.0.0.42', {
+    certPath: first.certPath,
+    keyPath: first.keyPath,
+  });
+  assert.equal(rotated.regenerated, true);
+  assert.notEqual(rotated.pin, first.pin);
+  assert.equal(new X509Certificate(rotated.certPem).checkIP('10.0.0.42'), '10.0.0.42');
+
+  // Custom user-provided cert/key files outside defaults are never overwritten, deleted, or chmodded
+  const customCert = join(externalDir, 'custom.crt');
+  const customKey = join(externalDir, 'custom.key');
+  await writeFile(customCert, first.certPem);
+  await writeFile(customKey, first.keyPem);
+  const afterCustom = await ensureLanCertificate(managedDir, '172.16.4.9', {
+    certPath: customCert,
+    keyPath: customKey,
+  });
+  assert.equal(afterCustom.regenerated, true);
+  assert.equal(await readFile(customCert, 'utf8'), first.certPem);
+  assert.equal(await readFile(customKey, 'utf8'), first.keyPem);
+  if (process.platform !== 'win32') {
+    const extDirStat = await stat(externalDir);
+    assert.equal(extDirStat.mode & 0o777, 0o755);
+  }
+});
+
+test('hubOrigin HTTPS redline, PIER_PUBLIC_ORIGIN, 4-tier origin priority, and pair-code loopback warning', async () => {
+  // Security redline: plaintext non-loopback HTTP remains strictly rejected!
+  assert.throws(
+    () => hubOrigin('http://192.168.1.50:4477'),
+    (err: unknown) => err instanceof PierError && err.code === 'invalid_hub',
+  );
+  assert.equal(hubOrigin('https://192.168.1.50:4477'), 'https://192.168.1.50:4477');
+  assert.equal(hubOrigin('http://127.0.0.1:4477'), 'http://127.0.0.1:4477');
+  assert.equal(isLoopbackOriginUrl('http://127.0.0.1:4477'), true);
+  assert.equal(isLoopbackOriginUrl('https://127.0.0.1:4477'), true);
+  assert.equal(isLoopbackOriginUrl('https://192.168.1.50:4477'), false);
+
+  // PIER_PUBLIC_ORIGIN + PIER_PUBLIC_BASE_PATH config parsing
+  const cfg = configuration({
+    PIER_PUBLIC_ORIGIN: 'https://hub.example.test',
+    PIER_PUBLIC_BASE_PATH: '/pier-hub',
+  });
+  assert.equal(cfg.publicOrigin, 'https://hub.example.test/pier-hub');
+
+  type ForwardedReq = Parameters<typeof resolveForwardedHttpsOrigin>[0];
+  const fakeForwardedReq = {
+    protocol: 'http',
+    headers: {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'proxy.example.test:8443',
+      host: '127.0.0.1:4477',
+    },
+    raw: { socket: { remoteAddress: '127.0.0.1' } },
+  } as unknown as ForwardedReq;
+
+  const untrustedReq = {
+    protocol: 'http',
+    headers: {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'spoofed.example.test',
+      host: '127.0.0.1:4477',
+    },
+    raw: { socket: { remoteAddress: '198.51.100.22' } },
+  } as unknown as ForwardedReq;
+
+  const injectedHostReq = {
+    protocol: 'http',
+    headers: {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'evil.example.test/inject',
+    },
+    raw: { socket: { remoteAddress: '127.0.0.1' } },
+  } as unknown as ForwardedReq;
+
+  assert.equal(resolveForwardedHttpsOrigin(fakeForwardedReq), 'https://proxy.example.test:8443');
+  assert.equal(resolveForwardedHttpsOrigin(untrustedReq), undefined);
+  assert.equal(
+    resolveForwardedHttpsOrigin(untrustedReq, { trustForwardedPrefix: true }),
+    'https://spoofed.example.test',
+  );
+  assert.equal(resolveForwardedHttpsOrigin(injectedHostReq), undefined);
+
+  // 4-tier priority: configured > lan-https > forwarded > tailscale
+  let lanOrigin: string | undefined = 'https://192.168.1.50:4477';
+  const tailscaleOrigin = 'https://box.tail99.ts.net';
+
+  const r1 = createHubOriginResolver({
+    publicOrigin: 'https://configured.example.test',
+    lanHttpsOrigin: () => lanOrigin,
+    fallbackSuggest: async () => tailscaleOrigin,
+  });
+  assert.deepEqual(await r1(fakeForwardedReq), {
+    origin: 'https://configured.example.test',
+    source: 'configured',
+  });
+
+  const r2 = createHubOriginResolver({
+    lanHttpsOrigin: () => lanOrigin,
+    fallbackSuggest: async () => tailscaleOrigin,
+  });
+  assert.deepEqual(await r2(fakeForwardedReq), {
+    origin: 'https://192.168.1.50:4477',
+    source: 'lan-https',
+  });
+
+  lanOrigin = undefined;
+  assert.deepEqual(await r2(fakeForwardedReq), {
+    origin: 'https://proxy.example.test:8443',
+    source: 'forwarded',
+  });
+  assert.deepEqual(await r2(undefined), {
+    origin: 'https://box.tail99.ts.net',
+    source: 'tailscale',
+  });
+});
+
+test('origin-bound SPKI pin matrix prevents cross-origin pin leakage across pair-code and invitation routes', async (t) => {
+  const lanPin = 'L'.repeat(43);
+  const staticPin = 'S'.repeat(43);
+  const activeLan = {
+    origin: () => 'https://192.168.1.50:4477',
+    publicPin: () => lanPin,
+  };
+
+  // Matrix A: LAN active, no PIER_PUBLIC_CERT -> LAN gets lanPin; Tailscale & external get no pin
+  const pinA = createHubPublicPinResolver({ lanTls: activeLan });
+  assert.equal(pinA('https://192.168.1.50:4477', 'lan-https'), lanPin);
+  assert.equal(pinA('https://box.tail42.ts.net', 'tailscale'), undefined);
+  assert.equal(pinA('https://box.tail42.ts.net'), undefined);
+  assert.equal(pinA('https://hub.example.test'), undefined);
+  assert.equal(pinA('http://127.0.0.1:4477'), undefined);
+
+  // Matrix B: PIER_PUBLIC_CERT + PIER_PUBLIC_ORIGIN + LAN active -> each origin gets ONLY its own pin
+  const pinB = createHubPublicPinResolver({
+    staticPublicPin: staticPin,
+    publicOrigin: 'https://hub.example.test/pier',
+    lanTls: activeLan,
+  });
+  assert.equal(pinB('https://192.168.1.50:4477'), lanPin);
+  assert.equal(pinB('https://hub.example.test/pier'), staticPin);
+  assert.equal(pinB('https://other.example.test'), undefined);
+  assert.equal(pinB('https://box.tail42.ts.net'), undefined);
+
+  // Matrix C: PIER_PUBLIC_CERT without PIER_PUBLIC_ORIGIN + LAN active -> LAN gets lanPin, custom proxy gets staticPin, Tailscale gets no pin
+  const pinC = createHubPublicPinResolver({
+    staticPublicPin: staticPin,
+    lanTls: activeLan,
+  });
+  assert.equal(pinC('https://192.168.1.50:4477'), lanPin);
+  assert.equal(pinC('https://custom-proxy.example.test:8443'), staticPin);
+  assert.equal(pinC('https://box.tail42.ts.net'), undefined);
+
+  // Matrix D: Explicit PIER_PUBLIC_ORIGIN pointing to a .ts.net host with PIER_PUBLIC_CERT honors staticPin
+  const pinD = createHubPublicPinResolver({
+    staticPublicPin: staticPin,
+    publicOrigin: 'https://box.tail42.ts.net',
+  });
+  assert.equal(pinD('https://box.tail42.ts.net'), staticPin);
+
+  // Live HTTP verification of both POST /api/devices/pair-code and POST /api/devices/invitation
+  const dir = await mkdtemp(join(tmpdir(), 'pier-pin-matrix-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { mode: 0o700 });
+  const journal = new SendJournal(stateDir);
+  const store = new DevicesStore(stateDir, 'pin-matrix-hub');
+  const hub = new DeviceHub(store, pinB);
+  const service = new FederatedService([], () => true, hub, journal);
+  const app = buildServer({ service, journal, hub });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const client = new PierClient({ baseUrl, token: journal.token });
+
+  const lanPair = await client.createDevicePairCode({ origin: 'https://192.168.1.50:4477' });
+  assert.equal(lanPair.pin, lanPin);
+  assert.ok(lanPair.command?.includes(`--pin ${lanPin}`));
+  const lanInv = await client.deviceInvitation('https://192.168.1.50:4477');
+  assert.equal(new URL(lanInv.link).searchParams.get('pin'), lanPin);
+
+  const cfgPair = await client.createDevicePairCode({ origin: 'https://hub.example.test/pier' });
+  assert.equal(cfgPair.pin, staticPin);
+  assert.ok(cfgPair.command?.includes(`--pin ${staticPin}`));
+  const cfgInv = await client.deviceInvitation('https://hub.example.test/pier');
+  assert.equal(new URL(cfgInv.link).searchParams.get('pin'), staticPin);
+
+  const tsPair = await client.createDevicePairCode({ origin: 'https://box.tail42.ts.net' });
+  assert.equal(tsPair.pin, undefined);
+  assert.equal(tsPair.command?.includes('--pin'), false);
+  const tsInv = await client.deviceInvitation('https://box.tail42.ts.net');
+  assert.equal(new URL(tsInv.link).searchParams.get('pin'), null);
+});
+
+test(
+  'LanTlsManager hot-enables HTTPS/SSE/WSS, updates dynamic DeviceHub pin, pairs real DeviceNode with --pin, and handles EADDRINUSE cleanly',
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-lan-e2e-'));
+    const hubState = join(root, 'hub');
+    const nodeState = join(root, 'node');
+    await Promise.all([mkdir(hubState, { mode: 0o700 }), mkdir(nodeState, { mode: 0o700 })]);
+
+    const bindIp = detectLanIpv4() ?? '127.0.0.1';
+    const tlsPort = await freePort(bindIp);
+
+    let hubListenPort = 0;
+    const lanTls = new LanTlsManager({
+      stateDir: hubState,
+      defaultPort: tlsPort,
+      getTargetPort: () => hubListenPort,
+      detectIp: () => bindIp,
+    });
+    const hubJournal = new SendJournal(hubState);
+    const hubStore = new DevicesStore(hubState, 'lan-hub');
+    const hub = new DeviceHub(hubStore, createHubPublicPinResolver({ lanTls }));
+    const hubService = new FederatedService([], () => true, hub, hubJournal);
+
+    const app = buildServer({
+      service: hubService,
+      journal: hubJournal,
+      hub,
+      lanTls,
+    });
+    const hubUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    hubListenPort = addr.port;
+
+    const nodeJournal = new SendJournal(nodeState);
+    const nodeStore = new DevicesStore(nodeState, 'lan-node');
+    const nodeService = new PierService([], () => true);
+    const node = new DeviceNode(nodeStore, nodeService, nodeJournal);
+    const nodeApp = buildServer({ service: nodeService, journal: nodeJournal, node });
+    await nodeApp.ready();
+
+    t.after(async () => {
+      await nodeApp.close();
+      await nodeStore.close();
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: hubUrl, token: hubJournal.token });
+
+    // Explicit loopback origin still works for localhost tests and surfaces loopback_origin warning
+    const loopbackPair = await client.createDevicePairCode({ origin: hubUrl });
+    assert.equal(loopbackPair.warning, 'loopback_origin');
+    assert.ok(loopbackPair.command?.includes(hubUrl));
+
+    // EADDRINUSE returns structured 409 error and never crashes the Hub
+    const busyServer = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      busyServer.once('error', reject);
+      busyServer.listen(0, bindIp, () => resolve());
+    });
+    const busyAddr = busyServer.address();
+    assert.ok(busyAddr && typeof busyAddr === 'object');
+    t.after(() => new Promise<void>((resolve) => busyServer.close(() => resolve())));
+
+    await assert.rejects(
+      () => client.enableLanExposure({ host: bindIp, port: busyAddr.port }),
+      (err: unknown) => err instanceof Error && /已被占用/.test(err.message),
+    );
+    assert.equal((await client.health()).ok, true);
+
+    // Hot-enable LAN HTTPS without restarting Hub
+    const enabled = await client.enableLanExposure({ host: bindIp, port: tlsPort });
+    assert.equal(enabled.enabled, true);
+    assert.equal(enabled.active, true);
+    assert.equal(enabled.origin, `https://${bindIp}:${tlsPort}`);
+    assert.match(enabled.pin ?? '', /^[A-Za-z0-9_-]{43}$/);
+
+    // GET /api/devices immediately reports lan-https suggestedOrigin + lanExposure
+    const workspace = await client.devices();
+    assert.equal(workspace.suggestedOrigin, enabled.origin);
+    assert.equal(workspace.suggestedOriginSource, 'lan-https');
+    assert.equal(workspace.lanExposure?.active, true);
+
+    // POST /api/devices/pair-code without origin auto-fills LAN HTTPS origin + dynamic SPKI pin
+    const pair = await client.createDevicePairCode();
+    assert.equal(pair.origin, enabled.origin);
+    assert.equal(pair.originSource, 'lan-https');
+    assert.equal(pair.pin, enabled.pin);
+    assert.equal(
+      pair.command,
+      `pier connect --hub ${enabled.origin} --pair ${pair.code} --pin ${enabled.pin}`,
+    );
+
+    // Verify HTTPS HTTP forwarding + unbuffered SSE forwarding over pinned TLS
+    const healthOverTls = await pinnedGetText(`${enabled.origin}/healthz`, enabled.pin!);
+    assert.equal(healthOverTls.status, 200);
+    assert.equal(JSON.parse(healthOverTls.body).ok, true);
+
+    const sseOverTls = await pinnedSseFirstEvent(
+      `${enabled.origin}/api/events`,
+      enabled.pin!,
+      hubJournal.token,
+    );
+    assert.equal(sseOverTls.status, 200);
+    assert.ok(sseOverTls.chunk.includes('event: ready'));
+
+    // Mismatched pin must be rejected
+    const wrongPin = 'A'.repeat(43);
+    await assert.rejects(
+      () =>
+        pairWithCode(nodeStore, {
+          origin: enabled.origin!,
+          code: pair.code,
+          pin: wrongPin,
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'hub_unreachable',
+    );
+
+    // Real pairing + WSS /api/device-link over pinned LAN HTTPS
+    const paired = await pairWithCode(nodeStore, {
+      origin: enabled.origin!,
+      code: pair.code,
+      pin: enabled.pin!,
+    });
+    assert.equal(paired.hubId, hubStore.id);
+    assert.equal(paired.origin, enabled.origin);
+
+    await node.start();
+    await until(() => hub.online(nodeStore.id), 'node connected over LAN HTTPS WSS');
+    assert.equal(hub.online(nodeStore.id), true);
+
+    // Hot-disable LAN HTTPS
+    const disabled = await client.disableLanExposure();
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.active, false);
+    assert.equal(hub.publicPinForOrigin(enabled.origin!), undefined);
+
+    // Verify startIfEnabled with occupied port records error without throwing
+    const lanConfigPath = join(hubState, 'lan-tls', 'config.json');
+    await writeFile(
+      lanConfigPath,
+      JSON.stringify({
+        enabled: true,
+        bindHost: bindIp,
+        port: busyAddr.port,
+        certPath: join(hubState, 'lan-tls', 'tls.crt'),
+        keyPath: join(hubState, 'lan-tls', 'tls.key'),
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+    const startupProbe = new LanTlsManager({
+      stateDir: hubState,
+      defaultPort: busyAddr.port,
+      getTargetPort: () => hubListenPort,
+      detectIp: () => bindIp,
+    });
+    await startupProbe.startIfEnabled();
+    assert.equal(startupProbe.status().active, false);
+    assert.match(startupProbe.status().error ?? '', /已被占用/);
+    await startupProbe.close();
+  },
+);
+
+test(
+  'LanTlsManager overrides spoofed forwarded headers and survives mid-stream upstream reset or client abort',
+  { timeout: 20_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-lan-proxy-hardening-'));
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const backend = createHttpServer((req, res) => {
+      if (req.url === '/echo-headers') {
+        seenHeaders = { ...req.headers };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/reset-midstream') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.write('partial-chunk');
+        setTimeout(() => req.socket.destroy(), 20);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+    await new Promise<void>((resolve, reject) => {
+      backend.once('error', reject);
+      backend.listen(0, '127.0.0.1', () => resolve());
+    });
+    const backendAddr = backend.address();
+    assert.ok(backendAddr && typeof backendAddr === 'object');
+
+    const bindIp = detectLanIpv4() ?? '127.0.0.1';
+    const tlsPort = await freePort(bindIp);
+    const manager = new LanTlsManager({
+      stateDir: dir,
+      defaultPort: tlsPort,
+      getTargetPort: () => backendAddr.port,
+      detectIp: () => bindIp,
+    });
+    t.after(async () => {
+      await manager.close();
+      await new Promise<void>((resolve) => backend.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const st = await manager.enable({ host: bindIp, port: tlsPort });
+    assert.ok(st.origin && st.pin);
+
+    // 1. Spoofed X-Forwarded-Host / X-Forwarded-Proto are overwritten with authoritative values
+    const echoRes = await pinnedGetText(`${st.origin}/echo-headers`, st.pin, {
+      'x-forwarded-host': 'evil.example.test',
+      'x-forwarded-proto': 'http',
+      'x-forwarded-for': '203.0.113.9',
+    });
+    assert.equal(echoRes.status, 200);
+    assert.equal(seenHeaders['x-forwarded-proto'], 'https');
+    assert.equal(seenHeaders['x-forwarded-host'], `${bindIp}:${tlsPort}`);
+    assert.equal(typeof seenHeaders['x-forwarded-for'], 'string');
+    assert.ok(String(seenHeaders['x-forwarded-for']).startsWith('203.0.113.9, '));
+
+    // 2. Upstream abrupt socket reset mid-response must not crash the process
+    await assert.rejects(() => pinnedGetText(`${st.origin}/reset-midstream`, st.pin!));
+
+    // 3. Proxy remains completely healthy after upstream reset
+    const afterReset = await pinnedGetText(`${st.origin}/ok`, st.pin);
+    assert.equal(afterReset.status, 200);
+    assert.equal(afterReset.body, 'ok');
+  },
+);
+
+test(
+  'CLI E2E: pier expose lan / status / off and pier pair-code --command / --json',
+  { timeout: 45_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-lan-cli-'));
+    const stateDir = join(root, 'state');
+    const claudeHome = join(root, 'claude');
+    const codexHome = join(root, 'codex');
+    const fakeNoTailscale = join(root, 'missing-tailscale');
+    await Promise.all([
+      mkdir(stateDir, { mode: 0o700 }),
+      mkdir(claudeHome, { mode: 0o700 }),
+      mkdir(codexHome, { mode: 0o700 }),
+    ]);
+
+    const port = await freePort('127.0.0.1');
+    const detectedIp = detectLanIpv4();
+    const lanHost = detectedIp ?? '127.0.0.1';
+    const lanPort = detectedIp ? port : await freePort('127.0.0.1');
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PIER_PORT: String(port),
+      PIER_STATE_DIR: stateDir,
+      PIER_PROJECTS: JSON.stringify([root]),
+      PIER_CLAUDE_HOME: claudeHome,
+      CODEX_HOME: codexHome,
+      PIER_CODEX_ENDPOINT: 'unix://' + join(root, 'inactive-codex.sock'),
+      PIER_LOG_LEVEL: 'warn',
+      PIER_TAILSCALE_BIN: fakeNoTailscale,
+    };
+    delete env.PIER_PUBLIC_CERT;
+    delete env.PIER_PUBLIC_ORIGIN;
+    delete env.PIER_RUNTIME_CONFIG;
+
+    t.after(async () => {
+      try {
+        await execFileAsync(process.execPath, [cliEntry, 'disconnect', '--stop'], { env });
+      } catch {
+        /* ignore */
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // Start background daemon without any remote HTTPS exposure
+    await execFileAsync(process.execPath, [cliEntry, 'connect'], { env });
+
+    // Before enabling LAN HTTPS: pair-code --command must fail with exit code 1 and never emit 127.0.0.1
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliEntry, 'pair-code', '--command'], { env }),
+      (err: unknown) => {
+        const execErr = err as { code?: number; stdout?: string; stderr?: string };
+        assert.equal(execErr.code, 1);
+        assert.equal((execErr.stdout ?? '').includes('127.0.0.1'), false);
+        assert.match(execErr.stderr ?? '', /pier expose lan/);
+        return true;
+      },
+    );
+
+    // pair-code --json returns valid JSON with code and no command
+    const { stdout: pairJsonBefore } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'pair-code', '--json'],
+      { env },
+    );
+    const beforeData = JSON.parse(pairJsonBefore);
+    assert.ok(beforeData.code);
+    assert.equal(beforeData.command, undefined);
+
+    // Enable LAN HTTPS via CLI
+    const { stdout: exposeOut } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'expose', 'lan', '--host', lanHost, '--port', String(lanPort), '--json'],
+      { env },
+    );
+    const exposed = JSON.parse(exposeOut);
+    assert.equal(exposed.enabled, true);
+    assert.equal(exposed.active, true);
+    assert.equal(exposed.origin, `https://${lanHost}:${lanPort}`);
+    assert.match(exposed.pin, /^[A-Za-z0-9_-]{43}$/);
+    assert.ok(exposed.pairCode);
+    assert.equal(
+      exposed.connectCommand,
+      `pier connect --hub ${exposed.origin} --pair ${exposed.pairCode} --pin ${exposed.pin}`,
+    );
+
+    // pier expose lan status --json
+    const { stdout: lanStatusOut } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'expose', 'lan', 'status', '--json'],
+      { env },
+    );
+    const lanStatus = JSON.parse(lanStatusOut);
+    assert.equal(lanStatus.active, true);
+    assert.equal(lanStatus.origin, exposed.origin);
+
+    // pier status reports suggestedOrigin + lanExposure
+    const { stdout: statusOut } = await execFileAsync(process.execPath, [cliEntry, 'status'], {
+      env,
+    });
+    const status = JSON.parse(statusOut);
+    assert.equal(status.suggestedOrigin, exposed.origin);
+    assert.equal(status.suggestedOriginSource, 'lan-https');
+    assert.equal(status.lanExposure.active, true);
+
+    // When bound to a real non-loopback LAN IP, `pier pair-code --command` emits a single copyable line
+    if (detectedIp) {
+      const { stdout: cmdOut } = await execFileAsync(
+        process.execPath,
+        [cliEntry, 'pair-code', '--command'],
+        { env },
+      );
+      const line = cmdOut.trim();
+      assert.ok(line.startsWith(`pier connect --hub ${exposed.origin} --pair `));
+      assert.ok(line.includes(` --pin ${exposed.pin}`));
+    }
+
+    // Disable LAN HTTPS via CLI
+    const { stdout: offOut } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'expose', 'lan', 'off', '--json'],
+      { env },
+    );
+    const offData = JSON.parse(offOut);
+    assert.equal(offData.enabled, false);
+    assert.equal(offData.active, false);
+  },
+);
+
+test(
+  'Playwright Web UI: loopback guard blocks 127.0.0.1, one-click LAN HTTPS enables & generates pinned command across desktop/mobile and light/dark themes',
+  { timeout: 45_000 },
+  async (t) => {
+    const detectedIp = detectLanIpv4();
+    if (!detectedIp) {
+      t.skip('No non-loopback LAN IPv4 available on this host for browser LAN HTTPS test');
+      return;
+    }
+
+    const root = await mkdtemp(join(tmpdir(), 'pier-lan-web-'));
+    const stateDir = join(root, 'state');
+    await mkdir(stateDir, { mode: 0o700 });
+
+    const tlsPort = await freePort(detectedIp);
+    let hubListenPort = 0;
+    const lanTls = new LanTlsManager({
+      stateDir,
+      defaultPort: tlsPort,
+      getTargetPort: () => hubListenPort,
+      detectIp: () => detectedIp,
+    });
+    const journal = new SendJournal(stateDir);
+    const store = new DevicesStore(stateDir, 'web-lan-hub');
+    const hub = new DeviceHub(store, createHubPublicPinResolver({ lanTls }));
+    const service = new FederatedService([], () => true, hub, journal);
+    const app = buildServer({ service, journal, hub, lanTls, webRoot });
+    const hubUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    hubListenPort = addr.port;
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+    });
+    t.after(async () => {
+      await browser.close();
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(12_000);
+    await page.goto(`${hubUrl}/?open=1#invite=${journal.issueAccessLink()}`);
+
+    await page.getByRole('button', { name: '设备', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '设备与工作区' });
+    await dialog.waitFor();
+
+    // 1. Loopback guard activates when opened on http://127.0.0.1
+    const warning = dialog.getByTestId('devices-loopback-warning');
+    await warning.waitFor();
+    assert.match((await warning.textContent()) ?? '', /127\.0\.0\.1/);
+
+    const pairBtn = dialog.getByRole('button', { name: '生成命令行一键接入码' });
+    const inviteBtn = dialog.getByRole('button', { name: '生成设备配对链接' });
+    assert.equal(await pairBtn.isDisabled(), true);
+    assert.equal(await inviteBtn.isDisabled(), true);
+
+    // 2. Click one-click "一键开启局域网 HTTPS 入口"
+    await dialog.getByTestId('devices-enable-lan-https').click();
+    const originInput = dialog.getByLabel('工作区地址');
+    const expectedOrigin = `https://${detectedIp}:${tlsPort}`;
+    await dialog.getByTestId('devices-disable-lan-https').waitFor();
+    assert.equal(await originInput.inputValue(), expectedOrigin);
+    assert.equal(await warning.count(), 0);
+
+    const suggestedHint = dialog.getByTestId('devices-suggested-origin');
+    await suggestedHint.waitFor();
+    assert.match(
+      (await suggestedHint.textContent()) ?? '',
+      /已启用局域网 HTTPS 入口（自动附带证书指纹）/,
+    );
+    assert.equal(await pairBtn.isDisabled(), false);
+    assert.equal(await inviteBtn.isDisabled(), false);
+
+    // 3. Generate one-click pair command with --pin
+    await pairBtn.click();
+    const cmdBox = dialog.getByTestId('devices-pair-command-box');
+    await cmdBox.waitFor();
+    const cmdValue = await dialog.getByLabel('命令行一键接入命令').inputValue();
+    assert.ok(cmdValue.startsWith(`pier connect --hub ${expectedOrigin} --pair `));
+    assert.match(cmdValue, / --pin [A-Za-z0-9_-]{43}$/);
+    await dialog.getByTestId('devices-copy-pair-cmd').waitFor();
+
+    // 4. Verify zero horizontal overflow and zero native <select> across Desktop 1440px & Mobile 390px, Light & Dark
+    for (const theme of ['light', 'dark'] as const) {
+      await page.evaluate((nextTheme) => {
+        document.documentElement.dataset.theme = nextTheme;
+      }, theme);
+      for (const viewport of [
+        { width: 1440, height: 900 },
+        { width: 390, height: 844 },
+      ]) {
+        await page.setViewportSize(viewport);
+        const metrics = await page.evaluate(() => {
+          const dlg = document.querySelector<HTMLElement>('.devices-panel');
+          return {
+            docOverflow:
+              document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            dialogOverflow: dlg ? dlg.scrollWidth - dlg.clientWidth : -1,
+            nativeSelectCount: dlg ? dlg.querySelectorAll('select').length : -1,
+          };
+        });
+        assert.ok(
+          metrics.docOverflow <= 1,
+          `doc overflow (${theme} ${viewport.width}px): ${metrics.docOverflow}`,
+        );
+        assert.ok(
+          metrics.dialogOverflow <= 1,
+          `dialog overflow (${theme} ${viewport.width}px): ${metrics.dialogOverflow}`,
+        );
+        assert.equal(metrics.nativeSelectCount, 0);
+      }
+    }
+  },
+);

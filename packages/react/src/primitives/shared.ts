@@ -136,13 +136,11 @@ export function formatRuntimeLabel(agent: Agent, label?: string): string {
 
 export function isLoopbackOrigin(value: string): boolean {
   try {
-    const parsed = new URL(value);
-    return (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '[::1]')
-    );
+    const parsed = new URL(value.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^\[(.+)\]$/, '$1');
+    if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+    const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    return Boolean(match && match.slice(1).every((part) => Number(part) <= 255));
   } catch {
     return false;
   }

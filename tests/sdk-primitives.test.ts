@@ -617,7 +617,7 @@ test(
           createElement(PierDevicesPanel, {
             client,
             eventStream: stream,
-            defaultOrigin: cfg.hubUrl,
+            defaultOrigin: 'https://hub.example.test',
             onPairCodeCreated: (res) => setLastEvent('pair:' + res.code),
           }),
           createElement(PierNewSessionDialog, {
@@ -691,7 +691,7 @@ test(
               locale: 'en',
               onSelectSession: (id, item) => { log.value = 'vue-attention:' + id + ':' + item.reason; },
             }),
-            h(PierDevicesPanel, { client, eventStream: stream, locale: 'en' }),
+            h(PierDevicesPanel, { client, eventStream: stream, defaultOrigin: 'https://hub.example.test', locale: 'en' }),
             h(PierNewSessionDialog, { client, inline: true, initialCwd: cfg.projectDir, locale: 'en' }),
             h(PierShareDialog, { client, inline: true, sessionId: cfg.mainSessionId, locale: 'en' }),
             h(PierForkDialog, { client, inline: true, sessionId: cfg.mainSessionId, locale: 'en' }),
