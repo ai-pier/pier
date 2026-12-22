@@ -18,6 +18,9 @@ export function createSessionActions({
   clearActionError,
   showActionError,
   openPromoteModal,
+  quickPromote,
+  isQuickPromoting,
+  onStateChange,
 }: {
   client: MattersClient;
   getWorkspace(): MatterWorkspaceSnapshot | undefined;
@@ -25,7 +28,14 @@ export function createSessionActions({
   clearActionError(): void;
   showActionError(error: unknown, title: MatterErrorTitle): void;
   openPromoteModal(session: Session): void;
+  quickPromote(session: Session, isEn: boolean): Promise<void>;
+  isQuickPromoting(sessionId: string): boolean;
+  onStateChange?(): void;
 }) {
+  const pendingRoleSessionIds = new Set<string>();
+  function isRoleUpdating(sessionId: string): boolean {
+    return pendingRoleSessionIds.has(sessionId);
+  }
   async function resolveNeedsHumanInSidebar(session: Session, dismissCore?: (s: Session) => void) {
     const targets = (getWorkspace()?.delegations ?? []).filter(
       (d) => d.status === 'needs-human' && d.childSessionId === session.id,
@@ -136,6 +146,9 @@ export function createSessionActions({
     }
   }
   async function setSessionRole(matterId: string, sessionId: string, role: MatterSessionRole) {
+    if (pendingRoleSessionIds.has(sessionId)) return;
+    pendingRoleSessionIds.add(sessionId);
+    onStateChange?.();
     try {
       await client.assignSessionMatter(matterId, {
         sessionId,
@@ -149,6 +162,9 @@ export function createSessionActions({
         zh: '更新事项角色失败',
         en: 'Failed to update matter role',
       });
+    } finally {
+      pendingRoleSessionIds.delete(sessionId);
+      onStateChange?.();
     }
   }
   async function bulkSetSessionWorkState(
@@ -202,11 +218,22 @@ export function createSessionActions({
     const { isEn, isMuted = false } = opts;
     const binding = m.bindingBySession.get(s.id);
     if (!binding) {
+      const promoting = isQuickPromoting(s.id);
       const items: SidebarSessionMenuItem[] = [
         {
-          id: 'start-matter-coordinator',
-          label: isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项',
+          id: 'quick-promote-matter',
+          label: isEn ? 'Promote to Matter Lead' : '一键升格为事项主控',
+          description: isEn ? 'Instant upgrade · no form' : '零表单原地升格',
           icon: 'star',
+          emphasis: 'primary',
+          disabled: promoting,
+          onSelect: () => void quickPromote(s, isEn),
+        },
+        {
+          id: 'start-matter-coordinator',
+          label: isEn ? 'Promote with Related Sessions…' : '带关联会话与托管创建…',
+          icon: 'folder',
+          disabled: promoting,
           onSelect: () => openPromoteModal(s),
         },
       ];
@@ -305,6 +332,9 @@ export function createSessionActions({
           },
         );
       }
+      const hasExistingLead = (m.bindingsByMatter.get(binding.matterId) ?? []).some(
+        (b) => b.role === 'coordinator' && b.workState !== 'archived' && b.sessionId !== s.id,
+      );
       items.push({
         id: 'toggle-role',
         label:
@@ -312,11 +342,20 @@ export function createSessionActions({
             ? isEn
               ? 'Demote from Lead'
               : '取消主控'
-            : isEn
-              ? 'Set as Lead'
-              : '设为主控',
+            : hasExistingLead
+              ? isEn
+                ? 'Set as Co-Lead'
+                : '设为并列主控'
+              : isEn
+                ? 'Set as Lead'
+                : '设为主控',
+        ...(binding.role !== 'coordinator' &&
+          hasExistingLead && {
+            description: isEn ? 'Work alongside current lead' : '可与现有主控并行协同',
+          }),
         icon: 'star',
         dividerBefore: true,
+        disabled: pendingRoleSessionIds.has(s.id),
         onSelect: () =>
           void setSessionRole(
             binding.matterId,
@@ -349,6 +388,8 @@ export function createSessionActions({
     assign,
     buildSessionMenuItems,
     resolveNeedsHumanInSidebar,
+    setSessionRole,
+    isRoleUpdating,
     setSessionWorkState,
     settleAndSetWorkState,
     bulkSetSessionWorkState,

@@ -116,6 +116,16 @@
     background: var(--tone-danger-bg);
   }
 
+  .session-context-menu-item.is-primary {
+    color: var(--link-color, var(--pier-info, #2563eb));
+    background: var(--pier-info-bg, rgba(37, 99, 235, 0.1));
+    font-weight: 600;
+  }
+
+  .session-context-menu-item.is-primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--link-color, var(--pier-info, #2563eb)) 16%, transparent);
+  }
+
   .session-context-menu-icon,
   .session-context-menu-arrow {
     display: inline-flex;
@@ -127,6 +137,136 @@
 
   .session-context-menu-item.is-danger .session-context-menu-icon {
     color: var(--tone-danger);
+  }
+
+  .session-context-menu-item.is-primary .session-context-menu-icon {
+    color: var(--link-color, var(--pier-info, #2563eb));
+  }
+
+  .session-context-menu-item.is-primary .session-context-menu-desc {
+    color: var(--ink-secondary);
+    opacity: 0.8;
+  }
+
+  /* Mobile / narrow viewport Bottom Sheet presentation (<= 760px) */
+  &.session-context-sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    background: var(--bg-overlay, var(--pier-overlay, rgba(15, 23, 42, 0.42)));
+    overscroll-behavior: contain;
+    touch-action: none;
+    animation: session-context-sheet-fade 150ms ease;
+  }
+
+  &.session-context-menu.is-sheet {
+    position: relative;
+    inset: auto;
+    width: 100%;
+    max-width: 100vw;
+    max-height: 72vh;
+    max-height: min(72dvh, 72vh);
+    margin: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    border-radius: 16px 16px 0 0;
+    border-bottom: 0;
+    border-left: 0;
+    border-right: 0;
+    overscroll-behavior: contain;
+    animation: session-context-sheet-rise 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .session-context-sheet-grabber {
+    flex: none;
+    width: 36px;
+    height: 4px;
+    margin: 8px auto 4px;
+    border-radius: 999px;
+    background: var(--border-strong);
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-head {
+    padding: 4px 10px 6px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-back {
+    min-height: 44px;
+    height: auto;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm, 8px);
+    font-size: 14px;
+    gap: 6px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-search {
+    padding: 6px 10px 4px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-search input {
+    height: 38px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm, 8px);
+    font-size: 14px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-list {
+    padding: 4px 10px 8px;
+    gap: 2px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-sep {
+    margin: 6px 4px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-item {
+    min-height: 44px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm, 8px);
+    font-size: 14.5px;
+    gap: 10px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-desc {
+    font-size: 12px;
+  }
+
+  &.session-context-menu.is-sheet .session-context-menu-empty {
+    margin: 16px 10px;
+    font-size: 13.5px;
+  }
+
+  .session-context-sheet-footer {
+    flex: none;
+    padding: 6px 10px 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .session-context-sheet-cancel {
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: var(--radius-sm, 8px);
+    background: var(--bg-subtle);
+    color: var(--ink-primary);
+    font-size: 14.5px;
+    font-weight: 600;
+    text-align: center;
+  }
+
+  .session-context-sheet-cancel:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .session-context-sheet-cancel:active:not(:disabled) {
+    background: var(--bg-active);
   }
 
   .session-context-menu-copy {
@@ -227,5 +367,32 @@
     align-items: center;
     gap: 8px;
     margin-left: auto;
+  }
+}
+
+@keyframes session-context-sheet-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes session-context-sheet-rise {
+  from {
+    transform: translateY(24px);
+    opacity: 0.72;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where([data-pier-sidebar]).session-context-sheet-backdrop,
+  :where([data-pier-sidebar]).session-context-menu.is-sheet {
+    animation: none;
   }
 }

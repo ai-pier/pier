@@ -27,7 +27,7 @@ function serializeMenuItems(items?: readonly SidebarSessionMenuItem[]): string {
   return items
     .map(
       (item) =>
-        `${item.id}:${item.label}:${item.indent ?? 0}:${item.disabled ? 1 : 0}:${item.tone ?? ''}:(${serializeMenuItems(item.children)})`,
+        `${item.id}:${item.label}:${item.description ?? ''}:${item.indent ?? 0}:${item.disabled ? 1 : 0}:${item.tone ?? ''}:${item.emphasis ?? ''}:(${serializeMenuItems(item.children)})`,
     )
     .join('|');
 }

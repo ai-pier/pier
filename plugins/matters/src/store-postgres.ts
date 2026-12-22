@@ -52,6 +52,11 @@ import {
 } from './store-postgres-schema.ts';
 import { handoverCoordinatorPostgres } from './store-handover.ts';
 import {
+  deleteMatterIfUnusedPostgres,
+  type AtomicUndoDeleteGuard,
+  type AtomicUndoDeleteResult,
+} from './store-undo-delete.ts';
+import {
   assignSessionIfEligiblePostgres,
   claimHabitLearningPostgres,
   findHabitLearningBySessionPostgres,
@@ -615,6 +620,22 @@ export class PostgresMattersStore
     });
     this.touch();
     return true;
+  }
+
+  async deleteMatterIfUnused(
+    id: string,
+    guard: AtomicUndoDeleteGuard,
+  ): Promise<AtomicUndoDeleteResult> {
+    this.ensureOpen();
+    if (
+      !(this.memory instanceof PostgresMatterMemoryStore) &&
+      (await this.memory.list(id)).length > 0
+    ) {
+      return { deleted: false, reason: 'has_memory' };
+    }
+    const result = await deleteMatterIfUnusedPostgres(this.db, this.tables, id, guard);
+    if (result.deleted) this.touch();
+    return result;
   }
 
   async getBinding(sessionId: string): Promise<MatterSessionBinding | undefined> {

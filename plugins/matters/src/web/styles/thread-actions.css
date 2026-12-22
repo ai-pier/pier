@@ -66,3 +66,42 @@
     min-height: 44px;
   }
 }
+
+.matter-entry > nav button.is-primary {
+  font-weight: 600;
+  color: var(--pier-info, var(--link-color, #2563eb));
+  background: var(--pier-info-bg, rgba(37, 99, 235, 0.1));
+}
+
+.matter-entry > nav button.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pier-info, var(--link-color, #2563eb)) 16%, transparent);
+}
+
+.matter-entry > nav button.is-primary small {
+  color: inherit;
+  opacity: 0.85;
+}
+
+.matter-entry-item-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.matter-entry-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-entry-item-desc {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--ink-secondary, var(--pier-muted, #646a78));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

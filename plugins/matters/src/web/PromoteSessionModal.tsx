@@ -14,6 +14,7 @@ import { sanitizeErrorReason } from './web-errors.ts';
 import { mc, formatCopy } from './i18n.ts';
 import { buildCandidates } from './promote-candidates.ts';
 import { PromoteCandidateList } from './PromoteCandidateList.tsx';
+import { derivePromoteMatterTitle } from './quick-promote-controller.ts';
 
 export function PromoteSessionModal({
   session,
@@ -37,9 +38,7 @@ export function PromoteSessionModal({
   onPartialFailure?(message: string): void;
 }) {
   const copy = mc(isEn).promote;
-  const initialTitle = (session.title || (isEn ? 'New Matter' : '新事项'))
-    .trim()
-    .slice(0, matterLimits.titleChars);
+  const initialTitle = derivePromoteMatterTitle(session, isEn);
   const [title, setTitle] = useState(initialTitle);
   const [summary, setSummary] = useState('');
   const [parentId, setParentId] = useState('');

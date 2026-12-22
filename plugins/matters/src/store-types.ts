@@ -1,5 +1,6 @@
 import type { ChildRound } from './child-round.ts';
 import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
+import type { AtomicUndoDeleteGuard, AtomicUndoDeleteResult } from './store-undo-delete.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
@@ -305,6 +306,10 @@ export interface MattersStoreLike {
     role: string,
   ): MaybePromise<{ matter: Matter; deleted: boolean }>;
   deleteMatter(id: string): MaybePromise<boolean>;
+  deleteMatterIfUnused(
+    id: string,
+    guard: AtomicUndoDeleteGuard,
+  ): MaybePromise<AtomicUndoDeleteResult>;
   getBinding(sessionId: string): MaybePromise<MatterSessionBinding | undefined>;
   listBindings(matterId?: string): MaybePromise<MatterSessionBinding[]>;
   assignSession(

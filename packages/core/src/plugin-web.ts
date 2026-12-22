@@ -62,6 +62,7 @@ export interface SidebarSessionMenuItem {
   icon?: SidebarSessionActionIcon;
   indent?: number;
   tone?: 'default' | 'danger';
+  emphasis?: 'default' | 'primary';
   disabled?: boolean;
   dividerBefore?: boolean;
   children?: readonly SidebarSessionMenuItem[];

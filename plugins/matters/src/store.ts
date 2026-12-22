@@ -100,6 +100,11 @@ import {
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { handoverCoordinatorSqlite } from './store-handover.ts';
 import {
+  deleteMatterIfUnusedSqlite,
+  type AtomicUndoDeleteGuard,
+  type AtomicUndoDeleteResult,
+} from './store-undo-delete.ts';
+import {
   assignSessionIfEligibleSqlite,
   claimHabitLearningSqlite,
   findHabitLearningBySessionSqlite,
@@ -1055,6 +1060,15 @@ export class MattersStore {
     }
     this.touch();
     return true;
+  }
+
+  deleteMatterIfUnused(id: string, guard: AtomicUndoDeleteGuard): AtomicUndoDeleteResult {
+    if (!(this.memory instanceof SqliteMatterMemoryStore) && this.memory.list(id).length > 0) {
+      return { deleted: false, reason: 'has_memory' };
+    }
+    const result = deleteMatterIfUnusedSqlite(this.db, id, guard);
+    if (result.deleted) this.touch();
+    return result;
   }
 
   getBinding(sessionId: string): MatterSessionBinding | undefined {

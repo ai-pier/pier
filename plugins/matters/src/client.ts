@@ -44,6 +44,7 @@ import type {
   NativeGroupsListResponse,
 } from './native-groups.ts';
 import type { MatterStarterTemplate } from './starter-templates.ts';
+import type { AtomicUndoDeleteGuard } from './store-undo-delete.ts';
 interface JsonClient {
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
 }
@@ -71,13 +72,8 @@ export class MattersClient {
     );
   }
   removeProjectRoot(matterId: string, rootKey: string, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<{ deleted: boolean }>(
-      '/api/matters/' +
-        encodeURIComponent(matterId) +
-        '/roots?rootKey=' +
-        encodeURIComponent(rootKey),
-      { ...options, method: 'DELETE' },
-    );
+    const path = `/api/matters/${encodeURIComponent(matterId)}/roots?rootKey=${encodeURIComponent(rootKey)}`;
+    return this.api.requestJson<{ deleted: boolean }>(path, { ...options, method: 'DELETE' });
   }
   intakeCandidates(intakeId: string, options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<MatterIntakeCandidates>(
@@ -231,10 +227,17 @@ export class MattersClient {
       body: JSON.stringify(input),
     });
   }
-  deleteMatter(matterId: string, options: { signal?: AbortSignal } = {}) {
+  deleteMatter(
+    matterId: string,
+    opts: Partial<AtomicUndoDeleteGuard> & { signal?: AbortSignal } = {},
+  ) {
+    const q = new URLSearchParams();
+    if (opts.ifUnusedForSession) q.set('ifUnusedForSession', opts.ifUnusedForSession);
+    if (opts.expectedUpdatedAt) q.set('expectedUpdatedAt', opts.expectedUpdatedAt);
+    const suffix = q.size ? `?${q}` : '';
     return this.api.requestJson<{ deleted: boolean; matterId: string }>(
-      '/api/matters/' + encodeURIComponent(matterId),
-      { signal: options.signal, method: 'DELETE' },
+      `/api/matters/${encodeURIComponent(matterId)}${suffix}`,
+      { signal: opts.signal, method: 'DELETE' },
     );
   }
   sessionMatterContext(
