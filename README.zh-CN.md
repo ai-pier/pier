@@ -2,9 +2,9 @@
 
 # AI Pier
 
-**零入侵的多设备通用 Agent 事项指挥底座**
+**把多台电脑上的原生 Agent 统一起来、按「事项」并行推进的多设备工作台**
 
-_不再在十几扇终端、多台机器和聊天窗口间充当“人肉路由器”。AI Pier 零入侵接管你本机与远端机器上已有的 Codex、Claude Code、Agy、Gemini/OpenCode 等原生 Agent，以 **「事项（Matter）+ 继承记忆 + 跨机委派」** 统一推进研发、深度调研、文档与自动化工作流——手机和电脑一样顺手，随时无缝切回原生客户端，亦可完全丢弃自带界面，基于 HTTP/SSE、SDK、MCP 与 React/Vue 组件自建你的 Agent 平台。_
+_AI Pier 把你本机与远端电脑上的 Codex、Claude Code、Agy、Gemini、OpenCode 等原生 Agent 统一起来，按「事项」并行推进研发、调研、文档与日常任务。哪怕第一天只拿来日常单聊，也能立刻赚到三件事：① 多个 Agent 工具合在一个入口，少切终端和窗口；② 长会话加载、翻看和切换更轻快；③ 离开电脑后，手机浏览器随时接着看进度和续聊。不改任何原生配置与会话文件，随时无感切回原工具；需要自建平台时，也可直接复用 HTTP/SSE、SDK、MCP 与 React/Vue 组件。_
 
 <p>
   <a href="./README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong>
@@ -38,31 +38,38 @@ _不再在十几扇终端、多台机器和聊天窗口间充当“人肉路由�
 
 ## 为什么选择 AI Pier
 
-大多数多 Agent 工具要么把你锁死在单一模型厂商，要么把产品骨架焊死在 `Git Repo → Worktree → PR`（离开写代码就难以运转）。**AI Pier** 从底座出发，提供 4 个截然不同的工程优势：
+**AI Pier** 把多台电脑上的不同原生 Agent 收拢到一个顺手的工作台，单聊第一天就能用顺，聊大了顺手升级成「事项」长期推进：
 
-| 核心差异                             | AI Pier 怎么做                                                                                                                                                                         | 带给你的直接收益                                                                       |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| **1. 不止写代码（Matter-First）**    | 核心底座默认 **0 插件、100% 领域无关**；以「递归事项 + Pull-first 继承记忆 + 托管回调 + Handover 2.0 原子交接」组织任意长周期工作，`git`/`terminal`/`preview` 插件在非代码目录自动隐藏 | 一套工作台同时推进**软件研发、深度调研、方案文档、定时巡检与跨部门事项**，换主控不丢活 |
-| **2. 零入侵保原味（Zero-Hijack）**   | 原生运行时始终是唯一事实源；独立会话与纯归类会话 **0 提示词注入**，绝不篡改或隔离 `~/.codex` / `~/.claude`；Pinned WSS 多机联邦直连原设备                                              | 100% 保留模型原生推理质量与高 Prompt 缓存命中率，随时无感切回原生终端或客户端          |
-| **3. 实证智能路由与配额保护**        | 提供只读 `quota_read` / `route_recommend`，合并同账号多端共享额度池，在派发前阻断子会话隐式继承主控 `xhigh`，支持策略包 + 自然语言个人/事项偏好覆盖                                    | 告别额度黑盒与隐式高档烧额，低余量自动保护分流，开箱零心智负担                         |
-| **4. 把复杂藏在 AI 后面 + 手机秒开** | 全平台内置 **AI 原生主控代配**（一句话配定时任务、通知、同步与规则，敏感凭据本地 `0600` 隔离）；移动端冷启动同步 JS 瘦身 **54.5%**（`581.9 KB`）+ `2 KB` 零闪白骨架                    | 告别配置表单墙；手机零安装秒开即用，支持裸路径文件链接与 `.pdf` 安全产物预览           |
+| 核心优势                                 | AI Pier 怎么做                                                                                                                                                                               | 带给你的直接收益                                                                        |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| **1. 单聊第一天就赚到，不改原生习惯**    | 多个 Agent 工具统一入口、长会话翻看与切换轻快、手机浏览器随时续聊；独立会话与纯归类会话 **0 提示词注入**，绝不修改 `~/.codex` / `~/.claude` 等原生目录                                       | 少切窗口、长对话不卡顿、出门用手机接着聊；关掉网页随时无感切回原工具                    |
+| **2. 按「事项」长期推进（仅 2 个概念）** | 「事项」是围绕**一整个产品或长期主题**的独立工作空间，只需理解两样东西：**长期共享记忆**（不同方向严格隔离、跨多天持续沉淀）+ **多条可互通的协作会话**（同一事项可按阶段或方向并挂多个主控） | 从一条普通会话聊起，聊大了原地升级成事项/主控；研发、调研、文档与定时任务在一处并行推进 |
+| **3. 配额保护与额度耗尽一键接续**        | 聚合多端共享额度视图、避免子会话无意沿用过重推理档位浪费额度；遇到模型额度耗尽或限流时，一键带着原会话上下文无缝换通道/换模型继续，或一键把在途事项交给新主控接棒                            | 告别额度踩坑与限流中断，不断上下文无缝切走继续干活                                      |
+| **4. 一句话配能力 + 手机一等公民体验**   | 直接用自然语言让主控代配定时任务、通知、同步与规则（凭据本地独立保存）；手机浏览器打开轻快，原生支持审批、拍板、裸路径本地文件与 `.pdf` 产物预览                                             | 告别繁琐设置表单；通勤拿手机就能看清进展、点选拍板、继续对话                            |
+
+### 「事项」怎么用？（只需理解 2 样东西）
+
+把**事项（Matter）**当成围绕**一整个产品或长期主题**建立的独立工作空间，随日常推进长期演进。进入一个事项，只需要理解两样东西：
+
+1. **长期共享记忆**：不同产品或大方向彼此严格隔离，随着多天、多条会话的推进持续沉淀背景、约束与决策，需要时按需读取，不往每次对话里硬塞长文档。
+2. **多条可互通的协作会话**：不同事项各有主控，**同一个事项里也可以按阶段或方向并挂多个主控分工配合**；每条干活的会话随时都能点进去直接聊细节，聊着聊着发现事情变大了，一句话就能原地升级成新的事项或主控。
 
 ---
 
-## 四大高频场景（研发与非代码皆为一等公民）
+## 四大高频场景
 
-1. **长周期通用事项协同（研发 × 调研 × 文档 × 汇报）**：在父事项沉淀事实基线与共享记忆，拆出子事项并行做竞品调研、文档定稿或产品发布；主控非阻塞统筹，通过结构化交付回执（`receipt`）与并行短窗合批唤醒收口，上下文过长时用 **Handover 2.0** 单事务原子交接主控，物理拦截旧主控误派。
-2. **多机多模型并发研发与跨家族复核**：跨 Mac 与多台 Linux 开发机统一纳管 Codex、Claude Code、Agy、Gemini/OpenCode 等异构 Agent；同一事项下用擅长高速执行的模型并行实现，再由另一家族模型独立只读复核，消除单模型盲区。
+1. **长期事项并行推进（研发 × 调研 × 文档 × 汇报）**：围绕一整个产品或主题建一个事项，持续沉淀长期共享记忆，按阶段或方向挂一个或多个主控分工推进；每条执行会话随时能点进聊细节，上下文过长或主控需要换人时，一键把在途事项完整交给新主控接棒。
+2. **多机多模型并发协作与交叉复核**：跨 Mac 与多台 Linux 开发机统一使用 Codex、Claude Code、Agy、Gemini/OpenCode 等不同 Agent；用擅长高速执行的模型并行产出，再拉另一家族模型独立只读复查；遇到某通道额度耗尽或限流，一键带着原会话上下文无缝换通道/换模型继续。
 3. **跨设备 `@session` 上下文直供（零复制粘贴）**：在任意对话敲 `@` 即可引用另一台机器、另一个运行时的实时或历史会话；同机或 MCP 会话传极轻引用，跨机非 MCP 自动附精炼摘要，点芯片右侧滑出实时原文。
-4. **手机一等公民工作台 + 单会话密码分享**：通勤手机秒开处理审批、拍板、预览本地 Markdown/PDF 产物；也可对任意单条会话生成带密码、权限（只读/可续聊）和有效期的隔离分享链接（默认拒绝白名单严格隔离其他一切会话）。
+4. **手机浏览器随时续聊 + 单会话密码分享**：离开电脑后用手机浏览器直接看进度、处理审批、点选拍板或预览本地 Markdown/PDF 产物；也可对任意单条会话生成带密码、权限（只读/可续聊）和有效期的隔离分享链接。
 
 ---
 
 ## 一句话选型参考
 
-- 只需要**单机写代码**且强依赖现成 Git Worktree / 一键 PR 按钮 → 可选专注代码场景的桌面 ADE；
-- 只使用**单一厂商模型**与单一本机环境 → 厂商自带远程客户端即可满足；
-- 需要**跨多台机器、多模型零锁定协同**，希望把**研发、调研、文档与自动化统一装进长周期「事项」**，或需要**开源可嵌入的 SDK / React·Vue / Webhook Hub 底座** → **AI Pier 正是为此而生**。
+- 只需要**单机写代码**且强依赖现成 Git Worktree / 一键 PR 按钮 → 可选专注代码场景的桌面工具；
+- 只使用**单一厂商模型**与单一本机环境 → 厂商自带客户端即可满足；
+- 希望**一个入口统一多台机器、多个原生 Agent**，从日常单聊起就能省窗口切换、长会话更轻快、手机随时续聊，聊大了按**长期「事项」**并行推进，或需要**开源可嵌入的 SDK / React·Vue / Webhook Hub 底座** → **AI Pier 正是为此而生**。
 
 ---
 
@@ -166,12 +173,12 @@ flowchart LR
 
 | 能力维度                                     | 核心特性                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **多设备联邦聚合与一键入网**                 | 将开发机、Mac 与算力节点通过证书指纹固定的 WSS 接入同一汇总中心——支持一键后台入网（`pier connect --hub ... --pair <短配对码>` / `status` / `disconnect --stop`）、免配对码登录直连入网（`pier join --hub`）、设备元数据上报与离线设备定期清理（`DELETE /api/devices/offline`），以及桌面/IDE 进程内采集节点（`createPierNode`）。                                                                                                                                                                                                       |
+| **多设备联邦聚合与一键入网**                 | 将开发机、Mac 与算力节点通过证书指纹固定的 WSS 接入同一汇总中心——支持局域网/自托管一键 HTTPS 配对（`pier expose lan`，自动签发带指纹校验的 1 行接入命令）、个人免配置 Tailscale Serve（`pier expose tailscale`）、一键后台入网（`pier connect --hub ... --pair <短配对码>` / `status` / `disconnect --stop`）、免配对码登录直连入网（`pier join --hub`）、离线设备清理（`DELETE /api/devices/offline`），以及桌面/IDE 进程内采集节点（`createPierNode`）。                                                                              |
 | **三形态底座：自托管、嵌入式 & Webhook Hub** | 既可直接运行 `@ai-pier/cli` 作为独立自托管中心，也可通过 `Dockerfile.hub` + 环境变量启动零代码 Webhook 托管 Hub（HMAC-SHA256 签名委托鉴权/ACL/事件推送 + Chrome PNA 预检），或在自有 Node 24 后端内嵌 `@ai-pier/hub`（`createPierHub`）接入 `HubAuthPolicy`、批量会话状态查询（`POST /api/sessions/status`）、单会话能力凭证（`pier grant`）与进程内 `onEvent` 回调。                                                                                                                                                                   |
 | **跨会话 MCP 协作与 Agent Skill**            | 标准 stdio MCP 服务（`pier mcp --access read \| read-write`），提供 16 个核心工具（含 `workspace_devices`、`sessions_find`、`session_read`、事件驱动 `session_wait`、`session_send` 跨设备传图与 `mentions`、`session_fork`、`workspace_session_create`、通道管理）；并内置标准 [`ai-pier` Agent Skill](./skills/ai-pier/SKILL.md)（支持 `pier skill print` / `pier skill install`），让任意命令行 Agent 零摸索熟练使用 `pier`。                                                                                                        |
-| **可插拔多级事项、继承记忆与多主控托管**     | 基于 [`PierPlugin`](./docs/matters.md) 插件接入（独立 `matters.sqlite`，`pier plugin add matters`）：支持零手工自举（`pier matter start` / `matter_bootstrap`）、跨事项「主控」Tab 与切事项记忆会话、祖先记忆继承（可替换 `MatterMemoryStore`）、同事项 `@` 优先、会话顶部待拍板决策卡及多主控非阻塞派发验收，对独立与 `organize` 会话保持绝对零污染。                                                                                                                                                                                  |
+| **可插拔事项、共享记忆与一键主控交接**       | 基于 [`PierPlugin`](./docs/matters.md) 插件接入（独立 `matters.sqlite`，`pier plugin add matters`）：支持从普通会话原地升级成事项/主控（`pier matter start` / `matter_bootstrap`）、同一事项并挂多个主控、跨事项「主控」Tab 与切事项记忆会话、按需读取的长期共享记忆、一键将正在推进的事项交接给新主控、同事项 `@` 优先与会话顶部待拍板决策卡，对独立与 `organize` 会话保持绝对零污染。                                                                                                                                                 |
 | **原生 `@session` 会话提及**                 | 贯穿 Core、Daemon、HTTP、SDK、MCP、CLI（`--mention <id[:mode]>`）、`@ai-pier/react`（`onOpenMention`）与 Web 前端的公共原语。默认按设备与协作状态智能决策（同机/已开 MCP 纯引用零 token 冗余；跨设备未开 MCP 自动附精炼摘要），单会话访客严格拦截（`403`）。                                                                                                                                                                                                                                                                            |
-| **模型通道、按协议默认网关与无损 Fork 切换** | 在原生 CLI 认证与任意自定义/扩展代理网关（`openai-responses`、`anthropic-messages`、`openai-chat`）之间快速切换，绝不污染 `~/.codex/config.toml` 或 `~/.claude/settings.json`。支持按 `wireApi` 设为默认网关（`pier provider default` / Web 一键星标，新建会话自动走默认且绝不劫持既有原生会话）、开源双协议快捷模板（**Magpie** / **CLIProxyAPI** / **LiteLLM** / 自定义）、一条命令安装通道扩展（`pier provider extension add`）、上游 `/models` 实时发现与无损 Fork 切换。                                                           |
+| **模型通道、默认网关与额度耗尽一键续聊**     | 在原生 CLI 认证与任意自定义/扩展代理网关（`openai-responses`、`anthropic-messages`、`openai-chat`）之间快速切换，绝不污染 `~/.codex/config.toml` 或 `~/.claude/settings.json`。遇到模型额度耗尽或限流时，一键带着原会话上下文无缝换通道/换模型继续（Fork 切换）；同时支持按 `wireApi` 设为默认网关（`pier provider default`）、双协议快捷配置（**Magpie** / **CLIProxyAPI** / **LiteLLM** / 自定义）、`pier provider extension add` 与上游 `/models` 实时发现。                                                                         |
 | **单会话密码分享**                           | 贯穿 Core、Daemon、CLI（`pier share`）、SDK（`createSessionShare` / `loginShare`）与 Web 界面的通用能力。`scrypt` 加盐哈希、`read-only` / `reply` 双模式、有效期、改密即踢、立即撤销、路径脱敏与 API/SSE 默认拒绝隔离。                                                                                                                                                                                                                                                                                                                 |
 | **可嵌入 React / Vue 组件**                  | 直接从 `@ai-pier/react` / `@ai-pier/vue` 引入开箱即用的 `PierSessionPicker` 与 `PierSessionEmbed`（内置 SSE、向上滚动无感加载历史、`onOpenFile` 透传、渐进式 `enableDeliveryControls` 运行中 `steer`/`queue`、`enableQuestions` 与可独立复用的 `<PierQuestionCard />`、审批、中断与凭证续期），或组合底层 `MessageFlow` / `HtmlPreview` 与 `@ai-pier/core/timeline`。                                                                                                                                                                   |
 | **开放插件扩展点（无需 Fork）**              | 通过 [PierPlugin v1](./docs/plugins.md) 开发跨设备全栈插件（同构 `node()` RPC、出站 WSS `openDeviceStream`、`appendComposerContext`、`registerWorkspaceView({ placement })`、`registerSidePaneTab({ watchVisibility })`、`registerCommand`、渐进式 `skills`、`pier serve` 单插件启动故障隔离与 `/api/plugins/diagnostics`，以及 10 大官方 `@ai-pier/plugin-*` 插件）。专项扩展包括 [`RuntimeExtension` v1](./docs/runtime-extensions.md)、[`ProviderExtension` v1](./docs/extensions.md) 与 [`CliExtension` v1](./docs/extensions.md)。 |
@@ -181,7 +188,7 @@ flowchart LR
 
 ### 事项主控工作方式（实战最佳实践）
 
-> **推荐阅读**：直接查看完整指南 **[事项（Matters）、共享记忆与主控协调器最佳实践](./docs/matters.md)**，内含可直接复制的 5 套共享记忆模板、多路独立 `git worktree` 零冲突并行工作流、侧栏速切（`⌘J` / `Ctrl+J`、一键归档与 `清理 N`）、`PierSidePane` 终端/浏览器同屏检视及托管生命周期治理。
+> **推荐阅读**：直接查看完整指南 **[事项（Matters）、共享记忆与主控最佳实践](./docs/matters.md)**，了解如何从一条普通会话原地升格成事项/主控、在同一事项内并挂多个主控分工配合、一键交接在途事项，以及多路独立 `git worktree` 并行开发与侧栏速切（`⌘J` / `Ctrl+J`、一键归档与 `清理 N`）。
 
 Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。在 CLI 工作区，管理员可直接在左侧导航栏的「**插件**」（或独立「**设置**」页）一键安装随 CLI 打包的官方插件，也可运行 `pier plugin add matters`（或 `@ai-pier/plugin-matters`，按需搭配 `terminal`、`preview`、`usage`、`files`、`git`、`screen`、`cron`）。后台服务已运行时执行 `pier connect --restart`，刷新网页并重新连接 MCP，启用 Matters 后即可获得只读 9 个、读写 26 个工具。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
 
@@ -230,15 +237,22 @@ npx -y @ai-pier/setup --minimal
 
 ### 2. 多机互联与手机直连（1 行入网）
 
+按你的网络环境二选一：**局域网/自托管一键 HTTPS 配对**，或 **个人免配置 Tailscale Serve**：
+
 ```sh
-# 方案 A：个人零服务器（Tailscale）— 在常开中心机运行，自动开启私有 HTTPS 并签发配对码
+# 方案 A：局域网 / 自托管一键 HTTPS 配对 — 在中心机运行，自动配置 HTTPS 并签发带指纹校验的 1 行接入命令
+pier expose lan
+# 在第二台机器粘贴输出的 1 行命令（新机器无需预装 Node 24 或 Pier，一步装好并入网）：
+npx -y @ai-pier/setup --hub https://<your-lan-ip>:4477 --pair <CODE> --pin <PIN>
+
+# 方案 B：个人免配置（Tailscale Serve）— 在常开中心机运行，自动开启私有 HTTPS 并签发配对码
 pier expose tailscale
-# 在第二台机器执行输出的 1 行命令（新机器无需预装 Node 24 / Pier，一步装好并入网）：
+# 在第二台机器同样粘贴输出的 1 行命令入网：
 npx -y @ai-pier/setup --hub https://<your-node>.tailnet.ts.net --pair <CODE>
 # 手机或另一台电脑浏览器直开（无需端口转发）：
 pier open --tailscale --print
 
-# 方案 B：已有 HTTPS 入口 — 中心机生成短码，节点机同样 1 行入网
+# 方案 C：已有自定义 HTTPS 入口 — 中心机生成短码，节点机同样 1 行入网
 pier pair-code --origin https://pier.example
 npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>
 # （若目标机已装 @ai-pier/cli，也可直接运行 pier connect --hub https://pier.example --pair <CODE>）
@@ -315,11 +329,11 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 | `terminal` | `@ai-pier/plugin-terminal` | `xterm.js` 本地与跨设备交互式 PTY 终端（`node()` + 出站 `openDeviceStream` + 输出回填 Composer，`pier terminal`）                                                                  | [plugins/terminal/README.md](./plugins/terminal/README.md) |
 | `preview`  | `@ai-pier/plugin-preview`  | 本地与跨设备 Dev Server 无头浏览器预览（回环防 SSRF）+ 选元素 / 截图一键回传输入框（`pier preview`，5 个 `preview_*` MCP 工具）                                                    | [plugins/preview/README.md](./plugins/preview/README.md)   |
 | `files`    | `@ai-pier/plugin-files`    | 跨设备工作区文件浏览、检索与安全文本编辑（`realpath` 沙箱隔离与乐观锁校验，`pier files`，只读 `files_*` MCP，`ai-pier-files` Skill）                                               | [plugins/files/README.md](./plugins/files/README.md)       |
-| `git`      | `@ai-pier/plugin-git`      | 跨设备 Git Diff 评审、行级批注回传输入框与本地提交（`pier git`，只读 `git_*` MCP，`pier-git` Skill；非 Git 目录通过 `watchVisibility` 自动隐藏）                                   | [plugins/git/README.md](./plugins/git/README.md)           |
+| `git`      | `@ai-pier/plugin-git`      | 跨设备 Git Diff 评审、行级批注回传输入框与本地提交（`pier git`，只读 `git_*` MCP，`pier-git` Skill）                                                                               | [plugins/git/README.md](./plugins/git/README.md)           |
 | `screen`   | `@ai-pier/plugin-screen`   | 跨设备只读 / 交互式远程桌面观测（VNC over 出站 WSS，兼容 RFB 3.3/3.7/3.8，loopback-only 防 SSRF，服务端只读过滤与一键截图进草稿，`pier screen`，`pier-screen` Skill）              | [plugins/screen/README.md](./plugins/screen/README.md)     |
 | `cron`     | `@ai-pier/plugin-cron`     | 定时与一次性自动化任务（5 字段 Cron + IANA 时区/DST，SQLite 持久化与防重入锁，支持唤醒已有或新建会话，`pier cron`，6 个 `cron_*` MCP 工具，`pier-cron` Skill，左栏主视图）         | [plugins/cron/README.md](./plugins/cron/README.md)         |
 | `usage`    | `@ai-pier/plugin-usage`    | 多通道 & 跨设备联邦 Token 用量统计（归入左栏「更多」与 `⌘K`，`pier usage`，只读 `usage_*` MCP，支持嵌入 `@ai-pier/plugin-usage/ui` React 与 `@ai-pier/plugin-usage/vue` Vue 看板） | [plugins/usage/README.md](./plugins/usage/README.md)       |
-| `notify`   | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（4 类事件精准推送、在看自动静默、PWA Web Push 与飞书长连接交互卡片审批/拍板/追问，`pier notify`，只读 `notify_status` MCP）                               | [plugins/notify/README.md](./plugins/notify/README.md)     |
+| `notify`   | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（4 类事件精准推送、在看自动静默、PWA Web Push 与开放交互通知通道审批/拍板/追问，`pier notify`，只读 `notify_status` MCP）                                 | [plugins/notify/README.md](./plugins/notify/README.md)     |
 | `sync`     | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心标准库 + 可选私有 Git 单向备份、三方合并、Dry-run 预览与冲突副本、零污染局部写入与无损回滚，`pier sync`，2 个只读 `sync_*` MCP 工具）   | [plugins/sync/README.md](./plugins/sync/README.md)         |
 
 ---

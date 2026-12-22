@@ -101,7 +101,7 @@ export function IntrusionCanvas({
       <div className="arch-wire-box" data-testid="arch-intrusion-wire">
         <div className="arch-wire-head">
           <span>{activeStage.wireSampleLabel[locale]}</span>
-          <code>{mode.id === 'standalone' ? '0 B system prompt' : 'pull-first · isolated'}</code>
+          <code>{mode.id === 'standalone' ? '0 B system prompt' : 'on-demand · isolated'}</code>
         </div>
         <pre>
           <code>{activeStage.wireSample[locale]}</code>

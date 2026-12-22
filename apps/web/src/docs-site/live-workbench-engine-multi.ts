@@ -152,8 +152,8 @@ export function createStage4CrossDeviceDoneMsg(): LiveSimMessage {
     },
     bullets: [
       {
-        zh: 'Linux 压测机实测：1,005 并发流式回调 P99 42ms、弱网 0 丢帧、空载 CPU 个位数。',
-        en: 'Linux Bench verified: 1,005 concurrent streaming callbacks at P99 42ms, 0 drops, single-digit idle CPU.',
+        zh: 'Linux 压测机实测：1,005 并发流式回调 P99 42ms、弱网 0 丢帧、后台安静轻占用。',
+        en: 'Linux Bench verified: 1,005 concurrent streaming callbacks at P99 42ms, 0 drops, quiet background footprint.',
       },
       {
         zh: '已自动合并进「星海网关优化」发布清单，随时可在手机上打开抽屉视图一眼拍板。',

@@ -222,8 +222,8 @@ export const STAGE4_MENTION_PEEK: LiveMentionPeek = {
     en: 'Streaming Callback 1,005-Session Regression',
   },
   digest: {
-    zh: 'P99 稳在 42ms（降幅 77%）· 缓存读命中 95.1%–96.7% · 0 丢帧 · 空载 CPU 个位数',
-    en: 'P99 steady at 42ms (-77%) · cache hit 95.1%–96.7% · 0 dropped frames · single-digit idle CPU',
+    zh: 'P99 稳在 42ms（降幅 77%）· 缓存读命中 95.1%–96.7% · 0 丢帧 · 后台安静轻占用',
+    en: 'P99 steady at 42ms (-77%) · cache hit 95.1%–96.7% · 0 dropped frames · quiet background footprint',
   },
 };
 
@@ -257,17 +257,17 @@ export const LIVE_MATTERS: readonly LiveMatterSpec[] = [
       {
         track: { zh: '改代码（按块 flush）', en: 'Fix (per-chunk flush)' },
         status: { zh: '已完成', en: 'Done' },
-        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
+        effort: { zh: '高档深度 · 继承', en: 'Heavy · inherited' },
       },
       {
         track: { zh: '补回归单测', en: 'Add Regression Tests' },
         status: { zh: '18 项全绿', en: '18 passed' },
-        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
+        effort: { zh: '高档深度 · 继承', en: 'Heavy · inherited' },
       },
       {
         track: { zh: '跑 P99 压测', en: 'Run P99 Load Check' },
         status: { zh: '188ms → 42ms', en: '188ms → 42ms' },
-        effort: { zh: 'xhigh · 继承', en: 'xhigh · inherited' },
+        effort: { zh: '高档深度 · 继承', en: 'Heavy · inherited' },
       },
     ],
     pdfArtifact: {
@@ -384,25 +384,25 @@ export const BUILTIN_RULE_OPTIONS: readonly BuiltinRuleOption[] = [
     kind: 'builtin',
     id: 'save_quota_no_xhigh',
     chipLabel: {
-      zh: '普通子任务别继承 xhigh，自动降档省额度',
-      en: 'Drop child xhigh · auto-downshift quota',
+      zh: '普通子任务自动降档省额度',
+      en: 'Auto-downshift routine children to save quota',
     },
     chipHint: { zh: '省额护盘', en: 'Quota Guard' },
     userPrompt: {
-      zh: '记住：以后普通子任务别继承你的 xhigh 档位，自动降档省额度。',
-      en: "Remember: don't let routine child tasks inherit your xhigh effort — auto-downshift to save quota.",
+      zh: '记住：以后普通子任务别沿用最高推理档位，自动降档省额度。',
+      en: "Remember: don't let routine child tasks inherit the heaviest reasoning tier — auto-downshift to save quota.",
     },
     coordinatorAck: {
-      zh: '记住了，已写入「星海网关优化」专属记忆，后续常规子任务自动拦截 xhigh 并降档到 medium。',
-      en: 'Got it — saved to Starlight Gateway memory. Routine child tasks now auto-downshift from xhigh to medium.',
+      zh: '记住了，已写入「星海网关优化」专属记忆，后续常规子任务自动降档到常规深度省额度。',
+      en: 'Got it — saved to Starlight Gateway memory. Routine child tasks now auto-downshift to balanced effort.',
     },
     memoryTitle: {
-      zh: '子任务自动降档 · 拦截 xhigh → medium',
-      en: 'Auto-downshift children · xhigh → medium',
+      zh: '子任务自动降档 · 高耗深度 → 常规档',
+      en: 'Auto-downshift children · heavy → balanced',
     },
     memoryDetail: {
-      zh: '66,364 条实测：xhigh 耗 2.83× 时长 / 6.4× 推理量',
-      en: '66,364 runs: xhigh costs 2.83× duration & 6.4× reasoning',
+      zh: '常规子任务自动用均衡档位，省额度又提速',
+      en: 'Routine child tasks stay fast and light without burning heavy quota',
     },
     round2Prompt: {
       zh: '按刚定好的规矩，顺手并行补齐发布说明和上线检查清单。',
@@ -486,11 +486,11 @@ export const VERIFIED_METRICS: readonly VerifiedMetricItem[] = [
   },
   {
     id: 'idle-cpu',
-    label: { zh: '空载 CPU', en: 'Idle CPU' },
-    value: { zh: '个位数', en: '<10%' },
+    label: { zh: '后台占用', en: 'Background' },
+    value: { zh: '轻快安静', en: 'Ultra-light' },
     evidence: {
-      zh: '采集节点空载稳态：Broker CPU 从 ~90–100% 降至个位数，Hub 0 丢事件。',
-      en: 'Node broker idle CPU dropped from ~90–100% to single digits with 0 dropped Hub events.',
+      zh: '常驻后台资源占用极低，多设备长会话并发同步依然流畅、零丢事件。',
+      en: 'Quiet, low-overhead background sync keeps multi-device long sessions smooth with zero dropped events.',
     },
   },
 ];
@@ -523,8 +523,8 @@ export const TRUST_CARDS: readonly TrustCardItem[] = [
       en: 'Zero Prompt Hijacking',
     },
     body: {
-      zh: '普通独立会话与纯归类会话 0 提示词注入，仅事项协作按需拉取共享记忆；18.2 万条实测缓存读命中稳居 95.1%–96.7%。',
-      en: 'Standalone & organize sessions get 0 hidden injection; pull-first memory keeps prompt-cache reads at 95.1%–96.7% across 182k+ calls.',
+      zh: '普通独立会话与纯归类会话 0 提示词注入，事项共享记忆按需读取；实测缓存读命中稳居 95.1%–96.7%。',
+      en: 'Standalone & organize sessions get 0 hidden injection; on-demand Matter memory keeps prompt-cache reads at 95.1%–96.7%.',
     },
   },
   {

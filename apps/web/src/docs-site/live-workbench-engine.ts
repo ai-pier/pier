@@ -326,7 +326,7 @@ export function buildStage2RulePlan(rule: BuiltinRuleOption): RuleRoundPlan {
       {
         id: 's2r-notes-guard',
         title: { zh: '起草发布说明', en: 'Draft Release Notes' },
-        badge: { zh: '🛡 已拦截 xhigh → medium', en: '🛡 Blocked xhigh → medium' },
+        badge: { zh: '🛡 已自动降档省额', en: '🛡 Downshifted to balanced' },
         badgeTone: 'guard',
         memoryTag: true,
         status: 'guard',
@@ -334,7 +334,7 @@ export function buildStage2RulePlan(rule: BuiltinRuleOption): RuleRoundPlan {
       {
         id: 's2r-check-guard',
         title: { zh: '整理上线检查清单', en: 'Launch Checklist' },
-        badge: { zh: '🛡 已拦截 xhigh → medium', en: '🛡 Blocked xhigh → medium' },
+        badge: { zh: '🛡 已自动降档省额', en: '🛡 Downshifted to balanced' },
         badgeTone: 'guard',
         memoryTag: true,
         status: 'guard',
@@ -344,21 +344,21 @@ export function buildStage2RulePlan(rule: BuiltinRuleOption): RuleRoundPlan {
       id: 's2r-b-dispatch',
       role: 'coordinator',
       text: {
-        zh: '已按新记忆拦截 2 次普通子任务继承 xhigh，全部自动降档到 medium 省额度：',
-        en: 'Intercepted 2 routine child xhigh inherits per your memory rule and downshifted both to medium:',
+        zh: '已按新记忆拦截 2 次普通子任务沿用高耗深度，全部自动降档到常规档省额度：',
+        en: 'Prevented 2 routine child tasks from inheriting heavy reasoning per your rule and downshifted both to balanced effort:',
       },
       dispatchChips: [
         {
           id: 's2r-notes-guard',
           label: { zh: '起草发布说明', en: 'Draft Release Notes' },
           status: 'guard',
-          guardText: { zh: '🛡 xhigh → medium', en: '🛡 xhigh → medium' },
+          guardText: { zh: '🛡 自动降档 → 常规档', en: '🛡 Downshifted → balanced' },
         },
         {
           id: 's2r-check-guard',
           label: { zh: '整理上线检查清单', en: 'Launch Checklist' },
           status: 'guard',
-          guardText: { zh: '🛡 xhigh → medium', en: '🛡 xhigh → medium' },
+          guardText: { zh: '🛡 自动降档 → 常规档', en: '🛡 Downshifted → balanced' },
         },
       ],
     },
@@ -373,7 +373,7 @@ export function buildStage2RulePlan(rule: BuiltinRuleOption): RuleRoundPlan {
       {
         id: 's2r-notes-guard',
         title: { zh: '起草发布说明', en: 'Draft Release Notes' },
-        badge: { zh: '🛡 medium 完成', en: '🛡 medium done' },
+        badge: { zh: '🛡 常规档完成', en: '🛡 Balanced done' },
         badgeTone: 'guard',
         memoryTag: true,
         status: 'done',
@@ -381,7 +381,7 @@ export function buildStage2RulePlan(rule: BuiltinRuleOption): RuleRoundPlan {
       {
         id: 's2r-check-guard',
         title: { zh: '整理上线检查清单', en: 'Launch Checklist' },
-        badge: { zh: '🛡 medium 完成', en: '🛡 medium done' },
+        badge: { zh: '🛡 常规档完成', en: '🛡 Balanced done' },
         badgeTone: 'guard',
         memoryTag: true,
         status: 'done',
@@ -391,12 +391,12 @@ export function buildStage2RulePlan(rule: BuiltinRuleOption): RuleRoundPlan {
       id: 's2r-b-done',
       role: 'coordinator',
       text: {
-        zh: '发布说明与检查清单均以 medium 档位高质量完成，没烧多余的 xhigh 额度。',
-        en: 'Both release notes and launch checklist finished cleanly on medium effort with zero wasted xhigh quota.',
+        zh: '发布说明与检查清单均以常规档高质量完成，没浪费多余额度。',
+        en: 'Both release notes and launch checklist finished cleanly on balanced effort without wasting extra quota.',
       },
       verifyBanner: {
-        zh: '✓ 已按新记忆执行：拦截 2 次子任务 xhigh 继承 → medium 省额度',
-        en: '✓ Followed new memory: intercepted 2 child xhigh inherits → medium',
+        zh: '✓ 已按新记忆执行：2 次普通子任务自动降档 → 常规档省额度',
+        en: '✓ Followed new memory: auto-downshifted 2 routine child tasks → balanced effort',
       },
     },
   };

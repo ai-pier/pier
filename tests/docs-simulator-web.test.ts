@@ -302,7 +302,7 @@ test(
     });
 
     const eyebrowText = await desktopPage.getByTestId('hero-eyebrow').innerText();
-    assert.match(eyebrowText, /v0\.16/);
+    assert.match(eyebrowText, /多设备 Agent 工作台/);
     assert.match(eyebrowText, /10 大官方插件/);
     assert.equal(await desktopPage.locator('select, datalist').count(), 0);
     assert.equal(await desktopPage.locator('[data-testid="hero-cta-row"] > *').count(), 2);
@@ -400,7 +400,7 @@ test(
     await desktopPage.getByTestId('lw-node-s2r-cross-review').waitFor();
     assert.match(await desktopPage.getByTestId('lw-verify-banner').innerText(), /跨模型/);
 
-    // Try other rule -> Rule B (blocked xhigh -> medium)
+    // Try other rule -> Rule B (auto-downshift routine children to balanced effort)
     await desktopPage.getByTestId('lw-try-another-rule').click();
     await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
@@ -408,7 +408,7 @@ test(
     await desktopPage.getByTestId('lw-msg-s2r-b-done').waitFor({ timeout: 5000 });
     assert.match(
       await desktopPage.getByTestId('lw-msg-s2r-b-dispatch').innerText(),
-      /xhigh → medium/,
+      /自动降档 → 常规档/,
     );
 
     // Stage 3 -> open Matter 2 -> strict memory isolation + q1-brief.pdf preview & Escape close

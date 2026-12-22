@@ -108,7 +108,7 @@ export function DocsLanding({
       <div className="landing-above-fold">
         <section className="landing-hero" data-testid="landing-hero">
           <div className="hero-eyebrow" data-testid="hero-eyebrow">
-            <span>v0.16</span>
+            <span>{isEn ? 'Multi-Device Workbench' : '多设备 Agent 工作台'}</span>
             <span>·</span>
             <span>{isEn ? '10 Official Plugins' : '10 大官方插件'}</span>
             <span>·</span>
@@ -116,21 +116,23 @@ export function DocsLanding({
           </div>
           <h1>
             {isEn ? (
-              'Zero-Hijack Multi-Device Agent Matter Workbench'
+              'One Multi-Device Workbench for Your Native Agents'
             ) : (
               <>
-                <span className="hero-phrase">零入侵的多设备</span>
-                <span className="hero-phrase">通用 Agent 事项指挥底座</span>
+                <span className="hero-phrase">多台电脑原生 Agent 的</span>
+                <span className="hero-phrase">统一事项工作台</span>
               </>
             )}
           </h1>
           <p className="hero-lead">
             {isEn ? (
-              'Orchestrate your existing Codex, Claude Code, and Agy sessions into persistent Matters — beyond coding, and switch back to native anytime.'
+              'Unify Codex, Claude Code, and Agy across machines — fewer window switches, faster long chats, and mobile continuity from day one; grow into Matters and switch back anytime.'
             ) : (
               <>
-                <span className="hero-phrase">围绕「事项」把已有的 Codex / Claude / Agy</span>{' '}
-                <span className="hero-phrase">编排成小队——不止写代码，随时无感切回原生。</span>
+                <span className="hero-phrase">统一多机 Codex / Claude / Agy：单聊少切窗口、</span>
+                <span className="hero-phrase">
+                  长对话轻快、手机随时续聊，聊大了原地升级事项，随时切回原生。
+                </span>
               </>
             )}
           </p>
@@ -254,8 +256,8 @@ export function DocsLanding({
           </h2>
           <p>
             {isEn
-              ? 'Everything you need to start out of the box, unlock the v0.16 cross-device plugin workbench, federate machines, expose via Tailscale, customize with extensions, or centralize for your org.'
-              : '清晰回答如何 1 行开箱、用好 v0.16 10 大跨设备插件工作台、多机联邦汇总、Tailscale 零服务器直连、自主定制开发与企业平台化托管。'}
+              ? 'Everything you need to start out of the box, use the 10 official cross-device plugins, pair machines over LAN HTTPS or Tailscale, customize with extensions, or centralize for your org.'
+              : '清晰回答如何 1 行开箱、用好 10 大跨设备插件工作台、局域网 HTTPS 或 Tailscale 多机互联与手机直连、自主定制开发及企业平台化托管。'}
           </p>
         </div>
 
