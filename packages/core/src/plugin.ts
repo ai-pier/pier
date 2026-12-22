@@ -35,8 +35,16 @@ import type {
   PluginSubject,
   PluginWorkspaceInfo,
 } from './plugin-access.ts';
+import type {
+  PluginQuotaOverviewProvider,
+  PluginRouteDispatchCheckInput,
+  PluginRouteResolveInput,
+  PluginRoutingScopeAuthorizer,
+} from './plugin-routing.ts';
+import type { RoutingDecision } from './routing-schema.ts';
 export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
+export type * from './plugin-routing.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
@@ -504,6 +512,17 @@ export interface PierPluginServerHost {
    * never imports or branches on the registering plugin's identity.
    */
   registerDefaultPermissionModeResolver?(resolver: DefaultPermissionModeResolver): void;
+  /** Optional read-only quota overview provider for routing. */
+  registerQuotaOverviewProvider?(provider: PluginQuotaOverviewProvider): void;
+  /** Optional shared routing scope authorizer and ancestor resolver. */
+  registerRoutingScopeAuthorizer?(authorizer: PluginRoutingScopeAuthorizer): void;
+  /** Resolve a read-only routing recommendation via the daemon's single source of truth. */
+  resolveRoute?(request: unknown, input: PluginRouteResolveInput): Promise<RoutingDecision>;
+  /** Enforce hard forbid rules (with alias & default gateway resolution) before dispatch. */
+  assertDispatchRouteAllowed?(
+    request: unknown,
+    input: PluginRouteDispatchCheckInput,
+  ): Promise<void>;
   /** Validate the plugin’s creation data before dispatch. Return unmodified text for unrelated sessions. */
   registerCreatePromptContributor(
     contributor: (input: {

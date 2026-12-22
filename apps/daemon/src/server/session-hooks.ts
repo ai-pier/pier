@@ -9,6 +9,8 @@ import {
 import type {
   DefaultPermissionModeResolver,
   HumanSendLifecycleEvent,
+  PluginQuotaOverviewProvider,
+  PluginRoutingScopeAuthorizer,
   SessionCreationHook,
   SessionCreatedInfo,
 } from '@ai-pier/core/plugin';
@@ -41,6 +43,14 @@ export function createSessionHooks({
   const permissionDefaultResolvers: Array<{
     pluginId: string;
     resolve: DefaultPermissionModeResolver;
+  }> = [];
+  const quotaOverviewProviders: Array<{
+    pluginId: string;
+    provider: PluginQuotaOverviewProvider;
+  }> = [];
+  const routingScopeAuthorizers: Array<{
+    pluginId: string;
+    authorizer: PluginRoutingScopeAuthorizer;
   }> = [];
   function localCreation(
     req: FastifyRequest,
@@ -264,6 +274,8 @@ export function createSessionHooks({
     sessionCreatedListeners,
     creationHooks,
     permissionDefaultResolvers,
+    quotaOverviewProviders,
+    routingScopeAuthorizers,
     localCreation,
     createPromptContributors,
     sendPromptContributors,

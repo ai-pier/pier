@@ -216,6 +216,8 @@ export interface ReplyControls {
   model: boolean;
   effort: boolean;
 }
+export type EffortKind = 'standard' | 'auto-delegate' | 'persistent';
+export type ModelDefaultSource = 'native' | 'inferred';
 export interface ReplyModel {
   id: string;
   name: string;
@@ -225,6 +227,9 @@ export interface ReplyModel {
   efforts: { id: string; description: string }[];
   defaultEffort?: string;
   acceptsImages?: boolean;
+  effortKinds?: Record<string, EffortKind>;
+  defaultSource?: ModelDefaultSource;
+  quotaGroupRef?: string;
 }
 export interface ReplyModels {
   current?: ReplySettings;

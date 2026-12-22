@@ -52,6 +52,7 @@ import { registerSessionsCommands } from './cli-sessions.ts';
 import { registerProvidersCommands } from './cli-providers.ts';
 import { registerSharingCommands } from './cli-sharing.ts';
 import { registerPluginsCommands } from './cli-plugins.ts';
+import { registerRouteCommands } from './cli-route.ts';
 function readCliVersion(): string {
   for (const rel of ['../../../package.json', '../package.json']) {
     try {
@@ -372,6 +373,7 @@ registerSessionsCommands(cli);
 registerProvidersCommands(cli);
 registerSharingCommands(cli);
 registerPluginsCommands(cli);
+registerRouteCommands(cli);
 program
   .command('doctor')
   .description('检查连接和来源发现，不输出对话内容')
@@ -459,6 +461,7 @@ try {
     firstArg === 'connect' ||
     firstArg === 'devices' ||
     firstArg === 'doctor' ||
+    firstArg === 'route' ||
     (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
     firstArg === 'plugin' ||
     firstArg === 'extension' ||

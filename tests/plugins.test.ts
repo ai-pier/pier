@@ -73,8 +73,8 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
 test('empty Hub and real workspace have no plugin effects', async (t) => {
   const { stateDir, api, baseUrl, hub, command, discover } = await fixture(t);
   for (const [access, count] of [
-    ['read', 7],
-    ['read-write', 16],
+    ['read', 9],
+    ['read-write', 21],
   ] as const) {
     const tools = await discover(access);
     assert.equal(tools.length, count);
@@ -148,7 +148,7 @@ test('tool discovery preserves JSON Schema and enforces read mode, request valid
     },
   ]);
   const tools = await discover('read');
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 10);
   assert.deepEqual(tools.find((tool) => tool.name === 'sample_lookup')?.inputSchema, schema);
   assert.deepEqual(await api.callPluginAgentTool('sample_lookup', { n: 2 }, 'read'), { n: 2 });
   await assert.rejects(() => api.callPluginAgentTool('sample_lookup', { n: 1 }, 'read'), {
@@ -214,7 +214,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
   const tools = await discover('read');
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 11);
   assert.deepEqual(
     tools
       .map((t) => t.name)

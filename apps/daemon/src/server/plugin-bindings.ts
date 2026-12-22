@@ -40,6 +40,9 @@ export function createPluginBindings({
   consumePluginStreamTicket,
   creationHooks,
   permissionDefaultResolvers,
+  quotaOverviewProviders,
+  routingScopeAuthorizers,
+  routingService,
   workspacePermissionSettings,
   extensionHost,
   createPromptContributors,
@@ -60,6 +63,18 @@ export function createPluginBindings({
     },
     registerDefaultPermissionModeResolver(pluginId, resolve) {
       permissionDefaultResolvers.push({ pluginId, resolve });
+    },
+    registerQuotaOverviewProvider(pluginId, provider) {
+      quotaOverviewProviders.push({ pluginId, provider });
+    },
+    registerRoutingScopeAuthorizer(pluginId, authorizer) {
+      routingScopeAuthorizers.push({ pluginId, authorizer });
+    },
+    resolveRoute(request, input) {
+      return routingService.recommend(request, input);
+    },
+    assertDispatchRouteAllowed(request, input) {
+      return routingService.assertDispatchRouteAllowed(request, input);
     },
     getTrustedCallerSession(request) {
       return trustedCallers.get(request as object);
@@ -449,11 +464,15 @@ export function createPluginBindings({
     beginPluginRegistration(pluginId) {
       const hookCount = creationHooks.length;
       const resolverCount = permissionDefaultResolvers.length;
+      const quotaProviderCount = quotaOverviewProviders.length;
+      const scopeAuthorizerCount = routingScopeAuthorizers.length;
       const createCount = createPromptContributors.length;
       const sendCount = sendPromptContributors.length;
       return () => {
         creationHooks.length = hookCount;
         permissionDefaultResolvers.length = resolverCount;
+        quotaOverviewProviders.length = quotaProviderCount;
+        routingScopeAuthorizers.length = scopeAuthorizerCount;
         createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
         sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
         for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {

@@ -113,7 +113,12 @@ type AgentTool =
   | 'session_shares_list'
   | 'session_share_create'
   | 'session_share_revoke'
-  | 'operation_get';
+  | 'operation_get'
+  | 'route_recommend'
+  | 'route_preference_list'
+  | 'route_preference_set'
+  | 'route_preference_delete'
+  | 'route_preference_reset';
 
 export interface PierSubscriptionOptions {
   after?: number;

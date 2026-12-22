@@ -8,6 +8,7 @@ import {
   type PierMcpAccess,
   type ReplySettings,
 } from '@ai-pier/core';
+import type { RoutingDecision } from '@ai-pier/core/routing';
 import { matterLimits, matterSessionRoles, type MatterDelegation } from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
@@ -17,34 +18,49 @@ import { assertNotDemotedCoordinator } from '../handover.ts';
 type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
+
+const nonInheritableEfforts = new Set(['xhigh', 'max', 'ultra', 'persistent']);
+
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
 // Permission mode is resolved by the daemon's shared creation chain from the
-// supervisor session and the matter policy resolver; this helper only inherits
-// runtime-independent routing and model settings.
+// supervisor session and the matter policy resolver; this helper only resolves
+// runtime-independent routing and model settings without implicitly inheriting
+// high-cost efforts (such as `xhigh`) from a supervisor session.
 export function dispatchTarget(
   input: { agent?: Agent; cwd?: string; deviceId?: string; settings?: ReplySettings },
   lead?: SupervisorConfiguration,
+  routed?: RoutingDecision,
 ) {
-  const agent = input.agent ?? lead?.session.agent;
+  const explicit = input.settings ?? {};
+  const hasRouted = routed?.status === 'recommended' && Boolean(routed.agent);
+  const agent = input.agent ?? (hasRouted ? routed!.agent : undefined) ?? lead?.session.agent;
   const cwd = input.cwd ?? lead?.session.cwd;
   const deviceId = input.deviceId ?? lead?.session.device?.id;
   if (!agent) throw new PierError('invalid_request', '无法从主控继承运行时，请指定 agent。', 400);
   if (!cwd) throw new PierError('invalid_request', '无法从主控继承目录，请指定 cwd。', 400);
+
   const settings: ReplySettings = {};
-  const sameDeviceAndRuntime = Boolean(
-    lead && agent === lead.session.agent && deviceId === lead.session.device?.id,
-  );
-  if (sameDeviceAndRuntime && lead) {
-    const current = lead.replySelection;
-    const provider = lead.provider ?? lead.session.provider ?? current?.provider;
-    if (provider) settings.provider = provider;
-    if (!input.settings?.provider || input.settings.provider === (provider ?? 'native')) {
-      if (current?.model) settings.model = current.model;
-      if (current?.effort && (!input.settings?.model || input.settings.model === current.model))
-        settings.effort = current.effort;
+  if (hasRouted && routed?.settings) {
+    if (routed.settings.provider) settings.provider = routed.settings.provider;
+    if (routed.settings.model) settings.model = routed.settings.model;
+    if (routed.settings.effort) settings.effort = routed.settings.effort;
+  } else {
+    const sameDeviceAndRuntime = Boolean(
+      lead && agent === lead.session.agent && deviceId === lead.session.device?.id,
+    );
+    if (sameDeviceAndRuntime && lead) {
+      const current = lead.replySelection;
+      const provider = lead.provider ?? lead.session.provider ?? current?.provider;
+      if (provider) settings.provider = provider;
+      if (!explicit.provider || explicit.provider === (provider ?? 'native')) {
+        if (current?.model) settings.model = current.model;
+        if (current?.effort && !explicit.model && !nonInheritableEfforts.has(current.effort)) {
+          settings.effort = current.effort;
+        }
+      }
     }
   }
-  Object.assign(settings, input.settings);
+  Object.assign(settings, explicit);
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
 }
 
@@ -166,7 +182,81 @@ export function registerDispatchRoute(
           throw error;
         }
       }
-      const target = dispatchTarget(req.body, lead);
+      const targetDeviceId = req.body.deviceId ?? lead?.session.device?.id;
+      const targetCwd = req.body.cwd ?? lead?.session.cwd;
+      const ancestors = await store.ancestorChain(matterId);
+      const ancestorScopeIds = [...ancestors].reverse().map((ancestor) => ancestor.id);
+      const explicitSettings = req.body.settings ?? {};
+      const explicitSelection = {
+        ...(req.body.agent && { agent: req.body.agent }),
+        ...(explicitSettings.provider && { provider: explicitSettings.provider }),
+        ...(explicitSettings.model && { model: explicitSettings.model }),
+        ...(explicitSettings.effort && { effort: explicitSettings.effort }),
+        ...(explicitSettings.permissionMode && {
+          permissionMode: explicitSettings.permissionMode,
+        }),
+      };
+      const leadProvider = lead
+        ? (lead.provider ?? lead.session.provider ?? lead.replySelection?.provider)
+        : undefined;
+      const sameDeviceHint = Boolean(
+        lead && (!targetDeviceId || targetDeviceId === lead.session.device?.id),
+      );
+      const inheritedHint =
+        sameDeviceHint && lead
+          ? {
+              agent: lead.session.agent,
+              ...(leadProvider && { provider: leadProvider }),
+              ...(lead.replySelection?.model && { model: lead.replySelection.model }),
+            }
+          : undefined;
+
+      let routed: RoutingDecision | undefined;
+      if (host.resolveRoute) {
+        const decision = await host.resolveRoute(req, {
+          operation: 'create',
+          role: 'work',
+          explicit: explicitSelection,
+          ...(inheritedHint && { inherited: inheritedHint }),
+          target: {
+            ...(targetDeviceId && { deviceId: targetDeviceId }),
+            ...(targetCwd && { cwd: targetCwd }),
+          },
+          scope: 'matter',
+          scopeId: matterId,
+          ancestorScopeIds,
+        });
+        if (decision.status === 'recommended') {
+          routed = decision;
+        } else if (decision.status === 'needs_observation') {
+          throw new PierError(
+            'needs_observation',
+            decision.observationHint ?? '配额状态未验证或已过期，请刷新配额后再派发。',
+            409,
+          );
+        } else if (
+          decision.status === 'blocked' &&
+          decision.reasons[0] !== 'no_available_channel'
+        ) {
+          const code = decision.reasons[0] ?? 'route_blocked';
+          const status = code === 'route_forbidden' ? 403 : 409;
+          throw new PierError(code, decision.blockedReason ?? '路由约束阻塞派发。', status);
+        }
+      }
+
+      const target = dispatchTarget(req.body, lead, routed);
+      await host.assertDispatchRouteAllowed?.(req, {
+        role: 'work',
+        deviceId: target.deviceId,
+        cwd: target.cwd,
+        agent: target.agent,
+        provider: target.settings?.provider,
+        model: target.settings?.model,
+        effort: target.settings?.effort,
+        scope: 'matter',
+        scopeId: matterId,
+        ancestorScopeIds,
+      });
       const effectivePierMcp = await resolvePierMcp(pierMcp, target.agent, target.deviceId);
       const receipt = await host.createSession({
         ...target,
