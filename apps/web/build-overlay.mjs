@@ -1,5 +1,5 @@
-import { readFile, stat } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const BUILTIN_DOC_SOURCES = {
   'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
@@ -120,11 +120,24 @@ function parsePosition(value, field) {
   return value;
 }
 
+function isInsideRoot(rootDir, targetPath) {
+  const rel = relative(rootDir, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
 async function readOverlayMarkdownFile(overlayDir, relPath, field) {
   if (typeof relPath !== 'string' || !relPath.trim()) {
     throw new Error(`Overlay field "${field}" must be a non-empty file path.`);
   }
-  const resolvedPath = resolve(overlayDir, relPath);
+  const trimmed = relPath.trim();
+  if (isAbsolute(trimmed)) {
+    throw new Error(`Overlay markdown path for "${field}" must be relative: ${relPath}`);
+  }
+  const overlayBoundary = await realpath(dirname(overlayDir));
+  const resolvedPath = resolve(overlayDir, trimmed);
+  if (!isInsideRoot(overlayBoundary, resolvedPath)) {
+    throw new Error(`Overlay markdown path for "${field}" escapes overlay root: ${relPath}`);
+  }
   let fileStat;
   try {
     fileStat = await stat(resolvedPath);
@@ -134,7 +147,11 @@ async function readOverlayMarkdownFile(overlayDir, relPath, field) {
   if (!fileStat.isFile()) {
     throw new Error(`Overlay markdown path for "${field}" is not a file: ${relPath}`);
   }
-  return readFile(resolvedPath, 'utf8');
+  const realTarget = await realpath(resolvedPath);
+  if (!isInsideRoot(overlayBoundary, realTarget)) {
+    throw new Error(`Overlay markdown realpath for "${field}" escapes overlay root: ${relPath}`);
+  }
+  return readFile(realTarget, 'utf8');
 }
 
 function parseSimulatorStepOverride(step, prefix) {
@@ -180,10 +197,27 @@ function parseSimulatorStepOverride(step, prefix) {
     if (typeof step.cta.kind !== 'string' || !SIMULATOR_CTA_KINDS.has(step.cta.kind)) {
       throw new Error(`Overlay field "${prefix}.cta.kind" has invalid kind.`);
     }
+    let postActionNodePatch;
+    if (step.cta.postActionNodePatch !== undefined) {
+      const p = step.cta.postActionNodePatch;
+      const pPrefix = `${prefix}.cta.postActionNodePatch`;
+      if (!isPlainObject(p) || typeof p.nodeId !== 'string' || !p.nodeId.trim()) {
+        throw new Error(`Overlay field "${pPrefix}.nodeId" must be a non-empty string.`);
+      }
+      if (typeof p.status !== 'string' || !SIMULATOR_NODE_STATUSES.has(p.status)) {
+        throw new Error(`Overlay field "${pPrefix}.status" has invalid status.`);
+      }
+      postActionNodePatch = {
+        nodeId: p.nodeId.trim(),
+        badge: parseLocalizedText(p.badge, `${pPrefix}.badge`),
+        status: p.status,
+      };
+    }
     out.cta = {
       kind: step.cta.kind,
       label: parseLocalizedText(step.cta.label, `${prefix}.cta.label`),
       feedback: parseLocalizedText(step.cta.feedback, `${prefix}.cta.feedback`),
+      ...(postActionNodePatch ? { postActionNodePatch } : {}),
     };
   }
   return out;

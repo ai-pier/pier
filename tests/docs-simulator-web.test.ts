@@ -147,6 +147,16 @@ test(
                   zh: '覆盖验证：源消息已贴自定义处理回执',
                   en: 'Override verified: custom ack attached',
                 },
+                cta: {
+                  kind: 'approve_decision',
+                  label: { zh: '查看结论并撤回自定义回执', en: 'Inspect & Clear Custom Ack' },
+                  feedback: { zh: '自定义回执已撤回。', en: 'Custom ack cleared.' },
+                  postActionNodePatch: {
+                    nodeId: 'ao-channel',
+                    badge: { zh: '自定义回执已撤', en: 'Custom Cleared' },
+                    status: 'done',
+                  },
+                },
               },
             ],
           },
@@ -295,7 +305,33 @@ test(
       await overlayPage.getByTestId('msim-step-headline').innerText(),
       /覆盖验证：源消息已贴自定义处理回执/,
     );
+    await overlayPage.getByTestId('msim-cta-approve_decision').click();
+    assert.match(await overlayPage.getByTestId('msim-tree').innerText(), /自定义回执已撤/);
     await overlayPage.close();
+
+    // 4. Verify overlay markdown containment rejects path escape
+    const badManifestPath = join(workDir, 'bad-escape-overlay.json');
+    await writeFile(
+      badManifestPath,
+      JSON.stringify({
+        extraGroups: [{ id: 'bad-org', label: { zh: '坏路径', en: 'Bad' } }],
+        extraDocs: [
+          {
+            slug: 'escape-doc',
+            group: 'bad-org',
+            title: { zh: '逃逸测试', en: 'Escape' },
+            files: { zh: '../../../etc/hosts', en: '../../../etc/hosts' },
+          },
+        ],
+      }),
+    );
+    const badEscape = spawnSync(
+      process.execPath,
+      ['build.mjs', join(workDir, 'bad-out'), '--showcase', '--docs-overlay', badManifestPath],
+      { cwd: webDir, encoding: 'utf8', timeout: 30_000 },
+    );
+    assert.notEqual(badEscape.status, 0, 'overlay build must reject path traversal outside root');
+    assert.match(badEscape.stderr, /escapes overlay root/i);
 
     assert.deepEqual(errors, [], `Browser errors detected:\n${errors.join('\n')}`);
   },

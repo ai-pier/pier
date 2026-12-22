@@ -12,7 +12,7 @@ type ProtocolSnippet = {
 
 const snippetsByLocale: Record<UiLocale, ProtocolSnippet> = {
   zh: {
-    title: 'AI Pier v0.11 · 开放能力底座原语映射',
+    title: 'AI Pier v0.16 · 开放能力底座原语映射',
     subtitle:
       '跨设备 @session 提及、PierPlugin v1 全栈插件（SidePane / WorkspaceView / watchVisibility）、默认代理网关、SSE 实时流与单会话分享。',
     primitives: [
@@ -45,7 +45,7 @@ await client.send(macCodexSessionId, '按开发机上刚定位的根因修复超
 });`,
   },
   en: {
-    title: 'AI Pier v0.11 · Open Capability Substrate Primitives',
+    title: 'AI Pier v0.16 · Open Capability Substrate Primitives',
     subtitle:
       'Cross-device @session mentions, PierPlugin v1 full-stack plugins (SidePane / WorkspaceView / watchVisibility), per-protocol default gateways, SSE resync, and isolated sharing.',
     primitives: [
@@ -124,7 +124,7 @@ export function ProtocolDrawer({ onClose }: { onClose(): void }) {
               <>
                 <strong>Design Philosophy: Open Substrate First, Modular Plugins</strong>
                 <br />
-                Everything in this v0.11 workspace — console, side workbench tools, scheduled
+                Everything in this v0.16 workspace — console, side workbench tools, scheduled
                 automations, usage analytics, and pluggable extensions — runs on public HTTP/SSE
                 contracts, <code>@ai-pier/sdk</code>, and <code>PierPlugin v1</code>. Reuse
                 individual pieces or <strong>build your own Agent UI</strong> on top of the same
@@ -134,7 +134,7 @@ export function ProtocolDrawer({ onClose }: { onClose(): void }) {
               <>
                 <strong>设计初心：能力底座开放，插件与界面可拆可换</strong>
                 <br />
-                当前 v0.11
+                当前 v0.16
                 样板间呈现的跨设备工作台、右侧文件/Git/终端/预览/屏幕工作台、定时任务、用量统计与插件管理，全部建立在公开
                 HTTP/SSE 契约、<code>@ai-pier/sdk</code> 与 <code>PierPlugin v1</code>{' '}
                 之上，支持按需复用或<strong>完全自建界面</strong>。

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../Icon.tsx';
 import type { UiLocale } from '../i18n.tsx';
 import type { DocsOverlayManifest, QuickStartTab } from './catalog.ts';
@@ -35,6 +35,16 @@ export function MatterSimulatorExtras({
   const [machines, setMachines] = useState<MachineChoice>('multi');
   const [pain, setPain] = useState<PainChoice>('context');
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const activeBenchmark =
     VERIFIED_BENCHMARKS.find((b) => b.id === activeBenchmarkId) ?? VERIFIED_BENCHMARKS[0];
@@ -48,10 +58,19 @@ export function MatterSimulatorExtras({
   );
 
   const handleCopy = () => {
-    void navigator.clipboard?.writeText(recommendation.command).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    });
+    void navigator.clipboard
+      ?.writeText(recommendation.command)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 1600);
+      })
+      .catch(() => {
+        setCopied(false);
+      });
   };
 
   return (

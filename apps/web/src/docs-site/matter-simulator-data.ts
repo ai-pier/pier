@@ -1,6 +1,7 @@
 import type { UiLocale } from '../i18n.tsx';
 import type {
   DocsOverlayManifest,
+  OverlaySimulatorPostActionNodePatch,
   OverlaySimulatorScenarioOverride,
   QuickStartTab,
 } from './catalog.ts';
@@ -30,6 +31,7 @@ export interface SimulatorStepCta {
   kind: 'approve_decision' | 'preview_artifact' | 'open_mention' | 'trigger_handover' | 'next';
   label: { zh: string; en: string };
   feedback: { zh: string; en: string };
+  postActionNodePatch?: OverlaySimulatorPostActionNodePatch;
 }
 
 export interface SimulatorStep {
@@ -146,7 +148,6 @@ export interface RecommendationResult {
   modules: { zh: string[]; en: string[] };
   summary: { zh: string; en: string };
   command: string;
-  isOverlayCommand: boolean;
 }
 
 export function buildSetupRecommendation(
@@ -192,7 +193,6 @@ export function buildSetupRecommendation(
     quickStartTabs.find((t) => t.id === 'single') ??
     quickStartTabs[0];
 
-  const isOverlayCommand = Boolean(overlay && cliTab && !['agent', 'single'].includes(cliTab.id));
   const rawCmd = cliTab ? cliTab.code[locale].trim() : 'npx -y @ai-pier/setup';
   const singleLineCmd =
     rawCmd
@@ -207,6 +207,5 @@ export function buildSetupRecommendation(
       en: `Matched ${enMods.length} zero-hijack capabilities for your workflow — 1 line to start:`,
     },
     command: singleLineCmd,
-    isOverlayCommand,
   };
 }

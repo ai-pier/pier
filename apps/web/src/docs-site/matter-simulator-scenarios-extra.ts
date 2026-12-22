@@ -409,6 +409,11 @@ export const AI_NATIVE_OBSERVE_SCENARIO: SimulatorScenario = {
           zh: '排查结论已就绪（定位到上游超限重试配置），原消息处理中回执已自动撤回，全程零群刷屏。',
           en: 'Root-cause diagnosis ready; processing ack automatically revoked with zero group noise.',
         },
+        postActionNodePatch: {
+          nodeId: 'ao-channel',
+          badge: { zh: '回执已撤回', en: 'Ack Revoked' },
+          status: 'done',
+        },
       },
       metrics: { manualSwitches: 9, pierSwitches: 0, humanDecisions: 1, blockedXhighInherits: 0 },
     },

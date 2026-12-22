@@ -337,7 +337,7 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 | **CLI、MCP 与 HTTP 接口参考**       | [docs/api.md](./docs/api.md)                                     | [docs/api.en.md](./docs/api.en.md)                                     |
 | **Agent CLI 技能（`ai-pier`）**     | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   |
 | **架构设计、生命周期与嵌入指南**    | [docs/integration.md](./docs/integration.md)                     | [docs/architecture.md](./docs/architecture.md)                         |
-| **PierPlugin v1 与 8 大官方插件**   | [docs/plugins.md](./docs/plugins.md)                             | [docs/plugins.en.md](./docs/plugins.en.md)                             |
+| **PierPlugin v1 与 10 大官方插件**   | [docs/plugins.md](./docs/plugins.md)                             | [docs/plugins.en.md](./docs/plugins.en.md)                             |
 | **运行时扩展（协议 v1）**           | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       |
 | **代理网关与 CLI 插件扩展指南**     | [docs/extensions.md](./docs/extensions.md)                       | [docs/extensions.en.md](./docs/extensions.en.md)                       |
 | **开发、测试、打包与免密发包**      | [docs/development.md](./docs/development.md)                     | [docs/development.en.md](./docs/development.en.md)                     |

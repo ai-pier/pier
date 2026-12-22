@@ -57,7 +57,7 @@ export const demoScenariosEn: Record<DemoScenarioId, DemoScenarioSpec> = {
     action: 'Verify Cross-Device Fix',
     task: 'Using the streaming flush root cause found in the Linux devbox Agy session, summarize the fix, release notes, and P99 benchmark comparison.',
     report:
-      'Verified fix using context from the Linux Devbox Agy App session: payment callback streaming now flushes per chunk immediately, reducing P99 TTFB latency from 74 ms to 42 ms (-42%), with non-Git release notes updated and 1,000+ session load tests passing.',
+      'Verified fix using context from the Linux Devbox Agy App session: payment callback streaming now flushes per chunk immediately, reducing P99 TTFB latency from 74 ms to 42 ms (-43%), with non-Git release notes updated and 1,000+ session load tests passing.',
   },
   parallel: {
     id: 'parallel',

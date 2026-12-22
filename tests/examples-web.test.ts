@@ -11,7 +11,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import { editorRawValue } from './fixtures/editor.ts';
 
 test(
-  'public v0.11 showcase renders @context, workbench tools (with Git watchVisibility), Matters decision card, multi-reply timeline, plugins, Cron, Usage, and gateways without contacting private APIs',
+  'public v0.16 showcase renders @context, workbench tools (with Git watchVisibility), Matters decision card, multi-reply timeline, plugins, Cron, Usage, and gateways without contacting private APIs',
   { timeout: 90_000 },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'pier-examples-'));
@@ -207,7 +207,7 @@ test(
     await decisionCard.getByTestId('decision-resolved-banner').waitFor();
     await page.clock.fastForward(3000);
 
-    // 6. Card 03 -> Dedicated Plugins page (8 official + pure CLI plugin badge), Cron, More -> Usage, Gateways
+    // 6. Card 03 -> Dedicated Plugins page (10 official + pure CLI plugin badge), Cron, More -> Usage, Gateways
     await page.getByTestId('showcase-card-ecosystem').click();
     const pluginsMain = page.getByRole('main', { name: '插件管理' });
     await pluginsMain.getByTestId('plugin-matters').waitFor();
@@ -257,6 +257,7 @@ test(
     await page.getByRole('button', { name: '查看底层原语' }).click();
     const protocolDialog = page.getByRole('dialog', { name: '开放能力底座' });
     await protocolDialog.getByText('设计初心：能力底座开放，插件与界面可拆可换').waitFor();
+    await protocolDialog.getByText('AI Pier v0.16 · 开放能力底座原语映射').waitFor();
     await protocolDialog.getByRole('button', { name: '关闭' }).click();
 
     await page.getByTestId('locale-en').click();

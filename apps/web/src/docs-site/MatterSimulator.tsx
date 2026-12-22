@@ -74,14 +74,11 @@ export function MatterSimulator({
     clearScheduledAutoPlay();
     if (!autoPlaying) return;
     timerRef.current = window.setTimeout(() => {
-      setStepIndex((prev) => {
-        const next = prev + 1;
-        if (next >= scenario.steps.length) {
-          setAutoPlaying(false);
-          return prev;
-        }
-        return next;
-      });
+      if (stepIndex + 1 >= scenario.steps.length) {
+        setAutoPlaying(false);
+      } else {
+        setStepIndex(stepIndex + 1);
+      }
     }, AUTOPLAY_STEP_MS);
     return clearScheduledAutoPlay;
   }, [autoPlaying, stepIndex, scenario.steps.length]);
@@ -170,19 +167,20 @@ export function MatterSimulator({
         ...step.activeNodes.slice(1),
       ];
     }
-    if (scenario.id === 'ai_native_observe' && step.id === 'ao-ack' && ctaDone) {
+    const patch = ctaDone ? step.cta?.postActionNodePatch : undefined;
+    if (patch) {
       return step.activeNodes.map((node) =>
-        node.id === 'ao-channel'
+        node.id === patch.nodeId
           ? {
               ...node,
-              badge: { zh: '回执已撤回', en: 'Ack Revoked' },
-              status: 'done' as const,
+              badge: patch.badge,
+              status: patch.status,
             }
           : node,
       );
     }
     return step.activeNodes;
-  }, [scenario.id, step.id, step.activeNodes, handoverTriggered, ctaDone]);
+  }, [scenario.id, step.id, step.activeNodes, step.cta, handoverTriggered, ctaDone]);
 
   return (
     <section
