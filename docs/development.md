@@ -17,14 +17,22 @@ pnpm start
 ## 构建安装包
 
 ```sh
-# 一次性打包全部 17 个分发压缩包到 dist/packages/
+# 一次性打包全部 17 个分发压缩包到 dist/packages/（发版与公共包门禁校验）
 PIER_PACKAGE_VERSION=0.11.0 pnpm pack:distribution
+
+# 仅打包本机部署所需的 cli + 10 个官方插件到 dist/local-packages/（跳过外部库包与 .d.ts，CI 中禁止使用）
+PIER_PACKAGE_VERSION=0.11.0-local.1 pnpm pack:local
+
+# 如已跑过 pnpm build，可跳过重复 tsc 进一步提速
+PIER_PACKAGE_VERSION=0.11.0-local.1 PIER_PACK_SKIP_TYPECHECK=1 pnpm pack:local
 
 # 如需单独构建便携 Vue 组件包到 packages/vue/dist/
 pnpm --filter @ai-pier/vue pack:portable
 ```
 
 `pnpm pack:distribution` 会统一输出全部 17 个 `@ai-pier/*` 分发包（`core`、`sdk`、`hub`、`react`、`vue`、`cli`、`setup`、`plugin-matters`、`plugin-terminal`、`plugin-preview`、`plugin-usage`、`plugin-files`、`plugin-git`、`plugin-screen`、`plugin-cron`、`plugin-notify`、`plugin-sync`）到 `dist/packages/`，生成的 `package.json` 自动写入 Sigstore Provenance 所需的 `repository`、`homepage` 与 `bugs` 元数据。CLI 包可配合[安装脚本](../packages/setup/README.md)复制到另一台机器。
+
+`pnpm pack:local` 仅面向本机自用部署：始终先构建全部插件前端产物，再将 `cli`（内联 `core/sdk/react/vue` 源码与最新 Web 前端）及全部 10 个官方插件打包到独立目录 `dist/local-packages/`（每次打包前自动清理旧 `.tgz` 残留），跳过对外库包（`core/sdk/hub/react/vue/setup`）与 `.d.ts` 类型声明生成。由于该模式会跳过 React/Vue 导出与 `external` 门禁，它在 `CI=true` / `GITHUB_ACTIONS=true` 下会被显式拒绝；改动公共包导出或发版前仍需执行完整 `pnpm pack:distribution`。
 
 自动归组、分工预设、角色提示词与 Git Worktree 隔离已内置在 `matters` 插件中。实验性增强默认关闭，可在插件设置中开启。
 
