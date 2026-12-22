@@ -27,6 +27,12 @@ import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
 import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
 import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
+import {
+  resolveStarterTemplates,
+  resolveStarterTemplatesFaultIsolated,
+  type MatterStarterTemplateOverlay,
+} from './starter-templates.ts';
+import { BUILTIN_STARTER_TEMPLATES } from './starter-templates-data.ts';
 
 export * from './intake.ts';
 export { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
@@ -42,6 +48,7 @@ export interface MattersPluginOptions {
   memoryStore?: MatterMemoryStore;
   coalesceMs?: number;
   worktreeBase?: string;
+  starterTemplates?: readonly MatterStarterTemplateOverlay[];
 }
 
 function automatic(pluginData?: Record<string, unknown>) {
@@ -52,6 +59,10 @@ function automatic(pluginData?: Record<string, unknown>) {
 }
 
 export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlugin {
+  const programmaticStarterTemplates =
+    options.starterTemplates !== undefined
+      ? resolveStarterTemplates(BUILTIN_STARTER_TEMPLATES, options.starterTemplates)
+      : undefined;
   return {
     protocolVersion: pluginProtocolVersion,
     id: 'matters',
@@ -76,6 +87,19 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         (typeof coalesceMs !== 'number' || !Number.isFinite(coalesceMs) || coalesceMs < 0)
       )
         throw new Error('Invalid coalesceMs');
+      const starterTemplates =
+        programmaticStarterTemplates ??
+        resolveStarterTemplatesFaultIsolated(
+          BUILTIN_STARTER_TEMPLATES,
+          host.options.starterTemplates,
+          ({ index, id, reason }) => {
+            host.log('error', 'matters.starter_template_overlay_invalid', {
+              index,
+              ...(id !== undefined && { id }),
+              reason,
+            });
+          },
+        );
       let store: MattersStoreLike;
       if (host.database) {
         const pgStore = new PostgresMattersStore(host.database, options.memoryStore);
@@ -109,7 +133,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           void grouping.handleHumanSend(event);
         }),
       );
-      const context = createMatterRouteContext(host, store, engine);
+      const context = createMatterRouteContext(host, store, engine, starterTemplates);
       const { matterGrants, assertMatterAccess, canAccessMatter, pendingClaimSeqBeforeSend } =
         context;
 
@@ -242,6 +266,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             goal: matterContext.goal,
             acceptanceCriteria: matterContext.acceptanceCriteria,
             memoryKeys,
+            coordinatorHintAddon:
+              (matterContext.role ?? 'member') === 'coordinator'
+                ? matterContext.coordinatorHintAddon
+                : undefined,
             hasMcp: !!pierMcp,
           },
           prompt ?? { experimental: await store.getExperimentalSettings() },
@@ -280,6 +308,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             goal: openSupervised?.goal,
             acceptanceCriteria: openSupervised?.acceptanceCriteria,
             memoryKeys,
+            coordinatorHintAddon:
+              binding.role === 'coordinator' ? intro.pendingHintAddon : undefined,
             hasMcp: !!pierMcp,
           },
           {
@@ -430,6 +460,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
   };
 }
 export * from './cold-start.ts';
+export * from './starter-templates.ts';
+export * from './starter-templates-data.ts';
 export * from './model.ts';
 export * from './delivery-receipt.ts';
 export * from './context-pack.ts';

@@ -80,6 +80,15 @@ export function MatterQuickCreateAssist({
           },
         ]),
     {
+      id: 'create-from-template',
+      label: isEn ? 'Create from starter template' : '按场景模板一键建事项',
+      icon: 'sparkles',
+      delivery: 'draft',
+      intent: isEn
+        ? `First call matter_templates to inspect available starter templates (including any workspace overlays), match the best templateId for my goal${parentClauseEn}, and then run matter_bootstrap with that templateId in one step.`
+        : `先调用 matter_templates 查看当前可用事项起手模板（含扩展覆写），根据我的目标挑选最合适的 templateId${parentClauseZh}，再用 matter_bootstrap 一步建好事项、写入记忆骨架并启动主控`,
+    },
+    {
       id: 'plan-and-bootstrap',
       label: isEn ? 'Break down project plan' : '拆解专项计划并建主控',
       icon: 'compass',

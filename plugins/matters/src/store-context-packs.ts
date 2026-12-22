@@ -260,6 +260,10 @@ export async function assignSessionPostgres(
       contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
     const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
     const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+    const pendingHintAddon =
+      role === 'coordinator' && contextMode === 'collaborate' && input.pendingHintAddon?.trim()
+        ? input.pendingHintAddon.trim().slice(0, 80)
+        : null;
     const handedOverTo =
       role === 'coordinator' || existing?.matterId !== matterId
         ? null
@@ -267,14 +271,15 @@ export async function assignSessionPostgres(
     const res = await tx.query<BindingRow>(
       `INSERT INTO ${tables.sessions} (
          session_id, matter_id, role, context_mode, introduced_signature,
-         introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9)
+         introduced_request_id, pending_hint_addon, handed_over_to, receipt_json, joined_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10)
        ON CONFLICT (session_id) DO UPDATE SET
          matter_id = EXCLUDED.matter_id,
          role = EXCLUDED.role,
          context_mode = EXCLUDED.context_mode,
          introduced_signature = EXCLUDED.introduced_signature,
          introduced_request_id = EXCLUDED.introduced_request_id,
+         pending_hint_addon = EXCLUDED.pending_hint_addon,
          handed_over_to = EXCLUDED.handed_over_to,
          receipt_json = CASE
            WHEN ${tables.sessions}.matter_id = EXCLUDED.matter_id
@@ -291,6 +296,7 @@ export async function assignSessionPostgres(
         contextMode,
         introducedSignature,
         introducedRequestId,
+        pendingHintAddon,
         handedOverTo,
         joinedAt,
         now,

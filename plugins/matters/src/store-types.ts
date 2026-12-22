@@ -79,6 +79,7 @@ export type BindingRow = {
   indexed_by: string | null;
   introduced_signature: string | null;
   introduced_request_id: string | null;
+  pending_hint_addon?: string | null;
   handed_over_to?: string | null;
   joined_at: string;
   updated_at: string;
@@ -348,7 +349,11 @@ export interface MattersStoreLike {
   ): MaybePromise<MatterSessionBinding>;
   recordSessionDigest(sessionId: string, digest: string): MaybePromise<void>;
   recordSessionReply(sessionId: string, replyAt: string, preview: string): MaybePromise<boolean>;
-  getIntroductionState(sessionId: string): MaybePromise<{ signature?: string; requestId?: string }>;
+  getIntroductionState(sessionId: string): MaybePromise<{
+    signature?: string;
+    requestId?: string;
+    pendingHintAddon?: string;
+  }>;
   markSessionIntroduced(
     sessionId: string,
     signature: string,

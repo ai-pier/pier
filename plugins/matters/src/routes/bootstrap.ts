@@ -14,20 +14,148 @@ import {
   matterLimits,
   matterMemoryKeyPattern,
   type BootstrapMatterInput,
+  type BootstrapMatterMemoryInput,
   type BootstrapMatterResult,
   type MatterMemoryEntry,
+  type MatterPolicyInput,
   type UpsertMatterMemoryInput,
 } from '../model.ts';
 import { buildCoordinatorColdStartPrompt, coldStartLocales } from '../cold-start.ts';
 import { emitMemoryUpserted } from '../events.ts';
+import {
+  localizeText,
+  maxBootstrapInitialMemories,
+  templateToInitialMemories,
+  type MatterStarterTemplate,
+} from '../starter-templates.ts';
 import type { MatterRouteContext } from './context.ts';
 import { sessionIdParam, createMatterProperties } from './schemas.ts';
+
+function normalizeMemoryInput(
+  raw: BootstrapMatterMemoryInput | UpsertMatterMemoryInput,
+  fallbackUpdatedBy: string,
+): UpsertMatterMemoryInput {
+  const key = (raw.key ?? 'context').trim().toLowerCase();
+  if (!matterMemoryKeyPattern.test(key)) {
+    throw new PierError(
+      'invalid_request',
+      '记忆键仅支持小写字母、数字、点、横线或下划线（1-64 字符）。',
+      400,
+    );
+  }
+  const content = raw.content.trim();
+  if (!content) {
+    throw new PierError('invalid_request', '初始共享记忆内容不能为空。', 400);
+  }
+  if (content.length > matterLimits.memoryContentChars) {
+    throw new PierError(
+      'invalid_request',
+      `记忆内容长度不能超过 ${matterLimits.memoryContentChars} 字。`,
+      400,
+    );
+  }
+  const memTitle = (raw.title ?? (key === 'context' ? '事项背景与目标' : key)).trim();
+  if (!memTitle) {
+    throw new PierError('invalid_request', '记忆标题不能为空。', 400);
+  }
+  if (memTitle.length > matterLimits.memoryTitleChars) {
+    throw new PierError(
+      'invalid_request',
+      `记忆标题长度不能超过 ${matterLimits.memoryTitleChars} 字。`,
+      400,
+    );
+  }
+  return {
+    key,
+    title: memTitle,
+    content,
+    updatedBy: raw.updatedBy?.trim() || fallbackUpdatedBy,
+  };
+}
+
+function resolveInitialMemories(opts: {
+  template?: MatterStarterTemplate;
+  locale?: BootstrapMatterInput['locale'];
+  initialMemory?: BootstrapMatterMemoryInput;
+  initialMemories?: readonly UpsertMatterMemoryInput[];
+  fallbackUpdatedBy: string;
+}): UpsertMatterMemoryInput[] {
+  const { template, locale, initialMemory, initialMemories, fallbackUpdatedBy } = opts;
+  if (initialMemories !== undefined) {
+    if (initialMemories.length > maxBootstrapInitialMemories) {
+      throw new PierError(
+        'invalid_request',
+        `初始共享记忆最多支持 ${maxBootstrapInitialMemories} 条。`,
+        400,
+      );
+    }
+    const seen = new Set<string>();
+    const normalized: UpsertMatterMemoryInput[] = [];
+    for (const entry of initialMemories) {
+      const item = normalizeMemoryInput(entry, fallbackUpdatedBy);
+      if (seen.has(item.key)) {
+        throw new PierError('invalid_request', `初始共享记忆包含重复的键：${item.key}。`, 400);
+      }
+      seen.add(item.key);
+      normalized.push(item);
+    }
+    if (initialMemory !== undefined) {
+      const single = normalizeMemoryInput(initialMemory, fallbackUpdatedBy);
+      const existingIdx = normalized.findIndex((item) => item.key === single.key);
+      if (existingIdx >= 0) {
+        normalized[existingIdx] = single;
+      } else {
+        if (normalized.length >= maxBootstrapInitialMemories) {
+          throw new PierError(
+            'invalid_request',
+            `初始共享记忆最多支持 ${maxBootstrapInitialMemories} 条。`,
+            400,
+          );
+        }
+        normalized.push(single);
+      }
+    }
+    return normalized;
+  }
+
+  const fromTemplate = template
+    ? templateToInitialMemories(template, locale, fallbackUpdatedBy)
+    : [];
+  if (initialMemory === undefined) return fromTemplate;
+
+  const single = normalizeMemoryInput(initialMemory, fallbackUpdatedBy);
+  const existingIdx = fromTemplate.findIndex((item) => item.key === single.key);
+  if (existingIdx >= 0) {
+    fromTemplate[existingIdx] = single;
+    return fromTemplate;
+  }
+  if (fromTemplate.length >= maxBootstrapInitialMemories) {
+    throw new PierError(
+      'invalid_request',
+      `初始共享记忆最多支持 ${maxBootstrapInitialMemories} 条。`,
+      400,
+    );
+  }
+  return [...fromTemplate, single];
+}
+
+function mergeTemplatePolicy(
+  template: MatterStarterTemplate | undefined,
+  explicitPolicy: MatterPolicyInput | undefined,
+): MatterPolicyInput | undefined {
+  if (!template) return explicitPolicy;
+  return {
+    ...template.defaultPolicy,
+    ...(explicitPolicy ?? {}),
+  };
+}
 
 export function registerBootstrapRoute(
   api: FastifyInstance,
   {
     host,
     store,
+    starterTemplates,
     assertMatterAccess,
     assertNoMatterGrant,
     resolveCreationOwner,
@@ -44,6 +172,7 @@ export function registerBootstrapRoute(
           required: ['title'],
           properties: {
             ...createMatterProperties,
+            templateId: { type: 'string', minLength: 1, maxLength: 64 },
             coordinatorSessionId: sessionIdParam,
             prompt: { type: 'string', maxLength: 64_000 },
             launchCoordinator: { type: 'boolean' },
@@ -86,6 +215,29 @@ export function registerBootstrapRoute(
                 updatedBy: { type: 'string', maxLength: 200 },
               },
             },
+            initialMemories: {
+              type: 'array',
+              maxItems: maxBootstrapInitialMemories,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['key', 'title', 'content'],
+                properties: {
+                  key: { type: 'string', pattern: matterMemoryKeyPattern.source },
+                  title: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: matterLimits.memoryTitleChars,
+                  },
+                  content: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: matterLimits.memoryContentChars,
+                  },
+                  updatedBy: { type: 'string', maxLength: 200 },
+                },
+              },
+            },
           },
         },
       },
@@ -99,6 +251,7 @@ export function registerBootstrapRoute(
         scopeKey,
         policy,
         contextPacks,
+        templateId: rawTemplateId,
         coordinatorSessionId: rawCoordinatorSessionId,
         prompt: rawPrompt,
         launchCoordinator,
@@ -114,10 +267,25 @@ export function registerBootstrapRoute(
         pierMcp,
         requestId = randomUUID(),
         initialMemory,
+        initialMemories,
       } = req.body;
       if (!title.trim()) {
         throw new PierError('invalid_request', '事项标题不能为空。', 400);
       }
+
+      let template: MatterStarterTemplate | undefined;
+      if (rawTemplateId !== undefined) {
+        const normalizedId = rawTemplateId.trim();
+        template = starterTemplates.find((item) => item.id === normalizedId);
+        if (!template) {
+          throw new PierError(
+            'invalid_template',
+            `未找到指定的事项起手模板：${normalizedId || rawTemplateId}。`,
+            400,
+          );
+        }
+      }
+
       const hasCoordinatorSession = rawCoordinatorSessionId !== undefined;
       const hasRawPrompt = rawPrompt !== undefined;
       const trimmedPrompt = rawPrompt?.trim();
@@ -158,48 +326,14 @@ export function registerBootstrapRoute(
       }
 
       const { principal, ownerId } = await resolveCreationOwner(req, req.body);
-      let normalizedMemory: UpsertMatterMemoryInput | undefined;
-      if (initialMemory !== undefined) {
-        const key = (initialMemory.key ?? 'context').trim().toLowerCase();
-        if (!matterMemoryKeyPattern.test(key)) {
-          throw new PierError(
-            'invalid_request',
-            '记忆键仅支持小写字母、数字、点、横线或下划线（1-64 字符）。',
-            400,
-          );
-        }
-        const content = initialMemory.content.trim();
-        if (!content) {
-          throw new PierError('invalid_request', '初始共享记忆内容不能为空。', 400);
-        }
-        if (content.length > matterLimits.memoryContentChars) {
-          throw new PierError(
-            'invalid_request',
-            `记忆内容长度不能超过 ${matterLimits.memoryContentChars} 字。`,
-            400,
-          );
-        }
-        const memTitle = (
-          initialMemory.title ?? (key === 'context' ? '事项背景与目标' : key)
-        ).trim();
-        if (!memTitle) {
-          throw new PierError('invalid_request', '记忆标题不能为空。', 400);
-        }
-        if (memTitle.length > matterLimits.memoryTitleChars) {
-          throw new PierError(
-            'invalid_request',
-            `记忆标题长度不能超过 ${matterLimits.memoryTitleChars} 字。`,
-            400,
-          );
-        }
-        normalizedMemory = {
-          key,
-          title: memTitle,
-          content,
-          updatedBy:
-            initialMemory.updatedBy?.trim() || coordinatorId || principal?.id || 'bootstrap',
-        };
-      }
+      const fallbackUpdatedBy = coordinatorId || principal?.id || 'bootstrap';
+      const normalizedMemories = resolveInitialMemories({
+        template,
+        locale,
+        initialMemory,
+        initialMemories,
+        fallbackUpdatedBy,
+      });
 
       if (coordinatorId) {
         if (principal?.role === 'user') {
@@ -271,46 +405,65 @@ export function registerBootstrapRoute(
         };
       }
 
+      const effectiveSummary =
+        summary !== undefined
+          ? summary
+          : template
+            ? localizeText(template.subtitle, locale)
+            : undefined;
+      const effectivePolicy = mergeTemplatePolicy(template, policy);
+      const hintAddon = template ? localizeText(template.coordinatorHintAddon, locale) : undefined;
+
       const matter = await store.createMatter({
         title,
         parentId,
-        summary,
+        summary: effectiveSummary,
         ownerId,
         scopeKey,
-        policy,
+        policy: effectivePolicy,
         contextPacks,
       });
-      let memory: MatterMemoryEntry | undefined;
+      const writtenMemories: MatterMemoryEntry[] = [];
       try {
-        if (normalizedMemory) {
-          memory = await store.upsertMemory(matter.id, normalizedMemory);
+        if (normalizedMemories.length > 0) {
+          for (const entry of normalizedMemories) {
+            writtenMemories.push(await store.upsertMemory(matter.id, entry));
+          }
           emitMemoryUpserted(host, matter);
         }
+        const memoryFields =
+          writtenMemories.length > 0
+            ? { memory: writtenMemories[0], memories: writtenMemories }
+            : {};
         if (coordinatorId) {
           const binding = await store.assignSession(matter.id, {
             sessionId: coordinatorId,
             role: 'coordinator',
             contextMode: 'collaborate',
+            ...(hintAddon && { pendingHintAddon: hintAddon }),
           });
           host.notifyWorkspaceChange();
           const promotedMatter = await store.requireMatter(matter.id);
           return {
             matter: promotedMatter,
+            ...(template && { templateId: template.id }),
             coordinatorSessionId: binding.sessionId,
             binding,
-            ...(memory && { memory }),
-            coordinatorHint: formatCompactCoordinatorHint(promotedMatter.title),
+            ...memoryFields,
+            coordinatorHint: formatCompactCoordinatorHint(promotedMatter.title, hintAddon),
           };
         }
         if (wantsLaunch && launchTarget) {
           const effectivePrompt = trimmedPrompt
             ? trimmedPrompt
-            : buildCoordinatorColdStartPrompt({
-                title,
-                summary,
-                cwd: launchTarget.cwd,
-                locale,
-              });
+            : template
+              ? localizeText(template.starterPrompt, locale)
+              : buildCoordinatorColdStartPrompt({
+                  title,
+                  summary: effectiveSummary,
+                  cwd: launchTarget.cwd,
+                  locale,
+                });
           const receipt = await host.createSession({
             agent: launchTarget.agent,
             cwd: launchTarget.cwd,
@@ -325,6 +478,7 @@ export function registerBootstrapRoute(
                 matterId: matter.id,
                 role: 'coordinator',
                 contextMode: 'collaborate',
+                ...(hintAddon && { coordinatorHintAddon: hintAddon }),
               },
             },
           });
@@ -340,16 +494,19 @@ export function registerBootstrapRoute(
           host.notifyWorkspaceChange();
           return {
             matter: await store.requireMatter(matter.id),
+            ...(template && { templateId: template.id }),
             ...(createdSessionId && { coordinatorSessionId: createdSessionId }),
             ...(binding && { binding }),
-            ...(memory && { memory }),
+            ...memoryFields,
             receipt,
+            ...(hintAddon && { coordinatorHint: hintAddon }),
           };
         }
         host.notifyWorkspaceChange();
         return {
           matter,
-          ...(memory && { memory }),
+          ...(template && { templateId: template.id }),
+          ...memoryFields,
         };
       } catch (error) {
         await store.deleteMatter(matter.id);

@@ -415,7 +415,8 @@ export async function migrateMattersPostgresSchema(
         PRIMARY KEY(delegation_id, request_id)
       )`);
       await tx.query(`INSERT INTO ${tables.migrations} (plugin_id, version, name)
-        VALUES ('matters', 11, '011_matters_experimental_settings_and_inputs')`);
+        VALUES ('matters', 11, '011_matters_experimental_settings_and_inputs')
+        ON CONFLICT (plugin_id, version) DO NOTHING`);
     }
     await tx.query(
       `CREATE INDEX IF NOT EXISTS pier_matters_intake_created ON ${tables.intakes}(created_matter_id)`,
@@ -425,6 +426,20 @@ export async function migrateMattersPostgresSchema(
     );
     await tx.query(`CREATE INDEX IF NOT EXISTS pier_matters_intake_active ON ${tables.intakes}(updated_at)
       WHERE NOT manual_override AND undone_at IS NULL AND decision IS NOT NULL`);
+    const appliedV12 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 12`,
+    );
+    if (!appliedV12.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.sessions}
+           ADD COLUMN IF NOT EXISTS pending_hint_addon TEXT`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 12, '012_matters_session_pending_hint_addon')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

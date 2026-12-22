@@ -130,17 +130,28 @@ export function MatterBootstrapSection({
                   required
                   aria-label={isEn ? 'Coordinator working directory' : '主控工作目录'}
                   data-testid="matter-bootstrap-cwd"
-                  list="matter-bootstrap-cwds"
                   placeholder={isEn ? '/path/to/repo' : '输入或选择工作目录'}
                   value={launchCwd}
                   onChange={(e) => onCwdChange(e.target.value)}
                 />
                 {recentCwds.length > 0 && (
-                  <datalist id="matter-bootstrap-cwds">
-                    {recentCwds.map((dir) => (
-                      <option key={dir} value={dir} />
+                  <div
+                    className="matter-bootstrap-recent-cwds"
+                    role="group"
+                    aria-label={isEn ? 'Recent directories' : '最近目录'}
+                  >
+                    {recentCwds.slice(0, 3).map((dir) => (
+                      <button
+                        key={dir}
+                        type="button"
+                        className="matter-bootstrap-cwd-chip"
+                        title={dir}
+                        onClick={() => onCwdChange(dir)}
+                      >
+                        {dir}
+                      </button>
                     ))}
-                  </datalist>
+                  </div>
                 )}
               </label>
             </div>

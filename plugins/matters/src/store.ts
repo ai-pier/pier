@@ -179,6 +179,7 @@ interface BindingRow {
   indexed_by: string | null;
   introduced_signature: string | null;
   introduced_request_id: string | null;
+  pending_hint_addon?: string | null;
   handed_over_to?: string | null;
   joined_at: string;
   updated_at: string;
@@ -541,6 +542,7 @@ export class MattersStore {
     const columns = {
       introduced_signature: 'TEXT',
       introduced_request_id: 'TEXT',
+      pending_hint_addon: 'TEXT',
       summary: 'TEXT',
       tags_json: 'TEXT',
       work_state:
@@ -1101,20 +1103,25 @@ export class MattersStore {
         contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
       const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
       const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+      const pendingHintAddon =
+        role === 'coordinator' && contextMode === 'collaborate' && input.pendingHintAddon?.trim()
+          ? input.pendingHintAddon.trim().slice(0, 80)
+          : null;
       const handedOverTo =
         role === 'coordinator' || existing?.matterId !== matterId
           ? null
           : (prevRow?.handed_over_to ?? null);
       this.db
         .prepare(
-          `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, handed_over_to, receipt_json, joined_at, updated_at)
-           VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, pending_hint_addon, handed_over_to, receipt_json, joined_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
            ON CONFLICT(session_id) DO UPDATE SET
              matter_id = excluded.matter_id,
              role = excluded.role,
              context_mode = excluded.context_mode,
              introduced_signature = excluded.introduced_signature,
              introduced_request_id = excluded.introduced_request_id,
+             pending_hint_addon = excluded.pending_hint_addon,
              handed_over_to = excluded.handed_over_to,
              receipt_json = CASE
                WHEN matter_sessions.matter_id = excluded.matter_id
@@ -1131,6 +1138,7 @@ export class MattersStore {
           contextMode,
           introducedSignature,
           introducedRequestId,
+          pendingHintAddon,
           handedOverTo,
           joinedAt,
           now,
@@ -1256,17 +1264,26 @@ export class MattersStore {
     return false;
   }
 
-  getIntroductionState(sessionId: string): { signature?: string; requestId?: string } {
+  getIntroductionState(sessionId: string): {
+    signature?: string;
+    requestId?: string;
+    pendingHintAddon?: string;
+  } {
     const row = this.db
       .prepare(
-        'SELECT introduced_signature, introduced_request_id FROM matter_sessions WHERE session_id = ?',
+        'SELECT introduced_signature, introduced_request_id, pending_hint_addon FROM matter_sessions WHERE session_id = ?',
       )
       .get(sessionId) as
-      | { introduced_signature: string | null; introduced_request_id: string | null }
+      | {
+          introduced_signature: string | null;
+          introduced_request_id: string | null;
+          pending_hint_addon: string | null;
+        }
       | undefined;
     return {
       ...(row?.introduced_signature && { signature: row.introduced_signature }),
       ...(row?.introduced_request_id && { requestId: row.introduced_request_id }),
+      ...(row?.pending_hint_addon && { pendingHintAddon: row.pending_hint_addon }),
     };
   }
 
@@ -1274,7 +1291,7 @@ export class MattersStore {
     const res = this.db
       .prepare(
         `UPDATE matter_sessions
-         SET introduced_signature = ?, introduced_request_id = ?, updated_at = ?
+         SET introduced_signature = ?, introduced_request_id = ?, pending_hint_addon = NULL, updated_at = ?
          WHERE session_id = ?`,
       )
       .run(signature, requestId, new Date().toISOString(), sessionId);
