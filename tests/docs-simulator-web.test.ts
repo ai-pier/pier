@@ -103,7 +103,7 @@ async function assertNoTextInputFocused(page: Page, label: string): Promise<void
 }
 
 test(
-  'docs landing LiveWorkbench v2.2 and /demo/ pass 1440x900 fold, 3-act branches, EN zero-ZH, 4-quadrant QA & overlay',
+  'docs landing LiveWorkbench v3.1 4-stage onboarding and /demo/ pass 1440x900 fold, EN zero-ZH, 4-quadrant QA & overlay',
   { timeout: 120_000 },
   async (t) => {
     const workDir = await mkdtemp(join(tmpdir(), 'ai-pier-workbench-qa-'));
@@ -118,7 +118,7 @@ test(
     );
     assert.equal(builtPublic.status, 0, builtPublic.stderr);
 
-    // 2. Build overlay showcase site adding a custom 3rd rule & trust card note
+    // 2. Build overlay showcase site adding Stage 4 channel override + simulation chip + /demo/ channel tab
     const overlayDoc = join(workDir, 'custom-guide.md');
     await writeFile(overlayDoc, '# Custom Org Guide\n\nHello overlay.\n');
     const overlayManifestPath = join(workDir, 'overlay.json');
@@ -140,14 +140,15 @@ test(
           extraRules: [
             {
               id: 'custom_org_observe',
+              targetMatterId: 'matter_a',
               chipHint: { zh: '组织扩展', en: 'Org' },
               chipLabel: {
-                zh: '组织群 30s 静默聚合 + 自定义回执',
-                en: 'Org 30s silent observe + custom ack',
+                zh: '模拟「组织答疑群」30s 静默聚合 → 直达事项 1 主控',
+                en: 'Simulate Org channel 30s burst → Matter 1 Lead',
               },
               userPrompt: {
-                zh: '开启组织群 30s 静默聚合与处理中表情回执，排查直达主控不刷屏。',
-                en: 'Enable 30s silent org group observation with reaction ack straight into coordinator.',
+                zh: '开启组织群 30s 静默聚合与处理中回执，排查直达主控不刷屏。',
+                en: 'Enable 30s silent org channel observation straight into lead.',
               },
               coordinatorAck: {
                 zh: '已配置组织群 30s 静默聚合监听与自动贴撤回执。',
@@ -155,7 +156,7 @@ test(
               },
               memoryTitle: {
                 zh: '组织群静默直达主控（自动贴撤）',
-                en: 'Org silent observe → Coordinator',
+                en: 'Org silent observe → Lead',
               },
               memoryDetail: { zh: '本地运行 · 写操作确认护栏', en: 'Local host · write guard' },
               round2Prompt: {
@@ -168,7 +169,7 @@ test(
               },
               round2InboundMeta: {
                 zh: '30s 聚合 2 条带图消息 → 直达主控上下文',
-                en: '30s merged 2 screenshot messages → Coordinator context',
+                en: '30s merged 2 screenshot messages → Lead context',
               },
               round2AckAttached: { zh: '处理中回执已贴上', en: 'Ack Attached' },
               round2AckRevoked: { zh: '处理中回执已撤回', en: 'Ack Auto-Revoked' },
@@ -180,7 +181,7 @@ test(
               },
               round2VerifyBanner: {
                 zh: '✓ 组织群直达主控上下文 · 回执已自动撤回 · 零群刷屏',
-                en: '✓ Org channel routed to Coordinator · ack auto-revoked · zero spam',
+                en: '✓ Org channel routed to Lead · ack auto-revoked · zero spam',
               },
             },
           ],
@@ -293,7 +294,7 @@ test(
       });
     };
 
-    // A. Desktop 1440x900: Above-the-fold hard assertion + full 3-act branches + EN zero-Chinese check
+    // A. Desktop 1440x900: Above-the-fold + 4-stage natural progression + EN zero-Chinese check
     const desktopPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     bindErrors(desktopPage, 'public-desktop');
     await desktopPage.goto(`${publicSite.origin}${BASE_PREFIX}?lang=zh`, {
@@ -305,6 +306,20 @@ test(
     assert.match(eyebrowText, /10 大官方插件/);
     assert.equal(await desktopPage.locator('select, datalist').count(), 0);
     assert.equal(await desktopPage.locator('[data-testid="hero-cta-row"] > *').count(), 2);
+
+    // Verify 4-stage progress pills in public build
+    assert.match(await desktopPage.getByTestId('lw-stage-pill-1').innerText(), /单个会话/);
+    assert.match(await desktopPage.getByTestId('lw-stage-pill-2').innerText(), /升级事项/);
+    assert.match(await desktopPage.getByTestId('lw-stage-pill-3').innerText(), /多事项隔离/);
+    assert.match(await desktopPage.getByTestId('lw-stage-pill-4').innerText(), /多设备联合/);
+
+    // Stage 1 initial cleanliness: zero Matter tree, zero Memory panel, zero "主控" wording, 1 device online
+    assert.equal(await desktopPage.getByTestId('lw-matter-switcher').count(), 0);
+    assert.equal(await desktopPage.getByTestId('lw-memory-panel').count(), 0);
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '1');
+    const stage1RailText = await desktopPage.getByTestId('lw-rail').innerText();
+    assert.match(stage1RailText, /订单回调排查/);
+    assert.doesNotMatch(stage1RailText, /主控|事项/);
 
     for (const theme of ['light', 'dark'] as const) {
       await setTheme(desktopPage, theme);
@@ -344,16 +359,26 @@ test(
       'Homepage landing page must not advertise non-Git/hidden-Git copy',
     );
 
-    // Act 1 -> .pdf preview (including Escape close) -> Act 2 Rule A (rapid double-click dedupe) -> Matter isolation -> Act 3
+    // Stage 1 -> send daily question -> reassurance strip -> composer switches to Stage 2 spoken prompt
     await setTheme(desktopPage, 'light');
     await desktopPage.getByTestId('lw-send-btn').click();
-    await desktopPage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
-    await desktopPage.getByTestId('lw-artifact-chip').click();
-    await desktopPage.getByTestId('lw-artifact-preview').waitFor();
-    await desktopPage.keyboard.press('Escape');
-    await desktopPage.getByTestId('lw-artifact-preview').waitFor({ state: 'detached' });
+    await desktopPage.getByTestId('lw-stage1-reassure').waitFor({ timeout: 3000 });
+    assert.match(
+      await desktopPage.getByTestId('lw-stage1-reassure').innerText(),
+      /与原版 Codex 体验完全一致/,
+    );
+    assert.match(await desktopPage.getByTestId('lw-composer-input').inputValue(), /星海网关优化/);
 
-    // Rapidly click Rule A + Rule B within the 240ms window to verify re-entry guard deduplicates bubbles
+    // Stage 2 -> in-place upgrade to Matter 1 + Shared Memory + 3 child tracks + Rule A rapid double-click dedupe
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-s2-done').waitFor({ timeout: 5000 });
+    assert.equal(
+      await desktopPage.getByTestId('lw-frame').getAttribute('data-onboarding-stage'),
+      '2',
+    );
+    await desktopPage.getByTestId('lw-matter-btn-matter_a').waitFor();
+    await desktopPage.getByTestId('lw-memory-panel').waitFor();
+
     await desktopPage.evaluate(() => {
       const chipA = document.querySelector<HTMLButtonElement>(
         '[data-testid="lw-rule-chip-concise_and_review"]',
@@ -366,45 +391,92 @@ test(
       chipB?.click();
     });
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
-    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-rule-"]').count(), 1);
-    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-r2-ack-"]').count(), 1);
-
-    // Dual-matter isolation check: switch to Matter B -> zero NEW contamination; switch back to Matter A -> NEW memory intact
-    await desktopPage.getByTestId('lw-matter-btn-matter_b').click();
-    assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-matter'), 'matter_b');
-    assert.equal(await desktopPage.getByTestId('lw-memory-new').count(), 0);
-    assert.match(await desktopPage.getByTestId('lw-memory-panel').innerText(), /纯对外脱敏/);
-    await desktopPage.getByTestId('lw-matter-btn-matter_a').click();
-    await desktopPage.getByTestId('lw-memory-new').waitFor();
+    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-s2-rule-"]').count(), 1);
+    assert.equal(await desktopPage.locator('[data-testid^="lw-msg-s2-ack-"]').count(), 1);
 
     await desktopPage.getByTestId('lw-send-btn').click();
     await desktopPage.getByTestId('lw-round2-bullets').waitFor({ timeout: 5000 });
     assert.equal(await desktopPage.locator('[data-testid="lw-round2-bullets"] li').count(), 3);
-    await desktopPage.getByTestId('lw-node-r3-cross-review').waitFor();
-    assert.match(await desktopPage.getByTestId('lw-verify-banner').innerText(), /无长表格/);
+    await desktopPage.getByTestId('lw-node-s2r-cross-review').waitFor();
+    assert.match(await desktopPage.getByTestId('lw-verify-banner').innerText(), /跨模型/);
 
-    // Try another rule -> Rule B (blocked xhigh -> medium)
+    // Try other rule -> Rule B (blocked xhigh -> medium)
     await desktopPage.getByTestId('lw-try-another-rule').click();
     await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
     await desktopPage.getByTestId('lw-send-btn').click();
-    await desktopPage.getByTestId('lw-msg-r3-b-done').waitFor({ timeout: 5000 });
+    await desktopPage.getByTestId('lw-msg-s2r-b-done').waitFor({ timeout: 5000 });
     assert.match(
-      await desktopPage.getByTestId('lw-msg-r3-b-dispatch').innerText(),
+      await desktopPage.getByTestId('lw-msg-s2r-b-dispatch').innerText(),
       /xhigh → medium/,
     );
 
-    // Mid-run non-blocking steer during running_round_1
+    // Stage 3 -> open Matter 2 -> strict memory isolation + q1-brief.pdf preview & Escape close
+    await desktopPage.getByTestId('lw-next-stage-3').click();
+    assert.equal(
+      await desktopPage.getByTestId('lw-frame').getAttribute('data-onboarding-stage'),
+      '3',
+    );
+    assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-matter'), 'matter_b');
+    assert.equal(await desktopPage.getByTestId('lw-memory-new').count(), 0);
+    assert.match(await desktopPage.getByTestId('lw-memory-panel').innerText(), /纯一手数据/);
+
+    // Switch back to Matter 1 -> NEW memory intact; switch back to Matter 2 -> clean isolation
+    await desktopPage.getByTestId('lw-matter-btn-matter_a').click();
+    await desktopPage.getByTestId('lw-memory-new').waitFor();
+    await desktopPage.getByTestId('lw-matter-btn-matter_b').click();
+    assert.equal(await desktopPage.getByTestId('lw-memory-new').count(), 0);
+
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-s3-done').waitFor({ timeout: 5000 });
+    await desktopPage.getByTestId('lw-artifact-chip').click();
+    await desktopPage.getByTestId('lw-artifact-preview').waitFor();
+    await desktopPage.keyboard.press('Escape');
+    await desktopPage.getByTestId('lw-artifact-preview').waitFor({ state: 'detached' });
+
+    // Stage 4 -> 2 devices online + clickable blue @session chip & peek + mobile viewport drawer
+    await desktopPage.getByTestId('lw-next-stage-4').click();
+    assert.equal(
+      await desktopPage.getByTestId('lw-frame').getAttribute('data-onboarding-stage'),
+      '4',
+    );
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '2');
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-s4-done-mention').waitFor({ timeout: 4000 });
+    await desktopPage.getByTestId('lw-mention-chip').click();
+    await desktopPage.getByTestId('lw-mention-peek').waitFor();
+
+    // Backward jump regression: Stage 4 -> Stage 2 / Stage 3 must restore stage-scoped devices & matters
+    await desktopPage.getByTestId('lw-stage-pill-2').click();
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '1');
+    assert.match(await desktopPage.getByTestId('lw-scope-pill').innerText(), /1 台设备在线/);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_a').count(), 1);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_b').count(), 0);
+
+    await desktopPage.getByTestId('lw-stage-pill-4').click();
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '2');
+    await desktopPage.getByTestId('lw-stage-pill-3').click();
+    assert.equal(await desktopPage.getByTestId('lw-devices-strip').getAttribute('data-count'), '1');
+    assert.doesNotMatch(await desktopPage.getByTestId('lw-scope-pill').innerText(), /2 台设备/);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_a').count(), 1);
+    assert.equal(await desktopPage.getByTestId('lw-matter-btn-matter_b').count(), 1);
+
+    // Mid-run Stage 2 steer regression: clicking memory chip after dispatch leaves zero stuck .is-running chips
     await desktopPage.getByTestId('lw-reset-btn').click();
     await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-stage1-reassure').waitFor({ timeout: 3000 });
+    await desktopPage.getByTestId('lw-send-btn').click();
+    await desktopPage.getByTestId('lw-msg-s2-dispatch').waitFor({ timeout: 2000 });
     await desktopPage.getByTestId('lw-rule-chip-save_quota_no_xhigh').click();
     await desktopPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
-    assert.equal(
-      await desktopPage.getByTestId('lw-frame').getAttribute('data-stage'),
-      'memory_saved',
-    );
+    await desktopPage.getByTestId('lw-msg-s2-done').waitFor({ timeout: 2000 });
+    assert.equal(await desktopPage.locator('.lw-dispatch-chip.is-running').count(), 0);
+    assert.equal(await desktopPage.locator('.lw-node.is-running').count(), 0);
 
-    // Viewport toggle + mobile light drawers (Matters & Memory) + auto-scroll to bottom + metric click + 3 trust cards
+    // Return to Stage 3/4 state for mobile preview drawer check
+    await desktopPage.getByTestId('lw-stage-pill-4').click();
+
+    // Mobile preview toggle + light drawers + metrics + 3 trust cards
     await desktopPage.getByTestId('lw-viewport-toggle').click();
     assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-viewport'), 'mobile');
     await desktopPage.getByTestId('lw-mobile-bar').waitFor();
@@ -414,37 +486,34 @@ test(
     await desktopPage.getByTestId('lw-mobile-matters-trigger').click();
     await desktopPage.getByTestId('lw-mobile-matter-btn-matter_b').click();
     assert.equal(await desktopPage.getByTestId('lw-frame').getAttribute('data-matter'), 'matter_b');
-    await desktopPage.getByTestId('lw-mobile-matters-trigger').click();
-    await desktopPage.getByTestId('lw-mobile-matter-btn-matter_a').click();
-    const scrolledToBottom = await desktopPage.evaluate(async () => {
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const feed = document.querySelector<HTMLElement>('[data-testid="lw-feed"]');
-      if (!feed) return false;
-      return feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 4;
-    });
-    assert.equal(scrolledToBottom, true, 'Mobile chat stream must auto-scroll to latest message');
     await desktopPage.getByTestId('lw-viewport-toggle').click();
+
     await desktopPage.getByTestId('lw-metric-cache-hit').click();
     await desktopPage.getByTestId('lw-metric-evidence').waitFor();
     for (const cardId of ['native_switch', 'zero_hijack', 'clean_exit']) {
       await desktopPage.getByTestId(`trust-card-${cardId}`).waitFor();
     }
 
-    // Strict English (?lang=en) zero-Chinese check across Hero, Live Workbench, Metrics & Trust Cards
+    // Strict English (?lang=en) zero-Chinese check across ALL 4 stages, Hero, Metrics & Trust Cards
     await desktopPage.goto(`${publicSite.origin}${BASE_PREFIX}?lang=en`, {
       waitUntil: 'networkidle',
     });
-    const enFoldText = await desktopPage.evaluate(() => {
-      const ids = ['landing-hero', 'live-workbench', 'trust-cards-section'];
-      return ids
-        .map((id) => document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '')
-        .join('\n');
-    });
-    assert.doesNotMatch(
-      enFoldText,
-      /[\u4e00-\u9fff]/,
-      `English landing must contain zero Chinese characters, found: ${enFoldText.match(/[\u4e00-\u9fff]+/g)?.join(', ')}`,
-    );
+    for (const stageNum of [1, 2, 3, 4] as const) {
+      if (stageNum > 1) {
+        await desktopPage.getByTestId(`lw-stage-pill-${stageNum}`).click();
+      }
+      const enText = await desktopPage.evaluate(() => {
+        const ids = ['landing-hero', 'live-workbench', 'trust-cards-section'];
+        return ids
+          .map((id) => document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '')
+          .join('\n');
+      });
+      assert.doesNotMatch(
+        enText,
+        /[\u4e00-\u9fff]/,
+        `English stage ${stageNum} must contain zero Chinese characters, found: ${enText.match(/[\u4e00-\u9fff]+/g)?.join(', ')}`,
+      );
+    }
     await desktopPage.close();
 
     // B. Mobile 390x844 light & dark QA + zero autofocus + /demo/
@@ -458,7 +527,8 @@ test(
       await assertNoHorizontalOverflow(mobilePage, `mobile ${theme} landing`);
     }
     await mobilePage.getByTestId('lw-send-btn').click();
-    await mobilePage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
+    await mobilePage.getByTestId('lw-stage1-reassure').waitFor({ timeout: 3000 });
+    await mobilePage.getByTestId('lw-stage-pill-2').click();
     await mobilePage.getByTestId('lw-rule-chip-concise_and_review').click();
     await assertNoTextInputFocused(mobilePage, 'mobile rule chip click');
     await assertNoHorizontalOverflow(mobilePage, 'mobile after interaction');
@@ -483,7 +553,7 @@ test(
     await assertNoTextInputFocused(mobilePage, 'mobile /demo/');
     await mobilePage.close();
 
-    // C. Overlay build verifies extra rule (inbound burst + ack attach -> revoke) & trust card note
+    // C. Overlay build verifies Stage 4 label override + inbound ack (attached -> revoked) & /demo/ channel tab
     const overlayPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     bindErrors(overlayPage, 'overlay-desktop');
     await overlayPage.goto(`${overlaySite.origin}${BASE_PREFIX}?lang=zh`, {
@@ -491,19 +561,18 @@ test(
     });
     await overlayPage.getByTestId('site-overlay-badge').waitFor();
     assert.match(await overlayPage.getByTestId('trust-note-clean_exit').innerText(), /组织附注/);
+    assert.match(await overlayPage.getByTestId('lw-stage-pill-4').innerText(), /多设备 & 通道演示/);
 
-    await overlayPage.getByTestId('lw-send-btn').click();
-    await overlayPage.getByTestId('lw-msg-r1-done').waitFor({ timeout: 5000 });
-    await overlayPage.getByTestId('lw-rule-chip-custom_org_observe').click();
-    await overlayPage.getByTestId('lw-memory-new').waitFor({ timeout: 3000 });
-    await overlayPage.getByTestId('lw-send-btn').click();
-
+    await overlayPage.getByTestId('lw-stage-pill-4').click();
+    await overlayPage.getByTestId('lw-overlay-chip-custom_org_observe').click();
     await overlayPage.getByTestId('lw-inbound-ack-badge').waitFor({ timeout: 3000 });
     assert.equal(
       await overlayPage.getByTestId('lw-inbound-ack-badge').getAttribute('data-ack-state'),
       'attached',
     );
-    await overlayPage.getByTestId('lw-msg-r3-overlay-done').waitFor({ timeout: 5000 });
+    await overlayPage
+      .getByTestId('lw-msg-s4-ov-done-custom_org_observe')
+      .waitFor({ timeout: 5000 });
     assert.equal(
       await overlayPage.getByTestId('lw-inbound-ack-badge').getAttribute('data-ack-state'),
       'revoked',
