@@ -5,6 +5,7 @@ import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import {
+  getLanCaTrustCommand,
   resolveSettingsLanCaStatus,
   type LanCaGuideStatus,
   type PwaClientPlatform,
@@ -18,8 +19,7 @@ const PLATFORMS: ReadonlyArray<{ id: PwaClientPlatform; label: string }> = [
   { id: 'linux', label: 'Linux' },
 ];
 
-const MACOS_TRUST_CMD =
-  'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt';
+const DEFAULT_CA_FILENAME = 'ai-pier-root-ca.crt';
 
 function triggerCertDownload(pem: string, filename: string) {
   const blob = new Blob([pem], { type: 'application/x-x509-ca-cert' });
@@ -67,6 +67,7 @@ export function LanCaTrustGuide({
   const [platform, setPlatform] = useState<PwaClientPlatform>(defaultPlatform);
   const [downloading, setDownloading] = useState(false);
   const [downloadedFile, setDownloadedFile] = useState('');
+  const [autoCopiedPlatform, setAutoCopiedPlatform] = useState<PwaClientPlatform | null>(null);
   const [downloadedFingerprint, setDownloadedFingerprint] = useState<string | undefined>();
   const [downloadError, setDownloadError] = useState('');
   const [copiedTarget, setCopiedTarget] = useState<'cmd' | 'fp' | null>(null);
@@ -89,17 +90,31 @@ export function LanCaTrustGuide({
     ? (lanExposure?.caFingerprint ?? downloadedFingerprint)
     : undefined;
   const caSubject = canDownloadManagedCa ? lanExposure?.caSubject : undefined;
+  const trustCmd = getLanCaTrustCommand(platform, downloadedFile || DEFAULT_CA_FILENAME);
+
+  function markCopied(kind: 'cmd' | 'fp') {
+    setCopiedTarget(kind);
+    window.setTimeout(() => {
+      setCopiedTarget((prev) => (prev === kind ? null : prev));
+    }, 2200);
+  }
 
   async function handleDownload() {
     if (!client || !canDownloadManagedCa || downloading) return;
     setDownloading(true);
     setDownloadError('');
     setDownloadedFile('');
+    setAutoCopiedPlatform(null);
     try {
       const ca = await client.downloadLanCaCertificate();
       triggerCertDownload(ca.pem, ca.filename);
       setDownloadedFile(ca.filename);
       if (ca.fingerprint) setDownloadedFingerprint(ca.fingerprint);
+      const nextCmd = getLanCaTrustCommand(platform, ca.filename);
+      if (nextCmd && (await copyText(nextCmd))) {
+        setAutoCopiedPlatform(platform);
+        markCopied('cmd');
+      }
       setExpanded(true);
     } catch (error) {
       setDownloadError(problem(error, locale));
@@ -110,14 +125,13 @@ export function LanCaTrustGuide({
 
   async function handleCopy(kind: 'cmd' | 'fp', value: string) {
     if (await copyText(value)) {
-      setCopiedTarget(kind);
-      window.setTimeout(() => {
-        setCopiedTarget((prev) => (prev === kind ? null : prev));
-      }, 2000);
+      markCopied(kind);
     }
   }
 
   if (!canDownloadManagedCa && mode === 'devices') return null;
+
+  const platformLabel = PLATFORMS.find((item) => item.id === platform)?.label ?? platform;
 
   return (
     <div
@@ -137,7 +151,22 @@ export function LanCaTrustGuide({
             <Icon name="download" size={14} />
             {downloading
               ? pick('正在下载证书…', 'Downloading…')
-              : pick('下载本地根证书 (.crt)', 'Download Root CA (.crt)')}
+              : trustCmd
+                ? pick('下载证书并复制信任命令', 'Download CA & copy trust command')
+                : pick('下载本地根证书 (.crt)', 'Download Root CA (.crt)')}
+          </button>
+        )}
+        {canDownloadManagedCa && trustCmd && (
+          <button
+            type="button"
+            className="lan-ca-secondary-btn"
+            data-testid="copy-lan-ca-action-btn"
+            onClick={() => void handleCopy('cmd', trustCmd)}
+          >
+            <Icon name={copiedTarget === 'cmd' ? 'check' : 'copy'} size={13} />
+            {copiedTarget === 'cmd'
+              ? pick('已复制信任命令', 'Command copied')
+              : pick('仅复制信任命令', 'Copy trust command')}
           </button>
         )}
         <button
@@ -156,10 +185,20 @@ export function LanCaTrustGuide({
 
       {downloadedFile && (
         <p className="lan-ca-feedback is-ok" role="status" data-testid="lan-ca-download-ok">
-          {pick(
-            `已下载 ${downloadedFile}，请按下方步骤加入系统受信任根证书并重启浏览器。`,
-            `Downloaded ${downloadedFile}. Follow the steps below to trust it, then restart your browser.`,
-          )}
+          {trustCmd
+            ? autoCopiedPlatform === platform
+              ? pick(
+                  `已下载 ${downloadedFile} 并复制了 ${platformLabel} 一键信任命令——无需双击证书文件，直接粘贴到终端回车，完成后重启浏览器即可。`,
+                  `Downloaded ${downloadedFile} and copied the ${platformLabel} trust command—no need to double-click the file; paste it into your terminal, then restart your browser.`,
+                )
+              : pick(
+                  `已下载 ${downloadedFile}——无需双击证书文件，请复制下方 ${platformLabel} 一键信任命令在终端执行，完成后重启浏览器。`,
+                  `Downloaded ${downloadedFile}—no need to double-click the file; copy the ${platformLabel} trust command below and run it in your terminal, then restart your browser.`,
+                )
+            : pick(
+                `已下载 ${downloadedFile}，请按下方步骤加入系统受信任根证书并重启浏览器。`,
+                `Downloaded ${downloadedFile}. Follow the steps below to trust it, then restart your browser.`,
+              )}
         </p>
       )}
       {downloadError && (
@@ -200,46 +239,6 @@ export function LanCaTrustGuide({
                 )}
               </p>
 
-              {(caSubject || fingerprint) && (
-                <div className="lan-ca-meta">
-                  {caSubject && (
-                    <div className="lan-ca-meta-row">
-                      <span>{pick('证书名称', 'CA Name')}</span>
-                      <code>{caSubject}</code>
-                    </div>
-                  )}
-                  {fingerprint && (
-                    <>
-                      <div className="lan-ca-meta-row">
-                        <span>{pick('SHA-256 指纹', 'SHA-256')}</span>
-                        <code className="lan-ca-fp" data-testid="lan-ca-fingerprint">
-                          {fingerprint}
-                        </code>
-                        <button
-                          type="button"
-                          className="lan-ca-mini-btn"
-                          onClick={() => void handleCopy('fp', fingerprint)}
-                        >
-                          <Icon name={copiedTarget === 'fp' ? 'check' : 'copy'} size={12} />
-                          {copiedTarget === 'fp' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
-                        </button>
-                      </div>
-                      <p className="lan-ca-verify-note">
-                        {pick(
-                          '导入系统信任前，建议在 Hub 本机执行 ',
-                          'Before trusting, verify on the Hub host via ',
-                        )}
-                        <code>pier expose lan ca</code>
-                        {pick(
-                          ' 确认 SHA-256 指纹一致。',
-                          ' that this SHA-256 fingerprint matches.',
-                        )}
-                      </p>
-                    </>
-                  )}
-                </div>
-              )}
-
               <div
                 className="lan-ca-tabs"
                 role="tablist"
@@ -253,33 +252,36 @@ export function LanCaTrustGuide({
                     aria-selected={platform === item.id}
                     className={'lan-ca-tab' + (platform === item.id ? ' is-active' : '')}
                     data-testid={`lan-ca-tab-${item.id}`}
-                    onClick={() => setPlatform(item.id)}
+                    onClick={() => {
+                      setPlatform(item.id);
+                      setCopiedTarget(null);
+                    }}
                   >
                     {item.label}
                   </button>
                 ))}
               </div>
 
-              {platform === 'macos' && (
+              {platform === 'macos' && trustCmd && (
                 <ol className="lan-ca-steps" data-testid="lan-ca-steps-macos">
                   <li>
                     {pick(
-                      '点击上方「下载本地根证书 (.crt)」，保存到「下载」目录。',
-                      'Click “Download Root CA (.crt)” above to save ai-pier-root-ca.crt to Downloads.',
+                      '点击上方「下载证书并复制信任命令」（无需双击打开 .crt，避免钥匙串误选「本地项目」）。',
+                      'Click “Download CA & copy trust command” above (no need to double-click the .crt file).',
                     )}
                   </li>
                   <li>
                     {pick(
-                      '在终端执行一键信任命令（或在「钥匙串访问」双击导入后设为「始终信任」）：',
-                      'Run the command below in Terminal (or double-click in Keychain Access and set Trust → Always Trust):',
+                      '打开「终端」直接粘贴回车并输入系统密码（自动导入「系统」钥匙串并设为「始终信任」）：',
+                      'Paste and run the command in Terminal (imports into System keychain and sets Always Trust):',
                     )}
                     <div className="lan-ca-cmd">
-                      <code>{MACOS_TRUST_CMD}</code>
+                      <code data-testid="lan-ca-cmd-code">{trustCmd}</code>
                       <button
                         type="button"
                         className="lan-ca-mini-btn"
                         data-testid="copy-lan-ca-cmd-btn"
-                        onClick={() => void handleCopy('cmd', MACOS_TRUST_CMD)}
+                        onClick={() => void handleCopy('cmd', trustCmd)}
                       >
                         <Icon name={copiedTarget === 'cmd' ? 'check' : 'copy'} size={12} />
                         {copiedTarget === 'cmd' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
@@ -288,31 +290,43 @@ export function LanCaTrustGuide({
                   </li>
                   <li>
                     {pick(
-                      '完全退出并重开 Chrome / Edge / Safari 后刷新本页，即可点击安装独立桌面应用。',
-                      'Quit and reopen Chrome / Edge / Safari, reload this page, and install AI Pier as a desktop app.',
+                      '按 ⌘Q 彻底退出并重开 Chrome / Edge / Safari 后刷新本页，即可一键安装独立桌面应用。',
+                      'Press ⌘Q to fully quit and reopen Chrome / Edge / Safari, reload this page, and install AI Pier.',
                     )}
                   </li>
                 </ol>
               )}
 
-              {platform === 'windows' && (
+              {platform === 'windows' && trustCmd && (
                 <ol className="lan-ca-steps" data-testid="lan-ca-steps-windows">
                   <li>
                     {pick(
-                      '点击上方「下载本地根证书 (.crt)」保存 ai-pier-root-ca.crt。',
-                      'Download ai-pier-root-ca.crt above.',
+                      '点击上方「下载证书并复制信任命令」，保存 ai-pier-root-ca.crt 至「下载」目录。',
+                      'Click “Download CA & copy trust command” above to save ai-pier-root-ca.crt to Downloads.',
                     )}
                   </li>
                   <li>
                     {pick(
-                      '双击证书 →「安装证书」→ 选择「本地计算机」→「将所有的证书都放入下列存储」→ 浏览选择「受信任的根证书颁发机构」→ 完成。',
-                      'Double-click the file → Install Certificate → Local Machine → Place all certificates in the following store → Trusted Root Certification Authorities → Finish.',
+                      '以管理员身份打开 PowerShell，粘贴回车一步导入「受信任的根证书颁发机构」（也可手动双击证书导入「本地计算机 → 受信任的根证书颁发机构」）：',
+                      'Open PowerShell as Administrator and run the command below to import into Trusted Root Certification Authorities (or double-click the file to import into Local Machine → Trusted Root):',
                     )}
+                    <div className="lan-ca-cmd">
+                      <code data-testid="lan-ca-cmd-code">{trustCmd}</code>
+                      <button
+                        type="button"
+                        className="lan-ca-mini-btn"
+                        data-testid="copy-lan-ca-cmd-btn"
+                        onClick={() => void handleCopy('cmd', trustCmd)}
+                      >
+                        <Icon name={copiedTarget === 'cmd' ? 'check' : 'copy'} size={12} />
+                        {copiedTarget === 'cmd' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
+                      </button>
+                    </div>
                   </li>
                   <li>
                     {pick(
-                      '完全关闭并重开 Edge / Chrome 后刷新本页，即可一键安装独立桌面应用。',
-                      'Close and reopen Edge / Chrome, reload this page, and install the desktop app.',
+                      '彻底关闭并重开 Edge / Chrome 后刷新本页，即可一键安装独立桌面应用。',
+                      'Fully close and reopen Edge / Chrome, reload this page, and install the desktop app.',
                     )}
                   </li>
                 </ol>
@@ -364,27 +378,79 @@ export function LanCaTrustGuide({
                 </ol>
               )}
 
-              {platform === 'linux' && (
+              {platform === 'linux' && trustCmd && (
                 <ol className="lan-ca-steps" data-testid="lan-ca-steps-linux">
                   <li>
                     {pick(
-                      '点击上方「下载本地根证书 (.crt)」保存文件。',
-                      'Download ai-pier-root-ca.crt above.',
+                      '点击上方「下载证书并复制信任命令」，保存 ai-pier-root-ca.crt 至 ~/Downloads。',
+                      'Click “Download CA & copy trust command” above to save ai-pier-root-ca.crt to ~/Downloads.',
                     )}
                   </li>
                   <li>
                     {pick(
-                      '在 Chrome / Edge 打开 chrome://certificate-manager（或「设置 → 安全 → 管理证书 → 授权机构」）导入该文件并勾选信任用于标识网站；如需系统级信任可复制到 /usr/local/share/ca-certificates/ 后执行 sudo update-ca-certificates。',
-                      'In Chrome / Edge open chrome://certificate-manager (Authorities) to import and trust for websites; for system-wide trust copy to /usr/local/share/ca-certificates/ and run sudo update-ca-certificates.',
+                      '在终端粘贴回车写入系统受信任根证书（如仅用于 Chrome / Edge，也可打开 chrome://certificate-manager 的「授权机构」直接导入并勾选信任网站）：',
+                      'Run the command below in a terminal for system-wide trust (or import directly in Chrome / Edge under chrome://certificate-manager → Authorities):',
                     )}
+                    <div className="lan-ca-cmd">
+                      <code data-testid="lan-ca-cmd-code">{trustCmd}</code>
+                      <button
+                        type="button"
+                        className="lan-ca-mini-btn"
+                        data-testid="copy-lan-ca-cmd-btn"
+                        onClick={() => void handleCopy('cmd', trustCmd)}
+                      >
+                        <Icon name={copiedTarget === 'cmd' ? 'check' : 'copy'} size={12} />
+                        {copiedTarget === 'cmd' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
+                      </button>
+                    </div>
                   </li>
                   <li>
                     {pick(
-                      '重启浏览器刷新本页，即可安装独立桌面应用。',
+                      '彻底重启浏览器后刷新本页，即可安装独立桌面应用。',
                       'Restart your browser and reload this page to install the desktop app.',
                     )}
                   </li>
                 </ol>
+              )}
+
+              {(caSubject || fingerprint) && (
+                <div className="lan-ca-meta">
+                  {caSubject && (
+                    <div className="lan-ca-meta-row">
+                      <span>{pick('证书名称', 'CA Name')}</span>
+                      <code>{caSubject}</code>
+                    </div>
+                  )}
+                  {fingerprint && (
+                    <>
+                      <div className="lan-ca-meta-row">
+                        <span>{pick('SHA-256 指纹', 'SHA-256')}</span>
+                        <code className="lan-ca-fp" data-testid="lan-ca-fingerprint">
+                          {fingerprint}
+                        </code>
+                        <button
+                          type="button"
+                          className="lan-ca-mini-btn"
+                          onClick={() => void handleCopy('fp', fingerprint)}
+                        >
+                          <Icon name={copiedTarget === 'fp' ? 'check' : 'copy'} size={12} />
+                          {copiedTarget === 'fp' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
+                        </button>
+                      </div>
+                      <p className="lan-ca-verify-note">
+                        {pick(
+                          '导入系统信任前，建议在 Hub 本机执行 ',
+                          'Before trusting, verify on the Hub host via ',
+                        )}
+                        <code>pier expose lan ca</code>
+                        {pick(
+                          ' 确认 SHA-256 指纹一致。',
+                          ' that this SHA-256 fingerprint matches.',
+                        )}
+                      </p>
+                    </>
+                  )}
+                </div>
               )}
             </>
           )}

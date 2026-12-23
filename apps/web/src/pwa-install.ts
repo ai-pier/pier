@@ -167,6 +167,31 @@ export function detectClientPlatform(
 
 export type LanCaGuideStatus = 'loading' | 'managed' | 'external' | 'unknown';
 
+const DEFAULT_CA_FILENAME = 'ai-pier-root-ca.crt';
+const SAFE_CA_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
+
+/**
+ * Return a single copy-and-run command that imports and trusts the downloaded
+ * Local Root CA for desktop OSes (macOS, Windows PowerShell, Linux), or `null`
+ * for mobile platforms that require system UI profile/certificate installation.
+ */
+export function getLanCaTrustCommand(
+  platform: PwaClientPlatform,
+  filename = DEFAULT_CA_FILENAME,
+): string | null {
+  const safeName = SAFE_CA_FILENAME_RE.test(filename) ? filename : DEFAULT_CA_FILENAME;
+  if (platform === 'macos') {
+    return `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/${safeName}`;
+  }
+  if (platform === 'windows') {
+    return `Import-Certificate -FilePath "$HOME\\Downloads\\${safeName}" -CertStoreLocation Cert:\\LocalMachine\\Root`;
+  }
+  if (platform === 'linux') {
+    return `sudo install -m 0644 ~/Downloads/${safeName} /usr/local/share/ca-certificates/${safeName} && sudo update-ca-certificates`;
+  }
+  return null;
+}
+
 function normalizeOrigin(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {

@@ -18,6 +18,7 @@ import {
   derivePwaInstallState,
   detectBrowserInstallHint,
   detectClientPlatform,
+  getLanCaTrustCommand,
   isTlsCertificateSwError,
   resolveLaunchNavigation,
   resolveSettingsLanCaStatus,
@@ -231,6 +232,26 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
       0,
     ),
     'linux',
+  );
+
+  // 4b. One-click OS trust command generation and filename sanitization
+  assert.equal(
+    getLanCaTrustCommand('macos'),
+    'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt',
+  );
+  assert.equal(
+    getLanCaTrustCommand('windows'),
+    'Import-Certificate -FilePath "$HOME\\Downloads\\ai-pier-root-ca.crt" -CertStoreLocation Cert:\\LocalMachine\\Root',
+  );
+  assert.equal(
+    getLanCaTrustCommand('linux'),
+    'sudo install -m 0644 ~/Downloads/ai-pier-root-ca.crt /usr/local/share/ca-certificates/ai-pier-root-ca.crt && sudo update-ca-certificates',
+  );
+  assert.equal(getLanCaTrustCommand('ios'), null);
+  assert.equal(getLanCaTrustCommand('android'), null);
+  assert.equal(
+    getLanCaTrustCommand('macos', 'bad; rm -rf /.crt'),
+    'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt',
   );
   assert.equal(
     isTlsCertificateSwError(
@@ -758,6 +779,16 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   });
   t.after(() => context.close());
   await context.addInitScript(() => {
+    const copied: string[] = [];
+    (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = copied;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied.push(text);
+        },
+      },
+    });
     if ('serviceWorker' in navigator) {
       Object.defineProperty(navigator.serviceWorker, 'register', {
         configurable: true,
@@ -790,6 +821,10 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
     exposed.caFingerprint,
   );
 
+  // Switch to macOS tab explicitly so desktop one-click download + auto-copy is deterministic on Linux CI too
+  await guide.getByTestId('lan-ca-tab-macos').click();
+  await guide.getByTestId('copy-lan-ca-action-btn').waitFor();
+
   const [download] = await Promise.all([
     page.waitForEvent('download'),
     guide.getByTestId('download-lan-ca-btn').click(),
@@ -800,6 +835,45 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   const cert = new X509Certificate(await readFile(dlPath, 'utf8'));
   assert.equal(cert.ca, true);
   assert.equal(cert.fingerprint256, exposed.caFingerprint);
+  await guide.getByTestId('lan-ca-download-ok').waitFor();
+  const copiedAfterMacDownload = await page.evaluate(
+    () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [],
+  );
+  assert.equal(copiedAfterMacDownload.at(-1), getLanCaTrustCommand('macos'));
+
+  // Verify Windows and Linux tabs expose copyable one-click commands, never misreport
+  // another platform's auto-copied command, and iOS hides the desktop copy action.
+  await guide.getByTestId('lan-ca-tab-windows').click();
+  const winFeedback = (await guide.getByTestId('lan-ca-download-ok').textContent()) ?? '';
+  assert.doesNotMatch(winFeedback, /并复制了 Windows|copied the Windows/);
+  assert.equal(
+    (await guide.getByTestId('lan-ca-cmd-code').textContent())?.trim(),
+    getLanCaTrustCommand('windows'),
+  );
+  await guide.getByTestId('copy-lan-ca-action-btn').click();
+  assert.equal(
+    await page.evaluate(() =>
+      (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1),
+    ),
+    getLanCaTrustCommand('windows'),
+  );
+
+  await guide.getByTestId('lan-ca-tab-linux').click();
+  assert.equal(
+    (await guide.getByTestId('lan-ca-cmd-code').textContent())?.trim(),
+    getLanCaTrustCommand('linux'),
+  );
+  await guide.getByTestId('copy-lan-ca-cmd-btn').click();
+  assert.equal(
+    await page.evaluate(() =>
+      (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1),
+    ),
+    getLanCaTrustCommand('linux'),
+  );
+
+  await guide.getByTestId('lan-ca-tab-ios').click();
+  assert.equal(await guide.getByTestId('copy-lan-ca-action-btn').count(), 0);
+  assert.equal(await guide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
 
   // P1-3 regression: an unrelated external HTTPS reverse proxy must NEVER guide trusting Pier's Root CA,
   // neither while built-in LAN HTTPS is active on another origin nor after built-in LAN HTTPS is disabled.
@@ -854,6 +928,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   );
   const proxyGuide = proxyPage.getByTestId('settings-lan-ca-guide');
   assert.equal(await proxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
+  assert.equal(await proxyGuide.getByTestId('copy-lan-ca-action-btn').count(), 0);
   assert.equal(await proxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
   await proxyGuide.getByTestId('lan-ca-external-note').waitFor();
 
@@ -870,6 +945,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   );
   const disabledProxyGuide = disabledProxyPage.getByTestId('settings-lan-ca-guide');
   assert.equal(await disabledProxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
+  assert.equal(await disabledProxyGuide.getByTestId('copy-lan-ca-action-btn').count(), 0);
   assert.equal(await disabledProxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
   await disabledProxyGuide.getByTestId('lan-ca-external-note').waitFor();
 });
