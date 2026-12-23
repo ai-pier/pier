@@ -48,6 +48,17 @@
   padding: 3px 10px;
   border-bottom: 1px solid var(--border-subtle);
 }
+/* Modal width (~520px) is too narrow for hidden horizontal chip scrolling: wrap cleanly instead of clipping at the right edge. */
+.fork-panel .fork-form > .execution-presets .execution-presets-track {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  padding: 2px 1px;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.fork-panel .fork-form > .execution-presets .execution-preset {
+  max-width: 100%;
+}
 .execution-preset {
   position: relative;
   display: flex;

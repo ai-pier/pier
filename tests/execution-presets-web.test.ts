@@ -292,6 +292,66 @@ test(
     assert.equal(relay.presets.length, 2);
     await page.reload();
     const fork = await openFork(page, base, sessionId);
+    // Regression: multiple long preset chips inside ForkProviderDialog must wrap cleanly
+    // across desktop and 390px narrow viewports in light & dark themes with zero right-edge clipping.
+    const longPreset = await client.recordExecutionPreset({
+      agent: 'sample',
+      providerId: 'relay',
+      providerLabel: 'Relay Gateway Long Label',
+      model: 'atlas-proxy',
+      modelLabel: 'Atlas Proxy Reasoning Long Model',
+      permissionMode: 'full-access',
+      effort: 'high',
+    });
+    const longPresetId = longPreset.presets.find((item) =>
+      item.modelLabel?.includes('Long Model'),
+    )!.id;
+    for (const [vw, vh, theme] of [
+      [1440, 900, 'light'],
+      [390, 844, 'dark'],
+    ] as const) {
+      const { page: forkPage, context: forkCtx } = await browserPage(browser, token, theme, vw, vh);
+      try {
+        const dialog = await openFork(forkPage, base, sessionId);
+        await dialog.getByRole('button', { name: /Relay Gateway Long Label/ }).waitFor();
+        const geometry = await dialog.evaluate((el) => {
+          const dialogRect = el.getBoundingClientRect();
+          const root = el.querySelector<HTMLElement>('.execution-presets')!;
+          const track = el.querySelector<HTMLElement>('.execution-presets-track')!;
+          const chips = [...el.querySelectorAll<HTMLElement>('.execution-preset')].map((chip) => {
+            const r = chip.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, width: r.width };
+          });
+          return {
+            dialogLeft: dialogRect.left,
+            dialogRight: dialogRect.right,
+            fadeRight: root.getAttribute('data-fade-right'),
+            flexWrap: getComputedStyle(track).flexWrap,
+            trackScrollWidth: track.scrollWidth,
+            trackClientWidth: track.clientWidth,
+            docOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+            chips,
+          };
+        });
+        assert.equal(geometry.flexWrap, 'wrap', JSON.stringify(geometry));
+        assert.equal(geometry.fadeRight, 'false', JSON.stringify(geometry));
+        assert.equal(geometry.docOverflow, false, JSON.stringify(geometry));
+        assert.ok(
+          geometry.trackScrollWidth <= geometry.trackClientWidth + 1,
+          JSON.stringify(geometry),
+        );
+        assert.ok(geometry.chips.length >= 3, JSON.stringify(geometry));
+        for (const chip of geometry.chips) {
+          assert.ok(
+            chip.left >= geometry.dialogLeft - 1 && chip.right <= geometry.dialogRight + 1,
+            JSON.stringify({ vw, theme, chip, geometry }),
+          );
+        }
+      } finally {
+        await forkCtx.close();
+      }
+    }
+    await client.deleteExecutionPreset(longPresetId);
     await fork.getByRole('button', { name: /Relay.*Atlas Relay/ }).click();
     const forkRecord = page.waitForResponse(
       (response) => response.url().endsWith('/execution-presets/record') && response.ok(),
