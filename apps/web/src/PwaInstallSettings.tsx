@@ -16,7 +16,7 @@ export function PwaInstallControl({
   const devicesQuery = useQuery({
     queryKey: ['devices'],
     queryFn: ({ signal }) => client!.devices({ signal }),
-    enabled: Boolean(client),
+    enabled: Boolean(client) && pwa.status === 'cert-untrusted',
     retry: false,
   });
   const lanExposure = devicesQuery.data?.lanExposure;
@@ -82,6 +82,8 @@ export function PwaInstallControl({
           key="cert-untrusted"
           client={client}
           lanExposure={lanExposure}
+          loading={Boolean(client) && devicesQuery.isPending}
+          queryError={devicesQuery.isError}
           defaultPlatform={pwa.clientPlatform}
           defaultExpanded
           mode="settings"

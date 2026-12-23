@@ -1,15 +1,16 @@
 import {
   createPrivateKey,
   createPublicKey,
+  type KeyObject,
   timingSafeEqual,
   webcrypto,
   X509Certificate as NodeX509Certificate,
 } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { chmod, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { hostname, networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   AuthorityKeyIdentifierExtension,
   BasicConstraintsExtension,
@@ -33,10 +34,11 @@ export const LAN_CA_DOWNLOAD_FILENAME = 'ai-pier-root-ca.crt';
 
 const CA_CERT_VALIDITY_DAYS = 3650;
 const CA_CERT_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-/** Apple / Chrome enforce <= 398 days for TLS server certificates. Keep a 3-day safety buffer. */
+/** Use Apple's 398-day limit for publicly trusted TLS certificates as a browser compatibility target. */
 const LEAF_CERT_VALIDITY_DAYS = 395;
 const LEAF_CERT_MAX_VALIDITY_MS = 398 * 24 * 60 * 60 * 1000;
-const CERT_RENEW_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+export const MANAGED_LEAF_RENEW_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+const CUSTOM_CERT_RENEW_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const RSA_KEY_ALGORITHM = {
   name: 'RSASSA-PKCS1-v1_5',
@@ -309,8 +311,15 @@ export async function writeFileAtomic(
   }
 }
 
-function resolveStoredPath(baseDir: string, stored: string): string {
-  return isAbsolute(stored) ? stored : resolve(baseDir, stored);
+export function hasCustomCertificatePaths(
+  lanTlsDir: string,
+  stored?: { certPath?: string; keyPath?: string },
+): stored is { certPath: string; keyPath: string } {
+  if (!stored?.certPath || !stored.keyPath) return false;
+  return (
+    resolve(lanTlsDir, stored.certPath) !== resolve(lanTlsDir, 'tls.crt') ||
+    resolve(lanTlsDir, stored.keyPath) !== resolve(lanTlsDir, 'tls.key')
+  );
 }
 
 function isRegularFile(filePath: string): boolean {
@@ -347,7 +356,7 @@ function formatCaCommonName(rawHost = hostname()): string {
     .trim()
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
+    .slice(0, 40);
   return clean ? `AI Pier Local Root CA (${clean})` : 'AI Pier Local Root CA';
 }
 
@@ -359,17 +368,31 @@ function extractCommonName(subject: string): string {
   return subject.trim();
 }
 
-function keyMatchesCert(keyPem: string, cert: NodeX509Certificate): boolean {
-  const privateKey = createPrivateKey(keyPem);
+function keyMatchesCert(privateKey: KeyObject, cert: NodeX509Certificate): boolean {
   const derivedSpki = createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
   const certSpki = cert.publicKey.export({ type: 'spki', format: 'der' });
   return derivedSpki.length === certSpki.length && timingSafeEqual(derivedSpki, certSpki);
 }
 
-function toLanCaInfo(certPath: string, certPem: string, cert: NodeX509Certificate): LanCaInfo {
+function readManagedKeyPair(certPath: string, keyPath: string) {
+  try {
+    // Never follow a managed key symlink when repairing permissions.
+    if (!statSync(certPath).isFile() || !lstatSync(keyPath).isFile()) return undefined;
+    const certPem = readFileSync(certPath, 'utf8');
+    const keyPem = readFileSync(keyPath, 'utf8');
+    const cert = new NodeX509Certificate(certPem);
+    const privateKey = createPrivateKey(keyPem);
+    if (!keyMatchesCert(privateKey, cert)) return undefined;
+    return { cert, certPem, keyPem, privateKey };
+  } catch {
+    return undefined;
+  }
+}
+
+function toLanCaInfo(certPath: string, cert: NodeX509Certificate): LanCaInfo {
   return {
     certPath,
-    certPem: `${certPem.trimEnd()}\n`,
+    certPem: `${cert.toString().trimEnd()}\n`,
     fingerprint: cert.fingerprint256,
     subject: extractCommonName(cert.subject),
     expiresAt: new Date(cert.validTo).toISOString(),
@@ -377,21 +400,13 @@ function toLanCaInfo(certPath: string, certPem: string, cert: NodeX509Certificat
   };
 }
 
-function isValidCaCertificate(certPem: string, keyPem?: string): NodeX509Certificate | undefined {
-  try {
-    const cert = new NodeX509Certificate(certPem);
-    if (!cert.ca) return undefined;
-    const now = Date.now();
-    const validFrom = Date.parse(cert.validFrom);
-    const validTo = Date.parse(cert.validTo);
-    if (Number.isNaN(validFrom) || Number.isNaN(validTo)) return undefined;
-    if (validFrom > now + 5 * 60 * 1000) return undefined;
-    if (validTo <= now + CA_CERT_RENEW_WINDOW_MS) return undefined;
-    if (keyPem !== undefined && !keyMatchesCert(keyPem, cert)) return undefined;
-    return cert;
-  } catch {
-    return undefined;
-  }
+function isValidCaCertificate(cert: NodeX509Certificate): boolean {
+  const now = Date.now();
+  return (
+    cert.ca &&
+    cert.validFromDate.getTime() <= now + 5 * 60 * 1000 &&
+    cert.validToDate.getTime() > now + CA_CERT_RENEW_WINDOW_MS
+  );
 }
 
 function isCustomCertificateValidForHost(
@@ -406,33 +421,29 @@ function isCustomCertificateValidForHost(
     const validTo = Date.parse(cert.validTo);
     if (Number.isNaN(validFrom) || Number.isNaN(validTo)) return false;
     if (validFrom > now + 5 * 60 * 1000) return false;
-    if (validTo <= now + CERT_RENEW_WINDOW_MS) return false;
+    if (validTo <= now + CUSTOM_CERT_RENEW_WINDOW_MS) return false;
     if (!cert.checkIP(bindHost)) return false;
-    return keyMatchesCert(keyPem, cert);
+    return keyMatchesCert(createPrivateKey(keyPem), cert);
   } catch {
     return false;
   }
 }
 
 function isManagedLeafValidForHost(
-  certPem: string,
-  keyPem: string,
+  cert: NodeX509Certificate,
   bindHost: string,
-  caCertPem: string,
+  caCert: NodeX509Certificate,
 ): boolean {
   try {
-    const cert = new NodeX509Certificate(certPem);
-    const caCert = new NodeX509Certificate(caCertPem);
     if (cert.ca) return false;
     const now = Date.now();
     const validFrom = Date.parse(cert.validFrom);
     const validTo = Date.parse(cert.validTo);
     if (Number.isNaN(validFrom) || Number.isNaN(validTo)) return false;
     if (validFrom > now + 5 * 60 * 1000) return false;
-    if (validTo <= now + CERT_RENEW_WINDOW_MS) return false;
+    if (validTo <= now + MANAGED_LEAF_RENEW_WINDOW_MS) return false;
     if (validTo - validFrom > LEAF_CERT_MAX_VALIDITY_MS) return false;
     if (!cert.checkIP(bindHost)) return false;
-    if (!keyMatchesCert(keyPem, cert)) return false;
     if (!cert.checkIssued(caCert)) return false;
     if (!cert.verify(caCert.publicKey)) return false;
     return true;
@@ -456,10 +467,8 @@ export function readExistingLanCaInfo(lanTlsDir: string): LanCaInfo | undefined 
   const caCertPath = join(lanTlsDir, 'ca.crt');
   if (!isRegularFile(caCertPath)) return undefined;
   try {
-    const certPem = readFileSync(caCertPath, 'utf8');
-    const cert = isValidCaCertificate(certPem);
-    if (!cert) return undefined;
-    return toLanCaInfo(caCertPath, certPem, cert);
+    const cert = new NodeX509Certificate(readFileSync(caCertPath));
+    return isValidCaCertificate(cert) ? toLanCaInfo(caCertPath, cert) : undefined;
   } catch {
     return undefined;
   }
@@ -476,22 +485,15 @@ export async function ensureLanCa(lanTlsDir: string): Promise<EnsuredLanCa> {
   const caCertPath = join(lanTlsDir, 'ca.crt');
   const caKeyPath = join(lanTlsDir, 'ca.key');
 
-  if (isRegularFile(caCertPath) && isRegularFile(caKeyPath)) {
-    try {
-      const certPem = readFileSync(caCertPath, 'utf8');
-      const keyPem = readFileSync(caKeyPath, 'utf8');
-      const valid = isValidCaCertificate(certPem, keyPem);
-      if (valid) {
-        return {
-          ...toLanCaInfo(caCertPath, certPem, valid),
-          keyPath: caKeyPath,
-          keyPem,
-          regenerated: false,
-        };
-      }
-    } catch {
-      /* regenerate below */
-    }
+  const existing = readManagedKeyPair(caCertPath, caKeyPath);
+  if (existing && isValidCaCertificate(existing.cert)) {
+    if (process.platform !== 'win32') await chmod(caKeyPath, 0o600);
+    return {
+      ...toLanCaInfo(caCertPath, existing.cert),
+      keyPath: caKeyPath,
+      keyPem: existing.keyPem,
+      regenerated: false,
+    };
   }
 
   const now = Date.now();
@@ -528,7 +530,7 @@ export async function ensureLanCa(lanTlsDir: string): Promise<EnsuredLanCa> {
 
   const parsed = new NodeX509Certificate(caCertPem);
   return {
-    ...toLanCaInfo(caCertPath, caCertPem, parsed),
+    ...toLanCaInfo(caCertPath, parsed),
     keyPath: caKeyPath,
     keyPem: caKeyPem,
     regenerated: true,
@@ -552,11 +554,10 @@ export async function ensureLanCertificate(
   const defaultKeyPath = join(lanTlsDir, 'tls.key');
 
   // Preserve custom user-provided cert/key files outside managed defaults untouched.
-  if (existing?.certPath && existing?.keyPath) {
-    const customCertPath = resolveStoredPath(lanTlsDir, existing.certPath);
-    const customKeyPath = resolveStoredPath(lanTlsDir, existing.keyPath);
-    const isCustomPair = customCertPath !== defaultCertPath || customKeyPath !== defaultKeyPath;
-    if (isCustomPair && isRegularFile(customCertPath) && isRegularFile(customKeyPath)) {
+  if (hasCustomCertificatePaths(lanTlsDir, existing)) {
+    const customCertPath = resolve(lanTlsDir, existing.certPath);
+    const customKeyPath = resolve(lanTlsDir, existing.keyPath);
+    if (isRegularFile(customCertPath) && isRegularFile(customKeyPath)) {
       try {
         const certPem = readFileSync(customCertPath, 'utf8');
         const keyPem = readFileSync(customKeyPath, 'utf8');
@@ -587,25 +588,25 @@ export async function ensureLanCertificate(
     filename: ca.filename,
   };
 
-  if (isRegularFile(defaultCertPath) && isRegularFile(defaultKeyPath)) {
-    try {
-      const certPem = readFileSync(defaultCertPath, 'utf8');
-      const keyPem = readFileSync(defaultKeyPath, 'utf8');
-      if (isManagedLeafValidForHost(certPem, keyPem, bindHost, ca.certPem)) {
-        return {
-          certPath: defaultCertPath,
-          keyPath: defaultKeyPath,
-          certPem,
-          chainPem: buildChainPem(certPem, ca.certPem),
-          keyPem,
-          pin: certificatePin(certPem),
-          regenerated: false,
-          ca: caInfo,
-        };
-      }
-    } catch {
-      /* regenerate below */
-    }
+  const parsedCa = new NodeX509Certificate(ca.certPem);
+  const managed = readManagedKeyPair(defaultCertPath, defaultKeyPath);
+  // Both certificates have been matched to their private keys. Never serve the CA key as a leaf.
+  const safeKey =
+    managed?.privateKey.asymmetricKeyType === 'rsa' &&
+    (managed.privateKey.asymmetricKeyDetails?.modulusLength ?? 0) >= 2048 &&
+    !managed.cert.publicKey.equals(parsedCa.publicKey);
+  if (safeKey && isManagedLeafValidForHost(managed.cert, bindHost, parsedCa)) {
+    if (process.platform !== 'win32') await chmod(defaultKeyPath, 0o600);
+    return {
+      certPath: defaultCertPath,
+      keyPath: defaultKeyPath,
+      certPem: managed.certPem,
+      chainPem: buildChainPem(managed.certPem, ca.certPem),
+      keyPem: managed.keyPem,
+      pin: certificatePin(managed.certPem),
+      regenerated: false,
+      ca: caInfo,
+    };
   }
 
   const now = Date.now();
@@ -628,10 +629,17 @@ export async function ensureLanCertificate(
     sanEntries.push({ type: 'dns', value: localHost });
   }
 
-  const leafKeys = (await webcrypto.subtle.generateKey(RSA_KEY_ALGORITHM, true, [
-    'sign',
-    'verify',
-  ])) as unknown as CryptoKeyPair;
+  // Pairing pins the SPKI, so an upgrade or renewal for the same IP must keep the key.
+  const reuseKey = safeKey && !!managed.cert.checkIP(bindHost);
+  const leafKeys = (reuseKey
+    ? {
+        publicKey: managed.cert.publicKey.toCryptoKey(RSA_SIGN_ALGORITHM, true, ['verify']),
+        privateKey: managed.privateKey.toCryptoKey(RSA_SIGN_ALGORITHM, false, ['sign']),
+      }
+    : await webcrypto.subtle.generateKey(RSA_KEY_ALGORITHM, true, [
+        'sign',
+        'verify',
+      ])) as unknown as CryptoKeyPair;
   const caPeculiarCert = new PeculiarX509Certificate(ca.certPem);
   const caSigningKey = await importRsaSigningKey(ca.keyPem);
   const leafSki = await SubjectKeyIdentifierExtension.create(leafKeys.publicKey);
@@ -657,16 +665,20 @@ export async function ensureLanCertificate(
   });
 
   const leafCertPem = `${leafCert.toString('pem').trimEnd()}\n`;
-  const leafKeyDer = await webcrypto.subtle.exportKey('pkcs8', leafKeys.privateKey);
-  const leafKeyPem = formatPemBlock('PRIVATE KEY', leafKeyDer);
+  const leafKeyPem = reuseKey
+    ? managed.keyPem
+    : formatPemBlock('PRIVATE KEY', await webcrypto.subtle.exportKey('pkcs8', leafKeys.privateKey));
 
   const verifiedLeaf = new NodeX509Certificate(leafCertPem);
-  const parsedCa = new NodeX509Certificate(ca.certPem);
   if (!verifiedLeaf.verify(parsedCa.publicKey)) {
     throw new PierError('lan_tls_cert_invalid', '本地局域网证书链校验失败。', 500);
   }
 
-  await writeFileAtomic(defaultKeyPath, leafKeyPem, 0o600);
+  if (reuseKey) {
+    if (process.platform !== 'win32') await chmod(defaultKeyPath, 0o600);
+  } else {
+    await writeFileAtomic(defaultKeyPath, leafKeyPem, 0o600);
+  }
   await writeFileAtomic(defaultCertPath, leafCertPem, 0o644);
   return {
     certPath: defaultCertPath,

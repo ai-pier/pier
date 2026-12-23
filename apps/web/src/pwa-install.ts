@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import type { LanExposureStatus } from '@ai-pier/core';
 import { isStandaloneShowcase, shareInUrl } from './environment.ts';
 
 export type PwaInstallStatus =
@@ -164,17 +165,56 @@ export function detectClientPlatform(
   return 'linux';
 }
 
+export type LanCaGuideStatus = 'loading' | 'managed' | 'external' | 'unknown';
+
+function normalizeOrigin(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Determine whether the current HTTPS page is served by Pier's active built-in
+ * managed LAN HTTPS listener. Prevents guiding users to install Pier's Root CA
+ * when they are visiting an unrelated external reverse proxy (nginx / Caddy) or
+ * when built-in LAN HTTPS is inactive / using a custom external certificate.
+ */
+export function resolveSettingsLanCaStatus(input: {
+  loading?: boolean;
+  error?: boolean;
+  lanExposure?: LanExposureStatus;
+  currentOrigin?: string;
+}): LanCaGuideStatus {
+  if (input.loading) return 'loading';
+  if (input.error) return 'unknown';
+  const lan = input.lanExposure;
+  if (!lan) return 'unknown';
+  if (!lan.active || !lan.caAvailable) return 'external';
+  const current = normalizeOrigin(input.currentOrigin);
+  const managed = normalizeOrigin(lan.origin);
+  if (!current || !managed || current !== managed) return 'external';
+  return 'managed';
+}
+
+const TLS_CERT_SW_ERROR_PATTERN =
+  /(?:ssl|tls)\s+certificate|certificate\s+(?:error|invalid|untrusted|verify|authority|expired|not\s+yet\s+valid|unknown)|self[- ]signed\s+certificate|untrusted\s+(?:root\s+)?certificate|\berr_cert(?:_[a-z0-9_]+)?\b|\bcert_authority_invalid\b|\bsec_error_(?:unknown_issuer|untrusted_issuer|untrusted_cert|expired_certificate|bad_cert_domain|self_signed)\b|证书(?:错误|无效|不受信任|不被信任|未受信任|已过期|签发)/i;
+
 /**
  * Identify Service Worker registration failures caused specifically by an untrusted /
  * self-signed HTTPS TLS certificate (e.g. Chromium's `An SSL certificate error occurred`).
- * Strictly gated on `https:` so private-browsing or non-TLS errors never false-positive.
+ * Strictly gated on `https:` and strips URLs before matching so hostnames like
+ * `ssl.example.test`, private-browsing errors, or TLS version mismatches never false-positive.
  */
 export function isTlsCertificateSwError(error: unknown, protocol: string): boolean {
   if (protocol !== 'https:') return false;
   if (!error || typeof error !== 'object') return false;
   const candidate = error as { name?: unknown; message?: unknown };
-  const message = typeof candidate.message === 'string' ? candidate.message : String(error);
-  return /\b(?:ssl|tls)\b|certificate|err_cert|cert_/i.test(message);
+  const rawMessage = typeof candidate.message === 'string' ? candidate.message : String(error);
+  const sanitized = rawMessage.replace(/https?:\/\/\S+/gi, ' ');
+  return TLS_CERT_SW_ERROR_PATTERN.test(sanitized);
 }
 
 export function derivePwaInstallState(input: {

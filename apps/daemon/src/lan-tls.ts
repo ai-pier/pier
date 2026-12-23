@@ -1,3 +1,4 @@
+import { X509Certificate } from 'node:crypto';
 import { chmod, mkdir } from 'node:fs/promises';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
@@ -11,7 +12,9 @@ import {
   ensureLanCertificate,
   formatLanAuthority,
   formatLanHttpsOrigin,
+  hasCustomCertificatePaths,
   LAN_CA_DOWNLOAD_FILENAME,
+  MANAGED_LEAF_RENEW_WINDOW_MS,
   normalizeLanBindHost,
   readExistingLanCaInfo,
   readExistingLanConfig,
@@ -189,6 +192,7 @@ export class LanTlsManager {
   private bindHost?: string;
   private port?: number;
   private pin?: string;
+  private leafExpiresAt?: number;
   private ca?: LanCaInfo;
   private usingCustomCert = false;
   private lastError?: string;
@@ -220,7 +224,10 @@ export class LanTlsManager {
   }
 
   caCertificate(): LanCaInfo | undefined {
-    if (this.usingCustomCert) return undefined;
+    const custom = this.active
+      ? this.usingCustomCert
+      : hasCustomCertificatePaths(this.dir, readExistingLanConfig(this.configPath));
+    if (custom) return undefined;
     if (this.ca) return this.ca;
     const existing = readExistingLanCaInfo(this.dir);
     if (existing) this.ca = existing;
@@ -318,7 +325,17 @@ export class LanTlsManager {
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new PierError('invalid_port', '局域网 HTTPS 端口必须是 1 到 65535 的整数。', 400);
       }
-      if (this.active && this.bindHost === bindHost && this.port === port && this.pin) {
+      const renewLeaf =
+        !this.usingCustomCert &&
+        this.leafExpiresAt !== undefined &&
+        this.leafExpiresAt <= Date.now() + MANAGED_LEAF_RENEW_WINDOW_MS;
+      if (
+        this.active &&
+        this.bindHost === bindHost &&
+        this.port === port &&
+        this.pin &&
+        !renewLeaf
+      ) {
         this.enabled = true;
         this.lastError = undefined;
         return this.status();
@@ -408,17 +425,20 @@ export class LanTlsManager {
     this.bindHost = bindHost;
     this.port = actualPort;
     this.pin = cert.pin;
+    this.leafExpiresAt = new X509Certificate(cert.certPem).validToDate.getTime();
     this.ca = cert.ca;
     this.usingCustomCert = !cert.ca;
     this.lastError = undefined;
 
     if (persist) {
+      // A temporary managed fallback must not replace the user's configured paths.
+      const paths = hasCustomCertificatePaths(this.dir, stored) ? stored : cert;
       const configRecord: LanTlsConfigFile = {
         enabled: true,
         bindHost,
         port: actualPort,
-        certPath: cert.certPath,
-        keyPath: cert.keyPath,
+        certPath: paths.certPath,
+        keyPath: paths.keyPath,
         updatedAt: new Date().toISOString(),
       };
       await writeFileAtomic(this.configPath, JSON.stringify(configRecord, null, 2) + '\n', 0o600);
@@ -440,6 +460,7 @@ export class LanTlsManager {
     this.server = undefined;
     this.active = false;
     this.pin = undefined;
+    this.leafExpiresAt = undefined;
     if (!server) return;
     for (const socket of [...this.activeSockets]) {
       socket.destroy();

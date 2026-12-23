@@ -4,7 +4,11 @@ import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
-import type { PwaClientPlatform } from './pwa-install.ts';
+import {
+  resolveSettingsLanCaStatus,
+  type LanCaGuideStatus,
+  type PwaClientPlatform,
+} from './pwa-install.ts';
 
 const PLATFORMS: ReadonlyArray<{ id: PwaClientPlatform; label: string }> = [
   { id: 'macos', label: 'macOS' },
@@ -42,12 +46,18 @@ async function copyText(text: string): Promise<boolean> {
 export function LanCaTrustGuide({
   client,
   lanExposure,
+  loading = false,
+  queryError = false,
+  currentOrigin,
   defaultPlatform = 'macos',
   defaultExpanded = false,
   mode = 'settings',
 }: {
   client?: PierClient;
   lanExposure?: LanExposureStatus;
+  loading?: boolean;
+  queryError?: boolean;
+  currentOrigin?: string;
   defaultPlatform?: PwaClientPlatform;
   defaultExpanded?: boolean;
   mode?: 'settings' | 'devices';
@@ -61,12 +71,27 @@ export function LanCaTrustGuide({
   const [downloadError, setDownloadError] = useState('');
   const [copiedTarget, setCopiedTarget] = useState<'cmd' | 'fp' | null>(null);
 
-  const caAvailable = lanExposure?.caAvailable === true;
-  const fingerprint = lanExposure?.caFingerprint ?? downloadedFingerprint;
-  const caSubject = lanExposure?.caSubject;
+  const resolvedOrigin =
+    currentOrigin ?? (typeof window !== 'undefined' ? window.location.origin : undefined);
+  const guideStatus: LanCaGuideStatus =
+    mode === 'devices'
+      ? lanExposure?.active && lanExposure.caAvailable === true
+        ? 'managed'
+        : 'external'
+      : resolveSettingsLanCaStatus({
+          loading,
+          error: queryError,
+          lanExposure,
+          currentOrigin: resolvedOrigin,
+        });
+  const canDownloadManagedCa = guideStatus === 'managed';
+  const fingerprint = canDownloadManagedCa
+    ? (lanExposure?.caFingerprint ?? downloadedFingerprint)
+    : undefined;
+  const caSubject = canDownloadManagedCa ? lanExposure?.caSubject : undefined;
 
   async function handleDownload() {
-    if (!client || downloading) return;
+    if (!client || !canDownloadManagedCa || downloading) return;
     setDownloading(true);
     setDownloadError('');
     setDownloadedFile('');
@@ -92,15 +117,16 @@ export function LanCaTrustGuide({
     }
   }
 
-  if (!caAvailable && mode === 'devices') return null;
+  if (!canDownloadManagedCa && mode === 'devices') return null;
 
   return (
     <div
       className={`lan-ca-guide is-${mode}`}
       data-testid={mode === 'devices' ? 'devices-lan-ca-guide' : 'settings-lan-ca-guide'}
+      data-guide-status={guideStatus}
     >
       <div className="lan-ca-actions">
-        {caAvailable && client && (
+        {canDownloadManagedCa && client && (
           <button
             type="button"
             className="lan-ca-download-btn"
@@ -144,11 +170,25 @@ export function LanCaTrustGuide({
 
       {expanded && (
         <div className="lan-ca-body" data-testid="lan-ca-guide-body">
-          {!caAvailable ? (
-            <p className="lan-ca-external-note">
+          {guideStatus === 'loading' ? (
+            <p className="lan-ca-external-note" data-testid="lan-ca-loading-note">
               {pick(
-                '当前 HTTPS 入口未使用 Pier 内置托管根证书（例如外部自签 nginx / Caddy 反代）。请将反代对应的根证书导入当前设备的系统受信任根证书后重启浏览器；或改用「设备 → 开启局域网 HTTPS」、Tailscale HTTPS 或 SSH 本机 127.0.0.1 转发。',
-                'This HTTPS origin is not using Pier’s managed local Root CA (for example, an external reverse proxy). Import your proxy’s Root CA into your OS trust store and restart the browser, or switch to Pier’s built-in LAN HTTPS (Devices), Tailscale HTTPS, or SSH 127.0.0.1 forwarding.',
+                '正在检查当前 HTTPS 入口的证书来源…',
+                'Checking certificate configuration for this HTTPS origin…',
+              )}
+            </p>
+          ) : guideStatus === 'unknown' ? (
+            <p className="lan-ca-external-note" data-testid="lan-ca-unknown-note">
+              {pick(
+                '无法自动确认当前 HTTPS 入口的根证书来源（可能为非管理员账号、非 Hub 节点或状态查询失败）。若使用 Pier 内置局域网 HTTPS，请联系管理员或在 Hub 本机执行 pier expose lan ca 核对并导出根证书；若使用外部反代（nginx / Caddy），请导入该反代对应的根证书并重启浏览器。',
+                'Unable to verify whether this origin uses Pier’s managed local Root CA (for example, non-admin account, non-Hub node, or status query failed). If using Pier built-in LAN HTTPS, ask an admin or run `pier expose lan ca` on the Hub host; if using an external reverse proxy, trust that proxy’s Root CA and restart your browser.',
+              )}
+            </p>
+          ) : guideStatus === 'external' ? (
+            <p className="lan-ca-external-note" data-testid="lan-ca-external-note">
+              {pick(
+                '当前访问地址未使用 Pier 正在运行的内置托管根证书（例如外部自签 nginx / Caddy 反代，或配置了自定义外部证书）。请将当前入口对应的根证书导入本机系统受信任根证书后重启浏览器；或改用「设备 → 开启局域网 HTTPS」、Tailscale HTTPS 或 SSH 本机 127.0.0.1 转发。',
+                'This HTTPS origin is not served by Pier’s active managed local Root CA (for example, an external reverse proxy or custom certificate). Import the Root CA for this origin into your OS trust store and restart your browser, or switch to Pier’s built-in LAN HTTPS (Devices), Tailscale HTTPS, or SSH 127.0.0.1 forwarding.',
               )}
             </p>
           ) : (
@@ -169,20 +209,33 @@ export function LanCaTrustGuide({
                     </div>
                   )}
                   {fingerprint && (
-                    <div className="lan-ca-meta-row">
-                      <span>{pick('SHA-256 指纹', 'SHA-256')}</span>
-                      <code className="lan-ca-fp" data-testid="lan-ca-fingerprint">
-                        {fingerprint}
-                      </code>
-                      <button
-                        type="button"
-                        className="lan-ca-mini-btn"
-                        onClick={() => void handleCopy('fp', fingerprint)}
-                      >
-                        <Icon name={copiedTarget === 'fp' ? 'check' : 'copy'} size={12} />
-                        {copiedTarget === 'fp' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
-                      </button>
-                    </div>
+                    <>
+                      <div className="lan-ca-meta-row">
+                        <span>{pick('SHA-256 指纹', 'SHA-256')}</span>
+                        <code className="lan-ca-fp" data-testid="lan-ca-fingerprint">
+                          {fingerprint}
+                        </code>
+                        <button
+                          type="button"
+                          className="lan-ca-mini-btn"
+                          onClick={() => void handleCopy('fp', fingerprint)}
+                        >
+                          <Icon name={copiedTarget === 'fp' ? 'check' : 'copy'} size={12} />
+                          {copiedTarget === 'fp' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
+                        </button>
+                      </div>
+                      <p className="lan-ca-verify-note">
+                        {pick(
+                          '导入系统信任前，建议在 Hub 本机执行 ',
+                          'Before trusting, verify on the Hub host via ',
+                        )}
+                        <code>pier expose lan ca</code>
+                        {pick(
+                          ' 确认 SHA-256 指纹一致。',
+                          ' that this SHA-256 fingerprint matches.',
+                        )}
+                      </p>
+                    </>
                   )}
                 </div>
               )}

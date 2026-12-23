@@ -61,7 +61,10 @@ export function registerPublicRoutes({
       reply
         .header('Access-Control-Allow-Origin', originCheck.corsOrigin)
         .header('Access-Control-Allow-Credentials', 'true')
-        .header('Access-Control-Expose-Headers', 'ETag, X-Request-Id')
+        .header(
+          'Access-Control-Expose-Headers',
+          'ETag, X-Request-Id, Content-Disposition, X-Pier-CA-Fingerprint, X-Pier-CA-Expires-At',
+        )
         .header('Vary', 'Origin');
     }
     if (req.method === 'OPTIONS' && req.url.startsWith('/api/')) {

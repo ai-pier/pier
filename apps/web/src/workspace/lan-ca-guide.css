@@ -80,11 +80,11 @@
 }
 
 .lan-ca-feedback.is-ok {
-  color: var(--tone-success, var(--ink-primary));
+  color: var(--tone-running);
 }
 
 .lan-ca-feedback.is-err {
-  color: var(--status-error, #b91c1c);
+  color: var(--tone-danger);
 }
 
 .lan-ca-body {
@@ -138,6 +138,19 @@
   min-width: 0;
 }
 
+.lan-ca-verify-note {
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.lan-ca-verify-note code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
 .lan-ca-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -175,6 +188,14 @@
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-primary);
+}
+
+/* Override broad `.devices-panel li` flex/card rules when rendered inside Devices panel. */
+.lan-ca-guide .lan-ca-steps li {
+  display: list-item;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .lan-ca-cmd {

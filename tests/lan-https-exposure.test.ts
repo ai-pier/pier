@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { X509Certificate } from 'node:crypto';
+import {
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  X509Certificate,
+} from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
-import { tmpdir, type NetworkInterfaceInfo } from 'node:os';
+import os, { tmpdir, type NetworkInterfaceInfo } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +26,7 @@ import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DeviceNode } from '../apps/daemon/src/device-node.ts';
 import { pairWithCode } from '../apps/daemon/src/device-pairing.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
-import { pinnedAgent } from '../apps/daemon/src/device-tls.ts';
+import { certificatePin, pinnedAgent } from '../apps/daemon/src/device-tls.ts';
 import { hubOrigin } from '../apps/daemon/src/device-wire.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import {
@@ -32,14 +38,42 @@ import {
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import {
   detectLanIpv4,
+  ensureLanCa,
   ensureLanCertificate,
   LanTlsManager,
   normalizeLanBindHost,
+  readExistingLanCaInfo,
 } from '../apps/daemon/src/lan-tls.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
+
+async function selfSignedCertificate(
+  host: string,
+  days: number,
+  key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey,
+) {
+  const { X509CertificateGenerator, SubjectAlternativeNameExtension } =
+    createRequire(cliEntry)('@peculiar/x509');
+  const signingAlgorithm = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
+  const now = Date.now();
+  const cert = await X509CertificateGenerator.createSelfSigned({
+    name: `CN=${host}`,
+    notBefore: new Date(now),
+    notAfter: new Date(now + days * 86_400_000),
+    signingAlgorithm,
+    keys: {
+      privateKey: key.toCryptoKey(signingAlgorithm, false, ['sign']),
+      publicKey: createPublicKey(key).toCryptoKey(signingAlgorithm, true, ['verify']),
+    },
+    extensions: [new SubjectAlternativeNameExtension([{ type: 'ip', value: host }])],
+  });
+  return {
+    certPem: cert.toString('pem') as string,
+    keyPem: key.export({ type: 'pkcs1', format: 'pem' }).toString(),
+  };
+}
 
 function makeIfInfo(address: string, internal = false): NetworkInterfaceInfo {
   return {
@@ -287,6 +321,10 @@ test('ensureLanCertificate generates persistent Local Root CA + 395-day CA-signe
   }
 
   // Same IP reuses existing leaf + CA without regenerating
+  if (process.platform !== 'win32') {
+    await chmod(first.keyPath, 0o644);
+    await chmod(join(managedDir, 'ca.key'), 0o644);
+  }
   const reused = await ensureLanCertificate(managedDir, '192.168.10.25', {
     certPath: first.certPath,
     keyPath: first.keyPath,
@@ -294,6 +332,10 @@ test('ensureLanCertificate generates persistent Local Root CA + 395-day CA-signe
   assert.equal(reused.regenerated, false);
   assert.equal(reused.pin, first.pin);
   assert.equal(reused.ca?.fingerprint, first.ca.fingerprint);
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(first.keyPath)).mode & 0o777, 0o600);
+    assert.equal((await stat(join(managedDir, 'ca.key'))).mode & 0o777, 0o600);
+  }
 
   // Changed IP reissues leaf cert and updates SPKI pin, while keeping the SAME Local Root CA
   const rotated = await ensureLanCertificate(managedDir, '10.0.0.42', {
@@ -332,6 +374,151 @@ test('ensureLanCertificate generates persistent Local Root CA + 395-day CA-signe
   if (process.platform !== 'win32') {
     const extDirStat = await stat(externalDir);
     assert.equal(extDirStat.mode & 0o777, 0o755);
+  }
+});
+
+test('managed CA limits the CN and exports only the parsed certificate', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-lan-ca-'));
+  const hostname = t.mock.method(os, 'hostname', () => 'a'.repeat(80));
+  syncBuiltinESMExports();
+  t.after(async () => {
+    hostname.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const ca = await ensureLanCa(dir);
+  assert.equal(ca.subject, `AI Pier Local Root CA (${'a'.repeat(40)})`);
+  assert.ok(ca.subject.length <= 64);
+  await writeFile(ca.certPath, ca.certPem + '# local note\n');
+  const expected = `${new X509Certificate(ca.certPem).toString().trimEnd()}\n`;
+  assert.equal(readExistingLanCaInfo(dir)?.certPem, expected);
+  assert.equal((await ensureLanCa(dir)).certPem, expected);
+});
+
+test('legacy 825-day upgrade and active same-IP renewal preserve the paired HTTPS pin', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-lan-upgrade-'));
+  const dir = join(stateDir, 'lan-tls');
+  const host = '127.0.0.1';
+  const backend = createHttpServer((_req, res) => res.end('paired'));
+  await new Promise<void>((resolve, reject) => {
+    backend.once('error', reject);
+    backend.listen(0, host, () => resolve());
+  });
+  const addr = backend.address();
+  assert.ok(addr && typeof addr === 'object');
+  const manager = new LanTlsManager({
+    stateDir,
+    defaultPort: await freePort(),
+    getTargetPort: () => addr.port,
+  });
+  t.after(async () => {
+    await manager.close();
+    await new Promise<void>((resolve) => backend.close(() => resolve()));
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  await mkdir(dir);
+  const legacy = await selfSignedCertificate(host, 825);
+  const oldPin = certificatePin(legacy.certPem);
+  await writeFile(join(dir, 'tls.crt'), legacy.certPem);
+  await writeFile(join(dir, 'tls.key'), legacy.keyPem);
+  const upgraded = await ensureLanCertificate(dir, host);
+  assert.equal(upgraded.regenerated, true);
+  assert.ok(upgraded.ca);
+  const ca = new X509Certificate(upgraded.ca.certPem);
+  const leaf = new X509Certificate(upgraded.certPem);
+  assert.ok(leaf.checkIssued(ca) && leaf.verify(ca.publicKey));
+  assert.ok(leaf.validToDate.getTime() - leaf.validFromDate.getTime() <= 398 * 86_400_000);
+  assert.equal(upgraded.pin, oldPin);
+  assert.equal(await readFile(upgraded.keyPath, 'utf8'), legacy.keyPem);
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(upgraded.keyPath)).mode & 0o777, 0o600);
+  }
+  const active = await manager.enable({ host });
+  assert.equal(active.pin, oldPin);
+  assert.deepEqual(await pinnedGetText(`${active.origin}/`, oldPin), {
+    status: 200,
+    body: 'paired',
+  });
+
+  const renewAt = leaf.validToDate.getTime() - 14 * 86_400_000;
+  let now = renewAt - 1;
+  t.mock.method(Date, 'now', () => now);
+  await manager.enable({ host, port: active.port });
+  assert.equal(await readFile(upgraded.certPath, 'utf8'), upgraded.certPem);
+  now = renewAt;
+  const renewed = await manager.enable({ host, port: active.port });
+  const nextLeaf = new X509Certificate(await readFile(upgraded.certPath));
+  assert.ok(nextLeaf.validToDate > leaf.validToDate);
+  assert.ok(nextLeaf.verify(ca.publicKey));
+  assert.equal(renewed.pin, oldPin);
+  assert.equal((await pinnedGetText(`${renewed.origin}/`, oldPin)).status, 200);
+});
+
+test('managed reissuance rejects weak RSA keys and the root signing key', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-lan-key-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ca = await ensureLanCa(dir);
+  const host = '127.0.0.1';
+  for (const key of [
+    generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey,
+    createPrivateKey(ca.keyPem),
+  ]) {
+    const old = await selfSignedCertificate(host, 825, key);
+    await writeFile(join(dir, 'tls.crt'), old.certPem);
+    await writeFile(join(dir, 'tls.key'), old.keyPem);
+    const issued = await ensureLanCertificate(dir, host);
+    assert.notEqual(issued.pin, certificatePin(old.certPem));
+    assert.equal(issued.ca?.fingerprint, ca.fingerprint);
+    assert.equal(
+      new X509Certificate(issued.certPem).publicKey.asymmetricKeyDetails?.modulusLength,
+      2048,
+    );
+  }
+});
+
+test('LAN preserves custom paths through IP mismatch and the one-day cutoff, then uses a seven-day cert', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-lan-custom-'));
+  const dir = join(stateDir, 'lan-tls');
+  const configPath = join(dir, 'config.json');
+  const bindHost = '127.0.0.1';
+  const port = await freePort();
+  const paths = { certPath: '../custom.crt', keyPath: join(stateDir, 'custom.key') };
+  const ca = await ensureLanCa(dir);
+  await writeFile(configPath, JSON.stringify({ enabled: true, bindHost, port, ...paths }));
+  const manager = new LanTlsManager({ stateDir, defaultPort: port, getTargetPort: () => 0 });
+  t.after(async () => {
+    await manager.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  assert.equal(manager.status().caAvailable, false);
+  for (const [host, days, useCustom] of [
+    ['192.168.1.42', 7, false],
+    [bindHost, 1, false],
+    [bindHost, 7, true],
+  ] as const) {
+    const custom = await selfSignedCertificate(host, days);
+    await writeFile(join(stateDir, 'custom.crt'), custom.certPem);
+    await writeFile(paths.keyPath, custom.keyPem);
+    if (process.platform !== 'win32') await chmod(paths.keyPath, 0o644);
+    await manager.startIfEnabled();
+    const status = manager.status();
+    assert.equal(status.active, true);
+    assert.equal(status.caAvailable, !useCustom);
+    if (useCustom) {
+      assert.equal(status.pin, certificatePin(custom.certPem));
+    } else {
+      assert.notEqual(status.pin, certificatePin(custom.certPem));
+      assert.equal(status.caFingerprint, ca.fingerprint);
+    }
+    const stored = JSON.parse(await readFile(configPath, 'utf8'));
+    assert.equal(stored.certPath, paths.certPath);
+    assert.equal(stored.keyPath, paths.keyPath);
+    if (process.platform !== 'win32') {
+      assert.equal((await stat(paths.keyPath)).mode & 0o777, 0o644);
+    }
+    await manager.close();
+    assert.equal(manager.status().caAvailable, false);
   }
 });
 
@@ -534,6 +721,7 @@ test(
       journal: hubJournal,
       hub,
       lanTls,
+      policy: { allowedOrigins: ['https://workspace.example.test'] },
     });
     const hubUrl = await app.listen({ host: '127.0.0.1', port: 0 });
     const addr = app.server.address();
@@ -590,6 +778,21 @@ test(
     // Authenticated CA download works; unauthenticated request returns 401
     const unauthCaRes = await fetch(`${hubUrl}/api/devices/lan-exposure/ca.crt`);
     assert.equal(unauthCaRes.status, 401);
+    const corsCa = await app.inject({
+      url: '/api/devices/lan-exposure/ca.crt',
+      headers: {
+        origin: 'https://workspace.example.test',
+        authorization: `Bearer ${hubJournal.token}`,
+      },
+    });
+    assert.equal(corsCa.statusCode, 200);
+    const exposed = String(corsCa.headers['access-control-expose-headers'])
+      .toLowerCase()
+      .split(/,\s*/);
+    for (const name of ['content-disposition', 'x-pier-ca-fingerprint', 'x-pier-ca-expires-at']) {
+      assert.ok(exposed.includes(name));
+      assert.ok(corsCa.headers[name]);
+    }
     const downloadedCa = await client.downloadLanCaCertificate();
     assert.equal(downloadedCa.filename, 'ai-pier-root-ca.crt');
     assert.equal(downloadedCa.fingerprint, enabled.caFingerprint);
@@ -863,10 +1066,11 @@ test(
       `pier connect --hub ${exposed.origin} --pair ${exposed.pairCode} --pin ${exposed.pin}`,
     );
 
-    // pier expose lan status --json
+    // A pipe otherwise forces JSON even if Commander consumed --json on the parent command.
+    const tty = '--import=data:text/javascript,process.stdout.isTTY=true';
     const { stdout: lanStatusOut } = await execFileAsync(
       process.execPath,
-      [cliEntry, 'expose', 'lan', 'status', '--json'],
+      [tty, cliEntry, 'expose', 'lan', 'status', '--json'],
       { env },
     );
     const lanStatus = JSON.parse(lanStatusOut);
@@ -878,7 +1082,7 @@ test(
     // pier expose lan ca (--json, --pem, --out)
     const { stdout: caJsonOut } = await execFileAsync(
       process.execPath,
-      [cliEntry, 'expose', 'lan', 'ca', '--json'],
+      [tty, cliEntry, 'expose', 'lan', 'ca', '--json'],
       { env },
     );
     const caJson = JSON.parse(caJsonOut);
@@ -927,7 +1131,7 @@ test(
     // Disable LAN HTTPS via CLI
     const { stdout: offOut } = await execFileAsync(
       process.execPath,
-      [cliEntry, 'expose', 'lan', 'off', '--json'],
+      [tty, cliEntry, 'expose', 'lan', 'off', '--json'],
       { env },
     );
     const offData = JSON.parse(offOut);

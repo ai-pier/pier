@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -10,7 +12,7 @@ import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { createHubPublicPinResolver } from '../apps/daemon/src/hub-origin-suggest.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
-import { LanTlsManager } from '../apps/daemon/src/lan-tls.ts';
+import { ensureLanCertificate, LanTlsManager } from '../apps/daemon/src/lan-tls.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   derivePwaInstallState,
@@ -18,6 +20,7 @@ import {
   detectClientPlatform,
   isTlsCertificateSwError,
   resolveLaunchNavigation,
+  resolveSettingsLanCaStatus,
   resolveSwRegistrationTarget,
 } from '../apps/web/src/pwa-install.ts';
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
@@ -252,6 +255,90 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
       'http:',
     ),
     false,
+  );
+  assert.equal(
+    isTlsCertificateSwError(
+      new DOMException(
+        "Failed to register a ServiceWorker for scope ('https://ssl.example.test/') with script ('https://ssl.example.test/sw.js'): A bad HTTP response code (404) was received.",
+        'TypeError',
+      ),
+      'https:',
+    ),
+    false,
+    'hostname containing ssl/tls must not false-positive on ordinary SW 404',
+  );
+  assert.equal(
+    isTlsCertificateSwError(new Error('TLS protocol version unsupported'), 'https:'),
+    false,
+  );
+  assert.equal(
+    isTlsCertificateSwError(new DOMException('服务器证书不受信任', 'SecurityError'), 'https:'),
+    true,
+  );
+  assert.equal(
+    isTlsCertificateSwError(new Error('NET::ERR_CERT_AUTHORITY_INVALID'), 'https:'),
+    true,
+  );
+
+  // 4b. Settings LAN CA origin/active guard (P1-3: never guide Pier CA for unrelated external proxy)
+  const activeLan = {
+    enabled: true,
+    active: true,
+    origin: 'https://10.0.0.8:4477',
+    caAvailable: true,
+    caFingerprint: 'AA:BB',
+  };
+  assert.equal(
+    resolveSettingsLanCaStatus({
+      lanExposure: activeLan,
+      currentOrigin: 'https://10.0.0.8:4477',
+    }),
+    'managed',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({
+      lanExposure: { ...activeLan, origin: 'https://10.0.0.8:443' },
+      currentOrigin: 'https://10.0.0.8',
+    }),
+    'managed',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({
+      lanExposure: activeLan,
+      currentOrigin: 'https://10.0.0.8:8443',
+    }),
+    'external',
+    'external reverse proxy origin must never offer Pier Root CA even while LAN HTTPS is active',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({
+      lanExposure: { ...activeLan, enabled: false, active: false },
+      currentOrigin: 'https://10.0.0.8:4477',
+    }),
+    'external',
+    'disabled LAN HTTPS with leftover CA on disk must not offer Pier Root CA in Settings',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({
+      lanExposure: { ...activeLan, caAvailable: false },
+      currentOrigin: 'https://10.0.0.8:4477',
+    }),
+    'external',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({ loading: true, currentOrigin: 'https://10.0.0.8:4477' }),
+    'loading',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({ error: true, currentOrigin: 'https://10.0.0.8:4477' }),
+    'unknown',
+  );
+  assert.equal(
+    resolveSettingsLanCaStatus({
+      lanExposure: undefined,
+      currentOrigin: 'https://10.0.0.8:4477',
+    }),
+    'unknown',
   );
 
   // 5. State derivation precedence
@@ -697,6 +784,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   );
   const guide = page.getByTestId('settings-lan-ca-guide');
   await guide.getByTestId('lan-ca-guide-body').waitFor();
+  assert.equal(await guide.getAttribute('data-guide-status'), 'managed');
   assert.equal(
     (await guide.getByTestId('lan-ca-fingerprint').textContent())?.trim(),
     exposed.caFingerprint,
@@ -712,4 +800,76 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   const cert = new X509Certificate(await readFile(dlPath, 'utf8'));
   assert.equal(cert.ca, true);
   assert.equal(cert.fingerprint256, exposed.caFingerprint);
+
+  // P1-3 regression: an unrelated external HTTPS reverse proxy must NEVER guide trusting Pier's Root CA,
+  // neither while built-in LAN HTTPS is active on another origin nor after built-in LAN HTTPS is disabled.
+  const proxyCertDir = join(dir, 'external-proxy-tls');
+  const proxyCert = await ensureLanCertificate(proxyCertDir, '127.0.0.1');
+  const externalProxy = createHttpsServer(
+    { key: proxyCert.keyPem, cert: proxyCert.chainPem },
+    (req, res) => {
+      const upstream = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          method: req.method,
+          path: req.url,
+          headers: {
+            ...req.headers,
+            host: req.headers.host ?? '127.0.0.1',
+            'x-forwarded-proto': 'https',
+            'x-forwarded-host': req.headers.host ?? '127.0.0.1',
+          },
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      upstream.on('error', () => {
+        if (!res.headersSent) res.writeHead(502);
+        res.end();
+      });
+      req.pipe(upstream);
+    },
+  );
+  await new Promise<void>((resolveListen, reject) => {
+    externalProxy.once('error', reject);
+    externalProxy.listen(0, '127.0.0.1', () => resolveListen());
+  });
+  t.after(() => new Promise<void>((resolveClose) => externalProxy.close(() => resolveClose())));
+  const proxyAddr = externalProxy.address();
+  assert.ok(proxyAddr && typeof proxyAddr === 'object');
+  const externalProxyOrigin = `https://127.0.0.1:${proxyAddr.port}`;
+
+  // Case A: external reverse proxy while built-in LAN HTTPS is still active on a different port
+  const proxyPage = await context.newPage();
+  await proxyPage.goto(`${externalProxyOrigin}/#token=${journal.token}`);
+  await proxyPage.getByRole('button', { name: '设置' }).click();
+  await proxyPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="settings-lan-ca-guide"]')
+        ?.getAttribute('data-guide-status') === 'external',
+  );
+  const proxyGuide = proxyPage.getByTestId('settings-lan-ca-guide');
+  assert.equal(await proxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
+  assert.equal(await proxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
+  await proxyGuide.getByTestId('lan-ca-external-note').waitFor();
+
+  // Case B: built-in LAN HTTPS disabled (CA remains on disk), external reverse proxy still hides Pier CA
+  await lanTls.disable();
+  const disabledProxyPage = await context.newPage();
+  await disabledProxyPage.goto(`${externalProxyOrigin}/#token=${journal.token}`);
+  await disabledProxyPage.getByRole('button', { name: '设置' }).click();
+  await disabledProxyPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="settings-lan-ca-guide"]')
+        ?.getAttribute('data-guide-status') === 'external',
+  );
+  const disabledProxyGuide = disabledProxyPage.getByTestId('settings-lan-ca-guide');
+  assert.equal(await disabledProxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
+  assert.equal(await disabledProxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
+  await disabledProxyGuide.getByTestId('lan-ca-external-note').waitFor();
 });

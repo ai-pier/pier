@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { InvalidArgumentError } from 'commander';
+import { InvalidArgumentError, type Command } from 'commander';
 import { isLocalDaemonReachable } from './daemon-probe.ts';
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
@@ -150,7 +150,8 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
     .command('status')
     .description('查看内置局域网 HTTPS 暴露状态')
     .option('--json', '始终以结构化 JSON 输出')
-    .action(async (opts: { json?: boolean }) => {
+    .action(async (_opts, command: Command) => {
+      const opts = command.optsWithGlobals();
       const status = await client().lanExposure();
       if (!isHumanTty(opts.json)) {
         output(status);
@@ -175,7 +176,8 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
     .option('--out <file>', '将根证书 PEM 保存到指定文件路径')
     .option('--pem', '直接向标准输出打印根证书 PEM 内容')
     .option('--json', '始终以结构化 JSON 输出')
-    .action(async (opts: { out?: string; pem?: boolean; json?: boolean }) => {
+    .action(async (_opts, command: Command) => {
+      const opts = command.optsWithGlobals();
       const local = client();
       const [ca, status] = await Promise.all([
         local.downloadLanCaCertificate(),
@@ -230,7 +232,8 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
     .command('off')
     .description('关闭内置局域网 HTTPS 暴露并持久化禁用状态')
     .option('--json', '始终以结构化 JSON 输出')
-    .action(async (opts: { json?: boolean }) => {
+    .action(async (_opts, command: Command) => {
+      const opts = command.optsWithGlobals();
       const status = await client().disableLanExposure();
       if (!isHumanTty(opts.json)) {
         output(status);
