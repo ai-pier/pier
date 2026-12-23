@@ -1,4 +1,8 @@
 import {
+  hasResolvedExtensionCredentials,
+  hasResolvedExtensionCredentialsAsync,
+} from './provider-credentials.ts';
+import {
   assembleProviderModels,
   parseDiscoveredProviderModels,
   providerCatalogScope,
@@ -452,6 +456,10 @@ export class ProviderStore {
     return true;
   }
 
+  canServeWireApi(wireApi: ProviderWireApi, expected: ProviderWireApi): boolean {
+    return this.canServe(wireApi, [expected]);
+  }
+
   private canServe(wireApi: ProviderWireApi, expected?: readonly ProviderWireApi[]): boolean {
     if (!expected?.length) return true;
     if (expected.includes(wireApi)) return true;
@@ -470,11 +478,40 @@ export class ProviderStore {
           {
             source: 'extension',
             extensionId,
-            hasCredentials: typeof definition.resolveCredentials === 'function',
+            hasCredentials: hasResolvedExtensionCredentials(definition),
           },
           defaults,
         ),
       );
+    const customProfiles = this.readAll()
+      .filter(
+        (entry) => !this.extensionProviders.has(entry.id) && this.matchesFilter(entry, filter),
+      )
+      .map((entry) => this.toPublic(entry, { source: 'custom' }, defaults));
+    return [nativeProfile, ...extProfiles, ...customProfiles];
+  }
+
+  async listAsync(filter?: {
+    agent?: Agent;
+    wireApis?: readonly ProviderWireApi[];
+  }): Promise<ProviderProfile[]> {
+    const defaults = this.getDefaults();
+    const extMatches = [...this.extensionProviders.values()].filter(({ normalized }) =>
+      this.matchesFilter(normalized, filter),
+    );
+    const extProfiles = await Promise.all(
+      extMatches.map(async ({ extensionId, normalized, definition }) =>
+        this.toPublic(
+          normalized,
+          {
+            source: 'extension',
+            extensionId,
+            hasCredentials: await hasResolvedExtensionCredentialsAsync(definition),
+          },
+          defaults,
+        ),
+      ),
+    );
     const customProfiles = this.readAll()
       .filter(
         (entry) => !this.extensionProviders.has(entry.id) && this.matchesFilter(entry, filter),
@@ -493,7 +530,26 @@ export class ProviderStore {
         {
           source: 'extension',
           extensionId: ext.extensionId,
-          hasCredentials: typeof ext.definition.resolveCredentials === 'function',
+          hasCredentials: hasResolvedExtensionCredentials(ext.definition),
+        },
+        defaults,
+      );
+    }
+    const found = this.readAll().find((item) => item.id === id);
+    return found ? this.toPublic(found, { source: 'custom' }, defaults) : undefined;
+  }
+
+  async getAsync(id: string): Promise<ProviderProfile | undefined> {
+    if (id === nativeProviderId) return nativeProfile;
+    const defaults = this.getDefaults();
+    const ext = this.extensionProviders.get(id);
+    if (ext) {
+      return this.toPublic(
+        ext.normalized,
+        {
+          source: 'extension',
+          extensionId: ext.extensionId,
+          hasCredentials: await hasResolvedExtensionCredentialsAsync(ext.definition),
         },
         defaults,
       );
@@ -558,7 +614,8 @@ export class ProviderStore {
         ext.normalized.publicHeaders || extraHeaders
           ? { ...(ext.normalized.publicHeaders ?? {}), ...(extraHeaders ?? {}) }
           : undefined;
-      const apiKey = dynamic?.apiKey?.trim() || undefined;
+      const apiKey =
+        typeof dynamic?.apiKey === 'string' ? dynamic.apiKey.trim() || undefined : undefined;
       if (apiKey && /[\x00-\x1f\x7f]/.test(apiKey))
         throw new PierError('invalid_provider', '扩展返回的 API Key 包含非法控制字符。', 502);
       const entry: StoredProvider = {
@@ -572,7 +629,7 @@ export class ProviderStore {
           {
             source: 'extension',
             extensionId: ext.extensionId,
-            hasCredentials: Boolean(apiKey || ext.definition.resolveCredentials),
+            hasCredentials: Boolean(apiKey),
           },
           defaults,
         ),

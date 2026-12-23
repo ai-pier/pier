@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { sanitizeRegistryUrl } from './npm-command.ts';
 import { runtimePackagesDir } from './runtimes.ts';
 
 /**
@@ -59,7 +60,8 @@ export async function upsertRuntimePackage(
   registry: string | undefined,
 ): Promise<RuntimePackageMetadata> {
   const metadata = await readRuntimePackageMetadata(stateDir);
-  const normalizedRegistry = registry?.trim() || undefined;
+  const rawRegistry = registry?.trim() || undefined;
+  const normalizedRegistry = rawRegistry ? sanitizeRegistryUrl(rawRegistry) : undefined;
   metadata[packageName] = {
     package: packageName,
     ...(normalizedRegistry ? { registry: normalizedRegistry } : {}),

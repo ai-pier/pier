@@ -143,7 +143,7 @@ export async function loadRuntimeInventory(
   }
   return {
     runtimes: deps.service.runtimeSources(),
-    providers: deps.providerStore.list(),
+    providers: await deps.providerStore.listAsync(),
     defaults: deps.providerStore.getDefaults(),
   };
 }
@@ -283,6 +283,7 @@ export async function loadAuthorizedChannels(
           continue;
         }
         if (!providerAllowsAgent(provider, runtime.id)) continue;
+        if (provider.source === 'extension' && !provider.hasCredentials) continue;
         providerIds.push(provider.id);
       }
     }

@@ -1,6 +1,11 @@
-import { runNpm } from './npm-command.ts';
+import {
+  formatNpmInstallError,
+  resolveNpmInstallTimeoutMs,
+  runNpm,
+  sanitizeRegistryUrl,
+  type NpmRunner,
+} from './npm-command.ts';
 import { randomBytes } from 'node:crypto';
-import type { ExecFileOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { access, chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -23,15 +28,6 @@ import {
 } from './runtime-package-metadata.ts';
 
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
-const DEFAULT_RUNTIME_INSTALL_TIMEOUT_MS = 120_000;
-
-function resolveRuntimeInstallTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const raw = env.PIER_RUNTIME_INSTALL_TIMEOUT_MS?.trim();
-  if (!raw) return DEFAULT_RUNTIME_INSTALL_TIMEOUT_MS;
-  const parsed = Number(raw);
-  if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 600_000) return parsed;
-  return DEFAULT_RUNTIME_INSTALL_TIMEOUT_MS;
-}
 export const NPM_SPEC_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
 
@@ -276,10 +272,23 @@ async function findInstalledPackageDir(stateDir: string, pkgName: string): Promi
   }
 }
 
-export type NpmRunner = (
-  args: string[],
-  options: ExecFileOptions,
-) => Promise<{ stdout: string; stderr: string }>;
+export type { NpmRunner };
+
+function normalizeRuntimeRegistryOption(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new PierError('invalid_request', 'Invalid registry URL: empty value', 400);
+  }
+  try {
+    return sanitizeRegistryUrl(trimmed);
+  } catch (error) {
+    throw new PierError(
+      'invalid_request',
+      error instanceof Error ? error.message : 'Invalid registry URL',
+      400,
+    );
+  }
+}
 
 async function runNpmInstall(
   installDir: string,
@@ -287,6 +296,7 @@ async function runNpmInstall(
   registry: string | undefined,
   env: NodeJS.ProcessEnv,
   npmRunner: NpmRunner = runNpm,
+  installTimeoutMs?: number,
 ): Promise<void> {
   await mkdir(installDir, { recursive: true, mode: 0o700 });
   const pkgJsonPath = join(installDir, 'package.json');
@@ -297,11 +307,16 @@ async function runNpmInstall(
       { mode: 0o600 },
     );
   }
+  const trimmedRegistry = registry?.trim() || undefined;
   const baseArgs = ['install', '--prefix', installDir, '--no-audit', '--no-fund', '--save-exact'];
-  if (registry) baseArgs.push('--registry', registry);
+  if (trimmedRegistry) baseArgs.push('--registry', trimmedRegistry);
   baseArgs.push(spec);
 
-  const timeout = resolveRuntimeInstallTimeoutMs(env);
+  const timeout = resolveNpmInstallTimeoutMs({
+    timeoutMs: installTimeoutMs,
+    env,
+    envKeys: ['PIER_RUNTIME_INSTALL_TIMEOUT_MS'],
+  });
   try {
     await npmRunner(baseArgs, {
       env,
@@ -315,7 +330,7 @@ async function runNpmInstall(
     const combined = `${stderr}\n${stdout}`;
     const isNotFound = /E404|404 Not Found/i.test(combined);
     const isOfficialPackage = spec.startsWith('@ai-pier/runtime-');
-    if (!registry && isNotFound && isOfficialPackage) {
+    if (!trimmedRegistry && isNotFound && isOfficialPackage) {
       const retryArgs = [
         'install',
         '--prefix',
@@ -336,17 +351,28 @@ async function runNpmInstall(
         });
         return;
       } catch (retryError) {
-        const retryStderr = String((retryError as { stderr?: string })?.stderr ?? '').trim();
         throw new PierError(
           'runtime_install_failed',
-          `安装运行时扩展 ${spec} 失败：${retryStderr || (retryError instanceof Error ? retryError.message : String(retryError))}`,
+          formatNpmInstallError({
+            kind: 'runtime',
+            source: spec,
+            registry: PUBLIC_NPM_REGISTRY,
+            timeoutMs: timeout,
+            error: retryError,
+          }),
           500,
         );
       }
     }
     throw new PierError(
       'runtime_install_failed',
-      `安装运行时扩展 ${spec} 失败：${stderr.trim() || (error instanceof Error ? error.message : String(error))}`,
+      formatNpmInstallError({
+        kind: 'runtime',
+        source: spec,
+        registry: trimmedRegistry,
+        timeoutMs: timeout,
+        error,
+      }),
       500,
     );
   }
@@ -385,6 +411,7 @@ async function resolveRuntimeTarget(
     upgrade?: boolean;
     env?: NodeJS.ProcessEnv;
     npmRunner?: NpmRunner;
+    installTimeoutMs?: number;
   },
 ): Promise<{ modulePath: string; installedFrom?: string; packageName?: string }> {
   const env = opts.env ?? process.env;
@@ -399,7 +426,14 @@ async function resolveRuntimeTarget(
     if (absPath.endsWith('.tgz') || absPath.endsWith('.tar.gz')) {
       const installDir = runtimePackagesDir(stateDir);
       const before = await readInstallDeps(installDir);
-      await runNpmInstall(installDir, absPath, opts.registry, env, opts.npmRunner);
+      await runNpmInstall(
+        installDir,
+        absPath,
+        opts.registry,
+        env,
+        opts.npmRunner,
+        opts.installTimeoutMs,
+      );
       const after = await readInstallDeps(installDir);
       const matchedName =
         Object.keys(after).find((name) => after[name]?.includes(absPath)) ??
@@ -439,7 +473,14 @@ async function resolveRuntimeTarget(
   }
   const installDir = runtimePackagesDir(stateDir);
   const installSpec = opts.upgrade && !hasVersion ? `${name}@latest` : expanded;
-  await runNpmInstall(installDir, installSpec, opts.registry, env, opts.npmRunner);
+  await runNpmInstall(
+    installDir,
+    installSpec,
+    opts.registry,
+    env,
+    opts.npmRunner,
+    opts.installTimeoutMs,
+  );
   const pkgDir = join(installDir, 'node_modules', ...name.split('/'));
   return {
     modulePath: await resolvePackageEntry(pkgDir),
@@ -484,6 +525,7 @@ export async function addRuntimeEntries(
     upgrade?: boolean;
     env?: NodeJS.ProcessEnv;
     npmRunner?: NpmRunner;
+    installTimeoutMs?: number;
   } = {},
 ): Promise<{ file: string; added: AddRuntimeResult[]; restartRequired: true }> {
   if (!targets.length) {
@@ -500,6 +542,9 @@ export async function addRuntimeEntries(
       400,
     );
   }
+  const rawRegistry = opts.registry !== undefined ? opts.registry.trim() : undefined;
+  const explicitSavedRegistry =
+    rawRegistry !== undefined ? normalizeRuntimeRegistryOption(rawRegistry) : undefined;
   const env = opts.env ?? process.env;
   const { file, entries } = await readRuntimeEntries(stateDir, env);
 
@@ -603,11 +648,10 @@ export async function addRuntimeEntries(
   const existingMeta: RuntimePackageMetadata = await readRuntimePackageMetadata(stateDir).catch(
     (): RuntimePackageMetadata => ({}),
   );
-  const explicitRegistry = opts.registry?.trim() || undefined;
   for (const item of added) {
     if (!item.packageName) continue;
     if (item.installedFrom && looksLikeLocalPath(item.installedFrom)) continue;
-    const effectiveRegistry = explicitRegistry ?? existingMeta[item.packageName]?.registry;
+    const effectiveRegistry = explicitSavedRegistry ?? existingMeta[item.packageName]?.registry;
     await upsertRuntimePackage(stateDir, item.packageName, effectiveRegistry);
   }
   return { file, added, restartRequired: true };

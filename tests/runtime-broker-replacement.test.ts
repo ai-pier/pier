@@ -80,7 +80,10 @@ function baseOptions(extra: Partial<ClientOptions> = {}): ClientOptions {
       reconcileOperation: async () => undefined,
     } as unknown as ClientOptions['journal'],
     events: { brokerCursor: async () => 0 } as unknown as ClientOptions['events'],
-    providers: { list: () => [] } as unknown as ClientOptions['providers'],
+    providers: {
+      list: () => [],
+      listAsync: async () => [],
+    } as unknown as ClientOptions['providers'],
     servers: (() => ({})) as ClientOptions['servers'],
     hostVersion: '0.15.7',
     replaceRetryDelayMs: 5,

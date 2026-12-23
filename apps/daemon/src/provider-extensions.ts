@@ -1,4 +1,11 @@
-import { runNpm } from './npm-command.ts';
+import {
+  formatNpmInstallError,
+  redactSecrets,
+  resolveNpmInstallTimeoutMs,
+  runNpm,
+  sanitizeRegistryUrl,
+  type NpmRunner,
+} from './npm-command.ts';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
@@ -19,7 +26,6 @@ import { pathToFileURL } from 'node:url';
 import { PierError, providerIdPattern } from '@ai-pier/core';
 import { providerExtensionVersion, type ProviderExtension } from '@ai-pier/core/runtime';
 import { z } from 'zod';
-import { redactSecrets, sanitizeRegistryUrl } from './plugins.ts';
 import type { ProviderStore } from './provider-store.ts';
 import {
   NPM_SPEC_PATTERN,
@@ -27,8 +33,6 @@ import {
   resolveRegisteredOptions,
   splitNpmSpec,
 } from './runtimes.ts';
-
-const defaultInstallTimeoutMs = 120_000;
 
 export interface ProviderExtensionConfigEntry {
   module: string;
@@ -64,6 +68,8 @@ export interface AddProviderExtensionOptions {
   registry?: string;
   upgrade?: boolean;
   env?: NodeJS.ProcessEnv;
+  installTimeoutMs?: number;
+  npmRunner?: NpmRunner;
 }
 
 export interface AddProviderExtensionsResult {
@@ -141,16 +147,6 @@ function normalizeRegistryOption(raw: string): string {
   }
 }
 
-function resolveInstallTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const raw =
-    env.PIER_PROVIDER_EXTENSION_INSTALL_TIMEOUT_MS?.trim() ||
-    env.PIER_PLUGIN_INSTALL_TIMEOUT_MS?.trim();
-  if (!raw) return defaultInstallTimeoutMs;
-  const parsed = Number(raw);
-  if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 600_000) return parsed;
-  return defaultInstallTimeoutMs;
-}
-
 function looksLikeLocalPath(target: string): boolean {
   return (
     isAbsolute(target) ||
@@ -210,88 +206,6 @@ function resolveManagedDirForEntry(
   if (!firstSegment || !firstSegment.startsWith('install-')) return undefined;
   const derived = resolve(rootAbs, firstSegment);
   return isDirectManagedChild(rootAbs, derived) ? derived : undefined;
-}
-
-function summarizeNpmStderr(raw: string): string {
-  const redacted = redactSecrets(raw);
-  const lines = redacted
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(
-      (line) =>
-        line.length > 0 &&
-        !/^npm (?:notice|warn)\b/i.test(line) &&
-        !/^A complete log of this run can be found in:/i.test(line),
-    );
-  const errorLines = lines.filter((line) => /^npm (?:error|ERR!)\b/i.test(line));
-  const selected = (errorLines.length ? errorLines : lines).slice(0, 6);
-  const joined = selected.join(' | ');
-  return joined.length > 420 ? joined.slice(0, 417) + '...' : joined;
-}
-
-function formatNpmInstallError(
-  source: string,
-  registry: string | undefined,
-  error: unknown,
-): string {
-  const errObj = error as {
-    stderr?: unknown;
-    stdout?: unknown;
-    message?: unknown;
-    code?: unknown;
-    killed?: unknown;
-  };
-  const stderr = typeof errObj?.stderr === 'string' ? errObj.stderr : '';
-  const stdout = typeof errObj?.stdout === 'string' ? errObj.stdout : '';
-  const message = typeof errObj?.message === 'string' ? errObj.message : String(error ?? '');
-  const combined = `${stderr}\n${stdout}\n${message}`;
-  const summary = summarizeNpmStderr(stderr || stdout || message);
-  const safeSource = redactSecrets(source);
-  let safeRegistry: string | undefined;
-  if (registry) {
-    try {
-      safeRegistry = sanitizeRegistryUrl(registry);
-    } catch {
-      safeRegistry = redactSecrets(registry);
-    }
-  }
-  const regSuffix = safeRegistry ? ` (${safeRegistry})` : '';
-
-  if (
-    /\bE401\b|\bE403\b|401 Unauthorized|403 Forbidden|Unable to authenticate|\bENEEDAUTH\b|need auth/i.test(
-      combined,
-    )
-  ) {
-    return (
-      `Provider extension install failed for ${safeSource}: registry authentication failed (401/403)${regSuffix}. ` +
-      `Check npm login / .npmrc credentials.` +
-      (summary ? ` Details: ${summary}` : '')
-    );
-  }
-  if (/\bE404\b|404 Not Found|is not in this registry/i.test(combined)) {
-    return (
-      `Provider extension install failed for ${safeSource}: package not found (404)${regSuffix}. ` +
-      `Check package name, version, and --registry.` +
-      (summary ? ` Details: ${summary}` : '')
-    );
-  }
-  if (
-    Boolean(errObj?.killed) ||
-    errObj?.code === 'ETIMEDOUT' ||
-    /\bETIMEDOUT\b|\bESOCKETTIMEDOUT\b|\bECONNREFUSED\b|\bENOTFOUND\b|\bEAI_AGAIN\b|\bECONNRESET\b|\bERR_SOCKET_TIMEOUT\b|network timeout|fetch failed|timed out/i.test(
-      combined,
-    )
-  ) {
-    return (
-      `Provider extension install failed for ${safeSource}: network timeout or registry unreachable${regSuffix}. ` +
-      `Check network connectivity and proxy settings.` +
-      (summary ? ` Details: ${summary}` : '')
-    );
-  }
-  return (
-    `Provider extension install failed for ${safeSource}${regSuffix}. Check package, registry and ProviderExtension v1 export.` +
-    (summary ? ` Details: ${summary}` : '')
-  );
 }
 
 async function readPackageMetadata(pkgDir: string): Promise<{ name?: string; version?: string }> {
@@ -426,17 +340,28 @@ interface InstalledProviderTarget {
 async function installManagedProviderExtension(
   stateDir: string,
   installSpec: string,
-  opts: { registry?: string; env: NodeJS.ProcessEnv },
+  opts: {
+    registry?: string;
+    env: NodeJS.ProcessEnv;
+    installTimeoutMs?: number;
+    npmRunner?: NpmRunner;
+  },
 ): Promise<InstalledProviderTarget> {
   const root = providerExtensionsDir(stateDir);
   await mkdir(root, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') await chmod(root, 0o700);
   const dir = await mkdtemp(join(root, 'install-'));
   if (process.platform !== 'win32') await chmod(dir, 0o700);
+  const timeoutMs = resolveNpmInstallTimeoutMs({
+    timeoutMs: opts.installTimeoutMs,
+    env: opts.env,
+    envKeys: ['PIER_PROVIDER_EXTENSION_INSTALL_TIMEOUT_MS', 'PIER_PLUGIN_INSTALL_TIMEOUT_MS'],
+  });
+  const runner = opts.npmRunner ?? runNpm;
   try {
     await writeFile(join(dir, 'package.json'), '{"private":true}\n', { mode: 0o600 });
     try {
-      await runNpm(
+      await runner(
         [
           'install',
           '--prefix',
@@ -451,13 +376,20 @@ async function installManagedProviderExtension(
         {
           env: opts.env,
           maxBuffer: 10 * 1024 * 1024,
-          timeout: resolveInstallTimeoutMs(opts.env),
+          timeout: timeoutMs,
+          killSignal: 'SIGKILL',
         },
       );
     } catch (npmError) {
       throw new PierError(
         'extension_install_failed',
-        formatNpmInstallError(installSpec, opts.registry, npmError),
+        formatNpmInstallError({
+          kind: 'provider-extension',
+          source: installSpec,
+          registry: opts.registry,
+          timeoutMs,
+          error: npmError,
+        }),
         500,
       );
     }
@@ -683,6 +615,8 @@ export async function addProviderExtensionEntries(
         installed = await installManagedProviderExtension(stateDir, absLocalPath, {
           ...(rawRegistry && { registry: rawRegistry }),
           env,
+          ...(opts.installTimeoutMs !== undefined && { installTimeoutMs: opts.installTimeoutMs }),
+          ...(opts.npmRunner && { npmRunner: opts.npmRunner }),
         });
         if (installed.installDir) createdInstallDirs.push(installed.installDir);
         effectiveSavedRegistry = explicitSavedRegistry;
@@ -728,6 +662,8 @@ export async function addProviderExtensionEntries(
           installed = await installManagedProviderExtension(stateDir, installSpec, {
             ...(effectiveRegistry && { registry: effectiveRegistry }),
             env,
+            ...(opts.installTimeoutMs !== undefined && { installTimeoutMs: opts.installTimeoutMs }),
+            ...(opts.npmRunner && { npmRunner: opts.npmRunner }),
           });
           if (installed.installDir) createdInstallDirs.push(installed.installDir);
         }
