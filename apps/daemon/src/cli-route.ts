@@ -1,4 +1,4 @@
-import { InvalidArgumentError, Option } from 'commander';
+import { type Command, InvalidArgumentError, Option } from 'commander';
 import {
   agentIdPattern,
   providerIdPattern,
@@ -103,25 +103,28 @@ export function registerRouteCommands(cli: CliContext): void {
     .option('--allow-long-run', '允许自动委派或持续运行档位')
     .option('--json', '输出结构化 JSON')
     .action(
-      async (opts: {
-        operation: RoutingOperation;
-        role?: string;
-        risk?: RoutingRiskLevel;
-        needs: string[];
-        agent?: string;
-        provider?: string;
-        model?: string;
-        effort?: string;
-        device?: string;
-        cwd?: string;
-        session?: string;
-        scope?: string;
-        scopeId?: string;
-        weeklyReserve?: string;
-        requireFreshQuota?: boolean;
-        allowLongRun?: boolean;
-        json?: boolean;
-      }) => {
+      async (
+        opts: {
+          operation: RoutingOperation;
+          role?: string;
+          risk?: RoutingRiskLevel;
+          needs: string[];
+          agent?: string;
+          provider?: string;
+          model?: string;
+          effort?: string;
+          device?: string;
+          cwd?: string;
+          session?: string;
+          scope?: string;
+          scopeId?: string;
+          weeklyReserve?: string;
+          requireFreshQuota?: boolean;
+          allowLongRun?: boolean;
+          json?: boolean;
+        },
+        cmd: Command,
+      ) => {
         if (opts.agent && !agentIdPattern.test(opts.agent)) {
           throw new InvalidArgumentError('无效的运行时 ID');
         }
@@ -180,13 +183,15 @@ export function registerRouteCommands(cli: CliContext): void {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        if (opts.json) output(decision);
+        const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+        if (asJson) output(decision);
         else process.stdout.write(formatDecisionText(decision));
       },
     );
 
   const prefCmd = routeCmd
     .command('preference')
+    .alias('pref')
     .description('管理持久化模型路由偏好与禁用规则（默认作用域：个人工作区）');
 
   prefCmd
@@ -198,13 +203,16 @@ export function registerRouteCommands(cli: CliContext): void {
     .option('--role <role>', '按角色过滤')
     .option('--json', '输出结构化 JSON')
     .action(
-      async (opts: {
-        scope?: string;
-        scopeId?: string;
-        action?: RoutingPreferenceAction;
-        role?: string;
-        json?: boolean;
-      }) => {
+      async (
+        opts: {
+          scope?: string;
+          scopeId?: string;
+          action?: RoutingPreferenceAction;
+          role?: string;
+          json?: boolean;
+        },
+        cmd: Command,
+      ) => {
         const params = new URLSearchParams();
         if (opts.scope) params.set('scope', opts.scope);
         if (opts.scopeId) params.set('scopeId', opts.scopeId);
@@ -216,7 +224,8 @@ export function registerRouteCommands(cli: CliContext): void {
           rules: RoutingPreferenceRule[];
           revision: string;
         }>('/api/routing/preferences' + (params.size ? '?' + params : ''));
-        if (opts.json) output(res);
+        const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+        if (asJson) output(res);
         else process.stdout.write(formatPreferencesText(res));
       },
     );
@@ -240,19 +249,22 @@ export function registerRouteCommands(cli: CliContext): void {
     .option('--note <text>', '规则说明')
     .option('--json', '输出结构化 JSON')
     .action(
-      async (opts: {
-        action: RoutingPreferenceAction;
-        id?: string;
-        scope?: string;
-        scopeId?: string;
-        role?: string;
-        agent?: string;
-        provider?: string;
-        model?: string;
-        effort?: string;
-        note?: string;
-        json?: boolean;
-      }) => {
+      async (
+        opts: {
+          action: RoutingPreferenceAction;
+          id?: string;
+          scope?: string;
+          scopeId?: string;
+          role?: string;
+          agent?: string;
+          provider?: string;
+          model?: string;
+          effort?: string;
+          note?: string;
+          json?: boolean;
+        },
+        cmd: Command,
+      ) => {
         const res = await client().requestJson<{ rule: RoutingPreferenceRule; revision: string }>(
           '/api/routing/preferences',
           {
@@ -272,7 +284,8 @@ export function registerRouteCommands(cli: CliContext): void {
             }),
           },
         );
-        if (opts.json) output(res);
+        const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+        if (asJson) output(res);
         else
           process.stdout.write(
             `Saved [${res.rule.action}] ${res.rule.id} (scope=${res.rule.scope}:${res.rule.scopeId} v${res.rule.version})\n`,
@@ -284,12 +297,13 @@ export function registerRouteCommands(cli: CliContext): void {
     .command('delete <id>')
     .description('撤销单条路由偏好规则')
     .option('--json', '输出结构化 JSON')
-    .action(async (id: string, opts: { json?: boolean }) => {
+    .action(async (id: string, opts: { json?: boolean }, cmd: Command) => {
       const res = await client().requestJson<{
         deleted: RoutingPreferenceRule;
         revision: string;
       }>('/api/routing/preferences/' + encodeURIComponent(id), { method: 'DELETE' });
-      if (opts.json) output(res);
+      const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+      if (asJson) output(res);
       else process.stdout.write(`Deleted ${res.deleted.id} (${res.deleted.action})\n`);
     });
 
@@ -299,7 +313,7 @@ export function registerRouteCommands(cli: CliContext): void {
     .option('--scope <scope>', '作用域类型（默认 workspace）')
     .option('--scope-id <id>', '作用域 ID')
     .option('--json', '输出结构化 JSON')
-    .action(async (opts: { scope?: string; scopeId?: string; json?: boolean }) => {
+    .action(async (opts: { scope?: string; scopeId?: string; json?: boolean }, cmd: Command) => {
       const res = await client().requestJson<{
         deletedCount: number;
         scope: string;
@@ -313,7 +327,8 @@ export function registerRouteCommands(cli: CliContext): void {
           ...(opts.scopeId && { scopeId: opts.scopeId }),
         }),
       });
-      if (opts.json) output(res);
+      const asJson = Boolean(opts.json || cmd.optsWithGlobals().json);
+      if (asJson) output(res);
       else
         process.stdout.write(
           `Reset ${res.scope}:${res.scopeId} (deleted ${res.deletedCount} rules, ${res.revision})\n`,

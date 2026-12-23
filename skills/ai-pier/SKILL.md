@@ -11,17 +11,19 @@ description: >-
 
 Use `pier` to discover, inspect, coordinate, and organize native Agent sessions across paired machines without modifying native agent storage or polluting standalone sessions.
 
-All `pier` subcommands print structured JSON to `stdout` (diagnostic hints go to `stderr`).
+All `pier` subcommands print structured JSON to `stdout` (diagnostic hints go to `stderr`), and every Core command (as well as root `pier --json <cmd>`) accepts `--json` idempotently without failing.
 
 ## 1. Quick Orientation & Environment
 
 Before running commands against a custom port or state directory, check whether the user or environment sets `PIER_PORT` (default `4477`) and `PIER_STATE_DIR` (default `~/.local/state/ai-pier`).
 
 ```sh
-pier status           # Daemon running state, PID, role (hub/node), paired devices, tailscaleOrigin, pluginIssues
-pier status --fast    # Fast local status via GET /api/daemon/status only (no tailscale subprocess or full catalog read)
-pier doctor           # Registered runtimes (canCreate), session counts per runtime, source issues & pluginIssues
-pier workspace-devices # Online devices across hub + nodes and each device's creationAgents
+pier status [--json]            # Daemon running state, PID, role (hub/node), paired devices, tailscaleOrigin, pluginIssues
+pier status --fast [--json]     # Fast local status via GET /api/daemon/status only (no tailscale subprocess or full catalog read)
+pier doctor                     # Registered runtimes (canCreate), session counts per runtime, source issues & pluginIssues
+pier doctor report [--session "$SESSION_ID"] [--request-id "$OP_ID"] [--out ./diag.json] [--json] # Export redacted diagnostics bundle (0600, no transcript text)
+pier workspace-devices          # Online devices across hub + nodes and each device's creationAgents
+pier quota [--refresh] [--json] # Inspect local/cross-device account quota windows (provided by usage plugin)
 ```
 
 For embedded Electron desktop hosts or frequent local health checks, prefer HTTP `GET /api/daemon/status` with the local Bearer token (or `client.daemonStatus()` via `@ai-pier/sdk/local`) for ~1–2 ms in-memory status with zero process overhead, or `pier status --fast` from shell scripts.
@@ -32,15 +34,15 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
 
 - **List, search, or instantly resolve a single session**:
   ```sh
-  pier list                                           # Full catalog: { sessions: [{ id, agent, nativeId, title, cwd, updatedAt, activity, device? }], issues }
-  pier find --workspace "keyword"                     # Search across hub + all paired devices
-  pier find --workspace --device "$DEVICE_ID" --agent codex "topic"
-  pier resolve --agent codex --native-id "$NATIVE_ID" # Resolve 1 native session directly into local catalog & Hub (no full disk scan)
-  pier resolve --agent codex --hint key=val --no-sync # Resolve via adapter hint without pushing to Hub
+  pier list [--agent codex] [--cwd "$PWD"] [--limit 20]         # Catalog: { sessions: [{ id, agent, nativeId, title, cwd, updatedAt, activity, device? }], issues }
+  pier find --workspace "keyword"                               # Search across hub + all paired devices
+  pier find --workspace --device "$DEVICE_ID" --agent codex --cwd "$PWD" "topic"
+  pier resolve --agent codex --native-id "$NATIVE_ID"           # Resolve 1 native session directly into local catalog & Hub (no full disk scan)
+  pier resolve --agent codex --hint key=val --no-sync           # Resolve via adapter hint without pushing to Hub
   ```
 - **Read compact recent turns** (preferred over raw transcript dumps):
   ```sh
-  pier read "$SESSION_ID" --turns 2
+  pier read "$SESSION_ID" --turns 2   # --tail <n> is a compatible alias for --turns <n>
   # JSON shape: { changed, revision, conversation: { session: { id, title, activity, updatedAt }, exchanges: [{ id, turnId, turnStatus, messages: [{ role, text, presentation? }] }], hasEarlier } }
   ```
 - **Send a message (with idempotent UUID & optional `@session` mentions)**:
@@ -50,9 +52,19 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
   # --mention accepts <sessionId>[:auto|reference|summary] and may be repeated.
   pier trace "$OP_ID"   # Check delivery receipt if a network call was interrupted
   ```
-- **Wait for completion WITHOUT polling**:
+- **Wait for completion or stream live events WITHOUT polling**:
   ```sh
   pier wait "$SESSION_ID" --timeout 300               # Event-driven wait until idle / failed / interrupted / waiting-approval
+  pier events [--session "$SESSION_ID"] [--after 0]   # Stream NDJSON native session events over SSE
+  ```
+- **Smart model & effort routing (`pier route`)**:
+  ```sh
+  pier route recommend --role review --risk medium [--cwd "$PWD"] [--json]
+  pier route preference list [--scope workspace] [--json]       # `pier route pref` is a short alias for `pier route preference`
+  pier route pref set --action prefer --role review --agent codex --effort high [--json]
+  pier route pref delete "$RULE_ID" [--json]
+  pier route pref reset [--scope workspace] [--json]
+  pier route policy [--json]
   ```
 - **Interrupt, handle approvals/questions, switch permissions & inspect models**:
   ```sh
@@ -97,26 +109,29 @@ pier send "$TARGET_ID" --as-agent --from "$MY_ID" --reply-mode send-back --text 
 
 ## 3. Optional Official Plugins (`PierPlugin v1`)
 
-Pier loads zero plugins by default. Install any subset of the **8 built-in official plugin aliases** (or any trusted npm package / tarball / ESM path) in one line, then reload the background daemon (`pier connect --restart`) if the plugin declares `server` or `web` capabilities:
+Pier loads zero plugins by default. Install any subset of the **10 built-in official plugin aliases** (or any trusted npm package / tarball / ESM path) in one line, then reload the background daemon (`pier connect --restart`) if the plugin declares `server` or `web` capabilities:
 
 ```sh
 pier plugin list
 pier plugin add matters terminal preview files git screen cron usage notify sync
+pier plugin enable <id> [--replace-conflicts] | pier plugin disable <id>
 pier plugin remove <id>
+pier plugin source list | pier plugin source add <url-or-github-shorthand> [--name <label>] [--kind community|internal|official]
+pier plugin source remove <id-or-url> | pier plugin source refresh
 pier connect --restart
 ```
 
 | Alias      | Package                    | Key CLI / MCP / Skill                                                                                                                |
 | ---------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `matters`  | `@ai-pier/plugin-matters`  | Recursive goals, shared memory, zero-friction bootstrap & delegation playbooks (standalone `pier-matters` Skill)                     |
-| `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|close`)                                                  |
+| `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|open\|show\|send\|resize\|close`)                        |
 | `preview`  | `@ai-pier/plugin-preview`  | Cross-device loopback Dev Server headless preview (`pier preview`, 5 `preview_*` MCP tools)                                          |
 | `files`    | `@ai-pier/plugin-files`    | Cross-device sandboxed file tree/search/edit (`pier files`, `files_*` MCP, standalone `ai-pier-files` Skill)                         |
 | `git`      | `@ai-pier/plugin-git`      | Cross-device Git diff review & local commit (`pier git`, `git_*` MCP, standalone `pier-git` Skill)                                   |
 | `screen`   | `@ai-pier/plugin-screen`   | Cross-device loopback VNC/RFB 3.3–3.8 observer (`pier screen status`, standalone `pier-screen` Skill)                                |
 | `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron & one-shot scheduler (`pier cron`, 6 `cron_*` MCP tools, standalone `pier-cron` Skill)                                  |
-| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device Token analytics (`pier usage`, 3 `usage_*` MCP tools)                                                   |
-| `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & Feishu interactive cards (`pier notify`, read-only `notify_status` MCP)                                     |
+| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device Token analytics & account quota (`pier usage`, `pier quota [--refresh]`, 3 `usage_*` MCP tools)         |
+| `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & interactive cards (`pier notify`, read-only `notify_status` MCP)                                            |
 | `sync`     | `@ai-pier/plugin-sync`     | Cross-device memory/skill/rule/MCP sync & rollback (`pier sync`, 2 read-only MCP: `sync_status`/`sync_plan_get`, writes via Web/CLI) |
 
 Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `pier-matters`, `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
@@ -139,10 +154,16 @@ On CLI workspaces, administrators can also manage bundled plugins in **Plugins**
 > **Post-Install Cold Start**: After confirming existing sessions appear in `pier list`, proactively help the user organize 1 active project into their first Matter (`matters` plugin: create matter, attach recent related sessions, write initial shared memory, and bind a coordinator) rather than leaving them with a flat list of historical sessions.
 
 ```sh
-# Runtimes, devices & background daemon
-pier runtime add codex claude agy-app                 # Register runtimes
+# Runtimes, runtime broker lifecycle & background daemon
+pier runtime list                                     # List registered local runtime extensions
+pier runtime add codex claude agy-app [--upgrade]     # Install/register runtimes
+pier runtime remove <id|pkg|path>                     # Remove a registered runtime extension
+pier runtime status                                   # Inspect detached runtime broker, active sessions & pending reload blockers
+pier runtime reload [--force]                         # Gracefully (or forcefully) reload drifted runtime broker without restarting the whole daemon
+pier runtime stop [--force]                           # Stop idle (or active with --force) detached runtime broker process
 pier connect [--restart]                              # Start or reload background daemon without unpairing
 pier restart --yes [--json]                           # Trigger managed daemon self-restart via HTTP API
+pier upgrade [--target-version <version>] [--entry <path>] # Guarded CLI upgrade with automatic rollback on failed startup
 pier auto-update status [--device "$DEVICE_ID"]       # Inspect local or paired remote node auto-update state & version
 pier auto-update enable [--mode countdown|idle] [--countdown-sec 60] # Enable countdown (default) or idle-gated auto-update
 pier auto-update defer [--minutes 60 | --skip]        # Snooze an active countdown or skip the pending version
@@ -153,9 +174,18 @@ pier devices rename "$DEVICE_ID" "Workstation" [--json]
 pier devices prune-offline [--days 7] --yes [--json]  # Remove offline devices older than N days
 pier open --print                                     # One-time login link (forward port 4477 over SSH)
 
+# Recovering from 409 `runtime_reload_required`:
+# When `pier create` or `pier fork` returns 409 `runtime_reload_required`, a runtime extension changed while
+# the detached runtime broker was still hosting older code. Do NOT blindly run `pier connect --restart` if
+# other sessions are active:
+#   1. Run `pier runtime status` to inspect `blockingSessions` and `blockingRuntimes`.
+#   2. Once idle (or when `reloadRecommended: true`), run `pier runtime reload`.
+#   3. Only after confirming active turns can be interrupted, run `pier runtime reload --force`.
+
 # Built-in LAN HTTPS & Tailscale Serve personal HTTPS pairing
 pier expose lan [--host <ip>] [--port <port>]         # Enable built-in LAN HTTPS + print pinned pair command
 pier expose lan status | pier expose lan off
+pier expose lan ca [--out ./ai-pier-root-ca.crt | --pem] [--json] # Export managed local LAN Root CA certificate
 pier expose tailscale                                 # Enable Tailscale Serve HTTPS + print pair command
 pier expose status | pier expose off
 pier open --tailscale --print
@@ -163,15 +193,18 @@ pier pair-code [--origin https://pier.example] [--command | --json]
 pier connect --hub https://pier.example --pair ABCD-EFGH [--pin <PIN>]
 
 # Multi-Hub Uplink (keep local personal Hub while reporting to 0..N upstream Hubs with per-channel policy)
-pier connect --keep-local-hub --hub https://hub.example --pair <CODE> [--access read_only_fork]
+pier connect --keep-local-hub --hub https://hub.example --pair <CODE> [--access catalog_only|read_only_fork|coordinator_inbox|full] [--allow-session <SESSION_ID>] [--disallow-tool <NAME>] [--auth-command <CMD>] [--console-url <URL>]
 pier uplink list
-pier uplink add --hub https://hub.example (--pair <CODE> | --token <TOKEN> | --invitation <LINK>) [--access catalog_only|read_only_fork|full] [--allow-workspace <DIR>] [--exclude-workspace <DIR>] [--allow-auto-update] [--allow-plugins]
-pier uplink update <UPLINK_ID> [--enable|--disable] [--access ...] [--allow-workspace <DIR>] [--exclude-workspace <DIR>] [--clear-workspaces] [--allow-auto-update true|false] [--allow-plugins true|false]
+pier uplink add --hub https://hub.example (--pair <CODE> | --token <TOKEN> | --auth-command <CMD> | --invitation <LINK>) [--console-url <URL>] [--access catalog_only|read_only_fork|coordinator_inbox|full] [--allow-workspace <DIR>] [--exclude-workspace <DIR>] [--allow-session <SESSION_ID>] [--disallow-tool <NAME>] [--allow-auto-update] [--allow-plugins]
+pier uplink update <UPLINK_ID> [--enable|--disable] [--console-url <URL>] [--access ...] [--allow-workspace <DIR>] [--exclude-workspace <DIR>] [--clear-workspaces] [--allow-session <SESSION_ID>] [--clear-allowed-sessions] [--disallow-tool <NAME>] [--clear-disallowed-tools] [--allow-auto-update true|false] [--allow-plugins true|false]
 pier uplink remove <UPLINK_ID>
 
 # Model providers, per-wireApi default gateways & one-command provider extensions
 pier provider list
+pier provider probe --wire-api openai-responses --base-url ... [--api-key-env <ENV>] # Dry-run connectivity & /models without saving
 pier provider add <id> --wire-api openai-responses --base-url ... --verify [--default]
+pier provider test <id>                               # Probe saved provider connectivity and models
+pier provider models <id> [--refresh]                 # Fetch live available model catalog from a provider
 pier provider default [providerId] [--clear [wireApi]] [--device <deviceId>] [--json]
 pier provider extension add <npm-pkg|local.tgz|local-path> [--registry <url>] [--upgrade]
 pier provider extension list | pier provider extension remove <id|pkg|path>
@@ -180,9 +213,12 @@ pier provider extension list | pier provider extension remove <id|pkg|path>
 pier settings get                                     # Read workspace defaults (e.g. defaultDispatchPermissionMode)
 pier settings set --default-permission-mode ask       # full-access | auto | ask | read-only | unset
 
-# Single-session password sharing
+# Single-session password sharing & short-lived capability grants
 pier share create "$SESSION_ID" --mode read-only --ttl 24
+pier share list "$SESSION_ID" | pier share password "$SESSION_ID" "$SHARE_ID" --password <NEW_PW>
 pier share revoke "$SESSION_ID" "$SHARE_ID"
+pier grant create "$SESSION_ID" --mode read-only --ttl 3600 [--subject "ci-bot"]
+pier grant list "$SESSION_ID" | pier grant revoke "$SESSION_ID" "$GRANT_ID"
 
 # Self-discovery & installing this Skill for other Agents
 pier skill print                                      # Print this SKILL.md (with version/plugin fingerprint) to stdout
@@ -193,7 +229,7 @@ pier skill install [--target agents|claude|codex|all] # Install or refresh ~/.ag
 
 ## 6. Keeping this Skill up to date
 
-Each generated `SKILL.md` embeds a compact fingerprint (`<!-- pier-skill: cli=<version> plugins=<id@ver,...> -->`). `pier plugin add`, `pier plugin remove`, and healthy daemon startup (after auto-updates or manual upgrades) automatically reconcile already-installed local Skill files with zero writes when unchanged and without touching unmanaged hand-written Skills.
+Each generated `SKILL.md` embeds a compact fingerprint (`<!-- pier-skill: cli=<version> plugins=<id@ver,...> -->`). `pier plugin add`, `pier plugin remove`, and healthy daemon startup on the **default** `PIER_STATE_DIR` (when `PIER_DISABLE_AUTO_SKILL_SYNC` is not set) automatically reconcile already-installed local Skill files with zero writes when unchanged and without touching unmanaged hand-written Skills. Daemons started with a custom/isolated `PIER_STATE_DIR` never overwrite global `~/.agents/skills/` automatically unless explicit `PIER_SKILL_ROOTS` or manual `pier skill sync` is invoked.
 
 When you upgrade `@ai-pier/cli`, add/remove plugins, or notice command flags differ from this playbook:
 

@@ -155,7 +155,9 @@ export function PierForkDialog({
   }, [open, inline, onClose, submitting]);
 
   const models = modelCatalog?.models ?? [];
-  const selectedModel = findReplyModel(models, model || modelCatalog?.current?.model);
+  const selectedModel =
+    findReplyModel(models, model || modelCatalog?.current?.model) ??
+    (!(model || modelCatalog?.current?.model) ? models.find((m) => m.isDefault) : undefined);
   const efforts = modelCatalog?.controls?.effort === false ? [] : (selectedModel?.efforts ?? []);
   const validEffort = effort && efforts.some((opt) => opt.id === effort) ? effort : '';
 

@@ -37,7 +37,12 @@ export function registerProvidersCommands(cli: CliContext) {
     )
     .addOption(new Option('--wire-api <wireApi>', '按协议过滤').choices([...providerWireApis]))
     .action(async (opts: { agent?: string; wireApi?: ProviderWireApi }) =>
-      output(await client().providers(opts)),
+      output(
+        await client().providers({
+          ...(opts.agent !== undefined && { agent: opts.agent }),
+          ...(opts.wireApi !== undefined && { wireApi: opts.wireApi }),
+        }),
+      ),
     );
   providerCommand
     .command('add <id>')

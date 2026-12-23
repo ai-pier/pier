@@ -339,7 +339,9 @@ export function ComposerReplyControlsDrawer({
 
   const nativeModelId = currentSettings?.model ?? catalog?.current?.model;
   const activeModelId = value.model ?? nativeModelId;
-  const activeModel = findReplyModel(models, activeModelId);
+  const activeModel =
+    findReplyModel(models, activeModelId) ??
+    (!activeModelId ? models.find((m) => m.isDefault) : undefined);
 
   const defaultPermission = permissionModes.find((m) => m.isDefault);
   const effectivePermissionId =

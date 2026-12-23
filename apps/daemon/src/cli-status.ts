@@ -41,6 +41,7 @@ export function registerStatusCommand(cli: StatusCliContext): void {
       '--fast',
       '极速模式：仅调用轻量级 GET /api/daemon/status，跳过 tailscale 与全量目录拉取',
     )
+    .option('--json', '以 JSON 格式输出')
     .action(async (opts: { fast?: boolean }) => {
       const pid = readLiveDaemonPid(config.state);
       const outputOffline = async () => {

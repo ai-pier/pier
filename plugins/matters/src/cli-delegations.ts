@@ -1,7 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import { type Command, InvalidArgumentError, Option } from 'commander';
+import type { PierClient } from '@ai-pier/sdk';
 import type { MattersClient } from './client.ts';
-import { delegationStatuses, matterLimits, type DelegationStatus } from './model.ts';
+import {
+  delegationStatuses,
+  matterLimits,
+  type DelegationStatus,
+  type MatterDelegation,
+} from './model.ts';
+
+export function attachMatterJsonOption(root: Command): void {
+  const walk = (cmd: Command) => {
+    if (!cmd.options.some((opt) => opt.long === '--json')) {
+      cmd.option('--json', '输出结构化 JSON');
+    }
+    for (const sub of cmd.commands) {
+      walk(sub);
+    }
+  };
+  walk(root);
+  root.hook('preAction', (_thisCommand, actionCommand) => {
+    if (actionCommand.optsWithGlobals().json && !actionCommand.opts().json) {
+      actionCommand.setOptionValue('json', true);
+    }
+  });
+}
 
 function parseOptionIndex(value: string): number {
   const trimmed = value.trim();
@@ -40,6 +63,7 @@ export function parseMaxAutoRounds(value: string): number {
 export function registerDelegationCli(
   matterCommand: Command,
   client: () => MattersClient,
+  pierClient: () => PierClient,
   output: (value: unknown) => void,
 ) {
   matterCommand
@@ -91,7 +115,7 @@ export function registerDelegationCli(
     );
   matterCommand
     .command('delegations [matterId]')
-    .description('列出事项托管单详情（可按事项 ID、状态、主控/子会话或仅未完结筛选）')
+    .description('列出事项托管单详情（可按事项 ID、状态、主控/子会话、仅未完结或 --stale 筛选）')
     .option(
       '--status <statuses>',
       `按状态筛选（逗号分隔，可选值：${delegationStatuses.join(', ')}）`,
@@ -99,10 +123,17 @@ export function registerDelegationCli(
     .option('--supervisor <sessionId>', '按主控会话 ID 筛选')
     .option('--child <sessionId>', '按子会话 ID 筛选')
     .option('--open', '仅列出未完结（非 completed / cancelled）的托管单')
+    .option('--stale', '仅筛查未完结且子会话/主控已消失或所在设备离线的陈旧僵尸托管单')
     .action(
       async (
         matterId: string | undefined,
-        opts: { status?: string; supervisor?: string; child?: string; open?: boolean },
+        opts: {
+          status?: string;
+          supervisor?: string;
+          child?: string;
+          open?: boolean;
+          stale?: boolean;
+        },
       ) => {
         const statuses = opts.status
           ? opts.status
@@ -115,21 +146,59 @@ export function registerDelegationCli(
             `无效的托管状态，可选值：${delegationStatuses.join(', ')}`,
           );
         }
-        output(
-          await client().listDelegations({
-            ...(matterId && { matterId }),
-            ...(statuses?.length && { status: statuses as DelegationStatus[] }),
-            ...(opts.supervisor && { supervisorSessionId: opts.supervisor }),
-            ...(opts.child && { childSessionId: opts.child }),
-            ...(opts.open && { onlyOpen: true }),
-          }),
-        );
+        const onlyOpen = Boolean(opts.open || (opts.stale && !statuses?.length));
+        const delegations = await client().listDelegations({
+          ...(matterId && { matterId }),
+          ...(statuses?.length && { status: statuses as DelegationStatus[] }),
+          ...(opts.supervisor && { supervisorSessionId: opts.supervisor }),
+          ...(opts.child && { childSessionId: opts.child }),
+          ...(onlyOpen && { onlyOpen: true }),
+        });
+        if (!opts.stale) {
+          output(delegations);
+          return;
+        }
+        const api = pierClient();
+        const [sessionList, workspace] = await Promise.all([
+          api.list(),
+          api.devices().catch(() => undefined),
+        ]);
+        const liveSessions = new Map(sessionList.sessions.map((s) => [s.id, s]));
+        const deviceOnline = new Map((workspace?.devices ?? []).map((d) => [d.id, d.online]));
+        const stale: Array<MatterDelegation & { staleReasons: string[] }> = [];
+        for (const d of delegations) {
+          if (d.status === 'completed' || d.status === 'cancelled') continue;
+          const reasons: string[] = [];
+          const child = liveSessions.get(d.childSessionId);
+          if (!child) {
+            reasons.push('child_session_missing');
+          } else if (child.device && deviceOnline.get(child.device.id) === false) {
+            reasons.push('child_device_offline');
+          }
+          if (
+            d.deviceId &&
+            deviceOnline.get(d.deviceId) === false &&
+            !reasons.includes('child_device_offline')
+          ) {
+            reasons.push('child_device_offline');
+          }
+          const supervisor = liveSessions.get(d.supervisorSessionId);
+          if (!supervisor) {
+            reasons.push('supervisor_session_missing');
+          } else if (supervisor.device && deviceOnline.get(supervisor.device.id) === false) {
+            reasons.push('supervisor_device_offline');
+          }
+          if (reasons.length > 0) {
+            stale.push({ ...d, staleReasons: reasons });
+          }
+        }
+        output(stale);
       },
     );
   const delegationCommand = matterCommand
     .command('delegation [delegationId] [nestedId]')
     .description(
-      '查询/更新/收口/拍板指定托管单（支持 `pier matter delegation <id> --status completed`、`delegation resolve <id>` 或 `delegation update <id>`）',
+      '查询/更新/收口/删除/拍板指定托管单（无更新参数时只读查询 `pier matter delegation <id>`；支持 `--status completed`、`delegation resolve <id>`、`delegation delete <id>` 或 `delegation update <id>`）',
     )
     .addOption(
       new Option(
@@ -165,16 +234,11 @@ export function registerDelegationCli(
       ) => {
         if (!first) {
           throw new InvalidArgumentError(
-            '请指定托管单 ID（例如 `pier matter delegation <id> --status completed` 或 `pier matter delegation resolve <id> --option 0`）。',
+            '请指定托管单 ID（例如只读查询 `pier matter delegation <id>`、更新 `pier matter delegation <id> --status completed`、拍板 `pier matter delegation resolve <id> --option 0` 或删除 `pier matter delegation delete <id>`）。',
           );
         }
         const isUpdateAlias = first === 'update' && Boolean(second);
-        const isDeleteAlias = first === 'delete' && Boolean(second);
-        const delegationId = isUpdateAlias || isDeleteAlias ? second! : first;
-        if (isDeleteAlias) {
-          output(await client().deleteDelegation(delegationId));
-          return;
-        }
+        const delegationId = isUpdateAlias ? second! : first;
         const patch = {
           ...(opts.status !== undefined && { status: opts.status }),
           ...(opts.summary !== undefined && { lastSummary: opts.summary }),
@@ -186,13 +250,28 @@ export function registerDelegationCli(
           ...(opts.clearEscalation && { escalation: null }),
         };
         if (Object.keys(patch).length === 0) {
-          throw new InvalidArgumentError(
-            '请至少指定一个更新项，例如 `--status completed`、`--status cancelled`、`--status active` 或 `--summary "..."`。',
-          );
+          if (isUpdateAlias) {
+            throw new InvalidArgumentError(
+              '请至少指定一个更新项，例如 `--status completed`、`--status cancelled`、`--status active` 或 `--summary "..."`。',
+            );
+          }
+          const listed = await client().listDelegations();
+          const current = listed.find((d) => d.id === delegationId);
+          if (!current) {
+            throw new InvalidArgumentError(`未找到指定的托管单：${delegationId}`);
+          }
+          output(current);
+          return;
         }
         output(await client().updateDelegation(delegationId, patch));
       },
     );
+  delegationCommand
+    .command('delete <delegationId>')
+    .description('永久删除指定的托管单记录')
+    .action(async (delegationId: string) => {
+      output(await client().deleteDelegation(delegationId));
+    });
   delegationCommand
     .command('resolve <delegationId>')
     .description('服务端原子拍板处理 needs-human 升级托管单（支持建议方案索引或自定义意见）')

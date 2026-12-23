@@ -18,7 +18,9 @@ interface Snapshot extends Catalog {
 }
 const maxEntries = 32;
 const maxAge = 24 * 60 * 60_000;
-const prefix = 'pier:model-catalog:v1:';
+const noEffortMaxAge = 10 * 60_000;
+const prefix = 'pier:model-catalog:v2:';
+const memorySnapshots = new Map<string, Snapshot>();
 
 function catalogKey({ client, deviceId, agent, providerId }: Scope) {
   return ['model-catalog', client.baseUrl, deviceId ?? '', agent, providerId || nativeProviderId];
@@ -28,25 +30,61 @@ function storageKey(scope: Scope) {
   return prefix + JSON.stringify(catalogKey(scope).slice(1));
 }
 
+function snapshotMaxAge(snapshot: Pick<Catalog, 'models' | 'controls'>): number {
+  if (!Array.isArray(snapshot.models) || snapshot.models.length === 0) return 0;
+  return snapshot.controls?.effort === false ? noEffortMaxAge : maxAge;
+}
+
 function recent(snapshot?: Snapshot) {
-  return snapshot && Date.now() - snapshot.updatedAt < maxAge ? snapshot : undefined;
+  if (!snapshot) return undefined;
+  const limit = snapshotMaxAge(snapshot);
+  return limit > 0 && Date.now() - snapshot.updatedAt < limit ? snapshot : undefined;
 }
 
 export function readModelCatalog(scope: Scope): Snapshot | undefined {
+  const key = storageKey(scope);
+  const inMemory = recent(memorySnapshots.get(key));
+  if (inMemory) return inMemory;
+  memorySnapshots.delete(key);
   try {
-    const text = localStorage.getItem(storageKey(scope));
+    const text = localStorage.getItem(key);
     if (!text) return;
-    const { models, controls, updatedAt }: Snapshot = JSON.parse(text);
-    if (Array.isArray(models) && Number.isFinite(updatedAt) && Date.now() - updatedAt < maxAge)
-      return { models, controls, updatedAt };
+    const parsed: Snapshot = JSON.parse(text);
+    if (Array.isArray(parsed.models) && Number.isFinite(parsed.updatedAt)) {
+      const valid = recent({
+        models: parsed.models,
+        controls: parsed.controls,
+        updatedAt: parsed.updatedAt,
+      });
+      if (valid) {
+        memorySnapshots.set(key, valid);
+        return valid;
+      }
+      localStorage.removeItem(key);
+    }
   } catch {
     // Storage may be blocked, full, or contain data written by an older client.
   }
 }
 
 function saveModelCatalog(scope: Scope, { models, controls }: Catalog) {
+  const key = storageKey(scope);
+  if (snapshotMaxAge({ models, controls }) === 0) {
+    memorySnapshots.delete(key);
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // Ignore restricted storage environments.
+    }
+    return;
+  }
+  const entry: Snapshot = { models, controls, updatedAt: Date.now() };
+  memorySnapshots.set(key, entry);
+  if (memorySnapshots.size > maxEntries) {
+    const oldestKey = memorySnapshots.keys().next().value;
+    if (oldestKey !== undefined) memorySnapshots.delete(oldestKey);
+  }
   try {
-    const key = storageKey(scope);
     const keys = Object.keys(localStorage).filter(
       (item) => item.startsWith(prefix) && item !== key,
     );
@@ -63,7 +101,7 @@ function saveModelCatalog(scope: Scope, { models, controls }: Catalog) {
       for (const { item } of oldest.slice(0, keys.length - maxEntries + 1))
         localStorage.removeItem(item);
     }
-    localStorage.setItem(key, JSON.stringify({ models, controls, updatedAt: Date.now() }));
+    localStorage.setItem(key, JSON.stringify(entry));
   } catch {
     // A write to storage is optional. The query still owns the live result.
   }
@@ -83,7 +121,9 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
     if (!signal.aborted) {
       const { models, controls } = data;
       cache.setQueryDefaults(['model-catalog'], { gcTime: 30 * 60_000 });
-      cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
+      if (snapshotMaxAge({ models, controls }) > 0) {
+        cache.setQueryData<Snapshot>(shared, { models, controls, updatedAt: Date.now() });
+      }
       saveModelCatalog(scope, data);
     }
     return data;
@@ -100,7 +140,11 @@ function modelCatalogOptions(scope: Scope, cache: QueryClient) {
       ],
       queryFn: ({ signal }) => load(signal),
       placeholderData: known,
-      staleTime: 5 * 60_000,
+      staleTime: (query) => {
+        const current = query.state.data;
+        if (!current || current.models.length === 0 || current.controls?.effort === false) return 0;
+        return 5 * 60_000;
+      },
       gcTime: 30 * 60_000,
       retry: false,
     }),
@@ -144,9 +188,11 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
     }
   }
   const data: ReplyModels | undefined = query.data ?? known();
+  const isLiveData = Boolean(query.data && !query.isPlaceholderData);
   return {
     ...query,
     data,
+    isLiveData,
     isPending: query.isPending && !data,
     enabled,
     prefetch,
@@ -193,6 +239,18 @@ export function forgetProviderModelCatalog(
     typeof key[4] === 'string' &&
     ids.includes(key[4]);
   cache.removeQueries({ predicate: (query) => matches(query.queryKey) && !query.isActive() });
+  for (const key of [...memorySnapshots.keys()]) {
+    try {
+      if (
+        key.startsWith(prefix) &&
+        matches(['model-catalog', ...JSON.parse(key.slice(prefix.length))])
+      ) {
+        memorySnapshots.delete(key);
+      }
+    } catch {
+      memorySnapshots.delete(key);
+    }
+  }
   try {
     for (const key of Object.keys(localStorage)) {
       if (

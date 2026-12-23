@@ -1,3 +1,5 @@
+import { existsSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { text as readText } from 'node:stream/consumers';
 import { randomUUID } from 'node:crypto';
 import { InvalidArgumentError, Option } from 'commander';
@@ -19,6 +21,54 @@ import {
 
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
+
+function normalizeDirPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed === '/' || trimmed === '\\') return trimmed;
+  return trimmed.replace(/[/\\]+$/, '');
+}
+
+function buildCwdCandidates(filterDir: string): string[] {
+  const candidates = new Set<string>();
+  const raw = normalizeDirPrefix(filterDir);
+  if (raw) candidates.add(raw);
+  const resolved = normalizeDirPrefix(resolve(filterDir));
+  if (resolved) candidates.add(resolved);
+  if (resolved && existsSync(resolved)) {
+    try {
+      const real = normalizeDirPrefix(realpathSync(resolved));
+      if (real) candidates.add(real);
+    } catch {
+      /* ignore realpath errors */
+    }
+  }
+  return [...candidates];
+}
+
+function matchesCwdFilter(sessionCwd: string | undefined, candidates: readonly string[]): boolean {
+  if (!sessionCwd) return false;
+  const normalized = normalizeDirPrefix(sessionCwd);
+  if (!normalized) return false;
+  const fold = process.platform === 'win32';
+  const target = fold ? normalized.toLowerCase() : normalized;
+  for (const rawCandidate of candidates) {
+    const candidate = fold ? rawCandidate.toLowerCase() : rawCandidate;
+    if (candidate === '/' || candidate === '\\') {
+      if (target.startsWith(candidate)) return true;
+      continue;
+    }
+    if (
+      target === candidate ||
+      target.startsWith(candidate + '/') ||
+      target.startsWith(candidate + '\\')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function registerSessionsCommands(cli: CliContext) {
   const { program, base, client, output } = cli;
   program
@@ -30,22 +80,67 @@ export function registerSessionsCommands(cli: CliContext) {
         return id;
       }),
     )
+    .option('--cwd <dir>', '按工作目录过滤（精确匹配目录或其子目录）')
     .option('--limit <n>', '最多返回的匹配条数', countOption(conversationLimits.maxMatches))
     .option('--workspace', '检索配对工作区中的所有设备')
     .option('--device <id>', '限定工作区设备 ID')
     .option('--cursor <cursor>', '继续查看上次工作区检索的下一页')
     .option('--if-revision <revision>', '复核同一页检索，未变化时仅返回版本')
-    .action(async (query, { workspace, device, cursor, ifRevision, ...options }) =>
-      output(
-        workspace || device || cursor || ifRevision
-          ? await client().findWorkspaceSessions(query, {
-              ...options,
-              deviceId: device,
-              cursor,
-              ifRevision,
-            })
-          : await client().find(query, options),
-      ),
+    .action(
+      async (
+        query: string | undefined,
+        opts: {
+          agent?: string;
+          cwd?: string;
+          limit?: number;
+          workspace?: boolean;
+          device?: string;
+          cursor?: string;
+          ifRevision?: string;
+        },
+      ) => {
+        const cwdCandidates = opts.cwd ? buildCwdCandidates(opts.cwd) : undefined;
+        const effectiveLimit = opts.limit ?? conversationLimits.defaultMatches;
+        const fetchLimit = cwdCandidates ? conversationLimits.maxMatches : opts.limit;
+        if (opts.workspace || opts.device || opts.cursor || opts.ifRevision) {
+          const result = await client().findWorkspaceSessions(query, {
+            ...(opts.agent !== undefined && { agent: opts.agent }),
+            ...(fetchLimit !== undefined && { limit: fetchLimit }),
+            ...(opts.device !== undefined && { deviceId: opts.device }),
+            ...(opts.cursor !== undefined && { cursor: opts.cursor }),
+            ...(opts.ifRevision !== undefined && { ifRevision: opts.ifRevision }),
+          });
+          if (cwdCandidates && result.changed) {
+            const filtered = result.sessions.filter((s) => matchesCwdFilter(s.cwd, cwdCandidates));
+            const sliced = filtered.slice(0, effectiveLimit);
+            output({
+              ...result,
+              sessions: sliced,
+              totalMatches: filtered.length,
+              omittedMatches: Math.max(0, filtered.length - sliced.length),
+            });
+            return;
+          }
+          output(result);
+          return;
+        }
+        const result = await client().find(query, {
+          ...(opts.agent !== undefined && { agent: opts.agent }),
+          ...(fetchLimit !== undefined && { limit: fetchLimit }),
+        });
+        if (cwdCandidates) {
+          const filtered = result.sessions.filter((s) => matchesCwdFilter(s.cwd, cwdCandidates));
+          const sliced = filtered.slice(0, effectiveLimit);
+          output({
+            ...result,
+            sessions: sliced,
+            totalMatches: filtered.length,
+            omittedMatches: Math.max(0, filtered.length - sliced.length),
+          });
+          return;
+        }
+        output(result);
+      },
     );
   program
     .command('workspace-devices')
@@ -56,14 +151,33 @@ export function registerSessionsCommands(cli: CliContext) {
     .command('read <session>')
     .description('读取最近几段对话、工具摘要与当前可发送状态，默认 2 段')
     .option('--turns <n>', '读取最近 1 至 10 段', countOption(conversationLimits.maxTurns))
+    .option(
+      '--tail <n>',
+      '读取最近 1 至 10 段（--turns 的兼容别名）',
+      countOption(conversationLimits.maxTurns),
+    )
     .option('--workspace', '通过配对中心读取工作区检索返回的完整会话 ID')
     .option('--if-revision <revision>', '复核上次读取，未变化时仅返回版本')
-    .action(async (id, { workspace, ...options }) =>
-      output(
-        workspace
-          ? await client().readWorkspaceConversation(id, options)
-          : await client().readConversation(id, options),
-      ),
+    .action(
+      async (
+        id: string,
+        opts: { turns?: number; tail?: number; workspace?: boolean; ifRevision?: string },
+      ) => {
+        if (opts.turns !== undefined && opts.tail !== undefined && opts.turns !== opts.tail) {
+          throw new InvalidArgumentError('--turns 与 --tail 指定了不同的值，请只传其一');
+        }
+        const readOptions = {
+          ...(opts.turns !== undefined || opts.tail !== undefined
+            ? { turns: opts.turns ?? opts.tail }
+            : {}),
+          ...(opts.ifRevision !== undefined && { ifRevision: opts.ifRevision }),
+        };
+        output(
+          opts.workspace
+            ? await client().readWorkspaceConversation(id, readOptions)
+            : await client().readConversation(id, readOptions),
+        );
+      },
     );
   program
     .command('mcp')
@@ -141,8 +255,30 @@ export function registerSessionsCommands(cli: CliContext) {
 
   program
     .command('list')
-    .description('输出授权范围内的会话目录')
-    .action(async () => output(await client().list()));
+    .description('输出授权范围内的会话目录（支持按 --agent、--cwd、--limit 轻量筛选）')
+    .addOption(
+      new Option('--agent <agent>', '按原生运行时 ID 过滤').argParser((id) => {
+        if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
+        return id;
+      }),
+    )
+    .option('--cwd <dir>', '按工作目录过滤（精确匹配目录或其子目录）')
+    .option('--limit <n>', '最多返回的会话条数', countOption(10_000))
+    .action(async (opts: { agent?: string; cwd?: string; limit?: number }) => {
+      const result = await client().list();
+      let sessions = result.sessions;
+      if (opts.agent) {
+        sessions = sessions.filter((s) => s.agent === opts.agent);
+      }
+      if (opts.cwd) {
+        const candidates = buildCwdCandidates(opts.cwd);
+        sessions = sessions.filter((s) => matchesCwdFilter(s.cwd, candidates));
+      }
+      if (opts.limit !== undefined) {
+        sessions = sessions.slice(0, opts.limit);
+      }
+      output({ ...result, sessions });
+    });
   program
     .command('show <session>')
     .description('读取指定原会话、历史和当前能力')

@@ -35,28 +35,28 @@ import { registerNativeGroupsCli } from './cli-native-groups.ts';
 import { registerDirectoryCli } from './cli-directory.ts';
 import { registerStarterTemplatesCli } from './cli-templates.ts';
 import {
+  attachMatterJsonOption,
   defaultMaxRoundsHint,
   maxRoundsRange,
   parseMaxAutoRounds,
   registerDelegationCli,
 } from './cli-delegations.ts';
 import {
-  experimentalSettingsPatch,
   dispatchModes,
   worktreePolicies,
   type DispatchMode,
   type WorktreePolicy,
-  intakeDecisions,
-  intakeRouteSchema,
   matterContextModes,
   matterDefaultPermissionModes,
   matterSessionRoles,
   matterSessionWorkStates,
+  matterStatuses,
   type MatterContextMode,
   type MatterDefaultPermissionMode,
   type MatterPolicyInput,
   type MatterSessionRole,
   type MatterSessionWorkState,
+  type MatterStatus,
 } from './model.ts';
 export function registerCli(ctx: PierPluginCliContext) {
   const program = ctx.program as Command;
@@ -66,84 +66,12 @@ export function registerCli(ctx: PierPluginCliContext) {
     .command('matter')
     .description('管理多级事项分组、共享记忆与多主会话递归托管');
   matterCommand
-    .command('roots <matterId>')
-    .description('查看、绑定或移除本机项目目录')
-    .addOption(new Option('--add <path>', '绑定本机绝对路径').conflicts('remove'))
-    .option('--remove <rootKey>', '移除目录关联')
-    .action(async (id: string, opts: { add?: string; remove?: string }) => {
-      if (opts.add) output(await client().addProjectRoot(id, opts.add));
-      else if (opts.remove) output(await client().removeProjectRoot(id, opts.remove));
-      else output(await client().listProjectRoots(id));
-    });
-  const intake = matterCommand.command('intake').description('查询或决定新会话自动归组');
-  intake
-    .command('candidates <intakeId>')
-    .action(async (id: string) => output(await client().intakeCandidates(id)));
-  intake
-    .command('show <sessionId>')
-    .action(async (id: string) => output(await client().getSessionIntake(id)));
-  intake
-    .command('undo <sessionId>')
-    .action(async (id: string) => output(await client().undoIntake(id)));
-  intake
-    .command('route <intakeId>')
-    .addOption(
-      new Option('--decision <decision>').choices([...intakeDecisions]).makeOptionMandatory(),
-    )
-    .option('--matter-id <id>', '目标事项')
-    .option('--matter-ids <ids...>', '候选事项')
-    .option('--parent-id <id>', '父项目事项')
-    .option('--duplicate-session-id <id>', '重复任务的活跃会话')
-    .option('--title <text>', '需求名称')
-    .option('--goal <text>', '需求目标')
-    .option('--reason <text>', '建议原因')
-    .option('--project-paths <paths...>', '附加项目目录绝对路径')
-    .action(async (id: string, opts: unknown) =>
-      output(await client().routeIntake(id, intakeRouteSchema.parse(opts))),
-    );
-  matterCommand
-    .command('settings')
-    .description('读取或更新事项实验设置（仅管理员）')
-    .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
-    .addOption(new Option('--auto-group <mode>', '自动归组').choices(['on', 'off']))
-    .addOption(new Option('--auto-worktree <mode>', '自动代码副本').choices(['on', 'off']))
-    .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
-    .option(
-      '--role-prompts <json>',
-      '按角色更新 coordinator / work / plan / review 行为提示词，空串恢复默认',
-    )
-    .action(
-      async (opts: {
-        experimental?: string;
-        autoGroup?: string;
-        autoWorktree?: string;
-        set?: string;
-        rolePrompts?: string;
-      }) => {
-        const patch = experimentalSettingsPatch.parse(
-          opts.set === undefined ? {} : JSON.parse(opts.set),
-        );
-        if (opts.rolePrompts !== undefined) {
-          const { rolePrompts } = experimentalSettingsPatch.parse({
-            rolePrompts: JSON.parse(opts.rolePrompts),
-          });
-          patch.rolePrompts = { ...patch.rolePrompts, ...rolePrompts };
-        }
-        if (opts.experimental) patch.enabled = opts.experimental === 'on';
-        if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
-        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
-        output(
-          Object.keys(patch).length
-            ? await client().updateExperimentalSettings(patch)
-            : await client().getExperimentalSettings(),
-        );
-      },
-    );
-  matterCommand
     .command('list')
-    .description('查看事项工作区快照或按父事项列出')
-    .option('--parent <matterId>', '按父事项 ID 筛选（传 root 仅看根级）')
-    .option('--all', '包含已归档事项')
+    .description(
+      '查看事项工作区快照（无 --parent 时返回对象 { enabled, revision, matters, bindings, delegations, memoryCounts }）或按父事项列出（传 --parent 时返回事项数组 [...]）',
+    )
+    .option('--parent <matterId>', '按父事项 ID 筛选（传 root 仅看根级；传入此项时返回裸数组）')
+    .option('--all', '包含已归档事项（配合 --parent 使用）')
     .action(async (opts: { parent?: string; all?: boolean }) =>
       output(
         opts.parent !== undefined
@@ -205,7 +133,13 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('update <matterId>')
-    .description('更新已有事项的上级事项、默认权限策略、自动推进轮次、合批窗口等字段')
+    .description('更新已有事项的标题、状态、上级事项、默认权限策略、自动推进轮次、合批窗口等字段')
+    .option('--title <text>', '更新事项标题')
+    .addOption(
+      new Option('--status <status>', `更新事项状态（${matterStatuses.join(' / ')}）`).choices([
+        ...matterStatuses,
+      ]),
+    )
     .option('--parent <matterId>', '上级事项 ID（传 root 移回顶层根事项）')
     .addOption(
       new Option(
@@ -225,6 +159,8 @@ export function registerCli(ctx: PierPluginCliContext) {
       async (
         matterId: string,
         opts: {
+          title?: string;
+          status?: MatterStatus;
           parent?: string;
           permissionMode?: MatterDefaultPermissionMode;
           clearPermissionMode?: boolean;
@@ -238,6 +174,9 @@ export function registerCli(ctx: PierPluginCliContext) {
             '--permission-mode 与 --clear-permission-mode 不能同时使用',
           );
         }
+        if (opts.title !== undefined && !opts.title.trim()) {
+          throw new InvalidArgumentError('--title 不能为空');
+        }
         const policy: MatterPolicyInput = {};
         if (opts.permissionMode) policy.defaultPermissionMode = opts.permissionMode;
         if (opts.clearPermissionMode) policy.defaultPermissionMode = null;
@@ -246,16 +185,20 @@ export function registerCli(ctx: PierPluginCliContext) {
           policy.callbackBatchWindowMs = opts.callbackBatchWindow;
         }
         if (
+          opts.title === undefined &&
+          opts.status === undefined &&
           opts.parent === undefined &&
           opts.summary === undefined &&
           Object.keys(policy).length === 0
         ) {
           throw new InvalidArgumentError(
-            '请至少指定一个更新项，例如 --parent <matterId|root>、--permission-mode <mode>、--max-auto-rounds <n> 或 --callback-batch-window <ms>。',
+            '请至少指定一个更新项，例如 --title <text>、--status <active|archived>、--parent <matterId|root>、--permission-mode <mode> 或 --max-auto-rounds <n>。',
           );
         }
         output(
           await client().updateMatter(matterId, {
+            ...(opts.title !== undefined && { title: opts.title.trim() }),
+            ...(opts.status !== undefined && { status: opts.status }),
             ...(opts.parent !== undefined && {
               parentId: opts.parent === 'root' ? null : opts.parent,
             }),
@@ -267,6 +210,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('show <matterId>')
+    .alias('get')
     .description('查看事项上下文、继承记忆、成员会话与托管进度')
     .option('--session <sessionId>', '可选聚焦会话 ID')
     .option('--query <text>', '搜索会话花名册')
@@ -565,11 +509,13 @@ export function registerCli(ctx: PierPluginCliContext) {
     .action(async (matterId: string, key: string) =>
       output(await client().deleteMatterMemory(matterId, key)),
     );
+  const pierClient = () => ctx.client() as PierClient;
   registerMatterOpsCli(matterCommand, client, output);
   registerGrantCli(matterCommand, client, output);
-  registerDelegationCli(matterCommand, client, output);
+  registerDelegationCli(matterCommand, client, pierClient, output);
   registerHandoverCli(matterCommand, client, output);
   registerContextPackCli(matterCommand, client, output);
   registerNativeGroupsCli(matterCommand, client, output);
-  registerDirectoryCli(matterCommand, () => ctx.client() as PierClient, output);
+  registerDirectoryCli(matterCommand, pierClient, output);
+  attachMatterJsonOption(matterCommand);
 }

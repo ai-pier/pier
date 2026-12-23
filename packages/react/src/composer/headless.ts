@@ -300,6 +300,8 @@ const effortLabelsZh: Record<string, string> = {
   xhigh: '很高',
   max: '最高',
   ultra: '超高',
+  persistent: '持续',
+  auto: '自动',
 };
 
 const effortLabelsEn: Record<string, string> = {
@@ -311,6 +313,8 @@ const effortLabelsEn: Record<string, string> = {
   xhigh: 'X-High',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
+  auto: 'Auto',
 };
 
 export function formatEffortLabel(effort: string, locale: PierLocale = 'zh'): string {

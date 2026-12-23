@@ -64,10 +64,15 @@ export function skillFiles(cli: Pick<CliContext, 'cliVersion' | 'plugins'>) {
   function skillTargets(
     target: SkillTargetName | 'all' = 'all',
     env: NodeJS.ProcessEnv = process.env,
+    opts: { includeHomeTargets?: boolean } = {},
   ): SkillTargetInfo[] {
+    const includeHomeTargets = opts.includeHomeTargets ?? true;
     const home = homedir();
-    const specs =
-      target === 'all' ? skillTargetSpecs : skillTargetSpecs.filter((item) => item.name === target);
+    const specs = includeHomeTargets
+      ? target === 'all'
+        ? skillTargetSpecs
+        : skillTargetSpecs.filter((item) => item.name === target)
+      : [];
     const resolved: SkillTargetInfo[] = specs.map((item) => {
       const hostDir = join(home, item.hostRel);
       const skillRoot = join(hostDir, 'skills');
@@ -281,15 +286,18 @@ export function skillFiles(cli: Pick<CliContext, 'cliVersion' | 'plugins'>) {
       await readFile(resolveBundledSkillPath(), 'utf8'),
       fp.marker,
     );
-    const parts = [baseSkill];
+    const parts = [baseSkill.trimEnd()];
     for (const plugin of loaded) {
       if (plugin.skillSummary !== undefined) {
-        if (plugin.skillSummary.trim()) parts.push(plugin.skillSummary);
+        const trimmed = plugin.skillSummary.trim();
+        if (trimmed) parts.push(trimmed);
       } else if (plugin.skill) {
-        parts.push(typeof plugin.skill === 'string' ? plugin.skill : await plugin.skill());
+        const raw = typeof plugin.skill === 'string' ? plugin.skill : await plugin.skill();
+        const trimmed = raw.trim();
+        if (trimmed) parts.push(trimmed);
       }
     }
-    return skillText(parts.join('\n'));
+    return skillText(parts.join('\n\n') + '\n');
   }
   function resolveBundledSkillPath(): string {
     const candidates = [
@@ -309,6 +317,7 @@ export function skillFiles(cli: Pick<CliContext, 'cliVersion' | 'plugins'>) {
       activePluginIds?: ReadonlySet<string>;
       env?: NodeJS.ProcessEnv;
       onlyIfChanged?: boolean;
+      includeHomeTargets?: boolean;
     } = {},
   ): Promise<SyncInstalledSkillsResult> {
     const onlyIfChanged = opts.onlyIfChanged ?? true;
@@ -318,7 +327,9 @@ export function skillFiles(cli: Pick<CliContext, 'cliVersion' | 'plugins'>) {
     const skipped: SkippedSkillConflict[] = [];
     const errors: SkillSyncError[] = [];
 
-    const allTargets = skillTargets('all', opts.env);
+    const allTargets = skillTargets('all', opts.env, {
+      includeHomeTargets: opts.includeHomeTargets,
+    });
     const existingCore = allTargets.filter(({ path }) => existsSync(path));
     if (existingCore.length) {
       const content = await composedSkill(loaded);

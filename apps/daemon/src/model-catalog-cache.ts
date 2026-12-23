@@ -9,6 +9,8 @@ import { z } from 'zod';
 
 export const modelCatalogFreshMs = 10 * 60_000;
 export const modelCatalogMaxAgeMs = 24 * 60 * 60_000;
+export const modelCatalogNoEffortFreshMs = 2 * 60_000;
+export const modelCatalogNoEffortMaxAgeMs = modelCatalogFreshMs;
 const maxEntries = 256;
 const maxBytes = 8 * 1024 * 1024;
 const text = z.string();
@@ -45,6 +47,15 @@ function digest(parts: readonly string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+function catalogFreshMs(catalog: z.infer<typeof catalogSchema>): number {
+  return catalog.controls?.effort === false ? modelCatalogNoEffortFreshMs : modelCatalogFreshMs;
+}
+
+function catalogMaxAgeMs(catalog: z.infer<typeof catalogSchema>): number {
+  if (catalog.models.length === 0) return 0;
+  return catalog.controls?.effort === false ? modelCatalogNoEffortMaxAgeMs : modelCatalogMaxAgeMs;
+}
+
 export class ModelCatalogCache {
   private readonly file: string;
   private readonly entries = new LRUCache<string, Entry>({ max: maxEntries, maxSize: maxBytes });
@@ -65,7 +76,7 @@ export class ModelCatalogCache {
         .max(maxEntries)
         .parse(JSON.parse(readFileSync(this.file, 'utf8')));
       for (const snapshot of snapshots.reverse()) {
-        if (this.age(snapshot) < modelCatalogMaxAgeMs) this.store(snapshot);
+        if (this.age(snapshot) < catalogMaxAgeMs(snapshot.catalog)) this.store(snapshot);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.issue('snapshot_read_failed');
@@ -105,15 +116,19 @@ export class ModelCatalogCache {
   ): Promise<ReplyModels> {
     const key = digest(scope);
     const entry = this.entries.get(key);
-    if (!refresh && entry && this.age(entry) < modelCatalogMaxAgeMs) {
-      const currentMatches = revision === entry.revision && entry.current !== undefined;
-      if (
-        this.age(entry) >= modelCatalogFreshMs ||
-        (revision !== undefined && entry.revision !== revision)
-      ) {
-        void this.refresh(key, load, revision).catch(() => undefined);
+    if (!refresh && entry) {
+      const age = this.age(entry);
+      const maxAge = catalogMaxAgeMs(entry.catalog);
+      if (age < maxAge) {
+        const currentMatches = revision === entry.revision && entry.current !== undefined;
+        if (
+          age >= catalogFreshMs(entry.catalog) ||
+          (revision !== undefined && entry.revision !== revision)
+        ) {
+          void this.refresh(key, load, revision).catch(() => undefined);
+        }
+        return { ...entry.catalog, ...(currentMatches && { current: entry.current }) };
       }
-      return { ...entry.catalog, ...(currentMatches && { current: entry.current }) };
     }
     return this.refresh(key, load, revision);
   }
@@ -172,7 +187,7 @@ export class ModelCatalogCache {
       const temporary = this.file + '.' + randomUUID() + '.tmp';
       try {
         const snapshots: Snapshot[] = [...this.entries.values()]
-          .filter((entry) => this.age(entry) < modelCatalogMaxAgeMs)
+          .filter((entry) => this.age(entry) < catalogMaxAgeMs(entry.catalog))
           .map(({ key, updatedAt, catalog }) => ({ key, updatedAt, catalog }));
         await writeFile(temporary, JSON.stringify(snapshots), { mode: 0o600 });
         await rename(temporary, this.file);

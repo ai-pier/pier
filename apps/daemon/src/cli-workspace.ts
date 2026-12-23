@@ -99,8 +99,18 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .option('--keep-local-hub', '保留本地个人 Hub 角色，以中心化上行上报（Uplink）方式接入', false)
     .option(
       '--access <level>',
-      '配合 --keep-local-hub 指定上行限制档位：catalog_only | read_only_fork | full',
+      '配合 --keep-local-hub 指定上行限制档位：catalog_only | read_only_fork | coordinator_inbox | full',
       parseUplinkAccessOption,
+    )
+    .option(
+      '--allow-session <id>',
+      '配合 --keep-local-hub 仅允许暴露的本机会话 ID 白名单（可重复）',
+      (value: string, prev: string[] = []) => [...prev, value],
+    )
+    .option(
+      '--disallow-tool <name>',
+      '配合 --keep-local-hub 经此通道发往对外主控时默认禁用的工具名（可重复）',
+      (value: string, prev: string[] = []) => [...prev, value],
     )
     .option('--wait-online <seconds>', '等待 WSS 连接就绪的最长秒数（默认 10）', countOption(60))
     .option('--restart', '重启本机后台守护进程以加载新扩展（保留既有配对状态）', false)
@@ -116,6 +126,8 @@ export function registerWorkspaceCommands(cli: CliContext) {
         consoleUrl?: string;
         keepLocalHub?: boolean;
         access?: import('@ai-pier/core').UplinkAccessLevel;
+        allowSession?: string[];
+        disallowTool?: string[];
         waitOnline?: number;
         restart?: boolean;
       }) => {
@@ -139,6 +151,8 @@ export function registerWorkspaceCommands(cli: CliContext) {
             name: opts.name,
             consoleUrl: opts.consoleUrl,
             access: opts.access,
+            allowSession: opts.allowSession,
+            disallowTool: opts.disallowTool,
           });
           let uplink = await local.pairUplink(payload);
           const deadline = Date.now() + (opts.waitOnline ?? 10) * 1000;

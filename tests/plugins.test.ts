@@ -174,7 +174,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 24);
+  assert.equal(summary.capabilities.mcpTools, 27);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },
@@ -214,7 +214,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   }
   await assert.rejects(() => api.requestJson('/api/plugins/missing/web/entry.js'), { status: 404 });
   const tools = await discover('read');
-  assert.equal(tools.length, 17);
+  assert.equal(tools.length, 18);
   assert.deepEqual(
     tools
       .map((t) => t.name)
@@ -223,6 +223,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
     [
       'matter_context',
       'matter_context_pack_get',
+      'matter_delegations',
       'matter_directory_calls',
       'matter_directory_list',
       'matter_intake_candidates',
@@ -262,7 +263,7 @@ test('plugin management persists module options, survives missing modules and in
     assert.match(await command('skill', 'print'), /pier matter start/);
     assert.doesNotMatch(await command('skill', 'print'), /Playbook 0: Zero-Friction Bootstrap/);
     const embedded = await fixture(t, plugins);
-    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 24);
+    assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 27);
     const client = new MattersClient(embedded.api);
     const root = await client.createMatter({ title: 'Root' });
     assert.equal((await client.getMatter(root.id)).matter.id, root.id);

@@ -1,0 +1,365 @@
+import { inspect } from 'node:util';
+import {
+  normalizeEffortKinds,
+  normalizeReplyEffortId,
+  normalizeReplyEfforts,
+  PierError,
+  providerWireApis,
+  type ProbeProviderDraftInput,
+  type ProviderDefaults,
+  type ProviderProbeResult,
+  type ProviderProfile,
+  type ProviderTranslator,
+  type ProviderWireApi,
+  type ReplyModels,
+  type ResolvedProvider,
+} from '@ai-pier/core';
+import type { ExtensionProviderDefinition, ProviderCatalogModel } from '@ai-pier/core/runtime';
+import {
+  envNamePattern,
+  validateBaseUrl,
+  validateHeaders,
+  type StoredProvider,
+} from './provider-config.ts';
+import { extensionRequiresCredentials } from './provider-credentials.ts';
+import type { FencedProviderModelCache } from './provider-model-cache.ts';
+import {
+  assembleProviderModels,
+  hashProviderScopeValue,
+  parseDiscoveredProviderModels,
+  type DiscoveredProviderModel,
+} from './provider-models.ts';
+
+export async function probeProviderTarget(target: {
+  wireApi: ProviderWireApi;
+  baseUrl: string;
+  publicHeaders?: Readonly<Record<string, string>>;
+  apiKey?: string;
+}): Promise<ProviderProbeResult & { discovered: DiscoveredProviderModel[] }> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(target.publicHeaders ?? {}),
+  };
+  if (target.wireApi === 'anthropic-messages') {
+    headers['anthropic-version'] = '2023-06-01';
+    if (target.apiKey) {
+      headers['x-api-key'] = target.apiKey;
+      headers.Authorization = 'Bearer ' + target.apiKey;
+    }
+  } else if (target.apiKey) {
+    headers.Authorization = 'Bearer ' + target.apiKey;
+  }
+  const base = target.baseUrl.replace(/\/+$/, '');
+  const candidates = base.endsWith('/v1')
+    ? [base + '/models']
+    : [base + '/v1/models', base + '/models'];
+  const started = performance.now();
+  let lastStatus: number | undefined;
+  let lastError: string | undefined;
+  for (const probeUrl of candidates) {
+    try {
+      const response = await fetch(probeUrl, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(8_000),
+      });
+      const latencyMs = Math.round(performance.now() - started);
+      lastStatus = response.status;
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          lastError = `鉴权失败（HTTP ${response.status}），请检查 API Key 或环境变量配置`;
+        } else if (response.status === 404) {
+          lastError = `网关未提供 ${probeUrl}（HTTP 404），请检查 Base URL 路径是否正确`;
+        } else {
+          lastError = `网关返回 HTTP ${response.status}`;
+        }
+        if (response.status === 404 && candidates.length > 1 && probeUrl !== candidates.at(-1)) {
+          continue;
+        }
+        return {
+          ok: false,
+          latencyMs,
+          status: response.status,
+          models: [],
+          endpoint: probeUrl,
+          discovered: [],
+          error: lastError,
+        };
+      }
+      const payload = await response.json().catch(() => ({}));
+      const discovered = parseDiscoveredProviderModels(payload);
+      return {
+        ok: true,
+        latencyMs,
+        status: response.status,
+        models: discovered.map((m) => m.id),
+        endpoint: probeUrl,
+        discovered,
+      };
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : '无法连接到代理网关';
+    }
+  }
+  return {
+    ok: false,
+    latencyMs: Math.round(performance.now() - started),
+    ...(lastStatus !== undefined && { status: lastStatus }),
+    models: [],
+    discovered: [],
+    error: lastError ?? '无法连接到代理网关',
+  };
+}
+
+export async function probeProviderDraft(
+  input: ProbeProviderDraftInput,
+  env: Readonly<NodeJS.ProcessEnv>,
+  resolveExistingSecret: (existingId: string) => string | undefined,
+): Promise<ProviderProbeResult> {
+  if (!providerWireApis.includes(input.wireApi))
+    throw new PierError('invalid_provider', '不支持的协议类型。', 400);
+  const baseUrl = validateBaseUrl(input.baseUrl);
+  const publicHeaders = validateHeaders(input.publicHeaders);
+  const apiKeyEnv = input.apiKeyEnv?.trim() || undefined;
+  if (apiKeyEnv && !envNamePattern.test(apiKeyEnv))
+    throw new PierError('invalid_provider', '环境变量名必须为大写字母、数字或下划线。', 400);
+  let apiKey: string | undefined;
+  if (input.apiKey?.trim()) {
+    if (/[\x00-\x1f\x7f]/.test(input.apiKey))
+      throw new PierError('invalid_provider', 'API Key 包含非法控制字符。', 400);
+    apiKey = input.apiKey.trim();
+  } else if (apiKeyEnv) {
+    const fromEnv = env[apiKeyEnv];
+    apiKey = fromEnv?.trim() || undefined;
+    if (!apiKey) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        models: [],
+        error: `当前运行服务环境中未设置环境变量 ${apiKeyEnv}`,
+      };
+    }
+  } else if (input.existingId) {
+    apiKey = resolveExistingSecret(input.existingId);
+  }
+  const { discovered: _discovered, ...result } = await probeProviderTarget({
+    wireApi: input.wireApi,
+    baseUrl,
+    publicHeaders,
+    apiKey,
+  });
+  return result;
+}
+
+export function normalizeExtensionCatalogModels(
+  customList: readonly ProviderCatalogModel[],
+): DiscoveredProviderModel[] {
+  return customList
+    .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
+    .map((item) => {
+      const modelId = item.id.trim();
+      const efforts = normalizeReplyEfforts(item.efforts);
+      const rawDefaultEffort = normalizeReplyEffortId(item.defaultEffort);
+      const defaultEffort =
+        rawDefaultEffort && efforts.some((entry) => entry.id === rawDefaultEffort)
+          ? rawDefaultEffort
+          : undefined;
+      const effortKinds = normalizeEffortKinds(item.effortKinds, efforts);
+      return {
+        id: modelId,
+        name: item.name?.trim() || modelId,
+        ...(efforts.length > 0 && { efforts }),
+        ...(defaultEffort && { defaultEffort }),
+        ...(effortKinds && { effortKinds }),
+        ...(item.acceptsImages !== undefined && { acceptsImages: item.acceptsImages }),
+      };
+    });
+}
+
+export function providerCredentialDigest(
+  apiKey: string | undefined,
+  publicHeaders?: Readonly<Record<string, string>>,
+): string {
+  const sortedHeaders = publicHeaders
+    ? Object.entries(publicHeaders).sort(([a], [b]) => a.localeCompare(b))
+    : [];
+  return hashProviderScopeValue({
+    hasKey: Boolean(apiKey),
+    key: apiKey ?? '',
+    headers: sortedHeaders,
+  });
+}
+
+export function toPublicProviderProfile(
+  entry: StoredProvider,
+  meta: {
+    source: 'custom' | 'extension';
+    extensionId?: string;
+    hasCredentials?: boolean;
+    requiresCredentials?: boolean;
+  },
+  defaults: ProviderDefaults,
+  hasStoredSecret: boolean,
+): ProviderProfile {
+  return {
+    id: entry.id,
+    label: entry.label,
+    mode: 'proxy',
+    source: meta.source,
+    ...(meta.extensionId && { extensionId: meta.extensionId }),
+    wireApi: entry.wireApi,
+    baseUrl: entry.baseUrl,
+    ...(entry.defaultModel && { defaultModel: entry.defaultModel }),
+    ...(entry.models?.length && { models: entry.models }),
+    ...(entry.publicHeaders && { publicHeaders: entry.publicHeaders }),
+    ...(entry.apiKeyEnv && { apiKeyEnv: entry.apiKeyEnv }),
+    ...(entry.agents?.length && { agents: entry.agents }),
+    hasCredentials: meta.hasCredentials ?? hasStoredSecret,
+    ...(meta.requiresCredentials && { requiresCredentials: true }),
+    isDefault: defaults[entry.wireApi] === entry.id,
+  };
+}
+
+export function redactResolvedProvider(resolved: ResolvedProvider): ResolvedProvider {
+  const { profile, apiKey } = resolved;
+  Object.defineProperties(resolved, {
+    toJSON: { value: () => ({ profile, hasCredentials: !!apiKey }) },
+    [inspect.custom]: { value: () => ({ profile, apiKey: apiKey ? '[redacted]' : undefined }) },
+  });
+  return resolved;
+}
+
+export async function translateResolvedProvider(
+  found: StoredProvider,
+  resolved: ResolvedProvider,
+  expectedWireApis: readonly ProviderWireApi[],
+  translators: readonly ProviderTranslator[],
+): Promise<ResolvedProvider> {
+  const translator = translators.find(
+    (t) => expectedWireApis.includes(t.fromWireApi) && t.toWireApi === found.wireApi,
+  );
+  if (!translator) {
+    throw new PierError(
+      'provider_wire_mismatch',
+      `通道「${found.label}」使用 ${found.wireApi} 协议，与当前 Agent 不兼容，且尚未注册协议转换器。`,
+      409,
+    );
+  }
+  const target = await translator.prepare(resolved);
+  return redactResolvedProvider({
+    profile: {
+      ...resolved.profile,
+      wireApi: translator.fromWireApi,
+      baseUrl: target.baseUrl,
+      ...(target.publicHeaders && { publicHeaders: target.publicHeaders }),
+    },
+    apiKey: target.apiKey ?? resolved.apiKey,
+    release: target.release,
+  });
+}
+
+export interface ExtensionRegistrationMetadata {
+  version?: string;
+  modulePath?: string;
+  moduleMtimeNs?: string;
+  extensionsFile?: string;
+  optionsDigest?: string;
+}
+
+export interface RegisteredExtensionProvider {
+  extensionId: string;
+  normalized: StoredProvider;
+  definition: ExtensionProviderDefinition;
+  metadata?: ExtensionRegistrationMetadata;
+}
+
+export async function resolveExtensionProviderCredentials(
+  ext: RegisteredExtensionProvider,
+  defaults: ProviderDefaults,
+): Promise<{
+  entry: StoredProvider;
+  profile: ProviderProfile;
+  apiKey?: string;
+  extension: RegisteredExtensionProvider;
+}> {
+  const dynamic = await ext.definition.resolveCredentials?.();
+  const extraHeaders = validateHeaders(dynamic?.publicHeaders);
+  const mergedHeaders =
+    ext.normalized.publicHeaders || extraHeaders
+      ? { ...(ext.normalized.publicHeaders ?? {}), ...(extraHeaders ?? {}) }
+      : undefined;
+  const apiKey =
+    typeof dynamic?.apiKey === 'string' ? dynamic.apiKey.trim() || undefined : undefined;
+  if (apiKey && /[\x00-\x1f\x7f]/.test(apiKey))
+    throw new PierError('invalid_provider', '扩展返回的 API Key 包含非法控制字符。', 502);
+  const entry: StoredProvider = {
+    ...ext.normalized,
+    ...(mergedHeaders && { publicHeaders: mergedHeaders }),
+  };
+  return {
+    entry,
+    profile: toPublicProviderProfile(
+      entry,
+      {
+        source: 'extension',
+        extensionId: ext.extensionId,
+        hasCredentials: Boolean(apiKey),
+        requiresCredentials: extensionRequiresCredentials(ext.definition),
+      },
+      defaults,
+      false,
+    ),
+    ...(apiKey && { apiKey }),
+    extension: ext,
+  };
+}
+
+export function providerCacheFingerprint(entry: StoredProvider, apiKey?: string): string {
+  return JSON.stringify([
+    entry.wireApi,
+    entry.baseUrl,
+    providerCredentialDigest(apiKey, entry.publicHeaders),
+  ]);
+}
+
+export async function discoverProviderReplyModels(input: {
+  found: StoredProvider;
+  apiKey: string | undefined;
+  extension: RegisteredExtensionProvider | undefined;
+  modelCache: FencedProviderModelCache<DiscoveredProviderModel>;
+  ttlMs: number;
+  options: {
+    refresh?: boolean;
+    currentModel?: string;
+    currentEffort?: string;
+    hasCatalog?: boolean;
+  };
+}): Promise<ReplyModels> {
+  const { found, apiKey, extension, modelCache, ttlMs, options } = input;
+  const id = found.id;
+  const refresh = Boolean(options.refresh || options.hasCatalog);
+  const fingerprint = providerCacheFingerprint(found, apiKey);
+  const fresh = !refresh ? modelCache.getFresh(id, fingerprint, ttlMs) : undefined;
+  let upstream: readonly DiscoveredProviderModel[];
+  if (fresh) {
+    upstream = fresh;
+  } else if (extension?.definition.listModels) {
+    const generation = modelCache.begin(id);
+    const customList = await extension.definition.listModels({ refresh });
+    const parsed = normalizeExtensionCatalogModels(customList);
+    upstream = modelCache.commit(id, generation, fingerprint, parsed).models;
+  } else {
+    const generation = modelCache.begin(id);
+    const probed = await probeProviderTarget({
+      wireApi: found.wireApi,
+      baseUrl: found.baseUrl,
+      publicHeaders: found.publicHeaders,
+      apiKey,
+    });
+    if (!probed.ok && options.hasCatalog)
+      throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
+    upstream = probed.ok
+      ? modelCache.commit(id, generation, fingerprint, probed.discovered).models
+      : probed.discovered;
+  }
+  return assembleProviderModels(found, upstream, options.currentModel, options.currentEffort);
+}

@@ -267,7 +267,9 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .description('Create a recurring 5-field Cron job or one-shot scheduled job')
     .requiredOption('--name <name>', 'Descriptive job name')
     .option('--cron <expr>', '5-field Cron expression ("minute hour dom month dow")')
+    .option('--schedule <expr>', '5-field Cron expression (alias for --cron)')
     .option('--at <iso>', 'One-shot ISO 8601 timestamp with timezone')
+    .option('--run-at <iso>', 'One-shot ISO 8601 timestamp (alias for --at)')
     .option('--tz, --timezone <iana>', 'Optional IANA timezone (e.g. UTC, Asia/Shanghai)')
     .requiredOption('--prompt <text>', 'Prompt text delivered when triggered')
     .option('--session <sessionId>', 'Deliver to an existing Pier session')
@@ -288,7 +290,9 @@ export function registerCli(ctx: PierPluginCliContext): void {
         opts: {
           name: string;
           cron?: string;
+          schedule?: string;
           at?: string;
+          runAt?: string;
           timezone?: string;
           prompt: string;
           session?: string;
@@ -303,10 +307,26 @@ export function registerCli(ctx: PierPluginCliContext): void {
         },
         cmd: Command,
       ) => {
-        if (Boolean(opts.cron) === Boolean(opts.at)) {
+        if (opts.schedule !== undefined && opts.cron !== undefined && opts.schedule !== opts.cron) {
           throw new PierPluginCliError(
             'invalid_request',
-            'Specify exactly one of --cron "<expr>" or --at "<iso-timestamp>".',
+            'Options --schedule and --cron disagree; pass only one.',
+            { exitCode: 2, recoverable: true },
+          );
+        }
+        if (opts.at !== undefined && opts.runAt !== undefined && opts.at !== opts.runAt) {
+          throw new PierPluginCliError(
+            'invalid_request',
+            'Options --at and --run-at disagree; pass only one.',
+            { exitCode: 2, recoverable: true },
+          );
+        }
+        const cronExpr = opts.schedule ?? opts.cron;
+        const runAtExpr = opts.at ?? opts.runAt;
+        if (Boolean(cronExpr) === Boolean(runAtExpr)) {
+          throw new PierPluginCliError(
+            'invalid_request',
+            'Specify exactly one of --cron/--schedule "<expr>" or --at/--run-at "<iso-timestamp>".',
             { exitCode: 2, recoverable: true },
           );
         }
@@ -331,8 +351,8 @@ export function registerCli(ctx: PierPluginCliContext): void {
         const payload: CreateCronJobInput = {
           name: opts.name,
           enabled: !opts.paused,
-          kind: opts.cron ? 'cron' : 'once',
-          ...(opts.cron ? { cron: opts.cron } : { runAt: opts.at }),
+          kind: cronExpr ? 'cron' : 'once',
+          ...(cronExpr ? { cron: cronExpr } : { runAt: runAtExpr }),
           ...(opts.timezone ? { timezone: opts.timezone } : {}),
           targetMode: hasSession ? 'existing-session' : 'new-session',
           ...(hasSession

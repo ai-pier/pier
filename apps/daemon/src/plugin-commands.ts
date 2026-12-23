@@ -30,7 +30,14 @@ export function pluginCommands(plugin: Command, state: string, output: (value: u
     .option('--name <label>')
     .addOption(new Option('--kind <kind>').choices(['community', 'internal', 'official']))
     .action((url: string, options: { name?: string; kind?: PluginSource['kind'] }) =>
-      update({ action: 'addSource', source: { url, ...options } }),
+      update({
+        action: 'addSource',
+        source: {
+          url,
+          ...(options.name !== undefined && { name: options.name }),
+          ...(options.kind !== undefined && { kind: options.kind }),
+        },
+      }),
     );
   source
     .command('remove <id-or-url>')

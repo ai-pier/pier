@@ -277,9 +277,9 @@ export async function probeBrokerStatus({
   const reloadRecommended = changed && !busy;
 
   const suggestion = pendingUpgrade
-    ? '等待活跃会话结束后自动重载，或在确认安全后执行强制重载（pier runtime stop --force）。'
+    ? '执行 `pier runtime status` 查看阻塞会话，待活跃会话结束后执行 `pier runtime reload`（确认安全后可执行 `pier runtime reload --force` 强制重载）。'
     : reloadRecommended
-      ? '当前无活跃阻塞会话，可直接重载运行时托管进程（pier runtime stop）。'
+      ? '当前无活跃阻塞会话，可直接执行 `pier runtime reload` 重载运行时托管进程。'
       : undefined;
 
   const runtimeFingerprints = [...hosted.entries()].map(([id, runtime]) => ({
@@ -340,10 +340,10 @@ export function buildReloadRequiredError(status: BrokerStatus): PierError {
   let message: string;
   if (status.activeSessions > 0) {
     const scope = agents ? `（${agents}）` : '';
-    message = `该运行时的环境或配置已变更，当前有 ${status.activeSessions} 个托管中的活跃会话${scope}尚未结束，请等待其结束或重载运行时后再新建或派生会话。`;
+    message = `该运行时的环境或配置已变更，当前有 ${status.activeSessions} 个托管中的活跃会话${scope}尚未结束。请运行 \`pier runtime status\` 查看阻塞会话，待其结束后运行 \`pier runtime reload\`（确认安全后可加 \`pier runtime reload --force\`）再新建或派生会话。`;
   } else if (status.unknownRuntimes > 0) {
     const scope = agents ? `（${agents}）` : '';
-    message = `该运行时的环境或配置已变更，部分运行时${scope}状态暂不可确认，请稍后重试或重载运行时后再新建或派生会话。`;
+    message = `该运行时的环境或配置已变更，部分运行时${scope}状态暂不可确认。请运行 \`pier runtime status\` 检查状态，稍后重试或运行 \`pier runtime reload\`（必要时 \`pier runtime reload --force\`）后再新建或派生会话。`;
   } else if (
     status.activeOperations > 0 ||
     status.unsettledReceipts > 0 ||
@@ -351,9 +351,10 @@ export function buildReloadRequiredError(status: BrokerStatus): PierError {
     (status.pendingBindings ?? 0) > 0
   ) {
     message =
-      '该运行时的环境或配置已变更，仍有未完成操作或待确认事件，请等待收尾或重载运行时后再新建或派生会话。';
+      '该运行时的环境或配置已变更，仍有未完成操作或待确认事件。请运行 `pier runtime status` 查看进度，待收尾后运行 `pier runtime reload`（必要时 `pier runtime reload --force`）再新建或派生会话。';
   } else {
-    message = '该运行时的环境或配置已变更，运行时托管进程待重载，重载完成后即可新建或派生会话。';
+    message =
+      '该运行时的环境或配置已变更，运行时托管进程待重载。请运行 `pier runtime status` 确认状态并执行 `pier runtime reload`（必要时 `pier runtime reload --force`），重载完成后即可新建或派生会话。';
   }
   return new PierError('runtime_reload_required', message, 409, undefined, details);
 }
