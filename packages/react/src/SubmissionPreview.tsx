@@ -92,8 +92,8 @@ export function SubmissionPreview({
                 data-testid="submission-cancel"
                 title={
                   isEn
-                    ? 'Cancel this request and return the text to the input box'
-                    : '中止当前发送并将内容放回输入框'
+                    ? 'Best-effort abort of the in-flight request and restore draft; if already accepted by the server, it will not unsend the recorded message'
+                    : '尽力中止本地在途请求并将内容放回输入框；若服务端已受理，不会撤回已入库消息'
                 }
                 onClick={onCancelSend}
               >

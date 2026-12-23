@@ -3,6 +3,7 @@ import { SubmissionPreview, SyncDisclosure } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { useLocale } from './i18n.tsx';
+import { formatSubmissionTimestamp } from './submission-reconcile.ts';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTurnInterrupt } from './useTurnInterrupt.ts';
 
@@ -154,7 +155,7 @@ export function TranscriptSubmissions({
               key={outgoing.requestId}
               requestId={outgoing.requestId}
               text={outgoing.text}
-              at={at === undefined ? undefined : new Date(at).toISOString()}
+              at={formatSubmissionTimestamp(at)}
               accepted={status === 'success'}
               locale={locale}
               mentions={outgoing.mentions?.map((m) => ({

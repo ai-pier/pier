@@ -44,7 +44,31 @@ export interface UnlinkedEvaluation {
 }
 
 export function isValidTimestamp(value: number | undefined): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value > 0 &&
+    !Number.isNaN(new Date(value).getTime())
+  );
+}
+
+export function formatSubmissionTimestamp(at?: number): string | undefined {
+  if (!isValidTimestamp(at)) return undefined;
+  return new Date(at).toISOString();
+}
+
+/**
+ * Guard pending-send cancellation against races where the mutation already settled
+ * (e.g. transitioned to `'success'` and entered handoff) right as the user clicked Cancel.
+ */
+export function canCancelPendingSubmission(input: {
+  hasInflightEntry: boolean;
+  mutationStatus?: 'idle' | 'pending' | 'success' | 'error';
+}): boolean {
+  if (input.mutationStatus !== undefined && input.mutationStatus !== 'pending') {
+    return false;
+  }
+  return input.hasInflightEntry || input.mutationStatus === 'pending';
 }
 
 export function parseMessageTimestamp(at?: string): number | undefined {
@@ -154,26 +178,22 @@ export function evaluateUnlinkedSubmission(input: {
     }
 
     // (b) A strictly newer user turn (`> submittedAt + 5s`) already exists in authoritative history.
-    for (const message of messages) {
-      if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
-      if (message.sourceMessageId === candidate.requestId) continue;
-      const msgAt = parseMessageTimestamp(message.at);
-      if (msgAt === undefined || msgAt <= submittedAt + NEWER_USER_TURN_GRACE_MS) continue;
-      // For image-bearing sends, do not mistake this very message's text landing (before its
-      // attachments finish syncing) for a newer user turn within the text-match window.
-      if (
-        hasImages &&
-        msgAt <= submittedAt + TEXT_MATCH_AFTER_MS &&
-        matchesOutgoingText(message, normalizedTarget)
-      ) {
-        continue;
+    // For image-bearing sends whose native attachments have not landed yet, keep the local photo
+    // preview alive (relying on rule (c) once attachments land, rule (a) if history compacts past
+    // this send, or the bounded 15s timeout) instead of dropping it prematurely on a newer text turn.
+    if (!hasImages) {
+      for (const message of messages) {
+        if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
+        if (message.sourceMessageId === candidate.requestId) continue;
+        const msgAt = parseMessageTimestamp(message.at);
+        if (msgAt === undefined || msgAt <= submittedAt + NEWER_USER_TURN_GRACE_MS) continue;
+        return {
+          autoSettled: true,
+          reason: 'newer_user_turn',
+          unlinked: false,
+          canManage: false,
+        };
       }
-      return {
-        autoSettled: true,
-        reason: 'newer_user_turn',
-        unlinked: false,
-        canManage: false,
-      };
     }
 
     // (c) Restart/lost-mapping: strict same normalized text within `[submittedAt - 5s, submittedAt + 120s]`,

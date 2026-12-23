@@ -25,6 +25,7 @@ import {
 } from './draft-images.ts';
 import {
   buildRestoredComposerDraft,
+  canCancelPendingSubmission,
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
   findEarliestMessageTimestamp,
@@ -197,6 +198,14 @@ export function useSubmissionPreviews(detail: Detail) {
 
   function cancelPendingSend(send: Send) {
     const entry = inflightSends.get(inflightKey(session.id, send.outgoing.requestId));
+    if (
+      !canCancelPendingSubmission({
+        hasInflightEntry: Boolean(entry),
+        mutationStatus: send.mutation?.state.status,
+      })
+    ) {
+      return;
+    }
     if (entry) {
       entry.cancelled = true;
       entry.controller.abort();

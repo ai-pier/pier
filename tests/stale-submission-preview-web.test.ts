@@ -11,8 +11,10 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   buildRestoredComposerDraft,
+  canCancelPendingSubmission,
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
+  formatSubmissionTimestamp,
   HISTORY_WINDOW_PASSED_MS,
   NEWER_USER_TURN_GRACE_MS,
   SYNC_ACTION_GRACE_MS,
@@ -129,6 +131,88 @@ test('evaluateUnlinkedSubmission: deterministic auto-reconcile (a) compacted/pag
   assert.equal(imagePendingAttachments.autoSettled, false);
   assert.equal(imagePendingAttachments.canManage, true);
   assert.equal(imagePendingAttachments.unlinked, false);
+
+  // Image-bearing send: a newer user turn must NOT drop the local image preview before attachments land
+  const imageWithNewerTextTurn = evaluateUnlinkedSubmission({
+    candidate: {
+      requestId: 'req-img-newer',
+      text: 'check screenshot',
+      imageCount: 1,
+      status: 'success',
+      at: T,
+      clientId: 'req-img-newer',
+      stored: true,
+    },
+    messages: [
+      { id: 'm0', role: 'user', text: 'earlier', at: iso(T - 60_000) },
+      {
+        id: 'm2',
+        role: 'user',
+        text: 'different follow-up while image still syncing',
+        at: iso(T + 10_000),
+      },
+    ],
+    otherLocalRequestIds: new Set(),
+    claimedMessageIds: new Set(),
+    now: T + 10_000,
+  });
+  assert.equal(imageWithNewerTextTurn.autoSettled, false);
+  assert.equal(imageWithNewerTextTurn.unlinked, false);
+  assert.equal(imageWithNewerTextTurn.canManage, true);
+
+  // At 15s, the image-bearing send safely falls under the bounded timeout instead of hanging
+  const imageTimedOut = evaluateUnlinkedSubmission({
+    candidate: {
+      requestId: 'req-img-newer',
+      text: 'check screenshot',
+      imageCount: 1,
+      status: 'success',
+      at: T,
+      clientId: 'req-img-newer',
+      stored: true,
+    },
+    messages: [
+      { id: 'm0', role: 'user', text: 'earlier', at: iso(T - 60_000) },
+      {
+        id: 'm2',
+        role: 'user',
+        text: 'different follow-up while image still syncing',
+        at: iso(T + 10_000),
+      },
+    ],
+    otherLocalRequestIds: new Set(),
+    claimedMessageIds: new Set(),
+    now: T + SYNC_UNLINKED_GRACE_MS,
+  });
+  assert.equal(imageTimedOut.autoSettled, false);
+  assert.equal(imageTimedOut.unlinked, true);
+  assert.equal(imageTimedOut.canManage, true);
+
+  // Rule (a) still auto-settles an image-bearing send when the entire history window compacted past +60s
+  const imageCompacted = evaluateUnlinkedSubmission({
+    candidate: {
+      requestId: 'req-img-compacted',
+      text: 'old photo',
+      imageCount: 2,
+      status: 'success',
+      at: T,
+      clientId: 'req-img-compacted',
+      stored: true,
+    },
+    messages: [
+      {
+        id: 'm-compact',
+        role: 'assistant',
+        text: 'later summary',
+        at: iso(T + HISTORY_WINDOW_PASSED_MS + 1),
+      },
+    ],
+    otherLocalRequestIds: new Set(),
+    claimedMessageIds: new Set(),
+    now: T + 120_000,
+  });
+  assert.equal(imageCompacted.autoSettled, true);
+  assert.equal(imageCompacted.reason, 'history_window_passed');
 
   // Once the native image attachment lands alongside that prompt, (c) reconciles it
   const imageLanded = evaluateUnlinkedSubmission({
@@ -382,6 +466,43 @@ test('buildRestoredComposerDraft: safely merges text, mentions, and images witho
   assert.equal(cancelledPending.failedSend, undefined);
 });
 
+test('formatSubmissionTimestamp & canCancelPendingSubmission: defend against corrupt timestamps and settled-send cancel races', () => {
+  const validMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+  assert.equal(formatSubmissionTimestamp(validMs), '2026-06-01T12:00:00.000Z');
+  assert.equal(formatSubmissionTimestamp(undefined), undefined);
+  assert.equal(formatSubmissionTimestamp(Number.NaN), undefined);
+  assert.equal(formatSubmissionTimestamp(Number.POSITIVE_INFINITY), undefined);
+  assert.equal(formatSubmissionTimestamp(0), undefined);
+  assert.equal(formatSubmissionTimestamp(-500), undefined);
+  // Out-of-range Date value (> 8.64e15 ms) must return undefined instead of throwing RangeError
+  assert.equal(formatSubmissionTimestamp(1e20), undefined);
+
+  assert.equal(
+    canCancelPendingSubmission({ hasInflightEntry: true, mutationStatus: 'pending' }),
+    true,
+  );
+  assert.equal(
+    canCancelPendingSubmission({ hasInflightEntry: false, mutationStatus: 'pending' }),
+    true,
+  );
+  assert.equal(
+    canCancelPendingSubmission({ hasInflightEntry: false, mutationStatus: 'success' }),
+    false,
+  );
+  assert.equal(
+    canCancelPendingSubmission({ hasInflightEntry: true, mutationStatus: 'success' }),
+    false,
+  );
+  assert.equal(
+    canCancelPendingSubmission({ hasInflightEntry: false, mutationStatus: 'error' }),
+    false,
+  );
+  assert.equal(
+    canCancelPendingSubmission({ hasInflightEntry: false, mutationStatus: undefined }),
+    false,
+  );
+});
+
 test(
   'web e2e: stale clientId===requestId auto-reconciles, times out to unlinked with restore/clear, cancels pending send via AbortSignal, interrupts running turn, and fits 390px light/dark',
   { timeout: 90000 },
@@ -547,14 +668,14 @@ test(
     // -----------------------------------------------------------------------
     const now = Date.now();
     await page.evaluate(
-      ({ sid, almostFiveSecAgo, legacyKey }) => {
+      ({ sid, pastActionGraceAt, legacyKey }) => {
         localStorage.setItem(
           `ai-pier.draft.sent:${sid}:req-grace-1`,
           JSON.stringify({
             requestId: 'req-grace-1',
             text: '需要放回输入框的暂存消息',
             receiptClientId: 'req-grace-1',
-            submittedAt: almostFiveSecAgo,
+            submittedAt: pastActionGraceAt,
           }),
         );
         localStorage.setItem(
@@ -566,21 +687,22 @@ test(
           }),
         );
       },
-      { sid: sessionId, almostFiveSecAgo: now - 14_200, legacyKey: 'req-legacy-no-ts' },
+      // Leave ~8.5s before the 15s unlinked deadline so reload + first render never races on slow CI.
+      { sid: sessionId, pastActionGraceAt: now - 6_500, legacyKey: 'req-legacy-no-ts' },
     );
     await page.reload();
     await transcript.getByText('初始问题').waitFor();
 
     // Immediately after reload: req-legacy-no-ts is already unlinked (in unlinked-copies),
-    // while req-grace-1 (~14.2s old) is still syncing WITH manual controls visible (>5s).
+    // while req-grace-1 (~6.5s old) is still syncing WITH manual controls visible (>5s).
     const preview = transcript.getByTestId('submission-preview');
     await preview.getByText('已发送，同步中…').waitFor();
     await preview.getByTestId('submission-restore').waitFor();
     await preview.getByTestId('submission-remove').waitFor();
 
-    // Wait ~1s for real setTimeout to cross 15s -> req-grace-1 transitions to unlinked!
+    // Wait for the real single setTimeout to cross 15s -> req-grace-1 transitions to unlinked!
     const copies = transcript.getByTestId('unlinked-copies');
-    await copies.getByText('2 条已发消息暂存本地').waitFor();
+    await copies.getByText('2 条已发消息暂存本地').waitFor({ timeout: 15_000 });
     assert.equal(await preview.count(), 0);
 
     // Put some in-progress text in the composer first so we verify non-destructive restore!
@@ -633,6 +755,7 @@ test(
     await preview.getByText('发送中…').waitFor();
     const cancelBtn = preview.getByTestId('submission-cancel');
     await cancelBtn.waitFor();
+    assert.match((await cancelBtn.getAttribute('title')) ?? '', /不会撤回/);
     assert.equal(await input.isDisabled(), true);
 
     await cancelBtn.click();
