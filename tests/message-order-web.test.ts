@@ -186,8 +186,22 @@ test(
     await pending.getByText('新的回答').waitFor();
     assert.equal(await thread.locator('.flow-exchange').getByText('新的回答').count(), 0);
     await pending.locator('.flow-sync-toggle').click();
+    async function refreshSentDraftTimestamp() {
+      await page.evaluate(() => {
+        for (const key of Object.keys(localStorage)) {
+          if (!key.startsWith('ai-pier.draft.sent:')) continue;
+          const raw = localStorage.getItem(key);
+          if (!raw) continue;
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          parsed.submittedAt = Date.now();
+          localStorage.setItem(key, JSON.stringify(parsed));
+        }
+      });
+    }
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => localStorage.setItem('ai-pier.theme', value), theme);
+      // Keep the 15s sync grace window fresh across reloads so slow CI runners do not race wall time.
+      await refreshSentDraftTimestamp();
       await page.reload();
       await page.locator('html[data-theme="' + theme + '"]').waitFor();
       for (const width of [360, 390, 1440]) {
@@ -213,6 +227,7 @@ test(
         });
       }
     }
+    await refreshSentDraftTimestamp();
     const input: Message = {
       id: 'second',
       sourceMessageId: inputId,
@@ -228,6 +243,7 @@ test(
     await partial.getByText('图片已发送，同步中…').waitFor();
     assert.equal(await partial.locator('img').count(), 2);
     assert.equal(await preview.count(), 0);
+    await refreshSentDraftTimestamp();
     await page.reload();
     await partial.getByAltText('one.png').waitFor();
     assert.equal(await partial.locator('img').count(), 2);

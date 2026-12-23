@@ -427,6 +427,9 @@ function SharedSessionReader({
                       prompts={prompts}
                       detail={transcript}
                       submissionView={submissionView}
+                      canInterrupt={
+                        grant.mode === 'reply' && !stale && Boolean(transcript.interruptibleTurnId)
+                      }
                       earlier={earlier}
                       toolBodyLoader={toolBodyLoader}
                       client={client}

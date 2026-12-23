@@ -1,21 +1,61 @@
-import { type ParsedSessionMention } from '@ai-pier/core';
+import { type Detail, type ParsedSessionMention } from '@ai-pier/core';
 import { SubmissionPreview, SyncDisclosure } from '@ai-pier/react';
+import type { PierClient } from '@ai-pier/sdk';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
+import { useLocale } from './i18n.tsx';
+import { formatSubmissionTimestamp } from './submission-reconcile.ts';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
+import { useTurnInterrupt } from './useTurnInterrupt.ts';
 
 type SubmissionView = ReturnType<typeof useSubmissionPreviews>;
 type Copy = SubmissionView['copies'][number];
 
-function SentCopies({ copies }: { copies: Copy[] }) {
+function SentCopies({ copies, isEn }: { copies: Copy[]; isEn: boolean }) {
+  const label = isEn
+    ? `${copies.length} sent message${copies.length === 1 ? '' : 's'} saved locally`
+    : `${copies.length} 条已发消息暂存本地`;
   return (
-    <SyncDisclosure label={`${copies.length} 条已发消息暂存本地`} testId="unlinked-copies">
-      <p className="flow-sync-help">这些消息暂未出现在对话记录里，可查看或清除暂存。</p>
-      {copies.map(({ outgoing, removeCopy }) => (
+    <SyncDisclosure label={label} testId="unlinked-copies">
+      <p className="flow-sync-help">
+        {isEn
+          ? 'These messages have not matched the transcript yet. You can restore one to the input box or clear the local copy (clearing does not unsend delivered messages).'
+          : '这些消息暂未匹配到对话记录，可放回输入框或清除本地暂存（清除暂存不会撤回已入库消息）。'}
+      </p>
+      {copies.map(({ outgoing, removeCopy, restoreToComposer }) => (
         <div className="flow-sync-item flow-sync-copy" key={outgoing.requestId}>
           <p>{outgoing.text}</p>
-          <button className="flow-sync-action" type="button" onClick={removeCopy}>
-            清除暂存
-          </button>
+          <div className="flow-sync-actions">
+            {restoreToComposer && (
+              <button
+                className="flow-sync-action"
+                type="button"
+                data-testid="unlinked-copy-restore"
+                title={
+                  isEn
+                    ? 'Copy back to the input box and remove this local copy (does not unsend a delivered message)'
+                    : '将内容放回输入框并清除这条本地暂存（不会撤回已入库记录）'
+                }
+                onClick={restoreToComposer}
+              >
+                {isEn ? 'Restore to input' : '放回输入框'}
+              </button>
+            )}
+            {removeCopy && (
+              <button
+                className="flow-sync-action"
+                type="button"
+                data-testid="unlinked-copy-remove"
+                title={
+                  isEn
+                    ? 'Remove only the local copy; does not unsend a message already received by the server'
+                    : '仅清除本地暂存记录，不会撤回服务端已接收的消息'
+                }
+                onClick={removeCopy}
+              >
+                {isEn ? 'Clear local copy' : '清除暂存'}
+              </button>
+            )}
+          </div>
         </div>
       ))}
     </SyncDisclosure>
@@ -24,56 +64,121 @@ function SentCopies({ copies }: { copies: Copy[] }) {
 
 export function TranscriptSubmissions({
   sessionId,
+  detail,
+  client,
+  canInterrupt = false,
   submissionView,
   onOpenMention,
 }: {
   sessionId: string;
+  detail: Detail;
+  client: PierClient;
+  canInterrupt?: boolean;
   submissionView: SubmissionView;
   onOpenMention?: (mention: ParsedSessionMention) => void;
 }) {
+  const { locale, isEn } = useLocale();
   const { pending: submissions, copies } = submissionView;
+  const interrupt = useTurnInterrupt(sessionId, detail.interruptibleTurnId, client);
+  const allowInterrupt = Boolean(
+    canInterrupt && detail.session.activity.state === 'running' && detail.interruptibleTurnId,
+  );
+  let lastAcceptedIndex = -1;
+  for (let i = submissions.length - 1; i >= 0; i -= 1) {
+    if (submissions[i].status === 'success' && !submissions[i].attachmentsOnly) {
+      lastAcceptedIndex = i;
+      break;
+    }
+  }
+
   return (
     <>
-      {!!copies.length && <SentCopies key={sessionId} copies={copies} />}
-      {submissions.map(({ outgoing, at, status, unlinked, removeCopy, attachmentsOnly }) => {
-        const attachments = outgoing.images?.length ? (
-          <DraftPhotoStrip
-            images={outgoing.images}
-            className="submission-photos"
-            disabled
-            removable={false}
-          />
-        ) : undefined;
-        if (attachmentsOnly)
-          return (
-            <div data-pier-ui="" key={outgoing.requestId} data-testid="submission-attachments">
-              {attachments}
-              <div role="status" className="flow-submission-status">
-                图片已发送，同步中…
+      {!!copies.length && <SentCopies key={sessionId} copies={copies} isEn={isEn} />}
+      {submissions.map(
+        (
+          {
+            outgoing,
+            at,
+            status,
+            unlinked,
+            cancelSend,
+            restoreToComposer,
+            removeCopy,
+            attachmentsOnly,
+          },
+          index,
+        ) => {
+          const attachments = outgoing.images?.length ? (
+            <DraftPhotoStrip
+              images={outgoing.images}
+              className="submission-photos"
+              disabled
+              removable={false}
+            />
+          ) : undefined;
+          if (attachmentsOnly)
+            return (
+              <div data-pier-ui="" key={outgoing.requestId} data-testid="submission-attachments">
+                {attachments}
+                <div className="flow-submission-status">
+                  <span role="status">
+                    {unlinked
+                      ? isEn
+                        ? 'Images sent, not yet matched in transcript'
+                        : '图片已发送，暂未同步到对话记录'
+                      : isEn
+                        ? 'Images sent, syncing…'
+                        : '图片已发送，同步中…'}
+                  </span>
+                  {removeCopy && (
+                    <div className="flow-submission-actions">
+                      <button
+                        className="flow-sync-action"
+                        type="button"
+                        data-testid="submission-remove"
+                        title={
+                          isEn
+                            ? 'Remove only the local copy; does not unsend a message already received by the server'
+                            : '仅清除本地暂存记录，不会撤回服务端已接收的消息'
+                        }
+                        onClick={removeCopy}
+                      >
+                        {isEn ? 'Clear local copy' : '清除暂存'}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            );
+          return (
+            <SubmissionPreview
+              key={outgoing.requestId}
+              requestId={outgoing.requestId}
+              text={outgoing.text}
+              at={formatSubmissionTimestamp(at)}
+              accepted={status === 'success'}
+              locale={locale}
+              mentions={outgoing.mentions?.map((m) => ({
+                sessionId: m.sessionId,
+                title: m.title || m.sessionId,
+                agent: m.agent,
+                deviceName: m.deviceName,
+                cwd: m.cwd,
+              }))}
+              onOpenMention={onOpenMention}
+              attachments={attachments}
+              unlinked={unlinked}
+              onCancelSend={cancelSend}
+              onRestoreToComposer={restoreToComposer}
+              onRemoveCopy={removeCopy}
+              onInterrupt={
+                allowInterrupt && index === lastAcceptedIndex ? interrupt.trigger : undefined
+              }
+              interruptState={interrupt.state}
+            />
           );
-        return (
-          <SubmissionPreview
-            key={outgoing.requestId}
-            requestId={outgoing.requestId}
-            text={outgoing.text}
-            at={at === undefined ? undefined : new Date(at).toISOString()}
-            accepted={status === 'success'}
-            mentions={outgoing.mentions?.map((m) => ({
-              sessionId: m.sessionId,
-              title: m.title || m.sessionId,
-              agent: m.agent,
-              deviceName: m.deviceName,
-              cwd: m.cwd,
-            }))}
-            onOpenMention={onOpenMention}
-            attachments={attachments}
-            unlinked={unlinked}
-            onRemoveCopy={removeCopy}
-          />
-        );
-      })}
+        },
+      )}
     </>
   );
 }

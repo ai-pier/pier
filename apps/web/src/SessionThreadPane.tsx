@@ -11,6 +11,7 @@ import {
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
 import { SubmissionHandoff } from './SubmissionHandoff.tsx';
+import { registerInflightSend, SendCancelledError } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
@@ -201,8 +202,18 @@ export function SessionThreadPane({
   const directSend = useMutation({
     mutationKey: ['reply', selected],
     mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
-      const receipt = await api.send(selected, text, requestId);
-      return { receipt };
+      const { entry, cleanup } = registerInflightSend(selected, requestId);
+      try {
+        const receipt = await api.send(selected, text, requestId, {
+          signal: entry.controller.signal,
+        });
+        return { receipt, cancelled: entry.cancelled || undefined };
+      } catch (error) {
+        if (entry.cancelled) throw new SendCancelledError();
+        throw error;
+      } finally {
+        cleanup();
+      }
     },
     onSettled: () => {
       if (!selected) return;
@@ -318,6 +329,7 @@ export function SessionThreadPane({
                   detail={transcript}
                   submissionView={submissionView}
                   initialSubmission={activeHandoff}
+                  canInterrupt={!stale && Boolean(transcript.interruptibleTurnId)}
                   earlier={offline ? undefined : earlier}
                   toolBodyLoader={toolBodyLoader}
                   client={api}
@@ -381,6 +393,7 @@ export function SessionThreadPane({
                 text={activeHandoff.text}
                 at={activeHandoff.at}
                 accepted
+                locale={locale}
                 mentions={activeHandoff.mentions?.map((m) => ({
                   ...m,
                   title: m.title || m.sessionId,
