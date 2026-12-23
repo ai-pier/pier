@@ -161,6 +161,12 @@ export function useReplyComposer({
     },
     onError: setForkError,
   });
+  const forkSendError = forkSendMutation.error;
+  const forkReloadRequired =
+    Boolean(forkError) &&
+    forkSendError instanceof PierClientError &&
+    forkSendError.code === 'runtime_reload_required';
+  const forkReloadDetails = forkReloadRequired ? forkSendError.details : undefined;
   const key = ['reply', id];
   const states = useMutationState({
     filters: { mutationKey: key, exact: true },
@@ -548,6 +554,8 @@ export function useReplyComposer({
     setPendingFork,
     forkError,
     setForkError,
+    forkReloadRequired,
+    forkReloadDetails,
     picker,
     busy,
     awaitingReply,

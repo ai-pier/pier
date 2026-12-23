@@ -90,3 +90,15 @@ export async function stopRuntimeBroker(stateDir: string, { force = false } = {}
     peer.disconnect();
   }
 }
+
+export async function openOrLaunchBrokerSocket(
+  entryScript: string,
+  options: BrokerLaunchOptions,
+): Promise<Socket> {
+  const existing = await openBrokerSocket(options.stateDir);
+  if (existing) return existing;
+  await launchBroker(entryScript, options);
+  const next = await openBrokerSocket(options.stateDir);
+  if (!next) throw new Error('运行时托管进程未监听。');
+  return next;
+}

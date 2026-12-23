@@ -220,6 +220,7 @@ export async function runServeCommand({
       pluginManagement,
       runtimeFailures,
       runtimeManagement,
+      ...(brokerClient && { runtimeBroker: brokerClient.control() }),
       restartManagedDaemon: async (targetEntryScript) => {
         await restartBackgroundDaemon(targetEntryScript, daemonOptions);
       },

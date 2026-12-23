@@ -10,6 +10,10 @@ import {
 } from './environment.ts';
 import { SETTINGS_CONFLICT_CODE } from './reply-submission.ts';
 import type { SettingsConflictErrorFact } from './composer-conflict.ts';
+import {
+  parseBrokerBlockingDetails,
+  RUNTIME_RELOAD_REQUIRED_CODE,
+} from './runtime-reload-details.ts';
 
 export const DELIVERY_UNKNOWN_CODE = 'delivery_unknown';
 
@@ -123,11 +127,16 @@ export function buildFailedSendRecord(
     : locale === 'en'
       ? 'Request did not complete.'
       : '请求未完成。';
+  const details =
+    code === RUNTIME_RELOAD_REQUIRED_CODE && error instanceof PierClientError
+      ? parseBrokerBlockingDetails(error.details)
+      : undefined;
   return {
     message: rawMessage || fallbackMessage,
     ...(code ? { code } : {}),
     at: Date.now(),
     ...(requestId ? { requestId } : {}),
+    ...(details ? { details } : {}),
   };
 }
 

@@ -1,0 +1,127 @@
+.runtime-reload-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink-primary);
+}
+
+.runtime-reload-panel--banner {
+  width: 100%;
+  padding-top: 8px;
+  border-top: 1px solid var(--tone-danger-border);
+}
+
+.runtime-reload-panel--inline {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+}
+
+.runtime-reload-summary {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.runtime-reload-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+}
+
+.runtime-reload-confirm-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tone-attention);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.runtime-reload-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-reload-btn {
+  margin-top: 0;
+  min-height: 30px;
+  padding: 4px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.runtime-reload-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.runtime-reload-btn--primary {
+  border: 1px solid var(--tone-attention-border);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+.runtime-reload-btn--primary:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.runtime-reload-btn--danger {
+  border: 1px solid var(--tone-danger-border);
+  background: var(--tone-danger);
+  color: var(--ink-inverse);
+}
+
+.runtime-reload-btn--danger:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.runtime-reload-btn--ghost {
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+}
+
+.runtime-reload-btn--ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.runtime-reload-error {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tone-danger);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 560px) {
+  .runtime-reload-controls {
+    width: 100%;
+  }
+
+  .runtime-reload-btn {
+    min-height: 36px;
+    padding: 6px 12px;
+    flex: 1 1 auto;
+    text-align: center;
+  }
+}

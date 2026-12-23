@@ -1,5 +1,6 @@
 import type { Socket } from 'node:net';
 import { PierError } from '@ai-pier/core';
+import { GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS } from './runtime-broker-protocol.ts';
 
 /**
  * U23 replacement state machine for a detached runtime broker whose build or
@@ -89,7 +90,7 @@ export class BrokerReplacement {
     this.actions.onAttemptStart?.();
     try {
       try {
-        await this.actions.requestShutdown(3_000);
+        await this.actions.requestShutdown(GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS);
       } catch (error) {
         if (error instanceof PierError && error.code === 'runtime_busy') {
           this.scheduleRetry();

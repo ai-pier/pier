@@ -7,8 +7,10 @@ import {
   type ExecutionPreset,
   type ProviderProfile,
 } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
+import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
+import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
 import {
   confirmPresetPermission,
@@ -332,9 +334,22 @@ export function ForkProviderDialog({
           </label>
 
           {forkMutation.error && (
-            <p role="alert" className="problem">
-              {problem(forkMutation.error)}
-            </p>
+            <>
+              <p role="alert" className="problem">
+                {problem(forkMutation.error, isEn ? 'en' : 'zh')}
+              </p>
+              {forkMutation.error instanceof PierClientError &&
+                forkMutation.error.code === RUNTIME_RELOAD_REQUIRED_CODE &&
+                !deviceId && (
+                  <RuntimeReloadAction
+                    client={client}
+                    details={forkMutation.error.details}
+                    isEn={isEn}
+                    variant="inline"
+                    onReloaded={() => forkMutation.reset()}
+                  />
+                )}
+            </>
           )}
 
           <div className="fork-actions">

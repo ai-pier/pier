@@ -7,9 +7,11 @@ import {
   type SessionMention,
   type SessionTurnFailure,
 } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
+import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
+import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
 import {
   buildContinuePromptText,
@@ -396,9 +398,22 @@ export function ContinueInNewSessionDialog({
           )}
 
           {createMutation.error && (
-            <p role="alert" className="problem" data-testid="continue-dialog-error">
-              {problem(createMutation.error)}
-            </p>
+            <>
+              <p role="alert" className="problem" data-testid="continue-dialog-error">
+                {problem(createMutation.error, isEn ? 'en' : 'zh')}
+              </p>
+              {createMutation.error instanceof PierClientError &&
+                createMutation.error.code === RUNTIME_RELOAD_REQUIRED_CODE &&
+                !deviceId && (
+                  <RuntimeReloadAction
+                    client={client}
+                    details={createMutation.error.details}
+                    isEn={isEn}
+                    variant="inline"
+                    onReloaded={() => createMutation.reset()}
+                  />
+                )}
+            </>
           )}
 
           <div className="continue-actions">

@@ -1,14 +1,29 @@
-import type { Adapter, NativeChange, SessionMcpProvider, SessionMcpScope } from '@ai-pier/core';
+import { randomUUID } from 'node:crypto';
+import {
+  providerWireApis,
+  type Adapter,
+  type NativeChange,
+  type ProviderWireApi,
+  type ResolvedProvider,
+  type SessionMcpProvider,
+  type SessionMcpScope,
+} from '@ai-pier/core';
 import { currentSessionMcpScope, runtimeSourcePrefix, type Binding } from '@ai-pier/core/service';
+import type { ProviderStore } from './provider-store.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
   adapterMethods,
+  brokerRuntimeEnv,
+  brokerRuntimeEnvDigest,
   decodeBrokerImage,
   deserializePierError,
   type BrokerBinding,
   type BrokerCall,
   type BrokerCallResult,
   type BrokerDispatchContext,
+  type BrokerExpectedRuntime,
+  type BrokerHost,
+  type BrokerHostRequest,
   type BrokerMethod,
 } from './runtime-broker-protocol.ts';
 
@@ -153,4 +168,67 @@ export function buildBrokerCall(params: {
     if (Object.keys(scopedMcpServers).length > 0) call.scopedMcpServers = scopedMcpServers;
   }
   return { call, operationId };
+}
+
+export async function buildBrokerHostSnapshot(params: {
+  journal: JournalStorage;
+  providers: ProviderStore;
+  env?: NodeJS.ProcessEnv;
+  expectedRuntimes?: BrokerExpectedRuntime[];
+}): Promise<{ host: BrokerHost; profilesJson: string }> {
+  const { journal, providers, env, expectedRuntimes } = params;
+  const providerProfiles = await providers.listAsync();
+  const profilesJson = JSON.stringify(providerProfiles);
+  const compatibleProviders = Object.fromEntries(
+    providerWireApis.map((api) => [
+      api,
+      providerProfiles
+        .filter(
+          (p) =>
+            p.mode === 'native' ||
+            (p.wireApi !== undefined &&
+              (p.wireApi === api || providers.canServeWireApi?.(p.wireApi, api) === true)),
+        )
+        .map((p) => p.id),
+    ]),
+  ) as Record<ProviderWireApi, string[]>;
+  const hostEnv = env ?? process.env;
+  return {
+    profilesJson,
+    host: {
+      ...(await journal.runtimeBindings()),
+      providerProfiles,
+      compatibleProviders,
+      runtimeEnv: brokerRuntimeEnv(hostEnv),
+      runtimeEnvDigest: brokerRuntimeEnvDigest(hostEnv),
+      ...(expectedRuntimes && { expectedRuntimes }),
+    },
+  };
+}
+
+export async function dispatchBrokerHostCall(
+  message: BrokerHostRequest,
+  providers: ProviderStore,
+  releases: Map<string, NonNullable<ResolvedProvider['release']>>,
+) {
+  switch (message.method) {
+    case 'host.providers.models':
+      return providers.replyModels(message.providerId, message.options);
+    case 'host.providers.resolve': {
+      const { release, ...resolved } = await providers.resolve(
+        message.providerId,
+        message.wireApis,
+      );
+      if (!release) return resolved;
+      const releaseId = randomUUID();
+      releases.set(releaseId, release);
+      return { ...resolved, releaseId };
+    }
+    case 'host.providers.release': {
+      const release = releases.get(message.releaseId);
+      releases.delete(message.releaseId);
+      await release?.();
+      return;
+    }
+  }
 }

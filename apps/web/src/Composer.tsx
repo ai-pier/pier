@@ -4,6 +4,8 @@ import { writeComposerDraft } from './composer-draft.ts';
 import { PluginSlot } from './plugin-host.ts';
 import {
   ComposerContextBar,
+  ComposerFailedSendBanner,
+  ComposerInlineErrorAlert,
   ComposerRecoveryAlert,
   ForkArmedBanner,
   QueuedMessagesSummary,
@@ -19,8 +21,6 @@ import { Icon } from './Icon.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
-import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
-import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
@@ -62,6 +62,8 @@ export function Composer(props: ComposerProps) {
     setPendingFork,
     forkError,
     setForkError,
+    forkReloadRequired,
+    forkReloadDetails,
     picker,
     busy,
     awaitingReply,
@@ -200,12 +202,14 @@ export function Composer(props: ComposerProps) {
               </button>
             )}
           {(fileError || forkError || livePermission.error) && (
-            <ProblemDiagnosticAlert
+            <ComposerInlineErrorAlert
               client={client}
               sessionId={id}
               message={fileError || forkError || livePermission.error}
-              testId="composer-error"
-              buttonTestId="composer-diagnostic-copy"
+              isEn={isEn}
+              reloadRequired={forkReloadRequired && !remoteDeviceId}
+              reloadDetails={forkReloadDetails}
+              onReloaded={() => setForkError('')}
             />
           )}
           {showConflict ? (
@@ -241,20 +245,13 @@ export function Composer(props: ComposerProps) {
               onUnlockRecovery={() => unlockRecovery()}
             />
           ) : showFailedSendBanner && draft.failedSend ? (
-            <FailedSendBanner
-              message={draft.failedSend.message}
+            <ComposerFailedSendBanner
+              client={client}
+              sessionId={id}
+              failedSend={draft.failedSend}
               retryDisabled={sendDisabled}
               isEn={isEn}
-              diagnosticAction={
-                <DiagnosticCopyButton
-                  client={client}
-                  sessionId={id}
-                  errorMessage={draft.failedSend.message}
-                  variant="inline"
-                  showDownload
-                  testId="failed-send-diagnostic-copy"
-                />
-              }
+              remoteDeviceId={remoteDeviceId}
               onRetry={submit}
               onDismiss={dismissFailedSend}
             />

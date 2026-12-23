@@ -245,7 +245,7 @@ export function registerDoctorCommand(cli: CliContext) {
         }
         if (await reportOfflineMaintenance(cli)) return;
         const local = client();
-        const [workspace, list, runtimes, pluginDiagnostics, runtimeDiagnostics] =
+        const [workspace, list, runtimes, pluginDiagnostics, runtimeDiagnostics, runtimeBroker] =
           await Promise.all([
             local.devices(),
             local.list(),
@@ -259,16 +259,24 @@ export function registerDoctorCommand(cli: CliContext) {
             local
               .requestJson<{ runtimeFailures: RuntimeLoadFailure[] }>('/api/doctor')
               .catch(() => undefined),
+            local.runtimeBrokerStatus().catch(() => undefined),
           ]);
         const pluginIssues = pluginDiagnostics?.failures ?? [];
         const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
         const { readUpgrade } = await import('./upgrade-state.ts');
+        const brokerHint = runtimeBroker?.pendingUpgrade
+          ? '运行时托管进程存在待生效更新且被活跃会话阻塞，可等待会话结束后自动重载，或在确认安全后执行: pier runtime stop --force'
+          : runtimeBroker?.reloadRecommended
+            ? '运行时托管进程存在待生效更新且当前空闲，可执行: pier runtime stop 立即重载'
+            : undefined;
         output({
           url: base,
           upgrade: readUpgrade(config.state),
           maintenance: workspace.maintenance,
           devices: workspace.devices,
           runtimes,
+          ...(runtimeBroker &&
+            (runtimeBroker.hosted || runtimeBroker.running) && { runtimeBroker }),
           projects: config.roots,
           counts: Object.fromEntries(
             runtimes.map(({ id }) => [id, list.sessions.filter((s) => s.agent === id).length]),
@@ -276,6 +284,7 @@ export function registerDoctorCommand(cli: CliContext) {
           issues: list.issues,
           pluginIssues,
           runtimeFailures,
+          ...(brokerHint && { runtimeBrokerHint: brokerHint }),
           ...(runtimes.length === 0 &&
             runtimeFailures.length === 0 && {
               hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',

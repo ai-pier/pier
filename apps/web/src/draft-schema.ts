@@ -1,6 +1,7 @@
-import type { TurnDelivery } from '@ai-pier/core';
+import type { BrokerBlockingDetails, TurnDelivery } from '@ai-pier/core';
 import type { ReplySettings, SessionMention } from '@ai-pier/sdk';
 import type { DraftImage } from './draft-images.ts';
+import { parseBrokerBlockingDetails } from './runtime-reload-details.ts';
 
 export const DRAFT_PREFIX = 'ai-pier.draft.';
 export const SHARE_PREFIX = 'share:';
@@ -68,6 +69,7 @@ export interface FailedSendRecord {
   code?: string;
   at: number;
   requestId?: string;
+  details?: BrokerBlockingDetails;
 }
 
 export interface Draft {
@@ -139,6 +141,7 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
   const at =
     typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : undefined;
   if (at === undefined) return undefined;
+  const details = parseBrokerBlockingDetails(candidate.details);
   return {
     message: candidate.message,
     ...(typeof candidate.code === 'string' && candidate.code.trim()
@@ -148,6 +151,7 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
     ...(typeof candidate.requestId === 'string' && candidate.requestId.trim()
       ? { requestId: candidate.requestId }
       : {}),
+    ...(details ? { details } : {}),
   };
 }
 
