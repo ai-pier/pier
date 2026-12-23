@@ -32,6 +32,7 @@ export function registerSessionRoutes(
     store,
     assertMatterAccess,
     assertNoMatterGrant,
+    buildCoordinatorPromotionInstruction,
     buildMatterContext,
     buildEffectiveMemoryForRequest,
   }: MatterRouteContext,
@@ -223,10 +224,24 @@ export function registerSessionRoutes(
         if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
       }
       const binding = await store.assignSession(req.params.matterId, req.body);
+      if (binding.role === 'coordinator' && binding.contextMode === 'collaborate') {
+        const { instruction, markedIntroduced } = await buildCoordinatorPromotionInstruction(
+          req,
+          targetMatter,
+          binding.sessionId,
+        );
+        const latestBinding = markedIntroduced
+          ? ((await store.getBinding(binding.sessionId)) ?? binding)
+          : binding;
+        host.notifyWorkspaceChange();
+        return {
+          ...latestBinding,
+          coordinatorHint: formatCompactCoordinatorHint(targetMatter.title),
+          ...(instruction && { instruction }),
+        };
+      }
       host.notifyWorkspaceChange();
-      return binding.role === 'coordinator' && binding.contextMode === 'collaborate'
-        ? { ...binding, coordinatorHint: formatCompactCoordinatorHint(targetMatter.title) }
-        : binding;
+      return binding;
     },
   );
 

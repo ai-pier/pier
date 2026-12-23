@@ -58,7 +58,7 @@ Whenever the user asks in **any** ordinary/standalone session to start a Matter,
      ```sh
      pier matter start "<Matter Title>" --session "$SELF_ID" --summary "<Scope>" --memory "<Goals & constraints>"
      ```
-4. **Report concisely and operate as Coordinator immediately**: reply with the created `matterId`, confirmed coordinator binding (`SELF_ID`), seeded shared memory key (`context`), and concrete next steps following the Coordinator Playbook below.
+4. **Follow returned coordinator `instruction` and operate as Coordinator immediately**: `matter_bootstrap` and `matter_assign(role="coordinator")` return the full coordinator `instruction` (role rules & delegation protocol) immediately in the tool response so you follow coordinator delegation rules in the very same turn; reply with the created `matterId`, confirmed coordinator binding (`SELF_ID`), seeded shared memory key (`context`), and concrete next steps following the Coordinator Playbook below.
 
 ## Critical Purity Rule (Zero Pollution)
 

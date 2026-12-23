@@ -92,7 +92,7 @@ flowchart TB
 ### 零污染、低侵入与可插拔架构底线
 
 - **原生零干扰，随时无感切换**：普通独立会话与纯归档（`organize`）会话**零上下文注入**，完全原样透传底层运行时，不稀释上下文窗口也不影响模型原生效果，随时可切回原生终端或桌面端继续工作。
-- **协作按需拉取，拒绝每轮灌水**：协作模式（`collaborate`）仅在首轮或后绑定首次续聊时附加一次性 `<pier-matter>` 轻量指针；通过 `matter_bootstrap` / `matter_assign(role="coordinator")` / `pier matter start --session` / `pier matter assign --role coordinator` 原地升格主控时，仅在接口回执附带一句 56 字 `coordinatorHint` 指针，记忆正文与花名册全程由 Agent 按需拉取，不耦合任何 Runtime 适配器。
+- **协作按需拉取，拒绝每轮灌水**：协作模式（`collaborate`）仅在首轮或后绑定首次续聊时附加一次性 `<pier-matter>` 轻量指针；通过 `matter_bootstrap` / `matter_assign(role="coordinator")` / `pier matter start --session` / `pier matter assign --role coordinator` 原地升格主控时，接口回执会立即返回完整主控协作指令 `instruction`（含主控分工与角色约束）以及简短 `coordinatorHint`（由当前会话经 MCP 自升格时同步标记已引入，避免下一轮重复注入），记忆正文与花名册全程由 Agent 按需拉取，不耦合任何 Runtime 适配器。
 - **状态彻底隔离**：事项树、继承记忆、会话花名册与托管单全部存储在独立的 `<stateDir>/matters.sqlite`，绝不修改 `pier.sqlite` 或任何原生 Agent 文件；运行 `pier plugin remove matters` 并重启即可无痕停用。
 - **独立会话与事项平级并存**：不强制把所有对话装进事项；尚未创建任何事项时，侧栏不增加额外视觉负担。
 - **严格隔离的注入边界**：未归属事项的独立会话**零注入**；归入事项但模式为 `organize`（普通成员默认）的会话**零注入**；仅开启 `collaborate`（主控默认、派发子会话默认）的会话，才会在首轮或切换协作后的**下一条续聊**附加**一次性**精简 `<pier-matter>` 指针（前端气泡自动折叠为胶囊标签），详细背景全部按需读取。

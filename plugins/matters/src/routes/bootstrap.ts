@@ -158,6 +158,7 @@ export function registerBootstrapRoute(
     starterTemplates,
     assertMatterAccess,
     assertNoMatterGrant,
+    buildCoordinatorPromotionInstruction,
     resolveCreationOwner,
     resolvePierMcp,
   }: MatterRouteContext,
@@ -442,15 +443,25 @@ export function registerBootstrapRoute(
             contextMode: 'collaborate',
             ...(hintAddon && { pendingHintAddon: hintAddon }),
           });
-          host.notifyWorkspaceChange();
           const promotedMatter = await store.requireMatter(matter.id);
+          const { instruction, markedIntroduced } = await buildCoordinatorPromotionInstruction(
+            req,
+            promotedMatter,
+            binding.sessionId,
+            { addon: hintAddon },
+          );
+          const latestBinding = markedIntroduced
+            ? ((await store.getBinding(binding.sessionId)) ?? binding)
+            : binding;
+          host.notifyWorkspaceChange();
           return {
             matter: promotedMatter,
             ...(template && { templateId: template.id }),
-            coordinatorSessionId: binding.sessionId,
-            binding,
+            coordinatorSessionId: latestBinding.sessionId,
+            binding: latestBinding,
             ...memoryFields,
             coordinatorHint: formatCompactCoordinatorHint(promotedMatter.title, hintAddon),
+            ...(instruction && { instruction }),
           };
         }
         if (wantsLaunch && launchTarget) {

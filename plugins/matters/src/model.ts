@@ -644,10 +644,12 @@ export interface BootstrapMatterResult {
   memories?: MatterMemoryEntry[];
   receipt?: Receipt;
   coordinatorHint?: string;
+  instruction?: string;
 }
 
 export type AssignMatterSessionResult = MatterSessionBinding & {
   coordinatorHint?: string;
+  instruction?: string;
 };
 
 export interface UpdateMatterInput {

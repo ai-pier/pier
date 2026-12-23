@@ -182,4 +182,6 @@ test('POST /api/matters/:matterId/sessions and MCP matter_assign enforce user se
   assert.equal(ownMcpAssign.json().role, 'coordinator');
   assert.equal(ownMcpAssign.json().contextMode, 'collaborate');
   assert.match(String(ownMcpAssign.json().coordinatorHint ?? ''), /Alice Matter/);
+  assert.match(String(ownMcpAssign.json().instruction ?? ''), /<pier-matter>/);
+  assert.match(String(ownMcpAssign.json().instruction ?? ''), /role=coordinator/);
 });

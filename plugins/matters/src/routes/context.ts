@@ -1,4 +1,6 @@
-import type { DispatchPrompt } from '../prompts.ts';
+import { randomUUID } from 'node:crypto';
+import { collaborationPrompt, type DispatchPrompt } from '../prompts.ts';
+import { emitMemoryInjected, memoryPointers } from '../events.ts';
 import { PierError, type Agent, type PierMcpAccess } from '@ai-pier/core';
 import {
   compareMatterTimestamps,
@@ -303,6 +305,80 @@ export function createMatterRouteContext(
     if (mode !== undefined) return mode;
     return (await host.creationCapabilities(agent, deviceId)).pierMcp ? 'read-write' : undefined;
   }
+
+  async function sessionSupportsMcp(sessionId: string): Promise<boolean> {
+    if (typeof host.creationCapabilities !== 'function') return false;
+    const parts = sessionId.split('.');
+    let agent = parts.length >= 3 ? parts[0] : undefined;
+    let deviceId: string | undefined;
+    try {
+      const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
+      if (live?.agent) agent = live.agent;
+      if (live?.device?.id) deviceId = live.device.id;
+      if (!agent) return false;
+      return Boolean((await host.creationCapabilities(agent, deviceId)).pierMcp);
+    } catch {
+      return false;
+    }
+  }
+
+  async function buildCoordinatorPromotionInstruction(
+    req: unknown,
+    matter: Matter,
+    sessionId: string,
+    options: { addon?: string } = {},
+  ): Promise<{ instruction?: string; markedIntroduced: boolean }> {
+    if (matter.status !== 'active') return { markedIntroduced: false };
+    const caller = host.getTrustedCallerSession?.(req) ?? host.getMcpCaller?.(req);
+    const hasMcp = Boolean(caller) || (await sessionSupportsMcp(sessionId));
+    const [rawAncestors, memory, experimental] = await Promise.all([
+      store.ancestorChain(matter.id),
+      buildEffectiveMemoryForRequest(matter.id, req),
+      store.getExperimentalSettings(),
+    ]);
+    const principal = host.getRequestPrincipal(req);
+    const visibleAncestors =
+      !principal || principal.role === 'admin'
+        ? rawAncestors
+        : (
+            await Promise.all(
+              rawAncestors.map(async (ancestor) =>
+                (await canAccessMatter(req, 'read', ancestor)) ? ancestor : undefined,
+              ),
+            )
+          ).filter((ancestor): ancestor is Matter => Boolean(ancestor));
+    const { memoryKeys, counts } = memoryPointers(memory);
+    const instruction = collaborationPrompt(
+      '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：',
+      {
+        matterId: matter.id,
+        matterTitle: matter.title,
+        ancestorTitles: visibleAncestors.map((a) => a.title),
+        role: 'coordinator',
+        memoryKeys,
+        coordinatorHintAddon: options.addon,
+        hasMcp,
+      },
+      { experimental },
+      false,
+    );
+    // Mark introduced immediately only when the caller IS the promoted session itself
+    // (proven via MCP caller identity). External promotions (e.g. Web UI) must remain
+    // unintroduced so the next message sent to the target session still delivers the
+    // one-time <pier-matter> coordinator envelope.
+    let markedIntroduced = false;
+    if (caller?.sessionId === sessionId) {
+      const targetSig = `${matter.id}:coordinator`;
+      const prevIntro = await store.getIntroductionState(sessionId);
+      await store.markSessionIntroduced(sessionId, targetSig, caller.requestId ?? randomUUID());
+      if (prevIntro.signature !== targetSig && typeof host.emitPluginEvent === 'function') {
+        emitMemoryInjected(host, sessionId, matter.id, 'coordinator', counts);
+      }
+      markedIntroduced = true;
+    }
+    return { instruction, markedIntroduced };
+  }
+
   return {
     host,
     store,
@@ -316,6 +392,7 @@ export function createMatterRouteContext(
     assertNoMatterGrant,
     buildMatterContext,
     buildEffectiveMemoryForRequest,
+    buildCoordinatorPromotionInstruction,
     supportsServerEscalationResolve,
     pendingClaimSeqBeforeSend,
     resolveCreationOwner,
