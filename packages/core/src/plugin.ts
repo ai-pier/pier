@@ -169,6 +169,7 @@ export type SessionTopologyRole = 'lead' | 'managed_child' | 'member';
 export interface SessionTopologyInfo {
   groupId?: string;
   groupTitle?: string;
+  ancestorGroupIds?: readonly string[];
   role?: SessionTopologyRole;
   isManagedChild?: boolean;
 }

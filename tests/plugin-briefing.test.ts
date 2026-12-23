@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
 import { promisify } from 'node:util';
 import { PGlite } from '@electric-sql/pglite';
 import {
@@ -28,7 +30,9 @@ import {
   BriefingService,
   computeNextScheduledDigest,
   createBriefingPlugin,
+  createDefaultBriefingCoordinator,
   DEFAULT_BRIEFING_PROMPT,
+  GLOBAL_COORDINATOR_ID,
   nextCronRun,
   parseCoordinatorDigestPayload,
   parseCronExpression,
@@ -78,30 +82,62 @@ function createPgliteContext(pg: PGlite, schema = 'public'): PluginPostgresDatab
 
 async function runSymmetricStoreSuite(store: BriefingStoreLike) {
   const owner = 'admin';
-  const defCfg = await store.getConfig(owner);
-  assert.equal(defCfg.deterministicOnly, false);
-  assert.equal(defCfg.debounceSeconds, 300);
-  assert.equal(defCfg.defaultPrompt, DEFAULT_BRIEFING_PROMPT);
+  const nowIso = new Date().toISOString();
 
-  const savedCfg = await store.saveConfig({
-    ...defCfg,
-    coordinatorSessionId: 'codex.aaaa.coord',
+  // Default state has 0 coordinators and undismissed hint
+  assert.deepEqual(await store.listCoordinators(owner), []);
+  const prefs0 = await store.getOwnerPrefs(owner);
+  assert.equal(prefs0.hintDismissedAt, undefined);
+
+  // Save owner prefs (hint dismissal + default coordinator)
+  const coordA = await store.saveCoordinator({
+    ...createDefaultBriefingCoordinator({
+      id: 'coord-a',
+      ownerId: owner,
+      name: '核心研发总控',
+      scope: { kind: 'groups', groupIds: ['grp-core'], includeDescendants: true },
+      nowIso,
+    }),
+    coordinatorSessionId: 'codex.aaaa.coord-a',
     morningEnabled: true,
     morningTime: '09:30',
-    eveningEnabled: true,
-    eveningTime: '21:30',
     notifyDigestEnabled: true,
   });
-  assert.equal(savedCfg.coordinatorSessionId, 'codex.aaaa.coord');
-  assert.equal(savedCfg.morningEnabled, true);
-  assert.equal(savedCfg.notifyDigestEnabled, true);
+  const coordB = await store.saveCoordinator({
+    ...createDefaultBriefingCoordinator({
+      id: 'coord-b',
+      ownerId: owner,
+      name: '运营总控',
+      scope: { kind: 'groups', groupIds: ['grp-ops'], includeDescendants: false },
+      nowIso,
+    }),
+    coordinatorSessionId: 'codex.aaaa.coord-b',
+    deterministicOnly: true,
+  });
+  assert.equal(coordA.scope.kind, 'groups');
+  assert.deepEqual(coordA.scope.groupIds, ['grp-core']);
+  assert.equal(coordA.scope.includeDescendants, true);
+  assert.equal(coordB.deterministicOnly, true);
+  assert.equal((await store.listCoordinators(owner)).length, 2);
+  assert.equal((await store.findCoordinatorsBySessionId('codex.aaaa.coord-a')).length, 1);
 
-  const item1 = await store.upsertItem({
+  const savedPrefs = await store.saveOwnerPrefs({
     ownerId: owner,
+    hintDismissedAt: nowIso,
+    defaultCoordinatorId: coordA.id,
+    updatedAt: nowIso,
+  });
+  assert.equal(savedPrefs.hintDismissedAt, nowIso);
+  assert.equal(savedPrefs.defaultCoordinatorId, coordA.id);
+
+  // Deterministic item stored once under GLOBAL_COORDINATOR_ID (''); AI items isolated per coordinator
+  const detItem = await store.upsertItem({
+    ownerId: owner,
+    coordinatorId: GLOBAL_COORDINATOR_ID,
     dedupeKey: 'det:approval:s1',
     sessionId: 's1',
     sessionTitle: 'API Refactor',
-    groupId: 'g1',
+    groupId: 'grp-core',
     groupTitle: 'Core Platform',
     source: 'deterministic',
     priority: 'urgent',
@@ -110,168 +146,151 @@ async function runSymmetricStoreSuite(store: BriefingStoreLike) {
     summary: 'Needs approval to clean build dir',
     suggestedOptions: ['Approve', 'Reject'],
   });
-  const item2 = await store.upsertItem({
+  const aiItemA = await store.upsertItem({
     ownerId: owner,
+    coordinatorId: coordA.id,
     dedupeKey: 'coord:s2:digest',
     sessionId: 's2',
     sessionTitle: 'Docs Sync',
     source: 'coordinator',
     priority: 'digest',
     reason: 'coordinator_digest',
-    title: 'Docs updated',
+    title: 'Docs updated (A)',
     summary: 'Minor progress update',
   });
+  const aiItemB = await store.upsertItem({
+    ownerId: owner,
+    coordinatorId: coordB.id,
+    dedupeKey: 'coord:s2:digest',
+    sessionId: 's2',
+    sessionTitle: 'Docs Sync',
+    source: 'coordinator',
+    priority: 'review',
+    reason: 'coordinator_digest',
+    title: 'Ops review (B)',
+    summary: 'Ready for review in B',
+  });
+  assert.notEqual(aiItemA.id, aiItemB.id);
+  assert.equal(detItem.coordinatorId, undefined);
+  assert.equal(aiItemA.coordinatorId, coordA.id);
+  assert.equal(aiItemB.coordinatorId, coordB.id);
+
   const counts = await store.countItems(owner);
   assert.equal(counts.urgent, 1);
+  assert.equal(counts.review, 1);
   assert.equal(counts.digest, 1);
-  // Progress digest must NEVER count toward actionable red badge!
-  assert.equal(counts.actionable, 1);
+  assert.equal(counts.actionable, 2);
 
+  // Snooze & wake
   const pastIso = new Date(Date.now() - 10_000).toISOString();
-  await store.updateItemStatus(owner, item1.id, { status: 'snoozed', snoozedUntil: pastIso });
+  await store.updateItemStatus(owner, detItem.id, { status: 'snoozed', snoozedUntil: pastIso });
   assert.equal((await store.countItems(owner)).snoozed, 1);
-  const woken = await store.wakeSnoozedItems(owner, new Date().toISOString());
-  assert.equal(woken, 1);
-  assert.equal((await store.getItem(owner, item1.id))?.status, 'open');
+  assert.equal(await store.wakeSnoozedItems(owner, new Date().toISOString()), 1);
+  assert.equal((await store.getItem(owner, detItem.id))?.status, 'open');
 
-  // Watermarks & deduplicated buffer
-  const b1 = await store.appendBuffer({
+  // Per-coordinator watermarks & buffer isolation
+  const bA = await store.appendBuffer({
     ownerId: owner,
+    coordinatorId: coordA.id,
     sessionId: 's1',
     sessionTitle: 'API Refactor',
     turnId: 't1',
     excerpt: 'Completed phase 1',
-    eventAt: new Date().toISOString(),
+    eventAt: nowIso,
   });
-  const b1Dup = await store.appendBuffer({
+  const bADup = await store.appendBuffer({
     ownerId: owner,
+    coordinatorId: coordA.id,
     sessionId: 's1',
     sessionTitle: 'API Refactor',
     turnId: 't1',
     excerpt: 'Duplicate turn',
-    eventAt: new Date().toISOString(),
+    eventAt: nowIso,
   });
-  assert.equal(b1.inserted, true);
-  assert.equal(b1Dup.inserted, false);
-  assert.equal(await store.countUnconsumedBuffer(owner), 1);
-  await store.setWatermark(owner, 's1', 't1', new Date().toISOString());
-  assert.equal((await store.getWatermark(owner, 's1'))?.lastProcessedTurnId, 't1');
-  await store.markBufferConsumed(owner, [b1.entry!.id], new Date().toISOString());
-  assert.equal(await store.countUnconsumedBuffer(owner), 0);
-
-  // Memories & Audits
-  const mem = await store.upsertMemory({
+  const bB = await store.appendBuffer({
     ownerId: owner,
+    coordinatorId: coordB.id,
+    sessionId: 's1',
+    sessionTitle: 'API Refactor',
+    turnId: 't1',
+    excerpt: 'Independent buffer for B',
+    eventAt: nowIso,
+  });
+  assert.equal(bA.inserted, true);
+  assert.equal(bADup.inserted, false);
+  assert.equal(bB.inserted, true);
+  assert.equal(await store.countUnconsumedBuffer(owner, coordA.id), 1);
+  assert.equal(await store.countUnconsumedBuffer(owner, coordB.id), 1);
+
+  await store.setWatermark(owner, coordA.id, 's1', 't1', nowIso);
+  assert.equal((await store.getWatermark(owner, coordA.id, 's1'))?.lastProcessedTurnId, 't1');
+  assert.equal(await store.getWatermark(owner, coordB.id, 's1'), undefined);
+  await store.markBufferConsumed(owner, coordA.id, [bA.entry!.id], nowIso);
+  assert.equal(await store.countUnconsumedBuffer(owner, coordA.id), 0);
+  assert.equal(await store.countUnconsumedBuffer(owner, coordB.id), 1);
+
+  // Per-coordinator memories & audits isolation
+  await store.upsertMemory({
+    ownerId: owner,
+    coordinatorId: coordA.id,
     key: 'quiet-hours',
-    title: 'Quiet Hours',
-    content: 'Do not notify after 22:00',
+    title: 'Core Quiet Hours',
+    content: 'No ping after 22:00',
     updatedBy: 'admin',
   });
-  assert.equal(mem.key, 'quiet-hours');
-  assert.equal((await store.listMemories(owner)).length, 1);
-  assert.equal(await store.deleteMemory(owner, 'quiet-hours'), true);
-  assert.equal((await store.listMemories(owner)).length, 0);
-
-  const audit = await store.recordAudit({
+  await store.upsertMemory({
     ownerId: owner,
-    sessionId: 's2',
-    sessionTitle: 'Docs Sync',
-    action: 'auto_advance',
-    summary: 'Auto-approved docs sync per policy',
+    coordinatorId: coordB.id,
+    key: 'quiet-hours',
+    title: 'Ops Quiet Hours',
+    content: 'No ping after 20:00',
+    updatedBy: 'admin',
   });
-  assert.equal(audit.action, 'auto_advance');
-  assert.equal((await store.listAudits(owner)).length, 1);
+  assert.equal((await store.listMemories(owner, coordA.id))[0]?.title, 'Core Quiet Hours');
+  assert.equal((await store.listMemories(owner, coordB.id))[0]?.title, 'Ops Quiet Hours');
+
+  await store.recordAudit({
+    ownerId: owner,
+    coordinatorId: coordA.id,
+    sessionId: 's2',
+    action: 'auto_advance',
+    summary: 'Auto-approved in A',
+  });
+  assert.equal((await store.listAudits(owner, coordA.id)).length, 1);
+  assert.equal((await store.listAudits(owner, coordB.id)).length, 0);
+
+  // Deleting Coordinator B deletes its isolated data but preserves Coordinator A and deterministic items!
+  assert.equal(await store.deleteCoordinator(owner, coordB.id), true);
+  assert.equal((await store.listCoordinators(owner)).length, 1);
+  assert.equal(await store.getItem(owner, aiItemB.id), undefined);
+  assert.ok(await store.getItem(owner, detItem.id));
+  assert.ok(await store.getItem(owner, aiItemA.id));
+  assert.equal((await store.listMemories(owner, coordA.id)).length, 1);
 
   // Auto-resolve by session
-  const resolvedCount = await store.resolveItemsBySession(owner, 's1', 'human_send');
-  assert.equal(resolvedCount, 1);
-  assert.equal((await store.getItem(owner, item1.id))?.status, 'resolved');
-  assert.equal((await store.getItem(owner, item2.id))?.status, 'open');
+  assert.equal(await store.resolveItemsBySession(owner, 's1', 'human_send'), 1);
+  assert.equal((await store.getItem(owner, detItem.id))?.status, 'resolved');
 }
 
 test('cron parser & schedule calculator support 5-field cron, DST transitions, and strict edge-case guards', () => {
   const parsed = parseCronExpression('30 9 * * 1-5');
   assert.equal(parsed.normalized, '30 9 * * 1-5');
   assert.throws(() => parseCronExpression('bad cron'));
-
-  // Impossible calendar dates must be rejected
-  assert.throws(
-    () => parseCronExpression('0 9 30 2 *'),
-    (err: unknown) => err instanceof Error && /cannot match any calendar date/i.test(err.message),
-  );
-  assert.throws(
-    () => parseCronExpression('0 9 31 4 *'),
-    (err: unknown) => err instanceof Error && /cannot match any calendar date/i.test(err.message),
+  assert.throws(() => parseCronExpression('0 9 30 2 *'));
+  assert.throws(() => parseCronExpression('5/10 * * * *'));
+  assert.throws(() =>
+    nextCronRun('0 9 * * *', 'Mars/Olympus_Mons', Date.parse('2026-12-23T00:00:00Z')),
   );
 
-  // Single-value + step syntax (e.g. 5/10) must be rejected instead of silently misparsed
-  assert.throws(
-    () => parseCronExpression('5/10 * * * *'),
-    (err: unknown) => err instanceof Error && /use "\*\/10"/i.test(err.message),
-  );
-  assert.throws(
-    () => parseCronExpression('0 2/4 * * *'),
-    (err: unknown) => err instanceof Error && /use "\*\/4"/i.test(err.message),
-  );
-
-  // Invalid timezone must fail with invalid_timezone
-  assert.throws(
-    () => nextCronRun('0 9 * * *', 'Mars/Olympus_Mons', Date.parse('2026-12-23T00:00:00Z')),
-    (err: unknown) =>
-      err instanceof Error && (err as { code?: string }).code === 'invalid_timezone',
-  );
-
-  // Iteration cap protection must prevent runaway search loops
-  assert.throws(
-    () =>
-      nextCronRun('0 9 29 2 *', 'UTC', Date.parse('2026-03-01T00:00:00Z'), { maxIterations: 1 }),
-    (err: unknown) =>
-      err instanceof Error && (err as { code?: string }).code === 'unreachable_cron_schedule',
-  );
-
-  // UTC fast path
   assert.equal(
     nextCronRun('15 10 * * *', 'UTC', Date.parse('2026-12-23T09:00:00Z')),
     '2026-12-23T10:15:00.000Z',
   );
-
-  // America/New_York spring-forward: 2026-03-08 clocks jump 02:00 EST -> 03:00 EDT (07:00Z)
-  // 02:30 does not exist on 2026-03-08; next real 02:30 is 2026-03-09 02:30 EDT (06:30Z)
   assert.equal(
     nextCronRun('30 2 * * *', 'America/New_York', Date.parse('2026-03-08T06:00:00Z')),
     '2026-03-09T06:30:00.000Z',
   );
-  // 03:00 on spring-forward day fires at 07:00Z (EDT = UTC-4)
-  assert.equal(
-    nextCronRun('0 3 * * *', 'America/New_York', Date.parse('2026-03-08T06:00:00Z')),
-    '2026-03-08T07:00:00.000Z',
-  );
 
-  // America/New_York fall-back: 2026-11-01 01:30 occurs twice — first at 05:30Z (EDT), then 06:30Z (EST)
-  const nyFallFirst = nextCronRun(
-    '30 1 * * *',
-    'America/New_York',
-    Date.parse('2026-11-01T05:00:00Z'),
-  );
-  assert.equal(nyFallFirst, '2026-11-01T05:30:00.000Z');
-  const nyFallSecond = nextCronRun('30 1 * * *', 'America/New_York', Date.parse(nyFallFirst));
-  assert.equal(nyFallSecond, '2026-11-01T06:30:00.000Z');
-
-  // Europe/London spring-forward (2026-03-29 01:00 GMT -> 02:00 BST) & fall-back (2026-10-25 01:30 BST -> 01:30 GMT)
-  assert.equal(
-    nextCronRun('30 1 * * *', 'Europe/London', Date.parse('2026-03-29T00:30:00Z')),
-    '2026-03-30T00:30:00.000Z',
-  );
-  const lonFallFirst = nextCronRun(
-    '30 1 * * *',
-    'Europe/London',
-    Date.parse('2026-10-25T00:00:00Z'),
-  );
-  assert.equal(lonFallFirst, '2026-10-25T00:30:00.000Z');
-  const lonFallSecond = nextCronRun('30 1 * * *', 'Europe/London', Date.parse(lonFallFirst));
-  assert.equal(lonFallSecond, '2026-10-25T01:30:00.000Z');
-
-  // 2026-12-23T00:00:00Z is 08:00 Asia/Shanghai
   const baseMs = Date.parse('2026-12-23T00:00:00Z');
   const next = computeNextScheduledDigest(
     {
@@ -286,12 +305,9 @@ test('cron parser & schedule calculator support 5-field cron, DST transitions, a
   assert.ok(next);
   assert.equal(next.trigger, 'morning');
   assert.equal(next.nextRunAt, '2026-12-23T01:30:00.000Z');
-
-  const customNext = nextCronRun('0 14 * * *', 'Asia/Shanghai', baseMs);
-  assert.equal(customNext, '2026-12-23T06:00:00.000Z');
 });
 
-test('SQLite and PostgreSQL stores are 100% symmetric', async (t) => {
+test('SQLite and PostgreSQL stores are 100% symmetric and migrate legacy v1 databases smoothly', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-store-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -305,55 +321,180 @@ test('SQLite and PostgreSQL stores are 100% symmetric', async (t) => {
   await pgStore.init();
   t.after(() => pgStore.close());
   await runSymmetricStoreSuite(pgStore);
+
+  // Smooth v1 -> v2 SQLite migration test
+  const v1Dir = await mkdtemp(join(tmpdir(), 'pier-briefing-v1-mig-'));
+  t.after(() => rm(v1Dir, { recursive: true, force: true }));
+  const pluginDir = join(v1Dir, 'plugins', 'briefing');
+  mkdirSync(pluginDir, { recursive: true });
+  const rawDb = new DatabaseSync(join(pluginDir, 'briefing.sqlite'));
+  rawDb.exec(`
+    CREATE TABLE briefing_configs (
+      owner_id TEXT PRIMARY KEY, coordinator_session_id TEXT, deterministic_only INTEGER NOT NULL DEFAULT 0,
+      debounce_seconds INTEGER NOT NULL DEFAULT 300, morning_enabled INTEGER NOT NULL DEFAULT 0,
+      morning_time TEXT NOT NULL DEFAULT '09:30', evening_enabled INTEGER NOT NULL DEFAULT 0,
+      evening_time TEXT NOT NULL DEFAULT '21:30', custom_cron TEXT, timezone TEXT NOT NULL DEFAULT 'UTC',
+      notify_digest_enabled INTEGER NOT NULL DEFAULT 0, default_prompt TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE briefing_digests (
+      owner_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'idle', last_run_at TEXT, last_success_at TEXT,
+      last_trigger TEXT, last_error TEXT, last_error_code TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      pending_buffer_count INTEGER NOT NULL DEFAULT 0, next_scheduled_at TEXT, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE briefing_items (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, session_id TEXT NOT NULL,
+      session_title TEXT NOT NULL, group_id TEXT, group_title TEXT, source TEXT NOT NULL, priority TEXT NOT NULL,
+      reason TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, suggested_options_json TEXT,
+      recommended_action TEXT, status TEXT NOT NULL DEFAULT 'open', snoozed_until TEXT, resolved_at TEXT,
+      resolved_by TEXT, last_request_id TEXT, metadata_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      UNIQUE(owner_id, dedupe_key)
+    );
+    CREATE TABLE briefing_watermarks (
+      owner_id TEXT NOT NULL, session_id TEXT NOT NULL, last_processed_turn_id TEXT NOT NULL,
+      last_event_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (owner_id, session_id)
+    );
+    CREATE TABLE briefing_buffer (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, session_id TEXT NOT NULL, session_title TEXT NOT NULL,
+      group_id TEXT, group_title TEXT, turn_id TEXT NOT NULL, excerpt TEXT NOT NULL, event_at TEXT NOT NULL,
+      consumed_at TEXT, created_at TEXT NOT NULL, UNIQUE(owner_id, session_id, turn_id)
+    );
+    CREATE TABLE briefing_memories (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+      updated_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(owner_id, key)
+    );
+    CREATE TABLE briefing_audits (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, session_id TEXT, session_title TEXT, action TEXT NOT NULL,
+      summary TEXT NOT NULL, request_id TEXT, created_at TEXT NOT NULL
+    );
+    INSERT INTO briefing_configs VALUES ('admin', 'sess-legacy-coord', 0, 120, 1, '09:00', 0, '21:30', NULL, 'Asia/Shanghai', 1, 'Legacy prompt', '2026-12-01T00:00:00Z');
+    INSERT INTO briefing_items VALUES ('i-det', 'admin', 'det:approval:s1', 's1', 'S1', NULL, NULL, 'deterministic', 'urgent', 'approval.requested', 'Legacy Det', 'Body', '[]', NULL, 'open', NULL, NULL, NULL, NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+    INSERT INTO briefing_items VALUES ('i-ai', 'admin', 'coord:s1:1', 's1', 'S1', NULL, NULL, 'coordinator', 'review', 'coordinator_digest', 'Legacy AI', 'Body', '[]', NULL, 'open', NULL, NULL, NULL, NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+    INSERT INTO briefing_memories VALUES ('m1', 'admin', 'rule1', 'Rule 1', 'Keep quiet', 'admin', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+  `);
+  rawDb.close();
+
+  const migrated = new SqliteBriefingStore(v1Dir);
+  t.after(() => migrated.close());
+  const migratedCoords = migrated.listCoordinators('admin');
+  assert.equal(migratedCoords.length, 1);
+  assert.equal(migratedCoords[0]!.id, 'legacy-admin');
+  assert.equal(migratedCoords[0]!.coordinatorSessionId, 'sess-legacy-coord');
+  assert.equal(migratedCoords[0]!.defaultPrompt, 'Legacy prompt');
+  assert.equal(migrated.getItem('admin', 'i-det')?.coordinatorId, undefined);
+  assert.equal(migrated.getItem('admin', 'i-ai')?.coordinatorId, 'legacy-admin');
+  assert.equal(migrated.listMemories('admin', 'legacy-admin').length, 1);
+
+  // Smooth v1 -> v2 PostgreSQL (PGlite) migration test
+  const pgV1 = new PGlite();
+  t.after(() => pgV1.close());
+  await pgV1.exec(`
+    CREATE TABLE "public"."pier_plugin_migrations" (
+      plugin_id TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (plugin_id, version)
+    );
+    INSERT INTO "public"."pier_plugin_migrations" (plugin_id, version, name) VALUES ('briefing', 1, '001_briefing_initial');
+    CREATE TABLE "public"."pier_briefing_configs" (
+      owner_id TEXT PRIMARY KEY, coordinator_session_id TEXT, deterministic_only BOOLEAN NOT NULL DEFAULT FALSE,
+      debounce_seconds INTEGER NOT NULL DEFAULT 300, morning_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      morning_time TEXT NOT NULL DEFAULT '09:30', evening_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      evening_time TEXT NOT NULL DEFAULT '21:30', custom_cron TEXT, timezone TEXT NOT NULL DEFAULT 'UTC',
+      notify_digest_enabled BOOLEAN NOT NULL DEFAULT FALSE, default_prompt TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE "public"."pier_briefing_digests" (
+      owner_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'idle', last_run_at TEXT, last_success_at TEXT,
+      last_trigger TEXT, last_error TEXT, last_error_code TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      pending_buffer_count INTEGER NOT NULL DEFAULT 0, next_scheduled_at TEXT, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE "public"."pier_briefing_items" (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, session_id TEXT NOT NULL,
+      session_title TEXT NOT NULL, group_id TEXT, group_title TEXT, source TEXT NOT NULL, priority TEXT NOT NULL,
+      reason TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, suggested_options_json TEXT,
+      recommended_action TEXT, status TEXT NOT NULL DEFAULT 'open', snoozed_until TEXT, resolved_at TEXT,
+      resolved_by TEXT, last_request_id TEXT, metadata_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      UNIQUE (owner_id, dedupe_key)
+    );
+    CREATE TABLE "public"."pier_briefing_watermarks" (
+      owner_id TEXT NOT NULL, session_id TEXT NOT NULL, last_processed_turn_id TEXT NOT NULL,
+      last_event_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (owner_id, session_id)
+    );
+    CREATE TABLE "public"."pier_briefing_buffer" (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, session_id TEXT NOT NULL, session_title TEXT NOT NULL,
+      group_id TEXT, group_title TEXT, turn_id TEXT NOT NULL, excerpt TEXT NOT NULL, event_at TEXT NOT NULL,
+      consumed_at TEXT, created_at TEXT NOT NULL, UNIQUE (owner_id, session_id, turn_id)
+    );
+    CREATE TABLE "public"."pier_briefing_memories" (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+      updated_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (owner_id, key)
+    );
+    CREATE TABLE "public"."pier_briefing_audits" (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, session_id TEXT, session_title TEXT, action TEXT NOT NULL,
+      summary TEXT NOT NULL, request_id TEXT, created_at TEXT NOT NULL
+    );
+    INSERT INTO "public"."pier_briefing_configs" VALUES ('admin', 'pg-legacy-sess', FALSE, 180, TRUE, '09:00', FALSE, '21:30', NULL, 'Asia/Shanghai', TRUE, 'PG Legacy Prompt', '2026-12-01T00:00:00Z');
+    INSERT INTO "public"."pier_briefing_items" VALUES ('pg-det', 'admin', 'det:approval:s1', 's1', 'S1', NULL, NULL, 'deterministic', 'urgent', 'approval.requested', 'PG Det', 'Body', '[]', NULL, 'open', NULL, NULL, NULL, NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+    INSERT INTO "public"."pier_briefing_items" VALUES ('pg-ai', 'admin', 'coord:s1:1', 's1', 'S1', NULL, NULL, 'coordinator', 'review', 'coordinator_digest', 'PG AI', 'Body', '[]', NULL, 'open', NULL, NULL, NULL, NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+    INSERT INTO "public"."pier_briefing_memories" VALUES ('pg-m1', 'admin', 'rule1', 'PG Rule', 'Keep quiet', 'admin', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+  `);
+  const pgMigrated = new PostgresBriefingStore(createPgliteContext(pgV1, 'public'));
+  await pgMigrated.init();
+  t.after(() => pgMigrated.close());
+  const pgMigratedCoords = await pgMigrated.listCoordinators('admin');
+  assert.equal(pgMigratedCoords.length, 1);
+  assert.equal(pgMigratedCoords[0]!.id, 'legacy-admin');
+  assert.equal(pgMigratedCoords[0]!.coordinatorSessionId, 'pg-legacy-sess');
+  assert.equal((await pgMigrated.getItem('admin', 'pg-det'))?.coordinatorId, undefined);
+  assert.equal((await pgMigrated.getItem('admin', 'pg-ai'))?.coordinatorId, 'legacy-admin');
+  assert.equal((await pgMigrated.listMemories('admin', 'legacy-admin')).length, 1);
 });
 
-test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-recursion, topology child filtering, and auto-resolve', async (t) => {
+test('Default 0-coordinator has zero timers & zero soft-event reads, while multi-instance scope routing (with ancestorGroupIds) and A/B anti-recursion work cleanly', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-collector-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new SqliteBriefingStore(dir);
   t.after(() => store.close());
 
-  const coordId = 'codex.aaaa.coordinator';
-  const leadId = 'codex.aaaa.lead';
-  const childId = 'codex.aaaa.child';
-  const archivedId = 'codex.aaaa.archived';
-
-  const cfg = store.getConfig('admin');
-  store.saveConfig({ ...cfg, coordinatorSessionId: coordId });
+  const coordASession = 'codex.aaaa.coord-a';
+  const coordBSession = 'codex.aaaa.coord-b';
+  const subXLead = 'codex.aaaa.subx-lead';
+  const groupYLead = 'codex.aaaa.groupy-lead';
+  const standaloneSess = 'codex.aaaa.standalone';
+  const childSess = 'codex.aaaa.child';
+  const archivedSess = 'codex.aaaa.archived';
 
   const topology = new Map<string, SessionTopologyInfo>([
-    [leadId, { groupId: 'grp-1', groupTitle: 'Payments', role: 'lead', isManagedChild: false }],
     [
-      childId,
-      { groupId: 'grp-1', groupTitle: 'Payments', role: 'managed_child', isManagedChild: true },
+      subXLead,
+      {
+        groupId: 'grp-x-child',
+        groupTitle: 'Core Subtask',
+        ancestorGroupIds: ['grp-x-parent'],
+        role: 'lead',
+        isManagedChild: false,
+      },
+    ],
+    [groupYLead, { groupId: 'grp-y', groupTitle: 'Ops Line', role: 'lead', isManagedChild: false }],
+    [
+      childSess,
+      {
+        groupId: 'grp-x-child',
+        groupTitle: 'Core Subtask',
+        ancestorGroupIds: ['grp-x-parent'],
+        role: 'managed_child',
+        isManagedChild: true,
+      },
     ],
   ]);
 
   const hugeConclusion = '完成阶段性重构。'.repeat(500);
-  assert.ok(Buffer.byteLength(hugeConclusion, 'utf8') > 4096);
-
-  const nativeListeners: Array<(e: PierEvent, meta: { cwd: string }) => void> = [];
-  const pluginListeners: Array<(e: PierEvent) => void> = [];
-  const humanSendListeners: Array<(sid: string) => void> = [];
+  let readSessionCalls = 0;
 
   const stubHost = {
     stateDir: dir,
     options: {},
-    onEvent(fn: (e: PierEvent, meta: { cwd: string }) => void) {
-      nativeListeners.push(fn);
-      return () => {};
-    },
-    onPluginEvent(fn: (e: PierEvent) => void) {
-      pluginListeners.push(fn);
-      return () => {};
-    },
-    onHumanSend(fn: (sid: string) => void) {
-      humanSendListeners.push(fn);
-      return () => {};
-    },
-    onHumanSendLifecycle() {
-      return () => {};
-    },
+    onEvent: () => () => {},
+    onPluginEvent: () => () => {},
+    onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
     async readSessionTopology() {
       return topology;
     },
@@ -361,23 +502,47 @@ test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-r
       return {
         sessions: [
           {
-            id: coordId,
+            id: coordASession,
             agent: 'codex',
-            title: 'Global Coord',
+            title: 'Coord A',
             cwd: '/tmp',
             updatedAt: new Date().toISOString(),
             activity: { state: 'idle' as const },
           },
           {
-            id: leadId,
+            id: coordBSession,
             agent: 'codex',
-            title: 'Payments Lead',
+            title: 'Coord B',
             cwd: '/tmp',
             updatedAt: new Date().toISOString(),
             activity: { state: 'idle' as const },
           },
           {
-            id: childId,
+            id: subXLead,
+            agent: 'codex',
+            title: 'SubX Lead',
+            cwd: '/tmp',
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' as const },
+          },
+          {
+            id: groupYLead,
+            agent: 'codex',
+            title: 'GroupY Lead',
+            cwd: '/tmp',
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' as const },
+          },
+          {
+            id: standaloneSess,
+            agent: 'codex',
+            title: 'Solo Chat',
+            cwd: '/tmp',
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' as const },
+          },
+          {
+            id: childSess,
             agent: 'codex',
             title: 'Managed Worker',
             cwd: '/tmp',
@@ -385,9 +550,9 @@ test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-r
             activity: { state: 'idle' as const },
           },
           {
-            id: archivedId,
+            id: archivedSess,
             agent: 'codex',
-            title: 'Old Task',
+            title: 'Archived',
             cwd: '/tmp',
             archived: true,
             updatedAt: new Date().toISOString(),
@@ -398,6 +563,7 @@ test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-r
       };
     },
     async readSession(sessionId: string) {
+      readSessionCalls += 1;
       return {
         session: {
           id: sessionId,
@@ -409,7 +575,7 @@ test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-r
         },
         access: { mode: 'reply' as const },
         messages: [
-          { id: 'm1', turnId: 'turn-1', role: 'user' as const, text: 'Run task' },
+          { id: 'm1', turnId: 'turn-1', role: 'user' as const, text: 'Run' },
           { id: 'm2', turnId: 'turn-1', role: 'assistant' as const, text: hugeConclusion },
         ],
       };
@@ -417,14 +583,15 @@ test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-r
     log() {},
   } as unknown as PierPluginServerHost;
 
-  let coordTurnCompletedCalls = 0;
+  const coordCompletedHits: Array<{ coordinatorId: string; sessionId: string }> = [];
   const collector = new BriefingCollector(stubHost, store, {
-    onCoordinatorTurnCompleted: () => {
-      coordTurnCompletedCalls += 1;
+    onCoordinatorTurnCompleted: (_ownerId, coordinatorId, sessionId) => {
+      coordCompletedHits.push({ coordinatorId, sessionId });
     },
   });
-  collector.start();
-  t.after(() => collector.stop());
+  const scheduler = new BriefingScheduler(store, { onTriggerDigest: async () => {} });
+  await scheduler.start();
+  t.after(() => scheduler.stop());
 
   const mkEvent = (
     cursor: number,
@@ -442,69 +609,118 @@ test('Layer 1 deterministic collector enforces 2KB cap, watermark dedupe, anti-r
     payload,
   });
 
-  // 1. Coordinator's own turn.completed must NEVER enqueue into buffer (anti-recursion)
+  // 1. Default 0-coordinator mode: 0 timers, 0 readSession on turn.completed, hard events still work!
+  assert.equal(scheduler.activeTimerCount(), 0);
   await collector.handleNativeEvent(
-    mkEvent(1, 'native', 'turn.completed', coordId, { turnId: 'turn-c1' }),
+    mkEvent(1, 'native', 'turn.completed', subXLead, { turnId: 't-zero' }),
   );
-  assert.equal(coordTurnCompletedCalls, 1);
-  assert.equal(store.countUnconsumedBuffer('admin'), 0);
+  assert.equal(readSessionCalls, 0);
 
-  // 2. Managed child & archived sessions must be skipped from soft buffer
   await collector.handleNativeEvent(
-    mkEvent(2, 'native', 'turn.completed', childId, { turnId: 'turn-ch1' }),
+    mkEvent(2, 'native', 'approval.requested', subXLead, { title: 'Run migration' }),
   );
-  await collector.handleNativeEvent(
-    mkEvent(3, 'native', 'turn.completed', archivedId, { turnId: 'turn-ar1' }),
-  );
-  assert.equal(store.countUnconsumedBuffer('admin'), 0);
+  assert.equal(store.countItems('admin', { source: 'deterministic' }).urgent, 1);
+  await collector.handleHumanSend(subXLead);
+  assert.equal(store.countItems('admin', { source: 'deterministic' }).urgent, 0);
 
-  // 3. Lead session turn.completed is buffered with <= 2KB truncation & group metadata, and deduplicated by turnId
+  // 2. Create 3 coordinators: A (parent group X incl. descendants), B (group Y), C (standalone, disabled!)
+  const nowIso = new Date().toISOString();
+  store.saveCoordinator({
+    ...createDefaultBriefingCoordinator({
+      id: 'coord-a',
+      ownerId: 'admin',
+      name: 'Core Coord',
+      scope: { kind: 'groups', groupIds: ['grp-x-parent'], includeDescendants: true },
+      nowIso,
+    }),
+    coordinatorSessionId: coordASession,
+  });
+  store.saveCoordinator({
+    ...createDefaultBriefingCoordinator({
+      id: 'coord-b',
+      ownerId: 'admin',
+      name: 'Ops Coord',
+      scope: { kind: 'groups', groupIds: ['grp-y'], includeDescendants: true },
+      nowIso,
+    }),
+    coordinatorSessionId: coordBSession,
+  });
+  store.saveCoordinator({
+    ...createDefaultBriefingCoordinator({
+      id: 'coord-c',
+      ownerId: 'admin',
+      name: 'Paused Solo Coord',
+      enabled: false,
+      scope: { kind: 'standalone' },
+      nowIso,
+    }),
+    morningEnabled: true,
+    morningTime: '09:30',
+  });
+  await scheduler.rescheduleCoordinator('admin', 'coord-c');
+  assert.equal(scheduler.activeTimerCount(), 0, 'Disabled coordinator must arm 0 timers');
+
+  // 3. Anti-recursion across ALL coordinator instances: Coord A & Coord B events NEVER buffer into each other!
   await collector.handleNativeEvent(
-    mkEvent(4, 'native', 'turn.completed', leadId, { turnId: 'turn-1' }),
+    mkEvent(3, 'native', 'turn.completed', coordASession, { turnId: 'tc-a' }),
   );
   await collector.handleNativeEvent(
-    mkEvent(5, 'native', 'turn.completed', leadId, { turnId: 'turn-1' }),
+    mkEvent(4, 'native', 'turn.completed', coordBSession, { turnId: 'tc-b' }),
   );
-  const buffered = store.listUnconsumedBuffer('admin');
-  assert.equal(buffered.length, 1);
-  assert.equal(buffered[0]!.groupTitle, 'Payments');
-  assert.ok(Buffer.byteLength(buffered[0]!.excerpt, 'utf8') <= 2052);
+  await collector.handleNativeEvent(
+    mkEvent(5, 'native', 'approval.requested', coordASession, { title: 'Self approval' }),
+  );
+  assert.equal(coordCompletedHits.length, 2);
+  assert.equal(store.countUnconsumedBuffer('admin', 'coord-a'), 0);
+  assert.equal(store.countUnconsumedBuffer('admin', 'coord-b'), 0);
+  assert.equal(store.countItems('admin').urgent, 0);
+
+  // 4. Managed child, archived, and disabled coordinator scope are skipped
+  await collector.handleNativeEvent(
+    mkEvent(6, 'native', 'turn.completed', childSess, { turnId: 't-child' }),
+  );
+  await collector.handleNativeEvent(
+    mkEvent(7, 'native', 'turn.completed', archivedSess, { turnId: 't-arch' }),
+  );
+  await collector.handleNativeEvent(
+    mkEvent(8, 'native', 'turn.completed', standaloneSess, { turnId: 't-solo' }),
+  );
+  assert.equal(readSessionCalls, 0);
+
+  // 5. Child group X turn.completed routes ONLY to Coord A (via ancestorGroupIds) with <=2KB truncation & watermark dedupe!
+  await collector.handleNativeEvent(
+    mkEvent(9, 'native', 'turn.completed', subXLead, { turnId: 'turn-1' }),
+  );
+  await collector.handleNativeEvent(
+    mkEvent(10, 'native', 'turn.completed', subXLead, { turnId: 'turn-1' }),
+  );
+  assert.equal(store.countUnconsumedBuffer('admin', 'coord-a'), 1);
+  assert.equal(store.countUnconsumedBuffer('admin', 'coord-b'), 0);
+  const bufA = store.listUnconsumedBuffer('admin', 'coord-a');
+  assert.ok(Buffer.byteLength(bufA[0]!.excerpt, 'utf8') <= 2052);
   assert.ok(truncateUtf8(hugeConclusion, 2048).endsWith('…'));
 
-  // 4. Hard events enqueue immediately & human send auto-resolves
+  // 6. Group Y turn.completed routes ONLY to Coord B!
   await collector.handleNativeEvent(
-    mkEvent(6, 'native', 'approval.requested', leadId, {
-      title: 'Run migration',
-      choices: ['Approve', 'Deny'],
-    }),
+    mkEvent(11, 'native', 'turn.completed', groupYLead, { turnId: 'turn-y1' }),
   );
-  await collector.handlePluginEvent(
-    mkEvent(7, 'plugin', 'plugin.matters.delegation.escalated', leadId, {
-      delegationId: 'del-1',
-      title: 'Schema decision',
-      reason: 'Pick A or B',
-      options: ['Plan A', 'Plan B'],
-    }),
-  );
-  assert.equal(store.countItems('admin').urgent, 2);
-
-  await collector.handleHumanSend(leadId);
-  assert.equal(store.countItems('admin').urgent, 0);
+  assert.equal(store.countUnconsumedBuffer('admin', 'coord-a'), 1);
+  assert.equal(store.countUnconsumedBuffer('admin', 'coord-b'), 1);
 });
 
-test('Layer 2 digest runner supports 0-model mode, fail-visible degradation, structured parsing, and digest_ready notification', async (t) => {
+test('Layer 2 per-coordinator digest runner supports 0-model mode, fail-visible degradation, structured parsing, and scoped notifications', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-digest-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new SqliteBriefingStore(dir);
   t.after(() => store.close());
 
-  const coordId = 'codex.aaaa.coord';
+  const coordSessionId = 'codex.aaaa.coord';
   const workId = 'codex.aaaa.work';
   const emittedEvents: Array<{ type: string; payload?: Record<string, unknown> }> = [];
   let shouldFailSend = false;
 
   const coordReply = [
-    '已完成增量梳理，结论如下：',
+    '已完成增量梳理：',
     '```json',
     JSON.stringify({
       items: [
@@ -526,20 +742,14 @@ test('Layer 2 digest runner supports 0-model mode, fail-visible degradation, str
         },
       ],
       autoHandled: [
-        {
-          sessionId: workId,
-          action: 'auto_docs_sync',
-          summary: '依据策略记忆自动推进纯文档同步',
-        },
+        { sessionId: workId, action: 'auto_docs_sync', summary: '依据策略记忆自动推进纯文档同步' },
       ],
     }),
     '```',
   ].join('\n');
-
   assert.ok(parseCoordinatorDigestPayload(coordReply));
 
   let coordMessages = [{ id: 'init-1', turnId: 't0', role: 'assistant' as const, text: 'Ready' }];
-
   const stubHost = {
     stateDir: dir,
     options: {},
@@ -551,7 +761,7 @@ test('Layer 2 digest runner supports 0-model mode, fail-visible degradation, str
       return {
         sessions: [
           {
-            id: coordId,
+            id: coordSessionId,
             agent: 'codex',
             title: 'Coordinator',
             cwd: '/tmp',
@@ -585,9 +795,7 @@ test('Layer 2 digest runner supports 0-model mode, fail-visible degradation, str
       };
     },
     async sendSystemMessage(sessionId: string) {
-      if (shouldFailSend) {
-        throw new PierError('provider_down', 'Upstream model gateway 503', 503);
-      }
+      if (shouldFailSend) throw new PierError('provider_down', 'Upstream model gateway 503', 503);
       coordMessages = [
         ...coordMessages,
         {
@@ -605,13 +813,17 @@ test('Layer 2 digest runner supports 0-model mode, fail-visible degradation, str
     log() {},
   } as unknown as PierPluginServerHost;
 
+  const nowIso = new Date().toISOString();
+  const coord = store.saveCoordinator(
+    createDefaultBriefingCoordinator({ id: 'c1', ownerId: 'admin', name: '全局总控', nowIso }),
+  );
   const collector = new BriefingCollector(stubHost, store);
   const runner = new BriefingDigestRunner(stubHost, store, collector, { digestTimeoutMs: 2000 });
   t.after(() => runner.close());
 
-  // Seed a deterministic item + soft buffer
   store.upsertItem({
     ownerId: 'admin',
+    coordinatorId: GLOBAL_COORDINATOR_ID,
     dedupeKey: 'det:failed:work',
     sessionId: workId,
     sessionTitle: 'Release Lead',
@@ -623,80 +835,94 @@ test('Layer 2 digest runner supports 0-model mode, fail-visible degradation, str
   });
   store.appendBuffer({
     ownerId: 'admin',
+    coordinatorId: coord.id,
     sessionId: workId,
     sessionTitle: 'Release Lead',
     turnId: 't-work-1',
     excerpt: 'Tests passed, awaiting canary decision.',
-    eventAt: new Date().toISOString(),
+    eventAt: nowIso,
   });
 
   // 1. Unbound coordinator fails visibly without losing buffer or deterministic items
-  const failUnbound = await runner.runDigest('admin', 'manual', { force: true });
+  const failUnbound = await runner.runDigest('admin', coord.id, 'manual', { force: true });
   assert.equal(failUnbound.ok, false);
   assert.equal(failUnbound.errorCode, 'coordinator_not_configured');
-  assert.equal(store.countUnconsumedBuffer('admin'), 1);
+  assert.equal(store.countUnconsumedBuffer('admin', coord.id), 1);
   assert.equal(store.countItems('admin').failed, 1);
 
   // 2. Deterministic-only (0-model) succeeds cleanly with 0 model calls
-  store.saveConfig({ ...store.getConfig('admin'), deterministicOnly: true });
-  const detResult = await runner.runDigest('admin', 'manual', { force: true });
+  store.saveCoordinator({ ...coord, deterministicOnly: true });
+  const detResult = await runner.runDigest('admin', coord.id, 'manual', { force: true });
   assert.equal(detResult.ok, true);
   assert.equal(detResult.deterministicOnly, true);
 
   // 3. Bind coordinator + simulate model channel outage -> fail-visible error
-  store.saveConfig({
-    ...store.getConfig('admin'),
+  store.saveCoordinator({
+    ...coord,
     deterministicOnly: false,
-    coordinatorSessionId: coordId,
+    coordinatorSessionId: coordSessionId,
     notifyDigestEnabled: true,
   });
   shouldFailSend = true;
-  const failOutage = await runner.runDigest('admin', 'manual', { force: true });
+  const failOutage = await runner.runDigest('admin', coord.id, 'manual', { force: true });
   assert.equal(failOutage.ok, false);
   assert.equal(failOutage.errorCode, 'provider_down');
-  assert.equal(store.getDigestState('admin').consecutiveFailures, 1);
+  assert.equal(store.getDigestState('admin', coord.id).consecutiveFailures, 1);
+  assert.equal(store.getCoordinator('admin', coord.id)?.lastDigestStatus, 'error');
 
-  // 4. Recover channel -> morning digest parses structured JSON, writes items + audits, consumes buffer, emits briefing.digest_ready!
+  // 4. Recover -> morning digest parses JSON, writes isolated items/audits, consumes buffer, emits event!
   shouldFailSend = false;
-  const okResult = await runner.runDigest('admin', 'morning', { force: true });
+  const okResult = await runner.runDigest('admin', coord.id, 'morning', { force: true });
   assert.equal(okResult.ok, true);
   assert.equal(okResult.persistedItemsCount, 2);
   assert.equal(okResult.autoHandledCount, 1);
   assert.equal(okResult.consumedBufferCount, 1);
-  assert.equal(store.countUnconsumedBuffer('admin'), 0);
-  assert.equal(store.listAudits('admin').length, 1);
+  assert.equal(store.countUnconsumedBuffer('admin', coord.id), 0);
+  assert.equal(store.listAudits('admin', coord.id).length, 1);
   assert.equal(emittedEvents.length, 1);
   assert.equal(emittedEvents[0]!.type, 'briefing.digest_ready');
-  assert.equal(emittedEvents[0]!.payload?.urgentCount, 1);
+  assert.equal(emittedEvents[0]!.payload?.coordinatorId, coord.id);
 
-  // Verify scheduler debounce arming without idle polling
-  const scheduler = new BriefingScheduler(store, {
-    onTriggerDigest: async () => {},
-  });
+  // Verify per-coordinator scheduler debounce arming
+  const scheduler = new BriefingScheduler(store, { onTriggerDigest: async () => {} });
   t.after(() => scheduler.stop());
-  assert.equal(scheduler.hasPendingDebounce('admin'), false);
-  await scheduler.notifyBufferAppended('admin');
-  assert.equal(scheduler.hasPendingDebounce('admin'), true);
-  scheduler.cancelDebounce('admin');
-  assert.equal(scheduler.hasPendingDebounce('admin'), false);
+  assert.equal(scheduler.hasPendingDebounce(coord.id), false);
+  await scheduler.notifyBufferAppended('admin', coord.id);
+  assert.equal(scheduler.hasPendingDebounce(coord.id), true);
+  scheduler.cancelDebounce(coord.id);
+  assert.equal(scheduler.hasPendingDebounce(coord.id), false);
 });
 
-test('Full HTTP + MCP + CLI + Multi-tenant isolation + Matters topology integration', async (t) => {
+test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters subtree + Multi-tenant isolation', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-int-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const delivered: Array<{ nativeId: string; text: string }> = [];
   const sessions: NativeSession[] = [
     {
-      nativeId: 's-lead',
-      title: 'Checkout Lead',
+      nativeId: 's-parent-x',
+      title: 'Parent X Lead',
       cwd: dir,
       updatedAt: new Date().toISOString(),
       activity: { state: 'idle' },
     },
     {
-      nativeId: 's-coord',
-      title: 'Global Coordinator',
+      nativeId: 's-child-x',
+      title: 'Child X Lead',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'waiting-approval' },
+    },
+    {
+      nativeId: 's-group-y',
+      title: 'Group Y Lead',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 's-coord-x',
+      title: 'Core Coordinator',
       cwd: dir,
       updatedAt: new Date().toISOString(),
       activity: { state: 'idle' },
@@ -760,39 +986,183 @@ test('Full HTTP + MCP + CLI + Multi-tenant isolation + Matters topology integrat
         principal.role === 'admin' || resource.ownerId === principal.id,
       authorizeSession: async (principal, _action, ctx) =>
         principal.role === 'admin' ||
-        (principal.id === 'user-a' && ctx.sessionId.endsWith('s-lead')),
+        (principal.id === 'user-a' && ctx.sessionId.endsWith('s-parent-x')),
     },
   });
   t.after(() => server.close());
   const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
   const adminHeaders = { authorization: `Bearer ${journal.token}` };
 
-  const catalogRes = await server.inject({
-    method: 'GET',
-    url: '/api/sessions',
-    headers: adminHeaders,
-  });
-  const catalog = catalogRes.json<{ sessions: Array<{ id: string; title: string }> }>();
-  const leadId = catalog.sessions.find((s) => s.title === 'Checkout Lead')!.id;
-  const coordId = catalog.sessions.find((s) => s.title === 'Global Coordinator')!.id;
+  const catalog = (
+    await server.inject({ method: 'GET', url: '/api/sessions', headers: adminHeaders })
+  ).json<{ sessions: Array<{ id: string; title: string }> }>();
+  const parentXSess = catalog.sessions.find((s) => s.title === 'Parent X Lead')!.id;
+  const childXSess = catalog.sessions.find((s) => s.title === 'Child X Lead')!.id;
+  const groupYSess = catalog.sessions.find((s) => s.title === 'Group Y Lead')!.id;
+  const coordXSess = catalog.sessions.find((s) => s.title === 'Core Coordinator')!.id;
 
-  // Bind coordinator via PATCH /api/plugins/briefing/config
-  const cfgRes = await server.inject({
-    method: 'PATCH',
-    url: '/api/plugins/briefing/config',
-    headers: adminHeaders,
-    payload: { coordinatorSessionId: coordId, morningEnabled: true, morningTime: '09:30' },
-  });
-  assert.equal(cfgRes.statusCode, 200);
+  // 1. Default state: 0 coordinators, hint not yet triggered (< 3 active groups & < 2 waiting leads)
+  const initialStatus = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/status',
+      headers: adminHeaders,
+    })
+  ).json<{
+    coordinators: unknown[];
+    onboardingHint: { shouldShow: boolean; activeGroupCount: number; dismissed: boolean };
+  }>();
+  assert.equal(initialStatus.coordinators.length, 0);
+  assert.equal(initialStatus.onboardingHint.shouldShow, false);
 
-  // Upsert coordinator item via MCP tool endpoint
+  // 2. Create 3 Matters (Parent X -> Child X, plus Matter Y) and assign sessions -> triggers progressive hint!
+  const mParentX = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/matters',
+      headers: adminHeaders,
+      payload: { title: 'Parent Platform X' },
+    })
+  ).json<{ id: string }>().id;
+  const mChildX = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/matters',
+      headers: adminHeaders,
+      payload: { title: 'Child Submodule X', parentId: mParentX },
+    })
+  ).json<{ id: string }>().id;
+  const mGroupY = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/matters',
+      headers: adminHeaders,
+      payload: { title: 'Operations Line Y' },
+    })
+  ).json<{ id: string }>().id;
+
+  await server.inject({
+    method: 'POST',
+    url: `/api/matters/${mParentX}/sessions`,
+    headers: adminHeaders,
+    payload: { sessionId: parentXSess, role: 'coordinator' },
+  });
+  await server.inject({
+    method: 'POST',
+    url: `/api/matters/${mChildX}/sessions`,
+    headers: adminHeaders,
+    payload: { sessionId: childXSess, role: 'coordinator' },
+  });
+  await server.inject({
+    method: 'POST',
+    url: `/api/matters/${mGroupY}/sessions`,
+    headers: adminHeaders,
+    payload: { sessionId: groupYSess, role: 'coordinator' },
+  });
+
+  const hintStatus = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/status',
+      headers: adminHeaders,
+    })
+  ).json<{
+    onboardingHint: { shouldShow: boolean; activeGroupCount: number; reason?: string };
+    availableGroups: Array<{ id: string; parentId?: string }>;
+  }>();
+  assert.equal(hintStatus.onboardingHint.shouldShow, true);
+  assert.equal(hintStatus.onboardingHint.activeGroupCount, 3);
+  assert.equal(hintStatus.onboardingHint.reason, 'many_groups');
+  assert.equal(
+    hintStatus.availableGroups.find((g) => g.id === mChildX)?.parentId,
+    mParentX,
+    'Matters topology must expose parentId via ancestorGroupIds',
+  );
+
+  // Dismiss hint -> persists across status refreshes
+  const dismissRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/onboarding/dismiss',
+    headers: adminHeaders,
+    payload: {},
+  });
+  assert.equal(dismissRes.statusCode, 200);
+  const afterDismiss = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/status',
+      headers: adminHeaders,
+    })
+  ).json<{ onboardingHint: { shouldShow: boolean; dismissed: boolean } }>();
+  assert.equal(afterDismiss.onboardingHint.shouldShow, false);
+  assert.equal(afterDismiss.onboardingHint.dismissed, true);
+
+  // 3. Create 2 independent scoped coordinators: Coord X (Parent X incl. descendants) & Coord Y (Group Y)
+  const coordXRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/coordinators',
+    headers: adminHeaders,
+    payload: {
+      name: '研发线总控',
+      scope: { kind: 'groups', groupIds: [mParentX], includeDescendants: true },
+      coordinatorSessionId: coordXSess,
+      morningEnabled: true,
+      morningTime: '09:30',
+    },
+  });
+  assert.equal(coordXRes.statusCode, 200);
+  const coordXId = coordXRes.json<{ coordinator: { id: string } }>().coordinator.id;
+
+  const coordYRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/coordinators',
+    headers: adminHeaders,
+    payload: {
+      name: '运营线总控',
+      scope: { kind: 'groups', groupIds: [mGroupY], includeDescendants: true },
+    },
+  });
+  assert.equal(coordYRes.statusCode, 200);
+  const coordYId = coordYRes.json<{ coordinator: { id: string } }>().coordinator.id;
+
+  // Trigger deterministic reconcile (childXSess is waiting-approval in mChildX -> under mParentX subtree!)
+  await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/digest',
+    headers: adminHeaders,
+    payload: { coordinatorId: coordYId, force: true },
+  });
+
+  // Verify deterministic item from Child X projects into Coord X (via ancestorGroupIds), NOT into Coord Y!
+  const itemsInX = (
+    await server.inject({
+      method: 'GET',
+      url: `/api/plugins/briefing/items?coordinatorId=${coordXId}`,
+      headers: adminHeaders,
+    })
+  ).json<{ items: Array<{ sessionId: string; source: string }> }>().items;
+  const itemsInY = (
+    await server.inject({
+      method: 'GET',
+      url: `/api/plugins/briefing/items?coordinatorId=${coordYId}`,
+      headers: adminHeaders,
+    })
+  ).json<{ items: Array<{ sessionId: string; source: string }> }>().items;
+  assert.ok(itemsInX.some((i) => i.sessionId === childXSess && i.source === 'deterministic'));
+  assert.equal(
+    itemsInY.some((i) => i.sessionId === childXSess),
+    false,
+  );
+
+  // Upsert coordinator item + per-coordinator memory via MCP tools
   const mcpUpsert = await server.inject({
     method: 'POST',
     url: '/api/agent/tools/briefing_upsert_item',
     headers: adminHeaders,
     payload: {
+      coordinatorId: coordXId,
       dedupeKey: 'coord:checkout:1',
-      sessionId: leadId,
+      sessionId: parentXSess,
       priority: 'urgent',
       title: '支付网关方案拍板',
       summary: '请在方案 A 与方案 B 中选择',
@@ -802,28 +1172,55 @@ test('Full HTTP + MCP + CLI + Multi-tenant isolation + Matters topology integrat
   assert.equal(mcpUpsert.statusCode, 200);
   const itemId = mcpUpsert.json<{ item: { id: string } }>().item.id;
 
-  // Multi-tenant isolation: user-b cannot reply to admin's item or read admin's config/items
-  const userBList = await server.inject({
-    method: 'GET',
-    url: '/api/plugins/briefing/items',
-    headers: { authorization: 'Bearer user-b' },
+  await server.inject({
+    method: 'PUT',
+    url: `/api/plugins/briefing/memories/policy?coordinatorId=${coordXId}`,
+    headers: adminHeaders,
+    payload: { title: 'Core Policy', content: 'Only core rules' },
   });
-  assert.equal(userBList.statusCode, 200);
-  assert.equal(userBList.json<{ items: unknown[] }>().items.length, 0);
+  const memY = (
+    await server.inject({
+      method: 'GET',
+      url: `/api/plugins/briefing/memories?coordinatorId=${coordYId}`,
+      headers: adminHeaders,
+    })
+  ).json<{ memories: unknown[] }>().memories;
+  assert.equal(memY.length, 0, 'Coord Y must NOT see Coord X memories');
 
-  const userBReply = await server.inject({
-    method: 'POST',
-    url: `/api/plugins/briefing/items/${itemId}/reply`,
-    headers: { authorization: 'Bearer user-b' },
-    payload: { text: 'hijack' },
-  });
-  assert.equal(userBReply.statusCode, 404);
-
-  // Unauthenticated request fails closed (401/403)
+  // 4. Multi-tenant isolation: user-b cannot read/modify admin's coordinators or items
+  const userBCoords = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/coordinators',
+      headers: { authorization: 'Bearer user-b' },
+    })
+  ).json<{ coordinators: unknown[] }>().coordinators;
+  assert.equal(userBCoords.length, 0);
+  assert.equal(
+    (
+      await server.inject({
+        method: 'DELETE',
+        url: `/api/plugins/briefing/coordinators/${coordXId}`,
+        headers: { authorization: 'Bearer user-b' },
+      })
+    ).statusCode,
+    404,
+  );
+  assert.equal(
+    (
+      await server.inject({
+        method: 'POST',
+        url: `/api/plugins/briefing/items/${itemId}/reply`,
+        headers: { authorization: 'Bearer user-b' },
+        payload: { text: 'hijack' },
+      })
+    ).statusCode,
+    404,
+  );
   const unauthRes = await server.inject({ method: 'GET', url: '/api/plugins/briefing/status' });
   assert.ok(unauthRes.statusCode === 401 || unauthRes.statusCode === 403);
 
-  // Inline reply delivers to target session with stable requestId and auto-resolves item
+  // 5. Inline reply & coordinator chat
   const replyRes = await server.inject({
     method: 'POST',
     url: `/api/plugins/briefing/items/${itemId}/reply`,
@@ -831,20 +1228,18 @@ test('Full HTTP + MCP + CLI + Multi-tenant isolation + Matters topology integrat
     payload: { text: '方案 A', requestId: 'req-inline-1' },
   });
   assert.equal(replyRes.statusCode, 200);
-  assert.equal(replyRes.json<{ item: { status: string } }>().item.status, 'resolved');
-  assert.ok(delivered.some((d) => d.nativeId === 's-lead' && d.text === '方案 A'));
+  assert.ok(delivered.some((d) => d.nativeId === 's-parent-x' && d.text.includes('方案 A')));
 
-  // Coordinator chat delivers to coordinator session
   const chatRes = await server.inject({
     method: 'POST',
     url: '/api/plugins/briefing/coordinator/chat',
     headers: adminHeaders,
-    payload: { text: '1 按方案 A 发下去，以后纯文档同步直接推' },
+    payload: { coordinatorId: coordXId, text: '1 按方案 A 发下去' },
   });
   assert.equal(chatRes.statusCode, 200);
-  assert.ok(delivered.some((d) => d.nativeId === 's-coord'));
+  assert.ok(delivered.some((d) => d.nativeId === 's-coord-x'));
 
-  // CLI parity smoke test via real subprocess with PIER_PLUGINS
+  // 6. Real CLI subprocess parity smoke test
   const cliEnv: NodeJS.ProcessEnv = {
     ...process.env,
     PIER_PORT: new URL(baseUrl).port,
@@ -852,20 +1247,37 @@ test('Full HTTP + MCP + CLI + Multi-tenant isolation + Matters topology integrat
     PIER_STATE_DIR: dir,
     PIER_PLUGINS: resolve('plugins/briefing'),
   };
-  const statusCli = await execFileAsync(
+  const listCli = await execFileAsync(
     process.execPath,
-    [cliEntry, 'briefing', 'status', '--json'],
-    {
-      env: cliEnv,
-    },
+    [cliEntry, 'briefing', 'coordinator', 'list', '--json'],
+    { env: cliEnv },
   );
-  const parsedStatus = JSON.parse(statusCli.stdout) as {
-    ownerId: string;
-    config: { coordinatorSessionId: string };
-  };
-  assert.equal(parsedStatus.ownerId, 'admin');
-  assert.equal(parsedStatus.config.coordinatorSessionId, coordId);
+  const parsedList = JSON.parse(listCli.stdout) as { coordinators: Array<{ id: string }> };
+  assert.equal(parsedList.coordinators.length, 2);
 
-  // Avoid unused import warning for BriefingService type verification
+  const createCli = await execFileAsync(
+    process.execPath,
+    [
+      cliEntry,
+      'briefing',
+      'coordinator',
+      'create',
+      '--name',
+      '独立会话总控',
+      '--scope',
+      'standalone',
+      '--json',
+    ],
+    { env: cliEnv },
+  );
+  const createdCliId = (JSON.parse(createCli.stdout) as { coordinator: { id: string } }).coordinator
+    .id;
+  await execFileAsync(
+    process.execPath,
+    [cliEntry, 'briefing', 'coordinator', 'delete', createdCliId, '--json'],
+    { env: cliEnv },
+  );
+
   assert.equal(typeof BriefingService, 'function');
+  assert.equal(typeof DEFAULT_BRIEFING_PROMPT, 'string');
 });

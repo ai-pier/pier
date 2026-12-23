@@ -1,0 +1,288 @@
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import {
+  createDefaultDigestState,
+  type BriefingCoordinator,
+  type BriefingDigestState,
+  type BriefingOwnerPrefs,
+} from './model.ts';
+import { SQLITE_MIGRATE_V1_TO_V2_SQL, SQLITE_V2_SCHEMA_SQL } from './store-migrations.ts';
+import {
+  rowToCoordinator,
+  rowToDigestState,
+  rowToOwnerPrefs,
+  type BriefingCoordinatorRow,
+  type BriefingDigestRow,
+  type BriefingOwnerPrefsRow,
+} from './store-schema.ts';
+
+export function initSqliteBriefingSchema(db: DatabaseSync): void {
+  const hasCoordinators = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'briefing_coordinators'",
+    )
+    .get() as { name?: string } | undefined;
+  const hasLegacyConfigs = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'briefing_configs'")
+    .get() as { name?: string } | undefined;
+
+  if (!hasCoordinators && hasLegacyConfigs) {
+    db.exec(SQLITE_MIGRATE_V1_TO_V2_SQL);
+  } else {
+    db.exec(SQLITE_V2_SCHEMA_SQL);
+  }
+}
+
+export class SqliteBriefingCoordinatorRepo {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  private queryOne<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...params) as unknown as T | undefined;
+  }
+
+  private queryAll<T>(sql: string, ...params: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...params) as unknown as T[];
+  }
+
+  getOwnerPrefs(ownerId: string): BriefingOwnerPrefs {
+    const row = this.queryOne<BriefingOwnerPrefsRow>(
+      'SELECT * FROM briefing_owner_prefs WHERE owner_id = ?',
+      ownerId,
+    );
+    return row ? rowToOwnerPrefs(row) : { ownerId, updatedAt: new Date().toISOString() };
+  }
+
+  saveOwnerPrefs(prefs: BriefingOwnerPrefs): BriefingOwnerPrefs {
+    this.db
+      .prepare(
+        `INSERT INTO briefing_owner_prefs (owner_id, hint_dismissed_at, default_coordinator_id, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(owner_id) DO UPDATE SET
+           hint_dismissed_at = excluded.hint_dismissed_at,
+           default_coordinator_id = excluded.default_coordinator_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        prefs.ownerId,
+        prefs.hintDismissedAt ?? null,
+        prefs.defaultCoordinatorId ?? null,
+        prefs.updatedAt,
+      );
+    return this.getOwnerPrefs(prefs.ownerId);
+  }
+
+  listKnownOwners(): string[] {
+    const rows = this.queryAll<{ owner_id: string }>(
+      `SELECT owner_id FROM briefing_owner_prefs
+       UNION
+       SELECT owner_id FROM briefing_coordinators
+       UNION
+       SELECT owner_id FROM briefing_items
+       ORDER BY owner_id ASC`,
+    );
+    return rows.map((r) => r.owner_id);
+  }
+
+  listCoordinators(ownerId: string): BriefingCoordinator[] {
+    return this.queryAll<BriefingCoordinatorRow>(
+      'SELECT * FROM briefing_coordinators WHERE owner_id = ? ORDER BY created_at ASC, id ASC',
+      ownerId,
+    ).map(rowToCoordinator);
+  }
+
+  listAllCoordinators(): BriefingCoordinator[] {
+    return this.queryAll<BriefingCoordinatorRow>(
+      'SELECT * FROM briefing_coordinators ORDER BY owner_id ASC, created_at ASC, id ASC',
+    ).map(rowToCoordinator);
+  }
+
+  getCoordinator(ownerId: string, id: string): BriefingCoordinator | undefined {
+    const row = this.queryOne<BriefingCoordinatorRow>(
+      'SELECT * FROM briefing_coordinators WHERE owner_id = ? AND id = ?',
+      ownerId,
+      id,
+    );
+    return row ? rowToCoordinator(row) : undefined;
+  }
+
+  findCoordinatorsBySessionId(sessionId: string): BriefingCoordinator[] {
+    return this.queryAll<BriefingCoordinatorRow>(
+      'SELECT * FROM briefing_coordinators WHERE coordinator_session_id = ? ORDER BY created_at ASC',
+      sessionId,
+    ).map(rowToCoordinator);
+  }
+
+  saveCoordinator(coord: BriefingCoordinator): BriefingCoordinator {
+    this.db
+      .prepare(
+        `INSERT INTO briefing_coordinators (
+          id, owner_id, name, enabled, scope_json, coordinator_session_id,
+          deterministic_only, default_prompt, debounce_seconds,
+          morning_enabled, morning_time, evening_enabled, evening_time,
+          custom_cron, timezone, notify_digest_enabled,
+          last_digest_at, last_digest_status, last_digest_error, last_digest_error_code,
+          consecutive_failures, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          enabled = excluded.enabled,
+          scope_json = excluded.scope_json,
+          coordinator_session_id = excluded.coordinator_session_id,
+          deterministic_only = excluded.deterministic_only,
+          default_prompt = excluded.default_prompt,
+          debounce_seconds = excluded.debounce_seconds,
+          morning_enabled = excluded.morning_enabled,
+          morning_time = excluded.morning_time,
+          evening_enabled = excluded.evening_enabled,
+          evening_time = excluded.evening_time,
+          custom_cron = excluded.custom_cron,
+          timezone = excluded.timezone,
+          notify_digest_enabled = excluded.notify_digest_enabled,
+          last_digest_at = excluded.last_digest_at,
+          last_digest_status = excluded.last_digest_status,
+          last_digest_error = excluded.last_digest_error,
+          last_digest_error_code = excluded.last_digest_error_code,
+          consecutive_failures = excluded.consecutive_failures,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        coord.id,
+        coord.ownerId,
+        coord.name,
+        coord.enabled ? 1 : 0,
+        JSON.stringify(coord.scope),
+        coord.coordinatorSessionId ?? null,
+        coord.deterministicOnly ? 1 : 0,
+        coord.defaultPrompt,
+        coord.debounceSeconds,
+        coord.morningEnabled ? 1 : 0,
+        coord.morningTime,
+        coord.eveningEnabled ? 1 : 0,
+        coord.eveningTime,
+        coord.customCron ?? null,
+        coord.timezone,
+        coord.notifyDigestEnabled ? 1 : 0,
+        coord.lastDigestAt ?? null,
+        coord.lastDigestStatus,
+        coord.lastDigestError ?? null,
+        coord.lastDigestErrorCode ?? null,
+        coord.consecutiveFailures,
+        coord.createdAt,
+        coord.updatedAt,
+      );
+    return this.getCoordinator(coord.ownerId, coord.id)!;
+  }
+
+  deleteCoordinator(ownerId: string, id: string): boolean {
+    const existing = this.getCoordinator(ownerId, id);
+    if (!existing) return false;
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare('DELETE FROM briefing_items WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare('DELETE FROM briefing_watermarks WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare('DELETE FROM briefing_buffer WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare('DELETE FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare('DELETE FROM briefing_audits WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare('DELETE FROM briefing_digests WHERE owner_id = ? AND coordinator_id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare('DELETE FROM briefing_coordinators WHERE owner_id = ? AND id = ?')
+        .run(ownerId, id);
+      this.db
+        .prepare(
+          `UPDATE briefing_owner_prefs
+              SET default_coordinator_id = NULL, updated_at = ?
+            WHERE owner_id = ? AND default_coordinator_id = ?`,
+        )
+        .run(new Date().toISOString(), ownerId, id);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  getDigestState(ownerId: string, coordinatorId: string): BriefingDigestState {
+    const row = this.queryOne<BriefingDigestRow>(
+      'SELECT * FROM briefing_digests WHERE owner_id = ? AND coordinator_id = ?',
+      ownerId,
+      coordinatorId,
+    );
+    return row
+      ? rowToDigestState(row)
+      : createDefaultDigestState(ownerId, new Date().toISOString(), coordinatorId);
+  }
+
+  saveDigestState(coordinatorId: string, state: BriefingDigestState): BriefingDigestState {
+    this.db
+      .prepare(
+        `INSERT INTO briefing_digests (
+          coordinator_id, owner_id, status, last_run_at, last_success_at, last_trigger,
+          last_error, last_error_code, consecutive_failures, pending_buffer_count,
+          next_scheduled_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(coordinator_id) DO UPDATE SET
+          status = excluded.status,
+          last_run_at = excluded.last_run_at,
+          last_success_at = excluded.last_success_at,
+          last_trigger = excluded.last_trigger,
+          last_error = excluded.last_error,
+          last_error_code = excluded.last_error_code,
+          consecutive_failures = excluded.consecutive_failures,
+          pending_buffer_count = excluded.pending_buffer_count,
+          next_scheduled_at = excluded.next_scheduled_at,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        coordinatorId,
+        state.ownerId,
+        state.status,
+        state.lastRunAt ?? null,
+        state.lastSuccessAt ?? null,
+        state.lastTrigger ?? null,
+        state.lastError ?? null,
+        state.lastErrorCode ?? null,
+        state.consecutiveFailures,
+        state.pendingBufferCount,
+        state.nextScheduledAt ?? null,
+        state.updatedAt,
+      );
+    this.db
+      .prepare(
+        `UPDATE briefing_coordinators SET
+          last_digest_at = ?,
+          last_digest_status = ?,
+          last_digest_error = ?,
+          last_digest_error_code = ?,
+          consecutive_failures = ?,
+          updated_at = ?
+        WHERE owner_id = ? AND id = ?`,
+      )
+      .run(
+        state.lastRunAt ?? null,
+        state.status,
+        state.lastError ?? null,
+        state.lastErrorCode ?? null,
+        state.consecutiveFailures,
+        state.updatedAt,
+        state.ownerId,
+        coordinatorId,
+      );
+    return this.getDigestState(state.ownerId, coordinatorId);
+  }
+}

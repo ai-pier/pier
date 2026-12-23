@@ -1,5 +1,16 @@
 import { z } from 'zod';
 import { getDefaultTimezone } from './cron-schedule.ts';
+import {
+  briefingCoordinatorScopeSchema,
+  DEFAULT_COORDINATOR_SCOPE,
+  normalizeCoordinatorScope,
+  type BriefingAvailableGroup,
+  type BriefingCoordinatorScope,
+} from './coordinator-scope.ts';
+
+export * from './coordinator-scope.ts';
+
+export const GLOBAL_COORDINATOR_ID = '';
 
 export const briefingPriorities = ['urgent', 'review', 'failed', 'digest'] as const;
 export type BriefingPriority = (typeof briefingPriorities)[number];
@@ -33,6 +44,7 @@ export const briefingLimits = {
   maxOptions: 6,
   recommendedActionMaxChars: 280,
   promptMaxChars: 8000,
+  coordinatorNameMaxChars: 80,
   memoryTitleMaxChars: 120,
   memoryContentMaxChars: 4000,
   maxDebounceSeconds: 86_400,
@@ -42,6 +54,8 @@ export const briefingLimits = {
   defaultDebounceSeconds: 300,
   defaultMorningTime: '09:30',
   defaultEveningTime: '21:30',
+  onboardingMinActiveGroups: 3,
+  onboardingMinWaitingLeads: 2,
 } as const;
 
 export const DEFAULT_BRIEFING_PROMPT = [
@@ -60,6 +74,7 @@ export const DEFAULT_BRIEFING_PROMPT = [
 export interface BriefingItem {
   id: string;
   ownerId: string;
+  coordinatorId?: string;
   dedupeKey: string;
   sessionId: string;
   sessionTitle: string;
@@ -84,6 +99,7 @@ export interface BriefingItem {
 
 export interface BriefingWatermark {
   ownerId: string;
+  coordinatorId: string;
   sessionId: string;
   lastProcessedTurnId: string;
   lastEventAt: string;
@@ -93,6 +109,7 @@ export interface BriefingWatermark {
 export interface BriefingBufferEntry {
   id: string;
   ownerId: string;
+  coordinatorId: string;
   sessionId: string;
   sessionTitle: string;
   groupId?: string;
@@ -107,6 +124,7 @@ export interface BriefingBufferEntry {
 export interface BriefingMemoryEntry {
   id: string;
   ownerId: string;
+  coordinatorId?: string;
   key: string;
   title: string;
   content: string;
@@ -118,6 +136,7 @@ export interface BriefingMemoryEntry {
 export interface BriefingAuditRecord {
   id: string;
   ownerId: string;
+  coordinatorId?: string;
   sessionId?: string;
   sessionTitle?: string;
   action: string;
@@ -128,6 +147,7 @@ export interface BriefingAuditRecord {
 
 export interface BriefingConfig {
   ownerId: string;
+  coordinatorId?: string;
   coordinatorSessionId?: string;
   deterministicOnly: boolean;
   debounceSeconds: number;
@@ -142,8 +162,51 @@ export interface BriefingConfig {
   updatedAt: string;
 }
 
+export interface BriefingCoordinator {
+  id: string;
+  ownerId: string;
+  name: string;
+  enabled: boolean;
+  scope: BriefingCoordinatorScope;
+  coordinatorSessionId?: string;
+  deterministicOnly: boolean;
+  defaultPrompt: string;
+  debounceSeconds: number;
+  morningEnabled: boolean;
+  morningTime: string;
+  eveningEnabled: boolean;
+  eveningTime: string;
+  customCron?: string;
+  timezone: string;
+  notifyDigestEnabled: boolean;
+  lastDigestAt?: string;
+  lastDigestStatus: BriefingDigestStatus;
+  lastDigestError?: string;
+  lastDigestErrorCode?: string;
+  consecutiveFailures: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BriefingOwnerPrefs {
+  ownerId: string;
+  hintDismissedAt?: string;
+  defaultCoordinatorId?: string;
+  updatedAt: string;
+}
+
+export interface BriefingOnboardingHint {
+  shouldShow: boolean;
+  dismissed: boolean;
+  dismissedAt?: string;
+  activeGroupCount: number;
+  waitingLeadCount: number;
+  reason?: 'many_groups' | 'many_waiting_leads';
+}
+
 export interface BriefingDigestState {
   ownerId: string;
+  coordinatorId?: string;
   status: BriefingDigestStatus;
   lastRunAt?: string;
   lastSuccessAt?: string;
@@ -165,25 +228,47 @@ export interface BriefingCounts {
   actionable: number;
 }
 
+export interface BriefingCoordinatorSessionInfo {
+  id: string;
+  title: string;
+  agent: string;
+  activityState: string;
+  available: boolean;
+}
+
+export interface BriefingCoordinatorSummary extends BriefingCoordinator {
+  digest: BriefingDigestState;
+  counts: BriefingCounts;
+  coordinatorSession?: BriefingCoordinatorSessionInfo;
+}
+
 export interface BriefingStatusSnapshot {
   ownerId: string;
   counts: BriefingCounts;
+  deterministicCounts: BriefingCounts;
   config: BriefingConfig;
   digest: BriefingDigestState;
-  coordinatorSession?: {
-    id: string;
-    title: string;
-    agent: string;
-    activityState: string;
-    available: boolean;
-  };
+  coordinatorSession?: BriefingCoordinatorSessionInfo;
+  activeCoordinatorId?: string;
+  defaultCoordinatorId?: string;
+  coordinators: BriefingCoordinatorSummary[];
+  onboardingHint: BriefingOnboardingHint;
+  availableGroups: BriefingAvailableGroup[];
   defaultPromptTemplate: string;
 }
 
-export function createDefaultBriefingConfig(ownerId: string, nowIso: string): BriefingConfig {
+export function createEmptyBriefingCounts(): BriefingCounts {
+  return { urgent: 0, review: 0, failed: 0, digest: 0, snoozed: 0, actionable: 0 };
+}
+
+export function createDefaultBriefingConfig(
+  ownerId: string,
+  nowIso: string,
+  options?: { deterministicOnly?: boolean },
+): BriefingConfig {
   return {
     ownerId,
-    deterministicOnly: false,
+    deterministicOnly: options?.deterministicOnly ?? true,
     debounceSeconds: briefingLimits.defaultDebounceSeconds,
     morningEnabled: false,
     morningTime: briefingLimits.defaultMorningTime,
@@ -196,9 +281,63 @@ export function createDefaultBriefingConfig(ownerId: string, nowIso: string): Br
   };
 }
 
-export function createDefaultDigestState(ownerId: string, nowIso: string): BriefingDigestState {
+export function createDefaultBriefingCoordinator(input: {
+  id: string;
+  ownerId: string;
+  name?: string;
+  enabled?: boolean;
+  scope?: BriefingCoordinatorScope;
+  nowIso: string;
+}): BriefingCoordinator {
+  return {
+    id: input.id,
+    ownerId: input.ownerId,
+    name: input.name?.trim() || '全局总控',
+    enabled: input.enabled ?? true,
+    scope: normalizeCoordinatorScope(input.scope ?? DEFAULT_COORDINATOR_SCOPE),
+    deterministicOnly: false,
+    defaultPrompt: DEFAULT_BRIEFING_PROMPT,
+    debounceSeconds: briefingLimits.defaultDebounceSeconds,
+    morningEnabled: false,
+    morningTime: briefingLimits.defaultMorningTime,
+    eveningEnabled: false,
+    eveningTime: briefingLimits.defaultEveningTime,
+    timezone: getDefaultTimezone(),
+    notifyDigestEnabled: false,
+    lastDigestStatus: 'idle',
+    consecutiveFailures: 0,
+    createdAt: input.nowIso,
+    updatedAt: input.nowIso,
+  };
+}
+
+export function coordinatorToBriefingConfig(coord: BriefingCoordinator): BriefingConfig {
+  return {
+    ownerId: coord.ownerId,
+    coordinatorId: coord.id,
+    ...(coord.coordinatorSessionId && { coordinatorSessionId: coord.coordinatorSessionId }),
+    deterministicOnly: coord.deterministicOnly,
+    debounceSeconds: coord.debounceSeconds,
+    morningEnabled: coord.morningEnabled,
+    morningTime: coord.morningTime,
+    eveningEnabled: coord.eveningEnabled,
+    eveningTime: coord.eveningTime,
+    ...(coord.customCron && { customCron: coord.customCron }),
+    timezone: coord.timezone,
+    notifyDigestEnabled: coord.notifyDigestEnabled,
+    defaultPrompt: coord.defaultPrompt,
+    updatedAt: coord.updatedAt,
+  };
+}
+
+export function createDefaultDigestState(
+  ownerId: string,
+  nowIso: string,
+  coordinatorId?: string,
+): BriefingDigestState {
   return {
     ownerId,
+    ...(coordinatorId && { coordinatorId }),
     status: 'idle',
     consecutiveFailures: 0,
     pendingBufferCount: 0,
@@ -216,12 +355,41 @@ export function truncateUtf8(input: string, maxBytes: number): string {
   const buf = Buffer.from(normalized, 'utf8');
   if (buf.byteLength <= maxBytes) return normalized;
   let end = maxBytes;
-  // Walk back past UTF-8 continuation bytes (10xxxxxx) to avoid splitting a code point.
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
   return buf.subarray(0, end).toString('utf8').trimEnd() + '…';
 }
 
+const coordinatorSharedFields = {
+  name: z.string().trim().min(1).max(briefingLimits.coordinatorNameMaxChars).optional(),
+  enabled: z.boolean().optional(),
+  scope: briefingCoordinatorScopeSchema.optional(),
+  coordinatorSessionId: z.string().trim().max(256).nullable().optional(),
+  deterministicOnly: z.boolean().optional(),
+  debounceSeconds: z.number().int().min(0).max(briefingLimits.maxDebounceSeconds).optional(),
+  debounceSec: z.number().int().min(0).max(briefingLimits.maxDebounceSeconds).optional(),
+  morningEnabled: z.boolean().optional(),
+  morningTime: z.string().regex(briefingTimePattern, 'Expected HH:MM (24-hour)').optional(),
+  eveningEnabled: z.boolean().optional(),
+  eveningTime: z.string().regex(briefingTimePattern, 'Expected HH:MM (24-hour)').optional(),
+  customCron: z.string().trim().max(120).nullable().optional(),
+  timezone: z.string().trim().min(1).max(64).optional(),
+  notifyDigestEnabled: z.boolean().optional(),
+  notifyEnabled: z.boolean().optional(),
+  defaultPrompt: z.string().min(1).max(briefingLimits.promptMaxChars).optional(),
+  resetPrompt: z.boolean().optional(),
+  setAsDefault: z.boolean().optional(),
+};
+
+export const briefingCoordinatorInstanceCreateSchema = z.strictObject(coordinatorSharedFields);
+export type BriefingCoordinatorCreateInput = z.infer<
+  typeof briefingCoordinatorInstanceCreateSchema
+>;
+
+export const briefingCoordinatorInstancePatchSchema = z.strictObject(coordinatorSharedFields);
+export type BriefingCoordinatorPatch = z.infer<typeof briefingCoordinatorInstancePatchSchema>;
+
 export const briefingConfigPatchSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   coordinatorSessionId: z.string().trim().max(256).nullable().optional(),
   deterministicOnly: z.boolean().optional(),
   debounceSeconds: z.number().int().min(0).max(briefingLimits.maxDebounceSeconds).optional(),
@@ -256,15 +424,18 @@ export const briefingSnoozeSchema = z
   });
 
 export const briefingDigestTriggerSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   force: z.boolean().optional(),
 });
 
 export const briefingChatSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   text: z.string().trim().min(1).max(briefingLimits.chatMaxChars),
   requestId: z.string().trim().min(1).max(128).optional(),
 });
 
 export const briefingCoordinatorCreateSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   agent: z.string().trim().min(1).max(64),
   cwd: z.string().trim().min(1).max(1024),
   deviceId: z.string().trim().min(1).max(128).optional(),
@@ -272,12 +443,14 @@ export const briefingCoordinatorCreateSchema = z.strictObject({
 });
 
 export const briefingMemoryUpsertSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   title: z.string().trim().min(1).max(briefingLimits.memoryTitleMaxChars),
   content: z.string().trim().min(1).max(briefingLimits.memoryContentMaxChars),
   updatedBy: z.string().trim().min(1).max(64).optional(),
 });
 
 export const briefingUpsertItemSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   dedupeKey: z.string().trim().min(1).max(256),
   sessionId: z.string().trim().min(1).max(256),
   sessionTitle: z.string().trim().max(briefingLimits.titleMaxChars).optional(),
@@ -295,6 +468,7 @@ export const briefingUpsertItemSchema = z.strictObject({
 });
 
 export const briefingAuditCreateSchema = z.strictObject({
+  coordinatorId: z.string().trim().min(1).max(128).optional(),
   sessionId: z.string().trim().max(256).optional(),
   sessionTitle: z.string().trim().max(briefingLimits.titleMaxChars).optional(),
   action: z.string().trim().min(1).max(120),

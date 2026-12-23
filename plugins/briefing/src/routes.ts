@@ -5,6 +5,8 @@ import {
   briefingChatSchema,
   briefingConfigPatchSchema,
   briefingCoordinatorCreateSchema,
+  briefingCoordinatorInstanceCreateSchema,
+  briefingCoordinatorInstancePatchSchema,
   briefingDigestTriggerSchema,
   briefingItemStatuses,
   briefingMemoryUpsertSchema,
@@ -39,12 +41,40 @@ function parseBody<T>(
 }
 
 export function registerBriefingRoutes(api: FastifyInstance, service: BriefingService): void {
-  api.get('/plugins/briefing/status', async (req) => {
-    return service.getStatus(req);
+  api.get<{ Querystring: { coordinatorId?: string } }>('/plugins/briefing/status', async (req) => {
+    const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+    return service.getStatus(req, coordinatorId);
+  });
+
+  api.get('/plugins/briefing/coordinators', async (req) => {
+    return service.listCoordinators(req);
+  });
+
+  api.post('/plugins/briefing/coordinators', async (req) => {
+    const data = parseBody(briefingCoordinatorInstanceCreateSchema, req.body);
+    return service.createCoordinator(req, data);
+  });
+
+  api.get<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) => {
+    return service.getCoordinator(req, req.params.id);
+  });
+
+  api.patch<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) => {
+    const data = parseBody(briefingCoordinatorInstancePatchSchema, req.body);
+    return service.updateCoordinator(req, req.params.id, data);
+  });
+
+  api.delete<{ Params: { id: string } }>('/plugins/briefing/coordinators/:id', async (req) => {
+    return service.deleteCoordinator(req, req.params.id);
+  });
+
+  api.post('/plugins/briefing/onboarding/dismiss', async (req) => {
+    return service.dismissOnboardingHint(req);
   });
 
   api.get<{
     Querystring: {
+      coordinatorId?: string;
       status?: string;
       priority?: string;
       source?: string;
@@ -85,6 +115,7 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     }
 
     const items = await service.listItems(req, {
+      ...(req.query.coordinatorId?.trim() && { coordinatorId: req.query.coordinatorId.trim() }),
       statuses,
       ...(priority && { priority: priority as BriefingPriority }),
       ...(source && { source: source as BriefingSource }),
@@ -125,12 +156,18 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
 
   api.post('/plugins/briefing/digest', async (req) => {
     const data = parseBody(briefingDigestTriggerSchema, req.body);
-    return service.triggerDigest(req, data.force ?? true);
+    return service.triggerDigest(req, {
+      force: data.force ?? true,
+      ...(data.coordinatorId && { coordinatorId: data.coordinatorId }),
+    });
   });
 
   api.post('/plugins/briefing/coordinator/chat', async (req) => {
     const data = parseBody(briefingChatSchema, req.body);
-    return service.sendCoordinatorChat(req, data.text, data.requestId);
+    return service.sendCoordinatorChat(req, data.text, {
+      ...(data.requestId && { requestId: data.requestId }),
+      ...(data.coordinatorId && { coordinatorId: data.coordinatorId }),
+    });
   });
 
   api.post('/plugins/briefing/coordinator/create', async (req) => {
@@ -138,8 +175,9 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     return service.createCoordinatorSession(req, data);
   });
 
-  api.get('/plugins/briefing/config', async (req) => {
-    return service.getConfig(req);
+  api.get<{ Querystring: { coordinatorId?: string } }>('/plugins/briefing/config', async (req) => {
+    const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+    return service.getConfig(req, coordinatorId);
   });
 
   api.patch('/plugins/briefing/config', async (req) => {
@@ -148,26 +186,49 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
     return { config };
   });
 
-  api.get('/plugins/briefing/memories', async (req) => {
-    const memories = await service.listMemories(req);
-    return { memories };
-  });
+  api.get<{ Querystring: { coordinatorId?: string } }>(
+    '/plugins/briefing/memories',
+    async (req) => {
+      const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+      const memories = await service.listMemories(req, coordinatorId);
+      return { memories };
+    },
+  );
 
-  api.put<{ Params: { key: string } }>('/plugins/briefing/memories/:key', async (req) => {
-    const data = parseBody(briefingMemoryUpsertSchema, req.body);
-    const memory = await service.upsertMemory(req, req.params.key, data);
-    return { memory };
-  });
+  api.put<{ Params: { key: string }; Querystring: { coordinatorId?: string } }>(
+    '/plugins/briefing/memories/:key',
+    async (req) => {
+      const data = parseBody(briefingMemoryUpsertSchema, req.body);
+      const coordinatorId = data.coordinatorId ?? (req.query.coordinatorId?.trim() || undefined);
+      const memory = await service.upsertMemory(req, req.params.key, {
+        ...data,
+        ...(coordinatorId && { coordinatorId }),
+      });
+      return { memory };
+    },
+  );
 
-  api.delete<{ Params: { key: string } }>('/plugins/briefing/memories/:key', async (req) => {
-    return service.deleteMemory(req, req.params.key);
-  });
+  api.delete<{ Params: { key: string }; Querystring: { coordinatorId?: string } }>(
+    '/plugins/briefing/memories/:key',
+    async (req) => {
+      const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+      return service.deleteMemory(req, req.params.key, coordinatorId);
+    },
+  );
 
-  api.get<{ Querystring: { limit?: string } }>('/plugins/briefing/audits', async (req) => {
-    const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 50;
-    const audits = await service.listAudits(req, Number.isFinite(limit) && limit > 0 ? limit : 50);
-    return { audits };
-  });
+  api.get<{ Querystring: { limit?: string; coordinatorId?: string } }>(
+    '/plugins/briefing/audits',
+    async (req) => {
+      const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : 50;
+      const coordinatorId = req.query.coordinatorId?.trim() || undefined;
+      const audits = await service.listAudits(
+        req,
+        Number.isFinite(limit) && limit > 0 ? limit : 50,
+        coordinatorId,
+      );
+      return { audits };
+    },
+  );
 
   api.post('/plugins/briefing/audits', async (req) => {
     const data = parseBody(briefingAuditCreateSchema, req.body);

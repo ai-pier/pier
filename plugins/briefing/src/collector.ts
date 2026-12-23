@@ -1,7 +1,14 @@
 import type { AttentionItem, Message, PierEvent, Session } from '@ai-pier/core';
 import { selectExchanges } from '@ai-pier/core/timeline';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
-import { briefingLimits, truncateUtf8, type BriefingPriority } from './model.ts';
+import {
+  briefingLimits,
+  GLOBAL_COORDINATOR_ID,
+  matchesCoordinatorScope,
+  truncateUtf8,
+  type BriefingCoordinator,
+  type BriefingPriority,
+} from './model.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 
 export const DEFAULT_OWNER_ID = 'admin';
@@ -54,10 +61,32 @@ function pickStringArray(obj: Record<string, unknown> | undefined, key: string):
     .slice(0, briefingLimits.maxOptions);
 }
 
+function buildAncestorMetadata(
+  topo?: SessionTopologyInfo,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const hasAncestors = Boolean(topo?.ancestorGroupIds?.length);
+  if (!hasAncestors && !extra) return undefined;
+  return {
+    ...(extra ?? {}),
+    ...(hasAncestors ? { ancestorGroupIds: [...topo!.ancestorGroupIds!] } : {}),
+  };
+}
+
 export interface CollectorHooks {
-  onBufferAppended?(ownerId: string): void;
-  onCoordinatorTurnCompleted?(ownerId: string, sessionId: string, turnId: string): void;
-  onCoordinatorTurnFailed?(ownerId: string, sessionId: string, errorMessage?: string): void;
+  onBufferAppended?(ownerId: string, coordinatorId: string): void;
+  onCoordinatorTurnCompleted?(
+    ownerId: string,
+    coordinatorId: string,
+    sessionId: string,
+    turnId: string,
+  ): void;
+  onCoordinatorTurnFailed?(
+    ownerId: string,
+    coordinatorId: string,
+    sessionId: string,
+    errorMessage?: string,
+  ): void;
   onQueueChanged?(ownerId: string): void;
 }
 
@@ -176,10 +205,28 @@ export class BriefingCollector {
     return DEFAULT_OWNER_ID;
   }
 
+  /**
+   * Returns every coordinator bound to `sessionId` across ALL owners and instances.
+   * Any session bound to any coordinator instance is excluded from all deterministic
+   * queues and all coordinators' soft buffers to prevent cross-coordinator recursion.
+   */
+  private async findBoundCoordinators(sessionId: string): Promise<BriefingCoordinator[]> {
+    return this.store.findCoordinatorsBySessionId(sessionId);
+  }
+
+  private async getAllCoordinatorSessionIds(): Promise<Set<string>> {
+    const all = await this.store.listAllCoordinators();
+    const ids = new Set<string>();
+    for (const coord of all) {
+      if (coord.coordinatorSessionId) ids.add(coord.coordinatorSessionId);
+    }
+    return ids;
+  }
+
   async handleHumanSend(sessionId: string, ownerId?: string): Promise<number> {
     const owners = ownerId
       ? [ownerId]
-      : [...new Set([DEFAULT_OWNER_ID, ...(await this.store.listConfiguredOwners())])];
+      : [...new Set([DEFAULT_OWNER_ID, ...(await this.store.listKnownOwners())])];
     let totalResolved = 0;
     for (const owner of owners) {
       const resolved = await this.store.resolveItemsBySession(owner, sessionId, 'human_send');
@@ -194,21 +241,27 @@ export class BriefingCollector {
   async handleNativeEvent(event: PierEvent): Promise<void> {
     const sessionId = event.sessionId;
     if (!sessionId) return;
-    const ownerId = await this.resolveOwnerForEvent(event);
-    const config = await this.store.getConfig(ownerId);
     const payload = asRecord(event.payload);
 
-    // Strictly exclude the Global Coordinator session from feeding back into itself.
-    if (config.coordinatorSessionId && sessionId === config.coordinatorSessionId) {
+    // Strictly exclude ANY coordinator instance's session from feeding back into itself
+    // or into any sibling coordinator instance (prevents coordinator A <-> B recursion).
+    const boundCoordinators = await this.findBoundCoordinators(sessionId);
+    if (boundCoordinators.length > 0) {
       if (event.type === 'turn.completed') {
         const turnId = pickString(payload, 'turnId', 'id') || `turn:${event.cursor}`;
-        this.hooks.onCoordinatorTurnCompleted?.(ownerId, sessionId, turnId);
+        for (const coord of boundCoordinators) {
+          this.hooks.onCoordinatorTurnCompleted?.(coord.ownerId, coord.id, sessionId, turnId);
+        }
       } else if (event.type === 'turn.failed') {
         const message = pickString(payload, 'message', 'error', 'reason');
-        this.hooks.onCoordinatorTurnFailed?.(ownerId, sessionId, message);
+        for (const coord of boundCoordinators) {
+          this.hooks.onCoordinatorTurnFailed?.(coord.ownerId, coord.id, sessionId, message);
+        }
       }
       return;
     }
+
+    const ownerId = await this.resolveOwnerForEvent(event);
 
     if (event.type === 'approval.requested') {
       const { session, title, topo } = await this.resolveSessionMeta(sessionId);
@@ -219,6 +272,7 @@ export class BriefingCollector {
         `${title} 正在等待工具执行审批。`;
       await this.store.upsertItem({
         ownerId,
+        coordinatorId: GLOBAL_COORDINATOR_ID,
         dedupeKey: `det:approval:${sessionId}`,
         sessionId,
         sessionTitle: title,
@@ -231,6 +285,7 @@ export class BriefingCollector {
         summary: approvalDesc.slice(0, briefingLimits.summaryMaxChars),
         suggestedOptions: pickStringArray(payload, 'choices'),
         recommendedAction: '请审批或直接回复指令继续执行',
+        metadata: buildAncestorMetadata(topo),
         reopenIfClosed: true,
       });
       this.hooks.onQueueChanged?.(ownerId);
@@ -258,6 +313,7 @@ export class BriefingCollector {
         const isApproval = state === 'waiting-approval';
         await this.store.upsertItem({
           ownerId,
+          coordinatorId: GLOBAL_COORDINATOR_ID,
           dedupeKey: isApproval ? `det:approval:${sessionId}` : `det:waiting-input:${sessionId}`,
           sessionId,
           sessionTitle: title,
@@ -272,6 +328,7 @@ export class BriefingCollector {
             (isApproval ? '会话正阻塞在审批确认阶段。' : '会话提出问题并等待你回复后继续。'),
           suggestedOptions: pickStringArray(payload, 'options'),
           recommendedAction: isApproval ? '请审批通过或拒绝' : '请直接在此回复你的选择或补充信息',
+          metadata: buildAncestorMetadata(topo),
           reopenIfClosed: true,
         });
         this.hooks.onQueueChanged?.(ownerId);
@@ -296,6 +353,7 @@ export class BriefingCollector {
         pickString(payload, 'message', 'error', 'reason', 'code') || '本轮执行失败或通道异常。';
       await this.store.upsertItem({
         ownerId,
+        coordinatorId: GLOBAL_COORDINATOR_ID,
         dedupeKey: `det:failed:${sessionId}`,
         sessionId,
         sessionTitle: title,
@@ -307,6 +365,7 @@ export class BriefingCollector {
         title: `${title} · 执行失败`,
         summary: errMsg.slice(0, briefingLimits.summaryMaxChars),
         recommendedAction: '检查失败原因、切换模型通道或回复重试',
+        metadata: buildAncestorMetadata(topo),
         reopenIfClosed: true,
       });
       this.hooks.onQueueChanged?.(ownerId);
@@ -323,18 +382,38 @@ export class BriefingCollector {
     sessionId: string,
     event: PierEvent,
   ): Promise<void> {
+    // Zero-overhead short-circuit when no AI coordinator instance is enabled for this owner.
+    const coordinators = await this.store.listCoordinators(ownerId);
+    const eligible = coordinators.filter((c) => c.enabled && !c.deterministicOnly);
+    if (eligible.length === 0) return;
+
     const topoMap = await this.readTopologySafe();
     const topo = topoMap.get(sessionId);
-    // Skip managed child sessions so the coordinator only tracks group leads & standalone sessions.
+    // Skip managed child sessions so coordinators only track group leads & standalone sessions.
     if (topo?.isManagedChild) return;
+
+    const matched = eligible.filter((c) =>
+      matchesCoordinatorScope(c.scope, {
+        groupId: topo?.groupId,
+        ancestorGroupIds: topo?.ancestorGroupIds,
+      }),
+    );
+    if (matched.length === 0) return;
 
     const { session, title } = await this.resolveSessionMeta(sessionId, topoMap);
     if (session?.archived) return;
 
     const payload = asRecord(event.payload);
     const turnId = pickString(payload, 'turnId', 'id') || `cursor:${event.cursor}`;
-    const existingWatermark = await this.store.getWatermark(ownerId, sessionId);
-    if (existingWatermark?.lastProcessedTurnId === turnId) return;
+
+    const needBuffer: BriefingCoordinator[] = [];
+    for (const coord of matched) {
+      const existingWatermark = await this.store.getWatermark(ownerId, coord.id, sessionId);
+      if (existingWatermark?.lastProcessedTurnId !== turnId) {
+        needBuffer.push(coord);
+      }
+    }
+    if (needBuffer.length === 0) return;
 
     let excerpt = '';
     try {
@@ -346,39 +425,42 @@ export class BriefingCollector {
     excerpt = truncateUtf8(excerpt || `${title} 已完成一轮执行。`, briefingLimits.excerptMaxBytes);
 
     const eventAt = new Date().toISOString();
-    const { inserted } = await this.store.appendBuffer({
-      ownerId,
-      sessionId,
-      sessionTitle: title,
-      ...(topo?.groupId && { groupId: topo.groupId }),
-      ...(topo?.groupTitle && { groupTitle: topo.groupTitle }),
-      turnId,
-      excerpt,
-      eventAt,
-    });
-    await this.store.setWatermark(ownerId, sessionId, turnId, eventAt);
-    if (inserted) {
-      const pendingCount = await this.store.countUnconsumedBuffer(ownerId);
-      const digestState = await this.store.getDigestState(ownerId);
-      await this.store.saveDigestState({
-        ...digestState,
-        pendingBufferCount: pendingCount,
-        updatedAt: new Date().toISOString(),
+    for (const coord of needBuffer) {
+      const { inserted } = await this.store.appendBuffer({
+        ownerId,
+        coordinatorId: coord.id,
+        sessionId,
+        sessionTitle: title,
+        ...(topo?.groupId && { groupId: topo.groupId }),
+        ...(topo?.groupTitle && { groupTitle: topo.groupTitle }),
+        turnId,
+        excerpt,
+        eventAt,
       });
-      this.hooks.onBufferAppended?.(ownerId);
+      await this.store.setWatermark(ownerId, coord.id, sessionId, turnId, eventAt);
+      if (inserted) {
+        const pendingCount = await this.store.countUnconsumedBuffer(ownerId, coord.id);
+        const digestState = await this.store.getDigestState(ownerId, coord.id);
+        await this.store.saveDigestState(coord.id, {
+          ...digestState,
+          pendingBufferCount: pendingCount,
+          updatedAt: new Date().toISOString(),
+        });
+        this.hooks.onBufferAppended?.(ownerId, coord.id);
+      }
     }
   }
 
   async handlePluginEvent(event: PierEvent): Promise<void> {
     if (event.type.startsWith('plugin.briefing.')) return;
-    const ownerId = await this.resolveOwnerForEvent(event);
     const payload = asRecord(event.payload);
     const sessionId =
       event.sessionId || pickString(payload, 'supervisorSessionId', 'childSessionId', 'sessionId');
     if (!sessionId) return;
-    const config = await this.store.getConfig(ownerId);
-    if (config.coordinatorSessionId && sessionId === config.coordinatorSessionId) return;
+    const bound = await this.findBoundCoordinators(sessionId);
+    if (bound.length > 0) return;
 
+    const ownerId = await this.resolveOwnerForEvent(event);
     const lowerType = event.type.toLowerCase();
     const isResolvedEvent =
       lowerType.includes('.resolved') ||
@@ -418,6 +500,7 @@ export class BriefingCollector {
 
     await this.store.upsertItem({
       ownerId,
+      coordinatorId: GLOBAL_COORDINATOR_ID,
       dedupeKey: `det:plugin:${reason}:${resourceId}`,
       sessionId,
       sessionTitle: title,
@@ -432,6 +515,7 @@ export class BriefingCollector {
       recommendedAction: isNeedsHuman
         ? '选择推荐方案或直接回复批示'
         : '检查会话状态或下发下一步指令',
+      metadata: buildAncestorMetadata(topo),
       reopenIfClosed: true,
     });
     this.hooks.onQueueChanged?.(ownerId);
@@ -439,7 +523,8 @@ export class BriefingCollector {
 
   /**
    * Reconciles current merged attention items from the host (`listAttention`)
-   * into the deterministic queue (0 Token), skipping this plugin's own items.
+   * into the deterministic queue (0 Token), skipping this plugin's own items
+   * and skipping every bound coordinator session across all instances.
    */
   async reconcileAttention(ownerId: string, request?: unknown): Promise<number> {
     if (!this.host.listAttention) return 0;
@@ -453,15 +538,14 @@ export class BriefingCollector {
       });
       return 0;
     }
-    const config = await this.store.getConfig(ownerId);
+    const coordSessionIds = await this.getAllCoordinatorSessionIds();
     const topoMap = await this.readTopologySafe();
     let synced = 0;
 
     for (const att of items) {
       if (att.source === 'briefing') continue;
       const sessionId = att.sessionId;
-      if (!sessionId) continue;
-      if (config.coordinatorSessionId && sessionId === config.coordinatorSessionId) continue;
+      if (!sessionId || coordSessionIds.has(sessionId)) continue;
 
       const reason = att.reason;
       let priority: BriefingPriority;
@@ -483,6 +567,7 @@ export class BriefingCollector {
 
       await this.store.upsertItem({
         ownerId,
+        coordinatorId: GLOBAL_COORDINATOR_ID,
         dedupeKey,
         sessionId,
         sessionTitle: att.title || sessionId,
@@ -494,7 +579,7 @@ export class BriefingCollector {
         title: (att.title || sessionId).slice(0, briefingLimits.titleMaxChars),
         summary: (att.summary || `状态：${reason}`).slice(0, briefingLimits.summaryMaxChars),
         suggestedOptions: options,
-        metadata: { attentionId: att.id, attentionSource: att.source },
+        metadata: buildAncestorMetadata(topo, { attentionId: att.id, attentionSource: att.source }),
         reopenIfClosed: false,
       });
       synced += 1;

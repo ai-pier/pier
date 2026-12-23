@@ -2,6 +2,7 @@ import type { Command } from 'commander';
 import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { BriefingClient } from './client.ts';
+import { registerCoordinatorAndOnboardingCli } from './cli-coordinators.ts';
 import {
   briefingPriorities,
   briefingSources,
@@ -58,18 +59,21 @@ export function registerCli(ctx: PierPluginCliContext): void {
   const program = ctx.program as Command;
   const briefing = program
     .command('briefing')
-    .description('待我处理队列与全局总控管理（@ai-pier/plugin-briefing）');
+    .description('待我处理队列与多实例总控管理（@ai-pier/plugin-briefing）');
 
   briefing
     .command('status')
-    .description('查看待我处理统计、全局总控状态、最近整理结果与下次定时计划')
+    .description('查看待我处理统计、多总控实例状态、渐进提示与下次定时计划')
+    .option('--coordinator <id>', '按指定总控实例 ID 查看状态')
     .option('--json', '以 JSON 格式输出')
-    .action(async (opts: { json?: boolean }) => {
-      const data = await createClient(ctx).status();
+    .action(async (opts: { coordinator?: string; json?: boolean }) => {
+      const data = await createClient(ctx).status(opts.coordinator);
+      const enabledCount = data.coordinators.filter((c) => c.enabled).length;
       const lines = [
         `待我处理总数: ${data.counts.actionable}（🔴待拍板 ${data.counts.urgent} / ⚠️异常 ${data.counts.failed} / 🟡待验收 ${data.counts.review} / 📋简报 ${data.counts.digest} / 暂缓 ${data.counts.snoozed}）`,
-        `模式: ${data.config.deterministicOnly ? '仅确定性队列（0 模型）' : '确定性底座 + 全局总控归纳'}`,
-        `全局总控会话: ${data.config.coordinatorSessionId ?? '未绑定'}`,
+        `总控实例: ${data.coordinators.length} 个（已启用 ${enabledCount} 个）${data.activeCoordinatorId ? ` | 当前=${data.activeCoordinatorId}` : ''}`,
+        `模式: ${data.config.deterministicOnly ? '仅确定性队列（0 模型）' : '确定性底座 + AI 总控归纳'}`,
+        `总控会话: ${data.config.coordinatorSessionId ?? '未绑定'}`,
         `最近整理状态: ${data.digest.status}${data.digest.lastRunAt ? ` @ ${data.digest.lastRunAt}` : ''}${data.digest.lastError ? ` | 错误: ${data.digest.lastError}` : ''}`,
         `待处理增量缓冲: ${data.digest.pendingBufferCount} 条${data.digest.nextScheduledAt ? ` | 下次定时: ${data.digest.nextScheduledAt}` : ''}`,
       ];
@@ -79,6 +83,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
   briefing
     .command('list')
     .description('列出待我处理队列条目')
+    .option('--coordinator <id>', '按指定总控实例作用域过滤')
     .option('--status <status>', '状态过滤（open,snoozed,resolved,dismissed,all）', 'open,snoozed')
     .option('--priority <priority>', `优先级过滤（${briefingPriorities.join('|')}）`)
     .option('--source <source>', `来源过滤（${briefingSources.join('|')}）`)
@@ -88,6 +93,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--json', '以 JSON 格式输出')
     .action(
       async (opts: {
+        coordinator?: string;
         status?: string;
         priority?: string;
         source?: string;
@@ -100,9 +106,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
           throw new PierPluginCliError(
             'invalid_argument',
             `Unsupported priority: ${opts.priority}`,
-            {
-              exitCode: 2,
-            },
+            { exitCode: 2 },
           );
         }
         if (opts.source && !briefingSources.includes(opts.source as BriefingSource)) {
@@ -111,6 +115,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
           });
         }
         const data = await createClient(ctx).listItems({
+          coordinatorId: opts.coordinator,
           status: opts.status,
           priority: opts.priority as BriefingPriority | undefined,
           source: opts.source as BriefingSource | undefined,
@@ -133,7 +138,8 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   briefing
     .command('upsert')
-    .description('写入或更新一条全局总控归纳条目')
+    .description('写入或更新一条总控归纳条目')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .requiredOption('--key <dedupeKey>', '去重键')
     .requiredOption('--session <sessionId>', '目标会话 ID')
     .requiredOption('--priority <priority>', `优先级（${briefingPriorities.join('|')}）`)
@@ -145,6 +151,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--json', '以 JSON 格式输出')
     .action(
       async (opts: {
+        coordinator?: string;
         key: string;
         session: string;
         priority: string;
@@ -156,6 +163,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         json?: boolean;
       }) => {
         const data = await createClient(ctx).upsertItem({
+          ...(opts.coordinator && { coordinatorId: opts.coordinator }),
           dedupeKey: opts.key,
           sessionId: opts.session,
           priority: opts.priority as BriefingPriority,
@@ -233,10 +241,11 @@ export function registerCli(ctx: PierPluginCliContext): void {
   briefing
     .command('digest')
     .description('手动触发一次待我处理整理（立即整理）')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .option('--no-force', '仅当存在新缓冲或待办时执行')
     .option('--json', '以 JSON 格式输出')
-    .action(async (opts: { force: boolean; json?: boolean }) => {
-      const data = await createClient(ctx).triggerDigest(opts.force);
+    .action(async (opts: { coordinator?: string; force: boolean; json?: boolean }) => {
+      const data = await createClient(ctx).triggerDigest(opts.force, opts.coordinator);
       const text = data.ok
         ? `整理完成（trigger=${data.trigger}, deterministicOnly=${data.deterministicOnly}, items=${data.persistedItemsCount}, consumed=${data.consumedBufferCount}）`
         : `整理失败（${data.errorCode ?? 'error'}）：${data.error ?? '未知错误'}`;
@@ -245,61 +254,49 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   briefing
     .command('chat <text>')
-    .description('向全局总控会话发送一句话批量批示')
+    .description('向总控会话发送一句话批量批示')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .option('--request-id <requestId>', '幂等请求 ID')
     .option('--json', '以 JSON 格式输出')
-    .action(async (text: string, opts: { requestId?: string; json?: boolean }) => {
-      const data = await createClient(ctx).coordinatorChat(text, opts.requestId);
-      emitResult(
-        ctx,
-        program,
-        opts,
-        data,
-        `已发送批示至全局总控会话 ${data.sessionId}（requestId=${data.requestId}）。`,
-      );
-    });
-
-  const coordinator = briefing.command('coordinator').description('全局总控会话管理');
-  coordinator
-    .command('create')
-    .description('一键创建并绑定新的全局总控标准会话')
-    .requiredOption('--agent <agent>', '运行时 Agent（如 codex / claude）')
-    .requiredOption('--cwd <cwd>', '工作目录')
-    .option('--device <deviceId>', '目标设备 ID')
-    .option('--initial-text <text>', '自定义初始化开场词')
-    .option('--json', '以 JSON 格式输出')
     .action(
-      async (opts: {
-        agent: string;
-        cwd: string;
-        device?: string;
-        initialText?: string;
-        json?: boolean;
-      }) => {
-        const data = await createClient(ctx).createCoordinator({
-          agent: opts.agent,
-          cwd: opts.cwd,
-          ...(opts.device && { deviceId: opts.device }),
-          ...(opts.initialText && { initialText: opts.initialText }),
+      async (text: string, opts: { coordinator?: string; requestId?: string; json?: boolean }) => {
+        const data = await createClient(ctx).coordinatorChat(text, {
+          ...(opts.coordinator && { coordinatorId: opts.coordinator }),
+          ...(opts.requestId && { requestId: opts.requestId }),
         });
-        emitResult(ctx, program, opts, data, `已创建并绑定全局总控会话: ${data.sessionId}`);
+        emitResult(
+          ctx,
+          program,
+          opts,
+          data,
+          `已发送批示至总控会话 ${data.sessionId}（requestId=${data.requestId}）。`,
+        );
       },
     );
 
-  const configCmd = briefing.command('config').description('查看或修改待我处理与全局总控配置');
+  registerCoordinatorAndOnboardingCli(ctx, program, briefing, {
+    createClient,
+    emitResult,
+    parseBool,
+    parseIntOpt,
+  });
+
+  const configCmd = briefing.command('config').description('查看或修改待我处理与总控配置');
   configCmd
     .command('get')
     .description('读取当前配置与默认提示词')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .option('--json', '以 JSON 格式输出')
-    .action(async (opts: { json?: boolean }) => {
-      const data = await createClient(ctx).getConfig();
+    .action(async (opts: { coordinator?: string; json?: boolean }) => {
+      const data = await createClient(ctx).getConfig(opts.coordinator);
       emitResult(ctx, program, opts, data, JSON.stringify(data.config, null, 2));
     });
 
   configCmd
     .command('set')
-    .description('更新全局总控绑定、0 模型开关、防抖、早晚定时、自定义 Cron 或默认提示词')
-    .option('--coordinator <sessionId>', '绑定全局总控会话 ID（传空字符串解绑）')
+    .description('更新总控绑定、0 模型开关、防抖、早晚定时、自定义 Cron 或默认提示词')
+    .option('--coordinator <id>', '目标总控实例 ID')
+    .option('--session <sessionId>', '绑定总控会话 ID（传空字符串解绑）')
     .option('--deterministic-only <bool>', '是否开启仅确定性队列（0 模型）模式')
     .option('--debounce <seconds>', '静默防抖秒数（0 表示关闭）')
     .option('--morning <bool>', '是否开启每日早上定时整理')
@@ -315,6 +312,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .action(
       async (opts: {
         coordinator?: string;
+        session?: string;
         deterministicOnly?: string;
         debounce?: string;
         morning?: string;
@@ -329,8 +327,9 @@ export function registerCli(ctx: PierPluginCliContext): void {
         json?: boolean;
       }) => {
         const patch: BriefingConfigPatch = {};
-        if (opts.coordinator !== undefined) {
-          patch.coordinatorSessionId = opts.coordinator.trim() ? opts.coordinator.trim() : null;
+        if (opts.coordinator) patch.coordinatorId = opts.coordinator;
+        if (opts.session !== undefined) {
+          patch.coordinatorSessionId = opts.session.trim() ? opts.session.trim() : null;
         }
         if (opts.deterministicOnly !== undefined) {
           patch.deterministicOnly = parseBool(opts.deterministicOnly, '--deterministic-only');
@@ -355,13 +354,14 @@ export function registerCli(ctx: PierPluginCliContext): void {
       },
     );
 
-  const memoryCmd = briefing.command('memory').description('管理全局总控持久化策略记忆');
+  const memoryCmd = briefing.command('memory').description('管理总控持久化策略记忆');
   memoryCmd
     .command('list')
     .description('列出全部策略记忆')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .option('--json', '以 JSON 格式输出')
-    .action(async (opts: { json?: boolean }) => {
-      const data = await createClient(ctx).listMemories();
+    .action(async (opts: { coordinator?: string; json?: boolean }) => {
+      const data = await createClient(ctx).listMemories(opts.coordinator);
       const text =
         data.memories.length === 0
           ? '暂无总控策略记忆。'
@@ -372,29 +372,37 @@ export function registerCli(ctx: PierPluginCliContext): void {
   memoryCmd
     .command('upsert <key>')
     .description('新增或更新一条总控策略记忆')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .requiredOption('--title <title>', '策略标题')
     .requiredOption('--content <content>', '策略内容')
     .option('--json', '以 JSON 格式输出')
-    .action(async (key: string, opts: { title: string; content: string; json?: boolean }) => {
-      const data = await createClient(ctx).upsertMemory(key, {
-        title: opts.title,
-        content: opts.content,
-      });
-      emitResult(
-        ctx,
-        program,
-        opts,
-        data,
-        `已保存策略记忆 [${data.memory.key}] ${data.memory.title}`,
-      );
-    });
+    .action(
+      async (
+        key: string,
+        opts: { coordinator?: string; title: string; content: string; json?: boolean },
+      ) => {
+        const data = await createClient(ctx).upsertMemory(key, {
+          ...(opts.coordinator && { coordinatorId: opts.coordinator }),
+          title: opts.title,
+          content: opts.content,
+        });
+        emitResult(
+          ctx,
+          program,
+          opts,
+          data,
+          `已保存策略记忆 [${data.memory.key}] ${data.memory.title}`,
+        );
+      },
+    );
 
   memoryCmd
     .command('delete <key>')
     .description('删除一条总控策略记忆')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .option('--json', '以 JSON 格式输出')
-    .action(async (key: string, opts: { json?: boolean }) => {
-      const data = await createClient(ctx).deleteMemory(key);
+    .action(async (key: string, opts: { coordinator?: string; json?: boolean }) => {
+      const data = await createClient(ctx).deleteMemory(key, opts.coordinator);
       emitResult(
         ctx,
         program,
@@ -406,12 +414,13 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   briefing
     .command('audits')
-    .description('查看全局总控已代办审计记录')
+    .description('查看总控已代办审计记录')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .option('--limit <n>', '最大返回条数', '50')
     .option('--json', '以 JSON 格式输出')
-    .action(async (opts: { limit?: string; json?: boolean }) => {
+    .action(async (opts: { coordinator?: string; limit?: string; json?: boolean }) => {
       const limit = opts.limit ? parseIntOpt(opts.limit, '--limit') : 50;
-      const data = await createClient(ctx).listAudits(limit);
+      const data = await createClient(ctx).listAudits(limit, opts.coordinator);
       const text =
         data.audits.length === 0
           ? '暂无总控已代办记录。'
@@ -421,7 +430,8 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   briefing
     .command('audit-add')
-    .description('写入一条全局总控已代办审计记录')
+    .description('写入一条总控已代办审计记录')
+    .option('--coordinator <id>', '目标总控实例 ID')
     .requiredOption('--action <action>', '动作类型')
     .requiredOption('--summary <summary>', '代办说明')
     .option('--session <sessionId>', '关联会话 ID')
@@ -429,6 +439,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--json', '以 JSON 格式输出')
     .action(
       async (opts: {
+        coordinator?: string;
         action: string;
         summary: string;
         session?: string;
@@ -436,6 +447,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         json?: boolean;
       }) => {
         const data = await createClient(ctx).recordAudit({
+          ...(opts.coordinator && { coordinatorId: opts.coordinator }),
           action: opts.action,
           summary: opts.summary,
           ...(opts.session && { sessionId: opts.session }),
