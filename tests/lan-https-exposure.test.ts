@@ -1429,6 +1429,26 @@ test(
     await caGuide.getByTestId('lan-ca-tab-macos').click();
     await caGuide.getByTestId('copy-lan-ca-cmd-btn').waitFor();
 
+    // An unauthenticated phone can download the exact same CA without contacting the TLS origin.
+    await dialog.getByTestId('create-lan-ca-qr').click();
+    const qr = dialog.getByTestId('lan-ca-qr');
+    await qr.locator('svg').waitFor();
+    await qr.locator('summary').click();
+    const url = new URL(await qr.locator('details code').innerText());
+    assert.equal(url.hostname, detectedIp);
+    assert.equal(url.protocol, 'http:');
+    assert.ok((await qr.innerText()).includes(downloadedCert.fingerprint256));
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const file = phone.waitForEvent('download');
+    await phone
+      .goto(url.href)
+      .catch((error: Error) => assert.match(error.message, /Download is starting/));
+    const mobileDownload = await file;
+    assert.equal(mobileDownload.suggestedFilename(), 'ai-pier-root-ca.crt');
+    const mobileCa = new X509Certificate(await readFile(await mobileDownload.path()));
+    assert.equal(mobileCa.fingerprint256, downloadedCert.fingerprint256);
+    await phone.close();
+
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');
     await suggestedHint.waitFor();
     assert.match(

@@ -77,6 +77,8 @@ export interface PierLifecycleOptions {
 }
 
 export interface PierWatchOptions {
+  /** Supply a shared subscription while keeping reads and cache alignment on the original client. */
+  subscribe?: PierLifecycleSource['subscribe'];
   session?: string;
   after?: number;
   onConnection?: ObservationHook<PierConnection>;
@@ -298,7 +300,8 @@ export function createPierLifecycle<Snapshot, Catalog>(
   }
 
   function watch(settings: PierWatchOptions = {}) {
-    if (!source.subscribe) throw new Error('This pier source has no event subscription');
+    const subscribe = settings.subscribe ?? source.subscribe?.bind(source);
+    if (!subscribe) throw new Error('This pier source has no event subscription');
     const { session, after, onConnection, onObservation, refreshTransient } = settings;
     const sessions = new Set<string>();
     const liveSessions = new Set<string>();
@@ -418,7 +421,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
     let hasConnected = false;
 
     notify('onConnection', onConnection, { state: 'connecting' });
-    const stop = source.subscribe(
+    const stop = subscribe(
       (event) => {
         if (disposed || (session && event.sessionId !== session)) return;
         notify('onObservation', onObservation, event);

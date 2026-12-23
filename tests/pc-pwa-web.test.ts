@@ -875,6 +875,70 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   assert.equal(await guide.getByTestId('copy-lan-ca-action-btn').count(), 0);
   assert.equal(await guide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
 
+  // Simulate the SW certificate signal separately from failed event handshakes on a phone.
+  const phone = await context.newPage();
+  phone.setDefaultTimeout(10_000);
+  await phone.clock.install();
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await phone.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', { value: 'Android' });
+    Object.defineProperty(navigator, 'standalone', { value: true });
+  });
+  let attempts = 0;
+  let mode: 'down' | 'ready' | 'denied' = 'down';
+  const requests: URL[] = [];
+  await phone.route('**/api/events*', (route) => {
+    attempts++;
+    requests.push(new URL(route.request().url()));
+    if (mode === 'down') return route.abort('failed');
+    if (mode === 'denied') return route.fulfill({ status: 403 });
+    return route.continue();
+  });
+  await phone.goto(`${exposed.origin}/#token=${journal.token}`);
+  const banner = phone.getByTestId('connection-banner');
+  const help = banner.getByTestId('connection-ca-help');
+  await help.waitFor();
+  assert.ok(attempts >= 2);
+  await help.click();
+  await banner.getByTestId('lan-ca-steps-android').waitFor();
+  assert.doesNotMatch(
+    await banner.innerText(),
+    /手机扫码下载根证书/,
+    'loopback has no QR endpoint',
+  );
+  assert.ok(await banner.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+  const [mobileCa] = await Promise.all([
+    phone.waitForEvent('download'),
+    banner.getByTestId('download-lan-ca-btn').click(),
+  ]);
+  assert.equal(
+    new X509Certificate(await readFile(await mobileCa.path())).fingerprint256,
+    exposed.caFingerprint,
+  );
+
+  mode = 'ready';
+  await banner.getByTestId('connection-banner-retry').click();
+  await banner.waitFor({ state: 'detached' });
+  const beforeWake = attempts;
+  mode = 'denied';
+  const wake = () =>
+    phone.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('online'));
+    });
+  await phone.clock.fastForward(60_000);
+  await wake();
+  await banner.getByText(/实时连接授权已失效/).waitFor();
+  assert.equal(attempts, beforeWake + 1);
+  assert.ok(requests.at(-1)?.searchParams.has('after'));
+  assert.equal(await help.count(), 0);
+  await phone.clock.fastForward(60_000);
+  await wake();
+  await phone.clock.fastForward(1500);
+  assert.equal(attempts, beforeWake + 1, 'auth failure must stop wake and backoff retries');
+  await phone.close();
+
   // P1-3 regression: an unrelated external HTTPS reverse proxy must NEVER guide trusting Pier's Root CA,
   // neither while built-in LAN HTTPS is active on another origin nor after built-in LAN HTTPS is disabled.
   const proxyCertDir = join(dir, 'external-proxy-tls');
@@ -918,6 +982,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
 
   // Case A: external reverse proxy while built-in LAN HTTPS is still active on a different port
   const proxyPage = await context.newPage();
+  await proxyPage.route('**/api/events*', (route) => route.abort('failed'));
   await proxyPage.goto(`${externalProxyOrigin}/#token=${journal.token}`);
   await proxyPage.getByRole('button', { name: '设置' }).click();
   await proxyPage.waitForFunction(
@@ -931,6 +996,12 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   assert.equal(await proxyGuide.getByTestId('copy-lan-ca-action-btn').count(), 0);
   assert.equal(await proxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
   await proxyGuide.getByTestId('lan-ca-external-note').waitFor();
+  const proxyBanner = proxyPage.getByTestId('connection-banner');
+  await proxyBanner.getByTestId('connection-ca-help').click();
+  await proxyBanner.getByTestId('lan-ca-external-note').waitFor();
+  assert.equal(await proxyBanner.getByTestId('download-lan-ca-btn').count(), 0);
+  assert.doesNotMatch(await proxyBanner.innerText(), /手机扫码下载根证书/);
+  await proxyPage.close();
 
   // Case B: built-in LAN HTTPS disabled (CA remains on disk), external reverse proxy still hides Pier CA
   await lanTls.disable();

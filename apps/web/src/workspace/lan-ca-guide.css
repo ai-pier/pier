@@ -261,3 +261,31 @@
   color: var(--ink-primary);
   background: var(--bg-hover);
 }
+
+.lan-ca-qr {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lan-ca-qr .lan-ca-meta {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.lan-ca-qr-fingerprint {
+  max-width: 24ch;
+  font-family: var(--font-mono);
+}
+
+.lan-ca-qr summary {
+  color: var(--accent);
+  cursor: pointer;
+}

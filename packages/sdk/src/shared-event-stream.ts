@@ -303,10 +303,21 @@ export class SharedEventStream {
     if (this.reconnectTimer === undefined && !stale) return;
     if (now - this.lastForegroundReconnectAt < 1_000) return;
     this.lastForegroundReconnectAt = now;
-    // connect owns cancellation, generation fencing and durable cursor replay. Its ready
-    // callback is the existing catalog/session incremental alignment boundary (lifecycle.resync).
+    this.reconnect();
+  }
+
+  /** Replace the current connection or pending backoff without losing the replay cursor. */
+  reconnect(): void {
+    if (this.disposed || !this.subscribers.size) return;
     this._reconnectAttempts = Math.max(1, this._reconnectAttempts);
     this.connect();
+  }
+
+  private recordEvent(event: PierEvent): void {
+    this.lastFrameAt = this.now();
+    if (Number.isSafeInteger(event.cursor)) {
+      this._lastCursor = Math.max(this._lastCursor ?? event.cursor, event.cursor);
+    }
   }
 
   private invokeCallback(fn: () => void): void {
@@ -413,13 +424,7 @@ export class SharedEventStream {
       const stop = this.source.subscribe(
         (event) => {
           if (gen !== this.generation || this.disposed) return;
-          this.lastFrameAt = this.now();
-          if (Number.isSafeInteger(event.cursor)) {
-            this._lastCursor =
-              this._lastCursor === undefined
-                ? event.cursor
-                : Math.max(this._lastCursor, event.cursor);
-          }
+          this.recordEvent(event);
           for (const sub of [...this.subscribers]) {
             if (!this.subscribers.has(sub)) continue;
             if (sub.sessions && !sub.sessions.has(event.sessionId)) continue;
@@ -468,7 +473,7 @@ export class SharedEventStream {
           },
           onPluginEvent: (event) => {
             if (gen !== this.generation || this.disposed) return;
-            this.lastFrameAt = this.now();
+            this.recordEvent(event);
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
               if (sub.sessions && event.sessionId && !sub.sessions.has(event.sessionId)) continue;

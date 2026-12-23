@@ -307,6 +307,27 @@ test('supports closeGraceMs reuse window and permanent close()', () => {
   assert.throws(() => shared.subscribe(() => {}), /closed/);
 });
 
+test('manual retry replaces one pending reconnect and resumes after the latest plugin frame', () => {
+  const source = createMockSource();
+  const timers = createFakeTimers();
+  const shared = createSharedEventStream(source, timers);
+  shared.subscribe(() => {});
+  source.connections[0].ready(8);
+  source.connections[0].plugin(makeEvent(9, 's', 'plugin.changed'));
+  assert.equal(shared.lastCursor, 9);
+  source.connections[0].fail('offline', false);
+  assert.equal(timers.tasks.size, 1);
+  shared.reconnect();
+  assert.equal(timers.tasks.size, 0);
+  assert.equal(source.connections.length, 2);
+  assert.equal(source.connections[1].options.after, 9);
+  source.connections[1].ready(0, true);
+  assert.equal(shared.lastCursor, 0);
+  shared.close();
+  shared.reconnect();
+  assert.equal(source.connections.length, 2);
+});
+
 test('forwards onPluginEvent to subscribers respecting session filters', () => {
   const source = createMockSource();
   const shared = createSharedEventStream(source);

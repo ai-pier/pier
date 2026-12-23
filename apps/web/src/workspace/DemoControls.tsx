@@ -6,11 +6,13 @@ import type { DemoSource, WorkspaceLifecycle } from '../SessionThreadPane.tsx';
 /** Showcase-only stream and cache controls rendered in the sidebar footer. */
 export function DemoControls({
   demo,
+  retry,
   disconnected,
   selected,
   lifecycle,
 }: {
   demo: DemoSource;
+  retry(): void;
   disconnected: boolean;
   selected: string;
   lifecycle: WorkspaceLifecycle;
@@ -25,7 +27,14 @@ export function DemoControls({
         <button
           type="button"
           className="text-button"
-          onClick={disconnected ? () => demo.reconnect() : demo.disconnect}
+          onClick={
+            disconnected
+              ? () => {
+                  demo.reconnect();
+                  retry();
+                }
+              : demo.disconnect
+          }
         >
           {disconnected
             ? isEn
