@@ -189,10 +189,87 @@ async function runSymmetricStoreSuite(store: BriefingStoreLike) {
   assert.equal((await store.getItem(owner, item2.id))?.status, 'open');
 }
 
-test('cron parser & schedule calculator support 5-field cron and morning/evening slots', () => {
+test('cron parser & schedule calculator support 5-field cron, DST transitions, and strict edge-case guards', () => {
   const parsed = parseCronExpression('30 9 * * 1-5');
   assert.equal(parsed.normalized, '30 9 * * 1-5');
   assert.throws(() => parseCronExpression('bad cron'));
+
+  // Impossible calendar dates must be rejected
+  assert.throws(
+    () => parseCronExpression('0 9 30 2 *'),
+    (err: unknown) => err instanceof Error && /cannot match any calendar date/i.test(err.message),
+  );
+  assert.throws(
+    () => parseCronExpression('0 9 31 4 *'),
+    (err: unknown) => err instanceof Error && /cannot match any calendar date/i.test(err.message),
+  );
+
+  // Single-value + step syntax (e.g. 5/10) must be rejected instead of silently misparsed
+  assert.throws(
+    () => parseCronExpression('5/10 * * * *'),
+    (err: unknown) => err instanceof Error && /use "\*\/10"/i.test(err.message),
+  );
+  assert.throws(
+    () => parseCronExpression('0 2/4 * * *'),
+    (err: unknown) => err instanceof Error && /use "\*\/4"/i.test(err.message),
+  );
+
+  // Invalid timezone must fail with invalid_timezone
+  assert.throws(
+    () => nextCronRun('0 9 * * *', 'Mars/Olympus_Mons', Date.parse('2026-12-23T00:00:00Z')),
+    (err: unknown) =>
+      err instanceof Error && (err as { code?: string }).code === 'invalid_timezone',
+  );
+
+  // Iteration cap protection must prevent runaway search loops
+  assert.throws(
+    () =>
+      nextCronRun('0 9 29 2 *', 'UTC', Date.parse('2026-03-01T00:00:00Z'), { maxIterations: 1 }),
+    (err: unknown) =>
+      err instanceof Error && (err as { code?: string }).code === 'unreachable_cron_schedule',
+  );
+
+  // UTC fast path
+  assert.equal(
+    nextCronRun('15 10 * * *', 'UTC', Date.parse('2026-12-23T09:00:00Z')),
+    '2026-12-23T10:15:00.000Z',
+  );
+
+  // America/New_York spring-forward: 2026-03-08 clocks jump 02:00 EST -> 03:00 EDT (07:00Z)
+  // 02:30 does not exist on 2026-03-08; next real 02:30 is 2026-03-09 02:30 EDT (06:30Z)
+  assert.equal(
+    nextCronRun('30 2 * * *', 'America/New_York', Date.parse('2026-03-08T06:00:00Z')),
+    '2026-03-09T06:30:00.000Z',
+  );
+  // 03:00 on spring-forward day fires at 07:00Z (EDT = UTC-4)
+  assert.equal(
+    nextCronRun('0 3 * * *', 'America/New_York', Date.parse('2026-03-08T06:00:00Z')),
+    '2026-03-08T07:00:00.000Z',
+  );
+
+  // America/New_York fall-back: 2026-11-01 01:30 occurs twice — first at 05:30Z (EDT), then 06:30Z (EST)
+  const nyFallFirst = nextCronRun(
+    '30 1 * * *',
+    'America/New_York',
+    Date.parse('2026-11-01T05:00:00Z'),
+  );
+  assert.equal(nyFallFirst, '2026-11-01T05:30:00.000Z');
+  const nyFallSecond = nextCronRun('30 1 * * *', 'America/New_York', Date.parse(nyFallFirst));
+  assert.equal(nyFallSecond, '2026-11-01T06:30:00.000Z');
+
+  // Europe/London spring-forward (2026-03-29 01:00 GMT -> 02:00 BST) & fall-back (2026-10-25 01:30 BST -> 01:30 GMT)
+  assert.equal(
+    nextCronRun('30 1 * * *', 'Europe/London', Date.parse('2026-03-29T00:30:00Z')),
+    '2026-03-30T00:30:00.000Z',
+  );
+  const lonFallFirst = nextCronRun(
+    '30 1 * * *',
+    'Europe/London',
+    Date.parse('2026-10-25T00:00:00Z'),
+  );
+  assert.equal(lonFallFirst, '2026-10-25T00:30:00.000Z');
+  const lonFallSecond = nextCronRun('30 1 * * *', 'Europe/London', Date.parse(lonFallFirst));
+  assert.equal(lonFallSecond, '2026-10-25T01:30:00.000Z');
 
   // 2026-12-23T00:00:00Z is 08:00 Asia/Shanghai
   const baseMs = Date.parse('2026-12-23T00:00:00Z');
