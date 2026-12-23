@@ -53,6 +53,7 @@ import type {
   JournalStoreInput,
 } from './storage/types.ts';
 import { localNotice } from './upgrade-state.ts';
+import type { UplinkPolicyGuard } from './uplink-policy.ts';
 import type { WorkspaceRestartManager } from './workspace-restart.ts';
 
 /**
@@ -89,6 +90,7 @@ export class DeviceNode {
   private workspaceRestart?: WorkspaceRestartManager;
   private readonly store: DevicesStorage;
   private readonly binding: DeviceLinkBinding;
+  private policyGuard?: UplinkPolicyGuard;
   private readonly service: PierService;
   private readonly journal: JournalStorage;
   private readonly providers?: ProviderStore;
@@ -140,6 +142,7 @@ export class DeviceNode {
     this.workspaceRestart = options?.workspaceRestart;
     this.store = asDevicesStorage(store);
     this.binding = options?.binding ?? createPrimaryNodeBinding(this.store);
+    this.policyGuard = this.binding.policyGuard;
     this.service = service;
     this.journal = asJournalStorage(journal);
     this.providers = providers;
@@ -248,6 +251,54 @@ export class DeviceNode {
   }
 
   /**
+   * Hot-swap the active channel's policy guard synchronously, clear cached cwds, and
+   * immediately tear down active plugin stream tunnels if plugins are no longer allowed.
+   */
+  updatePolicyGuard(nextGuard: UplinkPolicyGuard): void {
+    this.policyGuard = nextGuard;
+    this.cwdCache.clear();
+    if (!nextGuard.allowsPlugins() && this.activeStreams.size > 0) {
+      this.teardownActiveStreams(4003, 'uplink policy denied plugins');
+    }
+  }
+
+  /**
+   * Immediately push the latest policy-filtered local session catalog snapshot to the Hub.
+   * Used when uplink allowlists or workspace filters change so revoked sessions vanish right away.
+   */
+  async pushCatalogSnapshot(): Promise<boolean> {
+    const rpc = this.rpc;
+    const directory = this.directory;
+    if (
+      this.closed ||
+      !this.ready ||
+      !rpc ||
+      !directory ||
+      this.socket?.readyState !== WebSocket.OPEN
+    ) {
+      return false;
+    }
+    return this.runSerializedSync(async () => {
+      if (
+        this.closed ||
+        !this.ready ||
+        this.rpc !== rpc ||
+        this.socket?.readyState !== WebSocket.OPEN
+      ) {
+        return false;
+      }
+      const catalog = await directory.local();
+      await rpc.sendRequest(
+        'catalog',
+        normalizeListForWire(catalog.list, this.policyGuard, this.cwdCache),
+      );
+      if (this.rpc !== rpc) return false;
+      this.catalogRevision = catalog.revision;
+      return true;
+    });
+  }
+
+  /**
    * Immediately replicate a single resolved session to the connected Hub:
    * - Serialized against in-flight `pump()` via `runSerializedSync` so an older
    *   `catalog` snapshot can never overtake `session.upsert` and clobber it.
@@ -263,7 +314,7 @@ export class DeviceNode {
     if (this.closed || !this.ready || !rpc || this.socket?.readyState !== WebSocket.OPEN) {
       return { synced: false, syncMode: 'offline' };
     }
-    const guard = this.binding.policyGuard;
+    const guard = this.policyGuard;
     if (session.device || (guard && !guard.allowsOutboundSession(session))) {
       return { synced: false, syncMode: 'offline' };
     }
@@ -277,6 +328,12 @@ export class DeviceNode {
         this.rpc !== rpc ||
         this.socket?.readyState !== WebSocket.OPEN
       ) {
+        return { synced: false, syncMode: 'offline' };
+      }
+      // Re-evaluate against the latest policyGuard after waiting in the serialized queue
+      // so a hot-swapped allowlist/workspace downgrade can never leak a queued upsert.
+      const currentGuard = this.policyGuard;
+      if (session.device || (currentGuard && !currentGuard.allowsOutboundSession(session))) {
         return { synced: false, syncMode: 'offline' };
       }
       if (this.sessionUpsertSupported) {
@@ -508,7 +565,7 @@ export class DeviceNode {
       return;
     this.pumping = true;
     let revision = this.catalogRevision;
-    const guard = this.binding.policyGuard;
+    const guard = this.policyGuard;
     try {
       if (this.blockedRevision !== undefined) {
         if (!(await events.catalogAfter(this.blockedRevision))) return;
@@ -571,7 +628,7 @@ export class DeviceNode {
     let handshakeNotice: DeviceMaintenance | undefined;
     let sendPermissionPolicy = false;
     this.sessionUpsertSupported = false;
-    const guard = this.binding.policyGuard;
+    const node = this;
     rpc.onNotification('capabilities', (input: unknown) => {
       const capabilities = deviceCapabilitiesSchema.safeParse(input);
       if (!capabilities.success) {
@@ -617,6 +674,7 @@ export class DeviceNode {
     });
     const serve = deviceRequestHandler(rpc);
     serve('identity', z.object({}).strict(), async () => {
+      const guard = this.policyGuard;
       const allowPlugins = guard ? guard.allowsPlugins() : true;
       const allowAutoUpdate = guard ? guard.allowsAutoUpdate() : true;
       if (allowPlugins) await this.ensureNodePlugins();
@@ -637,7 +695,9 @@ export class DeviceNode {
     registerDeviceAutoUpdateHandlers(serve, {
       getScheduler: () => this.autoUpdateScheduler,
       getWorkspaceRestart: () => this.workspaceRestart,
-      guard,
+      get guard() {
+        return node.policyGuard;
+      },
       logError: (error) =>
         this.logFn?.('error', 'pier.auto_update.rpc_apply_trigger_failed', {
           error: error instanceof Error ? error.message : String(error),
@@ -649,16 +709,22 @@ export class DeviceNode {
       maxStreams: this.maxStreams,
       activeStreams: this.activeStreams,
       logFn: this.logFn,
-      guard,
+      get guard() {
+        return node.policyGuard;
+      },
       isReady: () => !this.closed && this.ready,
       getPlugins: async () => {
         await this.ensureNodePlugins();
         return this.nodePlugins;
       },
     });
-    const node = this;
     if (this.quota) {
-      registerDeviceQuotaHandler(serve, this.quota, { service: this.service, guard });
+      registerDeviceQuotaHandler(serve, this.quota, {
+        service: this.service,
+        get guard() {
+          return node.policyGuard;
+        },
+      });
     }
     registerDeviceSessionHandlers(serve, {
       get sendPermissionPolicy() {
@@ -667,7 +733,9 @@ export class DeviceNode {
       service: this.service,
       journal: this.journal,
       providers: this.providers,
-      guard,
+      get guard() {
+        return node.policyGuard;
+      },
       get modelCatalog() {
         return node.modelCatalog;
       },
@@ -679,7 +747,7 @@ export class DeviceNode {
       if (!this.directory) throw new Error('The node session directory is required');
       const catalog = await this.directory.local();
       if (this.rpc === rpc && !this.ready) this.catalogRevision = catalog.revision;
-      return normalizeListForWire(catalog.list, guard, this.cwdCache);
+      return normalizeListForWire(catalog.list, this.policyGuard, this.cwdCache);
     });
   }
 

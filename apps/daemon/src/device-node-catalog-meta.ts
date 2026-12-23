@@ -22,7 +22,6 @@ export function registerDeviceCatalogMetaHandlers(
     readonly guard?: UplinkPolicyGuard;
   },
 ): void {
-  const guard = node.guard;
   serve(
     'createModels',
     z
@@ -34,8 +33,8 @@ export function registerDeviceCatalogMetaHandlers(
       })
       .strict(),
     async (p) => {
-      guard?.assertSessionAccess('read');
-      if (p.cwd) guard?.assertCwdAllowed(p.cwd);
+      node.guard?.assertSessionAccess('read');
+      if (p.cwd) node.guard?.assertCwdAllowed(p.cwd);
       if (p.provider && p.provider !== nativeProviderId) {
         if (!node.providers) {
           throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
@@ -55,7 +54,7 @@ export function registerDeviceCatalogMetaHandlers(
     'permissionModes',
     z.object({ agent: z.string().regex(agentIdPattern) }).strict(),
     async (p) => {
-      guard?.assertSessionAccess('read');
+      node.guard?.assertSessionAccess('read');
       return node.service.permissionModes(p.agent);
     },
   );
@@ -63,7 +62,7 @@ export function registerDeviceCatalogMetaHandlers(
     'providers',
     z.object({ wireApi: z.enum(providerWireApis).optional() }).strict(),
     async (p) => {
-      guard?.assertSessionAccess('read');
+      node.guard?.assertSessionAccess('read');
       return node.providers
         ? await node.providers.listAsync(p.wireApi ? { wireApis: [p.wireApi] } : undefined)
         : [
@@ -77,7 +76,7 @@ export function registerDeviceCatalogMetaHandlers(
     },
   );
   serve('providerDefaults', z.object({}).strict(), async () => {
-    guard?.assertSessionAccess('read');
+    node.guard?.assertSessionAccess('read');
     return node.providers ? node.providers.getDefaults() : {};
   });
   serve(
@@ -89,7 +88,7 @@ export function registerDeviceCatalogMetaHandlers(
       })
       .strict(),
     async (p) => {
-      guard?.assertSessionAccess('write');
+      node.guard?.assertSessionAccess('write');
       if (!node.providers) {
         throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
       }
@@ -105,7 +104,7 @@ export function registerDeviceCatalogMetaHandlers(
       })
       .strict(),
     async (p) => {
-      guard?.assertSessionAccess('read');
+      node.guard?.assertSessionAccess('read');
       if (!node.providers) {
         throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
       }

@@ -111,6 +111,38 @@
   min-width: 0;
 }
 
+.uplink-field-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.uplink-inline-clear {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.uplink-inline-clear:hover {
+  color: var(--ink-primary);
+  border-color: var(--accent);
+}
+
+.uplink-field-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
 .uplink-field input,
 .uplink-field textarea {
   width: 100%;

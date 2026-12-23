@@ -59,8 +59,15 @@ export interface UplinkPairCliOptions {
   access?: UplinkAccessLevel;
   allowWorkspace?: string[];
   excludeWorkspace?: string[];
+  allowSession?: string[];
+  disallowTool?: string[];
   allowAutoUpdate?: boolean;
   allowPlugins?: boolean;
+}
+
+function normalizeTrimmedArgs(items: readonly string[] | undefined): string[] | undefined {
+  if (!items || items.length === 0) return undefined;
+  return items.map((item) => item.trim()).filter(Boolean);
 }
 
 export function buildPairUplinkInput(opts: UplinkPairCliOptions): PairHubUplinkInput {
@@ -70,6 +77,10 @@ export function buildPairUplinkInput(opts: UplinkPairCliOptions): PairHubUplinkI
   if (allowed) policy.allowedWorkspaces = allowed;
   const excluded = resolveWorkspaceArgs(opts.excludeWorkspace);
   if (excluded) policy.excludedWorkspaces = excluded;
+  const allowedSessions = normalizeTrimmedArgs(opts.allowSession);
+  if (allowedSessions) policy.allowedSessionIds = allowedSessions;
+  const disallowedTools = normalizeTrimmedArgs(opts.disallowTool);
+  if (disallowedTools) policy.disallowedTools = disallowedTools;
   if (opts.allowAutoUpdate !== undefined) policy.allowAutoUpdate = opts.allowAutoUpdate;
   if (opts.allowPlugins !== undefined) policy.allowPlugins = opts.allowPlugins;
 
@@ -125,11 +136,17 @@ export function registerUplinkCommands(cli: CliContext): void {
     .option('--console-url <url>', '可选目标中心控制台页面 URL')
     .option(
       '--access <level>',
-      '操作权限上限：catalog_only | read_only_fork（默认） | full',
+      '操作权限上限：catalog_only | read_only_fork（默认） | coordinator_inbox | full',
       parseUplinkAccessOption,
     )
     .option('--allow-workspace <dir>', '仅允许上报/访问的工作区目录（可重复）', collectRepeatable)
     .option('--exclude-workspace <dir>', '禁止上报/访问的工作区目录（可重复）', collectRepeatable)
+    .option('--allow-session <id>', '仅允许暴露的本机会话 ID 白名单（可重复）', collectRepeatable)
+    .option(
+      '--disallow-tool <name>',
+      '经此通道发往对外主控时默认禁用的工具名（可重复）',
+      collectRepeatable,
+    )
     .option('--allow-auto-update', '允许该中心远程触发本机自动更新（默认关闭）')
     .option('--allow-plugins', '允许该中心远程调用本机插件（默认关闭）')
     .action(async (opts: UplinkPairCliOptions) => {
@@ -139,6 +156,7 @@ export function registerUplinkCommands(cli: CliContext): void {
 
   uplink
     .command('update <id>')
+    .alias('policy')
     .description('更新指定上行上报通道的启停状态、名称或限制策略（热生效）')
     .option('--enable', '启用该上行通道')
     .option('--disable', '暂停该上行通道并立即断开连接')
@@ -146,12 +164,20 @@ export function registerUplinkCommands(cli: CliContext): void {
     .option('--console-url <url>', '更新目标控制台 URL')
     .option(
       '--access <level>',
-      '更新权限上限：catalog_only | read_only_fork | full',
+      '更新权限上限：catalog_only | read_only_fork | coordinator_inbox | full',
       parseUplinkAccessOption,
     )
     .option('--allow-workspace <dir>', '替换允许的工作区目录列表（可重复）', collectRepeatable)
     .option('--exclude-workspace <dir>', '替换排除的工作区目录列表（可重复）', collectRepeatable)
     .option('--clear-workspaces', '清除工作区白名单与排除目录限制')
+    .option('--allow-session <id>', '替换白名单本机会话 ID 列表（可重复）', collectRepeatable)
+    .option('--clear-allowed-sessions', '清空允许暴露的会话 ID 白名单（即时取消暴露）')
+    .option(
+      '--disallow-tool <name>',
+      '替换入站发送时默认禁用的工具列表（可重复）',
+      collectRepeatable,
+    )
+    .option('--clear-disallowed-tools', '清空默认禁用工具列表')
     .option('--allow-auto-update <bool>', '是否允许远程自动更新（true/false）', parseBoolOption)
     .option('--allow-plugins <bool>', '是否允许远程插件调用（true/false）', parseBoolOption)
     .action(
@@ -166,6 +192,10 @@ export function registerUplinkCommands(cli: CliContext): void {
           allowWorkspace?: string[];
           excludeWorkspace?: string[];
           clearWorkspaces?: boolean;
+          allowSession?: string[];
+          clearAllowedSessions?: boolean;
+          disallowTool?: string[];
+          clearDisallowedTools?: boolean;
           allowAutoUpdate?: boolean;
           allowPlugins?: boolean;
         },
@@ -189,6 +219,16 @@ export function registerUplinkCommands(cli: CliContext): void {
             policy.allowedWorkspaces = resolveWorkspaceArgs(opts.allowWorkspace);
           if (opts.excludeWorkspace)
             policy.excludedWorkspaces = resolveWorkspaceArgs(opts.excludeWorkspace);
+        }
+        if (opts.clearAllowedSessions) {
+          policy.allowedSessionIds = [];
+        } else if (opts.allowSession) {
+          policy.allowedSessionIds = normalizeTrimmedArgs(opts.allowSession) ?? [];
+        }
+        if (opts.clearDisallowedTools) {
+          policy.disallowedTools = [];
+        } else if (opts.disallowTool) {
+          policy.disallowedTools = normalizeTrimmedArgs(opts.disallowTool) ?? [];
         }
         if (opts.allowAutoUpdate !== undefined) policy.allowAutoUpdate = opts.allowAutoUpdate;
         if (opts.allowPlugins !== undefined) policy.allowPlugins = opts.allowPlugins;

@@ -6,6 +6,7 @@ import {
   type CreateMatterMemoryInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
+import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
 import { memoryKeyCandidate, cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
 import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
 
@@ -25,6 +26,8 @@ export interface PostgresMattersTables {
   readonly delegationInputs: string;
   readonly delegations: string;
   readonly habitLearning: string;
+  readonly externalCoordinators: string;
+  readonly directoryCalls: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -47,6 +50,8 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     delegationInputs: q('pier_matters_delegation_inputs'),
     delegations: q('pier_matters_delegations'),
     habitLearning: q('pier_matters_habit_learning'),
+    externalCoordinators: q('matter_external_coordinators'),
+    directoryCalls: q('matter_directory_calls'),
   };
 }
 
@@ -451,6 +456,7 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    await migrateDirectoryPostgresV14(tx, tables);
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

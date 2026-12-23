@@ -20,6 +20,7 @@ import { registerGroupingRoutes } from '../src/routes/grouping.ts';
 import { registerHandoverRoute } from '../src/routes/handover.ts';
 import { registerMatterRoutes } from '../src/routes/matters.ts';
 import { registerNativeGroupsRoutes } from '../src/routes/native-groups.ts';
+import { registerDirectoryRoutes } from '../src/routes/directory.ts';
 import { registerResolveRoute } from '../src/routes/resolve.ts';
 import { registerSessionRoutes } from '../src/routes/sessions.ts';
 import { registerSettingsRoutes } from '../src/routes/settings.ts';
@@ -29,6 +30,7 @@ const ROUTE_HELPER_FILES = new Set(['context.ts', 'dispatch-context.ts', 'schema
 const REGISTERED_ROUTE_FILES = new Set([
   'bootstrap.ts',
   'delegations.ts',
+  'directory.ts',
   'dispatch.ts',
   'grouping.ts',
   'handover.ts',
@@ -88,6 +90,12 @@ const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
   'GET /plugins/matters/native-groups': 'matter groups',
   'POST /plugins/matters/native-groups/import': 'matter import-groups',
   'POST /plugins/matters/:matterId/learn-habits': 'matter learn-habits',
+  'GET /plugins/matters/directory': 'matter directory list',
+  'POST /plugins/matters/directory': 'matter directory register',
+  'PATCH /plugins/matters/directory/:id': 'matter directory update',
+  'DELETE /plugins/matters/directory/:id': 'matter directory remove',
+  'POST /plugins/matters/directory/:id/call': 'matter directory call',
+  'GET /plugins/matters/directory/calls': 'matter directory calls',
 };
 
 // Explicit UI-only allowlist with rationale (every route outside ROUTE_TO_CLI_COMMAND must appear here).
@@ -121,6 +129,7 @@ function collectRegisteredRoutes(): string[] {
   registerHandoverRoute(api, fakeCtx);
   registerResolveRoute(api, fakeCtx);
   registerNativeGroupsRoutes(api, fakeCtx);
+  registerDirectoryRoutes(api, fakeCtx);
   return routes.sort();
 }
 

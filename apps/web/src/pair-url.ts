@@ -13,6 +13,8 @@ export interface ParsedPairConfirmRequest {
   access: UplinkAccessLevel;
   allowedWorkspaces: string[];
   excludedWorkspaces: string[];
+  allowedSessionIds: string[];
+  disallowedTools: string[];
   allowAutoUpdate: boolean;
   allowPlugins: boolean;
   returnUrl?: string;
@@ -157,6 +159,14 @@ export function consumePairConfirmFromHash(): ParsedPairConfirmRequest | null {
       .filter(Boolean),
     excludedWorkspaces: params
       .getAll('excludeWorkspace')
+      .map((item) => item.trim())
+      .filter(Boolean),
+    allowedSessionIds: params
+      .getAll('allowSession')
+      .map((item) => item.trim())
+      .filter(Boolean),
+    disallowedTools: params
+      .getAll('disallowTool')
       .map((item) => item.trim())
       .filter(Boolean),
     allowAutoUpdate: parseBoolParam(params.get('allowAutoUpdate'), false),

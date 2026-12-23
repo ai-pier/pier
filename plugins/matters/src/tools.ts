@@ -8,6 +8,7 @@ import { matterContextPackTools } from './tools-context-packs.ts';
 import { matterDispatchTool } from './tools-dispatch.ts';
 import { matterHandoverTool } from './tools-handover.ts';
 import { matterNativeGroupTools } from './tools-native-groups.ts';
+import { matterDirectoryTools } from './tools-directory.ts';
 import { matterTemplatesTool } from './tools-templates.ts';
 import { maxBootstrapInitialMemories } from './starter-templates.ts';
 import {
@@ -591,4 +592,5 @@ export const matterTools: PluginAgentToolDefinition[] = [
   matterTemplatesTool,
   ...matterContextPackTools,
   ...matterNativeGroupTools,
+  ...matterDirectoryTools,
 ];

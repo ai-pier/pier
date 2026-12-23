@@ -43,6 +43,7 @@ export interface UplinkManagerDeps {
 interface ActiveUplinkEntry {
   uplink: StoredHubUplink;
   node: DeviceNode;
+  transportSignature: string;
   policySignature: string;
 }
 
@@ -151,24 +152,36 @@ export class UplinkManager {
       await this.stopActive(uplink.id);
       return;
     }
-    const signature = JSON.stringify({
+    const nextGuard = new UplinkPolicyGuard(uplink.policy);
+    const transportSignature = JSON.stringify({
       hubId: uplink.hubId,
       origin: uplink.origin,
       deviceId: uplink.deviceId,
       token: uplink.token,
       pin: uplink.pin ?? null,
-      policy: uplink.policy,
+      allowPlugins: nextGuard.allowsPlugins(),
+      allowAutoUpdate: nextGuard.allowsAutoUpdate(),
     });
+    const policySignature = JSON.stringify(uplink.policy);
     const existing = this.active.get(uplink.id);
-    if (existing && !forceRebuild && existing.policySignature === signature) {
+    if (existing && !forceRebuild && existing.transportSignature === transportSignature) {
       existing.uplink = uplink;
+      if (existing.policySignature !== policySignature) {
+        existing.policySignature = policySignature;
+        existing.node.updatePolicyGuard(nextGuard);
+        try {
+          await existing.node.pushCatalogSnapshot();
+        } catch {
+          /* Best-effort immediate catalog push; handshake/next pump reconciles if disconnected. */
+        }
+      }
       return;
     }
     if (existing) {
       await this.stopActive(uplink.id);
     }
     const node = this.buildNode(uplink);
-    this.active.set(uplink.id, { uplink, node, policySignature: signature });
+    this.active.set(uplink.id, { uplink, node, transportSignature, policySignature });
     await node.start();
   }
 

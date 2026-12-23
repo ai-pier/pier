@@ -101,12 +101,21 @@ export async function filterRowsForPolicy<
   const localRows = rows.filter(
     (row) => row.event.source !== 'plugin' && localSessionId.safeParse(row.event.sessionId).success,
   );
-  if (!guard || !guard.hasWorkspaceFilter() || localRows.length === 0) {
+  if (
+    !guard ||
+    (!guard.hasWorkspaceFilter() && !guard.hasSessionFilter()) ||
+    localRows.length === 0
+  ) {
     return normalizeRowsForWire(localRows);
   }
   const allowed: R[] = [];
   for (const row of localRows) {
     const sid = row.event.sessionId;
+    if (!guard.allowsSessionId(sid)) continue;
+    if (!guard.hasWorkspaceFilter()) {
+      allowed.push(row);
+      continue;
+    }
     let cwd = cwdCache.get(sid);
     if (!cwd) {
       try {

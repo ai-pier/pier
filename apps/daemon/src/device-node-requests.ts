@@ -66,18 +66,28 @@ export function registerDeviceSessionHandlers(
   },
 ) {
   const session = z.object({ id: localSessionId }).strict();
-  const guard = node.guard;
   async function assertSessionCwd(id: string): Promise<void> {
+    const guard = node.guard;
     if (!guard?.hasWorkspaceFilter()) return;
     const scope = await node.service.resolveObservedScope(id);
     guard.assertCwdAllowed(scope.cwd);
   }
   async function assertReadSession(id: string): Promise<void> {
+    const guard = node.guard;
     guard?.assertSessionAccess('read');
+    guard?.assertSessionIdAllowed(id);
+    await assertSessionCwd(id);
+  }
+  async function assertSendSession(id: string): Promise<void> {
+    const guard = node.guard;
+    guard?.assertSessionAccess('send');
+    guard?.assertSessionIdAllowed(id);
     await assertSessionCwd(id);
   }
   async function assertWriteSession(id: string): Promise<void> {
+    const guard = node.guard;
     guard?.assertSessionAccess('write');
+    guard?.assertSessionIdAllowed(id);
     await assertSessionCwd(id);
   }
   serve(
@@ -89,7 +99,8 @@ export function registerDeviceSessionHandlers(
     }),
     async (input) => {
       const { session: expectedSession, ...creation } = input;
-      guard?.assertSessionAccess('write');
+      const guard = node.guard;
+      guard?.assertSessionAccess('create');
       guard?.assertCwdAllowed(creation.cwd);
       if (!node.events) throw new Error('The node event store is required');
       const rawSource = creation.sourceSessionId?.trim();
@@ -100,6 +111,7 @@ export function registerDeviceSessionHandlers(
             ? rawSource.split('.').slice(2).join('.')
             : undefined;
       if (localSource && localSessionId.safeParse(localSource).success) {
+        guard?.assertSessionIdAllowed(localSource);
         await assertSessionCwd(localSource);
       }
       const sourceLock =
@@ -234,7 +246,9 @@ export function registerDeviceSessionHandlers(
       maxPermissionMode: maxPermissionModeSchema.optional(),
     }),
     async (p) => {
+      const guard = node.guard;
       guard?.assertSessionAccess('fork');
+      guard?.assertSessionIdAllowed(p.id);
       await assertSessionCwd(p.id);
       let requestedMaxMode = p.maxPermissionMode?.trim() || undefined;
       let effectiveSettings = p.settings;
@@ -349,7 +363,7 @@ export function registerDeviceSessionHandlers(
       sendPolicy: sendPolicySchema.optional(),
     }),
     async (p) => {
-      await assertWriteSession(p.id);
+      await assertSendSession(p.id);
       if (!p.text.trim() && !p.images?.length)
         throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
       // A legacy Hub serializes its own default as an explicit choice.
@@ -386,10 +400,13 @@ export function registerDeviceSessionHandlers(
           : preference.mode;
       const effectivePermission =
         p.settings?.permissionMode ?? inheritedSendMode(localMode, inherited);
-      const effectiveSettings =
+      const permissionMergedSettings =
         !p.delivery && effectivePermission
           ? { ...p.settings, permissionMode: effectivePermission }
           : p.settings;
+      const effectiveSettings = node.guard
+        ? node.guard.applyDisallowedTools(permissionMergedSettings)
+        : permissionMergedSettings;
       const preparedImages = p.images?.length ? await prepareReplyImages(p.images) : undefined;
       const prepared = await node.service.prepareSend(
         p.id,
@@ -439,7 +456,10 @@ export function registerDeviceSessionHandlers(
     'interrupt',
     session.extend({ turnId: z.string().min(1).max(256), requestId }),
     async (p) => {
-      await assertWriteSession(p.id);
+      const guard = node.guard;
+      guard?.assertSessionAccess('interrupt');
+      guard?.assertSessionIdAllowed(p.id);
+      await assertSessionCwd(p.id);
       const prepared = await node.service.prepareInterrupt(p.id, p.turnId);
       return node.journal.dispatch(p.id, p.turnId, p.requestId, prepared.deliver, {
         cwd: prepared.cwd,
@@ -447,6 +467,14 @@ export function registerDeviceSessionHandlers(
       });
     },
   );
+  serve('resolve', z.record(z.string(), z.unknown()), async () => {
+    node.guard?.assertSessionAccess('resolve');
+    throw new PierError('method_not_supported', '节点不支持远端会话解析操作。', 501);
+  });
+  serve('session.resolve', z.record(z.string(), z.unknown()), async () => {
+    node.guard?.assertSessionAccess('resolve');
+    throw new PierError('method_not_supported', '节点不支持远端会话解析操作。', 501);
+  });
   serve('question', z.looseObject({ id: localSessionId }), async ({ id, ...body }) => {
     await assertWriteSession(id);
     const { requestId, ...response } = parseQuestionSubmission(body);
@@ -498,9 +526,12 @@ export function registerDeviceSessionHandlers(
     return result;
   });
   serve('operation', z.object({ requestId }).strict(), async (p) => {
-    guard?.assertSessionAccess('read');
+    node.guard?.assertSessionAccess('read');
     return node.journal.operation(p.requestId, (id, cwd) => {
-      guard?.assertCwdAllowed(cwd);
+      const currentGuard = node.guard;
+      currentGuard?.assertSessionAccess('read');
+      currentGuard?.assertSessionIdAllowed(id);
+      currentGuard?.assertCwdAllowed(cwd);
       return node.service.authorizeRecord(id, cwd);
     });
   });
