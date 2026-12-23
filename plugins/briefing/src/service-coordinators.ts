@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { PierError, type Receipt, type Session } from '@ai-pier/core';
+import { PierError, type AttentionItem, type Receipt, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
 import { BriefingScheduleError, parseCronExpression, validateTimezone } from './cron-schedule.ts';
 import {
@@ -92,59 +92,55 @@ export function buildCoordinatorSessionInfo(
 export function computeOnboardingHint(input: {
   coordinators: readonly BriefingCoordinator[];
   prefs: BriefingOwnerPrefs;
-  visibleSessions: readonly Session[];
   topology: ReadonlyMap<string, SessionTopologyInfo>;
-  openDeterministicItems: readonly BriefingItem[];
+  attentionItems: readonly AttentionItem[];
+  nowMs: number;
+  thresholdMs: number;
 }): BriefingOnboardingHint {
   const coordSessionIds = new Set(
     input.coordinators.map((c) => c.coordinatorSessionId).filter((id): id is string => Boolean(id)),
   );
-  const activeGroupIds = new Set<string>();
-  const waitingLeadIds = new Set<string>();
-  const visibleNonArchived = new Map<string, Session>();
+  const trackIds = new Set<string>();
+  const sessionIds = new Set<string>();
+  let oldestWaitingMs = 0;
 
-  for (const s of input.visibleSessions) {
-    if (s.archived) continue;
-    visibleNonArchived.set(s.id, s);
-    const topo = input.topology.get(s.id);
-    if (topo?.groupId) activeGroupIds.add(topo.groupId);
-    if (coordSessionIds.has(s.id) || topo?.isManagedChild) continue;
-    const state = s.activity.state;
-    if (state === 'waiting-approval' || state === 'waiting-input' || state === 'failed') {
-      waitingLeadIds.add(s.id);
+  for (const item of input.attentionItems) {
+    if (item.source === 'briefing') continue;
+    const sessionId = item.sessionId;
+    if (sessionId) {
+      if (coordSessionIds.has(sessionId)) continue;
+      if (input.topology.get(sessionId)?.isManagedChild) continue;
+      sessionIds.add(sessionId);
+    }
+    const topoGroupId = sessionId ? input.topology.get(sessionId)?.groupId : undefined;
+    const trackKey =
+      item.parentResourceId ?? topoGroupId ?? sessionId ?? item.resourceId ?? item.id;
+    trackIds.add(trackKey);
+
+    const atMs = Date.parse(item.at);
+    if (Number.isFinite(atMs)) {
+      const ageMs = Math.max(0, input.nowMs - atMs);
+      if (ageMs > oldestWaitingMs) oldestWaitingMs = ageMs;
     }
   }
 
-  for (const item of input.openDeterministicItems) {
-    if (item.status !== 'open' || item.priority === 'digest') continue;
-    if (coordSessionIds.has(item.sessionId)) continue;
-    const topo = input.topology.get(item.sessionId);
-    if (topo?.isManagedChild) continue;
-    if (visibleNonArchived.size === 0 || visibleNonArchived.has(item.sessionId)) {
-      waitingLeadIds.add(item.sessionId);
-    }
-    if (item.groupId) activeGroupIds.add(item.groupId);
-  }
-
-  const activeGroupCount = activeGroupIds.size;
-  const waitingLeadCount = waitingLeadIds.size;
-  const hasEnabledCoordinator = input.coordinators.some((c) => c.enabled);
+  const waitingCount = trackIds.size;
+  const waitingSessionCount = sessionIds.size;
   const dismissed = Boolean(input.prefs.hintDismissedAt);
-  const hitManyGroups = activeGroupCount >= briefingLimits.onboardingMinActiveGroups;
-  const hitManyWaiting = waitingLeadCount >= briefingLimits.onboardingMinWaitingLeads;
-  const shouldShow = !hasEnabledCoordinator && !dismissed && (hitManyGroups || hitManyWaiting);
+  const hitOverdueBacklog =
+    waitingCount >= briefingLimits.onboardingMinWaitingCount &&
+    oldestWaitingMs >= input.thresholdMs;
+  const shouldShow = !input.prefs.overviewEnabled && !dismissed && hitOverdueBacklog;
 
   return {
     shouldShow,
     dismissed,
     ...(input.prefs.hintDismissedAt && { dismissedAt: input.prefs.hintDismissedAt }),
-    activeGroupCount,
-    waitingLeadCount,
-    ...(hitManyGroups
-      ? { reason: 'many_groups' as const }
-      : hitManyWaiting
-        ? { reason: 'many_waiting_leads' as const }
-        : {}),
+    waitingCount,
+    waitingSessionCount,
+    oldestWaitingMs,
+    thresholdMs: input.thresholdMs,
+    ...(hitOverdueBacklog ? { reason: 'attention_backlog_overdue' as const } : {}),
   };
 }
 
@@ -276,10 +272,13 @@ export async function createCoordinatorRecord(input: {
 
   const existingList = await input.store.listCoordinators(input.ownerId);
   const prefs = await input.store.getOwnerPrefs(input.ownerId);
-  if (input.data.setAsDefault || !prefs.defaultCoordinatorId || existingList.length === 1) {
+  const shouldSetDefault =
+    input.data.setAsDefault || !prefs.defaultCoordinatorId || existingList.length === 1;
+  if (shouldSetDefault || !prefs.overviewEnabled) {
     await input.store.saveOwnerPrefs({
       ...prefs,
-      defaultCoordinatorId: saved.id,
+      overviewEnabled: true,
+      ...(shouldSetDefault && { defaultCoordinatorId: saved.id }),
       updatedAt: nowIso,
     });
   }
@@ -326,15 +325,21 @@ export async function buildBriefingStatusSnapshot(input: {
   ownerId: string;
   coordinatorId?: string;
   topology: ReadonlyMap<string, SessionTopologyInfo>;
+  nowMs?: number;
+  onboardingBacklogMs?: number;
 }): Promise<BriefingStatusSnapshot> {
-  const nowIso = new Date().toISOString();
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   await input.store.wakeSnoozedItems(input.ownerId, nowIso);
 
-  const [coordinators, prefs, visible, allOpenAndSnoozed] = await Promise.all([
+  const [coordinators, prefs, visible, allOpenAndSnoozed, attentionItems] = await Promise.all([
     input.store.listCoordinators(input.ownerId),
     input.store.getOwnerPrefs(input.ownerId),
     input.host.listSessionsForRequest(input.request),
     input.store.listItems({ ownerId: input.ownerId, statuses: ['open', 'snoozed'], limit: 200 }),
+    input.host.listAttention
+      ? input.host.listAttention({ request: input.request }).catch(() => [] as AttentionItem[])
+      : Promise.resolve([] as AttentionItem[]),
   ]);
 
   const principal = input.host.getRequestPrincipal(input.request);
@@ -375,9 +380,10 @@ export async function buildBriefingStatusSnapshot(input: {
   const onboardingHint = computeOnboardingHint({
     coordinators,
     prefs,
-    visibleSessions: visible.sessions,
     topology: input.topology,
-    openDeterministicItems: deterministicItems.filter((i) => i.status === 'open'),
+    attentionItems,
+    nowMs,
+    thresholdMs: input.onboardingBacklogMs ?? briefingLimits.defaultOnboardingBacklogMs,
   });
 
   const visibleSessionIds = new Set(visible.sessions.filter((s) => !s.archived).map((s) => s.id));
@@ -395,6 +401,7 @@ export async function buildBriefingStatusSnapshot(input: {
 
   return {
     ownerId: input.ownerId,
+    overviewEnabled: prefs.overviewEnabled,
     counts: input.coordinatorId && activeSummary ? activeSummary.counts : totalCounts,
     deterministicCounts,
     config,

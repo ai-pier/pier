@@ -6,7 +6,6 @@ import { BriefingMemoryModal } from './BriefingMemoryModal.tsx';
 import { CoordinatorBar } from './CoordinatorBar.tsx';
 import { CoordinatorEditorModal } from './CoordinatorEditorModal.tsx';
 import { CoordinatorInstanceBar } from './CoordinatorInstanceBar.tsx';
-import { OnboardingHintBanner } from './OnboardingHintBanner.tsx';
 import {
   makeRequestId,
   pick,
@@ -29,6 +28,7 @@ export interface BriefingViewProps {
   onSelectSession(sessionId: string): void;
   onOpenSidePaneTab(tabId: string): void;
   onBadgeCountChange(count: number): void;
+  onStatusChange?(status: BriefingStatusSnapshot): void;
 }
 
 function useIsMobileWidth(): boolean {
@@ -56,6 +56,7 @@ export function BriefingView({
   onSelectSession,
   onOpenSidePaneTab,
   onBadgeCountChange,
+  onStatusChange,
 }: BriefingViewProps) {
   const isEn = locale === 'en';
   const isMobile = useIsMobileWidth();
@@ -71,7 +72,6 @@ export function BriefingView({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [digesting, setDigesting] = useState(false);
-  const [onboardingBusy, setOnboardingBusy] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
   const [chatFeedback, setChatFeedback] = useState<string | null>(null);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
@@ -120,13 +120,14 @@ export function BriefingView({
         setAudits(nextAudits.audits);
         setLoadError(null);
         onBadgeCountChange(nextStatus.counts.actionable);
+        onStatusChange?.(nextStatus);
       } catch (err) {
         setLoadError(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
     },
-    [client, onBadgeCountChange, selectedCoordId],
+    [client, onBadgeCountChange, onStatusChange, selectedCoordId],
   );
 
   useEffect(() => {
@@ -142,44 +143,6 @@ export function BriefingView({
     setChatFeedback(null);
     setSelectedCoordId(coordId);
     void refresh(coordId);
-  };
-
-  const handleEnableGlobalFromHint = async () => {
-    setOnboardingBusy(true);
-    try {
-      const res = await client.request<{ coordinator: BriefingCoordinator }>(
-        '/api/plugins/briefing/coordinators',
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            name: pick(isEn, '全局总控', 'Global Coordinator'),
-            scope: { kind: 'all' },
-            enabled: true,
-            setAsDefault: true,
-          }),
-        },
-      );
-      setSelectedCoordId(res.coordinator.id);
-      await refresh(res.coordinator.id);
-      setEditorMode('edit');
-    } finally {
-      setOnboardingBusy(false);
-    }
-  };
-
-  const handleDismissHint = async () => {
-    setOnboardingBusy(true);
-    try {
-      await client.request('/api/plugins/briefing/onboarding/dismiss', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      await refresh();
-    } finally {
-      setOnboardingBusy(false);
-    }
   };
 
   const handleCreateCoordinator = async (input: BriefingCoordinatorCreateInput) => {
@@ -365,14 +328,6 @@ export function BriefingView({
           onCreateCoordinator={() => setEditorMode('create')}
         />
 
-        <OnboardingHintBanner
-          hint={status?.onboardingHint}
-          isEn={isEn}
-          busy={onboardingBusy}
-          onEnableGlobalCoordinator={() => void handleEnableGlobalFromHint()}
-          onDismiss={() => void handleDismissHint()}
-        />
-
         {activeCoordinator ? (
           <CoordinatorBar
             coordinator={activeCoordinator}
@@ -398,7 +353,7 @@ export function BriefingView({
           <header className="pier-briefing-det-header" data-testid="briefing-deterministic-header">
             <div className="pier-briefing-coord-title-group">
               <h1 className="pier-briefing-title">
-                {pick(isEn, '待我处理', 'Needs You')}
+                {pick(isEn, '总览', 'Overview')}
                 {status && status.deterministicCounts.actionable > 0 && (
                   <span
                     className="pier-briefing-count-pill"
@@ -411,8 +366,8 @@ export function BriefingView({
               <p className="pier-briefing-det-subtitle">
                 {pick(
                   isEn,
-                  '0 模型确定性底座实时值守（审批 / 问答 / 失败 / 升级），按需可随时新建总控统一归纳多事项进展。',
-                  'Zero-token deterministic queue watching approvals, inputs, failures & escalations. Create a coordinator anytime when tracking multiple parallel tracks.',
+                  '0 模型确定性底座实时值守（审批 / 问答 / 失败 / 升级），按需可随时新建 AI 总控统一统筹多事项进展。',
+                  'Zero-token deterministic Overview watching approvals, inputs, failures & escalations. Create an AI coordinator anytime to unify parallel tracks.',
                 )}
               </p>
             </div>

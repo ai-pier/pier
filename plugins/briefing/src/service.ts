@@ -44,6 +44,8 @@ import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.t
 
 export interface BriefingServiceOptions {
   digestTimeoutMs?: number;
+  onboardingBacklogMs?: number;
+  now?: () => number;
 }
 
 export class BriefingService {
@@ -52,6 +54,8 @@ export class BriefingService {
   readonly collector: BriefingCollector;
   readonly digestRunner: BriefingDigestRunner;
   readonly scheduler: BriefingScheduler;
+  private readonly onboardingBacklogMs?: number;
+  private readonly now: () => number;
 
   constructor(
     host: PierPluginServerHost,
@@ -60,6 +64,8 @@ export class BriefingService {
   ) {
     this.host = host;
     this.store = store;
+    this.onboardingBacklogMs = options.onboardingBacklogMs;
+    this.now = options.now ?? (() => Date.now());
     this.collector = new BriefingCollector(host, store, {
       onBufferAppended: (ownerId, coordinatorId) => {
         void this.scheduler.notifyBufferAppended(ownerId, coordinatorId);
@@ -209,6 +215,8 @@ export class BriefingService {
       ownerId,
       coordinatorId,
       topology: await this.readTopologySafe(),
+      nowMs: this.now(),
+      onboardingBacklogMs: this.onboardingBacklogMs,
     });
   }
 
@@ -263,11 +271,12 @@ export class BriefingService {
     });
     const saved = await this.store.saveCoordinator(next);
 
-    if (patch.setAsDefault) {
-      const prefs = await this.store.getOwnerPrefs(ownerId);
+    const prefs = await this.store.getOwnerPrefs(ownerId);
+    if (patch.setAsDefault || (saved.enabled && !prefs.overviewEnabled)) {
       await this.store.saveOwnerPrefs({
         ...prefs,
-        defaultCoordinatorId: saved.id,
+        ...(saved.enabled && { overviewEnabled: true }),
+        ...(patch.setAsDefault && { defaultCoordinatorId: saved.id }),
         updatedAt: new Date().toISOString(),
       });
     }
@@ -296,19 +305,44 @@ export class BriefingService {
     return { deleted: true };
   }
 
+  private async updateOwnerPrefs(
+    request: unknown,
+    mutate: (
+      prefs: Awaited<ReturnType<BriefingStoreLike['getOwnerPrefs']>>,
+      nowIso: string,
+    ) => {
+      overviewEnabled?: boolean;
+      hintDismissedAt?: string | undefined;
+    },
+  ): Promise<void> {
+    const ownerId = this.resolveOwner(request);
+    await this.assertOwnerAccess(request, ownerId, 'write');
+    const nowIso = new Date(this.now()).toISOString();
+    const prefs = await this.store.getOwnerPrefs(ownerId);
+    await this.store.saveOwnerPrefs({ ...prefs, ...mutate(prefs, nowIso), updatedAt: nowIso });
+    this.host.notifyWorkspaceChange();
+  }
+
   async dismissOnboardingHint(
     request: unknown,
   ): Promise<{ onboardingHint: BriefingOnboardingHint }> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const nowIso = new Date().toISOString();
-    const prefs = await this.store.getOwnerPrefs(ownerId);
-    await this.store.saveOwnerPrefs({
-      ...prefs,
+    await this.updateOwnerPrefs(request, (prefs, nowIso) => ({
       hintDismissedAt: prefs.hintDismissedAt ?? nowIso,
-      updatedAt: nowIso,
-    });
-    this.host.notifyWorkspaceChange();
+    }));
+    return { onboardingHint: (await this.getStatus(request)).onboardingHint };
+  }
+
+  async activateOverview(request: unknown): Promise<BriefingStatusSnapshot> {
+    return this.setOverviewVisibility(request, true);
+  }
+
+  async setOverviewVisibility(request: unknown, enabled: boolean): Promise<BriefingStatusSnapshot> {
+    await this.updateOwnerPrefs(request, () => ({ overviewEnabled: enabled }));
+    return this.getStatus(request);
+  }
+
+  async resetOnboardingHint(request: unknown): Promise<{ onboardingHint: BriefingOnboardingHint }> {
+    await this.updateOwnerPrefs(request, () => ({ hintDismissedAt: undefined }));
     return { onboardingHint: (await this.getStatus(request)).onboardingHint };
   }
 

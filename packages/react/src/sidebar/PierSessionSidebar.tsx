@@ -255,7 +255,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       />
     );
   }
+  const hasSidebarBannerSlot = Boolean(host?.slots.some((slot) => slot.name === 'sidebar.banner'));
   const hasSidebarTopSlot = Boolean(host?.slots.some((slot) => slot.name === 'sidebar.top'));
+  const bannerContext = useMemo(
+    () => ({ isEn, locale, hasActiveFilter }),
+    [isEn, locale, hasActiveFilter],
+  );
   const dismissible = useMemo<ReadonlySet<string>>(() => {
     if (!hasSidebarTopSlot || !canDismissAttention) return EMPTY_STRING_SET;
     const set = new Set<string>();
@@ -454,6 +459,10 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
               void cmd.run();
             }}
           />
+        )}
+
+        {hasSidebarBannerSlot && host && (
+          <PierPluginSlot name="sidebar.banner" host={host} context={bannerContext} />
         )}
 
         {hasSidebarTopSlot && (

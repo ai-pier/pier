@@ -307,6 +307,15 @@ export const SQLITE_MIGRATE_V1_TO_V2_SQL = `
   COMMIT;
 `;
 
+export const SQLITE_MIGRATE_V2_TO_V3_SQL = `
+  ALTER TABLE briefing_owner_prefs ADD COLUMN overview_enabled INTEGER NOT NULL DEFAULT 0;
+  INSERT INTO briefing_owner_prefs (owner_id, overview_enabled, updated_at)
+  SELECT owner_id, 1, MAX(updated_at)
+  FROM briefing_coordinators
+  GROUP BY owner_id
+  ON CONFLICT(owner_id) DO UPDATE SET overview_enabled = 1;
+`;
+
 export interface PostgresBriefingTables {
   configs: string;
   ownerPrefs: string;
@@ -526,5 +535,16 @@ export function buildPostgresV1ToV2MigrationStatements(t: PostgresBriefingTables
     `ALTER TABLE ${t.audits} ADD COLUMN IF NOT EXISTS coordinator_id TEXT NOT NULL DEFAULT ''`,
     `UPDATE ${t.audits} a SET coordinator_id = COALESCE((SELECT default_coordinator_id FROM ${t.ownerPrefs} p WHERE p.owner_id = a.owner_id), '') WHERE a.coordinator_id = ''`,
     `CREATE INDEX IF NOT EXISTS idx_pier_briefing_audits_owner_coord_created ON ${t.audits} (owner_id, coordinator_id, created_at DESC)`,
+  ];
+}
+
+export function buildPostgresV2ToV3MigrationStatements(t: PostgresBriefingTables): string[] {
+  return [
+    `ALTER TABLE ${t.ownerPrefs} ADD COLUMN IF NOT EXISTS overview_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
+    `INSERT INTO ${t.ownerPrefs} (owner_id, overview_enabled, updated_at)
+     SELECT owner_id, TRUE, MAX(updated_at)
+     FROM ${t.coordinators}
+     GROUP BY owner_id
+     ON CONFLICT (owner_id) DO UPDATE SET overview_enabled = TRUE`,
   ];
 }

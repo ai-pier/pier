@@ -84,10 +84,24 @@ async function runSymmetricStoreSuite(store: BriefingStoreLike) {
   const owner = 'admin';
   const nowIso = new Date().toISOString();
 
-  // Default state has 0 coordinators and undismissed hint
+  // Default state has 0 coordinators, overview hidden, and undismissed hint
   assert.deepEqual(await store.listCoordinators(owner), []);
   const prefs0 = await store.getOwnerPrefs(owner);
+  assert.equal(prefs0.overviewEnabled, false);
   assert.equal(prefs0.hintDismissedAt, undefined);
+
+  const prefsEnabled = await store.saveOwnerPrefs({
+    ...prefs0,
+    overviewEnabled: true,
+    updatedAt: nowIso,
+  });
+  assert.equal(prefsEnabled.overviewEnabled, true);
+  const prefsHidden = await store.saveOwnerPrefs({
+    ...prefsEnabled,
+    overviewEnabled: false,
+    updatedAt: nowIso,
+  });
+  assert.equal(prefsHidden.overviewEnabled, false);
 
   // Save owner prefs (hint dismissal + default coordinator)
   const coordA = await store.saveCoordinator({
@@ -123,6 +137,7 @@ async function runSymmetricStoreSuite(store: BriefingStoreLike) {
 
   const savedPrefs = await store.saveOwnerPrefs({
     ownerId: owner,
+    overviewEnabled: true,
     hintDismissedAt: nowIso,
     defaultCoordinatorId: coordA.id,
     updatedAt: nowIso,
@@ -383,6 +398,44 @@ test('SQLite and PostgreSQL stores are 100% symmetric and migrate legacy v1 data
   assert.equal(migrated.getItem('admin', 'i-det')?.coordinatorId, undefined);
   assert.equal(migrated.getItem('admin', 'i-ai')?.coordinatorId, 'legacy-admin');
   assert.equal(migrated.listMemories('admin', 'legacy-admin').length, 1);
+  assert.equal(
+    migrated.getOwnerPrefs('admin').overviewEnabled,
+    true,
+    'SQLite v1->v2->v3 must backfill overviewEnabled=true for existing coordinator owners',
+  );
+
+  // Smooth v2 -> v3 SQLite migration test (backfills owners with coordinators, keeps fresh owners false)
+  const v2Dir = await mkdtemp(join(tmpdir(), 'pier-briefing-v2-mig-'));
+  t.after(() => rm(v2Dir, { recursive: true, force: true }));
+  const v2PluginDir = join(v2Dir, 'plugins', 'briefing');
+  mkdirSync(v2PluginDir, { recursive: true });
+  const rawV2Db = new DatabaseSync(join(v2PluginDir, 'briefing.sqlite'));
+  rawV2Db.exec(`
+    CREATE TABLE briefing_owner_prefs (
+      owner_id TEXT PRIMARY KEY, hint_dismissed_at TEXT, default_coordinator_id TEXT, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE briefing_coordinators (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+      scope_json TEXT NOT NULL DEFAULT '{"kind":"all"}', coordinator_session_id TEXT,
+      deterministic_only INTEGER NOT NULL DEFAULT 0, default_prompt TEXT NOT NULL,
+      debounce_seconds INTEGER NOT NULL DEFAULT 300, morning_enabled INTEGER NOT NULL DEFAULT 0,
+      morning_time TEXT NOT NULL DEFAULT '09:30', evening_enabled INTEGER NOT NULL DEFAULT 0,
+      evening_time TEXT NOT NULL DEFAULT '21:30', custom_cron TEXT, timezone TEXT NOT NULL DEFAULT 'UTC',
+      notify_digest_enabled INTEGER NOT NULL DEFAULT 0, last_digest_at TEXT,
+      last_digest_status TEXT NOT NULL DEFAULT 'idle', last_digest_error TEXT,
+      last_digest_error_code TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO briefing_owner_prefs VALUES ('fresh-user', NULL, NULL, '2026-12-01T00:00:00Z');
+    INSERT INTO briefing_owner_prefs VALUES ('legacy-user', NULL, 'c1', '2026-12-01T00:00:00Z');
+    INSERT INTO briefing_coordinators (id, owner_id, name, default_prompt, created_at, updated_at)
+    VALUES ('c1', 'legacy-user', 'Legacy Coord', 'Prompt', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z');
+  `);
+  rawV2Db.close();
+  const v2Migrated = new SqliteBriefingStore(v2Dir);
+  t.after(() => v2Migrated.close());
+  assert.equal(v2Migrated.getOwnerPrefs('legacy-user').overviewEnabled, true);
+  assert.equal(v2Migrated.getOwnerPrefs('fresh-user').overviewEnabled, false);
 
   // Smooth v1 -> v2 PostgreSQL (PGlite) migration test
   const pgV1 = new PGlite();
@@ -445,6 +498,228 @@ test('SQLite and PostgreSQL stores are 100% symmetric and migrate legacy v1 data
   assert.equal((await pgMigrated.getItem('admin', 'pg-det'))?.coordinatorId, undefined);
   assert.equal((await pgMigrated.getItem('admin', 'pg-ai'))?.coordinatorId, 'legacy-admin');
   assert.equal((await pgMigrated.listMemories('admin', 'legacy-admin')).length, 1);
+  assert.equal(
+    (await pgMigrated.getOwnerPrefs('admin')).overviewEnabled,
+    true,
+    'PG v1->v2->v3 must backfill overviewEnabled=true for existing coordinator owners',
+  );
+
+  // Smooth v2 -> v3 PostgreSQL (PGlite) migration test
+  const pgV2 = new PGlite();
+  t.after(() => pgV2.close());
+  await pgV2.exec(`
+    CREATE TABLE "public"."pier_plugin_migrations" (
+      plugin_id TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (plugin_id, version)
+    );
+    INSERT INTO "public"."pier_plugin_migrations" (plugin_id, version, name)
+    VALUES ('briefing', 1, '001_briefing_initial'), ('briefing', 2, '002_briefing_multi_coordinator');
+    CREATE TABLE "public"."pier_briefing_owner_prefs" (
+      owner_id TEXT PRIMARY KEY, hint_dismissed_at TEXT, default_coordinator_id TEXT, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE "public"."pier_briefing_coordinators" (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      scope_json TEXT NOT NULL DEFAULT '{"kind":"all"}', coordinator_session_id TEXT,
+      deterministic_only BOOLEAN NOT NULL DEFAULT FALSE, default_prompt TEXT NOT NULL,
+      debounce_seconds INTEGER NOT NULL DEFAULT 300, morning_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      morning_time TEXT NOT NULL DEFAULT '09:30', evening_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      evening_time TEXT NOT NULL DEFAULT '21:30', custom_cron TEXT, timezone TEXT NOT NULL DEFAULT 'UTC',
+      notify_digest_enabled BOOLEAN NOT NULL DEFAULT FALSE, last_digest_at TEXT,
+      last_digest_status TEXT NOT NULL DEFAULT 'idle', last_digest_error TEXT,
+      last_digest_error_code TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO "public"."pier_briefing_owner_prefs" VALUES ('fresh-user', NULL, NULL, '2026-12-01T00:00:00Z');
+    INSERT INTO "public"."pier_briefing_owner_prefs" VALUES ('legacy-user', NULL, 'c1', '2026-12-01T00:00:00Z');
+    INSERT INTO "public"."pier_briefing_coordinators" (id, owner_id, name, default_prompt, created_at, updated_at)
+    VALUES ('c1', 'legacy-user', 'PG Legacy Coord', 'Prompt', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z');
+  `);
+  const pgV2Migrated = new PostgresBriefingStore(createPgliteContext(pgV2, 'public'));
+  await pgV2Migrated.init();
+  t.after(() => pgV2Migrated.close());
+  assert.equal((await pgV2Migrated.getOwnerPrefs('legacy-user')).overviewEnabled, true);
+  assert.equal((await pgV2Migrated.getOwnerPrefs('fresh-user')).overviewEnabled, false);
+});
+
+test('Deterministic overdue-backlog hint enforces >=2 independent tracks & >=30m threshold, excludes managed children, and DEFAULT_BRIEFING_PROMPT includes memory ownership guidance', async (t) => {
+  assert.match(
+    DEFAULT_BRIEFING_PROMPT,
+    /记忆归属：跨事项的全局偏好与统筹原则记在总览自身记忆里；具体属于某个事项的业务事实或决策优先交由对应事项主控记入该事项记忆/,
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-backlog-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SqliteBriefingStore(dir);
+  t.after(() => store.close());
+
+  let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+  let attentionItems: Array<{
+    id: string;
+    source: string;
+    reason: string;
+    severity: 'urgent' | 'warning' | 'info';
+    title: string;
+    sessionId?: string;
+    parentResourceId?: string;
+    at: string;
+  }> = [];
+  const topology = new Map<string, SessionTopologyInfo>([
+    ['s-child', { groupId: 'g-a', isManagedChild: true }],
+    ['s-same-1', { groupId: 'g-shared', isManagedChild: false }],
+    ['s-same-2', { groupId: 'g-shared', isManagedChild: false }],
+  ]);
+
+  const fakeHost = {
+    stateDir: dir,
+    log: () => {},
+    getRequestPrincipal: () => ({ role: 'admin', id: 'admin' }),
+    authorizeResource: async () => true,
+    authorizeSession: async () => true,
+    listSessionsForRequest: async () => ({ sessions: [] }),
+    listAttention: async () => attentionItems,
+    readSessionTopology: async () => topology,
+    notifyWorkspaceChange: () => {},
+    registerAttentionProvider: () => () => {},
+    onEvent: () => () => {},
+    onPluginEvent: () => () => {},
+    onHumanSend: () => () => {},
+  } as unknown as PierPluginServerHost;
+
+  const svc = new BriefingService(fakeHost, store, {
+    onboardingBacklogMs: 30 * 60_000,
+    now: () => nowMs,
+  });
+
+  // 1. Only 1 overdue session (>= 40m) -> does NOT trigger
+  attentionItems = [
+    {
+      id: 'session:s1',
+      source: 'core',
+      reason: 'waiting-approval',
+      severity: 'urgent',
+      title: 'S1',
+      sessionId: 's1',
+      at: new Date(nowMs - 40 * 60_000).toISOString(),
+    },
+  ];
+  let status = await svc.getStatus({});
+  assert.equal(status.overviewEnabled, false);
+  assert.equal(status.onboardingHint.shouldShow, false);
+  assert.equal(status.onboardingHint.waitingCount, 1);
+
+  // 2. 2 sessions but both < 30m (29m) -> does NOT trigger
+  attentionItems = [
+    {
+      id: 'session:s1',
+      source: 'core',
+      reason: 'waiting-approval',
+      severity: 'urgent',
+      title: 'S1',
+      sessionId: 's1',
+      at: new Date(nowMs - 29 * 60_000).toISOString(),
+    },
+    {
+      id: 'session:s2',
+      source: 'core',
+      reason: 'waiting-input',
+      severity: 'urgent',
+      title: 'S2',
+      sessionId: 's2',
+      at: new Date(nowMs - 10 * 60_000).toISOString(),
+    },
+  ];
+  status = await svc.getStatus({});
+  assert.equal(status.onboardingHint.shouldShow, false);
+  assert.equal(status.onboardingHint.waitingCount, 2);
+
+  // 3. Managed child & briefing self items are excluded; two sessions in same group count as 1 track
+  attentionItems = [
+    {
+      id: 'session:s-same-1',
+      source: 'core',
+      reason: 'waiting-approval',
+      severity: 'urgent',
+      title: 'Same 1',
+      sessionId: 's-same-1',
+      at: new Date(nowMs - 45 * 60_000).toISOString(),
+    },
+    {
+      id: 'session:s-same-2',
+      source: 'core',
+      reason: 'waiting-input',
+      severity: 'urgent',
+      title: 'Same 2',
+      sessionId: 's-same-2',
+      at: new Date(nowMs - 45 * 60_000).toISOString(),
+    },
+    {
+      id: 'session:s-child',
+      source: 'core',
+      reason: 'waiting-approval',
+      severity: 'urgent',
+      title: 'Managed Child',
+      sessionId: 's-child',
+      at: new Date(nowMs - 50 * 60_000).toISOString(),
+    },
+    {
+      id: 'plugin:briefing:item:b1',
+      source: 'briefing',
+      reason: 'coordinator_digest',
+      severity: 'urgent',
+      title: 'Self item',
+      sessionId: 's-other',
+      at: new Date(nowMs - 50 * 60_000).toISOString(),
+    },
+  ];
+  status = await svc.getStatus({});
+  assert.equal(status.onboardingHint.shouldShow, false);
+  assert.equal(status.onboardingHint.waitingCount, 1);
+
+  // 4. 2 independent tracks with oldest >= 30m -> triggers!
+  attentionItems = [
+    {
+      id: 'session:s1',
+      source: 'core',
+      reason: 'waiting-approval',
+      severity: 'urgent',
+      title: 'S1',
+      sessionId: 's1',
+      at: new Date(nowMs - 30 * 60_000).toISOString(),
+    },
+    {
+      id: 'session:s2',
+      source: 'core',
+      reason: 'waiting-input',
+      severity: 'urgent',
+      title: 'S2',
+      sessionId: 's2',
+      at: new Date(nowMs - 5 * 60_000).toISOString(),
+    },
+  ];
+  status = await svc.getStatus({});
+  assert.equal(status.onboardingHint.shouldShow, true);
+  assert.equal(status.onboardingHint.reason, 'attention_backlog_overdue');
+  assert.equal(status.onboardingHint.waitingCount, 2);
+  assert.equal(status.onboardingHint.oldestWaitingMs, 30 * 60_000);
+
+  // 5. Dismiss persists; reset restores
+  const dismissed = await svc.dismissOnboardingHint({});
+  assert.equal(dismissed.onboardingHint.shouldShow, false);
+  assert.equal(dismissed.onboardingHint.dismissed, true);
+  const reset = await svc.resetOnboardingHint({});
+  assert.equal(reset.onboardingHint.shouldShow, true);
+  assert.equal(reset.onboardingHint.dismissed, false);
+
+  // 6. Activate Overview sets overviewEnabled=true without creating any coordinator, and hides hint
+  const activated = await svc.activateOverview({});
+  assert.equal(activated.overviewEnabled, true);
+  assert.equal(activated.coordinators.length, 0);
+  assert.equal(activated.onboardingHint.shouldShow, false);
+
+  // 7. Visibility toggle hides again without restart
+  const hidden = await svc.setOverviewVisibility({}, false);
+  assert.equal(hidden.overviewEnabled, false);
+  assert.equal(hidden.onboardingHint.shouldShow, true);
 });
 
 test('Default 0-coordinator has zero timers & zero soft-event reads, while multi-instance scope routing (with ancestorGroupIds) and A/B anti-recursion work cleanly', async (t) => {
@@ -1001,7 +1276,7 @@ test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters s
   const groupYSess = catalog.sessions.find((s) => s.title === 'Group Y Lead')!.id;
   const coordXSess = catalog.sessions.find((s) => s.title === 'Core Coordinator')!.id;
 
-  // 1. Default state: 0 coordinators, hint not yet triggered (< 3 active groups & < 2 waiting leads)
+  // 1. Default state: overview hidden, 0 coordinators, hint not yet triggered
   const initialStatus = (
     await server.inject({
       method: 'GET',
@@ -1009,13 +1284,15 @@ test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters s
       headers: adminHeaders,
     })
   ).json<{
+    overviewEnabled: boolean;
     coordinators: unknown[];
-    onboardingHint: { shouldShow: boolean; activeGroupCount: number; dismissed: boolean };
+    onboardingHint: { shouldShow: boolean; waitingCount: number; dismissed: boolean };
   }>();
+  assert.equal(initialStatus.overviewEnabled, false);
   assert.equal(initialStatus.coordinators.length, 0);
   assert.equal(initialStatus.onboardingHint.shouldShow, false);
 
-  // 2. Create 3 Matters (Parent X -> Child X, plus Matter Y) and assign sessions -> triggers progressive hint!
+  // 2. Create 3 Matters (Parent X -> Child X, plus Matter Y) and assign sessions
   const mParentX = (
     await server.inject({
       method: 'POST',
@@ -1060,6 +1337,7 @@ test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters s
     payload: { sessionId: groupYSess, role: 'coordinator' },
   });
 
+  // Merely having 3 groups without >=2 overdue waiting sessions must NOT trigger onboarding hint
   const hintStatus = (
     await server.inject({
       method: 'GET',
@@ -1067,19 +1345,39 @@ test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters s
       headers: adminHeaders,
     })
   ).json<{
-    onboardingHint: { shouldShow: boolean; activeGroupCount: number; reason?: string };
+    overviewEnabled: boolean;
+    onboardingHint: { shouldShow: boolean; waitingCount: number; reason?: string };
     availableGroups: Array<{ id: string; parentId?: string }>;
   }>();
-  assert.equal(hintStatus.onboardingHint.shouldShow, true);
-  assert.equal(hintStatus.onboardingHint.activeGroupCount, 3);
-  assert.equal(hintStatus.onboardingHint.reason, 'many_groups');
+  assert.equal(hintStatus.overviewEnabled, false);
+  assert.equal(hintStatus.onboardingHint.shouldShow, false);
   assert.equal(
     hintStatus.availableGroups.find((g) => g.id === mChildX)?.parentId,
     mParentX,
     'Matters topology must expose parentId via ancestorGroupIds',
   );
 
-  // Dismiss hint -> persists across status refreshes
+  // Activate & toggle visibility via HTTP + dismiss/reset hint
+  const activateRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/onboarding/activate',
+    headers: adminHeaders,
+    payload: {},
+  });
+  assert.equal(activateRes.statusCode, 200);
+  assert.equal(activateRes.json<{ overviewEnabled: boolean }>().overviewEnabled, true);
+  assert.equal(activateRes.json<{ coordinators: unknown[] }>().coordinators.length, 0);
+
+  const hideRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/onboarding/visibility',
+    headers: adminHeaders,
+    payload: { enabled: false },
+  });
+  assert.equal(hideRes.statusCode, 200);
+  assert.equal(hideRes.json<{ overviewEnabled: boolean }>().overviewEnabled, false);
+
+  // Dismiss hint -> persists across status refreshes, reset-hint clears it
   const dismissRes = await server.inject({
     method: 'POST',
     url: '/api/plugins/briefing/onboarding/dismiss',
@@ -1096,6 +1394,18 @@ test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters s
   ).json<{ onboardingHint: { shouldShow: boolean; dismissed: boolean } }>();
   assert.equal(afterDismiss.onboardingHint.shouldShow, false);
   assert.equal(afterDismiss.onboardingHint.dismissed, true);
+
+  const resetRes = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/onboarding/reset-hint',
+    headers: adminHeaders,
+    payload: {},
+  });
+  assert.equal(resetRes.statusCode, 200);
+  assert.equal(
+    resetRes.json<{ onboardingHint: { dismissed: boolean } }>().onboardingHint.dismissed,
+    false,
+  );
 
   // 3. Create 2 independent scoped coordinators: Coord X (Parent X incl. descendants) & Coord Y (Group Y)
   const coordXRes = await server.inject({
