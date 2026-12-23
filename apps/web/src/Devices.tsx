@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { useConfirm } from './ConfirmDialog.tsx';
+import { UplinkManagerSection } from './UplinkManagerSection.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
   try {
@@ -476,6 +477,9 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                   加入工作区
                 </button>
               </div>
+            )}
+            {devices.data.uplinks !== undefined && (
+              <UplinkManagerSection client={client} uplinks={devices.data.uplinks} />
             )}
             {join.isSuccess && <p role="status">已加入工作区，正在连接。</p>}
           </>

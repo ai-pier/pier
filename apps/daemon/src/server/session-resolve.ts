@@ -28,7 +28,7 @@ const resolveSessionBodySchema = z
 
 export function registerSessionResolveRoutes(
   api: FastifyInstance,
-  { service, events, node, localDeviceId, requireAdmin }: ServerContext,
+  { service, events, node, uplinkManager, localDeviceId, requireAdmin }: ServerContext,
 ) {
   api.post('/sessions/resolve', async (req): Promise<ResolveSessionResult> => {
     requireAdmin(req);
@@ -39,10 +39,31 @@ export function registerSessionResolveRoutes(
     const { agent, nativeId, hint, syncToHub } = parsed.data;
     const session = await service.resolveSession({ agent, nativeId, hint });
     await events.upsertCatalogSession(session);
-    const syncResult =
-      syncToHub === false || !node
-        ? { synced: false, syncMode: 'offline' as const }
-        : await node.syncSession(session);
+    let syncResult: { synced: boolean; syncMode: 'incremental' | 'catalog_pump' | 'offline' } = {
+      synced: false,
+      syncMode: 'offline',
+    };
+    if (syncToHub !== false) {
+      const [primary, uplinks] = await Promise.all([
+        node
+          ? node.syncSession(session)
+          : Promise.resolve({ synced: false, syncMode: 'offline' as const }),
+        uplinkManager
+          ? uplinkManager.syncSession(session)
+          : Promise.resolve({ synced: false, syncMode: 'offline' as const }),
+      ]);
+      if (primary.synced || uplinks.synced) {
+        syncResult = {
+          synced: true,
+          syncMode:
+            primary.syncMode === 'incremental' || uplinks.syncMode === 'incremental'
+              ? 'incremental'
+              : primary.synced
+                ? primary.syncMode
+                : uplinks.syncMode,
+        };
+      }
+    }
     return {
       sessionId: session.id,
       federatedSessionId: remoteSession(localDeviceId, session.id),

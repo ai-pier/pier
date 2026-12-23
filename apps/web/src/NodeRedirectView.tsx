@@ -103,7 +103,10 @@ export function NodeRedirectView({
 
   const connection: NodeConnectionState = workspace.hub?.connection ?? 'disconnected';
   const rawHubOrigin = workspace.hub?.origin;
-  const safeHubOrigin = parseSafeHubOrigin(rawHubOrigin);
+  const rawConsoleUrl = workspace.hub?.consoleUrl;
+  const safeConsoleUrl = parseSafeHubOrigin(rawConsoleUrl);
+  const safeHubOrigin = safeConsoleUrl ?? parseSafeHubOrigin(rawHubOrigin);
+  const displayedHubTarget = safeConsoleUrl ?? rawHubOrigin;
   const shouldAutoRedirect =
     connection === 'connected' &&
     Boolean(safeHubOrigin) &&
@@ -299,9 +302,9 @@ export function NodeRedirectView({
               <div className="node-meta-row">
                 <dt>{pick('已加入工作区：', 'Hub Origin')}</dt>
                 <dd>
-                  {rawHubOrigin ? (
+                  {displayedHubTarget ? (
                     <code className="node-origin-code" data-testid="node-hub-origin">
-                      {rawHubOrigin}
+                      {displayedHubTarget}
                     </code>
                   ) : (
                     <span className="node-muted-text">—</span>

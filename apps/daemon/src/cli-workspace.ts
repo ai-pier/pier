@@ -12,6 +12,11 @@ import { countOption } from './cli-options.ts';
 import { registerExposeAndPairingCommands } from './cli-expose.ts';
 import { registerSettingsCommands } from './cli-settings.ts';
 import { registerStatusCommand } from './cli-status.ts';
+import {
+  buildPairUplinkInput,
+  parseUplinkAccessOption,
+  registerUplinkCommands,
+} from './cli-uplink.ts';
 import { registerWorkspaceOpsCommands } from './cli-workspace-ops.ts';
 import {
   parseWorkspaceDispatchPermissionModeOption,
@@ -90,6 +95,13 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .option('--auth-command <cmd>', '执行命令并读取标准输出作为直接入网 Bearer Token')
     .option('--pin <pin>', '可选 HTTPS 证书 SHA-256 指纹')
     .option('--name <name>', '可选设备显示名称')
+    .option('--console-url <url>', '可选汇总中心控制台页面 URL')
+    .option('--keep-local-hub', '保留本地个人 Hub 角色，以中心化上行上报（Uplink）方式接入', false)
+    .option(
+      '--access <level>',
+      '配合 --keep-local-hub 指定上行限制档位：catalog_only | read_only_fork | full',
+      parseUplinkAccessOption,
+    )
     .option('--wait-online <seconds>', '等待 WSS 连接就绪的最长秒数（默认 10）', countOption(60))
     .option('--restart', '重启本机后台守护进程以加载新扩展（保留既有配对状态）', false)
     .action(
@@ -101,6 +113,9 @@ export function registerWorkspaceCommands(cli: CliContext) {
         authCommand?: string;
         pin?: string;
         name?: string;
+        consoleUrl?: string;
+        keepLocalHub?: boolean;
+        access?: import('@ai-pier/core').UplinkAccessLevel;
         waitOnline?: number;
         restart?: boolean;
       }) => {
@@ -113,6 +128,38 @@ export function registerWorkspaceCommands(cli: CliContext) {
               await import('./daemon-control.ts')
             ).ensureBackgroundDaemon(process.argv[1], daemonOptions);
         const local = client();
+        if (opts.keepLocalHub) {
+          const authToken = opts.invitation || opts.pair ? undefined : resolveAuthToken(opts);
+          const payload = buildPairUplinkInput({
+            hub: opts.hub,
+            pair: opts.pair,
+            invitation: opts.invitation,
+            ...(authToken && { token: authToken }),
+            pin: opts.pin,
+            name: opts.name,
+            consoleUrl: opts.consoleUrl,
+            access: opts.access,
+          });
+          let uplink = await local.pairUplink(payload);
+          const deadline = Date.now() + (opts.waitOnline ?? 10) * 1000;
+          while (
+            Date.now() < deadline &&
+            uplink.connection !== 'connected' &&
+            uplink.connection !== 'revoked'
+          ) {
+            await delay(150);
+            const all = await local.listUplinks();
+            const found = all.find((item) => item.id === uplink.id);
+            if (found) uplink = found;
+          }
+          const workspace = await local.devices();
+          output({
+            daemon: { running: true, ...daemon },
+            uplink,
+            workspace,
+          });
+          return;
+        }
         let enrollment: object | undefined;
         if (opts.invitation) {
           enrollment = await local.registerDevice(opts.invitation.trim());
@@ -122,6 +169,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
             code: opts.pair.trim(),
             ...(opts.pin && { pin: opts.pin }),
             ...(opts.name && { name: opts.name }),
+            ...(opts.consoleUrl && { consoleUrl: opts.consoleUrl }),
           });
         } else if (opts.hub) {
           const authToken = resolveAuthToken(opts);
@@ -135,6 +183,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
             authToken,
             ...(opts.pin && { pin: opts.pin }),
             ...(opts.name && { name: opts.name }),
+            ...(opts.consoleUrl && { consoleUrl: opts.consoleUrl }),
           });
         }
         let workspace = await local.devices();
@@ -190,6 +239,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
       });
     });
   registerExposeAndPairingCommands(cli);
+  registerUplinkCommands(cli);
   program
     .command('join')
     .description('通过配对链接（stdin）、短配对码（--pair）或登录凭证（--hub）将本设备加入汇总中心')

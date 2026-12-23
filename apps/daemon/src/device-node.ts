@@ -1,51 +1,59 @@
-import type { ModelCatalogCache } from './model-catalog-cache.ts';
-import { deviceNodeIdentity } from './device-node-identity.ts';
-import { registerDeviceAutoUpdateHandlers } from './device-auto-update-rpc.ts';
-import { registerDeviceQuotaHandler } from './device-node-quota.ts';
-import type { AutoUpdateScheduler } from './auto-update-scheduler.ts';
-import type { WorkspaceRestartManager } from './workspace-restart.ts';
-import type { LocalQuotaService } from '@ai-pier/core';
-import { localNotice } from './upgrade-state.ts';
-import { canonicalEventRows } from './event-session-ownership.ts';
-import { type DeviceMaintenance } from '@ai-pier/core';
 import { channel } from 'node:diagnostics_channel';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
-import { PierError, type Session, type SessionResolveSyncMode } from '@ai-pier/core';
-import type { PierService } from '@ai-pier/core/service';
-import type { PierPlugin } from '@ai-pier/core/plugin';
+import WebSocket from 'ws';
 import { z } from 'zod';
-import { asDevicesStorage, asEventStorage, asJournalStorage } from './storage/sqlite.ts';
+import {
+  PierError,
+  type DeviceMaintenance,
+  type LocalQuotaService,
+  type Session,
+  type SessionResolveSyncMode,
+} from '@ai-pier/core';
+import type { PierPlugin } from '@ai-pier/core/plugin';
+import type { PierService } from '@ai-pier/core/service';
+import type { AgentToolCall } from './agent-tools.ts';
+import type { AutoUpdateScheduler } from './auto-update-scheduler.ts';
+import { registerDeviceAutoUpdateHandlers } from './device-auto-update-rpc.ts';
+import { deviceNodeIdentity } from './device-node-identity.ts';
+import { registerDevicePluginHandlers } from './device-node-plugins.ts';
+import { registerDeviceQuotaHandler } from './device-node-quota.ts';
+import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
+import {
+  attachSilenceWatchdog,
+  closeSocketCleanly,
+  createPrimaryNodeBinding,
+  filterRowsForPolicy,
+  hubReadyPayloadSchema,
+  invokeHubAgentTool,
+  normalizeListForWire,
+  type DeviceLinkBinding,
+} from './device-node-wire-filter.ts';
+import { DEFAULT_MAX_STREAMS_PER_DEVICE, WebSocketDeviceStream } from './device-stream.ts';
+import { pinnedAgent } from './device-tls.ts';
+import {
+  connection,
+  deviceCapabilitiesSchema,
+  fromRpc,
+  hubWsUrl,
+  maxDeviceFrame,
+  rpcFailure,
+} from './device-wire.ts';
+import { normalizeSessionForWire } from './device-node-wire.ts';
+import { canonicalEventRows } from './event-session-ownership.ts';
+import type { ModelCatalogCache } from './model-catalog-cache.ts';
+import { NodePluginRuntime } from './node-plugin-runtime.ts';
+import type { ProviderStore } from './provider-store.ts';
+import type { SessionDirectory } from './session-directory.ts';
 import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
+import { asDevicesStorage, asEventStorage, asJournalStorage } from './storage/sqlite.ts';
 import type {
   DevicesStorage,
   DevicesStoreInput,
   JournalStorage,
   JournalStoreInput,
 } from './storage/types.ts';
-import type { ProviderStore } from './provider-store.ts';
-import type { SessionDirectory } from './session-directory.ts';
-import { pinnedAgent } from './device-tls.ts';
-import type { AgentToolCall } from './agent-tools.ts';
-import { DEFAULT_MAX_STREAMS_PER_DEVICE, WebSocketDeviceStream } from './device-stream.ts';
-import { NodePluginRuntime } from './node-plugin-runtime.ts';
-import {
-  connection,
-  deviceCapabilitiesSchema,
-  fromRpc,
-  hubWsUrl,
-  localSessionId,
-  maxDeviceFrame,
-  rpcFailure,
-} from './device-wire.ts';
-import {
-  normalizeListForWire,
-  normalizeRowsForWire,
-  normalizeSessionForWire,
-} from './device-node-wire.ts';
-import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
-import { registerDevicePluginHandlers } from './device-node-plugins.ts';
-
-import WebSocket from 'ws';
+import { localNotice } from './upgrade-state.ts';
+import type { WorkspaceRestartManager } from './workspace-restart.ts';
 
 /**
  * Node-side silence watchdog. The hub pings every 15s; the node must tolerate
@@ -65,6 +73,8 @@ export interface DeviceNodeOptions {
   maxStreams?: number;
   /** Override the no-inbound-activity watchdog threshold (tests / tuning). */
   activityTimeoutMs?: number;
+  /** Optional custom link binding (used by `UplinkManager` for Multi-Hub channels). */
+  binding?: DeviceLinkBinding;
   log?: (
     level: 'debug' | 'info' | 'warn' | 'error',
     msg: string,
@@ -78,12 +88,14 @@ export class DeviceNode {
   private autoUpdateScheduler?: AutoUpdateScheduler;
   private workspaceRestart?: WorkspaceRestartManager;
   private readonly store: DevicesStorage;
+  private readonly binding: DeviceLinkBinding;
   private readonly service: PierService;
   private readonly journal: JournalStorage;
   private readonly providers?: ProviderStore;
   private readonly maxStreams: number;
   private readonly activityTimeoutMs: number;
   private readonly logFn?: DeviceNodeOptions['log'];
+  private readonly cwdCache = new Map<string, string>();
   private nodePlugins?: NodePluginRuntime;
   private ownsNodePlugins = false;
   private readonly activeStreams = new Set<WebSocketDeviceStream>();
@@ -97,12 +109,6 @@ export class DeviceNode {
   private catalogRevision = 0;
   private blockedRevision?: number;
   private maintenanceSupported = false;
-  async announceMaintenance(notice?: DeviceMaintenance) {
-    if (!this.ready || !this.rpc) return 'disconnected';
-    if (!this.maintenanceSupported) return 'unsupported';
-    await this.rpc.sendRequest('device.maintenance', { notice: notice ?? null });
-    return 'acknowledged';
-  }
   private ready = false;
   private sessionUpsertSupported = false;
   private agentTools = false;
@@ -116,21 +122,12 @@ export class DeviceNode {
   private closed = false;
   private started = false;
   private attempts = 0;
+  private modelCatalog?: ModelCatalogCache;
   private connectionState: 'disconnected' | 'connecting' | 'connected' | 'revoked' = 'disconnected';
   private readonly statusListeners = new Set<
     (state: 'disconnected' | 'connecting' | 'connected' | 'revoked') => void
   >();
-  private setConnectionState(next: 'disconnected' | 'connecting' | 'connected' | 'revoked') {
-    if (this.connectionState === next) return;
-    this.connectionState = next;
-    for (const listener of [...this.statusListeners]) {
-      try {
-        listener(next);
-      } catch {
-        /* Isolate listener errors from node transport. */
-      }
-    }
-  }
+
   constructor(
     store: DevicesStoreInput,
     service: PierService,
@@ -142,6 +139,7 @@ export class DeviceNode {
     this.autoUpdateScheduler = options?.autoUpdateScheduler;
     this.workspaceRestart = options?.workspaceRestart;
     this.store = asDevicesStorage(store);
+    this.binding = options?.binding ?? createPrimaryNodeBinding(this.store);
     this.service = service;
     this.journal = asJournalStorage(journal);
     this.providers = providers;
@@ -154,9 +152,9 @@ export class DeviceNode {
     if (options?.plugins?.length) {
       this.nodePlugins = new NodePluginRuntime({
         quota: this.quota,
-        deviceId: store.id,
-        deviceName: store.name,
-        stateDir: journal.directory,
+        deviceId: this.binding.deviceId,
+        deviceName: this.store.name,
+        stateDir: this.journal.directory,
         plugins: options.plugins,
         pluginConfigs: options.pluginConfigs,
         listRuntimeRoots: () => this.service.runtimeRoots(),
@@ -166,7 +164,25 @@ export class DeviceNode {
       this.ownsNodePlugins = true;
     }
   }
-  private modelCatalog?: ModelCatalogCache;
+
+  private setConnectionState(next: 'disconnected' | 'connecting' | 'connected' | 'revoked') {
+    if (this.connectionState === next) return;
+    this.connectionState = next;
+    for (const listener of [...this.statusListeners]) {
+      try {
+        listener(next);
+      } catch {
+        /* Isolate listener errors from node transport. */
+      }
+    }
+  }
+
+  async announceMaintenance(notice?: DeviceMaintenance) {
+    if (!this.ready || !this.rpc) return 'disconnected';
+    if (!this.maintenanceSupported) return 'unsupported';
+    await this.rpc.sendRequest('device.maintenance', { notice: notice ?? null });
+    return 'acknowledged';
+  }
 
   bindModelCatalog(cache: ModelCatalogCache) {
     if (this.started || this.modelCatalog)
@@ -180,9 +196,11 @@ export class DeviceNode {
       throw new Error('Device already has a different quota owner');
     this.quota = quota;
   }
+
   hasAutoUpdateScheduler(): boolean {
     return Boolean(this.autoUpdateScheduler);
   }
+
   bindAutoUpdate(scheduler: AutoUpdateScheduler, workspaceRestart?: WorkspaceRestartManager): void {
     if (this.started)
       throw new Error('Auto-update dependency must be bound before the device starts');
@@ -191,21 +209,26 @@ export class DeviceNode {
     this.autoUpdateScheduler = scheduler;
     if (workspaceRestart) this.workspaceRestart = workspaceRestart;
   }
+
   bindNodePlugins(runtime: NodePluginRuntime) {
     this.nodePlugins = runtime;
     this.ownsNodePlugins = false;
   }
+
   activeStreamCount(): number {
     return this.activeStreams.size;
   }
+
   supportsDeviceStreams(): boolean {
     return this.deviceStreams;
   }
+
   private async ensureNodePlugins(): Promise<void> {
     if (this.nodePlugins) {
       await this.nodePlugins.init();
     }
   }
+
   private teardownActiveStreams(code = 4001, reason = 'device link closed') {
     for (const stream of [...this.activeStreams]) {
       stream.terminate(code, reason);
@@ -213,22 +236,25 @@ export class DeviceNode {
     this.activeStreams.clear();
   }
   get deviceId(): string {
-    return this.store.id;
+    return this.binding.deviceId;
   }
   get deviceName(): string {
     return this.store.name;
   }
+
   bindEvents(events: EventStoreInput, directory: SessionDirectory) {
     this.events = asEventStorage(events);
     this.directory = directory;
   }
+
   /**
    * Immediately replicate a single resolved session to the connected Hub:
    * - Serialized against in-flight `pump()` via `runSerializedSync` so an older
    *   `catalog` snapshot can never overtake `session.upsert` and clobber it.
+   * - Respects any attached UplinkPolicyGuard before sending outbound data.
    * - Incremental `session.upsert` RPC when the Hub advertises `sessionUpsert`.
    * - Immediate `pumpOnce()` fallback when connected to an older Hub.
-   * - `{ synced: false, syncMode: 'offline' }` when disconnected.
+   * - `{ synced: false, syncMode: 'offline' }` when disconnected or filtered.
    */
   async syncSession(
     session: Session,
@@ -237,6 +263,11 @@ export class DeviceNode {
     if (this.closed || !this.ready || !rpc || this.socket?.readyState !== WebSocket.OPEN) {
       return { synced: false, syncMode: 'offline' };
     }
+    const guard = this.binding.policyGuard;
+    if (session.device || (guard && !guard.allowsOutboundSession(session))) {
+      return { synced: false, syncMode: 'offline' };
+    }
+    if (session.cwd) this.cwdCache.set(session.id, session.cwd);
     clearTimeout(this.eventTimer);
     this.eventTimer = undefined;
     return this.runSerializedSync(async () => {
@@ -274,6 +305,7 @@ export class DeviceNode {
   status() {
     return this.connectionState;
   }
+
   onStatusChange(
     listener: (state: 'disconnected' | 'connecting' | 'connected' | 'revoked') => void,
   ): () => void {
@@ -282,40 +314,21 @@ export class DeviceNode {
       this.statusListeners.delete(listener);
     };
   }
-  async callAgentTool(call: AgentToolCall): Promise<object> {
-    const rpc = this.rpc;
-    if (!this.ready || !rpc || this.socket?.readyState !== WebSocket.OPEN)
-      throw new PierError('hub_unreachable', '汇总中心未连接。', 503);
-    if (!this.agentTools)
-      throw new PierError(
-        'workspace_mcp_unavailable',
-        '汇总中心版本暂不支持设备发起会话工具调用。',
-        409,
-      );
-    if (
-      !this.workspaceDiscovery &&
-      (call.tool === 'workspace_devices' ||
-        (call.tool === 'sessions_find' &&
-          (call.args.deviceId || call.args.cursor || call.args.ifRevision)))
-    )
-      throw new PierError(
-        'workspace_discovery_unavailable',
-        '汇总中心版本暂不支持设备筛选、目录分页或版本查询。',
-        409,
-      );
-    if (call.tool === 'workspace_session_create' && !this.workspaceSessionCreation)
-      throw new PierError('create_unavailable', '汇总中心版本暂不支持跨设备新建会话。', 409);
-    try {
-      return await rpc.sendRequest<object>('agent.call', call);
-    } catch (error) {
-      return fromRpc(
-        error,
-        call.tool === 'session_send' ||
-          call.tool === 'session_fork' ||
-          call.tool === 'workspace_session_create',
-      );
-    }
+
+  callAgentTool(call: AgentToolCall): Promise<object> {
+    return invokeHubAgentTool(
+      this.rpc,
+      this.socket,
+      {
+        ready: this.ready,
+        agentTools: this.agentTools,
+        workspaceDiscovery: this.workspaceDiscovery,
+        workspaceSessionCreation: this.workspaceSessionCreation,
+      },
+      call,
+    );
   }
+
   async leaveRevoked(force = false) {
     if (!force && this.connectionState !== 'revoked')
       throw new PierError('device_still_paired', '请先在汇总中心移除此设备，等待状态更新。', 409);
@@ -330,25 +343,27 @@ export class DeviceNode {
     this.ready = false;
     this.sessionUpsertSupported = false;
     this.teardownActiveStreams(4001, 'device leaving hub');
-    old?.close(1000, 'device leaving hub');
+    await closeSocketCleanly(old, 1000, 'device leaving hub');
     this.started = false;
     this.setConnectionState('disconnected');
     await this.store.leave();
   }
+
   async start() {
     await this.ensureNodePlugins();
-    const hub = await this.store.joined();
-    if (!hub || this.started) return;
+    const target = await this.binding.getTarget();
+    if (!target || this.started) return;
     if (!this.events || !this.directory)
       throw new Error('The node event store and session directory are required');
     this.started = true;
-    this.cursor = await this.store.eventCursor(
-      hub.id,
+    this.cursor = await this.binding.eventCursor(
+      target.hubId,
       this.events.epoch,
       (await this.events.bounds()).last,
     );
     await this.connect();
   }
+
   /** Re-establish connection using updated credentials (e.g. after direct re-enrollment). */
   async reconnect() {
     if (this.closed) return;
@@ -357,8 +372,8 @@ export class DeviceNode {
       await this.start();
       return;
     }
-    const hub = await this.store.joined();
-    if (!hub) return;
+    const target = await this.binding.getTarget();
+    if (!target) return;
     clearTimeout(this.timer);
     this.timer = undefined;
     clearTimeout(this.eventTimer);
@@ -374,52 +389,32 @@ export class DeviceNode {
     this.attempts = 0;
     await this.connect();
   }
+
   private async connect() {
     if (this.closed) return;
-    const hub = await this.store.joined();
-    if (!hub || this.closed) return;
+    const target = await this.binding.getTarget();
+    if (!target || this.closed) return;
     this.setConnectionState('connecting');
-    const url = hubWsUrl(hub.origin, '/api/device-link');
-    const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
+    const url = hubWsUrl(target.origin, '/api/device-link');
+    const agent = target.pin ? pinnedAgent(target.pin) : undefined;
     const socket = new WebSocket(url, {
       ...(agent && { agent }),
-      headers: { Authorization: 'Bearer ' + hub.token, 'X-Pier-Device': this.store.id },
+      headers: { Authorization: 'Bearer ' + target.token, 'X-Pier-Device': target.deviceId },
       maxPayload: maxDeviceFrame,
       handshakeTimeout: 10000,
     });
     this.socket = socket;
-    // Node-side silence watchdog. The hub only pings outward; when a FIN is lost
-    // (lid close / network switch) the TCP socket can stay OPEN forever. Any
-    // inbound ping or frame refreshes liveness; silence past the threshold is a
-    // half-open link and must be terminated so the backoff reconnect runs.
-    let lastActivityAt = Date.now();
-    const noteActivity = () => {
-      lastActivityAt = Date.now();
-    };
-    socket.on('ping', noteActivity);
-    socket.on('message', noteActivity);
-    const watchdogIntervalMs = Math.min(
-      5000,
-      Math.max(MIN_NODE_ACTIVITY_TIMEOUT_MS, Math.floor(this.activityTimeoutMs / 2)),
-    );
-    const watchdog = setInterval(() => {
-      if (this.closed || this.socket !== socket) {
-        clearInterval(watchdog);
-        return;
-      }
-      if (Date.now() - lastActivityAt < this.activityTimeoutMs) return;
-      clearInterval(watchdog);
-      this.logFn?.('warn', 'Device link silent past activity timeout; terminating to reconnect', {
-        deviceId: this.store.id,
-        timeoutMs: this.activityTimeoutMs,
-      });
-      try {
-        socket.terminate();
-      } catch {
-        /* The socket is already gone; its close handler drives reconnect. */
-      }
-    }, watchdogIntervalMs);
-    watchdog.unref();
+    const watchdog = attachSilenceWatchdog(socket, {
+      timeoutMs: this.activityTimeoutMs,
+      minTimeoutMs: MIN_NODE_ACTIVITY_TIMEOUT_MS,
+      isCurrent: () => !this.closed && this.socket === socket,
+      onTimeout: () => {
+        this.logFn?.('warn', 'Device link silent past activity timeout; terminating to reconnect', {
+          deviceId: target.deviceId,
+          timeoutMs: this.activityTimeoutMs,
+        });
+      },
+    });
     socket.on('unexpected-response', (_request, response) => {
       if (response.statusCode === 401) this.setConnectionState('revoked');
       response.resume();
@@ -434,7 +429,7 @@ export class DeviceNode {
       this.attempts = 0;
       const rpc = connection(socket);
       this.rpc = rpc;
-      this.handlers(rpc, hub.id);
+      this.handlers(rpc, target.hubId, target.deviceId);
       rpc.listen();
     });
     socket.once('close', () => {
@@ -459,6 +454,7 @@ export class DeviceNode {
       }
     });
   }
+
   private scheduleEvents(ms = 100) {
     if (this.closed || !this.ready || this.eventTimer || this.pumping || this.syncDepth > 0) return;
     this.eventTimer = setTimeout(() => {
@@ -481,6 +477,7 @@ export class DeviceNode {
       if (this.syncDepth === 0) this.scheduleEvents();
     });
   }
+
   private pump(): Promise<void> {
     if (this.activePump) return this.activePump;
     const run = this.runSerializedSync(() => this.pumpOnce()).finally(() => {
@@ -489,16 +486,17 @@ export class DeviceNode {
     this.activePump = run;
     return run;
   }
+
   private async pumpOnce() {
     const rpc = this.rpc,
       socket = this.socket,
-      hub = await this.store.joined(),
+      target = await this.binding.getTarget(),
       events = this.events,
       directory = this.directory;
     if (
       !rpc ||
       !socket ||
-      !hub ||
+      !target ||
       !events ||
       !directory ||
       !this.ready ||
@@ -508,6 +506,7 @@ export class DeviceNode {
       return;
     this.pumping = true;
     let revision = this.catalogRevision;
+    const guard = this.binding.policyGuard;
     try {
       if (this.blockedRevision !== undefined) {
         if (!(await events.catalogAfter(this.blockedRevision))) return;
@@ -519,63 +518,58 @@ export class DeviceNode {
         const catalog = await directory.local();
         revision = catalog.revision;
         await rpc.sendRequest('catalog', {
-          ...normalizeListForWire(catalog.list),
+          ...normalizeListForWire(catalog.list, guard, this.cwdCache),
           eventBaseline: { epoch: events.epoch, cursor: reset },
         });
         if (this.rpc !== rpc) return;
         this.catalogRevision = catalog.revision;
         this.cursor = reset;
-        await this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
+        await this.binding.saveEventCursor(target.hubId, events.epoch, this.cursor);
       } else {
-        const rows = (await canonicalEventRows(this.service, page)).filter(
-          (row) =>
-            row.event.source !== 'plugin' && localSessionId.safeParse(row.event.sessionId).success,
-        );
+        const canonical = await canonicalEventRows(this.service, page);
         const catalog = await events.catalogAfter(this.catalogRevision);
         if (catalog) {
           const latest = directory.scoped(catalog);
           revision = latest.revision;
-          await rpc.sendRequest('catalog', normalizeListForWire(latest.list));
+          await rpc.sendRequest('catalog', normalizeListForWire(latest.list, guard, this.cwdCache));
           if (this.rpc !== rpc) return;
           this.catalogRevision = latest.revision;
         }
-        if (rows.length)
-          await rpc.sendRequest('events', {
-            epoch: events.epoch,
-            rows: normalizeRowsForWire(rows),
-          });
+        const rows = await filterRowsForPolicy(canonical, this.service, guard, this.cwdCache);
+        if (rows.length) {
+          await rpc.sendRequest('events', { epoch: events.epoch, rows });
+        }
         if (this.rpc !== rpc) return;
         if (page.length) {
           this.cursor = page.at(-1)!.event.cursor;
-          await this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
+          await this.binding.saveEventCursor(target.hubId, events.epoch, this.cursor);
         }
       }
     } catch (error) {
       if (this.rpc !== rpc) return;
       const failure = rpcFailure(error);
       if (failure?.code === 'payload_too_large') {
-        // Reconnecting cannot shrink an oversized publication. Keep the last
-        // acknowledged cursor and wait for a new source revision.
         this.blockedRevision = revision;
         channel('ai-pier.device.sync').publish({
-          deviceId: this.store.id,
+          deviceId: target.deviceId,
           revision,
           cursor: this.cursor,
           code: failure.code,
         });
         return;
       }
-      // A dropped link leaves the last acknowledged cursor unchanged; reconnect starts from it.
       socket.terminate();
     } finally {
       this.pumping = false;
       this.scheduleEvents();
     }
   }
-  private handlers(rpc: ReturnType<typeof connection>, hubId: string) {
+
+  private handlers(rpc: ReturnType<typeof connection>, hubId: string, deviceId: string) {
     let handshakeNotice: DeviceMaintenance | undefined;
     let sendPermissionPolicy = false;
     this.sessionUpsertSupported = false;
+    const guard = this.binding.policyGuard;
     rpc.onNotification('capabilities', (input: unknown) => {
       const capabilities = deviceCapabilitiesSchema.safeParse(input);
       if (!capabilities.success) {
@@ -589,16 +583,7 @@ export class DeviceNode {
       this.sessionUpsertSupported = capabilities.data.sessionUpsert === true;
     });
     rpc.onNotification('ready', (value: unknown) => {
-      const ready = z
-        .object({
-          hubId: z.string().uuid(),
-          agentTools: z.boolean().optional(),
-          workspaceDiscovery: z.boolean().optional(),
-          workspaceSessionCreation: z.boolean().optional(),
-          maintenance: z.boolean().optional(),
-          deviceStreams: z.boolean().optional(),
-        })
-        .safeParse(value);
+      const ready = hubReadyPayloadSchema.safeParse(value);
       if (!ready.success || ready.data.hubId !== hubId) {
         this.socket?.close(1008, 'hub identity mismatch');
         return;
@@ -613,8 +598,6 @@ export class DeviceNode {
         this.deviceStreams = ready.data.deviceStreams === true;
         this.setConnectionState('connected');
         this.scheduleEvents(0);
-        // The initial catalog may take longer than the verification window.
-        // Reconcile a transition that happened between identity and ready.
         if (this.maintenanceSupported) {
           const publish = async () => {
             const current = localNotice(this.journal.directory, true);
@@ -623,7 +606,7 @@ export class DeviceNode {
           };
           void publish().catch((error) =>
             channel('ai-pier.device.maintenance').publish({
-              deviceId: this.store.id,
+              deviceId,
               error: error instanceof Error ? error.name : 'unknown',
             }),
           );
@@ -632,23 +615,27 @@ export class DeviceNode {
     });
     const serve = deviceRequestHandler(rpc);
     serve('identity', z.object({}).strict(), async () => {
-      await this.ensureNodePlugins();
+      const allowPlugins = guard ? guard.allowsPlugins() : true;
+      const allowAutoUpdate = guard ? guard.allowsAutoUpdate() : true;
+      if (allowPlugins) await this.ensureNodePlugins();
       const notice = localNotice(this.journal.directory, true);
       handshakeNotice = notice;
       return deviceNodeIdentity(
-        this.store.id,
+        deviceId,
         hubId,
         this.service,
-        this.nodePlugins?.descriptors() ?? [],
+        allowPlugins ? (this.nodePlugins?.descriptors() ?? []) : [],
         !!this.modelCatalog,
         notice,
-        Boolean(this.autoUpdateScheduler),
+        Boolean(this.autoUpdateScheduler) && allowAutoUpdate,
+        allowPlugins,
       );
     });
 
     registerDeviceAutoUpdateHandlers(serve, {
       getScheduler: () => this.autoUpdateScheduler,
       getWorkspaceRestart: () => this.workspaceRestart,
+      guard,
       logError: (error) =>
         this.logFn?.('error', 'pier.auto_update.rpc_apply_trigger_failed', {
           error: error instanceof Error ? error.message : String(error),
@@ -656,10 +643,11 @@ export class DeviceNode {
     });
 
     registerDevicePluginHandlers(serve, {
-      store: this.store,
+      getTarget: () => this.binding.getTarget(),
       maxStreams: this.maxStreams,
       activeStreams: this.activeStreams,
       logFn: this.logFn,
+      guard,
       isReady: () => !this.closed && this.ready,
       getPlugins: async () => {
         await this.ensureNodePlugins();
@@ -667,7 +655,9 @@ export class DeviceNode {
       },
     });
     const node = this;
-    if (this.quota) registerDeviceQuotaHandler(serve, this.quota);
+    if (this.quota) {
+      registerDeviceQuotaHandler(serve, this.quota, { service: this.service, guard });
+    }
     registerDeviceSessionHandlers(serve, {
       get sendPermissionPolicy() {
         return sendPermissionPolicy;
@@ -675,6 +665,7 @@ export class DeviceNode {
       service: this.service,
       journal: this.journal,
       providers: this.providers,
+      guard,
       get modelCatalog() {
         return node.modelCatalog;
       },
@@ -686,16 +677,22 @@ export class DeviceNode {
       if (!this.directory) throw new Error('The node session directory is required');
       const catalog = await this.directory.local();
       if (this.rpc === rpc && !this.ready) this.catalogRevision = catalog.revision;
-      return normalizeListForWire(catalog.list);
+      return normalizeListForWire(catalog.list, guard, this.cwdCache);
     });
   }
+
   async close() {
     this.closed = true;
     clearTimeout(this.timer);
     clearTimeout(this.eventTimer);
     this.teardownActiveStreams(1001, 'node stopping');
-    this.socket?.close(1001, 'node stopping');
+    const socket = this.socket;
+    this.socket = undefined;
     this.rpc?.dispose();
+    this.rpc = undefined;
+    this.ready = false;
+    this.setConnectionState('disconnected');
+    await closeSocketCleanly(socket, 1001, 'node stopping');
     if (this.ownsNodePlugins) {
       await this.nodePlugins?.close();
     }

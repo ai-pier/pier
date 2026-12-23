@@ -1,6 +1,7 @@
 import type {
   Agent,
   DeviceMaintenance,
+  HubUplinkSummary,
   LanExposureStatus,
   PierEvent,
   SuggestedOriginSource,
@@ -36,8 +37,11 @@ export interface PierWorkspace {
   hub?: {
     id: string;
     origin: string;
+    consoleUrl?: string;
     connection: 'disconnected' | 'connecting' | 'connected' | 'revoked';
   };
+  /** Configured outbound Multi-Hub uplinks (admin only). */
+  uplinks?: HubUplinkSummary[];
   devices: PierDevice[];
 }
 
@@ -62,6 +66,7 @@ export interface DeviceInvitation {
 export interface DeviceRegistration {
   hubId: string;
   origin: string;
+  consoleUrl?: string;
 }
 
 export interface WorkspacePermissionDefault {

@@ -26,19 +26,32 @@ import {
   validateExistingPendingPair,
   type RawDeviceRow,
 } from './storage/devices-logic.ts';
+import { SqliteUplinksStore } from './storage/sqlite-uplinks.ts';
 import type {
   JoinedHub,
   PairedDevice,
   PendingPair,
   RemoteOperationRoute,
+  StoredHubUplink,
+  UpdateStoredHubUplinkPatch,
+  UpsertHubUplinkInput,
 } from './storage/types.ts';
 
 export { deviceIdPattern };
-export type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute };
+export type {
+  JoinedHub,
+  PairedDevice,
+  PendingPair,
+  RemoteOperationRoute,
+  StoredHubUplink,
+  UpdateStoredHubUplinkPatch,
+  UpsertHubUplinkInput,
+};
 
 /** One database owns pairing, stable identity and the latest metadata snapshot. */
 export class DevicesStore {
   private readonly db: DatabaseSync;
+  private readonly uplinks: SqliteUplinksStore;
   private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
   private readonly ownerCache = new Map<string, string | undefined>();
   private closed = false;
@@ -82,6 +95,13 @@ export class DevicesStore {
       this.db.exec('ALTER TABLE invitations ADD COLUMN owner_id TEXT');
     if (
       !this.db
+        .prepare('PRAGMA table_info(invitations)')
+        .all()
+        .some((row) => row.name === 'console_url')
+    )
+      this.db.exec('ALTER TABLE invitations ADD COLUMN console_url TEXT');
+    if (
+      !this.db
         .prepare('PRAGMA table_info(devices)')
         .all()
         .some((row) => row.name === 'platform')
@@ -107,6 +127,7 @@ export class DevicesStore {
     );
     this.name = name;
     assertValidDeviceId(this.id);
+    this.uplinks = new SqliteUplinksStore(this.db, this.id);
     for (const row of this.db.prepare('SELECT id,owner_id FROM devices').all() as Array<{
       id: string;
       owner_id?: string | null;
@@ -120,15 +141,16 @@ export class DevicesStore {
     return { known: true, ownerId: this.ownerCache.get(id) };
   }
 
-  issueInvitation(ownerId?: string) {
+  issueInvitation(ownerId?: string, consoleUrl?: string) {
     assertHubNotJoined(this.joined(), 'issue');
     const code = generateCredential();
     const owner = ownerId?.trim() || null;
+    const normalizedConsole = consoleUrl?.trim() || null;
     const now = Date.now();
     this.db.prepare('DELETE FROM invitations WHERE expires<=?').run(now);
     this.db
-      .prepare('INSERT INTO invitations(hash,expires,owner_id) VALUES(?,?,?)')
-      .run(digestSecret(code), now + INVITATION_TTL_MS, owner);
+      .prepare('INSERT INTO invitations(hash,expires,owner_id,console_url) VALUES(?,?,?,?)')
+      .run(digestSecret(code), now + INVITATION_TTL_MS, owner, normalizedConsole);
     return code;
   }
 
@@ -150,8 +172,10 @@ export class DevicesStore {
         return { hubId: this.id };
       }
       const invitation = this.db
-        .prepare('SELECT owner_id FROM invitations WHERE hash=? AND expires>?')
-        .get(codeHash, Date.now()) as { owner_id?: string | null } | undefined;
+        .prepare('SELECT owner_id,console_url FROM invitations WHERE hash=? AND expires>?')
+        .get(codeHash, Date.now()) as
+        | { owner_id?: string | null; console_url?: string | null }
+        | undefined;
       if (!invitation) {
         if (existing) {
           throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
@@ -159,6 +183,7 @@ export class DevicesStore {
         throw new PierError('pair_expired', '配对码无效、已使用或已过期。', 410);
       }
       const inviteOwner = invitation.owner_id ?? null;
+      const inviteConsoleUrl = invitation.console_url ?? undefined;
       if (existing) {
         assertDeviceOwnerCompatible(existing.owner_id, inviteOwner);
         this.db.prepare('DELETE FROM invitations WHERE hash=?').run(codeHash);
@@ -167,7 +192,7 @@ export class DevicesStore {
           .run(trimmedName, tokenHash, codeHash, id);
         this.db.exec('COMMIT');
         this.ownerCache.set(id, existing.owner_id ?? undefined);
-        return { hubId: this.id };
+        return { hubId: this.id, ...(inviteConsoleUrl && { consoleUrl: inviteConsoleUrl }) };
       }
       this.db.prepare('DELETE FROM invitations WHERE hash=?').run(codeHash);
       this.db
@@ -175,7 +200,7 @@ export class DevicesStore {
         .run(id, trimmedName, tokenHash, codeHash, inviteOwner);
       this.db.exec('COMMIT');
       this.ownerCache.set(id, inviteOwner ?? undefined);
-      return { hubId: this.id };
+      return { hubId: this.id, ...(inviteConsoleUrl && { consoleUrl: inviteConsoleUrl }) };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -439,6 +464,34 @@ export class DevicesStore {
   leave() {
     const res = this.db.prepare('DELETE FROM settings WHERE key=?').run('joined_hub');
     if (Number(res.changes) > 0) this.notifyJoinChange(undefined);
+  }
+
+  listUplinks(): StoredHubUplink[] {
+    return this.uplinks.listUplinks();
+  }
+
+  getUplink(id: string): StoredHubUplink | undefined {
+    return this.uplinks.getUplink(id);
+  }
+
+  upsertUplink(input: UpsertHubUplinkInput): StoredHubUplink {
+    return this.uplinks.upsertUplink(input);
+  }
+
+  updateUplink(id: string, patch: UpdateStoredHubUplinkPatch): StoredHubUplink {
+    return this.uplinks.updateUplink(id, patch);
+  }
+
+  deleteUplink(id: string): boolean {
+    return this.uplinks.deleteUplink(id);
+  }
+
+  uplinkEventCursor(id: string, epoch: string, initial: number): number {
+    return this.uplinks.uplinkEventCursor(id, epoch, initial);
+  }
+
+  saveUplinkEventCursor(id: string, epoch: string, cursor: number): void {
+    this.uplinks.saveUplinkEventCursor(id, epoch, cursor);
   }
 
   ping(): boolean {

@@ -15,6 +15,7 @@ export interface PostgresTableNames {
   readonly deviceSettings: string;
   readonly deviceInvitations: string;
   readonly devices: string;
+  readonly hubUplinks: string;
   readonly remoteOperations: string;
   readonly journalSettings: string;
   readonly accessLinks: string;
@@ -71,6 +72,7 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     deviceSettings: qualifiedTable(schema, 'pier_device_settings'),
     deviceInvitations: qualifiedTable(schema, 'pier_device_invitations'),
     devices: qualifiedTable(schema, 'pier_devices'),
+    hubUplinks: qualifiedTable(schema, 'pier_hub_uplinks'),
     remoteOperations: qualifiedTable(schema, 'pier_remote_operations'),
     journalSettings: qualifiedTable(schema, 'pier_journal_settings'),
     accessLinks: qualifiedTable(schema, 'pier_access_links'),
@@ -282,6 +284,32 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       const t = postgresTables(schema);
       return [
         `ALTER TABLE ${t.sessionPermissions} ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0`,
+      ];
+    },
+  },
+  {
+    version: 12,
+    name: '012_hub_uplinks',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `ALTER TABLE ${t.deviceInvitations} ADD COLUMN IF NOT EXISTS console_url TEXT`,
+        `CREATE TABLE IF NOT EXISTS ${t.hubUplinks} (
+          id TEXT PRIMARY KEY,
+          hub_id TEXT NOT NULL UNIQUE,
+          origin TEXT NOT NULL UNIQUE,
+          device_id TEXT NOT NULL,
+          token TEXT NOT NULL,
+          pin TEXT,
+          name TEXT,
+          console_url TEXT,
+          enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          policy_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          event_epoch TEXT,
+          event_cursor BIGINT
+        )`,
       ];
     },
   },

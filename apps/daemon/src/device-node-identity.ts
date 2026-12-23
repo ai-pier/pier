@@ -10,8 +10,10 @@ export function deviceNodeIdentity(
   modelCatalogRefresh: boolean,
   notice?: DeviceMaintenance,
   autoUpdateRpc = false,
+  allowPlugins = true,
 ) {
   const runtimes = service.runtimeSources();
+  const advertisedPlugins = allowPlugins ? plugins : [];
   return {
     ...(notice && { maintenance: notice }),
     deviceId,
@@ -30,13 +32,13 @@ export function deviceNodeIdentity(
         supportedWireApis?.length ? [[id, supportedWireApis]] : [],
       ),
     ),
-    plugins,
+    plugins: advertisedPlugins,
     capabilities: {
       chunkedRpc: true,
       sendPermissionPolicy: true,
       sessionUpsert: true,
-      pluginCall: true,
-      deviceStream: true,
+      pluginCall: allowPlugins,
+      deviceStream: allowPlugins,
       modelCatalogRefresh,
       ...(autoUpdateRpc && { autoUpdateRpc: true }),
     },

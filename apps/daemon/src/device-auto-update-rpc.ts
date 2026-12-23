@@ -17,6 +17,7 @@ import type { AutoUpdateScheduler } from './auto-update-scheduler.ts';
 import type { DeviceRequestHandler } from './device-node-requests.ts';
 import { versionSchema } from './upgrade-state.ts';
 import type { WorkspaceRestartManager } from './workspace-restart.ts';
+import type { UplinkPolicyGuard } from './uplink-policy.ts';
 
 const skippedVersionEntrySchema = z
   .string()
@@ -216,6 +217,7 @@ export interface NodeAutoUpdateRpcDeps {
   getScheduler(): AutoUpdateScheduler | undefined;
   getWorkspaceRestart(): WorkspaceRestartManager | undefined;
   logError?(error: unknown): void;
+  guard?: UplinkPolicyGuard;
 }
 
 function requireNodeScheduler(deps: NodeAutoUpdateRpcDeps): AutoUpdateScheduler {
@@ -238,15 +240,18 @@ export function registerDeviceAutoUpdateHandlers(
   serve: DeviceRequestHandler,
   deps: NodeAutoUpdateRpcDeps,
 ): void {
-  serve('autoUpdate.status', autoUpdateStatusParamsSchema, async () =>
-    sanitizeStatusForWire(await requireNodeScheduler(deps).getStatus()),
-  );
+  serve('autoUpdate.status', autoUpdateStatusParamsSchema, async () => {
+    deps.guard?.assertAutoUpdateStatusAllowed();
+    return sanitizeStatusForWire(await requireNodeScheduler(deps).getStatus());
+  });
 
-  serve('autoUpdate.check', autoUpdateCheckParamsSchema, async () =>
-    sanitizeStatusForWire(await requireNodeScheduler(deps).checkNow()),
-  );
+  serve('autoUpdate.check', autoUpdateCheckParamsSchema, async () => {
+    deps.guard?.assertAutoUpdateCheckAllowed();
+    return sanitizeStatusForWire(await requireNodeScheduler(deps).checkNow());
+  });
 
   serve('autoUpdate.apply', autoUpdateApplyParamsSchema, async ({ force }) => {
+    deps.guard?.assertAutoUpdateApplyAllowed();
     const scheduler = requireNodeScheduler(deps);
     const execution = await executeAutoUpdateApply(scheduler, deps.getWorkspaceRestart(), {
       force: force === true,

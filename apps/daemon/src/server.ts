@@ -52,6 +52,8 @@ import { registerAttentionRoutes } from './server/attention.ts';
 import { registerProviderRoutes } from './server/providers.ts';
 import { registerModelCatalogRoutes } from './server/model-catalog.ts';
 import { registerDeviceRoutes } from './server/devices.ts';
+import { registerUplinkRoutes } from './server/uplinks.ts';
+import { UplinkManager } from './uplink-manager.ts';
 import { registerWorkspaceRoutes } from './server/workspace.ts';
 import { registerWorkspaceSettingsRoutes } from './server/workspace-settings.ts';
 import { registerCatalogRoutes } from './server/catalog.ts';
@@ -352,6 +354,24 @@ function createRuntime({
     triggerRestart,
     restartManagedDaemon,
   });
+  const uplinkManager = hub
+    ? new UplinkManager({
+        store: hub.store,
+        service,
+        journal,
+        events,
+        directory,
+        providers: providerStore,
+        quota,
+        localNodeRuntime,
+        autoUpdateScheduler,
+        workspaceRestart,
+        log(level, msg, fields) {
+          if (fields) app.log[level](fields, msg);
+          else app.log[level](msg);
+        },
+      })
+    : undefined;
   const internalAuth = createInternalAuth();
   const executeAgentTool = createAgentToolExecutor(app, journal.token, (context) => {
     const principal =
@@ -391,6 +411,7 @@ function createRuntime({
     webRoot,
     hub,
     node,
+    uplinkManager,
     localBrowserApproval,
     policy,
     lanTls,
@@ -495,6 +516,7 @@ export function buildServer(dependencies: ServerDependencies) {
   ) {
     context.node.bindAutoUpdate(resolvedAutoUpdateScheduler, context.workspaceRestart);
   }
+  context.uplinkManager?.bindAutoUpdate(resolvedAutoUpdateScheduler, context.workspaceRestart);
   const isRestartFreezeActive = () => resolvedAutoUpdateScheduler.isRestartFreezeActive();
   registerPublicRoutes(context);
   registerResponseCompression(context.app);
@@ -503,6 +525,7 @@ export function buildServer(dependencies: ServerDependencies) {
   app.addHook('onReady', async () => {
     await routingService.ensureReady();
     await onPluginsReady();
+    await context.uplinkManager?.start();
   });
   app.addHook('onClose', async () => {
     await routingService.close();
@@ -522,6 +545,7 @@ export function buildServer(dependencies: ServerDependencies) {
           }
         }
       });
+      registerUplinkRoutes(api, context);
       registerWorkspaceRoutes(api, context);
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);

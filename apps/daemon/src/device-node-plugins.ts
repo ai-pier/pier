@@ -1,5 +1,4 @@
 import { PierError } from '@ai-pier/core';
-import type { DevicesStorage } from './storage/types.ts';
 import { pinnedAgent } from './device-tls.ts';
 import {
   normalizeIdleTimeoutMs,
@@ -14,30 +13,35 @@ import {
   pluginCallSchema,
   pluginOpenStreamSchema,
 } from './device-wire.ts';
+import type { DeviceLinkTarget } from './device-node-wire-filter.ts';
 import type { DeviceRequestHandler } from './device-node-requests.ts';
 import type { DeviceNodeOptions } from './device-node.ts';
+import type { UplinkPolicyGuard } from './uplink-policy.ts';
 
 import WebSocket from 'ws';
 
 export function registerDevicePluginHandlers(
   serve: DeviceRequestHandler,
   {
-    store,
+    getTarget,
     maxStreams,
     activeStreams,
     logFn,
     isReady,
     getPlugins,
+    guard,
   }: {
-    store: DevicesStorage;
+    getTarget(): Promise<DeviceLinkTarget | undefined>;
     maxStreams: number;
     activeStreams: Set<WebSocketDeviceStream>;
     logFn?: DeviceNodeOptions['log'];
     isReady(): boolean;
     getPlugins(): Promise<NodePluginRuntime | undefined>;
+    guard?: UplinkPolicyGuard;
   },
 ) {
   async function requirePlugins(pluginId: string) {
+    guard?.assertPluginAllowed();
     const nodePlugins = await getPlugins();
     if (!nodePlugins) {
       throw new PierError(
@@ -63,20 +67,20 @@ export function registerDevicePluginHandlers(
     if (activeStreams.size >= maxStreams) {
       throw new PierError('device_stream_limit', '该设备并发数据流隧道数已达上限。', 429);
     }
-    const hub = await store.joined();
-    if (!hub || !isReady()) {
+    const target = await getTarget();
+    if (!target || !isReady()) {
       throw new PierError('device_offline', '设备未连接到汇总中心。', 503);
     }
     const validatedParams = validateStreamParams(p.params);
     const maxBufferedBytes = normalizeMaxBufferedBytes(p.maxBufferedBytes);
     const idleTimeoutMs = normalizeIdleTimeoutMs(p.idleTimeoutMs);
-    const url = hubWsUrl(hub.origin, '/api/device-stream');
-    const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
+    const url = hubWsUrl(target.origin, '/api/device-stream');
+    const agent = target.pin ? pinnedAgent(target.pin) : undefined;
     const streamSocket = new WebSocket(url, {
       ...(agent && { agent }),
       headers: {
-        Authorization: 'Bearer ' + hub.token,
-        'X-Pier-Device': store.id,
+        Authorization: 'Bearer ' + target.token,
+        'X-Pier-Device': target.deviceId,
         'X-Pier-Stream-Ticket': p.ticket,
       },
       maxPayload: maxDeviceFrame,
@@ -112,7 +116,7 @@ export function registerDevicePluginHandlers(
         // instead of dropped before listeners bind on the next microtask.
         const opened = new WebSocketDeviceStream({
           streamId: p.streamId,
-          deviceId: store.id,
+          deviceId: target.deviceId,
           pluginId: p.pluginId,
           streamType: p.streamType,
           socket: streamSocket,
@@ -161,7 +165,7 @@ export function registerDevicePluginHandlers(
         pluginId: p.pluginId,
         streamType: p.streamType,
         callerPluginId: p.callerPluginId,
-        deviceId: store.id,
+        deviceId: target.deviceId,
         params: validatedParams,
         signal: abortController.signal,
       });

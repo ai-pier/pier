@@ -41,6 +41,7 @@ export {
   shareModes,
   shouldAutoSummarizeMention,
   sortAttentionItems,
+  uplinkAccessLevels,
 } from '@ai-pier/core';
 export type {
   AttentionItem,
@@ -144,8 +145,13 @@ export type {
   DevicePairCodeResult,
   DevicePairRedeemInput,
   EnableLanExposureInput,
+  HubUplinkSummary,
   LanExposureStatus,
+  PairHubUplinkInput,
   SuggestedOriginSource,
+  UpdateHubUplinkInput,
+  UplinkAccessLevel,
+  UplinkPolicy,
 } from '@ai-pier/core';
 
 export type {

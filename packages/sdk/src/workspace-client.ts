@@ -11,14 +11,6 @@ import type {
   AttentionSnapshot,
   CreateCatalogSnapshot,
   DaemonStatus,
-  DeviceAutoUpdateApplyResponse,
-  DeviceAutoUpdateResponse,
-  DeviceEnrollInput,
-  DeviceEnrollResult,
-  DevicePairCodeResult,
-  DevicePairRedeemInput,
-  EnableLanExposureInput,
-  LanExposureStatus,
   PierMcpAccess,
   DirectoryListing,
   ProbeProviderDraftInput,
@@ -34,17 +26,14 @@ import type {
   SessionList,
   UpsertProviderInput,
 } from '@ai-pier/core';
-import { PierTransport, PierClientError } from './transport.ts';
+import { PierClientError } from './transport.ts';
+import { WorkspaceDeviceClient } from './workspace-device-client.ts';
 import type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 import type {
   ConversationRead,
-  DeviceInvitation,
-  DeviceRegistration,
   PierHealth,
   PierSubscriptionOptions,
-  PierWorkspace,
   WorkspaceAccessInfo,
-  WorkspacePermissionDefault,
   WorkspaceSearchOptions,
 } from './workspace-types.ts';
 export type {
@@ -84,7 +73,7 @@ type AgentTool =
   | 'route_preference_delete'
   | 'route_preference_reset';
 
-export class WorkspaceClient extends PierTransport {
+export class WorkspaceClient extends WorkspaceDeviceClient {
   private catalog?: { etag: string; data: SessionList };
   private catalogWithHidden?: { etag: string; data: SessionList };
   private catalogRequest = 0;
@@ -249,153 +238,6 @@ export class WorkspaceClient extends PierTransport {
       ? '/api/sessions/refresh?includeHidden=true'
       : '/api/sessions/refresh';
     return this.request<SessionList>(path, { signal: options.signal, method: 'POST' });
-  }
-  devices(options: { signal?: AbortSignal } = {}) {
-    return this.request<PierWorkspace>('/api/devices', options);
-  }
-  lanExposure(options: { signal?: AbortSignal } = {}) {
-    return this.request<LanExposureStatus>('/api/devices/lan-exposure', options);
-  }
-  enableLanExposure(input: EnableLanExposureInput = {}, options: { signal?: AbortSignal } = {}) {
-    return this.request<LanExposureStatus>('/api/devices/lan-exposure', {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...(input.host !== undefined && { host: input.host }),
-        ...(input.port !== undefined && { port: input.port }),
-      }),
-    });
-  }
-  disableLanExposure(options: { signal?: AbortSignal } = {}) {
-    return this.request<LanExposureStatus>('/api/devices/lan-exposure', {
-      ...options,
-      method: 'DELETE',
-    });
-  }
-  getWorkspacePermissionDefault(options: { signal?: AbortSignal } = {}) {
-    return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', options);
-  }
-  setWorkspacePermissionDefault(
-    defaultDispatchPermissionMode:
-      | WorkspacePermissionDefault['defaultDispatchPermissionMode']
-      | 'unset',
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', {
-      ...options,
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ defaultDispatchPermissionMode }),
-    });
-  }
-  deviceInvitation(origin: string) {
-    return this.request<DeviceInvitation>('/api/devices/invitation', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ origin }),
-    });
-  }
-  createDevicePairCode(options: { origin?: string; signal?: AbortSignal } = {}) {
-    return this.request<DevicePairCodeResult>('/api/devices/pair-code', {
-      signal: options.signal,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(options.origin ? { origin: options.origin } : {}),
-    });
-  }
-  joinDevice(invitation: string) {
-    return this.registerDevice(invitation);
-  }
-  /** Register this client's node using a hub invitation. The node owns identity and reconnection. */
-  registerDevice(invitation: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<DeviceRegistration>('/api/devices/join', {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invitation }),
-    });
-  }
-  /** Pair this client's node using a short one-time pair code from the Hub Web/API. */
-  pairDeviceWithCode(input: DevicePairRedeemInput, options: { signal?: AbortSignal } = {}) {
-    return this.request<DeviceRegistration>('/api/devices/pair-with-code', {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        origin: input.origin,
-        code: input.code,
-        ...(input.pin !== undefined && { pin: input.pin }),
-        ...(input.name !== undefined && { name: input.name }),
-      }),
-    });
-  }
-  /** Enroll this client's node directly into a managed Hub using a host auth token. */
-  enrollDevice(input: DeviceEnrollInput, options: { signal?: AbortSignal } = {}) {
-    return this.request<DeviceEnrollResult>('/api/devices/enroll', {
-      ...options,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        origin: input.origin,
-        authToken: input.authToken,
-        ...(input.pin !== undefined && { pin: input.pin }),
-        ...(input.name !== undefined && { name: input.name }),
-      }),
-    });
-  }
-  leaveDevice(options: { force?: boolean; signal?: AbortSignal } = {}) {
-    return this.request<{ ok: boolean }>('/api/devices/leave', {
-      signal: options.signal,
-      method: 'POST',
-      ...(options.force
-        ? {
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ force: true }),
-          }
-        : {}),
-    });
-  }
-  pruneOfflineDevices(maxAgeDays = 7, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ removed: string[] }>(
-      '/api/devices/offline?maxAgeDays=' + encodeURIComponent(String(maxAgeDays)),
-      { signal: options.signal, method: 'DELETE' },
-    );
-  }
-  renameDevice(id: string, name: string) {
-    return this.request<{ id: string; name: string }>('/api/devices/' + encodeURIComponent(id), {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
-    });
-  }
-  revokeDevice(id: string) {
-    return this.request<{ ok: true }>('/api/devices/' + encodeURIComponent(id), {
-      method: 'DELETE',
-    });
-  }
-  deviceAutoUpdateStatus(deviceId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<DeviceAutoUpdateResponse>(
-      '/api/devices/' + encodeURIComponent(deviceId) + '/auto-update',
-      options,
-    );
-  }
-  checkDeviceAutoUpdate(deviceId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<DeviceAutoUpdateResponse>(
-      '/api/devices/' + encodeURIComponent(deviceId) + '/auto-update/check',
-      { ...options, method: 'POST' },
-    );
-  }
-  applyDeviceAutoUpdate(deviceId: string, options: { force?: boolean; signal?: AbortSignal } = {}) {
-    return this.request<DeviceAutoUpdateApplyResponse>(
-      '/api/devices/' + encodeURIComponent(deviceId) + '/auto-update/apply',
-      {
-        signal: options.signal,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: options.force === true }),
-      },
-    );
   }
   /**
    * Resolve the current principal's role. Clients use this to gate Hub-local

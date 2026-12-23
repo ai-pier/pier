@@ -39,9 +39,13 @@ import {
 } from './environment.ts';
 import { Workspace } from './Workspace.tsx';
 import { initPwaRuntime } from './pwa-install.ts';
+import { consumePairConfirmFromHash, type ParsedPairConfirmRequest } from './pair-url.ts';
 
 const NodeRedirectView = lazy(() =>
   import('./NodeRedirectView.tsx').then((mod) => ({ default: mod.NodeRedirectView })),
+);
+const PairConfirmView = lazy(() =>
+  import('./PairConfirmView.tsx').then((mod) => ({ default: mod.PairConfirmView })),
 );
 const SharedSessionPage = lazy(() =>
   import('./SharedSessionPage.tsx').then((mod) => ({ default: mod.SharedSessionPage })),
@@ -52,11 +56,17 @@ function AuthenticatedWorkspace({
   onGranted,
   theme,
   onToggleTheme,
+  pairRequest,
+  pairRequestKey,
+  onClosePairRequest,
 }: {
   api: PierClient;
   onGranted(token: string): void;
   theme: ThemeMode;
   onToggleTheme(): void;
+  pairRequest: ParsedPairConfirmRequest | null;
+  pairRequestKey: number;
+  onClosePairRequest(): void;
 }) {
   const cache = useQueryClient();
   const [roleSettled, setRoleSettled] = useState(false);
@@ -172,6 +182,27 @@ function AuthenticatedWorkspace({
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
   }
 
+  if (pairRequest) {
+    return (
+      <Suspense fallback={<BootSkeleton />}>
+        <PairConfirmView
+          key={pairRequestKey}
+          api={api}
+          request={pairRequest}
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+          onDone={() => {
+            void Promise.all([
+              cache.invalidateQueries({ queryKey: ['devices'] }),
+              cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+            ]);
+            onClosePairRequest();
+          }}
+        />
+      </Suspense>
+    );
+  }
+
   if (!scopeTransition) {
     return <BootSkeleton />;
   }
@@ -217,12 +248,38 @@ function App() {
   useVisualViewport();
   const { theme, toggle: toggleTheme } = useTheme();
   const shareId = useSyncExternalStore(onNavigate, shareInUrl);
+  const [pairState, setPairState] = useState<{
+    request: ParsedPairConfirmRequest | null;
+    key: number;
+  }>(() => ({
+    request: consumePairConfirmFromHash(),
+    key: 1,
+  }));
   const [access, setAccess] = useState<{ token?: string; opening?: boolean; message?: string }>(
     () => ({
       token: readToken(),
       opening: new URLSearchParams(location.hash.slice(1)).has('invite'),
     }),
   );
+  useEffect(() => {
+    const onHash = () => {
+      const next = consumePairConfirmFromHash();
+      if (next) setPairState((prev) => ({ request: next, key: prev.key + 1 }));
+    };
+    return onNavigate(onHash);
+  }, []);
+  const closePairRequest = useCallback(() => {
+    setPairState((prev) => ({ request: null, key: prev.key + 1 }));
+    if (location.hash.startsWith('#/pair')) {
+      try {
+        const cleanUrl = new URL(location.href);
+        cleanUrl.hash = '';
+        history.replaceState(history.state, '', cleanUrl);
+      } catch {
+        location.hash = '';
+      }
+    }
+  }, []);
   const grantAccess = useCallback((token: string) => {
     storeToken(token);
     setAccess({ token });
@@ -287,6 +344,9 @@ function App() {
         onGranted={grantAccess}
         theme={theme}
         onToggleTheme={toggleTheme}
+        pairRequest={pairState.request}
+        pairRequestKey={pairState.key}
+        onClosePairRequest={closePairRequest}
       />
     </QueryClientProvider>
   ) : (

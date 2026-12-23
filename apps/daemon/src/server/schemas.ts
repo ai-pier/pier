@@ -238,6 +238,7 @@ export const nodeEnrollBodySchema = {
     authToken: { type: 'string', minLength: 1, maxLength: 4096 },
     pin: { type: 'string', pattern: accessLinkPattern },
     name: { type: 'string', minLength: 1, maxLength: 128 },
+    consoleUrl: { type: 'string', minLength: 1, maxLength: 2048 },
   },
 };
 export const nodePairCodeRedeemSchema = {
@@ -249,6 +250,7 @@ export const nodePairCodeRedeemSchema = {
     code: { type: 'string', pattern: accessLinkPattern },
     pin: { type: 'string', pattern: accessLinkPattern },
     name: { type: 'string', minLength: 1, maxLength: 128 },
+    consoleUrl: { type: 'string', minLength: 1, maxLength: 2048 },
   },
 };
 export const batchSessionStatusSchema = {
