@@ -21,6 +21,14 @@ import type { WorkspacePermissionSettings } from '../permission-defaults.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
+import type { UplinkStorageAsync, UplinkStorageInput } from './uplink-types.ts';
+export type {
+  StoredHubUplink,
+  UpdateStoredHubUplinkPatch,
+  UplinkStorageAsync,
+  UplinkStorageInput,
+  UpsertHubUplinkInput,
+} from './uplink-types.ts';
 
 export type StorageDriver = 'sqlite' | 'postgres' | (string & {});
 
@@ -43,6 +51,7 @@ export interface JoinedHub {
   origin: string;
   token: string;
   pin?: string;
+  consoleUrl?: string;
 }
 
 export interface PendingPair extends JoinedHub {
@@ -181,11 +190,16 @@ export interface SessionProvidersHandle {
  * Narrow async storage contract for Hub device identity, pairing invitations,
  * enrolled devices, snapshots, and remote operation routing.
  */
-export interface DevicesStorage {
+export interface DevicesStorage extends UplinkStorageAsync {
   readonly id: string;
   readonly name: string;
-  issueInvitation(ownerId?: string): Promise<string>;
-  redeem(code: string, id: string, name: string, token: string): Promise<{ hubId: string }>;
+  issueInvitation(ownerId?: string, consoleUrl?: string): Promise<string>;
+  redeem(
+    code: string,
+    id: string,
+    name: string,
+    token: string,
+  ): Promise<{ hubId: string; consoleUrl?: string }>;
   enroll(
     id: string,
     name: string,
@@ -380,16 +394,16 @@ export type {
 /** Any synchronous or asynchronous device store accepted at daemon constructor boundaries. */
 export type DevicesStoreInput =
   | DevicesStorage
-  | {
+  | ({
       readonly id: string;
       readonly name: string;
-      issueInvitation(ownerId?: string): MaybePromise<string>;
+      issueInvitation(ownerId?: string, consoleUrl?: string): MaybePromise<string>;
       redeem(
         code: string,
         id: string,
         name: string,
         token: string,
-      ): MaybePromise<{ hubId: string }>;
+      ): MaybePromise<{ hubId: string; consoleUrl?: string }>;
       enroll(
         id: string,
         name: string,
@@ -430,7 +444,7 @@ export type DevicesStoreInput =
       onJoinChange?(listener: (joined: JoinedHub | undefined) => void): () => void;
       ping(): MaybePromise<boolean>;
       close(): MaybePromise<void>;
-    };
+    } & UplinkStorageInput);
 
 /** Any synchronous or asynchronous send journal accepted at daemon constructor boundaries. */
 export type JournalStoreInput =

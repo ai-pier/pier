@@ -4,6 +4,7 @@ import { EventStore } from '../event-store.ts';
 import { SendJournal } from '../journal.ts';
 import { createMemoryHubEventBus } from './event-bus.ts';
 import type { EventStorage, EventStoreInput } from './event-types.ts';
+import { wrapSqliteUplinks } from './sqlite-uplinks.ts';
 import type {
   DevicesStorage,
   DevicesStoreInput,
@@ -42,8 +43,8 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     get name() {
       return store.name;
     },
-    async issueInvitation(ownerId) {
-      return store.issueInvitation(ownerId);
+    async issueInvitation(ownerId, consoleUrl) {
+      return store.issueInvitation(ownerId, consoleUrl);
     },
     async redeem(code, id, name, token) {
       return store.redeem(code, id, name, token);
@@ -108,6 +109,7 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async leave() {
       store.leave();
     },
+    ...wrapSqliteUplinks(store),
     ...(store.onJoinChange && {
       onJoinChange: (listener: (joined: JoinedHub | undefined) => void) =>
         store.onJoinChange!(listener),

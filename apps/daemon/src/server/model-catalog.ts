@@ -21,6 +21,7 @@ export function registerModelCatalogRoutes(
     providerStore,
     journal,
     node,
+    uplinkManager,
     isRemoteDevice,
     requireAdmin,
     assertDeviceOwner,
@@ -30,6 +31,7 @@ export function registerModelCatalogRoutes(
     api.log.warn({ code }, 'pier.model_catalog'),
   );
   node?.bindModelCatalog(cache);
+  uplinkManager?.bindModelCatalog(cache);
   api.addHook('onClose', () => cache.close());
   const provider = (id: string, refresh: boolean, deviceId?: string) => {
     if (deviceId && isRemoteDevice(deviceId)) {

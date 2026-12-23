@@ -16,6 +16,7 @@ export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
   'pair-code',
   'invite-device',
   'join',
+  'uplink',
   'devices',
   'restart',
   'settings',

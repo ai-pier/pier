@@ -1,0 +1,407 @@
+/* ==========================================================================
+   Multi-Hub Uplink Manager & #/pair Local Confirmation Page
+   Uses semantic design tokens for light/dark themes and 390px mobile layout.
+   ========================================================================== */
+.uplinks-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.uplinks-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.uplinks-header h3 {
+  margin: 0 0 4px;
+}
+
+.uplinks-desc,
+.uplinks-empty {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.uplink-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.uplink-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.uplink-btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--ink-inverse);
+}
+
+.uplink-btn-danger {
+  border-color: var(--tone-danger-border);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+}
+
+.uplink-form,
+.uplink-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+
+.uplink-mode-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.uplink-tab {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.uplink-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--ink-inverse);
+}
+
+.uplink-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  min-width: 0;
+}
+
+.uplink-field input,
+.uplink-field select,
+.uplink-field textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 13px;
+}
+
+.uplink-field textarea {
+  min-height: 64px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+}
+
+.uplink-toggle-advanced {
+  align-self: flex-start;
+  min-height: 44px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.uplink-advanced-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uplink-checkbox-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.uplink-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.uplink-checkbox input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.uplink-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.uplink-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uplink-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  min-width: 0;
+}
+
+.uplink-item-top {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.uplink-item-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.uplink-item-name {
+  font-size: 13.5px;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.uplink-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ink-faint);
+}
+
+.uplink-dot.is-connected {
+  background: var(--dot-running);
+}
+
+.uplink-dot.is-connecting {
+  background: var(--dot-attention);
+}
+
+.uplink-dot.is-revoked {
+  background: var(--dot-danger);
+}
+
+.uplink-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.uplink-status-text {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.uplink-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.uplink-item-meta code {
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.uplink-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* #/pair Local Confirmation Page */
+.pair-confirm-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background: var(--bg-app);
+  color: var(--ink-primary);
+}
+
+.pair-confirm-card {
+  width: min(500px, 100%);
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 24px;
+  border-radius: var(--radius-xl);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pair-theme-btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.pair-confirm-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pair-mode-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  cursor: pointer;
+}
+
+.pair-mode-check input {
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+}
+
+.pair-mode-check span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pair-mode-check strong {
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+
+.pair-mode-check small {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.pair-success-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--tone-running-bg);
+  color: var(--ink-primary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.pair-success-box p {
+  margin: 0;
+}
+
+.pair-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.pair-action-btn {
+  flex: 1 1 150px;
+  min-height: 44px;
+  padding: 0 16px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+@media (max-width: 480px) {
+  .pair-confirm-shell {
+    padding: 14px 12px;
+  }
+
+  .pair-confirm-card {
+    padding: 18px 14px;
+    border-radius: var(--radius-lg);
+  }
+
+  .uplinks-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .uplinks-header > button,
+  .uplink-form-actions > button,
+  .uplink-item-actions > button,
+  .pair-actions > button {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+}

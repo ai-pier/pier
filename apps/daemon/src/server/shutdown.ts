@@ -24,6 +24,7 @@ export function registerServerShutdown(context: ServerContext): void {
     journal,
     hub,
     node,
+    uplinkManager,
     lanTls,
     service,
     observer,
@@ -125,6 +126,17 @@ export function registerServerShutdown(context: ServerContext): void {
     },
     10,
   );
+
+  if (uplinkManager) {
+    shutdownPhases.register(
+      'afterTransport',
+      'uplink-manager',
+      async () => {
+        await uplinkManager.close();
+      },
+      12,
+    );
+  }
 
   shutdownPhases.register(
     'afterTransport',

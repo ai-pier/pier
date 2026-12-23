@@ -171,6 +171,7 @@ export function registerStatusCommand(cli: StatusCliContext): void {
         ...(workspace.lanExposure && { lanExposure: workspace.lanExposure }),
         ...(tailscaleOrigin && { tailscaleOrigin }),
         ...(workspace.hub && { hub: workspace.hub }),
+        ...(workspace.uplinks !== undefined && { uplinks: workspace.uplinks }),
         maintenance: workspace.maintenance,
         devices: workspace.devices,
         runtimes: runtimes.map((r) => ({ id: r.id, label: r.label })),

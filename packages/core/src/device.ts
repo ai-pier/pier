@@ -5,13 +5,56 @@ export type SuggestedOriginSource = 'configured' | 'lan-https' | 'forwarded' | '
 
 export type DeviceConnectionState = 'disconnected' | 'connecting' | 'connected' | 'revoked';
 
+export const uplinkAccessLevels = ['catalog_only', 'read_only_fork', 'full'] as const;
+export type UplinkAccessLevel = (typeof uplinkAccessLevels)[number];
+
+export interface UplinkPolicy {
+  access: UplinkAccessLevel;
+  allowedWorkspaces?: string[];
+  excludedWorkspaces?: string[];
+  allowAutoUpdate?: boolean;
+  allowPlugins?: boolean;
+}
+
+export interface HubUplinkSummary {
+  id: string;
+  hubId: string;
+  origin: string;
+  deviceId: string;
+  name?: string;
+  consoleUrl?: string;
+  enabled: boolean;
+  policy: UplinkPolicy;
+  connection: DeviceConnectionState;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PairHubUplinkInput {
+  origin?: string;
+  code?: string;
+  token?: string;
+  invitation?: string;
+  pin?: string;
+  name?: string;
+  consoleUrl?: string;
+  policy?: Partial<UplinkPolicy>;
+}
+
+export interface UpdateHubUplinkInput {
+  enabled?: boolean;
+  name?: string | null;
+  consoleUrl?: string | null;
+  policy?: Partial<UplinkPolicy>;
+}
+
 /**
  * Lightweight in-memory daemon status snapshot returned by `GET /api/daemon/status`.
  * Designed for high-frequency local probes by embedded Electron desktop hosts and CLI `--fast`
  * without adapter fan-out, subprocesses, or full session catalog serialization.
  *
  * Multi-tenant isolation contract:
- * - `pid` and `maintenance` are returned only for `admin` principals (never leaked to
+ * - `pid`, `maintenance`, and `uplinks` are returned only for `admin` principals (never leaked to
  *   non-admin `user` principals).
  * - `deviceCount` and `onlineDeviceCount` are scoped to the caller's owned devices for
  *   non-admin `user` principals.
@@ -29,8 +72,10 @@ export interface DaemonStatus {
   hub?: {
     id: string;
     origin: string;
+    consoleUrl?: string;
     connection: DeviceConnectionState;
   };
+  uplinks?: HubUplinkSummary[];
   hubOnline: boolean;
   deviceCount: number;
   onlineDeviceCount: number;
@@ -61,12 +106,14 @@ export interface DeviceEnrollInput {
   authToken: string;
   pin?: string;
   name?: string;
+  consoleUrl?: string;
 }
 
 export interface DeviceEnrollResult {
   hubId: string;
   origin: string;
   ownerId?: string;
+  consoleUrl?: string;
 }
 
 export interface DevicePairCodeResult {
@@ -75,6 +122,7 @@ export interface DevicePairCodeResult {
   expiresIn: number;
   origin?: string;
   originSource?: SuggestedOriginSource;
+  consoleUrl?: string;
   pin?: string;
   command?: string;
   warning?: 'loopback_origin';
@@ -85,6 +133,7 @@ export interface DevicePairRedeemInput {
   code: string;
   pin?: string;
   name?: string;
+  consoleUrl?: string;
 }
 
 export type AutoUpdatePhase =

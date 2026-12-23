@@ -159,6 +159,13 @@ pier open --tailscale --print
 pier pair-code [--origin https://pier.example] [--command | --json]
 pier connect --hub https://pier.example --pair ABCD-EFGH [--pin <PIN>]
 
+# Multi-Hub Uplink (keep local personal Hub while reporting to 0..N upstream Hubs with per-channel policy)
+pier connect --keep-local-hub --hub https://hub.example --pair <CODE> [--access read_only_fork]
+pier uplink list
+pier uplink add --hub https://hub.example (--pair <CODE> | --token <TOKEN> | --invitation <LINK>) [--access catalog_only|read_only_fork|full] [--allow-workspace <DIR>] [--exclude-workspace <DIR>] [--allow-auto-update] [--allow-plugins]
+pier uplink update <UPLINK_ID> [--enable|--disable] [--access ...] [--allow-workspace <DIR>] [--exclude-workspace <DIR>] [--clear-workspaces] [--allow-auto-update true|false] [--allow-plugins true|false]
+pier uplink remove <UPLINK_ID>
+
 # Model providers, per-wireApi default gateways & one-command provider extensions
 pier provider list
 pier provider add <id> --wire-api openai-responses --base-url ... --verify [--default]

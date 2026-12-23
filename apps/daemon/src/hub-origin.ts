@@ -57,3 +57,27 @@ export function hubWsUrl(origin: string, path: string): URL {
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return url;
 }
+
+/** Validate an optional Hub console URL (`http:` or `https:` without credentials). */
+export function validateConsoleUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new PierError('invalid_console_url', '控制台地址格式无效。', 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new PierError('invalid_console_url', '请输入有效的 http(s) 控制台地址。', 400);
+  }
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new PierError('invalid_console_url', '控制台地址仅支持 http(s) 协议且不得含凭证。', 400);
+  }
+  return parsed.href;
+}

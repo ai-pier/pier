@@ -9,7 +9,7 @@ import {
   type EnableLanExposureInput,
   type SuggestedOriginSource,
 } from '@ai-pier/core';
-import { hubOrigin } from '../hub-origin.ts';
+import { hubOrigin, validateConsoleUrl } from '../hub-origin.ts';
 import { isLoopbackOriginUrl } from '../hub-origin-suggest.ts';
 import { enrollWithHub, invitationLink, joinHub, pairWithCode } from '../device-pairing.ts';
 import { nodeEnrollBodySchema, nodePairCodeRedeemSchema } from './schemas.ts';
@@ -20,6 +20,7 @@ export function registerDeviceRoutes(
   {
     hub,
     node,
+    uplinkManager,
     lanTls,
     resolveSuggestedOrigin,
     events,
@@ -44,10 +45,11 @@ export function registerDeviceRoutes(
     }
     const isAdmin = principal.role === 'admin';
     const ownerScope = principal.role === 'user' ? principal.id : undefined;
-    const [joined, storedDevices, summary] = await Promise.all([
+    const [joined, storedDevices, summary, uplinks] = await Promise.all([
       hub ? hub.store.joined() : Promise.resolve(undefined),
       hub ? hub.store.list(ownerScope) : Promise.resolve([]),
       directory.freshCachedSummary(),
+      isAdmin && uplinkManager ? uplinkManager.listSummaries() : Promise.resolve(undefined),
     ]);
     let onlineDeviceCount = 0;
     for (const device of storedDevices) {
@@ -75,9 +77,11 @@ export function registerDeviceRoutes(
           hub: {
             id: joined.id,
             origin: joined.origin,
+            ...(joined.consoleUrl && { consoleUrl: joined.consoleUrl }),
             connection: hubConnection,
           },
         }),
+      ...(uplinks !== undefined && { uplinks }),
       hubOnline: joined ? hubConnection === 'connected' : true,
       deviceCount: storedDevices.length,
       onlineDeviceCount,
@@ -95,6 +99,7 @@ export function registerDeviceRoutes(
       const [delivered, link] = await Promise.all([
         Promise.allSettled([...maintenanceListeners].map((send) => send(notice))),
         (await hub.store.joined()) ? node?.announceMaintenance(notice) : undefined,
+        uplinkManager?.announceMaintenance(notice),
       ]);
       for (const result of delivered)
         if (result.status === 'rejected') api.log.debug('pier.maintenance.sse_disconnected');
@@ -109,6 +114,10 @@ export function registerDeviceRoutes(
         : undefined;
       const lanExposure =
         !joined && lanTls && principal?.role === 'admin' ? lanTls.status() : undefined;
+      const uplinks =
+        principal?.role === 'admin' && uplinkManager
+          ? await uplinkManager.listSummaries()
+          : undefined;
       return {
         maintenance: localNotice(journal.directory),
         id: hub.store.id,
@@ -123,9 +132,11 @@ export function registerDeviceRoutes(
           hub: {
             id: joined.id,
             origin: joined.origin,
+            ...(joined.consoleUrl && { consoleUrl: joined.consoleUrl }),
             connection: node?.status() ?? 'disconnected',
           },
         }),
+        ...(uplinks !== undefined && { uplinks }),
         devices: (await hub.store.list(ownerScope)).map((d) => {
           const online = hub.online(d.id);
           const devicePlugins = online ? hub.devicePlugins(d.id) : [];
@@ -227,21 +238,25 @@ export function registerDeviceRoutes(
       }
       return lanTls.disable();
     });
-    api.post<{ Body?: { origin?: string } }>(
+    api.post<{ Body?: { origin?: string; consoleUrl?: string } }>(
       '/devices/pair-code',
       {
         schema: {
           body: {
             type: 'object',
             additionalProperties: false,
-            properties: { origin: { type: 'string', minLength: 1, maxLength: 2048 } },
+            properties: {
+              origin: { type: 'string', minLength: 1, maxLength: 2048 },
+              consoleUrl: { type: 'string', minLength: 1, maxLength: 2048 },
+            },
           },
         },
       },
       async (req): Promise<DevicePairCodeResult> => {
         const principal = principals.get(req);
         const ownerId = principal?.role === 'user' ? principal.id : undefined;
-        const code = await hub.store.issueInvitation(ownerId);
+        const consoleUrl = validateConsoleUrl(req.body?.consoleUrl);
+        const code = await hub.store.issueInvitation(ownerId, consoleUrl);
         const explicitOrigin = req.body?.origin?.trim();
         let normalizedOrigin: string | undefined;
         let originSource: SuggestedOriginSource | undefined;
@@ -265,6 +280,7 @@ export function registerDeviceRoutes(
           expiresIn: 600,
           ...(normalizedOrigin && { origin: normalizedOrigin }),
           ...(originSource && { originSource }),
+          ...(consoleUrl && { consoleUrl }),
           ...(pin && { pin }),
           ...(normalizedOrigin && {
             command: `pier connect --hub ${normalizedOrigin} --pair ${code}${pinFlag}`,

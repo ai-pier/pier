@@ -25,17 +25,22 @@ import {
 } from './devices-logic.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
+import { PostgresUplinksStore } from './postgres-uplinks.ts';
 import type {
   DevicesStorage,
   JoinedHub,
   PairedDevice,
   PendingPair,
   RemoteOperationRoute,
+  StoredHubUplink,
+  UpdateStoredHubUplinkPatch,
+  UpsertHubUplinkInput,
 } from './types.ts';
 
 export class PostgresDevicesStorage implements DevicesStorage {
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
+  private readonly uplinks: PostgresUplinksStore;
   private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
   private readonly ownerCache = new Map<string, string | undefined>();
   readonly name: string;
@@ -45,6 +50,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
     this.runner = runner;
     this.tables = tables;
     this.name = name;
+    this.uplinks = new PostgresUplinksStore(runner, tables.hubUplinks, () => this.id);
   }
 
   get id(): string {
@@ -80,23 +86,29 @@ export class PostgresDevicesStorage implements DevicesStorage {
     return { known: true, ownerId: this.ownerCache.get(id) };
   }
 
-  async issueInvitation(ownerId?: string): Promise<string> {
+  async issueInvitation(ownerId?: string, consoleUrl?: string): Promise<string> {
     assertHubNotJoined(await this.joined(), 'issue');
     const code = generateCredential();
     const owner = ownerId?.trim() || null;
+    const normalizedConsole = consoleUrl?.trim() || null;
     const now = Date.now();
     await this.runner.query(
       `DELETE FROM ${this.tables.deviceInvitations} WHERE expires <= $1 OR redeemed_at IS NOT NULL`,
       [now],
     );
     await this.runner.query(
-      `INSERT INTO ${this.tables.deviceInvitations} (hash, expires, owner_id, redeemed_at) VALUES ($1, $2, $3, NULL)`,
-      [digestSecret(code), now + INVITATION_TTL_MS, owner],
+      `INSERT INTO ${this.tables.deviceInvitations} (hash, expires, owner_id, console_url, redeemed_at) VALUES ($1, $2, $3, $4, NULL)`,
+      [digestSecret(code), now + INVITATION_TTL_MS, owner, normalizedConsole],
     );
     return code;
   }
 
-  async redeem(code: string, id: string, name: string, token: string): Promise<{ hubId: string }> {
+  async redeem(
+    code: string,
+    id: string,
+    name: string,
+    token: string,
+  ): Promise<{ hubId: string; consoleUrl?: string }> {
     assertHubNotJoined(await this.joined(), 'redeem');
     const hubId = this.id;
     const trimmedName = validateDeviceIdentity(id, hubId, name);
@@ -115,14 +127,14 @@ export class PostgresDevicesStorage implements DevicesStorage {
       );
       const existing = existingRes.rows[0];
       if (existing && existing.token_hash === tokenHash && existing.pair_hash === codeHash) {
-        return { hubId, ownerId: existing.owner_id ?? undefined };
+        return { hubId, ownerId: existing.owner_id ?? undefined, consoleUrl: undefined };
       }
 
-      const claimed = await tx.query<{ owner_id: string | null }>(
+      const claimed = await tx.query<{ owner_id: string | null; console_url: string | null }>(
         `UPDATE ${this.tables.deviceInvitations}
             SET redeemed_at = $2
           WHERE hash = $1 AND redeemed_at IS NULL AND expires > $2
-         RETURNING owner_id`,
+         RETURNING owner_id, console_url`,
         [codeHash, now],
       );
       if (claimed.rows.length === 0) {
@@ -135,7 +147,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
         ]);
         const latest = recheck.rows[0];
         if (latest && latest.token_hash === tokenHash && latest.pair_hash === codeHash) {
-          return { hubId, ownerId: latest.owner_id ?? undefined };
+          return { hubId, ownerId: latest.owner_id ?? undefined, consoleUrl: undefined };
         }
         if (existing || latest) {
           throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
@@ -144,13 +156,14 @@ export class PostgresDevicesStorage implements DevicesStorage {
       }
 
       const inviteOwner = claimed.rows[0].owner_id ?? null;
+      const inviteConsoleUrl = claimed.rows[0].console_url ?? undefined;
       if (existing) {
         assertDeviceOwnerCompatible(existing.owner_id, inviteOwner);
         await tx.query(
           `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = $3 WHERE id = $4`,
           [trimmedName, tokenHash, codeHash, id],
         );
-        return { hubId, ownerId: existing.owner_id ?? undefined };
+        return { hubId, ownerId: existing.owner_id ?? undefined, consoleUrl: inviteConsoleUrl };
       }
 
       const inserted = await tx.query<{ id: string }>(
@@ -163,10 +176,10 @@ export class PostgresDevicesStorage implements DevicesStorage {
       if (inserted.rows.length === 0) {
         throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
       }
-      return { hubId, ownerId: inviteOwner ?? undefined };
+      return { hubId, ownerId: inviteOwner ?? undefined, consoleUrl: inviteConsoleUrl };
     });
     this.ownerCache.set(id, result.ownerId);
-    return { hubId: result.hubId };
+    return { hubId: result.hubId, ...(result.consoleUrl && { consoleUrl: result.consoleUrl }) };
   }
 
   async enroll(
@@ -474,6 +487,34 @@ export class PostgresDevicesStorage implements DevicesStorage {
       ['joined_hub'],
     );
     if (res.rows.length > 0) this.notifyJoinChange(undefined);
+  }
+
+  listUplinks(): Promise<StoredHubUplink[]> {
+    return this.uplinks.listUplinks();
+  }
+
+  getUplink(id: string): Promise<StoredHubUplink | undefined> {
+    return this.uplinks.getUplink(id);
+  }
+
+  upsertUplink(input: UpsertHubUplinkInput): Promise<StoredHubUplink> {
+    return this.uplinks.upsertUplink(input);
+  }
+
+  updateUplink(id: string, patch: UpdateStoredHubUplinkPatch): Promise<StoredHubUplink> {
+    return this.uplinks.updateUplink(id, patch);
+  }
+
+  deleteUplink(id: string): Promise<boolean> {
+    return this.uplinks.deleteUplink(id);
+  }
+
+  uplinkEventCursor(id: string, epoch: string, initial: number): Promise<number> {
+    return this.uplinks.uplinkEventCursor(id, epoch, initial);
+  }
+
+  saveUplinkEventCursor(id: string, epoch: string, cursor: number): Promise<void> {
+    return this.uplinks.saveUplinkEventCursor(id, epoch, cursor);
   }
 
   async ping(): Promise<boolean> {

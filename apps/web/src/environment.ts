@@ -1,6 +1,7 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { commitNavigation } from './mobile/useMobileNavStack.ts';
 import { setDraftAccountScope } from './draft-persistence.ts';
+import { isPairConfirmHash } from './pair-url.ts';
 export {
   DRAFT_PREFIX,
   defaultDraftStore,
@@ -31,6 +32,7 @@ const SHARE_TOKEN_PREFIX = 'ai-pier.share-token.';
 
 function takeFragmentParameter(name: string, navigationMarker?: string) {
   const url = new URL(location.href);
+  if (isPairConfirmHash(url.hash)) return;
   const params = new URLSearchParams(url.hash.slice(1));
   const value = params.get(name);
   if (value === null) return;
