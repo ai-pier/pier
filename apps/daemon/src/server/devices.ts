@@ -1,4 +1,4 @@
-import { localNotice } from '../upgrade-state.ts';
+import { localNotice, readUpgrade, type UpgradeState } from '../upgrade-state.ts';
 import {
   PierError,
   type DaemonStatus,
@@ -33,6 +33,7 @@ export function registerDeviceRoutes(
     journal,
     maintenanceListeners,
   }: ServerContext,
+  onMaintenancePhase?: (phase: UpgradeState['phase'] | null) => void,
 ) {
   // Lightweight authenticated local/remote daemon status probe (~1-2ms):
   // strictly zero directory.read() catalog fan-out, zero tailscale subprocesses,
@@ -87,19 +88,21 @@ export function registerDeviceRoutes(
       ...(maintenance !== undefined && { maintenance }),
     };
   });
+  // Only the local upgrade owner writes upgrade-state.json. Never accept status from HTTP body.
+  api.post('/devices/maintenance', async (req) => {
+    requireAdmin(req);
+    const upgrade = readUpgrade(journal.directory);
+    onMaintenancePhase?.(upgrade?.phase ?? null);
+    const notice = localNotice(journal.directory);
+    const [delivered, link] = await Promise.all([
+      Promise.allSettled([...maintenanceListeners].map((send) => send(notice))),
+      hub && (await hub.store.joined()) ? node?.announceMaintenance(notice) : undefined,
+    ]);
+    for (const result of delivered)
+      if (result.status === 'rejected') api.log.debug('pier.maintenance.sse_disconnected');
+    return { link, ...(notice && { maintenance: notice }) };
+  });
   if (hub) {
-    // Only the local upgrade owner writes the file. Never accept a status from an HTTP body.
-    api.post('/devices/maintenance', async (req) => {
-      requireAdmin(req);
-      const notice = localNotice(journal.directory);
-      const [delivered, link] = await Promise.all([
-        Promise.allSettled([...maintenanceListeners].map((send) => send(notice))),
-        (await hub.store.joined()) ? node?.announceMaintenance(notice) : undefined,
-      ]);
-      for (const result of delivered)
-        if (result.status === 'rejected') api.log.debug('pier.maintenance.sse_disconnected');
-      return { link, ...(notice && { maintenance: notice }) };
-    });
     api.get('/devices', async (req) => {
       const principal = principals.get(req);
       const ownerScope = principal?.role === 'user' ? principal.id : undefined;

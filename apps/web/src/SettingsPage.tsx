@@ -291,7 +291,9 @@ export function SettingsPage({
   const autoUpdateEnabled = Boolean(client && isAdmin && showAutoUpdate);
   const autoUpdateMatches =
     autoUpdateEnabled &&
-    matches('闲时自动更新 自动更新 升级 重启 版本 回滚 auto-update update upgrade restart');
+    matches(
+      '自动更新 闲时自动更新 倒计时 暂缓 跳过 升级 重启 版本 回滚 auto-update countdown snooze skip update upgrade restart',
+    );
   const visible: SettingCategory[] = categories
     .map((category) => {
       if (!query || matches(category.name)) return category;

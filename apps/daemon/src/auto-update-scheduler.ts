@@ -1,9 +1,7 @@
 import {
-  AUTO_UPDATE_FAILURE_BACKOFF_MS,
-  appendSkippedVersions,
+  AUTO_UPDATE_WRITE_DRAIN_MAX_MS,
   evaluateAutoUpdateEligibility,
   hasInProgressUpgrade,
-  isTransientUpgradeFailure,
   patchAutoUpdateConfig,
   readAutoUpdateState,
   reconcilePostRestartUpgradeState,
@@ -12,14 +10,28 @@ import {
   type AutoUpdateEligibility,
   type AutoUpdateState,
 } from './auto-update-config.ts';
-import { checkForUpdates, type CheckUpdatesResult } from './auto-update-checker.ts';
 import {
-  buildSkippedAdditionsForFailure,
+  AUTO_UPDATE_WRITE_DRAIN_POLL_MS,
+  deferAutoUpdateState,
+  isSnoozed,
+  remainingCountdownMs,
+  remainingSnoozeMs,
+  runCountdownCycle,
+  runManualCountdownApply,
+  type AutoUpdateDeferInput,
+} from './auto-update-countdown.ts';
+import { checkForUpdates, type CheckUpdatesResult } from './auto-update-checker.ts';
+import type { UpgradeState } from './upgrade-state.ts';
+import {
   buildStatusSnapshot,
   computeJitteredIntervalMs,
   isBackedOff,
   isDaemonIdleForUpdate,
+  persistApplyFailure,
+  persistCheckOutcome,
   resolveExecutablePlan,
+  runIdleCycle,
+  runManualIdleApply,
   type AutoUpdateApplyPlan,
   type AutoUpdateApplyResult,
   type AutoUpdateLogger,
@@ -53,6 +65,8 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   const now = deps.now ?? (() => Date.now());
   const random = deps.random ?? Math.random;
   const busyRetryMs = deps.busyRetryMs ?? AUTO_UPDATE_BUSY_RETRY_MS;
+  const writeDrainMaxMs = deps.writeDrainMaxMs ?? AUTO_UPDATE_WRITE_DRAIN_MAX_MS;
+  const writeDrainPollMs = deps.writeDrainPollMs ?? AUTO_UPDATE_WRITE_DRAIN_POLL_MS;
   const reconcileDelayMs =
     deps.postRestartReconcileDelayMs ?? AUTO_UPDATE_POST_RESTART_RECONCILE_DELAY_MS;
   const checkImpl = deps.checkUpdatesImpl ?? checkForUpdates;
@@ -63,7 +77,9 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   let started = false;
   let idleSinceMs: number | null = null;
   let activitySeq = 0;
+  let countdownGeneration = 0;
   let updatingForRestart = false;
+  let maintenancePhase: UpgradeState['phase'] | null = null;
   let inFlightCheck: Promise<AutoUpdateStatusSnapshot> | undefined;
   let inFlightCycle: Promise<void> | undefined;
   let abortController = new AbortController();
@@ -159,26 +175,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       return buildSnapshot(failed, await evaluateEligibility());
     }
 
-    const partialError = result.errors.length > 0 ? result.errors.join('; ').slice(0, 512) : null;
-    const updated = updateAutoUpdateRuntimeState(deps.stateDir, (latest) => {
-      const filteredExtensions = latest.includeExtensions ? result.pendingExtensions : [];
-      const hasEffectiveUpdate = result.cliUpdateAvailable || filteredExtensions.length > 0;
-      const nextPhase = hasEffectiveUpdate
-        ? latest.phase === 'deferred_busy' && latest.enabled
-          ? 'deferred_busy'
-          : 'update_available'
-        : partialError && !result.cliLatest && filteredExtensions.length === 0
-          ? 'failed'
-          : 'idle';
-      return {
-        ...latest,
-        lastCheckedAt: result.checkedAt,
-        lastKnownLatest: result.cliLatest,
-        pendingExtensions: filteredExtensions,
-        phase: nextPhase,
-        lastError: partialError,
-      };
-    });
+    const updated = persistCheckOutcome(deps.stateDir, result);
     if (!updated.lastKnownLatest && updated.pendingExtensions.length === 0) idleSinceMs = null;
     return buildSnapshot(updated, await evaluateEligibility());
   }
@@ -192,6 +189,10 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   }
 
   async function updateConfig(patch: AutoUpdateConfigPatch): Promise<AutoUpdateStatusSnapshot> {
+    if (patch.enabled === false || patch.mode === 'idle') {
+      countdownGeneration += 1;
+      clearCycleTimer();
+    }
     reconcileState();
     const next = patchAutoUpdateConfig(deps.stateDir, patch);
     const eligibility = await evaluateEligibility();
@@ -199,7 +200,31 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       idleSinceMs = null;
       clearCycleTimer();
     } else if (started && eligibility.eligible) {
-      scheduleNext(nextIntervalMs(next.checkIntervalMin));
+      const remaining = next.mode === 'countdown' ? remainingCountdownMs(next, now()) : null;
+      if (remaining !== null) {
+        scheduleNext(Math.max(10, remaining));
+      } else {
+        scheduleNext(nextIntervalMs(next.checkIntervalMin));
+      }
+    }
+    return buildSnapshot(next, eligibility);
+  }
+
+  async function deferUpdate(input: AutoUpdateDeferInput = {}): Promise<AutoUpdateStatusSnapshot> {
+    countdownGeneration += 1;
+    clearCycleTimer();
+    reconcileState();
+    const currentNow = now();
+    const next = deferAutoUpdateState(deps.stateDir, deps.currentVersion, input, currentNow);
+    const eligibility = await evaluateEligibility();
+    if (started && next.enabled && eligibility.eligible) {
+      if (isSnoozed(next, currentNow)) {
+        scheduleNext(
+          Math.min(remainingSnoozeMs(next, currentNow), nextIntervalMs(next.checkIntervalMin)),
+        );
+      } else {
+        scheduleNext(nextIntervalMs(next.checkIntervalMin));
+      }
     }
     return buildSnapshot(next, eligibility);
   }
@@ -209,6 +234,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
       ...latest,
       phase: 'updating',
+      scheduledApplyAt: null,
       lastAttemptAt: new Date(now()).toISOString(),
       lastError: null,
     }));
@@ -216,27 +242,9 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       await deps.triggerUpgrade(plan);
     } catch (error) {
       updatingForRestart = false;
+      maintenancePhase = null;
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 512);
-      const shouldBlacklist = !isTransientUpgradeFailure(message);
-      updateAutoUpdateRuntimeState(deps.stateDir, (latest) => {
-        const additions = buildSkippedAdditionsForFailure(
-          plan,
-          deps.currentVersion,
-          shouldBlacklist,
-        );
-        const skippedVersions = appendSkippedVersions(latest.skippedVersions, additions);
-        return {
-          ...latest,
-          phase: 'failed',
-          lastError: message,
-          pausedUntil: new Date(now() + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString(),
-          skippedVersions,
-          lastKnownLatest:
-            plan.targetVersion && skippedVersions.includes(plan.targetVersion)
-              ? null
-              : latest.lastKnownLatest,
-        };
-      });
+      persistApplyFailure(deps.stateDir, plan, deps.currentVersion, message, now());
       idleSinceMs = null;
       deps.log?.error?.({ error: message }, 'pier.auto_update.apply_failed');
       throw error;
@@ -277,7 +285,8 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     }
     if (!snapshot.hasUpdate) return decline('up_to_date', snapshot);
 
-    if (!force) {
+    const latestConfig = readAutoUpdateState(deps.stateDir);
+    if (!force && latestConfig.mode === 'idle') {
       const idleCheck = await isDaemonIdleForUpdate({
         listLocalSessions: deps.listLocalSessions,
         hasActiveInteractions: deps.hasActiveInteractions,
@@ -286,7 +295,6 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
         return decline('daemon_busy', snapshot, { busyReason: idleCheck.reason });
     }
 
-    const latestConfig = readAutoUpdateState(deps.stateDir);
     const plan = resolveExecutablePlan(latestConfig, deps.currentVersion, eligibility.entryScript);
     if (!plan) return decline('up_to_date', buildSnapshot(latestConfig, eligibility));
 
@@ -301,45 +309,49 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
           deps.releaseRestartClaim?.();
         };
         if (force) {
+          countdownGeneration += 1;
+          clearCycleTimer();
           updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
             ...latest,
             pausedUntil: null,
+            scheduledApplyAt: null,
+            snoozedUntil: null,
           }));
           await triggerUpgradeAndRecord(plan);
           return;
         }
-        // P1-5: Non-force manual apply shares the final idle + admission check before handoff.
-        const seqBefore = activitySeq;
-        const finalIdle = await isDaemonIdleForUpdate({
+        if (readAutoUpdateState(deps.stateDir).mode === 'countdown') {
+          await runManualCountdownApply({
+            stateDir: deps.stateDir,
+            currentVersion: deps.currentVersion,
+            entryScript: plan.entryScript,
+            writeDrainMaxMs,
+            writeDrainPollMs,
+            hasActiveWrites: deps.hasActiveWrites,
+            isClosedOrDraining: () => closed || Boolean(deps.isDraining?.()),
+            cancelCountdown: () => {
+              countdownGeneration += 1;
+              clearCycleTimer();
+            },
+            abort,
+            triggerUpgradeAndRecord,
+          });
+          return;
+        }
+        await runManualIdleApply({
+          stateDir: deps.stateDir,
+          currentVersion: deps.currentVersion,
+          entryScript: plan.entryScript,
           listLocalSessions: deps.listLocalSessions,
           hasActiveInteractions: deps.hasActiveInteractions,
+          getActivitySeq: () => activitySeq,
+          isClosedOrDraining: () => closed || Boolean(deps.isDraining?.()),
+          resetIdleSince: () => {
+            idleSinceMs = null;
+          },
+          abort,
+          triggerUpgradeAndRecord,
         });
-        if (
-          !finalIdle.idle ||
-          activitySeq !== seqBefore ||
-          deps.hasActiveInteractions?.() ||
-          closed ||
-          deps.isDraining?.()
-        ) {
-          abort();
-          idleSinceMs = null;
-          updateAutoUpdateRuntimeState(
-            deps.stateDir,
-            (latest) => ({ ...latest, phase: 'deferred_busy' }),
-            { allowDeferredWhenDisabled: true },
-          );
-          return;
-        }
-        const refreshedPlan = resolveExecutablePlan(
-          readAutoUpdateState(deps.stateDir),
-          deps.currentVersion,
-          plan.entryScript,
-        );
-        if (!refreshedPlan) {
-          abort();
-          return;
-        }
-        await triggerUpgradeAndRecord(refreshedPlan);
       },
       status: snapshot,
     };
@@ -398,124 +410,53 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       return;
     }
 
-    const idleCheck = await isDaemonIdleForUpdate({
+    if (state.mode === 'countdown') {
+      await runCountdownCycle({
+        stateDir: deps.stateDir,
+        currentVersion: deps.currentVersion,
+        state,
+        entryScript: eligibility.entryScript,
+        now,
+        busyRetryMs,
+        writeDrainMaxMs,
+        writeDrainPollMs,
+        nextIntervalMs,
+        scheduleNext,
+        evaluateEligibility,
+        claimRestart: deps.claimRestart,
+        releaseRestartClaim: deps.releaseRestartClaim,
+        runClaimedTrigger: deps.runClaimedTrigger,
+        hasActiveWrites: deps.hasActiveWrites,
+        isClosedOrDraining: () => closed || Boolean(deps.isDraining?.()),
+        getGeneration: () => countdownGeneration,
+        triggerUpgradeAndRecord,
+        log: deps.log,
+      });
+      return;
+    }
+
+    await runIdleCycle({
+      stateDir: deps.stateDir,
+      currentVersion: deps.currentVersion,
+      state,
+      now,
+      busyRetryMs,
+      nextIntervalMs,
+      scheduleNext,
+      evaluateEligibility,
       listLocalSessions: deps.listLocalSessions,
       hasActiveInteractions: deps.hasActiveInteractions,
-    });
-    if (!idleCheck.idle) {
-      idleSinceMs = null;
-      if (state.phase !== 'deferred_busy') {
-        updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
-          ...latest,
-          phase: 'deferred_busy',
-        }));
-      }
-      deps.log?.info?.(
-        {
-          reason: idleCheck.reason,
-          runningCount: idleCheck.runningCount,
-          waitingCount: idleCheck.waitingCount,
-        },
-        'pier.auto_update.deferred_busy',
-      );
-      scheduleNext(busyRetryMs);
-      return;
-    }
-
-    const graceMs = state.idleGraceSec * 1000;
-    const checkNowMs = now();
-    if (idleSinceMs === null) {
-      idleSinceMs = checkNowMs;
-      if (state.phase !== 'update_available') {
-        updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
-          ...latest,
-          phase: 'update_available',
-        }));
-      }
-      scheduleNext(Math.min(graceMs, busyRetryMs));
-      return;
-    }
-    if (checkNowMs - idleSinceMs < graceMs) {
-      scheduleNext(Math.min(graceMs - (checkNowMs - idleSinceMs), busyRetryMs));
-      return;
-    }
-
-    // Atomic pre-handoff gate: re-read config/eligibility, acquire restart mutex, and re-verify idle.
-    const capturedIdleSince = idleSinceMs;
-    const latestEligibility = await evaluateEligibility();
-    const latestState = readAutoUpdateState(deps.stateDir);
-    if (
-      !latestState.enabled ||
-      !latestEligibility.eligible ||
-      !latestEligibility.entryScript ||
-      hasInProgressUpgrade(deps.stateDir)
-    ) {
-      idleSinceMs = null;
-      return;
-    }
-
-    if (!resolveExecutablePlan(latestState, deps.currentVersion, latestEligibility.entryScript)) {
-      idleSinceMs = null;
-      scheduleNext(nextIntervalMs(latestState.checkIntervalMin));
-      return;
-    }
-
-    if (deps.claimRestart) {
-      const claim = await deps.claimRestart();
-      if (!claim.ok) {
-        deps.log?.info?.({ code: claim.code }, 'pier.auto_update.deferred_restart_busy');
-        scheduleNext(busyRetryMs);
-        return;
-      }
-    }
-
-    const finalIdle = await isDaemonIdleForUpdate({
-      listLocalSessions: deps.listLocalSessions,
-      hasActiveInteractions: deps.hasActiveInteractions,
-    });
-    if (idleSinceMs !== capturedIdleSince || !finalIdle.idle || closed || deps.isDraining?.()) {
-      deps.releaseRestartClaim?.();
-      idleSinceMs = null;
-      updateAutoUpdateRuntimeState(deps.stateDir, (latest) => ({
-        ...latest,
-        phase: 'deferred_busy',
-      }));
-      scheduleNext(busyRetryMs);
-      return;
-    }
-
-    // P1-2: Re-read latest persisted config AFTER claim & final idle check so disabling
-    // enabled or includeExtensions during the async handoff window always aborts cleanly.
-    const postClaimState = readAutoUpdateState(deps.stateDir);
-    if (!postClaimState.enabled) {
-      deps.releaseRestartClaim?.();
-      idleSinceMs = null;
-      return;
-    }
-    const plan = resolveExecutablePlan(
-      postClaimState,
-      deps.currentVersion,
-      latestEligibility.entryScript,
-    );
-    if (!plan) {
-      deps.releaseRestartClaim?.();
-      idleSinceMs = null;
-      scheduleNext(nextIntervalMs(postClaimState.checkIntervalMin));
-      return;
-    }
-    deps.log?.info?.(
-      {
-        targetVersion: plan.targetVersion ?? deps.currentVersion,
-        extensionCount: plan.pendingExtensions.length,
+      claimRestart: deps.claimRestart,
+      releaseRestartClaim: deps.releaseRestartClaim,
+      runClaimedTrigger: deps.runClaimedTrigger,
+      isClosedOrDraining: () => closed || Boolean(deps.isDraining?.()),
+      getIdleSinceMs: () => idleSinceMs,
+      setIdleSinceMs: (value) => {
+        idleSinceMs = value;
       },
-      'pier.auto_update.applying',
-    );
-    const execute = () => triggerUpgradeAndRecord(plan);
-    try {
-      await (deps.runClaimedTrigger ? deps.runClaimedTrigger(execute) : execute());
-    } catch {
-      scheduleNext(nextIntervalMs(readAutoUpdateState(deps.stateDir).checkIntervalMin));
-    }
+      triggerUpgradeAndRecord,
+      log: deps.log,
+    });
   }
 
   function runCycleNow(): Promise<void> {
@@ -544,6 +485,13 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       return;
     }
     if (!state.enabled) return;
+    if (state.mode === 'countdown' && state.phase === 'scheduled' && state.scheduledApplyAt) {
+      const remaining = remainingCountdownMs(state, now());
+      if (remaining !== null) {
+        scheduleNext(Math.max(10, remaining));
+        return;
+      }
+    }
     const initialDelay =
       deps.initialDelayMs ??
       AUTO_UPDATE_INITIAL_DELAY_MIN_MS +
@@ -557,7 +505,9 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
     closed = true;
     started = false;
     idleSinceMs = null;
+    countdownGeneration += 1;
     updatingForRestart = false;
+    maintenancePhase = null;
     clearCycleTimer();
     if (reconcileTimer !== undefined) {
       clearTimeout(reconcileTimer);
@@ -573,9 +523,24 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       activitySeq += 1;
       idleSinceMs = null;
     },
+    notifyMaintenancePhase: (phase) => {
+      maintenancePhase = phase;
+      if (
+        phase === 'failed' ||
+        phase === 'rolled_back' ||
+        phase === 'completed' ||
+        phase === null
+      ) {
+        updatingForRestart = false;
+        if (phase !== null) reconcileState();
+      }
+    },
     isUpdatingForRestart: () => updatingForRestart,
+    isRestartFreezeActive: () =>
+      maintenancePhase === 'restarting' || (updatingForRestart && Boolean(deps.isDraining?.())),
     getStatus,
     updateConfig,
+    deferUpdate,
     checkNow,
     prepareApply,
     runCycleNow,

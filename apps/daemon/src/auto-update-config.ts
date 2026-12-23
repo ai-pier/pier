@@ -18,31 +18,52 @@ import {
 } from './upgrade-state.ts';
 import { detectSelfRestart, type SelfRestartEvidence } from './workspace-restart.ts';
 import {
+  AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC,
   AUTO_UPDATE_DEFAULT_IDLE_GRACE_SEC,
   AUTO_UPDATE_DEFAULT_INTERVAL_MIN,
+  AUTO_UPDATE_DEFAULT_MODE,
+  AUTO_UPDATE_DEFAULT_SNOOZE_MIN,
   AUTO_UPDATE_FAILURE_BACKOFF_MS,
+  AUTO_UPDATE_MAX_COUNTDOWN_SEC,
   AUTO_UPDATE_MAX_IDLE_GRACE_SEC,
   AUTO_UPDATE_MAX_INTERVAL_MIN,
   AUTO_UPDATE_MAX_SKIPPED_VERSIONS,
+  AUTO_UPDATE_MAX_SNOOZE_MIN,
+  AUTO_UPDATE_MIN_COUNTDOWN_SEC,
   AUTO_UPDATE_MIN_IDLE_GRACE_SEC,
   AUTO_UPDATE_MIN_INTERVAL_MIN,
+  AUTO_UPDATE_MIN_SNOOZE_MIN,
+  AUTO_UPDATE_WRITE_DRAIN_MAX_MS,
+  type AutoUpdateMode,
 } from './auto-update-limits.ts';
 
 export {
+  AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC,
   AUTO_UPDATE_DEFAULT_IDLE_GRACE_SEC,
   AUTO_UPDATE_DEFAULT_INTERVAL_MIN,
+  AUTO_UPDATE_DEFAULT_MODE,
+  AUTO_UPDATE_DEFAULT_SNOOZE_MIN,
   AUTO_UPDATE_FAILURE_BACKOFF_MS,
+  AUTO_UPDATE_MAX_COUNTDOWN_SEC,
   AUTO_UPDATE_MAX_IDLE_GRACE_SEC,
   AUTO_UPDATE_MAX_INTERVAL_MIN,
   AUTO_UPDATE_MAX_SKIPPED_VERSIONS,
+  AUTO_UPDATE_MAX_SNOOZE_MIN,
+  AUTO_UPDATE_MIN_COUNTDOWN_SEC,
   AUTO_UPDATE_MIN_IDLE_GRACE_SEC,
   AUTO_UPDATE_MIN_INTERVAL_MIN,
+  AUTO_UPDATE_MIN_SNOOZE_MIN,
+  AUTO_UPDATE_WRITE_DRAIN_MAX_MS,
+  type AutoUpdateMode,
 };
+
+export const autoUpdateModeSchema = z.enum(['countdown', 'idle']);
 
 export const autoUpdatePhaseSchema = z.enum([
   'idle',
   'checking',
   'update_available',
+  'scheduled',
   'deferred_busy',
   'updating',
   'failed',
@@ -77,6 +98,13 @@ export type PendingExtensionUpdate = z.infer<typeof pendingExtensionUpdateSchema
 
 export const autoUpdateStateSchema = z.strictObject({
   enabled: z.boolean().default(false),
+  mode: autoUpdateModeSchema.default(AUTO_UPDATE_DEFAULT_MODE),
+  countdownSec: z
+    .number()
+    .int()
+    .min(AUTO_UPDATE_MIN_COUNTDOWN_SEC)
+    .max(AUTO_UPDATE_MAX_COUNTDOWN_SEC)
+    .default(AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC),
   checkIntervalMin: z
     .number()
     .int()
@@ -94,6 +122,8 @@ export const autoUpdateStateSchema = z.strictObject({
   lastKnownLatest: versionSchema.nullable().default(null),
   pendingExtensions: z.array(pendingExtensionUpdateSchema).max(64).default([]),
   phase: autoUpdatePhaseSchema.default('idle'),
+  scheduledApplyAt: z.iso.datetime().nullable().default(null),
+  snoozedUntil: z.iso.datetime().nullable().default(null),
   lastAttemptAt: z.iso.datetime().nullable().default(null),
   lastUpgradedAt: z.iso.datetime().nullable().default(null),
   lastUpgradedVersion: versionSchema.nullable().default(null),
@@ -109,6 +139,13 @@ export type AutoUpdateState = z.infer<typeof autoUpdateStateSchema>;
 
 export const autoUpdateConfigPatchSchema = z.strictObject({
   enabled: z.boolean().optional(),
+  mode: autoUpdateModeSchema.optional(),
+  countdownSec: z
+    .number()
+    .int()
+    .min(AUTO_UPDATE_MIN_COUNTDOWN_SEC)
+    .max(AUTO_UPDATE_MAX_COUNTDOWN_SEC)
+    .optional(),
   checkIntervalMin: z
     .number()
     .int()
@@ -183,24 +220,38 @@ export function patchAutoUpdateConfig(
     parsed.includeExtensions !== undefined ? parsed.includeExtensions : current.includeExtensions;
   const nextPendingExtensions = nextIncludeExtensions ? current.pendingExtensions : [];
   const nextEnabled = parsed.enabled !== undefined ? parsed.enabled : current.enabled;
+  const nextMode = parsed.mode !== undefined ? parsed.mode : current.mode;
   const hasAnyPending = Boolean(current.lastKnownLatest) || nextPendingExtensions.length > 0;
   let nextPhase = current.phase;
-  if (parsed.enabled === false && current.phase === 'deferred_busy') {
+  let nextScheduledApplyAt = current.scheduledApplyAt;
+
+  if (!nextEnabled || nextMode !== 'countdown') {
+    nextScheduledApplyAt = null;
+    if (current.phase === 'scheduled' || (!nextEnabled && current.phase === 'deferred_busy')) {
+      nextPhase = hasAnyPending ? 'update_available' : 'idle';
+    }
+  } else if (parsed.mode === 'countdown' && current.phase === 'deferred_busy') {
     nextPhase = hasAnyPending ? 'update_available' : 'idle';
-  } else if (
+  }
+  if (
     parsed.includeExtensions === false &&
     !current.lastKnownLatest &&
-    (current.phase === 'update_available' || current.phase === 'deferred_busy')
+    (nextPhase === 'update_available' || nextPhase === 'scheduled' || nextPhase === 'deferred_busy')
   ) {
     nextPhase = 'idle';
+    nextScheduledApplyAt = null;
   }
+
   const next: AutoUpdateState = {
     ...current,
     enabled: nextEnabled,
+    mode: nextMode,
+    ...(parsed.countdownSec !== undefined && { countdownSec: parsed.countdownSec }),
     ...(parsed.checkIntervalMin !== undefined && { checkIntervalMin: parsed.checkIntervalMin }),
     ...(parsed.idleGraceSec !== undefined && { idleGraceSec: parsed.idleGraceSec }),
     includeExtensions: nextIncludeExtensions,
     pendingExtensions: nextPendingExtensions,
+    scheduledApplyAt: nextScheduledApplyAt,
     phase: nextPhase,
   };
   return writeAutoUpdateState(stateDir, next);
@@ -209,35 +260,53 @@ export function patchAutoUpdateConfig(
 /**
  * Atomically merges runtime status updates against the latest persisted config
  * on disk so an in-flight async check or cycle never clobbers concurrent user
- * config edits (`enabled`, `checkIntervalMin`, `idleGraceSec`, `includeExtensions`).
+ * config edits (`enabled`, `mode`, `countdownSec`, `checkIntervalMin`, `idleGraceSec`,
+ * `includeExtensions`).
  */
 export function updateAutoUpdateRuntimeState(
   stateDir: string,
   updater: (
     latest: AutoUpdateState,
-  ) => Omit<AutoUpdateState, 'enabled' | 'checkIntervalMin' | 'idleGraceSec' | 'includeExtensions'>,
+  ) => Omit<
+    AutoUpdateState,
+    'enabled' | 'mode' | 'countdownSec' | 'checkIntervalMin' | 'idleGraceSec' | 'includeExtensions'
+  >,
   options: { allowDeferredWhenDisabled?: boolean } = {},
 ): AutoUpdateState {
   const latest = readAutoUpdateState(stateDir);
   const runtime = updater(latest);
   const pendingExtensions = latest.includeExtensions ? runtime.pendingExtensions : [];
   let phase = runtime.phase;
+  let scheduledApplyAt = runtime.scheduledApplyAt;
   if (!latest.enabled && !options.allowDeferredWhenDisabled && phase === 'deferred_busy') {
     phase = runtime.lastKnownLatest || pendingExtensions.length > 0 ? 'update_available' : 'idle';
   }
   if (
+    (!latest.enabled || latest.mode !== 'countdown') &&
+    (phase === 'scheduled' || scheduledApplyAt)
+  ) {
+    scheduledApplyAt = null;
+    if (phase === 'scheduled') {
+      phase = runtime.lastKnownLatest || pendingExtensions.length > 0 ? 'update_available' : 'idle';
+    }
+  }
+  if (
     !latest.includeExtensions &&
     !runtime.lastKnownLatest &&
-    (phase === 'update_available' || phase === 'deferred_busy')
+    (phase === 'update_available' || phase === 'scheduled' || phase === 'deferred_busy')
   ) {
     phase = 'idle';
+    scheduledApplyAt = null;
   }
   return writeAutoUpdateState(stateDir, {
     enabled: latest.enabled,
+    mode: latest.mode,
+    countdownSec: latest.countdownSec,
     checkIntervalMin: latest.checkIntervalMin,
     idleGraceSec: latest.idleGraceSec,
     includeExtensions: latest.includeExtensions,
     ...runtime,
+    scheduledApplyAt,
     pendingExtensions,
     phase,
   });
@@ -466,6 +535,7 @@ export function reconcilePostRestartUpgradeState(
     return updateAutoUpdateRuntimeState(stateDir, (latest) => ({
       ...latest,
       phase: 'failed',
+      scheduledApplyAt: null,
       lastAttemptAt: upgrade.updatedAt,
       lastConsumedUpgradeKey: upgradeKey,
       lastError,
@@ -483,6 +553,8 @@ export function reconcilePostRestartUpgradeState(
     return updateAutoUpdateRuntimeState(stateDir, (latest) => ({
       ...latest,
       phase: 'idle',
+      scheduledApplyAt: null,
+      snoozedUntil: null,
       lastUpgradedAt: upgrade.updatedAt,
       lastUpgradedVersion: upgrade.targetVersion,
       lastConsumedUpgradeKey: upgradeKey,

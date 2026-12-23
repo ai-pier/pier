@@ -1,3 +1,14 @@
+export type AutoUpdateMode = 'countdown' | 'idle';
+
+export const AUTO_UPDATE_DEFAULT_MODE: AutoUpdateMode = 'countdown';
+export const AUTO_UPDATE_MIN_COUNTDOWN_SEC = 15;
+export const AUTO_UPDATE_MAX_COUNTDOWN_SEC = 600;
+export const AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC = 60;
+export const AUTO_UPDATE_MIN_SNOOZE_MIN = 5;
+export const AUTO_UPDATE_MAX_SNOOZE_MIN = 1440;
+export const AUTO_UPDATE_DEFAULT_SNOOZE_MIN = 60;
+export const AUTO_UPDATE_WRITE_DRAIN_MAX_MS = 5000;
+
 export const AUTO_UPDATE_DEFAULT_INTERVAL_MIN = 30;
 export const AUTO_UPDATE_MIN_INTERVAL_MIN = 10;
 export const AUTO_UPDATE_MAX_INTERVAL_MIN = 1440;

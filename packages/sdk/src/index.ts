@@ -123,6 +123,7 @@ export type {
   SessionWaitResult,
   SessionStatusSummary,
   DaemonStatus,
+  AutoUpdateMode,
   AutoUpdatePhase,
   AutoUpdateIneligibleReason,
   AutoUpdatePendingExtension,

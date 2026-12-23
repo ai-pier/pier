@@ -57,19 +57,55 @@ test('auto-update config defaults, strict validation, and 0600 permissions', asy
 
   const initial = readAutoUpdateState(dir);
   assert.equal(initial.enabled, false);
+  assert.equal(initial.mode, 'countdown');
+  assert.equal(initial.countdownSec, 60);
+  assert.equal(initial.scheduledApplyAt, null);
+  assert.equal(initial.snoozedUntil, null);
   assert.equal(initial.checkIntervalMin, 30);
   assert.equal(initial.idleGraceSec, 120);
   assert.equal(initial.includeExtensions, true);
   assert.equal(initial.phase, 'idle');
   assert.deepEqual(initial.skippedVersions, []);
 
+  // Legacy 0.16.15 auto-update.json without mode/countdownSec/scheduledApplyAt/snoozedUntil loads seamlessly
+  writeFileSync(
+    autoUpdateConfigFile(dir),
+    JSON.stringify({
+      enabled: true,
+      checkIntervalMin: 30,
+      idleGraceSec: 120,
+      includeExtensions: true,
+      lastCheckedAt: null,
+      lastKnownLatest: null,
+      pendingExtensions: [],
+      phase: 'idle',
+      lastAttemptAt: null,
+      lastUpgradedAt: null,
+      lastUpgradedVersion: null,
+      lastConsumedUpgradeKey: null,
+      lastError: null,
+      pausedUntil: null,
+      skippedVersions: [],
+    }),
+  );
+  const migrated = readAutoUpdateState(dir);
+  assert.equal(migrated.enabled, true);
+  assert.equal(migrated.mode, 'countdown');
+  assert.equal(migrated.countdownSec, 60);
+  assert.equal(migrated.scheduledApplyAt, null);
+  assert.equal(migrated.snoozedUntil, null);
+
   const updated = patchAutoUpdateConfig(dir, {
     enabled: true,
+    mode: 'idle',
+    countdownSec: 90,
     checkIntervalMin: 45,
     idleGraceSec: 180,
     includeExtensions: false,
   });
   assert.equal(updated.enabled, true);
+  assert.equal(updated.mode, 'idle');
+  assert.equal(updated.countdownSec, 90);
   assert.equal(updated.checkIntervalMin, 45);
   assert.equal(updated.idleGraceSec, 180);
   assert.equal(updated.includeExtensions, false);
@@ -81,6 +117,8 @@ test('auto-update config defaults, strict validation, and 0600 permissions', asy
 
   assert.throws(() => patchAutoUpdateConfig(dir, { checkIntervalMin: 5 }));
   assert.throws(() => patchAutoUpdateConfig(dir, { idleGraceSec: 10 }));
+  assert.throws(() => patchAutoUpdateConfig(dir, { countdownSec: 10 }));
+  assert.throws(() => patchAutoUpdateConfig(dir, { countdownSec: 601 }));
   assert.throws(() =>
     patchAutoUpdateConfig(dir, { enabled: true, extra: 1 } as unknown as { enabled: boolean }),
   );
@@ -496,7 +534,12 @@ test('idle detection, deferred_busy, consecutive idleGraceSec, and rollback blac
   let sessions: Session[] = [fakeSession({ activity: { state: 'running' } })];
   const appliedPlans: AutoUpdateApplyPlan[] = [];
 
-  patchAutoUpdateConfig(dir, { enabled: true, checkIntervalMin: 30, idleGraceSec: 120 });
+  patchAutoUpdateConfig(dir, {
+    enabled: true,
+    mode: 'idle',
+    checkIntervalMin: 30,
+    idleGraceSec: 120,
+  });
 
   const scheduler = createAutoUpdateScheduler({
     stateDir: dir,
@@ -639,19 +682,20 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
   const adminHeaders = { authorization: `Bearer ${journal.token}` };
   const userHeaders = { authorization: 'Bearer user-token' };
 
-  // Non-admin receives 403 on all 4 routes
+  // Non-admin receives 403 on all 5 routes
   for (const [method, path] of [
     ['GET', '/api/system/auto-update'],
     ['PATCH', '/api/system/auto-update'],
     ['POST', '/api/system/auto-update/check'],
+    ['POST', '/api/system/auto-update/defer'],
     ['POST', '/api/system/auto-update/apply'],
   ] as const) {
-    const hasBody = method === 'PATCH' || path.endsWith('/apply');
+    const hasBody = method === 'PATCH' || path.endsWith('/apply') || path.endsWith('/defer');
     const res = await fetch(baseUrl + path, {
       method,
       headers: { ...userHeaders, ...(hasBody ? { 'content-type': 'application/json' } : {}) },
       ...(method === 'PATCH' ? { body: JSON.stringify({ enabled: true }) } : {}),
-      ...(path.endsWith('/apply') ? { body: JSON.stringify({}) } : {}),
+      ...(path.endsWith('/apply') || path.endsWith('/defer') ? { body: JSON.stringify({}) } : {}),
     });
     assert.equal(res.status, 403, `${method} ${path} must reject non-admin`);
   }
@@ -660,12 +704,19 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
   const patchRes = await fetch(baseUrl + '/api/system/auto-update', {
     method: 'PATCH',
     headers: { ...adminHeaders, 'content-type': 'application/json' },
-    body: JSON.stringify({ enabled: true, checkIntervalMin: 20 }),
+    body: JSON.stringify({ enabled: true, checkIntervalMin: 20, countdownSec: 45 }),
   });
   assert.equal(patchRes.status, 200);
-  const patched = (await patchRes.json()) as { enabled: boolean; checkIntervalMin: number };
+  const patched = (await patchRes.json()) as {
+    enabled: boolean;
+    mode: string;
+    checkIntervalMin: number;
+    countdownSec: number;
+  };
   assert.equal(patched.enabled, true);
+  assert.equal(patched.mode, 'countdown');
   assert.equal(patched.checkIntervalMin, 20);
+  assert.equal(patched.countdownSec, 45);
 
   // Admin POST check
   const checkRes = await fetch(baseUrl + '/api/system/auto-update/check', {
@@ -676,6 +727,40 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
   const checked = (await checkRes.json()) as { hasUpdate: boolean; lastKnownLatest: string };
   assert.equal(checked.hasUpdate, true);
   assert.equal(checked.lastKnownLatest, '0.16.13');
+
+  // Admin POST defer validation (400 on out-of-range minutes or conflicting skipVersion+minutes)
+  assert.equal(
+    (
+      await fetch(baseUrl + '/api/system/auto-update/defer', {
+        method: 'POST',
+        headers: { ...adminHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ minutes: 3 }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await fetch(baseUrl + '/api/system/auto-update/defer', {
+        method: 'POST',
+        headers: { ...adminHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ minutes: 30, skipVersion: true }),
+      })
+    ).status,
+    400,
+  );
+  const deferRes = await fetch(baseUrl + '/api/system/auto-update/defer', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ minutes: 30 }),
+  });
+  assert.equal(deferRes.status, 200);
+  const deferred = (await deferRes.json()) as {
+    snoozedUntil: string | null;
+    scheduledApplyAt: string | null;
+  };
+  assert.ok(deferred.snoozedUntil);
+  assert.equal(deferred.scheduledApplyAt, null);
 
   // Admin POST apply -> 202 + expectedReturnSec
   const applyRes = await fetch(baseUrl + '/api/system/auto-update/apply', {
@@ -693,16 +778,16 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
   assert.equal(applyPayload.expectedReturnSec, 180);
   assert.equal(applyPayload.targetVersion, '0.16.13');
 
-  // Second concurrent apply during restart handoff hits P0-2 503 freeze (or 409 lock guard)
+  // Second concurrent apply during installing (before restarting) hits 409 restart_in_progress
   const dupRes = await fetch(baseUrl + '/api/system/auto-update/apply', {
     method: 'POST',
     headers: { ...adminHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({}),
   });
-  assert.equal(dupRes.status, 503);
+  assert.equal(dupRes.status, 409);
   assert.equal(
     ((await dupRes.json()) as { error?: { code?: string } }).error?.code,
-    'daemon_restarting_for_update',
+    'restart_in_progress',
   );
 
   // Wait a tick for setImmediate trigger
@@ -732,6 +817,10 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
     'pier',
     'auto-update',
     'enable',
+    '--mode',
+    'countdown',
+    '--countdown-sec',
+    '45',
     '--interval',
     '45',
     '--idle-sec',
@@ -740,14 +829,49 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
   ]);
   const enabledCli = outputs.at(-1) as {
     enabled: boolean;
+    mode: string;
+    countdownSec: number;
     checkIntervalMin: number;
     idleGraceSec: number;
     includeExtensions: boolean;
   };
   assert.equal(enabledCli.enabled, true);
+  assert.equal(enabledCli.mode, 'countdown');
+  assert.equal(enabledCli.countdownSec, 45);
   assert.equal(enabledCli.checkIntervalMin, 45);
   assert.equal(enabledCli.idleGraceSec, 180);
   assert.equal(enabledCli.includeExtensions, false);
+
+  // Offline defer --minutes and --skip
+  writeAutoUpdateState(offlineDir, {
+    ...readAutoUpdateState(offlineDir),
+    lastKnownLatest: '0.16.13',
+    phase: 'scheduled',
+    scheduledApplyAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  await program.parseAsync(['node', 'pier', 'auto-update', 'defer', '--minutes', '90']);
+  const deferredCli = outputs.at(-1) as {
+    phase: string;
+    scheduledApplyAt: string | null;
+    snoozedUntil: string | null;
+  };
+  assert.equal(deferredCli.phase, 'update_available');
+  assert.equal(deferredCli.scheduledApplyAt, null);
+  assert.ok(deferredCli.snoozedUntil);
+
+  await program.parseAsync(['node', 'pier', 'auto-update', 'defer', '--skip']);
+  const skippedCli = outputs.at(-1) as {
+    phase: string;
+    skippedVersions: string[];
+    lastKnownLatest: string | null;
+  };
+  assert.equal(skippedCli.phase, 'idle');
+  assert.ok(skippedCli.skippedVersions.includes('0.16.13'));
+  assert.equal(skippedCli.lastKnownLatest, null);
+
+  await assert.rejects(() =>
+    program.parseAsync(['node', 'pier', 'auto-update', 'defer', '--minutes', '30', '--skip']),
+  );
 
   await program.parseAsync(['node', 'pier', 'auto-update', 'disable']);
   assert.equal((outputs.at(-1) as { enabled: boolean }).enabled, false);
@@ -989,10 +1113,10 @@ test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault iso
   assert.equal(afterRace.includeExtensions, false);
   assert.deepEqual(afterRace.pendingExtensions, []);
 
-  // P0-2 + P1-1: Activity during pre-handoff aborts cleanly & releases claim without failure/backoff
+  // P0-2 + P1-1: Activity during pre-handoff aborts cleanly & releases claim without failure/backoff (idle mode)
   const preDir = join(dir, 'pre-handoff');
   let preClock = Date.parse('2026-12-22T09:00:00.000Z');
-  patchAutoUpdateConfig(preDir, { enabled: true, idleGraceSec: 60 });
+  patchAutoUpdateConfig(preDir, { enabled: true, mode: 'idle', idleGraceSec: 60 });
   writeAutoUpdateState(preDir, {
     ...readAutoUpdateState(preDir),
     lastCheckedAt: new Date(preClock).toISOString(),
@@ -1031,8 +1155,10 @@ test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault iso
   assert.equal(readAutoUpdateState(preDir).phase, 'deferred_busy');
   assert.equal(readAutoUpdateState(preDir).pausedUntil, null);
 
-  // P1-5 & P2-3 & P0-2 (503 guard): HTTP apply respects busy/backoff unless force:true, check rejects invalid body
+  // P1-5 & P2-3 & narrowed 503 guard: idle mode apply respects busy unless force:true;
+  // installing phase keeps writes 200, restarting phase enforces 503 daemon_restarting_for_update!
   const httpDir = join(dir, 'http-r2');
+  patchAutoUpdateConfig(httpDir, { mode: 'idle' });
   let busyFlag = true;
   let holdUpgradeResolve: (() => void) | undefined;
   const httpSched = createAutoUpdateScheduler({
@@ -1099,7 +1225,7 @@ test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault iso
   const busyBody = (await busyApply.json()) as { error?: { code?: string } };
   assert.equal(busyBody.error?.code, 'daemon_busy');
 
-  // Force apply -> 202 and flips updatingForRestart -> new writes get 503 daemon_restarting_for_update
+  // Force apply -> 202. During preparing/installing writes MUST stay 200 (zero 15-30s outage)!
   const forceApply = await fetch(baseUrl + '/api/system/auto-update/apply', {
     method: 'POST',
     headers: { ...adminHeaders, 'content-type': 'application/json' },
@@ -1107,13 +1233,65 @@ test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault iso
   });
   assert.equal(forceApply.status, 202);
   await new Promise((r) => setTimeout(r, 30));
-  const writeDuringUpdate = await fetch(baseUrl + '/api/workspace/permission-default', {
+
+  const installAt = new Date().toISOString();
+  saveUpgrade(httpDir, {
+    kind: 'upgrade',
+    phase: 'installing',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: installAt,
+    updatedAt: installAt,
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: process.pid,
+  });
+  assert.equal(
+    (
+      await fetch(baseUrl + '/api/devices/maintenance', {
+        method: 'POST',
+        headers: adminHeaders,
+      })
+    ).status,
+    200,
+  );
+  const writeDuringInstall = await fetch(baseUrl + '/api/workspace/permission-default', {
     method: 'PUT',
     headers: { ...adminHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({ defaultDispatchPermissionMode: 'auto' }),
   });
-  assert.equal(writeDuringUpdate.status, 503);
-  const wBody = (await writeDuringUpdate.json()) as { error?: { code?: string } };
+  assert.equal(writeDuringInstall.status, 200);
+
+  // Entering restarting phase narrows 503 freeze exclusively to the 1-2s process switch!
+  saveUpgrade(httpDir, {
+    kind: 'upgrade',
+    phase: 'restarting',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: installAt,
+    updatedAt: new Date().toISOString(),
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: process.pid,
+  });
+  assert.equal(
+    (
+      await fetch(baseUrl + '/api/devices/maintenance', {
+        method: 'POST',
+        headers: adminHeaders,
+      })
+    ).status,
+    200,
+  );
+  const writeDuringRestart = await fetch(baseUrl + '/api/workspace/permission-default', {
+    method: 'PUT',
+    headers: { ...adminHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ defaultDispatchPermissionMode: 'auto' }),
+  });
+  assert.equal(writeDuringRestart.status, 503);
+  const wBody = (await writeDuringRestart.json()) as { error?: { code?: string } };
   assert.equal(wBody.error?.code, 'daemon_restarting_for_update');
   busyFlag = false;
 });
@@ -1252,10 +1430,10 @@ test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-c
   assert.equal(dnsExtRes[0].upgraded, false);
   assert.match(dnsExtRes[0].error ?? '', /Unsafe registry DNS resolution rejected/);
 
-  // 3. P1-2: Disabling master toggle during claimRestart() aborts stale plan and releases claim
+  // 3. P1-2: Disabling master toggle during claimRestart() aborts stale plan and releases claim (idle mode)
   const disDir = join(dir, 'disable-post-claim');
   let disClock = Date.parse('2026-12-22T11:00:00.000Z');
-  patchAutoUpdateConfig(disDir, { enabled: true, idleGraceSec: 60 });
+  patchAutoUpdateConfig(disDir, { enabled: true, mode: 'idle', idleGraceSec: 60 });
   writeAutoUpdateState(disDir, {
     ...readAutoUpdateState(disDir),
     lastCheckedAt: new Date(disClock).toISOString(),
@@ -1289,9 +1467,10 @@ test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-c
   assert.equal(disReleased, 1);
   assert.equal(disApplied, 0);
 
-  // 4. P1-5 & P0-2: Non-force manual apply becoming busy after 202 aborts + releases claim;
-  //    once irreversible update starts, SSE (/api/events) AND plugin WS upgrade get 503!
+  // 4. P1-5 & P0-2: Non-force manual apply becoming busy after 202 aborts + releases claim (idle mode);
+  //    once restarting phase begins, SSE (/api/events) AND plugin WS upgrade get 503!
   const srvDir = join(dir, 'srv-r3');
+  patchAutoUpdateConfig(srvDir, { mode: 'idle' });
   let idlePollCount = 0;
   let srvTriggerCount = 0;
   let releaseHold: (() => void) | undefined;
@@ -1376,7 +1555,26 @@ test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-c
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(srvTriggerCount, 1);
 
-  // P0-2: During irreversible update, SSE (/api/events) AND plugin WS upgrade MUST return 503!
+  // Announce restarting phase via authoritative upgrade-state.json + /api/devices/maintenance
+  const restartIso = new Date().toISOString();
+  saveUpgrade(srvDir, {
+    kind: 'upgrade',
+    phase: 'restarting',
+    fromVersion: '0.16.12',
+    targetVersion: '0.16.13',
+    startedAt: restartIso,
+    updatedAt: restartIso,
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: process.pid,
+  });
+  assert.equal(
+    (await fetch(srvBase + '/api/devices/maintenance', { method: 'POST', headers: auth })).status,
+    200,
+  );
+
+  // P0-2: During restarting freeze, SSE (/api/events) AND plugin WS upgrade MUST return 503!
   const sseBlocked = await fetch(srvBase + '/api/events', {
     headers: { ...auth, accept: 'text/event-stream' },
   });
@@ -1446,4 +1644,264 @@ test('R3 final 6 guards: exact-once reconcile, SSE/WS 503 freeze, disable post-c
   });
   assert.equal(raceIdle.idle, false);
   assert.equal(raceIdle.reason, 'active_interactions');
+});
+
+test('countdown mode: runs through busy sessions/WS, persists across restart, drains HTTP writes, and user defer/skip/disable always wins', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-cd-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  // 1. Busy running+waiting sessions & active WS interactions do NOT block countdown;
+  //    scheduledApplyAt persists across a fresh scheduler instance (restart recovery without drift).
+  const persistDir = join(dir, 'persist');
+  let clock = Date.parse('2026-12-23T02:00:00.000Z');
+  patchAutoUpdateConfig(persistDir, { enabled: true, mode: 'countdown', countdownSec: 60 });
+
+  let latestVer = '0.16.16';
+  const applied: AutoUpdateApplyPlan[] = [];
+  let activeHttpWrite = false;
+  let writeDrainPolls = 0;
+
+  const makeScheduler = () =>
+    createAutoUpdateScheduler({
+      stateDir: persistDir,
+      currentVersion: '0.16.15',
+      getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+      isControlLockHeld: async () => false,
+      listLocalSessions: async () => [
+        fakeSession({
+          activity: {
+            state: 'running',
+            waiting: [{ id: 'w1', kind: 'subagent', label: 'Worker' }],
+          },
+        }),
+      ],
+      hasActiveInteractions: () => true,
+      hasActiveWrites: () => {
+        if (!activeHttpWrite) return false;
+        writeDrainPolls += 1;
+        if (writeDrainPolls >= 2) activeHttpWrite = false;
+        return activeHttpWrite;
+      },
+      writeDrainMaxMs: 500,
+      writeDrainPollMs: 10,
+      now: () => clock,
+      random: () => 0.5,
+      checkUpdatesImpl: async ({ skippedVersions = [] }) => {
+        const ok = isSafeAutoUpdateVersion('0.16.15', latestVer, skippedVersions, '@ai-pier/cli');
+        return {
+          checkedAt: new Date(clock).toISOString(),
+          cliLatest: ok ? latestVer : null,
+          cliUpdateAvailable: ok,
+          pendingExtensions: [],
+          hasUpdate: ok,
+          errors: [],
+        };
+      },
+      triggerUpgrade: async (plan) => {
+        applied.push(plan);
+      },
+    });
+
+  const sched1 = makeScheduler();
+  t.after(() => sched1.close());
+
+  await sched1.runCycleNow();
+  const scheduled = readAutoUpdateState(persistDir);
+  assert.equal(scheduled.phase, 'scheduled');
+  assert.equal(scheduled.scheduledApplyAt, new Date(clock + 60_000).toISOString());
+  assert.equal(applied.length, 0);
+
+  // Restart into a brand-new scheduler 30s later: MUST keep original scheduledApplyAt without drift!
+  sched1.close();
+  clock += 30_000;
+  const sched2 = makeScheduler();
+  t.after(() => sched2.close());
+  await sched2.runCycleNow();
+  assert.equal(readAutoUpdateState(persistDir).scheduledApplyAt, scheduled.scheduledApplyAt);
+  assert.equal(applied.length, 0);
+
+  // Advance past deadline with an in-flight HTTP write: drains HTTP write briefly then applies despite running session & WS!
+  clock += 31_000;
+  activeHttpWrite = true;
+  await sched2.runCycleNow();
+  assert.equal(writeDrainPolls >= 2, true);
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].targetVersion, '0.16.16');
+
+  // 2. Last-second user defer / skip / disable during claimRestart 100% wins and releases claim!
+  for (const kind of ['snooze', 'skip', 'disable'] as const) {
+    const raceDir = join(dir, `race-${kind}`);
+    let raceClock = Date.parse('2026-12-23T03:00:00.000Z');
+    patchAutoUpdateConfig(raceDir, { enabled: true, mode: 'countdown', countdownSec: 30 });
+    writeAutoUpdateState(raceDir, {
+      ...readAutoUpdateState(raceDir),
+      lastCheckedAt: new Date(raceClock).toISOString(),
+      lastKnownLatest: '0.16.16',
+      phase: 'scheduled',
+      scheduledApplyAt: new Date(raceClock - 1000).toISOString(),
+    });
+    let released = 0;
+    let triggered = 0;
+    const raceSched = createAutoUpdateScheduler({
+      stateDir: raceDir,
+      currentVersion: '0.16.15',
+      getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+      isControlLockHeld: async () => false,
+      listLocalSessions: async () => [],
+      now: () => raceClock,
+      claimRestart: async () => {
+        if (kind === 'snooze') await raceSched.deferUpdate({ minutes: 60 });
+        else if (kind === 'skip') await raceSched.deferUpdate({ skipVersion: true });
+        else await raceSched.updateConfig({ enabled: false });
+        return { ok: true };
+      },
+      releaseRestartClaim: () => {
+        released += 1;
+      },
+      triggerUpgrade: async () => {
+        triggered += 1;
+      },
+    });
+    t.after(() => raceSched.close());
+    await raceSched.runCycleNow();
+    assert.equal(released, 1, `${kind} must release restart claim`);
+    assert.equal(triggered, 0, `${kind} must abort upgrade`);
+    assert.equal(readAutoUpdateState(raceDir).scheduledApplyAt, null);
+  }
+
+  // 3. Snooze expires and re-schedules; skip blocks 0.16.16 forever until 0.16.17 arrives!
+  const snoozeDir = join(dir, 'snooze-skip');
+  let sClock = Date.parse('2026-12-23T04:00:00.000Z');
+  let remoteVer = '0.16.16';
+  patchAutoUpdateConfig(snoozeDir, { enabled: true, mode: 'countdown', countdownSec: 60 });
+  const snoozeSched = createAutoUpdateScheduler({
+    stateDir: snoozeDir,
+    currentVersion: '0.16.15',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => sClock,
+    checkUpdatesImpl: async ({ skippedVersions = [] }) => {
+      const ok = isSafeAutoUpdateVersion('0.16.15', remoteVer, skippedVersions, '@ai-pier/cli');
+      return {
+        checkedAt: new Date(sClock).toISOString(),
+        cliLatest: ok ? remoteVer : null,
+        cliUpdateAvailable: ok,
+        pendingExtensions: [],
+        hasUpdate: ok,
+        errors: [],
+      };
+    },
+    triggerUpgrade: async () => {},
+  });
+  t.after(() => snoozeSched.close());
+
+  await snoozeSched.runCycleNow();
+  assert.equal(readAutoUpdateState(snoozeDir).phase, 'scheduled');
+
+  // Snooze 60 min -> cancels countdown
+  const snoozed = await snoozeSched.deferUpdate({ minutes: 60 });
+  assert.equal(snoozed.phase, 'update_available');
+  assert.equal(snoozed.scheduledApplyAt, null);
+  assert.ok(snoozed.snoozedUntil);
+
+  // 30 min later -> still snoozed, no countdown
+  sClock += 30 * 60_000;
+  await snoozeSched.runCycleNow();
+  assert.equal(readAutoUpdateState(snoozeDir).phase, 'update_available');
+  assert.equal(readAutoUpdateState(snoozeDir).scheduledApplyAt, null);
+
+  // 31 min later -> snooze expired, countdown re-scheduled automatically!
+  sClock += 31 * 60_000;
+  await snoozeSched.runCycleNow();
+  assert.equal(readAutoUpdateState(snoozeDir).phase, 'scheduled');
+  assert.ok(readAutoUpdateState(snoozeDir).scheduledApplyAt);
+
+  // Skip 0.16.16 -> goes idle and stays skipped
+  const skipped = await snoozeSched.deferUpdate({ skipVersion: true });
+  assert.equal(skipped.phase, 'idle');
+  assert.ok(skipped.skippedVersions.includes('0.16.16'));
+
+  // Newer version 0.16.17 arrives -> automatically recovers and schedules countdown!
+  sClock += 35 * 60_000;
+  remoteVer = '0.16.17';
+  await snoozeSched.runCycleNow();
+  const recovered = readAutoUpdateState(snoozeDir);
+  assert.equal(recovered.phase, 'scheduled');
+  assert.equal(recovered.lastKnownLatest, '0.16.17');
+
+  // 4. Countdown mode manual POST /apply succeeds without 409 daemon_busy even with running sessions,
+  //    while online CLI `pier auto-update defer` hits POST /api/system/auto-update/defer cleanly.
+  const onlineDir = join(dir, 'online-cd');
+  let onlineApplied = 0;
+  const onlineSched = createAutoUpdateScheduler({
+    stateDir: onlineDir,
+    currentVersion: '0.16.15',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [fakeSession({ activity: { state: 'running' } })],
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date().toISOString(),
+      cliLatest: '0.16.16',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () => {
+      onlineApplied += 1;
+    },
+  });
+  const onlineJournal = new SendJournal(onlineDir);
+  const onlineApp = buildServer({
+    service: new PierService([], () => true),
+    journal: onlineJournal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: onlineSched,
+  });
+  const onlineUrl = await onlineApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => onlineApp.close());
+  const onlineAuth = { authorization: `Bearer ${onlineJournal.token}` };
+
+  await fetch(onlineUrl + '/api/system/auto-update/check', { method: 'POST', headers: onlineAuth });
+
+  // Online CLI defer hits HTTP POST /api/system/auto-update/defer
+  const cliOutputs: unknown[] = [];
+  const onlineCli = createAutoUpdateProgram({
+    config: { state: onlineDir, port: Number(new URL(onlineUrl).port) },
+    cliVersion: '0.16.15',
+    entryScript: npmEntry,
+    client: () => ({
+      requestJson: async (path, init) => {
+        const res = await fetch(onlineUrl + path, {
+          ...init,
+          headers: { ...(init?.headers as Record<string, string> | undefined), ...onlineAuth },
+        });
+        assert.equal(res.status, 200);
+        return res.json();
+      },
+    }),
+    output: (val) => cliOutputs.push(val),
+    isReachable: async () => true,
+  });
+  await onlineCli.parseAsync(['node', 'pier', 'auto-update', 'defer', '--minutes', '45']);
+  assert.ok((cliOutputs.at(-1) as { snoozedUntil: string | null }).snoozedUntil);
+
+  // Manual non-force apply in countdown mode succeeds (202) even with running session & clears snoozedUntil!
+  const cdApplyRes = await fetch(onlineUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...onlineAuth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(cdApplyRes.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(onlineApplied, 1);
+  assert.equal(readAutoUpdateState(onlineDir).snoozedUntil, null);
 });

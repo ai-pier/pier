@@ -2,6 +2,153 @@
   margin-top: 28px;
 }
 
+/* Global non-blocking top countdown banner */
+.auto-update-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 7px 16px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  min-width: 0;
+}
+
+.auto-update-banner > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.auto-update-banner.is-scheduled {
+  background: var(--tone-attention-bg, var(--bg-subtle));
+  color: var(--ink-primary);
+  border-bottom-color: var(--tone-attention-border, var(--border-default));
+}
+
+.auto-update-banner.is-updating {
+  background: var(--tone-attention-bg, var(--bg-subtle));
+  color: var(--tone-attention, var(--ink-primary));
+  border-bottom-color: var(--tone-attention-border, var(--border-default));
+}
+
+.auto-update-banner.is-recovered {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  border-bottom-color: var(--border-default);
+}
+
+.auto-update-banner.is-error {
+  background: var(--tone-danger-bg, var(--bg-subtle));
+  color: var(--tone-danger, var(--status-error, #b91c1c));
+  border-bottom-color: var(--tone-danger-border, var(--status-error, #b91c1c));
+}
+
+.auto-update-banner.is-error > svg {
+  color: currentColor;
+}
+
+.auto-update-banner-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.auto-update-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.auto-update-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  min-height: 30px;
+  border-radius: var(--radius-xs, 6px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.auto-update-banner-btn:hover:not(:disabled) {
+  border-color: var(--ink-secondary);
+  background: var(--bg-subtle);
+}
+
+.auto-update-banner-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink, #fff);
+}
+
+.auto-update-banner-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.auto-update-banner-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Settings strategy & countdown segmented selectors */
+.auto-update-strategy-row {
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.auto-update-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.auto-update-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  min-height: 34px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.auto-update-seg-btn:hover:not(:disabled) {
+  color: var(--ink-primary);
+  border-color: var(--ink-secondary);
+}
+
+.auto-update-seg-btn.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-canvas));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.auto-update-seg-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .auto-update-card {
   margin-top: 12px;
   padding: 14px 16px;
@@ -130,6 +277,37 @@
 }
 
 @media (max-width: 540px) {
+  .auto-update-banner {
+    padding: 8px 12px;
+    font-size: 12.5px;
+  }
+
+  .auto-update-banner-text {
+    flex-basis: 100%;
+  }
+
+  .auto-update-banner-actions {
+    width: 100%;
+    margin-left: 0;
+    gap: 8px;
+  }
+
+  .auto-update-banner-btn {
+    flex: 1 1 auto;
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: 13px;
+  }
+
+  .auto-update-segmented {
+    width: 100%;
+  }
+
+  .auto-update-seg-btn {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+
   .auto-update-card {
     padding: 12px;
   }
@@ -141,6 +319,7 @@
 
   .auto-update-actions .btn {
     width: 100%;
+    min-height: 44px;
     justify-content: center;
   }
 }

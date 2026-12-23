@@ -1,15 +1,24 @@
 import type { Session } from '@ai-pier/core';
-import type {
-  AutoUpdateConfigPatch,
-  AutoUpdateEligibility,
-  AutoUpdateState,
-  PendingExtensionUpdate,
+import {
+  AUTO_UPDATE_FAILURE_BACKOFF_MS,
+  appendSkippedVersions,
+  hasInProgressUpgrade,
+  isTransientUpgradeFailure,
+  readAutoUpdateState,
+  updateAutoUpdateRuntimeState,
+  type AutoUpdateConfigPatch,
+  type AutoUpdateEligibility,
+  type AutoUpdateState,
+  type PendingExtensionUpdate,
 } from './auto-update-config.ts';
+import type { AutoUpdateDeferInput } from './auto-update-countdown.ts';
 import {
   isSafeAutoUpdateVersion,
   type checkForUpdates,
+  type CheckUpdatesResult,
   type FetchLike,
 } from './auto-update-checker.ts';
+import type { UpgradeState } from './upgrade-state.ts';
 import type { RestartClaim, SelfRestartEvidence } from './workspace-restart.ts';
 
 export interface IdleCheckDeps {
@@ -67,6 +76,8 @@ export interface AutoUpdateSchedulerDeps {
   npmrcPath?: string;
   listLocalSessions: () => Promise<readonly Session[] | undefined>;
   hasActiveInteractions?: () => boolean;
+  /** Transient in-flight HTTP write check used in countdown mode (excludes sessions & WS). */
+  hasActiveWrites?: () => boolean;
   isDraining?: () => boolean;
   triggerUpgrade: (plan: AutoUpdateApplyPlan) => Promise<void>;
   claimRestart?: () => Promise<RestartClaim>;
@@ -79,6 +90,8 @@ export interface AutoUpdateSchedulerDeps {
   now?: () => number;
   random?: () => number;
   busyRetryMs?: number;
+  writeDrainMaxMs?: number;
+  writeDrainPollMs?: number;
   initialDelayMs?: number;
   postRestartReconcileDelayMs?: number;
   log?: AutoUpdateLogger;
@@ -88,9 +101,12 @@ export interface AutoUpdateScheduler {
   start(): void;
   close(): void;
   notifyActivity(): void;
+  notifyMaintenancePhase(phase: UpgradeState['phase'] | null): void;
   isUpdatingForRestart(): boolean;
+  isRestartFreezeActive(): boolean;
   getStatus(): Promise<AutoUpdateStatusSnapshot>;
   updateConfig(patch: AutoUpdateConfigPatch): Promise<AutoUpdateStatusSnapshot>;
+  deferUpdate(input?: AutoUpdateDeferInput): Promise<AutoUpdateStatusSnapshot>;
   checkNow(): Promise<AutoUpdateStatusSnapshot>;
   prepareApply(options?: {
     force?: boolean;
@@ -130,6 +146,64 @@ export function buildSkippedAdditionsForFailure(
     return [plan.targetVersion];
   }
   return plan.pendingExtensions.map((ext) => `${ext.packageName}@${ext.latestVersion}`);
+}
+
+export function persistCheckOutcome(stateDir: string, result: CheckUpdatesResult): AutoUpdateState {
+  const partialError = result.errors.length > 0 ? result.errors.join('; ').slice(0, 512) : null;
+  return updateAutoUpdateRuntimeState(stateDir, (latest) => {
+    const filteredExtensions = latest.includeExtensions ? result.pendingExtensions : [];
+    const hasEffectiveUpdate = result.cliUpdateAvailable || filteredExtensions.length > 0;
+    const keepScheduled =
+      hasEffectiveUpdate &&
+      latest.enabled &&
+      latest.mode === 'countdown' &&
+      latest.phase === 'scheduled' &&
+      Boolean(latest.scheduledApplyAt);
+    const nextPhase = hasEffectiveUpdate
+      ? keepScheduled
+        ? 'scheduled'
+        : latest.phase === 'deferred_busy' && latest.enabled && latest.mode === 'idle'
+          ? 'deferred_busy'
+          : 'update_available'
+      : partialError && !result.cliLatest && filteredExtensions.length === 0
+        ? 'failed'
+        : 'idle';
+    return {
+      ...latest,
+      lastCheckedAt: result.checkedAt,
+      lastKnownLatest: result.cliLatest,
+      pendingExtensions: filteredExtensions,
+      scheduledApplyAt: keepScheduled ? latest.scheduledApplyAt : null,
+      phase: nextPhase,
+      lastError: partialError,
+    };
+  });
+}
+
+export function persistApplyFailure(
+  stateDir: string,
+  plan: AutoUpdateApplyPlan,
+  currentVersion: string,
+  message: string,
+  nowMs: number,
+): AutoUpdateState {
+  const shouldBlacklist = !isTransientUpgradeFailure(message);
+  return updateAutoUpdateRuntimeState(stateDir, (latest) => {
+    const additions = buildSkippedAdditionsForFailure(plan, currentVersion, shouldBlacklist);
+    const skippedVersions = appendSkippedVersions(latest.skippedVersions, additions);
+    return {
+      ...latest,
+      phase: 'failed',
+      scheduledApplyAt: null,
+      lastError: message,
+      pausedUntil: new Date(nowMs + AUTO_UPDATE_FAILURE_BACKOFF_MS).toISOString(),
+      skippedVersions,
+      lastKnownLatest:
+        plan.targetVersion && skippedVersions.includes(plan.targetVersion)
+          ? null
+          : latest.lastKnownLatest,
+    };
+  });
 }
 
 export function buildStatusSnapshot(
@@ -199,4 +273,191 @@ export function isBackedOff(state: AutoUpdateState, nowMs: number): boolean {
   if (!state.pausedUntil) return false;
   const ts = Date.parse(state.pausedUntil);
   return Number.isFinite(ts) && ts > nowMs;
+}
+
+export interface IdleCycleContext {
+  stateDir: string;
+  currentVersion: string;
+  state: AutoUpdateState;
+  now: () => number;
+  busyRetryMs: number;
+  nextIntervalMs: (intervalMin: number) => number;
+  scheduleNext: (delayMs: number) => void;
+  evaluateEligibility: () => Promise<AutoUpdateEligibility>;
+  listLocalSessions: () => Promise<readonly Session[] | undefined>;
+  hasActiveInteractions?: () => boolean;
+  claimRestart?: () => Promise<RestartClaim>;
+  releaseRestartClaim?: () => void;
+  runClaimedTrigger?: (trigger: () => Promise<void>) => Promise<void>;
+  isClosedOrDraining: () => boolean;
+  getIdleSinceMs: () => number | null;
+  setIdleSinceMs: (value: number | null) => void;
+  triggerUpgradeAndRecord: (plan: AutoUpdateApplyPlan) => Promise<void>;
+  log?: AutoUpdateLogger;
+}
+
+export async function runIdleCycle(ctx: IdleCycleContext): Promise<void> {
+  const idleCheck = await isDaemonIdleForUpdate({
+    listLocalSessions: ctx.listLocalSessions,
+    hasActiveInteractions: ctx.hasActiveInteractions,
+  });
+  if (!idleCheck.idle) {
+    ctx.setIdleSinceMs(null);
+    if (ctx.state.phase !== 'deferred_busy') {
+      updateAutoUpdateRuntimeState(ctx.stateDir, (latest) => ({
+        ...latest,
+        phase: 'deferred_busy',
+      }));
+    }
+    ctx.log?.info?.(
+      {
+        reason: idleCheck.reason,
+        runningCount: idleCheck.runningCount,
+        waitingCount: idleCheck.waitingCount,
+      },
+      'pier.auto_update.deferred_busy',
+    );
+    ctx.scheduleNext(ctx.busyRetryMs);
+    return;
+  }
+
+  const graceMs = ctx.state.idleGraceSec * 1000;
+  const checkNowMs = ctx.now();
+  const currentIdleSince = ctx.getIdleSinceMs();
+  if (currentIdleSince === null) {
+    ctx.setIdleSinceMs(checkNowMs);
+    if (ctx.state.phase !== 'update_available') {
+      updateAutoUpdateRuntimeState(ctx.stateDir, (latest) => ({
+        ...latest,
+        phase: 'update_available',
+      }));
+    }
+    ctx.scheduleNext(Math.min(graceMs, ctx.busyRetryMs));
+    return;
+  }
+  if (checkNowMs - currentIdleSince < graceMs) {
+    ctx.scheduleNext(Math.min(graceMs - (checkNowMs - currentIdleSince), ctx.busyRetryMs));
+    return;
+  }
+
+  // Atomic pre-handoff gate: re-read config/eligibility, acquire restart mutex, and re-verify idle.
+  const capturedIdleSince = currentIdleSince;
+  const latestEligibility = await ctx.evaluateEligibility();
+  const latestState = readAutoUpdateState(ctx.stateDir);
+  if (
+    !latestState.enabled ||
+    latestState.mode !== 'idle' ||
+    !latestEligibility.eligible ||
+    !latestEligibility.entryScript ||
+    hasInProgressUpgrade(ctx.stateDir)
+  ) {
+    ctx.setIdleSinceMs(null);
+    return;
+  }
+
+  if (!resolveExecutablePlan(latestState, ctx.currentVersion, latestEligibility.entryScript)) {
+    ctx.setIdleSinceMs(null);
+    ctx.scheduleNext(ctx.nextIntervalMs(latestState.checkIntervalMin));
+    return;
+  }
+
+  if (ctx.claimRestart) {
+    const claim = await ctx.claimRestart();
+    if (!claim.ok) {
+      ctx.log?.info?.({ code: claim.code }, 'pier.auto_update.deferred_restart_busy');
+      ctx.scheduleNext(ctx.busyRetryMs);
+      return;
+    }
+  }
+
+  const finalIdle = await isDaemonIdleForUpdate({
+    listLocalSessions: ctx.listLocalSessions,
+    hasActiveInteractions: ctx.hasActiveInteractions,
+  });
+  if (ctx.getIdleSinceMs() !== capturedIdleSince || !finalIdle.idle || ctx.isClosedOrDraining()) {
+    ctx.releaseRestartClaim?.();
+    ctx.setIdleSinceMs(null);
+    updateAutoUpdateRuntimeState(ctx.stateDir, (latest) => ({
+      ...latest,
+      phase: 'deferred_busy',
+    }));
+    ctx.scheduleNext(ctx.busyRetryMs);
+    return;
+  }
+
+  const postClaimState = readAutoUpdateState(ctx.stateDir);
+  if (!postClaimState.enabled || postClaimState.mode !== 'idle') {
+    ctx.releaseRestartClaim?.();
+    ctx.setIdleSinceMs(null);
+    return;
+  }
+  const plan = resolveExecutablePlan(
+    postClaimState,
+    ctx.currentVersion,
+    latestEligibility.entryScript,
+  );
+  if (!plan) {
+    ctx.releaseRestartClaim?.();
+    ctx.setIdleSinceMs(null);
+    ctx.scheduleNext(ctx.nextIntervalMs(postClaimState.checkIntervalMin));
+    return;
+  }
+  ctx.log?.info?.(
+    {
+      mode: 'idle',
+      targetVersion: plan.targetVersion ?? ctx.currentVersion,
+      extensionCount: plan.pendingExtensions.length,
+    },
+    'pier.auto_update.applying',
+  );
+  const execute = () => ctx.triggerUpgradeAndRecord(plan);
+  try {
+    await (ctx.runClaimedTrigger ? ctx.runClaimedTrigger(execute) : execute());
+  } catch {
+    ctx.scheduleNext(ctx.nextIntervalMs(readAutoUpdateState(ctx.stateDir).checkIntervalMin));
+  }
+}
+
+export async function runManualIdleApply(ctx: {
+  stateDir: string;
+  currentVersion: string;
+  entryScript: string;
+  listLocalSessions: () => Promise<readonly Session[] | undefined>;
+  hasActiveInteractions?: () => boolean;
+  getActivitySeq: () => number;
+  isClosedOrDraining: () => boolean;
+  resetIdleSince: () => void;
+  abort: () => void;
+  triggerUpgradeAndRecord: (plan: AutoUpdateApplyPlan) => Promise<void>;
+}): Promise<void> {
+  const seqBefore = ctx.getActivitySeq();
+  const finalIdle = await isDaemonIdleForUpdate({
+    listLocalSessions: ctx.listLocalSessions,
+    hasActiveInteractions: ctx.hasActiveInteractions,
+  });
+  if (
+    !finalIdle.idle ||
+    ctx.getActivitySeq() !== seqBefore ||
+    ctx.hasActiveInteractions?.() ||
+    ctx.isClosedOrDraining()
+  ) {
+    ctx.abort();
+    ctx.resetIdleSince();
+    updateAutoUpdateRuntimeState(
+      ctx.stateDir,
+      (latest) => ({ ...latest, phase: 'deferred_busy' }),
+      { allowDeferredWhenDisabled: true },
+    );
+    return;
+  }
+  const refreshedPlan = resolveExecutablePlan(
+    readAutoUpdateState(ctx.stateDir),
+    ctx.currentVersion,
+    ctx.entryScript,
+  );
+  if (!refreshedPlan) {
+    ctx.abort();
+    return;
+  }
+  await ctx.triggerUpgradeAndRecord(refreshedPlan);
 }

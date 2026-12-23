@@ -168,7 +168,7 @@ export function runGuardedUpgrade(options: UpgradePlan) {
         return { pid: previousPid };
       }
       record('restarting', { targetVersion: candidate.version });
-      if (previousPid && install) await announce(options);
+      if (previousPid) await announce(options);
       stopped = (await stopManagedProcess(stateDir)).stopped;
       record('restarting', { activePid: null });
       const pid = await launch(candidate);

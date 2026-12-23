@@ -29,6 +29,7 @@ import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.ts';
 import { navigate, readToken, forgetPasswordSession } from './environment.ts';
 import { ConnectionBanner } from './ConnectionBanner.tsx';
+import { AutoUpdateCountdownBanner } from './AutoUpdateCountdownBanner.tsx';
 import type { DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
@@ -405,6 +406,7 @@ export function Workspace({
                 onRetry={bannerKind === 'maintenance' ? undefined : handleConnectionRetry}
               />
             )}
+            {!demo && isAdmin && <AutoUpdateCountdownBanner api={api} />}
             {demo && view !== 'settings' && (
               <Suspense fallback={null}>
                 <ShowcaseGuide

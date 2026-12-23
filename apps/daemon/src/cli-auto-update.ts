@@ -1,10 +1,17 @@
 import { Command, InvalidArgumentError } from 'commander';
 import type { PierClient } from '@ai-pier/sdk';
 import {
+  AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC,
+  AUTO_UPDATE_DEFAULT_SNOOZE_MIN,
+  AUTO_UPDATE_MAX_COUNTDOWN_SEC,
   AUTO_UPDATE_MAX_IDLE_GRACE_SEC,
   AUTO_UPDATE_MAX_INTERVAL_MIN,
+  AUTO_UPDATE_MAX_SNOOZE_MIN,
+  AUTO_UPDATE_MIN_COUNTDOWN_SEC,
   AUTO_UPDATE_MIN_IDLE_GRACE_SEC,
   AUTO_UPDATE_MIN_INTERVAL_MIN,
+  AUTO_UPDATE_MIN_SNOOZE_MIN,
+  type AutoUpdateMode,
 } from './auto-update-limits.ts';
 import { isLocalDaemonReachable } from './daemon-probe.ts';
 
@@ -29,6 +36,12 @@ function parseDeviceOption(raw: string): string {
     throw new InvalidArgumentError('--device 必须提供有效的非空设备 ID');
   }
   return trimmed;
+}
+
+function parseModeOption(raw: string): AutoUpdateMode {
+  const trimmed = raw.trim();
+  if (trimmed === 'countdown' || trimmed === 'idle') return trimmed;
+  throw new InvalidArgumentError('--mode 仅支持 countdown 或 idle');
 }
 
 function parseIntOption(name: string, min: number, max: number) {
@@ -85,7 +98,9 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
 
   const cmd = program
     .command('auto-update')
-    .description('管理闲时安全自动更新与无感重启（CLI + 已装插件 + 已装运行时）');
+    .description(
+      '管理自动更新与无感重启（默认预告倒计时，可选仅空闲模式；CLI + 已装插件 + 已装运行时）',
+    );
 
   cmd
     .command('status')
@@ -113,7 +128,21 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
 
   cmd
     .command('enable')
-    .description('开启闲时自动更新（空闲无任务时自动升级并无感重启，失败自动回滚）')
+    .description('开启自动更新（默认预告倒计时自动升级并重启，失败自动回滚）')
+    .option(
+      '--mode <mode>',
+      '自动更新模式：countdown（预告倒计时，默认）或 idle（仅空闲时更新）',
+      parseModeOption,
+    )
+    .option(
+      '--countdown-sec <seconds>',
+      `预告倒计时秒数（${AUTO_UPDATE_MIN_COUNTDOWN_SEC}..${AUTO_UPDATE_MAX_COUNTDOWN_SEC}，默认 ${AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC}）`,
+      parseIntOption(
+        '--countdown-sec',
+        AUTO_UPDATE_MIN_COUNTDOWN_SEC,
+        AUTO_UPDATE_MAX_COUNTDOWN_SEC,
+      ),
+    )
     .option(
       '--interval <minutes>',
       `检查间隔分钟数（${AUTO_UPDATE_MIN_INTERVAL_MIN}..${AUTO_UPDATE_MAX_INTERVAL_MIN}，默认 30）`,
@@ -121,35 +150,45 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
     )
     .option(
       '--idle-sec <seconds>',
-      `连续空闲等待秒数（${AUTO_UPDATE_MIN_IDLE_GRACE_SEC}..${AUTO_UPDATE_MAX_IDLE_GRACE_SEC}，默认 120）`,
+      `仅空闲模式连续空闲等待秒数（${AUTO_UPDATE_MIN_IDLE_GRACE_SEC}..${AUTO_UPDATE_MAX_IDLE_GRACE_SEC}，默认 120）`,
       parseIntOption('--idle-sec', AUTO_UPDATE_MIN_IDLE_GRACE_SEC, AUTO_UPDATE_MAX_IDLE_GRACE_SEC),
     )
     .option('--no-extensions', '仅检查 CLI，不同步升级已装插件与运行时')
-    .action(async (opts: { interval?: number; idleSec?: number; extensions?: boolean }) => {
-      const patch = {
-        enabled: true,
-        ...(opts.interval !== undefined && { checkIntervalMin: opts.interval }),
-        ...(opts.idleSec !== undefined && { idleGraceSec: opts.idleSec }),
-        ...(opts.extensions === false && { includeExtensions: false }),
-      };
-      if (await checkReachable(config.port)) {
-        output(
-          await client().requestJson('/api/system/auto-update', {
-            method: 'PATCH',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(patch),
-          }),
-        );
-        return;
-      }
-      const { patchAutoUpdateConfig } = await import('./auto-update-config.ts');
-      patchAutoUpdateConfig(config.state, patch);
-      output(await buildOfflineStatus(ctx));
-    });
+    .action(
+      async (opts: {
+        mode?: AutoUpdateMode;
+        countdownSec?: number;
+        interval?: number;
+        idleSec?: number;
+        extensions?: boolean;
+      }) => {
+        const patch = {
+          enabled: true,
+          ...(opts.mode !== undefined && { mode: opts.mode }),
+          ...(opts.countdownSec !== undefined && { countdownSec: opts.countdownSec }),
+          ...(opts.interval !== undefined && { checkIntervalMin: opts.interval }),
+          ...(opts.idleSec !== undefined && { idleGraceSec: opts.idleSec }),
+          ...(opts.extensions === false && { includeExtensions: false }),
+        };
+        if (await checkReachable(config.port)) {
+          output(
+            await client().requestJson('/api/system/auto-update', {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(patch),
+            }),
+          );
+          return;
+        }
+        const { patchAutoUpdateConfig } = await import('./auto-update-config.ts');
+        patchAutoUpdateConfig(config.state, patch);
+        output(await buildOfflineStatus(ctx));
+      },
+    );
 
   cmd
     .command('disable')
-    .description('关闭闲时自动更新')
+    .description('关闭自动更新')
     .action(async () => {
       if (await checkReachable(config.port)) {
         output(
@@ -163,6 +202,39 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
       }
       const { patchAutoUpdateConfig } = await import('./auto-update-config.ts');
       patchAutoUpdateConfig(config.state, { enabled: false });
+      output(await buildOfflineStatus(ctx));
+    });
+
+  cmd
+    .command('defer')
+    .description('暂缓当前自动更新倒计时，或跳过当前待更新版本')
+    .option(
+      '--minutes <minutes>',
+      `暂缓分钟数（${AUTO_UPDATE_MIN_SNOOZE_MIN}..${AUTO_UPDATE_MAX_SNOOZE_MIN}，默认 ${AUTO_UPDATE_DEFAULT_SNOOZE_MIN}）`,
+      parseIntOption('--minutes', AUTO_UPDATE_MIN_SNOOZE_MIN, AUTO_UPDATE_MAX_SNOOZE_MIN),
+    )
+    .option('--skip', '跳过当前待更新版本（发现更高版本后自动恢复提醒）')
+    .action(async (opts: { minutes?: number; skip?: boolean }) => {
+      if (opts.skip && opts.minutes !== undefined) {
+        throw new InvalidArgumentError('--skip 与 --minutes 不能同时使用');
+      }
+      const body = opts.skip
+        ? { skipVersion: true }
+        : opts.minutes !== undefined
+          ? { minutes: opts.minutes }
+          : {};
+      if (await checkReachable(config.port)) {
+        output(
+          await client().requestJson('/api/system/auto-update/defer', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        );
+        return;
+      }
+      const { deferAutoUpdateState } = await import('./auto-update-countdown.ts');
+      deferAutoUpdateState(config.state, ctx.cliVersion, body);
       output(await buildOfflineStatus(ctx));
     });
 

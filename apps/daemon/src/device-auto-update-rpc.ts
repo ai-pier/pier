@@ -1,11 +1,15 @@
 import { PierError, type AutoUpdateApplyResponse, type AutoUpdateStatus } from '@ai-pier/core';
 import { z } from 'zod';
 import {
+  AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC,
+  AUTO_UPDATE_MAX_COUNTDOWN_SEC,
   AUTO_UPDATE_MAX_IDLE_GRACE_SEC,
   AUTO_UPDATE_MAX_INTERVAL_MIN,
   AUTO_UPDATE_MAX_SKIPPED_VERSIONS,
+  AUTO_UPDATE_MIN_COUNTDOWN_SEC,
   AUTO_UPDATE_MIN_IDLE_GRACE_SEC,
   AUTO_UPDATE_MIN_INTERVAL_MIN,
+  autoUpdateModeSchema,
   autoUpdatePhaseSchema,
   pendingExtensionUpdateSchema,
 } from './auto-update-config.ts';
@@ -39,6 +43,13 @@ export const autoUpdateApplyParamsSchema = z.strictObject({
  */
 export const wireAutoUpdateStatusSchema: z.ZodType<AutoUpdateStatus> = z.strictObject({
   enabled: z.boolean(),
+  mode: autoUpdateModeSchema.default('idle'),
+  countdownSec: z
+    .number()
+    .int()
+    .min(AUTO_UPDATE_MIN_COUNTDOWN_SEC)
+    .max(AUTO_UPDATE_MAX_COUNTDOWN_SEC)
+    .default(AUTO_UPDATE_DEFAULT_COUNTDOWN_SEC),
   checkIntervalMin: z
     .number()
     .int()
@@ -54,6 +65,8 @@ export const wireAutoUpdateStatusSchema: z.ZodType<AutoUpdateStatus> = z.strictO
   lastKnownLatest: versionSchema.nullable(),
   pendingExtensions: z.array(pendingExtensionUpdateSchema).max(64),
   phase: autoUpdatePhaseSchema,
+  scheduledApplyAt: z.iso.datetime().nullable().default(null),
+  snoozedUntil: z.iso.datetime().nullable().default(null),
   lastAttemptAt: z.iso.datetime().nullable(),
   lastUpgradedAt: z.iso.datetime().nullable(),
   lastUpgradedVersion: versionSchema.nullable(),

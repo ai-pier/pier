@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError, type Session } from '@ai-pier/core';
 import { z } from 'zod';
 import { autoUpdateConfigPatchSchema } from './auto-update-config.ts';
+import { autoUpdateDeferInputSchema } from './auto-update-countdown.ts';
 import {
   createAutoUpdateScheduler,
   type AutoUpdateApplyPlan,
@@ -59,6 +60,7 @@ function isUpdateAdmissionExemptUrl(rawUrl: string, method: string): boolean {
     path === '/readyz' ||
     path === '/api/access/password/status' ||
     path === '/api/plugins/diagnostics' ||
+    (upper === 'POST' && path === '/api/devices/maintenance') ||
     (upper === 'GET' &&
       (path === '/api/system/auto-update' || DEVICE_AUTO_UPDATE_STATUS_PATH_RE.test(path))) ||
     !path.startsWith('/api/')
@@ -115,6 +117,7 @@ export function attachAutoUpdateToServer(
       listLocalSessions: async () => (await context.events.catalogAfter(0))?.list.sessions,
       hasActiveInteractions: () =>
         activeWrites > 0 || activeBusinessStreams > 0 || context.activePluginWsConnections.size > 0,
+      hasActiveWrites: () => activeWrites > 0,
       isDraining: context.isDraining,
       claimRestart: () => context.workspaceRestart.claim(),
       releaseRestartClaim: () => context.workspaceRestart.releaseClaim(),
@@ -138,10 +141,11 @@ export function attachAutoUpdateToServer(
     const isWrite = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
     const isStreamOrWs = isAnyStreamOrUpgradeRequest(request);
 
-    // P0-2: During irreversible update handoff window, freeze new writes, SSE/event streams,
-    // and WebSocket upgrades with retryable 503 while keeping health/status probes open.
+    // P0-2: Only freeze new writes, SSE/event streams, and WebSocket upgrades with retryable 503
+    // during the narrow process-switch (`restarting`) window (1-2s), keeping normal operations
+    // uninterrupted throughout `preparing` / `installing`.
     if (
-      scheduler.isUpdatingForRestart() &&
+      scheduler.isRestartFreezeActive() &&
       !isUpdateAdmissionExemptUrl(request.url, method) &&
       (isWrite || isStreamOrWs)
     ) {
@@ -153,7 +157,7 @@ export function attachAutoUpdateToServer(
     }
 
     const path = request.url.split('?')[0] ?? request.url;
-    if (isWrite && !isAutoUpdateApiPath(path)) {
+    if (isWrite && !isAutoUpdateApiPath(path) && path !== '/api/devices/maintenance') {
       trackedWrites.add(request);
       activeWrites += 1;
       scheduler.notifyActivity();
@@ -242,6 +246,20 @@ export function registerAutoUpdateRoutes(
       throw new PierError('invalid_request', '检查更新请求参数无效。', 400);
     }
     return scheduler.checkNow();
+  });
+
+  api.post('/system/auto-update/defer', async (request) => {
+    requireAdmin(request);
+    const body = request.body === undefined ? {} : request.body;
+    const parsed = autoUpdateDeferInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new PierError(
+        'invalid_request',
+        `暂缓或跳过更新参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+        400,
+      );
+    }
+    return scheduler.deferUpdate(parsed.data);
   });
 
   api.post('/system/auto-update/apply', async (request, reply) => {

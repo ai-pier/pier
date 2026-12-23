@@ -21,6 +21,7 @@ import {
   type AutoUpdateApplyPlan,
   type AutoUpdateScheduler,
 } from '../apps/daemon/src/auto-update-scheduler.ts';
+import { patchAutoUpdateConfig } from '../apps/daemon/src/auto-update-config.ts';
 import { configuration } from '../apps/daemon/src/config.ts';
 import { createCoreCliProgram } from '../apps/daemon/src/cli-program.ts';
 import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
@@ -267,6 +268,8 @@ test('federated Hub <-> Node auto-update status, check, apply (idle gate + force
   const hubUrl = await hubServer.listen({ host: '127.0.0.1', port: 0 });
   t.after(() => hubServer.close());
 
+  // Configure nodeA to idle mode to verify remote idle-gated 409 daemon_busy + force override
+  patchAutoUpdateConfig(nodeADir, { mode: 'idle' });
   let nodeABusy = true;
   const nodeATriggered: AutoUpdateApplyPlan[] = [];
   const nodeA = await pairAndStartNode({
@@ -664,6 +667,64 @@ test('offline device (409), legacy node without autoUpdateRpc (409), node withou
       return true;
     },
   );
+
+  // 5. Legacy 0.16.15 node response omitting mode/countdownSec/scheduledApplyAt/snoozedUntil
+  //    decodes cleanly with safe backward-compatible defaults (while strictObject still blocks extras)
+  const compatDeviceId = randomUUID();
+  const compatToken = randomUUID();
+  const compatCode = await hubStore.issueInvitation();
+  await hubStore.redeem(compatCode, compatDeviceId, 'Legacy 0.16.15 Node', compatToken);
+  const compatSocket = new WebSocket(wsUrl, {
+    headers: { Authorization: `Bearer ${compatToken}`, 'X-Pier-Device': compatDeviceId },
+  });
+  t.after(() => compatSocket.close());
+  await new Promise<void>((resolve, reject) => {
+    compatSocket.once('error', reject);
+    compatSocket.once('open', () => {
+      const compatRpc = connection(compatSocket);
+      compatRpc.onRequest('identity', async () => ({
+        deviceId: compatDeviceId,
+        hubId: hubStore.id,
+        version: 1,
+        capabilities: { autoUpdateRpc: true },
+      }));
+      compatRpc.onRequest('list', async () => ({ sessions: [], issues: [] }));
+      compatRpc.onRequest('autoUpdate.status', async () => ({
+        enabled: true,
+        checkIntervalMin: 30,
+        idleGraceSec: 120,
+        includeExtensions: true,
+        lastCheckedAt: null,
+        lastKnownLatest: '0.16.16',
+        pendingExtensions: [],
+        phase: 'update_available',
+        lastAttemptAt: null,
+        lastUpgradedAt: null,
+        lastUpgradedVersion: null,
+        lastConsumedUpgradeKey: null,
+        lastError: null,
+        pausedUntil: null,
+        skippedVersions: [],
+        currentVersion: '0.16.15',
+        eligible: true,
+        ineligibleReason: null,
+        ineligibleMessage: null,
+        canSelfRestart: true,
+        hasUpdate: true,
+        expectedReturnSec: 180,
+      }));
+      compatRpc.listen();
+      resolve();
+    });
+  });
+  await until(() => hub.online(compatDeviceId), 'legacy 0.16.15 node online');
+
+  const compatStatus = await adminClient.deviceAutoUpdateStatus(compatDeviceId);
+  assert.equal(compatStatus.currentVersion, '0.16.15');
+  assert.equal(compatStatus.mode, 'idle');
+  assert.equal(compatStatus.countdownSec, 60);
+  assert.equal(compatStatus.scheduledApplyAt, null);
+  assert.equal(compatStatus.snoozedUntil, null);
 });
 
 test('CLI E2E: createCoreCliProgram drives pier auto-update status|check|apply --device <nodeId>', async (t) => {

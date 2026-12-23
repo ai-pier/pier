@@ -17,7 +17,7 @@ import {
 
 const webDistDir = fileURLToPath(new URL('../apps/web/dist', import.meta.url));
 
-test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar shows gentle update badge', async (t) => {
+test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in light/dark themes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-au-web-'));
   const stateDir = join(root, 'state');
   const npmEntry = join(root, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
@@ -59,23 +59,31 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
     },
   });
 
-  // Pre-seed a known pending update so the Settings entry badge is visible immediately.
-  writeAutoUpdateState(stateDir, {
-    ...readAutoUpdateState(stateDir),
-    lastCheckedAt: new Date().toISOString(),
-    lastKnownLatest: '0.16.13',
-    pendingExtensions: [
-      {
-        kind: 'plugin',
-        id: 'demo-ext',
-        packageName: '@acme/plugin-demo',
-        currentVersion: '0.5.4',
-        latestVersion: '0.5.5',
-        registry: 'https://registry.example.test/',
-      },
-    ],
-    phase: 'update_available',
-  });
+  const seedScheduled = () => {
+    writeAutoUpdateState(stateDir, {
+      ...readAutoUpdateState(stateDir),
+      enabled: true,
+      mode: 'countdown',
+      countdownSec: 60,
+      lastCheckedAt: new Date().toISOString(),
+      lastKnownLatest: '0.16.13',
+      pendingExtensions: [
+        {
+          kind: 'plugin',
+          id: 'demo-ext',
+          packageName: '@acme/plugin-demo',
+          currentVersion: '0.5.4',
+          latestVersion: '0.5.5',
+          registry: 'https://registry.example.test/',
+        },
+      ],
+      phase: 'scheduled',
+      scheduledApplyAt: new Date(Date.now() + 55_000).toISOString(),
+      snoozedUntil: null,
+      skippedVersions: [],
+    });
+  };
+  seedScheduled();
 
   const journal = new SendJournal(stateDir);
   const app = buildServer({
@@ -98,17 +106,90 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
     await rm(root, { recursive: true, force: true });
   });
 
-  // 1. Desktop check: gentle update badge on Settings rail button, zero modal popups
+  // 1. Desktop (1280x800): non-blocking top countdown banner + Settings badge, zero modal popups, snooze hides banner
   const desktop = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const desktopErrors: string[] = [];
   desktop.on('pageerror', (err) => desktopErrors.push(err.message));
   await desktop.goto(`${baseUrl}/#token=${encodeURIComponent(journal.token)}`);
   await desktop.locator('[data-testid="settings-update-badge"]').waitFor({ timeout: 10_000 });
+  const desktopBanner = desktop.locator('[data-testid="auto-update-countdown-banner"]');
+  await desktopBanner.waitFor({ timeout: 10_000 });
   assert.equal(await desktop.locator('[role="dialog"]').count(), 0);
+  const desktopBannerText = await desktopBanner.innerText();
+  assert.ok(desktopBannerText.includes('v0.16.13'));
+  assert.ok(desktopBannerText.includes('秒后自动更新'));
+
+  // Click Snooze 1h -> hits POST /api/system/auto-update/defer with { minutes: 60 } and banner disappears
+  const snoozeReq = desktop.waitForRequest(
+    (req) => req.method() === 'POST' && req.url().includes('/api/system/auto-update/defer'),
+  );
+  await desktop.locator('[data-testid="auto-update-banner-snooze"]').click();
+  const reqBody = (await snoozeReq).postDataJSON() as { minutes?: number };
+  assert.equal(reqBody.minutes, 60);
+  await desktopBanner.waitFor({ state: 'detached', timeout: 5_000 });
+  assert.ok(readAutoUpdateState(stateDir).snoozedUntil);
+  assert.equal(readAutoUpdateState(stateDir).scheduledApplyAt, null);
   await desktop.close();
   assert.deepEqual(desktopErrors, []);
 
-  // 2. Narrow 390px check in light & dark modes
+  // 2. Narrow 390px mobile: countdown banner layout, zero overflow, >= 44px button targets, skip version works
+  seedScheduled();
+  const mobileBannerPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const mobileErrors: string[] = [];
+  mobileBannerPage.on('pageerror', (err) => mobileErrors.push(err.message));
+  await mobileBannerPage.goto(`${baseUrl}/#token=${encodeURIComponent(journal.token)}`);
+  const mobileBanner = mobileBannerPage.locator('[data-testid="auto-update-countdown-banner"]');
+  await mobileBanner.waitFor({ timeout: 10_000 });
+
+  const mobileMetrics = await mobileBannerPage.evaluate(() => {
+    const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+    const heights = Array.from(document.querySelectorAll('.auto-update-banner-btn')).map((el) =>
+      Math.round(el.getBoundingClientRect().height),
+    );
+    return { overflow, heights };
+  });
+  assert.ok(mobileMetrics.overflow <= 1, `390px banner overflowed by ${mobileMetrics.overflow}px`);
+  assert.equal(mobileMetrics.heights.length, 3);
+  for (const h of mobileMetrics.heights) {
+    assert.ok(h >= 44, `390px banner button height ${h}px must be >= 44px`);
+  }
+
+  // Click Skip version -> hits POST /api/system/auto-update/defer with { skipVersion: true } and banner disappears
+  const skipReq = mobileBannerPage.waitForRequest(
+    (req) => req.method() === 'POST' && req.url().includes('/api/system/auto-update/defer'),
+  );
+  await mobileBannerPage.locator('[data-testid="auto-update-banner-skip"]').click();
+  const skipBody = (await skipReq).postDataJSON() as { skipVersion?: boolean };
+  assert.equal(skipBody.skipVersion, true);
+  await mobileBanner.waitFor({ state: 'detached', timeout: 5_000 });
+  assert.ok(readAutoUpdateState(stateDir).skippedVersions.includes('0.16.13'));
+  await mobileBannerPage.close();
+  assert.deepEqual(mobileErrors, []);
+
+  // 3. Settings page at 390px in light & dark themes: mode switch, countdownSec selector, check, apply recovery
+  writeAutoUpdateState(stateDir, {
+    ...readAutoUpdateState(stateDir),
+    enabled: false,
+    mode: 'countdown',
+    countdownSec: 60,
+    lastCheckedAt: new Date().toISOString(),
+    lastKnownLatest: '0.16.13',
+    pendingExtensions: [
+      {
+        kind: 'plugin',
+        id: 'demo-ext',
+        packageName: '@acme/plugin-demo',
+        currentVersion: '0.5.4',
+        latestVersion: '0.5.5',
+        registry: 'https://registry.example.test/',
+      },
+    ],
+    phase: 'update_available',
+    scheduledApplyAt: null,
+    snoozedUntil: null,
+    skippedVersions: [],
+  });
+
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
@@ -123,10 +204,10 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
   assert.notEqual(activeTag, 'INPUT');
   assert.notEqual(activeTag, 'TEXTAREA');
 
-  // Verify required copy, version, and pending extension list
   const text = await section.innerText();
-  assert.ok(text.includes('闲时自动更新'));
-  assert.ok(text.includes('空闲无任务自动升级并重启，失败自动回滚'));
+  assert.ok(text.includes('自动更新'));
+  assert.ok(text.includes('预告倒计时（推荐）'));
+  assert.ok(text.includes('仅空闲时更新'));
   assert.ok(text.includes('v0.16.12'));
   assert.ok(text.includes('v0.16.13'));
   assert.ok(text.includes('@acme/plugin-demo'));
@@ -136,6 +217,35 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   assert.ok(lightOverflow <= 1, `390px light mode overflowed by ${lightOverflow}px`);
+
+  // Switch countdownSec to 120s and verify persistence
+  await page.locator('[data-testid="setting-auto-update-countdown-120"]').click();
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="setting-auto-update-countdown-120"]')
+        ?.getAttribute('aria-checked') === 'true',
+  );
+  assert.equal(readAutoUpdateState(stateDir).countdownSec, 120);
+
+  // Switch mode to idle and back to countdown
+  await page.locator('[data-testid="setting-auto-update-mode-idle"]').click();
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="setting-auto-update-mode-idle"]')
+        ?.getAttribute('aria-checked') === 'true',
+  );
+  assert.equal(readAutoUpdateState(stateDir).mode, 'idle');
+
+  await page.locator('[data-testid="setting-auto-update-mode-countdown"]').click();
+  await page.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="setting-auto-update-mode-countdown"]')
+        ?.getAttribute('aria-checked') === 'true',
+  );
+  assert.equal(readAutoUpdateState(stateDir).mode, 'countdown');
 
   // Toggle enabled switch and verify persistence
   const toggle = page.locator('[data-testid="setting-auto-update-enabled"]');
@@ -151,11 +261,11 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
 
   // Click Check now
   await page.locator('[data-testid="auto-update-check-btn"]').click();
-  await page.waitForFunction(() => true);
   await new Promise((r) => setTimeout(r, 150));
   assert.ok(checkCount >= 1);
 
-  // Switch to dark theme and verify 390px layout + contrast cleanly
+  // Switch to dark theme and verify 390px layout + contrast cleanly (including banner!)
+  seedScheduled();
   await page.getByRole('button', { name: '外观' }).click();
   await page.locator('label', { hasText: '深色' }).click();
   await page.getByRole('button', { name: '常规' }).click();
@@ -176,10 +286,7 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
   assert.ok(darkCheck.overflow <= 1, `390px dark mode overflowed by ${darkCheck.overflow}px`);
   assert.notEqual(darkCheck.cardBg, darkCheck.titleColor);
 
-  // Click Update & restart now (no window.confirm, triggers POST /apply -> 202)
-  // P2-1: Intercept recovery poll so first response reports currentVersion=0.16.13 while phase is still 'updating'
-  // (simulating the 2s verify window) -> UI MUST NOT declare success yet; only once phase='idle' +
-  // lastUpgradedVersion='0.16.13' + lastUpgradedAt arrives does it report completion!
+  // Click Update & restart now -> recovery polling waits for persisted completed reconciliation
   let recoveryPolls = 0;
   await page.route('**/api/system/auto-update', async (route) => {
     if (route.request().method() !== 'GET' || applyCount === 0) {
@@ -211,6 +318,7 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
       body: JSON.stringify({
         ...baseSnapshot,
         phase: 'idle',
+        scheduledApplyAt: null,
         lastUpgradedVersion: '0.16.13',
         lastUpgradedAt: new Date().toISOString(),
         lastError: null,
@@ -224,15 +332,12 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
   await page.locator('[data-testid="auto-update-apply-btn"]').click();
   await applyReq;
 
-  // Wait for first poll (phase='updating' with version already 0.16.13): MUST NOT show recovered yet!
-  await page.waitForFunction(() => true);
   await new Promise((r) => setTimeout(r, 1900));
   assert.equal(recoveryPolls >= 1, true);
   if (recoveryPolls === 1) {
     assert.equal((await section.innerText()).includes('更新重启已完成'), false);
   }
 
-  // Wait for second poll (persisted completed reconciliation): NOW shows recovered!
   await page.waitForFunction(
     () =>
       document
@@ -242,6 +347,5 @@ test('AutoUpdateSettings works at 390px in light & dark themes and CommandBar sh
     { timeout: 10_000 },
   );
   assert.equal(applyCount, 1);
-
   assert.deepEqual(pageErrors, []);
 });

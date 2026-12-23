@@ -1,96 +1,49 @@
-import { useEffect, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import type { AutoUpdateMode, PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
-import { isTransientOutage } from './restart-banner-utils.ts';
-import './workspace/auto-update.css';
+import {
+  AUTO_UPDATE_QUERY_KEY,
+  formatAutoUpdateTime,
+  isFutureTimestamp,
+  useAutoUpdateRecovery,
+  useAutoUpdateStatus,
+  useCountdownSeconds,
+  type AutoUpdateStatusInfo,
+  type PendingExtensionUpdateInfo,
+} from './useAutoUpdateRecovery.ts';
 
-export interface PendingExtensionUpdateInfo {
-  kind: 'plugin' | 'runtime';
-  id: string;
-  packageName: string;
-  currentVersion: string | null;
-  latestVersion: string;
-  registry?: string;
-}
+export { AUTO_UPDATE_QUERY_KEY, useAutoUpdateStatus };
+export type { AutoUpdateStatusInfo, PendingExtensionUpdateInfo };
 
-export interface AutoUpdateStatusInfo {
-  enabled: boolean;
-  checkIntervalMin: number;
-  idleGraceSec: number;
-  includeExtensions: boolean;
-  lastCheckedAt: string | null;
-  lastKnownLatest: string | null;
-  pendingExtensions: PendingExtensionUpdateInfo[];
-  phase: 'idle' | 'checking' | 'update_available' | 'deferred_busy' | 'updating' | 'failed';
-  lastAttemptAt: string | null;
-  lastUpgradedAt: string | null;
-  lastUpgradedVersion: string | null;
-  lastError: string | null;
-  pausedUntil: string | null;
-  skippedVersions: string[];
-  currentVersion: string;
-  eligible: boolean;
-  ineligibleReason: string | null;
-  ineligibleMessage: string | null;
-  canSelfRestart: boolean;
-  hasUpdate: boolean;
-  expectedReturnSec: number;
-}
-
-export const AUTO_UPDATE_QUERY_KEY = ['system', 'auto-update'] as const;
-
-const FIRST_POLL_DELAY_MS = 1500;
-const MAX_POLL_DELAY_MS = 6000;
-const WAIT_DEADLINE_MS = 180_000;
-
-export function useAutoUpdateStatus(
-  api: Pick<PierClient, 'requestJson'> | undefined,
-  enabled: boolean,
-) {
-  return useQuery({
-    queryKey: AUTO_UPDATE_QUERY_KEY,
-    enabled: Boolean(api && enabled),
-    staleTime: 60_000,
-    retry: false,
-    queryFn: ({ signal }) =>
-      api!.requestJson<AutoUpdateStatusInfo>('/api/system/auto-update', { signal }),
-  });
-}
-
-function formatCheckedTime(iso: string | null, isEn: boolean): string | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toLocaleTimeString(isEn ? 'en-US' : 'zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
+const COUNTDOWN_PRESETS = [30, 60, 120, 300] as const;
 
 export function AutoUpdateSettings({ api }: { api: PierClient }) {
   const { isEn, pick } = useLocale();
   const cache = useQueryClient();
-  const query = useAutoUpdateStatus(api, true);
-  const [applyPhase, setApplyPhase] = useState<
-    'idle' | 'submitting' | 'waiting' | 'recovered' | 'error'
-  >('idle');
-  const [applyError, setApplyError] = useState('');
-  const [confirmForceReason, setConfirmForceReason] = useState<string | null>(null);
-  const runIdRef = useRef(0);
-  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const query = useAutoUpdateStatus(api, true, { syncWhenScheduled: true });
+  const status = query.data;
+  const recovery = useAutoUpdateRecovery(api, status);
+  const {
+    applyPhase,
+    applyError,
+    confirmForceReason,
+    setConfirmForceReason,
+    applyNow,
+    deferMutation,
+  } = recovery;
 
-  useEffect(() => {
-    const timers = timersRef.current;
-    return () => {
-      runIdRef.current += 1;
-      timers.forEach((id) => clearTimeout(id));
-    };
-  }, []);
+  const remainingSec = useCountdownSeconds(
+    status?.phase === 'scheduled' ? status.scheduledApplyAt : null,
+  );
 
   const patchMutation = useMutation({
-    mutationFn: (patch: { enabled?: boolean; includeExtensions?: boolean }) =>
+    mutationFn: (patch: {
+      enabled?: boolean;
+      mode?: AutoUpdateMode;
+      countdownSec?: number;
+      includeExtensions?: boolean;
+    }) =>
       api.requestJson<AutoUpdateStatusInfo>('/api/system/auto-update', {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
@@ -111,169 +64,10 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
     },
   });
 
-  function schedule(delay: number): Promise<void> {
-    return new Promise((resolve) => {
-      const id = setTimeout(resolve, delay);
-      timersRef.current.push(id);
-    });
-  }
-
-  async function waitForRecovery(
-    runId: number,
-    before: {
-      version: string;
-      targetVersion: string | null;
-      skipped: ReadonlySet<string>;
-      lastUpgradedAt: string | null;
-    },
-  ) {
-    const startedAt = Date.now();
-    let delay = FIRST_POLL_DELAY_MS;
-    let observedOutage = false;
-    while (runId === runIdRef.current) {
-      if (Date.now() - startedAt > WAIT_DEADLINE_MS) {
-        setApplyPhase('error');
-        setApplyError(
-          pick(
-            '等待服务恢复超时，请刷新页面或运行 pier status 查看更新结果。',
-            'Timed out waiting for the service to come back. Refresh or run `pier status`.',
-          ),
-        );
-        return;
-      }
-      await schedule(delay);
-      if (runId !== runIdRef.current) return;
-      try {
-        const snapshot = await api.requestJson<AutoUpdateStatusInfo>('/api/system/auto-update');
-        if (runId !== runIdRef.current) return;
-        const addedSkip = snapshot.skippedVersions.some((v) => !before.skipped.has(v));
-        if (snapshot.phase === 'failed' || addedSkip) {
-          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setApplyPhase('error');
-          setApplyError(
-            snapshot.lastError ||
-              pick(
-                '更新失败并已自动回滚至原版本，已加入跳过列表以避免循环重启。',
-                'Update failed and rolled back automatically; the failing version was skipped.',
-              ),
-          );
-          return;
-        }
-        // P2-1: Wait for persisted post-verify `completed` reconciliation rather than
-        // declaring success on transient version change during the 2s verification window.
-        const upgradeCompleted =
-          snapshot.phase === 'idle' &&
-          !snapshot.lastError &&
-          snapshot.lastUpgradedAt !== null &&
-          snapshot.lastUpgradedAt !== before.lastUpgradedAt &&
-          (!before.targetVersion || snapshot.lastUpgradedVersion === before.targetVersion);
-        if (upgradeCompleted) {
-          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setApplyPhase('recovered');
-          return;
-        }
-        if (observedOutage && snapshot.phase !== 'updating') {
-          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setApplyPhase('error');
-          setApplyError(
-            snapshot.lastError ||
-              pick(
-                '服务已恢复，但未确认升级完成，请检查更新日志或稍后重试。',
-                'Service recovered without confirmed completion. Check logs or retry later.',
-              ),
-          );
-          return;
-        }
-        delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
-      } catch (error) {
-        if (runId !== runIdRef.current) return;
-        if (isTransientOutage(error)) {
-          observedOutage = true;
-          delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
-          continue;
-        }
-        setApplyPhase('error');
-        setApplyError(
-          pick(
-            '更新重启状态未知，请刷新页面确认。',
-            'Update restart status unknown; please refresh.',
-          ),
-        );
-        return;
-      }
-    }
-  }
-
-  async function handleApplyNow(force = false) {
-    const currentStatus = query.data;
-    const before = {
-      version: currentStatus?.currentVersion ?? '',
-      targetVersion: currentStatus?.lastKnownLatest ?? null,
-      skipped: new Set(currentStatus?.skippedVersions ?? []),
-      lastUpgradedAt: currentStatus?.lastUpgradedAt ?? null,
-    };
-    const runId = runIdRef.current + 1;
-    runIdRef.current = runId;
-    setApplyError('');
-    setConfirmForceReason(null);
-    setApplyPhase('submitting');
-    try {
-      const res = await api.requestJson<{ updating?: boolean; status?: AutoUpdateStatusInfo }>(
-        '/api/system/auto-update/apply',
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ force }),
-        },
-      );
-      if (runId !== runIdRef.current) return;
-      if (res.updating === false) {
-        if (res.status) cache.setQueryData(AUTO_UPDATE_QUERY_KEY, res.status);
-        setApplyPhase('idle');
-        return;
-      }
-    } catch (error) {
-      if (
-        error instanceof PierClientError &&
-        error.status === 409 &&
-        error.code === 'restart_in_progress'
-      ) {
-        // Another restart/upgrade is already in progress; join recovery polling.
-      } else if (
-        !force &&
-        error instanceof PierClientError &&
-        error.status === 409 &&
-        (error.code === 'daemon_busy' || error.code === 'auto_update_backed_off')
-      ) {
-        setApplyPhase('idle');
-        setConfirmForceReason(
-          error.message ||
-            pick(
-              '当前存在活跃任务或处于退避保护期，确认要强制更新并重启吗？',
-              'Active tasks or failure backoff detected. Force update and restart anyway?',
-            ),
-        );
-        return;
-      } else {
-        setApplyPhase('error');
-        setApplyError(
-          error instanceof PierClientError && error.message
-            ? error.message
-            : pick('触发更新失败，请稍后重试。', 'Failed to start update. Please retry.'),
-        );
-        return;
-      }
-    }
-    if (runId !== runIdRef.current) return;
-    setApplyPhase('waiting');
-    await waitForRecovery(runId, before);
-  }
-
-  const status = query.data;
   if (query.isPending) {
     return (
       <section className="settings-group auto-update-section" data-testid="auto-update-settings">
-        <h2>{pick('闲时自动更新', 'Idle Auto-Update')}</h2>
+        <h2>{pick('自动更新', 'Auto-Update')}</h2>
         <p className="auto-update-notice">{pick('正在读取更新状态…', 'Loading update status…')}</p>
       </section>
     );
@@ -282,47 +76,62 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
 
   const applying =
     applyPhase === 'submitting' || applyPhase === 'waiting' || status.phase === 'updating';
-  const busy = applying || checkMutation.isPending;
-  const checkedAtLabel = formatCheckedTime(status.lastCheckedAt, isEn);
+  const busy = applying || checkMutation.isPending || deferMutation.isPending;
+  const checkedAtLabel = formatAutoUpdateTime(status.lastCheckedAt, isEn);
+  const isSnoozedNow = isFutureTimestamp(status.snoozedUntil);
+  const snoozedUntilLabel = isSnoozedNow ? formatAutoUpdateTime(status.snoozedUntil, isEn) : null;
+  const isScheduled = status.phase === 'scheduled' && Boolean(status.scheduledApplyAt);
 
   const badgeTone =
     status.phase === 'failed'
       ? 'is-error'
-      : status.phase === 'deferred_busy'
+      : status.phase === 'deferred_busy' || isSnoozedNow
         ? 'is-warn'
-        : status.hasUpdate
+        : isScheduled || status.hasUpdate
           ? 'is-available'
           : '';
 
   const badgeLabel = applying
     ? pick('正在更新并重启…', 'Updating & restarting…')
-    : status.phase === 'deferred_busy'
-      ? pick('有任务运行中，空闲后自动更新', 'Busy · deferred until idle')
-      : status.hasUpdate
-        ? status.lastKnownLatest
-          ? pick(`有新版本 v${status.lastKnownLatest}`, `Update v${status.lastKnownLatest}`)
-          : pick(
-              `${status.pendingExtensions.length} 个扩展可更新`,
-              `${status.pendingExtensions.length} extension update(s)`,
-            )
-        : status.phase === 'failed'
-          ? pick('上次更新失败，已退避保护', 'Last update failed · backed off')
-          : pick('已是最新', 'Up to date');
+    : isScheduled
+      ? pick(
+          `倒计时 ${remainingSec ?? status.countdownSec} 秒后自动更新`,
+          `Auto-updating in ${remainingSec ?? status.countdownSec}s`,
+        )
+      : isSnoozedNow && snoozedUntilLabel
+        ? pick(`已暂缓至 ${snoozedUntilLabel}`, `Snoozed until ${snoozedUntilLabel}`)
+        : status.phase === 'deferred_busy'
+          ? pick('有任务运行中，空闲后自动更新', 'Busy · deferred until idle')
+          : status.hasUpdate
+            ? status.lastKnownLatest
+              ? pick(`有新版本 v${status.lastKnownLatest}`, `Update v${status.lastKnownLatest}`)
+              : pick(
+                  `${status.pendingExtensions.length} 个扩展可更新`,
+                  `${status.pendingExtensions.length} extension update(s)`,
+                )
+            : status.phase === 'failed'
+              ? pick('上次更新失败，已退避保护', 'Last update failed · backed off')
+              : pick('已是最新', 'Up to date');
 
   return (
     <section className="settings-group auto-update-section" data-testid="auto-update-settings">
-      <h2>{pick('闲时自动更新', 'Idle Auto-Update')}</h2>
+      <h2>{pick('自动更新', 'Auto-Update')}</h2>
 
       <div className="settings-row">
         <div className="settings-row-copy">
           <strong id="setting-auto-update-enabled-title">
-            {pick('闲时自动更新', 'Idle auto-update')}
+            {pick('自动更新', 'Automatic updates')}
           </strong>
           <p id="setting-auto-update-enabled-desc">
-            {pick(
-              '空闲无任务自动升级并重启，失败自动回滚',
-              'Automatically upgrades and restarts when idle with no active tasks, rolling back on failure.',
-            )}
+            {status.mode === 'countdown'
+              ? pick(
+                  '发现新版本后弹出预告倒计时，可随时暂缓或跳过；更新不中断运行中会话，失败自动回滚。',
+                  'Shows a countdown notice when a new version arrives so you can snooze or skip; running sessions stay active and failures roll back automatically.',
+                )
+              : pick(
+                  '空闲无任务自动升级并重启，失败自动回滚。',
+                  'Automatically upgrades and restarts when idle with no active tasks, rolling back on failure.',
+                )}
           </p>
         </div>
         <button
@@ -339,6 +148,89 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
           <span className="settings-switch-thumb" aria-hidden="true" />
         </button>
       </div>
+
+      {status.eligible && (
+        <div className="settings-row auto-update-strategy-row">
+          <div className="settings-row-copy">
+            <strong id="setting-auto-update-mode-title">{pick('更新策略', 'Update policy')}</strong>
+            <p id="setting-auto-update-mode-desc">
+              {status.mode === 'countdown'
+                ? pick(
+                    '预告倒计时到期后直接先安装再短闪重启（1–2 秒），运行中会话继续运行。',
+                    'Installs first then performs a 1–2s restart after countdown; running sessions stay alive.',
+                  )
+                : pick(
+                    `等待所有会话与交互流连续空闲 ${status.idleGraceSec} 秒后再自动更新。`,
+                    `Waits for all sessions and streams to stay idle for ${status.idleGraceSec}s before updating.`,
+                  )}
+            </p>
+          </div>
+          <div
+            className="auto-update-segmented"
+            role="radiogroup"
+            aria-labelledby="setting-auto-update-mode-title"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={status.mode === 'countdown'}
+              className={`auto-update-seg-btn${status.mode === 'countdown' ? ' is-active' : ''}`}
+              data-testid="setting-auto-update-mode-countdown"
+              disabled={patchMutation.isPending || applying}
+              onClick={() => patchMutation.mutate({ mode: 'countdown' })}
+            >
+              {pick('预告倒计时（推荐）', 'Countdown (Recommended)')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={status.mode === 'idle'}
+              className={`auto-update-seg-btn${status.mode === 'idle' ? ' is-active' : ''}`}
+              data-testid="setting-auto-update-mode-idle"
+              disabled={patchMutation.isPending || applying}
+              onClick={() => patchMutation.mutate({ mode: 'idle' })}
+            >
+              {pick('仅空闲时更新', 'Idle only')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {status.eligible && status.mode === 'countdown' && (
+        <div className="settings-row auto-update-strategy-row">
+          <div className="settings-row-copy">
+            <strong id="setting-auto-update-countdown-title">
+              {pick('预告倒计时时长', 'Countdown duration')}
+            </strong>
+            <p id="setting-auto-update-countdown-desc">
+              {pick(
+                '倒计时期间顶部提示条可随时点「暂缓 1 小时」或「跳过此版本」。',
+                'You can snooze for 1 hour or skip the version from the top banner during the countdown.',
+              )}
+            </p>
+          </div>
+          <div
+            className="auto-update-segmented"
+            role="radiogroup"
+            aria-labelledby="setting-auto-update-countdown-title"
+          >
+            {COUNTDOWN_PRESETS.map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                role="radio"
+                aria-checked={status.countdownSec === sec}
+                className={`auto-update-seg-btn${status.countdownSec === sec ? ' is-active' : ''}`}
+                data-testid={`setting-auto-update-countdown-${sec}`}
+                disabled={patchMutation.isPending || applying}
+                onClick={() => patchMutation.mutate({ countdownSec: sec })}
+              >
+                {sec}s
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {status.eligible && (
         <div className="settings-row">
@@ -390,6 +282,24 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
           </p>
         )}
 
+        {isScheduled && (
+          <p className="auto-update-notice" data-testid="auto-update-scheduled-note">
+            {pick(
+              `将在 ${remainingSec ?? status.countdownSec} 秒后自动更新（不中断运行中会话，仅短闪 1–2 秒）。`,
+              `Auto-updating in ${remainingSec ?? status.countdownSec}s (running sessions stay active; 1–2s reconnect).`,
+            )}
+          </p>
+        )}
+
+        {isSnoozedNow && snoozedUntilLabel && (
+          <p className="auto-update-notice" data-testid="auto-update-snoozed-note">
+            {pick(
+              `本次更新已暂缓至 ${snoozedUntilLabel}，到期后将重新提醒；也可随时点击「立即更新并重启」。`,
+              `Update snoozed until ${snoozedUntilLabel}. You can still update immediately at any time.`,
+            )}
+          </p>
+        )}
+
         {status.pendingExtensions.length > 0 && (
           <ul className="auto-update-ext-list" data-testid="auto-update-pending-extensions">
             {status.pendingExtensions.map((ext) => (
@@ -426,6 +336,11 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
             {patchMutation.error.message}
           </p>
         )}
+        {deferMutation.error instanceof Error && (
+          <p className="auto-update-notice is-error" role="alert">
+            {deferMutation.error.message}
+          </p>
+        )}
 
         {confirmForceReason && (
           <div className="auto-update-confirm" role="alert" data-testid="auto-update-force-confirm">
@@ -436,7 +351,7 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
                 className="btn btn-primary"
                 data-testid="auto-update-force-apply-btn"
                 disabled={busy}
-                onClick={() => void handleApplyNow(true)}
+                onClick={() => void applyNow(true)}
               >
                 {pick('仍要强制更新并重启', 'Force update & restart anyway')}
               </button>
@@ -467,12 +382,35 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
               className="btn btn-primary"
               data-testid="auto-update-apply-btn"
               disabled={busy || !status.hasUpdate}
-              onClick={() => void handleApplyNow(false)}
+              onClick={() => void applyNow(false)}
             >
               {applying
                 ? pick('正在更新并重启…', 'Updating & restarting…')
                 : pick('立即更新并重启', 'Update & restart now')}
             </button>
+          )}
+
+          {status.eligible && isScheduled && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                data-testid="auto-update-snooze-btn"
+                disabled={busy}
+                onClick={() => deferMutation.mutate({ minutes: 60 })}
+              >
+                {pick('暂缓 1 小时', 'Snooze 1h')}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-testid="auto-update-skip-btn"
+                disabled={busy}
+                onClick={() => deferMutation.mutate({ skipVersion: true })}
+              >
+                {pick('跳过此版本', 'Skip version')}
+              </button>
+            </>
           )}
         </div>
       </div>

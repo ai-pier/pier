@@ -494,7 +494,7 @@ export function buildServer(dependencies: ServerDependencies) {
   ) {
     context.node.bindAutoUpdate(resolvedAutoUpdateScheduler, context.workspaceRestart);
   }
-  const isUpdatingForRestart = () => resolvedAutoUpdateScheduler.isUpdatingForRestart();
+  const isRestartFreezeActive = () => resolvedAutoUpdateScheduler.isRestartFreezeActive();
   registerPublicRoutes(context);
   registerResponseCompression(context.app);
 
@@ -513,7 +513,9 @@ export function buildServer(dependencies: ServerDependencies) {
       registerProviderRoutes(api, context);
       registerModelCatalogRoutes(api, context);
       await api.register(fastifySSE.default);
-      registerDeviceRoutes(api, context);
+      registerDeviceRoutes(api, context, (phase) =>
+        resolvedAutoUpdateScheduler.notifyMaintenancePhase(phase),
+      );
       registerWorkspaceRoutes(api, context);
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);
@@ -532,7 +534,7 @@ export function buildServer(dependencies: ServerDependencies) {
         context.workspaceRestart,
       );
       registerDeviceAutoUpdateRoutes(api, context, resolvedAutoUpdateScheduler);
-      await registerPluginRoutes(api, context, isUpdatingForRestart);
+      await registerPluginRoutes(api, context, isRestartFreezeActive);
     },
     { prefix: '/api' },
   );

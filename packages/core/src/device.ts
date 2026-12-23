@@ -87,10 +87,13 @@ export interface DevicePairRedeemInput {
   name?: string;
 }
 
+export type AutoUpdateMode = 'countdown' | 'idle';
+
 export type AutoUpdatePhase =
   | 'idle'
   | 'checking'
   | 'update_available'
+  | 'scheduled'
   | 'deferred_busy'
   | 'updating'
   | 'failed';
@@ -113,6 +116,8 @@ export interface AutoUpdatePendingExtension {
 
 export interface AutoUpdateStatus {
   enabled: boolean;
+  mode: AutoUpdateMode;
+  countdownSec: number;
   checkIntervalMin: number;
   idleGraceSec: number;
   includeExtensions: boolean;
@@ -120,6 +125,8 @@ export interface AutoUpdateStatus {
   lastKnownLatest: string | null;
   pendingExtensions: AutoUpdatePendingExtension[];
   phase: AutoUpdatePhase;
+  scheduledApplyAt: string | null;
+  snoozedUntil: string | null;
   lastAttemptAt: string | null;
   lastUpgradedAt: string | null;
   lastUpgradedVersion: string | null;
