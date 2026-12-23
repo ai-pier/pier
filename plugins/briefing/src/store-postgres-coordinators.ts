@@ -8,6 +8,7 @@ import {
 import {
   buildPostgresV1ToV2MigrationStatements,
   buildPostgresV2Statements,
+  buildPostgresV2ToV3MigrationStatements,
   type PostgresBriefingTables,
 } from './store-migrations.ts';
 import {
@@ -38,16 +39,27 @@ export async function runPostgresBriefingMigrations(
        VALUES ('briefing', 1, '001_briefing_initial'), ('briefing', 2, '002_briefing_multi_coordinator')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
-    return;
-  }
-
-  if (versions.has(1) && !versions.has(2)) {
+    versions.add(1);
+    versions.add(2);
+  } else if (versions.has(1) && !versions.has(2)) {
     for (const stmt of buildPostgresV1ToV2MigrationStatements(tables)) {
       await tx.query(stmt);
     }
     await tx.query(
       `INSERT INTO ${migrationsTable} (plugin_id, version, name)
        VALUES ('briefing', 2, '002_briefing_multi_coordinator')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+    versions.add(2);
+  }
+
+  if (!versions.has(3)) {
+    for (const stmt of buildPostgresV2ToV3MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 3, '003_briefing_overview_enabled')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   }
@@ -69,19 +81,21 @@ export class PostgresBriefingCoordinatorRepo {
     );
     return res.rows[0]
       ? rowToOwnerPrefs(res.rows[0])
-      : { ownerId, updatedAt: new Date().toISOString() };
+      : { ownerId, overviewEnabled: false, updatedAt: new Date().toISOString() };
   }
 
   async saveOwnerPrefs(prefs: BriefingOwnerPrefs): Promise<BriefingOwnerPrefs> {
     await this.db.query(
-      `INSERT INTO ${this.t.ownerPrefs} (owner_id, hint_dismissed_at, default_coordinator_id, updated_at)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO ${this.t.ownerPrefs} (owner_id, overview_enabled, hint_dismissed_at, default_coordinator_id, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (owner_id) DO UPDATE SET
+         overview_enabled = EXCLUDED.overview_enabled,
          hint_dismissed_at = EXCLUDED.hint_dismissed_at,
          default_coordinator_id = EXCLUDED.default_coordinator_id,
          updated_at = EXCLUDED.updated_at`,
       [
         prefs.ownerId,
+        prefs.overviewEnabled,
         prefs.hintDismissedAt ?? null,
         prefs.defaultCoordinatorId ?? null,
         prefs.updatedAt,

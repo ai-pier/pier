@@ -5,7 +5,11 @@ import {
   type BriefingDigestState,
   type BriefingOwnerPrefs,
 } from './model.ts';
-import { SQLITE_MIGRATE_V1_TO_V2_SQL, SQLITE_V2_SCHEMA_SQL } from './store-migrations.ts';
+import {
+  SQLITE_MIGRATE_V1_TO_V2_SQL,
+  SQLITE_MIGRATE_V2_TO_V3_SQL,
+  SQLITE_V2_SCHEMA_SQL,
+} from './store-migrations.ts';
 import {
   rowToCoordinator,
   rowToDigestState,
@@ -30,6 +34,21 @@ export function initSqliteBriefingSchema(db: DatabaseSync): void {
   } else {
     db.exec(SQLITE_V2_SCHEMA_SQL);
   }
+
+  const prefsCols = db.prepare('PRAGMA table_info(briefing_owner_prefs)').all() as Array<{
+    name?: string;
+  }>;
+  const hasOverviewEnabled = prefsCols.some((c) => c.name === 'overview_enabled');
+  if (!hasOverviewEnabled) {
+    db.exec('BEGIN');
+    try {
+      db.exec(SQLITE_MIGRATE_V2_TO_V3_SQL);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
 }
 
 export class SqliteBriefingCoordinatorRepo {
@@ -52,21 +71,25 @@ export class SqliteBriefingCoordinatorRepo {
       'SELECT * FROM briefing_owner_prefs WHERE owner_id = ?',
       ownerId,
     );
-    return row ? rowToOwnerPrefs(row) : { ownerId, updatedAt: new Date().toISOString() };
+    return row
+      ? rowToOwnerPrefs(row)
+      : { ownerId, overviewEnabled: false, updatedAt: new Date().toISOString() };
   }
 
   saveOwnerPrefs(prefs: BriefingOwnerPrefs): BriefingOwnerPrefs {
     this.db
       .prepare(
-        `INSERT INTO briefing_owner_prefs (owner_id, hint_dismissed_at, default_coordinator_id, updated_at)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO briefing_owner_prefs (owner_id, overview_enabled, hint_dismissed_at, default_coordinator_id, updated_at)
+         VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(owner_id) DO UPDATE SET
+           overview_enabled = excluded.overview_enabled,
            hint_dismissed_at = excluded.hint_dismissed_at,
            default_coordinator_id = excluded.default_coordinator_id,
            updated_at = excluded.updated_at`,
       )
       .run(
         prefs.ownerId,
+        prefs.overviewEnabled ? 1 : 0,
         prefs.hintDismissedAt ?? null,
         prefs.defaultCoordinatorId ?? null,
         prefs.updatedAt,

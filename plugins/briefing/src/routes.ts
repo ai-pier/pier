@@ -16,6 +16,7 @@ import {
   briefingSnoozeSchema,
   briefingSources,
   briefingUpsertItemSchema,
+  briefingVisibilitySchema,
   type BriefingItemStatus,
   type BriefingPriority,
   type BriefingSource,
@@ -70,6 +71,19 @@ export function registerBriefingRoutes(api: FastifyInstance, service: BriefingSe
 
   api.post('/plugins/briefing/onboarding/dismiss', async (req) => {
     return service.dismissOnboardingHint(req);
+  });
+
+  api.post('/plugins/briefing/onboarding/activate', async (req) => {
+    return service.activateOverview(req);
+  });
+
+  api.post('/plugins/briefing/onboarding/visibility', async (req) => {
+    const data = parseBody(briefingVisibilitySchema, req.body);
+    return service.setOverviewVisibility(req, data.enabled);
+  });
+
+  api.post('/plugins/briefing/onboarding/reset-hint', async (req) => {
+    return service.resetOnboardingHint(req);
   });
 
   api.get<{

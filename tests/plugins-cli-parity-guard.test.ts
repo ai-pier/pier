@@ -203,6 +203,18 @@ const ROUTE_TO_CLI_COMMAND_MAP: Readonly<Record<string, RouteCliMapping>> = {
     pluginId: 'briefing',
     commandPath: ['briefing', 'onboarding', 'dismiss'],
   },
+  'POST /plugins/briefing/onboarding/activate': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'onboarding', 'activate'],
+  },
+  'POST /plugins/briefing/onboarding/visibility': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'visibility'],
+  },
+  'POST /plugins/briefing/onboarding/reset-hint': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'onboarding', 'reset-hint'],
+  },
   'GET /plugins/briefing/items': { pluginId: 'briefing', commandPath: ['briefing', 'list'] },
   'POST /plugins/briefing/items/upsert': {
     pluginId: 'briefing',

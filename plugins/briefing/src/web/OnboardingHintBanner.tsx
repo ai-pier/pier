@@ -2,65 +2,48 @@ import { pick, type BriefingOnboardingHint } from './types.ts';
 
 export interface OnboardingHintBannerProps {
   hint: BriefingOnboardingHint | null | undefined;
+  hidden?: boolean;
   isEn: boolean;
   busy?: boolean;
-  compact?: boolean;
-  onEnableGlobalCoordinator(): void;
+  onActivateOverview(): void;
   onDismiss(): void;
 }
 
 export function OnboardingHintBanner({
   hint,
+  hidden = false,
   isEn,
   busy = false,
-  compact = false,
-  onEnableGlobalCoordinator,
+  onActivateOverview,
   onDismiss,
 }: OnboardingHintBannerProps) {
-  if (!hint?.shouldShow) return null;
+  if (hidden || !hint?.shouldShow) return null;
 
-  const summaryZh =
-    hint.reason === 'many_groups'
-      ? `检测到你有 ${hint.activeGroupCount} 个活跃事项/分组${hint.waitingLeadCount > 0 ? `（含 ${hint.waitingLeadCount} 个待介入主控）` : ''}，可一键开启全局总控统一收集待拍板与过夜进展`
-      : `检测到你同时有 ${hint.waitingLeadCount} 个待介入独立/主控会话，可一键开启全局总控统一收集待拍板与过夜进展`;
-
-  const summaryEn =
-    hint.reason === 'many_groups'
-      ? `Detected ${hint.activeGroupCount} active groups${hint.waitingLeadCount > 0 ? ` (${hint.waitingLeadCount} waiting leads)` : ''}. Enable a Global Coordinator to summarize decisions & overnight progress.`
-      : `Detected ${hint.waitingLeadCount} sessions waiting for your input. Enable a Global Coordinator to unify decisions & overnight progress.`;
+  const count = hint.waitingSessionCount || hint.waitingCount;
+  const summaryZh = `发现有 ${count} 个会话待拍板已积压，开启「总览」统一处理与统筹？`;
+  const summaryEn = `${count} sessions have pending decisions waiting. Enable Overview to handle them together?`;
 
   return (
     <aside
-      className={`pier-briefing-hint-banner${compact ? ' is-compact' : ''}`}
+      className="pier-briefing-sidebar-banner"
       role="status"
-      data-testid={compact ? 'briefing-home-onboarding-hint' : 'briefing-onboarding-hint'}
+      data-testid="briefing-sidebar-onboarding-hint"
     >
-      <div className="pier-briefing-hint-copy">
-        <strong>
-          {pick(isEn, '需要帮你统一收拢待拍板吗？', 'Unify decisions across parallel tracks?')}
-        </strong>
-        <p>{pick(isEn, summaryZh, summaryEn)}</p>
-      </div>
-      <div className="pier-briefing-hint-actions">
+      <p className="pier-briefing-sidebar-banner-copy">{pick(isEn, summaryZh, summaryEn)}</p>
+      <div className="pier-briefing-sidebar-banner-actions">
         <button
           type="button"
           className="pier-briefing-btn is-primary"
-          data-testid={
-            compact ? 'briefing-home-onboarding-enable-btn' : 'briefing-onboarding-enable-btn'
-          }
+          data-testid="briefing-sidebar-onboarding-enable-btn"
           disabled={busy}
-          onClick={onEnableGlobalCoordinator}
+          onClick={onActivateOverview}
         >
-          {busy
-            ? pick(isEn, '开启中…', 'Enabling…')
-            : pick(isEn, '一键开启全局总控', 'Enable Global Coordinator')}
+          {busy ? pick(isEn, '开启中…', 'Enabling…') : pick(isEn, '一键开启', 'Enable Overview')}
         </button>
         <button
           type="button"
           className="pier-briefing-btn is-ghost"
-          data-testid={
-            compact ? 'briefing-home-onboarding-dismiss-btn' : 'briefing-onboarding-dismiss-btn'
-          }
+          data-testid="briefing-sidebar-onboarding-dismiss-btn"
           disabled={busy}
           onClick={onDismiss}
         >

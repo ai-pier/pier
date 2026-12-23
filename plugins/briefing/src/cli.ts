@@ -59,18 +59,19 @@ export function registerCli(ctx: PierPluginCliContext): void {
   const program = ctx.program as Command;
   const briefing = program
     .command('briefing')
-    .description('待我处理队列与多实例总控管理（@ai-pier/plugin-briefing）');
+    .description('总览（Overview）与多实例总控管理（@ai-pier/plugin-briefing）');
 
   briefing
     .command('status')
-    .description('查看待我处理统计、多总控实例状态、渐进提示与下次定时计划')
+    .description('查看总览状态、入口显隐、多总控实例、积压提醒与下次定时计划')
     .option('--coordinator <id>', '按指定总控实例 ID 查看状态')
     .option('--json', '以 JSON 格式输出')
     .action(async (opts: { coordinator?: string; json?: boolean }) => {
       const data = await createClient(ctx).status(opts.coordinator);
       const enabledCount = data.coordinators.filter((c) => c.enabled).length;
       const lines = [
-        `待我处理总数: ${data.counts.actionable}（🔴待拍板 ${data.counts.urgent} / ⚠️异常 ${data.counts.failed} / 🟡待验收 ${data.counts.review} / 📋简报 ${data.counts.digest} / 暂缓 ${data.counts.snoozed}）`,
+        `总览主导航入口: ${data.overviewEnabled ? '已开启' : '已隐藏（可 pier briefing visibility --show 开启）'}`,
+        `总览待处理总数: ${data.counts.actionable}（🔴待拍板 ${data.counts.urgent} / ⚠️异常 ${data.counts.failed} / 🟡待验收 ${data.counts.review} / 📋简报 ${data.counts.digest} / 暂缓 ${data.counts.snoozed}）`,
         `总控实例: ${data.coordinators.length} 个（已启用 ${enabledCount} 个）${data.activeCoordinatorId ? ` | 当前=${data.activeCoordinatorId}` : ''}`,
         `模式: ${data.config.deterministicOnly ? '仅确定性队列（0 模型）' : '确定性底座 + AI 总控归纳'}`,
         `总控会话: ${data.config.coordinatorSessionId ?? '未绑定'}`,
@@ -82,7 +83,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   briefing
     .command('list')
-    .description('列出待我处理队列条目')
+    .description('列出总览待处理队列条目')
     .option('--coordinator <id>', '按指定总控实例作用域过滤')
     .option('--status <status>', '状态过滤（open,snoozed,resolved,dismissed,all）', 'open,snoozed')
     .option('--priority <priority>', `优先级过滤（${briefingPriorities.join('|')}）`)
@@ -240,7 +241,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   briefing
     .command('digest')
-    .description('手动触发一次待我处理整理（立即整理）')
+    .description('手动触发一次总览整理（立即整理）')
     .option('--coordinator <id>', '目标总控实例 ID')
     .option('--no-force', '仅当存在新缓冲或待办时执行')
     .option('--json', '以 JSON 格式输出')
@@ -281,7 +282,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     parseIntOpt,
   });
 
-  const configCmd = briefing.command('config').description('查看或修改待我处理与总控配置');
+  const configCmd = briefing.command('config').description('查看或修改总览与总控配置');
   configCmd
     .command('get')
     .description('读取当前配置与默认提示词')
@@ -350,7 +351,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
         if (opts.resetPrompt) patch.resetPrompt = true;
 
         const data = await createClient(ctx).updateConfig(patch);
-        emitResult(ctx, program, opts, data, '已更新 Briefing 配置。');
+        emitResult(ctx, program, opts, data, '已更新总览配置。');
       },
     );
 

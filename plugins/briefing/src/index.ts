@@ -38,6 +38,8 @@ export { briefingTools } from './tools.ts';
 
 export interface BriefingPluginOptions {
   digestTimeoutMs?: number;
+  onboardingBacklogMs?: number;
+  now?: () => number;
 }
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
@@ -54,16 +56,16 @@ function readSkillBody(): string {
 }
 
 export const briefingSkillSummary = [
-  '## Needs-You Queue & Multi-Instance Coordinators (`@ai-pier/plugin-briefing`)',
+  '## Overview & Multi-Instance Coordinators (`@ai-pier/plugin-briefing`)',
   '',
-  'Zero-token deterministic Needs-You queue by default (0 auto-enabled AI coordinators, progressive dismissible hint) with 1..N scoped AI Coordinator instances, per-instance policy memory, editable prompt, debounce/morning/evening/cron digesting, and fail-visible degradation (`pier briefing status|list|reply|resolve|snooze|dismiss|digest|chat|coordinator|onboarding|config|memory|audits`, MCP tools `briefing_*`).',
+  'Zero-token deterministic Overview queue (hidden in primary nav until activated, progressive overdue-backlog hint in sidebar) with 1..N scoped AI Coordinator instances, per-instance policy memory, editable prompt, debounce/morning/evening/cron digesting, and fail-visible degradation (`pier briefing status|list|reply|resolve|snooze|dismiss|digest|chat|coordinator|onboarding|visibility|config|memory|audits`, MCP tools `briefing_*`).',
 ].join('\n');
 
 export const briefingSkillBundles: readonly PierPluginSkillBundle[] = [
   {
     name: 'pier-briefing',
     description:
-      'Operate the AI Pier Needs-You queue and multi-instance Briefing Coordinators (0-model deterministic default, progressive hint, scoped coordinators, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.',
+      'Operate the AI Pier Overview queue and multi-instance Coordinators (0-model deterministic default, progressive backlog hint, visibility toggle, scoped coordinators, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.',
     body: readSkillBody,
   },
 ];
@@ -72,9 +74,9 @@ export function createBriefingPlugin(options: BriefingPluginOptions = {}): PierP
   return {
     protocolVersion: pluginProtocolVersion,
     id: 'briefing',
-    name: 'Briefing & Global Coordinator',
+    name: 'Overview',
     description:
-      'Zero-token deterministic Needs-You queue paired with a standard Global Coordinator session, policy memory, editable prompt, and scheduled digests.',
+      'Overview · Zero-token deterministic decision queue paired with optional multi-instance coordinators, policy memory, editable prompt, and scheduled digests.',
     version: manifest.version,
     scope: 'hub-only',
     cli: registerCli,
@@ -105,7 +107,17 @@ export function createBriefingPlugin(options: BriefingPluginOptions = {}): PierP
           ? rawTimeout
           : undefined;
 
-      const service = new BriefingService(host, store, { digestTimeoutMs });
+      const rawBacklogMs = options.onboardingBacklogMs ?? host.options?.onboardingBacklogMs;
+      const onboardingBacklogMs =
+        typeof rawBacklogMs === 'number' && Number.isFinite(rawBacklogMs) && rawBacklogMs >= 0
+          ? rawBacklogMs
+          : undefined;
+
+      const service = new BriefingService(host, store, {
+        digestTimeoutMs,
+        onboardingBacklogMs,
+        now: options.now,
+      });
 
       host.registerRoutes(
         (rawApi) => {

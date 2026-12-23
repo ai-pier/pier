@@ -60,9 +60,9 @@ export const bundledPluginDisplay = {
     en: 'Bidirectional cross-device sync for memories, skills, rules and MCP configs with lossless rollback.',
   },
   briefing: {
-    name: 'Briefing',
+    name: 'Overview',
     icon: 'bell',
-    zh: '待我处理队列与全局总控：0 Token 确定性事件底座、自动消单、可配总控记忆与定时归纳。',
-    en: 'Needs-You queue & Global Coordinator with 0-token deterministic event base, policy memory, and scheduled digests.',
+    zh: '总览 · 统一收拢待拍板、多事项统筹与 0 Token 确定性队列，默认静默按需开启。',
+    en: 'Overview · Unify pending decisions and multi-matter coordination with a 0-token deterministic queue, enabled on demand.',
   },
 } as const;

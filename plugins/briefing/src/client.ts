@@ -73,6 +73,27 @@ export class BriefingClient {
     );
   }
 
+  activateOverview(): Promise<BriefingStatusSnapshot> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/onboarding/activate',
+      jsonInit('POST', {}),
+    );
+  }
+
+  setOverviewVisibility(enabled: boolean): Promise<BriefingStatusSnapshot> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/onboarding/visibility',
+      jsonInit('POST', { enabled }),
+    );
+  }
+
+  resetOnboardingHint(): Promise<{ onboardingHint: BriefingOnboardingHint }> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/onboarding/reset-hint',
+      jsonInit('POST', {}),
+    );
+  }
+
   listItems(query?: {
     coordinatorId?: string;
     status?: string;

@@ -48,7 +48,7 @@ export function CoordinatorInstanceBar({
         >
           <span className="pier-briefing-instance-dot is-det" aria-hidden="true" />
           <span className="pier-briefing-instance-name">
-            {pick(isEn, '全部待办（0 模型确定性）', 'All Needs-You (0-Model)')}
+            {pick(isEn, '全部总览（0 模型确定性）', 'All Overview (0-Model)')}
           </span>
           {detActionable > 0 && (
             <span className="pier-briefing-instance-count" data-testid="briefing-det-count">

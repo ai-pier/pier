@@ -22,33 +22,34 @@ async function assertNoHorizontalOverflow(page: Page, label: string): Promise<vo
 }
 
 test(
-  'plugin-briefing Web E2E: 0-coordinator default, progressive dismissible hint, multi-instance create/switch/delete, desktop 1440px + mobile 390px light & dark, zero native select',
-  { timeout: 60_000 },
+  'plugin-briefing Web E2E: hidden-by-default Overview, overdue-backlog sidebar hint (<30m vs >=30m), zero-restart activate/dismiss/settings toggle, multi-instance CRUD, desktop 1440px + mobile 390px light & dark, zero native select',
+  { timeout: 90_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-web-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
+    let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
     const delivered: Array<{ nativeId: string; text: string }> = [];
     const sessions: NativeSession[] = [
       {
         nativeId: 'sess-alpha',
         title: 'API Gateway Lead',
         cwd: dir,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
         activity: { state: 'waiting-approval' },
       },
       {
         nativeId: 'sess-beta',
         title: 'Docs Pipeline',
         cwd: dir,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
         activity: { state: 'waiting-input' },
       },
       {
         nativeId: 'sess-coord',
         title: 'Global Coordinator',
         cwd: dir,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
         activity: { state: 'idle' },
       },
     ];
@@ -86,7 +87,13 @@ test(
       journal,
       service: new PierService([{ adapter, source: 'codex.aaaaaaaaaaaaaaaaaaaaaaaa' }], () => true),
       webRoot: resolve('apps/web/dist'),
-      plugins: [createBriefingPlugin({ digestTimeoutMs: 1000 })],
+      plugins: [
+        createBriefingPlugin({
+          digestTimeoutMs: 1000,
+          onboardingBacklogMs: 30 * 60_000,
+          now: () => nowMs,
+        }),
+      ],
     });
     t.after(() => server.close());
 
@@ -124,7 +131,12 @@ test(
     const errors: string[] = [];
     const bindErrors = (page: Page, label: string) => {
       page.on('response', (res) => {
-        if (res.status() >= 400 && !res.url().endsWith('/api/devices')) {
+        if (
+          res.status() >= 400 &&
+          !res.url().endsWith('/api/devices') &&
+          !res.url().endsWith('/api/plugin-management') &&
+          !res.url().endsWith('/api/runtime-management')
+        ) {
           errors.push(`[${label}] HTTP ${res.status()} ${res.url()}`);
         }
       });
@@ -141,7 +153,7 @@ test(
       });
     };
 
-    // --- 1. Desktop 1440x900: 0-coordinator default + progressive dismissible hint ---
+    // --- 1. Fresh user (<30m backlog): Overview hidden in desktop rail & mobile tabbar, NO sidebar hint ---
     const desktop = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 1440, height: 900 },
@@ -150,38 +162,103 @@ test(
     bindErrors(desktop, 'desktop');
 
     await desktop.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await desktop.getByText('API Gateway Lead').waitFor();
+    assert.equal(
+      await desktop.locator('[data-workspace-view-tab="briefing"]').count(),
+      0,
+      'Fresh user must NOT see Overview tab in desktop left rail',
+    );
+    assert.equal(
+      await desktop.getByTestId('briefing-sidebar-onboarding-hint').count(),
+      0,
+      'Backlog <30m must NOT render sidebar onboarding hint',
+    );
+
+    // Check mobile 390px also hides Overview tab by default
+    const mobileFresh = await browser.newPage({
+      locale: 'zh-CN',
+      viewport: { width: 390, height: 844 },
+    });
+    mobileFresh.setDefaultTimeout(8000);
+    bindErrors(mobileFresh, 'mobile-fresh');
+    await mobileFresh.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await mobileFresh.getByTestId('mobile-tabbar').waitFor();
+    assert.equal(
+      await mobileFresh
+        .locator('[data-testid="mobile-tabbar"] [data-workspace-view-tab="briefing"]')
+        .count(),
+      0,
+      'Fresh user must NOT see Overview tab in mobile bottom bar',
+    );
+    await mobileFresh.close();
+
+    // --- 2. Advance clock by 40m (>=30m overdue backlog for 2 sessions) -> sidebar banner appears ---
+    nowMs += 40 * 60_000;
+    await desktop.reload();
+    const sidebarHint = desktop.getByTestId('briefing-sidebar-onboarding-hint');
+    await sidebarHint.waitFor();
+    assert.match(
+      await sidebarHint.innerText(),
+      /发现有 2 个会话待拍板已积压，开启「总览」统一处理与统筹/,
+    );
+    await assertNoHorizontalOverflow(desktop, 'desktop sidebar hint light');
+
+    // Dismiss hint -> disappears and persists across reload!
+    await desktop.getByTestId('briefing-sidebar-onboarding-dismiss-btn').click();
+    await sidebarHint.waitFor({ state: 'hidden' });
+    await desktop.reload();
+    await desktop.getByText('API Gateway Lead').waitFor();
+    assert.equal(await desktop.getByTestId('briefing-sidebar-onboarding-hint').count(), 0);
+
+    // --- 3. Plugin Manager -> Overview -> Settings: restore hint, then activate via sidebar banner ---
+    await desktop.getByRole('tab', { name: '插件管理' }).click();
+    const briefingPluginRow = desktop.getByTestId('plugin-briefing');
+    await briefingPluginRow.waitFor();
+    await briefingPluginRow.getByRole('button', { name: '配置' }).click();
+    await desktop.getByTestId('briefing-settings-panel').waitFor();
+    await desktop.getByTestId('briefing-settings-reset-hint-btn').click();
+    await desktop.getByTestId('briefing-settings-reset-hint-btn').waitFor({ state: 'hidden' });
+
+    // Return to Session Console -> sidebar banner reappears -> click 一键开启 -> zero-restart shows rail tab 总览 & navigates!
+    await desktop.getByRole('tab', { name: '会话工作台' }).click();
+    await sidebarHint.waitFor();
+    await desktop.getByTestId('briefing-sidebar-onboarding-enable-btn').click();
+
     const briefingTab = desktop.locator('[data-workspace-view-tab="briefing"]');
     await briefingTab.waitFor();
-
-    // Verify rail badge = 2 (the 2 deterministic waiting leads; 0 coordinators auto-created!)
+    assert.match(await briefingTab.innerText(), /总览/);
     const railBadge = desktop.getByTestId('rail-view-badge-briefing');
     await railBadge.waitFor();
     assert.equal((await railBadge.innerText()).trim(), '2');
 
-    await briefingTab.click();
     await desktop.getByTestId('briefing-view-root').waitFor();
     await desktop.getByTestId('briefing-deterministic-header').waitFor();
+    assert.match(await desktop.getByTestId('briefing-deterministic-header').innerText(), /总览/);
     await desktop.getByTestId(`briefing-card-${alphaDetId}`).waitFor();
     await assertNoHorizontalOverflow(desktop, 'desktop 0-coord light');
 
-    // Progressive onboarding hint must appear (>= 2 waiting leads & 0 enabled coordinators)
-    await desktop.getByTestId('briefing-onboarding-hint').waitFor();
-    await desktop.getByTestId('briefing-onboarding-dismiss-btn').click();
-    await desktop.getByTestId('briefing-onboarding-hint').waitFor({ state: 'hidden' });
+    // Verify zero AI coordinators were auto-created by activating Overview!
+    const coordsAfterActivate = (
+      await server.inject({ method: 'GET', url: '/api/plugins/briefing/coordinators', headers })
+    ).json<{ coordinators: unknown[] }>().coordinators;
+    assert.equal(coordsAfterActivate.length, 0);
 
-    // Reload -> dismissed hint must NOT reappear!
-    await desktop.reload();
-    await desktop.locator('[data-workspace-view-tab="briefing"]').click();
+    // --- 4. Plugin Settings zero-restart hide & re-enable ---
+    await desktop.getByRole('tab', { name: '插件管理' }).click();
+    await desktop.getByTestId('plugin-briefing').getByRole('button', { name: '配置' }).click();
+    await desktop.getByTestId('briefing-settings-hide-btn').click();
+    await briefingTab.waitFor({ state: 'hidden' });
+    await desktop.getByTestId('briefing-settings-enable-btn').click();
+    await briefingTab.waitFor();
     await desktop.getByTestId('briefing-view-root').waitFor();
-    assert.equal(await desktop.getByTestId('briefing-onboarding-hint').count(), 0);
 
-    // --- 2. Create 2 coordinator instances via UI modal (verify ZERO native <select>) ---
+    // --- 5. Create 2 coordinator instances via UI modal (verify ZERO native <select>) ---
     await desktop.getByTestId('briefing-new-coordinator-btn').click();
     await desktop.getByTestId('briefing-settings-modal').waitFor();
     assert.equal(
       await desktop.locator('select').count(),
       0,
-      'Briefing UI must never render native <select>',
+      'Overview UI must never render native <select>',
     );
     await desktop.getByTestId('briefing-coord-name-input').fill('全局总控');
     await desktop.getByTestId('briefing-save-settings-btn').click();
@@ -266,7 +343,7 @@ test(
     await assertNoHorizontalOverflow(desktop, 'desktop dark');
     await desktop.close();
 
-    // --- 3. Mobile 390x844 (Light & Dark) ---
+    // --- 6. Mobile 390x844 (Light & Dark) ---
     const mobile = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 390, height: 844 },
@@ -279,6 +356,7 @@ test(
       '[data-testid="mobile-tabbar"] [data-workspace-view-tab="briefing"]',
     );
     await mobileTab.waitFor();
+    assert.match(await mobileTab.innerText(), /总览/);
     await mobileTab.click();
     await mobile.getByTestId('briefing-view-root').waitFor();
     await mobile.getByTestId(`briefing-card-${betaDetId}`).waitFor();

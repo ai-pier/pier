@@ -269,6 +269,8 @@ export interface PierWorkspaceViewRegistration {
    */
   placement?: 'primary' | 'secondary';
   keepMounted?: boolean;
+  /** Optional dynamic visibility predicate evaluated on render (re-read on host.invalidate()). Defaults to visible. */
+  isVisible?(): boolean;
   /** Optional dynamic badge count rendered on desktop rail / mobile tab bar (re-read on host.invalidate()). */
   getBadgeCount?(): number | undefined;
   mount(container: PierWebContainer, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
@@ -296,6 +298,7 @@ export interface PierWebSlotContexts {
       options: PluginExecutionPickerOptions,
     ): PluginExecutionPickerHandle;
   };
+  'sidebar.banner': { isEn: boolean; locale: 'zh' | 'en'; hasActiveFilter: boolean };
   'sidebar.top': {
     sessions: readonly Session[];
     selectedSessionId?: string;

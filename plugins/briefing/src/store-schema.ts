@@ -170,6 +170,7 @@ export interface BriefingStoreLike {
 
 export interface BriefingOwnerPrefsRow {
   owner_id: string;
+  overview_enabled: number | boolean;
   hint_dismissed_at: string | null;
   default_coordinator_id: string | null;
   updated_at: string;
@@ -297,6 +298,7 @@ function asBool(val: number | boolean): boolean {
 export function rowToOwnerPrefs(row: BriefingOwnerPrefsRow): BriefingOwnerPrefs {
   return {
     ownerId: row.owner_id,
+    overviewEnabled: asBool(row.overview_enabled),
     ...(row.hint_dismissed_at ? { hintDismissedAt: row.hint_dismissed_at } : {}),
     ...(row.default_coordinator_id ? { defaultCoordinatorId: row.default_coordinator_id } : {}),
     updatedAt: row.updated_at,

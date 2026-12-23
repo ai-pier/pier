@@ -28,15 +28,18 @@ export function useWorkspaceViewPartition(view: string): WorkspaceViewPartition 
   const plugins = usePlugins();
   const pluginViews = plugins.listWorkspaceViews();
   const { primaryPluginViews, secondaryPluginViews } = useMemo(() => {
-    const primaryCandidates = pluginViews.filter((entry) => entry.view.placement !== 'secondary');
+    const visibleViews = pluginViews.filter(
+      (entry) => entry.view.isVisible?.() !== false || entry.key === view,
+    );
+    const primaryCandidates = visibleViews.filter((entry) => entry.view.placement !== 'secondary');
     return {
       primaryPluginViews: primaryCandidates.slice(0, MAX_PRIMARY_PLUGIN_VIEWS),
       secondaryPluginViews: [
         ...primaryCandidates.slice(MAX_PRIMARY_PLUGIN_VIEWS),
-        ...pluginViews.filter((entry) => entry.view.placement === 'secondary'),
+        ...visibleViews.filter((entry) => entry.view.placement === 'secondary'),
       ],
     };
-  }, [pluginViews]);
+  }, [pluginViews, view]);
   const isSecondaryViewActive = secondaryPluginViews.some((entry) => entry.key === view);
   return { primaryPluginViews, secondaryPluginViews, isSecondaryViewActive };
 }

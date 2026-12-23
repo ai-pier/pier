@@ -60,7 +60,7 @@ export function BriefingMemoryModal({
       className="pier-briefing-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={pick(isEn, '总控策略记忆与已代办审计', 'Coordinator Policy Memory & Audit')}
+      aria-label={pick(isEn, '总览总控记忆与已代办审计', 'Overview Coordinator Memory & Audit')}
       data-testid="briefing-memory-modal"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -68,7 +68,7 @@ export function BriefingMemoryModal({
     >
       <div className="pier-briefing-modal">
         <header className="pier-briefing-modal-head">
-          <h2>{pick(isEn, '总控策略记忆与审计', 'Coordinator Memory & Audits')}</h2>
+          <h2>{pick(isEn, '总览总控记忆与审计', 'Overview Coordinator Memory & Audits')}</h2>
           <button
             type="button"
             className="pier-briefing-btn is-ghost"

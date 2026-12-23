@@ -247,13 +247,56 @@ export function registerCoordinatorAndOnboardingCli(
       },
     );
 
-  const onboarding = briefing.command('onboarding').description('多事项渐进引导轻提示管理');
+  const onboarding = briefing.command('onboarding').description('总览渐进引导与积压提醒管理');
+  onboarding
+    .command('activate')
+    .description('一键开启主导航「总览」入口（0 Token 确定性模式，不强制创建 AI 总控）')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { json?: boolean }) => {
+      const data = await helpers.createClient(ctx).activateOverview();
+      helpers.emitResult(ctx, program, opts, data, '已开启主导航「总览」入口。');
+    });
+
   onboarding
     .command('dismiss')
-    .description('永久关闭「多事项开启全局总控」渐进轻提示（刷新不复弹）')
+    .description('静音侧栏「总览」积压超时轻提示（刷新不复弹）')
     .option('--json', '以 JSON 格式输出')
     .action(async (opts: { json?: boolean }) => {
       const data = await helpers.createClient(ctx).dismissOnboardingHint();
-      helpers.emitResult(ctx, program, opts, data, '已关闭全局总控渐进轻提示。');
+      helpers.emitResult(ctx, program, opts, data, '已静音「总览」积压轻提示。');
+    });
+
+  onboarding
+    .command('reset-hint')
+    .description('恢复「总览」积压超时轻提示（清除静音状态）')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { json?: boolean }) => {
+      const data = await helpers.createClient(ctx).resetOnboardingHint();
+      helpers.emitResult(ctx, program, opts, data, '已恢复「总览」积压轻提示。');
+    });
+
+  briefing
+    .command('visibility')
+    .description('零重启切换主导航「总览」入口显隐')
+    .option('--show', '在主导航中显示「总览」入口')
+    .option('--hide', '从主导航中隐藏「总览」入口')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { show?: boolean; hide?: boolean; json?: boolean }) => {
+      if (Boolean(opts.show) === Boolean(opts.hide)) {
+        throw new PierPluginCliError(
+          'invalid_argument',
+          'Please specify exactly one of --show or --hide.',
+          { exitCode: 2, recoverable: true },
+        );
+      }
+      const enabled = Boolean(opts.show);
+      const data = await helpers.createClient(ctx).setOverviewVisibility(enabled);
+      helpers.emitResult(
+        ctx,
+        program,
+        opts,
+        data,
+        enabled ? '已显示主导航「总览」入口。' : '已隐藏主导航「总览」入口。',
+      );
     });
 }
