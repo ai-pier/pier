@@ -52,6 +52,14 @@ export interface PierSessionSidebarProps {
   showShortcut?: boolean;
   /** Disable if the application already provides an overlay slot. */
   showPluginOverlays?: boolean;
+  /** Enable desktop right-edge drag resizing with safe min/max bounds. */
+  resizable?: boolean;
+  /** localStorage key for persisted desktop sidebar width (`false` disables persistence). */
+  widthStorageKey?: string | false;
+  defaultWidth?: number;
+  minWidth?: number;
+  maxWidth?: number;
+  minSiblingWidth?: number;
   allowRename?: boolean;
   allowArchive?: boolean;
   className?: string;

@@ -1,5 +1,32 @@
 const paths = {
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
+  folderOpen: (
+    <g>
+      <path d="M2 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v1H2V7Z" />
+      <path d="M2 10h20l-1.8 8a2 2 0 0 1-2 1.5H5.8a2 2 0 0 1-2-1.5L2 10Z" />
+    </g>
+  ),
+  pin: (
+    <g>
+      <path d="M12 17v5" />
+      <path d="M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9a2 2 0 0 0-1.1 1.8V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.7a2 2 0 0 0-1.1-1.8l-1.8-.9a2 2 0 0 1-1.1-1.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z" />
+    </g>
+  ),
+  moreHorizontal: (
+    <g>
+      <circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="18.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="5.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+    </g>
+  ),
+  gitBranch: (
+    <g>
+      <line x1="6" y1="3" x2="6" y2="15" />
+      <circle cx="18" cy="6" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M18 9a9 9 0 0 1-9 9" />
+    </g>
+  ),
   chevronRight: <path d="m9 18 6-6-6-6" />,
   chevronDown: <path d="m6 9 6 6 6-6" />,
   layers: (

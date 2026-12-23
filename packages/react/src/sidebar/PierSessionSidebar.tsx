@@ -23,7 +23,9 @@ import { SidebarTree, type SidebarTreeContext } from './SidebarTree.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
+import { useSidebarResize } from './useSidebarResize.ts';
 import { useRowMenu } from './RowMenu.tsx';
+import type { CSSProperties } from 'react';
 import type { PierSessionSidebarProps } from './types.ts';
 
 const STANDALONE_COLLAPSED_KEY = 'ai-pier.sidebar.standalone-collapsed.v1';
@@ -83,8 +85,22 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     allowRename = true,
     allowArchive = true,
     showPluginOverlays = true,
+    resizable = false,
+    widthStorageKey,
+    defaultWidth,
+    minWidth,
+    maxWidth,
+    minSiblingWidth,
   } = props;
   const isEn = locale === 'en';
+  const resize = useSidebarResize({
+    enabled: resizable,
+    storageKey: widthStorageKey,
+    defaultWidth,
+    minWidth,
+    maxWidth,
+    minSiblingWidth,
+  });
   const host = usePluginRuntime(props.host);
   const { providerLabels, renderSessionExtra, sessionMenuItems } = props;
   const data = useSidebarData(props, host);
@@ -334,15 +350,50 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     [scrollContainerRef],
   );
 
+  const sidebarStyle: CSSProperties | undefined =
+    resize.shouldApplyWidth && resize.effectiveWidth !== undefined
+      ? ({ '--pier-sidebar-width': `${resize.effectiveWidth}px` } as CSSProperties)
+      : undefined;
+
   return (
     <aside
+      ref={resize.asideRef}
       aria-label={isEn ? 'Session list' : '会话列表'}
       data-pier-ui=""
       data-pier-primitive="session-sidebar"
       data-pier-sidebar=""
       data-pier-theme={theme}
-      className={['pier-session-sidebar', props.className].filter(Boolean).join(' ')}
+      data-resizing={resize.resizing ? 'true' : undefined}
+      style={sidebarStyle}
+      className={['pier-session-sidebar', resize.resizing && 'is-resizing', props.className]
+        .filter(Boolean)
+        .join(' ')}
     >
+      {resize.active && (
+        <div
+          className="pier-sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={
+            isEn
+              ? 'Resize session sidebar (double-click to reset)'
+              : '拖拽调整会话栏宽度（双击复位）'
+          }
+          aria-valuemin={resize.minWidth}
+          aria-valuemax={resize.maxWidth}
+          aria-valuenow={resize.effectiveWidth}
+          tabIndex={0}
+          data-testid="sidebar-resizer"
+          title={isEn ? 'Drag to resize · Double-click to reset' : '拖拽调整宽度 · 双击复位默认'}
+          onPointerDown={resize.handlePointerDown}
+          onPointerMove={resize.handlePointerMove}
+          onPointerUp={resize.finishResize}
+          onPointerCancel={resize.finishResize}
+          onLostPointerCapture={resize.finishResize}
+          onDoubleClick={resize.resetWidth}
+          onKeyDown={resize.handleKeyDown}
+        />
+      )}
       <SidebarTools props={props} model={model} data={data} />
       {beforeScroll}
       <div className="side-scroll" ref={setScrollNode}>

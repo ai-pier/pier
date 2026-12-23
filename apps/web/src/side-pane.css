@@ -13,13 +13,13 @@
 
 @media (min-width: 1024px) and (max-width: 1360px) {
   .shell.has-side-pane .sidebar {
-    width: 248px;
+    width: min(var(--pier-sidebar-width, 248px), 280px);
   }
 }
 
 @media (min-width: 1361px) and (max-width: 1560px) {
   .shell.has-side-pane .sidebar {
-    width: 264px;
+    width: min(var(--pier-sidebar-width, 264px), 320px);
   }
 }
 

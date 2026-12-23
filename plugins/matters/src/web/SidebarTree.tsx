@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { PierWebPluginHost, PierWebSlotContexts } from '@ai-pier/core/plugin';
 import type { MattersClient } from '../client.ts';
 import {
@@ -19,10 +19,12 @@ import {
   type SubtreeStats,
   computeSubtreeStats,
 } from './sidebar-model.ts';
+import { readParallelTreeEnabled, subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import type { SidebarScope } from './sidebar-scope.ts';
 import type { SessionActions } from './session-actions.ts';
 import { createSessionRows } from './SidebarSessions.tsx';
 import { SidebarFilteredView, type ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
+import { ParallelMatterTree } from './ParallelMatterTree.tsx';
 import { useFocusedMatter } from './useFocusedMatter.tsx';
 import { useMatterPicker } from './useMatterPicker.tsx';
 
@@ -66,6 +68,16 @@ export function SidebarTree(props: SidebarProps) {
   } = props;
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [restoringMatterId, setRestoringMatterId] = useState('');
+  const [parallelTreeEnabled, setParallelTreeEnabled] = useState<boolean>(() =>
+    readParallelTreeEnabled(),
+  );
+  const [revealRequest, setRevealRequest] = useState<{ matterId: string; nonce: number } | null>(
+    null,
+  );
+  useEffect(
+    () => subscribeParallelTreeEnabled(() => setParallelTreeEnabled(readParallelTreeEnabled())),
+    [],
+  );
   const archivedMatters = useMemo(
     () =>
       workspace.matters
@@ -230,6 +242,12 @@ export function SidebarTree(props: SidebarProps) {
     onSelectScope: (rootId, drillId) => {
       if (hasActiveFilter) {
         setFilterScope(rootId, drillId);
+      } else if (parallelTreeEnabled && rootId !== STANDALONE_SCOPE) {
+        setRevealRequest((prev) => ({
+          matterId: drillId || rootId,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+        setScope(rootId, drillId, { autoSelect: true });
       } else {
         setScope(rootId, drillId, { autoSelect: true });
       }
@@ -403,7 +421,15 @@ export function SidebarTree(props: SidebarProps) {
 
   function handleJumpToMatter(rootId: string, drillId: string) {
     if (clearFilters) {
-      setScope(rootId, drillId, { autoSelect: true });
+      if (parallelTreeEnabled && rootId !== STANDALONE_SCOPE) {
+        setRevealRequest((prev) => ({
+          matterId: drillId || rootId,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+        setScope(rootId, drillId, { autoSelect: true });
+      } else {
+        setScope(rootId, drillId, { autoSelect: true });
+      }
       clearFilters();
     } else {
       setFilterScope(rootId, drillId);
@@ -551,67 +577,118 @@ export function SidebarTree(props: SidebarProps) {
           )}
         </button>
 
-        <button
-          type="button"
-          className={
-            'matter-scope-dropdown' +
-            (isMatterActive ? ' is-active' : '') +
-            (pickerOpen ? ' is-open' : '')
-          }
-          data-testid="matter-picker-btn"
-          data-active-matter-id={activeMatterTarget?.id ?? ''}
-          aria-expanded={pickerOpen}
-          aria-haspopup="dialog"
-          title={
-            activeMatterTarget
-              ? `${activeMatterTarget.title} · ${isEn ? 'Switch matter (⌘J)' : '点击切换事项（⌘J）'}`
-              : isEn
-                ? 'Switch or search all matters (⌘J)'
-                : '切换或搜索全部事项（⌘J）'
-          }
-          onClick={openPicker}
-        >
-          <Icon name="folder" size={13} />
-          <span className="matter-scope-dropdown-label">{dropdownLabel}</span>
-          {showAttentionBadge ? (
-            <span
-              className="matter-signal is-alert"
-              data-testid="matter-other-signal"
+        {parallelTreeEnabled ? (
+          <>
+            <button
+              type="button"
+              className={'matter-scope-matters-tab' + (isMatterActive ? ' is-active' : '')}
+              aria-pressed={isMatterActive}
+              data-testid="matter-scope-matters"
               title={
-                isMatterActive
+                hasActiveFilter && isMatterActive
                   ? isEn
-                    ? `${badgeAttention} alert${badgeAttention > 1 ? 's' : ''} in other matters`
-                    : `其他事项有 ${badgeAttention} 条待介入`
+                    ? 'Click again to show all scopes'
+                    : '再次点击返回全部范围'
                   : isEn
-                    ? `${badgeAttention} alert${badgeAttention > 1 ? 's' : ''} in matters`
-                    : `事项中共有 ${badgeAttention} 条待介入`
+                    ? 'Parallel matters tree'
+                    : '并行事项层级树'
               }
+              onClick={() => {
+                if (hasActiveFilter) {
+                  if (isMatterActive) clearFilterScope();
+                  else openPicker();
+                } else if (orderedRoots[0]) {
+                  setScope(orderedRoots[0].id, '');
+                }
+              }}
             >
-              <i aria-hidden="true" />
-              {badgeAttention}
-            </span>
-          ) : showRunningBadge ? (
-            <span
-              className="matter-signal is-live"
-              data-testid="matter-other-signal"
-              title={
-                isMatterActive
-                  ? isEn
-                    ? `${badgeRunning} running in other matters`
-                    : `其他事项有 ${badgeRunning} 条运行中`
-                  : isEn
-                    ? `${badgeRunning} running in matters`
-                    : `事项中共有 ${badgeRunning} 条运行中`
-              }
+              <Icon name="folder" size={13} />
+              <span>{isEn ? 'Matters' : '事项'}</span>
+              <span className="matter-scope-matters-count">{rootMatters.length}</span>
+              {!isMatterActive && totalMatterAttention > 0 ? (
+                <span className="matter-dot-only is-alert" aria-hidden="true" />
+              ) : !isMatterActive && totalMatterRunning > 0 ? (
+                <span className="matter-dot-only is-live" aria-hidden="true" />
+              ) : null}
+            </button>
+            <span className="matter-scope-spacer" aria-hidden="true" />
+            <button
+              type="button"
+              className={'matter-scope-action-btn' + (pickerOpen ? ' is-open' : '')}
+              data-testid="matter-picker-btn"
+              data-active-matter-id={activeMatterTarget?.id ?? ''}
+              aria-expanded={pickerOpen}
+              aria-haspopup="dialog"
+              aria-label={isEn ? 'Search or jump to matter (⌘J)' : '搜索或跳转事项（⌘J）'}
+              title={isEn ? 'Search or jump to matter (⌘J)' : '搜索或跳转事项（⌘J）'}
+              onClick={openPicker}
             >
-              <i aria-hidden="true" />
-              {badgeRunning}
+              <Icon name="search" size={12} />
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className={
+              'matter-scope-dropdown' +
+              (isMatterActive ? ' is-active' : '') +
+              (pickerOpen ? ' is-open' : '')
+            }
+            data-testid="matter-picker-btn"
+            data-active-matter-id={activeMatterTarget?.id ?? ''}
+            aria-expanded={pickerOpen}
+            aria-haspopup="dialog"
+            title={
+              activeMatterTarget
+                ? `${activeMatterTarget.title} · ${isEn ? 'Switch matter (⌘J)' : '点击切换事项（⌘J）'}`
+                : isEn
+                  ? 'Switch or search all matters (⌘J)'
+                  : '切换或搜索全部事项（⌘J）'
+            }
+            onClick={openPicker}
+          >
+            <Icon name="folder" size={13} />
+            <span className="matter-scope-dropdown-label">{dropdownLabel}</span>
+            {showAttentionBadge ? (
+              <span
+                className="matter-signal is-alert"
+                data-testid="matter-other-signal"
+                title={
+                  isMatterActive
+                    ? isEn
+                      ? `${badgeAttention} alert${badgeAttention > 1 ? 's' : ''} in other matters`
+                      : `其他事项有 ${badgeAttention} 条待介入`
+                    : isEn
+                      ? `${badgeAttention} alert${badgeAttention > 1 ? 's' : ''} in matters`
+                      : `事项中共有 ${badgeAttention} 条待介入`
+                }
+              >
+                <i aria-hidden="true" />
+                {badgeAttention}
+              </span>
+            ) : showRunningBadge ? (
+              <span
+                className="matter-signal is-live"
+                data-testid="matter-other-signal"
+                title={
+                  isMatterActive
+                    ? isEn
+                      ? `${badgeRunning} running in other matters`
+                      : `其他事项有 ${badgeRunning} 条运行中`
+                    : isEn
+                      ? `${badgeRunning} running in matters`
+                      : `事项中共有 ${badgeRunning} 条运行中`
+                }
+              >
+                <i aria-hidden="true" />
+                {badgeRunning}
+              </span>
+            ) : null}
+            <span className="matter-scope-dropdown-chevron" aria-hidden="true">
+              <Icon name="chevronDown" size={12} />
             </span>
-          ) : null}
-          <span className="matter-scope-dropdown-chevron" aria-hidden="true">
-            <Icon name="chevronDown" size={12} />
-          </span>
-        </button>
+          </button>
+        )}
 
         <button
           type="button"
@@ -649,6 +726,24 @@ export function SidebarTree(props: SidebarProps) {
         ) : null
       ) : effectiveScope === COORDINATORS_SCOPE ? (
         renderCoordinatorsView()
+      ) : parallelTreeEnabled ? (
+        <ParallelMatterTree
+          matterModel={matterModel}
+          rootMatters={rootMatters}
+          allById={allById}
+          filteredById={filteredById}
+          selectedSessionId={selectedSessionId}
+          dismissals={dismissals}
+          coordReadAt={coordReadAt}
+          isEn={isEn}
+          revealRequest={revealRequest}
+          onRevealConsumed={() => setRevealRequest(null)}
+          open={open}
+          createSession={props.createSession}
+          archiveMatter={actions.archiveMatter}
+          markCoordinatorRead={markCoordinatorRead}
+          renderSessionItem={renderSessionItem}
+        />
       ) : activeMatterTarget ? (
         renderFocusedMatter(activeMatterTarget)
       ) : null}

@@ -1,0 +1,1058 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { Session } from '@ai-pier/core';
+import {
+  compareMatterTimestamps,
+  type Matter,
+  type MatterDelegation,
+  type MatterSessionBinding,
+  type MatterSessionRole,
+} from '../model.ts';
+import { Icon } from './Icon.tsx';
+import {
+  getMatterAncestors,
+  isCoordinatorUnread,
+  isFocusVisibleSession,
+  isLiveAttention,
+  isLiveDelegation,
+  isLiveRunning,
+  maxTimestamp,
+  type MatterModel,
+  type SubtreeStats,
+} from './sidebar-model.ts';
+import {
+  PINNED_MATTERS_STORAGE_KEY,
+  TREE_CHILDREN_EXPANDED_STORAGE_KEY,
+  TREE_COLD_EXPANDED_STORAGE_KEY,
+  TREE_EXPANDED_STORAGE_KEY,
+  readStorageMap,
+  readStorageStringList,
+  subscribeStorageKey,
+  writeStorageMap,
+  writeStorageStringList,
+} from './sidebar-storage.ts';
+import type { createSessionRows } from './SidebarSessions.tsx';
+
+const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
+const HOT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const FALLBACK_HOT_ROOT_COUNT = 3;
+const MAX_DEFAULT_EXPANDED_PASSIVE_ROOTS = 8;
+
+export interface ParallelMatterTreeProps {
+  matterModel: MatterModel;
+  rootMatters: readonly Matter[];
+  allById: ReadonlyMap<string, Session>;
+  filteredById: ReadonlyMap<string, Session>;
+  selectedSessionId?: string;
+  dismissals?: Readonly<Record<string, string>>;
+  coordReadAt: Readonly<Record<string, string>>;
+  isEn: boolean;
+  revealRequest: { matterId: string; nonce: number } | null;
+  onRevealConsumed?(): void;
+  open(matterId: string): void;
+  createSession(matterId: string, role: MatterSessionRole): void;
+  archiveMatter(matterId: string): Promise<boolean>;
+  markCoordinatorRead(sessionId: string): void;
+  renderSessionItem: ReturnType<typeof createSessionRows>['renderSessionItem'];
+}
+
+interface MatterTreeMeta {
+  stats: SubtreeStats;
+  hasUnread: boolean;
+  containsSelected: boolean;
+  latestTs: string;
+  directHot: boolean;
+  subtreeHot: boolean;
+}
+
+interface DelegatedChildEntry {
+  session: Session;
+  binding?: MatterSessionBinding;
+  delegation: MatterDelegation;
+  muted: boolean;
+}
+
+function isRecentTimestamp(ts: string, nowMs: number): boolean {
+  if (!ts) return false;
+  const parsed = Date.parse(ts);
+  return !Number.isNaN(parsed) && nowMs - parsed <= HOT_WINDOW_MS;
+}
+
+export function ParallelMatterTree({
+  matterModel,
+  rootMatters,
+  allById,
+  filteredById,
+  selectedSessionId,
+  dismissals,
+  coordReadAt,
+  isEn,
+  revealRequest,
+  onRevealConsumed,
+  open,
+  createSession,
+  archiveMatter,
+  markCoordinatorRead,
+  renderSessionItem,
+}: ParallelMatterTreeProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
+    readStorageStringList(PINNED_MATTERS_STORAGE_KEY),
+  );
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>(() =>
+    readStorageMap(TREE_EXPANDED_STORAGE_KEY),
+  );
+  const [childrenExpanded, setChildrenExpanded] = useState<Record<string, boolean>>(() =>
+    readStorageMap(TREE_CHILDREN_EXPANDED_STORAGE_KEY),
+  );
+  const [coldExpandedByParent, setColdExpandedByParent] = useState<Record<string, boolean>>(() =>
+    readStorageMap(TREE_COLD_EXPANDED_STORAGE_KEY),
+  );
+  const [coldRootsExpanded, setColdRootsExpanded] = useState(false);
+  const [historyExpanded, setHistoryExpanded] = useState<Record<string, boolean>>(() =>
+    readStorageMap(HISTORY_EXPANDED_STORAGE_KEY),
+  );
+  const [actionSheetMatterId, setActionSheetMatterId] = useState<string | null>(null);
+  const [archivingMatterId, setArchivingMatterId] = useState('');
+
+  // Keep pinned order synchronized across browser tabs.
+  useEffect(
+    () =>
+      subscribeStorageKey(PINNED_MATTERS_STORAGE_KEY, () =>
+        setPinnedIds(readStorageStringList(PINNED_MATTERS_STORAGE_KEY)),
+      ),
+    [],
+  );
+
+  // Drop archived/deleted matter IDs from pinned state when workspace updates.
+  useEffect(() => {
+    if (matterModel.activeMatters.length === 0) return;
+    setPinnedIds((prev) => {
+      const filtered = prev.filter((id) => matterModel.matterById.has(id));
+      if (filtered.length === prev.length) return prev;
+      writeStorageStringList(PINNED_MATTERS_STORAGE_KEY, filtered);
+      return filtered;
+    });
+  }, [matterModel]);
+
+  const pinnedOrder = useMemo(() => {
+    const map = new Map<string, number>();
+    pinnedIds.forEach((id, idx) => map.set(id, idx));
+    return map;
+  }, [pinnedIds]);
+
+  const nowMs = Date.now();
+
+  // Single post-order O(N) pass computing subtree stats, telemetry, recency, and hot/cold flags.
+  const metaById = useMemo(() => {
+    const map = new Map<string, MatterTreeMeta>();
+    const visit = (matterId: string, stack = new Set<string>()): MatterTreeMeta => {
+      const existing = map.get(matterId);
+      if (existing) return existing;
+      if (stack.has(matterId)) {
+        return {
+          stats: {
+            sessions: 0,
+            active: 0,
+            running: 0,
+            needsHuman: 0,
+            activeDelegations: 0,
+            matchesSearch: true,
+          },
+          hasUnread: false,
+          containsSelected: false,
+          latestTs: '',
+          directHot: false,
+          subtreeHot: false,
+        };
+      }
+      stack.add(matterId);
+      const matter = matterModel.matterById.get(matterId);
+      const directBindings = matterModel.bindingsByMatter.get(matterId) ?? [];
+
+      let sessions = 0;
+      let active = 0;
+      let running = 0;
+      let needsHuman = 0;
+      let activeDelegations = 0;
+      let directUnread = false;
+      let directSelected = false;
+      let directSessionTs = '';
+      let directLive = false;
+
+      for (const b of directBindings) {
+        const s = allById.get(b.sessionId);
+        if (!s) continue;
+        sessions += 1;
+        const del = matterModel.delegationByChild.get(b.sessionId);
+        const sRunning = isLiveRunning(s);
+        const sAttention = isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals);
+        const sLiveDel = isLiveDelegation(del);
+        if (sRunning) running += 1;
+        if (sAttention) needsHuman += 1;
+        if (sLiveDel) activeDelegations += 1;
+        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+          active += 1;
+        }
+        if (s.id === selectedSessionId) directSelected = true;
+        if (b.role === 'coordinator' && b.workState !== 'archived') {
+          if (isCoordinatorUnread(b, coordReadAt)) directUnread = true;
+          directSessionTs = maxTimestamp(directSessionTs, b.lastReplyAt);
+        }
+        directSessionTs = maxTimestamp(directSessionTs, s.updatedAt);
+        if (sRunning || sAttention || sLiveDel) {
+          directLive = true;
+        }
+      }
+
+      // Prefer actual session/reply activity when sessions exist; fall back to matter.updatedAt for newly created empty matters.
+      const directLatestTs = directSessionTs || (matter?.updatedAt ?? '');
+
+      let hasUnread = directUnread;
+      let containsSelected = directSelected;
+      let latestTs = directLatestTs;
+      let childHot = false;
+      for (const child of matterModel.childrenByParent.get(matterId) ?? []) {
+        const cm = visit(child.id, stack);
+        sessions += cm.stats.sessions;
+        active += cm.stats.active;
+        running += cm.stats.running;
+        needsHuman += cm.stats.needsHuman;
+        activeDelegations += cm.stats.activeDelegations;
+        if (cm.hasUnread) hasUnread = true;
+        if (cm.containsSelected) containsSelected = true;
+        latestTs = maxTimestamp(latestTs, cm.latestTs);
+        if (cm.subtreeHot) childHot = true;
+      }
+
+      const directHot =
+        pinnedOrder.has(matterId) ||
+        directLive ||
+        directUnread ||
+        directSelected ||
+        isRecentTimestamp(directLatestTs, nowMs);
+      const meta: MatterTreeMeta = {
+        stats: {
+          sessions,
+          active,
+          running,
+          needsHuman,
+          activeDelegations,
+          matchesSearch: true,
+        },
+        hasUnread,
+        containsSelected,
+        latestTs,
+        directHot,
+        subtreeHot: directHot || childHot || needsHuman > 0 || running > 0,
+      };
+      map.set(matterId, meta);
+      stack.delete(matterId);
+      return meta;
+    };
+
+    for (const r of rootMatters) visit(r.id);
+    return map;
+  }, [matterModel, rootMatters, allById, dismissals, selectedSessionId, coordReadAt, pinnedOrder]);
+
+  const compareMatters = (a: Matter, b: Matter): number => {
+    const aPin = pinnedOrder.get(a.id);
+    const bPin = pinnedOrder.get(b.id);
+    if (aPin !== undefined || bPin !== undefined) {
+      if (aPin === undefined) return 1;
+      if (bPin === undefined) return -1;
+      return aPin - bPin;
+    }
+    const ma = metaById.get(a.id);
+    const mb = metaById.get(b.id);
+    const tier = (m?: MatterTreeMeta) =>
+      (m?.stats.needsHuman ?? 0) > 0 ? 0 : m?.hasUnread ? 1 : (m?.stats.running ?? 0) > 0 ? 2 : 3;
+    const tierDiff = tier(ma) - tier(mb);
+    if (tierDiff !== 0) return tierDiff;
+    return (
+      compareMatterTimestamps(mb?.latestTs ?? b.updatedAt, ma?.latestTs ?? a.updatedAt) ||
+      a.title.localeCompare(b.title)
+    );
+  };
+
+  const { hotRoots, coldRoots } = useMemo(() => {
+    const sorted = [...rootMatters].sort(compareMatters);
+    const hot = sorted.filter((r) => metaById.get(r.id)?.subtreeHot);
+    if (hot.length > 0 || sorted.length === 0) {
+      const hotSet = new Set(hot.map((r) => r.id));
+      return { hotRoots: hot, coldRoots: sorted.filter((r) => !hotSet.has(r.id)) };
+    }
+    // Graceful fallback when every matter is older than 24h: keep the latest 3 visible.
+    return {
+      hotRoots: sorted.slice(0, FALLBACK_HOT_ROOT_COUNT),
+      coldRoots: sorted.slice(FALLBACK_HOT_ROOT_COUNT),
+    };
+  }, [rootMatters, metaById, pinnedOrder]);
+
+  // Bound default auto-expanded passive roots on large workspaces so DOM/menu work stays O(active).
+  const defaultExpandedRootIds = useMemo(() => {
+    const set = new Set<string>();
+    let passiveCount = 0;
+    for (const r of hotRoots) {
+      const m = metaById.get(r.id);
+      const isUrgentOrPinned =
+        pinnedOrder.has(r.id) ||
+        Boolean(m?.containsSelected) ||
+        Boolean(m?.hasUnread) ||
+        (m?.stats.needsHuman ?? 0) > 0 ||
+        (m?.stats.running ?? 0) > 0 ||
+        (m?.stats.activeDelegations ?? 0) > 0;
+      if (isUrgentOrPinned) {
+        set.add(r.id);
+      } else if (passiveCount < MAX_DEFAULT_EXPANDED_PASSIVE_ROOTS) {
+        set.add(r.id);
+        passiveCount += 1;
+      }
+    }
+    return set;
+  }, [hotRoots, metaById, pinnedOrder]);
+
+  // One-shot reveal & expand when a matter is picked via ⌘J / search jump.
+  useEffect(() => {
+    if (!revealRequest) return;
+    const targetId = revealRequest.matterId;
+    if (!matterModel.matterById.has(targetId)) {
+      onRevealConsumed?.();
+      return;
+    }
+    const ancestors = getMatterAncestors(matterModel, targetId);
+    setExpandedOverrides((prev) => {
+      const next = { ...prev };
+      for (const anc of ancestors) next[anc.id] = true;
+      writeStorageMap(TREE_EXPANDED_STORAGE_KEY, next);
+      return next;
+    });
+    const rootId = ancestors[0]?.id;
+    if (rootId && coldRoots.some((r) => r.id === rootId)) {
+      setColdRootsExpanded(true);
+    }
+    const coldParentsToOpen: string[] = [];
+    for (let i = 1; i < ancestors.length; i++) {
+      const parent = ancestors[i - 1];
+      const child = ancestors[i];
+      if (!metaById.get(child.id)?.subtreeHot) {
+        coldParentsToOpen.push(parent.id);
+      }
+    }
+    if (coldParentsToOpen.length > 0) {
+      setColdExpandedByParent((prev) => {
+        const next = { ...prev };
+        for (const pid of coldParentsToOpen) next[pid] = true;
+        writeStorageMap(TREE_COLD_EXPANDED_STORAGE_KEY, next);
+        return next;
+      });
+    }
+    onRevealConsumed?.();
+    const raf = window.requestAnimationFrame(() => {
+      const node = rootRef.current?.querySelector<HTMLElement>(
+        `[data-parallel-matter-id="${CSS.escape(targetId)}"]`,
+      );
+      node?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [revealRequest]);
+
+  // Close mobile action sheet on Escape.
+  useEffect(() => {
+    if (!actionSheetMatterId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setActionSheetMatterId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [actionSheetMatterId]);
+
+  function togglePin(matterId: string) {
+    const latest = readStorageStringList(PINNED_MATTERS_STORAGE_KEY);
+    const exists = latest.includes(matterId);
+    const next = exists ? latest.filter((id) => id !== matterId) : [matterId, ...latest];
+    writeStorageStringList(PINNED_MATTERS_STORAGE_KEY, next);
+    setPinnedIds(next);
+  }
+
+  function isMatterExpanded(matterId: string, defaultExpanded: boolean): boolean {
+    return expandedOverrides[matterId] !== undefined
+      ? expandedOverrides[matterId]
+      : defaultExpanded;
+  }
+
+  function toggleMatterExpanded(matterId: string, currentlyExpanded: boolean) {
+    setExpandedOverrides((prev) => {
+      const next = { ...prev, [matterId]: !currentlyExpanded };
+      writeStorageMap(TREE_EXPANDED_STORAGE_KEY, next);
+      return next;
+    });
+  }
+
+  function toggleChildrenExpanded(supervisorId: string, currentlyExpanded: boolean) {
+    setChildrenExpanded((prev) => {
+      const next = { ...prev, [supervisorId]: !currentlyExpanded };
+      writeStorageMap(TREE_CHILDREN_EXPANDED_STORAGE_KEY, next);
+      return next;
+    });
+  }
+
+  function toggleColdParent(parentId: string) {
+    setColdExpandedByParent((prev) => {
+      const next = { ...prev, [parentId]: !prev[parentId] };
+      writeStorageMap(TREE_COLD_EXPANDED_STORAGE_KEY, next);
+      return next;
+    });
+  }
+
+  function toggleHistory(matterId: string) {
+    setHistoryExpanded((prev) => {
+      const next = { ...prev, [matterId]: !prev[matterId] };
+      writeStorageMap(HISTORY_EXPANDED_STORAGE_KEY, next);
+      return next;
+    });
+  }
+
+  async function handleArchiveMatter(matterId: string) {
+    if (archivingMatterId) return;
+    setArchivingMatterId(matterId);
+    try {
+      const ok = await archiveMatter(matterId);
+      if (ok) {
+        setActionSheetMatterId((prev) => (prev === matterId ? null : prev));
+        const latest = readStorageStringList(PINNED_MATTERS_STORAGE_KEY);
+        if (latest.includes(matterId)) {
+          const next = latest.filter((id) => id !== matterId);
+          writeStorageStringList(PINNED_MATTERS_STORAGE_KEY, next);
+          setPinnedIds(next);
+        }
+      }
+    } finally {
+      setArchivingMatterId('');
+    }
+  }
+
+  function formatDelegationSummary(entries: readonly DelegatedChildEntry[]): string {
+    let needsHuman = 0;
+    let waitingApproval = 0;
+    let reviewing = 0;
+    let running = 0;
+    let activeIdle = 0;
+    let completed = 0;
+    for (const { session, delegation } of entries) {
+      if (delegation.status === 'needs-human') needsHuman += 1;
+      else if (delegation.status === 'waiting-approval') waitingApproval += 1;
+      else if (delegation.status === 'reviewing') reviewing += 1;
+      else if (isLiveRunning(session)) running += 1;
+      else if (delegation.status === 'active') activeIdle += 1;
+      else if (delegation.status === 'completed') completed += 1;
+    }
+    const parts: string[] = [];
+    if (needsHuman > 0) parts.push(isEn ? `${needsHuman} decision` : `${needsHuman} 待拍板`);
+    if (waitingApproval > 0) {
+      parts.push(isEn ? `${waitingApproval} approval` : `${waitingApproval} 待审批`);
+    }
+    if (reviewing > 0) parts.push(isEn ? `${reviewing} review` : `${reviewing} 待验收`);
+    if (running > 0) parts.push(isEn ? `${running} running` : `${running} 运行中`);
+    if (activeIdle > 0) parts.push(isEn ? `${activeIdle} active` : `${activeIdle} 托管中`);
+    if (completed > 0) parts.push(isEn ? `${completed} done` : `${completed} 已完成`);
+    const head = isEn
+      ? `${entries.length} child task${entries.length > 1 ? 's' : ''}`
+      : `${entries.length} 个子任务`;
+    return parts.length > 0 ? `${head} · ${parts.join(' · ')}` : head;
+  }
+
+  function renderDirectSessions(matterId: string): ReactNode {
+    const bindings = (matterModel.bindingsByMatter.get(matterId) ?? []).filter((b) =>
+      filteredById.has(b.sessionId),
+    );
+    if (bindings.length === 0) return null;
+
+    const bindingById = new Map(bindings.map((b) => [b.sessionId, b]));
+    const activeBindings: MatterSessionBinding[] = [];
+    const historyBindings: MatterSessionBinding[] = [];
+    const focusVisibleIds = new Set<string>();
+    for (const b of bindings) {
+      const s = filteredById.get(b.sessionId);
+      if (!s) continue;
+      const del = matterModel.delegationByChild.get(b.sessionId);
+      if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
+        activeBindings.push(b);
+        focusVisibleIds.add(b.sessionId);
+      } else {
+        historyBindings.push(b);
+      }
+    }
+
+    // Resolve at most ONE canonical parent delegation per child session:
+    // `delegationByChild` already prioritizes live delegations over historical completed ones.
+    // Apply live edges first, then historical completed edges only if they never introduce a cycle.
+    const parentEdgeByChild = new Map<string, MatterDelegation>();
+    const candidateEdges: MatterDelegation[] = [];
+    for (const b of bindings) {
+      const del = matterModel.delegationByChild.get(b.sessionId);
+      if (!del) continue;
+      if (del.supervisorSessionId === b.sessionId) continue;
+      if (!bindingById.has(del.supervisorSessionId)) continue;
+      // Only attach under an active supervisor so archived/history supervisors never swallow live work.
+      if (!focusVisibleIds.has(del.supervisorSessionId)) continue;
+      candidateEdges.push(del);
+    }
+    candidateEdges.sort((a, b) => Number(isLiveDelegation(b)) - Number(isLiveDelegation(a)));
+
+    const createsCycle = (childId: string, supervisorId: string): boolean => {
+      let cur: string | undefined = supervisorId;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        if (cur === childId) return true;
+        seen.add(cur);
+        cur = parentEdgeByChild.get(cur)?.supervisorSessionId;
+      }
+      return false;
+    };
+
+    for (const edge of candidateEdges) {
+      if (parentEdgeByChild.has(edge.childSessionId)) continue;
+      if (createsCycle(edge.childSessionId, edge.supervisorSessionId)) continue;
+      parentEdgeByChild.set(edge.childSessionId, edge);
+    }
+
+    // Build flat child lists per top-level active supervisor; every child belongs to at most one supervisor.
+    const directChildrenBySup = new Map<string, MatterDelegation[]>();
+    for (const edge of parentEdgeByChild.values()) {
+      const list = directChildrenBySup.get(edge.supervisorSessionId) ?? [];
+      list.push(edge);
+      directChildrenBySup.set(edge.supervisorSessionId, list);
+    }
+
+    const topActive = activeBindings
+      .filter((b) => !parentEdgeByChild.has(b.sessionId))
+      .sort((a, b) => {
+        if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1;
+        const sa = filteredById.get(a.sessionId);
+        const sb = filteredById.get(b.sessionId);
+        return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+      });
+
+    const renderedIds = new Set<string>();
+    const collectSubtreeEntries = (supId: string): DelegatedChildEntry[] => {
+      const out: DelegatedChildEntry[] = [];
+      const queue = [...(directChildrenBySup.get(supId) ?? [])];
+      while (queue.length > 0) {
+        const del = queue.shift()!;
+        const cid = del.childSessionId;
+        if (renderedIds.has(cid)) continue;
+        const childSession = filteredById.get(cid);
+        if (!childSession) continue;
+        renderedIds.add(cid);
+        out.push({
+          session: childSession,
+          binding: bindingById.get(cid),
+          delegation: del,
+          muted: !focusVisibleIds.has(cid),
+        });
+        const nested = directChildrenBySup.get(cid);
+        if (nested) queue.push(...nested);
+      }
+      return out;
+    };
+
+    const topClusters: Array<{
+      binding: MatterSessionBinding;
+      session: Session;
+      delEntries: DelegatedChildEntry[];
+    }> = [];
+    for (const b of topActive) {
+      if (renderedIds.has(b.sessionId)) continue;
+      const s = filteredById.get(b.sessionId);
+      if (!s) continue;
+      renderedIds.add(b.sessionId);
+      topClusters.push({
+        binding: b,
+        session: s,
+        delEntries: collectSubtreeEntries(b.sessionId),
+      });
+    }
+
+    const nonDelegatedHistory = historyBindings
+      .filter((b) => !renderedIds.has(b.sessionId))
+      .sort((a, b) => {
+        const sa = filteredById.get(a.sessionId);
+        const sb = filteredById.get(b.sessionId);
+        return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+      });
+
+    const histOpen = !!historyExpanded[matterId];
+
+    return (
+      <>
+        {topClusters.map(({ binding: b, session: s, delEntries }) => {
+          const isCoord = b.role === 'coordinator';
+          const unread = isCoord && isCoordinatorUnread(b, coordReadAt);
+          const hasUrgentOrSelectedChild = delEntries.some(
+            (entry) =>
+              entry.delegation.status === 'needs-human' || entry.session.id === selectedSessionId,
+          );
+          const delOpen =
+            childrenExpanded[s.id] !== undefined
+              ? childrenExpanded[s.id]
+              : hasUrgentOrSelectedChild;
+
+          return (
+            <div key={s.id} className="matter-pt-session-cluster">
+              <ul className="session-list">
+                {renderSessionItem(s, {
+                  role: b.role,
+                  replyPreview: isCoord ? b.lastReplyPreview : undefined,
+                  unread,
+                  onRowClick: isCoord ? () => markCoordinatorRead(s.id) : undefined,
+                })}
+              </ul>
+              {delEntries.length > 0 && (
+                <div className="matter-pt-branch is-delegation">
+                  <button
+                    type="button"
+                    className="matter-pt-child-strip"
+                    data-testid={`matter-pt-children-toggle-${s.id}`}
+                    aria-expanded={delOpen}
+                    onClick={() => toggleChildrenExpanded(s.id, delOpen)}
+                  >
+                    <Icon name="gitBranch" size={11} />
+                    <span className="matter-pt-child-strip-text">
+                      {formatDelegationSummary(delEntries)}
+                    </span>
+                    <span className="matter-pt-child-strip-chev" aria-hidden="true">
+                      <Icon name={delOpen ? 'chevronDown' : 'chevronRight'} size={11} />
+                    </span>
+                  </button>
+                  {delOpen && (
+                    <ul className="session-list">
+                      {delEntries.map(({ session: child, binding: cb, delegation, muted }) =>
+                        renderSessionItem(child, {
+                          role: cb?.role,
+                          delegation,
+                          muted,
+                        }),
+                      )}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {nonDelegatedHistory.length > 0 && (
+          <div className="matter-history-group">
+            <button
+              type="button"
+              className="matter-history-toggle"
+              data-testid="matter-history-toggle"
+              aria-expanded={histOpen}
+              onClick={() => toggleHistory(matterId)}
+            >
+              <Icon name={histOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+              <span>{isEn ? 'Completed & History' : '已完成与历史'}</span>
+              <span className="matter-node-count">{nonDelegatedHistory.length}</span>
+            </button>
+            {histOpen && (
+              <ul className="session-list">
+                {nonDelegatedHistory.map((b) => {
+                  const s = filteredById.get(b.sessionId);
+                  if (!s) return null;
+                  return renderSessionItem(s, { role: b.role, muted: true });
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  function renderSignals(meta?: MatterTreeMeta) {
+    if (!meta) return null;
+    const { stats, hasUnread } = meta;
+    return (
+      <span className="matter-pt-signals">
+        {stats.needsHuman > 0 && (
+          <span className="matter-alert-pill">
+            {isEn ? `Alert ${stats.needsHuman}` : `待介入 ${stats.needsHuman}`}
+          </span>
+        )}
+        {stats.running > 0 && (
+          <span className="matter-signal is-live" aria-label={isEn ? 'Running' : '运行中'}>
+            <i aria-hidden="true" />
+            {stats.running}
+          </span>
+        )}
+        {stats.needsHuman === 0 && stats.running === 0 && hasUnread && (
+          <span className="matter-dot-only is-unread" aria-label={isEn ? 'Unread' : '新回复'} />
+        )}
+      </span>
+    );
+  }
+
+  function renderHoverActions(matter: Matter) {
+    const isPinned = pinnedOrder.has(matter.id);
+    const isArchiving = archivingMatterId === matter.id;
+    return (
+      <span className="matter-pt-hover-actions">
+        <button
+          type="button"
+          className={'matter-pt-icon-btn' + (isPinned ? ' is-pinned' : '')}
+          data-testid={`matter-pt-pin-${matter.id}`}
+          title={isPinned ? (isEn ? 'Unpin' : '取消置顶') : isEn ? 'Pin to top' : '置顶'}
+          aria-label={
+            isPinned ? (isEn ? 'Unpin matter' : '取消置顶') : isEn ? 'Pin matter' : '置顶'
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            togglePin(matter.id);
+          }}
+        >
+          <Icon name="pin" size={12} />
+        </button>
+        <button
+          type="button"
+          className="matter-pt-icon-btn"
+          data-testid={`matter-pt-add-${matter.id}`}
+          title={isEn ? 'New coordinator session' : '新建主控会话'}
+          aria-label={isEn ? 'New coordinator session' : '新建主控会话'}
+          onClick={(e) => {
+            e.stopPropagation();
+            createSession(matter.id, 'coordinator');
+          }}
+        >
+          <Icon name="plus" size={12} />
+        </button>
+        <button
+          type="button"
+          className="matter-pt-icon-btn"
+          data-testid={`matter-pt-open-${matter.id}`}
+          title={isEn ? 'Matter workbench & memory' : '事项详情与共享记忆'}
+          aria-label={isEn ? 'Matter workbench & memory' : '事项详情与共享记忆'}
+          onClick={(e) => {
+            e.stopPropagation();
+            open(matter.id);
+          }}
+        >
+          <Icon name="sliders" size={12} />
+        </button>
+        <button
+          type="button"
+          className="matter-pt-icon-btn"
+          data-testid={`matter-pt-archive-${matter.id}`}
+          disabled={isArchiving}
+          title={isEn ? 'Archive matter' : '归档事项'}
+          aria-label={isEn ? 'Archive matter' : '归档事项'}
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleArchiveMatter(matter.id);
+          }}
+        >
+          <Icon name="archive" size={12} />
+        </button>
+      </span>
+    );
+  }
+
+  function renderSubMatterNode(sub: Matter, depth: number): ReactNode {
+    const meta = metaById.get(sub.id);
+    const defaultOpen = Boolean(meta?.directHot || meta?.containsSelected);
+    const expanded = isMatterExpanded(sub.id, defaultOpen);
+    const isPinned = pinnedOrder.has(sub.id);
+    const childMatters = [...(matterModel.childrenByParent.get(sub.id) ?? [])].sort(compareMatters);
+    const hotChildren = childMatters.filter((c) => metaById.get(c.id)?.subtreeHot);
+    const coldChildren = childMatters.filter((c) => !metaById.get(c.id)?.subtreeHot);
+    const coldOpen = !!coldExpandedByParent[sub.id];
+    const directSessions = expanded ? renderDirectSessions(sub.id) : null;
+
+    return (
+      <div
+        key={sub.id}
+        className="matter-pt-sub"
+        data-testid="matter-node"
+        data-matter-id={sub.id}
+        data-parallel-matter-id={sub.id}
+      >
+        <div className="matter-pt-sub-head">
+          <button
+            type="button"
+            className="matter-pt-chevron"
+            aria-expanded={expanded}
+            aria-label={expanded ? (isEn ? 'Collapse' : '收起') : isEn ? 'Expand' : '展开'}
+            onClick={() => toggleMatterExpanded(sub.id, expanded)}
+          >
+            <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
+          </button>
+          <button
+            type="button"
+            className="matter-pt-title-btn"
+            title={sub.summary || sub.title}
+            onClick={() => toggleMatterExpanded(sub.id, expanded)}
+          >
+            <span className="matter-pt-folder-icon" aria-hidden="true">
+              <Icon name={isPinned ? 'pin' : expanded ? 'folderOpen' : 'folder'} size={12} />
+            </span>
+            <span className="matter-pt-title-text">{sub.title}</span>
+          </button>
+          {renderSignals(meta)}
+          {renderHoverActions(sub)}
+          <button
+            type="button"
+            className="matter-pt-more-btn"
+            data-testid={`matter-pt-more-${sub.id}`}
+            aria-label={isEn ? `Actions for ${sub.title}` : `「${sub.title}」更多操作`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setActionSheetMatterId(sub.id);
+            }}
+          >
+            <Icon name="moreHorizontal" size={14} />
+          </button>
+        </div>
+
+        {expanded && (
+          <div className="matter-pt-branch">
+            {directSessions}
+            {hotChildren.map((c) => renderSubMatterNode(c, depth + 1))}
+            {coldChildren.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="matter-pt-cold-inline"
+                  data-testid={`matter-pt-cold-toggle-${sub.id}`}
+                  aria-expanded={coldOpen}
+                  onClick={() => toggleColdParent(sub.id)}
+                >
+                  <Icon name={coldOpen ? 'chevronDown' : 'chevronRight'} size={11} />
+                  <span>
+                    {isEn
+                      ? `${coldChildren.length} quiet sub-matter${coldChildren.length > 1 ? 's' : ''}`
+                      : `${coldChildren.length} 个近期未动子事项`}
+                  </span>
+                </button>
+                {coldOpen && coldChildren.map((c) => renderSubMatterNode(c, depth + 1))}
+              </>
+            )}
+            {!directSessions && childMatters.length === 0 && (
+              <p className="matter-pt-empty-inline">{isEn ? 'No sessions yet' : '暂无会话'}</p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderRootMatterCard(matter: Matter, defaultExpanded: boolean): ReactNode {
+    const meta = metaById.get(matter.id);
+    const expanded = isMatterExpanded(matter.id, defaultExpanded);
+    const isPinned = pinnedOrder.has(matter.id);
+    const childMatters = [...(matterModel.childrenByParent.get(matter.id) ?? [])].sort(
+      compareMatters,
+    );
+    const hotSub = childMatters.filter((c) => metaById.get(c.id)?.subtreeHot);
+    const coldSub = childMatters.filter((c) => !metaById.get(c.id)?.subtreeHot);
+    const coldOpen = !!coldExpandedByParent[matter.id];
+    const directSessions = expanded ? renderDirectSessions(matter.id) : null;
+
+    return (
+      <section
+        key={matter.id}
+        className={'matter-pt-card' + (expanded ? ' is-expanded' : '')}
+        data-testid="matter-node"
+        data-matter-id={matter.id}
+        data-parallel-matter-id={matter.id}
+      >
+        <div className="matter-pt-root-head">
+          <button
+            type="button"
+            className="matter-pt-chevron"
+            aria-expanded={expanded}
+            aria-label={expanded ? (isEn ? 'Collapse' : '收起') : isEn ? 'Expand' : '展开'}
+            onClick={() => toggleMatterExpanded(matter.id, expanded)}
+          >
+            <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />
+          </button>
+          <button
+            type="button"
+            className="matter-pt-title-btn"
+            title={matter.summary || matter.title}
+            onClick={() => toggleMatterExpanded(matter.id, expanded)}
+          >
+            <span className="matter-pt-folder-icon" aria-hidden="true">
+              <Icon name={isPinned ? 'pin' : expanded ? 'folderOpen' : 'folder'} size={13} />
+            </span>
+            <span className="matter-pt-title-text">{matter.title}</span>
+          </button>
+          {renderSignals(meta)}
+          {renderHoverActions(matter)}
+          <button
+            type="button"
+            className="matter-pt-more-btn"
+            data-testid={`matter-pt-more-${matter.id}`}
+            aria-label={isEn ? `Actions for ${matter.title}` : `「${matter.title}」更多操作`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setActionSheetMatterId(matter.id);
+            }}
+          >
+            <Icon name="moreHorizontal" size={14} />
+          </button>
+        </div>
+
+        {expanded && (
+          <div className="matter-pt-card-body">
+            <div className="matter-pt-branch">
+              {directSessions}
+              {hotSub.map((sub) => renderSubMatterNode(sub, 1))}
+              {coldSub.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="matter-pt-cold-inline"
+                    data-testid={`matter-pt-cold-toggle-${matter.id}`}
+                    aria-expanded={coldOpen}
+                    onClick={() => toggleColdParent(matter.id)}
+                  >
+                    <Icon name={coldOpen ? 'chevronDown' : 'chevronRight'} size={11} />
+                    <span>
+                      {isEn
+                        ? `${coldSub.length} quiet sub-matter${coldSub.length > 1 ? 's' : ''}`
+                        : `${coldSub.length} 个近期未动子事项`}
+                    </span>
+                  </button>
+                  {coldOpen && coldSub.map((sub) => renderSubMatterNode(sub, 1))}
+                </>
+              )}
+              {!directSessions && childMatters.length === 0 && (
+                <p className="matter-pt-empty-inline">{isEn ? 'No sessions yet' : '暂无会话'}</p>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const sheetMatter = actionSheetMatterId ? matterModel.matterById.get(actionSheetMatterId) : null;
+  const sheetParent = sheetMatter?.parentId
+    ? matterModel.matterById.get(sheetMatter.parentId)
+    : undefined;
+  const sheetPinned = sheetMatter ? pinnedOrder.has(sheetMatter.id) : false;
+
+  return (
+    <div ref={rootRef} className="matter-pt-root" data-testid="matter-parallel-tree">
+      <div className="matter-pt-list">
+        {hotRoots.map((r) => renderRootMatterCard(r, defaultExpandedRootIds.has(r.id)))}
+      </div>
+
+      {coldRoots.length > 0 && (
+        <div className="matter-pt-cold-roots">
+          <button
+            type="button"
+            className="matter-pt-section-toggle"
+            data-testid="matter-pt-cold-roots-toggle"
+            aria-expanded={coldRootsExpanded}
+            onClick={() => setColdRootsExpanded((v) => !v)}
+          >
+            <Icon name={coldRootsExpanded ? 'chevronDown' : 'chevronRight'} size={12} />
+            <span>{isEn ? 'Quiet matters' : '其他静默事项'}</span>
+            <span className="matter-node-count">{coldRoots.length}</span>
+          </button>
+          {coldRootsExpanded && (
+            <div className="matter-pt-list">
+              {coldRoots.map((r) => renderRootMatterCard(r, false))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {sheetMatter && (
+        <div
+          className="matter-pt-sheet-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setActionSheetMatterId(null);
+          }}
+        >
+          <div
+            className="matter-pt-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sheetMatter.title}
+            data-testid="matter-pt-action-sheet"
+          >
+            <div className="matter-pt-sheet-handle" aria-hidden="true" />
+            <div className="matter-pt-sheet-head">
+              <strong>{sheetMatter.title}</strong>
+              <small>
+                {sheetParent ? sheetParent.title : isEn ? 'Top-level matter' : '顶级事项'}
+              </small>
+            </div>
+            <button
+              type="button"
+              className="matter-pt-sheet-btn"
+              data-testid="matter-pt-sheet-pin"
+              onClick={() => {
+                togglePin(sheetMatter.id);
+                setActionSheetMatterId(null);
+              }}
+            >
+              <Icon name="pin" size={14} />
+              <span>
+                {sheetPinned ? (isEn ? 'Unpin' : '取消置顶') : isEn ? 'Pin to top' : '置顶'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="matter-pt-sheet-btn"
+              data-testid="matter-pt-sheet-add"
+              onClick={() => {
+                const id = sheetMatter.id;
+                setActionSheetMatterId(null);
+                createSession(id, 'coordinator');
+              }}
+            >
+              <Icon name="plus" size={14} />
+              <span>{isEn ? 'New coordinator session' : '新建主控会话'}</span>
+            </button>
+            <button
+              type="button"
+              className="matter-pt-sheet-btn"
+              data-testid="matter-pt-sheet-open"
+              onClick={() => {
+                const id = sheetMatter.id;
+                setActionSheetMatterId(null);
+                open(id);
+              }}
+            >
+              <Icon name="sliders" size={14} />
+              <span>{isEn ? 'Matter workbench & memory' : '事项详情与共享记忆'}</span>
+            </button>
+            <button
+              type="button"
+              className="matter-pt-sheet-btn"
+              data-testid="matter-pt-sheet-archive"
+              disabled={archivingMatterId === sheetMatter.id}
+              onClick={() => void handleArchiveMatter(sheetMatter.id)}
+            >
+              <Icon name="archive" size={14} />
+              <span>{isEn ? 'Archive matter' : '归档事项'}</span>
+            </button>
+            <button
+              type="button"
+              className="matter-pt-sheet-btn is-cancel"
+              onClick={() => setActionSheetMatterId(null)}
+            >
+              {isEn ? 'Cancel' : '取消'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

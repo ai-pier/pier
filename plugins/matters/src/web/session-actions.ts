@@ -384,8 +384,24 @@ export function createSessionActions({
     return items;
   }
 
+  async function archiveMatter(matterId: string): Promise<boolean> {
+    try {
+      await client.updateMatter(matterId, { status: 'archived' });
+      clearActionError();
+      await refreshWorkspaceNow();
+      return true;
+    } catch (err) {
+      showActionError(err, {
+        zh: '归档事项失败',
+        en: 'Failed to archive matter',
+      });
+      return false;
+    }
+  }
+
   return {
     assign,
+    archiveMatter,
     buildSessionMenuItems,
     resolveNeedsHumanInSidebar,
     setSessionRole,

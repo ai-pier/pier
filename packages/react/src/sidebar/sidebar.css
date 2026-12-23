@@ -159,6 +159,7 @@
   text-underline-offset: 2px;
 }
 .pier-session-sidebar {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -168,9 +169,32 @@
   background: var(--bg-rail);
   border-right: 1px solid var(--border-subtle);
 }
+.pier-session-sidebar.is-resizing {
+  user-select: none;
+}
+.pier-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+.pier-sidebar-resizer:hover,
+.pier-sidebar-resizer:focus-visible,
+.pier-session-sidebar.is-resizing .pier-sidebar-resizer {
+  background: color-mix(in srgb, var(--link-color, #2563eb) 40%, transparent);
+  outline: none;
+}
 @media (max-width: 760px) {
   .pier-session-sidebar {
     width: 100%;
     border-right: 0;
+  }
+  .pier-sidebar-resizer {
+    display: none;
   }
 }

@@ -1,0 +1,605 @@
+/* ==========================================================================
+   Parallel Matters Hierarchical Tree (1A Opt-In Sidebar Mode)
+   Calm uniform cards · Continuous subtle guide rails · Zero-jitter hover
+   ========================================================================== */
+
+/* Recessed sidebar scroll canvas when parallel tree is active so cards stand out */
+:where([data-pier-sidebar]) .side-scroll:has(.matter-pt-root) {
+  background: #eef0f4;
+}
+
+:where([data-theme='dark'], [data-pier-theme='dark'])
+  :where([data-pier-sidebar])
+  .side-scroll:has(.matter-pt-root),
+:where([data-pier-sidebar][data-pier-theme='dark']) .side-scroll:has(.matter-pt-root) {
+  background: #0b0e14;
+}
+
+.matter-pt-root {
+  --pt-card-bg: var(--bg-elevated, #ffffff);
+  --pt-card-head: #f5f6f8;
+  --pt-card-border: rgba(17, 24, 39, 0.12);
+  --pt-card-shadow: 0 1px 3px rgba(17, 24, 39, 0.06), 0 1px 1px rgba(17, 24, 39, 0.03);
+  --pt-rail-line: rgba(17, 24, 39, 0.13);
+  --pt-rail-dashed: rgba(17, 24, 39, 0.16);
+  --pt-hover-bg: var(--bg-hover, #eceef1);
+
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+  min-width: 0;
+}
+
+:where([data-theme='dark'], [data-pier-theme='dark']) .matter-pt-root,
+:where([data-pier-sidebar][data-pier-theme='dark']) .matter-pt-root {
+  --pt-card-bg: #171b24;
+  --pt-card-head: #1e2430;
+  --pt-card-border: rgba(255, 255, 255, 0.12);
+  --pt-card-shadow: 0 2px 6px rgba(0, 0, 0, 0.34);
+  --pt-rail-line: rgba(255, 255, 255, 0.14);
+  --pt-rail-dashed: rgba(255, 255, 255, 0.18);
+  --pt-hover-bg: var(--bg-hover, #232936);
+}
+
+.matter-pt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Uniform Calm Matter Card (no active-card border/shadow highlight) */
+.matter-pt-card {
+  flex-shrink: 0;
+  border-radius: 11px;
+  border: 1px solid var(--pt-card-border);
+  background: var(--pt-card-bg);
+  box-shadow: var(--pt-card-shadow);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.matter-pt-root-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 6px 0 4px;
+  background: var(--pt-card-head);
+  border-bottom: 1px solid transparent;
+  min-width: 0;
+}
+
+.matter-pt-card.is-expanded > .matter-pt-root-head {
+  border-bottom-color: var(--border-subtle);
+}
+
+.matter-pt-card-body {
+  padding: 5px 5px 6px 4px;
+  min-width: 0;
+}
+
+/* Continuous Subtle Vertical Tree Guide Rails (never blackened) */
+.matter-pt-branch {
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 1.5px solid var(--pt-rail-line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.matter-pt-branch.is-delegation {
+  margin-left: 11px;
+  padding-left: 7px;
+  margin-top: 2px;
+  border-left: 1.5px dashed var(--pt-rail-dashed);
+}
+
+.matter-pt-session-cluster {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* Sub-Matter Node */
+.matter-pt-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.matter-pt-sub-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 29px;
+  min-height: 29px;
+  padding: 0 4px 0 2px;
+  border-radius: var(--radius-xs);
+  min-width: 0;
+}
+
+.matter-pt-chevron {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.matter-pt-title-btn {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.matter-pt-folder-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.matter-pt-sub-head .matter-pt-folder-icon {
+  color: var(--ink-muted);
+}
+
+.matter-pt-title-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-pt-sub-head .matter-pt-title-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.matter-pt-signals {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Desktop Hover Overlay: Fixed height, absolute overlay, ZERO reflow/jitter */
+.matter-pt-hover-actions {
+  display: none;
+}
+
+.matter-pt-more-btn {
+  display: none;
+}
+
+@media (hover: hover) and (min-width: 761px) {
+  .matter-pt-root-head:hover,
+  .matter-pt-sub-head:hover {
+    background: var(--pt-hover-bg);
+  }
+
+  .matter-pt-chevron:hover {
+    background: var(--bg-active);
+    color: var(--ink-primary);
+  }
+
+  .matter-pt-hover-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    padding-left: 18px;
+    background: linear-gradient(90deg, transparent, var(--pt-hover-bg) 14px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 110ms ease;
+  }
+
+  .matter-pt-root-head:hover .matter-pt-hover-actions,
+  .matter-pt-root-head:focus-within .matter-pt-hover-actions,
+  .matter-pt-sub-head:hover .matter-pt-hover-actions,
+  .matter-pt-sub-head:focus-within .matter-pt-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .matter-pt-icon-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .matter-pt-icon-btn:hover {
+    background: var(--bg-active);
+    color: var(--ink-primary);
+  }
+
+  .matter-pt-icon-btn.is-pinned {
+    color: var(--ink-primary);
+  }
+
+  .matter-pt-icon-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+}
+
+/* Collapsible Child Tasks Strip & Quiet Sub-Matters Toggle */
+.matter-pt-child-strip,
+.matter-pt-cold-inline {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  padding: 4px 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  text-align: left;
+  cursor: pointer;
+}
+
+.matter-pt-cold-inline {
+  color: var(--ink-faint);
+  margin-top: 2px;
+}
+
+.matter-pt-child-strip-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-pt-child-strip-chev {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.matter-pt-child-strip:hover,
+.matter-pt-cold-inline:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.matter-pt-empty-inline {
+  margin: 0;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+.matter-pt-cold-roots {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.matter-pt-section-toggle {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.matter-pt-section-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+/* Parallel Tree Scope Bar Tab (truncates cleanly even in 240px English sidebar) */
+.matter-scope-bar:has(.matter-scope-matters-tab) .matter-scope-standalone-btn,
+.matter-scope-bar:has(.matter-scope-matters-tab) .matter-scope-coordinators-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.matter-scope-bar:has(.matter-scope-matters-tab) .matter-scope-standalone-btn > span:first-child,
+.matter-scope-bar:has(.matter-scope-matters-tab) .matter-scope-coordinators-btn > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.matter-scope-matters-tab {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.matter-scope-matters-tab > svg {
+  flex-shrink: 0;
+}
+
+.matter-scope-matters-tab > span:first-of-type {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (hover: hover) {
+  .matter-scope-matters-tab:hover {
+    background: var(--bg-hover);
+    color: var(--ink-primary);
+  }
+}
+
+.matter-scope-matters-tab.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.matter-scope-matters-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.matter-scope-spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* Mobile & Touch (<= 760px or no hover): ⋯ button + Bottom Action Sheet */
+@media (max-width: 760px), (hover: none) {
+  .matter-pt-hover-actions {
+    display: none !important;
+  }
+
+  .matter-pt-more-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--ink-muted);
+    flex-shrink: 0;
+    position: relative;
+    cursor: pointer;
+  }
+
+  .matter-pt-more-btn:active {
+    background: var(--bg-active);
+    color: var(--ink-primary);
+  }
+
+  .matter-pt-more-btn::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 40px;
+    height: 40px;
+    transform: translate(-50%, -50%);
+  }
+}
+
+@media (max-width: 760px) {
+  .matter-pt-list {
+    gap: 10px;
+  }
+
+  .matter-pt-root-head {
+    height: 42px;
+    min-height: 42px;
+    padding: 0 6px 0 8px;
+  }
+
+  .matter-pt-root-head .matter-pt-title-text {
+    font-size: 13.5px;
+  }
+
+  .matter-pt-sub-head {
+    height: 38px;
+    min-height: 38px;
+    padding: 0 4px;
+  }
+
+  .matter-pt-sub-head .matter-pt-title-text {
+    font-size: 13px;
+  }
+
+  .matter-pt-chevron {
+    width: 26px;
+    height: 26px;
+  }
+
+  .matter-pt-branch {
+    margin-left: 12px;
+    padding-left: 9px;
+    gap: 3px;
+  }
+
+  .matter-pt-child-strip,
+  .matter-pt-cold-inline {
+    min-height: 36px;
+    font-size: 12px;
+    padding: 6px 8px;
+  }
+
+  .matter-scope-matters-tab {
+    height: 31px;
+    background: var(--bg-subtle);
+    border-color: var(--border-subtle);
+    font-size: 12.5px;
+  }
+
+  .matter-scope-matters-tab.is-active {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+  }
+}
+
+/* Bottom Action Sheet Overlay */
+.matter-pt-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--bg-overlay, rgba(15, 23, 42, 0.28));
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.matter-pt-sheet {
+  width: 100%;
+  max-width: 480px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  border-radius: 18px 18px 0 0;
+  padding: 4px 12px calc(16px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-shadow: var(--shadow-lg);
+}
+
+.matter-pt-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  margin: 8px auto 4px;
+  flex-shrink: 0;
+}
+
+.matter-pt-sheet-head {
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+}
+
+.matter-pt-sheet-head strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-pt-sheet-head small {
+  display: block;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-pt-sheet-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 14px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.matter-pt-sheet-btn:hover,
+.matter-pt-sheet-btn:active {
+  background: var(--bg-hover);
+}
+
+.matter-pt-sheet-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.matter-pt-sheet-btn.is-cancel {
+  margin-top: 6px;
+  justify-content: center;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-weight: 600;
+}

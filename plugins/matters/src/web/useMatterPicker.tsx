@@ -113,7 +113,7 @@ export function useMatterPicker(
     const rect = scopeBarRef.current?.getBoundingClientRect();
     if (rect) {
       const vw = window.innerWidth;
-      const width = Math.min(316, Math.max(264, rect.width));
+      const width = Math.min(440, Math.max(264, rect.width));
       const left = Math.max(8, Math.min(rect.left, vw - width - 8));
       setPickerAnchor({ top: Math.min(rect.bottom + 4, window.innerHeight - 160), left, width });
     }

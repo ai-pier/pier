@@ -14,6 +14,7 @@ import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { isFocusVisibleSession, model, STANDALONE_SCOPE } from './sidebar-model.ts';
+import { subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import { createQuickPromoteController } from './quick-promote-controller.ts';
 import {
   type MatterErrorTitle,
@@ -385,7 +386,12 @@ export function register(host: PierWebPluginHost) {
   mount('settings.plugin', (ctx) => {
     lastSlotIsEn = ctx.isEn;
     return (
-      <SettingsPanel client={client} context={ctx} refreshWorkspaceNow={refreshWorkspaceNow} />
+      <SettingsPanel
+        client={client}
+        context={ctx}
+        refreshWorkspaceNow={refreshWorkspaceNow}
+        onPreferenceChange={() => host.invalidate()}
+      />
     );
   });
   mount('sidebar.top', (ctx) => {
@@ -532,6 +538,10 @@ export function register(host: PierWebPluginHost) {
     window.addEventListener('offline', onOffline);
   }
 
+  const unsubscribeParallelTree = subscribeParallelTreeEnabled(() => {
+    if (!disposed) host.invalidate();
+  });
+
   const unsubscribe = workspaceQuery.subscribe((result) => {
     if (result.data !== undefined) {
       workspace = result.data;
@@ -591,6 +601,7 @@ export function register(host: PierWebPluginHost) {
     }
     unregisterCoordinatorCandidateFilter();
     unregisterCoordinatorResolver();
+    unsubscribeParallelTree();
     unsubscribeHostState();
     scope.dispose();
     unsubscribe();

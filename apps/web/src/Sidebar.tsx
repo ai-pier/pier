@@ -12,6 +12,7 @@ export function Sidebar(props: PierSessionSidebarProps) {
       {...props}
       className="sidebar"
       locale={locale}
+      resizable
       showPluginOverlays={false}
       onRenameSession={async (id, title) => {
         try {

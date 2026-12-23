@@ -8,6 +8,11 @@ import type {
 import type { MatterExperimentalSettings } from '../model.ts';
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
+import {
+  readParallelTreeEnabled,
+  subscribeParallelTreeEnabled,
+  writeParallelTreeEnabled,
+} from './sidebar-storage.ts';
 
 type MatterDispatchMode = 'work' | 'plan' | 'review';
 type MatterRolePromptKey = 'coordinator' | 'work' | 'plan' | 'review';
@@ -147,18 +152,84 @@ function cleanProfile(v?: PluginExecutionPickerValue): MatterDispatchProfile | u
   return Object.keys(next).length ? next : undefined;
 }
 
+function isForbiddenError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { status?: unknown; code?: unknown; message?: unknown };
+  if (candidate.status === 403 || candidate.code === 'forbidden') return true;
+  if (typeof candidate.message === 'string' && /403|forbidden|仅管理员/i.test(candidate.message)) {
+    return true;
+  }
+  return false;
+}
+
+function SidebarDisplaySettingsCard({
+  isEn,
+  onPreferenceChange,
+}: {
+  isEn: boolean;
+  onPreferenceChange?: () => void;
+}) {
+  const [parallelTree, setParallelTree] = useState<boolean>(() => readParallelTreeEnabled());
+
+  useEffect(
+    () => subscribeParallelTreeEnabled(() => setParallelTree(readParallelTreeEnabled())),
+    [],
+  );
+
+  function toggleParallelTree() {
+    const next = !parallelTree;
+    setParallelTree(next);
+    writeParallelTreeEnabled(next);
+    onPreferenceChange?.();
+  }
+
+  return (
+    <section className="matter-settings-card" data-testid="matters-sidebar-display-card">
+      <div className="matter-settings-switch-row">
+        <div className="matter-settings-copy">
+          <strong>{isEn ? 'Parallel matters tree view' : '并行事项层级树'}</strong>
+          <p>
+            {isEn
+              ? 'Off by default (keeps the single-matter dropdown focus view). When enabled, active matters, sub-matters, and sessions expand in parallel cards inside the sidebar.'
+              : '默认关闭（保持当前单事项下拉聚焦视图）。开启后在侧栏以树形卡片同屏展示多个并行推进中的事项、子事项与会话。'}
+          </p>
+          <p className="matter-settings-note">
+            {isEn
+              ? 'Saved locally in this browser — desktop and mobile can be configured independently and take effect immediately.'
+              : '仅保存在当前浏览器，即时生效；桌面端与移动端可按屏幕习惯各自独立开关。'}
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          className="settings-switch matter-settings-switch"
+          data-testid="matters-sidebar-parallel-tree"
+          aria-checked={parallelTree}
+          aria-label={isEn ? 'Parallel matters tree view' : '并行事项层级树'}
+          onClick={toggleParallelTree}
+        >
+          <span className="settings-switch-thumb matter-settings-switch-thumb" aria-hidden="true" />
+        </button>
+      </div>
+    </section>
+  );
+}
+
 export function SettingsPanel({
   client,
   context,
   refreshWorkspaceNow,
+  onPreferenceChange,
 }: {
   client: MattersClient;
   context: PierWebSlotContexts['settings.plugin'];
   refreshWorkspaceNow(): Promise<void>;
+  onPreferenceChange?: () => void;
 }) {
   const { isEn, mountExecutionPicker } = context;
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
+  const [forbidden, setForbidden] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -175,6 +246,7 @@ export function SettingsPanel({
     let active = true;
     setLoading(true);
     setLoaded(false);
+    setForbidden(false);
     setError('');
     client
       .getExperimentalSettings()
@@ -196,6 +268,10 @@ export function SettingsPanel({
       .catch((err) => {
         if (!active) return;
         setLoaded(false);
+        if (isForbiddenError(err)) {
+          setForbidden(true);
+          return;
+        }
         setError(
           err instanceof Error
             ? err.message
@@ -263,8 +339,11 @@ export function SettingsPanel({
 
   if (loading) {
     return (
-      <div className="matter-settings" role="status">
-        {isEn ? 'Loading Matters settings…' : '正在加载事项设置…'}
+      <div className="matter-settings" data-testid="matters-settings-panel">
+        <SidebarDisplaySettingsCard isEn={isEn} onPreferenceChange={onPreferenceChange} />
+        <div role="status" className="matter-settings-note">
+          {isEn ? 'Loading Matters settings…' : '正在加载事项设置…'}
+        </div>
       </div>
     );
   }
@@ -272,27 +351,32 @@ export function SettingsPanel({
   if (!loaded) {
     return (
       <div className="matter-settings" data-testid="matters-settings-panel">
-        <section className="matter-settings-card">
-          <div className="matter-settings-copy">
-            <strong>{isEn ? 'Unable to load Matters settings' : '暂时无法加载事项实验设置'}</strong>
-            <p className="matter-intake-error" role="alert" data-testid="matters-settings-error">
-              {error ||
-                (isEn
-                  ? 'Please retry before making changes.'
-                  : '请先重试加载后再修改，避免覆盖已有配置。')}
-            </p>
-          </div>
-          <div className="matter-settings-footer">
-            <button
-              type="button"
-              className="btn primary"
-              data-testid="matters-settings-retry"
-              onClick={() => setReloadNonce((n) => n + 1)}
-            >
-              {isEn ? 'Retry loading' : '重试加载'}
-            </button>
-          </div>
-        </section>
+        <SidebarDisplaySettingsCard isEn={isEn} onPreferenceChange={onPreferenceChange} />
+        {!forbidden && (
+          <section className="matter-settings-card">
+            <div className="matter-settings-copy">
+              <strong>
+                {isEn ? 'Unable to load Matters settings' : '暂时无法加载事项实验设置'}
+              </strong>
+              <p className="matter-intake-error" role="alert" data-testid="matters-settings-error">
+                {error ||
+                  (isEn
+                    ? 'Please retry before making changes.'
+                    : '请先重试加载后再修改，避免覆盖已有配置。')}
+              </p>
+            </div>
+            <div className="matter-settings-footer">
+              <button
+                type="button"
+                className="btn primary"
+                data-testid="matters-settings-retry"
+                onClick={() => setReloadNonce((n) => n + 1)}
+              >
+                {isEn ? 'Retry loading' : '重试加载'}
+              </button>
+            </div>
+          </section>
+        )}
       </div>
     );
   }
@@ -303,6 +387,7 @@ export function SettingsPanel({
 
   return (
     <div className="matter-settings" data-testid="matters-settings-panel">
+      <SidebarDisplaySettingsCard isEn={isEn} onPreferenceChange={onPreferenceChange} />
       <section className="matter-settings-card">
         <div className="matter-settings-switch-row">
           <div className="matter-settings-copy">
