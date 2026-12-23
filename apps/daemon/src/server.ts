@@ -513,9 +513,14 @@ export function buildServer(dependencies: ServerDependencies) {
       registerProviderRoutes(api, context);
       registerModelCatalogRoutes(api, context);
       await api.register(fastifySSE.default);
-      registerDeviceRoutes(api, context, (phase) =>
-        resolvedAutoUpdateScheduler.notifyMaintenancePhase(phase),
-      );
+      registerDeviceRoutes(api, context, (phase) => {
+        resolvedAutoUpdateScheduler.notifyMaintenancePhase(phase);
+        if (phase === 'restarting') {
+          for (const entry of [...context.activePluginWsConnections]) {
+            entry.revoke(1012, 'daemon_restarting_for_update');
+          }
+        }
+      });
       registerWorkspaceRoutes(api, context);
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);

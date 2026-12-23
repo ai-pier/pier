@@ -63,6 +63,47 @@ export function remainingCountdownMs(state: AutoUpdateState, nowMs: number): num
   return ts - nowMs;
 }
 
+/**
+ * Resolves the startup delay for a persisted `scheduled` countdown:
+ * - Future deadline: preserves exact `scheduledApplyAt` with zero drift.
+ * - Expired deadline (host sleep / daemon restart): re-arms a fresh full `countdownSec`
+ *   window so the user always sees the notice banner and can snooze/skip.
+ */
+export function resolveStartupCountdownDelayMs(
+  stateDir: string,
+  state: AutoUpdateState,
+  nowMs: number,
+): number | null {
+  if (state.mode !== 'countdown' || state.phase !== 'scheduled' || !state.scheduledApplyAt) {
+    return null;
+  }
+  const remaining = remainingCountdownMs(state, nowMs);
+  if (remaining === null) return null;
+  if (remaining > 0) return remaining;
+
+  const freshApplyAt = new Date(nowMs + state.countdownSec * 1000).toISOString();
+  const reset = updateAutoUpdateRuntimeState(stateDir, (latest) => {
+    if (
+      !latest.enabled ||
+      latest.mode !== 'countdown' ||
+      isSnoozed(latest, nowMs) ||
+      isBackedOff(latest, nowMs)
+    ) {
+      return {
+        ...latest,
+        scheduledApplyAt: null,
+        phase: latest.phase === 'scheduled' ? 'update_available' : latest.phase,
+      };
+    }
+    return {
+      ...latest,
+      phase: 'scheduled',
+      scheduledApplyAt: freshApplyAt,
+    };
+  });
+  return reset.phase === 'scheduled' && reset.scheduledApplyAt ? state.countdownSec * 1000 : null;
+}
+
 function hasAnyPendingUpdate(state: AutoUpdateState, currentVersion: string): boolean {
   const effectivePending = state.includeExtensions ? state.pendingExtensions : [];
   return hasPendingCliUpdate(state, currentVersion) || effectivePending.length > 0;
@@ -246,6 +287,22 @@ export async function runCountdownCycle(ctx: CountdownCycleContext): Promise<voi
     return;
   }
 
+  // P0-1: Guard against laptop sleep / long suspension where a scheduled deadline became
+  // stale by more than one full countdown window: re-arm a fresh countdown instead of
+  // surprising the user with an unannounced immediate restart on wake.
+  const overdueMs = -remaining;
+  const maxOverdueGraceMs = Math.max(15_000, ctx.state.countdownSec * 1000);
+  if (overdueMs > maxOverdueGraceMs) {
+    const freshApplyAt = new Date(currentNow + ctx.state.countdownSec * 1000).toISOString();
+    updateAutoUpdateRuntimeState(ctx.stateDir, (latest) => ({
+      ...latest,
+      phase: 'scheduled',
+      scheduledApplyAt: freshApplyAt,
+    }));
+    ctx.scheduleNext(ctx.state.countdownSec * 1000);
+    return;
+  }
+
   // Countdown expired: atomic pre-handoff gate.
   const capturedGeneration = ctx.getGeneration();
   const capturedScheduledApplyAt = ctx.state.scheduledApplyAt;
@@ -314,6 +371,7 @@ export async function runCountdownCycle(ctx: CountdownCycleContext): Promise<voi
   try {
     await (ctx.runClaimedTrigger ? ctx.runClaimedTrigger(execute) : execute());
   } catch {
+    if (!ctx.runClaimedTrigger) ctx.releaseRestartClaim?.();
     ctx.scheduleNext(ctx.nextIntervalMs(readAutoUpdateState(ctx.stateDir).checkIntervalMin));
   }
 }
@@ -322,38 +380,47 @@ export async function runManualCountdownApply(ctx: {
   stateDir: string;
   currentVersion: string;
   entryScript: string;
+  now: () => number;
   writeDrainMaxMs: number;
   writeDrainPollMs: number;
   hasActiveWrites?: () => boolean;
   isClosedOrDraining: () => boolean;
-  cancelCountdown: () => void;
+  getGeneration: () => number;
+  cancelCountdown: () => number;
   abort: () => void;
   triggerUpgradeAndRecord: (plan: AutoUpdateApplyPlan) => Promise<void>;
 }): Promise<void> {
-  ctx.cancelCountdown();
+  const capturedGeneration = ctx.cancelCountdown();
   updateAutoUpdateRuntimeState(ctx.stateDir, (latest) => ({
     ...latest,
     scheduledApplyAt: null,
     snoozedUntil: null,
   }));
+  const isAborted = () => ctx.isClosedOrDraining() || ctx.getGeneration() !== capturedGeneration;
   const drainedOk = await drainActiveHttpWrites({
     hasActiveWrites: ctx.hasActiveWrites,
     maxWaitMs: ctx.writeDrainMaxMs,
     pollMs: ctx.writeDrainPollMs,
-    isAborted: ctx.isClosedOrDraining,
+    isAborted,
   });
-  if (!drainedOk) {
+  if (!drainedOk || isAborted()) {
     ctx.abort();
     return;
   }
-  const refreshedPlan = resolveExecutablePlan(
-    readAutoUpdateState(ctx.stateDir),
-    ctx.currentVersion,
-    ctx.entryScript,
-  );
+  const latestState = readAutoUpdateState(ctx.stateDir);
+  if (latestState.mode !== 'countdown' || isSnoozed(latestState, ctx.now())) {
+    ctx.abort();
+    return;
+  }
+  const refreshedPlan = resolveExecutablePlan(latestState, ctx.currentVersion, ctx.entryScript);
   if (!refreshedPlan) {
     ctx.abort();
     return;
   }
-  await ctx.triggerUpgradeAndRecord(refreshedPlan);
+  try {
+    await ctx.triggerUpgradeAndRecord(refreshedPlan);
+  } catch (error) {
+    ctx.abort();
+    throw error;
+  }
 }

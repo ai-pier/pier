@@ -16,6 +16,7 @@ import {
   isSnoozed,
   remainingCountdownMs,
   remainingSnoozeMs,
+  resolveStartupCountdownDelayMs,
   runCountdownCycle,
   runManualCountdownApply,
   type AutoUpdateDeferInput,
@@ -189,7 +190,7 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
   }
 
   async function updateConfig(patch: AutoUpdateConfigPatch): Promise<AutoUpdateStatusSnapshot> {
-    if (patch.enabled === false || patch.mode === 'idle') {
+    if (patch.enabled === false || patch.mode !== undefined) {
       countdownGeneration += 1;
       clearCycleTimer();
     }
@@ -201,8 +202,8 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       clearCycleTimer();
     } else if (started && eligibility.eligible) {
       const remaining = next.mode === 'countdown' ? remainingCountdownMs(next, now()) : null;
-      if (remaining !== null) {
-        scheduleNext(Math.max(10, remaining));
+      if (remaining !== null && remaining > 0) {
+        scheduleNext(remaining);
       } else {
         scheduleNext(nextIntervalMs(next.checkIntervalMin));
       }
@@ -304,9 +305,15 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       targetVersion: plan.targetVersion ?? null,
       pendingExtensions: [...plan.pendingExtensions],
       trigger: async () => {
+        let released = false;
         const abort = () => {
-          options.onAborted?.();
-          deps.releaseRestartClaim?.();
+          if (released) return;
+          released = true;
+          if (options.onAborted) {
+            options.onAborted();
+          } else {
+            deps.releaseRestartClaim?.();
+          }
         };
         if (force) {
           countdownGeneration += 1;
@@ -317,7 +324,12 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
             scheduledApplyAt: null,
             snoozedUntil: null,
           }));
-          await triggerUpgradeAndRecord(plan);
+          try {
+            await triggerUpgradeAndRecord(plan);
+          } catch (error) {
+            abort();
+            throw error;
+          }
           return;
         }
         if (readAutoUpdateState(deps.stateDir).mode === 'countdown') {
@@ -325,13 +337,16 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
             stateDir: deps.stateDir,
             currentVersion: deps.currentVersion,
             entryScript: plan.entryScript,
+            now,
             writeDrainMaxMs,
             writeDrainPollMs,
             hasActiveWrites: deps.hasActiveWrites,
             isClosedOrDraining: () => closed || Boolean(deps.isDraining?.()),
+            getGeneration: () => countdownGeneration,
             cancelCountdown: () => {
               countdownGeneration += 1;
               clearCycleTimer();
+              return countdownGeneration;
             },
             abort,
             triggerUpgradeAndRecord,
@@ -342,9 +357,11 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
           stateDir: deps.stateDir,
           currentVersion: deps.currentVersion,
           entryScript: plan.entryScript,
+          now,
           listLocalSessions: deps.listLocalSessions,
           hasActiveInteractions: deps.hasActiveInteractions,
           getActivitySeq: () => activitySeq,
+          getGeneration: () => countdownGeneration,
           isClosedOrDraining: () => closed || Boolean(deps.isDraining?.()),
           resetIdleSince: () => {
             idleSinceMs = null;
@@ -485,12 +502,10 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
       return;
     }
     if (!state.enabled) return;
-    if (state.mode === 'countdown' && state.phase === 'scheduled' && state.scheduledApplyAt) {
-      const remaining = remainingCountdownMs(state, now());
-      if (remaining !== null) {
-        scheduleNext(Math.max(10, remaining));
-        return;
-      }
+    const startupCountdownMs = resolveStartupCountdownDelayMs(deps.stateDir, state, now());
+    if (startupCountdownMs !== null) {
+      scheduleNext(startupCountdownMs);
+      return;
     }
     const initialDelay =
       deps.initialDelayMs ??
@@ -532,7 +547,10 @@ export function createAutoUpdateScheduler(deps: AutoUpdateSchedulerDeps): AutoUp
         phase === null
       ) {
         updatingForRestart = false;
-        if (phase !== null) reconcileState();
+        if (phase !== null) {
+          deps.releaseRestartClaim?.();
+          reconcileState();
+        }
       }
     },
     isUpdatingForRestart: () => updatingForRestart,

@@ -93,6 +93,14 @@ test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in 
     canSelfRestart: true,
     triggerRestart: async () => {},
     autoUpdateScheduler: scheduler,
+    policy: {
+      resolvePrincipal: async (req) => {
+        const header = (req as { headers?: Record<string, string | undefined> }).headers
+          ?.authorization;
+        if (header === 'Bearer non-admin-user') return { id: 'user-1', role: 'user' };
+        return undefined;
+      },
+    },
   });
   const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
@@ -119,18 +127,75 @@ test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in 
   assert.ok(desktopBannerText.includes('v0.16.13'));
   assert.ok(desktopBannerText.includes('秒后自动更新'));
 
-  // Click Snooze 1h -> hits POST /api/system/auto-update/defer with { minutes: 60 } and banner disappears
-  const snoozeReq = desktop.waitForRequest(
-    (req) => req.method() === 'POST' && req.url().includes('/api/system/auto-update/defer'),
+  // Click Snooze 1h -> hits POST /api/system/auto-update/defer with { minutes: 60 } and banner disappears immediately
+  const snoozeRes = desktop.waitForResponse(
+    (res) =>
+      res.request().method() === 'POST' && res.url().includes('/api/system/auto-update/defer'),
   );
   await desktop.locator('[data-testid="auto-update-banner-snooze"]').click();
-  const reqBody = (await snoozeReq).postDataJSON() as { minutes?: number };
+  const snoozeResp = await snoozeRes;
+  const reqBody = snoozeResp.request().postDataJSON() as { minutes?: number };
   assert.equal(reqBody.minutes, 60);
+  assert.equal(snoozeResp.status(), 200);
   await desktopBanner.waitFor({ state: 'detached', timeout: 5_000 });
   assert.ok(readAutoUpdateState(stateDir).snoozedUntil);
   assert.equal(readAutoUpdateState(stateDir).scheduledApplyAt, null);
   await desktop.close();
   assert.deepEqual(desktopErrors, []);
+
+  // P1-7: Non-admin user and demo mode MUST NOT request /api/system/auto-update or mount banner
+  seedScheduled();
+  const nonAdminPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const nonAdminAuRequests: string[] = [];
+  nonAdminPage.on('request', (req) => {
+    if (req.url().includes('/api/system/auto-update')) nonAdminAuRequests.push(req.url());
+  });
+  await nonAdminPage.goto(`${baseUrl}/#token=${encodeURIComponent('non-admin-user')}`);
+  await nonAdminPage.waitForTimeout(800);
+  assert.equal(
+    nonAdminAuRequests.length,
+    0,
+    'non-admin user must never call /api/system/auto-update',
+  );
+  assert.equal(
+    await nonAdminPage.locator('[data-testid="auto-update-countdown-banner"]').count(),
+    0,
+  );
+  await nonAdminPage.close();
+
+  const demoPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const demoAuRequests: string[] = [];
+  demoPage.on('request', (req) => {
+    if (req.url().includes('/api/system/auto-update')) demoAuRequests.push(req.url());
+  });
+  await demoPage.goto(`${baseUrl}/examples/`);
+  await demoPage.waitForTimeout(800);
+  assert.equal(demoAuRequests.length, 0, 'demo mode must never call /api/system/auto-update');
+  assert.equal(await demoPage.locator('[data-testid="auto-update-countdown-banner"]').count(), 0);
+  await demoPage.close();
+
+  // P2-9: When defer request fails, optimistically hidden banner reappears with error alert
+  const errPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await errPage.route('**/api/system/auto-update/defer', async (route) => {
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'internal_error', message: 'defer failed' } }),
+    });
+  });
+  await errPage.goto(`${baseUrl}/#token=${encodeURIComponent(journal.token)}`);
+  const errBanner = errPage.locator('[data-testid="auto-update-countdown-banner"]');
+  await errBanner.waitFor({ timeout: 10_000 });
+  await errPage.locator('[data-testid="auto-update-banner-snooze"]').click();
+  await errPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="auto-update-countdown-banner"]')
+        ?.getAttribute('data-state') === 'error',
+    undefined,
+    { timeout: 5_000 },
+  );
+  await errPage.close();
 
   // 2. Narrow 390px mobile: countdown banner layout, zero overflow, >= 44px button targets, skip version works
   seedScheduled();
@@ -155,12 +220,15 @@ test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in 
   }
 
   // Click Skip version -> hits POST /api/system/auto-update/defer with { skipVersion: true } and banner disappears
-  const skipReq = mobileBannerPage.waitForRequest(
-    (req) => req.method() === 'POST' && req.url().includes('/api/system/auto-update/defer'),
+  const skipRes = mobileBannerPage.waitForResponse(
+    (res) =>
+      res.request().method() === 'POST' && res.url().includes('/api/system/auto-update/defer'),
   );
   await mobileBannerPage.locator('[data-testid="auto-update-banner-skip"]').click();
-  const skipBody = (await skipReq).postDataJSON() as { skipVersion?: boolean };
+  const skipResp = await skipRes;
+  const skipBody = skipResp.request().postDataJSON() as { skipVersion?: boolean };
   assert.equal(skipBody.skipVersion, true);
+  assert.equal(skipResp.status(), 200);
   await mobileBanner.waitFor({ state: 'detached', timeout: 5_000 });
   assert.ok(readAutoUpdateState(stateDir).skippedVersions.includes('0.16.13'));
   await mobileBannerPage.close();

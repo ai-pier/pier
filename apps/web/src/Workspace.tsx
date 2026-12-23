@@ -69,6 +69,7 @@ export function Workspace({
       : ('user' as const)
     : undefined;
   const isAdmin = principalRole !== 'user';
+  const confirmedAdmin = access.ready && access.isAdmin;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
   const workspacePermission = useWorkspacePermissionDefault(api);
@@ -385,7 +386,7 @@ export function Workspace({
           {!isMobileViewport && view !== 'settings' && (
             <CommandBar
               palette={palette}
-              api={isAdmin ? api : undefined}
+              api={confirmedAdmin ? api : undefined}
               view={view}
               onChangeView={navigateView}
               sessions={sessions}
@@ -406,7 +407,7 @@ export function Workspace({
                 onRetry={bannerKind === 'maintenance' ? undefined : handleConnectionRetry}
               />
             )}
-            {!demo && isAdmin && <AutoUpdateCountdownBanner api={api} />}
+            {!demo && confirmedAdmin && <AutoUpdateCountdownBanner api={api} />}
             {demo && view !== 'settings' && (
               <Suspense fallback={null}>
                 <ShowcaseGuide

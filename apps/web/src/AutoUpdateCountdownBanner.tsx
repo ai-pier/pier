@@ -50,7 +50,7 @@ export function AutoUpdateCountdownBanner({ api }: { api: PierClient }) {
   const hasFeedback =
     applying || applyPhase === 'recovered' || Boolean(applyError) || Boolean(deferError);
 
-  if (!status || (!isScheduled && !hasFeedback)) {
+  if (!status || deferMutation.isPending || (!isScheduled && !hasFeedback)) {
     return null;
   }
 

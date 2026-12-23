@@ -414,6 +414,7 @@ export async function runIdleCycle(ctx: IdleCycleContext): Promise<void> {
   try {
     await (ctx.runClaimedTrigger ? ctx.runClaimedTrigger(execute) : execute());
   } catch {
+    if (!ctx.runClaimedTrigger) ctx.releaseRestartClaim?.();
     ctx.scheduleNext(ctx.nextIntervalMs(readAutoUpdateState(ctx.stateDir).checkIntervalMin));
   }
 }
@@ -422,25 +423,27 @@ export async function runManualIdleApply(ctx: {
   stateDir: string;
   currentVersion: string;
   entryScript: string;
+  now: () => number;
   listLocalSessions: () => Promise<readonly Session[] | undefined>;
   hasActiveInteractions?: () => boolean;
   getActivitySeq: () => number;
+  getGeneration: () => number;
   isClosedOrDraining: () => boolean;
   resetIdleSince: () => void;
   abort: () => void;
   triggerUpgradeAndRecord: (plan: AutoUpdateApplyPlan) => Promise<void>;
 }): Promise<void> {
+  const capturedGeneration = ctx.getGeneration();
   const seqBefore = ctx.getActivitySeq();
   const finalIdle = await isDaemonIdleForUpdate({
     listLocalSessions: ctx.listLocalSessions,
     hasActiveInteractions: ctx.hasActiveInteractions,
   });
-  if (
-    !finalIdle.idle ||
-    ctx.getActivitySeq() !== seqBefore ||
-    ctx.hasActiveInteractions?.() ||
-    ctx.isClosedOrDraining()
-  ) {
+  if (ctx.getGeneration() !== capturedGeneration || ctx.isClosedOrDraining()) {
+    ctx.abort();
+    return;
+  }
+  if (!finalIdle.idle || ctx.getActivitySeq() !== seqBefore || ctx.hasActiveInteractions?.()) {
     ctx.abort();
     ctx.resetIdleSince();
     updateAutoUpdateRuntimeState(
@@ -450,14 +453,21 @@ export async function runManualIdleApply(ctx: {
     );
     return;
   }
-  const refreshedPlan = resolveExecutablePlan(
-    readAutoUpdateState(ctx.stateDir),
-    ctx.currentVersion,
-    ctx.entryScript,
-  );
+  const latestState = readAutoUpdateState(ctx.stateDir);
+  const snoozedTs = latestState.snoozedUntil ? Date.parse(latestState.snoozedUntil) : NaN;
+  if (latestState.mode !== 'idle' || (Number.isFinite(snoozedTs) && snoozedTs > ctx.now())) {
+    ctx.abort();
+    return;
+  }
+  const refreshedPlan = resolveExecutablePlan(latestState, ctx.currentVersion, ctx.entryScript);
   if (!refreshedPlan) {
     ctx.abort();
     return;
   }
-  await ctx.triggerUpgradeAndRecord(refreshedPlan);
+  try {
+    await ctx.triggerUpgradeAndRecord(refreshedPlan);
+  } catch (error) {
+    ctx.abort();
+    throw error;
+  }
 }

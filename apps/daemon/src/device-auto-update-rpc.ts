@@ -147,7 +147,7 @@ export async function executeAutoUpdateApply(
   try {
     prepared = await scheduler.prepareApply({
       force: options.force === true,
-      onAborted: () => workspaceRestart?.releaseClaim(),
+      ...(workspaceRestart ? { onAborted: () => workspaceRestart.releaseClaim() } : {}),
     });
   } catch (error) {
     if (error instanceof PierError) throw error;

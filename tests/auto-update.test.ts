@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -37,6 +38,17 @@ import {
 } from '../apps/daemon/src/auto-update-scheduler.ts';
 import { createAutoUpdateProgram } from '../apps/daemon/src/cli-auto-update.ts';
 import { upsertRuntimePackage } from '../apps/daemon/src/runtime-package-metadata.ts';
+
+const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
+const { WebSocket: DaemonWebSocket } = daemonRequire('ws') as {
+  WebSocket: new (
+    url: string,
+    opts?: { headers?: Record<string, string> },
+  ) => {
+    once(event: string, listener: (...args: unknown[]) => void): void;
+    close(): void;
+  };
+};
 
 function fakeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -745,6 +757,17 @@ test('HTTP routes enforce admin auth, return 202 on apply, and CLI commands wire
         method: 'POST',
         headers: { ...adminHeaders, 'content-type': 'application/json' },
         body: JSON.stringify({ minutes: 30, skipVersion: true }),
+      })
+    ).status,
+    400,
+  );
+  // P1-6: unknown extra field strictly rejected with 400
+  assert.equal(
+    (
+      await fetch(baseUrl + '/api/system/auto-update/defer', {
+        method: 'POST',
+        headers: { ...adminHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ minutes: 60, extra: true }),
       })
     ).status,
     400,
@@ -1904,4 +1927,373 @@ test('countdown mode: runs through busy sessions/WS, persists across restart, dr
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(onlineApplied, 1);
   assert.equal(readAutoUpdateState(onlineDir).snoozedUntil, null);
+});
+
+test('SSD R1 regressions: expired countdown re-arms, claim never leaks on throw, drain honors defer/disable, 503 clears on failure, active WS closes 1012', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-au-r1-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const npmEntry = join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src', 'cli.js');
+  mkdirSync(join(dir, 'node_modules', '@ai-pier', 'cli', 'apps', 'daemon', 'src'), {
+    recursive: true,
+  });
+  writeFileSync(npmEntry, '// entry\n');
+
+  // P0-1: Expired scheduledApplyAt on start() or after host sleep MUST re-arm a fresh full countdown (never 10ms surprise restart)
+  const expDir = join(dir, 'expired-boot');
+  let expClock = Date.parse('2026-12-23T06:00:00.000Z');
+  patchAutoUpdateConfig(expDir, { enabled: true, mode: 'countdown', countdownSec: 60 });
+  writeAutoUpdateState(expDir, {
+    ...readAutoUpdateState(expDir),
+    lastCheckedAt: new Date(expClock - 600_000).toISOString(),
+    lastKnownLatest: '0.16.16',
+    phase: 'scheduled',
+    scheduledApplyAt: new Date(expClock - 300_000).toISOString(),
+  });
+  let expApplied = 0;
+  const expSched = createAutoUpdateScheduler({
+    stateDir: expDir,
+    currentVersion: '0.16.15',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    now: () => expClock,
+    triggerUpgrade: async () => {
+      expApplied += 1;
+    },
+  });
+  t.after(() => expSched.close());
+  expSched.start();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(expApplied, 0, 'expired scheduledApplyAt on boot must not fire in 10ms');
+  const rearmed = readAutoUpdateState(expDir);
+  assert.equal(rearmed.phase, 'scheduled');
+  assert.equal(rearmed.scheduledApplyAt, new Date(expClock + 60_000).toISOString());
+
+  // Live sleep drift (> countdownSec overdue) also re-arms a fresh countdown instead of firing unannounced
+  expClock += 180_000;
+  await expSched.runCycleNow();
+  assert.equal(
+    expApplied,
+    0,
+    'host sleep overdue countdown must re-arm rather than surprise restart',
+  );
+  assert.equal(
+    readAutoUpdateState(expDir).scheduledApplyAt,
+    new Date(expClock + 60_000).toISOString(),
+  );
+
+  // P0-2: Auto countdown & idle trigger failures release claim (without runClaimedTrigger),
+  //       and HTTP manual apply (force + non-force) never permanently leaks workspaceRestart claim!
+  for (const mode of ['countdown', 'idle'] as const) {
+    const leakDir = join(dir, `auto-leak-${mode}`);
+    let lClock = Date.parse('2026-12-23T07:00:00.000Z');
+    patchAutoUpdateConfig(leakDir, { enabled: true, mode, countdownSec: 30, idleGraceSec: 30 });
+    writeAutoUpdateState(leakDir, {
+      ...readAutoUpdateState(leakDir),
+      lastCheckedAt: new Date(lClock).toISOString(),
+      lastKnownLatest: '0.16.16',
+      phase: mode === 'countdown' ? 'scheduled' : 'update_available',
+      scheduledApplyAt: mode === 'countdown' ? new Date(lClock - 1000).toISOString() : null,
+    });
+    let claims = 0;
+    let releases = 0;
+    const leakSched = createAutoUpdateScheduler({
+      stateDir: leakDir,
+      currentVersion: '0.16.15',
+      getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+      isControlLockHeld: async () => false,
+      listLocalSessions: async () => [],
+      now: () => lClock,
+      claimRestart: async () => {
+        claims += 1;
+        return { ok: true };
+      },
+      releaseRestartClaim: () => {
+        releases += 1;
+      },
+      triggerUpgrade: async () => {
+        throw new Error('ETIMEDOUT transient network failure');
+      },
+    });
+    t.after(() => leakSched.close());
+    await leakSched.runCycleNow();
+    if (mode === 'idle') {
+      lClock += 35_000;
+      await leakSched.runCycleNow();
+    }
+    assert.equal(claims, 1, `${mode} cycle must claim restart`);
+    assert.equal(
+      releases,
+      1,
+      `${mode} cycle must release restart claim when triggerUpgrade throws`,
+    );
+  }
+
+  // HTTP end-to-end: failed manual apply (both non-force and force) releases workspaceRestart claim
+  const httpLeakDir = join(dir, 'http-leak');
+  let failNextUpgrade = true;
+  let httpUpgradeCalls = 0;
+  const httpLeakSched = createAutoUpdateScheduler({
+    stateDir: httpLeakDir,
+    currentVersion: '0.16.15',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    checkUpdatesImpl: async () => ({
+      checkedAt: new Date().toISOString(),
+      cliLatest: '0.16.16',
+      cliUpdateAvailable: true,
+      pendingExtensions: [],
+      hasUpdate: true,
+      errors: [],
+    }),
+    triggerUpgrade: async () => {
+      httpUpgradeCalls += 1;
+      if (failNextUpgrade) throw new Error('ETIMEDOUT spawn failed');
+    },
+  });
+  const httpLeakJournal = new SendJournal(httpLeakDir);
+  const httpLeakApp = buildServer({
+    service: new PierService([], () => true),
+    journal: httpLeakJournal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: httpLeakSched,
+  });
+  const httpLeakUrl = await httpLeakApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => httpLeakApp.close());
+  const httpLeakAuth = { authorization: `Bearer ${httpLeakJournal.token}` };
+
+  await fetch(httpLeakUrl + '/api/system/auto-update/check', {
+    method: 'POST',
+    headers: httpLeakAuth,
+  });
+  const firstFail = await fetch(httpLeakUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...httpLeakAuth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(firstFail.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(httpUpgradeCalls, 1);
+
+  // Retry immediately with force: true -> MUST return 202 (NOT 409 restart_in_progress!)
+  const secondFail = await fetch(httpLeakUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...httpLeakAuth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(secondFail.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(httpUpgradeCalls, 2);
+
+  // Third retry succeeds once failure clears -> claim was cleanly released after force failure too!
+  failNextUpgrade = false;
+  const thirdOk = await fetch(httpLeakUrl + '/api/system/auto-update/apply', {
+    method: 'POST',
+    headers: { ...httpLeakAuth, 'content-type': 'application/json' },
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(thirdOk.status, 202);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(httpUpgradeCalls, 3);
+
+  // P0-3 + P2-8: Manual apply during 5s writeDrain aborts cleanly & releases claim if user defers or disables
+  for (const action of ['defer', 'disable', 'mode_switch'] as const) {
+    const drainDir = join(dir, `drain-${action}`);
+    patchAutoUpdateConfig(drainDir, { enabled: true, mode: 'countdown', countdownSec: 60 });
+    writeAutoUpdateState(drainDir, {
+      ...readAutoUpdateState(drainDir),
+      lastCheckedAt: new Date().toISOString(),
+      lastKnownLatest: '0.16.16',
+      phase: 'scheduled',
+      scheduledApplyAt: new Date(Date.now() + 40_000).toISOString(),
+    });
+    let writeInFlight = true;
+    let drainTriggered = 0;
+    let drainAborted = 0;
+    const drainSched = createAutoUpdateScheduler({
+      stateDir: drainDir,
+      currentVersion: '0.16.15',
+      getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+      isControlLockHeld: async () => false,
+      listLocalSessions: async () => [],
+      hasActiveWrites: () => writeInFlight,
+      writeDrainMaxMs: 2000,
+      writeDrainPollMs: 15,
+      triggerUpgrade: async () => {
+        drainTriggered += 1;
+      },
+    });
+    t.after(() => drainSched.close());
+    const prepared = await drainSched.prepareApply({
+      force: false,
+      onAborted: () => {
+        drainAborted += 1;
+      },
+    });
+    assert.equal(prepared.applied, true);
+    const runPromise = prepared.trigger!();
+    await new Promise((r) => setTimeout(r, 30));
+    if (action === 'defer') await drainSched.deferUpdate({ minutes: 60 });
+    else if (action === 'disable') await drainSched.updateConfig({ enabled: false });
+    else await drainSched.updateConfig({ mode: 'idle' });
+    writeInFlight = false;
+    await runPromise;
+    assert.equal(drainTriggered, 0, `manual apply during writeDrain must abort on ${action}`);
+    assert.equal(drainAborted, 1, `manual apply abort must release claim once on ${action}`);
+  }
+
+  // P1-4 + P1-5: Active plugin WS stays open during installing, closes with 1012 on restarting,
+  //              new WS upgrade gets 503, and failed/rolled_back clears 503 back to 200!
+  const wsDir = join(dir, 'ws-1012');
+  const wsSched = createAutoUpdateScheduler({
+    stateDir: wsDir,
+    currentVersion: '0.16.15',
+    getSelfRestart: () => ({ canSelfRestart: true, entryScript: npmEntry }),
+    isControlLockHeld: async () => false,
+    listLocalSessions: async () => [],
+    triggerUpgrade: async () => {},
+  });
+  const wsJournal = new SendJournal(wsDir);
+  const wsApp = buildServer({
+    service: new PierService([], () => true),
+    journal: wsJournal,
+    canSelfRestart: true,
+    triggerRestart: async () => {},
+    autoUpdateScheduler: wsSched,
+    plugins: [
+      {
+        protocolVersion: 1,
+        id: 'ws-live',
+        name: 'WS Live',
+        server(host) {
+          host.registerWebSocket('/stream', () => {}, { requireTicket: false });
+        },
+      },
+    ],
+  });
+  const wsBase = await wsApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => wsApp.close());
+  const wsAuth = { authorization: `Bearer ${wsJournal.token}` };
+  const startedAt = new Date().toISOString();
+
+  // Announce installing -> HTTP write 200 and active plugin WS stays open
+  saveUpgrade(wsDir, {
+    kind: 'upgrade',
+    phase: 'installing',
+    fromVersion: '0.16.15',
+    targetVersion: '0.16.16',
+    startedAt,
+    updatedAt: startedAt,
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: process.pid,
+  });
+  assert.equal(
+    (await fetch(wsBase + '/api/devices/maintenance', { method: 'POST', headers: wsAuth })).status,
+    200,
+  );
+  const wsClient = new DaemonWebSocket(
+    wsBase.replace(/^http:/, 'ws:') + '/api/plugins/ws-live/stream',
+    { headers: wsAuth },
+  );
+  t.after(() => wsClient.close());
+  await new Promise<void>((resolve, reject) => {
+    wsClient.once('open', () => resolve());
+    wsClient.once('error', (err) => reject(err));
+  });
+  const closeEventPromise = new Promise<{ code: number; reason: string }>((resolve) => {
+    wsClient.once('close', (code, reasonBuf) => {
+      resolve({
+        code: Number(code),
+        reason: Buffer.isBuffer(reasonBuf) ? reasonBuf.toString('utf8') : String(reasonBuf ?? ''),
+      });
+    });
+  });
+
+  // Announce restarting -> active WS receives 1012 + HTTP write returns 503
+  saveUpgrade(wsDir, {
+    kind: 'upgrade',
+    phase: 'restarting',
+    fromVersion: '0.16.15',
+    targetVersion: '0.16.16',
+    startedAt,
+    updatedAt: new Date().toISOString(),
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: null,
+    activePid: process.pid,
+  });
+  assert.equal(
+    (await fetch(wsBase + '/api/devices/maintenance', { method: 'POST', headers: wsAuth })).status,
+    200,
+  );
+  const closedInfo = await closeEventPromise;
+  assert.equal(closedInfo.code, 1012);
+  assert.equal(closedInfo.reason, 'daemon_restarting_for_update');
+
+  const frozenWrite = await fetch(wsBase + '/api/workspace/permission-default', {
+    method: 'PUT',
+    headers: { ...wsAuth, 'content-type': 'application/json' },
+    body: JSON.stringify({ defaultDispatchPermissionMode: 'auto' }),
+  });
+  assert.equal(frozenWrite.status, 503);
+
+  // P1-4: Announce failed (and rolled_back) -> 503 freeze clears immediately, HTTP writes return 200!
+  for (const terminalPhase of ['failed', 'rolled_back'] as const) {
+    saveUpgrade(wsDir, {
+      kind: 'upgrade',
+      phase: 'restarting',
+      fromVersion: '0.16.15',
+      targetVersion: '0.16.16',
+      startedAt,
+      updatedAt: new Date().toISOString(),
+      expectedReturnSec: 180,
+      lastError: null,
+      rollbackVersion: null,
+      activePid: process.pid,
+    });
+    await fetch(wsBase + '/api/devices/maintenance', { method: 'POST', headers: wsAuth });
+    assert.equal(
+      (
+        await fetch(wsBase + '/api/workspace/permission-default', {
+          method: 'PUT',
+          headers: { ...wsAuth, 'content-type': 'application/json' },
+          body: JSON.stringify({ defaultDispatchPermissionMode: 'auto' }),
+        })
+      ).status,
+      503,
+    );
+
+    saveUpgrade(wsDir, {
+      kind: 'upgrade',
+      phase: terminalPhase,
+      fromVersion: '0.16.15',
+      targetVersion: '0.16.16',
+      startedAt,
+      updatedAt: new Date().toISOString(),
+      expectedReturnSec: 180,
+      lastError: 'installing: ETIMEDOUT',
+      rollbackVersion: terminalPhase === 'rolled_back' ? '0.16.15' : null,
+      activePid: process.pid,
+    });
+    assert.equal(
+      (await fetch(wsBase + '/api/devices/maintenance', { method: 'POST', headers: wsAuth }))
+        .status,
+      200,
+    );
+    const recoveredWrite = await fetch(wsBase + '/api/workspace/permission-default', {
+      method: 'PUT',
+      headers: { ...wsAuth, 'content-type': 'application/json' },
+      body: JSON.stringify({ defaultDispatchPermissionMode: 'auto' }),
+    });
+    assert.equal(
+      recoveredWrite.status,
+      200,
+      `503 freeze must clear immediately after ${terminalPhase}`,
+    );
+  }
 });
