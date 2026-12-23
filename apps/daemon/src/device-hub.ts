@@ -52,6 +52,7 @@ import {
   callCheckDeviceAutoUpdate,
   callDeviceAutoUpdateStatus,
 } from './device-auto-update-rpc.ts';
+import { handleDeviceSessionUpsert } from './device-hub-session-upsert.ts';
 
 const linkDiagnostics = channel('ai-pier.device.link');
 
@@ -160,6 +161,14 @@ export class DeviceHub {
   }
   peekDeviceOwner(id: string): { readonly known: boolean; readonly ownerId?: string } {
     return this.store.peekOwner ? this.store.peekOwner(id) : { known: false };
+  }
+  /** Lookup a single remote session from its device's cached snapshot without scanning local adapters. */
+  async cachedSession(sessionId: string): Promise<Session | undefined> {
+    const ref = parseRemote(sessionId);
+    if (!ref) return undefined;
+    const device = await this.store.get(ref.device);
+    const found = device?.sessions.find((session) => session.id === ref.session);
+    return found ? { ...found, id: sessionId } : undefined;
   }
   online(id: string) {
     return this.links.get(id)?.ready === true;
@@ -382,6 +391,16 @@ export class DeviceHub {
       });
       return { ok: true };
     });
+    rpc.onRequest('session.upsert', async (params: unknown) =>
+      handleDeviceSessionUpsert({
+        deviceId: id,
+        rawParams: params,
+        ready: link.ready && this.links.get(id) === link,
+        store: this.store,
+        events: this.events,
+        remoteSessionId: remoteSession,
+      }),
+    );
     rpc.onRequest('events', async (params: unknown) => {
       const parsed = eventBatchSchema.safeParse(params);
       if (!parsed.success || !link.ready || !this.events)
@@ -455,11 +474,16 @@ export class DeviceHub {
       // only with advertising nodes, before even the initial list response.
       link.sendPermissionPolicy = hello.capabilities?.sendPermissionPolicy === true;
       link.autoUpdateRpc = hello.capabilities?.autoUpdateRpc === true;
-      if (hello.capabilities?.chunkedRpc || link.sendPermissionPolicy) {
+      if (
+        hello.capabilities?.chunkedRpc ||
+        link.sendPermissionPolicy ||
+        hello.capabilities?.sessionUpsert
+      ) {
         stage = 'capabilities';
         await rpc.sendNotification('capabilities', {
           ...(hello.capabilities?.chunkedRpc && { chunkedRpc: true }),
           ...(link.sendPermissionPolicy && { sendPermissionPolicy: true }),
+          sessionUpsert: true,
         });
         if (hello.capabilities?.chunkedRpc) rpc.enableChunkedRpc();
       }

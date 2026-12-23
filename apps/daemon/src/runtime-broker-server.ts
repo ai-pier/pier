@@ -109,6 +109,7 @@ function describe(
     agent,
     quotaCapabilities,
     supportsTurnDelivery,
+    supportsDisallowedTools,
     supportedWireApis,
     forkRequiresPrompt,
     supportsImageInput,
@@ -123,6 +124,7 @@ function describe(
       agent,
       quotaCapabilities,
       supportsTurnDelivery,
+      supportsDisallowedTools,
       supportedWireApis,
       forkRequiresPrompt,
       supportsImageInput,
@@ -576,11 +578,15 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         ? value
         : method === 'lookup' || method === 'locate'
           ? [value]
-          : method === 'read'
-            ? [value.session]
-            : method === 'readObserved'
-              ? [value.detail.session]
-              : [];
+          : method === 'resolveNativeSession'
+            ? value
+              ? [value]
+              : []
+            : method === 'read'
+              ? [value.session]
+              : method === 'readObserved'
+                ? [value.detail.session]
+                : [];
     const legacy = adapter as Adapter & { dialogueMcpAccess?: Adapter['pierMcpAccess'] };
     if (
       sessions.length &&

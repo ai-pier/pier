@@ -274,6 +274,7 @@ export const adapterMethods = [
   'list',
   'lookup',
   'locate',
+  'resolveNativeSession',
   'nativeSessionRef',
   'externalSessionOwnership',
   'quotaScope',
@@ -315,6 +316,7 @@ export interface BrokerBinding extends Omit<Binding, 'adapter'> {
     | 'quotaCapabilities'
     | 'supportsTurnDelivery'
     | 'supportsPierMcp'
+    | 'supportsDisallowedTools'
     | 'supportedWireApis'
     | 'forkRequiresPrompt'
     | 'supportsImageInput'

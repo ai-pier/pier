@@ -27,6 +27,7 @@ import type {
 import type { SqliteEventContext } from './storage/sqlite-event-context.ts';
 import { SqliteEventLive } from './storage/sqlite-event-live.ts';
 import { SqliteEventObservations } from './storage/sqlite-event-observations.ts';
+import { purgeSqliteDeviceData } from './storage/sqlite-event-upsert.ts';
 import { initializeEventSchema } from './storage/sqlite-event-schema.ts';
 import { MarkBaselineCache } from './mark-baseline-cache.ts';
 
@@ -464,42 +465,17 @@ export class EventStore {
     });
   }
   removeDevice(deviceId: string, sessions: Session[], ownerId?: string) {
-    const prefix = 'device.' + deviceId + '.';
-    const ownerField = ownerId ? { ownerId } : {};
     this.transaction(() => {
-      // Remote device sessions are never written to `observed`, so the previous
-      // observed-driven cleanup missed every remote table. Sweep each session-keyed
-      // table directly by the stable device prefix.
-      this.markBaselines.deletePrefix(prefix);
-      const deleteBySessionPrefix = (table: string) =>
-        this.db
-          .prepare(`DELETE FROM ${table} WHERE substr(session,1,?)=?`)
-          .run(prefix.length, prefix);
-      for (const table of [
-        'events',
-        'marks',
-        'history_checkpoints',
-        'history_work',
-        'capabilities',
-        'live_items',
-        'live_messages',
-        'stream_ends',
-        'live_versions',
-        'native_queue',
-      ]) {
-        deleteBySessionPrefix(table);
-      }
-      this.db.prepare('DELETE FROM observed WHERE substr(id,1,?)=?').run(prefix.length, prefix);
-      this.db
-        .prepare('DELETE FROM local_catalog WHERE substr(id,1,?)=?')
-        .run(prefix.length, prefix);
-      this.db.prepare('DELETE FROM remote_cursors WHERE device=?').run(deviceId);
-      for (const session of sessions)
-        this.emit(
-          { ...session, id: prefix + session.id },
-          { type: 'session.removed', ...ownerField },
-        );
-      this.bumpDirectory();
+      purgeSqliteDeviceData(
+        this.db,
+        this.markBaselines,
+        deviceId,
+        sessions,
+        (session, event, source, ignoreDuplicate) =>
+          this.emit(session, event, source, ignoreDuplicate),
+        () => this.bumpDirectory(),
+        ownerId,
+      );
     });
   }
   publishNative() {
@@ -512,6 +488,9 @@ export class EventStore {
     scan?: CatalogScanOptions,
   ) {
     this.observations.catalog(list, visible, agents, scan);
+  }
+  upsertCatalogSession(session: Session) {
+    this.observations.upsertCatalogSession(session);
   }
   known(id: string) {
     return this.observations.known(id);

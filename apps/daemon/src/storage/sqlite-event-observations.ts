@@ -32,19 +32,11 @@ import {
 } from './event-logic.ts';
 import type { CatalogScanOptions, EventStoreListener, ObservationWork } from './event-types.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
-
-type StoredSession = {
-  id: string;
-  cwd: string;
-  agent: Agent;
-  summary: string;
-  state: string;
-  wait_signature?: string;
-  seen: number;
-  pending: number;
-  fresh: number;
-  marks_resync?: number;
-};
+import {
+  purgeSqliteInvisibleSession,
+  upsertSqliteCatalogSession,
+  type StoredSqliteObservedSession as StoredSession,
+} from './sqlite-event-upsert.ts';
 
 export class SqliteEventObservations {
   private readonly db: DatabaseSync;
@@ -249,25 +241,19 @@ export class SqliteEventObservations {
     this.bumpDirectory();
   }
   private purgeInvisibleSession(id: string): number {
-    const removedCatalog = Number(
-      this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(id).changes,
+    return purgeSqliteInvisibleSession(this.db, this.markBaselines, id);
+  }
+  upsertCatalogSession(session: Session) {
+    upsertSqliteCatalogSession(
+      {
+        db: this.db,
+        context: this.context,
+        saveSummary: (s) => Number(this.saveSummary(s)),
+        announceSummary: (s, old, sig, waitSig) => this.announceSummary(s, old, sig, waitSig),
+        bumpCatalog: () => this.bumpCatalog(),
+      },
+      session,
     );
-    for (const table of [
-      'marks',
-      'history_checkpoints',
-      'history_work',
-      'capabilities',
-      'live_items',
-      'live_messages',
-      'stream_ends',
-      'live_versions',
-      'native_queue',
-    ]) {
-      this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(id);
-    }
-    this.markBaselines.delete(id);
-    this.db.prepare('DELETE FROM observed WHERE id=?').run(id);
-    return removedCatalog;
   }
   catalog(
     list: SessionList,

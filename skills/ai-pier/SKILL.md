@@ -31,11 +31,13 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
 
 ## 2. Discover, Read, Message & Wait (Never Poll in a Loop)
 
-- **List or search sessions**:
+- **List, search, or instantly resolve a single session**:
   ```sh
   pier list                                           # Full catalog: { sessions: [{ id, agent, nativeId, title, cwd, updatedAt, activity, device? }], issues }
   pier find --workspace "keyword"                     # Search across hub + all paired devices
   pier find --workspace --device "$DEVICE_ID" --agent codex "topic"
+  pier resolve --agent codex --native-id "$NATIVE_ID" # Resolve 1 native session directly into local catalog & Hub (no full disk scan)
+  pier resolve --agent codex --hint key=val --no-sync # Resolve via adapter hint without pushing to Hub
   ```
 - **Read compact recent turns** (preferred over raw transcript dumps):
   ```sh

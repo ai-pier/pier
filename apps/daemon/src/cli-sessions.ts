@@ -4,6 +4,8 @@ import { InvalidArgumentError, Option } from 'commander';
 import { conversationLimits } from '@ai-pier/core/agent-view';
 import {
   agentIdPattern,
+  disallowedToolNamePattern,
+  nativeIdPattern,
   peerMessageReplyModes,
   type PeerMessageReplyMode,
   pierMcpAccessModes,
@@ -78,6 +80,65 @@ export function registerSessionsCommands(cli: CliContext) {
       const { serveAgentMcp } = await import('./agent-mcp.ts');
       await serveAgentMcp(base, client, access);
     });
+  function parseHintOption(value: string, prev: Record<string, string>): Record<string, string> {
+    const eq = value.indexOf('=');
+    if (eq <= 0) {
+      throw new InvalidArgumentError('hint 格式必须为 key=value，且 key 不能为空');
+    }
+    const key = value.slice(0, eq);
+    const val = value.slice(eq + 1);
+    if (key.length > 512 || val.length > 512) {
+      throw new InvalidArgumentError('hint 键值长度不能超过 512 个字符');
+    }
+    const next = { ...prev, [key]: val };
+    if (Object.keys(next).length > 16) {
+      throw new InvalidArgumentError('hint 最多允许 16 个键值');
+    }
+    return next;
+  }
+
+  function parseDisallowedToolOption(value: string, prev: string[]): string[] {
+    if (!disallowedToolNamePattern.test(value)) {
+      throw new InvalidArgumentError(`无效的工具名称: ${value}`);
+    }
+    return prev.includes(value) ? prev : [...prev, value];
+  }
+
+  program
+    .command('resolve')
+    .description('按原生会话 ID 或运行时提示瞬时解析单条会话并写入本机目录（可选增量同步到中心）')
+    .requiredOption('--agent <agent>', '目标运行时 ID（如 codex、claude）', (id) => {
+      if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
+      return id;
+    })
+    .option('--native-id <id>', '原生会话 ID（直接按 ID 查找，不扫全盘）', (id) => {
+      if (!nativeIdPattern.test(id)) throw new InvalidArgumentError('无效的原生会话 ID');
+      return id;
+    })
+    .option('--hint <key=val>', '运行时解析提示键值（可重复，最多 16 个）', parseHintOption, {})
+    .option('--no-sync', '仅写入本机目录，不立即同步到工作区中心')
+    .action(
+      async (options: {
+        agent: string;
+        nativeId?: string;
+        hint: Record<string, string>;
+        sync?: boolean;
+      }) => {
+        const hasHint = Object.keys(options.hint).length > 0;
+        if (!options.nativeId && !hasHint) {
+          throw new InvalidArgumentError('必须提供 --native-id 或至少一个 --hint key=val');
+        }
+        output(
+          await client().resolveSession({
+            agent: options.agent,
+            ...(options.nativeId && { nativeId: options.nativeId }),
+            ...(hasHint && { hint: options.hint }),
+            ...(options.sync === false && { syncToHub: false }),
+          }),
+        );
+      },
+    );
+
   program
     .command('list')
     .description('输出授权范围内的会话目录')
@@ -129,6 +190,12 @@ export function registerSessionsCommands(cli: CliContext) {
       '--permission-mode <mode>',
       '显式权限档位；省略时依次继承调用会话（PIER_SESSION_ID）、通用插件策略与工作区默认档位，并按目标运行时能力对称映射',
     )
+    .option(
+      '--disallow-tool <name>',
+      '按次禁用的工具名（可重复，目标运行时不支持时将显式报错）',
+      parseDisallowedToolOption,
+      [] as string[],
+    )
     .addOption(
       new Option('--mcp <mode>', '接入 Pier MCP 访问模式').choices([...pierMcpAccessModes]),
     )
@@ -151,6 +218,7 @@ export function registerSessionsCommands(cli: CliContext) {
         model?: string;
         effort?: string;
         permissionMode?: string;
+        disallowTool: string[];
         mcp?: PierMcpAccess;
         mention: SessionMention[];
         text?: string;
@@ -167,12 +235,17 @@ export function registerSessionsCommands(cli: CliContext) {
             ? await readText(process.stdin)
             : options.text;
         const settings: ReplySettings | undefined =
-          options.provider || options.model || options.effort || options.permissionMode
+          options.provider ||
+          options.model ||
+          options.effort ||
+          options.permissionMode ||
+          options.disallowTool.length > 0
             ? {
                 ...(options.provider && { provider: options.provider }),
                 ...(options.model && { model: options.model }),
                 ...(options.effort && { effort: options.effort }),
                 ...(options.permissionMode && { permissionMode: options.permissionMode }),
+                ...(options.disallowTool.length > 0 && { disallowedTools: options.disallowTool }),
               }
             : undefined;
         console.error('operationId=' + requestId);
@@ -290,6 +363,12 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--model <model>', '可选覆盖目标模型名称')
     .option('--effort <level>', '可选覆盖推理强度（如 low/medium/high）')
     .option('--permission-mode <mode>', '可选覆盖权限模式（不得突破源会话上限）')
+    .option(
+      '--disallow-tool <name>',
+      '按次禁用的工具名（可重复，目标运行时不支持时将显式报错）',
+      parseDisallowedToolOption,
+      [] as string[],
+    )
     .option('--text <text>', '可选在 Fork 后立即发送的首条消息')
     .option('--stdin', '从标准输入读取首条消息')
     .option(
@@ -308,6 +387,7 @@ export function registerSessionsCommands(cli: CliContext) {
           model?: string;
           effort?: string;
           permissionMode?: string;
+          disallowTool: string[];
           text?: string;
           stdin?: boolean;
           mention: SessionMention[];
@@ -319,12 +399,17 @@ export function registerSessionsCommands(cli: CliContext) {
         const requestId = options.requestId ?? randomUUID();
         const text = options.stdin ? await readText(process.stdin) : options.text;
         const settings: ReplySettings | undefined =
-          options.provider || options.model || options.effort || options.permissionMode
+          options.provider ||
+          options.model ||
+          options.effort ||
+          options.permissionMode ||
+          options.disallowTool.length > 0
             ? {
                 ...(options.provider && { provider: options.provider }),
                 ...(options.model && { model: options.model }),
                 ...(options.effort && { effort: options.effort }),
                 ...(options.permissionMode && { permissionMode: options.permissionMode }),
+                ...(options.disallowTool.length > 0 && { disallowedTools: options.disallowTool }),
               }
             : undefined;
         console.error('operationId=' + requestId);

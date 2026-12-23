@@ -228,6 +228,30 @@ export class PostgresDevicesStorage implements DevicesStorage {
     });
   }
 
+  async upsertSession(
+    id: string,
+    session: Session,
+  ): Promise<{ previous?: Session; ownerId?: string } | undefined> {
+    return this.runner.transaction(async (tx) => {
+      const existing = await tx.query<{ sessions: string; owner_id: string | null }>(
+        `SELECT sessions, owner_id FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const row = existing.rows[0];
+      if (!row) return undefined;
+      const list = JSON.parse(row.sessions) as Session[];
+      const index = list.findIndex((item) => item.id === session.id);
+      const previous = index >= 0 ? list[index] : undefined;
+      if (index >= 0) list[index] = session;
+      else list.push(session);
+      await tx.query(
+        `UPDATE ${this.tables.devices} SET sessions = $1, last_seen = $2 WHERE id = $3`,
+        [JSON.stringify(list), new Date().toISOString(), id],
+      );
+      return { previous, ...(row.owner_id ? { ownerId: row.owner_id } : {}) };
+    });
+  }
+
   async setMaintenance(id: string, value?: PairedDevice['maintenance']) {
     await this.runner.query(`UPDATE ${this.tables.devices} SET maintenance=$1 WHERE id=$2`, [
       value ? JSON.stringify(value) : null,

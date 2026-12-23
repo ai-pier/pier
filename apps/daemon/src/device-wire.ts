@@ -1,5 +1,7 @@
 import {
   agentIdPattern,
+  disallowedToolNamePattern,
+  disallowedToolsLimits,
   localSessionIdPattern,
   sourceIdPattern,
   pierMcpAccessModes,
@@ -71,6 +73,7 @@ export const deviceCapabilitiesSchema = z
     pluginCall: z.boolean().optional(),
     deviceStream: z.boolean().optional(),
     autoUpdateRpc: z.boolean().optional(),
+    sessionUpsert: z.boolean().optional(),
   })
   .passthrough();
 export const pluginCallSchema = z
@@ -160,12 +163,27 @@ export const historyPageSchema = z.object({
   turns: z.array(z.unknown()).max(historyLimits.maxTurns).optional(),
   history: historyMetadata.optional(),
 });
+export const disallowedToolsSchema = z
+  .array(z.string().regex(disallowedToolNamePattern))
+  .max(disallowedToolsLimits.maxItems)
+  .transform((items) => {
+    const seen = new Set<string>();
+    const deduped: string[] = [];
+    for (const item of items) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        deduped.push(item);
+      }
+    }
+    return deduped.length > 0 ? deduped : undefined;
+  });
 export const settingsSchema = z
   .object({
     model: z.string().min(1).max(128).optional(),
     effort: z.string().min(1).max(32).optional(),
     permissionMode: z.string().min(1).max(64).optional(),
     provider: z.string().min(1).max(64).optional(),
+    disallowedTools: disallowedToolsSchema.optional(),
   })
   .strict();
 // A policy-aware Hub sends the original settings separately from its
@@ -240,6 +258,11 @@ export const eventBaselineSchema = z
 export const catalogUpdateSchema = listSchema.extend({
   eventBaseline: eventBaselineSchema.optional(),
 });
+export const sessionUpsertSchema = z
+  .object({
+    session: sessionSchema,
+  })
+  .strict();
 export const liveSchema = z.object({
   sessionId: localSessionId,
   version: z.object({ epoch: uuid, sequence: z.number().int().nonnegative().safe() }),

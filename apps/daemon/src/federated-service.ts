@@ -4,6 +4,7 @@ import {
   agentName,
   PierError,
   nativeProviderId,
+  normalizeReplySettings,
   normalizeSourceIssueSeverity,
   type Agent,
   type Decision,
@@ -402,6 +403,12 @@ export class FederatedService extends PierService {
     }
     if (await this.journal.hasOperation(input.requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
+    const normalizedSettings = normalizeReplySettings(input.settings);
+    const wireInput = {
+      ...input,
+      ...(normalizedSettings ? { settings: normalizedSettings } : { settings: undefined }),
+    };
+    if (!normalizedSettings) delete wireInput.settings;
     // The node records the fork operation under the pre-assigned child session
     // `<source-prefix>.<requestId>` (see prepareFork); the route must match that
     // fact for remoteOperation's identity check and security reconciliation.
@@ -410,9 +417,15 @@ export class FederatedService extends PierService {
     const receipt = await this.hub.call<Receipt>(
       ref.device,
       'fork',
-      { id: ref.session, ...input },
+      { id: ref.session, ...wireInput },
       () =>
-        this.hub.store.registerOperation(input.requestId, ref.device, childSession, 'fork', input),
+        this.hub.store.registerOperation(
+          input.requestId,
+          ref.device,
+          childSession,
+          'fork',
+          wireInput,
+        ),
     );
     return {
       ...receipt,
@@ -493,9 +506,13 @@ export class FederatedService extends PierService {
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(device))
       throw new PierError('device_offline', '设备未连接，无法新建会话。', 503);
-    const { agent, requestId, settings, ...rest } = input;
+    const { agent, requestId, settings: rawSettings, ...rest } = input;
+    const settings = normalizeReplySettings(rawSettings);
     const hasSettings =
-      !!settings && Object.values(settings).some((value) => value !== undefined && value !== '');
+      !!settings &&
+      Object.values(settings).some((value) =>
+        Array.isArray(value) ? value.length > 0 : value !== undefined && value !== '',
+      );
     if (hasSettings && !this.hub.supportsCreationControls(device)) {
       throw new PierError(
         'node_upgrade_required',

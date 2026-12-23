@@ -26,6 +26,7 @@ import {
 import { digestMessage } from '../mark-baseline-cache.ts';
 import type { CatalogScanOptions, EventSessionScope, ObservationWork } from './event-types.ts';
 import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
+import { upsertPostgresCatalogSessionInTx } from './postgres-events-upsert.ts';
 import type { SqlExecutor } from './types.ts';
 
 type ObservedRow = {
@@ -344,6 +345,24 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         [EVENT_RETENTION_LIMIT],
       );
     });
+  }
+
+  async upsertCatalogSession(session: Session): Promise<void> {
+    await this.txWithNotifications((tx, batch) =>
+      upsertPostgresCatalogSessionInTx(
+        {
+          tx,
+          batch,
+          tables: this.tables,
+          isSessionVisible: (id, cwd) => this.isSessionVisible(id, cwd),
+          saveSummaryInTx: (exec, s) => this.saveSummaryInTx(exec, s),
+          announceSummaryInTx: (exec, b, s, old, sig, waitSig) =>
+            this.announceSummaryInTx(exec, b, s, old, sig, waitSig),
+          bumpCatalogInTx: (exec, b) => this.bumpCatalogInTx(exec, b),
+        },
+        session,
+      ),
+    );
   }
 
   async known(id: string): Promise<boolean> {
