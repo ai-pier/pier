@@ -227,9 +227,10 @@ export function registerDeviceAutoUpdateHandlers(
   serve: DeviceRequestHandler,
   deps: NodeAutoUpdateRpcDeps,
 ): void {
-  serve('autoUpdate.status', autoUpdateStatusParamsSchema, async () =>
-    sanitizeStatusForWire(await requireNodeScheduler(deps).getStatus()),
-  );
+  serve('autoUpdate.status', autoUpdateStatusParamsSchema, async () => {
+    deps.guard?.assertAutoUpdateStatusAllowed();
+    return sanitizeStatusForWire(await requireNodeScheduler(deps).getStatus());
+  });
 
   serve('autoUpdate.check', autoUpdateCheckParamsSchema, async () => {
     deps.guard?.assertAutoUpdateCheckAllowed();

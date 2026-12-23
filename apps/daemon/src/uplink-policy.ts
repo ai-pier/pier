@@ -1,4 +1,5 @@
-import { isAbsolute, resolve, sep } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
   PierError,
   isReadOnlyPermissionMode,
@@ -108,8 +109,43 @@ export function parseStoredUplinkPolicy(raw: string): UplinkPolicy {
 }
 
 /**
- * Check whether `targetCwd` equals `root` or is strictly nested beneath `root` using path
- * boundary separators (prevents `/app` from matching `/app2`).
+ * Resolve `rawPath` to its canonical real filesystem path, following symlinks.
+ * If the leaf path does not yet exist on disk, resolves the nearest existing ancestor
+ * with `realpathSync.native` and re-appends the remaining path segments.
+ */
+export function canonicalizeWorkspacePath(rawPath: string): string {
+  const resolved = resolve(rawPath.trim());
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    /* Walk up to nearest existing ancestor for non-existent subdirectories. */
+  }
+  const trailing: string[] = [];
+  let current = resolved;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) return resolved;
+    trailing.push(basename(current));
+    current = parent;
+    try {
+      const realAncestor = realpathSync.native(current);
+      return join(realAncestor, ...trailing.reverse());
+    } catch {
+      /* Continue walking upward. */
+    }
+  }
+}
+
+function isResolvedWithin(target: string, root: string): boolean {
+  if (target === root) return true;
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return target.startsWith(prefix);
+}
+
+/**
+ * Check whether `targetCwd` equals `root` or is strictly nested beneath `root` using
+ * canonical real paths and boundary separators (prevents `/app` matching `/app2` and
+ * blocks symlink escapes outside `root`).
  */
 export function isPathWithinWorkspace(targetCwd: string, root: string): boolean {
   const trimmedTarget = targetCwd.trim();
@@ -117,28 +153,51 @@ export function isPathWithinWorkspace(targetCwd: string, root: string): boolean 
   if (!trimmedTarget || !trimmedRoot || !isAbsolute(trimmedTarget) || !isAbsolute(trimmedRoot)) {
     return false;
   }
-  const canonicalTarget = resolve(trimmedTarget);
-  const canonicalRoot = resolve(trimmedRoot);
-  if (canonicalTarget === canonicalRoot) return true;
-  const prefix = canonicalRoot.endsWith(sep) ? canonicalRoot : canonicalRoot + sep;
-  return canonicalTarget.startsWith(prefix);
+  return isResolvedWithin(
+    canonicalizeWorkspacePath(trimmedTarget),
+    canonicalizeWorkspacePath(trimmedRoot),
+  );
 }
 
 /**
  * Evaluate whether a session's `cwd` passes the uplink's workspace allow/exclude rules.
- * Fails closed when workspace filters are configured and `cwd` is missing or non-absolute.
+ * - Fails closed when workspace filters are configured and `cwd` is missing or non-absolute.
+ * - Excluded workspaces use union matching across both lexical (`resolve`) and canonical
+ *   (`realpath`) paths so external symlinks into excluded trees cannot bypass the blocklist.
+ * - Allowed workspaces require the canonical (`realpath`) target to fall inside a canonical
+ *   allowed root so symlinks planted inside an allowed tree cannot escape to secret paths.
  */
 export function isWorkspaceAllowedByPolicy(cwd: string | undefined, policy: UplinkPolicy): boolean {
   const hasAllowed = Boolean(policy.allowedWorkspaces?.length);
   const hasExcluded = Boolean(policy.excludedWorkspaces?.length);
   if (!hasAllowed && !hasExcluded) return true;
   if (!cwd || !isAbsolute(cwd.trim())) return false;
-  if (hasExcluded && policy.excludedWorkspaces!.some((root) => isPathWithinWorkspace(cwd, root))) {
-    return false;
+
+  const resolvedTarget = resolve(cwd.trim());
+  const realTarget = canonicalizeWorkspacePath(resolvedTarget);
+
+  if (hasExcluded) {
+    for (const root of policy.excludedWorkspaces!) {
+      const resolvedRoot = resolve(root);
+      const realRoot = canonicalizeWorkspacePath(resolvedRoot);
+      if (
+        isResolvedWithin(resolvedTarget, resolvedRoot) ||
+        isResolvedWithin(realTarget, resolvedRoot) ||
+        isResolvedWithin(resolvedTarget, realRoot) ||
+        isResolvedWithin(realTarget, realRoot)
+      ) {
+        return false;
+      }
+    }
   }
-  if (hasAllowed && !policy.allowedWorkspaces!.some((root) => isPathWithinWorkspace(cwd, root))) {
-    return false;
+
+  if (hasAllowed) {
+    const matchedAllowed = policy.allowedWorkspaces!.some((root) =>
+      isResolvedWithin(realTarget, canonicalizeWorkspacePath(root)),
+    );
+    if (!matchedAllowed) return false;
   }
+
   return true;
 }
 
@@ -176,12 +235,16 @@ export class UplinkPolicyGuard {
     return this.policy.access !== 'catalog_only' && this.policy.allowPlugins === true;
   }
 
-  allowsAutoUpdateCheck(): boolean {
+  allowsAutoUpdate(): boolean {
     return this.policy.access !== 'catalog_only' && this.policy.allowAutoUpdate === true;
   }
 
+  allowsAutoUpdateCheck(): boolean {
+    return this.allowsAutoUpdate();
+  }
+
   allowsAutoUpdateApply(): boolean {
-    return this.policy.access !== 'catalog_only' && this.policy.allowAutoUpdate === true;
+    return this.allowsAutoUpdate();
   }
 
   allowsCwd(cwd: string | undefined): boolean {
@@ -225,6 +288,16 @@ export class UplinkPolicyGuard {
   assertPluginAllowed(): void {
     if (!this.allowsPlugins()) {
       throw new PierError('uplink_policy_denied', '当前上行通道策略禁止远端调用本机插件。', 403);
+    }
+  }
+
+  assertAutoUpdateStatusAllowed(): void {
+    if (!this.allowsAutoUpdate()) {
+      throw new PierError(
+        'uplink_policy_denied',
+        '当前上行通道策略禁止远端读取自动更新状态。',
+        403,
+      );
     }
   }
 

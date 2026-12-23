@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +35,10 @@ import {
 } from '../apps/daemon/src/storage/postgres-schema.ts';
 import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
 import type { SqlExecutor } from '../apps/daemon/src/storage/types.ts';
+import {
+  canonicalizeWorkspacePath,
+  isWorkspaceAllowedByPolicy,
+} from '../apps/daemon/src/uplink-policy.ts';
 
 async function until(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000) {
   const end = Date.now() + timeoutMs;
@@ -196,6 +200,13 @@ test(
     const secretDir = join(root, 'secret');
     const childDir = join(root, 'child-ws');
     for (const dir of [appDir, app2Dir, secretDir, childDir]) mkdirSync(dir, { recursive: true });
+    // Real symlinks for P1-3 escape/bypass regression tests:
+    // (a) symlink planted inside allowed workspace pointing to secretDir
+    const escapeLinkDir = join(appDir, 'escape-link');
+    symlinkSync(secretDir, escapeLinkDir, 'dir');
+    // (b) external symlink pointing into excluded secretDir
+    const aliasToSecretDir = join(root, 'alias-to-secret');
+    symlinkSync(secretDir, aliasToSecretDir, 'dir');
     t.after(() => rm(root, { recursive: true, force: true }));
 
     // 1. Central Hub (upstream reporting target)
@@ -223,6 +234,8 @@ test(
     localAdapter.seed('sess-app', appDir, 'App Session');
     localAdapter.seed('sess-app2', app2Dir, 'App2 Sibling Session');
     localAdapter.seed('sess-secret', secretDir, 'Secret Session');
+    localAdapter.seed('sess-sym-escape', escapeLinkDir, 'Symlink Escape Session');
+    localAdapter.seed('sess-sym-secret', aliasToSecretDir, 'Symlink Alias Secret Session');
     const localService = new FederatedService(
       [{ adapter: localAdapter, source: 'local-src' }],
       () => true,
@@ -339,7 +352,9 @@ test(
     const appSession = centralSessions.find((s) => s.nativeId === 'sess-app')!;
     const app2Session = centralSessions.find((s) => s.nativeId === 'sess-app2')!;
     const secretSession = centralSessions.find((s) => s.nativeId === 'sess-secret')!;
-    assert.ok(appSession && app2Session && secretSession);
+    const symEscapeSession = centralSessions.find((s) => s.nativeId === 'sess-sym-escape')!;
+    const symSecretSession = centralSessions.find((s) => s.nativeId === 'sess-sym-secret')!;
+    assert.ok(appSession && app2Session && secretSession && symEscapeSession && symSecretSession);
 
     // --- Test `read_only_fork` policy enforcement ---
     // 1. Read allowed
@@ -408,18 +423,44 @@ test(
         err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
     );
 
-    // 5. Auto-update status allowed, apply/check rejected (403 uplink_policy_denied)
-    const auStatus = await centralClient.deviceAutoUpdateStatus(localDevices.id);
-    assert.equal(auStatus.currentVersion, '0.16.15');
+    // 5. Auto-update disabled by default: capability is NOT advertised AND status/check/apply all 403
+    assert.equal(centralHub.supportsAutoUpdateRpc(localDevices.id), false);
     await assert.rejects(
-      () => centralClient.applyDeviceAutoUpdate(localDevices.id),
+      () => centralHub.call(localDevices.id, 'autoUpdate.status', {}),
       (err: unknown) =>
-        err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
+        err instanceof PierError && err.status === 403 && err.code === 'uplink_policy_denied',
     );
     await assert.rejects(
-      () => centralClient.checkDeviceAutoUpdate(localDevices.id),
+      () => centralHub.call(localDevices.id, 'autoUpdate.check', {}),
       (err: unknown) =>
-        err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
+        err instanceof PierError && err.status === 403 && err.code === 'uplink_policy_denied',
+    );
+    await assert.rejects(
+      () => centralHub.call(localDevices.id, 'autoUpdate.apply', { force: false }),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 403 && err.code === 'uplink_policy_denied',
+    );
+
+    // Enabling allowAutoUpdate on a non-catalog_only uplink advertises capability & allows status
+    await localClient.updateUplink(uplink.id, { policy: { allowAutoUpdate: true } });
+    await until(
+      async () =>
+        centralHub.online(localDevices.id) &&
+        centralHub.supportsAutoUpdateRpc(localDevices.id) &&
+        (await localClient.listUplinks())[0]?.connection === 'connected',
+      'uplink reconnected with allowAutoUpdate=true',
+    );
+    const auStatus = await centralClient.deviceAutoUpdateStatus(localDevices.id);
+    assert.equal(auStatus.currentVersion, '0.16.15');
+
+    // Revert allowAutoUpdate=false before continuing
+    await localClient.updateUplink(uplink.id, { policy: { allowAutoUpdate: false } });
+    await until(
+      async () =>
+        centralHub.online(localDevices.id) &&
+        !centralHub.supportsAutoUpdateRpc(localDevices.id) &&
+        (await localClient.listUplinks())[0]?.connection === 'connected',
+      'uplink reconnected with allowAutoUpdate=false',
     );
 
     // 6. Plugins not advertised and raw plugin.call RPC rejected with 403 uplink_policy_denied
@@ -435,13 +476,21 @@ test(
         err instanceof PierError && err.status === 403 && err.code === 'uplink_policy_denied',
     );
 
-    // --- Test `catalog_only` policy ---
-    await localClient.updateUplink(uplink.id, { policy: { access: 'catalog_only' } });
+    // --- Test `catalog_only` policy (even with allowAutoUpdate: true, catalog_only blocks autoUpdate) ---
+    await localClient.updateUplink(uplink.id, {
+      policy: { access: 'catalog_only', allowAutoUpdate: true },
+    });
     await until(
       async () =>
         centralHub.online(localDevices.id) &&
         (await localClient.listUplinks())[0]?.connection === 'connected',
       'uplink reconnected in catalog_only',
+    );
+    assert.equal(centralHub.supportsAutoUpdateRpc(localDevices.id), false);
+    await assert.rejects(
+      () => centralHub.call(localDevices.id, 'autoUpdate.status', {}),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 403 && err.code === 'uplink_policy_denied',
     );
     await assert.rejects(
       () => centralClient.read(appSession.id),
@@ -459,20 +508,22 @@ test(
         err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
     );
 
-    // --- Test `allowedWorkspaces` (/app must NOT match /app2) & direct sessionId inbound RPC block ---
+    // --- Test `allowedWorkspaces` (/app must NOT match /app2, AND symlink escape inside /app must be blocked) ---
     await localClient.updateUplink(uplink.id, {
-      policy: { access: 'full', allowedWorkspaces: [appDir] },
+      policy: { access: 'full', allowedWorkspaces: [appDir], allowAutoUpdate: false },
     });
     await until(async () => {
       const list = (await centralClient.list()).sessions;
       return (
         list.some((s) => s.nativeId === 'sess-app') &&
         !list.some((s) => s.nativeId === 'sess-app2') &&
-        !list.some((s) => s.nativeId === 'sess-secret')
+        !list.some((s) => s.nativeId === 'sess-secret') &&
+        !list.some((s) => s.nativeId === 'sess-sym-escape') &&
+        !list.some((s) => s.nativeId === 'sess-sym-secret')
       );
-    }, 'central catalog filtered to allowedWorkspaces=[appDir] without /app2 false match');
+    }, 'central catalog filtered to allowedWorkspaces=[appDir] without /app2 or symlink escape');
 
-    // Direct RPC to app2 & secret by known sessionId must fail with 403 uplink_policy_denied
+    // Direct RPC to app2, secret, and symlink-escape inside appDir must fail with 403 uplink_policy_denied
     const localApp2Id = app2Session.id.slice(`device.${localDevices.id}.`.length);
     const directApp2Id = remoteSession(localDevices.id, localApp2Id);
     await assert.rejects(
@@ -490,12 +541,17 @@ test(
       (err: unknown) =>
         err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
     );
+    await assert.rejects(
+      () => centralClient.read(symEscapeSession.id),
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
+    );
     // Allowed workspace send succeeds in `full` mode
     const sentReceipt = await centralClient.send(appSession.id, 'allowed in full', randomUUID());
     assert.equal(sentReceipt.turnId, 't-send');
     assert.ok(localAdapter.sentLog.some((item) => item.nativeId === 'sess-app'));
 
-    // --- Test `excludedWorkspaces` ---
+    // --- Test `excludedWorkspaces` (both direct secretDir and external symlink aliasToSecretDir blocked) ---
     await localClient.updateUplink(uplink.id, {
       policy: { access: 'read_only_fork', allowedWorkspaces: [], excludedWorkspaces: [secretDir] },
     });
@@ -504,13 +560,41 @@ test(
       return (
         list.some((s) => s.nativeId === 'sess-app') &&
         list.some((s) => s.nativeId === 'sess-app2') &&
-        !list.some((s) => s.nativeId === 'sess-secret')
+        !list.some((s) => s.nativeId === 'sess-secret') &&
+        !list.some((s) => s.nativeId === 'sess-sym-escape') &&
+        !list.some((s) => s.nativeId === 'sess-sym-secret')
       );
-    }, 'central catalog honors excludedWorkspaces');
+    }, 'central catalog honors excludedWorkspaces including symlinks');
     await assert.rejects(
       () => centralClient.read(secretSession.id),
       (err: unknown) =>
         err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
+    );
+    await assert.rejects(
+      () => centralClient.read(symSecretSession.id),
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 403 && err.code === 'uplink_policy_denied',
+    );
+
+    // Non-existent nested path beneath symlink still canonicalizes through nearest existing ancestor
+    const futureNestedEscape = join(escapeLinkDir, 'future-sub', 'deep');
+    assert.equal(
+      canonicalizeWorkspacePath(futureNestedEscape),
+      join(canonicalizeWorkspacePath(secretDir), 'future-sub', 'deep'),
+    );
+    assert.equal(
+      isWorkspaceAllowedByPolicy(futureNestedEscape, {
+        access: 'full',
+        allowedWorkspaces: [appDir],
+      }),
+      false,
+    );
+    assert.equal(
+      isWorkspaceAllowedByPolicy(join(aliasToSecretDir, 'not-created-yet'), {
+        access: 'full',
+        excludedWorkspaces: [secretDir],
+      }),
+      false,
     );
 
     // --- Test re-pair keeps stable deviceId (no ghost device) ---

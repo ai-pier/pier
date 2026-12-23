@@ -275,6 +275,9 @@ test('parseSafeHubOrigin strictly permits only http: and https: URLs', () => {
   assert.equal(parseSafeHubOrigin('JAVASCRIPT:void(0)'), undefined);
   assert.equal(parseSafeHubOrigin('data:text/html,<script>alert(1)</script>'), undefined);
   assert.equal(parseSafeHubOrigin('file:///etc/passwd'), undefined);
+  assert.equal(parseSafeHubOrigin('https://user:pass@hub.example.com'), undefined);
+  assert.equal(parseSafeHubOrigin('https://hub.example.com/\r\n'), undefined);
+  assert.equal(parseSafeHubOrigin('https://hub.example.com/a\nb'), undefined);
   assert.equal(parseSafeHubOrigin('not-a-url'), undefined);
   assert.equal(parseSafeHubOrigin(''), undefined);
   assert.equal(parseSafeHubOrigin(undefined), undefined);

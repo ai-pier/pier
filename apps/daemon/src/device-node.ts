@@ -269,7 +269,7 @@ export class DeviceNode {
     this.rpc = undefined;
     this.ready = false;
     this.teardownActiveStreams(4001, 'device leaving hub');
-    old?.close(1000, 'device leaving hub');
+    await closeSocketCleanly(old, 1000, 'device leaving hub');
     this.started = false;
     this.setConnectionState('disconnected');
     await this.store.leave();
@@ -514,6 +514,7 @@ export class DeviceNode {
     const serve = deviceRequestHandler(rpc);
     serve('identity', z.object({}).strict(), async () => {
       const allowPlugins = guard ? guard.allowsPlugins() : true;
+      const allowAutoUpdate = guard ? guard.allowsAutoUpdate() : true;
       if (allowPlugins) await this.ensureNodePlugins();
       const notice = localNotice(this.journal.directory, true);
       handshakeNotice = notice;
@@ -524,7 +525,7 @@ export class DeviceNode {
         allowPlugins ? (this.nodePlugins?.descriptors() ?? []) : [],
         !!this.modelCatalog,
         notice,
-        Boolean(this.autoUpdateScheduler),
+        Boolean(this.autoUpdateScheduler) && allowAutoUpdate,
         allowPlugins,
       );
     });

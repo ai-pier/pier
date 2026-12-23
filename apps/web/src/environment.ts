@@ -130,14 +130,20 @@ export function isStandaloneShowcase(): boolean {
 export function shareInUrl(): string {
   return new URLSearchParams(location.hash.slice(1)).get('share') || '';
 }
-/** Validate that a Hub origin uses strictly http: or https: before navigating. */
+/** Validate that a Hub origin uses strictly http: or https: without credentials or control chars. */
 export function parseSafeHubOrigin(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return undefined;
   const trimmed = raw.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || trimmed.length > 2048) return undefined;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return undefined;
+    }
     return trimmed;
   } catch {
     return undefined;
