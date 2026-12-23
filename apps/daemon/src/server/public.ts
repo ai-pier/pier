@@ -1,9 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { accessLinkPattern } from '../journal.ts';
 import { type PendingDeviceStream } from '../device-hub.ts';
 import { isLocalBrowser, localBrowserApprovalRoutes } from '../local-browser-approval.ts';
-import { checkRequestOrigin, matchesServiceToken } from '../hub-policy.ts';
+import {
+  checkRequestOrigin,
+  evaluateBrowserAuthRequest,
+  matchesServiceToken,
+  type BrowserAuthOriginOptions,
+} from '../hub-policy.ts';
 import {
   passwordSchema,
   shareIdParams,
@@ -285,6 +291,26 @@ export function registerPublicRoutes({
     });
   }
   if (localBrowserApproval) localBrowserApprovalRoutes(app, journal, localBrowserApproval);
+  function assertBrowserAuthOrigin(
+    req: FastifyRequest,
+    message: string,
+    options?: BrowserAuthOriginOptions,
+  ) {
+    const check = evaluateBrowserAuthRequest(req, allowedOrigins, options);
+    if (!check.allowed) {
+      req.log.warn(
+        {
+          route: req.routeOptions.url,
+          reason: check.reason,
+          hasOrigin: check.diagnostics.hasOrigin,
+          secFetchSite: check.diagnostics.secFetchSite,
+          hasSameOriginReferer: check.diagnostics.hasSameOriginReferer,
+        },
+        'pier.auth.origin_denied',
+      );
+      throw new PierError('origin_denied', message, 403);
+    }
+  }
   app.get('/api/access/password/status', async () => ({
     enabled: !!(await journal.passwordVerifier()),
   }));
@@ -292,16 +318,12 @@ export function registerPublicRoutes({
     '/api/access/password/login',
     {
       bodyLimit: 8192,
+      onRequest: async (req) => {
+        assertBrowserAuthOrigin(req, '请在工作区页面登录。');
+      },
       schema: { body: passwordSchema },
     },
     async (req) => {
-      const originCheck = checkRequestOrigin(req, allowedOrigins);
-      if (
-        !req.headers.origin ||
-        !originCheck.allowed ||
-        (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
-      )
-        throw new PierError('origin_denied', '请在工作区页面登录。', 403);
       await journal.takePasswordAttempt();
       const verifier = await journal.passwordVerifier();
       if (!verifier) throw new PierError('password_unavailable', '尚未设置访问密码。', 401);
@@ -319,6 +341,9 @@ export function registerPublicRoutes({
     '/api/access/redeem',
     {
       bodyLimit: 1024,
+      onRequest: async (req) => {
+        assertBrowserAuthOrigin(req, '请在工作区页面打开授权链接。');
+      },
       schema: {
         body: {
           type: 'object',
@@ -329,9 +354,6 @@ export function registerPublicRoutes({
       },
     },
     async (req) => {
-      if (!req.headers.origin || !checkRequestOrigin(req, allowedOrigins).allowed) {
-        throw new PierError('origin_denied', '请在工作区页面打开授权链接。', 403);
-      }
       const token = await journal.redeemAccessLink(req.body.invite);
       return {
         token,
@@ -362,15 +384,14 @@ export function registerPublicRoutes({
     '/api/shares/:shareId/login',
     {
       bodyLimit: 8192,
+      onRequest: async (req) => {
+        assertBrowserAuthOrigin(req, '请在分享页面输入访问密码。', {
+          allowHeaderlessClient: true,
+        });
+      },
       schema: { params: shareIdParams, body: sharePasswordSchema },
     },
     async (req) => {
-      const originCheck = checkRequestOrigin(req, allowedOrigins);
-      if (
-        !originCheck.allowed ||
-        (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
-      )
-        throw new PierError('origin_denied', '请在分享页面输入访问密码。', 403);
       await journal.takePasswordAttempt();
       const share = await journal.getSessionShare(req.params.shareId);
       if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);

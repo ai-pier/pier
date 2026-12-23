@@ -2,7 +2,12 @@ import { timingSafeEqual } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { PierError, type PierEvent } from '@ai-pier/core';
 import { parseRemote, type DeviceHub } from './device-hub.ts';
-import { resolveSelfOrigin } from './origin-policy.ts';
+import {
+  extractRefererOrigin,
+  normalizeHttpOrigin,
+  resolveSelfOrigin,
+  type HeaderValue,
+} from './origin-policy.ts';
 
 export interface HubPrincipal {
   /** Stable host-defined user or service identifier (matched against device `ownerId`). */
@@ -150,21 +155,195 @@ export function normalizeAllowedOrigins(origins?: readonly string[]): Set<string
   return normalized;
 }
 
-export function checkRequestOrigin(
-  req: FastifyRequest,
-  allowedOrigins: ReadonlySet<string>,
-): { allowed: boolean; corsOrigin?: string } {
-  const origin = req.headers.origin;
-  if (!origin) return { allowed: true };
-  const selfOrigin = resolveSelfOrigin({
+function resolveRequestSelfOrigin(req: FastifyRequest): string | undefined {
+  return resolveSelfOrigin({
     protocol: req.protocol,
     host: req.headers.host,
     remoteAddress: req.raw.socket?.remoteAddress,
     forwardedProto: req.headers['x-forwarded-proto'],
   });
-  if (selfOrigin && origin === selfOrigin) return { allowed: true };
-  if (allowedOrigins.has(origin)) return { allowed: true, corsOrigin: origin };
+}
+
+function hasHeaderValue(value: HeaderValue): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  return Array.isArray(value) && value.length > 0;
+}
+
+function isJsonContentType(value: HeaderValue): boolean {
+  if (typeof value !== 'string') return false;
+  const mediaType = value.split(';', 1)[0]?.trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+type ValidSecFetchSite = 'same-origin' | 'same-site' | 'cross-site' | 'none';
+
+function parseSecFetchSite(value: HeaderValue): { value?: ValidSecFetchSite; invalid: boolean } {
+  if (value === undefined) return { invalid: false };
+  if (typeof value !== 'string') return { invalid: true };
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return { invalid: false };
+  if (
+    normalized === 'same-origin' ||
+    normalized === 'same-site' ||
+    normalized === 'cross-site' ||
+    normalized === 'none'
+  ) {
+    return { value: normalized, invalid: false };
+  }
+  return { invalid: true };
+}
+
+export type BrowserAuthOriginDenialReason =
+  | 'non_json_content_type'
+  | 'invalid_sec_fetch_site'
+  | 'cross_site_fetch_metadata'
+  | 'same_site_fetch_metadata'
+  | 'invalid_origin'
+  | 'cross_origin_origin'
+  | 'cross_origin_referer'
+  | 'missing_self_origin'
+  | 'missing_same_origin_signal'
+  | 'opaque_null_origin_without_same_origin_signal';
+
+export interface BrowserAuthOriginDiagnostics {
+  hasOrigin: boolean;
+  secFetchSite: ValidSecFetchSite | 'invalid' | null;
+  hasSameOriginReferer: boolean;
+}
+
+export interface BrowserAuthOriginCheck {
+  allowed: boolean;
+  corsOrigin?: string;
+  reason?: BrowserAuthOriginDenialReason;
+  diagnostics: BrowserAuthOriginDiagnostics;
+}
+
+export interface BrowserAuthOriginOptions {
+  /**
+   * Permit headerless non-browser SDK clients that omit Origin, Sec-Fetch-Site, and Referer
+   * (e.g. `/api/shares/:shareId/login` called via `PierClient`). Defaults to `false`.
+   */
+  allowHeaderlessClient?: boolean;
+}
+
+export function checkRequestOrigin(
+  req: FastifyRequest,
+  allowedOrigins: ReadonlySet<string>,
+): { allowed: boolean; corsOrigin?: string } {
+  const rawOrigin = req.headers.origin;
+  if (!rawOrigin) return { allowed: true };
+  const normalizedOrigin = normalizeHttpOrigin(rawOrigin);
+  if (!normalizedOrigin) return { allowed: false };
+  const selfOrigin = resolveRequestSelfOrigin(req);
+  if (selfOrigin && normalizedOrigin === selfOrigin) return { allowed: true };
+  if (allowedOrigins.has(normalizedOrigin)) return { allowed: true, corsOrigin: normalizedOrigin };
   return { allowed: false };
+}
+
+/**
+ * Single source of truth for CSRF/Origin verification on JSON POST browser authentication
+ * endpoints (`/api/access/password/login`, `/api/access/redeem`, `/api/shares/:shareId/login`).
+ *
+ * Allows:
+ * - Same-origin `Origin` (canonicalized for host case & default ports) without cross-site/same-site
+ *   Fetch Metadata or cross-origin `Referer`;
+ * - Explicitly allowlisted `allowedOrigins` (CORS);
+ * - Missing or opaque `'null'` `Origin` (e.g. iOS WKWebView over self-signed LAN HTTPS) ONLY when
+ *   `Content-Type` is `application/json`, `Sec-Fetch-Site` is not `cross-site`/`same-site`/invalid,
+ *   any present `Referer` is strictly same-origin, AND there is positive same-origin proof
+ *   (`Sec-Fetch-Site: same-origin` OR same-origin `Referer`).
+ */
+export function evaluateBrowserAuthRequest(
+  req: FastifyRequest,
+  allowedOrigins: ReadonlySet<string>,
+  options: BrowserAuthOriginOptions = {},
+): BrowserAuthOriginCheck {
+  const rawOrigin = req.headers.origin;
+  const hasOrigin = hasHeaderValue(rawOrigin);
+  const isNullOrigin = typeof rawOrigin === 'string' && rawOrigin.trim().toLowerCase() === 'null';
+
+  const secFetch = parseSecFetchSite(req.headers['sec-fetch-site']);
+  const selfOrigin = resolveRequestSelfOrigin(req);
+
+  const rawReferer = req.headers.referer;
+  const hasReferer = hasHeaderValue(rawReferer);
+  const refererOrigin = extractRefererOrigin(rawReferer);
+  const hasSameOriginReferer = Boolean(selfOrigin && refererOrigin && refererOrigin === selfOrigin);
+
+  const diagnostics: BrowserAuthOriginDiagnostics = {
+    hasOrigin,
+    secFetchSite: secFetch.invalid ? 'invalid' : (secFetch.value ?? null),
+    hasSameOriginReferer,
+  };
+
+  if (!isJsonContentType(req.headers['content-type'])) {
+    return { allowed: false, reason: 'non_json_content_type', diagnostics };
+  }
+
+  if (secFetch.invalid) {
+    return { allowed: false, reason: 'invalid_sec_fetch_site', diagnostics };
+  }
+
+  if (hasOrigin && !isNullOrigin) {
+    const normalizedOrigin = normalizeHttpOrigin(rawOrigin);
+    if (!normalizedOrigin) {
+      return { allowed: false, reason: 'invalid_origin', diagnostics };
+    }
+    if (selfOrigin && normalizedOrigin === selfOrigin) {
+      if (secFetch.value === 'cross-site') {
+        return { allowed: false, reason: 'cross_site_fetch_metadata', diagnostics };
+      }
+      if (secFetch.value === 'same-site') {
+        return { allowed: false, reason: 'same_site_fetch_metadata', diagnostics };
+      }
+      if (hasReferer && !hasSameOriginReferer) {
+        return { allowed: false, reason: 'cross_origin_referer', diagnostics };
+      }
+      return { allowed: true, diagnostics };
+    }
+    if (allowedOrigins.has(normalizedOrigin)) {
+      if (hasReferer && refererOrigin !== normalizedOrigin) {
+        return { allowed: false, reason: 'cross_origin_referer', diagnostics };
+      }
+      return { allowed: true, corsOrigin: normalizedOrigin, diagnostics };
+    }
+    return { allowed: false, reason: 'cross_origin_origin', diagnostics };
+  }
+
+  // Origin is absent or opaque `'null'`.
+  if (secFetch.value === 'cross-site') {
+    return { allowed: false, reason: 'cross_site_fetch_metadata', diagnostics };
+  }
+  if (secFetch.value === 'same-site') {
+    return { allowed: false, reason: 'same_site_fetch_metadata', diagnostics };
+  }
+  if (hasReferer && !hasSameOriginReferer) {
+    return { allowed: false, reason: 'cross_origin_referer', diagnostics };
+  }
+  if (!selfOrigin) {
+    return { allowed: false, reason: 'missing_self_origin', diagnostics };
+  }
+  if (secFetch.value === 'same-origin' || hasSameOriginReferer) {
+    return { allowed: true, diagnostics };
+  }
+  if (!hasOrigin && !secFetch.value && !hasReferer && options.allowHeaderlessClient) {
+    return { allowed: true, diagnostics };
+  }
+  return {
+    allowed: false,
+    reason: isNullOrigin
+      ? 'opaque_null_origin_without_same_origin_signal'
+      : 'missing_same_origin_signal',
+    diagnostics,
+  };
+}
+
+export function isAllowedBrowserAuthRequest(
+  req: FastifyRequest,
+  allowedOrigins: ReadonlySet<string>,
+  options?: BrowserAuthOriginOptions,
+): boolean {
+  return evaluateBrowserAuthRequest(req, allowedOrigins, options).allowed;
 }
 
 export function prepareServiceTokens(tokens?: readonly string[]): Buffer[] {

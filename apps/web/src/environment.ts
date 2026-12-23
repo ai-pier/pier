@@ -101,6 +101,8 @@ export function forgetLocalBrowserGrant(grant: string) {
 export async function redeemAccessLink(invite: string, signal: AbortSignal) {
   const response = await fetch('/api/access/redeem', {
     method: 'POST',
+    mode: 'same-origin',
+    referrerPolicy: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ invite }),
     redirect: 'error',

@@ -227,6 +227,7 @@ export class PierClient extends WorkspaceClient {
       {
         ...options,
         method: 'POST',
+        referrerPolicy: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       },

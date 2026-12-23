@@ -71,9 +71,74 @@ export interface SelfOriginInput extends EffectiveProtocolInput {
   host?: HeaderValue;
 }
 
-/** Canonical same-origin value for this request, or undefined without a host. */
+const ORIGIN_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const INVALID_AUTHORITY_CHARS = /[\u0000-\u001f\u007f,/?#@\s\\]/;
+
+/**
+ * Parse and canonicalize an `http:` or `https:` origin via the WHATWG URL
+ * parser (lowercasing scheme/hostname and stripping default ports 80/443).
+ * Strict fail-closed: rejects `'null'`, malformed URLs, non-http(s) schemes,
+ * embedded credentials, paths, queries, fragments, or multi-value headers.
+ */
+export function normalizeHttpOrigin(value: HeaderValue): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return undefined;
+  const schemeMatch = /^https?:\/\//i.exec(trimmed);
+  if (!schemeMatch) return undefined;
+  const authority = trimmed.slice(schemeMatch[0].length);
+  if (!authority || INVALID_AUTHORITY_CHARS.test(authority)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    parsed.origin === 'null'
+  ) {
+    return undefined;
+  }
+  return parsed.origin;
+}
+
+/**
+ * Extract the canonical `http:`/`https:` origin from a `Referer` header.
+ * Strict fail-closed: returns `undefined` for absent, multi-value, malformed,
+ * credentialed, opaque (`null`), or non-http(s) URLs.
+ */
+export function extractRefererOrigin(value: HeaderValue): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || ORIGIN_CONTROL_CHARS.test(trimmed)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username ||
+    parsed.password ||
+    parsed.origin === 'null'
+  ) {
+    return undefined;
+  }
+  return parsed.origin;
+}
+
+/** Canonical same-origin value for this request, or undefined without a valid host. */
 export function resolveSelfOrigin(input: SelfOriginInput): string | undefined {
-  const host = firstHeaderValue(input.host);
-  if (!host) return undefined;
-  return `${resolveEffectiveProtocol(input)}://${host}`;
+  if (typeof input.host !== 'string') return undefined;
+  const host = input.host.trim();
+  if (!host || INVALID_AUTHORITY_CHARS.test(host)) return undefined;
+  const protocol = resolveEffectiveProtocol(input);
+  if (protocol !== 'http' && protocol !== 'https') return undefined;
+  return normalizeHttpOrigin(`${protocol}://${host}`);
 }

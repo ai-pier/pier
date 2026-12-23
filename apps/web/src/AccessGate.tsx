@@ -99,13 +99,25 @@ export function AccessGate({
       const response = await fetch('/api/access/password/login', {
         method: 'POST',
         mode: 'same-origin',
+        referrerPolicy: 'same-origin',
         redirect: 'error',
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error?.message ?? '登录失败，请重试。');
+      const result = (await response.json().catch(() => ({}))) as {
+        token?: unknown;
+        error?: { code?: string; message?: string };
+      };
+      if (!response.ok) {
+        const baseMessage = result.error?.message ?? '登录失败，请重试。';
+        if (result.error?.code === 'origin_denied') {
+          throw new Error(
+            `${baseMessage}若在移动端内嵌或第三方浏览器中登录受阻，请尝试改用 Safari 打开，或检查代理与 HTTPS 证书设置。`,
+          );
+        }
+        throw new Error(baseMessage);
+      }
       if (typeof result.token !== 'string') throw new Error('工作区未返回有效的访问凭证。');
       setPassword('');
       rememberPasswordSession(result.token);
