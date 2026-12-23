@@ -1,8 +1,19 @@
 import { hostname } from 'node:os';
 import { type FastifyRequest } from 'fastify';
 import { createNativeSession } from '../create-session.ts';
-import { PierError, isReadOnlyPermissionMode, type PierMcpAccess } from '@ai-pier/core';
-import type { PierPluginDeviceInfo, PluginWorkspaceRole } from '@ai-pier/core/plugin';
+import {
+  PierError,
+  computeSessionAttention,
+  isReadOnlyPermissionMode,
+  sortAttentionItems,
+  type AttentionItem,
+  type PierMcpAccess,
+} from '@ai-pier/core';
+import type {
+  PierPluginDeviceInfo,
+  PluginWorkspaceRole,
+  SessionTopologyInfo,
+} from '@ai-pier/core/plugin';
 import { type PluginHostBindings } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
 import { type HubPrincipal } from '../hub-policy.ts';
@@ -50,6 +61,8 @@ export function createPluginBindings({
   applyCreatePromptContributors,
   notifySessionCreated,
   attentionProviders,
+  sessionTopologyProviders,
+  archiveScopeForPrincipal,
 }: HostContext) {
   const permissionDeps = createPermissionResolutionDeps({
     extensionHost,
@@ -461,6 +474,79 @@ export function createPluginBindings({
     registerAttentionProvider(pluginId, provider) {
       attentionProviders.push({ pluginId, provider });
     },
+    async listAttention(ctx) {
+      const principal =
+        ctx?.principal ??
+        (ctx?.request && typeof ctx.request === 'object' ? principals.get(ctx.request) : undefined);
+      const scope = principal?.id ?? 'admin';
+      const [dismissals, archivedIds, rawCatalog] = await Promise.all([
+        journal.attentionDismissals(scope),
+        journal.archivedSessionIds(archiveScopeForPrincipal(principal)),
+        directory.read(),
+      ]);
+      const visible = principal
+        ? await filterCatalogForPrincipal(rawCatalog, principal, { archivedIds })
+        : {
+            ...rawCatalog,
+            sessions: rawCatalog.sessions.map((session) =>
+              archivedIds.has(session.id) ? { ...session, archived: true } : session,
+            ),
+          };
+      const requestedIds = ctx?.sessionIds;
+      const coreItems = computeSessionAttention(visible.sessions, {
+        dismissals,
+        ...(requestedIds !== undefined && { sessionIds: requestedIds }),
+      });
+      const requestedSet = requestedIds !== undefined ? new Set(requestedIds) : undefined;
+      const pluginItems: AttentionItem[] = [];
+      for (const { pluginId, provider } of attentionProviders) {
+        try {
+          const supplied = await provider({
+            ...(principal && { principal }),
+            ...(ctx?.request !== undefined && { request: ctx.request }),
+            ...(requestedIds !== undefined && { sessionIds: requestedIds }),
+          });
+          for (const item of supplied ?? []) {
+            if (requestedSet && (!item.sessionId || !requestedSet.has(item.sessionId))) continue;
+            pluginItems.push({ ...item, source: item.source || pluginId });
+          }
+        } catch (err) {
+          app.log.warn(
+            {
+              plugin: pluginId,
+              code: err instanceof PierError ? err.code : 'attention_provider_failed',
+            },
+            'pier.plugin.attention_failed',
+          );
+        }
+      }
+      return sortAttentionItems([...coreItems, ...pluginItems]);
+    },
+    registerSessionTopologyProvider(pluginId, provider) {
+      sessionTopologyProviders.push({ pluginId, provider });
+    },
+    async readSessionTopology() {
+      const merged = new Map<string, SessionTopologyInfo>();
+      for (const { pluginId, provider } of sessionTopologyProviders) {
+        try {
+          const supplied = await provider();
+          if (!supplied) continue;
+          for (const [sessionId, info] of supplied.entries()) {
+            const prev = merged.get(sessionId);
+            merged.set(sessionId, prev ? { ...prev, ...info } : { ...info });
+          }
+        } catch (err) {
+          app.log.warn(
+            {
+              plugin: pluginId,
+              code: err instanceof PierError ? err.code : 'session_topology_provider_failed',
+            },
+            'pier.plugin.session_topology_failed',
+          );
+        }
+      }
+      return merged;
+    },
     emitPluginEvent(pluginId, event) {
       void events.publishPluginEvent(pluginId, event).catch((err) => {
         app.log.warn(
@@ -496,6 +582,11 @@ export function createPluginBindings({
         for (let i = attentionProviders.length - 1; i >= 0; i--) {
           if (attentionProviders[i].pluginId === pluginId) {
             attentionProviders.splice(i, 1);
+          }
+        }
+        for (let i = sessionTopologyProviders.length - 1; i >= 0; i--) {
+          if (sessionTopologyProviders[i].pluginId === pluginId) {
+            sessionTopologyProviders.splice(i, 1);
           }
         }
       };

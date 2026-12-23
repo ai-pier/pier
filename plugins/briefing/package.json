@@ -1,0 +1,33 @@
+{
+  "name": "@ai-pier/plugin-briefing",
+  "version": "0.1.0",
+  "description": "Official PierPlugin v1 Needs-You queue & Global Coordinator briefing plugin (0-token deterministic event collector, incremental watermarks, SQLite/PostgreSQL persistence, editable coordinator policy memory & prompt, cron/debounce digesting, fail-visible degradation, CLI, MCP, and desktop/mobile WorkspaceView)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/briefing"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "commander": "14.0.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2",
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "pierWeb": "../dist/web/"
+}

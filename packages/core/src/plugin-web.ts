@@ -269,6 +269,8 @@ export interface PierWorkspaceViewRegistration {
    */
   placement?: 'primary' | 'secondary';
   keepMounted?: boolean;
+  /** Optional dynamic badge count rendered on desktop rail / mobile tab bar (re-read on host.invalidate()). */
+  getBadgeCount?(): number | undefined;
   mount(container: PierWebContainer, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {

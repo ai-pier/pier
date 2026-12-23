@@ -25,6 +25,7 @@ const officialIds = [
   'cron',
   'notify',
   'sync',
+  'briefing',
 ] as const;
 
 async function fixture(t: TestContext) {

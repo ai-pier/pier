@@ -1,0 +1,131 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import type { FastifyInstance } from 'fastify';
+import {
+  pluginProtocolVersion,
+  type PierPlugin,
+  type PierPluginSkillBundle,
+} from '@ai-pier/core/plugin';
+import { registerCli } from './cli.ts';
+import { registerBriefingRoutes } from './routes.ts';
+import { BriefingService } from './service.ts';
+import { PostgresBriefingStore } from './store-postgres.ts';
+import { SqliteBriefingStore } from './store-sqlite.ts';
+import type { BriefingStoreLike } from './store-schema.ts';
+import { briefingTools } from './tools.ts';
+
+export * from './model.ts';
+export * from './cron-schedule.ts';
+export * from './store-schema.ts';
+export { SqliteBriefingStore } from './store-sqlite.ts';
+export { PostgresBriefingStore } from './store-postgres.ts';
+export {
+  BriefingCollector,
+  extractLastAssistantConclusion,
+  DEFAULT_OWNER_ID,
+} from './collector.ts';
+export {
+  BriefingDigestRunner,
+  buildDigestPrompt,
+  parseCoordinatorDigestPayload,
+  type DigestRunResult,
+  type DigestRunnerOptions,
+} from './digest-runner.ts';
+export { BriefingScheduler } from './scheduler.ts';
+export { BriefingService, type BriefingServiceOptions } from './service.ts';
+export { BriefingClient } from './client.ts';
+export { briefingTools } from './tools.ts';
+
+export interface BriefingPluginOptions {
+  digestTimeoutMs?: number;
+}
+
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+  version: string;
+  pierWeb: string;
+};
+const webRoot = new URL(manifest.pierWeb, import.meta.url);
+const skillPath = new URL('../SKILL.md', import.meta.url);
+
+function readSkillBody(): string {
+  const raw = readFileSync(skillPath, 'utf8');
+  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n*/.exec(raw);
+  return (match ? raw.slice(match[0].length) : raw).trim();
+}
+
+export const briefingSkillSummary = [
+  '## Needs-You Queue & Global Coordinator (`@ai-pier/plugin-briefing`)',
+  '',
+  'Zero-token deterministic Needs-You queue with an optional Global Coordinator session, policy memory, debounce/morning/evening/cron digesting, and fail-visible degradation (`pier briefing status|list|reply|resolve|snooze|dismiss|digest|chat|config|memory|audits`, MCP tools `briefing_status`/`briefing_list`/`briefing_resolve`/`briefing_dispatch_reply`/`briefing_memory_*`).',
+].join('\n');
+
+export const briefingSkillBundles: readonly PierPluginSkillBundle[] = [
+  {
+    name: 'pier-briefing',
+    description:
+      'Operate the AI Pier Needs-You queue and Global Coordinator briefing workflow (status, list, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.',
+    body: readSkillBody,
+  },
+];
+
+export function createBriefingPlugin(options: BriefingPluginOptions = {}): PierPlugin {
+  return {
+    protocolVersion: pluginProtocolVersion,
+    id: 'briefing',
+    name: 'Briefing & Global Coordinator',
+    description:
+      'Zero-token deterministic Needs-You queue paired with a standard Global Coordinator session, policy memory, editable prompt, and scheduled digests.',
+    version: manifest.version,
+    scope: 'hub-only',
+    cli: registerCli,
+    skill: readSkillBody,
+    skillSummary: briefingSkillSummary,
+    skills: briefingSkillBundles,
+    web: {
+      entryFile: fileURLToPath(new URL('entry.js', webRoot)),
+      cssFile: fileURLToPath(new URL('style.css', webRoot)),
+    },
+    async server(host) {
+      for (const tool of briefingTools) {
+        host.registerAgentTool(tool);
+      }
+
+      let store: BriefingStoreLike;
+      if (host.database) {
+        const pgStore = new PostgresBriefingStore(host.database);
+        await pgStore.init();
+        store = pgStore;
+      } else {
+        store = new SqliteBriefingStore(host.stateDir);
+      }
+
+      const rawTimeout = options.digestTimeoutMs ?? host.options?.digestTimeoutMs;
+      const digestTimeoutMs =
+        typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout >= 200
+          ? rawTimeout
+          : undefined;
+
+      const service = new BriefingService(host, store, { digestTimeoutMs });
+
+      host.registerRoutes(
+        (rawApi) => {
+          registerBriefingRoutes(rawApi as FastifyInstance, service);
+        },
+        {
+          allowUserPrincipals: true,
+        },
+      );
+
+      await service.start();
+
+      return {
+        async close() {
+          await service.close();
+        },
+      };
+    },
+  };
+}
+
+export const briefingPlugin = createBriefingPlugin();
+export default briefingPlugin;
