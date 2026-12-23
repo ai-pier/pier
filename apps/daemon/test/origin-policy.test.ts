@@ -193,7 +193,7 @@ test('normalizeHttpOrigin and resolveSelfOrigin canonicalize default ports and h
   assert.equal(normalizeHttpOrigin('HTTPS://EXAMPLE.COM:443'), 'https://example.com');
   assert.equal(normalizeHttpOrigin('http://Example.Com:80'), 'http://example.com');
   assert.equal(normalizeHttpOrigin('https://[::1]:443'), 'https://[::1]');
-  assert.equal(normalizeHttpOrigin('https://10.74.61.167:4477'), 'https://10.74.61.167:4477');
+  assert.equal(normalizeHttpOrigin('https://192.0.2.10:4477'), 'https://192.0.2.10:4477');
 
   for (const invalid of [
     undefined,
@@ -247,23 +247,20 @@ test('normalizeHttpOrigin and resolveSelfOrigin canonicalize default ports and h
     undefined,
   );
 
-  assert.equal(
-    extractRefererOrigin('https://10.74.61.167:443/login?next=1'),
-    'https://10.74.61.167',
-  );
+  assert.equal(extractRefererOrigin('https://192.0.2.10:443/login?next=1'), 'https://192.0.2.10');
   assert.equal(
     extractRefererOrigin('https://PIER-HOST.LOCAL:4477/index.html'),
     'https://pier-host.local:4477',
   );
   assert.equal(extractRefererOrigin('about:blank'), undefined);
-  assert.equal(extractRefererOrigin('https://user:pass@10.74.61.167:4477/'), undefined);
+  assert.equal(extractRefererOrigin('https://user:pass@192.0.2.10:4477/'), undefined);
   assert.equal(extractRefererOrigin('not a url'), undefined);
 });
 
 test('checkRequestOrigin matches normalized default ports and host casing, and rejects null or malformed Origin', () => {
   const defaultPortReq = fakeReq({
-    origin: 'https://10.74.61.167',
-    host: '10.74.61.167:443',
+    origin: 'https://192.0.2.10',
+    host: '192.0.2.10:443',
     remoteAddress: '127.0.0.1',
     forwardedProto: 'https',
   });
@@ -279,15 +276,15 @@ test('checkRequestOrigin matches normalized default ports and host casing, and r
 
   const nullOriginReq = fakeReq({
     origin: 'null',
-    host: '10.74.61.167:4477',
+    host: '192.0.2.10:4477',
     remoteAddress: '127.0.0.1',
     forwardedProto: 'https',
   });
   assert.deepEqual(checkRequestOrigin(nullOriginReq, new Set()), { allowed: false });
 
   const malformedReq = fakeReq({
-    origin: 'https://10.74.61.167:4477/extra',
-    host: '10.74.61.167:4477',
+    origin: 'https://192.0.2.10:4477/extra',
+    host: '192.0.2.10:4477',
     remoteAddress: '127.0.0.1',
     forwardedProto: 'https',
   });
@@ -296,7 +293,7 @@ test('checkRequestOrigin matches normalized default ports and host casing, and r
 
 test('evaluateBrowserAuthRequest allows legitimate desktop, iOS WKWebView, normalized, and allowlisted JSON requests', () => {
   const baseLan = {
-    host: '10.74.61.167:4477',
+    host: '192.0.2.10:4477',
     remoteAddress: '127.0.0.1',
     forwardedProto: 'https',
     contentType: 'application/json; charset=utf-8',
@@ -305,7 +302,7 @@ test('evaluateBrowserAuthRequest allows legitimate desktop, iOS WKWebView, norma
   // Standard same-origin Origin
   assert.equal(
     isAllowedBrowserAuthRequest(
-      fakeReq({ ...baseLan, origin: 'https://10.74.61.167:4477', secFetchSite: 'same-origin' }),
+      fakeReq({ ...baseLan, origin: 'https://192.0.2.10:4477', secFetchSite: 'same-origin' }),
       new Set(),
     ),
     true,
@@ -318,7 +315,7 @@ test('evaluateBrowserAuthRequest allows legitimate desktop, iOS WKWebView, norma
   // Scenario A2: Missing Origin + same-origin Referer
   assert.equal(
     isAllowedBrowserAuthRequest(
-      fakeReq({ ...baseLan, referer: 'https://10.74.61.167:4477/' }),
+      fakeReq({ ...baseLan, referer: 'https://192.0.2.10:4477/' }),
       new Set(),
     ),
     true,
@@ -334,7 +331,7 @@ test('evaluateBrowserAuthRequest allows legitimate desktop, iOS WKWebView, norma
   // Scenario B2: Origin: null + same-origin Referer
   assert.equal(
     isAllowedBrowserAuthRequest(
-      fakeReq({ ...baseLan, origin: 'null', referer: 'https://10.74.61.167:4477/index.html' }),
+      fakeReq({ ...baseLan, origin: 'null', referer: 'https://192.0.2.10:4477/index.html' }),
       new Set(),
     ),
     true,
@@ -383,7 +380,7 @@ test('evaluateBrowserAuthRequest allows legitimate desktop, iOS WKWebView, norma
 
 test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, cross-site/same-site, cross-origin Referer, and non-JSON bypasses', () => {
   const baseLan = {
-    host: '10.74.61.167:4477',
+    host: '192.0.2.10:4477',
     remoteAddress: '127.0.0.1',
     forwardedProto: 'https',
     contentType: 'application/json',
@@ -429,7 +426,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
       name: 'Sec-Fetch-Site: cross-site with same-origin Origin',
       req: fakeReq({
         ...baseLan,
-        origin: 'https://10.74.61.167:4477',
+        origin: 'https://192.0.2.10:4477',
         secFetchSite: 'cross-site',
       }),
       expectedReason: 'cross_site_fetch_metadata',
@@ -440,7 +437,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
         ...baseLan,
         origin: 'null',
         secFetchSite: 'cross-site',
-        referer: 'https://10.74.61.167:4477/',
+        referer: 'https://192.0.2.10:4477/',
       }),
       expectedReason: 'cross_site_fetch_metadata',
     },
@@ -448,7 +445,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
       name: 'Sec-Fetch-Site: same-site without allowedOrigins',
       req: fakeReq({
         ...baseLan,
-        origin: 'https://10.74.61.167:4477',
+        origin: 'https://192.0.2.10:4477',
         secFetchSite: 'same-site',
       }),
       expectedReason: 'same_site_fetch_metadata',
@@ -459,7 +456,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
         ...baseLan,
         origin: 'null',
         secFetchSite: 'same-site',
-        referer: 'https://10.74.61.167:4477/',
+        referer: 'https://192.0.2.10:4477/',
       }),
       expectedReason: 'same_site_fetch_metadata',
     },
@@ -469,7 +466,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
         ...baseLan,
         contentType: 'text/plain',
         secFetchSite: 'same-origin',
-        referer: 'https://10.74.61.167:4477/',
+        referer: 'https://192.0.2.10:4477/',
       }),
       expectedReason: 'non_json_content_type',
     },
@@ -479,7 +476,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
         ...baseLan,
         contentType: 'application/x-www-form-urlencoded',
         origin: 'null',
-        referer: 'https://10.74.61.167:4477/',
+        referer: 'https://192.0.2.10:4477/',
       }),
       expectedReason: 'non_json_content_type',
     },
@@ -488,7 +485,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
       req: fakeReq({
         ...baseLan,
         secFetchSite: 'same-origin, cross-site',
-        referer: 'https://10.74.61.167:4477/',
+        referer: 'https://192.0.2.10:4477/',
       }),
       expectedReason: 'invalid_sec_fetch_site',
     },
@@ -497,7 +494,7 @@ test('evaluateBrowserAuthRequest strictly blocks CSRF, sandboxed Origin: null, c
       req: fakeReq({
         ...baseLan,
         remoteAddress: '10.0.0.9',
-        referer: 'https://10.74.61.167:4477/',
+        referer: 'https://192.0.2.10:4477/',
       }),
       expectedReason: 'cross_origin_referer',
     },

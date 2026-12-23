@@ -61,7 +61,7 @@ test('browser auth HTTP routes handle iOS WKWebView same-origin signals, reject 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const lanHost = '10.74.61.167:4477';
+  const lanHost = '192.0.2.10:4477';
   const lanOrigin = `https://${lanHost}`;
   const proxiedBase = {
     host: lanHost,
