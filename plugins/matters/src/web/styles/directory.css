@@ -161,8 +161,7 @@
 }
 
 .matter-dir-input,
-.matter-dir-textarea,
-.matter-dir-select {
+.matter-dir-textarea {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -294,6 +293,7 @@
 
 .matter-dir-call-foot .matter-dir-select {
   width: auto;
+  min-width: 0;
   flex: 1 1 140px;
 }
 

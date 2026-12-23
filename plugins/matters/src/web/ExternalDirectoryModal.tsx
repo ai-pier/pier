@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PeerMessageReplyMode } from '@ai-pier/core';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { ExternalDirectoryClient } from '../directory-client.ts';
 import type { ExternalCoordinatorEntry } from '../directory-model.ts';
 import { ExternalDirectoryRegisterForm } from './ExternalDirectoryRegisterForm.tsx';
@@ -391,22 +392,26 @@ export function ExternalDirectoryModal({
                               onChange={(e) => setCallText(e.target.value)}
                             />
                             <div className="matter-dir-call-foot">
-                              <select
+                              <PierSelect
                                 className="matter-dir-select"
-                                aria-label={isEn ? 'Reply mode' : '回传模式'}
+                                ariaLabel={isEn ? 'Reply mode' : '回传模式'}
+                                title={isEn ? 'Reply mode' : '选择回传模式'}
+                                testId={`matter-dir-call-reply-mode-${entry.id}`}
+                                locale={isEn ? 'en' : 'zh'}
                                 value={
                                   callReplyMode === 'send-back' && !selectedSessionId
                                     ? 'caller-waits'
                                     : callReplyMode
                                 }
-                                onChange={(e) =>
-                                  setCallReplyMode(e.target.value as PeerMessageReplyMode)
-                                }
-                              >
-                                {selectedSessionId && <option value="send-back">send-back</option>}
-                                <option value="caller-waits">caller-waits</option>
-                                <option value="none">none</option>
-                              </select>
+                                options={[
+                                  ...(selectedSessionId
+                                    ? [{ value: 'send-back', label: 'send-back' }]
+                                    : []),
+                                  { value: 'caller-waits', label: 'caller-waits' },
+                                  { value: 'none', label: 'none' },
+                                ]}
+                                onChange={(next) => setCallReplyMode(next as PeerMessageReplyMode)}
+                              />
                               <button
                                 type="submit"
                                 className="matter-dir-btn is-primary"
