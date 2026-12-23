@@ -10,6 +10,7 @@ import type { FastifyInstance } from 'fastify';
 import { isReadOnlyPermissionMode, PierError, type AttentionItem } from '@ai-pier/core';
 import { readMatterContext, matterLimits, defaultMatterContextMode } from './model.ts';
 import { pluginProtocolVersion, type PierPlugin } from '@ai-pier/core/runtime';
+import type { PierPluginSkillBundle } from '@ai-pier/core/plugin';
 import { RecursiveDelegationEngine } from './engine.ts';
 import { inheritSessionLineage } from './lineage.ts';
 import { emitDispatched, emitMemoryInjected, memoryPointers, type MemoryCounts } from './events.ts';
@@ -71,7 +72,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
     description: 'Group sessions, share inherited memory and coordinate delegated work.',
     version: manifest.version,
     cli: registerCli,
-    skill: () => readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8'),
+    skill: readStandaloneSkillBody,
+    skillSummary: mattersSkillSummary,
+    skills: mattersSkillBundles,
     web: {
       entryFile: fileURLToPath(new URL('entry.js', webRoot)),
       cssFile: fileURLToPath(new URL('style.css', webRoot)),
@@ -474,5 +477,47 @@ export * from './client.ts';
 export * from './tools.ts';
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const webRoot = new URL(manifest.pierWeb, import.meta.url);
+const standaloneSkillPath = new URL('../skills/pier-matters/SKILL.md', import.meta.url);
+
+function stripFrontmatter(markdown: string): string {
+  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n*/.exec(markdown);
+  return match ? markdown.slice(match[0].length) : markdown;
+}
+
+function parseStandaloneSkillDescription(markdown: string): string {
+  const header = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown)?.[1];
+  const line = header?.match(/^description:\s*(.+)$/m)?.[1]?.trim();
+  if (!line) {
+    throw new Error('Missing frontmatter description in skills/pier-matters/SKILL.md');
+  }
+  if (line.startsWith('"') && line.endsWith('"')) {
+    return JSON.parse(line) as string;
+  }
+  return line.replace(/^'(.*)'$/, '$1');
+}
+
+function readStandaloneSkillBody(): string {
+  return stripFrontmatter(readFileSync(standaloneSkillPath, 'utf8')).trim();
+}
+
+export const mattersSkillDescription = parseStandaloneSkillDescription(
+  readFileSync(standaloneSkillPath, 'utf8'),
+);
+
+export const mattersSkillSummary = [
+  '## Recursive Matters, Shared Memory & Multi-Coordinator Delegation (`@ai-pier/plugin-matters`)',
+  '',
+  'Group related sessions into nested Matters with inherited shared memory, coordinator roles, isolated worktree dispatches, structured receipts, and atomic handover (`pier matter start|list|show|create|assign|dispatch|note|memory|delegations|handover`, MCP tools `matters_list`/`matter_bootstrap`/`matter_context`/`matter_dispatch`/`matter_memory_upsert`/`matter_handover`).',
+  'Read standalone skill `pier-matters` immediately whenever the user asks to start a matter, act as coordinator/lead, dispatch parallel child sessions, manage shared matter memory, or hand over a coordinator.',
+].join('\n');
+
+export const mattersSkillBundles: readonly PierPluginSkillBundle[] = [
+  {
+    name: 'pier-matters',
+    description: mattersSkillDescription,
+    body: readStandaloneSkillBody,
+  },
+];
+
 export const mattersPlugin = createMattersPlugin();
 export default mattersPlugin;

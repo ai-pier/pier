@@ -30,6 +30,16 @@ export function quotaCountdown(
           : `${seconds}s`;
   return locale === 'en' ? `Reset in ${units}` : `${units}后刷新`;
 }
+export function quotaShortCountdown(
+  reset: string | undefined,
+  now: number,
+  locale: UsageLocale,
+): string | undefined {
+  if (!reset) return undefined;
+  const resetMs = Date.parse(reset);
+  if (!Number.isFinite(resetMs) || resetMs <= now) return undefined;
+  return quotaCountdown(reset, now, locale);
+}
 export function quotaExactTime(value: string, locale: UsageLocale): string {
   return new Intl.DateTimeFormat(locale === 'en' ? 'en' : 'zh-CN', {
     dateStyle: 'medium',
@@ -170,8 +180,120 @@ export function quotaStatePrefixes(view: QuotaView, locale: UsageLocale = 'zh'):
   const prefixes: string[] = [];
   if (view.connectivity === 'offline') prefixes.push(en ? 'Offline' : '离线');
   if (view.freshness === 'stale' && quotaHasObservation(view))
-    prefixes.push(en ? 'Stale' : '陈旧观测');
+    prefixes.push(en ? 'Cached' : '缓存数据');
   return prefixes.length > 0 ? `${prefixes.join(' · ')} · ` : '';
+}
+
+export function isQuotaSnapshotPartial(
+  snapshot: RuntimeQuotaSnapshot | undefined,
+  windows: readonly QuotaWindow[],
+): boolean {
+  if (!snapshot) return false;
+  return (
+    snapshot.completeness === 'partial' ||
+    snapshot.windows.some(
+      ({ modelMatch }) =>
+        modelMatch.kind === 'unknown' ||
+        (modelMatch.kind === 'group' && modelMatch.modelIds === undefined),
+    ) ||
+    windows.some((window) => window.metric.kind === 'unknown')
+  );
+}
+
+export interface SessionQuotaBadgeInput {
+  attribution?: SessionQuotaAttribution;
+  view?: QuotaView;
+  snapshot?: RuntimeQuotaSnapshot;
+  windows: readonly QuotaWindow[];
+  bottleneck?: QuotaWindow;
+  now: number;
+  locale: UsageLocale;
+  error?: string;
+  refreshError?: string;
+}
+
+export interface SessionQuotaBadgePresentation {
+  compactText: string;
+  fullSummary: string;
+  isStaleCache: boolean;
+  isPartial: boolean;
+  hasError: boolean;
+  isExhausted: boolean;
+  staleNotice?: string;
+  partialNotice?: string;
+}
+
+/**
+ * Separate the restrained header capsule text from full hover/accessibility and
+ * popover details. Observation metadata (cached/partial) stays out of the
+ * compact capsule text so narrow headers never truncate or crowd adjacent pills.
+ */
+export function formatSessionQuotaBadge({
+  attribution,
+  view,
+  snapshot,
+  windows,
+  bottleneck,
+  now,
+  locale,
+  error,
+  refreshError,
+}: SessionQuotaBadgeInput): SessionQuotaBadgePresentation {
+  const en = locale === 'en';
+  const label = quotaChannelLabel(attribution, locale);
+  const hasError = Boolean(error || refreshError) || view?.current.kind === 'failed';
+  const isStaleCache = Boolean(view && view.freshness === 'stale' && quotaHasObservation(view));
+  const isPartial = isQuotaSnapshotPartial(snapshot, windows);
+  const isExhausted = Boolean(
+    bottleneck && bottleneck.metric.kind === 'percent' && bottleneck.metric.remainingPercent <= 0,
+  );
+  const shortReset = bottleneck ? quotaShortCountdown(bottleneck.resetsAt, now, locale) : undefined;
+  const compactParts: string[] = [label];
+  if (bottleneck) {
+    compactParts.push(
+      isExhausted ? (en ? 'Exhausted' : '已耗尽') : quotaMetricLabel(bottleneck.metric, locale),
+    );
+    if (shortReset) compactParts.push(shortReset);
+  } else if (hasError) {
+    compactParts.push(en ? 'Read failed' : '读取失败');
+  }
+  const errorDetail =
+    error ||
+    refreshError ||
+    (view?.current.kind === 'failed' ? quotaFailureLabel(view.current.code, locale) : undefined);
+  const fullParts = [
+    label,
+    bottleneck
+      ? isExhausted
+        ? en
+          ? 'Exhausted'
+          : '已耗尽'
+        : quotaMetricLabel(bottleneck.metric, locale)
+      : '',
+    bottleneck?.label ?? '',
+    bottleneck ? quotaCountdown(bottleneck.resetsAt, now, locale) : '',
+    errorDetail ?? '',
+    isStaleCache ? (en ? 'Cached data' : '缓存数据') : '',
+    isPartial ? (en ? 'Partial quota' : '部分额度未知') : '',
+  ];
+  return {
+    compactText: compactParts.filter(Boolean).join(' · '),
+    fullSummary: fullParts.filter(Boolean).join(' · '),
+    isStaleCache,
+    isPartial,
+    hasError,
+    isExhausted,
+    ...(isStaleCache && {
+      staleNotice: en
+        ? 'Showing cached data — refresh below for the latest quota'
+        : '当前展示缓存数据，可点击下方按钮刷新',
+    }),
+    ...(isPartial && {
+      partialNotice: en
+        ? 'Partial quota coverage — some models or windows are not reported'
+        : '部分模型或窗口额度暂未知，以下仅展示已返回的窗口',
+    }),
+  };
 }
 
 /**

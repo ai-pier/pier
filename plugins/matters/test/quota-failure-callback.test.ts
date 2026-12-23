@@ -367,7 +367,10 @@ test('coordinator prompt and SKILL.md document quota_exhausted reroute and --men
   assert.match(DEFAULT_ROLE_PROMPTS.coordinator, /failureKind=quota_exhausted/);
   assert.match(DEFAULT_ROLE_PROMPTS.coordinator, /--mention/);
 
-  const skillText = await readFile(new URL('../SKILL.md', import.meta.url), 'utf8');
+  const skillText = await readFile(
+    new URL('../skills/pier-matters/SKILL.md', import.meta.url),
+    'utf8',
+  );
   assert.match(skillText, /failureKind=quota_exhausted/);
   assert.match(skillText, /--mention/);
 });

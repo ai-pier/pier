@@ -3,9 +3,9 @@ name: ai-pier
 description: >-
   Operate and orchestrate multi-device coding-agent sessions with the AI Pier CLI (`pier`) and MCP tools.
   Use when the user asks to discover, read, follow up on, mention (`@session`), wait for, create, fork, share,
-  or group sessions across local and paired remote machines (Codex, Claude Code, Agy CLI/App), or to manage
-  optional plugins, proxy providers,
-  runtimes, or Tailscale zero-server exposure.
+  or group sessions across local and paired remote machines (Codex, Claude Code, Agy CLI/App), start or coordinate
+  a Matter with shared memory and delegated child sessions (use standalone `pier-matters` skill when installed),
+  or manage optional plugins, proxy providers, runtimes, or Tailscale zero-server exposure.
 ---
 
 # AI Pier CLI & Multi-Device Session Orchestration
@@ -109,7 +109,7 @@ pier connect --restart
 
 | Alias      | Package                    | Key CLI / MCP / Skill                                                                                                                |
 | ---------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `matters`  | `@ai-pier/plugin-matters`  | Recursive goals, shared memory, zero-friction bootstrap & delegation playbooks (appended when installed)                             |
+| `matters`  | `@ai-pier/plugin-matters`  | Recursive goals, shared memory, zero-friction bootstrap & delegation playbooks (standalone `pier-matters` Skill)                     |
 | `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|close`)                                                  |
 | `preview`  | `@ai-pier/plugin-preview`  | Cross-device loopback Dev Server headless preview (`pier preview`, 5 `preview_*` MCP tools)                                          |
 | `files`    | `@ai-pier/plugin-files`    | Cross-device sandboxed file tree/search/edit (`pier files`, `files_*` MCP, standalone `ai-pier-files` Skill)                         |
@@ -120,7 +120,7 @@ pier connect --restart
 | `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & Feishu interactive cards (`pier notify`, read-only `notify_status` MCP)                                     |
 | `sync`     | `@ai-pier/plugin-sync`     | Cross-device memory/skill/rule/MCP sync & rollback (`pier sync`, 2 read-only MCP: `sync_status`/`sync_plan_get`, writes via Web/CLI) |
 
-Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
+Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `pier-matters`, `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
 
 On CLI workspaces, administrators can also manage bundled plugins in **Plugins**. After changing the installed set, restart the daemon, refresh the browser and reconnect MCP. Plugin-specific settings are available under **Configure** when the active plugin provides them.
 

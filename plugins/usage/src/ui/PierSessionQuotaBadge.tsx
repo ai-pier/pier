@@ -3,14 +3,14 @@ import { resolveQuotaClient } from './quota-client.ts';
 import { quotaTargetKey, type QuotaSessionResponse } from '../quota-model.ts';
 import { type UsageClientLike, type UsageLocale, type UsageTheme } from './format.ts';
 import {
+  formatSessionQuotaBadge,
   quotaBottleneck,
   quotaChannelLabel,
-  quotaCountdown,
   quotaFailureLabel,
-  quotaMetricLabel,
   quotaUnavailableLabel,
   relevantQuotaWindows,
 } from './quota-format.ts';
+import { formatUpdatedAgo } from './quota-display.ts';
 import { QuotaExtraUsage, QuotaRefreshButton, QuotaWindowDetails } from './QuotaWindowDetails.tsx';
 import { useQuotaClock, useQuotaSnapshot } from './useQuotaSnapshot.ts';
 
@@ -94,26 +94,19 @@ export function PierSessionQuotaBadge({
   const windows = snapshot ? relevantQuotaWindows(snapshot, data?.attribution.model?.id) : [];
   const bottleneck = quotaBottleneck(windows);
   const label = quotaChannelLabel(data?.attribution, locale);
-  const summary = [
-    label,
-    bottleneck ? quotaMetricLabel(bottleneck.metric, locale) : '',
-    bottleneck?.label,
-    bottleneck ? quotaCountdown(bottleneck.resetsAt, now, locale) : '',
-    view?.freshness === 'stale' || Boolean(error || refreshError) ? (en ? 'stale' : '陈旧') : '',
-    snapshot?.completeness === 'partial' ||
-    snapshot?.windows.some(
-      ({ modelMatch }) =>
-        modelMatch.kind === 'unknown' ||
-        (modelMatch.kind === 'group' && modelMatch.modelIds === undefined),
-    ) ||
-    windows.some((window) => window.metric.kind === 'unknown')
-      ? en
-        ? 'partial'
-        : '部分额度未知'
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const badge = formatSessionQuotaBadge({
+    attribution: data?.attribution,
+    view,
+    snapshot,
+    windows,
+    bottleneck,
+    now,
+    locale,
+    error,
+    refreshError,
+  });
+  const showIndicator =
+    badge.hasError || badge.isExhausted || badge.isStaleCache || badge.isPartial;
   async function refresh() {
     if (pending || refreshController.current) return;
     setPending(true);
@@ -144,13 +137,17 @@ export function PierSessionQuotaBadge({
         type="button"
         className="pier-quota-badge"
         data-testid="pier-session-quota-badge"
-        title={summary || undefined}
-        aria-label={summary || undefined}
+        data-freshness={badge.isStaleCache ? 'stale' : undefined}
+        data-coverage={badge.isPartial ? 'partial' : undefined}
+        data-state={badge.hasError ? 'error' : badge.isExhausted ? 'exhausted' : undefined}
+        title={badge.fullSummary || undefined}
+        aria-label={badge.fullSummary || undefined}
         popoverTarget={popoverId}
         aria-expanded={open}
         aria-controls={popoverId}
       >
-        {summary}
+        {showIndicator && <span className="pier-quota-dot" aria-hidden="true" />}
+        <span className="pier-quota-badge-text">{badge.compactText}</span>
       </button>
       <div
         id={popoverId}
@@ -162,6 +159,21 @@ export function PierSessionQuotaBadge({
         <h3>{label}</h3>
         {error && <p role="alert">{error}</p>}
         {refreshError && <p role="alert">{refreshError}</p>}
+        {badge.staleNotice && (
+          <p className="pier-quota-notice" data-tone="stale" data-testid="pier-quota-stale-notice">
+            {badge.staleNotice}
+            {snapshot?.observedAt ? ` · ${formatUpdatedAgo(snapshot.observedAt, now, locale)}` : ''}
+          </p>
+        )}
+        {badge.partialNotice && (
+          <p
+            className="pier-quota-notice"
+            data-tone="partial"
+            data-testid="pier-quota-partial-notice"
+          >
+            {badge.partialNotice}
+          </p>
+        )}
         {data?.attribution.model && (
           <p>
             {data.attribution.model.basis === 'last-response'

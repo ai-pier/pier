@@ -7,6 +7,7 @@ import type {
   SessionQuotaAttribution,
 } from '../packages/core/src/index.ts';
 import {
+  formatSessionQuotaBadge,
   isInitialQuotaView,
   quotaAutoEstablishable,
   quotaBottleneck,
@@ -15,6 +16,7 @@ import {
   quotaFailureLabel,
   quotaMetricLabel,
   quotaResultLabel,
+  quotaShortCountdown,
   quotaStatePrefixes,
   quotaStateTone,
   quotaUnavailableLabel,
@@ -245,15 +247,159 @@ test('unsupported channels are neutral capability copy, not errors or stale obse
   assert.equal(quotaStatePrefixes(offlineUnsupported, 'zh'), '离线 · ');
   assert.equal(quotaStatePrefixes(offlineUnsupported, 'en'), 'Offline · ');
 
-  // A real snapshot that aged still gets the stale prefix.
+  // A real snapshot that aged still gets the cached-data prefix.
   const aged = initialView({
     current: { kind: 'available', snapshot },
     lastSnapshot: snapshot,
     freshness: 'stale',
   });
-  assert.equal(quotaStatePrefixes(aged, 'zh'), '陈旧观测 · ');
-  assert.equal(quotaStatePrefixes(aged, 'en'), 'Stale · ');
+  assert.equal(quotaStatePrefixes(aged, 'zh'), '缓存数据 · ');
+  assert.equal(quotaStatePrefixes(aged, 'en'), 'Cached · ');
   assert.equal(quotaStateTone(aged), 'default');
+});
+
+test('formatSessionQuotaBadge keeps header capsule restrained while preserving full metadata for hover and popover', () => {
+  const now = Date.parse('2026-12-18T00:00:00.000Z');
+  const nativeAttribution: SessionQuotaAttribution = {
+    sessionId: 's1',
+    deviceId: 'device',
+    sourceBindingId: 'source',
+    agent: 'test-runtime',
+    channel: 'native',
+    nativeMode: 'subscription',
+    quotaTarget: snapshot.target,
+    observedAt,
+  };
+
+  // 1. Fresh complete bottleneck window: compact text has channel + metric + short countdown (no long window label).
+  const completeSnapshot: RuntimeQuotaSnapshot = {
+    ...snapshot,
+    windows: snapshot.windows.slice(0, 2),
+  };
+  const generic = relevantQuotaWindows(completeSnapshot);
+  const bottleneck = quotaBottleneck(generic);
+  const fresh = formatSessionQuotaBadge({
+    attribution: nativeAttribution,
+    view: initialView({
+      current: { kind: 'available', snapshot: completeSnapshot },
+      lastSnapshot: completeSnapshot,
+      freshness: 'fresh',
+    }),
+    snapshot: completeSnapshot,
+    windows: generic,
+    bottleneck,
+    now,
+    locale: 'zh',
+  });
+  assert.equal(fresh.compactText, '原生 · 剩75% · 7d后刷新');
+  assert.match(fresh.fullSummary, /原生 · 剩75% · long · 7d后刷新/);
+  assert.equal(fresh.isStaleCache, false);
+  assert.equal(fresh.isPartial, false);
+  assert.equal(fresh.staleNotice, undefined);
+
+  // 2. Stale + partial snapshot WITHOUT matched bottleneck percent window must NEVER jam "陈旧" or "部分额度未知" into compactText.
+  const partialSnapshot: RuntimeQuotaSnapshot = {
+    ...snapshot,
+    completeness: 'partial',
+    windows: [
+      window('group-only', 30, '2026-12-22T00:00:00.000Z', {
+        kind: 'group',
+        groupId: 'display-only',
+      }),
+    ],
+  };
+  const stalePartial = formatSessionQuotaBadge({
+    attribution: nativeAttribution,
+    view: initialView({
+      current: { kind: 'available', snapshot: partialSnapshot },
+      lastSnapshot: partialSnapshot,
+      freshness: 'stale',
+    }),
+    snapshot: partialSnapshot,
+    windows: [],
+    bottleneck: undefined,
+    now,
+    locale: 'zh',
+  });
+  assert.equal(stalePartial.compactText, '原生');
+  assert.doesNotMatch(stalePartial.compactText, /陈旧|缓存|部分额度未知/);
+  assert.equal(stalePartial.isStaleCache, true);
+  assert.equal(stalePartial.isPartial, true);
+  assert.match(stalePartial.fullSummary, /缓存数据/);
+  assert.match(stalePartial.fullSummary, /部分额度未知/);
+  assert.match(stalePartial.staleNotice ?? '', /缓存数据/);
+  assert.match(stalePartial.partialNotice ?? '', /部分模型或窗口额度暂未知/);
+
+  // 3. Stale view WITHOUT any historical observation must not flag isStaleCache.
+  const coldUnverified = formatSessionQuotaBadge({
+    attribution: nativeAttribution,
+    view: initialView({
+      current: { kind: 'unavailable', reason: 'not-observed' },
+      freshness: 'stale',
+    }),
+    snapshot: undefined,
+    windows: [],
+    bottleneck: undefined,
+    now,
+    locale: 'zh',
+  });
+  assert.equal(coldUnverified.compactText, '原生');
+  assert.equal(coldUnverified.isStaleCache, false);
+  assert.equal(coldUnverified.staleNotice, undefined);
+
+  // 4. Exhausted window & expired/missing reset omit long fallback strings in compactText.
+  assert.equal(quotaShortCountdown(undefined, now, 'zh'), undefined);
+  assert.equal(quotaShortCountdown(observedAt, now, 'zh'), undefined);
+  const exhaustedWindow = window('short', 0, observedAt);
+  const exhausted = formatSessionQuotaBadge({
+    attribution: nativeAttribution,
+    view: initialView({
+      current: { kind: 'available', snapshot },
+      lastSnapshot: snapshot,
+      freshness: 'fresh',
+    }),
+    snapshot,
+    windows: [exhaustedWindow],
+    bottleneck: exhaustedWindow,
+    now,
+    locale: 'zh',
+  });
+  assert.equal(exhausted.compactText, '原生 · 已耗尽');
+  assert.equal(exhausted.isExhausted, true);
+  assert.match(exhausted.fullSummary, /等待新观测/);
+
+  // 5. Fetch error produces clear concise error copy without "陈旧".
+  const failed = formatSessionQuotaBadge({
+    attribution: undefined,
+    view: undefined,
+    snapshot: undefined,
+    windows: [],
+    bottleneck: undefined,
+    now,
+    locale: 'zh',
+    error: 'Quota endpoint failed',
+  });
+  assert.equal(failed.compactText, '通道待确认 · 读取失败');
+  assert.equal(failed.hasError, true);
+  assert.match(failed.fullSummary, /Quota endpoint failed/);
+  assert.doesNotMatch(failed.compactText, /陈旧/);
+
+  const failedEn = formatSessionQuotaBadge({
+    attribution: nativeAttribution,
+    view: initialView({
+      current: { kind: 'available', snapshot: partialSnapshot },
+      lastSnapshot: partialSnapshot,
+      freshness: 'stale',
+    }),
+    snapshot: partialSnapshot,
+    windows: [],
+    bottleneck: undefined,
+    now,
+    locale: 'en',
+  });
+  assert.equal(failedEn.compactText, 'Native');
+  assert.match(failedEn.fullSummary, /Cached data/);
+  assert.match(failedEn.fullSummary, /Partial quota/);
 });
 
 test('channel names are humanized from source owner ids without leaking hashes', () => {

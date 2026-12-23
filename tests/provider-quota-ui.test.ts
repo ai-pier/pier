@@ -34,8 +34,18 @@ const proxy={version:1,attribution:{sessionId:'proxy',deviceId:target.deviceId,s
 const missingProvenance={version:1,attribution:{sessionId:'missing-provenance',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'unknown',reason:'missing-provenance',observedAt},quotaVisibility:'unavailable',canRefresh:false};
 const conflict={version:1,attribution:{sessionId:'conflict',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'unknown',reason:'conflict',observedAt},quotaVisibility:'unavailable',canRefresh:false};
 const sourceUnavailable={version:1,attribution:{sessionId:'source-unavailable',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'unknown',reason:'source-unavailable',observedAt},quotaVisibility:'unavailable',canRefresh:false};
+const stalePartialSnapshot={version:1,target,label:'Profile A',observedAt:new Date(now-600000).toISOString(),completeness:'partial',windows:[
+{id:'group-only',label:'Gemini Models · Weekly Limit Remaining',metric:{kind:'percent',usedPercent:38,remainingPercent:62},modelMatch:{kind:'group',groupId:'Gemini Models'},source:'active',observedAt:new Date(now-600000).toISOString(),windowSeconds:604800,resetsAt:new Date(now+7200000).toISOString()}]};
+const stalePartialView={target,current:{kind:'available',snapshot:stalePartialSnapshot},lastSnapshot:stalePartialSnapshot,freshness:'stale',connectivity:'online'};
+const stalePartialNative={version:1,attribution:{sessionId:'stale-partial',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'native',nativeMode:'subscription',quotaTarget:target,observedAt,model:{id:'model-a',basis:'selected',observedAt}},quotaVisibility:'visible',view:stalePartialView,canRefresh:true};
+const staleMatchedSnapshot={version:1,target,label:'Profile A',observedAt:new Date(now-600000).toISOString(),completeness:'partial',windows:[
+{id:'long-matched',label:'Gemini Models · Very Long Weekly Limit Remaining Label',metric:{kind:'percent',usedPercent:38,remainingPercent:62},modelMatch:{kind:'all'},source:'active',observedAt:new Date(now-600000).toISOString(),windowSeconds:604800,resetsAt:new Date(now+7200000).toISOString()}]};
+const staleMatchedView={target,current:{kind:'available',snapshot:staleMatchedSnapshot},lastSnapshot:staleMatchedSnapshot,freshness:'stale',connectivity:'online'};
+const staleMatchedNative={version:1,attribution:{sessionId:'stale-matched',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'native',nativeMode:'subscription',quotaTarget:target,observedAt,model:{id:'model-a',basis:'selected',observedAt}},quotaVisibility:'visible',view:staleMatchedView,canRefresh:true};
 const client={requestJson:async(path,init)=>{
 window.calls.push(path);
+if(path.includes('/sessions/stale-partial/quota'))return stalePartialNative;
+if(path.includes('/sessions/stale-matched/quota'))return staleMatchedNative;
 if(path.includes('/sessions/proxy/quota'))return proxy;
 if(path.includes('/sessions/missing-provenance/quota'))return missingProvenance;
 if(path.includes('/sessions/conflict/quota'))return conflict;
@@ -89,6 +99,13 @@ if(mode==='react'){const r=createRoot(document.getElementById('badge'));r.render
 if(mode==='vue'){let app;const render=id=>{if(app)app.unmount();app=createApp({render:()=>h(VueBadge,{client,sessionId:id,theme})});app.mount('#badge');};render('native');window.change=render;window.dispose=()=>app.unmount();}
 if(mode==='web'){let registration;const host={request:(...args)=>client.requestJson(...args),getState:()=>({catalogRevision:1}),registerWorkspaceView:()=>()=>{},registerSidePaneTab:()=>()=>{},registerSlot:(_slot,mount)=>{registration=mount(document.getElementById('badge'),{session:{id:'native',updatedAt:observedAt},isEn:false});return()=>registration.dispose();},openWorkspaceView:()=>{},openSidePaneTab:()=>{}};const dispose=register(host);window.change=id=>registration.update({session:{id,updatedAt:observedAt},isEn:false});window.dispose=dispose;}
 const overview=createRoot(document.getElementById('overview'));overview.render(React.createElement(PierQuotaOverview,{client,theme}));
+};
+window.mountHeaderCompact=(theme,sessionId)=>{
+const r=createRoot(document.getElementById('header-quota'));
+const render=id=>r.render(React.createElement(PierSessionQuotaBadge,{client,sessionId:id,theme}));
+render(sessionId||'stale-partial');
+window.changeHeaderCompact=render;
+window.disposeHeaderCompact=()=>r.unmount();
 };
 window.mountAuto=()=>{
 window.autoCalls=[];
@@ -226,7 +243,15 @@ test(
                   .querySelector('[data-testid="pier-session-quota-badge"]')
                   ?.textContent?.includes('剩75%'),
               );
-              assert.match(await badge.innerText(), /原生 · 剩75% · 7d窗/);
+              assert.match(await badge.innerText(), /原生 · 剩75% · 1d后刷新/);
+              assert.match(
+                (await badge.getAttribute('title')) ?? '',
+                /原生 · 剩75% · 7d窗 · 1d后刷新/,
+              );
+              assert.equal(
+                await badge.getAttribute('aria-label'),
+                await badge.getAttribute('title'),
+              );
               if (width === 390) await badge.tap();
               else {
                 await badge.focus();
@@ -430,12 +455,13 @@ test(
       );
       assert.equal(await page.getByTestId('pier-session-quota-badge').count(), 0);
 
-      // 6) Fetch error state remains visible.
+      // 6) Fetch error state remains visible with concise error text (never "陈旧").
       await page.evaluate(() =>
         (window as unknown as { changeVisibility(id: string): void }).changeVisibility('failing'),
       );
       await badge.waitFor();
-      assert.match(await badge.innerText(), /通道待确认 · 陈旧/);
+      assert.match(await badge.innerText(), /通道待确认 · 读取失败/);
+      assert.doesNotMatch(await badge.innerText(), /陈旧/);
 
       // Catalog/detail invalidation is not a new session. Check every pending frame
       // and commit the actual failure, recovery and loss of provenance in turn.
@@ -444,10 +470,10 @@ test(
         completeRead?(outcome: 'error' | 'provider' | 'missing'): void;
       };
       for (const [before, outcome, after] of [
-        ['通道待确认 · 陈旧', 'error', '通道待确认 · 陈旧'],
-        ['通道待确认 · 陈旧', 'provider', 'Custom gateway'],
-        ['Custom gateway', 'error', '通道待确认 · 陈旧'],
-        ['通道待确认 · 陈旧', 'missing', null],
+        ['通道待确认 · 读取失败', 'error', '通道待确认 · 读取失败'],
+        ['通道待确认 · 读取失败', 'provider', 'Custom gateway'],
+        ['Custom gateway', 'error', '通道待确认 · 读取失败'],
+        ['通道待确认 · 读取失败', 'missing', null],
       ] as const) {
         await page.evaluate(() => (window as unknown as VisibilityHarness).refreshVisibility());
         await page.waitForFunction(
@@ -667,7 +693,10 @@ test(
         const text = (await state.innerText()).trim();
         assert.match(text, /不支持额度查询/);
         assert.match(text, /非观测故障/);
-        assert.ok(!text.includes('陈旧观测'), `unsupported must not read as stale: ${text}`);
+        assert.ok(
+          !text.includes('陈旧') && !text.includes('缓存数据'),
+          `unsupported must not read as stale/cached: ${text}`,
+        );
         assert.equal(await state.getAttribute('data-tone'), 'neutral');
         assert.equal(await state.getAttribute('data-reason'), 'unsupported');
 
@@ -887,6 +916,164 @@ test(
         assert.equal(initRefreshCount, 1, 'shared cold not-observed pool auto-establishes once');
       } finally {
         await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'header quota capsule stays compact on desktop & 390px light/dark without crowding sibling context pill, and keeps cached/partial details in hover and popover',
+  { timeout: 90_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readQuotaCss();
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    try {
+      for (const theme of ['light', 'dark'] as const) {
+        for (const width of [1440, 390] as const) {
+          const context = await browser.newContext({
+            viewport: { width, height: 844 },
+            hasTouch: width === 390,
+          });
+          const page = await context.newPage();
+          const errors: string[] = [];
+          page.on('pageerror', (error) => errors.push(error.message));
+          try {
+            await page.setContent(
+              `<html style="color-scheme:${theme}"><head><style>${css}
+              .mock-thread-plugins { display:flex; align-items:center; gap:4px; max-width:240px; overflow:clip; border:1px solid #8884; padding:2px; }
+              .mock-slot { display:contents; }
+              .mock-ctx-pill { flex:none; white-space:nowrap; font-size:11px; padding:3px 8px; border-radius:999px; border:1px solid #8886; }
+              </style></head><body style="margin:12px;background:${theme === 'dark' ? '#18181b' : '#fff'}">
+                <div class="mock-thread-plugins" data-pier-header-density="inline">
+                  <div class="mock-slot" data-pier-slot="session.header.actions">
+                    <div id="header-quota" style="display:contents"></div>
+                    <span class="mock-ctx-pill" data-testid="sibling-ctx-pill">19.4%</span>
+                  </div>
+                </div>
+              </body></html>`,
+            );
+            await page.addScriptTag({ content: bundle.outputFiles[0].text });
+            await page.evaluate(
+              ({ theme }) => {
+                (
+                  window as unknown as {
+                    mountHeaderCompact(theme: string, sessionId: string): void;
+                  }
+                ).mountHeaderCompact(theme, 'stale-partial');
+              },
+              { theme },
+            );
+
+            const badge = page.getByTestId('pier-session-quota-badge');
+            await badge.waitFor();
+            const compactText = (await badge.innerText()).trim();
+            assert.equal(
+              compactText,
+              '原生',
+              'stale+partial without matched bottleneck stays concise',
+            );
+            assert.doesNotMatch(compactText, /陈旧|缓存|部分额度未知|stale|partial/i);
+            assert.equal(await badge.getAttribute('data-freshness'), 'stale');
+            assert.equal(await badge.getAttribute('data-coverage'), 'partial');
+            assert.equal(await badge.locator('.pier-quota-dot').count(), 1);
+            const fullTitle = (await badge.getAttribute('title')) ?? '';
+            assert.match(fullTitle, /缓存数据/);
+            assert.match(fullTitle, /部分额度未知/);
+            assert.equal(await badge.getAttribute('aria-label'), fullTitle);
+
+            // Sibling context pill (e.g. 19.4%) must never be clipped or pushed out of the 240px header container.
+            const fit1 = await page.evaluate(() => {
+              const container = document.querySelector('.mock-thread-plugins')!;
+              const cRect = container.getBoundingClientRect();
+              const pillRect = document
+                .querySelector('[data-testid="sibling-ctx-pill"]')!
+                .getBoundingClientRect();
+              return {
+                containerOverflow: container.scrollWidth > container.clientWidth + 1,
+                pillInside: pillRect.right <= cRect.right + 1 && pillRect.width >= 30,
+              };
+            });
+            assert.equal(fit1.containerOverflow, false, `no header overflow (${theme} ${width}px)`);
+            assert.equal(
+              fit1.pillInside,
+              true,
+              `sibling 19.4% pill stays intact (${theme} ${width}px)`,
+            );
+
+            // Popover retains full freshness + partial coverage notices and refresh control.
+            if (width === 390) await badge.tap();
+            else await badge.click();
+            const popover = page.locator('.pier-quota-popover:popover-open');
+            await popover.waitFor();
+            assert.match(
+              await popover.getByTestId('pier-quota-stale-notice').innerText(),
+              /缓存数据/,
+            );
+            assert.match(
+              await popover.getByTestId('pier-quota-partial-notice').innerText(),
+              /部分模型或窗口额度暂未知/,
+            );
+            await page.keyboard.press('Escape');
+            assert.equal(await popover.count(), 0);
+
+            // Switch to stale+partial with a long bottleneck window label: capsule stays compact & sibling stays intact.
+            await page.evaluate(() => {
+              (window as unknown as { changeHeaderCompact(id: string): void }).changeHeaderCompact(
+                'stale-matched',
+              );
+            });
+            await page.waitForFunction(() =>
+              document
+                .querySelector('[data-testid="pier-session-quota-badge"]')
+                ?.textContent?.includes('剩62%'),
+            );
+            const matchedText = (await badge.innerText()).trim();
+            assert.equal(matchedText, '原生 · 剩62% · 2h后刷新');
+            assert.doesNotMatch(matchedText, /Very Long|陈旧|部分额度未知/);
+            const fit2 = await page.evaluate(() => {
+              const container = document.querySelector('.mock-thread-plugins')!;
+              const cRect = container.getBoundingClientRect();
+              const pillRect = document
+                .querySelector('[data-testid="sibling-ctx-pill"]')!
+                .getBoundingClientRect();
+              return {
+                containerOverflow: container.scrollWidth > container.clientWidth + 1,
+                pillInside: pillRect.right <= cRect.right + 1 && pillRect.width >= 30,
+              };
+            });
+            assert.equal(
+              fit2.containerOverflow,
+              false,
+              `no header overflow on matched (${theme} ${width}px)`,
+            );
+            assert.equal(
+              fit2.pillInside,
+              true,
+              `sibling 19.4% pill stays intact on matched (${theme} ${width}px)`,
+            );
+
+            await page.evaluate(() => {
+              (window as unknown as { disposeHeaderCompact(): void }).disposeHeaderCompact();
+            });
+            assert.deepEqual(errors, []);
+          } finally {
+            await context.close();
+          }
+        }
       }
     } finally {
       await browser.close();

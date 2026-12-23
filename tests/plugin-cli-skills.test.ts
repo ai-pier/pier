@@ -999,3 +999,139 @@ test('plugin add strictly rejects invalid skills body/node hook and records hasN
   assert.equal(rmNodeRes.exitCode, 0, rmNodeRes.stderr);
   assert.equal(JSON.parse(rmNodeRes.stdout).restartRequired, true);
 });
+
+test('matters plugin exports standalone pier-matters skill, keeps composed ai-pier/SKILL.md under 46KB, and matches actual CLI subcommands', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-matters-skill-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  await mkdir(join(homeDir, '.agents'), { recursive: true });
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const { mattersPlugin, mattersSkillBundles, mattersSkillDescription, mattersSkillSummary } =
+    await import('../plugins/matters/src/index.ts');
+
+  // 1. Single source of truth checks on plugin exports.
+  assert.equal(mattersPlugin.skillSummary, mattersSkillSummary);
+  assert.equal(mattersSkillBundles.length, 1);
+  assert.equal(mattersSkillBundles[0]!.name, 'pier-matters');
+  assert.equal(mattersSkillBundles[0]!.description, mattersSkillDescription);
+  assert.equal(
+    existsSync(resolve('plugins/matters/SKILL.md')),
+    false,
+    'legacy duplicate SKILL.md removed',
+  );
+  assert.equal(
+    existsSync(resolve('plugins/matters/skills/pier-matters/SKILL.md')),
+    true,
+    'canonical standalone SKILL.md exists',
+  );
+
+  // 2. Register all built-in official plugins and materialize skills into ~/.agents/skills.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    PIER_STATE_DIR: stateDir,
+    PIER_PORT: '1',
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+
+  const builtinEntries = [
+    resolve('plugins/matters/src/index.ts'),
+    resolve('plugins/terminal/src/index.ts'),
+    resolve('plugins/preview/src/index.ts'),
+    resolve('plugins/files/src/index.ts'),
+    resolve('plugins/git/src/index.ts'),
+    resolve('plugins/screen/src/index.ts'),
+    resolve('plugins/cron/src/index.ts'),
+    resolve('plugins/usage/src/index.ts'),
+    resolve('plugins/notify/src/index.ts'),
+    resolve('plugins/sync/src/index.ts'),
+  ];
+  const addRes = await runCli(['plugin', 'add', ...builtinEntries], env);
+  assert.equal(addRes.exitCode, 0, addRes.stderr);
+
+  const installRes = await runCli(['skill', 'install', '--target', 'agents'], env);
+  assert.equal(installRes.exitCode, 0, installRes.stderr);
+
+  const coreSkillPath = join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md');
+  const mattersSkillPath = join(homeDir, '.agents', 'skills', 'pier-matters', 'SKILL.md');
+  assert.equal(existsSync(coreSkillPath), true, 'ai-pier/SKILL.md must be installed');
+  assert.equal(existsSync(mattersSkillPath), true, 'pier-matters/SKILL.md must be installed');
+
+  // 3. Composed ai-pier/SKILL.md embeds compact summary and stays strictly below the 46KB read cap.
+  const coreSkill = await readFile(coreSkillPath, 'utf8');
+  const coreBytes = Buffer.byteLength(coreSkill, 'utf8');
+  assert.ok(
+    coreBytes < 46_080,
+    `composed ai-pier/SKILL.md with all built-in plugins must be < 46080 bytes, got ${coreBytes}`,
+  );
+  assert.match(coreSkill, /Read standalone skill `pier-matters`/);
+  assert.match(coreSkill, /pier-matters/);
+  assert.doesNotMatch(coreSkill, /Playbook 0: Zero-Friction Bootstrap/);
+
+  // 4. Standalone pier-matters/SKILL.md contains managed marker, 5 lifecycle trigger domains + scope boundary,
+  //    Playbook 0 first-turn actionability, accurate self-ID lookup, and list return-shape distinction.
+  const mattersSkill = await readFile(mattersSkillPath, 'utf8');
+  assert.match(mattersSkill, /^---\nname: pier-matters\ndescription: /);
+  assert.match(mattersSkill, /<!-- pier-managed-skill: plugin=matters@/);
+  for (const pattern of [
+    /start\/create a matter/i,
+    /当主控/,
+    /dispatch\/delegate child sessions/i,
+    /拆子任务/,
+    /shared matter memory/i,
+    /共享记忆/,
+    /nested sub-matters/i,
+    /归组\/移出会话/,
+    /hand over coordinator/i,
+    /主控一键交接/,
+    /do not trigger for standalone single-turn/i,
+    /Do NOT merely agree verbally/,
+    /PIER_SESSION_ID/,
+    /sessions_find/,
+    /pier find/,
+    /pier resolve --agent/,
+    /pier matter list --parent root/,
+    /bare \*\*array\*\*/i,
+    /workspace snapshot \*\*object\*\*/i,
+  ]) {
+    assert.match(mattersSkill, pattern, `pier-matters/SKILL.md must match ${pattern}`);
+  }
+  assert.doesNotMatch(
+    mattersSkill,
+    /pier list --cwd/,
+    'pier-matters/SKILL.md must not contain invalid `pier list --cwd` flag',
+  );
+
+  // 5. Every `pier matter <subcommand>` referenced in pier-matters/SKILL.md must exist in real `pier matter --help`.
+  const matterHelpRes = await runCli(['matter', '--help'], env);
+  assert.equal(matterHelpRes.exitCode, 0, matterHelpRes.stderr);
+  const commandsSection = matterHelpRes.stdout.split(/\r?\nCommands:\r?\n/)[1] ?? '';
+  const registeredSubcommands = new Set<string>();
+  for (const line of commandsSection.split(/\r?\n/)) {
+    const match = /^\s{2}([a-z][a-z-]*)\b/.exec(line);
+    if (match) registeredSubcommands.add(match[1]!);
+  }
+  assert.ok(
+    registeredSubcommands.size >= 15,
+    'expected comprehensive registered pier matter subcommands',
+  );
+  const mentionedSubcommands = new Set<string>();
+  for (const match of mattersSkill.matchAll(/\bpier matter ([a-z][a-z-]*)\b/g)) {
+    mentionedSubcommands.add(match[1]!);
+  }
+  assert.ok(
+    mentionedSubcommands.size >= 15,
+    'expected comprehensive pier matter commands in skill',
+  );
+  for (const sub of mentionedSubcommands) {
+    assert.ok(
+      registeredSubcommands.has(sub),
+      `pier-matters/SKILL.md references unknown subcommand \`pier matter ${sub}\``,
+    );
+  }
+});

@@ -256,7 +256,9 @@ test('plugin management persists module options, survives missing modules and in
     const plugins = await loadServerPlugins(stateDir, env);
     assert.equal(plugins[0].id, 'matters');
     assert.match(await command('matter', '--help'), /dispatch/);
-    assert.match(await command('skill', 'print'), /pier matter note/);
+    assert.match(await command('skill', 'print'), /pier-matters/);
+    assert.match(await command('skill', 'print'), /pier matter start/);
+    assert.doesNotMatch(await command('skill', 'print'), /Playbook 0: Zero-Friction Bootstrap/);
     const embedded = await fixture(t, plugins);
     assert.equal((await embedded.api.pluginAgentTools('read-write')).length, 20);
     const client = new MattersClient(embedded.api);
@@ -284,7 +286,7 @@ test('plugin management persists module options, survives missing modules and in
   assert.equal((await loadServerPlugins(stateDir, env))[0].id, 'demo');
   await command('plugin', 'remove', tarball);
   assert.deepEqual(JSON.parse(await command('plugin', 'list')).entries, []);
-  assert.doesNotMatch(await command('skill', 'print'), /pier matter note/);
+  assert.doesNotMatch(await command('skill', 'print'), /pier matter start/);
 });
 
 test('plugin add/remove auto-refreshes only already-installed local Skills and skill status detects drift', async (t) => {

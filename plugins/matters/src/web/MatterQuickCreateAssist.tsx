@@ -116,7 +116,7 @@ export function MatterQuickCreateAssist({
       capability="matters.create"
       pluginId="matters"
       targetScope="any-online"
-      skillHint="ai-pier"
+      skillHint="pier-matters"
       locale={isEn ? 'en' : 'zh'}
       title={isEn ? 'One-line create with coordinator' : '一句话交给主控拆解建事项'}
       statusSummary={statusSummary}

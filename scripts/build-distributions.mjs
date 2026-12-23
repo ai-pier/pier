@@ -405,7 +405,7 @@ if (!localOnly) {
   await writeFile(join(pluginPkg, 'dist/ui/index.d.ts'), pluginUiTypes);
 }
 await cp(join(pluginRoot, 'dist/web'), join(pluginPkg, 'web'), { recursive: true });
-await copyFile(join(pluginRoot, 'SKILL.md'), join(pluginPkg, 'SKILL.md'));
+await cp(join(pluginRoot, 'skills'), join(pluginPkg, 'skills'), { recursive: true });
 await copyFile(join(pluginRoot, 'README.md'), join(pluginPkg, 'README.md'));
 await writeFile(
   join(pluginPkg, 'package.json'),

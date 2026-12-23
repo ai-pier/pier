@@ -60,7 +60,7 @@ export function QuotaWindowDetails({
             {en ? 'Observed' : '最后观测'}:{' '}
             <time dateTime={window.observedAt}>{quotaExactTime(window.observedAt, locale)}</time> ·{' '}
             {window.source}
-            {now - Date.parse(window.observedAt) >= 60000 ? ` · ${en ? 'stale' : '过期观测'}` : ''}
+            {now - Date.parse(window.observedAt) >= 60000 ? ` · ${en ? 'cached' : '缓存数据'}` : ''}
           </small>
         </li>
       ))}

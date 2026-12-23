@@ -133,6 +133,7 @@ test(
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.js',
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.d.ts',
       'node_modules/@ai-pier/plugin-matters/dist/ui/matter-panel.css',
+      'node_modules/@ai-pier/plugin-matters/skills/pier-matters/SKILL.md',
       'node_modules/@ai-pier/plugin-terminal/dist/index.js',
       'node_modules/@ai-pier/plugin-terminal/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-terminal/web/entry.js',
