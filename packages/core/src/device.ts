@@ -154,8 +154,10 @@ export type AutoUpdateIneligibleReason =
   | 'interrupted_upgrade'
   | 'control_lock_held';
 
+export type AutoUpdateExtensionKind = 'plugin' | 'runtime' | 'provider-extension';
+
 export interface AutoUpdatePendingExtension {
-  kind: 'plugin' | 'runtime';
+  kind: AutoUpdateExtensionKind;
   id: string;
   packageName: string;
   currentVersion: string | null;

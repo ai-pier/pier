@@ -40,6 +40,17 @@ export interface SkippedSkillConflict {
   path: string;
   reason: string;
 }
+export interface SkillSyncError {
+  target: string;
+  path: string;
+  error: string;
+}
+export interface SyncInstalledSkillsResult {
+  refreshed: string[];
+  removed: string[];
+  skipped: SkippedSkillConflict[];
+  errors: SkillSyncError[];
+}
 export function skillFiles(cli: CliContext) {
   const { cliVersion } = cli;
   const skillTargetSpecs: ReadonlyArray<{ name: SkillTargetName; hostRel: string }> = [
@@ -274,6 +285,56 @@ export function skillFiles(cli: CliContext) {
     }
     return found;
   }
+  async function syncInstalledSkills(
+    loaded: readonly PierPlugin[] = cli.plugins,
+    opts: { activePluginIds?: ReadonlySet<string>; env?: NodeJS.ProcessEnv } = {},
+  ): Promise<SyncInstalledSkillsResult> {
+    const refreshed: string[] = [];
+    const removed: string[] = [];
+    const skipped: SkippedSkillConflict[] = [];
+    const errors: SkillSyncError[] = [];
+
+    const allTargets = skillTargets('all', opts.env);
+    const existingCore = allTargets.filter(({ path }) => existsSync(path));
+    if (existingCore.length) {
+      const content = await composedSkill(loaded);
+      for (const target of existingCore) {
+        try {
+          await writeSkillFile(target.path, content);
+          refreshed.push(target.path);
+        } catch (error) {
+          errors.push({
+            target: target.target,
+            path: target.path,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
+    const ownedBundles = await collectPluginSkillBundles(loaded);
+    const activeIds = opts.activePluginIds ?? new Set(loaded.map((p) => p.id));
+    const detectedTargets = allTargets.filter(
+      (target) => existsSync(target.path) || existsSync(target.hostDir) || Boolean(target.fromEnv),
+    );
+    for (const target of detectedTargets) {
+      if (ownedBundles.length === 0 && !existsSync(target.skillRoot)) continue;
+      try {
+        const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds);
+        refreshed.push(...res.written);
+        removed.push(...res.removed);
+        skipped.push(...res.skipped);
+      } catch (error) {
+        errors.push({
+          target: target.target,
+          path: target.skillRoot,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    return { refreshed, removed, skipped, errors };
+  }
   return {
     skillTargets,
     currentSkillFingerprint,
@@ -281,6 +342,7 @@ export function skillFiles(cli: CliContext) {
     inspectManagedSkillOwner,
     collectPluginSkillBundles,
     syncPluginSkillsInRoot,
+    syncInstalledSkills,
     removeManagedPluginSkills,
     composedSkill,
     resolveBundledSkillPath,

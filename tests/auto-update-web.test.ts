@@ -49,6 +49,14 @@ test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in 
             latestVersion: '0.5.5',
             registry: 'https://registry.example.test/',
           },
+          {
+            kind: 'provider-extension',
+            id: 'demo-gateway',
+            packageName: '@example/provider-gateway',
+            currentVersion: '1.0.0',
+            latestVersion: '1.1.0',
+            registry: 'https://registry.example.test/',
+          },
         ],
         hasUpdate: true,
         errors: [],
@@ -251,6 +259,14 @@ test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in 
         latestVersion: '0.5.5',
         registry: 'https://registry.example.test/',
       },
+      {
+        kind: 'provider-extension',
+        id: 'demo-gateway',
+        packageName: '@example/provider-gateway',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+        registry: 'https://registry.example.test/',
+      },
     ],
     phase: 'update_available',
     scheduledApplyAt: null,
@@ -279,6 +295,22 @@ test('AutoUpdateCountdownBanner + AutoUpdateSettings work at desktop & 390px in 
   assert.ok(text.includes('v0.16.12'));
   assert.ok(text.includes('v0.16.13'));
   assert.ok(text.includes('@acme/plugin-demo'));
+  assert.ok(text.includes('@example/provider-gateway'));
+  assert.ok(text.includes('模型网关扩展'));
+
+  // Verify English locale renders "Provider extension" cleanly at 390px with zero overflow
+  const enPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await enPage.goto(`${baseUrl}/?view=settings&lang=en#token=${encodeURIComponent(journal.token)}`);
+  const enSection = enPage.locator('[data-testid="auto-update-settings"]');
+  await enSection.waitFor({ timeout: 10_000 });
+  const enText = await enSection.innerText();
+  assert.ok(enText.includes('Provider extension'));
+  assert.ok(enText.includes('@example/provider-gateway'));
+  const enOverflow = await enPage.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  assert.ok(enOverflow <= 1, `390px en mode overflowed by ${enOverflow}px`);
+  await enPage.close();
 
   // Light mode 390px horizontal overflow check
   const lightOverflow = await page.evaluate(

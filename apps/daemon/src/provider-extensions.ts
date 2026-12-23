@@ -682,7 +682,10 @@ export async function addProviderExtensionEntries(
       const prevEntry = replaceIndex >= 0 ? entries[replaceIndex] : undefined;
       const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
       const entryRegistry =
-        effectiveSavedRegistry ?? (!isLocalPath ? prevEntry?.registry : undefined);
+        effectiveSavedRegistry ??
+        (!isLocalPath && prevEntry?.registry
+          ? normalizeRegistryOption(prevEntry.registry)
+          : undefined);
       const trimmedLabel = installed.extension.label?.trim().slice(0, 256);
 
       const entry: ProviderExtensionConfigEntry = {

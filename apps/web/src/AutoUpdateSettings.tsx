@@ -18,6 +18,15 @@ export type { AutoUpdateStatusInfo, PendingExtensionUpdateInfo };
 
 const COUNTDOWN_PRESETS = [30, 60, 120, 300] as const;
 
+function extensionKindLabel(
+  kind: PendingExtensionUpdateInfo['kind'],
+  pick: (zh: string, en: string) => string,
+): string {
+  if (kind === 'provider-extension') return pick('模型网关扩展', 'Provider extension');
+  if (kind === 'runtime') return pick('运行时', 'Runtime');
+  return pick('插件', 'Plugin');
+}
+
 export function AutoUpdateSettings({ api }: { api: PierClient }) {
   const { isEn, pick } = useLocale();
   const cache = useQueryClient();
@@ -236,7 +245,10 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
         <div className="settings-row">
           <div className="settings-row-copy">
             <strong id="setting-auto-update-ext-title">
-              {pick('同步更新已装插件与运行时', 'Also update installed plugins & runtimes')}
+              {pick(
+                '同步更新已装插件、运行时与模型网关扩展',
+                'Also update installed plugins, runtimes & provider extensions',
+              )}
             </strong>
             <p id="setting-auto-update-ext-desc">
               {pick(
@@ -304,7 +316,12 @@ export function AutoUpdateSettings({ api }: { api: PierClient }) {
           <ul className="auto-update-ext-list" data-testid="auto-update-pending-extensions">
             {status.pendingExtensions.map((ext) => (
               <li key={`${ext.kind}:${ext.packageName}`} className="auto-update-ext-item">
-                <span className="auto-update-ext-name">{ext.packageName}</span>
+                <span className="auto-update-ext-head">
+                  <span className="auto-update-ext-kind" data-kind={ext.kind}>
+                    {extensionKindLabel(ext.kind, pick)}
+                  </span>
+                  <span className="auto-update-ext-name">{ext.packageName}</span>
+                </span>
                 <span className="auto-update-ext-ver">
                   {ext.currentVersion ? `v${ext.currentVersion}` : '—'} → v{ext.latestVersion}
                 </span>

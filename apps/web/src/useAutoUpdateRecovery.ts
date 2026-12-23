@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { PierClientError, type AutoUpdateMode, type PierClient } from '@ai-pier/sdk';
+import {
+  PierClientError,
+  type AutoUpdateExtensionKind,
+  type AutoUpdateMode,
+  type PierClient,
+} from '@ai-pier/sdk';
 import { useLocale } from './i18n.tsx';
 import { isTransientOutage } from './restart-banner-utils.ts';
 
-export type { AutoUpdateMode };
+export type { AutoUpdateExtensionKind, AutoUpdateMode };
 
 export interface PendingExtensionUpdateInfo {
-  kind: 'plugin' | 'runtime';
+  kind: AutoUpdateExtensionKind;
   id: string;
   packageName: string;
   currentVersion: string | null;

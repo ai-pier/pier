@@ -87,7 +87,7 @@ const registryUrlSchema = z
   }, 'Registry must be an http(s) URL');
 
 export const pendingExtensionUpdateSchema = z.strictObject({
-  kind: z.enum(['plugin', 'runtime']),
+  kind: z.enum(['plugin', 'runtime', 'provider-extension']),
   id: z.string().min(1).max(128),
   packageName: z.string().min(1).max(214),
   currentVersion: z.string().min(1).max(64).nullable(),
