@@ -1238,8 +1238,8 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   await mcp.connect(transport);
   const tools = (await mcp.listTools()).tools;
-  assert.equal(tools.length, 48);
-  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 27);
+  assert.equal(tools.length, 52);
+  assert.equal(tools.filter((tool) => tool.name.startsWith('matter')).length, 31);
   assert.ok(tools.some((tool) => tool.name === 'matter_templates'));
   assert.ok(tools.some((tool) => tool.name === 'matter_intake_candidates'));
   assert.ok(tools.some((tool) => tool.name === 'matter_route'));
@@ -1257,6 +1257,10 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   assert.ok(tools.some((tool) => tool.name === 'matter_directory_register'));
   assert.ok(tools.some((tool) => tool.name === 'matter_directory_call'));
   assert.ok(tools.some((tool) => tool.name === 'matter_directory_calls'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_list'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_get'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_upsert'));
+  assert.ok(tools.some((tool) => tool.name === 'matter_global_memory_delete'));
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],

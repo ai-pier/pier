@@ -17,6 +17,7 @@ import {
 import type { PierPluginServerHost, PluginResourceAction } from '@ai-pier/core/runtime';
 import type { RecursiveDelegationEngine } from '../engine.ts';
 import type { MattersStoreLike } from '../store-types.ts';
+import { matchesGlobalMemoryAudience } from '../global-memory-model.ts';
 import type { MatterStarterTemplate } from '../starter-templates.ts';
 import { BUILTIN_STARTER_TEMPLATES } from '../starter-templates-data.ts';
 
@@ -114,7 +115,7 @@ export function createMatterRouteContext(
     const memory = await store.effectiveMemory(matterId);
     if (!req) return memory;
     if (typeof req === 'object' && matterGrants.has(req)) {
-      return { matterId: memory.matterId, ancestors: [], own: memory.own };
+      return { matterId: memory.matterId, global: [], ancestors: [], own: memory.own };
     }
     const principal = host.getRequestPrincipal(req);
     if (!principal || principal.role === 'admin') return memory;
@@ -125,7 +126,12 @@ export function createMatterRouteContext(
         visibleAncestors.push(group);
       }
     }
-    return { matterId: memory.matterId, ancestors: visibleAncestors, own: memory.own };
+    return {
+      matterId: memory.matterId,
+      ...(memory.global !== undefined && { global: memory.global }),
+      ancestors: visibleAncestors,
+      own: memory.own,
+    };
   }
 
   async function buildMatterContext(
@@ -249,6 +255,7 @@ export function createMatterRouteContext(
             sessionId: focusSessionId,
             role: focusBinding.role,
             contextMode: focusBinding.contextMode,
+            ...(focusBinding.handedOverTo && { handedOverTo: focusBinding.handedOverTo }),
             supervisedBy: allDelegations.filter(
               (d) => d.childSessionId === focusSessionId && readableMatterIds.has(d.matterId),
             ),
@@ -348,6 +355,14 @@ export function createMatterRouteContext(
             )
           ).filter((ancestor): ancestor is Matter => Boolean(ancestor));
     const { memoryKeys, counts } = memoryPointers(memory);
+    const globalMemoryKeys = (memory.global ?? [])
+      .filter((entry) =>
+        matchesGlobalMemoryAudience(entry.audience, {
+          role: 'coordinator',
+          contextMode: 'collaborate',
+        }),
+      )
+      .map((entry) => entry.key);
     const instruction = collaborationPrompt(
       '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：',
       {
@@ -356,6 +371,7 @@ export function createMatterRouteContext(
         ancestorTitles: visibleAncestors.map((a) => a.title),
         role: 'coordinator',
         memoryKeys,
+        ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
         coordinatorHintAddon: options.addon,
         hasMcp,
       },
@@ -370,7 +386,17 @@ export function createMatterRouteContext(
     if (caller?.sessionId === sessionId) {
       const targetSig = `${matter.id}:coordinator`;
       const prevIntro = await store.getIntroductionState(sessionId);
-      await store.markSessionIntroduced(sessionId, targetSig, caller.requestId ?? randomUUID());
+      const introReqId = caller.requestId ?? randomUUID();
+      await store.markSessionIntroduced(sessionId, targetSig, introReqId);
+      const latestGlobalRev = await store.getGlobalMemoryRevision();
+      if (latestGlobalRev > 0) {
+        await store.markSessionGlobalMemorySeen(
+          sessionId,
+          latestGlobalRev,
+          introReqId,
+          latestGlobalRev,
+        );
+      }
       if (prevIntro.signature !== targetSig && typeof host.emitPluginEvent === 'function') {
         emitMemoryInjected(host, sessionId, matter.id, 'coordinator', counts);
       }

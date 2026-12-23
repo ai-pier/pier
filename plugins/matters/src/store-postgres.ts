@@ -76,6 +76,23 @@ import {
   recordDirectoryCallPostgres,
   updateExternalCoordinatorPostgres,
 } from './store-directory.ts';
+import {
+  deleteGlobalMemoryPostgres,
+  getGlobalMemoryPostgres,
+  getGlobalMemoryRevisionPostgres,
+  getSessionGlobalMemorySyncPostgres,
+  listGlobalMemoriesPostgres,
+  listGlobalMemoryChangesSincePostgres,
+  listSessionGlobalMemorySyncPostgres,
+  markSessionGlobalMemorySeenPostgres,
+  upsertGlobalMemoryPostgres,
+} from './store-global-memory.ts';
+import type {
+  GlobalMemoryEntry,
+  GlobalMemorySyncState,
+  ListGlobalMemoriesFilter,
+  UpsertGlobalMemoryInput,
+} from './global-memory-model.ts';
 import type {
   CreateExternalCoordinatorInput,
   DirectoryCallAudit,
@@ -861,6 +878,7 @@ export class PostgresMattersStore
     }
     return {
       matterId,
+      global: await this.listGlobalMemories(),
       ancestors: inherited,
       own: await this.memory.list(matterId),
     };
@@ -967,8 +985,81 @@ export class PostgresMattersStore
     return countRecentPairSentCallsPostgres(this.db, this.tables, sessionA, sessionB, sinceIso);
   }
 
+  async getGlobalMemoryRevision(): Promise<number> {
+    this.ensureOpen();
+    return getGlobalMemoryRevisionPostgres(this.db, this.tables);
+  }
+
+  async listGlobalMemories(filter?: ListGlobalMemoriesFilter): Promise<GlobalMemoryEntry[]> {
+    this.ensureOpen();
+    return listGlobalMemoriesPostgres(this.db, this.tables, filter);
+  }
+
+  async getGlobalMemory(
+    key: string,
+    options?: { includeDeleted?: boolean },
+  ): Promise<GlobalMemoryEntry | undefined> {
+    this.ensureOpen();
+    return getGlobalMemoryPostgres(this.db, this.tables, key, options);
+  }
+
+  async upsertGlobalMemory(input: UpsertGlobalMemoryInput): Promise<GlobalMemoryEntry> {
+    this.ensureOpen();
+    const entry = await upsertGlobalMemoryPostgres(this.db, this.tables, input);
+    this.touch();
+    return entry;
+  }
+
+  async deleteGlobalMemory(
+    key: string,
+    updatedBy?: string,
+  ): Promise<{ deleted: boolean; entry?: GlobalMemoryEntry }> {
+    this.ensureOpen();
+    const result = await deleteGlobalMemoryPostgres(this.db, this.tables, key, updatedBy);
+    if (result.deleted) this.touch();
+    return result;
+  }
+
+  async listGlobalMemoryChangesSince(
+    sinceRevision: number,
+    maxRevision?: number,
+  ): Promise<GlobalMemoryEntry[]> {
+    this.ensureOpen();
+    return listGlobalMemoryChangesSincePostgres(this.db, this.tables, sinceRevision, maxRevision);
+  }
+
+  async getSessionGlobalMemorySync(sessionId: string): Promise<GlobalMemorySyncState | undefined> {
+    this.ensureOpen();
+    return getSessionGlobalMemorySyncPostgres(this.db, this.tables, sessionId);
+  }
+
+  async listSessionGlobalMemorySync(): Promise<GlobalMemorySyncState[]> {
+    this.ensureOpen();
+    return listSessionGlobalMemorySyncPostgres(this.db, this.tables);
+  }
+
+  async markSessionGlobalMemorySeen(
+    sessionId: string,
+    seenRevision: number,
+    requestId?: string,
+    previousRevision?: number,
+  ): Promise<GlobalMemorySyncState> {
+    this.ensureOpen();
+    const state = await markSessionGlobalMemorySeenPostgres(
+      this.db,
+      this.tables,
+      sessionId,
+      seenRevision,
+      requestId,
+      previousRevision,
+    );
+    this.touch();
+    return state;
+  }
+
   async workspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
     this.ensureOpen();
+    const activeGlobal = await this.listGlobalMemories();
     return {
       enabled: true,
       revision: this.rev,
@@ -976,6 +1067,8 @@ export class PostgresMattersStore
       bindings: await this.listBindings(),
       delegations: await this.listDelegations(),
       memoryCounts: await this.memory.countByMatter(),
+      globalMemoryCount: activeGlobal.length,
+      globalMemoryRevision: await this.getGlobalMemoryRevision(),
     };
   }
 

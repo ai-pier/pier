@@ -26,6 +26,7 @@ import {
   formatDelegationFailureSummary,
   isGenericFailureDigest,
 } from './failure-format.ts';
+import type { GlobalMemoryEntry } from './global-memory-model.ts';
 
 export { resolveInheritedPermissionMode };
 
@@ -293,6 +294,7 @@ export interface InheritedMemoryGroup {
 
 export interface EffectiveMatterMemory {
   matterId: string;
+  global?: GlobalMemoryEntry[];
   ancestors: InheritedMemoryGroup[];
   own: MatterMemoryEntry[];
 }
@@ -477,6 +479,7 @@ export interface MatterContextSnapshot {
     sessionId: string;
     role: MatterSessionRole;
     contextMode: MatterContextMode;
+    handedOverTo?: string;
     supervisedBy: MatterDelegation[];
     supervising: MatterDelegation[];
   };
@@ -587,6 +590,8 @@ export interface MatterWorkspaceSnapshot {
   bindings: MatterSessionBinding[];
   delegations: MatterDelegation[];
   memoryCounts: Record<string, number>;
+  globalMemoryCount?: number;
+  globalMemoryRevision?: number;
   capabilities?: MatterWorkspaceCapabilities;
 }
 
@@ -710,6 +715,7 @@ export interface MatterEnvelopeInfo {
   goal?: string;
   acceptanceCriteria?: string;
   memoryKeys?: readonly string[];
+  globalMemoryKeys?: readonly string[];
   coordinatorHintAddon?: string;
   hasMcp: boolean;
 }
@@ -800,6 +806,11 @@ export function formatMatterEnvelope(
   if (info.memoryKeys?.length) {
     lines.push(
       `memory_keys=${info.memoryKeys.slice(0, matterLimits.envelopeMemoryKeys).join(', ')}`,
+    );
+  }
+  if (info.globalMemoryKeys?.length) {
+    lines.push(
+      `global_memory_keys=${info.globalMemoryKeys.slice(0, matterLimits.envelopeMemoryKeys).join(', ')}`,
     );
   }
   if (instructions) {

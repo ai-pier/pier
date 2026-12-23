@@ -26,6 +26,8 @@ export function useMatterPicker(
     create,
     openImportGroups,
     openDirectory,
+    openGlobalMemory,
+    globalMemoryCount,
     showDirectory,
   }: {
     matterModel: MatterModel;
@@ -38,6 +40,8 @@ export function useMatterPicker(
     create(): void;
     openImportGroups(): void;
     openDirectory(): void;
+    openGlobalMemory(): void;
+    globalMemoryCount: number;
     showDirectory: boolean;
   },
 ) {
@@ -350,6 +354,22 @@ export function useMatterPicker(
           )}
           <div className="matter-picker-foot">
             <div className="matter-picker-foot-actions">
+              <button
+                type="button"
+                className="matter-picker-create"
+                data-testid="matter-picker-global-memory"
+                onClick={() => {
+                  setPickerOpen(false);
+                  openGlobalMemory();
+                }}
+              >
+                <Icon name="book" size={12} />
+                <span>
+                  {isEn
+                    ? `Global Memory${globalMemoryCount ? ` (${globalMemoryCount})` : ''}`
+                    : `全局记忆${globalMemoryCount ? ` (${globalMemoryCount})` : ''}`}
+                </span>
+              </button>
               {showDirectory && (
                 <button
                   type="button"

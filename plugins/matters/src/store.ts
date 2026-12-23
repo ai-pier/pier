@@ -123,6 +123,24 @@ import {
   recordDirectoryCallSqlite,
   updateExternalCoordinatorSqlite,
 } from './store-directory.ts';
+import {
+  deleteGlobalMemorySqlite,
+  ensureGlobalMemoryTablesSqlite,
+  getGlobalMemoryRevisionSqlite,
+  getGlobalMemorySqlite,
+  getSessionGlobalMemorySyncSqlite,
+  listGlobalMemoriesSqlite,
+  listGlobalMemoryChangesSinceSqlite,
+  listSessionGlobalMemorySyncSqlite,
+  markSessionGlobalMemorySeenSqlite,
+  upsertGlobalMemorySqlite,
+} from './store-global-memory.ts';
+import type {
+  GlobalMemoryEntry,
+  GlobalMemorySyncState,
+  ListGlobalMemoriesFilter,
+  UpsertGlobalMemoryInput,
+} from './global-memory-model.ts';
 import type {
   CreateExternalCoordinatorInput,
   DirectoryCallAudit,
@@ -555,6 +573,7 @@ export class MattersStore {
       updated_at TEXT NOT NULL
     )`);
     ensureDirectoryTablesSqlite(this.db);
+    ensureGlobalMemoryTablesSqlite(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -1511,6 +1530,7 @@ export class MattersStore {
       .filter((group) => group.entries.length > 0);
     return {
       matterId,
+      global: this.listGlobalMemories(),
       ancestors: inherited,
       own: this.memory.list(matterId),
     };
@@ -2450,7 +2470,67 @@ export class MattersStore {
     return countRecentPairSentCallsSqlite(this.db, sessionA, sessionB, sinceIso);
   }
 
+  getGlobalMemoryRevision(): number {
+    return getGlobalMemoryRevisionSqlite(this.db);
+  }
+
+  listGlobalMemories(filter?: ListGlobalMemoriesFilter): GlobalMemoryEntry[] {
+    return listGlobalMemoriesSqlite(this.db, filter);
+  }
+
+  getGlobalMemory(
+    key: string,
+    options?: { includeDeleted?: boolean },
+  ): GlobalMemoryEntry | undefined {
+    return getGlobalMemorySqlite(this.db, key, options);
+  }
+
+  upsertGlobalMemory(input: UpsertGlobalMemoryInput): GlobalMemoryEntry {
+    const entry = upsertGlobalMemorySqlite(this.db, input);
+    this.touch();
+    return entry;
+  }
+
+  deleteGlobalMemory(
+    key: string,
+    updatedBy?: string,
+  ): { deleted: boolean; entry?: GlobalMemoryEntry } {
+    const result = deleteGlobalMemorySqlite(this.db, key, updatedBy);
+    if (result.deleted) this.touch();
+    return result;
+  }
+
+  listGlobalMemoryChangesSince(sinceRevision: number, maxRevision?: number): GlobalMemoryEntry[] {
+    return listGlobalMemoryChangesSinceSqlite(this.db, sinceRevision, maxRevision);
+  }
+
+  getSessionGlobalMemorySync(sessionId: string): GlobalMemorySyncState | undefined {
+    return getSessionGlobalMemorySyncSqlite(this.db, sessionId);
+  }
+
+  listSessionGlobalMemorySync(): GlobalMemorySyncState[] {
+    return listSessionGlobalMemorySyncSqlite(this.db);
+  }
+
+  markSessionGlobalMemorySeen(
+    sessionId: string,
+    seenRevision: number,
+    requestId?: string,
+    previousRevision?: number,
+  ): GlobalMemorySyncState {
+    const state = markSessionGlobalMemorySeenSqlite(
+      this.db,
+      sessionId,
+      seenRevision,
+      requestId,
+      previousRevision,
+    );
+    this.touch();
+    return state;
+  }
+
   workspaceSnapshot(): MatterWorkspaceSnapshot {
+    const activeGlobal = this.listGlobalMemories();
     return {
       enabled: true,
       revision: this.rev,
@@ -2458,6 +2538,8 @@ export class MattersStore {
       bindings: this.listBindings(),
       delegations: this.listDelegations(),
       memoryCounts: this.memory.countByMatter(),
+      globalMemoryCount: activeGlobal.length,
+      globalMemoryRevision: this.getGlobalMemoryRevision(),
     };
   }
 }
