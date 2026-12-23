@@ -179,6 +179,30 @@ const ROUTE_TO_CLI_COMMAND_MAP: Readonly<Record<string, RouteCliMapping>> = {
 
   // briefing
   'GET /plugins/briefing/status': { pluginId: 'briefing', commandPath: ['briefing', 'status'] },
+  'GET /plugins/briefing/coordinators': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'coordinator', 'list'],
+  },
+  'POST /plugins/briefing/coordinators': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'coordinator', 'create'],
+  },
+  'GET /plugins/briefing/coordinators/:id': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'coordinator', 'show'],
+  },
+  'PATCH /plugins/briefing/coordinators/:id': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'coordinator', 'update'],
+  },
+  'DELETE /plugins/briefing/coordinators/:id': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'coordinator', 'delete'],
+  },
+  'POST /plugins/briefing/onboarding/dismiss': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'onboarding', 'dismiss'],
+  },
   'GET /plugins/briefing/items': { pluginId: 'briefing', commandPath: ['briefing', 'list'] },
   'POST /plugins/briefing/items/upsert': {
     pluginId: 'briefing',
@@ -207,7 +231,7 @@ const ROUTE_TO_CLI_COMMAND_MAP: Readonly<Record<string, RouteCliMapping>> = {
   },
   'POST /plugins/briefing/coordinator/create': {
     pluginId: 'briefing',
-    commandPath: ['briefing', 'coordinator', 'create'],
+    commandPath: ['briefing', 'coordinator', 'create-session'],
   },
   'GET /plugins/briefing/config': {
     pluginId: 'briefing',

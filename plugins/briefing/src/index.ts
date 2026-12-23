@@ -54,16 +54,16 @@ function readSkillBody(): string {
 }
 
 export const briefingSkillSummary = [
-  '## Needs-You Queue & Global Coordinator (`@ai-pier/plugin-briefing`)',
+  '## Needs-You Queue & Multi-Instance Coordinators (`@ai-pier/plugin-briefing`)',
   '',
-  'Zero-token deterministic Needs-You queue with an optional Global Coordinator session, policy memory, debounce/morning/evening/cron digesting, and fail-visible degradation (`pier briefing status|list|reply|resolve|snooze|dismiss|digest|chat|config|memory|audits`, MCP tools `briefing_status`/`briefing_list`/`briefing_resolve`/`briefing_dispatch_reply`/`briefing_memory_*`).',
+  'Zero-token deterministic Needs-You queue by default (0 auto-enabled AI coordinators, progressive dismissible hint) with 1..N scoped AI Coordinator instances, per-instance policy memory, editable prompt, debounce/morning/evening/cron digesting, and fail-visible degradation (`pier briefing status|list|reply|resolve|snooze|dismiss|digest|chat|coordinator|onboarding|config|memory|audits`, MCP tools `briefing_*`).',
 ].join('\n');
 
 export const briefingSkillBundles: readonly PierPluginSkillBundle[] = [
   {
     name: 'pier-briefing',
     description:
-      'Operate the AI Pier Needs-You queue and Global Coordinator briefing workflow (status, list, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.',
+      'Operate the AI Pier Needs-You queue and multi-instance Briefing Coordinators (0-model deterministic default, progressive hint, scoped coordinators, inline reply, resolve, snooze, digest, policy memory, schedule config) via `pier briefing` CLI and `briefing_*` MCP tools.',
     body: readSkillBody,
   },
 ];

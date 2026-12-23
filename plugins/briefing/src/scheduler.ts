@@ -5,14 +5,19 @@ import type { BriefingStoreLike } from './store-schema.ts';
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface BriefingSchedulerCallbacks {
-  onTriggerDigest(ownerId: string, trigger: BriefingDigestTrigger): Promise<void>;
-  onError?(ownerId: string, error: unknown): void;
+  onTriggerDigest(
+    ownerId: string,
+    coordinatorId: string,
+    trigger: BriefingDigestTrigger,
+  ): Promise<void>;
+  onError?(ownerId: string, coordinatorId: string, error: unknown): void;
 }
 
 /**
- * Zero-idle-polling rhythm orchestrator:
- * - Debounce timers are armed ONLY when new soft buffer entries arrive.
- * - Cron/morning/evening schedule timers arm a single next-fire setTimeout per owner.
+ * Zero-idle-polling per-coordinator rhythm orchestrator:
+ * - Strictly 0 timers when no coordinator instance is enabled.
+ * - Debounce timers are armed ONLY when new soft buffer entries arrive for an enabled, non-0-model coordinator.
+ * - Schedule timers arm a single next-fire setTimeout per enabled coordinator with active morning/evening/cron schedule.
  */
 export class BriefingScheduler {
   private readonly store: BriefingStoreLike;
@@ -34,9 +39,10 @@ export class BriefingScheduler {
 
   async start(): Promise<void> {
     if (this.closed) return;
-    const owners = await this.store.listConfiguredOwners();
-    for (const ownerId of owners) {
-      await this.rescheduleOwner(ownerId);
+    const coordinators = await this.store.listAllCoordinators();
+    for (const coord of coordinators) {
+      if (!coord.enabled) continue;
+      await this.rescheduleCoordinator(coord.ownerId, coord.id);
     }
   }
 
@@ -48,59 +54,83 @@ export class BriefingScheduler {
     this.scheduleTimers.clear();
   }
 
-  async notifyBufferAppended(ownerId: string): Promise<void> {
+  async notifyBufferAppended(ownerId: string, coordinatorId: string): Promise<void> {
     if (this.closed) return;
-    const config = await this.store.getConfig(ownerId);
-    if (config.deterministicOnly || config.debounceSeconds <= 0) return;
+    const coord = await this.store.getCoordinator(ownerId, coordinatorId);
+    if (!coord || !coord.enabled || coord.deterministicOnly || coord.debounceSeconds <= 0) return;
 
-    const existing = this.debounceTimers.get(ownerId);
+    const existing = this.debounceTimers.get(coordinatorId);
     if (existing) clearTimeout(existing);
 
-    const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(100, config.debounceSeconds * 1000));
+    const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(100, coord.debounceSeconds * 1000));
     const timer = setTimeout(() => {
-      this.debounceTimers.delete(ownerId);
+      this.debounceTimers.delete(coordinatorId);
       if (this.closed) return;
-      void this.callbacks.onTriggerDigest(ownerId, 'debounce').catch((err) => {
-        this.callbacks.onError?.(ownerId, err);
+      void this.callbacks.onTriggerDigest(ownerId, coordinatorId, 'debounce').catch((err) => {
+        this.callbacks.onError?.(ownerId, coordinatorId, err);
       });
     }, delayMs);
     timer.unref?.();
-    this.debounceTimers.set(ownerId, timer);
+    this.debounceTimers.set(coordinatorId, timer);
   }
 
-  cancelDebounce(ownerId: string): void {
-    const existing = this.debounceTimers.get(ownerId);
+  cancelDebounce(coordinatorId: string): void {
+    const existing = this.debounceTimers.get(coordinatorId);
     if (existing) {
       clearTimeout(existing);
-      this.debounceTimers.delete(ownerId);
+      this.debounceTimers.delete(coordinatorId);
     }
   }
 
-  async rescheduleOwner(ownerId: string): Promise<string | undefined> {
-    const existing = this.scheduleTimers.get(ownerId);
+  removeCoordinator(coordinatorId: string): void {
+    this.cancelDebounce(coordinatorId);
+    const existing = this.scheduleTimers.get(coordinatorId);
     if (existing) {
       clearTimeout(existing);
-      this.scheduleTimers.delete(ownerId);
+      this.scheduleTimers.delete(coordinatorId);
+    }
+  }
+
+  async rescheduleCoordinator(ownerId: string, coordinatorId: string): Promise<string | undefined> {
+    const existing = this.scheduleTimers.get(coordinatorId);
+    if (existing) {
+      clearTimeout(existing);
+      this.scheduleTimers.delete(coordinatorId);
     }
     if (this.closed) return undefined;
 
-    const config = await this.store.getConfig(ownerId);
+    const coord = await this.store.getCoordinator(ownerId, coordinatorId);
+    if (!coord || !coord.enabled) {
+      this.cancelDebounce(coordinatorId);
+      if (coord) {
+        const digestState = await this.store.getDigestState(ownerId, coordinatorId);
+        if (digestState.nextScheduledAt !== undefined) {
+          await this.store.saveDigestState(coordinatorId, {
+            ...digestState,
+            nextScheduledAt: undefined,
+            updatedAt: new Date(this.now()).toISOString(),
+          });
+        }
+      }
+      return undefined;
+    }
+
     const next = computeNextScheduledDigest(
       {
-        morningEnabled: config.morningEnabled,
-        morningTime: config.morningTime,
-        eveningEnabled: config.eveningEnabled,
-        eveningTime: config.eveningTime,
-        customCron: config.customCron,
-        timezone: config.timezone,
+        morningEnabled: coord.morningEnabled,
+        morningTime: coord.morningTime,
+        eveningEnabled: coord.eveningEnabled,
+        eveningTime: coord.eveningTime,
+        customCron: coord.customCron,
+        timezone: coord.timezone,
       },
       this.now(),
     );
 
-    const digestState = await this.store.getDigestState(ownerId);
+    const digestState = await this.store.getDigestState(ownerId, coordinatorId);
     const nextScheduledAt = next?.nextRunAt;
     if (digestState.nextScheduledAt !== nextScheduledAt) {
-      await this.store.saveDigestState({
+      await this.store.saveDigestState(coordinatorId, {
         ...digestState,
         nextScheduledAt,
         updatedAt: new Date(this.now()).toISOString(),
@@ -112,32 +142,42 @@ export class BriefingScheduler {
     const rawDelay = Math.max(50, next.nextRunMs - this.now());
     const clampedDelay = Math.min(MAX_TIMEOUT_MS, rawDelay);
     const timer = setTimeout(() => {
-      this.scheduleTimers.delete(ownerId);
+      this.scheduleTimers.delete(coordinatorId);
       if (this.closed) return;
       if (rawDelay > MAX_TIMEOUT_MS) {
-        void this.rescheduleOwner(ownerId).catch((err) => this.callbacks.onError?.(ownerId, err));
+        void this.rescheduleCoordinator(ownerId, coordinatorId).catch((err) =>
+          this.callbacks.onError?.(ownerId, coordinatorId, err),
+        );
         return;
       }
       void (async () => {
         try {
-          await this.callbacks.onTriggerDigest(ownerId, next.trigger);
+          await this.callbacks.onTriggerDigest(ownerId, coordinatorId, next.trigger);
         } catch (err) {
-          this.callbacks.onError?.(ownerId, err);
+          this.callbacks.onError?.(ownerId, coordinatorId, err);
         } finally {
           if (!this.closed) {
-            await this.rescheduleOwner(ownerId).catch((err) =>
-              this.callbacks.onError?.(ownerId, err),
+            await this.rescheduleCoordinator(ownerId, coordinatorId).catch((err) =>
+              this.callbacks.onError?.(ownerId, coordinatorId, err),
             );
           }
         }
       })();
     }, clampedDelay);
     timer.unref?.();
-    this.scheduleTimers.set(ownerId, timer);
+    this.scheduleTimers.set(coordinatorId, timer);
     return nextScheduledAt;
   }
 
-  hasPendingDebounce(ownerId: string): boolean {
-    return this.debounceTimers.has(ownerId);
+  hasPendingDebounce(coordinatorId: string): boolean {
+    return this.debounceTimers.has(coordinatorId);
+  }
+
+  hasPendingSchedule(coordinatorId: string): boolean {
+    return this.scheduleTimers.has(coordinatorId);
+  }
+
+  activeTimerCount(): number {
+    return this.debounceTimers.size + this.scheduleTimers.size;
   }
 }

@@ -6,7 +6,28 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     name: 'briefing_status',
     title: 'Briefing Status',
     description:
-      'Inspect the Needs-You queue counts, Global Coordinator binding, digest status/errors, and schedule configuration.',
+      'Inspect the Needs-You queue counts, multi-coordinator instances, onboarding hint, digest status/errors, and schedule configuration.',
+    access: 'read',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+    },
+    annotations: { readOnlyHint: true },
+    async handler(args, ctx) {
+      const qs =
+        typeof args.coordinatorId === 'string' && args.coordinatorId.trim()
+          ? `?coordinatorId=${encodeURIComponent(args.coordinatorId.trim())}`
+          : '';
+      return ctx.request({ method: 'GET', url: `/api/plugins/briefing/status${qs}` });
+    },
+  },
+  {
+    name: 'briefing_coordinator_list',
+    title: 'List Briefing Coordinators',
+    description: 'List all configured Briefing Coordinator instances for the current owner.',
     access: 'read',
     inputSchema: {
       type: 'object',
@@ -15,19 +36,38 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     },
     annotations: { readOnlyHint: true },
     async handler(_args, ctx) {
-      return ctx.request({ method: 'GET', url: '/api/plugins/briefing/status' });
+      return ctx.request({ method: 'GET', url: '/api/plugins/briefing/coordinators' });
+    },
+  },
+  {
+    name: 'briefing_onboarding_dismiss',
+    title: 'Dismiss Briefing Onboarding Hint',
+    description: 'Persistently dismiss the progressive multi-group coordinator onboarding hint.',
+    access: 'read-write',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    async handler(_args, ctx) {
+      return ctx.request({
+        method: 'POST',
+        url: '/api/plugins/briefing/onboarding/dismiss',
+        payload: {},
+      });
     },
   },
   {
     name: 'briefing_list',
     title: 'List Briefing Items',
     description:
-      'List Needs-You queue items filtered by status, priority (urgent/review/failed/digest), source, or group.',
+      'List Needs-You queue items filtered by coordinatorId, status, priority (urgent/review/failed/digest), source, or group.',
     access: 'read',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
         status: { type: 'string', enum: [...briefingItemStatuses, 'all'] },
         priority: { type: 'string', enum: [...briefingPriorities] },
         groupId: { type: 'string' },
@@ -38,6 +78,9 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     annotations: { readOnlyHint: true },
     async handler(args, ctx) {
       const params = new URLSearchParams();
+      if (typeof args.coordinatorId === 'string' && args.coordinatorId.trim()) {
+        params.set('coordinatorId', args.coordinatorId.trim());
+      }
       if (typeof args.status === 'string') params.set('status', args.status);
       if (typeof args.priority === 'string') params.set('priority', args.priority);
       if (typeof args.groupId === 'string') params.set('groupId', args.groupId);
@@ -112,6 +155,7 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
       additionalProperties: false,
       required: ['dedupeKey', 'sessionId', 'priority', 'title', 'summary'],
       properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
         dedupeKey: { type: 'string', minLength: 1, maxLength: 256 },
         sessionId: { type: 'string', minLength: 1, maxLength: 256 },
         priority: { type: 'string', enum: [...briefingPriorities] },
@@ -138,13 +182,14 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
     name: 'briefing_audit_record',
     title: 'Record Coordinator Auto-Handled Audit',
     description:
-      'Record an auditable log entry when the Global Coordinator auto-advances a routine task under explicit policy memory.',
+      'Record an auditable log entry when a Briefing Coordinator auto-advances a routine task under explicit policy memory.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['action', 'summary'],
       properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
         sessionId: { type: 'string', maxLength: 256 },
         sessionTitle: { type: 'string', maxLength: 180 },
         action: { type: 'string', minLength: 1, maxLength: 120 },
@@ -162,30 +207,38 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   },
   {
     name: 'briefing_memory_list',
-    title: 'List Global Coordinator Policy Memories',
-    description: 'Read all persisted Global Coordinator policy memories.',
+    title: 'List Coordinator Policy Memories',
+    description:
+      'Read persisted policy memories for a coordinator instance (auto-resolved from caller session if omitted).',
     access: 'read',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
+      properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
     },
     annotations: { readOnlyHint: true },
-    async handler(_args, ctx) {
-      return ctx.request({ method: 'GET', url: '/api/plugins/briefing/memories' });
+    async handler(args, ctx) {
+      const qs =
+        typeof args.coordinatorId === 'string' && args.coordinatorId.trim()
+          ? `?coordinatorId=${encodeURIComponent(args.coordinatorId.trim())}`
+          : '';
+      return ctx.request({ method: 'GET', url: `/api/plugins/briefing/memories${qs}` });
     },
   },
   {
     name: 'briefing_memory_upsert',
-    title: 'Upsert Global Coordinator Policy Memory',
+    title: 'Upsert Coordinator Policy Memory',
     description:
-      'Create or update a persistent Global Coordinator policy memory entry (e.g. auto-advance rules, escalation boundaries, quiet hours).',
+      'Create or update a persistent policy memory entry for a coordinator instance (e.g. auto-advance rules, escalation boundaries, quiet hours).',
     access: 'read-write',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['key', 'title', 'content'],
       properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
         key: { type: 'string', minLength: 1, maxLength: 64 },
         title: { type: 'string', minLength: 1, maxLength: 120 },
         content: { type: 'string', minLength: 1, maxLength: 4000 },
@@ -197,6 +250,8 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
         method: 'PUT',
         url: `/api/plugins/briefing/memories/${encodeURIComponent(key)}`,
         payload: {
+          ...(typeof args.coordinatorId === 'string' &&
+            args.coordinatorId.trim() && { coordinatorId: args.coordinatorId.trim() }),
           title: String(args.title),
           content: String(args.content),
           updatedBy: 'coordinator',
@@ -206,22 +261,27 @@ export const briefingTools: readonly PluginAgentToolDefinition[] = [
   },
   {
     name: 'briefing_memory_delete',
-    title: 'Delete Global Coordinator Policy Memory',
-    description: 'Remove a Global Coordinator policy memory entry by key.',
+    title: 'Delete Coordinator Policy Memory',
+    description: 'Remove a policy memory entry by key for a coordinator instance.',
     access: 'read-write',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['key'],
       properties: {
+        coordinatorId: { type: 'string', minLength: 1, maxLength: 128 },
         key: { type: 'string', minLength: 1, maxLength: 64 },
       },
     },
     async handler(args, ctx) {
       const key = String(args.key);
+      const qs =
+        typeof args.coordinatorId === 'string' && args.coordinatorId.trim()
+          ? `?coordinatorId=${encodeURIComponent(args.coordinatorId.trim())}`
+          : '';
       return ctx.request({
         method: 'DELETE',
-        url: `/api/plugins/briefing/memories/${encodeURIComponent(key)}`,
+        url: `/api/plugins/briefing/memories/${encodeURIComponent(key)}${qs}`,
       });
     },
   },

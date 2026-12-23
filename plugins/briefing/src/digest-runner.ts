@@ -3,21 +3,28 @@ import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
 import {
   briefingLimits,
-  coordinatorDigestPayloadSchema,
-  type BriefingBufferEntry,
-  type BriefingConfig,
+  createDefaultDigestState,
+  GLOBAL_COORDINATOR_ID,
+  matchesCoordinatorScope,
+  type BriefingCoordinator,
   type BriefingDigestState,
   type BriefingDigestTrigger,
-  type BriefingItem,
-  type BriefingMemoryEntry,
   type CoordinatorDigestPayload,
 } from './model.ts';
 import { extractLastAssistantConclusion, type BriefingCollector } from './collector.ts';
+import {
+  buildDigestPrompt,
+  parseCoordinatorDigestPayload,
+  readStoredAncestors,
+} from './digest-prompt.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
+
+export { buildDigestPrompt, parseCoordinatorDigestPayload };
 
 export interface DigestRunResult {
   ok: boolean;
   skipped?: boolean;
+  coordinatorId?: string;
   trigger: BriefingDigestTrigger;
   deterministicOnly: boolean;
   consumedBufferCount: number;
@@ -39,102 +46,12 @@ interface PendingCoordinatorTurn {
   timer: ReturnType<typeof setTimeout>;
 }
 
-/**
- * Extracts and validates the last ```json ... ``` fenced block (or raw JSON object)
- * matching CoordinatorDigestPayload from a coordinator reply.
- */
-export function parseCoordinatorDigestPayload(
-  rawText: string,
-): CoordinatorDigestPayload | undefined {
-  const trimmed = rawText.trim();
-  if (!trimmed) return undefined;
-
-  const candidates: string[] = [];
-  const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
-  for (const match of trimmed.matchAll(fencePattern)) {
-    if (match[1]?.trim()) candidates.push(match[1].trim());
-  }
-  candidates.reverse();
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    candidates.push(trimmed);
-  }
-
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate) as unknown;
-      const validated = coordinatorDigestPayloadSchema.safeParse(parsed);
-      if (validated.success) return validated.data;
-    } catch {
-      /* try next candidate */
-    }
-  }
-  return undefined;
-}
-
-export function buildDigestPrompt(input: {
-  config: BriefingConfig;
-  trigger: BriefingDigestTrigger;
-  memories: readonly BriefingMemoryEntry[];
-  openDeterministicItems: readonly BriefingItem[];
-  bufferEntries: readonly BriefingBufferEntry[];
-}): string {
-  const sections: string[] = [
-    input.config.defaultPrompt.trim(),
-    '',
-    `## 本次整理触发来源：${input.trigger}`,
-  ];
-
-  if (input.memories.length > 0) {
-    sections.push('', '## 总控策略记忆（请严格遵守）');
-    for (const mem of input.memories) {
-      sections.push(`- [${mem.key}] ${mem.title}: ${mem.content}`);
-    }
-  } else {
-    sections.push('', '## 总控策略记忆', '（暂无自定义策略，请严格按默认保守策略执行）');
-  }
-
-  if (input.openDeterministicItems.length > 0) {
-    sections.push('', '## 当前确定性事件队列（实时捕获）');
-    for (const item of input.openDeterministicItems) {
-      const groupTag = item.groupTitle ? ` [${item.groupTitle}]` : '';
-      const opts =
-        item.suggestedOptions.length > 0 ? ` | 候选: ${item.suggestedOptions.join(' / ')}` : '';
-      sections.push(
-        `- (${item.priority}/${item.reason})${groupTag} session=${item.sessionId} (${item.sessionTitle}): ${item.title} — ${item.summary}${opts}`,
-      );
-    }
-  }
-
-  if (input.bufferEntries.length > 0) {
-    sections.push('', '## 新增会话回合结论增量（每条已截断至 ≤2KB）');
-    for (const entry of input.bufferEntries) {
-      const groupTag = entry.groupTitle ? ` [${entry.groupTitle}]` : '';
-      sections.push(
-        `- session=${entry.sessionId}${groupTag} (${entry.sessionTitle}, turn=${entry.turnId}, at=${entry.eventAt}):\n  ${entry.excerpt.replace(/\n/g, '\n  ')}`,
-      );
-    }
-  } else {
-    sections.push('', '## 新增会话回合结论增量', '（本次无新增软事件结论，仅需复核确定性队列）');
-  }
-
-  sections.push(
-    '',
-    '## 输出契约',
-    '请提炼精简结论，并在回复末尾输出一个 ```json 代码块（或直接调用 briefing_* MCP 工具）：',
-    '```json',
-    '{"items":[{"dedupeKey":"coord:<sessionId>:<topic>","sessionId":"<id>","priority":"urgent|review|failed|digest","reason":"coordinator_digest","title":"一句话标题","summary":"背景与建议","suggestedOptions":["方案 A","方案 B"],"recommendedAction":"推荐动作"}],"autoHandled":[{"sessionId":"<id>","action":"动作名","summary":"按哪条策略记忆自动推进的说明"}]}',
-    '```',
-  );
-
-  return sections.join('\n');
-}
-
 export class BriefingDigestRunner {
   private readonly host: PierPluginServerHost;
   private readonly store: BriefingStoreLike;
   private readonly collector: BriefingCollector;
   private readonly digestTimeoutMs: number;
-  private readonly inFlightByOwner = new Map<string, Promise<DigestRunResult>>();
+  private readonly inFlightByCoordinator = new Map<string, Promise<DigestRunResult>>();
   private readonly pendingTurns = new Map<string, PendingCoordinatorTurn>();
   private closed = false;
 
@@ -161,6 +78,7 @@ export class BriefingDigestRunner {
 
   async notifyCoordinatorTurnCompleted(
     ownerId: string,
+    coordinatorId: string,
     sessionId: string,
     turnId: string,
   ): Promise<void> {
@@ -172,7 +90,7 @@ export class BriefingDigestRunner {
     } catch {
       replyText = '';
     }
-    const key = `${ownerId}:${sessionId}`;
+    const key = `${coordinatorId}:${sessionId}`;
     const pending = this.pendingTurns.get(key);
     if (pending) {
       this.pendingTurns.delete(key);
@@ -180,18 +98,21 @@ export class BriefingDigestRunner {
       pending.resolve(replyText);
       return;
     }
-    // Even outside an explicit digest run (e.g. user chatted with coordinator),
-    // persist any structured JSON digest block emitted by the coordinator.
     if (replyText) {
       const payload = parseCoordinatorDigestPayload(replyText);
       if (payload) {
-        await this.persistCoordinatorPayload(ownerId, payload);
+        await this.persistCoordinatorPayload(ownerId, coordinatorId, payload);
       }
     }
   }
 
-  notifyCoordinatorTurnFailed(ownerId: string, sessionId: string, errorMessage?: string): void {
-    const key = `${ownerId}:${sessionId}`;
+  notifyCoordinatorTurnFailed(
+    _ownerId: string,
+    coordinatorId: string,
+    sessionId: string,
+    errorMessage?: string,
+  ): void {
+    const key = `${coordinatorId}:${sessionId}`;
     const pending = this.pendingTurns.get(key);
     if (!pending) return;
     this.pendingTurns.delete(key);
@@ -199,28 +120,60 @@ export class BriefingDigestRunner {
     pending.reject(
       new PierError(
         'coordinator_turn_failed',
-        errorMessage || '全局总控会话执行失败，请检查模型通道或重试。',
+        errorMessage || '总控会话执行失败，请检查模型通道或重试。',
         502,
       ),
     );
   }
 
+  async runDeterministicRefresh(ownerId: string, request?: unknown): Promise<DigestRunResult> {
+    const nowIso = new Date().toISOString();
+    await this.store.wakeSnoozedItems(ownerId, nowIso);
+    await this.collector.reconcileAttention(ownerId, request);
+    return {
+      ok: true,
+      trigger: 'manual',
+      deterministicOnly: true,
+      consumedBufferCount: 0,
+      persistedItemsCount: 0,
+      autoHandledCount: 0,
+      state: {
+        ...createDefaultDigestState(ownerId, nowIso),
+        status: 'ok',
+        lastRunAt: nowIso,
+        lastSuccessAt: nowIso,
+        lastTrigger: 'manual',
+      },
+    };
+  }
+
   async runDigest(
     ownerId: string,
+    coordinatorId: string,
     trigger: BriefingDigestTrigger,
     options?: { force?: boolean; request?: unknown },
   ): Promise<DigestRunResult> {
-    const active = this.inFlightByOwner.get(ownerId);
+    const active = this.inFlightByCoordinator.get(coordinatorId);
     if (active) return active;
-    const task = this.executeDigest(ownerId, trigger, options).finally(() => {
-      this.inFlightByOwner.delete(ownerId);
+    const task = this.executeDigest(ownerId, coordinatorId, trigger, options).finally(() => {
+      this.inFlightByCoordinator.delete(coordinatorId);
     });
-    this.inFlightByOwner.set(ownerId, task);
+    this.inFlightByCoordinator.set(coordinatorId, task);
     return task;
+  }
+
+  private async readTopologySafe(): Promise<ReadonlyMap<string, SessionTopologyInfo>> {
+    if (!this.host.readSessionTopology) return new Map();
+    try {
+      return await this.host.readSessionTopology();
+    } catch {
+      return new Map();
+    }
   }
 
   private async executeDigest(
     ownerId: string,
+    coordinatorId: string,
     trigger: BriefingDigestTrigger,
     options?: { force?: boolean; request?: unknown },
   ): Promise<DigestRunResult> {
@@ -228,19 +181,35 @@ export class BriefingDigestRunner {
     await this.store.wakeSnoozedItems(ownerId, nowIso);
     await this.collector.reconcileAttention(ownerId, options?.request);
 
-    const config = await this.store.getConfig(ownerId);
-    const prevState = await this.store.getDigestState(ownerId);
-    const bufferEntries = await this.store.listUnconsumedBuffer(ownerId, 50);
-    const openDeterministicItems = await this.store.listItems({
+    const coord = await this.store.getCoordinator(ownerId, coordinatorId);
+    if (!coord) {
+      throw new PierError('not_found', `总控实例不存在（${coordinatorId}）。`, 404);
+    }
+
+    const prevState = await this.store.getDigestState(ownerId, coordinatorId);
+    const bufferEntries = await this.store.listUnconsumedBuffer(ownerId, coordinatorId, 50);
+    const topology = await this.readTopologySafe();
+    const allOpenDet = await this.store.listItems({
       ownerId,
+      coordinatorId: GLOBAL_COORDINATOR_ID,
       statuses: ['open'],
       source: 'deterministic',
-      limit: 50,
+      limit: 100,
     });
+    const openDeterministicItems = allOpenDet
+      .filter((item) => {
+        const topo = topology.get(item.sessionId);
+        return matchesCoordinatorScope(coord.scope, {
+          groupId: topo?.groupId ?? item.groupId,
+          ancestorGroupIds: topo?.ancestorGroupIds ?? readStoredAncestors(item),
+        });
+      })
+      .slice(0, 50);
 
-    if (config.deterministicOnly) {
-      const saved = await this.store.saveDigestState({
+    if (coord.deterministicOnly) {
+      const saved = await this.store.saveDigestState(coordinatorId, {
         ...prevState,
+        coordinatorId,
         status: 'ok',
         lastRunAt: nowIso,
         lastSuccessAt: nowIso,
@@ -251,9 +220,10 @@ export class BriefingDigestRunner {
         pendingBufferCount: bufferEntries.length,
         updatedAt: nowIso,
       });
-      await this.maybeEmitDigestReadyNotification(ownerId, config, trigger);
+      await this.maybeEmitDigestReadyNotification(ownerId, coord, trigger, topology);
       return {
         ok: true,
+        coordinatorId,
         trigger,
         deterministicOnly: true,
         consumedBufferCount: 0,
@@ -272,6 +242,7 @@ export class BriefingDigestRunner {
       return {
         ok: true,
         skipped: true,
+        coordinatorId,
         trigger,
         deterministicOnly: false,
         consumedBufferCount: 0,
@@ -281,20 +252,22 @@ export class BriefingDigestRunner {
       };
     }
 
-    if (!config.coordinatorSessionId) {
+    if (!coord.coordinatorSessionId) {
       return this.recordDigestFailure(
         ownerId,
+        coordinatorId,
         prevState,
         trigger,
         bufferEntries.length,
         'coordinator_not_configured',
-        '尚未绑定全局总控会话：请先绑定已有会话或一键创建总控会话，或切换为「仅确定性队列（0 模型）」模式。',
+        `总控「${coord.name}」尚未绑定会话：请先绑定已有会话或一键创建总控会话，或切换为「仅确定性队列（0 模型）」模式。`,
       );
     }
 
-    const coordinatorSessionId = config.coordinatorSessionId;
-    await this.store.saveDigestState({
+    const coordinatorSessionId = coord.coordinatorSessionId;
+    await this.store.saveDigestState(coordinatorId, {
       ...prevState,
+      coordinatorId,
       status: 'running',
       lastRunAt: nowIso,
       lastTrigger: trigger,
@@ -310,17 +283,18 @@ export class BriefingDigestRunner {
       const msg = err instanceof Error ? err.message : String(err);
       return this.recordDigestFailure(
         ownerId,
+        coordinatorId,
         prevState,
         trigger,
         bufferEntries.length,
         'coordinator_unavailable',
-        `全局总控会话不可用（${coordinatorSessionId}）：${msg}`,
+        `总控会话不可用（${coordinatorSessionId}）：${msg}`,
       );
     }
 
-    const memories = await this.store.listMemories(ownerId);
+    const memories = await this.store.listMemories(ownerId, coordinatorId);
     const prompt = buildDigestPrompt({
-      config,
+      coordinator: coord,
       trigger,
       memories,
       openDeterministicItems,
@@ -328,7 +302,7 @@ export class BriefingDigestRunner {
     });
 
     const requestId = `briefing-digest-${randomUUID()}`;
-    const key = `${ownerId}:${coordinatorSessionId}`;
+    const key = `${coordinatorId}:${coordinatorSessionId}`;
     let replyText = '';
 
     try {
@@ -338,7 +312,7 @@ export class BriefingDigestRunner {
           reject(
             new PierError(
               'digest_timeout',
-              `全局总控整理超时（超过 ${Math.round(this.digestTimeoutMs / 1000)} 秒未返回结果），请检查模型通道状态或重试。`,
+              `总控「${coord.name}」整理超时（超过 ${Math.round(this.digestTimeoutMs / 1000)} 秒未返回结果），请检查模型通道状态或重试。`,
               504,
             ),
           );
@@ -349,7 +323,6 @@ export class BriefingDigestRunner {
 
       await this.host.sendSystemMessage(coordinatorSessionId, prompt, requestId);
 
-      // Some synchronous / mock adapters complete immediately before returning from sendSystemMessage.
       try {
         const afterDetail = await this.host.readSession(coordinatorSessionId, 1);
         const latestMsg = afterDetail.messages.at(-1);
@@ -379,9 +352,10 @@ export class BriefingDigestRunner {
       }
       const code = err instanceof PierError ? err.code : 'coordinator_digest_failed';
       const message =
-        err instanceof Error ? err.message : '全局总控整理失败，请检查模型通道或稍后重试。';
+        err instanceof Error ? err.message : '总控整理失败，请检查模型通道或稍后重试。';
       return this.recordDigestFailure(
         ownerId,
+        coordinatorId,
         prevState,
         trigger,
         bufferEntries.length,
@@ -396,7 +370,7 @@ export class BriefingDigestRunner {
     let autoHandledCount = 0;
 
     if (payload) {
-      const persisted = await this.persistCoordinatorPayload(ownerId, payload);
+      const persisted = await this.persistCoordinatorPayload(ownerId, coordinatorId, payload);
       persistedItemsCount = persisted.itemsCount;
       autoHandledCount = persisted.auditsCount;
     }
@@ -405,14 +379,16 @@ export class BriefingDigestRunner {
     if (bufferEntries.length > 0) {
       consumedBufferCount = await this.store.markBufferConsumed(
         ownerId,
+        coordinatorId,
         bufferEntries.map((b) => b.id),
         finishedIso,
       );
     }
 
-    const remainingBuffer = await this.store.countUnconsumedBuffer(ownerId);
-    const saved = await this.store.saveDigestState({
+    const remainingBuffer = await this.store.countUnconsumedBuffer(ownerId, coordinatorId);
+    const saved = await this.store.saveDigestState(coordinatorId, {
       ...prevState,
+      coordinatorId,
       status: 'ok',
       lastRunAt: nowIso,
       lastSuccessAt: finishedIso,
@@ -424,10 +400,11 @@ export class BriefingDigestRunner {
       updatedAt: finishedIso,
     });
 
-    await this.maybeEmitDigestReadyNotification(ownerId, config, trigger);
+    await this.maybeEmitDigestReadyNotification(ownerId, coord, trigger, topology);
 
     return {
       ok: true,
+      coordinatorId,
       trigger,
       deterministicOnly: false,
       consumedBufferCount,
@@ -439,16 +416,10 @@ export class BriefingDigestRunner {
 
   private async persistCoordinatorPayload(
     ownerId: string,
+    coordinatorId: string,
     payload: CoordinatorDigestPayload,
   ): Promise<{ itemsCount: number; auditsCount: number }> {
-    let topology: ReadonlyMap<string, SessionTopologyInfo> = new Map();
-    if (this.host.readSessionTopology) {
-      try {
-        topology = await this.host.readSessionTopology();
-      } catch {
-        topology = new Map();
-      }
-    }
+    const topology = await this.readTopologySafe();
     let sessionTitles = new Map<string, string>();
     try {
       const list = await this.host.listSessions();
@@ -464,6 +435,7 @@ export class BriefingDigestRunner {
         item.dedupeKey || `coord:${item.sessionId}:${item.priority}:${item.title.slice(0, 48)}`;
       await this.store.upsertItem({
         ownerId,
+        coordinatorId,
         dedupeKey,
         sessionId: item.sessionId,
         sessionTitle: sessionTitles.get(item.sessionId) || item.sessionId,
@@ -476,6 +448,9 @@ export class BriefingDigestRunner {
         summary: item.summary.slice(0, briefingLimits.summaryMaxChars),
         suggestedOptions: item.suggestedOptions ?? [],
         ...(item.recommendedAction && { recommendedAction: item.recommendedAction }),
+        ...(topo?.ancestorGroupIds?.length && {
+          metadata: { ancestorGroupIds: [...topo.ancestorGroupIds] },
+        }),
         reopenIfClosed: true,
       });
       itemsCount += 1;
@@ -485,6 +460,7 @@ export class BriefingDigestRunner {
     for (const audit of payload.autoHandled ?? []) {
       await this.store.recordAudit({
         ownerId,
+        coordinatorId,
         ...(audit.sessionId && {
           sessionId: audit.sessionId,
           sessionTitle: sessionTitles.get(audit.sessionId) || audit.sessionId,
@@ -501,6 +477,7 @@ export class BriefingDigestRunner {
 
   private async recordDigestFailure(
     ownerId: string,
+    coordinatorId: string,
     prevState: BriefingDigestState,
     trigger: BriefingDigestTrigger,
     pendingBufferCount: number,
@@ -508,8 +485,9 @@ export class BriefingDigestRunner {
     errorMessage: string,
   ): Promise<DigestRunResult> {
     const nowIso = new Date().toISOString();
-    const saved = await this.store.saveDigestState({
+    const saved = await this.store.saveDigestState(coordinatorId, {
       ...prevState,
+      coordinatorId,
       status: 'error',
       lastRunAt: nowIso,
       lastTrigger: trigger,
@@ -521,12 +499,14 @@ export class BriefingDigestRunner {
     });
     this.host.log('warn', 'pier.briefing.digest_failed', {
       ownerId,
+      coordinatorId,
       trigger,
       errorCode,
       consecutiveFailures: saved.consecutiveFailures,
     });
     return {
       ok: false,
+      coordinatorId,
       trigger,
       deterministicOnly: false,
       consumedBufferCount: 0,
@@ -540,31 +520,42 @@ export class BriefingDigestRunner {
 
   private async maybeEmitDigestReadyNotification(
     ownerId: string,
-    config: BriefingConfig,
+    coord: BriefingCoordinator,
     trigger: BriefingDigestTrigger,
+    topology: ReadonlyMap<string, SessionTopologyInfo>,
   ): Promise<void> {
-    if (!config.notifyDigestEnabled) return;
+    if (!coord.notifyDigestEnabled) return;
     if (trigger !== 'morning' && trigger !== 'evening' && trigger !== 'custom_cron') return;
-    const counts = await this.store.countItems(ownerId);
-    if (counts.urgent <= 0) return;
-
-    const urgentItems = await this.store.listItems({
+    const rawItems = await this.store.listItems({
       ownerId,
+      coordinatorIds: [GLOBAL_COORDINATOR_ID, coord.id],
       statuses: ['open'],
-      priority: 'urgent',
-      limit: 5,
+      limit: 150,
     });
-    // Emit metadata only (counts + short titles + trigger) — zero sensitive bodies.
+    const scoped = rawItems.filter((item) => {
+      if (item.source === 'coordinator') return item.coordinatorId === coord.id;
+      const topo = topology.get(item.sessionId);
+      return matchesCoordinatorScope(coord.scope, {
+        groupId: topo?.groupId ?? item.groupId,
+        ancestorGroupIds: topo?.ancestorGroupIds ?? readStoredAncestors(item),
+      });
+    });
+    const urgentItems = scoped.filter((i) => i.priority === 'urgent');
+    if (urgentItems.length <= 0) return;
+    const reviewCount = scoped.filter((i) => i.priority === 'review').length;
+    const failedCount = scoped.filter((i) => i.priority === 'failed').length;
     this.host.emitPluginEvent({
       type: 'briefing.digest_ready',
       ownerId,
       payload: {
+        coordinatorId: coord.id,
+        coordinatorName: coord.name,
         trigger,
-        urgentCount: counts.urgent,
-        reviewCount: counts.review,
-        failedCount: counts.failed,
-        actionableCount: counts.actionable,
-        titles: urgentItems.map((item) => item.title.slice(0, 80)),
+        urgentCount: urgentItems.length,
+        reviewCount,
+        failedCount,
+        actionableCount: urgentItems.length + reviewCount + failedCount,
+        titles: urgentItems.slice(0, 5).map((item) => item.title.slice(0, 80)),
         generatedAt: new Date().toISOString(),
       },
     });

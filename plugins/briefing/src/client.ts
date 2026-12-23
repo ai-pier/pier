@@ -4,13 +4,25 @@ import type {
   BriefingAuditRecord,
   BriefingConfig,
   BriefingConfigPatch,
+  BriefingCoordinator,
+  BriefingCoordinatorCreateInput,
+  BriefingCoordinatorPatch,
   BriefingItem,
   BriefingMemoryEntry,
+  BriefingOnboardingHint,
   BriefingPriority,
   BriefingSource,
   BriefingStatusSnapshot,
 } from './model.ts';
 import type { DigestRunResult } from './digest-runner.ts';
+
+function jsonInit(method: 'POST' | 'PATCH' | 'PUT', payload: unknown): RequestInit {
+  return {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  };
+}
 
 export class BriefingClient {
   private readonly client: Pick<PierClient, 'requestJson'>;
@@ -19,11 +31,50 @@ export class BriefingClient {
     this.client = client;
   }
 
-  status(): Promise<BriefingStatusSnapshot> {
-    return this.client.requestJson<BriefingStatusSnapshot>('/api/plugins/briefing/status');
+  status(coordinatorId?: string): Promise<BriefingStatusSnapshot> {
+    const qs = coordinatorId ? `?coordinatorId=${encodeURIComponent(coordinatorId)}` : '';
+    return this.client.requestJson<BriefingStatusSnapshot>(`/api/plugins/briefing/status${qs}`);
+  }
+
+  listCoordinators(): Promise<{ coordinators: BriefingCoordinator[] }> {
+    return this.client.requestJson('/api/plugins/briefing/coordinators');
+  }
+
+  getCoordinator(id: string): Promise<{ coordinator: BriefingCoordinator }> {
+    return this.client.requestJson(`/api/plugins/briefing/coordinators/${encodeURIComponent(id)}`);
+  }
+
+  createCoordinatorInstance(
+    input: BriefingCoordinatorCreateInput,
+  ): Promise<{ coordinator: BriefingCoordinator }> {
+    return this.client.requestJson('/api/plugins/briefing/coordinators', jsonInit('POST', input));
+  }
+
+  updateCoordinatorInstance(
+    id: string,
+    patch: BriefingCoordinatorPatch,
+  ): Promise<{ coordinator: BriefingCoordinator }> {
+    return this.client.requestJson(
+      `/api/plugins/briefing/coordinators/${encodeURIComponent(id)}`,
+      jsonInit('PATCH', patch),
+    );
+  }
+
+  deleteCoordinatorInstance(id: string): Promise<{ deleted: boolean }> {
+    return this.client.requestJson(`/api/plugins/briefing/coordinators/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  dismissOnboardingHint(): Promise<{ onboardingHint: BriefingOnboardingHint }> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/onboarding/dismiss',
+      jsonInit('POST', {}),
+    );
   }
 
   listItems(query?: {
+    coordinatorId?: string;
     status?: string;
     priority?: BriefingPriority;
     source?: BriefingSource;
@@ -32,6 +83,7 @@ export class BriefingClient {
     limit?: number;
   }): Promise<{ items: BriefingItem[] }> {
     const params = new URLSearchParams();
+    if (query?.coordinatorId) params.set('coordinatorId', query.coordinatorId);
     if (query?.status) params.set('status', query.status);
     if (query?.priority) params.set('priority', query.priority);
     if (query?.source) params.set('source', query.source);
@@ -45,6 +97,7 @@ export class BriefingClient {
   }
 
   upsertItem(input: {
+    coordinatorId?: string;
     dedupeKey: string;
     sessionId: string;
     sessionTitle?: string;
@@ -57,10 +110,10 @@ export class BriefingClient {
     suggestedOptions?: string[];
     recommendedAction?: string;
   }): Promise<{ item: BriefingItem }> {
-    return this.client.requestJson<{ item: BriefingItem }>('/api/plugins/briefing/items/upsert', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return this.client.requestJson<{ item: BriefingItem }>(
+      '/api/plugins/briefing/items/upsert',
+      jsonInit('POST', input),
+    );
   }
 
   replyItem(
@@ -68,19 +121,16 @@ export class BriefingClient {
     text: string,
     requestId?: string,
   ): Promise<{ item: BriefingItem; receipt: Receipt; requestId: string }> {
-    return this.client.requestJson(`/api/plugins/briefing/items/${encodeURIComponent(id)}/reply`, {
-      method: 'POST',
-      body: JSON.stringify({ text, ...(requestId && { requestId }) }),
-    });
+    return this.client.requestJson(
+      `/api/plugins/briefing/items/${encodeURIComponent(id)}/reply`,
+      jsonInit('POST', { text, ...(requestId && { requestId }) }),
+    );
   }
 
   resolveItem(id: string, note?: string): Promise<{ item: BriefingItem }> {
     return this.client.requestJson(
       `/api/plugins/briefing/items/${encodeURIComponent(id)}/resolve`,
-      {
-        method: 'POST',
-        body: JSON.stringify(note ? { note } : {}),
-      },
+      jsonInit('POST', note ? { note } : {}),
     );
   }
 
@@ -88,98 +138,106 @@ export class BriefingClient {
     id: string,
     input: { minutes?: number; until?: string },
   ): Promise<{ item: BriefingItem }> {
-    return this.client.requestJson(`/api/plugins/briefing/items/${encodeURIComponent(id)}/snooze`, {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return this.client.requestJson(
+      `/api/plugins/briefing/items/${encodeURIComponent(id)}/snooze`,
+      jsonInit('POST', input),
+    );
   }
 
   dismissItem(id: string): Promise<{ item: BriefingItem }> {
     return this.client.requestJson(
       `/api/plugins/briefing/items/${encodeURIComponent(id)}/dismiss`,
-      {
-        method: 'POST',
-        body: JSON.stringify({}),
-      },
+      jsonInit('POST', {}),
     );
   }
 
-  triggerDigest(force = true): Promise<DigestRunResult> {
-    return this.client.requestJson<DigestRunResult>('/api/plugins/briefing/digest', {
-      method: 'POST',
-      body: JSON.stringify({ force }),
-    });
+  triggerDigest(force = true, coordinatorId?: string): Promise<DigestRunResult> {
+    return this.client.requestJson<DigestRunResult>(
+      '/api/plugins/briefing/digest',
+      jsonInit('POST', { force, ...(coordinatorId && { coordinatorId }) }),
+    );
   }
 
   coordinatorChat(
     text: string,
-    requestId?: string,
-  ): Promise<{ sessionId: string; receipt: Receipt; requestId: string }> {
-    return this.client.requestJson('/api/plugins/briefing/coordinator/chat', {
-      method: 'POST',
-      body: JSON.stringify({ text, ...(requestId && { requestId }) }),
-    });
+    options?: { requestId?: string; coordinatorId?: string },
+  ): Promise<{ coordinatorId: string; sessionId: string; receipt: Receipt; requestId: string }> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/coordinator/chat',
+      jsonInit('POST', {
+        text,
+        ...(options?.requestId && { requestId: options.requestId }),
+        ...(options?.coordinatorId && { coordinatorId: options.coordinatorId }),
+      }),
+    );
   }
 
   createCoordinator(input: {
+    coordinatorId?: string;
     agent: string;
     cwd: string;
     deviceId?: string;
     initialText?: string;
-  }): Promise<{ config: BriefingConfig; receipt: Receipt; sessionId: string }> {
-    return this.client.requestJson('/api/plugins/briefing/coordinator/create', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+  }): Promise<{
+    coordinator: BriefingCoordinator;
+    config: BriefingConfig;
+    receipt: Receipt;
+    sessionId: string;
+  }> {
+    return this.client.requestJson(
+      '/api/plugins/briefing/coordinator/create',
+      jsonInit('POST', input),
+    );
   }
 
-  getConfig(): Promise<{ config: BriefingConfig; defaultPromptTemplate: string }> {
-    return this.client.requestJson('/api/plugins/briefing/config');
+  getConfig(
+    coordinatorId?: string,
+  ): Promise<{ config: BriefingConfig; defaultPromptTemplate: string }> {
+    const qs = coordinatorId ? `?coordinatorId=${encodeURIComponent(coordinatorId)}` : '';
+    return this.client.requestJson(`/api/plugins/briefing/config${qs}`);
   }
 
   updateConfig(patch: BriefingConfigPatch): Promise<{ config: BriefingConfig }> {
-    return this.client.requestJson('/api/plugins/briefing/config', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
+    return this.client.requestJson('/api/plugins/briefing/config', jsonInit('PATCH', patch));
   }
 
-  listMemories(): Promise<{ memories: BriefingMemoryEntry[] }> {
-    return this.client.requestJson('/api/plugins/briefing/memories');
+  listMemories(coordinatorId?: string): Promise<{ memories: BriefingMemoryEntry[] }> {
+    const qs = coordinatorId ? `?coordinatorId=${encodeURIComponent(coordinatorId)}` : '';
+    return this.client.requestJson(`/api/plugins/briefing/memories${qs}`);
   }
 
   upsertMemory(
     key: string,
-    input: { title: string; content: string; updatedBy?: string },
+    input: { coordinatorId?: string; title: string; content: string; updatedBy?: string },
   ): Promise<{ memory: BriefingMemoryEntry }> {
-    return this.client.requestJson(`/api/plugins/briefing/memories/${encodeURIComponent(key)}`, {
-      method: 'PUT',
-      body: JSON.stringify(input),
-    });
-  }
-
-  deleteMemory(key: string): Promise<{ deleted: boolean }> {
-    return this.client.requestJson(`/api/plugins/briefing/memories/${encodeURIComponent(key)}`, {
-      method: 'DELETE',
-    });
-  }
-
-  listAudits(limit = 50): Promise<{ audits: BriefingAuditRecord[] }> {
     return this.client.requestJson(
-      `/api/plugins/briefing/audits?limit=${encodeURIComponent(String(limit))}`,
+      `/api/plugins/briefing/memories/${encodeURIComponent(key)}`,
+      jsonInit('PUT', input),
     );
   }
 
+  deleteMemory(key: string, coordinatorId?: string): Promise<{ deleted: boolean }> {
+    const qs = coordinatorId ? `?coordinatorId=${encodeURIComponent(coordinatorId)}` : '';
+    return this.client.requestJson(
+      `/api/plugins/briefing/memories/${encodeURIComponent(key)}${qs}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  listAudits(limit = 50, coordinatorId?: string): Promise<{ audits: BriefingAuditRecord[] }> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (coordinatorId) params.set('coordinatorId', coordinatorId);
+    return this.client.requestJson(`/api/plugins/briefing/audits?${params.toString()}`);
+  }
+
   recordAudit(input: {
+    coordinatorId?: string;
     sessionId?: string;
     sessionTitle?: string;
     action: string;
     summary: string;
     requestId?: string;
   }): Promise<{ audit: BriefingAuditRecord }> {
-    return this.client.requestJson('/api/plugins/briefing/audits', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return this.client.requestJson('/api/plugins/briefing/audits', jsonInit('POST', input));
   }
 }

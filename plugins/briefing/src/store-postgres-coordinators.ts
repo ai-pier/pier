@@ -1,0 +1,309 @@
+import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
+import {
+  createDefaultDigestState,
+  type BriefingCoordinator,
+  type BriefingDigestState,
+  type BriefingOwnerPrefs,
+} from './model.ts';
+import {
+  buildPostgresV1ToV2MigrationStatements,
+  buildPostgresV2Statements,
+  type PostgresBriefingTables,
+} from './store-migrations.ts';
+import {
+  rowToCoordinator,
+  rowToDigestState,
+  rowToOwnerPrefs,
+  type BriefingCoordinatorRow,
+  type BriefingDigestRow,
+  type BriefingOwnerPrefsRow,
+} from './store-schema.ts';
+
+export async function runPostgresBriefingMigrations(
+  tx: PluginSqlExecutor,
+  migrationsTable: string,
+  tables: PostgresBriefingTables,
+): Promise<void> {
+  const applied = await tx.query<{ version: number | string }>(
+    `SELECT version FROM ${migrationsTable} WHERE plugin_id = 'briefing' ORDER BY version ASC`,
+  );
+  const versions = new Set(applied.rows.map((r) => Number(r.version)));
+
+  if (!versions.has(1) && !versions.has(2)) {
+    for (const stmt of buildPostgresV2Statements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 1, '001_briefing_initial'), ('briefing', 2, '002_briefing_multi_coordinator')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+    return;
+  }
+
+  if (versions.has(1) && !versions.has(2)) {
+    for (const stmt of buildPostgresV1ToV2MigrationStatements(tables)) {
+      await tx.query(stmt);
+    }
+    await tx.query(
+      `INSERT INTO ${migrationsTable} (plugin_id, version, name)
+       VALUES ('briefing', 2, '002_briefing_multi_coordinator')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  }
+}
+
+export class PostgresBriefingCoordinatorRepo {
+  private readonly db: PluginPostgresDatabaseContext;
+  private readonly t: PostgresBriefingTables;
+
+  constructor(db: PluginPostgresDatabaseContext, tables: PostgresBriefingTables) {
+    this.db = db;
+    this.t = tables;
+  }
+
+  async getOwnerPrefs(ownerId: string): Promise<BriefingOwnerPrefs> {
+    const res = await this.db.query<BriefingOwnerPrefsRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.ownerPrefs} WHERE owner_id = $1`,
+      [ownerId],
+    );
+    return res.rows[0]
+      ? rowToOwnerPrefs(res.rows[0])
+      : { ownerId, updatedAt: new Date().toISOString() };
+  }
+
+  async saveOwnerPrefs(prefs: BriefingOwnerPrefs): Promise<BriefingOwnerPrefs> {
+    await this.db.query(
+      `INSERT INTO ${this.t.ownerPrefs} (owner_id, hint_dismissed_at, default_coordinator_id, updated_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (owner_id) DO UPDATE SET
+         hint_dismissed_at = EXCLUDED.hint_dismissed_at,
+         default_coordinator_id = EXCLUDED.default_coordinator_id,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        prefs.ownerId,
+        prefs.hintDismissedAt ?? null,
+        prefs.defaultCoordinatorId ?? null,
+        prefs.updatedAt,
+      ],
+    );
+    return this.getOwnerPrefs(prefs.ownerId);
+  }
+
+  async listKnownOwners(): Promise<string[]> {
+    const res = await this.db.query<{ owner_id: string }>(
+      `SELECT owner_id FROM ${this.t.ownerPrefs}
+       UNION
+       SELECT owner_id FROM ${this.t.coordinators}
+       UNION
+       SELECT owner_id FROM ${this.t.items}
+       ORDER BY owner_id ASC`,
+    );
+    return res.rows.map((r) => r.owner_id);
+  }
+
+  async listCoordinators(ownerId: string): Promise<BriefingCoordinator[]> {
+    const res = await this.db.query<BriefingCoordinatorRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.coordinators} WHERE owner_id = $1 ORDER BY created_at ASC, id ASC`,
+      [ownerId],
+    );
+    return res.rows.map(rowToCoordinator);
+  }
+
+  async listAllCoordinators(): Promise<BriefingCoordinator[]> {
+    const res = await this.db.query<BriefingCoordinatorRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.coordinators} ORDER BY owner_id ASC, created_at ASC, id ASC`,
+    );
+    return res.rows.map(rowToCoordinator);
+  }
+
+  async getCoordinator(ownerId: string, id: string): Promise<BriefingCoordinator | undefined> {
+    const res = await this.db.query<BriefingCoordinatorRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.coordinators} WHERE owner_id = $1 AND id = $2`,
+      [ownerId, id],
+    );
+    return res.rows[0] ? rowToCoordinator(res.rows[0]) : undefined;
+  }
+
+  async findCoordinatorsBySessionId(sessionId: string): Promise<BriefingCoordinator[]> {
+    const res = await this.db.query<BriefingCoordinatorRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.coordinators} WHERE coordinator_session_id = $1 ORDER BY created_at ASC`,
+      [sessionId],
+    );
+    return res.rows.map(rowToCoordinator);
+  }
+
+  async saveCoordinator(coord: BriefingCoordinator): Promise<BriefingCoordinator> {
+    await this.db.query(
+      `INSERT INTO ${this.t.coordinators} (
+        id, owner_id, name, enabled, scope_json, coordinator_session_id,
+        deterministic_only, default_prompt, debounce_seconds,
+        morning_enabled, morning_time, evening_enabled, evening_time,
+        custom_cron, timezone, notify_digest_enabled,
+        last_digest_at, last_digest_status, last_digest_error, last_digest_error_code,
+        consecutive_failures, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+      ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        enabled = EXCLUDED.enabled,
+        scope_json = EXCLUDED.scope_json,
+        coordinator_session_id = EXCLUDED.coordinator_session_id,
+        deterministic_only = EXCLUDED.deterministic_only,
+        default_prompt = EXCLUDED.default_prompt,
+        debounce_seconds = EXCLUDED.debounce_seconds,
+        morning_enabled = EXCLUDED.morning_enabled,
+        morning_time = EXCLUDED.morning_time,
+        evening_enabled = EXCLUDED.evening_enabled,
+        evening_time = EXCLUDED.evening_time,
+        custom_cron = EXCLUDED.custom_cron,
+        timezone = EXCLUDED.timezone,
+        notify_digest_enabled = EXCLUDED.notify_digest_enabled,
+        last_digest_at = EXCLUDED.last_digest_at,
+        last_digest_status = EXCLUDED.last_digest_status,
+        last_digest_error = EXCLUDED.last_digest_error,
+        last_digest_error_code = EXCLUDED.last_digest_error_code,
+        consecutive_failures = EXCLUDED.consecutive_failures,
+        updated_at = EXCLUDED.updated_at`,
+      [
+        coord.id,
+        coord.ownerId,
+        coord.name,
+        coord.enabled,
+        JSON.stringify(coord.scope),
+        coord.coordinatorSessionId ?? null,
+        coord.deterministicOnly,
+        coord.defaultPrompt,
+        coord.debounceSeconds,
+        coord.morningEnabled,
+        coord.morningTime,
+        coord.eveningEnabled,
+        coord.eveningTime,
+        coord.customCron ?? null,
+        coord.timezone,
+        coord.notifyDigestEnabled,
+        coord.lastDigestAt ?? null,
+        coord.lastDigestStatus,
+        coord.lastDigestError ?? null,
+        coord.lastDigestErrorCode ?? null,
+        coord.consecutiveFailures,
+        coord.createdAt,
+        coord.updatedAt,
+      ],
+    );
+    return (await this.getCoordinator(coord.ownerId, coord.id))!;
+  }
+
+  async deleteCoordinator(ownerId: string, id: string): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const check = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.t.coordinators} WHERE owner_id = $1 AND id = $2`,
+        [ownerId, id],
+      );
+      if (check.rows.length === 0) return false;
+      await tx.query(`DELETE FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2`, [
+        ownerId,
+        id,
+      ]);
+      await tx.query(
+        `DELETE FROM ${this.t.watermarks} WHERE owner_id = $1 AND coordinator_id = $2`,
+        [ownerId, id],
+      );
+      await tx.query(`DELETE FROM ${this.t.buffer} WHERE owner_id = $1 AND coordinator_id = $2`, [
+        ownerId,
+        id,
+      ]);
+      await tx.query(`DELETE FROM ${this.t.memories} WHERE owner_id = $1 AND coordinator_id = $2`, [
+        ownerId,
+        id,
+      ]);
+      await tx.query(`DELETE FROM ${this.t.audits} WHERE owner_id = $1 AND coordinator_id = $2`, [
+        ownerId,
+        id,
+      ]);
+      await tx.query(`DELETE FROM ${this.t.digests} WHERE owner_id = $1 AND coordinator_id = $2`, [
+        ownerId,
+        id,
+      ]);
+      await tx.query(`DELETE FROM ${this.t.coordinators} WHERE owner_id = $1 AND id = $2`, [
+        ownerId,
+        id,
+      ]);
+      await tx.query(
+        `UPDATE ${this.t.ownerPrefs}
+            SET default_coordinator_id = NULL, updated_at = $1
+          WHERE owner_id = $2 AND default_coordinator_id = $3`,
+        [new Date().toISOString(), ownerId, id],
+      );
+      return true;
+    });
+  }
+
+  async getDigestState(ownerId: string, coordinatorId: string): Promise<BriefingDigestState> {
+    const res = await this.db.query<BriefingDigestRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.digests} WHERE owner_id = $1 AND coordinator_id = $2`,
+      [ownerId, coordinatorId],
+    );
+    return res.rows[0]
+      ? rowToDigestState(res.rows[0])
+      : createDefaultDigestState(ownerId, new Date().toISOString(), coordinatorId);
+  }
+
+  async saveDigestState(
+    coordinatorId: string,
+    state: BriefingDigestState,
+  ): Promise<BriefingDigestState> {
+    await this.db.query(
+      `INSERT INTO ${this.t.digests} (
+        coordinator_id, owner_id, status, last_run_at, last_success_at, last_trigger,
+        last_error, last_error_code, consecutive_failures, pending_buffer_count,
+        next_scheduled_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      ON CONFLICT (coordinator_id) DO UPDATE SET
+        status = EXCLUDED.status,
+        last_run_at = EXCLUDED.last_run_at,
+        last_success_at = EXCLUDED.last_success_at,
+        last_trigger = EXCLUDED.last_trigger,
+        last_error = EXCLUDED.last_error,
+        last_error_code = EXCLUDED.last_error_code,
+        consecutive_failures = EXCLUDED.consecutive_failures,
+        pending_buffer_count = EXCLUDED.pending_buffer_count,
+        next_scheduled_at = EXCLUDED.next_scheduled_at,
+        updated_at = EXCLUDED.updated_at`,
+      [
+        coordinatorId,
+        state.ownerId,
+        state.status,
+        state.lastRunAt ?? null,
+        state.lastSuccessAt ?? null,
+        state.lastTrigger ?? null,
+        state.lastError ?? null,
+        state.lastErrorCode ?? null,
+        state.consecutiveFailures,
+        state.pendingBufferCount,
+        state.nextScheduledAt ?? null,
+        state.updatedAt,
+      ],
+    );
+    await this.db.query(
+      `UPDATE ${this.t.coordinators} SET
+        last_digest_at = $1,
+        last_digest_status = $2,
+        last_digest_error = $3,
+        last_digest_error_code = $4,
+        consecutive_failures = $5,
+        updated_at = $6
+      WHERE owner_id = $7 AND id = $8`,
+      [
+        state.lastRunAt ?? null,
+        state.status,
+        state.lastError ?? null,
+        state.lastErrorCode ?? null,
+        state.consecutiveFailures,
+        state.updatedAt,
+        state.ownerId,
+        coordinatorId,
+      ],
+    );
+    return this.getDigestState(state.ownerId, coordinatorId);
+  }
+}

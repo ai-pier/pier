@@ -1,0 +1,295 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { PierError, type Receipt } from '@ai-pier/core';
+import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
+import {
+  briefingLimits,
+  briefingMemoryKeyPattern,
+  GLOBAL_COORDINATOR_ID,
+  type BriefingAuditRecord,
+  type BriefingCoordinator,
+  type BriefingItem,
+  type BriefingMemoryEntry,
+  type BriefingPriority,
+} from './model.ts';
+import { itemMatchesCoordinator, resolveCoordinatorForRequest } from './service-coordinators.ts';
+import type { BriefingStoreLike, ListBriefingItemsQuery } from './store-schema.ts';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function normalizeUuidRequestId(raw?: string): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return randomUUID();
+  if (UUID_PATTERN.test(trimmed)) return trimmed.toLowerCase();
+  const hash = createHash('sha256').update(`pier:briefing:req:${trimmed}`).digest();
+  hash[6] = (hash[6]! & 0x0f) | 0x50;
+  hash[8] = (hash[8]! & 0x3f) | 0x80;
+  const hex = hash.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export interface ItemServiceDeps {
+  host: PierPluginServerHost;
+  store: BriefingStoreLike;
+  readTopologySafe: () => Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  assertSessionAccess: (
+    request: unknown,
+    action: 'read' | 'reply',
+    sessionId: string,
+  ) => Promise<void>;
+}
+
+export async function listScopedBriefingItems(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  query: Omit<ListBriefingItemsQuery, 'ownerId' | 'coordinatorIds'>,
+): Promise<BriefingItem[]> {
+  await deps.store.wakeSnoozedItems(ownerId, new Date().toISOString());
+
+  const [visible, topology] = await Promise.all([
+    deps.host.listSessionsForRequest(request),
+    deps.readTopologySafe(),
+  ]);
+  const visibleMap = new Map(visible.sessions.map((s) => [s.id, s]));
+  const principal = deps.host.getRequestPrincipal(request);
+
+  let scopedCoord: BriefingCoordinator | undefined;
+  if (query.coordinatorId) {
+    scopedCoord = await deps.store.getCoordinator(ownerId, query.coordinatorId);
+    if (!scopedCoord) {
+      throw new PierError('not_found', `总控实例不存在（${query.coordinatorId}）。`, 404);
+    }
+  } else if (!query.source) {
+    const mcpSession = deps.host.getMcpCaller?.(request)?.sessionId;
+    if (mcpSession) {
+      const bound = await deps.store.findCoordinatorsBySessionId(mcpSession);
+      scopedCoord = bound.find((c) => c.ownerId === ownerId);
+    }
+  }
+
+  const storeQuery: ListBriefingItemsQuery = {
+    ownerId,
+    statuses: query.statuses,
+    priority: query.priority,
+    source: query.source,
+    groupId: query.groupId,
+    sessionId: query.sessionId,
+    limit: scopedCoord ? briefingLimits.maxListLimit : query.limit,
+    ...(scopedCoord && { coordinatorIds: [GLOBAL_COORDINATOR_ID, scopedCoord.id] }),
+  };
+
+  let items = await deps.store.listItems(storeQuery);
+  if (scopedCoord) {
+    items = items.filter((item) => itemMatchesCoordinator(item, scopedCoord, topology));
+    if (query.limit) items = items.slice(0, query.limit);
+  }
+  if (principal?.role === 'user') {
+    return items.filter((item) => visibleMap.has(item.sessionId));
+  }
+  return items;
+}
+
+export async function replyToBriefingItem(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  id: string,
+  text: string,
+  requestId?: string,
+): Promise<{ item: BriefingItem; receipt: Receipt; requestId: string }> {
+  const item = await deps.store.getItem(ownerId, id);
+  if (!item) throw new PierError('not_found', '待办条目不存在。', 404);
+  await deps.assertSessionAccess(request, 'reply', item.sessionId);
+
+  const stableRequestId = normalizeUuidRequestId(requestId);
+  const subject = deps.host.captureSubject(request);
+  const receipt = subject
+    ? await deps.host.requestAs<Receipt>(subject, {
+        method: 'POST',
+        url: `/api/sessions/${encodeURIComponent(item.sessionId)}/messages`,
+        origin: 'human',
+        payload: { text, requestId: stableRequestId },
+      })
+    : await deps.host.sendSystemMessage(item.sessionId, text, stableRequestId);
+
+  const updated =
+    (await deps.store.updateItemStatus(ownerId, item.id, {
+      status: 'resolved',
+      snoozedUntil: null,
+      resolvedAt: new Date().toISOString(),
+      resolvedBy: 'inline_reply',
+      lastRequestId: stableRequestId,
+    })) ?? item;
+
+  deps.host.notifyWorkspaceChange();
+  return { item: updated, receipt, requestId: stableRequestId };
+}
+
+export async function upsertScopedCoordinatorItem(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  input: {
+    coordinatorId?: string;
+    dedupeKey: string;
+    sessionId: string;
+    sessionTitle?: string;
+    groupId?: string;
+    groupTitle?: string;
+    priority: BriefingPriority;
+    reason: string;
+    title: string;
+    summary: string;
+    suggestedOptions?: string[];
+    recommendedAction?: string;
+  },
+): Promise<BriefingItem> {
+  await deps.assertSessionAccess(request, 'read', input.sessionId);
+  const coord = await resolveCoordinatorForRequest({
+    host: deps.host,
+    store: deps.store,
+    request,
+    ownerId,
+    explicitCoordinatorId: input.coordinatorId,
+  });
+  const visible = await deps.host.listSessionsForRequest(request);
+  const session = visible.sessions.find((s) => s.id === input.sessionId);
+  const topo = (await deps.readTopologySafe()).get(input.sessionId);
+  const item = await deps.store.upsertItem({
+    ownerId,
+    coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,
+    dedupeKey: input.dedupeKey,
+    sessionId: input.sessionId,
+    sessionTitle: input.sessionTitle || session?.title || input.sessionId,
+    groupId: input.groupId ?? topo?.groupId,
+    groupTitle: input.groupTitle ?? topo?.groupTitle,
+    source: 'coordinator',
+    priority: input.priority,
+    reason: input.reason,
+    title: input.title.slice(0, briefingLimits.titleMaxChars),
+    summary: input.summary.slice(0, briefingLimits.summaryMaxChars),
+    suggestedOptions: input.suggestedOptions ?? [],
+    ...(input.recommendedAction && { recommendedAction: input.recommendedAction }),
+    ...(topo?.ancestorGroupIds?.length && {
+      metadata: { ancestorGroupIds: [...topo.ancestorGroupIds] },
+    }),
+    reopenIfClosed: true,
+  });
+  deps.host.notifyWorkspaceChange();
+  return item;
+}
+
+export async function listScopedMemories(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  coordinatorId?: string,
+): Promise<BriefingMemoryEntry[]> {
+  const coord = await resolveCoordinatorForRequest({
+    host: deps.host,
+    store: deps.store,
+    request,
+    ownerId,
+    explicitCoordinatorId: coordinatorId,
+  });
+  return deps.store.listMemories(ownerId, coord?.id ?? GLOBAL_COORDINATOR_ID);
+}
+
+export async function upsertScopedMemory(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  key: string,
+  input: { coordinatorId?: string; title: string; content: string; updatedBy?: string },
+): Promise<BriefingMemoryEntry> {
+  if (!briefingMemoryKeyPattern.test(key)) {
+    throw new PierError(
+      'invalid_request',
+      '策略记忆 key 仅允许小写字母、数字及 ._-，长度 1-64。',
+      400,
+    );
+  }
+  const coord = await resolveCoordinatorForRequest({
+    host: deps.host,
+    store: deps.store,
+    request,
+    ownerId,
+    explicitCoordinatorId: input.coordinatorId,
+  });
+  return deps.store.upsertMemory({
+    ownerId,
+    coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,
+    key,
+    title: input.title,
+    content: input.content,
+    updatedBy: input.updatedBy || ownerId,
+  });
+}
+
+export async function deleteScopedMemory(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  key: string,
+  coordinatorId?: string,
+): Promise<{ deleted: boolean }> {
+  const coord = await resolveCoordinatorForRequest({
+    host: deps.host,
+    store: deps.store,
+    request,
+    ownerId,
+    explicitCoordinatorId: coordinatorId,
+  });
+  return {
+    deleted: await deps.store.deleteMemory(ownerId, coord?.id ?? GLOBAL_COORDINATOR_ID, key),
+  };
+}
+
+export async function listScopedAudits(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  limit = 50,
+  coordinatorId?: string,
+): Promise<BriefingAuditRecord[]> {
+  const coord = await resolveCoordinatorForRequest({
+    host: deps.host,
+    store: deps.store,
+    request,
+    ownerId,
+    explicitCoordinatorId: coordinatorId,
+  });
+  return deps.store.listAudits(ownerId, coord?.id ?? GLOBAL_COORDINATOR_ID, limit);
+}
+
+export async function recordScopedAudit(
+  deps: ItemServiceDeps,
+  request: unknown,
+  ownerId: string,
+  input: {
+    coordinatorId?: string;
+    sessionId?: string;
+    sessionTitle?: string;
+    action: string;
+    summary: string;
+    requestId?: string;
+  },
+): Promise<BriefingAuditRecord> {
+  if (input.sessionId) await deps.assertSessionAccess(request, 'read', input.sessionId);
+  const coord = await resolveCoordinatorForRequest({
+    host: deps.host,
+    store: deps.store,
+    request,
+    ownerId,
+    explicitCoordinatorId: input.coordinatorId,
+  });
+  return deps.store.recordAudit({
+    ownerId,
+    coordinatorId: coord?.id ?? GLOBAL_COORDINATOR_ID,
+    sessionId: input.sessionId,
+    sessionTitle: input.sessionTitle,
+    action: input.action,
+    summary: input.summary,
+    requestId: input.requestId,
+  });
+}

@@ -1,19 +1,38 @@
 import type {
   BriefingAuditRecord,
+  BriefingAvailableGroup,
   BriefingConfig,
+  BriefingCoordinator,
+  BriefingCoordinatorCreateInput,
+  BriefingCoordinatorPatch,
+  BriefingCoordinatorScope,
+  BriefingCoordinatorSummary,
+  BriefingCounts,
   BriefingItem,
   BriefingMemoryEntry,
+  BriefingOnboardingHint,
   BriefingPriority,
   BriefingStatusSnapshot,
 } from '../model.ts';
+import { formatCoordinatorScopeLabel } from '../coordinator-scope.ts';
 
 export type ViewGroupMode = 'priority' | 'group';
 
+export { formatCoordinatorScopeLabel };
+
 export type {
   BriefingAuditRecord,
+  BriefingAvailableGroup,
   BriefingConfig,
+  BriefingCoordinator,
+  BriefingCoordinatorCreateInput,
+  BriefingCoordinatorPatch,
+  BriefingCoordinatorScope,
+  BriefingCoordinatorSummary,
+  BriefingCounts,
   BriefingItem,
   BriefingMemoryEntry,
+  BriefingOnboardingHint,
   BriefingPriority,
   BriefingStatusSnapshot,
 };
