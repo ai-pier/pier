@@ -164,7 +164,7 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
         );
         return;
       }
-      setOnboardingStage(5);
+      setOnboardingStage(target);
       setHasMatterA(true);
       setHasMatterB(true);
       setDevicesOnline(2);

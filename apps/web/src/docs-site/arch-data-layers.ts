@@ -289,8 +289,8 @@ export const archLayers: readonly ArchLayerItem[] = [
         id: 'pier-plugin-v1',
         name: 'PierPlugin v1 (10)',
         note: {
-          zh: '10 大官方插件按需加载（默认 0 插件）',
-          en: '10 official opt-in plugins (0 by default)',
+          zh: '11 大官方插件按需加载（默认 0 插件）',
+          en: '11 official opt-in plugins (0 by default)',
         },
       },
       {

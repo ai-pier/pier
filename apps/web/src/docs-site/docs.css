@@ -10,6 +10,8 @@
 @import './live-workbench-mobile.css';
 @import './showcase/showcase-retro-wall.css';
 @import './showcase/showcase-retro-panel.css';
+@import './showcase/showcase-overview.css';
+@import './live-workbench-overview.css';
 @import './docs-reader.css';
 @import './docs-responsive.css';
 @import './architecture-views.css';
