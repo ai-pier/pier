@@ -11,7 +11,11 @@ import {
 import type { PierWebPluginRuntime } from '@ai-pier/sdk';
 import { basenameOf } from '../primitives/shared.ts';
 import { centerDeviceLabel } from './Badges.tsx';
-import { getSessionSearchText, matchesSessionSearch } from './search-index.ts';
+import {
+  filterSidebarSearchCommands,
+  getSessionSearchText,
+  matchesSessionSearch,
+} from './search-index.ts';
 import type { PierSessionSidebarProps, GroupMode, TriageFilter } from './types.ts';
 import type { useSidebarData } from './useSidebarData.ts';
 
@@ -60,7 +64,7 @@ function useStableIdSet(next: ReadonlySet<string>): ReadonlySet<string> {
 }
 
 export function useSidebarModel(
-  { locale = 'zh', forcedTriage, onClearForcedTriage }: PierSessionSidebarProps,
+  { locale = 'zh', forcedTriage, onClearForcedTriage, searchCommands }: PierSessionSidebarProps,
   { sessions, devices, issues, dismissals }: ReturnType<typeof useSidebarData>,
   host?: PierWebPluginRuntime,
 ) {
@@ -170,6 +174,11 @@ export function useSidebarModel(
     lowerPartitionLabels,
   ]);
 
+  const matchedCommands = useMemo(
+    () => filterSidebarSearchCommands(searchCommands, deferredSearch),
+    [searchCommands, deferredSearch],
+  );
+
   const dismissibleInAttention = useMemo(
     () =>
       triage === 'attention'
@@ -262,6 +271,7 @@ export function useSidebarModel(
     standaloneActive,
     archivedItems,
     filtered,
+    matchedCommands,
     groups,
     attentionCount,
     dismissedCount,

@@ -4,7 +4,12 @@ import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { BrandMark } from './AgentLogo.tsx';
 import { useAutoUpdateStatus } from './AutoUpdateSettings.tsx';
-import { CommandPalette, usePaletteCommands, type WorkspacePalette } from './CommandPalette.tsx';
+import {
+  CommandPalette,
+  usePaletteCommands,
+  useSessionCommands,
+  type WorkspacePalette,
+} from './CommandPalette.tsx';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
@@ -20,6 +25,7 @@ export function CommandBar({
   palette,
   view,
   onChangeView,
+  onOpenSession,
   sessions,
   dismissals,
   demo,
@@ -33,6 +39,7 @@ export function CommandBar({
   palette: WorkspacePalette;
   view: string;
   onChangeView(view: string): void;
+  onOpenSession(sessionId: string): void;
   sessions: readonly Session[];
   dismissals?: Readonly<Record<string, string>>;
   demo?: boolean;
@@ -53,11 +60,13 @@ export function CommandBar({
   const more = useRailMoreViewsMenu(secondaryPluginViews.length);
   const pwa = usePwaInstall({ disabled: demo });
   const basePaletteCommands = usePaletteCommands(secondaryPluginViews, onChangeView);
+  const sessionCommands = useSessionCommands(sessions, onOpenSession);
   const { status: pwaStatus, install: installPwa } = pwa;
   const paletteCommands = useMemo<readonly PierRegisteredCommand[]>(() => {
-    if (pwaStatus !== 'prompt-ready') return basePaletteCommands;
+    const items: PierRegisteredCommand[] = [...sessionCommands, ...basePaletteCommands];
+    if (pwaStatus !== 'prompt-ready') return items;
     return [
-      ...basePaletteCommands,
+      ...items,
       {
         id: 'install-pwa',
         key: 'host:install-pwa',
@@ -72,7 +81,7 @@ export function CommandBar({
         },
       },
     ];
-  }, [basePaletteCommands, installPwa, isEn, pwaStatus]);
+  }, [sessionCommands, basePaletteCommands, installPwa, isEn, pwaStatus]);
   const autoUpdateQuery = useAutoUpdateStatus(api, !demo && Boolean(api) && isAdmin);
   const hasPendingUpdate = Boolean(autoUpdateQuery.data?.hasUpdate);
   const settingsLabel = isEn ? 'Settings' : '设置';
@@ -156,24 +165,12 @@ export function CommandBar({
       <CommandPalette
         ref={palette.register}
         commands={paletteCommands}
+        allowEmpty
+        placeholder={isEn ? 'Search sessions, views, commands…' : '搜索会话、视图或命令…'}
         onBeforeOpen={() => more.setOpen(false)}
       />
 
       <div className="nav-rail-group nav-rail-utilities">
-        {palette.open && (
-          <button
-            type="button"
-            className="rail-btn"
-            onClick={palette.open}
-            aria-label={isEn ? 'Command Palette' : '命令面板'}
-            aria-haspopup="dialog"
-            title={isEn ? 'Commands (⌘K / Mod+Shift+P)' : '命令面板（⌘K / Mod+Shift+P）'}
-            data-testid="command-palette-trigger"
-          >
-            <Icon name="search" size={16} />
-            <span className="rail-label">{isEn ? 'Cmds' : '命令'}</span>
-          </button>
-        )}
         <button
           type="button"
           className="rail-btn"

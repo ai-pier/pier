@@ -20,7 +20,9 @@ export function SidebarTools({
     selectedSessionId: selected,
     heading,
     onNewSession,
+    searchCommands,
     onOpenCommandBar,
+    handleSearchShortcut = true,
     onCloseMobile,
     headerExtra,
     showShortcut = true,
@@ -64,6 +66,7 @@ export function SidebarTools({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
+    if (!handleSearchShortcut) return;
     function key(event: KeyboardEvent) {
       if (
         (event.metaKey || event.ctrlKey) &&
@@ -82,7 +85,7 @@ export function SidebarTools({
     }
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [onOpenCommandBar]);
+  }, [handleSearchShortcut, onOpenCommandBar]);
 
   const deviceOptions = useMemo<SelectMenuOption[]>(() => {
     const opts: SelectMenuOption[] = [
@@ -107,6 +110,21 @@ export function SidebarTools({
   const activeDeviceLabel =
     activeDevice === 'center' ? centerLabel : deviceEntries.get(activeDevice)?.name;
   const activeGroupLabel = groupOptions.find((opt) => opt.value === groupMode)?.label;
+  const hasUnifiedSearch = searchCommands !== undefined || Boolean(onOpenCommandBar);
+  const searchPlaceholder = hasUnifiedSearch
+    ? isEn
+      ? 'Search sessions, views, or commands'
+      : '搜索会话、视图或命令'
+    : isEn
+      ? 'Search sessions, projects, or ID'
+      : '搜索会话、项目或 ID';
+  const searchAriaLabel = hasUnifiedSearch
+    ? isEn
+      ? 'Search sessions, views, or commands'
+      : '搜索会话、视图或命令'
+    : isEn
+      ? 'Search sessions'
+      : '搜索会话';
 
   return (
     <div className="side-tools">
@@ -160,27 +178,46 @@ export function SidebarTools({
       </div>
 
       <div className="search-row">
-        <label className="search">
+        <div className={'search' + (onOpenCommandBar ? ' has-command-trigger' : '')}>
           <span className="search-icon" aria-hidden="true">
             <Icon name="search" size={13} />
           </span>
           <input
             ref={searchRef}
             type="search"
-            placeholder={isEn ? 'Search sessions, projects, or ID' : '搜索会话、项目或 ID'}
-            aria-label={isEn ? 'Search sessions' : '搜索会话'}
+            placeholder={searchPlaceholder}
+            aria-label={searchAriaLabel}
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
               setShown(100);
             }}
           />
-          {showShortcut && (
-            <span className="search-kbd" aria-hidden="true">
-              ⌘K
-            </span>
+          {onOpenCommandBar ? (
+            <button
+              type="button"
+              className="search-command-trigger"
+              data-testid="command-palette-trigger"
+              aria-label={isEn ? 'Open command palette' : '打开命令面板'}
+              aria-haspopup="dialog"
+              title={isEn ? 'Search & commands (⌘K)' : '搜索与命令（⌘K）'}
+              onClick={onOpenCommandBar}
+            >
+              <span className="search-command-kbd" aria-hidden="true">
+                ⌘K
+              </span>
+              <span className="search-command-icon" aria-hidden="true">
+                <Icon name="command" size={15} />
+              </span>
+            </button>
+          ) : (
+            showShortcut && (
+              <span className="search-kbd" aria-hidden="true">
+                ⌘K
+              </span>
+            )
           )}
-        </label>
+        </div>
         <button
           type="button"
           className={

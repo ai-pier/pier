@@ -9,8 +9,8 @@ import { localizedText } from '../useWorkspaceViewPartition.ts';
 import { useMobileOverlayActive } from './overlay-presence.ts';
 import type { MobileLayer } from './useMobileNavStack.ts';
 
-/** Phone tab bar keeps at most two plugin views alongside Console/Search/More. */
-export const MOBILE_TAB_PRIMARY_LIMIT = 2;
+/** Phone tab bar keeps at most three plugin views alongside Console and More. */
+export const MOBILE_TAB_PRIMARY_LIMIT = 3;
 
 export interface MobileTabBarProps {
   layer: MobileLayer;
@@ -20,7 +20,6 @@ export interface MobileTabBarProps {
   dismissals?: Readonly<Record<string, string>>;
   onConsoleTap(): void;
   onViewTap(viewKey: string): void;
-  onSearchTap(): void;
   onMoreTap(): void;
 }
 
@@ -57,7 +56,6 @@ export function MobileTabBar({
   dismissals,
   onConsoleTap,
   onViewTap,
-  onSearchTap,
   onMoreTap,
 }: MobileTabBarProps) {
   const { isEn } = useLocale();
@@ -70,7 +68,6 @@ export function MobileTabBar({
   if (layer === 'detail' || layer === 'compose' || overlayActive) return null;
 
   const consoleLabel = isEn ? 'Console' : '会话';
-  const searchLabel = isEn ? 'Search' : '搜索';
   const moreLabel = isEn ? 'More' : '更多';
 
   return (
@@ -126,19 +123,6 @@ export function MobileTabBar({
           </button>
         );
       })}
-
-      <button
-        type="button"
-        className="mobile-tab"
-        data-testid="mobile-tab-search"
-        aria-label={searchLabel}
-        onClick={onSearchTap}
-      >
-        <span className="mobile-tab-icon">
-          <Icon name="search" size={22} />
-        </span>
-        <span className="mobile-tab-label">{searchLabel}</span>
-      </button>
 
       <button
         type="button"

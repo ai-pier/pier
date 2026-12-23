@@ -1,4 +1,5 @@
 import { agentName, type Session } from '@ai-pier/core';
+import type { SidebarSearchCommand } from './types.ts';
 
 const sessionSearchIndexCache = new WeakMap<Session, { centerLabel: string; text: string }>();
 
@@ -32,4 +33,20 @@ export function matchesSessionSearch(
   if (!needle) return true;
   if (getSessionSearchText(session, centerLabel).includes(needle)) return true;
   return partitionLabelLower !== undefined && partitionLabelLower.includes(needle);
+}
+
+export function filterSidebarSearchCommands(
+  commands: readonly SidebarSearchCommand[] | undefined,
+  query: string,
+): readonly SidebarSearchCommand[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle || !commands?.length) return [];
+  return commands.filter(
+    (cmd) =>
+      cmd.title.toLowerCase().includes(needle) ||
+      (cmd.subtitle?.toLowerCase().includes(needle) ?? false) ||
+      (cmd.group?.toLowerCase().includes(needle) ?? false) ||
+      cmd.id.toLowerCase().includes(needle) ||
+      cmd.pluginId.toLowerCase().includes(needle),
+  );
 }
