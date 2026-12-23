@@ -58,6 +58,13 @@ export interface PierHealth {
   version?: string;
 }
 
+export interface LanCaCertificateDownload {
+  pem: string;
+  filename: string;
+  fingerprint?: string;
+  expiresAt?: string;
+}
+
 export interface DeviceInvitation {
   link: string;
   expiresIn: number;

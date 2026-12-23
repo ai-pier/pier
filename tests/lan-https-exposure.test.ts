@@ -225,7 +225,7 @@ test('normalizeLanBindHost rejects all IPv4/IPv6 unspecified, multicast, broadca
   assert.equal(normalizeLanBindHost('::1'), '::1');
 });
 
-test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, tightens managed dir to 0700, reuses on match, reissues on IP change, and preserves custom certs', async (t) => {
+test('ensureLanCertificate generates persistent Local Root CA + 395-day CA-signed SAN leaf cert with strict X.509 extensions, reuses CA across IP changes, and preserves custom certs', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-lan-cert-'));
   const managedDir = join(dir, 'lan-tls');
   const externalDir = join(dir, 'custom-certs');
@@ -238,51 +238,95 @@ test('ensureLanCertificate generates X.509 v3 SAN cert with 0600 key, tightens m
   const first = await ensureLanCertificate(managedDir, '192.168.10.25');
   assert.equal(first.regenerated, true);
   assert.match(first.pin, /^[A-Za-z0-9_-]{43}$/);
+  assert.ok(first.ca, 'managed cert must include Local Root CA info');
+  assert.match(first.ca.subject, /^AI Pier Local Root CA/);
+  assert.match(first.ca.fingerprint, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+  assert.equal(first.ca.filename, 'ai-pier-root-ca.crt');
 
   if (process.platform !== 'win32') {
     const dirStat = await stat(managedDir);
     assert.equal(dirStat.mode & 0o777, 0o700);
     const keyStat = await stat(first.keyPath);
     assert.equal(keyStat.mode & 0o777, 0o600);
+    const caKeyStat = await stat(join(managedDir, 'ca.key'));
+    assert.equal(caKeyStat.mode & 0o777, 0o600);
   }
 
+  const caCert = new X509Certificate(first.ca.certPem);
   const cert = new X509Certificate(first.certPem);
+  assert.equal(caCert.ca, true);
+  assert.equal(cert.ca, false);
+  assert.equal(cert.checkIssued(caCert), true);
+  assert.equal(cert.verify(caCert.publicKey), true);
   assert.equal(cert.checkIP('192.168.10.25'), '192.168.10.25');
   assert.equal(cert.checkIP('127.0.0.1'), '127.0.0.1');
   assert.equal(cert.checkIP('10.0.0.42'), undefined);
   const validityDays = (Date.parse(cert.validTo) - Date.parse(cert.validFrom)) / 86_400_000;
   assert.ok(
-    validityDays >= 820 && validityDays <= 830,
-    `unexpected validity days: ${validityDays}`,
+    validityDays >= 394 && validityDays <= 397,
+    `leaf cert validity must stay <= 398 days for Apple/Chrome compliance (got ${validityDays})`,
   );
+  // Chain PEM serves leaf followed by Root CA
+  assert.ok(first.chainPem.includes(first.certPem.trim()));
+  assert.ok(first.chainPem.includes(first.ca.certPem.trim()));
 
-  // Same IP reuses existing certificate without regenerating
+  // Strict RFC 5280 validation (checks SKI, AKI, BasicConstraints, KeyUsage, EKU)
+  try {
+    const { stdout: verifyOut } = await execFileAsync('openssl', [
+      'verify',
+      '-x509_strict',
+      '-purpose',
+      'sslserver',
+      '-CAfile',
+      first.ca.certPath,
+      first.certPath,
+    ]);
+    assert.match(verifyOut, /: OK\b/);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+
+  // Same IP reuses existing leaf + CA without regenerating
   const reused = await ensureLanCertificate(managedDir, '192.168.10.25', {
     certPath: first.certPath,
     keyPath: first.keyPath,
   });
   assert.equal(reused.regenerated, false);
   assert.equal(reused.pin, first.pin);
+  assert.equal(reused.ca?.fingerprint, first.ca.fingerprint);
 
-  // Changed IP reissues certificate and updates SPKI pin
+  // Changed IP reissues leaf cert and updates SPKI pin, while keeping the SAME Local Root CA
   const rotated = await ensureLanCertificate(managedDir, '10.0.0.42', {
     certPath: first.certPath,
     keyPath: first.keyPath,
   });
   assert.equal(rotated.regenerated, true);
   assert.notEqual(rotated.pin, first.pin);
-  assert.equal(new X509Certificate(rotated.certPem).checkIP('10.0.0.42'), '10.0.0.42');
+  assert.equal(rotated.ca?.fingerprint, first.ca.fingerprint);
+  const rotatedLeaf = new X509Certificate(rotated.certPem);
+  assert.equal(rotatedLeaf.checkIP('10.0.0.42'), '10.0.0.42');
+  assert.equal(rotatedLeaf.verify(caCert.publicKey), true);
 
-  // Custom user-provided cert/key files outside defaults are never overwritten, deleted, or chmodded
+  // Custom user-provided cert/key files outside defaults are preserved untouched without managed CA
   const customCert = join(externalDir, 'custom.crt');
   const customKey = join(externalDir, 'custom.key');
   await writeFile(customCert, first.certPem);
   await writeFile(customKey, first.keyPem);
+  const matchingCustom = await ensureLanCertificate(managedDir, '192.168.10.25', {
+    certPath: customCert,
+    keyPath: customKey,
+  });
+  assert.equal(matchingCustom.regenerated, false);
+  assert.equal(matchingCustom.ca, undefined);
+  assert.equal(matchingCustom.certPath, customCert);
+
+  // Mismatched custom cert falls back to managed paths without overwriting external files
   const afterCustom = await ensureLanCertificate(managedDir, '172.16.4.9', {
     certPath: customCert,
     keyPath: customKey,
   });
   assert.equal(afterCustom.regenerated, true);
+  assert.ok(afterCustom.ca, 'fallback to managed paths uses Local Root CA');
   assert.equal(await readFile(customCert, 'utf8'), first.certPem);
   assert.equal(await readFile(customKey, 'utf8'), first.keyPem);
   if (process.platform !== 'win32') {
@@ -539,6 +583,45 @@ test(
     assert.equal(enabled.active, true);
     assert.equal(enabled.origin, `https://${bindIp}:${tlsPort}`);
     assert.match(enabled.pin ?? '', /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(enabled.caAvailable, true);
+    assert.match(enabled.caFingerprint ?? '', /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+    assert.match(enabled.caSubject ?? '', /^AI Pier Local Root CA/);
+
+    // Authenticated CA download works; unauthenticated request returns 401
+    const unauthCaRes = await fetch(`${hubUrl}/api/devices/lan-exposure/ca.crt`);
+    assert.equal(unauthCaRes.status, 401);
+    const downloadedCa = await client.downloadLanCaCertificate();
+    assert.equal(downloadedCa.filename, 'ai-pier-root-ca.crt');
+    assert.equal(downloadedCa.fingerprint, enabled.caFingerprint);
+    const parsedCa = new X509Certificate(downloadedCa.pem);
+    assert.equal(parsedCa.ca, true);
+    assert.equal(parsedCa.fingerprint256, enabled.caFingerprint);
+
+    // Real standard TLS verification trusting ONLY the downloaded Root CA (rejectUnauthorized: true)
+    const caTrustedHealth = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        const req = httpsRequest(
+          `${enabled.origin}/healthz`,
+          { method: 'GET', ca: downloadedCa.pem, rejectUnauthorized: true, timeout: 8000 },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('error', reject);
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('timeout', () => req.destroy(new Error('timeout')));
+        req.on('error', reject);
+        req.end();
+      },
+    );
+    assert.equal(caTrustedHealth.status, 200);
+    assert.equal(JSON.parse(caTrustedHealth.body).ok, true);
 
     // GET /api/devices immediately reports lan-https suggestedOrigin + lanExposure
     const workspace = await client.devices();
@@ -789,6 +872,36 @@ test(
     const lanStatus = JSON.parse(lanStatusOut);
     assert.equal(lanStatus.active, true);
     assert.equal(lanStatus.origin, exposed.origin);
+    assert.equal(lanStatus.caAvailable, true);
+    assert.match(lanStatus.caFingerprint, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+
+    // pier expose lan ca (--json, --pem, --out)
+    const { stdout: caJsonOut } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'expose', 'lan', 'ca', '--json'],
+      { env },
+    );
+    const caJson = JSON.parse(caJsonOut);
+    assert.equal(caJson.filename, 'ai-pier-root-ca.crt');
+    assert.equal(caJson.fingerprint, lanStatus.caFingerprint);
+    assert.equal(new X509Certificate(caJson.pem).ca, true);
+
+    const { stdout: caPemOut } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'expose', 'lan', 'ca', '--pem'],
+      { env },
+    );
+    assert.equal(caPemOut.trim(), caJson.pem.trim());
+
+    const exportedCaPath = join(root, 'exported', 'my-ca.crt');
+    const { stdout: caOutRes } = await execFileAsync(
+      process.execPath,
+      [cliEntry, 'expose', 'lan', 'ca', '--out', exportedCaPath, '--json'],
+      { env },
+    );
+    const caSaved = JSON.parse(caOutRes);
+    assert.equal(caSaved.savedTo, exportedCaPath);
+    assert.equal((await readFile(exportedCaPath, 'utf8')).trim(), caJson.pem.trim());
 
     // pier status reports suggestedOrigin + lanExposure
     const { stdout: statusOut } = await execFileAsync(process.execPath, [cliEntry, 'status'], {
@@ -890,6 +1003,26 @@ test(
     await dialog.getByTestId('devices-disable-lan-https').waitFor();
     assert.equal(await originInput.inputValue(), expectedOrigin);
     assert.equal(await warning.count(), 0);
+
+    // 2b. Verify one-click Local Root CA download and guided OS trust steps in Devices modal
+    const caGuide = dialog.getByTestId('devices-lan-ca-guide');
+    await caGuide.waitFor();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      caGuide.getByTestId('download-lan-ca-btn').click(),
+    ]);
+    assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.crt');
+    const downloadedPath = await download.path();
+    assert.ok(downloadedPath);
+    const downloadedCert = new X509Certificate(await readFile(downloadedPath, 'utf8'));
+    assert.equal(downloadedCert.ca, true);
+    assert.equal(downloadedCert.fingerprint256, lanTls.caCertificate()?.fingerprint);
+    await caGuide.getByTestId('lan-ca-download-ok').waitFor();
+    await caGuide.getByTestId('lan-ca-fingerprint').waitFor();
+    await caGuide.getByTestId('lan-ca-tab-windows').click();
+    await caGuide.getByTestId('lan-ca-steps-windows').waitFor();
+    await caGuide.getByTestId('lan-ca-tab-macos').click();
+    await caGuide.getByTestId('copy-lan-ca-cmd-btn').waitFor();
 
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');
     await suggestedHint.waitFor();

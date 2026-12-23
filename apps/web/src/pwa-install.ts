@@ -1,13 +1,22 @@
 import { useSyncExternalStore } from 'react';
 import { isStandaloneShowcase, shareInUrl } from './environment.ts';
 
-export type PwaInstallStatus = 'unavailable' | 'installed' | 'prompt-ready' | 'manual' | 'insecure';
+export type PwaInstallStatus =
+  | 'unavailable'
+  | 'installed'
+  | 'prompt-ready'
+  | 'manual'
+  | 'cert-untrusted'
+  | 'insecure';
 
 export type PwaBrowserInstallHint = 'safari-macos' | 'safari-ios' | 'chromium-or-other';
+
+export type PwaClientPlatform = 'macos' | 'windows' | 'ios' | 'android' | 'linux';
 
 export interface PwaInstallSnapshot {
   readonly status: PwaInstallStatus;
   readonly browserHint: PwaBrowserInstallHint;
+  readonly clientPlatform: PwaClientPlatform;
   readonly prompting: boolean;
   readonly lastOutcome: 'accepted' | 'dismissed' | null;
 }
@@ -44,6 +53,7 @@ const STANDALONE_MEDIA_QUERIES = [
 const UNAVAILABLE_SNAPSHOT: PwaInstallSnapshot = Object.freeze({
   status: 'unavailable',
   browserHint: 'chromium-or-other',
+  clientPlatform: 'macos',
   prompting: false,
   lastOutcome: null,
 });
@@ -140,21 +150,53 @@ export function detectBrowserInstallHint(
   return isIos ? 'safari-ios' : 'safari-macos';
 }
 
+export function detectClientPlatform(
+  userAgent: string,
+  platform = '',
+  maxTouchPoints = 0,
+): PwaClientPlatform {
+  if (/iPhone|iPad|iPod/i.test(userAgent) || (/Mac/i.test(platform) && maxTouchPoints > 1)) {
+    return 'ios';
+  }
+  if (/Android/i.test(userAgent)) return 'android';
+  if (/Windows|Win32|Win64|WOW64/i.test(userAgent) || /Win/i.test(platform)) return 'windows';
+  if (/Macintosh|Mac OS X/i.test(userAgent) || /Mac/i.test(platform)) return 'macos';
+  return 'linux';
+}
+
+/**
+ * Identify Service Worker registration failures caused specifically by an untrusted /
+ * self-signed HTTPS TLS certificate (e.g. Chromium's `An SSL certificate error occurred`).
+ * Strictly gated on `https:` so private-browsing or non-TLS errors never false-positive.
+ */
+export function isTlsCertificateSwError(error: unknown, protocol: string): boolean {
+  if (protocol !== 'https:') return false;
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown; message?: unknown };
+  const message = typeof candidate.message === 'string' ? candidate.message : String(error);
+  return /\b(?:ssl|tls)\b|certificate|err_cert|cert_/i.test(message);
+}
+
 export function derivePwaInstallState(input: {
   hasManifest: boolean;
   isShowcase: boolean;
   isSecureContext: boolean;
+  isHttps?: boolean;
+  certUntrusted?: boolean;
   isStandalone: boolean;
   appInstalled: boolean;
   hasDeferredPrompt: boolean;
   prompting: boolean;
   lastOutcome: 'accepted' | 'dismissed' | null;
   browserHint: PwaBrowserInstallHint;
+  clientPlatform?: PwaClientPlatform;
 }): PwaInstallSnapshot {
+  const clientPlatform = input.clientPlatform ?? 'macos';
   if (input.isShowcase || !input.hasManifest) {
     return {
       status: 'unavailable',
       browserHint: input.browserHint,
+      clientPlatform,
       prompting: false,
       lastOutcome: null,
     };
@@ -163,6 +205,7 @@ export function derivePwaInstallState(input: {
     return {
       status: 'installed',
       browserHint: input.browserHint,
+      clientPlatform,
       prompting: false,
       lastOutcome: input.lastOutcome,
     };
@@ -171,6 +214,16 @@ export function derivePwaInstallState(input: {
     return {
       status: 'insecure',
       browserHint: input.browserHint,
+      clientPlatform,
+      prompting: false,
+      lastOutcome: input.lastOutcome,
+    };
+  }
+  if (input.isHttps && input.certUntrusted) {
+    return {
+      status: 'cert-untrusted',
+      browserHint: input.browserHint,
+      clientPlatform,
       prompting: false,
       lastOutcome: input.lastOutcome,
     };
@@ -178,6 +231,7 @@ export function derivePwaInstallState(input: {
   return {
     status: input.hasDeferredPrompt ? 'prompt-ready' : 'manual',
     browserHint: input.browserHint,
+    clientPlatform,
     prompting: input.prompting,
     lastOutcome: input.lastOutcome,
   };
@@ -186,6 +240,7 @@ export function derivePwaInstallState(input: {
 let initialized = false;
 let deferredPrompt: BeforeInstallPromptEventLike | null = null;
 let appInstalled = false;
+let certUntrusted = false;
 let prompting = false;
 let lastOutcome: 'accepted' | 'dismissed' | null = null;
 let snapshot: PwaInstallSnapshot = UNAVAILABLE_SNAPSHOT;
@@ -218,24 +273,38 @@ function readBrowserHint(): PwaBrowserInstallHint {
   );
 }
 
+function readClientPlatform(): PwaClientPlatform {
+  if (typeof navigator === 'undefined') return 'macos';
+  return detectClientPlatform(
+    navigator.userAgent ?? '',
+    navigator.platform ?? '',
+    navigator.maxTouchPoints ?? 0,
+  );
+}
+
 function recomputeSnapshot() {
   const hasManifest = Boolean(readManifestHref());
   const isShowcase = typeof document !== 'undefined' && isStandaloneShowcase();
   const isSecureContext = typeof window !== 'undefined' && window.isSecureContext !== false;
+  const isHttps = typeof location !== 'undefined' && location.protocol === 'https:';
   const next = derivePwaInstallState({
     hasManifest,
     isShowcase,
     isSecureContext,
+    isHttps,
+    certUntrusted,
     isStandalone: isRunningStandalone(),
     appInstalled,
     hasDeferredPrompt: deferredPrompt !== null,
     prompting,
     lastOutcome,
     browserHint: readBrowserHint(),
+    clientPlatform: readClientPlatform(),
   });
   if (
     next.status === snapshot.status &&
     next.browserHint === snapshot.browserHint &&
+    next.clientPlatform === snapshot.clientPlatform &&
     next.prompting === snapshot.prompting &&
     next.lastOutcome === snapshot.lastOutcome
   ) {
@@ -285,7 +354,18 @@ function scheduleServiceWorkerRegistration(manifestHref: string) {
   const register = () => {
     void navigator.serviceWorker
       .register(target.scriptUrl, { scope: target.scope, updateViaCache: 'none' })
-      .catch(() => undefined);
+      .then(() => {
+        if (certUntrusted) {
+          certUntrusted = false;
+          recomputeSnapshot();
+        }
+      })
+      .catch((error: unknown) => {
+        if (isTlsCertificateSwError(error, location.protocol)) {
+          certUntrusted = true;
+          recomputeSnapshot();
+        }
+      });
   };
   if (document.readyState === 'complete') {
     register();

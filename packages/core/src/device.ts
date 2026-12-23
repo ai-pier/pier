@@ -99,6 +99,14 @@ export interface LanExposureStatus {
   bindHost?: string;
   port?: number;
   pin?: string;
+  /** Whether a managed local Root CA certificate is available for browser/OS trust installation. */
+  caAvailable?: boolean;
+  /** Colon-separated SHA-256 hex fingerprint of the managed local Root CA certificate. */
+  caFingerprint?: string;
+  /** Common Name of the managed local Root CA certificate. */
+  caSubject?: string;
+  /** ISO-8601 expiration timestamp of the managed local Root CA certificate. */
+  caExpiresAt?: string;
   detectedLanIp?: string;
   error?: string;
 }

@@ -155,8 +155,8 @@ export function SettingsPage({
                       'Run AI Pier in its own desktop window with Dock/Taskbar pinning, jump-list shortcuts, and single-window focus. Local 127.0.0.1 authorization or password login persists sessions across restarts.',
                     ),
                     keywords:
-                      'pwa 桌面 应用 安装 独立窗口 快捷方式 程序坞 任务栏 standalone desktop app install dock taskbar',
-                    control: <PwaInstallControl pwa={pwa} />,
+                      'pwa 桌面 应用 安装 独立窗口 快捷方式 程序坞 任务栏 证书 根证书 https 信任 ca ssl tls standalone desktop app install dock taskbar certificate trust',
+                    control: <PwaInstallControl pwa={pwa} client={client} />,
                   },
                 ],
               },

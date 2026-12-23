@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { InvalidArgumentError } from 'commander';
 import { isLocalDaemonReachable } from './daemon-probe.ts';
 import type { CliContext } from './cli.ts';
@@ -130,6 +132,12 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
         if (exposed.pin) {
           console.log(`证书指纹（SPKI SHA-256）：${exposed.pin}`);
         }
+        if (exposed.caAvailable && exposed.caFingerprint) {
+          console.log(`本地 Root CA 指纹（SHA-256）：${exposed.caFingerprint}`);
+          console.log(
+            '浏览器信任与 PWA 安装：可在工作区「设备 / 设置 → 桌面应用」一键下载根证书，或执行 `pier expose lan ca --out ./ai-pier-root-ca.crt`。',
+          );
+        }
         if (pair?.command) {
           const minutes = Math.max(1, Math.round(pair.expiresIn / 60));
           console.log(`\n一次性设备接入命令（${minutes} 分钟内有效）：\n`);
@@ -151,11 +159,71 @@ export function registerExposeAndPairingCommands(cli: CliContext): void {
       if (status.active && status.origin) {
         console.log(`局域网 HTTPS 已开启：${status.origin}`);
         if (status.pin) console.log(`证书指纹：${status.pin}`);
+        if (status.caAvailable && status.caFingerprint) {
+          console.log(`本地 Root CA 指纹：${status.caFingerprint}`);
+        }
       } else {
         console.log('局域网 HTTPS 未开启。');
         if (status.detectedLanIp) console.log(`探测到局域网 IP：${status.detectedLanIp}`);
         if (status.error) console.log(`最近错误：${status.error}`);
       }
+    });
+
+  lanCommand
+    .command('ca')
+    .description('查看或导出托管的本地局域网 Root CA 公钥证书（用于浏览器信任与 PWA 安装）')
+    .option('--out <file>', '将根证书 PEM 保存到指定文件路径')
+    .option('--pem', '直接向标准输出打印根证书 PEM 内容')
+    .option('--json', '始终以结构化 JSON 输出')
+    .action(async (opts: { out?: string; pem?: boolean; json?: boolean }) => {
+      const local = client();
+      const [ca, status] = await Promise.all([
+        local.downloadLanCaCertificate(),
+        local.lanExposure().catch(() => undefined),
+      ]);
+      const subject = status?.caSubject;
+      if (opts.out) {
+        const savedTo = resolve(opts.out);
+        await mkdir(dirname(savedTo), { recursive: true });
+        await writeFile(savedTo, ca.pem, { encoding: 'utf8', mode: 0o644 });
+        const result = {
+          savedTo,
+          filename: ca.filename,
+          ...(subject && { subject }),
+          ...(ca.fingerprint && { fingerprint: ca.fingerprint }),
+          ...(ca.expiresAt && { expiresAt: ca.expiresAt }),
+        };
+        if (!isHumanTty(opts.json)) {
+          output(result);
+          return;
+        }
+        console.log(`已保存本地根证书至：${savedTo}`);
+        if (subject) console.log(`证书名称：${subject}`);
+        if (ca.fingerprint) console.log(`SHA-256 指纹：${ca.fingerprint}`);
+        console.log(
+          `\nmacOS 一键信任：\n  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ${savedTo}`,
+        );
+        return;
+      }
+      if (opts.pem) {
+        process.stdout.write(ca.pem);
+        return;
+      }
+      const payload = {
+        filename: ca.filename,
+        ...(subject && { subject }),
+        ...(ca.fingerprint && { fingerprint: ca.fingerprint }),
+        ...(ca.expiresAt && { expiresAt: ca.expiresAt }),
+        pem: ca.pem,
+      };
+      if (!isHumanTty(opts.json)) {
+        output(payload);
+        return;
+      }
+      if (subject) console.log(`本地根证书：${subject}`);
+      if (ca.fingerprint) console.log(`SHA-256 指纹：${ca.fingerprint}`);
+      if (ca.expiresAt) console.log(`有效期至：${ca.expiresAt}`);
+      console.log('\n导出根证书文件：\n  pier expose lan ca --out ./ai-pier-root-ca.crt');
     });
 
   lanCommand

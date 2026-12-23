@@ -15,6 +15,7 @@ import { PierTransport } from './transport.ts';
 import type {
   DeviceInvitation,
   DeviceRegistration,
+  LanCaCertificateDownload,
   PierWorkspace,
   WorkspacePermissionDefault,
 } from './workspace-types.ts';
@@ -46,6 +47,27 @@ export class WorkspaceDeviceClient extends PierTransport {
       ...options,
       method: 'DELETE',
     });
+  }
+  async downloadLanCaCertificate(
+    options: { signal?: AbortSignal } = {},
+  ): Promise<LanCaCertificateDownload> {
+    const res = await this.response('/api/devices/lan-exposure/ca.crt', {
+      ...options,
+      method: 'GET',
+      headers: { Accept: 'application/x-x509-ca-cert, application/x-pem-file, text/plain' },
+    });
+    const pem = await res.text();
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const filenameMatch = /filename="([^"]+)"/.exec(disposition);
+    const filename = filenameMatch?.[1] || 'ai-pier-root-ca.crt';
+    const fingerprint = res.headers.get('x-pier-ca-fingerprint') || undefined;
+    const expiresAt = res.headers.get('x-pier-ca-expires-at') || undefined;
+    return {
+      pem,
+      filename,
+      ...(fingerprint && { fingerprint }),
+      ...(expiresAt && { expiresAt }),
+    };
   }
   getWorkspacePermissionDefault(options: { signal?: AbortSignal } = {}) {
     return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', options);

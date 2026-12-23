@@ -7,23 +7,33 @@ import type { Duplex } from 'node:stream';
 import { PierError, type EnableLanExposureInput, type LanExposureStatus } from '@ai-pier/core';
 import {
   detectLanIpv4,
+  ensureLanCa,
   ensureLanCertificate,
   formatLanAuthority,
   formatLanHttpsOrigin,
+  LAN_CA_DOWNLOAD_FILENAME,
   normalizeLanBindHost,
+  readExistingLanCaInfo,
   readExistingLanConfig,
   writeFileAtomic,
+  type EnsuredLanCa,
   type EnsuredLanCertificate,
+  type LanCaInfo,
   type LanTlsConfigFile,
 } from './lan-tls-cert.ts';
 
 export {
   detectLanIpv4,
+  ensureLanCa,
   ensureLanCertificate,
   formatLanAuthority,
   formatLanHttpsOrigin,
+  LAN_CA_DOWNLOAD_FILENAME,
   normalizeLanBindHost,
+  readExistingLanCaInfo,
+  type EnsuredLanCa,
   type EnsuredLanCertificate,
+  type LanCaInfo,
   type LanTlsConfigFile,
 };
 
@@ -179,6 +189,8 @@ export class LanTlsManager {
   private bindHost?: string;
   private port?: number;
   private pin?: string;
+  private ca?: LanCaInfo;
+  private usingCustomCert = false;
   private lastError?: string;
   private queue: Promise<void> = Promise.resolve();
 
@@ -195,6 +207,7 @@ export class LanTlsManager {
       this.bindHost = stored.bindHost;
       this.port = stored.port;
     }
+    this.ca = readExistingLanCaInfo(this.dir);
   }
 
   origin(): string | undefined {
@@ -206,9 +219,18 @@ export class LanTlsManager {
     return this.active ? this.pin : undefined;
   }
 
+  caCertificate(): LanCaInfo | undefined {
+    if (this.usingCustomCert) return undefined;
+    if (this.ca) return this.ca;
+    const existing = readExistingLanCaInfo(this.dir);
+    if (existing) this.ca = existing;
+    return existing;
+  }
+
   status(): LanExposureStatus {
     const detectedLanIp = this.detectIp();
     const origin = this.origin();
+    const ca = this.caCertificate();
     return {
       enabled: this.enabled,
       active: this.active,
@@ -216,6 +238,14 @@ export class LanTlsManager {
       ...(this.bindHost && { bindHost: this.bindHost }),
       ...(this.port !== undefined && { port: this.port }),
       ...(this.active && this.pin && { pin: this.pin }),
+      ...(ca
+        ? {
+            caAvailable: true,
+            caFingerprint: ca.fingerprint,
+            caSubject: ca.subject,
+            caExpiresAt: ca.expiresAt,
+          }
+        : { caAvailable: false }),
       ...(detectedLanIp && { detectedLanIp }),
       ...(this.lastError && { error: this.lastError }),
     };
@@ -345,7 +375,7 @@ export class LanTlsManager {
     const cert = await ensureLanCertificate(this.dir, bindHost, stored);
     let authoritativeHost = formatLanAuthority(bindHost, port);
 
-    const server = createHttpsServer({ key: cert.keyPem, cert: cert.certPem });
+    const server = createHttpsServer({ key: cert.keyPem, cert: cert.chainPem });
     server.on('connection', (socket) => {
       this.activeSockets.add(socket);
       socket.once('close', () => this.activeSockets.delete(socket));
@@ -378,6 +408,8 @@ export class LanTlsManager {
     this.bindHost = bindHost;
     this.port = actualPort;
     this.pin = cert.pin;
+    this.ca = cert.ca;
+    this.usingCustomCert = !cert.ca;
     this.lastError = undefined;
 
     if (persist) {

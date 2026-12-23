@@ -194,6 +194,34 @@ export function registerDeviceRoutes(
       }
       return lanTls.status();
     });
+    api.get('/devices/lan-exposure/ca.crt', async (_req, reply) => {
+      if (await hub.store.joined()) {
+        throw new PierError('node_not_hub', '此设备不是汇总中心，未托管局域网 HTTPS 根证书。', 409);
+      }
+      if (!lanTls) {
+        throw new PierError(
+          'lan_exposure_unavailable',
+          '当前运行模式未启用内置局域网 HTTPS 暴露。',
+          501,
+        );
+      }
+      const ca = lanTls.caCertificate();
+      if (!ca) {
+        throw new PierError(
+          'lan_ca_not_found',
+          '当前尚未生成托管的本地局域网根证书；请先开启内置局域网 HTTPS（pier expose lan）。',
+          404,
+        );
+      }
+      return reply
+        .header('Content-Type', 'application/x-x509-ca-cert')
+        .header('Content-Disposition', `attachment; filename="${ca.filename}"`)
+        .header('Cache-Control', 'no-store')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('X-Pier-CA-Fingerprint', ca.fingerprint)
+        .header('X-Pier-CA-Expires-At', ca.expiresAt)
+        .send(ca.certPem);
+    });
     api.post<{ Body?: EnableLanExposureInput }>(
       '/devices/lan-exposure',
       {

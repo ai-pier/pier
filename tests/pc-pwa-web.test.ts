@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { X509Certificate } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { chromium } from 'playwright';
+import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { createHubPublicPinResolver } from '../apps/daemon/src/hub-origin-suggest.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { LanTlsManager } from '../apps/daemon/src/lan-tls.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   derivePwaInstallState,
   detectBrowserInstallHint,
+  detectClientPlatform,
+  isTlsCertificateSwError,
   resolveLaunchNavigation,
   resolveSwRegistrationTarget,
 } from '../apps/web/src/pwa-install.ts';
@@ -180,11 +188,79 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     'chromium-or-other',
   );
 
-  // 4. State derivation precedence
+  // 4. Client platform & TLS SW error classification
+  assert.equal(
+    detectClientPlatform(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      'MacIntel',
+      0,
+    ),
+    'macos',
+  );
+  assert.equal(
+    detectClientPlatform(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/131.0.0.0',
+      'Win32',
+      0,
+    ),
+    'windows',
+  );
+  assert.equal(
+    detectClientPlatform(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1',
+      'iPhone',
+      5,
+    ),
+    'ios',
+  );
+  assert.equal(
+    detectClientPlatform(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36',
+      'Linux armv8l',
+      5,
+    ),
+    'android',
+  );
+  assert.equal(
+    detectClientPlatform(
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      'Linux x86_64',
+      0,
+    ),
+    'linux',
+  );
+  assert.equal(
+    isTlsCertificateSwError(
+      new DOMException(
+        'Failed to register a ServiceWorker: An SSL certificate error occurred when fetching the script.',
+        'SecurityError',
+      ),
+      'https:',
+    ),
+    true,
+  );
+  assert.equal(
+    isTlsCertificateSwError(
+      new DOMException('The operation is insecure.', 'SecurityError'),
+      'https:',
+    ),
+    false,
+  );
+  assert.equal(
+    isTlsCertificateSwError(
+      new DOMException('An SSL certificate error occurred', 'SecurityError'),
+      'http:',
+    ),
+    false,
+  );
+
+  // 5. State derivation precedence
   const baseInput = {
     hasManifest: true,
     isShowcase: false,
     isSecureContext: true,
+    isHttps: true,
+    certUntrusted: false,
     isStandalone: false,
     appInstalled: false,
     hasDeferredPrompt: false,
@@ -197,6 +273,14 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
   assert.equal(derivePwaInstallState({ ...baseInput, isStandalone: true }).status, 'installed');
   assert.equal(derivePwaInstallState({ ...baseInput, appInstalled: true }).status, 'installed');
   assert.equal(derivePwaInstallState({ ...baseInput, isSecureContext: false }).status, 'insecure');
+  assert.equal(
+    derivePwaInstallState({ ...baseInput, isHttps: true, certUntrusted: true }).status,
+    'cert-untrusted',
+  );
+  assert.equal(
+    derivePwaInstallState({ ...baseInput, isHttps: false, certUntrusted: true }).status,
+    'manual',
+  );
   assert.equal(
     derivePwaInstallState({ ...baseInput, hasDeferredPrompt: true }).status,
     'prompt-ready',
@@ -529,4 +613,103 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
     });
     assert.equal(reg, null);
   });
+});
+
+test('Settings Desktop App detects untrusted HTTPS certificate and guides one-click Local Root CA download', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-pc-pwa-ca-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { mode: 0o700 });
+
+  const srv = createNetServer();
+  await new Promise<void>((resolveListen, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => resolveListen());
+  });
+  const tlsAddr = srv.address();
+  assert.ok(tlsAddr && typeof tlsAddr === 'object');
+  const tlsPort = tlsAddr.port;
+  await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+
+  let hubPort = 0;
+  const lanTls = new LanTlsManager({
+    stateDir,
+    defaultPort: tlsPort,
+    getTargetPort: () => hubPort,
+    detectIp: () => '127.0.0.1',
+  });
+  const journal = new SendJournal(stateDir);
+  const store = new DevicesStore(stateDir, 'pwa-ca-hub');
+  const hub = new DeviceHub(store, createHubPublicPinResolver({ lanTls }));
+  const service = new PierService([], () => true);
+  const server = buildServer({
+    service,
+    journal,
+    hub,
+    lanTls,
+    webRoot: resolve('apps/web/dist'),
+  });
+  await server.listen({ host: '127.0.0.1', port: 0 });
+  const addr = server.server.address();
+  assert.ok(addr && typeof addr === 'object');
+  hubPort = addr.port;
+  const exposed = await lanTls.enable({ host: '127.0.0.1', port: tlsPort });
+  assert.equal(exposed.caAvailable, true);
+
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(async () => {
+    await browser.close();
+    await lanTls.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    ignoreHTTPSErrors: true,
+  });
+  t.after(() => context.close());
+  await context.addInitScript(() => {
+    if ('serviceWorker' in navigator) {
+      Object.defineProperty(navigator.serviceWorker, 'register', {
+        configurable: true,
+        value: () =>
+          Promise.reject(
+            new DOMException(
+              'Failed to register a ServiceWorker: An SSL certificate error occurred when fetching the script.',
+              'SecurityError',
+            ),
+          ),
+      });
+    }
+  });
+  const page = await context.newPage();
+  await page.goto(`${exposed.origin}/#token=${journal.token}`);
+  await page.getByRole('button', { name: '设置' }).click();
+
+  const status = page.getByTestId('settings-pwa-status');
+  await status.waitFor();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="settings-pwa-status"]')?.getAttribute('data-status') ===
+      'cert-untrusted',
+  );
+  const guide = page.getByTestId('settings-lan-ca-guide');
+  await guide.getByTestId('lan-ca-guide-body').waitFor();
+  assert.equal(
+    (await guide.getByTestId('lan-ca-fingerprint').textContent())?.trim(),
+    exposed.caFingerprint,
+  );
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    guide.getByTestId('download-lan-ca-btn').click(),
+  ]);
+  assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.crt');
+  const dlPath = await download.path();
+  assert.ok(dlPath);
+  const cert = new X509Certificate(await readFile(dlPath, 'utf8'));
+  assert.equal(cert.ca, true);
+  assert.equal(cert.fingerprint256, exposed.caFingerprint);
 });

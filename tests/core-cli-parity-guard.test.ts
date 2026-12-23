@@ -308,6 +308,7 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'GET /api/devices': ['pier devices'],
   'GET /api/workspace/devices': ['pier workspace-devices'],
   'GET /api/devices/lan-exposure': ['pier expose lan status'],
+  'GET /api/devices/lan-exposure/ca.crt': ['pier expose lan ca'],
   'POST /api/devices/lan-exposure': ['pier expose lan'],
   'DELETE /api/devices/lan-exposure': ['pier expose lan off'],
   'POST /api/devices/invitation': ['pier invite-device'],

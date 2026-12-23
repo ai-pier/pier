@@ -284,6 +284,7 @@ test('Task 2: split CLI bundle avoids heavy static imports and CORE_SKIP_PLUGIN_
     '@fastify/websocket',
     'pg',
     'selfsigned',
+    '@peculiar/x509',
     'sharp',
     'open',
     'ws',

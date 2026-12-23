@@ -1,16 +1,55 @@
-import { createPrivateKey, createPublicKey, timingSafeEqual, X509Certificate } from 'node:crypto';
+import {
+  createPrivateKey,
+  createPublicKey,
+  timingSafeEqual,
+  webcrypto,
+  X509Certificate as NodeX509Certificate,
+} from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { chmod, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { hostname, networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { generate as generateSelfSigned } from 'selfsigned';
+import {
+  AuthorityKeyIdentifierExtension,
+  BasicConstraintsExtension,
+  cryptoProvider,
+  ExtendedKeyUsage,
+  ExtendedKeyUsageExtension,
+  KeyUsageFlags,
+  KeyUsagesExtension,
+  SubjectAlternativeNameExtension,
+  SubjectKeyIdentifierExtension,
+  X509Certificate as PeculiarX509Certificate,
+  X509CertificateGenerator,
+} from '@peculiar/x509';
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
 import { certificatePin } from './device-tls.ts';
 
-const CERT_VALIDITY_DAYS = 825;
-const CERT_RENEW_WINDOW_MS = 24 * 60 * 60 * 1000;
+cryptoProvider.set(webcrypto as unknown as Crypto);
+
+export const LAN_CA_DOWNLOAD_FILENAME = 'ai-pier-root-ca.crt';
+
+const CA_CERT_VALIDITY_DAYS = 3650;
+const CA_CERT_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+/** Apple / Chrome enforce <= 398 days for TLS server certificates. Keep a 3-day safety buffer. */
+const LEAF_CERT_VALIDITY_DAYS = 395;
+const LEAF_CERT_MAX_VALIDITY_MS = 398 * 24 * 60 * 60 * 1000;
+const CERT_RENEW_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+const RSA_KEY_ALGORITHM = {
+  name: 'RSASSA-PKCS1-v1_5',
+  modulusLength: 2048,
+  publicExponent: new Uint8Array([1, 0, 1]),
+  hash: 'SHA-256',
+} as const;
+
+const RSA_SIGN_ALGORITHM = {
+  name: 'RSASSA-PKCS1-v1_5',
+  hash: 'SHA-256',
+} as const;
+
 const VIRTUAL_IFACE_PATTERN =
   /^(?:lo\d*|docker\d*|br-|veth|virbr|utun|tailscale|wg\d*|tun\d*|tap\d*|cni\d*|flannel|kube|podman|lxc|vmnet|vboxnet|bridge\d*|awdl|llw)/i;
 const PHYSICAL_IFACE_PATTERN =
@@ -39,13 +78,31 @@ export interface LanTlsConfigFile {
   updatedAt: string;
 }
 
+export interface LanCaInfo {
+  certPath: string;
+  certPem: string;
+  fingerprint: string;
+  subject: string;
+  expiresAt: string;
+  filename: string;
+}
+
+export interface EnsuredLanCa extends LanCaInfo {
+  keyPath: string;
+  keyPem: string;
+  regenerated: boolean;
+}
+
 export interface EnsuredLanCertificate {
   certPath: string;
   keyPath: string;
   certPem: string;
+  /** Full PEM chain served in TLS handshake (`leaf + ca` for managed certs, `leaf` for custom certs). */
+  chainPem: string;
   keyPem: string;
   pin: string;
   regenerated: boolean;
+  ca?: LanCaInfo;
 }
 
 export function parseIpv4Bytes(
@@ -264,9 +321,86 @@ function isRegularFile(filePath: string): boolean {
   }
 }
 
-function isCertificateValidForHost(certPem: string, keyPem: string, bindHost: string): boolean {
+function generatePositiveSerialHex(): string {
+  const bytes = webcrypto.getRandomValues(new Uint8Array(9));
+  bytes[0] = bytes[0]! & 0x7f;
+  if (bytes[0] === 0) bytes[0] = 0x01;
+  return Buffer.from(bytes).toString('hex');
+}
+
+function formatPemBlock(label: string, der: ArrayBuffer | Buffer): string {
+  const base64 = Buffer.from(der instanceof ArrayBuffer ? new Uint8Array(der) : der).toString(
+    'base64',
+  );
+  const lines = base64.match(/.{1,64}/g)?.join('\n') ?? base64;
+  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----\n`;
+}
+
+function buildChainPem(leafCertPem: string, caCertPem?: string): string {
+  const leaf = leafCertPem.trimEnd();
+  if (!caCertPem) return `${leaf}\n`;
+  return `${leaf}\n${caCertPem.trimEnd()}\n`;
+}
+
+function formatCaCommonName(rawHost = hostname()): string {
+  const clean = rawHost
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return clean ? `AI Pier Local Root CA (${clean})` : 'AI Pier Local Root CA';
+}
+
+function extractCommonName(subject: string): string {
+  for (const line of subject.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('CN=')) return trimmed.slice(3).trim();
+  }
+  return subject.trim();
+}
+
+function keyMatchesCert(keyPem: string, cert: NodeX509Certificate): boolean {
+  const privateKey = createPrivateKey(keyPem);
+  const derivedSpki = createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
+  const certSpki = cert.publicKey.export({ type: 'spki', format: 'der' });
+  return derivedSpki.length === certSpki.length && timingSafeEqual(derivedSpki, certSpki);
+}
+
+function toLanCaInfo(certPath: string, certPem: string, cert: NodeX509Certificate): LanCaInfo {
+  return {
+    certPath,
+    certPem: `${certPem.trimEnd()}\n`,
+    fingerprint: cert.fingerprint256,
+    subject: extractCommonName(cert.subject),
+    expiresAt: new Date(cert.validTo).toISOString(),
+    filename: LAN_CA_DOWNLOAD_FILENAME,
+  };
+}
+
+function isValidCaCertificate(certPem: string, keyPem?: string): NodeX509Certificate | undefined {
   try {
-    const cert = new X509Certificate(certPem);
+    const cert = new NodeX509Certificate(certPem);
+    if (!cert.ca) return undefined;
+    const now = Date.now();
+    const validFrom = Date.parse(cert.validFrom);
+    const validTo = Date.parse(cert.validTo);
+    if (Number.isNaN(validFrom) || Number.isNaN(validTo)) return undefined;
+    if (validFrom > now + 5 * 60 * 1000) return undefined;
+    if (validTo <= now + CA_CERT_RENEW_WINDOW_MS) return undefined;
+    if (keyPem !== undefined && !keyMatchesCert(keyPem, cert)) return undefined;
+    return cert;
+  } catch {
+    return undefined;
+  }
+}
+
+function isCustomCertificateValidForHost(
+  certPem: string,
+  keyPem: string,
+  bindHost: string,
+): boolean {
+  try {
+    const cert = new NodeX509Certificate(certPem);
     const now = Date.now();
     const validFrom = Date.parse(cert.validFrom);
     const validTo = Date.parse(cert.validTo);
@@ -274,20 +408,138 @@ function isCertificateValidForHost(certPem: string, keyPem: string, bindHost: st
     if (validFrom > now + 5 * 60 * 1000) return false;
     if (validTo <= now + CERT_RENEW_WINDOW_MS) return false;
     if (!cert.checkIP(bindHost)) return false;
-
-    const privateKey = createPrivateKey(keyPem);
-    const derivedSpki = createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
-    const certSpki = cert.publicKey.export({ type: 'spki', format: 'der' });
-    return derivedSpki.length === certSpki.length && timingSafeEqual(derivedSpki, certSpki);
+    return keyMatchesCert(keyPem, cert);
   } catch {
     return false;
   }
 }
 
+function isManagedLeafValidForHost(
+  certPem: string,
+  keyPem: string,
+  bindHost: string,
+  caCertPem: string,
+): boolean {
+  try {
+    const cert = new NodeX509Certificate(certPem);
+    const caCert = new NodeX509Certificate(caCertPem);
+    if (cert.ca) return false;
+    const now = Date.now();
+    const validFrom = Date.parse(cert.validFrom);
+    const validTo = Date.parse(cert.validTo);
+    if (Number.isNaN(validFrom) || Number.isNaN(validTo)) return false;
+    if (validFrom > now + 5 * 60 * 1000) return false;
+    if (validTo <= now + CERT_RENEW_WINDOW_MS) return false;
+    if (validTo - validFrom > LEAF_CERT_MAX_VALIDITY_MS) return false;
+    if (!cert.checkIP(bindHost)) return false;
+    if (!keyMatchesCert(keyPem, cert)) return false;
+    if (!cert.checkIssued(caCert)) return false;
+    if (!cert.verify(caCert.publicKey)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function importRsaSigningKey(keyPem: string): Promise<CryptoKey> {
+  const der = createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
+  return webcrypto.subtle.importKey('pkcs8', der, RSA_SIGN_ALGORITHM, false, [
+    'sign',
+  ]) as unknown as Promise<CryptoKey>;
+}
+
+/**
+ * Inspect the managed local Root CA public certificate (`ca.crt`) on disk without reading `ca.key`.
+ * Returns `undefined` when no valid managed CA certificate exists yet.
+ */
+export function readExistingLanCaInfo(lanTlsDir: string): LanCaInfo | undefined {
+  const caCertPath = join(lanTlsDir, 'ca.crt');
+  if (!isRegularFile(caCertPath)) return undefined;
+  try {
+    const certPem = readFileSync(caCertPath, 'utf8');
+    const cert = isValidCaCertificate(certPem);
+    if (!cert) return undefined;
+    return toLanCaInfo(caCertPath, certPem, cert);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Ensure a persistent per-host X.509 v3 Local Root CA (`ca.crt` + `0600` `ca.key`) exists in
+ * `lanTlsDir`. Clients trust this Root CA once per device; subsequent leaf renewals and LAN IP
+ * changes remain trusted without reinstalling certificates.
+ */
+export async function ensureLanCa(lanTlsDir: string): Promise<EnsuredLanCa> {
+  await mkdir(lanTlsDir, { recursive: true, mode: 0o700 });
+  await chmod(lanTlsDir, 0o700);
+  const caCertPath = join(lanTlsDir, 'ca.crt');
+  const caKeyPath = join(lanTlsDir, 'ca.key');
+
+  if (isRegularFile(caCertPath) && isRegularFile(caKeyPath)) {
+    try {
+      const certPem = readFileSync(caCertPath, 'utf8');
+      const keyPem = readFileSync(caKeyPath, 'utf8');
+      const valid = isValidCaCertificate(certPem, keyPem);
+      if (valid) {
+        return {
+          ...toLanCaInfo(caCertPath, certPem, valid),
+          keyPath: caKeyPath,
+          keyPem,
+          regenerated: false,
+        };
+      }
+    } catch {
+      /* regenerate below */
+    }
+  }
+
+  const now = Date.now();
+  const notBefore = new Date(now - 5 * 60 * 1000);
+  const notAfter = new Date(now + CA_CERT_VALIDITY_DAYS * 24 * 60 * 60 * 1000);
+  const caKeys = (await webcrypto.subtle.generateKey(RSA_KEY_ALGORITHM, true, [
+    'sign',
+    'verify',
+  ])) as unknown as CryptoKeyPair;
+
+  const ski = await SubjectKeyIdentifierExtension.create(caKeys.publicKey);
+  const aki = await AuthorityKeyIdentifierExtension.create(caKeys.publicKey);
+  const caCert = await X509CertificateGenerator.createSelfSigned({
+    serialNumber: generatePositiveSerialHex(),
+    name: `O=AI Pier Local, CN=${formatCaCommonName()}`,
+    notBefore,
+    notAfter,
+    signingAlgorithm: RSA_SIGN_ALGORITHM,
+    keys: caKeys,
+    extensions: [
+      new BasicConstraintsExtension(true, 0, true),
+      new KeyUsagesExtension(KeyUsageFlags.keyCertSign | KeyUsageFlags.cRLSign, true),
+      ski,
+      aki,
+    ],
+  });
+
+  const caCertPem = `${caCert.toString('pem').trimEnd()}\n`;
+  const caKeyDer = await webcrypto.subtle.exportKey('pkcs8', caKeys.privateKey);
+  const caKeyPem = formatPemBlock('PRIVATE KEY', caKeyDer);
+
+  await writeFileAtomic(caKeyPath, caKeyPem, 0o600);
+  await writeFileAtomic(caCertPath, caCertPem, 0o644);
+
+  const parsed = new NodeX509Certificate(caCertPem);
+  return {
+    ...toLanCaInfo(caCertPath, caCertPem, parsed),
+    keyPath: caKeyPath,
+    keyPem: caKeyPem,
+    regenerated: true,
+  };
+}
+
 /**
  * Load an existing valid X.509 v3 certificate covering `bindHost` or generate a fresh
- * self-signed SAN certificate via `selfsigned`. Existing custom cert/key files outside the
- * managed defaults are never overwritten, deleted, or chmodded.
+ * 395-day SAN leaf certificate signed by the persistent per-host Local Root CA (`ca.crt`).
+ * Existing custom cert/key files outside the managed defaults are never overwritten, deleted,
+ * or chmodded.
  */
 export async function ensureLanCertificate(
   lanTlsDir: string,
@@ -299,49 +551,73 @@ export async function ensureLanCertificate(
   const defaultCertPath = join(lanTlsDir, 'tls.crt');
   const defaultKeyPath = join(lanTlsDir, 'tls.key');
 
-  const candidatePairs: Array<{ certPath: string; keyPath: string }> = [];
+  // Preserve custom user-provided cert/key files outside managed defaults untouched.
   if (existing?.certPath && existing?.keyPath) {
-    candidatePairs.push({
-      certPath: resolveStoredPath(lanTlsDir, existing.certPath),
-      keyPath: resolveStoredPath(lanTlsDir, existing.keyPath),
-    });
+    const customCertPath = resolveStoredPath(lanTlsDir, existing.certPath);
+    const customKeyPath = resolveStoredPath(lanTlsDir, existing.keyPath);
+    const isCustomPair = customCertPath !== defaultCertPath || customKeyPath !== defaultKeyPath;
+    if (isCustomPair && isRegularFile(customCertPath) && isRegularFile(customKeyPath)) {
+      try {
+        const certPem = readFileSync(customCertPath, 'utf8');
+        const keyPem = readFileSync(customKeyPath, 'utf8');
+        if (isCustomCertificateValidForHost(certPem, keyPem, bindHost)) {
+          return {
+            certPath: customCertPath,
+            keyPath: customKeyPath,
+            certPem,
+            chainPem: buildChainPem(certPem),
+            keyPem,
+            pin: certificatePin(certPem),
+            regenerated: false,
+          };
+        }
+      } catch {
+        /* fall through to managed Root CA + leaf generation */
+      }
+    }
   }
-  candidatePairs.push({ certPath: defaultCertPath, keyPath: defaultKeyPath });
 
-  const seen = new Set<string>();
-  for (const pair of candidatePairs) {
-    const cacheKey = `${pair.certPath}\0${pair.keyPath}`;
-    if (seen.has(cacheKey)) continue;
-    seen.add(cacheKey);
-    if (!isRegularFile(pair.certPath) || !isRegularFile(pair.keyPath)) continue;
+  const ca = await ensureLanCa(lanTlsDir);
+  const caInfo: LanCaInfo = {
+    certPath: ca.certPath,
+    certPem: ca.certPem,
+    fingerprint: ca.fingerprint,
+    subject: ca.subject,
+    expiresAt: ca.expiresAt,
+    filename: ca.filename,
+  };
+
+  if (isRegularFile(defaultCertPath) && isRegularFile(defaultKeyPath)) {
     try {
-      const certPem = readFileSync(pair.certPath, 'utf8');
-      const keyPem = readFileSync(pair.keyPath, 'utf8');
-      if (isCertificateValidForHost(certPem, keyPem, bindHost)) {
+      const certPem = readFileSync(defaultCertPath, 'utf8');
+      const keyPem = readFileSync(defaultKeyPath, 'utf8');
+      if (isManagedLeafValidForHost(certPem, keyPem, bindHost, ca.certPem)) {
         return {
-          certPath: pair.certPath,
-          keyPath: pair.keyPath,
+          certPath: defaultCertPath,
+          keyPath: defaultKeyPath,
           certPem,
+          chainPem: buildChainPem(certPem, ca.certPem),
           keyPem,
           pin: certificatePin(certPem),
           regenerated: false,
+          ca: caInfo,
         };
       }
     } catch {
-      /* fall through to regenerate in managed paths */
+      /* regenerate below */
     }
   }
 
   const now = Date.now();
-  const notBeforeDate = new Date(now - 5 * 60 * 1000);
-  const notAfterDate = new Date(now + CERT_VALIDITY_DAYS * 24 * 60 * 60 * 1000);
-  const altNames: Array<{ type: 2; value: string } | { type: 7; ip: string }> = [
-    { type: 7, ip: bindHost },
+  const notBefore = new Date(now - 5 * 60 * 1000);
+  const notAfter = new Date(now + LEAF_CERT_VALIDITY_DAYS * 24 * 60 * 60 * 1000);
+  const sanEntries: Array<{ type: 'dns' | 'ip'; value: string }> = [
+    { type: 'ip', value: bindHost },
   ];
   if (bindHost !== '127.0.0.1') {
-    altNames.push({ type: 7, ip: '127.0.0.1' });
+    sanEntries.push({ type: 'ip', value: '127.0.0.1' });
   }
-  altNames.push({ type: 2, value: 'localhost' });
+  sanEntries.push({ type: 'dns', value: 'localhost' });
   const localHost = hostname().trim();
   if (
     localHost &&
@@ -349,30 +625,57 @@ export async function ensureLanCertificate(
     isIP(localHost) === 0 &&
     VALID_DNS_NAME_PATTERN.test(localHost)
   ) {
-    altNames.push({ type: 2, value: localHost });
+    sanEntries.push({ type: 'dns', value: localHost });
   }
 
-  const generated = await generateSelfSigned([{ name: 'commonName', value: bindHost }], {
-    keySize: 2048,
-    algorithm: 'sha256',
-    notBeforeDate,
-    notAfterDate,
+  const leafKeys = (await webcrypto.subtle.generateKey(RSA_KEY_ALGORITHM, true, [
+    'sign',
+    'verify',
+  ])) as unknown as CryptoKeyPair;
+  const caPeculiarCert = new PeculiarX509Certificate(ca.certPem);
+  const caSigningKey = await importRsaSigningKey(ca.keyPem);
+  const leafSki = await SubjectKeyIdentifierExtension.create(leafKeys.publicKey);
+  const leafAki = await AuthorityKeyIdentifierExtension.create(caPeculiarCert);
+
+  const leafCert = await X509CertificateGenerator.create({
+    serialNumber: generatePositiveSerialHex(),
+    subject: `O=AI Pier Local, CN=${bindHost}`,
+    issuer: caPeculiarCert.subject,
+    notBefore,
+    notAfter,
+    signingAlgorithm: RSA_SIGN_ALGORITHM,
+    publicKey: leafKeys.publicKey,
+    signingKey: caSigningKey,
     extensions: [
-      { name: 'basicConstraints', cA: false },
-      { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
-      { name: 'extKeyUsage', serverAuth: true },
-      { name: 'subjectAltName', altNames },
+      new BasicConstraintsExtension(false, undefined, true),
+      new KeyUsagesExtension(KeyUsageFlags.digitalSignature | KeyUsageFlags.keyEncipherment, true),
+      new ExtendedKeyUsageExtension([ExtendedKeyUsage.serverAuth], false),
+      new SubjectAlternativeNameExtension(sanEntries, false),
+      leafSki,
+      leafAki,
     ],
   });
 
-  await writeFileAtomic(defaultKeyPath, generated.private, 0o600);
-  await writeFileAtomic(defaultCertPath, generated.cert, 0o644);
+  const leafCertPem = `${leafCert.toString('pem').trimEnd()}\n`;
+  const leafKeyDer = await webcrypto.subtle.exportKey('pkcs8', leafKeys.privateKey);
+  const leafKeyPem = formatPemBlock('PRIVATE KEY', leafKeyDer);
+
+  const verifiedLeaf = new NodeX509Certificate(leafCertPem);
+  const parsedCa = new NodeX509Certificate(ca.certPem);
+  if (!verifiedLeaf.verify(parsedCa.publicKey)) {
+    throw new PierError('lan_tls_cert_invalid', '本地局域网证书链校验失败。', 500);
+  }
+
+  await writeFileAtomic(defaultKeyPath, leafKeyPem, 0o600);
+  await writeFileAtomic(defaultCertPath, leafCertPem, 0o644);
   return {
     certPath: defaultCertPath,
     keyPath: defaultKeyPath,
-    certPem: generated.cert,
-    keyPem: generated.private,
-    pin: certificatePin(generated.cert),
+    certPem: leafCertPem,
+    chainPem: buildChainPem(leafCertPem, ca.certPem),
+    keyPem: leafKeyPem,
+    pin: certificatePin(leafCertPem),
     regenerated: true,
+    ca: caInfo,
   };
 }

@@ -4,6 +4,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { useConfirm } from './ConfirmDialog.tsx';
+import { LanCaTrustGuide } from './LanCaTrustGuide.tsx';
+import { usePwaInstall } from './pwa-install.ts';
 import { UplinkManagerSection } from './UplinkManagerSection.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
@@ -50,6 +52,7 @@ async function copyText(value: string): Promise<boolean> {
 }
 
 export function Devices({ client, close }: { client: PierClient; close(): void }) {
+  const pwa = usePwaInstall();
   const cache = useQueryClient();
   const confirm = useConfirm();
   const devices = useQuery({
@@ -246,6 +249,15 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                         >
                           {disableLan.isPending ? '关闭中…' : '关闭局域网 HTTPS'}
                         </button>
+                        {lanExposure.caAvailable && (
+                          <LanCaTrustGuide
+                            client={client}
+                            lanExposure={lanExposure}
+                            defaultPlatform={pwa.clientPlatform}
+                            defaultExpanded={false}
+                            mode="devices"
+                          />
+                        )}
                       </>
                     ) : (
                       <>

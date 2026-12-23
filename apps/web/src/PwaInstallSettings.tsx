@@ -1,9 +1,25 @@
+import { useQuery } from '@tanstack/react-query';
+import type { PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
+import { LanCaTrustGuide } from './LanCaTrustGuide.tsx';
 import type { PwaInstallController } from './pwa-install.ts';
 
-export function PwaInstallControl({ pwa }: { pwa: PwaInstallController }) {
+export function PwaInstallControl({
+  pwa,
+  client,
+}: {
+  pwa: PwaInstallController;
+  client?: PierClient;
+}) {
   const { pick } = useLocale();
+  const devicesQuery = useQuery({
+    queryKey: ['devices'],
+    queryFn: ({ signal }) => client!.devices({ signal }),
+    enabled: Boolean(client),
+    retry: false,
+  });
+  const lanExposure = devicesQuery.data?.lanExposure;
 
   if (pwa.status === 'unavailable') return null;
 
@@ -45,6 +61,35 @@ export function PwaInstallControl({ pwa }: { pwa: PwaInstallController }) {
     );
   }
 
+  if (pwa.status === 'cert-untrusted') {
+    return (
+      <div
+        className="pwa-install-control is-wide"
+        data-testid="settings-pwa-status"
+        data-status="cert-untrusted"
+      >
+        <span className="pwa-status-pill is-warn">
+          <Icon name="alert" size={13} />
+          {pick('HTTPS 证书未受信任', 'HTTPS certificate untrusted')}
+        </span>
+        <p className="pwa-install-hint">
+          {pick(
+            '浏览器因当前 HTTPS 证书未被系统信任，已拦截 PWA 安装与 Web Push。请下载并信任根证书后重启浏览器。',
+            'Your browser blocked PWA install and Web Push because this HTTPS certificate is not yet trusted. Download and trust the Root CA, then restart your browser.',
+          )}
+        </p>
+        <LanCaTrustGuide
+          key="cert-untrusted"
+          client={client}
+          lanExposure={lanExposure}
+          defaultPlatform={pwa.clientPlatform}
+          defaultExpanded
+          mode="settings"
+        />
+      </div>
+    );
+  }
+
   if (pwa.status === 'insecure') {
     return (
       <div className="pwa-install-control" data-testid="settings-pwa-status" data-status="insecure">
@@ -54,8 +99,8 @@ export function PwaInstallControl({ pwa }: { pwa: PwaInstallController }) {
         </span>
         <p className="pwa-install-hint">
           {pick(
-            '当前为非 HTTPS 远程地址，浏览器不开放 PWA 安装；请改用 HTTPS（如 Tailscale / 反向代理）或本机 127.0.0.1 访问。',
-            'Remote HTTP origins cannot install PWAs. Open AI Pier over HTTPS (e.g. Tailscale / reverse proxy) or local 127.0.0.1.',
+            '当前为非 HTTPS 远程地址，浏览器不开放 PWA 安装；请改用内置局域网 HTTPS（设备面板一键开启）、Tailscale HTTPS 或本机 127.0.0.1 访问。',
+            'Remote HTTP origins cannot install PWAs. Use built-in LAN HTTPS (Devices), Tailscale HTTPS, or local 127.0.0.1.',
           )}
         </p>
       </div>
@@ -83,13 +128,29 @@ export function PwaInstallControl({ pwa }: { pwa: PwaInstallController }) {
               'Click the install icon in the address bar or choose “Install AI Pier” from the browser menu.',
             );
 
+  const showCaShortcut = Boolean(lanExposure?.active && lanExposure?.caAvailable && client);
+
   return (
-    <div className="pwa-install-control" data-testid="settings-pwa-status" data-status="manual">
+    <div
+      className={'pwa-install-control' + (showCaShortcut ? ' is-wide' : '')}
+      data-testid="settings-pwa-status"
+      data-status="manual"
+    >
       <span className="pwa-status-pill">
         <Icon name="download" size={13} />
         {pick('可通过浏览器安装', 'Install via browser')}
       </span>
       <p className="pwa-install-hint">{manualHint}</p>
+      {showCaShortcut && (
+        <LanCaTrustGuide
+          key="manual"
+          client={client}
+          lanExposure={lanExposure}
+          defaultPlatform={pwa.clientPlatform}
+          defaultExpanded={false}
+          mode="settings"
+        />
+      )}
     </div>
   );
 }

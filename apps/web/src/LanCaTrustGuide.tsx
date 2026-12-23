@@ -1,0 +1,342 @@
+import { useState } from 'react';
+import type { LanExposureStatus } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import { problem } from './environment.ts';
+import { useLocale } from './i18n.tsx';
+import { Icon } from './Icon.tsx';
+import type { PwaClientPlatform } from './pwa-install.ts';
+
+const PLATFORMS: ReadonlyArray<{ id: PwaClientPlatform; label: string }> = [
+  { id: 'macos', label: 'macOS' },
+  { id: 'windows', label: 'Windows' },
+  { id: 'ios', label: 'iOS / iPadOS' },
+  { id: 'android', label: 'Android' },
+  { id: 'linux', label: 'Linux' },
+];
+
+const MACOS_TRUST_CMD =
+  'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt';
+
+function triggerCertDownload(pem: string, filename: string) {
+  const blob = new Blob([pem], { type: 'application/x-x509-ca-cert' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener';
+  link.style.display = 'none';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return false;
+  return navigator.clipboard.writeText(text).then(
+    () => true,
+    () => false,
+  );
+}
+
+export function LanCaTrustGuide({
+  client,
+  lanExposure,
+  defaultPlatform = 'macos',
+  defaultExpanded = false,
+  mode = 'settings',
+}: {
+  client?: PierClient;
+  lanExposure?: LanExposureStatus;
+  defaultPlatform?: PwaClientPlatform;
+  defaultExpanded?: boolean;
+  mode?: 'settings' | 'devices';
+}) {
+  const { locale, pick } = useLocale();
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [platform, setPlatform] = useState<PwaClientPlatform>(defaultPlatform);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadedFile, setDownloadedFile] = useState('');
+  const [downloadedFingerprint, setDownloadedFingerprint] = useState<string | undefined>();
+  const [downloadError, setDownloadError] = useState('');
+  const [copiedTarget, setCopiedTarget] = useState<'cmd' | 'fp' | null>(null);
+
+  const caAvailable = lanExposure?.caAvailable === true;
+  const fingerprint = lanExposure?.caFingerprint ?? downloadedFingerprint;
+  const caSubject = lanExposure?.caSubject;
+
+  async function handleDownload() {
+    if (!client || downloading) return;
+    setDownloading(true);
+    setDownloadError('');
+    setDownloadedFile('');
+    try {
+      const ca = await client.downloadLanCaCertificate();
+      triggerCertDownload(ca.pem, ca.filename);
+      setDownloadedFile(ca.filename);
+      if (ca.fingerprint) setDownloadedFingerprint(ca.fingerprint);
+      setExpanded(true);
+    } catch (error) {
+      setDownloadError(problem(error, locale));
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  async function handleCopy(kind: 'cmd' | 'fp', value: string) {
+    if (await copyText(value)) {
+      setCopiedTarget(kind);
+      window.setTimeout(() => {
+        setCopiedTarget((prev) => (prev === kind ? null : prev));
+      }, 2000);
+    }
+  }
+
+  if (!caAvailable && mode === 'devices') return null;
+
+  return (
+    <div
+      className={`lan-ca-guide is-${mode}`}
+      data-testid={mode === 'devices' ? 'devices-lan-ca-guide' : 'settings-lan-ca-guide'}
+    >
+      <div className="lan-ca-actions">
+        {caAvailable && client && (
+          <button
+            type="button"
+            className="lan-ca-download-btn"
+            data-testid="download-lan-ca-btn"
+            disabled={downloading}
+            onClick={() => void handleDownload()}
+          >
+            <Icon name="download" size={14} />
+            {downloading
+              ? pick('正在下载证书…', 'Downloading…')
+              : pick('下载本地根证书 (.crt)', 'Download Root CA (.crt)')}
+          </button>
+        )}
+        <button
+          type="button"
+          className="lan-ca-toggle-btn"
+          data-testid="toggle-lan-ca-guide-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <Icon name="shield" size={13} />
+          {expanded
+            ? pick('收起信任步骤', 'Hide trust steps')
+            : pick('查看证书信任与 PWA 安装引导', 'How to trust & enable PWA')}
+        </button>
+      </div>
+
+      {downloadedFile && (
+        <p className="lan-ca-feedback is-ok" role="status" data-testid="lan-ca-download-ok">
+          {pick(
+            `已下载 ${downloadedFile}，请按下方步骤加入系统受信任根证书并重启浏览器。`,
+            `Downloaded ${downloadedFile}. Follow the steps below to trust it, then restart your browser.`,
+          )}
+        </p>
+      )}
+      {downloadError && (
+        <p className="lan-ca-feedback is-err" role="alert">
+          {downloadError}
+        </p>
+      )}
+
+      {expanded && (
+        <div className="lan-ca-body" data-testid="lan-ca-guide-body">
+          {!caAvailable ? (
+            <p className="lan-ca-external-note">
+              {pick(
+                '当前 HTTPS 入口未使用 Pier 内置托管根证书（例如外部自签 nginx / Caddy 反代）。请将反代对应的根证书导入当前设备的系统受信任根证书后重启浏览器；或改用「设备 → 开启局域网 HTTPS」、Tailscale HTTPS 或 SSH 本机 127.0.0.1 转发。',
+                'This HTTPS origin is not using Pier’s managed local Root CA (for example, an external reverse proxy). Import your proxy’s Root CA into your OS trust store and restart the browser, or switch to Pier’s built-in LAN HTTPS (Devices), Tailscale HTTPS, or SSH 127.0.0.1 forwarding.',
+              )}
+            </p>
+          ) : (
+            <>
+              <p className="lan-ca-summary">
+                {pick(
+                  '每台访问设备只需信任一次本机 Root CA；后续证书自动续期或局域网 IP 变更均自动受信任，地址栏消除红色警告后即可一键安装独立 PWA 应用与开启浏览器推送。',
+                  'Trust this host’s Root CA once per client device. Future renewals and LAN IP changes stay trusted automatically, unlocking standalone PWA install and browser push.',
+                )}
+              </p>
+
+              {(caSubject || fingerprint) && (
+                <div className="lan-ca-meta">
+                  {caSubject && (
+                    <div className="lan-ca-meta-row">
+                      <span>{pick('证书名称', 'CA Name')}</span>
+                      <code>{caSubject}</code>
+                    </div>
+                  )}
+                  {fingerprint && (
+                    <div className="lan-ca-meta-row">
+                      <span>{pick('SHA-256 指纹', 'SHA-256')}</span>
+                      <code className="lan-ca-fp" data-testid="lan-ca-fingerprint">
+                        {fingerprint}
+                      </code>
+                      <button
+                        type="button"
+                        className="lan-ca-mini-btn"
+                        onClick={() => void handleCopy('fp', fingerprint)}
+                      >
+                        <Icon name={copiedTarget === 'fp' ? 'check' : 'copy'} size={12} />
+                        {copiedTarget === 'fp' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div
+                className="lan-ca-tabs"
+                role="tablist"
+                aria-label={pick('选择客户端操作系统', 'Select client OS')}
+              >
+                {PLATFORMS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={platform === item.id}
+                    className={'lan-ca-tab' + (platform === item.id ? ' is-active' : '')}
+                    data-testid={`lan-ca-tab-${item.id}`}
+                    onClick={() => setPlatform(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {platform === 'macos' && (
+                <ol className="lan-ca-steps" data-testid="lan-ca-steps-macos">
+                  <li>
+                    {pick(
+                      '点击上方「下载本地根证书 (.crt)」，保存到「下载」目录。',
+                      'Click “Download Root CA (.crt)” above to save ai-pier-root-ca.crt to Downloads.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '在终端执行一键信任命令（或在「钥匙串访问」双击导入后设为「始终信任」）：',
+                      'Run the command below in Terminal (or double-click in Keychain Access and set Trust → Always Trust):',
+                    )}
+                    <div className="lan-ca-cmd">
+                      <code>{MACOS_TRUST_CMD}</code>
+                      <button
+                        type="button"
+                        className="lan-ca-mini-btn"
+                        data-testid="copy-lan-ca-cmd-btn"
+                        onClick={() => void handleCopy('cmd', MACOS_TRUST_CMD)}
+                      >
+                        <Icon name={copiedTarget === 'cmd' ? 'check' : 'copy'} size={12} />
+                        {copiedTarget === 'cmd' ? pick('已复制', 'Copied') : pick('复制', 'Copy')}
+                      </button>
+                    </div>
+                  </li>
+                  <li>
+                    {pick(
+                      '完全退出并重开 Chrome / Edge / Safari 后刷新本页，即可点击安装独立桌面应用。',
+                      'Quit and reopen Chrome / Edge / Safari, reload this page, and install AI Pier as a desktop app.',
+                    )}
+                  </li>
+                </ol>
+              )}
+
+              {platform === 'windows' && (
+                <ol className="lan-ca-steps" data-testid="lan-ca-steps-windows">
+                  <li>
+                    {pick(
+                      '点击上方「下载本地根证书 (.crt)」保存 ai-pier-root-ca.crt。',
+                      'Download ai-pier-root-ca.crt above.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '双击证书 →「安装证书」→ 选择「本地计算机」→「将所有的证书都放入下列存储」→ 浏览选择「受信任的根证书颁发机构」→ 完成。',
+                      'Double-click the file → Install Certificate → Local Machine → Place all certificates in the following store → Trusted Root Certification Authorities → Finish.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '完全关闭并重开 Edge / Chrome 后刷新本页，即可一键安装独立桌面应用。',
+                      'Close and reopen Edge / Chrome, reload this page, and install the desktop app.',
+                    )}
+                  </li>
+                </ol>
+              )}
+
+              {platform === 'ios' && (
+                <ol className="lan-ca-steps" data-testid="lan-ca-steps-ios">
+                  <li>
+                    {pick(
+                      '在 Safari 中点击上方「下载本地根证书 (.crt)」，弹出提示时点「允许」。',
+                      'Download ai-pier-root-ca.crt in Safari and tap Allow to save the profile.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '打开系统「设置 → 通用 → VPN 与设备管理」安装该描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」打开对应根证书开关。',
+                      'Open Settings → General → VPN & Device Management to install the profile, then enable full trust under Settings → General → About → Certificate Trust Settings.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '返回 Safari 刷新页面，点击底部「分享 → 添加到主屏幕」即可作为独立应用使用。',
+                      'Return to Safari, reload, and tap Share → Add to Home Screen.',
+                    )}
+                  </li>
+                </ol>
+              )}
+
+              {platform === 'android' && (
+                <ol className="lan-ca-steps" data-testid="lan-ca-steps-android">
+                  <li>
+                    {pick(
+                      '点击上方「下载本地根证书 (.crt)」保存文件。',
+                      'Download ai-pier-root-ca.crt above.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '打开「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」，选择刚下载的 ai-pier-root-ca.crt 确认安装。',
+                      'Open Settings → Security → Encryption & credentials → Install a certificate → CA certificate and pick ai-pier-root-ca.crt.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '重启 Chrome 刷新本页，即可在菜单或提示中安装独立应用。',
+                      'Restart Chrome and reload this page to install the standalone app.',
+                    )}
+                  </li>
+                </ol>
+              )}
+
+              {platform === 'linux' && (
+                <ol className="lan-ca-steps" data-testid="lan-ca-steps-linux">
+                  <li>
+                    {pick(
+                      '点击上方「下载本地根证书 (.crt)」保存文件。',
+                      'Download ai-pier-root-ca.crt above.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '在 Chrome / Edge 打开 chrome://certificate-manager（或「设置 → 安全 → 管理证书 → 授权机构」）导入该文件并勾选信任用于标识网站；如需系统级信任可复制到 /usr/local/share/ca-certificates/ 后执行 sudo update-ca-certificates。',
+                      'In Chrome / Edge open chrome://certificate-manager (Authorities) to import and trust for websites; for system-wide trust copy to /usr/local/share/ca-certificates/ and run sudo update-ca-certificates.',
+                    )}
+                  </li>
+                  <li>
+                    {pick(
+                      '重启浏览器刷新本页，即可安装独立桌面应用。',
+                      'Restart your browser and reload this page to install the desktop app.',
+                    )}
+                  </li>
+                </ol>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

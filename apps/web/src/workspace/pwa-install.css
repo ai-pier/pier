@@ -8,6 +8,15 @@
   max-width: 100%;
 }
 
+.pwa-install-control.is-wide {
+  align-items: flex-start;
+  flex: 1 1 360px;
+}
+
+.pwa-install-control.is-wide .pwa-install-hint {
+  text-align: left;
+}
+
 .pwa-install-btn {
   display: inline-flex;
   align-items: center;

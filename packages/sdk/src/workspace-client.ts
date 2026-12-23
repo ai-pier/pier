@@ -40,6 +40,7 @@ export type {
   ConversationRead,
   DeviceInvitation,
   DeviceRegistration,
+  LanCaCertificateDownload,
   PierDevice,
   PierHealth,
   PierReadyMeta,

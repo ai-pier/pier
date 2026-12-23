@@ -172,6 +172,7 @@ export type {
   PierWorkspace,
   DeviceInvitation,
   DeviceRegistration,
+  LanCaCertificateDownload,
   WorkspaceSearchOptions,
   WorkspacePermissionDefault,
   PierReadyMeta,
