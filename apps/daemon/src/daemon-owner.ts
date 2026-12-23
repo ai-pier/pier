@@ -76,10 +76,13 @@ export interface ManagedOwnerOptions {
   platform?: NodeJS.Platform;
   runUnixPs?: UnixPsRunner;
   execPath?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
-const UNIX_PS_LSTART_AND_COMMAND_RE =
-  /^([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/;
+const UNIX_PS_C_LSTART_PATTERN =
+  '(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+\\d{1,2}\\s+\\d{2}:\\d{2}:\\d{2}\\s+\\d{4}';
+const UNIX_PS_C_LSTART_RE = new RegExp(`^${UNIX_PS_C_LSTART_PATTERN}$`);
+const UNIX_PS_LSTART_AND_COMMAND_RE = new RegExp(`^(${UNIX_PS_C_LSTART_PATTERN})\\s+([\\s\\S]+)$`);
 
 const defaultUnixPsRunner: UnixPsRunner = (args, options) => execFileSync('ps', args, options);
 
@@ -148,16 +151,37 @@ export function inspectUnixPsIdentity(
   return { started, entry: entry || undefined };
 }
 
+function inspectUnixPsInheritedLstart(
+  pid: number,
+  {
+    runPs = defaultUnixPsRunner,
+    env = process.env,
+  }: {
+    runPs?: UnixPsRunner;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): string | undefined {
+  const output = runPs(['-ww', '-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+    timeout: UNIX_PS_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...env },
+  }).trim();
+  return output || undefined;
+}
+
 function identity(
   pid: number,
   {
     platform = process.platform,
     runUnixPs,
     execPath,
+    env,
   }: {
     platform?: NodeJS.Platform;
     runUnixPs?: UnixPsRunner;
     execPath?: string;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ): ProcessIdentity {
   if (platform === 'linux') {
@@ -171,7 +195,7 @@ function identity(
   if (platform === 'win32') {
     return { started: windowsProcessStartTicks(pid), entry: undefined };
   }
-  return inspectUnixPsIdentity(pid, { runPs: runUnixPs, execPath });
+  return inspectUnixPsIdentity(pid, { runPs: runUnixPs, execPath, env });
 }
 
 let currentIdentity: ProcessIdentity | undefined;
@@ -212,6 +236,7 @@ export function managedOwner(
     platform = process.platform,
     runUnixPs,
     execPath,
+    env,
   }: ManagedOwnerOptions = {},
 ): DaemonOwner | undefined {
   let owner: DaemonOwner | undefined;
@@ -229,11 +254,14 @@ export function managedOwner(
     return;
   }
   const hasOverrides =
-    platform !== process.platform || runUnixPs !== undefined || execPath !== undefined;
+    platform !== process.platform ||
+    runUnixPs !== undefined ||
+    execPath !== undefined ||
+    env !== undefined;
   let current: ProcessIdentity;
   try {
     current = hasOverrides
-      ? identity(pid, { platform, runUnixPs, execPath })
+      ? identity(pid, { platform, runUnixPs, execPath, env })
       : inspectIdentity(pid);
   } catch (error) {
     if (platform === 'linux' && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
@@ -242,7 +270,13 @@ export function managedOwner(
   }
   if (!current.entry || !current.started) return;
   if (!owner) {
-    const entry = realpathSync(current.entry);
+    let entry: string;
+    try {
+      entry = realpathSync(current.entry);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
     if (!/[/\\]apps[/\\]daemon[/\\]src[/\\]cli\.(js|ts)$/.test(entry)) return;
     if (
       platform === 'linux' &&
@@ -257,5 +291,23 @@ export function managedOwner(
     return owner;
   }
   if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
-  if (owner.started === current.started && owner.entry === current.entry) return owner;
+  if (owner.entry !== current.entry) return;
+  if (owner.started === current.started) return owner;
+  // Legacy compatibility boundary for pre-LC_ALL=C daemon-owner.json records
+  // written under non-C locales (e.g. zh_CN.UTF-8) on macOS/BSD. Once restarted
+  // under this release, daemon-owner.json is rewritten with canonical LC_ALL=C
+  // timestamps; remove after legacy upgrades have cycled.
+  if (platform !== 'linux' && !UNIX_PS_C_LSTART_RE.test(owner.started)) {
+    let inheritedStarted: string | undefined;
+    try {
+      inheritedStarted = inspectUnixPsInheritedLstart(pid, { runPs: runUnixPs, env });
+    } catch (error) {
+      if (isMissingUnixPsProcessError(error)) return;
+      throw error;
+    }
+    if (inheritedStarted && owner.started === inheritedStarted) {
+      console.warn('pier.daemon.legacy_locale_owner', pid);
+      return owner;
+    }
+  }
 }

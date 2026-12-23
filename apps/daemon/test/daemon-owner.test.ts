@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -101,13 +103,13 @@ test('inspectUnixPsIdentity uses a single ps call with 10s timeout and LC_ALL=C 
   assert.equal(calls[0].options.env.LC_ALL, 'C');
 });
 
-test('inspectUnixPsIdentity lazily queries comm only when execPath does not match a serve process', () => {
-  const oldNode = '/Users/Alice Smith/.nvm/versions/node/v24.12.0/bin/node';
-  const entry = '/Users/Alice Smith/.pier/release/cli.js';
+test('inspectUnixPsIdentity lazily queries comm with spaced paths when execPath does not match', () => {
+  const oldNode = '/Users/Alice Smith/Library/Application Support/ai-pier/node/bin/node';
+  const entry = '/Users/Alice Smith/Library/Application Support/ai-pier/release/cli.js';
   const calls: string[][] = [];
 
   const identity = inspectUnixPsIdentity(9876, {
-    execPath: '/Users/Alice Smith/ai-pier/node/bin/node',
+    execPath: '/opt/ai-pier/new/bin/node',
     runPs(args, options) {
       calls.push(args);
       assert.equal(options.timeout, 10_000);
@@ -291,6 +293,145 @@ test('managedOwner on darwin matches recorded owner with single ps, returns unde
   );
 });
 
+test('managedOwner on darwin handles legacy non-C locale started timestamps without weakening PID reuse checks', () => {
+  const stateDir = makeStateDir();
+  const pid = 31337;
+  const execPath = '/Users/Test User/ai-pier/node/bin/node';
+  const entry = '/Users/Test User/ai-pier/release/cli.js';
+  const legacyZhStarted = '二 12/23 12:06:01 2026';
+  const cLocaleStarted = 'Tue Dec 23 12:06:01 2026';
+  const inheritedEnv: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin:/bin',
+    LC_ALL: 'zh_CN.UTF-8',
+    LANG: 'zh_CN.UTF-8',
+  };
+
+  writeFileSync(
+    join(stateDir, 'daemon-owner.json'),
+    JSON.stringify({ pid, entry, started: legacyZhStarted, version: '0.16.17' }) + '\n',
+  );
+
+  // a) Non-C legacy started mismatches LC_ALL=C output -> falls back once to
+  //    inherited-env `lstart=` and succeeds on exact match.
+  const matchedCalls: Array<{ args: string[]; options: UnixPsOptions }> = [];
+  const matched = managedOwner(stateDir, pid, undefined, {
+    platform: 'darwin',
+    execPath,
+    env: inheritedEnv,
+    runUnixPs(args, options) {
+      matchedCalls.push({ args, options });
+      if (args.includes('command=')) {
+        assert.equal(options.env.LC_ALL, 'C');
+        return `${cLocaleStarted} ${execPath} ${entry} serve\n`;
+      }
+      assert.deepEqual(args, ['-ww', '-p', String(pid), '-o', 'lstart=']);
+      assert.equal(options.timeout, UNIX_PS_TIMEOUT_MS);
+      assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
+      assert.equal(options.env.LC_ALL, 'zh_CN.UTF-8');
+      assert.equal(options.env.LANG, 'zh_CN.UTF-8');
+      return `${legacyZhStarted}\n`;
+    },
+  });
+  assert.equal(matchedCalls.length, 2);
+  assert.deepEqual(matched, { pid, entry, started: legacyZhStarted, version: '0.16.17' });
+
+  // b) PID reuse: inherited-env `lstart=` differs from persisted non-C timestamp -> returns undefined.
+  let reuseCalls = 0;
+  const reused = managedOwner(stateDir, pid, undefined, {
+    platform: 'darwin',
+    execPath,
+    env: inheritedEnv,
+    runUnixPs(args) {
+      reuseCalls += 1;
+      if (args.includes('command=')) {
+        return `Wed Dec 24 08:00:00 2026 ${execPath} ${entry} serve\n`;
+      }
+      return '三 12/24 08:00:00 2026\n';
+    },
+  });
+  assert.equal(reuseCalls, 2);
+  assert.equal(reused, undefined);
+
+  // b2) Process exits before inherited-env fallback completes -> returns undefined cleanly.
+  const exitedDuringFallback = managedOwner(stateDir, pid, undefined, {
+    platform: 'darwin',
+    execPath,
+    env: inheritedEnv,
+    runUnixPs(args) {
+      if (args.includes('command=')) {
+        return `${cLocaleStarted} ${execPath} ${entry} serve\n`;
+      }
+      throw makePsError({
+        message: 'Command failed: ps -ww -p 31337 -o lstart=',
+        status: 1,
+        signal: null,
+        stdout: '',
+        stderr: '',
+      });
+    },
+  });
+  assert.equal(exitedDuringFallback, undefined);
+
+  // b3) Genuine ETIMEDOUT during inherited-env fallback must still surface.
+  assert.throws(
+    () =>
+      managedOwner(stateDir, pid, undefined, {
+        platform: 'darwin',
+        execPath,
+        env: inheritedEnv,
+        runUnixPs(args) {
+          if (args.includes('command=')) {
+            return `${cLocaleStarted} ${execPath} ${entry} serve\n`;
+          }
+          throw makePsError({
+            message: 'spawnSync ps ETIMEDOUT',
+            code: 'ETIMEDOUT',
+            status: null,
+            signal: 'SIGTERM',
+            stdout: '',
+            stderr: '',
+          });
+        },
+      }),
+    /ETIMEDOUT/,
+  );
+
+  // c) Canonical C-locale started that mismatches must NOT trigger fallback query.
+  writeFileSync(
+    join(stateDir, 'daemon-owner.json'),
+    JSON.stringify({ pid, entry, started: 'Mon Dec 22 08:00:00 2026', version: '0.16.18' }) + '\n',
+  );
+  let canonicalMismatchCalls = 0;
+  const canonicalMismatch = managedOwner(stateDir, pid, undefined, {
+    platform: 'darwin',
+    execPath,
+    env: inheritedEnv,
+    runUnixPs() {
+      canonicalMismatchCalls += 1;
+      return `${cLocaleStarted} ${execPath} ${entry} serve\n`;
+    },
+  });
+  assert.equal(canonicalMismatchCalls, 1);
+  assert.equal(canonicalMismatch, undefined);
+});
+
+test('managedOwner legacy adoption fails closed when entry path no longer exists (ENOENT)', () => {
+  const stateDir = makeStateDir();
+  const pid = 42424;
+  const execPath = '/usr/local/bin/node';
+  const missingEntry = join(stateDir, 'removed-release', 'apps', 'daemon', 'src', 'cli.js');
+
+  const owner = managedOwner(stateDir, pid, undefined, {
+    adoptLegacy: true,
+    platform: 'darwin',
+    execPath,
+    runUnixPs() {
+      return `Tue Dec 23 12:06:01 2026 ${execPath} ${missingEntry} serve\n`;
+    },
+  });
+  assert.equal(owner, undefined);
+});
+
 test(
   'inspectUnixPsIdentity parses real system ps output for the current process',
   { skip: process.platform === 'win32' },
@@ -299,7 +440,35 @@ test(
     assert.ok(result.started && result.started.length > 0);
     assert.match(
       result.started,
-      /^[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$/,
+      /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$/,
     );
+  },
+);
+
+test(
+  'real exited PID is classified as missing by real ps and returns undefined from managedOwner',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    const deadPid = child.pid;
+    assert.ok(deadPid && deadPid > 0);
+    await once(child, 'exit');
+
+    assert.throws(
+      () => inspectUnixPsIdentity(deadPid),
+      (error) => isMissingUnixPsProcessError(error),
+    );
+
+    const stateDir = makeStateDir();
+    writeFileSync(
+      join(stateDir, 'daemon-owner.json'),
+      JSON.stringify({
+        pid: deadPid,
+        entry: '/tmp/pier/cli.js',
+        started: 'Tue Dec 23 12:06:01 2026',
+      }) + '\n',
+    );
+    const owner = managedOwner(stateDir, deadPid, undefined, { platform: 'darwin' });
+    assert.equal(owner, undefined);
   },
 );
