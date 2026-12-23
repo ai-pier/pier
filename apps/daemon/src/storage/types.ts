@@ -194,6 +194,10 @@ export interface DevicesStorage {
   ): Promise<{ hubId: string; ownerId?: string }>;
   authorized(id: string, token: string): Promise<boolean>;
   snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void>;
+  upsertSession(
+    id: string,
+    session: Session,
+  ): Promise<{ previous?: Session; ownerId?: string } | undefined>;
   setMaintenance(id: string, value?: PairedDevice['maintenance']): Promise<void>;
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
   pruneOffline(
@@ -398,6 +402,10 @@ export type DevicesStoreInput =
       ): MaybePromise<{ hubId: string; ownerId?: string }>;
       authorized(id: string, token: string): MaybePromise<boolean>;
       snapshot(id: string, sessions: Session[], issues: SessionList['issues']): MaybePromise<void>;
+      upsertSession(
+        id: string,
+        session: Session,
+      ): MaybePromise<{ previous?: Session; ownerId?: string } | undefined>;
       setMaintenance(id: string, value?: PairedDevice['maintenance']): MaybePromise<void>;
       updateMetadata(
         id: string,

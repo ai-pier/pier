@@ -29,6 +29,7 @@ export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
   'workspace-devices',
   'read',
   'list',
+  'resolve',
   'show',
   'rename',
   'create',

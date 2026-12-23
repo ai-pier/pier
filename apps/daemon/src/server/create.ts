@@ -4,6 +4,7 @@ import {
   PierError,
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
+  normalizeReplySettings,
   replyImageLimits,
   resolvePermissionModeForCeiling,
   agentIdPattern,
@@ -130,11 +131,12 @@ export function registerCreateRoutes(
       const sourceLock = normalizedSourceId
         ? await journal.sessionPermissionLock(normalizedSourceId)
         : undefined;
+      const normalizedInputSettings = normalizeReplySettings(rest.settings);
       const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
         agent: rest.agent,
         cwd: rest.cwd,
         requestId: rest.requestId,
-        settings: rest.settings,
+        settings: normalizedInputSettings,
         ...(chainCallerSessionId && { callerSessionId: chainCallerSessionId }),
         ...(chainSupervisorSessionId && { supervisorSessionId: chainSupervisorSessionId }),
         ...(pluginData && { pluginData }),

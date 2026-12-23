@@ -10,7 +10,7 @@ import { canonicalEventRows } from './event-session-ownership.ts';
 import { type DeviceMaintenance } from '@ai-pier/core';
 import { channel } from 'node:diagnostics_channel';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
-import { PierError, type Activity, type SessionList } from '@ai-pier/core';
+import { PierError, type Session, type SessionResolveSyncMode } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { z } from 'zod';
@@ -35,41 +35,17 @@ import {
   hubWsUrl,
   localSessionId,
   maxDeviceFrame,
-  normalizeWireActivity,
-  normalizeWireNativeGroups,
   rpcFailure,
 } from './device-wire.ts';
+import {
+  normalizeListForWire,
+  normalizeRowsForWire,
+  normalizeSessionForWire,
+} from './device-node-wire.ts';
 import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
 import { registerDevicePluginHandlers } from './device-node-plugins.ts';
 
 import WebSocket from 'ws';
-
-/** Clamp every activity waiting fact and native group list to the wire contract before publishing. */
-function normalizeListForWire(list: SessionList): SessionList {
-  return {
-    ...list,
-    sessions: list.sessions.map((session) => {
-      const nativeGroups = normalizeWireNativeGroups(session.nativeGroups);
-      const { nativeGroups: _rawGroups, ...rest } = session;
-      return {
-        ...rest,
-        ...(nativeGroups && { nativeGroups }),
-        ...(session.activity && { activity: normalizeWireActivity(session.activity) }),
-      };
-    }),
-  };
-}
-
-/** Clamp waiting facts inside event rows without touching the stored cursor. */
-function normalizeRowsForWire<R extends { event: { activity?: Activity } }>(
-  rows: readonly R[],
-): R[] {
-  return rows.map((row) =>
-    row.event.activity
-      ? { ...row, event: { ...row.event, activity: normalizeWireActivity(row.event.activity) } }
-      : row,
-  );
-}
 
 /**
  * Node-side silence watchdog. The hub pings every 15s; the node must tolerate
@@ -128,11 +104,13 @@ export class DeviceNode {
     return 'acknowledged';
   }
   private ready = false;
+  private sessionUpsertSupported = false;
   private agentTools = false;
   private workspaceDiscovery = false;
   private workspaceSessionCreation = false;
   private deviceStreams = false;
   private pumping = false;
+  private activePump?: Promise<void>;
   private closed = false;
   private started = false;
   private attempts = 0;
@@ -232,9 +210,51 @@ export class DeviceNode {
     }
     this.activeStreams.clear();
   }
+  get deviceId(): string {
+    return this.store.id;
+  }
+  get deviceName(): string {
+    return this.store.name;
+  }
   bindEvents(events: EventStoreInput, directory: SessionDirectory) {
     this.events = asEventStorage(events);
     this.directory = directory;
+  }
+  /**
+   * Immediately replicate a single resolved session to the connected Hub:
+   * - Incremental `session.upsert` RPC when the Hub advertises `sessionUpsert`.
+   * - Immediate `pump()` fallback when connected to an older Hub.
+   * - `{ synced: false, syncMode: 'offline' }` when disconnected.
+   */
+  async syncSession(
+    session: Session,
+  ): Promise<{ synced: boolean; syncMode: SessionResolveSyncMode }> {
+    const rpc = this.rpc;
+    if (!this.ready || !rpc || this.socket?.readyState !== WebSocket.OPEN) {
+      return { synced: false, syncMode: 'offline' };
+    }
+    if (this.sessionUpsertSupported) {
+      try {
+        await rpc.sendRequest('session.upsert', { session: normalizeSessionForWire(session) });
+        return { synced: true, syncMode: 'incremental' };
+      } catch (error) {
+        if (this.rpc !== rpc || !this.ready || this.socket?.readyState !== WebSocket.OPEN) {
+          return { synced: false, syncMode: 'offline' };
+        }
+        return fromRpc(error);
+      }
+    }
+    clearTimeout(this.eventTimer);
+    this.eventTimer = undefined;
+    if (this.activePump) await this.activePump;
+    if (!this.ready || this.rpc !== rpc || this.socket?.readyState !== WebSocket.OPEN) {
+      return { synced: false, syncMode: 'offline' };
+    }
+    await this.pump();
+    if (!this.ready || this.rpc !== rpc || this.socket?.readyState !== WebSocket.OPEN) {
+      return { synced: false, syncMode: 'offline' };
+    }
+    return { synced: true, syncMode: 'catalog_pump' };
   }
   status() {
     return this.connectionState;
@@ -293,6 +313,7 @@ export class DeviceNode {
     this.rpc?.dispose();
     this.rpc = undefined;
     this.ready = false;
+    this.sessionUpsertSupported = false;
     this.teardownActiveStreams(4001, 'device leaving hub');
     old?.close(1000, 'device leaving hub');
     this.started = false;
@@ -332,6 +353,7 @@ export class DeviceNode {
     this.rpc?.dispose();
     this.rpc = undefined;
     this.ready = false;
+    this.sessionUpsertSupported = false;
     this.teardownActiveStreams(4001, 'device reconnecting');
     old?.terminate();
     this.attempts = 0;
@@ -407,6 +429,7 @@ export class DeviceNode {
       this.rpc?.dispose();
       this.rpc = undefined;
       this.ready = false;
+      this.sessionUpsertSupported = false;
       this.teardownActiveStreams(4001, 'device link closed');
       clearTimeout(this.eventTimer);
       this.eventTimer = undefined;
@@ -429,7 +452,15 @@ export class DeviceNode {
     }, ms);
     this.eventTimer.unref();
   }
-  private async pump() {
+  private pump(): Promise<void> {
+    if (this.activePump) return this.activePump;
+    const run = this.pumpOnce().finally(() => {
+      if (this.activePump === run) this.activePump = undefined;
+    });
+    this.activePump = run;
+    return run;
+  }
+  private async pumpOnce() {
     const rpc = this.rpc,
       socket = this.socket,
       hub = await this.store.joined(),
@@ -515,15 +546,18 @@ export class DeviceNode {
   private handlers(rpc: ReturnType<typeof connection>, hubId: string) {
     let handshakeNotice: DeviceMaintenance | undefined;
     let sendPermissionPolicy = false;
+    this.sessionUpsertSupported = false;
     rpc.onNotification('capabilities', (input: unknown) => {
       const capabilities = deviceCapabilitiesSchema.safeParse(input);
       if (!capabilities.success) {
         sendPermissionPolicy = false;
+        this.sessionUpsertSupported = false;
         this.logFn?.('warn', 'Invalid Hub capability acknowledgement');
         return;
       }
       if (capabilities.data.chunkedRpc === true) rpc.enableChunkedRpc();
       sendPermissionPolicy = capabilities.data.sendPermissionPolicy === true;
+      this.sessionUpsertSupported = capabilities.data.sessionUpsert === true;
     });
     rpc.onNotification('ready', (value: unknown) => {
       const ready = z

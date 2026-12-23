@@ -85,6 +85,8 @@ export interface ReplySettings {
   permissionMode?: string;
   /** Model provider profile ID ('native' or a configured proxy gateway ID). */
   provider?: string;
+  /** Optional per-call list of tool names disallowed for this session/fork (fail-closed if unsupported). */
+  disallowedTools?: string[];
 }
 
 export type ReplySettingsConflictField = keyof ReplySettings;

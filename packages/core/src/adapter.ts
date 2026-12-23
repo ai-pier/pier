@@ -214,6 +214,7 @@ export interface Adapter {
   readQuotaAttribution?(nativeId: string): Promise<LocalSessionQuotaAttribution>;
   readonly supportsTurnDelivery?: boolean;
   readonly supportsPierMcp?: boolean;
+  readonly supportsDisallowedTools?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];
   readonly forkRequiresPrompt?: boolean;
   pierMcpAccess?(nativeId: string): PierMcpAccess | undefined;
@@ -249,6 +250,8 @@ export interface Adapter {
   list(reportIssue?: (error: PierError) => void, scan?: CatalogScan): Promise<NativeSession[]>;
   /** Resolve authoritative identity and project scope without materializing history or activity. */
   locate?(nativeId: string): Promise<Pick<NativeSession, 'nativeId' | 'cwd'>>;
+  /** Resolve a native session from runtime-specific lookup hints without scanning `list()`. */
+  resolveNativeSession?(hint: Readonly<Record<string, string>>): Promise<NativeSession | undefined>;
   lookup(nativeId: string): Promise<NativeSession>;
   read(nativeId: string, options?: DetailReadOptions): Promise<NativeDetail>;
   readObserved?(nativeId: string, request: HistoryObservationRequest): Promise<NativeObservation>;

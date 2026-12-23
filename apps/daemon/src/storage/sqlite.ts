@@ -57,6 +57,9 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async snapshot(id, sessions, issues) {
       store.snapshot(id, sessions, issues);
     },
+    async upsertSession(id, session) {
+      return store.upsertSession(id, session);
+    },
     async setMaintenance(id, value) {
       store.setMaintenance(id, value);
     },
@@ -424,6 +427,9 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     },
     async catalog(list, visible, agents, scan) {
       store.catalog(list, visible, agents, scan);
+    },
+    async upsertCatalogSession(session) {
+      store.upsertCatalogSession(session);
     },
     async known(id) {
       return store.known(id);

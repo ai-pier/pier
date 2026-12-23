@@ -132,6 +132,8 @@ export interface EventStorage {
     agents: Agent[],
     scan?: CatalogScanOptions,
   ): Promise<void>;
+  /** Atomically upsert a single local catalog session and advance catalog/directory revisions without full reconcile. */
+  upsertCatalogSession(session: Session): Promise<void>;
   known(id: string): Promise<boolean>;
   pending(): Promise<string[]>;
   detail(detail: Detail, history?: HistoryObservation, work?: ObservationWork): Promise<void>;
@@ -209,6 +211,7 @@ export type EventStoreInput =
         agents: Agent[],
         scan?: CatalogScanOptions,
       ): MaybePromise<void>;
+      upsertCatalogSession(session: Session): MaybePromise<void>;
       known(id: string): MaybePromise<boolean>;
       pending(): MaybePromise<string[]>;
       detail(

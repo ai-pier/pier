@@ -1,6 +1,7 @@
 import { readQuotaAttribution } from './quota-attribution.ts';
+import { resolveSessionRequest } from './session-resolve.ts';
 import type { Conversation } from '@ai-pier/core/agent-view';
-import type { Agent, ReplyImage } from '@ai-pier/core';
+import type { Agent, ReplyImage, ResolveSessionInput } from '@ai-pier/core';
 import type {
   Approval,
   CreateSessionShareInput,
@@ -90,6 +91,10 @@ export class PierClient extends WorkspaceClient {
   /** Lightweight source attribution, with no transcript or quota account data required. */
   quotaAttribution(sessionId: string, options: { signal?: AbortSignal } = {}) {
     return readQuotaAttribution(this, sessionId, options);
+  }
+  /** Resolve a native session directly by nativeId or adapter hint without scanning the full catalog. */
+  resolveSession(input: ResolveSessionInput, options: { signal?: AbortSignal } = {}) {
+    return resolveSessionRequest((path, init) => this.request(path, init), input, options);
   }
 
   /** Reuse this transport and authorization only within the configured origin. */

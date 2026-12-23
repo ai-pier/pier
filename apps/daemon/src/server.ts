@@ -55,6 +55,7 @@ import { registerDeviceRoutes } from './server/devices.ts';
 import { registerWorkspaceRoutes } from './server/workspace.ts';
 import { registerWorkspaceSettingsRoutes } from './server/workspace-settings.ts';
 import { registerCatalogRoutes } from './server/catalog.ts';
+import { registerSessionResolveRoutes } from './server/session-resolve.ts';
 import { registerCreateRoutes } from './server/create.ts';
 import { registerMessageRoutes } from './server/messages.ts';
 import { registerForkRoutes } from './server/fork.ts';
@@ -244,8 +245,8 @@ function createRuntime({
   const directory = new SessionDirectory(events, service, shutdown.signal, (list) =>
     annotateCatalog(list),
   );
-  const localDeviceId = hub?.store.id ?? hostname();
-  const localDeviceName = hub?.store.name ?? hostname();
+  const localDeviceId = hub?.store.id ?? node?.deviceId ?? hostname();
+  const localDeviceName = hub?.store.name ?? node?.deviceName ?? hostname();
   const quotaStore = quotaInput ? undefined : new QuotaStore(journal.directory);
   const quota =
     quotaInput ??
@@ -517,6 +518,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerWorkspaceRoutes(api, context);
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);
+      registerSessionResolveRoutes(api, context);
       registerQuotaAttributionRoutes(api, context);
       registerCreateRoutes(api, context);
       registerMessageRoutes(api, context);

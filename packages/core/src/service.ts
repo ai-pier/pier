@@ -55,6 +55,11 @@ import { ServiceOwnership } from './session-ownership-service.ts';
 import { ObserveScopeCache, type ObservedScope } from './observe-scope-cache.ts';
 import { collectLocalSessionCatalog } from './session-catalog.ts';
 import type { SessionOwnershipStore } from './session-ownership.ts';
+import {
+  resolveNativeSessionFromBindings,
+  type ResolveNativeSessionParams,
+} from './service-resolve.ts';
+import { assertAdapterSupportsDisallowedTools, normalizeReplySettings } from './tool-policy.ts';
 
 export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
@@ -365,6 +370,24 @@ export class PierService {
   /** The originating machine's native sources, excluding any federated devices. */
   async localList(scan: CatalogScan = 'reconcile'): Promise<SessionList> {
     return (await this.localCatalogScan(scan)).list;
+  }
+
+  /** Resolve a single native session directly by nativeId or adapter hint without scanning `list()`. */
+  resolveSession(input: ResolveNativeSessionParams): Promise<Session> {
+    return resolveNativeSessionFromBindings(input, {
+      bindings: this.bindings,
+      visible: this.visible,
+      ownership: this.ownership,
+      summary: (id, adapter, session) => this.summary(id, adapter, session),
+      onVisibleResolved: (id, cwd, agent) => {
+        this.visibilityExcluded.delete(id);
+        this.observeScopes.remember({ id, cwd, agent }, this.ownership.generation);
+      },
+      onVisibilityExcluded: (id) => {
+        this.observeScopes.forget(id);
+        this.visibilityExcluded.add(id);
+      },
+    });
   }
 
   async authorize(id: string, write = false) {
@@ -685,6 +708,7 @@ export class PierService {
     settings?: ReplySettings,
     pierMcp?: PierMcpAccess,
   ) {
+    const normalizedSettings = normalizeReplySettings(settings);
     const sources = [...this.bindings].filter(
       ([, adapter]) => adapter.agent === agent && adapter.create,
     );
@@ -696,9 +720,10 @@ export class PierService {
       throw new PierError('image_input_unavailable', '此来源不支持图片输入。', 409);
     if (pierMcp && !adapterSupportsMcp(adapter))
       throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
+    assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     if (
-      settings?.provider &&
-      settings.provider !== nativeProviderId &&
+      normalizedSettings?.provider &&
+      normalizedSettings.provider !== nativeProviderId &&
       !adapter.supportedWireApis?.length
     )
       throw new PierError('provider_unavailable', '当前运行时暂不支持切换代理模型通道。', 409);
@@ -706,11 +731,11 @@ export class PierService {
       cwd: directory,
       session: source + '.' + requestId,
       deliver: async (onStream?: (id: string, update: NativeStreamUpdate) => void) => {
-        await validatePermission(adapter, settings?.permissionMode);
+        await validatePermission(adapter, normalizedSettings?.permissionMode);
         if (
-          (settings?.model || settings?.effort) &&
+          (normalizedSettings?.model || normalizedSettings?.effort) &&
           !adapter.createModels &&
-          (!settings?.provider || settings.provider === nativeProviderId)
+          (!normalizedSettings?.provider || normalizedSettings.provider === nativeProviderId)
         )
           throw new PierError(
             'reply_settings_unavailable',
@@ -720,14 +745,14 @@ export class PierService {
             {
               reason: 'managed',
               fields: [
-                ...(settings.model ? ['model'] : []),
-                ...(settings.effort ? ['effort'] : []),
+                ...(normalizedSettings.model ? ['model'] : []),
+                ...(normalizedSettings.effort ? ['effort'] : []),
               ],
-              requested: settings,
+              requested: normalizedSettings,
             },
           );
         const receipt = await mcpScope.run({ requestId }, () =>
-          adapter.create!(directory, text, images, settings, {
+          adapter.create!(directory, text, images, normalizedSettings, {
             requestId,
             ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
             ...(onStream && {
@@ -777,10 +802,12 @@ export class PierService {
     this.authorizeDirectory(forkableDetail.session.cwd);
     const source = id.slice(0, id.lastIndexOf('.'));
     const { text, images, settings, pierMcp, requestId } = options;
+    const normalizedSettings = normalizeReplySettings(settings);
     if (images?.length && !adapter.supportsImageInput)
       throw new PierError('image_input_unavailable', '此来源不支持图片输入。', 409);
     if (pierMcp && !adapterSupportsMcp(adapter))
       throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
+    assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     if (adapter.forkRequiresPrompt && !text?.trim() && !images?.length)
       throw new PierError('fork_prompt_required', '当前运行时 Fork 会话时需要提供首条消息。', 400);
     return {
@@ -789,13 +816,13 @@ export class PierService {
       session: source + '.' + requestId,
       deliver: async (onStream?: (sessionId: string, update: NativeStreamUpdate) => void) => {
         await this.authorize(id, true);
-        await validatePermission(adapter, settings?.permissionMode, nativeId);
+        await validatePermission(adapter, normalizedSettings?.permissionMode, nativeId);
         this.ownership.assertRecord(id, true);
         const receipt = await mcpScope.run({ requestId }, () =>
           adapter.fork!(nativeId, {
             ...(text !== undefined && { text }),
             ...(images?.length && { images }),
-            ...(settings && { settings }),
+            ...(normalizedSettings && { settings: normalizedSettings }),
             ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
             requestId,
             ...(onStream && {
@@ -825,11 +852,13 @@ export class PierService {
     requestId?: string,
     delivery?: TurnDelivery,
   ) {
+    const normalizedSettings = normalizeReplySettings(settings);
     const { adapter, nativeId, session } = await this.authorize(id, true);
+    assertAdapterSupportsDisallowedTools(adapter, normalizedSettings);
     const currentProvider =
       adapter.sessionProvider?.(nativeId) ??
       ('provider' in session && session.provider ? session.provider : nativeProviderId);
-    if (settings?.provider && settings.provider !== currentProvider) {
+    if (normalizedSettings?.provider && normalizedSettings.provider !== currentProvider) {
       throw new PierError(
         'fork_required',
         '切换已有会话的模型通道需要 Fork 为新会话，请确认后执行 Fork。',
@@ -843,19 +872,19 @@ export class PierService {
         await this.authorize(id, true);
         if (delivery && (!adapter.supportsTurnDelivery || !requestId))
           throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
-        if (delivery && settings)
+        if (delivery && normalizedSettings)
           throw new PierError(
             'reply_settings_unavailable',
             '运行中发送不能更改本轮设置。',
             409,
             undefined,
-            { reason: 'active_turn', fields: Object.keys(settings) as string[] },
+            { reason: 'active_turn', fields: Object.keys(normalizedSettings) as string[] },
           );
-        await validatePermission(adapter, settings?.permissionMode, nativeId);
+        await validatePermission(adapter, normalizedSettings?.permissionMode, nativeId);
         if (images?.length && !adapter.supportsImageInput)
           throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
         if (
-          (settings?.model || settings?.effort) &&
+          (normalizedSettings?.model || normalizedSettings?.effort) &&
           !adapter.replyModels &&
           currentProvider === nativeProviderId
         )
@@ -867,22 +896,22 @@ export class PierService {
             {
               reason: 'managed',
               fields: [
-                ...(settings.model ? ['model'] : []),
-                ...(settings.effort ? ['effort'] : []),
+                ...(normalizedSettings.model ? ['model'] : []),
+                ...(normalizedSettings.effort ? ['effort'] : []),
               ],
-              requested: settings,
+              requested: normalizedSettings,
             },
           );
         this.ownership.assertRecord(id, true);
         const receipt = await mcpScope.run({ nativeId, sessionId: id }, () =>
           requestId
-            ? adapter.send(nativeId, text, images, settings, {
+            ? adapter.send(nativeId, text, images, normalizedSettings, {
                 requestId,
                 ...(delivery && { delivery }),
                 ...(onStream && { onStream }),
               })
-            : settings
-              ? adapter.send(nativeId, text, images, settings)
+            : normalizedSettings
+              ? adapter.send(nativeId, text, images, normalizedSettings)
               : images?.length
                 ? adapter.send(nativeId, text, images)
                 : adapter.send(nativeId, text),

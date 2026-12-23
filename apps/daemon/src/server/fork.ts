@@ -6,6 +6,7 @@ import {
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
   nativeProviderId,
+  normalizeReplySettings,
   replyImageLimits,
   resolvePermissionModeForCeiling,
   type Detail,
@@ -93,7 +94,7 @@ export function registerForkRoutes(
       const {
         text: rawText,
         images,
-        settings,
+        settings: rawSettings,
         mentions,
         pierMcp,
         maxPermissionMode,
@@ -103,6 +104,7 @@ export function registerForkRoutes(
         requestId,
         agent: targetAgentRaw,
       } = req.body;
+      const settings = normalizeReplySettings(rawSettings);
       assertMentionsAllowed(shareGrants.has(req), mentions);
       const principal = principals.get(req);
       const sourceId = req.params.id;
@@ -475,10 +477,7 @@ export function registerForkRoutes(
       if (service instanceof FederatedService && remoteRef) {
         const remoteSourceSummary =
           sourceDetail?.session ??
-          (await service
-            .list()
-            .then((catalog) => catalog.sessions.find((session) => session.id === sourceId))
-            .catch(() => undefined));
+          (await service.hub.cachedSession(sourceId).catch(() => undefined));
         const lineageMeta = {
           agent: remoteSourceSummary?.agent ?? remoteRef.session.split('.')[0] ?? '',
           cwd: remoteSourceSummary?.cwd ?? '',

@@ -227,6 +227,35 @@ export class DevicesStore {
       .run(JSON.stringify(complete), JSON.stringify(issues), new Date().toISOString(), id);
   }
 
+  upsertSession(
+    id: string,
+    session: Session,
+  ): { previous?: Session; ownerId?: string } | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT sessions,owner_id FROM devices WHERE id=?').get(id) as
+        | { sessions: string; owner_id?: string | null }
+        | undefined;
+      if (!row) {
+        this.db.exec('COMMIT');
+        return undefined;
+      }
+      const list = JSON.parse(String(row.sessions)) as Session[];
+      const index = list.findIndex((item) => item.id === session.id);
+      const previous = index >= 0 ? list[index] : undefined;
+      if (index >= 0) list[index] = session;
+      else list.push(session);
+      this.db
+        .prepare('UPDATE devices SET sessions=?,last_seen=? WHERE id=?')
+        .run(JSON.stringify(list), new Date().toISOString(), id);
+      this.db.exec('COMMIT');
+      return { previous, ...(row.owner_id ? { ownerId: String(row.owner_id) } : {}) };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   setMaintenance(id: string, value?: PairedDevice['maintenance']) {
     this.db
       .prepare('UPDATE devices SET maintenance=? WHERE id=?')

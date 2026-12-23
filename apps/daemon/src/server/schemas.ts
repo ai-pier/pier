@@ -1,5 +1,7 @@
 import { replyImageSchema } from '../reply-images.ts';
 import {
+  disallowedToolNamePattern,
+  disallowedToolsLimits,
   historyLimits,
   peerMessageReplyModes,
   peerSessionIdPattern,
@@ -31,6 +33,7 @@ export const replySettingsSchema = {
     { required: ['effort'] },
     { required: ['permissionMode'] },
     { required: ['provider'] },
+    { required: ['disallowedTools'] },
   ],
   additionalProperties: false,
   properties: {
@@ -38,6 +41,16 @@ export const replySettingsSchema = {
     effort: { type: 'string', maxLength: 32, pattern: '\\S' },
     permissionMode: { type: 'string', maxLength: 64, pattern: '\\S' },
     provider: { type: 'string', pattern: providerIdPattern.source },
+    disallowedTools: {
+      type: 'array',
+      maxItems: disallowedToolsLimits.maxItems,
+      items: {
+        type: 'string',
+        minLength: 1,
+        maxLength: disallowedToolsLimits.maxLength,
+        pattern: disallowedToolNamePattern.source,
+      },
+    },
   },
 };
 export const sessionMentionsSchema = {

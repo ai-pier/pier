@@ -263,6 +263,7 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   // Sessions & conversation discovery/reads/writes
   'GET /api/sessions': ['pier list'],
   'GET /api/sessions/search': ['pier find'],
+  'POST /api/sessions/resolve': ['pier resolve'],
   'GET /api/sessions/:id': ['pier show', 'pier approvals'],
   'GET /api/sessions/:id/conversation': ['pier read'],
   'PATCH /api/sessions/:id': ['pier rename'],
