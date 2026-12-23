@@ -13,11 +13,14 @@
 :where([data-pier-ui]) .flow-sync-toggle,
 :where([data-pier-ui]) .flow-sync-action {
   appearance: none;
-  border: 0;
   background: transparent;
   color: inherit;
   cursor: pointer;
   font: inherit;
+}
+
+:where([data-pier-ui]) .flow-sync-toggle {
+  border: 0;
 }
 
 :where([data-pier-ui]) .flow-sync-toggle {
@@ -131,16 +134,42 @@
 }
 
 :where([data-pier-ui]) .flow-sync-copy p {
-  margin: 0 0 5px;
+  margin: 0 0 8px;
   white-space: pre-wrap;
+}
+
+:where([data-pier-ui]) .flow-sync-actions,
+:where([data-pier-ui]) .flow-submission-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .flow-submission-actions {
+  justify-content: flex-end;
 }
 
 :where([data-pier-ui]) .flow-sync-action {
   min-height: 28px;
   padding: 3px 8px;
+  border: 1px solid var(--pier-border, #dcdde2);
   border-radius: 6px;
   color: var(--pier-text-muted, var(--pier-muted, #696a73));
   font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .flow-sync-action:hover:not(:disabled) {
+  color: var(--pier-text, #282a33);
+}
+
+:where([data-pier-ui]) .flow-sync-action:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 :where([data-pier-ui]).flow-submission-preview {
@@ -156,9 +185,10 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
-  gap: 2px 6px;
-  margin-top: 4px;
+  gap: 4px 8px;
+  margin-top: 6px;
   text-align: end;
+  max-width: 100%;
 }
 
 :where([data-pier-ui]) .flow-output-status {

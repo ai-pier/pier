@@ -71,6 +71,7 @@ export function Transcript({
   toolBodyLoader,
   submissionView,
   initialSubmission,
+  canInterrupt = false,
   onOpenMention,
   onOpenFile,
   messageActions,
@@ -84,11 +85,12 @@ export function Transcript({
   toolBodyLoader?: PierToolBodyLoader;
   submissionView: ReturnType<typeof useSubmissionPreviews>;
   initialSubmission?: InitialSubmissionPreview;
+  canInterrupt?: boolean;
   onOpenMention?(mention: ParsedSessionMention): void;
   onOpenFile?(ref: FileLinkRef): void;
   messageActions?: ThreadMessageFlowActions;
 }) {
-  const { isEn } = useLocale();
+  const { locale, isEn } = useLocale();
   const { messages, session } = detail;
   const { pending: submissions, copies, imagePreviews } = submissionView;
   const [trackedSessionId, setTrackedSessionId] = useState(session.id);
@@ -339,6 +341,7 @@ export function Transcript({
               text={initialSubmission.text}
               at={initialSubmission.at}
               accepted
+              locale={locale}
               mentions={initialSubmission.mentions?.map((m) => ({
                 sessionId: m.sessionId,
                 title: m.title || m.sessionId,
@@ -351,6 +354,9 @@ export function Transcript({
           )}
           <TranscriptSubmissions
             sessionId={session.id}
+            detail={detail}
+            client={client}
+            canInterrupt={canInterrupt}
             submissionView={submissionView}
             onOpenMention={onOpenMention}
           />

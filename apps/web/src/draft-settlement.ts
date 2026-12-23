@@ -21,13 +21,21 @@ export function settleDraft(
   // owns them until the exact native input and its thumbnails are ready.
   if (current.requestDelivery?.mode !== 'queue') {
     const { text, mentions, images } = current;
+    const effectiveSubmittedAt =
+      typeof submittedAt === 'number' && Number.isFinite(submittedAt) && submittedAt > 0
+        ? submittedAt
+        : typeof current.updatedAt === 'number' &&
+            Number.isFinite(current.updatedAt) &&
+            current.updatedAt > 0
+          ? current.updatedAt
+          : Date.now();
     saveDraft(sentDraftId(id, requestId), {
       requestId,
       text,
       mentions,
       images,
       receiptClientId: receipt?.clientMessageId,
-      submittedAt,
+      submittedAt: effectiveSubmittedAt,
     });
   } else if (current.images?.length) void discardImages(current.images);
   write(id, { text: '', settings: current.settings });

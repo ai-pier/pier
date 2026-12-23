@@ -1,11 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Detail } from '@ai-pier/core';
 import { RunningBar as StatusBar, type RunningBarProps } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
-import { usePierKeys } from './pier-cache.ts';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
+import { useTurnInterrupt } from './useTurnInterrupt.ts';
 
 /** Scope a manual request to the exact observed turn, including its receipt after reconnecting. */
 function Interrupt({
@@ -21,21 +20,9 @@ function Interrupt({
   stale: boolean;
   questionOpen: boolean;
 }) {
-  const cache = useQueryClient();
-  const keys = usePierKeys();
   const { pick } = useLocale();
-  const request = useRef<string>(undefined);
-  const busy = useRef(false);
   const button = useRef<HTMLButtonElement>(null);
-  const mutation = useMutation({
-    mutationKey: ['interrupt', sessionId, turnId],
-    mutationFn: (requestId: string) => client.interrupt(sessionId, turnId, requestId),
-    onSettled: () => {
-      busy.current = false;
-      void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
-      void cache.invalidateQueries({ queryKey: keys.catalog });
-    },
-  });
+  const interrupt = useTurnInterrupt(sessionId, turnId, client);
   useEffect(() => {
     if (questionOpen) return;
     function shortcut(e: KeyboardEvent) {
@@ -65,26 +52,21 @@ function Interrupt({
   }, [questionOpen]);
   return (
     <>
-      {mutation.error && (
+      {interrupt.error && (
         <span role="alert" className="run-error">
-          {problem(mutation.error)}
+          {problem(interrupt.error)}
         </span>
       )}
       <button
         className="run-interrupt"
         ref={button}
         type="button"
-        disabled={stale || mutation.isPending || mutation.isSuccess}
-        onClick={() => {
-          if (busy.current) return;
-          busy.current = true;
-          request.current ??= crypto.randomUUID();
-          mutation.mutate(request.current);
-        }}
+        disabled={stale || interrupt.isPending || interrupt.isSuccess}
+        onClick={interrupt.trigger}
       >
-        {mutation.isSuccess ? (
+        {interrupt.isSuccess ? (
           pick('已请求中断', 'Interrupt requested')
-        ) : mutation.isPending ? (
+        ) : interrupt.isPending ? (
           pick('正在中断…', 'Interrupting…')
         ) : (
           <>

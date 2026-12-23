@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { useMutation, useMutationState, useQueries, useQueryClient } from '@tanstack/react-query';
 import type { PierClient, ReplySettings } from '@ai-pier/sdk';
 import {
@@ -11,7 +11,11 @@ import {
 import type { LocalImagePreview } from '@ai-pier/react';
 
 import { usePierKeys } from './pier-cache.ts';
-import { subscribeComposerDraft, writeComposerDraft } from './composer-draft.ts';
+import {
+  requestComposerFocus,
+  subscribeComposerDraft,
+  writeComposerDraft,
+} from './composer-draft.ts';
 import { loadDraft, sentDraftId, sentDrafts } from './environment.ts';
 import {
   discardImages,
@@ -19,6 +23,13 @@ import {
   draftImageUrl,
   type DraftImage,
 } from './draft-images.ts';
+import {
+  buildRestoredComposerDraft,
+  evaluateAttachmentsOnlySync,
+  evaluateUnlinkedSubmission,
+  findEarliestMessageTimestamp,
+} from './submission-reconcile.ts';
+
 export interface Outgoing {
   storageNamespace?: string;
   delivery?: TurnDelivery;
@@ -28,24 +39,78 @@ export interface Outgoing {
   text: string;
   settings?: ReplySettings;
 }
+
 interface AcceptedSend {
   receipt: Receipt;
   images?: ReplyImage[];
+  cancelled?: boolean;
 }
-interface Preview {
+
+export interface SubmissionPreviewItem {
   outgoing: Outgoing;
   status: 'pending' | 'success';
   at?: number;
   unlinked?: boolean;
   attachmentsOnly?: boolean;
+  cancelSend?: () => void;
+  restoreToComposer?: () => void;
   removeCopy?: () => void;
+}
+
+interface InflightSendEntry {
+  controller: AbortController;
+  cancelled: boolean;
+}
+
+const inflightSends = new Map<string, InflightSendEntry>();
+
+function inflightKey(sessionId: string, requestId: string): string {
+  return `${sessionId}\0${requestId}`;
+}
+
+export class SendCancelledError extends Error {
+  constructor() {
+    super('Send cancelled by user');
+    this.name = 'SendCancelledError';
+  }
+}
+
+export function isSendCancelledError(error: unknown): boolean {
+  return error instanceof SendCancelledError;
+}
+
+/** Register an AbortController for an in-flight session send so previews can cancel it cleanly. */
+export function registerInflightSend(
+  sessionId: string,
+  requestId: string,
+): {
+  entry: InflightSendEntry;
+  cleanup: () => void;
+} {
+  const key = inflightKey(sessionId, requestId);
+  const entry: InflightSendEntry = { controller: new AbortController(), cancelled: false };
+  inflightSends.set(key, entry);
+  return {
+    entry,
+    cleanup: () => {
+      if (inflightSends.get(key) === entry) inflightSends.delete(key);
+    },
+  };
 }
 
 /** Only a native input with this request identity takes over a local copy.
  * The receipt alone never identifies which user message opened a turn. */
-export function useSubmissionPreviews({ messages, session }: Detail) {
+export function useSubmissionPreviews(detail: Detail) {
+  const { messages, session, access, steerableTurnId, queueableTurnId } = detail;
   const cache = useQueryClient();
   const [decoded, setDecoded] = useState(() => new Set<string>());
+  const [clockTick, setClockTick] = useState(0);
+  const now = Date.now();
+  const canCompose =
+    access.mode === 'reply' ||
+    access.reasonCode === 'session_in_use' ||
+    Boolean(steerableTurnId || queueableTurnId);
+
   const mutations = useMutationState({
     filters: { mutationKey: ['reply', session.id], exact: true },
     select: (mutation) => ({
@@ -59,7 +124,7 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
   const keys = useSyncExternalStore(subscribeComposerDraft, () =>
     JSON.stringify(sentDrafts(session.id)),
   );
-  type Send = Preview & {
+  type Send = SubmissionPreviewItem & {
     mutation?: (typeof mutations)[number]['mutation'];
     clientId?: string;
     images?: ReplyImage[];
@@ -79,6 +144,7 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
   }
   for (const { mutation, outgoing, status, result, at } of mutations) {
     if (status !== 'success' && status !== 'pending') continue;
+    if (result?.cancelled) continue;
     sends.set(outgoing.requestId, {
       mutation,
       outgoing,
@@ -94,18 +160,87 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
   const locals = new Map(photos.map((photo, i) => [photo.key, loaded[i].data]));
   const imagePreviews = new Map<string, LocalImagePreview>();
   const photosInThread = new Set<string>();
-  const pending: Preview[] = [];
-  const copies: Preview[] = [];
+  const pending: SubmissionPreviewItem[] = [];
+  const copies: SubmissionPreviewItem[] = [];
   const settled: Send[] = [];
-  function release({ mutation, outgoing, stored }: Send) {
+
+  function release({ mutation, outgoing, stored }: Send, options?: { preserveImages?: boolean }) {
     if (mutation) cache.getMutationCache().remove(mutation);
     if (stored) {
       writeComposerDraft(sentDraftId(session.id, outgoing.requestId), { text: '' });
-      if (outgoing.images?.length) void discardImages(outgoing.images);
+      if (!options?.preserveImages && outgoing.images?.length) {
+        const activeDraftKeys = new Set(
+          (loadDraft(session.id).images ?? []).map((image) => image.key),
+        );
+        const unreferenced = outgoing.images.filter((image) => !activeDraftKeys.has(image.key));
+        if (unreferenced.length) void discardImages(unreferenced);
+      }
     }
-    for (const photo of outgoing.images ?? [])
-      cache.removeQueries({ queryKey: draftImageOptions(photo).queryKey, exact: true });
+    if (!options?.preserveImages) {
+      for (const photo of outgoing.images ?? [])
+        cache.removeQueries({ queryKey: draftImageOptions(photo).queryKey, exact: true });
+    }
   }
+
+  function restoreCopyToComposer(send: Send) {
+    const current = loadDraft(session.id);
+    const nextDraft = buildRestoredComposerDraft(current, {
+      requestId: send.outgoing.requestId,
+      text: send.outgoing.text,
+      mentions: send.outgoing.mentions,
+      images: send.outgoing.images,
+    });
+    writeComposerDraft(session.id, nextDraft);
+    release(send, { preserveImages: true });
+    requestComposerFocus(session.id);
+  }
+
+  function cancelPendingSend(send: Send) {
+    const entry = inflightSends.get(inflightKey(session.id, send.outgoing.requestId));
+    if (entry) {
+      entry.cancelled = true;
+      entry.controller.abort();
+    }
+    if (send.mutation) {
+      cache.getMutationCache().remove(send.mutation);
+    }
+    const current = loadDraft(session.id);
+    const nextDraft = buildRestoredComposerDraft(current, {
+      requestId: send.outgoing.requestId,
+      text: send.outgoing.text,
+      mentions: send.outgoing.mentions,
+      images: send.outgoing.images,
+    });
+    writeComposerDraft(session.id, nextDraft);
+    requestComposerFocus(session.id);
+  }
+
+  // Pass 1: collect strict exact-ID matches so auto-reconcile never claims another send's message.
+  const exactMatches = new Map<string, { input: Detail['messages']; linked: boolean }>();
+  const claimedMessageIds = new Set<string>();
+  const allLocalRequestIds = new Set<string>(sends.keys());
+  for (const send of sends.values()) {
+    if (send.outgoing.delivery?.mode === 'queue') continue;
+    const { requestId } = send.outgoing;
+    const input = messages.filter((m) => m.role === 'user' && m.sourceMessageId === requestId);
+    const linked =
+      input.length > 0 &&
+      (send.clientId === undefined || send.clientId === requestId) &&
+      input.every((m) => m.turnId === input[0].turnId);
+    exactMatches.set(requestId, { input, linked });
+    if (linked) {
+      for (const message of input) claimedMessageIds.add(message.id);
+    }
+  }
+
+  const earliestMessageAt = findEarliestMessageTimestamp(messages);
+  let nextDeadline: number | undefined;
+  function trackDeadline(deadline: number | undefined) {
+    if (deadline === undefined) return;
+    nextDeadline = nextDeadline === undefined ? deadline : Math.min(nextDeadline, deadline);
+  }
+
+  // Pass 2: reconcile, classify, and attach actions.
   for (const send of sends.values()) {
     const { status, outgoing, clientId } = send;
     if (outgoing.delivery?.mode === 'queue') {
@@ -114,27 +249,83 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
     }
     const { requestId, images = [] } = outgoing;
     for (const photo of images) photosInThread.add(photo.key);
-    const input = messages.filter((m) => m.role === 'user' && m.sourceMessageId === requestId);
-    const linked =
-      input.length > 0 &&
-      (clientId === undefined || clientId === requestId) &&
-      input.every((m) => m.turnId === input[0].turnId);
+    const exact = exactMatches.get(requestId);
+    const input = exact?.input ?? [];
+    const linked = exact?.linked ?? false;
     const attachments = input.flatMap((m) =>
       m.presentation?.kind === 'attachment' && m.presentation.imageKey
         ? [m.presentation.imageKey]
         : [],
     );
-    if (!linked || (images.length && attachments.length !== images.length)) {
-      const unlinked = status === 'success' && !linked && clientId !== requestId;
-      const list = unlinked && !images.length ? copies : pending;
+
+    if (!linked) {
+      if (status === 'pending') {
+        pending.push({
+          ...send,
+          attachmentsOnly: false,
+          unlinked: false,
+          cancelSend: () => cancelPendingSend(send),
+        });
+        continue;
+      }
+
+      const otherLocalRequestIds = new Set<string>();
+      for (const localId of allLocalRequestIds) {
+        if (localId !== requestId) otherLocalRequestIds.add(localId);
+      }
+      const evaluation = evaluateUnlinkedSubmission({
+        candidate: {
+          requestId,
+          text: outgoing.text,
+          imageCount: images.length,
+          status,
+          at: send.at,
+          clientId,
+          stored: send.stored,
+        },
+        messages,
+        earliestMessageAt,
+        otherLocalRequestIds,
+        claimedMessageIds,
+        now,
+      });
+
+      if (evaluation.autoSettled) {
+        if (evaluation.matchedMessageId) claimedMessageIds.add(evaluation.matchedMessageId);
+        settled.push(send);
+        continue;
+      }
+
+      trackDeadline(evaluation.nextDeadline);
+      const list = evaluation.unlinked && !images.length ? copies : pending;
       list.push({
         ...send,
-        attachmentsOnly: linked,
-        unlinked,
-        removeCopy: unlinked ? () => release(send) : undefined,
+        attachmentsOnly: false,
+        unlinked: evaluation.unlinked,
+        removeCopy: evaluation.canManage ? () => release(send) : undefined,
+        restoreToComposer:
+          evaluation.canManage && canCompose ? () => restoreCopyToComposer(send) : undefined,
       });
       continue;
     }
+
+    if (images.length && attachments.length !== images.length) {
+      const partialEval = evaluateAttachmentsOnlySync({
+        status,
+        at: send.at,
+        stored: send.stored,
+        now,
+      });
+      trackDeadline(partialEval.nextDeadline);
+      pending.push({
+        ...send,
+        attachmentsOnly: true,
+        unlinked: partialEval.unlinked,
+        removeCopy: partialEval.canManage ? () => release(send) : undefined,
+      });
+      continue;
+    }
+
     let handoff = false;
     images.forEach((photo, index) => {
       const imageKey = attachments[index];
@@ -152,9 +343,18 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
     });
     if (status === 'success' && !handoff) settled.push(send);
   }
+
+  useEffect(() => {
+    if (nextDeadline === undefined) return;
+    const delay = Math.max(1, nextDeadline - Date.now());
+    const timer = window.setTimeout(() => setClockTick((tick) => tick + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextDeadline, clockTick]);
+
   useLayoutEffect(() => {
     for (const send of settled) release(send);
   });
+
   return { pending, copies, imagePreviews, photosInThread };
 }
 
@@ -178,18 +378,31 @@ export function useSessionSend(
       settings,
       delivery,
     }: Outgoing): Promise<AcceptedSend> => {
-      const inputImages = images?.length
-        ? await Promise.all(images.map((photo) => cache.fetchQuery(draftImageOptions(photo))))
-        : undefined;
-      const receipt = await client.send(id, text, requestId, {
-        delivery,
-        images: inputImages,
-        mentions,
-        settings,
-      });
-      return { receipt, images: inputImages };
+      const { entry, cleanup } = registerInflightSend(id, requestId);
+      try {
+        const inputImages = images?.length
+          ? await Promise.all(images.map((photo) => cache.fetchQuery(draftImageOptions(photo))))
+          : undefined;
+        if (entry.cancelled || entry.controller.signal.aborted) {
+          throw new SendCancelledError();
+        }
+        const receipt = await client.send(id, text, requestId, {
+          signal: entry.controller.signal,
+          delivery,
+          images: inputImages,
+          mentions,
+          settings,
+        });
+        return { receipt, images: inputImages, cancelled: entry.cancelled || undefined };
+      } catch (error) {
+        if (entry.cancelled) throw new SendCancelledError();
+        throw error;
+      } finally {
+        cleanup();
+      }
     },
-    onSuccess: ({ receipt }, outgoing) => {
+    onSuccess: ({ receipt, cancelled }, outgoing) => {
+      if (cancelled) return;
       if (acknowledged) {
         const mutation = cache.getMutationCache().find({
           mutationKey: ['reply', id],
@@ -200,6 +413,7 @@ export function useSessionSend(
       }
     },
     onError: (error, outgoing) => {
+      if (isSendCancelledError(error)) return;
       failed?.(outgoing, error);
     },
     onSettled: () => {
