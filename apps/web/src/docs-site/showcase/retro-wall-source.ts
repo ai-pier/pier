@@ -248,15 +248,18 @@ export function register(host: PierWebPluginHost) {
       ? { text, pills: [{ label: '★ 关键结论', tone: 'accent' }] }
       : { text },
   );
-  const offAction = host.registerMessageActionProvider(({ excerpts }) => [{
-    id: 'save-retro',
-    icon: 'bookmark',
-    label: '收进复盘墙',
-    onSelect: () => {
-      saved.push({ id: excerpts[0].messageIds[0], text: excerpts[0].text });
-      host.openSidePaneTab('retro-wall');
-    },
-  }]);
+  const offAction = host.registerMessageActionProvider(({ excerpts }) => {
+    if (!excerpts.length) return [];
+    return [{
+      id: 'save-retro',
+      icon: 'bookmark',
+      label: '收进复盘墙',
+      onSelect: () => {
+        saved.push({ id: excerpts[0].messageIds[0], text: excerpts[0].text });
+        host.openSidePaneTab('retro-wall');
+      },
+    }];
+  });
   const offPane = host.registerSidePaneTab({
     id: 'retro-wall',
     title: '复盘收藏墙',
@@ -284,15 +287,18 @@ export function register(host: PierWebPluginHost) {
       ? { text, pills: [{ label: '★ Key Decision', tone: 'accent' }] }
       : { text },
   );
-  const offAction = host.registerMessageActionProvider(({ excerpts }) => [{
-    id: 'save-retro',
-    icon: 'bookmark',
-    label: 'Save to Retro Wall',
-    onSelect: () => {
-      saved.push({ id: excerpts[0].messageIds[0], text: excerpts[0].text });
-      host.openSidePaneTab('retro-wall');
-    },
-  }]);
+  const offAction = host.registerMessageActionProvider(({ excerpts }) => {
+    if (!excerpts.length) return [];
+    return [{
+      id: 'save-retro',
+      icon: 'bookmark',
+      label: 'Save to Retro Wall',
+      onSelect: () => {
+        saved.push({ id: excerpts[0].messageIds[0], text: excerpts[0].text });
+        host.openSidePaneTab('retro-wall');
+      },
+    }];
+  });
   const offPane = host.registerSidePaneTab({
     id: 'retro-wall',
     title: 'Retro Wall',

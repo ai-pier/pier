@@ -61,6 +61,32 @@
   grid-template-rows: minmax(0, 1fr);
 }
 
+/* Stage 5 center feed breathing room so both ZH & EN bubbles + action buttons never clip on 1440x900 */
+.lw-frame[data-onboarding-stage='5'] .rw-hotswap-bar {
+  padding: 5px 12px;
+}
+
+.lw-frame[data-onboarding-stage='5'] .lw-feed {
+  padding: 8px 12px 12px;
+  gap: 7px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+}
+
+.lw-frame[data-onboarding-stage='5'] .lw-bubble {
+  padding: 7px 10px;
+  gap: 4px;
+}
+
+.lw-frame[data-onboarding-stage='5'] .lw-msg-text {
+  font-size: 12.25px;
+  line-height: 1.42;
+}
+
+.lw-frame[data-onboarding-stage='5'] .lw-composer-dock {
+  padding: 7px 12px 8px;
+}
+
 .lw-desktop-retro-slot {
   min-height: 0;
   height: 100%;

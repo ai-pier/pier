@@ -10,7 +10,7 @@ import { chromium, type Browser, type Page } from 'playwright';
 
 const webDir = fileURLToPath(new URL('../apps/web/', import.meta.url));
 const BASE_PREFIX = '/pier/';
-const CJK_RE = /[\u4e00-\u9fff]/;
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -225,6 +225,29 @@ test(
     await desktop.getByTestId('retro-md-preview').waitFor();
     await desktop.evaluate(() => window.scrollTo(0, 0));
     await assertNoOverflow(desktop, 'home stage5 desktop en');
+
+    // Verify 2nd EN bubble + Save to Retro Wall button sit completely clear above composer dock
+    const enBubbleFit = await desktop.evaluate(() => {
+      const bubble = document
+        .querySelector('[data-testid="lw-msg-s5-action"] .lw-bubble')
+        ?.getBoundingClientRect();
+      const pinBtn = document
+        .querySelector('[data-testid="lw-retro-pin-s5-action"]')
+        ?.getBoundingClientRect();
+      const dock = document
+        .querySelector('[data-testid="lw-composer-dock"]')
+        ?.getBoundingClientRect();
+      return {
+        bubbleBottom: bubble ? Math.round(bubble.bottom) : 9999,
+        pinBottom: pinBtn ? Math.round(pinBtn.bottom) : 9999,
+        dockTop: dock ? Math.round(dock.top) : 0,
+      };
+    });
+    assert.ok(
+      enBubbleFit.bubbleBottom <= enBubbleFit.dockTop - 2 &&
+        enBubbleFit.pinBottom <= enBubbleFit.dockTop - 2,
+      `EN Stage 5 2nd bubble/button clipped by composer dock: ${JSON.stringify(enBubbleFit)}`,
+    );
     await maybeShot(desktop, shotDir, '03-homepage-stage5-desktop-en-active.png');
 
     await desktop.getByTestId('lw-retro-source-btn').click();
@@ -272,9 +295,12 @@ test(
     // Soft disable -> pure restore; re-enable -> count stays 2!
     await desktop.getByTestId('demo-retro-toggle-btn').click();
     await desktop.waitForFunction(() => document.documentElement.dataset.retroPlugin === undefined);
-    assert.equal(await desktop.getByTestId('retro-wall-panel').count(), 0);
-    assert.equal(await desktop.getByTestId('answer-plugin-pills').count(), 0);
-    assert.equal(await desktop.getByTestId('message-action-plugin-save-retro-wall').count(), 0);
+    await desktop.getByTestId('retro-wall-panel').waitFor({ state: 'detached' });
+    await desktop.getByTestId('answer-plugin-pills').first().waitFor({ state: 'detached' });
+    await desktop
+      .getByTestId('message-action-plugin-save-retro-wall')
+      .first()
+      .waitFor({ state: 'detached' });
 
     await desktop.getByTestId('demo-retro-toggle-btn').click();
     await desktop.getByTestId('retro-wall-panel').waitFor();
@@ -325,6 +351,15 @@ test(
     await mobile.getByTestId('lw-retro-pin-s5-decision').click();
     await assertNoOverflow(mobile, 'mobile home stage5 drawer closed');
     assert.equal(await mobile.getByTestId('lw-desktop-retro-slot').isVisible(), false);
+    const mobileIconBox = await mobile.evaluate(() => {
+      const svg = document.querySelector('[data-testid="lw-mobile-matters-trigger"] svg');
+      const rect = svg?.getBoundingClientRect();
+      return rect ? { width: Math.round(rect.width), height: Math.round(rect.height) } : null;
+    });
+    assert.ok(
+      mobileIconBox && mobileIconBox.width >= 12 && mobileIconBox.height >= 12,
+      `Mobile matters pill SVG icon must not be squished: ${JSON.stringify(mobileIconBox)}`,
+    );
     await maybeShot(mobile, shotDir, '06-homepage-stage5-mobile-drawer-closed.png');
 
     await mobile.getByTestId('lw-mobile-retro-trigger').click();

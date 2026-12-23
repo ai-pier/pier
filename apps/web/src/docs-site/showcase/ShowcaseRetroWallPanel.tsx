@@ -88,7 +88,7 @@ export function ShowcaseRetroWallPanel({
 
   return (
     <aside
-      className={'rw-panel' + (compact ? ' is-compact' : '')}
+      className={'rw-panel' + (compact ? ' is-compact' : '') + (markdownOpen ? ' is-md-open' : '')}
       data-testid="retro-wall-panel"
       aria-label={isEn ? 'Retro Wall side panel' : '复盘收藏墙侧边面板'}
     >
@@ -232,9 +232,11 @@ export function ShowcaseRetroWallPanel({
           </div>
         )}
         {markdownOpen && (
-          <pre className="rw-md-preview" data-testid="retro-md-preview">
-            <code>{markdownSummary}</code>
-          </pre>
+          <div className="rw-md-preview-wrap">
+            <pre className="rw-md-preview" data-testid="retro-md-preview">
+              <code>{markdownSummary}</code>
+            </pre>
+          </div>
         )}
         <p className="rw-protocol-foot">
           {isEn

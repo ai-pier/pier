@@ -150,10 +150,10 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px 10px 12px;
+  padding: 6px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .rw-empty-state {
@@ -168,13 +168,13 @@
 
 .rw-card {
   flex-shrink: 0;
-  padding: 8px 10px;
+  padding: 7px 9px;
   border-radius: 9px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .rw-card-top {
@@ -214,17 +214,21 @@
 
 .rw-card-text {
   margin: 0;
-  font-size: 11.5px;
-  line-height: 1.45;
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--ink-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .rw-panel-foot {
-  padding: 8px 10px 10px;
+  padding: 7px 10px 8px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
   background: var(--bg-rail);
 }
@@ -266,20 +270,78 @@
   color: var(--rw-good-ink);
 }
 
-.rw-md-preview {
-  margin: 0;
-  padding: 7px 8px;
-  max-height: 104px;
-  overflow: auto;
+.rw-panel.is-md-open .rw-panel-head {
+  padding: 6px 10px 5px;
+}
+
+.rw-panel.is-md-open .rw-filter-row {
+  padding: 5px 10px;
+}
+
+.rw-panel.is-md-open .rw-status-banner {
+  margin: 4px 10px 0;
+  padding: 3px 8px;
+}
+
+.rw-panel.is-md-open .rw-card-list {
+  padding: 5px 10px 6px;
+  gap: 5px;
+}
+
+.rw-panel.is-md-open .rw-card {
+  padding: 5px 8px;
+  gap: 3px;
+}
+
+.rw-panel.is-md-open .rw-card-text {
+  font-size: 10.5px;
+  line-height: 1.35;
+  -webkit-line-clamp: 2;
+}
+
+.rw-panel.is-md-open .rw-panel-foot {
+  padding: 6px 10px 7px;
+  gap: 4px;
+}
+
+.rw-panel.is-md-open .rw-export-btn {
+  height: 25px;
+  font-size: 11px;
+}
+
+.rw-panel.is-md-open .rw-protocol-foot {
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+.rw-md-preview-wrap {
+  padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid var(--border-default);
   background: var(--bg-canvas);
+}
+
+.rw-md-preview {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-sizing: border-box;
+  max-height: 70px;
+  overflow-y: auto;
+  background: transparent;
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 1.45;
+  font-size: 10px;
+  line-height: 14px;
   color: var(--ink-primary);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.rw-md-preview code {
+  display: block;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 14px;
 }
 
 .rw-protocol-foot {
