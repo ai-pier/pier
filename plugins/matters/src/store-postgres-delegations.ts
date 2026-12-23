@@ -49,6 +49,12 @@ import {
 } from './store-logic.ts';
 import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
+import { mergeDoneWhenOnUpdate, normalizeDoneWhenInput } from './done-when.ts';
+import {
+  advanceStallProgress,
+  clampDelegationStallTimeoutMs,
+  initialStallWatchdogState,
+} from './stall-watchdog.ts';
 import type {
   DelegationRow,
   StoredDelegationInput,
@@ -332,15 +338,19 @@ export abstract class PostgresMattersDelegationsBase {
     }
     const maxAutoRounds = clampRounds(input.maxAutoRounds, matter.policy.defaultMaxAutoRounds);
     const now = new Date().toISOString();
+    const doneWhen = normalizeDoneWhenInput(input.doneWhen, now);
+    const stallTimeoutMs = clampDelegationStallTimeoutMs(input.stallTimeoutMs);
+    const stallWatchdog = initialStallWatchdogState(now, 'created');
     const id = randomUUID();
     await this.db.query(
       `INSERT INTO ${this.tables.delegations} (
         id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
+        done_when_json, stall_timeout_ms, stall_watchdog_json,
         status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at,
           dispatch_mode, cwd, device_id, target_delegation_id, worktree_managed,
           worktree_path, worktree_branch, worktree_repo_root, worktree_base_branch, worktree_base_commit
-      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9,
-        $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', 0, $10, FALSE, $11, $12,
+        $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
       [
         id,
         matter.id,
@@ -348,6 +358,9 @@ export abstract class PostgresMattersDelegationsBase {
         child,
         goal,
         acceptanceCriteria || null,
+        doneWhen ? JSON.stringify(doneWhen) : null,
+        stallTimeoutMs ?? null,
+        JSON.stringify(stallWatchdog),
         maxAutoRounds,
         now,
         now,
@@ -520,6 +533,27 @@ export abstract class PostgresMattersDelegationsBase {
       }
       const clearClaim = isNewEscalation || status !== 'needs-human';
       const now = new Date().toISOString();
+      const mergedDoneWhen = mergeDoneWhenOnUpdate(
+        current.doneWhen,
+        input.doneWhen,
+        input.doneWhenUpdates,
+        now,
+      );
+      const doneWhenJson = mergedDoneWhen.items ? JSON.stringify(mergedDoneWhen.items) : null;
+      const stallTimeoutMs = clampDelegationStallTimeoutMs(
+        input.stallTimeoutMs,
+        current.stallTimeoutMs,
+      );
+      const nextStallWatchdog =
+        status === 'active' && current.status !== 'active'
+          ? advanceStallProgress(current.stallWatchdog, now, 'resumed')
+          : mergedDoneWhen.progressed
+            ? advanceStallProgress(current.stallWatchdog, now, 'checklist')
+            : status === 'active' &&
+                input.lastSummary !== undefined &&
+                lastSummary !== (current.lastSummary ?? null)
+              ? advanceStallProgress(current.stallWatchdog, now, 'note')
+              : current.stallWatchdog;
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
       const edited = callbackAfterEdit(current, input);
@@ -529,16 +563,21 @@ export abstract class PostgresMattersDelegationsBase {
 
       await tx.query(
         `UPDATE ${this.tables.delegations}
-            SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3, status = $4,
-                auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, receipt_json = $8, escalation_json = $9,
-                escalation_revision = $10,
-                escalation_claim_request_id = CASE WHEN $11 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $12, pending_since = $13, updated_at = $14, completed_at = $15, callback_revision = $16, callback_json = $17
-          WHERE id = $18`,
+            SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3,
+                done_when_json = $4, stall_timeout_ms = $5, stall_watchdog_json = $6,
+                status = $7, auto_rounds = $8, max_auto_rounds = $9, last_summary = $10,
+                receipt_json = $11, escalation_json = $12, escalation_revision = $13,
+                escalation_claim_request_id = CASE WHEN $14 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $15, pending_since = $16, updated_at = $17, completed_at = $18,
+                callback_revision = $19, callback_json = $20
+          WHERE id = $21`,
         [
           supervisor,
           goal,
           acceptanceCriteria,
+          doneWhenJson,
+          stallTimeoutMs ?? null,
+          nextStallWatchdog ? JSON.stringify(nextStallWatchdog) : null,
           status,
           autoRounds,
           maxAutoRounds,
@@ -704,8 +743,10 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
                 escalation_json = $5, escalation_revision = $6,
                 escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11, callback_revision = $12, callback_json = $13, input_rev = input_rev + $15
-          WHERE id = $14
+                pending_callback = $8, pending_since = $9, updated_at = $10, completed_at = $11,
+                callback_revision = $12, callback_json = $13, stall_watchdog_json = $14,
+                input_rev = input_rev + $16
+          WHERE id = $15
          RETURNING *`,
         [
           v.status,
@@ -721,6 +762,7 @@ export abstract class PostgresMattersDelegationsBase {
           v.completedAt,
           v.revision,
           v.json,
+          v.stallWatchdogJson,
           id,
           Number(!!patch.bumpInputRev),
         ],
@@ -973,6 +1015,7 @@ export abstract class PostgresMattersDelegationsBase {
             SET status = 'active',
                 auto_rounds = 0,
                 pending_callback = FALSE, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+                stall_watchdog_json = $8,
                 input_rev = input_rev + $7,
                 last_summary = $1,
                 escalation_json = $2,
@@ -992,6 +1035,7 @@ export abstract class PostgresMattersDelegationsBase {
           input.escalationRevision,
           claimToken,
           Number(Boolean(input.childInput)),
+          JSON.stringify(advanceStallProgress(current.stallWatchdog, now, 'resumed')),
         ],
       );
       if (!res.rows[0]) {

@@ -8,6 +8,8 @@ import {
 } from '@ai-pier/core/routing';
 import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import { dispatchContextRefsSchema } from './context-pack.ts';
+import { doneWhenInputArraySchema } from './done-when.ts';
+import { stallWatchdogLimits } from './stall-watchdog.ts';
 import { dispatchModes, worktreePolicies, matterLimits, matterSessionRoles } from './model.ts';
 
 const settingsSchema = z
@@ -55,6 +57,16 @@ export const matterDispatchInputSchema = z.strictObject({
     .max(matterLimits.acceptanceChars)
     .optional()
     .describe('验收标准，供完成后核对。'),
+  doneWhen: doneWhenInputArraySchema
+    .optional()
+    .describe('可选结构化验收清单（字符串数组，最多 20 条，供主控逐条核销与留证）。'),
+  stallTimeoutMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(stallWatchdogLimits.maxTimeoutMs)
+    .optional()
+    .describe('可选无进展卡死巡检超时（毫秒，0 显式关闭，省略则继承事项默认策略）。'),
   childRole: z
     .enum(matterSessionRoles)
     .default('member')

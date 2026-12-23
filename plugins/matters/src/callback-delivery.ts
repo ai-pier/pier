@@ -173,6 +173,7 @@ export class CallbackDelivery {
         lastFailure: reports.get(d.id)?.lastFailure,
         escalationReason: d.escalation?.reason,
         escalationOptions: d.escalation?.options,
+        doneWhen: d.doneWhen,
       })),
     );
     let receipt: Receipt;

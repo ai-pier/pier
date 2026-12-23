@@ -5,6 +5,7 @@ import {
   type MatterEnvelopeInfo,
   type MatterExperimentalSettings,
 } from './model.ts';
+import { formatDoneWhenEnvelopeLine } from './done-when.ts';
 import type { GitBaseline } from './worktree.ts';
 
 export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> = {
@@ -105,6 +106,7 @@ function targetLines({ delegation: d, diff, output }: NonNullable<DispatchPrompt
     'childSessionId=' + d.childSessionId,
     '目标=' + d.goal,
     d.acceptanceCriteria && '验收标准=' + d.acceptanceCriteria,
+    formatDoneWhenEnvelopeLine(d.doneWhen),
     ...(plan
       ? ['待审方案产出', output || '尚未读取到最终方案产出']
       : [

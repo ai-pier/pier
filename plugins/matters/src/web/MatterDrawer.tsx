@@ -29,6 +29,13 @@ import {
   coordinatorsOf,
   openDelegationForChild,
 } from './member-delegation.tsx';
+import {
+  DelegationStallBadge,
+  DoneWhenChecklist,
+  StallTimeoutSelect,
+  parseMultilineDoneWhen,
+} from './DoneWhenChecklist.tsx';
+import { formatStallDuration } from '../stall-watchdog-model.ts';
 import { stripMarkdownInline } from './escalation-format.ts';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
@@ -198,6 +205,7 @@ export function MatterDrawer({
   const [editPermissionMode, setEditPermissionMode] = useState<MatterDefaultPermissionMode | ''>(
     '',
   );
+  const [editStallTimeoutMs, setEditStallTimeoutMs] = useState<number>(0);
 
   // Memory editor state
   const [memKey, setMemKey] = useState('');
@@ -217,6 +225,8 @@ export function MatterDrawer({
   const [delChildId, setDelChildId] = useState('');
   const [delGoal, setDelGoal] = useState('');
   const [delAcceptance, setDelAcceptance] = useState('');
+  const [delDoneWhenText, setDelDoneWhenText] = useState('');
+  const [delStallTimeoutMs, setDelStallTimeoutMs] = useState<number | undefined>(undefined);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const detailQuery = useQuery({
@@ -251,6 +261,7 @@ export function MatterDrawer({
     setEditMaxRounds(currentMatter.policy.defaultMaxAutoRounds);
     setEditAutoWake(currentMatter.policy.autoWakeSupervisors);
     setEditPermissionMode(currentMatter.policy.defaultPermissionMode ?? '');
+    setEditStallTimeoutMs(currentMatter.policy.defaultStallTimeoutMs ?? 0);
   }, [currentMatter?.id, currentMatter?.updatedAt]);
 
   useEffect(() => {
@@ -284,6 +295,7 @@ export function MatterDrawer({
           defaultMaxAutoRounds: editMaxRounds,
           autoWakeSupervisors: editAutoWake,
           defaultPermissionMode: editPermissionMode || null,
+          defaultStallTimeoutMs: editStallTimeoutMs,
         },
       }),
     onSuccess: () => {
@@ -407,18 +419,24 @@ export function MatterDrawer({
   });
 
   const createDelegationMutation = useMutation({
-    mutationFn: () =>
-      client.createDelegation({
+    mutationFn: () => {
+      const doneWhen = parseMultilineDoneWhen(delDoneWhenText);
+      return client.createDelegation({
         matterId,
         supervisorSessionId: delSupervisorId,
         childSessionId: delChildId,
         goal: delGoal.trim(),
         ...(delAcceptance.trim() && { acceptanceCriteria: delAcceptance.trim() }),
-      }),
+        ...(doneWhen.length > 0 && { doneWhen }),
+        ...(delStallTimeoutMs !== undefined && { stallTimeoutMs: delStallTimeoutMs }),
+      });
+    },
     onSuccess: () => {
       setError('');
       setDelGoal('');
       setDelAcceptance('');
+      setDelDoneWhenText('');
+      setDelStallTimeoutMs(undefined);
       setDelChildId('');
       invalidate();
     },
@@ -807,6 +825,15 @@ export function MatterDrawer({
                               }
                             />
                           </label>
+                          <label className="matter-field">
+                            <span>{isEn ? 'Stall watchdog timeout' : '无进展卡死巡检'}</span>
+                            <StallTimeoutSelect
+                              value={editStallTimeoutMs}
+                              isEn={isEn}
+                              testId="matter-edit-stall-timeout"
+                              onChange={(next) => setEditStallTimeoutMs(next ?? 0)}
+                            />
+                          </label>
                           <div className="matter-policy-row">
                             <label className="matter-field matter-field-inline">
                               <span>自动推进轮次上限</span>
@@ -863,6 +890,15 @@ export function MatterDrawer({
                                 ]
                               }
                             </span>
+                            {(detailQuery.data.matter.policy.defaultStallTimeoutMs ?? 0) > 0 && (
+                              <span data-testid="matter-policy-stall-pill">
+                                无进展巡检：
+                                {formatStallDuration(
+                                  detailQuery.data.matter.policy.defaultStallTimeoutMs!,
+                                  isEn,
+                                )}
+                              </span>
+                            )}
                           </div>
                           {rootsQuery.data && (
                             <div
@@ -992,6 +1028,11 @@ export function MatterDrawer({
                                   <span className="matter-rounds">
                                     自动 {d.autoRounds}/{d.maxAutoRounds} 轮
                                   </span>
+                                  <DelegationStallBadge
+                                    delegation={d}
+                                    matter={detailQuery.data.matter}
+                                    isEn={isEn}
+                                  />
                                   <div className="matter-delegation-ops">
                                     {d.status !== 'completed' && (
                                       <button
@@ -1036,6 +1077,18 @@ export function MatterDrawer({
                                   </div>
                                 </div>
                                 <p className="matter-delegation-goal">{d.goal}</p>
+                                <DoneWhenChecklist
+                                  delegationId={d.id}
+                                  items={d.doneWhen}
+                                  disabled={updateDelegationMutation.isPending}
+                                  isEn={isEn}
+                                  onUpdate={(id, itemUpdate) =>
+                                    updateDelegationMutation.mutate({
+                                      id,
+                                      patch: { doneWhenUpdates: [itemUpdate] },
+                                    })
+                                  }
+                                />
                                 <div className="matter-delegation-links">
                                   <button
                                     type="button"
@@ -1170,6 +1223,27 @@ export function MatterDrawer({
                           placeholder={isEn ? 'Acceptance criteria (optional)' : '验收标准（可选）'}
                           value={delAcceptance}
                           onChange={(e) => setDelAcceptance(e.target.value)}
+                        />
+                        <textarea
+                          rows={2}
+                          placeholder={
+                            isEn
+                              ? 'Done-when checklist (optional, one item per line)'
+                              : '验收清单 doneWhen（可选，每行一条）'
+                          }
+                          value={delDoneWhenText}
+                          onChange={(e) => setDelDoneWhenText(e.target.value)}
+                          data-testid="matter-manual-done-when"
+                        />
+                        <StallTimeoutSelect
+                          value={delStallTimeoutMs}
+                          allowInherit
+                          matterDefaultMs={
+                            detailQuery.data.matter.policy.defaultStallTimeoutMs ?? 0
+                          }
+                          isEn={isEn}
+                          testId="matter-manual-stall-timeout"
+                          onChange={setDelStallTimeoutMs}
                         />
                         <button
                           type="submit"

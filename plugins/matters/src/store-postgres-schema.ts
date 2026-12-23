@@ -463,6 +463,32 @@ export async function migrateMattersPostgresSchema(
     }
     await migrateDirectoryPostgresV14(tx, tables);
     await migrateGlobalMemoryPostgresV15(tx, tables);
+    const appliedV16 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 16`,
+    );
+    if (!appliedV16.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.matters}
+           ADD COLUMN IF NOT EXISTS default_stall_timeout_ms INTEGER NOT NULL DEFAULT 0,
+           ADD COLUMN IF NOT EXISTS stall_escalation_alerts INTEGER`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS done_when_json TEXT,
+           ADD COLUMN IF NOT EXISTS stall_timeout_ms INTEGER,
+           ADD COLUMN IF NOT EXISTS stall_watchdog_json TEXT`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_active
+           ON ${tables.delegations}(status)
+           WHERE status = 'active'`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 16, '016_matters_watchdog_and_done_when')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,
