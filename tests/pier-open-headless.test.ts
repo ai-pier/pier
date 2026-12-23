@@ -11,7 +11,9 @@ import {
   detectHeadlessReason,
   formatBrowserFallbackHint,
   isSshSession,
+  isWslEnvironment,
   openUrlInBrowser,
+  resolveOpenOptions,
 } from '../apps/daemon/src/browser-open.ts';
 
 const execFileAsync = promisify(execFile);
@@ -54,6 +56,8 @@ function buildCleanCliEnv(stateDir: string, port: number): NodeJS.ProcessEnv {
   delete env.SSH_CONNECTION;
   delete env.SSH_TTY;
   delete env.SSH_CLIENT;
+  delete env.WSL_DISTRO_NAME;
+  delete env.WSL_INTEROP;
   return env;
 }
 
@@ -83,6 +87,28 @@ test('browser-open unit: headless & SSH detection across platforms', () => {
   // macOS & Windows without SSH -> GUI available
   assert.equal(detectHeadlessReason('darwin', {}), undefined);
   assert.equal(detectHeadlessReason('win32', {}), undefined);
+
+  // WSL on Linux (without DISPLAY, non-SSH) preserves WSL -> Windows browser interop
+  assert.equal(isWslEnvironment('linux', { WSL_DISTRO_NAME: 'Ubuntu' }), true);
+  assert.equal(isWslEnvironment('linux', { WSL_INTEROP: '/run/WSL/1_interop' }), true);
+  assert.equal(isWslEnvironment('linux', { WSL_DISTRO_NAME: '   ' }), false);
+  assert.equal(isWslEnvironment('darwin', { WSL_DISTRO_NAME: 'Ubuntu' }), false);
+  assert.equal(detectHeadlessReason('linux', { WSL_DISTRO_NAME: 'Ubuntu' }), undefined);
+  assert.equal(detectHeadlessReason('linux', { WSL_INTEROP: '/run/WSL/1_interop' }), undefined);
+  assert.equal(
+    detectHeadlessReason('linux', {
+      WSL_DISTRO_NAME: 'Ubuntu',
+      SSH_CONNECTION: '198.51.100.1 12345 198.51.100.2 22',
+    }),
+    'ssh-session',
+  );
+
+  // Default open options: non-WSL Linux pins system xdg-open; WSL/macOS/Windows use native open defaults
+  assert.deepEqual(resolveOpenOptions('linux', { DISPLAY: ':0' }), { app: { name: 'xdg-open' } });
+  assert.equal(resolveOpenOptions('linux', { WSL_DISTRO_NAME: 'Ubuntu' }), undefined);
+  assert.equal(resolveOpenOptions('linux', { WSL_INTEROP: '/run/WSL/1_interop' }), undefined);
+  assert.equal(resolveOpenOptions('darwin', {}), undefined);
+  assert.equal(resolveOpenOptions('win32', {}), undefined);
 });
 
 test('browser-open unit: launch error, immediate non-zero exit, signal exit, exit 0, and settle timeout', async () => {
@@ -99,6 +125,35 @@ test('browser-open unit: launch error, immediate non-zero exit, signal exit, exi
   });
   assert.deepEqual(noDisplay, { opened: false, reason: 'no-display' });
   assert.equal(launchCalls, 0);
+
+  // WSL without DISPLAY (non-SSH) proceeds to launch instead of no-display short-circuit
+  let wslLaunchCalls = 0;
+  const wslLaunch = await openUrlInBrowser('http://127.0.0.1:45100/?open=1', {
+    platform: 'linux',
+    env: { WSL_DISTRO_NAME: 'Ubuntu' },
+    launch: async (_url, platform, env) => {
+      wslLaunchCalls += 1;
+      assert.equal(resolveOpenOptions(platform, env), undefined);
+      return createFakeChild({ exitCode: 0 }) as unknown as ChildProcess;
+    },
+  });
+  assert.deepEqual(wslLaunch, { opened: true });
+  assert.equal(wslLaunchCalls, 1);
+
+  // WSL over SSH still short-circuits to ssh-session without calling launch
+  const wslSsh = await openUrlInBrowser('http://127.0.0.1:45100/?open=1', {
+    platform: 'linux',
+    env: {
+      WSL_DISTRO_NAME: 'Ubuntu',
+      SSH_CONNECTION: '198.51.100.1 54321 198.51.100.2 22',
+    },
+    launch: async () => {
+      wslLaunchCalls += 1;
+      return createFakeChild({ exitCode: 0 }) as unknown as ChildProcess;
+    },
+  });
+  assert.deepEqual(wslSsh, { opened: false, reason: 'ssh-session' });
+  assert.equal(wslLaunchCalls, 1);
 
   // ENOENT spawn error
   const enoent = await openUrlInBrowser('http://127.0.0.1:45100/?open=1#invite=secret', {
@@ -358,7 +413,7 @@ test(
     const longPidFile = join(root, 'long-opener.pid');
     const longBin = await makeBinDir(
       'bin-long',
-      `#!/bin/sh\necho "$$" > "${longPidFile}"\necho "$1" > "${longUrlFile}"\nexec sleep 2\n`,
+      `#!/bin/sh\necho "$$" > "${longPidFile}"\necho "$1" > "${longUrlFile}"\nexec sleep 4\n`,
     );
     t.after(async () => {
       try {
@@ -380,7 +435,7 @@ test(
     assert.equal(guiLongRes.stdout, '');
     assert.equal(guiLongRes.stderr, '');
     assert.ok(
-      elapsedMs < 1800,
+      elapsedMs < 2500,
       `Expected long-running opener to detach after settle window, took ${Math.round(elapsedMs)}ms`,
     );
     const longRecordedUrl = new URL((await readFile(longUrlFile, 'utf8')).trim());

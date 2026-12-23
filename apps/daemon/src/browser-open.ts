@@ -25,7 +25,11 @@ export interface OpenBrowserOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
   readonly settleMs?: number;
-  readonly launch?: (url: string, platform: NodeJS.Platform) => Promise<ChildProcess>;
+  readonly launch?: (
+    url: string,
+    platform: NodeJS.Platform,
+    env: NodeJS.ProcessEnv,
+  ) => Promise<ChildProcess>;
 }
 
 const DEFAULT_SETTLE_MS = 500;
@@ -38,12 +42,24 @@ export function hasLinuxGraphicalSession(env: NodeJS.ProcessEnv = process.env): 
   return Boolean(env.DISPLAY?.trim() || env.WAYLAND_DISPLAY?.trim());
 }
 
+export function isWslEnvironment(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return platform === 'linux' && Boolean(env.WSL_DISTRO_NAME?.trim() || env.WSL_INTEROP?.trim());
+}
+
 export function detectHeadlessReason(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
 ): HeadlessReason | undefined {
   if (isSshSession(env)) return 'ssh-session';
-  if (platform !== 'darwin' && platform !== 'win32' && !hasLinuxGraphicalSession(env)) {
+  if (
+    platform !== 'darwin' &&
+    platform !== 'win32' &&
+    !hasLinuxGraphicalSession(env) &&
+    !isWslEnvironment(platform, env)
+  ) {
     return 'no-display';
   }
   return undefined;
@@ -71,18 +87,31 @@ function extractErrorMessage(error: unknown): string {
   return 'spawn failed';
 }
 
-async function defaultLaunchBrowser(url: string, platform: NodeJS.Platform): Promise<ChildProcess> {
-  const { default: open } = await import('open');
-  if (platform === 'darwin' || platform === 'win32') {
-    return await open(url);
+export function resolveOpenOptions(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly app: { readonly name: 'xdg-open' } } | undefined {
+  if (platform === 'darwin' || platform === 'win32' || isWslEnvironment(platform, env)) {
+    return undefined;
   }
-  // On Linux/POSIX, invoke `xdg-open` from PATH so missing openers fail with ENOENT
+  // On non-WSL Linux/POSIX, invoke `xdg-open` from PATH so missing openers fail with ENOENT
   // and environment-provided launchers are respected consistently.
-  return await open(url, { app: { name: 'xdg-open' } });
+  return { app: { name: 'xdg-open' } };
+}
+
+async function defaultLaunchBrowser(
+  url: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): Promise<ChildProcess> {
+  const { default: open } = await import('open');
+  const openOptions = resolveOpenOptions(platform, env);
+  return openOptions ? await open(url, openOptions) : await open(url);
 }
 
 function awaitLaunchSettle(child: ChildProcess, settleMs: number): Promise<BrowserLaunchResult> {
   if (child.exitCode !== null || child.signalCode !== null) {
+    unrefChildHandles(child);
     if (child.exitCode === 0 && child.signalCode === null) {
       return Promise.resolve({ opened: true });
     }
@@ -102,6 +131,7 @@ function awaitLaunchSettle(child: ChildProcess, settleMs: number): Promise<Brows
       clearTimeout(timer);
       child.off('exit', onExit);
       child.off('error', onError);
+      unrefChildHandles(child);
       resolve(result);
     };
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
@@ -119,8 +149,9 @@ function awaitLaunchSettle(child: ChildProcess, settleMs: number): Promise<Brows
         message: extractErrorMessage(error),
       });
     };
+    // Optimistically treat a launcher still alive after settleMs as an active foreground browser
+    // (e.g. xdg-open waiting on a freshly started browser) instead of blocking the CLI indefinitely.
     const timer = setTimeout(() => {
-      unrefChildHandles(child);
       finish({ opened: true });
     }, settleMs);
 
@@ -143,7 +174,7 @@ export async function openUrlInBrowser(
   const launcher = options.launch ?? defaultLaunchBrowser;
   let child: ChildProcess;
   try {
-    child = await launcher(url, platform);
+    child = await launcher(url, platform, env);
   } catch (error) {
     return {
       opened: false,
