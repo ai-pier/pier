@@ -208,7 +208,7 @@ async function setupPairedHubAndNode(
   const enrolled = hubStore.enroll(nodeStore.id, nodeStore.name, pairToken);
   nodeStore.join({ id: enrolled.hubId, origin: hubUrl, token: pairToken });
   await node.start();
-  await waitFor(() => hub.online(nodeStore.id));
+  await waitFor(() => hub.online(nodeStore.id) && node.status() === 'connected');
 
   t.after(async () => {
     await node.close();

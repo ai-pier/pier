@@ -45,6 +45,8 @@ export interface ProviderProfile {
   apiKeyEnv?: string;
   agents?: readonly Agent[];
   hasCredentials: boolean;
+  /** Whether this extension gateway requires dynamic credentials (`resolveCredentials` declared). */
+  requiresCredentials?: boolean;
   /** Whether this proxy gateway is currently the default provider for its wireApi. */
   isDefault?: boolean;
 }

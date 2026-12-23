@@ -1,4 +1,5 @@
 import {
+  extensionRequiresCredentials,
   hasResolvedExtensionCredentials,
   hasResolvedExtensionCredentialsAsync,
 } from './provider-credentials.ts';
@@ -424,7 +425,12 @@ export class ProviderStore {
 
   private toPublic(
     entry: StoredProvider,
-    meta: { source: 'custom' | 'extension'; extensionId?: string; hasCredentials?: boolean } = {
+    meta: {
+      source: 'custom' | 'extension';
+      extensionId?: string;
+      hasCredentials?: boolean;
+      requiresCredentials?: boolean;
+    } = {
       source: 'custom',
     },
     defaults: ProviderDefaults = {},
@@ -443,6 +449,7 @@ export class ProviderStore {
       ...(entry.apiKeyEnv && { apiKeyEnv: entry.apiKeyEnv }),
       ...(entry.agents?.length && { agents: entry.agents }),
       hasCredentials: meta.hasCredentials ?? !!this.resolveSecret(entry),
+      ...(meta.requiresCredentials && { requiresCredentials: true }),
       isDefault: defaults[entry.wireApi] === entry.id,
     };
   }
@@ -479,6 +486,7 @@ export class ProviderStore {
             source: 'extension',
             extensionId,
             hasCredentials: hasResolvedExtensionCredentials(definition),
+            requiresCredentials: extensionRequiresCredentials(definition),
           },
           defaults,
         ),
@@ -507,6 +515,7 @@ export class ProviderStore {
             source: 'extension',
             extensionId,
             hasCredentials: await hasResolvedExtensionCredentialsAsync(definition),
+            requiresCredentials: extensionRequiresCredentials(definition),
           },
           defaults,
         ),
@@ -531,6 +540,7 @@ export class ProviderStore {
           source: 'extension',
           extensionId: ext.extensionId,
           hasCredentials: hasResolvedExtensionCredentials(ext.definition),
+          requiresCredentials: extensionRequiresCredentials(ext.definition),
         },
         defaults,
       );
@@ -550,6 +560,7 @@ export class ProviderStore {
           source: 'extension',
           extensionId: ext.extensionId,
           hasCredentials: await hasResolvedExtensionCredentialsAsync(ext.definition),
+          requiresCredentials: extensionRequiresCredentials(ext.definition),
         },
         defaults,
       );
@@ -630,6 +641,7 @@ export class ProviderStore {
             source: 'extension',
             extensionId: ext.extensionId,
             hasCredentials: Boolean(apiKey),
+            requiresCredentials: extensionRequiresCredentials(ext.definition),
           },
           defaults,
         ),

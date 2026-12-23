@@ -283,7 +283,13 @@ export async function loadAuthorizedChannels(
           continue;
         }
         if (!providerAllowsAgent(provider, runtime.id)) continue;
-        if (provider.source === 'extension' && !provider.hasCredentials) continue;
+        if (
+          provider.source === 'extension' &&
+          provider.requiresCredentials &&
+          !provider.hasCredentials
+        ) {
+          continue;
+        }
         providerIds.push(provider.id);
       }
     }

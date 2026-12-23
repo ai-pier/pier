@@ -1556,7 +1556,8 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     env,
   });
   assert.match(printedSkill.stdout, /^---\nname: ai-pier/m);
-  assert.match(printedSkill.stdout, /pier matter assign/);
+  assert.match(printedSkill.stdout, /pier-matters/);
+  assert.match(printedSkill.stdout, /pier matter start\|list\|show\|create\|assign/);
 
   const fakeHome = await mkdtemp(join(tmpdir(), 'pier-skill-home-'));
   try {
@@ -1565,11 +1566,23 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
       [cliEntry, 'skill', 'install', '--target', 'all'],
       { env: { ...env, HOME: fakeHome } },
     );
-    const installOut = JSON.parse(installed.stdout) as { installed: string[] };
+    const installOut = JSON.parse(installed.stdout) as {
+      installed: string[];
+      pluginSkills?: string[];
+    };
     assert.equal(installOut.installed.length, 3);
     for (const dest of installOut.installed) {
       const body = await readFile(dest, 'utf8');
       assert.match(body, /name: ai-pier/);
+    }
+    const mattersSkillPaths = (installOut.pluginSkills ?? []).filter((p) =>
+      p.endsWith('pier-matters/SKILL.md'),
+    );
+    assert.equal(mattersSkillPaths.length, 3);
+    for (const dest of mattersSkillPaths) {
+      const body = await readFile(dest, 'utf8');
+      assert.match(body, /^---\nname: pier-matters/m);
+      assert.match(body, /pier matter assign/);
     }
   } finally {
     await rm(fakeHome, { recursive: true, force: true });

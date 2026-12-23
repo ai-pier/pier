@@ -5,6 +5,15 @@ const controlCharPattern = /[\x00-\x1f\x7f]/;
 export const DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS = 5_000;
 
 /**
+ * Returns `true` when an extension provider declares dynamic credential resolution
+ * (`resolveCredentials`), meaning empty/missing credentials mark the channel unconfigured.
+ * Extensions omitting `resolveCredentials` are unauthenticated proxies (like local keyless gateways).
+ */
+export function extensionRequiresCredentials(definition: ExtensionProviderDefinition): boolean {
+  return typeof definition.resolveCredentials === 'function';
+}
+
+/**
  * Extracts a valid non-empty API key from an extension's resolved credentials object.
  * Returns `undefined` for missing, blank, non-string, or control-character-bearing values.
  */

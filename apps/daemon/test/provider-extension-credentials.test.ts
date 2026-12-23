@@ -411,4 +411,45 @@ test('ProviderStore, HTTP API, DeviceNode RPC, and route recommend reflect real-
   });
   assert.equal(recStillBlockedExt.statusCode, 200);
   assert.equal(recStillBlockedExt.json<RoutingDecision>().status, 'blocked');
+
+  // 7. Unauthenticated extension provider (omitting resolveCredentials) has requiresCredentials unset
+  //    and remains selectable in route recommend (no false block on keyless local extensions).
+  providers.registerExtension('ext-no-auth', {
+    providers: [
+      {
+        id: 'ext-keyless-gw',
+        label: 'Keyless Local Extension Gateway',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        defaultModel: 'local-ext-model',
+        models: ['local-ext-model'],
+      },
+    ],
+  });
+  const listRes5 = await app.inject({ method: 'GET', url: '/api/providers', headers: auth });
+  const keylessExtProfile = listRes5
+    .json<ProviderProfile[]>()
+    .find((p) => p.id === 'ext-keyless-gw');
+  assert.equal(keylessExtProfile?.hasCredentials, false);
+  assert.equal(keylessExtProfile?.requiresCredentials, undefined);
+  assert.equal(
+    listRes5.json<ProviderProfile[]>().find((p) => p.id === 'ext-sync-gw')?.requiresCredentials,
+    true,
+  );
+
+  const recKeylessExt = await app.inject({
+    method: 'POST',
+    url: '/api/routing/recommend',
+    headers: auth,
+    payload: {
+      operation: 'create',
+      role: 'work',
+      target: { cwd: workDir },
+      explicit: { agent: 'codex', provider: 'ext-keyless-gw' },
+    },
+  });
+  assert.equal(recKeylessExt.statusCode, 200);
+  const decisionKeylessExt = recKeylessExt.json<RoutingDecision>();
+  assert.equal(decisionKeylessExt.status, 'recommended');
+  assert.equal(decisionKeylessExt.settings?.provider, 'ext-keyless-gw');
 });
