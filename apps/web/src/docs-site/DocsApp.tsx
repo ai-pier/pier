@@ -493,6 +493,8 @@ export function DocsApp() {
                 markdown={currentMarkdown}
                 locale={locale}
                 theme={theme}
+                base={base}
+                overlay={overlay}
                 onNavigateDoc={navigateDoc}
               />
             )}

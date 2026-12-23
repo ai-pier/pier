@@ -402,6 +402,7 @@ export function Workspace({
               api={confirmedAdmin ? api : undefined}
               view={view}
               onChangeView={navigateView}
+              onOpenSession={openInConsole}
               sessions={sessions}
               dismissals={dismissals}
               demo={!!demo}
@@ -472,6 +473,9 @@ export function Workspace({
               >
                 <Sidebar
                   client={api}
+                  view={view}
+                  onChangeView={navigateView}
+                  onOpenCommandBar={palette.open}
                   sessions={sessions}
                   selectedSessionId={selected}
                   onSelectSession={navigate}

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
 import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import { contextPacksPatchSchema } from './context-pack.ts';
+import { stallWatchdogLimits } from './stall-watchdog.ts';
 import {
   delegationStatuses,
   matterDefaultPermissionModes,
@@ -30,6 +31,22 @@ const policyInputSchema = z
       .nullable()
       .optional()
       .describe('并行回调短窗合批毫秒数（0-60000，默认 0 不等待）。'),
+    defaultStallTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxTimeoutMs)
+      .nullable()
+      .optional()
+      .describe('事项默认子任务无进展卡死巡检超时（毫秒，0 或 null 表示关闭）。'),
+    stallEscalationAlerts: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxEscalationAlerts)
+      .nullable()
+      .optional()
+      .describe('无进展巡检连续告警多少次后自动升入人工待介入（默认 2，0 表示仅提醒不自动升级）。'),
   })
   .optional();
 

@@ -9,7 +9,9 @@ import {
 import type { DocsOverlayManifest } from './docs-overlay-sanitize.ts';
 export { journeyCards, packageMatrix, quickStartTabs, type JourneyCard, type QuickStartTab };
 export {
+  resolveDocImageUrl,
   sanitizeDocsOverlay,
+  sanitizeImagesBaseUrl,
   type DocsOverlayManifest,
   type OverlayDocGroup,
   type OverlayDocItem,

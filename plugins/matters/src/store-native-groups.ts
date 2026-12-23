@@ -105,8 +105,9 @@ export function findOrCreateMatterBySourceGroupSqlite(
         `INSERT INTO matters(
            id, parent_id, title, summary, status, owner_id, scope_key, source_group_key,
            default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
-           callback_batch_window_ms, context_packs_json, created_at, updated_at
-         ) VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           callback_batch_window_ms, default_stall_timeout_ms, stall_escalation_alerts,
+           context_packs_json, created_at, updated_at
+         ) VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         v.parentId,
@@ -119,6 +120,8 @@ export function findOrCreateMatterBySourceGroupSqlite(
         v.autoWakeSupervisors ? 1 : 0,
         v.defaultPermissionMode,
         v.callbackBatchWindowMs,
+        v.defaultStallTimeoutMs,
+        v.stallEscalationAlerts,
         v.contextPacksJson,
         now,
         now,
@@ -261,8 +264,9 @@ export async function findOrCreateMatterBySourceGroupPostgres(
       `INSERT INTO ${tables.matters} (
         id, parent_id, title, summary, status, owner_id, scope_key, source_group_key,
         default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
-        callback_batch_window_ms, context_packs_json, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        callback_batch_window_ms, default_stall_timeout_ms, stall_escalation_alerts,
+        context_packs_json, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       ON CONFLICT (COALESCE(owner_id, ''), COALESCE(scope_key, ''), source_group_key)
         WHERE source_group_key IS NOT NULL
       DO NOTHING
@@ -279,6 +283,8 @@ export async function findOrCreateMatterBySourceGroupPostgres(
         v.autoWakeSupervisors,
         v.defaultPermissionMode,
         v.callbackBatchWindowMs,
+        v.defaultStallTimeoutMs,
+        v.stallEscalationAlerts,
         v.contextPacksJson,
         now,
         now,

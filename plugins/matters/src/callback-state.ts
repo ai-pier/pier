@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { PierError, type Receipt, type SessionTurnFailure } from '@ai-pier/core';
 import { childRound, type ChildRound } from './child-round.ts';
+import { advanceStallProgress } from './stall-watchdog.ts';
 import type { MatterDelegation, UpdateDelegationInput } from './model.ts';
 import type { DelegationRow, DelegationTransitionPatch } from './store-types.ts';
 
@@ -328,6 +329,16 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
       ? (current.pendingSince ?? now)
       : now
     : null;
+  let stallWatchdog = current.stallWatchdog;
+  if (patch.stallWatchdog !== undefined) {
+    stallWatchdog = patch.stallWatchdog ?? undefined;
+  } else if (patch.bumpInputRev) {
+    stallWatchdog = advanceStallProgress(current.stallWatchdog, now, 'input');
+  } else if (status === 'active' && current.status !== 'active') {
+    stallWatchdog = advanceStallProgress(current.stallWatchdog, now, 'resumed');
+  } else if (status === 'reviewing' && patch.child?.last) {
+    stallWatchdog = advanceStallProgress(current.stallWatchdog, now, 'turn_completed');
+  }
   return {
     status,
     autoRounds: patch.autoRounds ?? current.autoRounds,
@@ -347,5 +358,6 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
         ? revision
         : revision + 1,
     json: encode(delivery, child, suspended),
+    stallWatchdogJson: stallWatchdog ? JSON.stringify(stallWatchdog) : null,
   };
 }

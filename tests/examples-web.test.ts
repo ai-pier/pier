@@ -87,7 +87,8 @@ test(
     await nav.getByRole('tab', { name: '会话工作台' }).waitFor();
     await nav.getByRole('tab', { name: '插件管理' }).waitFor();
     await nav.getByRole('tab', { name: /定时任务/ }).waitFor();
-    await nav.getByTestId('command-palette-trigger').waitFor();
+    assert.equal(await nav.getByTestId('command-palette-trigger').count(), 0);
+    await page.getByTestId('command-palette-trigger').waitFor();
     await nav.getByTestId('nav-providers-btn').waitFor();
     await nav.getByTestId('nav-more-views-trigger').waitFor();
     assert.equal(await page.getByRole('link', { name: '进入真实会话' }).getAttribute('href'), '/');

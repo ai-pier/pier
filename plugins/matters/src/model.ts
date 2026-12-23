@@ -27,6 +27,20 @@ import {
   isGenericFailureDigest,
 } from './failure-format.ts';
 import type { GlobalMemoryEntry } from './global-memory-model.ts';
+import {
+  doneWhenInputArraySchema,
+  formatDoneWhenCallbackField,
+  formatDoneWhenEnvelopeLine,
+  hasPendingDoneWhen,
+  type DoneWhenItem,
+  type DoneWhenItemInput,
+  type DoneWhenItemUpdate,
+} from './done-when.ts';
+import {
+  formatStallDuration,
+  stallWatchdogLimits,
+  type DelegationStallWatchdogState,
+} from './stall-watchdog-model.ts';
 
 export { resolveInheritedPermissionMode };
 
@@ -141,6 +155,8 @@ export interface MatterPolicy {
   autoWakeSupervisors: boolean;
   defaultPermissionMode?: MatterDefaultPermissionMode;
   callbackBatchWindowMs?: number;
+  defaultStallTimeoutMs?: number;
+  stallEscalationAlerts?: number;
 }
 
 export interface MatterPolicyInput {
@@ -148,6 +164,8 @@ export interface MatterPolicyInput {
   autoWakeSupervisors?: boolean;
   defaultPermissionMode?: MatterDefaultPermissionMode | null;
   callbackBatchWindowMs?: number | null;
+  defaultStallTimeoutMs?: number | null;
+  stallEscalationAlerts?: number | null;
 }
 
 export interface Matter {
@@ -343,6 +361,8 @@ export interface DispatchMatterInput {
   text: string;
   goal: string;
   acceptanceCriteria?: string;
+  doneWhen?: readonly DoneWhenItemInput[];
+  stallTimeoutMs?: number;
   childRole?: MatterSessionRole;
   role?: string;
   risk?: RoutingRiskLevel;
@@ -383,6 +403,9 @@ export interface MatterDelegation extends Partial<DispatchFacts> {
   childSessionId: string;
   goal: string;
   acceptanceCriteria?: string;
+  doneWhen?: readonly DoneWhenItem[];
+  stallTimeoutMs?: number;
+  stallWatchdog?: DelegationStallWatchdogState;
   status: DelegationStatus;
   autoRounds: number;
   maxAutoRounds: number;
@@ -437,6 +460,8 @@ export interface CreateMatterContext {
   supervisorSessionId?: string;
   goal?: string;
   acceptanceCriteria?: string;
+  doneWhen?: readonly DoneWhenItemInput[];
+  stallTimeoutMs?: number;
   maxAutoRounds?: number;
   coordinatorHintAddon?: string;
 }
@@ -691,6 +716,8 @@ export interface CreateDelegationInput {
   childSessionId: string;
   goal: string;
   acceptanceCriteria?: string;
+  doneWhen?: readonly DoneWhenItemInput[];
+  stallTimeoutMs?: number;
   maxAutoRounds?: number;
 }
 
@@ -698,6 +725,9 @@ export interface UpdateDelegationInput {
   supervisorSessionId?: string;
   goal?: string;
   acceptanceCriteria?: string;
+  doneWhen?: readonly DoneWhenItemInput[] | null;
+  doneWhenUpdates?: readonly DoneWhenItemUpdate[];
+  stallTimeoutMs?: number | null;
   status?: DelegationStatus;
   maxAutoRounds?: number;
   lastSummary?: string;
@@ -714,6 +744,7 @@ export interface MatterEnvelopeInfo {
   supervisorSessionId?: string;
   goal?: string;
   acceptanceCriteria?: string;
+  doneWhen?: readonly DoneWhenItem[];
   memoryKeys?: readonly string[];
   globalMemoryKeys?: readonly string[];
   coordinatorHintAddon?: string;
@@ -745,6 +776,11 @@ export interface MatterCallbackEventItem {
   lastFailure?: SessionTurnFailure;
   escalationReason?: string;
   escalationOptions?: readonly string[];
+  doneWhen?: readonly DoneWhenItem[];
+  eventType?: 'no_progress';
+  stalledMs?: number;
+  stallAlertCount?: number;
+  stallEscalationAlerts?: number;
 }
 
 const MATTER_OPEN = '<pier-matter>';
@@ -803,6 +839,8 @@ export function formatMatterEnvelope(
   if (info.goal) lines.push(`goal=${cleanInline(info.goal, 240)}`);
   if (info.acceptanceCriteria)
     lines.push(`acceptance=${cleanInline(info.acceptanceCriteria, 240)}`);
+  const doneWhenLine = formatDoneWhenEnvelopeLine(info.doneWhen);
+  if (doneWhenLine) lines.push(doneWhenLine);
   if (info.memoryKeys?.length) {
     lines.push(
       `memory_keys=${info.memoryKeys.slice(0, matterLimits.envelopeMemoryKeys).join(', ')}`,
@@ -902,9 +940,25 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
       `delegationId=${item.delegationId}`,
       `matter=${cleanInline(item.matterTitle, 60)}`,
       `status=${item.status}`,
+      ...(item.eventType === 'no_progress'
+        ? [
+            'event=no_progress',
+            ...(item.stalledMs !== undefined
+              ? [`stalledFor=${formatStallDuration(item.stalledMs, true)}`]
+              : []),
+            ...(item.stallAlertCount !== undefined
+              ? [
+                  `stallAlert=${item.stallAlertCount}${item.stallEscalationAlerts ? `/${item.stallEscalationAlerts}` : ''}`,
+                ]
+              : []),
+            ...(item.lastChildActivity ? [`lastActivity=${item.lastChildActivity}`] : []),
+          ]
+        : []),
       `rounds=${item.autoRounds}/${item.maxAutoRounds}`,
       `goal=${JSON.stringify(cleanInline(item.goal, 180))}`,
     ];
+    const doneWhenField = formatDoneWhenCallbackField(item.doneWhen);
+    if (doneWhenField) parts.push(doneWhenField);
     const effectiveDigest =
       item.lastFailure && isGenericFailureDigest(item.digest)
         ? formatDelegationFailureSummary(item.lastFailure)
@@ -935,14 +989,28 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
   const hasFailure = items.some(
     (item) => Boolean(item.lastFailure) || item.lastChildActivity === 'failed',
   );
+  const hasNoProgress = items.some((item) => item.eventType === 'no_progress');
+  const hasUnverifiedDoneWhen = items.some((item) => hasPendingDoneWhen(item.doneWhen));
   const allCleanReceipts =
     !hasWaitingApproval &&
     !hasEscalation &&
     !hasFailure &&
+    !hasNoProgress &&
+    !hasUnverifiedDoneWhen &&
     items.length > 0 &&
     items.every((item) => Boolean(item.receipt) && !receiptNeedsDeepRead(item.receipt));
 
   const alerts: string[] = [];
+  if (hasNoProgress) {
+    alerts.push(
+      'no_progress 巡检告警：子会话已持续无实质进展，请用 session_read 检查是否卡死，决定追问（session_send）、接管（takeover）、取消或改派；若下一窗口仍无进展将自动升级至人工待介入。',
+    );
+  }
+  if (hasUnverifiedDoneWhen) {
+    alerts.push(
+      'doneWhen 清单：存在待核销或未通过验收项，请逐条核对后用 matter_delegate(delegationId, doneWhenUpdates=[...]) / pier matter delegation <id> --check <itemId=passed::evidence> 留证再收口。',
+    );
+  }
   if (hasWaitingApproval) {
     alerts.push('waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。');
   }
@@ -1065,6 +1133,14 @@ const matterContextSchema = z
       .max(matterLimits.acceptanceChars)
       .optional()
       .describe('子任务验收标准。'),
+    doneWhen: doneWhenInputArraySchema.optional().describe('可选结构化验收清单条目。'),
+    stallTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxTimeoutMs)
+      .optional()
+      .describe('可选无进展卡死巡检超时（毫秒，0 表示关闭）。'),
     maxAutoRounds: z
       .number()
       .int()

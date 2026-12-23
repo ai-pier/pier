@@ -33,6 +33,12 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
+import { mergeDoneWhenOnUpdate, normalizeDoneWhenInput } from './done-when.ts';
+import {
+  advanceStallProgress,
+  clampDelegationStallTimeoutMs,
+  initialStallWatchdogState,
+} from './stall-watchdog.ts';
 import {
   compareMatterTimestamps,
   delegationStatuses,
@@ -188,6 +194,8 @@ interface MatterRow {
   auto_wake_supervisors: number;
   default_permission_mode: string | null;
   callback_batch_window_ms?: number | null;
+  default_stall_timeout_ms?: number | null;
+  stall_escalation_alerts?: number | null;
   context_packs_json?: string | null;
   created_at: string;
   updated_at: string;
@@ -548,6 +556,14 @@ export class MattersStore {
         'ALTER TABLE matters ADD COLUMN callback_batch_window_ms INTEGER NOT NULL DEFAULT 0',
       );
     }
+    if (!matterCols.has('default_stall_timeout_ms')) {
+      this.db.exec(
+        'ALTER TABLE matters ADD COLUMN default_stall_timeout_ms INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!matterCols.has('stall_escalation_alerts')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN stall_escalation_alerts INTEGER');
+    }
     if (!matterCols.has('context_packs_json')) {
       this.db.exec('ALTER TABLE matters ADD COLUMN context_packs_json TEXT');
     }
@@ -630,6 +646,18 @@ export class MattersStore {
     if (!delegationCols.has('pending_since')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN pending_since TEXT');
     }
+    if (!delegationCols.has('done_when_json')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN done_when_json TEXT');
+    }
+    if (!delegationCols.has('stall_timeout_ms')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN stall_timeout_ms INTEGER');
+    }
+    if (!delegationCols.has('stall_watchdog_json')) {
+      this.db.exec('ALTER TABLE matter_delegations ADD COLUMN stall_watchdog_json TEXT');
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS matter_delegations_active ON matter_delegations(status) WHERE status = 'active'`,
+    );
     this.db.exec(
       `UPDATE matter_delegations SET pending_since = updated_at
         WHERE pending_callback = 1 AND pending_since IS NULL`,
@@ -981,8 +1009,8 @@ export class MattersStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, source_group_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, callback_batch_window_ms, context_packs_json, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, source_group_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, callback_batch_window_ms, default_stall_timeout_ms, stall_escalation_alerts, context_packs_json, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -996,6 +1024,8 @@ export class MattersStore {
         v.autoWakeSupervisors ? 1 : 0,
         v.defaultPermissionMode,
         v.callbackBatchWindowMs,
+        v.defaultStallTimeoutMs,
+        v.stallEscalationAlerts,
         v.contextPacksJson,
         now,
         now,
@@ -1052,7 +1082,7 @@ export class MattersStore {
       this.db
         .prepare(
           `UPDATE matters
-           SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, context_packs_json = ?, updated_at = ?
+           SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, default_stall_timeout_ms = ?, stall_escalation_alerts = ?, context_packs_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -1065,6 +1095,8 @@ export class MattersStore {
           v.policy.autoWakeSupervisors ? 1 : 0,
           v.policy.defaultPermissionMode ?? null,
           v.callbackBatchWindowMs,
+          v.defaultStallTimeoutMs,
+          v.stallEscalationAlerts,
           v.contextPacksJson,
           now,
           id,
@@ -1704,15 +1736,19 @@ export class MattersStore {
     }
     const maxAutoRounds = clampRounds(input.maxAutoRounds, matter.policy.defaultMaxAutoRounds);
     const now = new Date().toISOString();
+    const doneWhen = normalizeDoneWhenInput(input.doneWhen, now);
+    const stallTimeoutMs = clampDelegationStallTimeoutMs(input.stallTimeoutMs);
+    const stallWatchdog = initialStallWatchdogState(now, 'created');
     const id = randomUUID();
     this.db
       .prepare(
         `INSERT INTO matter_delegations(
           id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
+          done_when_json, stall_timeout_ms, stall_watchdog_json,
           status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at,
           dispatch_mode, cwd, device_id, target_delegation_id, worktree_managed,
           worktree_path, worktree_branch, worktree_repo_root, worktree_base_branch, worktree_base_commit
-        ) VALUES(?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?,
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
@@ -1722,6 +1758,9 @@ export class MattersStore {
         child,
         goal,
         acceptanceCriteria || null,
+        doneWhen ? JSON.stringify(doneWhen) : null,
+        stallTimeoutMs ?? null,
+        JSON.stringify(stallWatchdog),
         maxAutoRounds,
         now,
         now,
@@ -1889,6 +1928,27 @@ export class MattersStore {
       }
       const clearClaim = isNewEscalation || status !== 'needs-human';
       const now = new Date().toISOString();
+      const mergedDoneWhen = mergeDoneWhenOnUpdate(
+        current.doneWhen,
+        input.doneWhen,
+        input.doneWhenUpdates,
+        now,
+      );
+      const doneWhenJson = mergedDoneWhen.items ? JSON.stringify(mergedDoneWhen.items) : null;
+      const stallTimeoutMs = clampDelegationStallTimeoutMs(
+        input.stallTimeoutMs,
+        current.stallTimeoutMs,
+      );
+      const nextStallWatchdog =
+        status === 'active' && current.status !== 'active'
+          ? advanceStallProgress(current.stallWatchdog, now, 'resumed')
+          : mergedDoneWhen.progressed
+            ? advanceStallProgress(current.stallWatchdog, now, 'checklist')
+            : status === 'active' &&
+                input.lastSummary !== undefined &&
+                lastSummary !== (current.lastSummary ?? null)
+              ? advanceStallProgress(current.stallWatchdog, now, 'note')
+              : current.stallWatchdog;
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
       const edited = callbackAfterEdit(current, input);
@@ -1901,7 +1961,8 @@ export class MattersStore {
       this.db
         .prepare(
           `UPDATE matter_delegations
-         SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
+         SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, done_when_json = ?,
+             stall_timeout_ms = ?, stall_watchdog_json = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, receipt_json = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
              pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?
@@ -1911,6 +1972,9 @@ export class MattersStore {
           supervisor,
           goal,
           acceptanceCriteria,
+          doneWhenJson,
+          stallTimeoutMs ?? null,
+          nextStallWatchdog ? JSON.stringify(nextStallWatchdog) : null,
           status,
           autoRounds,
           maxAutoRounds,
@@ -2078,7 +2142,7 @@ export class MattersStore {
          SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
              escalation_json = ?, escalation_revision = ?,
              escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, input_rev = input_rev + ?
+             pending_callback = ?, pending_since = ?, updated_at = ?, completed_at = ?, callback_revision = ?, callback_json = ?, stall_watchdog_json = ?, input_rev = input_rev + ?
          WHERE id = ? RETURNING *`,
         )
         .get(
@@ -2095,6 +2159,7 @@ export class MattersStore {
           v.completedAt,
           v.revision,
           v.json,
+          v.stallWatchdogJson,
           Number(!!patch.bumpInputRev),
           id,
         ) as unknown as DelegationRow;
@@ -2380,6 +2445,7 @@ export class MattersStore {
            SET status = 'active',
                auto_rounds = 0,
                pending_callback = 0, pending_since = NULL, callback_revision = callback_revision + 1, callback_json = NULL,
+               stall_watchdog_json = ?,
                input_rev = input_rev + ?,
                last_summary = ?,
                escalation_json = ?,
@@ -2392,6 +2458,7 @@ export class MattersStore {
              AND escalation_claim_request_id = ?`,
         )
         .run(
+          JSON.stringify(advanceStallProgress(current.stallWatchdog, now, 'resumed')),
           Number(Boolean(input.childInput)),
           `人工已拍板：${input.optionText}`,
           JSON.stringify(escalation),

@@ -239,6 +239,10 @@
     border-color: var(--border-strong);
   }
 
+  .search.has-command-trigger input {
+    padding-right: 42px;
+  }
+
   .search-kbd {
     position: absolute;
     right: 7px;
@@ -246,6 +250,49 @@
     font-family: var(--font-mono);
     color: var(--ink-faint);
     pointer-events: none;
+  }
+
+  .search-command-trigger {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 22px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--ink-muted);
+    font-size: 10px;
+    font-family: var(--font-mono);
+    font-weight: 550;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      background 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .search-command-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+
+  @media (hover: hover) {
+    .search-command-trigger:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-default);
+      color: var(--ink-primary);
+    }
+  }
+
+  .search-command-trigger:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   /* Compact Triage + Device Row */
@@ -358,6 +405,23 @@
       padding: 0 12px 0 32px;
       font-size: 16px;
     }
+    .search.has-command-trigger input {
+      padding-right: 38px;
+    }
+    .search-command-trigger {
+      right: 3px;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      border-color: transparent;
+      background: transparent;
+    }
+    .search-command-kbd {
+      display: none;
+    }
+    .search-command-icon {
+      display: inline-flex;
+    }
     .sidebar-filter-btn {
       width: 36px;
       height: 36px;
@@ -375,6 +439,23 @@
       height: 44px;
       padding: 0 12px 0 34px;
       font-size: 16px;
+    }
+    .search.has-command-trigger input {
+      padding-right: 46px;
+    }
+    .search-command-trigger {
+      right: 2px;
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      border-color: transparent;
+      background: transparent;
+    }
+    .search-command-kbd {
+      display: none;
+    }
+    .search-command-icon {
+      display: inline-flex;
     }
     .sidebar-filter-btn {
       width: 44px;

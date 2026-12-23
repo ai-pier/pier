@@ -43,6 +43,8 @@ import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
 import { assertNotDemotedCoordinator } from '../handover.ts';
 import { dispatchContextRefsJsonSchema, maxDispatchedPromptChars } from '../context-pack.ts';
+import { doneWhenInputJsonSchema, normalizeDoneWhenInput } from '../done-when.ts';
+import { clampDelegationStallTimeoutMs, stallWatchdogLimits } from '../stall-watchdog.ts';
 import { applyDispatchContextPreamble } from './dispatch-context.ts';
 
 type SupervisorConfiguration = Awaited<
@@ -135,6 +137,12 @@ export function registerDispatchRoute(
               type: 'string',
               maxLength: matterLimits.acceptanceChars,
             },
+            doneWhen: doneWhenInputJsonSchema,
+            stallTimeoutMs: {
+              type: 'integer',
+              minimum: 0,
+              maximum: stallWatchdogLimits.maxTimeoutMs,
+            },
             childRole: { type: 'string', enum: [...matterSessionRoles] },
             role: { type: 'string', pattern: routingRolePattern.source },
             risk: { type: 'string', enum: [...routingRiskLevels] },
@@ -189,6 +197,8 @@ export function registerDispatchRoute(
         text,
         goal,
         acceptanceCriteria,
+        doneWhen,
+        stallTimeoutMs,
         childRole = 'member',
         role: routingRole,
         risk,
@@ -226,6 +236,8 @@ export function registerDispatchRoute(
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
         throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
+      const normalizedDoneWhen = normalizeDoneWhenInput(doneWhen);
+      const normalizedStallTimeoutMs = clampDelegationStallTimeoutMs(stallTimeoutMs);
       const bindings = await store.listBindings(matterId);
       if (candidateCallerIds.length > 0) {
         assertNotDemotedCoordinator(bindings, candidateCallerIds);
@@ -501,6 +513,12 @@ export function registerDispatchRoute(
             supervisorSessionId: effectiveSupervisorId,
             goal,
             acceptanceCriteria,
+            ...(normalizedDoneWhen && {
+              doneWhen: normalizedDoneWhen.map(({ updatedAt: _omitUpdatedAt, ...item }) => item),
+            }),
+            ...(normalizedStallTimeoutMs !== undefined && {
+              stallTimeoutMs: normalizedStallTimeoutMs,
+            }),
             maxAutoRounds,
             dispatch,
           },

@@ -75,6 +75,7 @@ export function MatterCreateForm({
   const [newCallbackBatchWindowMs, setNewCallbackBatchWindowMs] = useState<number | undefined>(
     undefined,
   );
+  const [newStallTimeoutMs, setNewStallTimeoutMs] = useState<number | undefined>(undefined);
   const [launchCoordinator, setLaunchCoordinator] = useState(false);
   const [launchPrompt, setLaunchPrompt] = useState('');
   const [launchAgent, setLaunchAgent] = useState(defaultAgent);
@@ -152,6 +153,7 @@ export function MatterCreateForm({
       setNewAutoWake(true);
       setNewPermissionMode('');
       setNewCallbackBatchWindowMs(undefined);
+      setNewStallTimeoutMs(undefined);
       return;
     }
 
@@ -179,6 +181,7 @@ export function MatterCreateForm({
     setNewAutoWake(next.defaultPolicy.autoWakeSupervisors ?? true);
     setNewPermissionMode(next.defaultPolicy.defaultPermissionMode ?? '');
     setNewCallbackBatchWindowMs(next.defaultPolicy.callbackBatchWindowMs ?? undefined);
+    setNewStallTimeoutMs(next.defaultPolicy.defaultStallTimeoutMs ?? undefined);
   }
 
   useEffect(() => {
@@ -252,6 +255,9 @@ export function MatterCreateForm({
           ...(newCallbackBatchWindowMs !== undefined && {
             callbackBatchWindowMs: newCallbackBatchWindowMs,
           }),
+          ...(newStallTimeoutMs !== undefined && {
+            defaultStallTimeoutMs: newStallTimeoutMs,
+          }),
         },
         ...(launchCoordinator && {
           ...(trimmedPrompt ? { prompt: trimmedPrompt } : { launchCoordinator: true, locale }),
@@ -267,6 +273,7 @@ export function MatterCreateForm({
       setNewSummary('');
       setNewPermissionMode('');
       setNewCallbackBatchWindowMs(undefined);
+      setNewStallTimeoutMs(undefined);
       setLaunchCoordinator(false);
       setLaunchPrompt('');
       setSelectedTemplateId(null);
@@ -476,10 +483,12 @@ export function MatterCreateForm({
             permissionMode={newPermissionMode}
             maxRounds={newMaxRounds}
             autoWake={newAutoWake}
+            stallTimeoutMs={newStallTimeoutMs}
             onParentChange={setNewParentId}
             onPermissionChange={setNewPermissionMode}
             onMaxRoundsChange={setNewMaxRounds}
             onAutoWakeChange={setNewAutoWake}
+            onStallTimeoutChange={setNewStallTimeoutMs}
           />
         </form>
       </div>

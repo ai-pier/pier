@@ -7,6 +7,7 @@ import {
   type MatterPolicyInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
+import { stallWatchdogLimits } from './stall-watchdog-model.ts';
 
 export const starterTemplateCategories = [
   'engineering',
@@ -102,6 +103,20 @@ export const matterStarterTemplateSchema = z.strictObject({
       .int()
       .min(0)
       .max(matterLimits.maxCallbackBatchWindowMs)
+      .nullable()
+      .optional(),
+    defaultStallTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxTimeoutMs)
+      .nullable()
+      .optional(),
+    stallEscalationAlerts: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxEscalationAlerts)
       .nullable()
       .optional(),
   }),

@@ -40,13 +40,13 @@ before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'pier-wp2-tabbar-'));
   const entryFile = join(dir, 'wp2-views.js');
   // The number of primary views is controlled by the page URL query so the
-  // same fixture exercises the 0/1/2/3 primary-view matrix.
+  // same fixture exercises the 0/1/2/3/4 primary-view matrix.
   await writeFile(
     entryFile,
     `
     export function register(host) {
       const n = Number(new URLSearchParams(location.search).get('n') || '0');
-      const views = Array.from({ length: Math.max(0, Math.min(3, n)) }, (_, i) => ({
+      const views = Array.from({ length: Math.max(0, Math.min(4, n)) }, (_, i) => ({
         id: 'wp2-v' + (i + 1),
         title: '视图' + (i + 1),
         order: 10 + i,
@@ -119,7 +119,7 @@ async function newPhonePage(width: number, theme: 'light' | 'dark', height = 844
 async function openMatrixPage(page: Page, primaryCount: number): Promise<void> {
   await page.goto(`${base}/?n=${primaryCount}#token=${encodeURIComponent(token)}`);
   await page.getByTestId('mobile-tabbar').waitFor();
-  const expectedCells = 3 + Math.min(primaryCount, 2);
+  const expectedCells = 2 + Math.min(primaryCount, 3);
   await page.waitForFunction(
     (expected) =>
       document.querySelectorAll('[data-testid="mobile-tabbar"] .mobile-tab').length === expected,
@@ -135,20 +135,25 @@ function overflowPx(page: Page): Promise<number> {
   });
 }
 
-test('WP2 tab bar cell matrix: 0/1/2/3 primary views yield 3/4/5/5 cells', async () => {
+test('WP2 tab bar cell matrix: 0/1/2/3/4 primary views yield 2/3/4/5/5 cells without search tab', async () => {
   const page = await newPhonePage(390, 'light');
   try {
-    for (const n of [0, 1, 2, 3]) {
+    for (const n of [0, 1, 2, 3, 4]) {
       await openMatrixPage(page, n);
+      assert.equal(
+        await page.getByTestId('mobile-tab-search').count(),
+        0,
+        `n=${n} must not render bottom search tab`,
+      );
       const cells = page.getByTestId('mobile-tabbar').locator('.mobile-tab');
-      const expected = 3 + Math.min(n, 2);
+      const expected = 2 + Math.min(n, 3);
       assert.equal(await cells.count(), expected, `n=${n} cell count`);
       const labels = await cells.locator('.mobile-tab-label').allInnerTexts();
       assert.equal(labels[0], '会话', `n=${n} first cell`);
-      assert.equal(labels.at(-2), '搜索', `n=${n} search cell`);
       assert.equal(labels.at(-1), '更多', `n=${n} more cell`);
       if (n >= 1) assert.equal(labels[1], '视图1', `n=${n} first primary`);
-      if (n === 2) assert.equal(labels[2], '视图2', `n=${n} second primary`);
+      if (n >= 2) assert.equal(labels[2], '视图2', `n=${n} second primary`);
+      if (n >= 3) assert.equal(labels[3], '视图3', `n=${n} third primary`);
 
       const boxes = await cells.evaluateAll((els) =>
         els.map((el) => {
@@ -163,15 +168,15 @@ test('WP2 tab bar cell matrix: 0/1/2/3 primary views yield 3/4/5/5 cells', async
       }
       assert.equal(await overflowPx(page), 0, `n=${n} doc overflow`);
 
-      if (n === 3) {
+      if (n === 4) {
         await page.getByTestId('mobile-tab-more').click();
         await page.getByTestId('mobile-more-page').waitFor();
         const overflowView = page.locator(
-          '[data-testid="mobile-more-page"] [data-workspace-view-tab="wp2-v3"]',
+          '[data-testid="mobile-more-page"] [data-workspace-view-tab="wp2-v4"]',
         );
         await overflowView.waitFor();
-        assert.equal(await overflowView.innerText().then((t) => t.includes('视图3')), true);
-        await page.screenshot({ path: join(QA_DIR, 'wp2-390-light-n3-more.png') });
+        assert.equal(await overflowView.innerText().then((t) => t.includes('视图4')), true);
+        await page.screenshot({ path: join(QA_DIR, 'wp2-390-light-n4-more.png') });
       }
     }
   } finally {
@@ -184,7 +189,7 @@ test('WP2 acceptance: 390/360 light/dark have zero overflow and render the bar a
     for (const theme of ['light', 'dark'] as const) {
       const page = await newPhonePage(width, theme);
       try {
-        await openMatrixPage(page, 2);
+        await openMatrixPage(page, 3);
         assert.equal(await overflowPx(page), 0, `${width}/${theme} list overflow`);
         await page.screenshot({ path: join(QA_DIR, `wp2-${width}-${theme}-list.png`) });
 
@@ -246,7 +251,11 @@ test('WP2 FAB is a 56px thumb-zone action and the bar hides on compose/detail', 
     });
     const searchBox = await page.locator('.pier-session-sidebar .search input').boundingBox();
     const filterBox = await page.getByTestId('sidebar-filter-toggle').boundingBox();
-    assert.ok(searchBox && filterBox, 'search input and filter button boxes exist');
+    const triggerBox = await page.getByTestId('command-palette-trigger').boundingBox();
+    assert.ok(
+      searchBox && filterBox && triggerBox,
+      'search input, trigger, and filter button boxes exist',
+    );
     assert.ok(
       Math.abs(searchBox!.height - filterBox!.height) <= 1,
       `touch search input (${searchBox!.height}) and filter button (${filterBox!.height}) must match height`,
@@ -259,6 +268,13 @@ test('WP2 FAB is a 56px thumb-zone action and the bar hides on compose/detail', 
       filterBox!.height >= 44,
       `touch filter button preserves 44px target (${filterBox!.height})`,
     );
+    assert.ok(
+      triggerBox!.x >= searchBox!.x &&
+        triggerBox!.x + triggerBox!.width <= searchBox!.x + searchBox!.width + 1 &&
+        triggerBox!.height <= searchBox!.height,
+      'inline command trigger fits cleanly inside the search input without expanding its height',
+    );
+    assert.equal(await overflowPx(page), 0, 'coarse-touch search row has zero overflow');
     const fabBox = await fab.boundingBox();
     assert.ok(fabBox, 'FAB box');
     assert.equal(Math.round(fabBox!.height), 56, 'FAB height is 56px');

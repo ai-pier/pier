@@ -4,6 +4,8 @@ import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier
 import { coldStartLocales } from './cold-start.ts';
 import { contextPacksSchema } from './context-pack.ts';
 import { deliveryReceiptSchema } from './delivery-receipt.ts';
+import { doneWhenInputArraySchema, doneWhenUpdatesArraySchema } from './done-when.ts';
+import { stallWatchdogLimits } from './stall-watchdog.ts';
 import { matterContextPackTools } from './tools-context-packs.ts';
 import { matterDispatchTool } from './tools-dispatch.ts';
 import { matterHandoverTool } from './tools-handover.ts';
@@ -53,6 +55,22 @@ const policyInputSchema = z
       .nullable()
       .optional()
       .describe('并行回调短窗合批毫秒数（0-60000，默认 0 不等待）。'),
+    defaultStallTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxTimeoutMs)
+      .nullable()
+      .optional()
+      .describe('事项默认子任务无进展卡死巡检超时（毫秒，0 或 null 表示关闭）。'),
+    stallEscalationAlerts: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxEscalationAlerts)
+      .nullable()
+      .optional()
+      .describe('无进展巡检连续告警多少次后自动升入人工待介入（默认 2，0 表示仅提醒不自动升级）。'),
   })
   .optional();
 
@@ -270,6 +288,27 @@ const inputs = {
       .optional()
       .describe('任务目标（新建必填）。'),
     acceptanceCriteria: z.string().max(matterLimits.acceptanceChars).optional(),
+    doneWhen: doneWhenInputArraySchema
+      .nullable()
+      .optional()
+      .describe(
+        '可选结构化验收清单（字符串数组或带 id/status/evidence 的条目数组；传 null 清空）。',
+      ),
+    doneWhenUpdates: doneWhenUpdatesArraySchema
+      .optional()
+      .describe(
+        '按条目 ID 局部核销 doneWhen 清单（status: pending/passed/failed/skipped 及可选 evidence）。',
+      ),
+    stallTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(stallWatchdogLimits.maxTimeoutMs)
+      .nullable()
+      .optional()
+      .describe(
+        '可选覆盖单条托管单无进展巡检超时（毫秒；0 显式关闭，更新时传 null 恢复继承事项默认）。',
+      ),
     status: z
       .enum(delegationStatuses)
       .optional()
@@ -517,12 +556,19 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
           status: _omitStatus,
           lastSummary: _omitSummary,
           resetAutoRounds: _omitReset,
+          doneWhenUpdates: _omitDoneWhenUpdates,
+          doneWhen,
+          stallTimeoutMs,
           ...createBody
         } = call.args;
         request = {
           method: 'POST',
           url: '/api/matters/delegations',
-          payload: createBody,
+          payload: {
+            ...createBody,
+            ...(doneWhen !== null && doneWhen !== undefined && { doneWhen }),
+            ...(stallTimeoutMs !== null && stallTimeoutMs !== undefined && { stallTimeoutMs }),
+          },
         };
       }
       break;

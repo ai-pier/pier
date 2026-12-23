@@ -1,5 +1,6 @@
 import { matterDefaultPermissionModes, matterLimits, type MatterContextFilter } from '../model.ts';
 import { contextPacksJsonSchema } from '../context-pack.ts';
+import { stallWatchdogLimits } from '../stall-watchdog.ts';
 
 export const uuidParam = { type: 'string', minLength: 1, maxLength: 128 };
 export const sessionIdParam = { type: 'string', minLength: 1, maxLength: 200 };
@@ -53,6 +54,18 @@ export const createMatterProperties = {
         anyOf: [
           { type: 'null' },
           { type: 'integer', minimum: 0, maximum: matterLimits.maxCallbackBatchWindowMs },
+        ],
+      },
+      defaultStallTimeoutMs: {
+        anyOf: [
+          { type: 'null' },
+          { type: 'integer', minimum: 0, maximum: stallWatchdogLimits.maxTimeoutMs },
+        ],
+      },
+      stallEscalationAlerts: {
+        anyOf: [
+          { type: 'null' },
+          { type: 'integer', minimum: 0, maximum: stallWatchdogLimits.maxEscalationAlerts },
         ],
       },
     },

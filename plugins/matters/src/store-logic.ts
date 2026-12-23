@@ -3,6 +3,8 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import { parseStoredContextPacks } from './context-pack.ts';
 import { parseStoredDeliveryReceipt } from './delivery-receipt.ts';
+import { parseStoredDoneWhen } from './done-when.ts';
+import { parseStoredStallWatchdog, stallWatchdogLimits } from './stall-watchdog.ts';
 import {
   experimentalSettingsSchema,
   experimentalSettingsPatch,
@@ -304,6 +306,23 @@ export function mapMatter(row: MatterRow): Matter {
     rawBatchWindow <= matterLimits.maxCallbackBatchWindowMs
       ? rawBatchWindow
       : undefined;
+  const rawStallTimeout = Number(row.default_stall_timeout_ms ?? 0);
+  const defaultStallTimeoutMs =
+    Number.isInteger(rawStallTimeout) &&
+    rawStallTimeout > 0 &&
+    rawStallTimeout <= stallWatchdogLimits.maxTimeoutMs
+      ? rawStallTimeout
+      : undefined;
+  const rawEscalationAlerts =
+    row.stall_escalation_alerts !== null && row.stall_escalation_alerts !== undefined
+      ? Number(row.stall_escalation_alerts)
+      : Number.NaN;
+  const stallEscalationAlerts =
+    Number.isInteger(rawEscalationAlerts) &&
+    rawEscalationAlerts >= 0 &&
+    rawEscalationAlerts <= stallWatchdogLimits.maxEscalationAlerts
+      ? rawEscalationAlerts
+      : undefined;
   const contextPacks = parseStoredContextPacks(row.context_packs_json);
   return {
     id: row.id,
@@ -321,6 +340,8 @@ export function mapMatter(row: MatterRow): Matter {
       autoWakeSupervisors: autoWake,
       ...(defaultPermissionMode && { defaultPermissionMode }),
       ...(callbackBatchWindowMs !== undefined && { callbackBatchWindowMs }),
+      ...(defaultStallTimeoutMs !== undefined && { defaultStallTimeoutMs }),
+      ...(stallEscalationAlerts !== undefined && { stallEscalationAlerts }),
     },
     ...(contextPacks && { contextPacks }),
     createdAt: row.created_at,
@@ -541,6 +562,18 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
       ? row.pending_callback
       : Number(row.pending_callback) === 1;
   const receipt = parseStoredDeliveryReceipt(row.receipt_json);
+  const doneWhen = parseStoredDoneWhen(row.done_when_json);
+  const rawDelegationStallTimeout =
+    row.stall_timeout_ms !== null && row.stall_timeout_ms !== undefined
+      ? Number(row.stall_timeout_ms)
+      : Number.NaN;
+  const stallTimeoutMs =
+    Number.isInteger(rawDelegationStallTimeout) &&
+    rawDelegationStallTimeout >= 0 &&
+    rawDelegationStallTimeout <= stallWatchdogLimits.maxTimeoutMs
+      ? rawDelegationStallTimeout
+      : undefined;
+  const stallWatchdog = parseStoredStallWatchdog(row.stall_watchdog_json);
   return storedDelegation(row, {
     id: row.id,
     matterId: row.matter_id,
@@ -559,6 +592,9 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     childSessionId: row.child_session_id,
     goal: row.goal,
     ...(row.acceptance_criteria && { acceptanceCriteria: row.acceptance_criteria }),
+    ...(doneWhen && { doneWhen }),
+    ...(stallTimeoutMs !== undefined && { stallTimeoutMs }),
+    ...(stallWatchdog && { stallWatchdog }),
     status,
     autoRounds: Number(row.auto_rounds),
     maxAutoRounds: Number(row.max_auto_rounds),

@@ -106,7 +106,6 @@ export function MobileChrome({
         dismissals={dismissals}
         onConsoleTap={handleConsoleTap}
         onViewTap={onViewTap}
-        onSearchTap={() => palette.open?.()}
         onMoreTap={onMoreTap}
       />
 

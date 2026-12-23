@@ -1,5 +1,6 @@
 import { agentName, type RuntimeSource, type Session } from '@ai-pier/core';
 import type { Matter, MatterDefaultPermissionMode } from '../model.ts';
+import { formatStallDuration } from '../stall-watchdog-model.ts';
 
 export interface CreateLaunchDefaults {
   currentSession?: Session;
@@ -92,14 +93,22 @@ export function formatAdvancedSummary(opts: {
   permissionMode: MatterDefaultPermissionMode | '';
   maxRounds: number;
   autoWake: boolean;
+  stallTimeoutMs?: number;
   isEn: boolean;
 }): string {
-  const { parentTitle, permissionMode, maxRounds, autoWake, isEn } = opts;
+  const { parentTitle, permissionMode, maxRounds, autoWake, stallTimeoutMs, isEn } = opts;
   const parts = [
     parentTitle || (isEn ? 'Root' : '根级'),
     permissionShortLabel(permissionMode, isEn),
     isEn ? `${maxRounds} rounds` : `${maxRounds} 轮`,
   ];
+  if (stallTimeoutMs && stallTimeoutMs > 0) {
+    parts.push(
+      isEn
+        ? `Watchdog ${formatStallDuration(stallTimeoutMs, true)}`
+        : `巡检 ${formatStallDuration(stallTimeoutMs, false)}`,
+    );
+  }
   if (!autoWake) {
     parts.push(isEn ? 'Manual wake' : '不自动唤醒');
   }

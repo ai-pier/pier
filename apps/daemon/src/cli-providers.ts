@@ -5,6 +5,7 @@ import {
   providerIdPattern,
   providerWireApis,
   type ProviderDefaults,
+  type ProviderProfile,
   type ProviderWireApi,
 } from '@ai-pier/core';
 import { builtinRuntimeAliases } from './runtime-aliases.ts';
@@ -12,6 +13,42 @@ import { isLocalDaemonReachable, readLiveDaemonPid } from './daemon-probe.ts';
 
 import type { CliContext } from './cli.ts';
 import { parseJsonOptions } from './cli-options.ts';
+
+function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  let hostname: string;
+  try {
+    hostname = new URL(baseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return false;
+  }
+  return (
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '0.0.0.0' ||
+    hostname.endsWith('.localhost') ||
+    /^127(?:\.\d{1,3}){3}$/.test(hostname)
+  );
+}
+
+/**
+ * Returns a gentle non-blocking warning when a newly selected default proxy provider
+ * needs credentials that are currently missing, while avoiding false positives on
+ * keyless local gateways and unauthenticated extensions.
+ */
+export function buildMissingCredentialsWarning(profile: ProviderProfile): string | undefined {
+  if (profile.mode !== 'proxy' || profile.hasCredentials) return undefined;
+  if (profile.source === 'extension') {
+    if (!profile.requiresCredentials) return undefined;
+    return `提示：默认通道「${profile.id}」尚未配置凭据，建议随后通过对应扩展配置或安装向导设置 API Key。`;
+  }
+  if (profile.apiKeyEnv) {
+    return `提示：默认通道「${profile.id}」尚未配置凭据（环境变量 ${profile.apiKeyEnv} 未设置或为空），请先导出该环境变量，或运行 pier provider add ${profile.id} ... --api-key ... / 通过安装向导配置。`;
+  }
+  if (isLoopbackBaseUrl(profile.baseUrl)) return undefined;
+  return `提示：默认通道「${profile.id}」尚未配置凭据，建议随后运行 pier provider add ${profile.id} ... --api-key ...（或 --api-key-env ...）或通过安装向导配置 API Key。`;
+}
+
 export function registerProvidersCommands(cli: CliContext) {
   const { program, config, client, output } = cli;
   function parseHeaderPairs(pairs: readonly string[]): Record<string, string> {
@@ -141,9 +178,13 @@ export function registerProvidersCommands(cli: CliContext) {
         const printDefaults = (
           defaults: ProviderDefaults,
           labelById?: ReadonlyMap<string, string>,
+          warnings: readonly string[] = [],
         ) => {
           if (opts.json) {
-            output({ defaults });
+            output({
+              defaults,
+              ...(warnings.length > 0 && { warnings }),
+            });
             return;
           }
           for (const wireApi of providerWireApis) {
@@ -154,6 +195,9 @@ export function registerProvidersCommands(cli: CliContext) {
             } else {
               console.log(`${wireApi}: ${nativeProviderId} (原生默认)`);
             }
+          }
+          for (const warning of warnings) {
+            console.error(warning);
           }
         };
 
@@ -195,7 +239,12 @@ export function registerProvidersCommands(cli: CliContext) {
           const { defaults } = await api.setProviderDefault(target.wireApi, target.id, {
             deviceId,
           });
-          printDefaults(defaults, new Map(profiles.map((p) => [p.id, p.label])));
+          const missingCredsWarning = buildMissingCredentialsWarning(target);
+          printDefaults(
+            defaults,
+            new Map(profiles.map((p) => [p.id, p.label])),
+            missingCredsWarning ? [missingCredsWarning] : [],
+          );
           return;
         }
 

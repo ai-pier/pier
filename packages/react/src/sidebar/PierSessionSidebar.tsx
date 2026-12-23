@@ -10,6 +10,7 @@ import type { SidebarSessionRowOptions } from '@ai-pier/core/plugin';
 import { PierPluginSlot, usePluginRuntime } from '../PierPluginHost.tsx';
 import { Icon } from './Icon.tsx';
 import { SidebarTools } from './SidebarTools.tsx';
+import { SidebarCommandMatches } from './SidebarCommandMatches.tsx';
 import { SidebarLoadMoreButton } from './SidebarLoadMoreButton.tsx';
 import { SidebarEmptyState } from './SidebarSkeleton.tsx';
 import { SidebarSourceNotice } from './SidebarSourceNotice.tsx';
@@ -125,10 +126,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const {
     triage,
     deferredSearch,
+    setSearch,
     clearFilters,
     hasActiveFilter,
     groupMode,
     filtered,
+    matchedCommands,
     partition,
     attentionSet,
     partitioned,
@@ -441,6 +444,18 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           </div>
         )}
 
+        {matchedCommands.length > 0 && (
+          <SidebarCommandMatches
+            commands={matchedCommands}
+            locale={locale}
+            onRun={(cmd) => {
+              setSearch('');
+              setShown(ROW_PAGE_SIZE);
+              void cmd.run();
+            }}
+          />
+        )}
+
         {hasSidebarTopSlot && (
           <SidebarTree
             rows={rows}
@@ -451,6 +466,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
         )}
 
         {!filtered.length &&
+          matchedCommands.length === 0 &&
           (!partitioned || (hasActiveFilter && !partition.suppressEmptyState)) && (
             <SidebarEmptyState
               locale={locale}

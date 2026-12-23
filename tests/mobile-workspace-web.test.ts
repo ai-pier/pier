@@ -189,7 +189,28 @@ async function checkRail(page: Page, name: string, views = 4) {
     .locator('[role=tab]')
     .nth(views - 1)
     .waitFor();
-  assert.equal(await rail.locator('.nav-rail-utilities .rail-btn:visible').count(), 6);
+  assert.equal(await rail.locator('.nav-rail-utilities .rail-btn:visible').count(), 5);
+  assert.equal(await rail.getByTestId('command-palette-trigger').count(), 0);
+  await page.locator('.pier-session-sidebar').getByTestId('command-palette-trigger').waitFor();
+
+  // Desktop top search matches views/commands inline without empty-sessions state, and Cmd/Ctrl+K toggles cleanly without double-triggering.
+  const topSearch = page.locator('.pier-session-sidebar .search input');
+  await topSearch.fill('用量');
+  const usageMatch = page.getByTestId('sidebar-command-match').filter({ hasText: '用量 & 额度' });
+  await usageMatch.waitFor();
+  assert.equal(await page.locator('.pier-session-sidebar .empty').count(), 0);
+  await usageMatch.click();
+  await page.getByTestId('pier-usage-dashboard').waitFor();
+  // Even on a full-screen plugin view, Ctrl+K opens and toggles the unified palette cleanly.
+  await page.keyboard.press('Control+k');
+  const palette = page.getByTestId('command-palette-dialog');
+  await palette.waitFor({ state: 'visible' });
+  await palette.getByRole('option').filter({ hasText: '项目计划与交付评审' }).waitFor();
+  await page.keyboard.press('Control+k');
+  await palette.waitFor({ state: 'hidden' });
+  await rail.locator('[role=tab]').first().click();
+  assert.equal(await topSearch.inputValue(), '');
+
   const inset = await rail.locator('.rail-btn-dot').evaluate((dot) => {
     const tab = dot.parentElement!.getBoundingClientRect();
     const rect = dot.getBoundingClientRect();
@@ -202,23 +223,21 @@ async function checkRail(page: Page, name: string, views = 4) {
   await page.getByTestId('nav-more-views-trigger').click();
 }
 
-async function checkTabBar(page: Page, name: string) {
+async function checkTabBar(page: Page, name: string, hasExtra = false) {
   const bar = page.getByTestId('mobile-tabbar');
   await bar.waitFor();
+  assert.equal(await bar.getByTestId('mobile-tab-search').count(), 0);
   const cells = bar.locator('.mobile-tab');
-  await cells.nth(4).waitFor();
+  const expectedLabels = hasExtra
+    ? ['会话', '通讯', '定时任务', '日程', '更多']
+    : ['会话', '通讯', '定时任务', '更多'];
+  await cells.nth(expectedLabels.length - 1).waitFor();
   // Wait for the separately bundled cron plugin (order: 40) to finish registering
   // before asserting the ordered primary tab labels, even when `?extra` loads a
   // faster un-ordered view (`日程`) in the inline test plugin bundle.
   await bar.locator('.mobile-tab-label', { hasText: '定时任务' }).waitFor();
-  assert.equal(await cells.count(), 5);
-  assert.deepEqual(await cells.locator('.mobile-tab-label').allInnerTexts(), [
-    '会话',
-    '通讯',
-    '定时任务',
-    '搜索',
-    '更多',
-  ]);
+  assert.equal(await cells.count(), expectedLabels.length);
+  assert.deepEqual(await cells.locator('.mobile-tab-label').allInnerTexts(), expectedLabels);
   const boxes = await cells.evaluateAll((els) =>
     els.map((el) => {
       const rect = el.getBoundingClientRect();
@@ -248,9 +267,24 @@ async function checkTabBar(page: Page, name: string) {
   await page.getByTestId('mobile-tab-console').click();
   await waitForMobileLayer(page, 'list');
 
-  // One Back from a secondary view should restore the list with search closed.
+  // Typing directly in the top search box matches secondary views/commands without showing an empty-sessions state.
   const root = page.url();
-  await page.getByTestId('mobile-tab-search').click();
+  const topSearch = page.locator('.pier-session-sidebar .search input');
+  await topSearch.fill('用量');
+  const usageMatch = page.getByTestId('sidebar-command-match').filter({ hasText: '用量 & 额度' });
+  await usageMatch.waitFor();
+  assert.equal(await page.locator('.pier-session-sidebar .empty').count(), 0);
+  await usageMatch.click();
+  await waitForMobileLayer(page, 'view');
+  await page.getByTestId('pier-usage-dashboard').waitFor();
+  await page.goBack();
+  await waitForMobileLayer(page, 'list');
+  assert.equal(page.url(), root);
+  assert.equal(await topSearch.inputValue(), '');
+  await waitForOverlayHistorySettled(page);
+
+  // Clicking the in-box command-palette trigger opens the unified palette and one Back from a secondary view restores the list.
+  await page.getByTestId('command-palette-trigger').click();
   const palette = page.getByTestId('command-palette-dialog');
   await palette.getByRole('option').filter({ hasText: '用量 & 额度' }).click();
   await palette.waitFor({ state: 'hidden' });
@@ -579,8 +613,8 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     if (mobile) await page.waitForFunction(() => history.state?.pierOverlay === 'command-palette');
   }
   await openCommands();
+  await palette.getByRole('option').filter({ hasText: '项目计划与交付评审' }).waitFor();
   if (mobile) {
-    await palette.getByRole('option').filter({ hasText: '项目计划与交付评审' }).waitFor();
     await shot(name + 'commands');
     await checkPopup('command-palette-dialog');
     await openCommands();
@@ -807,7 +841,7 @@ test(
           await checkSession(page, mobile, name);
           if (mobile) {
             await page.goto(home.replace('/#', '/?extra#'));
-            await checkTabBar(page, name + 'extra-');
+            await checkTabBar(page, name + 'extra-', true);
           }
           assert.deepEqual(errors, []);
         });

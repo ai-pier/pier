@@ -37,8 +37,11 @@ import { registerGlobalMemoryCli } from './cli-global-memory.ts';
 import { registerStarterTemplatesCli } from './cli-templates.ts';
 import {
   attachMatterJsonOption,
+  collectRepeatableString,
   defaultMaxRoundsHint,
   maxRoundsRange,
+  parseCliStallEscalationAlerts,
+  parseCliStallTimeout,
   parseMaxAutoRounds,
   registerDelegationCli,
 } from './cli-delegations.ts';
@@ -95,6 +98,16 @@ export function registerCli(ctx: PierPluginCliContext) {
       '并行回调短窗合批毫秒数（0-60000，默认 0）',
       parseCallbackBatchWindowMs,
     )
+    .option(
+      '--stall-timeout <ms|duration>',
+      '事项默认子任务无进展卡死巡检超时（如 10m、20m、600000、off/0）',
+      parseCliStallTimeout,
+    )
+    .option(
+      '--stall-escalation-alerts <n>',
+      '无进展连续告警多少次后自动升级人工待介入（0-10，默认 2）',
+      parseCliStallEscalationAlerts,
+    )
     .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
     .addOption(
       new Option(
@@ -110,6 +123,8 @@ export function registerCli(ctx: PierPluginCliContext) {
           summary?: string;
           maxAutoRounds?: number;
           callbackBatchWindow?: number;
+          stallTimeout?: number;
+          stallEscalationAlerts?: number;
           autoWake?: boolean;
           permissionMode?: MatterDefaultPermissionMode;
         },
@@ -125,6 +140,12 @@ export function registerCli(ctx: PierPluginCliContext) {
               }),
               ...(opts.callbackBatchWindow !== undefined && {
                 callbackBatchWindowMs: opts.callbackBatchWindow,
+              }),
+              ...(opts.stallTimeout !== undefined && {
+                defaultStallTimeoutMs: opts.stallTimeout,
+              }),
+              ...(opts.stallEscalationAlerts !== undefined && {
+                stallEscalationAlerts: opts.stallEscalationAlerts,
               }),
               ...(opts.autoWake === false && { autoWakeSupervisors: false }),
               ...(opts.permissionMode && { defaultPermissionMode: opts.permissionMode }),
@@ -155,6 +176,16 @@ export function registerCli(ctx: PierPluginCliContext) {
       '并行回调短窗合批毫秒数（0-60000，传 0 关闭）',
       parseCallbackBatchWindowMs,
     )
+    .option(
+      '--stall-timeout <ms|duration>',
+      '事项默认子任务无进展卡死巡检超时（如 10m、20m、600000、off/0）',
+      parseCliStallTimeout,
+    )
+    .option(
+      '--stall-escalation-alerts <n>',
+      '无进展连续告警多少次后自动升级人工待介入（0-10，默认 2）',
+      parseCliStallEscalationAlerts,
+    )
     .option('--summary <text>', '更新事项背景与目标说明')
     .action(
       async (
@@ -167,6 +198,8 @@ export function registerCli(ctx: PierPluginCliContext) {
           clearPermissionMode?: boolean;
           maxAutoRounds?: number;
           callbackBatchWindow?: number;
+          stallTimeout?: number;
+          stallEscalationAlerts?: number;
           summary?: string;
         },
       ) => {
@@ -184,6 +217,12 @@ export function registerCli(ctx: PierPluginCliContext) {
         if (opts.maxAutoRounds !== undefined) policy.defaultMaxAutoRounds = opts.maxAutoRounds;
         if (opts.callbackBatchWindow !== undefined) {
           policy.callbackBatchWindowMs = opts.callbackBatchWindow;
+        }
+        if (opts.stallTimeout !== undefined) {
+          policy.defaultStallTimeoutMs = opts.stallTimeout;
+        }
+        if (opts.stallEscalationAlerts !== undefined) {
+          policy.stallEscalationAlerts = opts.stallEscalationAlerts;
         }
         if (
           opts.title === undefined &&
@@ -300,6 +339,16 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--stdin', '从标准输入读取首条指令')
     .option('--acceptance <text>', '验收标准')
     .option(
+      '--done-when <item>',
+      '结构化验收清单条目（可重复传多次，最多 20 条）',
+      collectRepeatableString,
+    )
+    .option(
+      '--stall-timeout <ms|duration>',
+      '覆盖该子任务无进展卡死巡检超时（如 10m、20m、600000、off/0）',
+      parseCliStallTimeout,
+    )
+    .option(
       '--supervisor <sessionId>',
       '回调主控会话 ID（省略时自动绑定已绑定 PIER_SESSION_ID 或事项唯一主控）',
     )
@@ -355,6 +404,8 @@ export function registerCli(ctx: PierPluginCliContext) {
           text?: string;
           stdin?: boolean;
           acceptance?: string;
+          doneWhen?: string[];
+          stallTimeout?: number;
           supervisor?: string;
           delegate?: boolean;
           role: MatterSessionRole;
@@ -423,6 +474,8 @@ export function registerCli(ctx: PierPluginCliContext) {
             settings: { provider, model, effort, permissionMode },
             pierMcp: opts.mcp,
             acceptanceCriteria: opts.acceptance,
+            ...(opts.doneWhen?.length && { doneWhen: opts.doneWhen }),
+            ...(opts.stallTimeout !== undefined && { stallTimeoutMs: opts.stallTimeout }),
             maxAutoRounds: opts.maxAutoRounds,
             requestId,
           });

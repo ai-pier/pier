@@ -14,6 +14,8 @@ import {
 } from '../model.ts';
 import { emitDispatched, emitTransition } from '../events.ts';
 import { deliveryReceiptJsonSchema } from '../delivery-receipt.ts';
+import { doneWhenInputJsonSchema, doneWhenUpdatesJsonSchema } from '../done-when.ts';
+import { stallWatchdogLimits } from '../stall-watchdog.ts';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam, flag, delegationIdParams } from './schemas.ts';
 
@@ -121,6 +123,12 @@ export function registerDelegationRoutes(
               type: 'string',
               maxLength: matterLimits.acceptanceChars,
             },
+            doneWhen: doneWhenInputJsonSchema,
+            stallTimeoutMs: {
+              type: 'integer',
+              minimum: 0,
+              maximum: stallWatchdogLimits.maxTimeoutMs,
+            },
             maxAutoRounds: {
               type: 'integer',
               minimum: 0,
@@ -167,6 +175,7 @@ export function registerDelegationRoutes(
           throw new PierError('delegation_changed', '托管任务已变化，请重新核对。', 409);
         if (!resume) engine.reevaluateBatchWait(current.supervisorSessionId);
         const result = resume ? await engine.observeDelegationResumed(previous, current) : current;
+        engine.armStallWatchdog();
         host.notifyWorkspaceChange();
         return result;
       },
@@ -315,6 +324,7 @@ export function registerDelegationRoutes(
       body.status === 'cancelled' && delegation.worktreeManaged
         ? await clean(delegation, true)
         : delegation;
+    engine.armStallWatchdog();
     host.notifyWorkspaceChange();
     return result;
   }
@@ -342,6 +352,14 @@ export function registerDelegationRoutes(
             acceptanceCriteria: {
               type: 'string',
               maxLength: matterLimits.acceptanceChars,
+            },
+            doneWhen: { anyOf: [{ type: 'null' }, doneWhenInputJsonSchema] },
+            doneWhenUpdates: doneWhenUpdatesJsonSchema,
+            stallTimeoutMs: {
+              anyOf: [
+                { type: 'null' },
+                { type: 'integer', minimum: 0, maximum: stallWatchdogLimits.maxTimeoutMs },
+              ],
             },
             status: { type: 'string', enum: [...delegationStatuses] },
             maxAutoRounds: {
@@ -449,6 +467,7 @@ export function registerDelegationRoutes(
       await assertMatterAccess(req, 'write', await store.requireMatter(existing.matterId));
       const deleted = await store.deleteDelegation(req.params.delegationId);
       if (!deleted) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+      engine.armStallWatchdog();
       host.notifyWorkspaceChange();
       return { deleted: true, delegationId: req.params.delegationId };
     },

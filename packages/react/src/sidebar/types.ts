@@ -22,6 +22,16 @@ export type PierSessionSidebarClient = Pick<PierClient, 'list' | 'renameSession'
 export type TriageFilter = 'all' | 'attention' | 'running';
 export type GroupMode = 'none' | 'space' | 'device';
 
+export interface SidebarSearchCommand {
+  key: string;
+  id: string;
+  pluginId: string;
+  title: string;
+  subtitle?: string;
+  group?: string;
+  run(): void | Promise<void>;
+}
+
 export interface PierSessionSidebarProps {
   client: PierSessionSidebarClient;
   host?: PierWebPluginRuntime;
@@ -48,7 +58,15 @@ export interface PierSessionSidebarProps {
   footerExtra?: ReactNode;
   /** Optional ref attached to the internal `.side-scroll` scroll container. */
   scrollContainerRef?: Ref<HTMLDivElement>;
+  /** Optional views and commands surfaced inline when typing in the top search box. */
+  searchCommands?: readonly SidebarSearchCommand[];
   onOpenCommandBar?(): void;
+  /**
+   * Whether the sidebar binds its own global Cmd/Ctrl+K shortcut listener.
+   * Set to `false` when the host already handles Cmd/Ctrl+K globally via a CommandPalette.
+   * Defaults to `true`.
+   */
+  handleSearchShortcut?: boolean;
   showShortcut?: boolean;
   /** Disable if the application already provides an overlay slot. */
   showPluginOverlays?: boolean;

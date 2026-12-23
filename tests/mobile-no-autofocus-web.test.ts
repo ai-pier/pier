@@ -275,10 +275,11 @@ test(
       await page.keyboard.press('Escape');
       await page.getByTestId('session-rename-dialog').waitFor({ state: 'detached' });
 
-      // 1c. Command palette must NOT focus search input when opened via mobile tap
-      const mobileSearchTab = page.getByTestId('mobile-tab-search');
-      await mobileSearchTab.waitFor({ state: 'visible' });
-      await mobileSearchTab.click();
+      // 1c. Command palette must NOT focus search input when opened via the top search box trigger
+      assert.equal(await page.getByTestId('mobile-tab-search').count(), 0);
+      const mobilePaletteTrigger = page.getByTestId('command-palette-trigger');
+      await mobilePaletteTrigger.waitFor({ state: 'visible' });
+      await mobilePaletteTrigger.click();
       await page.locator('[data-testid="command-palette-dialog"][open]').waitFor();
       await assertNoTextInputFocused(page, `mobile-${theme}-command-palette`);
       await page.keyboard.press('Escape');

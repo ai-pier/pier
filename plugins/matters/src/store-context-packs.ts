@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { clampCallbackBatchWindowMs } from './callback-batching.ts';
+import { clampDefaultStallTimeoutMs, clampStallEscalationAlerts } from './stall-watchdog.ts';
 import {
   cleanContextPackContent,
   cleanContextPackRole,
@@ -53,6 +54,11 @@ export function prepareCreateMatterValues(input: CreateMatterInput) {
     undefined,
   );
   const callbackBatchWindowMs = clampCallbackBatchWindowMs(input.policy?.callbackBatchWindowMs, 0);
+  const defaultStallTimeoutMs = clampDefaultStallTimeoutMs(input.policy?.defaultStallTimeoutMs, 0);
+  const stallEscalationAlerts = clampStallEscalationAlerts(
+    input.policy?.stallEscalationAlerts,
+    undefined,
+  );
   const contextPacks = cleanContextPacks(input.contextPacks);
   return {
     title,
@@ -65,6 +71,8 @@ export function prepareCreateMatterValues(input: CreateMatterInput) {
     autoWakeSupervisors,
     defaultPermissionMode: defaultPermissionMode ?? null,
     callbackBatchWindowMs,
+    defaultStallTimeoutMs,
+    stallEscalationAlerts: stallEscalationAlerts ?? null,
     contextPacksJson: contextPacks ? JSON.stringify(contextPacks) : null,
   };
 }
@@ -95,6 +103,14 @@ export function prepareUpdateMatterValues(current: Matter, input: UpdateMatterIn
     input.policy?.callbackBatchWindowMs,
     current.policy.callbackBatchWindowMs ?? 0,
   );
+  const defaultStallTimeoutMs = clampDefaultStallTimeoutMs(
+    input.policy?.defaultStallTimeoutMs,
+    current.policy.defaultStallTimeoutMs ?? 0,
+  );
+  const stallEscalationAlerts = clampStallEscalationAlerts(
+    input.policy?.stallEscalationAlerts,
+    current.policy.stallEscalationAlerts,
+  );
   const contextPacks = mergeContextPacks(current.contextPacks, input.contextPacks);
   const policy: MatterPolicy = {
     defaultMaxAutoRounds: clampRounds(
@@ -104,6 +120,8 @@ export function prepareUpdateMatterValues(current: Matter, input: UpdateMatterIn
     autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
     ...(defaultPermissionMode && { defaultPermissionMode }),
     ...(callbackBatchWindowMs > 0 && { callbackBatchWindowMs }),
+    ...(defaultStallTimeoutMs > 0 && { defaultStallTimeoutMs }),
+    ...(stallEscalationAlerts !== undefined && { stallEscalationAlerts }),
   };
   return {
     title,
@@ -113,6 +131,8 @@ export function prepareUpdateMatterValues(current: Matter, input: UpdateMatterIn
     scopeKey,
     policy,
     callbackBatchWindowMs,
+    defaultStallTimeoutMs,
+    stallEscalationAlerts: stallEscalationAlerts ?? null,
     contextPacksJson: contextPacks ? JSON.stringify(contextPacks) : null,
   };
 }

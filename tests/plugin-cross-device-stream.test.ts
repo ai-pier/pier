@@ -1249,7 +1249,13 @@ export default {
 
     await page.click('[data-testid="command-palette-trigger"]');
     await page.waitForSelector('[data-testid="command-palette-dialog"][open]');
-    assert.equal(await page.locator('[data-testid="plugin-command-item"]').count(), 2);
+    assert.equal(
+      await page.locator('[data-testid="plugin-command-item"]:not([data-plugin="host"])').count(),
+      2,
+    );
+    assert.ok(
+      (await page.locator('[data-testid="plugin-command-item"][data-plugin="host"]').count()) >= 1,
+    );
 
     // Capture Desktop Light Command Palette
     if (screenshotDir) {
@@ -1309,10 +1315,10 @@ export default {
       await delay(150);
       await page.screenshot({ path: join(screenshotDir, 'mobile-dark-draft.png') });
 
-      // The Tab Bar (and its Search cell) is hidden on the detail layer.
+      // Return to the mobile session list to open the unified command palette from the top search box.
       await page.locator('.thread-head .back').click();
       await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
-      await page.getByTestId('mobile-tab-search').click();
+      await page.getByTestId('command-palette-trigger').click();
       await page.waitForSelector('[data-testid="command-palette-dialog"][open]');
       await page.screenshot({ path: join(screenshotDir, 'mobile-dark-palette.png') });
       await page.keyboard.press('Escape');
@@ -1330,7 +1336,7 @@ export default {
 
       await page.locator('.thread-head .back').click();
       await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
-      await page.getByTestId('mobile-tab-search').click();
+      await page.getByTestId('command-palette-trigger').click();
       await page.waitForSelector('[data-testid="command-palette-dialog"][open]');
       await page.screenshot({ path: join(screenshotDir, 'mobile-light-palette.png') });
       await page.keyboard.press('Escape');

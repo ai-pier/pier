@@ -1178,16 +1178,16 @@ test(
           await assertNoHorizontalOverflow(`workspace-view-${vw.pluginId}`);
         }
 
-        // Verify secondary Usage view is also auto-registered in the Command Palette and opens via search.
+        // Verify secondary Usage view is also auto-registered in the Command Palette and opens via unified top search trigger.
         if (q.mobile) {
           await page.getByTestId('mobile-tab-console').click();
           await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
-          await page.getByTestId('mobile-tab-search').click();
+          assert.equal(await page.getByTestId('mobile-tab-search').count(), 0);
         } else {
           await page.locator('.nav-rail-group [role="tab"]').first().click();
           await delay(150);
-          await page.locator('[data-testid="command-palette-trigger"]').click();
         }
+        await page.locator('[data-testid="command-palette-trigger"]').click();
         await page.waitForSelector('[data-testid="command-palette-dialog"][open]', {
           timeout: 10_000,
         });
