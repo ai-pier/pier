@@ -5,6 +5,7 @@ import {
   journeyCards,
   packageMatrix,
   quickStartTabs,
+  resolveDocImageUrl,
   type DocNavItem,
   type DocSlug,
   type DocsOverlayManifest,
@@ -74,7 +75,8 @@ export function DocsLanding({
   onNavigateDoc: (slug: DocSlug) => void;
 }) {
   const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
-  const imgSrc = (name: string) => `${base}images/${name}${isEn ? '.en.png' : '.png'}`;
+  const imgSrc = (name: string) =>
+    resolveDocImageUrl(`${name}${isEn ? '.en.png' : '.png'}`, base, overlay);
 
   const builtinQuickStartTabIds = useMemo(() => new Set(quickStartTabs.map((tab) => tab.id)), []);
   const hasHiddenBuiltinQuickTab = Boolean(

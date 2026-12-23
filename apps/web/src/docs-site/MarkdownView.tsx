@@ -3,7 +3,12 @@ import { appBase } from '../environment.ts';
 import type { UiLocale } from '../i18n.tsx';
 import { Icon } from '../Icon.tsx';
 import type { ThemeMode } from '../orchestration.ts';
-import { mdFilenameToSlug, type DocSlug } from './catalog.ts';
+import {
+  mdFilenameToSlug,
+  resolveDocImageUrl,
+  type DocSlug,
+  type DocsOverlayManifest,
+} from './catalog.ts';
 import { MediaLightbox, ZoomInIcon, type LightboxMedia } from './MediaLightbox.tsx';
 import { MermaidBlock } from './MermaidBlock.tsx';
 
@@ -162,6 +167,7 @@ function renderInline(
   onNavigateDoc: (slug: DocSlug, hash?: string) => void,
   locale: UiLocale,
   onZoomImage: (src: string, alt: string) => void,
+  resolveImageSrc: (rawSrc: string) => string,
   keyPrefix = 'in',
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -188,12 +194,12 @@ function renderInline(
       );
     } else if (token.startsWith('![')) {
       const alt = match[3];
-      const rawSrc = match[4];
-      const imgFile = rawSrc.split('/').pop() ?? '';
-      const src = /^https?:\/\//i.test(rawSrc) ? rawSrc : `${appBase()}images/${imgFile}`;
-      nodes.push(
-        <ZoomableDocImage key={key} src={src} alt={alt} locale={locale} onZoom={onZoomImage} />,
-      );
+      const src = resolveImageSrc(match[4]);
+      if (src) {
+        nodes.push(
+          <ZoomableDocImage key={key} src={src} alt={alt} locale={locale} onZoom={onZoomImage} />,
+        );
+      }
     } else if (token.startsWith('[')) {
       const label = match[5];
       const target = resolveHref(match[6], onNavigateDoc);
@@ -205,22 +211,26 @@ function renderInline(
           rel={target.external ? 'noopener noreferrer' : undefined}
           onClick={target.onClick}
         >
-          {renderInline(label, onNavigateDoc, locale, onZoomImage, `${key}-l`)}
+          {renderInline(label, onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-l`)}
         </a>,
       );
     } else if (token.startsWith('**')) {
       nodes.push(
         <strong key={key}>
-          {renderInline(match[7], onNavigateDoc, locale, onZoomImage, `${key}-b`)}
+          {renderInline(match[7], onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-b`)}
         </strong>,
       );
     } else if (token.startsWith('*')) {
       nodes.push(
-        <em key={key}>{renderInline(match[8], onNavigateDoc, locale, onZoomImage, `${key}-i`)}</em>,
+        <em key={key}>
+          {renderInline(match[8], onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-i`)}
+        </em>,
       );
     } else if (token.startsWith('_')) {
       nodes.push(
-        <em key={key}>{renderInline(match[9], onNavigateDoc, locale, onZoomImage, `${key}-u`)}</em>,
+        <em key={key}>
+          {renderInline(match[9], onNavigateDoc, locale, onZoomImage, resolveImageSrc, `${key}-u`)}
+        </em>,
       );
     }
     last = pattern.lastIndex;
@@ -258,14 +268,20 @@ export function MarkdownView({
   markdown,
   locale,
   theme = 'light',
+  base,
+  overlay = null,
   onNavigateDoc,
 }: {
   markdown: string;
   locale: UiLocale;
   theme?: ThemeMode;
+  base?: string;
+  overlay?: DocsOverlayManifest | null;
   onNavigateDoc(slug: DocSlug, hash?: string): void;
 }) {
   const [lightboxMedia, setLightboxMedia] = useState<LightboxMedia | null>(null);
+  const resolvedBase = base ?? appBase();
+  const resolveImageSrc = (rawSrc: string) => resolveDocImageUrl(rawSrc, resolvedBase, overlay);
 
   useEffect(() => {
     setLightboxMedia(null);
@@ -341,7 +357,14 @@ export function MarkdownView({
       const seen = headingCounts.get(base) ?? 0;
       headingCounts.set(base, seen + 1);
       const id = seen ? `${base}-${seen}` : base;
-      const children = renderInline(rawText, onNavigateDoc, locale, openImageLightbox, `h-${i}`);
+      const children = renderInline(
+        rawText,
+        onNavigateDoc,
+        locale,
+        openImageLightbox,
+        resolveImageSrc,
+        `h-${i}`,
+      );
       if (level === 1)
         blocks.push(
           <h1 key={`h-${i}`} id={id}>
@@ -386,7 +409,14 @@ export function MarkdownView({
               <tr>
                 {headers.map((cell, ci) => (
                   <th key={ci}>
-                    {renderInline(cell, onNavigateDoc, locale, openImageLightbox, `th-${i}-${ci}`)}
+                    {renderInline(
+                      cell,
+                      onNavigateDoc,
+                      locale,
+                      openImageLightbox,
+                      resolveImageSrc,
+                      `th-${i}-${ci}`,
+                    )}
                   </th>
                 ))}
               </tr>
@@ -401,6 +431,7 @@ export function MarkdownView({
                         onNavigateDoc,
                         locale,
                         openImageLightbox,
+                        resolveImageSrc,
                         `td-${i}-${ri}-${ci}`,
                       )}
                     </td>
@@ -431,6 +462,7 @@ export function MarkdownView({
                 onNavigateDoc,
                 locale,
                 openImageLightbox,
+                resolveImageSrc,
                 `bq-${i}-${pi}`,
               )}
             </p>
@@ -464,7 +496,14 @@ export function MarkdownView({
         <ListTag key={`list-${i}`}>
           {items.map((item, li) => (
             <li key={li}>
-              {renderInline(item, onNavigateDoc, locale, openImageLightbox, `li-${i}-${li}`)}
+              {renderInline(
+                item,
+                onNavigateDoc,
+                locale,
+                openImageLightbox,
+                resolveImageSrc,
+                `li-${i}-${li}`,
+              )}
             </li>
           ))}
         </ListTag>,
@@ -475,17 +514,18 @@ export function MarkdownView({
     // Standalone HTML image tag (e.g. <img src="..." alt="..." />)
     const htmlImg = /^<img\s+[^>]*src="([^"]+)"[^>]*alt="([^"]*)"[^>]*\/?>$/.exec(line.trim());
     if (htmlImg) {
-      const imgFile = htmlImg[1].split('/').pop() ?? '';
-      const src = /^https?:\/\//i.test(htmlImg[1]) ? htmlImg[1] : `${appBase()}images/${imgFile}`;
-      blocks.push(
-        <ZoomableDocImage
-          key={`img-${i}`}
-          src={src}
-          alt={htmlImg[2]}
-          locale={locale}
-          onZoom={openImageLightbox}
-        />,
-      );
+      const src = resolveImageSrc(htmlImg[1]);
+      if (src) {
+        blocks.push(
+          <ZoomableDocImage
+            key={`img-${i}`}
+            src={src}
+            alt={htmlImg[2]}
+            locale={locale}
+            onZoom={openImageLightbox}
+          />,
+        );
+      }
       i++;
       continue;
     }
@@ -504,7 +544,14 @@ export function MarkdownView({
     }
     blocks.push(
       <p key={`p-${i}`}>
-        {renderInline(paraLines.join(' '), onNavigateDoc, locale, openImageLightbox, `p-${i}`)}
+        {renderInline(
+          paraLines.join(' '),
+          onNavigateDoc,
+          locale,
+          openImageLightbox,
+          resolveImageSrc,
+          `p-${i}`,
+        )}
       </p>,
     );
   }

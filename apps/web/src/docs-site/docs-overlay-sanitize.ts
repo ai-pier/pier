@@ -101,6 +101,7 @@ export interface OverlayDemoChannelTab {
 
 export interface DocsOverlayManifest {
   siteBadge?: Record<UiLocale, string>;
+  imagesBaseUrl?: string;
   extraGroups?: OverlayDocGroup[];
   extraDocs?: OverlayDocItem[];
   extraQuickStartTabs?: OverlayQuickStartTab[];
@@ -130,6 +131,71 @@ function readLocalizedText(
   const en = rawEn && rawEn.trim() ? rawEn : rawZh;
   if (!allowEmpty && (!zh?.trim() || !en?.trim())) return undefined;
   return { zh: zh ?? '', en: en ?? '' };
+}
+
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+export function sanitizeImagesBaseUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || CONTROL_CHAR_PATTERN.test(value)) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('\\')) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  if (parsed.username !== '' || parsed.password !== '') return undefined;
+  if (parsed.search !== '' || parsed.hash !== '') return undefined;
+  return parsed.href.replace(/\/+$/, '');
+}
+
+export function resolveDocImageUrl(
+  fileName: string,
+  base: string,
+  overlay?: Pick<DocsOverlayManifest, 'imagesBaseUrl'> | null,
+): string {
+  if (typeof fileName !== 'string' || CONTROL_CHAR_PATTERN.test(fileName)) return '';
+  const trimmed = fileName.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith('//')) return '';
+
+  const normalizedSlashes = trimmed.replace(/\\/g, '/');
+  let rel = normalizedSlashes.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+  rel = rel.replace(/^(?:\.\.\/)*(?:docs\/)?images\//i, '');
+
+  const segments: string[] = [];
+  for (const seg of rel.split('/')) {
+    if (!seg || seg === '.') continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return '';
+    }
+    if (
+      seg === '..' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      CONTROL_CHAR_PATTERN.test(decoded)
+    ) {
+      return '';
+    }
+    segments.push(seg);
+  }
+  if (segments.length === 0) return '';
+
+  const normalizedPath = segments.join('/');
+  const imagesBaseUrl = sanitizeImagesBaseUrl(overlay?.imagesBaseUrl);
+  if (imagesBaseUrl) {
+    return `${imagesBaseUrl}/${normalizedPath}`;
+  }
+  return `${base}images/${normalizedPath}`;
 }
 
 function isHttpUrl(value: unknown): value is string {
@@ -362,6 +428,7 @@ function sanitizeTrustCardNotes(
 export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null {
   if (!isRecord(input)) return null;
   const siteBadge = readLocalizedText(input.siteBadge);
+  const imagesBaseUrl = sanitizeImagesBaseUrl(input.imagesBaseUrl);
 
   const extraGroups: OverlayDocGroup[] = [];
   if (Array.isArray(input.extraGroups)) {
@@ -440,6 +507,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
 
   return {
     ...(siteBadge ? { siteBadge } : {}),
+    ...(imagesBaseUrl ? { imagesBaseUrl } : {}),
     extraGroups,
     extraDocs,
     extraQuickStartTabs,

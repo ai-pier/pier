@@ -62,6 +62,36 @@ function parseLocalizedText(value, field, { allowEmpty = false, preserveWhitespa
   return { zh: zh ?? '', en: en ?? '' };
 }
 
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+function validateImagesBaseUrl(raw, field) {
+  if (typeof raw !== 'string' || CONTROL_CHAR_PATTERN.test(raw) || !raw.trim()) {
+    throw new Error(
+      `Overlay field "${field}" must be a non-empty http(s) URL without control chars.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('\\')) {
+    throw new Error(`Overlay field "${field}" must not include query, hash, or backslash.`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Overlay field "${field}" is not a valid URL: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Overlay field "${field}" must use http:// or https://.`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`Overlay field "${field}" must not include userinfo.`);
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error(`Overlay field "${field}" must not include query or hash.`);
+  }
+  return parsed.href.replace(/\/+$/, '');
+}
+
 function validateHttpUrl(raw, field) {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new Error(`Overlay field "${field}" must be a non-empty http(s) URL.`);
@@ -256,6 +286,10 @@ export async function loadDocsOverlay(overlayInput) {
 
   const siteBadge =
     raw.siteBadge !== undefined ? parseLocalizedText(raw.siteBadge, 'siteBadge') : undefined;
+  const imagesBaseUrl =
+    raw.imagesBaseUrl !== undefined
+      ? validateImagesBaseUrl(raw.imagesBaseUrl, 'imagesBaseUrl')
+      : undefined;
 
   const extraGroups = [];
   const seenGroupIds = new Set();
@@ -495,6 +529,7 @@ export async function loadDocsOverlay(overlayInput) {
   return {
     manifest: {
       ...(siteBadge ? { siteBadge } : {}),
+      ...(imagesBaseUrl ? { imagesBaseUrl } : {}),
       extraGroups,
       extraDocs,
       extraQuickStartTabs,
