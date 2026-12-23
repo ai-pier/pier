@@ -91,7 +91,9 @@ export function SidebarTree(props: SidebarProps) {
   syncFilterActive(hasActiveFilter);
 
   const matterModel = model(workspace);
-  const allSessions = host.getState().sessions;
+  const hostState = host.getState();
+  const canAccessDirectory = hostState.principalRole !== 'user';
+  const allSessions = hostState.sessions;
   const allById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
   const filteredById = useMemo(() => new Map(filtered.map((s) => [s.id, s])), [filtered]);
 
@@ -235,6 +237,7 @@ export function SidebarTree(props: SidebarProps) {
     create,
     openImportGroups,
     openDirectory,
+    showDirectory: canAccessDirectory,
   });
 
   const { renderSessionItem, buildMatterSessionLists } = createSessionRows(
@@ -313,19 +316,21 @@ export function SidebarTree(props: SidebarProps) {
             <span>{isEn ? 'Matters' : '事项'}</span>
           </span>
           <div className="matter-empty-actions">
-            <button
-              type="button"
-              className="matter-create-btn"
-              data-testid="open-directory-btn"
-              onClick={openDirectory}
-              aria-label={isEn ? 'External Coordinator Directory' : '对外主控名录'}
-              title={
-                isEn ? 'External Coordinator Directory' : '查看与呼叫中心 Hub 对外应答主控名录'
-              }
-            >
-              <Icon name="send" size={12} />
-              <span>{isEn ? 'Directory' : '对外名录'}</span>
-            </button>
+            {canAccessDirectory && (
+              <button
+                type="button"
+                className="matter-create-btn"
+                data-testid="open-directory-btn"
+                onClick={openDirectory}
+                aria-label={isEn ? 'External Coordinator Directory' : '对外主控名录'}
+                title={
+                  isEn ? 'External Coordinator Directory' : '查看与呼叫中心 Hub 对外应答主控名录'
+                }
+              >
+                <Icon name="send" size={12} />
+                <span>{isEn ? 'Directory' : '对外名录'}</span>
+              </button>
+            )}
             <button
               type="button"
               className="matter-create-btn"

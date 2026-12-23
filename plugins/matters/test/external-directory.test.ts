@@ -5,21 +5,31 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
+import Fastify from 'fastify';
 import { PGlite } from '@electric-sql/pglite';
 import { PierError, type Adapter, type NativeSession, type ReplySettings } from '@ai-pier/core';
-import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
+import type {
+  PierPluginServerHost,
+  PluginPostgresDatabaseContext,
+  PluginSqlExecutor,
+} from '@ai-pier/core/plugin';
 import { PierService } from '@ai-pier/core/service';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
 import { SendJournal } from '../../../apps/daemon/src/journal.ts';
 import { buildServer } from '../../../apps/daemon/src/server.ts';
 import { registerCli } from '../src/cli.ts';
 import { ExternalDirectoryClient } from '../src/directory-client.ts';
+import { sanitizeDirectoryMessagePreview } from '../src/directory-model.ts';
 import {
   createMattersPlugin,
+  MattersStore,
   parseSkillFrontmatterDescription,
   PostgresMattersStore,
 } from '../src/index.ts';
+import { createMatterRouteContext } from '../src/routes/context.ts';
+import { registerDirectoryRoutes } from '../src/routes/directory.ts';
 import { matterDirectoryTools } from '../src/tools-directory.ts';
 
 class DirectoryMockAdapter implements Adapter {
@@ -29,6 +39,7 @@ class DirectoryMockAdapter implements Adapter {
   readonly supportsDisallowedTools = true;
   readonly sessions = new Map<string, NativeSession>();
   readonly sent: Array<{ nativeId: string; text: string; settings?: ReplySettings }> = [];
+  sendDelayMs = 0;
 
   seed(nativeId: string, cwd: string, title: string) {
     this.sessions.set(nativeId, {
@@ -70,10 +81,35 @@ class DirectoryMockAdapter implements Adapter {
 
   async send(nativeId: string, text: string, _images?: unknown, settings?: ReplySettings) {
     await this.lookup(nativeId);
+    if (this.sendDelayMs > 0) await delay(this.sendDelayMs);
     this.sent.push({ nativeId, text, settings });
     return { nativeId, turnId: `turn-${this.sent.length}` };
   }
 }
+
+test('sanitizeDirectoryMessagePreview redacts composite token keys and Basic/Digest/Bearer auth headers', () => {
+  const input = [
+    'Authorization: Basic dXNlcjpzZWNyZXRwYXNz',
+    'Authorization: Digest username="alice", response="deadbeef1234"',
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'access_token=abc123456789 refresh_token=xyz987654321 accessToken=tok555666777',
+    'x-api-key: super-secret-key-999',
+  ].join(' ');
+  const preview = sanitizeDirectoryMessagePreview(input);
+  assert.ok(preview.length <= 240);
+  for (const secret of [
+    'dXNlcjpzZWNyZXRwYXNz',
+    'deadbeef1234',
+    'eyJhbGciOiJIUzI1NiJ9',
+    'abc123456789',
+    'xyz987654321',
+    'tok555666777',
+    'super-secret-key-999',
+  ]) {
+    assert.equal(preview.includes(secret), false, `Preview leaked secret fragment: ${secret}`);
+  }
+  assert.ok(preview.includes('[REDACTED]'));
+});
 
 test('SKILL.md frontmatter description stays within 380-char hard limit', () => {
   const markdown = readFileSync(
@@ -252,16 +288,22 @@ test(
         e instanceof PierClientError && e.status === 429 && e.code === 'relay_loop_limit',
     );
 
-    // 5. Round 2 opposite direction B -> A succeeds (pair count becomes 2 == maxRelayRounds)
+    // 5. Round 2 opposite direction B -> A: even if client forces relayRound=1, server derives round=2
     const call2 = await dirClient.call(entryA.id, {
       fromSessionId: sessionB,
-      relayRound: 2,
+      relayRound: 1,
       replyMode: 'none',
       text: 'Webhook schema confirmed v2',
     });
     assert.equal(call2.call.status, 'sent');
+    assert.equal(
+      call2.call.relayRound,
+      2,
+      'Server must derive effectiveRelayRound from pair count',
+    );
+    assert.ok(adapter.sent.at(-1)!.text.includes('[external-directory-call round=2/2'));
 
-    // 6. Third call between same pair (A -> B) hits short-window pair limit -> 429 relay_loop_limit
+    // 6. Third call between same pair (A -> B) forcing relayRound=1 still hits 429 relay_loop_limit
     await assert.rejects(
       () =>
         dirClient.call(entryB.id, {
@@ -272,6 +314,69 @@ test(
       (e: unknown) =>
         e instanceof PierClientError && e.status === 429 && e.code === 'relay_loop_limit',
     );
+
+    // 6b. Missing fromSessionId uses stable principal:<id> key and triggers 429 after maxRelayRounds
+    const entryNoFrom = await dirClient.register({
+      name: 'NoFrom Target',
+      module: 'ops-mod',
+      sessionId: sessionA,
+      maxRelayRounds: 2,
+    });
+    const nf1 = await dirClient.call(entryNoFrom.id, { text: 'First call without fromSessionId' });
+    assert.equal(nf1.call.relayRound, 1);
+    assert.equal(nf1.call.fromSessionId, 'principal:admin');
+    const nf2 = await dirClient.call(entryNoFrom.id, {
+      text: 'Second call without fromSessionId',
+      relayRound: 1,
+    });
+    assert.equal(nf2.call.relayRound, 2);
+    await assert.rejects(
+      () =>
+        dirClient.call(entryNoFrom.id, {
+          text: 'Third call without fromSessionId must block',
+          relayRound: 1,
+        }),
+      (e: unknown) =>
+        e instanceof PierClientError && e.status === 429 && e.code === 'relay_loop_limit',
+    );
+    await dirClient.remove(entryNoFrom.id);
+
+    // 6c. Concurrent check-then-send serialization: 4 parallel calls against maxRelayRounds=2 -> exactly 2 sent, 2 blocked 429
+    const entryRace = await dirClient.register({
+      name: 'Race Guard Target',
+      module: 'race-mod',
+      sessionId: sessionB,
+      maxRelayRounds: 2,
+    });
+    const raceCaller = 'codex.0123456789abcdef01234567.race-caller';
+    const sentBeforeRace = adapter.sent.length;
+    adapter.sendDelayMs = 35;
+    try {
+      const outcomes = await Promise.allSettled(
+        Array.from({ length: 4 }, (_, idx) =>
+          dirClient.call(entryRace.id, {
+            fromSessionId: raceCaller,
+            replyMode: 'caller-waits',
+            relayRound: 1,
+            text: `Concurrent ping #${idx + 1}`,
+          }),
+        ),
+      );
+      const fulfilled = outcomes.filter((o) => o.status === 'fulfilled');
+      const rejected429 = outcomes.filter(
+        (o) =>
+          o.status === 'rejected' &&
+          o.reason instanceof PierClientError &&
+          o.reason.status === 429 &&
+          o.reason.code === 'relay_loop_limit',
+      );
+      assert.equal(fulfilled.length, 2, 'Exactly 2 concurrent calls may pass maxRelayRounds=2');
+      assert.equal(rejected429.length, 2, 'Remaining 2 concurrent calls must fail with 429');
+      assert.equal(adapter.sent.length - sentBeforeRace, 2);
+    } finally {
+      adapter.sendDelayMs = 0;
+      await dirClient.remove(entryRace.id);
+    }
 
     // 7. Disabled entry -> 403 directory_entry_disabled
     await dirClient.update(entryB.id, { enabled: false });
@@ -370,5 +475,112 @@ test(
       calls: Array<{ id: string }>;
     };
     assert.ok(mcpCalls.calls.length > 0);
+  },
+);
+
+test(
+  'External Coordinator Directory Security: role="user" receives 403 on all 6 routes and spoofed MCP fromSessionId returns 403 caller_identity_mismatch',
+  { timeout: 30_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-directory-sec-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const adapter = new DirectoryMockAdapter();
+    adapter.seed('coord-sec', dir, 'Secured Coordinator');
+    const service = new PierService([{ adapter, source: 'src' }], () => true);
+    const journal = new SendJournal(dir);
+    const userToken = 'user-token-' + randomUUID();
+    const server = buildServer({
+      service,
+      journal,
+      plugins: [createMattersPlugin()],
+      policy: {
+        resolvePrincipal(req) {
+          const auth = req.headers.authorization;
+          if (auth === `Bearer ${userToken}`) {
+            return { id: 'user-bob', role: 'user' as const };
+          }
+          return undefined;
+        },
+      },
+    });
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => server.close());
+
+    const adminClient = new PierClient({ baseUrl, token: journal.token });
+    const adminDirClient = new ExternalDirectoryClient(adminClient);
+    const userClient = new PierClient({ baseUrl, token: userToken });
+    const userDirClient = new ExternalDirectoryClient(userClient);
+
+    const sessionId = (await adminClient.list()).sessions[0]!.id;
+    const entry = await adminDirClient.register({
+      name: 'Admin Only Entry',
+      module: 'core-sec',
+      sessionId,
+      maxRelayRounds: 2,
+    });
+
+    // All 6 routes must reject role: 'user' with 403 forbidden
+    const isForbidden = (e: unknown) =>
+      e instanceof PierClientError && e.status === 403 && e.code === 'forbidden';
+    await assert.rejects(() => userDirClient.list(), isForbidden);
+    await assert.rejects(() => userDirClient.listCalls(), isForbidden);
+    await assert.rejects(
+      () => userDirClient.register({ name: 'Sneaky', module: 'x', sessionId }),
+      isForbidden,
+    );
+    await assert.rejects(() => userDirClient.update(entry.id, { enabled: false }), isForbidden);
+    await assert.rejects(() => userDirClient.remove(entry.id), isForbidden);
+    await assert.rejects(
+      () => userDirClient.call(entry.id, { text: 'Unauthorized call' }),
+      isForbidden,
+    );
+
+    // Trusted MCP caller mismatch -> 403 caller_identity_mismatch
+    const store = new MattersStore(dir);
+    t.after(() => store.close());
+    const localEntry = store.createExternalCoordinator({
+      name: 'MCP Guard Entry',
+      module: 'mcp-guard',
+      sessionId: 'codex.0123456789abcdef01234567.target',
+      maxRelayRounds: 3,
+    });
+    const trustedCaller = 'codex.0123456789abcdef01234567.real-mcp';
+    const spoofedCaller = 'codex.0123456789abcdef01234567.spoofed';
+    const app = Fastify();
+    app.setErrorHandler((err, _req, reply) => {
+      if (err instanceof PierError) {
+        return reply.code(err.status).send({ error: { code: err.code, message: err.message } });
+      }
+      return reply.code(500).send({ error: { code: 'internal_error', message: String(err) } });
+    });
+    const fakeHost = {
+      getRequestPrincipal: () => ({ id: 'admin', role: 'admin' as const }),
+      getMcpCaller: () => ({ sessionId: trustedCaller }),
+      captureSubject: () => ({ id: 'admin', role: 'admin' as const }),
+      notifyWorkspaceChange: () => {},
+      requestAs: async () => ({
+        sessionId: localEntry.sessionId,
+        requestId: randomUUID(),
+        turnId: 't-1',
+      }),
+    } as unknown as PierPluginServerHost;
+    const routeCtx = createMatterRouteContext(fakeHost, store, {} as never);
+    registerDirectoryRoutes(app, routeCtx);
+    t.after(() => app.close());
+
+    const spoofRes = await app.inject({
+      method: 'POST',
+      url: `/plugins/matters/directory/${localEntry.id}/call`,
+      payload: {
+        text: 'Attempting spoof',
+        fromSessionId: spoofedCaller,
+      },
+    });
+    assert.equal(spoofRes.statusCode, 403);
+    assert.equal(
+      spoofRes.json<{ error: { code: string } }>().error.code,
+      'caller_identity_mismatch',
+    );
   },
 );

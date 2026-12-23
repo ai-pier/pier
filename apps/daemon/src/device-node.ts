@@ -250,10 +250,16 @@ export class DeviceNode {
     this.directory = directory;
   }
 
-  /** Hot-swap the active channel's policy guard synchronously and clear cached cwds. */
+  /**
+   * Hot-swap the active channel's policy guard synchronously, clear cached cwds, and
+   * immediately tear down active plugin stream tunnels if plugins are no longer allowed.
+   */
   updatePolicyGuard(nextGuard: UplinkPolicyGuard): void {
     this.policyGuard = nextGuard;
     this.cwdCache.clear();
+    if (!nextGuard.allowsPlugins() && this.activeStreams.size > 0) {
+      this.teardownActiveStreams(4003, 'uplink policy denied plugins');
+    }
   }
 
   /**
@@ -322,6 +328,12 @@ export class DeviceNode {
         this.rpc !== rpc ||
         this.socket?.readyState !== WebSocket.OPEN
       ) {
+        return { synced: false, syncMode: 'offline' };
+      }
+      // Re-evaluate against the latest policyGuard after waiting in the serialized queue
+      // so a hot-swapped allowlist/workspace downgrade can never leak a queued upsert.
+      const currentGuard = this.policyGuard;
+      if (session.device || (currentGuard && !currentGuard.allowsOutboundSession(session))) {
         return { synced: false, syncMode: 'offline' };
       }
       if (this.sessionUpsertSupported) {

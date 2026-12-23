@@ -526,11 +526,12 @@ export function registerDeviceSessionHandlers(
     return result;
   });
   serve('operation', z.object({ requestId }).strict(), async (p) => {
-    const guard = node.guard;
-    guard?.assertSessionAccess('read');
+    node.guard?.assertSessionAccess('read');
     return node.journal.operation(p.requestId, (id, cwd) => {
-      guard?.assertSessionIdAllowed(id);
-      guard?.assertCwdAllowed(cwd);
+      const currentGuard = node.guard;
+      currentGuard?.assertSessionAccess('read');
+      currentGuard?.assertSessionIdAllowed(id);
+      currentGuard?.assertCwdAllowed(cwd);
       return node.service.authorizeRecord(id, cwd);
     });
   });

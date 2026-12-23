@@ -180,17 +180,29 @@ export function normalizeUplinkPolicy(
   };
 }
 
+const FAIL_CLOSED_UPLINK_POLICY: Readonly<UplinkPolicy> = Object.freeze({
+  access: 'catalog_only',
+  allowAutoUpdate: false,
+  allowPlugins: false,
+});
+
 /** Deserialize a persisted policy JSON string, failing closed to strict defaults on invalid data. */
 export function parseStoredUplinkPolicy(raw: string): UplinkPolicy {
   try {
-    const parsed = JSON.parse(raw) as Partial<UplinkPolicy>;
-    return normalizeUplinkPolicy(parsed);
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...FAIL_CLOSED_UPLINK_POLICY };
+    }
+    const record = parsed as Record<string, unknown>;
+    if (
+      typeof record.access !== 'string' ||
+      !(uplinkAccessLevels as readonly string[]).includes(record.access)
+    ) {
+      return { ...FAIL_CLOSED_UPLINK_POLICY };
+    }
+    return normalizeUplinkPolicy(record as Partial<UplinkPolicy>);
   } catch {
-    return {
-      access: 'catalog_only',
-      allowAutoUpdate: false,
-      allowPlugins: false,
-    };
+    return { ...FAIL_CLOSED_UPLINK_POLICY };
   }
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PeerMessageReplyMode } from '@ai-pier/core';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
@@ -35,7 +35,17 @@ export function ExternalDirectoryModal({
     selectedSessionId ? 'send-back' : 'caller-waits',
   );
   const [copiedId, setCopiedId] = useState('');
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== undefined) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = undefined;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -116,7 +126,13 @@ export function ExternalDirectoryModal({
     try {
       await navigator.clipboard.writeText(entry.sessionId);
       setCopiedId(entry.id);
-      setTimeout(() => setCopiedId((prev) => (prev === entry.id ? '' : prev)), 1500);
+      if (copiedTimerRef.current !== undefined) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = undefined;
+        setCopiedId((prev) => (prev === entry.id ? '' : prev));
+      }, 1500);
     } catch {
       setBanner({
         tone: 'err',

@@ -126,6 +126,7 @@ test(
       localJournal,
     );
     const localNode = new DeviceNode(localDevices, localService, localJournal);
+    const nonAdminToken = 'non-admin-user-token';
     const localServer = buildServer({
       service: localService,
       journal: localJournal,
@@ -134,6 +135,14 @@ test(
       providers: new ProviderStore(localDir, {}),
       plugins: [createMattersPlugin()],
       webRoot: resolve('apps/web/dist'),
+      policy: {
+        resolvePrincipal(req) {
+          if (req.headers.authorization === `Bearer ${nonAdminToken}`) {
+            return { id: 'viewer-user', role: 'user' as const };
+          }
+          return undefined;
+        },
+      },
     });
     const localUrl = await localServer.listen({ host: '127.0.0.1', port: 0 });
     const localClient = new PierClient({ baseUrl: localUrl, token: localJournal.token });
@@ -219,7 +228,7 @@ test(
     // Search filter
     await page.getByTestId('matter-directory-search').fill('payments');
     const cards = page.locator('[data-testid^="matter-dir-card-"]');
-    assert.equal(await cards.count(), 1);
+    await until(async () => (await cards.count()) === 1, 'filtered directory card visible');
     const cardTestId = await cards.first().getAttribute('data-testid');
     const entryId = cardTestId!.replace('matter-dir-card-', '');
 
@@ -246,5 +255,20 @@ test(
     await assertNoHorizontalOverflow(page, 'Directory modal 390px light');
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
     await assertNoHorizontalOverflow(page, 'Directory modal 390px dark');
+
+    // --- 3. Non-admin role="user" must NOT see the Directory entry button ---
+    const userContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    t.after(() => userContext.close());
+    await userContext.addInitScript((token: string) => {
+      window.sessionStorage.setItem('ai-pier.token', token);
+    }, nonAdminToken);
+    const userPage = await userContext.newPage();
+    await userPage.goto(`${localUrl}/`);
+    await userPage.getByTestId('matter-empty-onboarding').waitFor();
+    assert.equal(
+      await userPage.getByTestId('open-directory-btn').count(),
+      0,
+      'Non-admin user must not see External Coordinator Directory button',
+    );
   },
 );

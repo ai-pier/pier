@@ -218,6 +218,7 @@ export function register(host: PierWebPluginHost) {
     host.invalidate();
   }
   function openDirectory() {
+    if (host.getState().principalRole === 'user') return;
     active = '';
     promoteTarget = null;
     importGroupsOpen = false;
@@ -462,7 +463,7 @@ export function register(host: PierWebPluginHost) {
       parent={parent}
       promoteTarget={promoteTarget}
       importGroupsOpen={importGroupsOpen}
-      directoryOpen={directoryOpen}
+      directoryOpen={directoryOpen && host.getState().principalRole !== 'user'}
       dismissError={dismissError}
       dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
       dismissSavedMemoryToast={saveMemoryCtrl.dismissToast}

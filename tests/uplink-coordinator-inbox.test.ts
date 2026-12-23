@@ -29,6 +29,7 @@ import {
   MAX_UPLINK_ALLOWED_SESSION_IDS,
   UplinkPolicyGuard,
   normalizeUplinkPolicy,
+  parseStoredUplinkPolicy,
 } from '../apps/daemon/src/uplink-policy.ts';
 
 async function until(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000) {
@@ -245,6 +246,39 @@ test('UplinkPolicyGuard unit: coordinator_inbox fail-closed allowlist, max 64 va
     withToolsGuard.applyDisallowedTools({ model: 'm1', disallowedTools: ['Edit', 'Bash'] }),
     { model: 'm1', disallowedTools: ['Edit', 'Bash', 'Write'] },
   );
+});
+
+test('parseStoredUplinkPolicy fails closed to catalog_only on null, array, primitive, empty object, unknown access, and corrupt JSON', () => {
+  const failClosed = {
+    access: 'catalog_only',
+    allowAutoUpdate: false,
+    allowPlugins: false,
+  };
+  for (const raw of [
+    'null',
+    '[]',
+    '42',
+    '"full"',
+    '{}',
+    '{"access":"unknown_level","allowPlugins":true}',
+    '{not-valid-json',
+  ]) {
+    assert.deepEqual(
+      parseStoredUplinkPolicy(raw),
+      failClosed,
+      `Expected fail-closed catalog_only for stored policy: ${raw}`,
+    );
+  }
+  const valid = parseStoredUplinkPolicy(
+    JSON.stringify({
+      access: 'coordinator_inbox',
+      allowedSessionIds: ['codex.0123456789abcdef01234567.s1'],
+      disallowedTools: ['Bash'],
+    }),
+  );
+  assert.equal(valid.access, 'coordinator_inbox');
+  assert.deepEqual(valid.allowedSessionIds, ['codex.0123456789abcdef01234567.s1']);
+  assert.deepEqual(valid.disallowedTools, ['Bash']);
 });
 
 test(

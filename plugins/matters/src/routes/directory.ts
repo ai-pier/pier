@@ -50,6 +50,42 @@ export function registerDirectoryRoutes(
   api: FastifyInstance,
   { host, store, assertNoMatterGrant }: MatterRouteContext,
 ): void {
+  // Per-unordered-pair in-process mutex to serialize check-then-send anti-loop accounting.
+  const pairLocks = new Map<string, Promise<void>>();
+
+  async function withPairRelayLock<T>(
+    callerKey: string,
+    targetSessionId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const key = [callerKey, targetSessionId].sort().join('\0');
+    const previous = pairLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    pairLocks.set(key, tail);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (pairLocks.get(key) === tail) {
+        pairLocks.delete(key);
+      }
+    }
+  }
+
+  function assertDirectoryAdmin(req: unknown): string {
+    assertNoMatterGrant(req);
+    const principal = host.getRequestPrincipal(req);
+    if (principal?.role !== 'admin') {
+      throw new PierError('forbidden', '仅管理员可访问或操作对外应答主控名录。', 403);
+    }
+    return principal.id;
+  }
+
   api.get<{ Querystring: { q?: string; enabledOnly?: string } }>(
     '/plugins/matters/directory',
     {
@@ -65,7 +101,7 @@ export function registerDirectoryRoutes(
       },
     },
     async (req): Promise<{ entries: ExternalCoordinatorEntry[] }> => {
-      assertNoMatterGrant(req);
+      assertDirectoryAdmin(req);
       const entries = await store.listExternalCoordinators({
         ...(req.query.q && { q: req.query.q }),
         ...(parseBoolQuery(req.query.enabledOnly) && { enabledOnly: true }),
@@ -89,7 +125,7 @@ export function registerDirectoryRoutes(
       },
     },
     async (req): Promise<{ calls: DirectoryCallAudit[] }> => {
-      assertNoMatterGrant(req);
+      assertDirectoryAdmin(req);
       const rawLimit = req.query.limit ? Number(req.query.limit) : undefined;
       const calls = await store.listDirectoryCalls({
         ...(req.query.directoryId && { directoryId: req.query.directoryId }),
@@ -131,7 +167,7 @@ export function registerDirectoryRoutes(
       },
     },
     async (req, reply): Promise<ExternalCoordinatorEntry> => {
-      assertNoMatterGrant(req);
+      assertDirectoryAdmin(req);
       const entry = await store.createExternalCoordinator(req.body);
       host.notifyWorkspaceChange();
       reply.code(201);
@@ -183,7 +219,7 @@ export function registerDirectoryRoutes(
       },
     },
     async (req): Promise<ExternalCoordinatorEntry> => {
-      assertNoMatterGrant(req);
+      assertDirectoryAdmin(req);
       const entry = await store.updateExternalCoordinator(req.params.id, req.body);
       host.notifyWorkspaceChange();
       return entry;
@@ -194,7 +230,7 @@ export function registerDirectoryRoutes(
     '/plugins/matters/directory/:id',
     { schema: { params: directoryIdParams } },
     async (req): Promise<{ deleted: boolean; id: string }> => {
-      assertNoMatterGrant(req);
+      assertDirectoryAdmin(req);
       const deleted = await store.deleteExternalCoordinator(req.params.id);
       if (!deleted) {
         throw new PierError('directory_entry_not_found', '对外应答主控名录项不存在。', 404);
@@ -230,7 +266,7 @@ export function registerDirectoryRoutes(
       },
     },
     async (req): Promise<CallExternalCoordinatorResult> => {
-      assertNoMatterGrant(req);
+      const principalId = assertDirectoryAdmin(req);
       const entry = await store.getExternalCoordinator(req.params.id);
       if (!entry) {
         throw new PierError('directory_entry_not_found', '对外应答主控名录项不存在。', 404);
@@ -239,11 +275,22 @@ export function registerDirectoryRoutes(
       if (!rawText) {
         throw new PierError('invalid_request', '呼叫消息内容不能为空。', 400);
       }
-      const rawFrom =
-        req.body.fromSessionId?.trim() || host.getMcpCaller?.(req)?.sessionId?.trim() || undefined;
+
+      // Trusted MCP caller identity always wins; reject attempts to spoof a different fromSessionId.
+      const mcpCallerSessionId = host.getMcpCaller?.(req)?.sessionId?.trim() || undefined;
+      const bodyFromSessionId = req.body.fromSessionId?.trim() || undefined;
+      if (mcpCallerSessionId && bodyFromSessionId && bodyFromSessionId !== mcpCallerSessionId) {
+        throw new PierError(
+          'caller_identity_mismatch',
+          '请求体中的 fromSessionId 与当前可信 MCP 会话身份不一致，拒绝冒充来源。',
+          403,
+        );
+      }
+      const rawFrom = mcpCallerSessionId ?? bodyFromSessionId;
       const fromSessionId = rawFrom ? cleanDirectorySessionId(rawFrom, '来源会话 ID') : undefined;
+      const callerKey = fromSessionId ?? `principal:${principalId}`;
       const replyMode = cleanDirectoryReplyMode(req.body.replyMode, Boolean(fromSessionId));
-      const relayRound = req.body.relayRound ?? 1;
+      const requestedRound = req.body.relayRound ?? 1;
       const requestId = req.body.requestId ?? randomUUID();
       const messagePreview = sanitizeDirectoryMessagePreview(rawText);
 
@@ -252,10 +299,10 @@ export function registerDirectoryRoutes(
         await store.recordDirectoryCall({
           directoryId: entry.id,
           directoryName: entry.name,
-          fromSessionId,
+          fromSessionId: callerKey,
           targetSessionId: entry.sessionId,
           requestId,
-          relayRound,
+          relayRound: requestedRound,
           replyMode,
           status: 'failed',
           errorCode: 'directory_entry_disabled',
@@ -269,10 +316,10 @@ export function registerDirectoryRoutes(
         await store.recordDirectoryCall({
           directoryId: entry.id,
           directoryName: entry.name,
-          fromSessionId,
+          fromSessionId: callerKey,
           targetSessionId: entry.sessionId,
           requestId,
-          relayRound,
+          relayRound: requestedRound,
           replyMode,
           status: 'blocked_loop',
           errorCode: 'self_call_denied',
@@ -285,92 +332,96 @@ export function registerDirectoryRoutes(
         );
       }
 
-      // 3. Explicit relay round & short-window pair counter anti-loop guard
-      const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
-      const recentPairCount = fromSessionId
-        ? await store.countRecentPairSentCalls(fromSessionId, entry.sessionId, sinceIso)
-        : 0;
-      if (relayRound > entry.maxRelayRounds || recentPairCount >= entry.maxRelayRounds) {
-        await store.recordDirectoryCall({
-          directoryId: entry.id,
-          directoryName: entry.name,
-          fromSessionId,
-          targetSessionId: entry.sessionId,
-          requestId,
-          relayRound,
-          replyMode,
-          status: 'blocked_loop',
-          errorCode: 'relay_loop_limit',
-          messagePreview,
-        });
-        throw new PierError(
-          'relay_loop_limit',
-          `跨主控呼叫已达到防环上限（maxRelayRounds=${entry.maxRelayRounds}），已阻断本次投递。`,
-          429,
-        );
-      }
-
-      // 4. Merge disallowedTools (only pass settings when non-empty)
+      // 3. Merge disallowedTools (only pass settings when non-empty)
       const mergedTools = mergeDirectoryDisallowedTools(
         entry.defaultDisallowedTools,
         req.body.disallowedTools,
       );
-
-      // 5. Anti-loop envelope + standard /api/sessions/:id/messages dispatch
-      const envelopedText = formatDirectoryCallEnvelope({
-        directoryName: entry.name,
-        relayRound,
-        maxRelayRounds: entry.maxRelayRounds,
-        replyMode,
-        text: rawText,
-      });
 
       const subject = host.captureSubject(req);
       if (!subject) {
         throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
       }
 
-      try {
-        const receipt = await host.requestAs<Receipt>(subject, {
-          origin: 'automation',
-          method: 'POST',
-          url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
-          payload: {
-            text: envelopedText,
+      // 4. Serialized anti-loop window accounting + server-derived relay round + dispatch
+      return withPairRelayLock(callerKey, entry.sessionId, async () => {
+        const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
+        const recentPairCount = await store.countRecentPairSentCalls(
+          callerKey,
+          entry.sessionId,
+          sinceIso,
+        );
+        const effectiveRelayRound = Math.max(requestedRound, recentPairCount + 1);
+        if (effectiveRelayRound > entry.maxRelayRounds) {
+          await store.recordDirectoryCall({
+            directoryId: entry.id,
+            directoryName: entry.name,
+            fromSessionId: callerKey,
+            targetSessionId: entry.sessionId,
             requestId,
+            relayRound: effectiveRelayRound,
             replyMode,
-            ...(fromSessionId && { fromSessionId }),
-            ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
-          },
-        });
-        const call = await store.recordDirectoryCall({
-          directoryId: entry.id,
+            status: 'blocked_loop',
+            errorCode: 'relay_loop_limit',
+            messagePreview,
+          });
+          throw new PierError(
+            'relay_loop_limit',
+            `跨主控呼叫已达到防环上限（maxRelayRounds=${entry.maxRelayRounds}），已阻断本次投递。`,
+            429,
+          );
+        }
+
+        const envelopedText = formatDirectoryCallEnvelope({
           directoryName: entry.name,
-          fromSessionId,
-          targetSessionId: entry.sessionId,
-          requestId,
-          relayRound,
+          relayRound: effectiveRelayRound,
+          maxRelayRounds: entry.maxRelayRounds,
           replyMode,
-          status: 'sent',
-          messagePreview,
+          text: rawText,
         });
-        return { entry, call, receipt };
-      } catch (error) {
-        const errorCode = error instanceof PierError ? error.code : 'call_failed';
-        await store.recordDirectoryCall({
-          directoryId: entry.id,
-          directoryName: entry.name,
-          fromSessionId,
-          targetSessionId: entry.sessionId,
-          requestId,
-          relayRound,
-          replyMode,
-          status: 'failed',
-          errorCode,
-          messagePreview,
-        });
-        throw error;
-      }
+
+        try {
+          const receipt = await host.requestAs<Receipt>(subject, {
+            origin: 'automation',
+            method: 'POST',
+            url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
+            payload: {
+              text: envelopedText,
+              requestId,
+              replyMode,
+              ...(fromSessionId && { fromSessionId }),
+              ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
+            },
+          });
+          const call = await store.recordDirectoryCall({
+            directoryId: entry.id,
+            directoryName: entry.name,
+            fromSessionId: callerKey,
+            targetSessionId: entry.sessionId,
+            requestId,
+            relayRound: effectiveRelayRound,
+            replyMode,
+            status: 'sent',
+            messagePreview,
+          });
+          return { entry, call, receipt };
+        } catch (error) {
+          const errorCode = error instanceof PierError ? error.code : 'call_failed';
+          await store.recordDirectoryCall({
+            directoryId: entry.id,
+            directoryName: entry.name,
+            fromSessionId: callerKey,
+            targetSessionId: entry.sessionId,
+            requestId,
+            relayRound: effectiveRelayRound,
+            replyMode,
+            status: 'failed',
+            errorCode,
+            messagePreview,
+          });
+          throw error;
+        }
+      });
     },
   );
 }

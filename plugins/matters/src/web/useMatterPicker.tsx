@@ -26,6 +26,7 @@ export function useMatterPicker(
     create,
     openImportGroups,
     openDirectory,
+    showDirectory,
   }: {
     matterModel: MatterModel;
     allById: ReadonlyMap<string, Session>;
@@ -37,6 +38,7 @@ export function useMatterPicker(
     create(): void;
     openImportGroups(): void;
     openDirectory(): void;
+    showDirectory: boolean;
   },
 ) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -348,18 +350,20 @@ export function useMatterPicker(
           )}
           <div className="matter-picker-foot">
             <div className="matter-picker-foot-actions">
-              <button
-                type="button"
-                className="matter-picker-create"
-                data-testid="matter-picker-directory"
-                onClick={() => {
-                  setPickerOpen(false);
-                  openDirectory();
-                }}
-              >
-                <Icon name="send" size={12} />
-                <span>{isEn ? 'Directory' : '对外名录'}</span>
-              </button>
+              {showDirectory && (
+                <button
+                  type="button"
+                  className="matter-picker-create"
+                  data-testid="matter-picker-directory"
+                  onClick={() => {
+                    setPickerOpen(false);
+                    openDirectory();
+                  }}
+                >
+                  <Icon name="send" size={12} />
+                  <span>{isEn ? 'Directory' : '对外名录'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="matter-picker-create"

@@ -205,19 +205,27 @@ export function cleanDirectoryReplyMode(
 }
 
 /**
- * Redact obvious bearer/secret tokens and collapse whitespace before storing an audit preview.
- * Strictly capped at 240 chars so full prompt bodies or secrets are never persisted in audit logs.
+ * Redact obvious bearer/basic/digest headers and credential key-value pairs before storing an
+ * audit preview. Strictly capped at 240 chars so full prompt bodies or secrets are never persisted.
  */
 export function sanitizeDirectoryMessagePreview(rawText: string): string {
   const collapsed = rawText.replace(/\s+/g, ' ').trim();
   const redacted = collapsed
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(
+      /\bAuthorization\s*:\s*Digest\s+(?:[A-Za-z0-9_-]+\s*=\s*(?:"[^"]*"|[^\s,]+)\s*,?\s*)+/gi,
+      'Authorization: [REDACTED] ',
+    )
+    .replace(/\bAuthorization\s*:\s*(?:Bearer|Basic)\s+\S+/gi, 'Authorization: [REDACTED]')
+    .replace(/\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]')
     .replace(/\b(?:sk|pk|tok|token|secret)[_-][A-Za-z0-9._-]{8,}\b/gi, '[REDACTED]')
     .replace(
-      /\b(api[_-]?key|password|passwd|secret|token)\s*[:=]\s*\S+/gi,
+      /\b([\w-]*(?:token|key|secret|password|passwd|auth)[\w-]*)\s*[:=]\s*\S+/gi,
       (_m, key: string) => `${key}=[REDACTED]`,
     );
-  return Array.from(redacted).slice(0, directoryLimits.messagePreviewChars).join('').trimEnd();
+  return Array.from(redacted.replace(/\s+/g, ' ').trim())
+    .slice(0, directoryLimits.messagePreviewChars)
+    .join('')
+    .trimEnd();
 }
 
 /** Merge directory default and per-call `disallowedTools` (deduped union); undefined when empty. */

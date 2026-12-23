@@ -48,17 +48,17 @@ const registerSchema = z.strictObject({
 const callSchema = z.strictObject({
   directoryId: z.string().min(1).max(128).describe('对外主控名录条目 ID。'),
   text: z.string().min(1).max(directoryLimits.callTextChars).describe('发送给对外主控的消息。'),
-  fromSessionId: z
-    .string()
-    .regex(peerSessionIdPattern)
-    .max(directoryLimits.sessionIdChars)
-    .optional()
-    .describe('可选来源会话 ID（省略时自动从当前 MCP 会话上下文解析）。'),
   replyMode: z
     .enum(peerMessageReplyModes)
     .optional()
     .describe('回传模式：send-back / caller-waits / none。'),
-  relayRound: z.number().int().min(1).max(100).optional().describe('互回轮次编号（默认 1）。'),
+  relayRound: z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe('互回轮次编号（服务端按窗口计数取最大值）。'),
   requestId: z.uuid().optional().describe('可选幂等请求 UUID。'),
   disallowedTools: disallowedToolsSchema.describe('可选本次呼叫额外禁用的工具列表。'),
 });
