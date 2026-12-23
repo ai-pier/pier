@@ -16,6 +16,8 @@ export const effortNamesEn: Record<string, string> = {
   xhigh: 'X-High',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
+  auto: 'Auto',
 };
 
 export const effortNames: Record<string, string> = {
@@ -27,7 +29,14 @@ export const effortNames: Record<string, string> = {
   xhigh: '很高',
   max: '最高',
   ultra: '超高',
+  persistent: '持续',
+  auto: '自动',
 };
+
+export function formatEffortName(effortId: string, isEn = false): string {
+  const map = isEn ? effortNamesEn : effortNames;
+  return map[effortId] ?? effortId;
+}
 
 /**
  * When switching models, keep the previous effort if supported by the new model,

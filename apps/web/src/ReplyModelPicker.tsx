@@ -22,11 +22,12 @@ import { useModelCatalog } from './model-catalog-cache.ts';
 import { ModelCatalogRefresh } from './ModelCatalogRefresh.tsx';
 import { problem } from './environment.ts';
 import {
-  effortNames,
+  formatEffortName,
   resolveCatalogEffortState,
   resolveEffortForModelChange,
   sanitizeModelSettingsForCatalog,
 } from './execution-labels.ts';
+import { useLocale } from './i18n.tsx';
 
 export function ReplyModelPicker({
   id,
@@ -63,6 +64,7 @@ export function ReplyModelPicker({
   disabled: boolean;
   onChange(value?: ReplySettings): void;
 }) {
+  const { isEn } = useLocale();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
@@ -80,7 +82,10 @@ export function ReplyModelPicker({
   const nativeModel = selection?.model ?? providerDefaultModel;
   const nativeEffort = selection?.effort;
   const modelId = value?.model ?? nativeModel;
-  const selected = findReplyModel(models, modelId);
+  const defaultCatalogModel = models.find((m) => m.isDefault);
+  const selected =
+    findReplyModel(models, modelId) ?? (useProviderCatalog ? defaultCatalogModel : undefined);
+  const implicitDefaultModelId = !modelId && useProviderCatalog ? selected?.id : undefined;
   const showLastUsed = !value && !current?.model && !providerDefaultModel && !!lastReplyModel;
   const visibleModelId = showLastUsed ? lastReplyModel : modelId;
   const label =
@@ -99,7 +104,7 @@ export function ReplyModelPicker({
     showLastUsed,
   });
   useEffect(() => {
-    if (!data || !value?.effort) return;
+    if (!data || !catalog.isLiveData || !value?.effort) return;
     const sanitized = sanitizeModelSettingsForCatalog({
       catalog: data,
       isProxy: useProviderCatalog,
@@ -109,7 +114,7 @@ export function ReplyModelPicker({
     if (sanitized?.effort !== value.effort) {
       onChange(sanitized);
     }
-  }, [data, useProviderCatalog, selected, value, onChange]);
+  }, [data, catalog.isLiveData, useProviderCatalog, selected, value, onChange]);
   const showEffortColumn = !useProviderCatalog || canSelectEffort;
   const interactive = canSelectModel || canSelectEffort || (useProviderCatalog && allowManualModel);
   const canOpen = interactive || (configurable && !!value);
@@ -156,7 +161,7 @@ export function ReplyModelPicker({
       {hideAgentLogo && <Icon name="sparkles" size={13} />}
       {showLastUsed && <span className="reply-model-last-used">上次使用</span>}
       <span className="reply-model-label">{label ?? (interactive ? '默认模型' : '原生设置')}</span>
-      {effort && <span className="reply-effort-label">{effortNames[effort] ?? effort}</span>}
+      {effort && <span className="reply-effort-label">{formatEffortName(effort, isEn)}</span>}
       {canOpen && <Icon name="chevronDown" size={12} />}
     </>
   );
@@ -378,31 +383,38 @@ export function ReplyModelPicker({
                           >
                             <span>
                               {inheritedEffort
-                                ? `${useProviderCatalog || !id ? '默认' : '沿用会话设置'} · ${effortNames[inheritedEffort] ?? inheritedEffort}`
+                                ? `${useProviderCatalog || !id ? (isEn ? 'Default' : '默认') : isEn ? 'Session default' : '沿用会话设置'} · ${formatEffortName(inheritedEffort, isEn)}`
                                 : useProviderCatalog || !id
-                                  ? '默认'
-                                  : '沿用会话设置'}
+                                  ? isEn
+                                    ? 'Default'
+                                    : '默认'
+                                  : isEn
+                                    ? 'Session default'
+                                    : '沿用会话设置'}
                             </span>
                             {!value?.effort && <Icon name="check" size={15} />}
                           </button>
-                          {selected.efforts.map((option) => (
-                            <button
-                              type="button"
-                              className="reply-option"
-                              key={option.id}
-                              aria-pressed={value?.effort === option.id}
-                              title={option.description || undefined}
-                              onClick={() =>
-                                onChange({
-                                  ...(value?.model && { model: value.model }),
-                                  effort: option.id,
-                                })
-                              }
-                            >
-                              <span>{effortNames[option.id] ?? option.id}</span>
-                              {value?.effort === option.id && <Icon name="check" size={15} />}
-                            </button>
-                          ))}
+                          {selected.efforts.map((option) => {
+                            const nextModel = value?.model ?? implicitDefaultModelId;
+                            return (
+                              <button
+                                type="button"
+                                className="reply-option"
+                                key={option.id}
+                                aria-pressed={value?.effort === option.id}
+                                title={option.description || undefined}
+                                onClick={() =>
+                                  onChange({
+                                    ...(nextModel && { model: nextModel }),
+                                    effort: option.id,
+                                  })
+                                }
+                              >
+                                <span>{formatEffortName(option.id, isEn)}</span>
+                                {value?.effort === option.id && <Icon name="check" size={15} />}
+                              </button>
+                            );
+                          })}
                         </>
                       )}
                     </section>

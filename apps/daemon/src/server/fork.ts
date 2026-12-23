@@ -275,9 +275,20 @@ export function registerForkRoutes(
               (await service.read(sourceId, { recentTurns: 1, toolBodies: 'on-demand' }));
             const sourceProviderId =
               forkSource.provider ?? forkSource.session.provider ?? nativeProviderId;
-            const targetProviderId = explicitProvider ?? sourceProviderId;
+            const targetRuntime =
+              crossRuntime && targetAgent
+                ? service.runtimeSources().find((rt) => rt.id === targetAgent && rt.canCreate)
+                : undefined;
+            const targetProviderId =
+              explicitProvider ??
+              (crossRuntime && targetAgent
+                ? (providerStore.defaultForWireApis(
+                    targetRuntime?.supportedWireApis,
+                    targetAgent,
+                  ) ?? nativeProviderId)
+                : sourceProviderId);
             if (targetProviderId !== nativeProviderId) {
-              const sameProvider = targetProviderId === sourceProviderId;
+              const sameProvider = !crossRuntime && targetProviderId === sourceProviderId;
               effectiveSettings = await providerStore.sanitizeProxySettings(
                 targetProviderId,
                 effectiveSettings,

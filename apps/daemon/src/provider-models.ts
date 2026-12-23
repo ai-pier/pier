@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import {
   findReplyModel,
@@ -17,6 +18,15 @@ export interface DiscoveredProviderModel extends ProviderCatalogModel {
   name: string;
 }
 
+export interface ProviderCatalogExtensionScope {
+  extensionId: string;
+  version?: string;
+  modulePath?: string;
+  moduleMtimeNs?: string;
+  extensionsFile?: string;
+  optionsDigest?: string;
+}
+
 function classifyDiscoveredEffortKinds(
   efforts: readonly ReplyEffort[],
 ): Record<string, EffortKind> | undefined {
@@ -28,6 +38,46 @@ function classifyDiscoveredEffortKinds(
     else kinds[id] = 'standard';
   }
   return kinds;
+}
+
+function parseEffortList(rawItems: readonly unknown[]): ReplyEffort[] {
+  const candidates: Array<{ id: string; description: string }> = [];
+  for (const item of rawItems) {
+    if (typeof item === 'string') {
+      const id = normalizeReplyEffortId(item);
+      if (id) candidates.push({ id, description: '' });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as { id?: unknown; effort?: unknown; description?: unknown };
+    const id = normalizeReplyEffortId(entry.id ?? entry.effort);
+    if (!id) continue;
+    const description = typeof entry.description === 'string' ? entry.description.trim() : '';
+    candidates.push({ id, description });
+  }
+  return normalizeReplyEfforts(candidates);
+}
+
+function buildReasoningResult(
+  efforts: ReplyEffort[],
+  rawDefault: unknown,
+): {
+  efforts?: ReplyEffort[];
+  defaultEffort?: string;
+  effortKinds?: Record<string, EffortKind>;
+} {
+  if (efforts.length === 0) return {};
+  const candidateDefault = normalizeReplyEffortId(rawDefault);
+  const defaultEffort =
+    candidateDefault && efforts.some((entry) => entry.id === candidateDefault)
+      ? candidateDefault
+      : undefined;
+  const effortKinds = classifyDiscoveredEffortKinds(efforts);
+  return {
+    efforts,
+    ...(defaultEffort && { defaultEffort }),
+    ...(effortKinds && { effortKinds }),
+  };
 }
 
 function parseDiscoveredReasoning(record: Record<string, unknown>): {
@@ -52,51 +102,27 @@ function parseDiscoveredReasoning(record: Record<string, unknown>): {
     // Strict tri-state contract: only explicit "supported" enables efforts.
     if (!reasoning || reasoning.support !== 'supported') return {};
     const rawEfforts = Array.isArray(reasoning.efforts) ? reasoning.efforts : [];
-    const seen = new Set<string>();
-    const efforts: ReplyEffort[] = [];
-    for (const item of rawEfforts) {
-      const id = normalizeReplyEffortId(item);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      efforts.push({ id, description: '' });
-    }
-    if (efforts.length === 0) return {};
-    const candidateDefault = normalizeReplyEffortId(reasoning.default_effort);
-    const defaultEffort =
-      candidateDefault && efforts.some((entry) => entry.id === candidateDefault)
-        ? candidateDefault
-        : undefined;
-    const effortKinds = classifyDiscoveredEffortKinds(efforts);
-    return {
-      efforts,
-      ...(defaultEffort && { defaultEffort }),
-      ...(effortKinds && { effortKinds }),
-    };
+    return buildReasoningResult(
+      parseEffortList(rawEfforts),
+      reasoning.default_effort ?? reasoning.defaultEffort,
+    );
   }
   if (Array.isArray(record.supported_reasoning_levels)) {
-    const seen = new Set<string>();
-    const efforts: ReplyEffort[] = [];
-    for (const entry of record.supported_reasoning_levels) {
-      if (!entry || typeof entry !== 'object') continue;
-      const level = entry as { effort?: unknown; description?: unknown };
-      const id = normalizeReplyEffortId(level.effort);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      const description = typeof level.description === 'string' ? level.description.trim() : '';
-      efforts.push({ id, description });
-    }
+    const efforts = parseEffortList(record.supported_reasoning_levels);
     if (efforts.length > 0) {
-      const candidateDefault = normalizeReplyEffortId(record.default_reasoning_level);
-      const defaultEffort =
-        candidateDefault && efforts.some((entry) => entry.id === candidateDefault)
-          ? candidateDefault
-          : undefined;
-      const effortKinds = classifyDiscoveredEffortKinds(efforts);
-      return {
+      return buildReasoningResult(
         efforts,
-        ...(defaultEffort && { defaultEffort }),
-        ...(effortKinds && { effortKinds }),
-      };
+        record.default_reasoning_level ?? record.default_reasoning_effort ?? record.default_effort,
+      );
+    }
+  }
+  if (Array.isArray(record.reasoning_efforts)) {
+    const efforts = parseEffortList(record.reasoning_efforts);
+    if (efforts.length > 0) {
+      return buildReasoningResult(
+        efforts,
+        record.default_reasoning_effort ?? record.default_effort ?? record.default_reasoning_level,
+      );
     }
   }
   return {};
@@ -234,18 +260,54 @@ export function assembleProviderModels(
   };
 }
 
+function safeStatMtimeNs(path: string | undefined): string {
+  if (!path) return '';
+  try {
+    return statSync(path, { bigint: true }).mtimeNs.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function hashProviderScopeValue(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
 export function providerCatalogScope(
-  source: { wireApi: string; baseUrl: string; defaultModel?: string; models?: string[] },
+  source: {
+    wireApi: string;
+    baseUrl: string;
+    defaultModel?: string;
+    models?: string[];
+    publicHeaders?: Readonly<Record<string, string>>;
+  },
   file: string,
-  extensionId?: string,
+  extension?: string | ProviderCatalogExtensionScope,
+  credentialDigest?: string,
 ) {
-  const revision = extensionId ?? statSync(file, { bigint: true }).mtimeNs.toString();
+  const ext = typeof extension === 'string' ? { extensionId: extension } : extension;
+  const revision = ext
+    ? JSON.stringify([
+        'ext',
+        ext.extensionId,
+        ext.version ?? '',
+        ext.modulePath ?? '',
+        safeStatMtimeNs(ext.modulePath) || ext.moduleMtimeNs || '',
+        safeStatMtimeNs(ext.extensionsFile),
+        ext.optionsDigest ?? '',
+      ])
+    : safeStatMtimeNs(file);
+  const headerEntries = source.publicHeaders
+    ? Object.entries(source.publicHeaders).sort(([a], [b]) => a.localeCompare(b))
+    : [];
   return [
-    'v2',
+    'v3',
     revision,
+    credentialDigest ?? '',
     source.wireApi,
     source.baseUrl,
     source.defaultModel ?? '',
     JSON.stringify(source.models ?? []),
+    JSON.stringify(headerEntries),
   ];
 }

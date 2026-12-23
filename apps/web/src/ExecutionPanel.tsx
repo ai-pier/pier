@@ -47,6 +47,7 @@ import { ExecutionPanelModels } from './ExecutionPanelModels.tsx';
 import { ExecutionPanelEffort } from './ExecutionPanelEffort.tsx';
 import { ExecutionPanelProviders } from './ExecutionPanelProviders.tsx';
 import { ExecutionPanelHeader } from './ExecutionPanelHeader.tsx';
+import { ExecutionPanelRuntime } from './ExecutionPanelRuntime.tsx';
 
 export type { RuntimeChoice } from './execution-preset-selection.ts';
 
@@ -163,7 +164,11 @@ export function ExecutionPanel({
   const nativeModel = selection?.model ?? providerDefaultModel;
   const nativeEffort = selection?.effort;
   const modelId = modelValue?.model ?? nativeModel;
-  const selectedModel = findReplyModel(models, modelId);
+  const defaultCatalogModel = models.find((m) => m.isDefault);
+  const selectedModel =
+    findReplyModel(models, modelId) ?? (isProxy || proxyActive ? defaultCatalogModel : undefined);
+  const implicitDefaultModelId =
+    !modelId && (isProxy || proxyActive) ? selectedModel?.id : undefined;
   const showLastUsed =
     !modelValue && !modelCurrent?.model && !providerDefaultModel && !!lastReplyModel;
   const visibleModelId = showLastUsed ? lastReplyModel : modelId;
@@ -183,7 +188,7 @@ export function ExecutionPanel({
     showLastUsed,
   });
   useEffect(() => {
-    if (!catalogData || !onChangeModel) return;
+    if (!catalogData || !modelCatalog.isLiveData || !onChangeModel) return;
     const isProxyMode = isProxy || proxyActive;
     if (
       mode === 'create' &&
@@ -215,7 +220,16 @@ export function ExecutionPanel({
     if (sanitized?.effort !== modelValue.effort) {
       onChangeModel(sanitized);
     }
-  }, [catalogData, isProxy, proxyActive, mode, selectedModel, modelValue, onChangeModel]);
+  }, [
+    catalogData,
+    modelCatalog.isLiveData,
+    isProxy,
+    proxyActive,
+    mode,
+    selectedModel,
+    modelValue,
+    onChangeModel,
+  ]);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
@@ -451,55 +465,15 @@ export function ExecutionPanel({
               <div className={`exec-panel-grid cols-${columnCount}`}>
                 {/* Column 1: Agent Runtime */}
                 {showRuntimeCol && (
-                  <section
-                    className={'exec-col' + (mobileTab === 'runtime' ? ' is-tab-active' : '')}
-                    aria-label="Agent 运行时"
-                  >
-                    <div className="exec-col-title">
-                      <span>Runtime</span>
-                      {mode === 'session' && (
-                        <small title={deviceLabel ? `在 ${deviceLabel} 新建` : '切换将新建会话'}>
-                          {deviceLabel ?? '切换新建'}
-                        </small>
-                      )}
-                    </div>
-                    <div className="exec-col-scroll" role="radiogroup" aria-label="Agent">
-                      {runtimeChoices.map((rt) => {
-                        const active = rt.id === agent;
-                        return (
-                          <button
-                            key={rt.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={active}
-                            data-testid={`exec-runtime-${rt.id}`}
-                            className={'exec-item' + (active ? ' is-active' : '')}
-                            onClick={() => {
-                              if (mode === 'session') {
-                                setOpen(false);
-                                if (!active) onSelectRuntime?.(rt.id);
-                              } else {
-                                onSelectRuntime?.(rt.id);
-                              }
-                            }}
-                          >
-                            <span className="exec-item-lead">
-                              <AgentLogo agent={rt.id} label={rt.label} size="sm" decorative />
-                              <span className="exec-item-copy">
-                                <span className="exec-item-row">
-                                  <strong>{rt.label}</strong>
-                                </span>
-                                <small>
-                                  {rt.supportedWireApis?.length ? '原生 · 代理' : '原生模式'}
-                                </small>
-                              </span>
-                            </span>
-                            {active && <Icon name="check" size={14} />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
+                  <ExecutionPanelRuntime
+                    activeTab={mobileTab === 'runtime'}
+                    mode={mode}
+                    deviceLabel={deviceLabel}
+                    agent={agent}
+                    runtimeChoices={runtimeChoices}
+                    onSelectRuntime={onSelectRuntime}
+                    close={() => setOpen(false)}
+                  />
                 )}
 
                 {/* Column 2: Provider -> Model Cascade */}
@@ -555,6 +529,7 @@ export function ExecutionPanel({
                         selectedModel={selectedModel}
                         modelValue={modelValue}
                         inheritedEffort={inheritedEffort}
+                        implicitDefaultModelId={implicitDefaultModelId}
                         onChangeModel={onChangeModel}
                       />
                     )}

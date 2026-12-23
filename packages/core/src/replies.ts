@@ -223,6 +223,19 @@ export type ModelDefaultSource = 'native' | 'inferred';
 export const replyEffortIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const validEffortKinds = new Set<EffortKind>(['standard', 'auto-delegate', 'persistent']);
 
+const canonicalReplyEffortOrder: Readonly<Record<string, number>> = {
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+  persistent: 8,
+  auto: 9,
+};
+
 export interface ReplyEffort {
   id: string;
   description: string;
@@ -232,24 +245,48 @@ export function normalizeReplyEffortId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed || !replyEffortIdPattern.test(trimmed)) return undefined;
-  return trimmed;
+  const lower = trimmed.toLowerCase();
+  return Object.hasOwn(canonicalReplyEffortOrder, lower) ? lower : trimmed;
+}
+
+export function compareReplyEffortIds(a: string, b: string): number {
+  const rankA = Object.hasOwn(canonicalReplyEffortOrder, a)
+    ? canonicalReplyEffortOrder[a]
+    : undefined;
+  const rankB = Object.hasOwn(canonicalReplyEffortOrder, b)
+    ? canonicalReplyEffortOrder[b]
+    : undefined;
+  if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+  if (rankA !== undefined) return -1;
+  if (rankB !== undefined) return 1;
+  return 0;
 }
 
 export function normalizeReplyEfforts(
   raw: readonly (Pick<ReplyEffort, 'id'> & { description?: unknown })[] | undefined,
 ): ReplyEffort[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
-  const seen = new Set<string>();
-  const efforts: ReplyEffort[] = [];
+  const byId = new Map<string, { effort: ReplyEffort; index: number }>();
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
     const id = normalizeReplyEffortId(entry.id);
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
+    if (!id) continue;
     const description = typeof entry.description === 'string' ? entry.description.trim() : '';
-    efforts.push({ id, description });
+    const existing = byId.get(id);
+    if (existing) {
+      if (!existing.effort.description && description) {
+        existing.effort = { id, description };
+      }
+      continue;
+    }
+    byId.set(id, { effort: { id, description }, index: byId.size });
   }
-  return efforts;
+  return [...byId.values()]
+    .sort((left, right) => {
+      const order = compareReplyEffortIds(left.effort.id, right.effort.id);
+      return order !== 0 ? order : left.index - right.index;
+    })
+    .map((entry) => entry.effort);
 }
 
 export function normalizeEffortKinds(

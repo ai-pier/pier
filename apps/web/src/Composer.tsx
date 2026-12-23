@@ -501,7 +501,13 @@ export function Composer(props: ComposerProps) {
                     modelConfigurable={pendingFork ? true : !!detail.canConfigureReply}
                     modelDisabled={occupied}
                     useProviderModels={!!pendingFork && pendingFork.provider.mode === 'proxy'}
-                    providerDefaultModel={pendingFork?.provider.defaultModel}
+                    providerDefaultModel={
+                      pendingFork
+                        ? pendingFork.provider.defaultModel
+                        : currentProvider.mode === 'proxy'
+                          ? currentProvider.defaultModel
+                          : undefined
+                    }
                     modelValue={
                       pendingFork
                         ? { model: pendingFork.model, effort: pendingFork.effort }

@@ -130,6 +130,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/external-coordinator-web.test.ts': 16,
     'tests/uplink-coordinator-inbox.test.ts': 10,
     'tests/agent-friendliness-batch2.test.ts': 4,
+    'tests/proxy-effort-catalog-invalidation.test.ts': 3,
+    'tests/proxy-effort-web.test.ts': 16,
     'plugins/matters/test/external-directory.test.ts': 8,
   }),
 );

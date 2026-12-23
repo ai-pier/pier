@@ -239,7 +239,7 @@ test(
     const trigger = home.getByTestId('new-session-exec-trigger');
     await trigger.hover();
     await page.waitForFunction(() =>
-      Object.keys(localStorage).some((key) => key.startsWith('pier:model-catalog:v1:')),
+      Object.keys(localStorage).some((key) => key.startsWith('pier:model-catalog:v2:')),
     );
     await trigger.click();
     const panel = page.getByTestId('execution-panel');
