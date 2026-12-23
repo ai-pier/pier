@@ -8,7 +8,7 @@ import { deriveComposerSendDisabled } from '../apps/web/src/composer-send-state.
 import { readOnlyReason } from '../apps/web/src/composer-access.ts';
 import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
 import { shouldRotateForkRequestId } from '../apps/web/src/fork-request-id.ts';
-import { shouldRetryOnVisibility, deriveConnectionStatus } from '../apps/web/src/usePierEvents.ts';
+import { streamConnectionState, deriveConnectionStatus } from '../apps/web/src/usePierEvents.ts';
 import { resolvePreviewWsUrl } from '../plugins/preview/src/web/ws-url.ts';
 
 test('U6 recovery: 503/500 lookup error is a hard error that does not masquerade as not-found', () => {
@@ -248,13 +248,14 @@ test('U9: cross-origin embed resolves WS against the bundle origin, not the page
   assert.ok(url.startsWith('wss://hub.internal.example/api/plugins/preview/ws'));
 });
 
-test('U17: visibility retry only when visible and stream not connected', () => {
-  assert.equal(shouldRetryOnVisibility('visible', 'closed'), true);
-  assert.equal(shouldRetryOnVisibility('visible', 'reconnecting'), true);
-  assert.equal(shouldRetryOnVisibility('visible', 'connecting'), true);
-  assert.equal(shouldRetryOnVisibility('visible', 'connected'), false);
-  assert.equal(shouldRetryOnVisibility('hidden', 'closed'), false);
-  assert.equal(deriveConnectionStatus(true, 'closed'), 'reconnecting');
+test('U17: workspace maps shared stream wake and recovery without an initial outage', () => {
+  const status = (state: Parameters<typeof streamConnectionState>[0]) =>
+    deriveConnectionStatus(true, streamConnectionState(state));
+  assert.equal(status('idle'), 'online');
+  assert.equal(status('connecting'), 'online');
+  assert.equal(status('reconnecting'), 'reconnecting');
+  assert.equal(status('open'), 'online');
+  assert.equal(status('closed'), 'reconnecting');
 });
 
 test('U18: undefined legacy CSS tokens are gone and standard tokens are defined', async () => {

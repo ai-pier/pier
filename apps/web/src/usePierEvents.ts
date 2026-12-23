@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
+import {
+  createSharedEventStream,
+  type PierClient,
+  type SharedEventStream,
+  type SharedEventStreamState,
+} from '@ai-pier/sdk';
+import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 import { maintenanceExpiry, duringMaintenance, type DeviceMaintenance } from '@ai-pier/core';
 
 export type PierConnectionStatus = 'online' | 'offline' | 'reconnecting';
@@ -17,6 +23,8 @@ export interface PierConnectionState {
   browserOffline: boolean;
   reconnecting: boolean;
   maintenance?: DeviceMaintenance;
+  repeatedFailure: boolean;
+  authorizationFailed: boolean;
   /** Re-subscribe the event stream immediately (manual retry). */
   retry: () => void;
 }
@@ -38,60 +46,63 @@ export function deriveConnectionStatus(
   return sseState === 'reconnecting' || sseState === 'closed' ? 'reconnecting' : 'online';
 }
 
-/** Returning to a visible tab triggers an immediate retry only while the stream is not healthy. */
-export function shouldRetryOnVisibility(
-  visibilityState: DocumentVisibilityState | string,
-  sseState: SseState,
-): boolean {
-  return visibilityState === 'visible' && sseState !== 'connected';
+export function streamConnectionState(state: SharedEventStreamState): SseState {
+  if (state === 'idle') return 'connecting';
+  return state === 'open' ? 'connected' : state;
 }
 
-export function usePierEvents(lifecycle: ConnectionHook): PierConnectionState {
-  const [sseState, setSseState] = useState<'connecting' | 'connected' | 'reconnecting' | 'closed'>(
-    'connecting',
-  );
+export function usePierEvents(lifecycle: ConnectionHook, api: PierClient): PierConnectionState {
+  const [sseState, setSseState] = useState<SseState>('connecting');
   const [browserOnline, setBrowserOnline] = useState(readBrowserOnline);
   const [maintenance, setMaintenance] = useState<DeviceMaintenance>();
-  const [retryNonce, setRetryNonce] = useState(0);
-  const sseStateRef = useRef(sseState);
-  sseStateRef.current = sseState;
-  const retry = useCallback(() => setRetryNonce((nonce) => nonce + 1), []);
-
-  useEffect(
-    () =>
-      lifecycle.watch({
-        onMaintenance: setMaintenance,
-        onConnection: ({ state }) => {
-          setSseState(state);
-          if (state === 'connected') setMaintenance(undefined);
-        },
-      }),
-    [lifecycle, retryNonce],
-  );
+  const [failures, setFailures] = useState(0);
+  const streamRef = useRef<SharedEventStream | null>(null);
+  const retry = useCallback(() => streamRef.current?.reconnect(), []);
 
   useEffect(() => {
-    const goOnline = () => {
-      setBrowserOnline(true);
-      // The browser just regained connectivity; restart the SSE subscription
-      // immediately instead of waiting for the backoff timer.
-      retry();
+    const stream = createSharedEventStream(api);
+    streamRef.current = stream;
+    setFailures(0);
+    setMaintenance(undefined);
+    const stop = lifecycle.watch({
+      onMaintenance: setMaintenance,
+      subscribe: (listener, options) =>
+        stream.subscribe(listener, {
+          ...options,
+          onStateChange(state) {
+            setSseState(streamConnectionState(state));
+            if (state === 'open') {
+              setFailures(0);
+              setMaintenance(undefined);
+            }
+          },
+          onError(message, closed, status) {
+            // Only consecutive transport failures while online count toward certificate help.
+            setFailures((count) => (!status && readBrowserOnline() ? Math.min(2, count + 1) : 0));
+            options.onError?.(message, closed, status);
+          },
+        }),
+    });
+    return () => {
+      streamRef.current = null;
+      stop();
+      stream.close();
     };
-    const goOffline = () => setBrowserOnline(false);
-    const onVisibilityChange = () => {
-      // Returning to a visible tab while the stream is down must probe now.
-      if (shouldRetryOnVisibility(document.visibilityState, sseStateRef.current)) {
-        retry();
-      }
+  }, [api, lifecycle]);
+
+  useEffect(() => {
+    const goOnline = () => setBrowserOnline(true);
+    const goOffline = () => {
+      setBrowserOnline(false);
+      setFailures(0);
     };
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
-    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('online', goOnline);
       window.removeEventListener('offline', goOffline);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [retry]);
+  }, []);
 
   useEffect(() => {
     if (!maintenance) return;
@@ -112,7 +123,9 @@ export function usePierEvents(lifecycle: ConnectionHook): PierConnectionState {
       browserOffline: !browserOnline,
       reconnecting: status === 'reconnecting',
       maintenance,
+      repeatedFailure: failures >= 2,
+      authorizationFailed: sseState === 'closed',
       retry,
     };
-  }, [browserOnline, sseState, maintenance, retry]);
+  }, [browserOnline, sseState, maintenance, failures, retry]);
 }

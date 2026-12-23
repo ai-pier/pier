@@ -194,7 +194,7 @@ export function registerDeviceRoutes(
       }
       return lanTls.status();
     });
-    api.get('/devices/lan-exposure/ca.crt', async (_req, reply) => {
+    const requireLanCaHost = async () => {
       if (await hub.store.joined()) {
         throw new PierError('node_not_hub', '此设备不是汇总中心，未托管局域网 HTTPS 根证书。', 409);
       }
@@ -205,7 +205,14 @@ export function registerDeviceRoutes(
           501,
         );
       }
-      const ca = lanTls.caCertificate();
+      return lanTls;
+    };
+    api.post('/devices/lan-exposure/ca-download', async (req) => {
+      requireAdmin(req);
+      return (await requireLanCaHost()).createLanCaDownload();
+    });
+    api.get('/devices/lan-exposure/ca.crt', async (_req, reply) => {
+      const ca = (await requireLanCaHost()).caCertificate();
       if (!ca) {
         throw new PierError(
           'lan_ca_not_found',

@@ -75,6 +75,14 @@
   cursor: pointer;
 }
 
+.connection-ca-help {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-height: 48dvh;
+  overflow-y: auto;
+  color: var(--ink-primary);
+}
+
 .connection-banner-retry:hover {
   background: color-mix(in srgb, currentColor 12%, transparent);
 }

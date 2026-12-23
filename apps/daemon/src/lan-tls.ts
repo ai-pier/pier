@@ -1,11 +1,17 @@
 import { X509Certificate } from 'node:crypto';
 import { chmod, mkdir } from 'node:fs/promises';
-import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
+import {
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
+import * as http2 from 'node:http2';
 import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { PierError, type EnableLanExposureInput, type LanExposureStatus } from '@ai-pier/core';
+import { closeLanCaDownload, startLanCaDownload } from './lan-ca-download.ts';
 import {
   detectLanIpv4,
   ensureLanCa,
@@ -13,6 +19,7 @@ import {
   formatLanAuthority,
   formatLanHttpsOrigin,
   hasCustomCertificatePaths,
+  isRfc1918Ipv4,
   LAN_CA_DOWNLOAD_FILENAME,
   MANAGED_LEAF_RENEW_WINDOW_MS,
   normalizeLanBindHost,
@@ -42,6 +49,18 @@ export {
 
 const HEADER_CTRL_PATTERN = /[\r\n\u0000-\u001f\u007f]/;
 const VALID_HTTP_METHOD_PATTERN = /^[A-Z][A-Z0-9_-]{0,15}$/;
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'http2-settings',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
 
 export interface LanTlsLogger {
   info?(obj: Record<string, unknown>, msg: string): void;
@@ -79,35 +98,36 @@ function buildSingleForwardedFor(
   return parts.length > 0 ? parts.join(', ') : undefined;
 }
 
-function buildForwardedHeaders(
-  req: IncomingMessage,
-  authoritativeHost: string,
-): Record<string, string | string[] | undefined> {
-  const headers: Record<string, string | string[] | undefined> = {};
-  for (const [key, value] of Object.entries(req.headers)) {
-    const lower = key.toLowerCase();
-    if (
-      lower === 'x-forwarded-proto' ||
-      lower === 'x-forwarded-host' ||
-      lower === 'x-forwarded-for'
-    ) {
-      continue;
-    }
-    headers[key] = value;
+function endToEndHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
+  const result: IncomingHttpHeaders = Object.create(null);
+  for (const [name, value] of Object.entries(headers)) {
+    if (!name.startsWith(':') && !HOP_BY_HOP_HEADERS.has(name)) result[name] = value;
   }
+  for (const name of headers.connection?.split(',') ?? []) {
+    delete result[name.trim().toLowerCase()];
+  }
+  return result;
+}
+
+function buildForwardedHeaders(
+  req: IncomingMessage | http2.Http2ServerRequest,
+  authoritativeHost: string,
+): IncomingHttpHeaders {
+  const headers = req.httpVersionMajor === 2 ? endToEndHeaders(req.headers) : { ...req.headers };
+  const host = req.headers[':authority'] ?? req.headers.host;
   const cleanHost =
-    typeof req.headers.host === 'string' && !HEADER_CTRL_PATTERN.test(req.headers.host)
-      ? req.headers.host.trim()
-      : '';
+    typeof host === 'string' && !HEADER_CTRL_PATTERN.test(host) ? host.trim() : '';
   headers.host = cleanHost || authoritativeHost;
   headers['x-forwarded-proto'] = 'https';
   headers['x-forwarded-host'] = authoritativeHost;
   const forwardedFor = buildSingleForwardedFor(
-    req.headers['x-forwarded-for'],
+    headers['x-forwarded-for'],
     req.socket.remoteAddress,
   );
   if (forwardedFor) {
     headers['x-forwarded-for'] = forwardedFor;
+  } else {
+    delete headers['x-forwarded-for'];
   }
   return headers;
 }
@@ -174,8 +194,8 @@ function formatBindError(error: unknown, bindHost: string, port: number): string
 /**
  * In-process zero-config LAN HTTPS reverse proxy manager.
  * Binds `https://<bindHost>:<port>` alongside the local `127.0.0.1:<targetPort>` Fastify server
- * and proxies HTTP, unbuffered SSE (`/api/events`), and WebSocket upgrades (`/api/device-link`,
- * `/api/device-stream`) without restarting `pier serve`.
+ * and proxies HTTP/2 and HTTP/1.1 requests, unbuffered SSE and HTTP/1.1 WebSocket upgrades
+ * for devices and plugins without restarting `pier serve`.
  */
 export class LanTlsManager {
   private readonly dir: string;
@@ -185,7 +205,7 @@ export class LanTlsManager {
   private readonly log?: LanTlsLogger;
   private readonly detectIp: () => string | undefined;
 
-  private server?: HttpsServer;
+  private server?: http2.Http2SecureServer;
   private readonly activeSockets = new Set<Duplex>();
   private enabled = false;
   private active = false;
@@ -194,6 +214,7 @@ export class LanTlsManager {
   private pin?: string;
   private leafExpiresAt?: number;
   private ca?: LanCaInfo;
+  private caDownload?: import('node:http').Server;
   private usingCustomCert = false;
   private lastError?: string;
   private queue: Promise<void> = Promise.resolve();
@@ -234,6 +255,31 @@ export class LanTlsManager {
     return existing;
   }
 
+  private caDownloadSource() {
+    if (!this.active || !this.ca || !this.bindHost || !isRfc1918Ipv4(this.bindHost)) return;
+    return { bindHost: this.bindHost, ca: this.ca };
+  }
+
+  createLanCaDownload() {
+    return this.runSerialized(async () => {
+      const source = this.caDownloadSource();
+      if (!source) {
+        throw new PierError(
+          'lan_ca_download_unavailable',
+          '扫码下载需要在私有 IPv4 地址上开启使用托管根证书的局域网 HTTPS 入口。',
+          409,
+        );
+      }
+      closeLanCaDownload(this.caDownload);
+      const { server, download } = await startLanCaDownload(source.bindHost, source.ca);
+      this.caDownload = server;
+      server.once('close', () => {
+        if (this.caDownload === server) this.caDownload = undefined;
+      });
+      return download;
+    });
+  }
+
   status(): LanExposureStatus {
     const detectedLanIp = this.detectIp();
     const origin = this.origin();
@@ -241,6 +287,7 @@ export class LanTlsManager {
     return {
       enabled: this.enabled,
       active: this.active,
+      caDownloadAvailable: !!this.caDownloadSource(),
       ...(origin && { origin }),
       ...(this.bindHost && { bindHost: this.bindHost }),
       ...(this.port !== undefined && { port: this.port }),
@@ -392,7 +439,11 @@ export class LanTlsManager {
     const cert = await ensureLanCertificate(this.dir, bindHost, stored);
     let authoritativeHost = formatLanAuthority(bindHost, port);
 
-    const server = createHttpsServer({ key: cert.keyPem, cert: cert.chainPem });
+    const server = http2.createSecureServer({
+      key: cert.keyPem,
+      cert: cert.chainPem,
+      allowHTTP1: true,
+    });
     server.on('connection', (socket) => {
       this.activeSockets.add(socket);
       socket.once('close', () => this.activeSockets.delete(socket));
@@ -456,6 +507,7 @@ export class LanTlsManager {
   }
 
   private async stopListener(): Promise<void> {
+    closeLanCaDownload(this.caDownload);
     const server = this.server;
     this.server = undefined;
     this.active = false;
@@ -472,10 +524,28 @@ export class LanTlsManager {
   }
 
   private proxyHttpRequest(
-    req: IncomingMessage,
-    res: ServerResponse,
+    req: IncomingMessage | http2.Http2ServerRequest,
+    res: ServerResponse | http2.Http2ServerResponse,
     authoritativeHost: string,
   ): void {
+    const isHttp2 = res instanceof http2.Http2ServerResponse;
+    const isClosed = () => (isHttp2 ? res.stream.closed || res.stream.destroyed : res.destroyed);
+    const abortResponse = () => {
+      if (isClosed() || res.writableEnded) return;
+      if (isHttp2) res.stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+      else res.destroy();
+    };
+    const badGateway = () => {
+      if (isClosed()) return;
+      if (res.headersSent) return abortResponse();
+      res.statusCode = 502;
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          error: { code: 'bad_gateway', message: '无法连接本机 Pier 守护进程。' },
+        }),
+      );
+    };
     const targetPort = this.getTargetPort();
     const headers = buildForwardedHeaders(req, authoritativeHost);
     const upstreamReq = httpRequest(
@@ -487,23 +557,34 @@ export class LanTlsManager {
         headers,
       },
       (upstreamRes) => {
-        const contentType = upstreamRes.headers['content-type'] ?? '';
-        const isSse = contentType.includes('text/event-stream');
-        if (isSse) {
-          req.socket.setNoDelay(true);
-          req.socket.setTimeout(0);
-          res.setTimeout(0);
-          upstreamReq.setTimeout(0);
-        }
-        upstreamRes.once('error', () => {
-          if (!res.destroyed) res.destroy();
-        });
-        if (res.destroyed || res.headersSent) {
+        upstreamRes.once('error', abortResponse);
+        if (isClosed() || res.headersSent) {
           upstreamRes.destroy();
           return;
         }
-        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-        if (isSse) res.flushHeaders();
+        const status = upstreamRes.statusCode ?? 502;
+        if (isHttp2) {
+          // Node's HTTP/2 writeHead throws on nonstandard HTTP/1.1 status codes.
+          if (status < 200 || status > 599) {
+            upstreamRes.destroy();
+            badGateway();
+            return;
+          }
+          res.writeHead(status, endToEndHeaders(upstreamRes.headers));
+        } else {
+          res.writeHead(status, upstreamRes.headers);
+        }
+        const contentType = upstreamRes.headers['content-type'] ?? '';
+        if (contentType.includes('text/event-stream')) {
+          upstreamReq.setTimeout(0);
+          // HTTP/2 sends headers with writeHead and shares its socket across streams.
+          if (!isHttp2) {
+            req.socket.setNoDelay(true);
+            req.socket.setTimeout(0);
+            res.setTimeout(0);
+            res.flushHeaders();
+          }
+        }
         upstreamRes.pipe(res);
       },
     );
@@ -511,29 +592,17 @@ export class LanTlsManager {
     const destroyUpstream = () => {
       if (!upstreamReq.destroyed) upstreamReq.destroy();
     };
+    if (isHttp2) res.stream.once('aborted', destroyUpstream);
     req.once('error', () => {
       destroyUpstream();
-      if (!res.destroyed) res.destroy();
+      abortResponse();
     });
     res.once('error', destroyUpstream);
     res.once('close', () => {
       if (!res.writableEnded) destroyUpstream();
     });
 
-    upstreamReq.once('error', () => {
-      if (res.destroyed) return;
-      if (!res.headersSent) {
-        res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            error: { code: 'bad_gateway', message: '无法连接本机 Pier 守护进程。' },
-          }),
-        );
-      } else {
-        res.destroy();
-      }
-    });
-
+    upstreamReq.once('error', badGateway);
     req.pipe(upstreamReq);
   }
 

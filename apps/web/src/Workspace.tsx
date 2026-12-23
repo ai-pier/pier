@@ -84,7 +84,14 @@ export function Workspace({
     }),
     [cache, lifecycle],
   );
-  const { status, disconnected, retry: retryConnection, maintenance } = usePierEvents(lifecycle);
+  const {
+    status,
+    disconnected,
+    retry: retryConnection,
+    maintenance,
+    repeatedFailure,
+    authorizationFailed,
+  } = usePierEvents(lifecycle, api);
   const catalog = useQuery(lifecycle.catalogOptions());
   const refreshCatalog = useMutation({
     mutationFn: () => api.refreshCatalog(),
@@ -296,6 +303,7 @@ export function Workspace({
   const demoControls = demo && (
     <DemoControls
       demo={demo}
+      retry={retryConnection}
       disconnected={disconnected}
       selected={selected}
       lifecycle={lifecycle}
@@ -408,6 +416,8 @@ export function Workspace({
             {bannerKind && (
               <ConnectionBanner
                 kind={bannerKind}
+                certificateClient={!demo && repeatedFailure ? api : undefined}
+                authorizationFailed={authorizationFailed}
                 maintenance={maintenance}
                 onRetry={bannerKind === 'maintenance' ? undefined : handleConnectionRetry}
               />

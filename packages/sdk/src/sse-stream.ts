@@ -61,8 +61,11 @@ export function openPierEventStream(params: {
   void import('eventsource').then(
     ({ EventSource }) => {
       if (closed) return;
+      // EventSource drops the status when fetch rejects to request a retry.
+      let gatewayStatus: number | undefined;
       const source = new EventSource(url, {
         fetch: async (input, init) => {
+          gatewayStatus = undefined;
           const send = (token: string) => {
             const headers = new Headers(init?.headers);
             if (token) headers.set('Authorization', 'Bearer ' + token);
@@ -82,6 +85,7 @@ export function openPierEventStream(params: {
           // A temporary gateway outage interrupts this read-only subscription. Use EventSource's
           // own reconnect timer and Last-Event-ID; other HTTP errors retain its terminal semantics.
           if (response.status === 502 || response.status === 503 || response.status === 504) {
+            gatewayStatus = response.status;
             await response.body?.cancel();
             throw new Error(`事件服务暂时不可用（HTTP ${response.status}）`);
           }
@@ -126,12 +130,14 @@ export function openPierEventStream(params: {
           );
         });
       }
-      source.onerror = (e) =>
+      source.onerror = (e) => {
+        const status = e.code ?? gatewayStatus;
         options.onError?.(
-          normalizeStreamErrorMessage(e.message, e.code),
+          normalizeStreamErrorMessage(e.message, status),
           source.readyState === EventSource.CLOSED,
-          e.code,
+          status,
         );
+      };
     },
     (error) => {
       if (!closed) {
