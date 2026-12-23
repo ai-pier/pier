@@ -112,7 +112,6 @@
 }
 
 .uplink-field input,
-.uplink-field select,
 .uplink-field textarea {
   width: 100%;
   min-width: 0;
@@ -124,6 +123,12 @@
   background: var(--bg-elevated);
   color: var(--ink-primary);
   font-size: 13px;
+}
+
+.uplink-field .pier-select-trigger {
+  min-height: 44px;
+  padding: 8px 10px;
+  background: var(--bg-elevated);
 }
 
 .uplink-field textarea {

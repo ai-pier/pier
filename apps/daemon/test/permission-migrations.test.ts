@@ -36,13 +36,16 @@ test('011 alone introduces the permission revision on old and empty schemas', as
       )
     ).rows;
   const before = POSTGRES_MIGRATIONS.filter((m) => m.version < 11);
+  const migration011 = POSTGRES_MIGRATIONS.filter((m) => m.version === 11);
+  const after011 = POSTGRES_MIGRATIONS.filter((m) => m.version > 11).map((m) => m.version);
   await migrate('old', before);
   assert.deepEqual(await columns('old'), []);
   await db.exec(`INSERT INTO old.pier_session_permissions VALUES ('kept', 'plan', 'then')`);
-  assert.deepEqual(await migrate('old'), [11]);
+  assert.deepEqual(await migrate('old', migration011), [11]);
   assert.deepEqual((await db.query('SELECT * FROM old.pier_session_permissions')).rows, [
     { session_id: 'kept', permission_mode: 'plan', updated_at: 'then', revision: 0 },
   ]);
+  assert.deepEqual(await migrate('old'), after011);
   await migrate('cold');
   for (const schema of ['old', 'cold']) {
     assert.deepEqual(await columns(schema), [

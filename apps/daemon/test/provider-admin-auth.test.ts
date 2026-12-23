@@ -139,9 +139,21 @@ test('B04: remote-device branch keeps owner authorization instead of falling thr
       joined: async () => undefined,
       get: async (deviceId: string) =>
         deviceId === 'owned-device' ? { id: deviceId, ownerId: 'alice' } : undefined,
+      listUplinks: async () => [],
+      getUplink: async () => undefined,
+      upsertUplink: async () => {
+        throw new Error('upsertUplink not implemented in test stub');
+      },
+      updateUplink: async () => {
+        throw new Error('updateUplink not implemented in test stub');
+      },
+      deleteUplink: async () => false,
+      uplinkEventCursor: async (_id: string, _epoch: string, initial: number) => initial,
+      saveUplinkEventCursor: async () => {},
       close: async () => {},
     },
     bindEvents() {},
+    cachedSession: async () => undefined,
     onDeviceStatusChange() {
       return () => {};
     },

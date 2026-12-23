@@ -1,7 +1,26 @@
 import type { UplinkAccessLevel, UplinkPolicy } from '@ai-pier/core';
+import { PierSelect, type PierSelectOption } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
+
+export const UPLINK_ACCESS_OPTIONS: readonly PierSelectOption[] = [
+  {
+    value: 'read_only_fork',
+    label: '只读咨询 Fork（推荐）',
+    description: '允许目标中心只读查看与只读 Fork，禁止修改原会话',
+  },
+  {
+    value: 'catalog_only',
+    label: '仅目录与状态',
+    description: '仅同步会话列表与状态，不暴露消息正文与操作',
+  },
+  {
+    value: 'full',
+    label: '完整读写控制',
+    description: '允许目标中心完整读写、发送消息与管理会话',
+  },
+];
 
 function splitLines(raw: string): string[] {
   return raw
@@ -145,16 +164,16 @@ export function UplinkAddForm({ client, onAdded, onCancel, onError }: UplinkAddF
 
       <label className="uplink-field">
         <span>权限限制档位</span>
-        <select
-          aria-label="权限限制档位"
-          data-testid="uplink-access-select"
+        <PierSelect
+          ariaLabel="权限限制档位"
+          title="选择权限限制档位"
+          testId="uplink-access-select"
+          locale="zh"
           value={access}
-          onChange={(e) => setAccess(e.target.value as UplinkAccessLevel)}
-        >
-          <option value="read_only_fork">只读咨询 Fork（推荐）</option>
-          <option value="catalog_only">仅目录与状态</option>
-          <option value="full">完整读写控制</option>
-        </select>
+          disabled={addMutation.isPending}
+          options={UPLINK_ACCESS_OPTIONS}
+          onChange={(next) => setAccess(next as UplinkAccessLevel)}
+        />
       </label>
 
       <button

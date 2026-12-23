@@ -342,10 +342,10 @@ export class DeviceNode {
     this.rpc = undefined;
     this.ready = false;
     this.sessionUpsertSupported = false;
-    this.teardownActiveStreams(4001, 'device leaving hub');
-    await closeSocketCleanly(old, 1000, 'device leaving hub');
     this.started = false;
+    this.teardownActiveStreams(4001, 'device leaving hub');
     this.setConnectionState('disconnected');
+    await closeSocketCleanly(old, 1000, 'device leaving hub');
     await this.store.leave();
   }
 
@@ -416,13 +416,15 @@ export class DeviceNode {
       },
     });
     socket.on('unexpected-response', (_request, response) => {
-      if (response.statusCode === 401) this.setConnectionState('revoked');
+      if (this.socket === socket && response.statusCode === 401) {
+        this.setConnectionState('revoked');
+      }
       response.resume();
       socket.terminate();
     });
     socket.on('error', () => {});
     socket.on('open', () => {
-      if (this.closed) {
+      if (this.closed || this.socket !== socket) {
         socket.close();
         return;
       }

@@ -4,12 +4,13 @@ import type {
   UplinkAccessLevel,
   UplinkPolicy,
 } from '@ai-pier/core';
+import { PierSelect } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConfirm } from './ConfirmDialog.tsx';
 import { problem } from './environment.ts';
-import { UplinkAddForm } from './UplinkAddForm.tsx';
+import { UPLINK_ACCESS_OPTIONS, UplinkAddForm } from './UplinkAddForm.tsx';
 
 function accessLabel(access: UplinkAccessLevel): string {
   switch (access) {
@@ -192,18 +193,18 @@ export function UplinkManagerSection({
                   >
                     <label className="uplink-field">
                       <span>权限限制档位</span>
-                      <select
-                        aria-label="编辑权限限制档位"
-                        data-testid={`uplink-edit-access-${item.id}`}
+                      <PierSelect
+                        ariaLabel="编辑权限限制档位"
+                        title="选择权限限制档位"
+                        testId={`uplink-edit-access-${item.id}`}
+                        locale="zh"
                         value={editing.access}
-                        onChange={(e) =>
-                          setEditing({ ...editing, access: e.target.value as UplinkAccessLevel })
+                        disabled={updateMutation.isPending}
+                        options={UPLINK_ACCESS_OPTIONS}
+                        onChange={(next) =>
+                          setEditing({ ...editing, access: next as UplinkAccessLevel })
                         }
-                      >
-                        <option value="read_only_fork">只读咨询 Fork（推荐）</option>
-                        <option value="catalog_only">仅目录与状态</option>
-                        <option value="full">完整读写控制</option>
-                      </select>
+                      />
                     </label>
                     <label className="uplink-field">
                       <span>允许目录白名单（每行一个绝对路径）</span>

@@ -1,4 +1,5 @@
 import type { UplinkAccessLevel } from '@ai-pier/core';
+import { PierSelect } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -7,6 +8,7 @@ import { Icon } from './Icon.tsx';
 import { problem } from './environment.ts';
 import type { ThemeMode } from './orchestration.ts';
 import type { ParsedPairConfirmRequest } from './pair-url.ts';
+import { UPLINK_ACCESS_OPTIONS } from './UplinkAddForm.tsx';
 
 export interface PairConfirmViewProps {
   api: PierClient;
@@ -235,16 +237,17 @@ export function PairConfirmView({
               <>
                 <label className="uplink-field">
                   <span>通道权限限制</span>
-                  <select
-                    aria-label="通道权限限制"
-                    data-testid="pair-access-select"
+                  <PierSelect
+                    ariaLabel="通道权限限制"
+                    title="选择通道权限限制"
+                    testId="pair-access-select"
+                    locale="zh"
+                    theme={theme}
                     value={access}
-                    onChange={(e) => setAccess(e.target.value as UplinkAccessLevel)}
-                  >
-                    <option value="read_only_fork">只读咨询 Fork（推荐）</option>
-                    <option value="catalog_only">仅目录与状态</option>
-                    <option value="full">完整读写控制</option>
-                  </select>
+                    disabled={submitMutation.isPending}
+                    options={UPLINK_ACCESS_OPTIONS}
+                    onChange={(next) => setAccess(next as UplinkAccessLevel)}
+                  />
                 </label>
 
                 <button

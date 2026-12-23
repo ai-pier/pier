@@ -869,8 +869,8 @@ test(
     }));
 
     // Verify the complete migration ledger in the custom schema: 1-8 plus the
-    // integration line's 9/10 (009_event_live_input / 010_stream_ends) and the
-    // send line's globally unique permission-revision migration at 11.
+    // integration line's 9/10 (009_event_live_input / 010_stream_ends), the
+    // send line's permission-revision migration at 11, and Multi-Hub Uplink at 12.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -888,6 +888,7 @@ test(
         { version: 9, name: '009_event_live_input' },
         { version: 10, name: '010_stream_ends' },
         { version: 11, name: '011_session_permission_revision' },
+        { version: 12, name: '012_hub_uplinks' },
       ],
     );
 

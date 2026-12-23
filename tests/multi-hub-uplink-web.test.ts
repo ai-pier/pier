@@ -16,6 +16,7 @@ import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { pickPierSelectOption, readPierSelectValue } from './helpers/pier-select.ts';
 
 async function until(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000) {
   const end = Date.now() + timeoutMs;
@@ -191,11 +192,24 @@ test(
     // Responsive + light/dark + >=44px tap target checks on #/pair (desktop & 390px)
     await assertNoHorizontalOverflow(page, '#/pair desktop light');
     await assertMinTapHeight(page, 'pair-confirm-submit-btn', '#/pair desktop submit');
+    await assertMinTapHeight(page, 'pair-access-select', '#/pair desktop access select');
+    assert.equal(
+      await readPierSelectValue(page.getByTestId('pair-access-select')),
+      'read_only_fork',
+    );
+    await pickPierSelectOption(page, page.getByTestId('pair-access-select'), 'catalog_only');
+    assert.equal(await readPierSelectValue(page.getByTestId('pair-access-select')), 'catalog_only');
     await page.getByTestId('pair-theme-toggle').click();
     await assertNoHorizontalOverflow(page, '#/pair desktop dark');
     await page.setViewportSize({ width: 390, height: 844 });
     await assertNoHorizontalOverflow(page, '#/pair 390px dark');
     await assertMinTapHeight(page, 'pair-confirm-submit-btn', '#/pair 390px submit');
+    await assertMinTapHeight(page, 'pair-access-select', '#/pair 390px access select');
+    await pickPierSelectOption(page, page.getByTestId('pair-access-select'), 'read_only_fork');
+    assert.equal(
+      await readPierSelectValue(page.getByTestId('pair-access-select')),
+      'read_only_fork',
+    );
     await page.getByTestId('pair-theme-toggle').click();
     await assertNoHorizontalOverflow(page, '#/pair 390px light');
 
@@ -238,7 +252,8 @@ test(
     await page.getByTestId('uplink-open-add-btn').click();
     await page.getByTestId('uplink-origin-input').fill(centralUrl);
     await page.getByTestId('uplink-credential-input').fill(pairCodeUi.code);
-    await page.getByTestId('uplink-access-select').selectOption('read_only_fork');
+    await assertMinTapHeight(page, 'uplink-access-select', 'Devices modal access select');
+    await pickPierSelectOption(page, page.getByTestId('uplink-access-select'), 'read_only_fork');
     await assertMinTapHeight(page, 'uplink-submit-add-btn', 'Devices modal add button');
     await page.getByTestId('uplink-submit-add-btn').click();
 
@@ -248,7 +263,16 @@ test(
 
     // Edit policy to catalog_only
     await page.getByTestId(`uplink-edit-${uiUplinkId}`).click();
-    await page.getByTestId(`uplink-edit-access-${uiUplinkId}`).selectOption('catalog_only');
+    await assertMinTapHeight(
+      page,
+      `uplink-edit-access-${uiUplinkId}`,
+      'Devices modal edit access select',
+    );
+    await pickPierSelectOption(
+      page,
+      page.getByTestId(`uplink-edit-access-${uiUplinkId}`),
+      'catalog_only',
+    );
     await page.getByTestId(`uplink-edit-save-${uiUplinkId}`).click();
     await until(
       async () => (await localClient.listUplinks())[0]?.policy.access === 'catalog_only',
