@@ -230,6 +230,7 @@ test('CLI onboarding UX: SSH open --print hint, running-daemon runtime add hints
   };
   delete cleanBaseEnv.SSH_CONNECTION;
   delete cleanBaseEnv.SSH_TTY;
+  delete cleanBaseEnv.SSH_CLIENT;
   delete cleanBaseEnv.PIER_RUNTIME_CONFIG;
 
   try {
