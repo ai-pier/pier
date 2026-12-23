@@ -4,7 +4,12 @@ import { pierMcpAccessModes, providerIdPattern, type PierMcpAccess } from '@ai-p
 import { coldStartLocales, type ColdStartLocale } from './cold-start.ts';
 import type { MattersClient } from './client.ts';
 import { parseCallbackBatchWindowMs } from './cli-context-packs.ts';
-import { defaultMaxRoundsHint, parseMaxAutoRounds } from './cli-delegations.ts';
+import {
+  defaultMaxRoundsHint,
+  parseCliStallEscalationAlerts,
+  parseCliStallTimeout,
+  parseMaxAutoRounds,
+} from './cli-delegations.ts';
 import {
   matterDefaultPermissionModes,
   matterMemoryKeyPattern,
@@ -105,6 +110,16 @@ export function registerStarterTemplatesCli(
       '并行回调短窗合批毫秒数（0-60000，默认 0）',
       parseCallbackBatchWindowMs,
     )
+    .option(
+      '--stall-timeout <ms|duration>',
+      '事项默认子任务无进展卡死巡检超时（如 10m、20m、600000、off/0）',
+      parseCliStallTimeout,
+    )
+    .option(
+      '--stall-escalation-alerts <n>',
+      '无进展连续告警多少次后自动升级人工待介入（0-10，默认 2）',
+      parseCliStallEscalationAlerts,
+    )
     .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
     .option('--request-id <uuid>', '幂等操作标识（配合启动新主控）')
     .action(
@@ -131,6 +146,8 @@ export function registerStarterTemplatesCli(
           memoryTitle?: string;
           maxAutoRounds?: number;
           callbackBatchWindow?: number;
+          stallTimeout?: number;
+          stallEscalationAlerts?: number;
           autoWake?: boolean;
           requestId?: string;
         },
@@ -157,6 +174,12 @@ export function registerStarterTemplatesCli(
           ...(opts.maxAutoRounds !== undefined && { defaultMaxAutoRounds: opts.maxAutoRounds }),
           ...(opts.callbackBatchWindow !== undefined && {
             callbackBatchWindowMs: opts.callbackBatchWindow,
+          }),
+          ...(opts.stallTimeout !== undefined && {
+            defaultStallTimeoutMs: opts.stallTimeout,
+          }),
+          ...(opts.stallEscalationAlerts !== undefined && {
+            stallEscalationAlerts: opts.stallEscalationAlerts,
           }),
           ...(opts.autoWake === false && { autoWakeSupervisors: false }),
         };

@@ -8,6 +8,8 @@ import {
   type DelegationStatus,
   type MatterDelegation,
 } from './model.ts';
+import { parseCliDoneWhenCheck, type DoneWhenItemUpdate } from './done-when.ts';
+import { parseStallTimeoutDuration, stallWatchdogLimits } from './stall-watchdog.ts';
 
 export function attachMatterJsonOption(root: Command): void {
   const walk = (cmd: Command) => {
@@ -60,6 +62,51 @@ export function parseMaxAutoRounds(value: string): number {
   return rounds;
 }
 
+export function collectRepeatableString(value: string, prev: string[] = []): string[] {
+  return [...prev, value];
+}
+
+export function parseCliStallTimeout(value: string): number {
+  try {
+    const parsed = parseStallTimeoutDuration(value, { allowInherit: false });
+    if (parsed === null) throw new Error('无效超时');
+    return parsed;
+  } catch (error) {
+    throw new InvalidArgumentError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+export function parseCliStallTimeoutNullable(value: string): number | 'inherit' {
+  try {
+    const parsed = parseStallTimeoutDuration(value, { allowInherit: true });
+    return parsed === null ? 'inherit' : parsed;
+  } catch (error) {
+    throw new InvalidArgumentError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+export function parseCliStallEscalationAlerts(value: string): number {
+  const trimmed = value.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > stallWatchdogLimits.maxEscalationAlerts) {
+    throw new InvalidArgumentError(
+      `无进展升级阈值必须是 0 到 ${stallWatchdogLimits.maxEscalationAlerts} 的整数`,
+    );
+  }
+  return parsed;
+}
+
+function collectCliDoneWhenChecks(
+  value: string,
+  prev: DoneWhenItemUpdate[] = [],
+): DoneWhenItemUpdate[] {
+  try {
+    return [...prev, parseCliDoneWhenCheck(value)];
+  } catch (error) {
+    throw new InvalidArgumentError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 export function registerDelegationCli(
   matterCommand: Command,
   client: () => MattersClient,
@@ -91,6 +138,16 @@ export function registerDelegationCli(
     .requiredOption('--goal <text>', '子任务目标')
     .option('--acceptance <text>', '验收标准')
     .option(
+      '--done-when <item>',
+      '结构化验收清单条目（可重复传多次，最多 20 条）',
+      collectRepeatableString,
+    )
+    .option(
+      '--stall-timeout <ms|duration>',
+      '无进展卡死巡检超时（如 10m、20m、600000、off/0）',
+      parseCliStallTimeout,
+    )
+    .option(
       '--max-auto-rounds <n>',
       `自动推进轮次上限（${maxRoundsRange}，默认继承事项配置）`,
       parseMaxAutoRounds,
@@ -100,7 +157,13 @@ export function registerDelegationCli(
         matterId: string,
         supervisorSessionId: string,
         childSessionId: string,
-        opts: { goal: string; acceptance?: string; maxAutoRounds?: number },
+        opts: {
+          goal: string;
+          acceptance?: string;
+          doneWhen?: string[];
+          stallTimeout?: number;
+          maxAutoRounds?: number;
+        },
       ) =>
         output(
           await client().createDelegation({
@@ -109,6 +172,8 @@ export function registerDelegationCli(
             childSessionId,
             goal: opts.goal,
             ...(opts.acceptance && { acceptanceCriteria: opts.acceptance }),
+            ...(opts.doneWhen?.length && { doneWhen: opts.doneWhen }),
+            ...(opts.stallTimeout !== undefined && { stallTimeoutMs: opts.stallTimeout }),
             ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: opts.maxAutoRounds }),
           }),
         ),
@@ -210,6 +275,18 @@ export function registerDelegationCli(
     .option('--supervisor <sessionId>', '转交主控会话 ID')
     .option('--goal <text>', '更新任务目标')
     .option('--acceptance <text>', '更新验收标准')
+    .option('--done-when <item>', '替换结构化验收清单条目（可重复传多次）', collectRepeatableString)
+    .option('--clear-done-when', '清空结构化验收清单')
+    .option(
+      '--check <id=status[::evidence]>',
+      '逐条核销验收清单（如 dw-1=passed::单测通过，可重复）',
+      collectCliDoneWhenChecks,
+    )
+    .option(
+      '--stall-timeout <ms|duration|inherit>',
+      '设置/覆盖无进展卡死巡检超时（支持 10m/600000/off/inherit）',
+      parseCliStallTimeoutNullable,
+    )
     .option(
       '--max-auto-rounds <n>',
       `更新自动推进轮次上限（${maxRoundsRange}）`,
@@ -227,6 +304,10 @@ export function registerDelegationCli(
           supervisor?: string;
           goal?: string;
           acceptance?: string;
+          doneWhen?: string[];
+          clearDoneWhen?: boolean;
+          check?: DoneWhenItemUpdate[];
+          stallTimeout?: number | 'inherit';
           maxAutoRounds?: number;
           resetAutoRounds?: boolean;
           clearEscalation?: boolean;
@@ -237,6 +318,12 @@ export function registerDelegationCli(
             '请指定托管单 ID（例如只读查询 `pier matter delegation <id>`、更新 `pier matter delegation <id> --status completed`、拍板 `pier matter delegation resolve <id> --option 0` 或删除 `pier matter delegation delete <id>`）。',
           );
         }
+        if ((opts.doneWhen?.length || opts.clearDoneWhen) && opts.check?.length) {
+          throw new InvalidArgumentError('--done-when / --clear-done-when 不能与 --check 同时使用');
+        }
+        if (opts.doneWhen?.length && opts.clearDoneWhen) {
+          throw new InvalidArgumentError('--done-when 与 --clear-done-when 不能同时使用');
+        }
         const isUpdateAlias = first === 'update' && Boolean(second);
         const delegationId = isUpdateAlias ? second! : first;
         const patch = {
@@ -245,6 +332,12 @@ export function registerDelegationCli(
           ...(opts.supervisor !== undefined && { supervisorSessionId: opts.supervisor }),
           ...(opts.goal !== undefined && { goal: opts.goal }),
           ...(opts.acceptance !== undefined && { acceptanceCriteria: opts.acceptance }),
+          ...(opts.doneWhen?.length && { doneWhen: opts.doneWhen }),
+          ...(opts.clearDoneWhen && { doneWhen: null }),
+          ...(opts.check?.length && { doneWhenUpdates: opts.check }),
+          ...(opts.stallTimeout !== undefined && {
+            stallTimeoutMs: opts.stallTimeout === 'inherit' ? null : opts.stallTimeout,
+          }),
           ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: opts.maxAutoRounds }),
           ...(opts.resetAutoRounds && { resetAutoRounds: true }),
           ...(opts.clearEscalation && { escalation: null }),

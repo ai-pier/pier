@@ -31,6 +31,7 @@ export function registerMatterRoutes(
   {
     host,
     store,
+    engine,
     starterTemplates,
     matterGrants,
     canAccessMatter,
@@ -189,6 +190,7 @@ export function registerMatterRoutes(
         await assertMatterAccess(req, 'write', parent);
       }
       const matter = await store.updateMatter(req.params.matterId, req.body);
+      if (req.body.policy !== undefined) engine.armStallWatchdog();
       host.notifyWorkspaceChange();
       return matter;
     },

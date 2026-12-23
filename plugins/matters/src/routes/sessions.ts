@@ -30,6 +30,7 @@ export function registerSessionRoutes(
   {
     host,
     store,
+    engine,
     assertMatterAccess,
     assertNoMatterGrant,
     buildCoordinatorPromotionInstruction,
@@ -94,6 +95,9 @@ export function registerSessionRoutes(
         ...input,
         expectedMatterId: existingBinding.matterId,
       });
+      if (input.summary?.trim() || input.receipt) {
+        await engine.recordExternalProgress(sessionId, 'note');
+      }
       if (input.workState === 'done' || input.workState === 'archived') {
         const reviewingDelegations = await store.listDelegations({
           matterId: binding.matterId,

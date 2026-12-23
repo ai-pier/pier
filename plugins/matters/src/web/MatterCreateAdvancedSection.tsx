@@ -1,6 +1,7 @@
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { matterLimits, type Matter, type MatterDefaultPermissionMode } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { StallTimeoutSelect } from './DoneWhenChecklist.tsx';
 import { formatAdvancedSummary, matterTitlePath } from './matter-create-helpers.ts';
 
 export interface MatterCreateAdvancedSectionProps {
@@ -12,10 +13,12 @@ export interface MatterCreateAdvancedSectionProps {
   permissionMode: MatterDefaultPermissionMode | '';
   maxRounds: number;
   autoWake: boolean;
+  stallTimeoutMs?: number;
   onParentChange(next: string): void;
   onPermissionChange(next: MatterDefaultPermissionMode | ''): void;
   onMaxRoundsChange(next: number): void;
   onAutoWakeChange(next: boolean): void;
+  onStallTimeoutChange?(next: number | undefined): void;
 }
 
 export function MatterCreateAdvancedSection({
@@ -27,16 +30,19 @@ export function MatterCreateAdvancedSection({
   permissionMode,
   maxRounds,
   autoWake,
+  stallTimeoutMs,
   onParentChange,
   onPermissionChange,
   onMaxRoundsChange,
   onAutoWakeChange,
+  onStallTimeoutChange,
 }: MatterCreateAdvancedSectionProps) {
   const summary = formatAdvancedSummary({
     parentTitle: selectedParentTitle,
     permissionMode,
     maxRounds,
     autoWake,
+    stallTimeoutMs,
     isEn,
   });
 
@@ -129,6 +135,20 @@ export function MatterCreateAdvancedSection({
             <span className="matter-rounds-unit">{isEn ? 'rounds' : '轮'}</span>
           </div>
         </div>
+
+        {onStallTimeoutChange && (
+          <label className="matter-create-field">
+            <span className="matter-create-label">
+              {isEn ? 'Stall watchdog timeout' : '无进展卡死巡检'}
+            </span>
+            <StallTimeoutSelect
+              value={stallTimeoutMs ?? 0}
+              isEn={isEn}
+              testId="matter-create-stall-timeout"
+              onChange={(next) => onStallTimeoutChange(next && next > 0 ? next : undefined)}
+            />
+          </label>
+        )}
 
         <label className="matter-advanced-check">
           <input

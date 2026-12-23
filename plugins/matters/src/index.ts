@@ -9,6 +9,7 @@ import { matterTools } from './tools.ts';
 import type { FastifyInstance } from 'fastify';
 import { isReadOnlyPermissionMode, PierError, type AttentionItem } from '@ai-pier/core';
 import { readMatterContext, matterLimits, defaultMatterContextMode } from './model.ts';
+import { normalizeDoneWhenInput } from './done-when.ts';
 import { pluginProtocolVersion, type PierPlugin } from '@ai-pier/core/runtime';
 import type { PierPluginSkillBundle } from '@ai-pier/core/plugin';
 import { RecursiveDelegationEngine } from './engine.ts';
@@ -282,6 +283,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             supervisorSessionId: matterContext.supervisorSessionId,
             goal: matterContext.goal,
             acceptanceCriteria: matterContext.acceptanceCriteria,
+            doneWhen: normalizeDoneWhenInput(matterContext.doneWhen),
             memoryKeys,
             ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
             coordinatorHintAddon:
@@ -328,6 +330,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               supervisorSessionId: openSupervised?.supervisorSessionId,
               goal: openSupervised?.goal,
               acceptanceCriteria: openSupervised?.acceptanceCriteria,
+              doneWhen: openSupervised?.doneWhen,
               memoryKeys,
               ...(globalMemoryKeys.length ? { globalMemoryKeys } : {}),
               coordinatorHintAddon:
@@ -435,6 +438,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 childSessionId: sessionId,
                 goal,
                 acceptanceCriteria: matterContext.acceptanceCriteria,
+                doneWhen: matterContext.doneWhen,
+                stallTimeoutMs: matterContext.stallTimeoutMs,
                 maxAutoRounds: matterContext.maxAutoRounds,
                 ...matterContext.dispatch,
                 cwd,
@@ -517,6 +522,8 @@ export * from './cold-start.ts';
 export * from './starter-templates.ts';
 export * from './starter-templates-data.ts';
 export * from './model.ts';
+export * from './done-when.ts';
+export * from './stall-watchdog.ts';
 export * from './delivery-receipt.ts';
 export * from './context-pack.ts';
 export * from './callback-batching.ts';

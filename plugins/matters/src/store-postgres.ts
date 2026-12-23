@@ -516,8 +516,9 @@ export class PostgresMattersStore
       `INSERT INTO ${this.tables.matters} (
         id, parent_id, title, summary, status, owner_id, scope_key, source_group_key,
         default_max_auto_rounds, auto_wake_supervisors, default_permission_mode,
-        callback_batch_window_ms, context_packs_json, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        callback_batch_window_ms, default_stall_timeout_ms, stall_escalation_alerts,
+        context_packs_json, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       RETURNING *`,
       [
         id,
@@ -531,6 +532,8 @@ export class PostgresMattersStore
         v.autoWakeSupervisors,
         v.defaultPermissionMode,
         v.callbackBatchWindowMs,
+        v.defaultStallTimeoutMs,
+        v.stallEscalationAlerts,
         v.contextPacksJson,
         now,
         now,
@@ -598,8 +601,9 @@ export class PostgresMattersStore
             SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
                 default_max_auto_rounds = $6, auto_wake_supervisors = $7,
                 default_permission_mode = $8, callback_batch_window_ms = $9,
-                context_packs_json = $10, updated_at = $11
-          WHERE id = $12
+                default_stall_timeout_ms = $10, stall_escalation_alerts = $11,
+                context_packs_json = $12, updated_at = $13
+          WHERE id = $14
          RETURNING *`,
         [
           v.parentId,
@@ -611,6 +615,8 @@ export class PostgresMattersStore
           v.policy.autoWakeSupervisors,
           v.policy.defaultPermissionMode ?? null,
           v.callbackBatchWindowMs,
+          v.defaultStallTimeoutMs,
+          v.stallEscalationAlerts,
           v.contextPacksJson,
           now,
           id,

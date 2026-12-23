@@ -1,4 +1,5 @@
 import type { ChildRound } from './child-round.ts';
+import type { DelegationStallWatchdogState } from './stall-watchdog.ts';
 import type { CallbackBatch, CallbackReleases, CallbackSignal } from './callback-state.ts';
 import type { AtomicUndoDeleteGuard, AtomicUndoDeleteResult } from './store-undo-delete.ts';
 import type {
@@ -63,6 +64,8 @@ export type MatterRow = {
   auto_wake_supervisors: number | boolean;
   default_permission_mode: string | null;
   callback_batch_window_ms?: number | string | null;
+  default_stall_timeout_ms?: number | string | null;
+  stall_escalation_alerts?: number | string | null;
   context_packs_json?: string | null;
   created_at: string;
   updated_at: string;
@@ -124,6 +127,9 @@ export type DelegationRow = {
   child_session_id: string;
   goal: string;
   acceptance_criteria: string | null;
+  done_when_json?: string | null;
+  stall_timeout_ms?: number | string | null;
+  stall_watchdog_json?: string | null;
   status: string;
   auto_rounds: number | string;
   max_auto_rounds: number | string;
@@ -215,6 +221,7 @@ export interface DelegationTransitionPatch {
   escalation?: MatterEscalation | null;
   bumpEscalationRevision?: boolean;
   pendingCallback?: boolean;
+  stallWatchdog?: DelegationStallWatchdogState | null;
 }
 
 export type EscalationClaimResult =

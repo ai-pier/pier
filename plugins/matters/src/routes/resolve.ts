@@ -213,6 +213,7 @@ export function registerResolveRoute(
               },
             );
           }
+          engine.armStallWatchdog();
           host.notifyWorkspaceChange();
         }
         return {
