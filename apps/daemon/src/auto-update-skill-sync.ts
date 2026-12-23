@@ -158,9 +158,11 @@ function parseSkillSyncOutput(stdout: string): {
 }
 
 /**
- * Invokes `<targetEntry> skill sync` as a bounded subprocess. Preserves any
- * succeeded `refreshed`/`removed` paths on partial failure (e.g. one read-only
- * host root) and emits `pier.auto_update.skill_sync_failed` without throwing.
+ * General-purpose subprocess Skill sync helper retained for CLI and tooling
+ * callers. Invokes `<targetEntry> skill sync` with a bounded timeout, preserves
+ * any succeeded `refreshed`/`removed` paths on partial failure (e.g. one
+ * read-only host root), and emits `pier.auto_update.skill_sync_failed` without
+ * throwing.
  */
 export async function syncAgentSkillsAfterUpgrade(
   options: SyncAgentSkillsOptions,
@@ -326,12 +328,20 @@ export function scheduleStartupAgentSkillSync(
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingImmediate: ReturnType<typeof setImmediate> | undefined;
   let resolveWait: (() => void) | undefined;
+  let resolveDone: ((value: StartupSkillSyncResult | null) => void) | undefined;
+
+  const finishDone = (value: StartupSkillSyncResult | null) => {
+    const settle = resolveDone;
+    resolveDone = undefined;
+    settle?.(value);
+  };
 
   const cancel = () => {
     cancelled = true;
     if (pendingImmediate !== undefined) {
       clearImmediate(pendingImmediate);
       pendingImmediate = undefined;
+      finishDone(null);
     }
     if (pendingTimer !== undefined) {
       clearTimeout(pendingTimer);
@@ -357,6 +367,7 @@ export function scheduleStartupAgentSkillSync(
     });
 
   const done = new Promise<StartupSkillSyncResult | null>((resolve) => {
+    resolveDone = resolve;
     pendingImmediate = setImmediate(() => {
       pendingImmediate = undefined;
       void (async () => {
@@ -391,7 +402,7 @@ export function scheduleStartupAgentSkillSync(
           env: options.env,
           log: options.log,
         });
-      })().then(resolve, () => resolve(null));
+      })().then(finishDone, () => finishDone(null));
     });
   });
 

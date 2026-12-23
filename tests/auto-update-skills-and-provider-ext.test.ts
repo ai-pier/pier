@@ -859,6 +859,16 @@ test('startup Agent Skills reconciliation: closes first-hop bootstrap gap, enfor
     ],
   };
 
+  // 0. Early synchronous cancel() before setImmediate fires must settle `done` to null cleanly
+  const earlyCancelHandle = scheduleStartupAgentSkillSync({
+    stateDir,
+    cliVersion: '0.16.18',
+    plugins: [samplePluginV2],
+  });
+  earlyCancelHandle.cancel();
+  assert.equal(await earlyCancelHandle.done, null);
+  assert.equal(await readFile(corePath, 'utf8'), staleCoreBody);
+
   // 1. Rollback safety: booting during `verifying` then shutting down (or rolling back) NEVER writes disk skills!
   saveUpgrade(stateDir, makeUpgradeState('verifying'));
   let shuttingDown = false;
