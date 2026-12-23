@@ -9,6 +9,7 @@ import { matterDispatchTool } from './tools-dispatch.ts';
 import { matterHandoverTool } from './tools-handover.ts';
 import { matterNativeGroupTools } from './tools-native-groups.ts';
 import { matterDirectoryTools } from './tools-directory.ts';
+import { matterManagementTools } from './tools-management.ts';
 import { matterTemplatesTool } from './tools-templates.ts';
 import { maxBootstrapInitialMemories } from './starter-templates.ts';
 import {
@@ -225,20 +226,6 @@ const inputs = {
       .optional()
       .describe('会话 ID（自动解析该会话所属事项、继承记忆及上下级托管关系）。'),
   }),
-  matter_memory_upsert: z.strictObject({
-    matterId: z.string().min(1).max(128).describe('要写入记忆的事项 ID。'),
-    key: z
-      .string()
-      .regex(matterMemoryKeyPattern)
-      .describe('记忆主题键（小写字母/数字/._-，如 architecture、decisions、status）。'),
-    title: z.string().min(1).max(matterLimits.memoryTitleChars).describe('记忆标题。'),
-    content: z.string().min(1).max(matterLimits.memoryContentChars).describe('Markdown 记忆正文。'),
-    updatedBy: z.string().max(200).optional().describe('更新者标识（如当前会话 ID）。'),
-  }),
-  matter_memory_delete: z.strictObject({
-    matterId: z.string().min(1).max(128).describe('事项 ID。'),
-    key: z.string().regex(matterMemoryKeyPattern).describe('要删除的记忆主题键。'),
-  }),
   matter_assign: z.strictObject({
     matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
     sessionId,
@@ -381,29 +368,6 @@ const metadata = {
       openWorldHint: false,
     },
   },
-  matter_memory_upsert: {
-    title: '沉淀或更新事项共享记忆',
-    description:
-      '将已确认的项目目标、仓库规范、架构决策或阶段结论按 key 写入事项共享记忆，供同组及下级子事项会话按需继承读取。',
-
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  matter_memory_delete: {
-    title: '删除事项记忆条目',
-    description: '删除事项中已过时的指定 key 共享记忆条目。',
-
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
   matter_assign: {
     title: '归入已有会话或切换事项角色',
     description:
@@ -522,25 +486,6 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
       };
       break;
     }
-    case 'matter_memory_upsert': {
-      const { matterId, key, ...body } = call.args;
-      request = {
-        method: 'PUT',
-        url: '/api/matters/' + encodeURIComponent(matterId) + '/memory/' + encodeURIComponent(key),
-        payload: body,
-      };
-      break;
-    }
-    case 'matter_memory_delete':
-      request = {
-        method: 'DELETE',
-        url:
-          '/api/matters/' +
-          encodeURIComponent(call.args.matterId) +
-          '/memory/' +
-          encodeURIComponent(call.args.key),
-      };
-      break;
     case 'matter_assign':
       request = {
         method: 'POST',
@@ -608,6 +553,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
       },
     };
   }),
+  ...matterManagementTools,
   matterDispatchTool,
   matterHandoverTool,
   matterTemplatesTool,

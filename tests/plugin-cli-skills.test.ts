@@ -1138,10 +1138,10 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
   ]) {
     assert.match(mattersSkill, pattern, `pier-matters/SKILL.md must match ${pattern}`);
   }
-  assert.doesNotMatch(
+  assert.match(
     mattersSkill,
     /pier list --cwd/,
-    'pier-matters/SKILL.md must not contain invalid `pier list --cwd` flag',
+    'pier-matters/SKILL.md should document the supported `pier list --cwd` filter',
   );
 
   // 5. Every `pier matter <subcommand>` in both pier-matters/SKILL.md and mattersSkillSummary must exist in
@@ -1151,8 +1151,10 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
   const commandsSection = matterHelpRes.stdout.split(/\r?\nCommands:\r?\n/)[1] ?? '';
   const registeredSubcommands = new Set<string>();
   for (const line of commandsSection.split(/\r?\n/)) {
-    const match = /^\s{2}([a-z][a-z-]*)\b/.exec(line);
-    if (match) registeredSubcommands.add(match[1]!);
+    const match = /^\s{2}([a-z][a-z-]*(?:\|[a-z][a-z-]*)*)\b/.exec(line);
+    if (match) {
+      for (const name of match[1]!.split('|')) registeredSubcommands.add(name);
+    }
   }
   assert.ok(
     registeredSubcommands.size >= 15,

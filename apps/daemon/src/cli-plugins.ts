@@ -135,7 +135,8 @@ export function registerPluginsCommands(cli: CliContext) {
       ) => {
         const { addPluginEntries } = await import('./plugins.ts');
         const result = await addPluginEntries(config.state, targets, {
-          ...opts,
+          registry: opts.registry,
+          upgrade: opts.upgrade,
           options: parseJsonOptions(opts.options),
         });
         await reportChange(result, {

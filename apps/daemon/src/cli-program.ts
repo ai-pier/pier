@@ -12,6 +12,7 @@ import { registerPluginsCommands } from './cli-plugins.ts';
 import { registerRouteCommands } from './cli-route.ts';
 import { registerDoctorCommand } from './cli-doctor-report.ts';
 import { registerAutoUpdateCommands } from './cli-auto-update.ts';
+import { attachIdempotentJsonOption } from './cli-options.ts';
 export { CORE_SKIP_PLUGIN_INIT_COMMANDS } from './cli-skip-plugins.ts';
 
 export type DaemonCliConfig = ReturnType<typeof configuration>;
@@ -80,5 +81,6 @@ export function createCoreCliProgram(options: CreateCoreCliProgramOptions): Comm
     },
   };
   registerCoreCliCommands(cli, options.entryScript);
+  attachIdempotentJsonOption(program);
   return program;
 }

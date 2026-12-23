@@ -1,8 +1,12 @@
 import { execFile } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import type { UpgradeExtensionResult } from './auto-update-extensions.ts';
 import { skillFiles, type SkillSyncError } from './cli-skill-files.ts';
+import { skillPathKey } from './skill-disk.ts';
 import { readUpgrade, type UpgradeState } from './upgrade-state.ts';
 
 const execFileAsync = promisify(execFile);
@@ -56,8 +60,68 @@ export interface StartupSkillSyncLogger {
 export interface ReconcileStartupSkillsOptions {
   cliVersion: string;
   plugins: readonly PierPlugin[];
+  stateDir?: string;
   env?: NodeJS.ProcessEnv;
   log?: StartupSkillSyncLogger;
+}
+
+export interface StartupSkillSyncPolicy {
+  shouldSync: boolean;
+  includeHomeTargets: boolean;
+  reason?: 'disabled' | 'non_default_state_dir';
+}
+
+function canonicalStateDir(path: string): string {
+  return existsSync(path) ? realpathSync(path) : resolve(path);
+}
+
+function parseBooleanFlag(raw: string | undefined): boolean {
+  const normalized = raw?.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+/**
+ * Resolves the default Pier state directory matching `@ai-pier/core/local`
+ * (`$XDG_STATE_HOME/ai-pier` or `~/.local/state/ai-pier`), honoring `env.HOME`
+ * / `env.USERPROFILE` when explicitly passed.
+ */
+export function defaultPierStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME)?.trim() || homedir();
+  const xdg = env.XDG_STATE_HOME?.trim();
+  const base = xdg && isAbsolute(xdg) ? xdg : join(home, '.local', 'state');
+  return canonicalStateDir(join(base, 'ai-pier'));
+}
+
+/**
+ * Determines whether daemon startup auto-sync may write to user global Skill
+ * roots (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`).
+ *
+ * Non-default `PIER_STATE_DIR` instances (sandboxes, tests, staging/isolated
+ * hubs) must never clobber the host user's global Skills during daemon startup;
+ * they only sync explicit `PIER_SKILL_ROOTS` if configured, while manual
+ * `pier skill sync` / `pier skill install` continue to work normally.
+ */
+export function resolveStartupSkillSyncPolicy(input: {
+  stateDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): StartupSkillSyncPolicy {
+  const env = input.env ?? process.env;
+  if (parseBooleanFlag(env.PIER_DISABLE_AUTO_SKILL_SYNC)) {
+    return { shouldSync: false, includeHomeTargets: false, reason: 'disabled' };
+  }
+  const defaultDir = defaultPierStateDir(env);
+  const rawStateDir = input.stateDir?.trim() || env.PIER_STATE_DIR?.trim();
+  if (!rawStateDir) {
+    return { shouldSync: true, includeHomeTargets: true };
+  }
+  const effectiveDir = canonicalStateDir(rawStateDir);
+  if (skillPathKey(effectiveDir) === skillPathKey(defaultDir)) {
+    return { shouldSync: true, includeHomeTargets: true };
+  }
+  if (env.PIER_SKILL_ROOTS?.trim()) {
+    return { shouldSync: true, includeHomeTargets: false, reason: 'non_default_state_dir' };
+  }
+  return { shouldSync: false, includeHomeTargets: false, reason: 'non_default_state_dir' };
 }
 
 export interface StartupSkillSyncResult {
@@ -246,10 +310,26 @@ export async function reconcileStartupAgentSkills(
   options: ReconcileStartupSkillsOptions,
 ): Promise<StartupSkillSyncResult> {
   try {
+    const policy = resolveStartupSkillSyncPolicy({
+      stateDir: options.stateDir,
+      env: options.env,
+    });
+    if (!policy.shouldSync) {
+      return {
+        ok: true,
+        partial: false,
+        refreshed: [],
+        removed: [],
+        unchanged: [],
+        skippedCount: 0,
+        errors: [],
+      };
+    }
     const tools = skillFiles({ cliVersion: options.cliVersion, plugins: [...options.plugins] });
     const synced = await tools.syncInstalledSkills(options.plugins, {
       env: options.env,
       onlyIfChanged: true,
+      includeHomeTargets: policy.includeHomeTargets,
     });
     const hasErrors = synced.errors.length > 0;
     const partial = hasErrors && (synced.refreshed.length > 0 || synced.removed.length > 0);
@@ -323,6 +403,17 @@ export function scheduleStartupAgentSkillSync(
   const reconcileFn = options.reconcileFn ?? reconcileStartupAgentSkills;
   const pollIntervalMs = options.verifyPollIntervalMs ?? STARTUP_VERIFY_POLL_INTERVAL_MS;
   const maxPolls = options.maxVerifyPolls ?? STARTUP_VERIFY_MAX_POLLS;
+
+  const policy = resolveStartupSkillSyncPolicy({
+    stateDir: options.stateDir,
+    env: options.env,
+  });
+  if (!policy.shouldSync) {
+    return {
+      cancel() {},
+      done: Promise.resolve(null),
+    };
+  }
 
   let cancelled = false;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
@@ -399,6 +490,7 @@ export function scheduleStartupAgentSkillSync(
         return reconcileFn({
           cliVersion: options.cliVersion,
           plugins: options.plugins,
+          stateDir: options.stateDir,
           env: options.env,
           log: options.log,
         });

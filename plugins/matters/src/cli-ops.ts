@@ -1,11 +1,90 @@
-import { type Command, InvalidArgumentError } from 'commander';
+import { type Command, InvalidArgumentError, Option } from 'commander';
 import type { MattersClient } from './client.ts';
+import { experimentalSettingsPatch, intakeDecisions, intakeRouteSchema } from './model.ts';
 
 export function registerMatterOpsCli(
   matterCommand: Command,
   client: () => MattersClient,
   output: (data: unknown) => void,
 ) {
+  matterCommand
+    .command('roots <matterId>')
+    .description('查看、绑定或移除本机项目目录')
+    .addOption(new Option('--add <path>', '绑定本机绝对路径').conflicts('remove'))
+    .option('--remove <rootKey>', '移除目录关联')
+    .action(async (id: string, opts: { add?: string; remove?: string }) => {
+      if (opts.add) output(await client().addProjectRoot(id, opts.add));
+      else if (opts.remove) output(await client().removeProjectRoot(id, opts.remove));
+      else output(await client().listProjectRoots(id));
+    });
+
+  const intake = matterCommand.command('intake').description('查询或决定新会话自动归组');
+  intake
+    .command('candidates <intakeId>')
+    .action(async (id: string) => output(await client().intakeCandidates(id)));
+  intake
+    .command('show <sessionId>')
+    .action(async (id: string) => output(await client().getSessionIntake(id)));
+  intake
+    .command('undo <sessionId>')
+    .action(async (id: string) => output(await client().undoIntake(id)));
+  intake
+    .command('route <intakeId>')
+    .addOption(
+      new Option('--decision <decision>').choices([...intakeDecisions]).makeOptionMandatory(),
+    )
+    .option('--matter-id <id>', '目标事项')
+    .option('--matter-ids <ids...>', '候选事项')
+    .option('--parent-id <id>', '父项目事项')
+    .option('--duplicate-session-id <id>', '重复任务的活跃会话')
+    .option('--title <text>', '需求名称')
+    .option('--goal <text>', '需求目标')
+    .option('--reason <text>', '建议原因')
+    .option('--project-paths <paths...>', '附加项目目录绝对路径')
+    .action(async (id: string, opts: Record<string, unknown>) => {
+      const { json: _json, ...routeOpts } = opts;
+      output(await client().routeIntake(id, intakeRouteSchema.parse(routeOpts)));
+    });
+
+  matterCommand
+    .command('settings')
+    .description('读取或更新事项实验设置（仅管理员）')
+    .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
+    .addOption(new Option('--auto-group <mode>', '自动归组').choices(['on', 'off']))
+    .addOption(new Option('--auto-worktree <mode>', '自动代码副本').choices(['on', 'off']))
+    .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
+    .option(
+      '--role-prompts <json>',
+      '按角色更新 coordinator / work / plan / review 行为提示词，空串恢复默认',
+    )
+    .action(
+      async (opts: {
+        experimental?: string;
+        autoGroup?: string;
+        autoWorktree?: string;
+        set?: string;
+        rolePrompts?: string;
+      }) => {
+        const patch = experimentalSettingsPatch.parse(
+          opts.set === undefined ? {} : JSON.parse(opts.set),
+        );
+        if (opts.rolePrompts !== undefined) {
+          const { rolePrompts } = experimentalSettingsPatch.parse({
+            rolePrompts: JSON.parse(opts.rolePrompts),
+          });
+          patch.rolePrompts = { ...patch.rolePrompts, ...rolePrompts };
+        }
+        if (opts.experimental) patch.enabled = opts.experimental === 'on';
+        if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
+        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
+        output(
+          Object.keys(patch).length
+            ? await client().updateExperimentalSettings(patch)
+            : await client().getExperimentalSettings(),
+        );
+      },
+    );
+
   matterCommand
     .command('delete <matterId>')
     .description('删除指定事项分组（不可逆，必须显式传入 --yes 确认）')

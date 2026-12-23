@@ -39,7 +39,7 @@ Whenever the user asks in **any** ordinary/standalone session to start a Matter,
    - **First choice — environment variable**: check `$PIER_SESSION_ID` (`echo "$PIER_SESSION_ID"`). Sessions launched or managed by AI Pier inject `PIER_SESSION_ID` automatically.
    - **If `$PIER_SESSION_ID` is unset (session started directly in an external host)**:
      - **MCP (preferred when mounted)**: call `sessions_find({ query: "<repo/dir name or title keyword>" })` (or omit `query` for recent sessions) and match your current session by `cwd`, `title`, and active state.
-     - **CLI**: run `pier find "$(basename "$PWD")"` (or `pier list` — note that `pier list` takes **no** `--cwd` flag and prints `{ sessions, issues }`, so filter by `cwd`, `title`, `activity`, and `updatedAt`). If you know your native runtime session ID and it is not yet in the catalog, run `pier resolve --agent <agent> --native-id "<NATIVE_ID>"` to resolve it directly into the catalog and get its public `sessionId`.
+     - **CLI**: run `pier find --cwd "$PWD" "$(basename "$PWD")"` or `pier list --cwd "$PWD" --limit 20` (prints `{ sessions, issues }`, filter by `cwd`, `title`, `activity`, and `updatedAt`). If you know your native runtime session ID and it is not yet in the catalog, run `pier resolve --agent <agent> --native-id "<NATIVE_ID>"` to resolve it directly into the catalog and get its public `sessionId`.
 3. **Bootstrap in ONE atomic call** (creates the Matter, promotes you in-place to `role: "coordinator", contextMode: "collaborate"`, and seeds initial shared memory `context`):
    - **MCP (preferred when mounted)**:
      ```json
@@ -83,8 +83,9 @@ Admins can inspect defaults with `pier matter settings`. Experiments and automat
 
 ## Common `pier matter` Commands
 
-> **Return-shape note for `pier matter list`**:
+> **Return-shape & `--json` note**:
 >
+> - All `pier matter` subcommands output JSON and accept `--json` idempotently.
 > - `pier matter list` (no `--parent`) returns a workspace snapshot **object**: `{ enabled, revision, matters, bindings, delegations, memoryCounts, ... }` (matters live in `.matters`).
 > - `pier matter list --parent root` (or `--parent <matterId>`) returns a bare **array** of matching matters: `[{ id, title, parentId, ... }, ...]`.
 
@@ -103,11 +104,13 @@ pier matter list --parent "$ROOT_MATTER_ID" --all     # Array including archived
 # 2. Create, update or delete root/nested sub-Matters (arbitrary depth, cycle-guarded)
 pier matter create "Project X" --summary "Scope and goals"
 pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask|read-only]
-pier matter update "$ROOT_MATTER_ID" --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask|read-only]
+pier matter update "$ROOT_MATTER_ID" --title "Project X v2" --status active --max-auto-rounds 20 --callback-batch-window 15000 [--permission-mode full-access|auto|ask|read-only]
+pier matter update "$ROOT_MATTER_ID" --status archived
 pier matter delete "$MATTER_ID" --yes [--json]        # Irreversible; requires explicit --yes confirmation
 
-# 3. Inspect a Matter or session context, manage dispatch context packs, dispatch with routing/refs, and record structured delivery receipts
+# 3. Inspect a Matter (`show` or alias `get`) or session context, manage dispatch context packs, dispatch with routing/refs, and record structured delivery receipts
 pier matter show "$MATTER_ID" --only-active --query layout --descendants
+pier matter get "$MATTER_ID"                          # Alias for `pier matter show`
 pier matter session-context "$SESSION_ID" [--role-only] [--json]
 pier matter context-pack "$MATTER_ID" --set work --content "Use strict types and run serial tests."
 pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --route-role review --risk medium --ref-memory architecture --ref-session "$PREV_CHILD_ID" --goal "Review layout" --acceptance "Check narrow screens"
@@ -129,9 +132,12 @@ pier matter memory delete "$MATTER_ID" architecture [--json]
 
 # 6. Recursive delegation, inspection, lifecycle closure, server-side resolve, handover & human escalation
 pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "Ship feature" --acceptance "Tests green"
-pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect delegations (omit matterId for all, or add --open)
+pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect delegations (omit matterId for all, or add --open / --stale)
+pier matter delegations --stale                                     # Surface open delegations whose child/supervisor session is missing or offline
+pier matter delegation "$DELEGATION_ID"                             # Read-only query of a single delegation (no update flags)
 pier matter delegation "$DELEGATION_ID" --status completed --summary "Verified and accepted"
 pier matter delegation "$DELEGATION_ID" --status cancelled
+pier matter delegation delete "$DELEGATION_ID"                      # Permanently delete a delegation record
 pier matter delegation resolve "$DELEGATION_ID" --option 0 [--target child|supervisor] [--json]
 pier matter delegation resolve "$DELEGATION_ID" --note "Proceed with Option B" --target supervisor [--json]
 pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
@@ -202,7 +208,7 @@ When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI
 8. **Structured Delivery Receipts & Lean Review**: Have child sessions record a structured `receipt` via `matter_session_note` (`outcome`, `commitSha`, `branch`, `changedFilesCount`, `testStatus`, `testSummary`, `findings`, `artifacts`, `nextAction`). Routine clean callbacks include compact receipt fields so coordinators can decide directly and only call `session_read` on anomalies or P0/P1 findings. Configure shared dispatch rules once in `contextPacks` (`matter_context_pack_set`), pass `role`/`risk`/`needs`/`budget` and read-only `contextRefs` on `matter_dispatch`, and optionally enable `policy.callbackBatchWindowMs` (0–60000ms) to coalesce parallel child completions while keeping urgent/last-child callbacks immediate.
 9. **Review & escalate**: Send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
 
-Prefer MCP when mounted. The Matters plugin adds 24 tools.
+Prefer MCP when mounted. The Matters plugin adds 27 tools.
 
-- Read with `matters_list`, `matter_context`, `matter_context_pack_get`, `matter_native_groups_list`, `matter_intake_candidates`, `matter_templates`, `matter_directory_list`, and `matter_directory_calls`.
-- With write access, use `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`, `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_directory_register`, and `matter_directory_call`.
+- Read with `matters_list`, `matter_context`, `matter_delegations`, `matter_context_pack_get`, `matter_native_groups_list`, `matter_intake_candidates`, `matter_templates`, `matter_directory_list`, and `matter_directory_calls`.
+- With write access, use `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`, `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_update`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_unassign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_directory_register`, and `matter_directory_call`.

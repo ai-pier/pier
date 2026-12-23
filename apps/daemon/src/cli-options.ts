@@ -1,5 +1,22 @@
 import type { PluginLoadFailure } from './plugins.ts';
-import { InvalidArgumentError } from 'commander';
+import { type Command, InvalidArgumentError } from 'commander';
+
+export function attachIdempotentJsonOption(root: Command): void {
+  const walk = (cmd: Command) => {
+    if (!cmd.options.some((opt) => opt.long === '--json')) {
+      cmd.option('--json', '以 JSON 格式输出');
+    }
+    for (const sub of cmd.commands) {
+      walk(sub);
+    }
+  };
+  walk(root);
+  root.hook('preAction', (_thisCommand, actionCommand) => {
+    if (actionCommand.optsWithGlobals().json && !actionCommand.opts().json) {
+      actionCommand.setOptionValue('json', true);
+    }
+  });
+}
 
 export function countOption(maximum: number) {
   return (text: string) => {

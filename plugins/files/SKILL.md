@@ -4,6 +4,8 @@
 
 ### CLI Commands (Pure JSON stdout)
 
+> **Read-only boundary**: Both the `pier files` CLI and `files_*` MCP tools are strictly read-only. File edits and saves are only exposed through the Web UI side pane or authorized HTTP API (`PUT /api/plugins/files/write`).
+
 ```sh
 # List the directory tree inside a session's working directory
 pier files tree <sessionId> [relPath] [--depth 2] [--max-entries 500]

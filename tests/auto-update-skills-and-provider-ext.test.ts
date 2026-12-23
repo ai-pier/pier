@@ -818,8 +818,8 @@ test('read-only host directory partial failure preserves writable target refresh
 
 test('startup Agent Skills reconciliation: closes first-hop bootstrap gap, enforces zero-write idempotency, never pollutes on rollback, and isolates errors', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-startup-skill-sync-'));
-  const stateDir = join(root, 'state');
   const homeDir = join(root, 'home');
+  const stateDir = join(homeDir, '.local', 'state', 'ai-pier');
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') await chmod(stateDir, 0o700);
   await mkdir(join(homeDir, '.agents', 'skills', 'ai-pier'), { recursive: true });
@@ -834,13 +834,25 @@ test('startup Agent Skills reconciliation: closes first-hop bootstrap gap, enfor
 
   const prevHome = process.env.HOME;
   const prevUserProfile = process.env.USERPROFILE;
+  const prevXdgState = process.env.XDG_STATE_HOME;
+  const prevPierState = process.env.PIER_STATE_DIR;
+  const prevDisableAutoSync = process.env.PIER_DISABLE_AUTO_SKILL_SYNC;
   process.env.HOME = homeDir;
   process.env.USERPROFILE = homeDir;
+  delete process.env.XDG_STATE_HOME;
+  delete process.env.PIER_STATE_DIR;
+  delete process.env.PIER_DISABLE_AUTO_SKILL_SYNC;
   t.after(() => {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
     if (prevUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = prevUserProfile;
+    if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdgState;
+    if (prevPierState === undefined) delete process.env.PIER_STATE_DIR;
+    else process.env.PIER_STATE_DIR = prevPierState;
+    if (prevDisableAutoSync === undefined) delete process.env.PIER_DISABLE_AUTO_SKILL_SYNC;
+    else process.env.PIER_DISABLE_AUTO_SKILL_SYNC = prevDisableAutoSync;
   });
 
   const samplePluginV2: PierPlugin = {
@@ -970,8 +982,8 @@ test('startup Agent Skills reconciliation: closes first-hop bootstrap gap, enfor
 
 test('E2E real pier serve startup reconciles stale Agent Skills asynchronously after listen without blocking handoff', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-serve-skill-e2e-'));
-  const stateDir = join(root, 'state');
   const homeDir = join(root, 'home');
+  const stateDir = join(homeDir, '.local', 'state', 'ai-pier');
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') await chmod(stateDir, 0o700);
   await mkdir(join(homeDir, '.agents', 'skills', 'ai-pier'), { recursive: true });
@@ -986,10 +998,12 @@ test('E2E real pier serve startup reconciles stale Agent Skills asynchronously a
     ...process.env,
     HOME: homeDir,
     USERPROFILE: homeDir,
-    PIER_STATE_DIR: stateDir,
     PIER_PORT: String(port),
     PIER_HOST: '127.0.0.1',
   };
+  delete env.PIER_STATE_DIR;
+  delete env.XDG_STATE_HOME;
+  delete env.PIER_DISABLE_AUTO_SKILL_SYNC;
   delete env.PIER_PLUGINS_CONFIG;
   delete env.PIER_PLUGINS;
   delete env.PIER_RUNTIME_CONFIG;

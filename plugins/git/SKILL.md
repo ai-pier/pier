@@ -4,6 +4,8 @@
 
 ## CLI Commands (JSON stdout)
 
+> **Read-only boundary**: Both the `pier git` CLI and `git_*` MCP tools are strictly read-only. Staging, unstaging, and local commits are only exposed through the Web UI side pane or authorized HTTP API (`POST /api/plugins/git/stage`, `unstage`, `commit`).
+
 ```sh
 # Inspect branch, ahead/behind, staged & unstaged changes for a session
 pier git status "$SESSION_ID"

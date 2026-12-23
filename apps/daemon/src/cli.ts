@@ -5,6 +5,7 @@ import { localPierConfig } from '@ai-pier/core/local';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { restartCommand } from './daemon-restart-command.ts';
+import { attachIdempotentJsonOption } from './cli-options.ts';
 import { CORE_SKIP_PLUGIN_INIT_COMMANDS } from './cli-skip-plugins.ts';
 import type { PluginLoadFailure, PluginManagement } from './plugins.ts';
 import type { CliContext } from './cli-program.ts';
@@ -87,7 +88,7 @@ function formatPluginCliErrorPayload(err: {
 }
 
 try {
-  const firstArg = process.argv[2];
+  const firstArg = process.argv.slice(2).find((arg) => arg !== '--json');
   const isVersionOnly = firstArg === '-v' || firstArg === '--version';
 
   if (isVersionOnly) {
@@ -257,6 +258,8 @@ try {
       }
     }
   }
+  // Ensure root and every registered Core/plugin subcommand accept `--json` idempotently.
+  attachIdempotentJsonOption(program);
   // Always parse with Node argv layout (`[execPath, scriptPath, ...args]`) so running
   // under an embedded Electron desktop host with ELECTRON_RUN_AS_NODE=1 does not slice(1).
   await program.parseAsync(process.argv, { from: 'node' });
