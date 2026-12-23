@@ -1,22 +1,26 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { checkForUpdates } from '../apps/daemon/src/auto-update-checker.ts';
 import {
+  defaultAutoUpdateState,
   pendingExtensionUpdateSchema,
   writeAutoUpdateState,
-  defaultAutoUpdateState,
 } from '../apps/daemon/src/auto-update-config.ts';
 import { upgradePendingExtensions } from '../apps/daemon/src/auto-update-extensions.ts';
 import {
-  shouldSyncSkillsAfterAutoUpdate,
+  reconcileStartupAgentSkills,
+  scheduleStartupAgentSkillSync,
   syncAgentSkillsAfterUpgrade,
 } from '../apps/daemon/src/auto-update-skill-sync.ts';
 import { createAutoUpdateProgram } from '../apps/daemon/src/cli-auto-update.ts';
@@ -31,6 +35,7 @@ import {
   providerExtensionsDir,
   readProviderExtensionEntries,
 } from '../apps/daemon/src/provider-extensions.ts';
+import { saveUpgrade, type UpgradeState } from '../apps/daemon/src/upgrade-state.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -52,6 +57,22 @@ async function runCli(
       exitCode: typeof err.code === 'number' ? err.code : 1,
     };
   }
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const srv = createNetServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to allocate port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolvePort(port));
+    });
+  });
 }
 
 async function packModule(
@@ -150,11 +171,27 @@ async function startMockRegistry(
   return `http://127.0.0.1:${port}/`;
 }
 
-test('provider-extension discovery: probes npm entries, prefers disk version with manifest fallback, skips local paths/dirs, sanitizes registry, and blocks SSRF DNS', async (t) => {
+function makeUpgradeState(phase: UpgradeState['phase']): UpgradeState {
+  const now = new Date().toISOString();
+  return {
+    kind: 'upgrade',
+    phase,
+    fromVersion: '0.16.17',
+    targetVersion: '0.16.18',
+    startedAt: now,
+    updatedAt: now,
+    expectedReturnSec: 180,
+    lastError: null,
+    rollbackVersion: phase === 'rolled_back' ? '0.16.17' : null,
+    activePid: process.pid,
+  };
+}
+
+test('provider-extension discovery: probes npm entries, prefers disk version with entry.version fallback, skips local paths/dirs, sanitizes registry, and blocks SSRF DNS', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-au-prov-disc-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // 1. Managed npm provider extension with disk package.json (1.0.0, newer than stale entry.version 0.9.0)
+  // 1. Managed npm provider extension with disk package.json (1.0.0 beats stale entry.version 0.9.0)
   const managedInstall1 = join(providerExtensionsDir(dir), 'install-aaa');
   const gw1PkgDir = join(managedInstall1, 'node_modules', '@example', 'provider-gateway');
   mkdirSync(gw1PkgDir, { recursive: true });
@@ -164,7 +201,7 @@ test('provider-extension discovery: probes npm entries, prefers disk version wit
   );
   writeFileSync(join(gw1PkgDir, 'index.js'), 'export default {};\n');
 
-  // 2. Managed npm provider extension without disk package.json -> falls back to entry.version
+  // 2. Managed npm provider extension WITHOUT disk package.json -> falls back to entry.version ('2.1.0')
   const managedInstall2 = join(providerExtensionsDir(dir), 'install-bbb');
   const gw2PkgDir = join(managedInstall2, 'node_modules', '@example', 'provider-fallback');
   mkdirSync(gw2PkgDir, { recursive: true });
@@ -235,35 +272,60 @@ test('provider-extension discovery: probes npm entries, prefers disk version wit
   );
 
   const requestedUrls: string[] = [];
+  const lookupImpl = async (host: string) => {
+    if (host === 'evil-meta.example.test') {
+      return [{ address: '169.254.169.254', family: 4 }];
+    }
+    return [{ address: '203.0.113.10', family: 4 }];
+  };
+  const fetchImpl = async (input: string | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (url.includes(encodeURIComponent('@ai-pier/cli'))) {
+      return { ok: true, status: 200, json: async () => ({ version: '0.16.12' }) };
+    }
+    if (url.includes(encodeURIComponent('@example/provider-gateway'))) {
+      return { ok: true, status: 200, json: async () => ({ version: '1.2.0' }) };
+    }
+    if (url.includes(encodeURIComponent('@example/provider-fallback'))) {
+      return { ok: true, status: 200, json: async () => ({ version: '2.2.0' }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  // First check without skippedVersions: BOTH disk-version gw1 AND entry.version-fallback gw2 are discovered!
+  const unskipped = await checkForUpdates({
+    stateDir: dir,
+    currentVersion: '0.16.12',
+    includeExtensions: true,
+    cliRegistry: 'https://registry.example.test/',
+    lookupImpl,
+    fetchImpl,
+  });
+  assert.equal(unskipped.pendingExtensions.length, 2);
+  assert.deepEqual(
+    unskipped.pendingExtensions.find((item) => item.packageName === '@example/provider-fallback'),
+    {
+      kind: 'provider-extension',
+      id: 'fallback-gw',
+      packageName: '@example/provider-fallback',
+      currentVersion: '2.1.0',
+      latestVersion: '2.2.0',
+      registry: 'https://gw-registry.example.test/',
+    },
+  );
+
+  // Second check with skippedVersions: gw2 is filtered out, gw1 remains, credentials stripped, SSRF & local blocked
   const result = await checkForUpdates({
     stateDir: dir,
     currentVersion: '0.16.12',
     includeExtensions: true,
     cliRegistry: 'https://registry.example.test/',
     skippedVersions: ['@example/provider-fallback@2.2.0'],
-    lookupImpl: async (host) => {
-      if (host === 'evil-meta.example.test') {
-        return [{ address: '169.254.169.254', family: 4 }];
-      }
-      return [{ address: '203.0.113.10', family: 4 }];
-    },
-    fetchImpl: async (input) => {
-      const url = String(input);
-      requestedUrls.push(url);
-      if (url.includes(encodeURIComponent('@ai-pier/cli'))) {
-        return { ok: true, status: 200, json: async () => ({ version: '0.16.12' }) };
-      }
-      if (url.includes(encodeURIComponent('@example/provider-gateway'))) {
-        return { ok: true, status: 200, json: async () => ({ version: '1.2.0' }) };
-      }
-      if (url.includes(encodeURIComponent('@example/provider-fallback'))) {
-        return { ok: true, status: 200, json: async () => ({ version: '2.2.0' }) };
-      }
-      return { ok: false, status: 404, json: async () => ({}) };
-    },
+    lookupImpl,
+    fetchImpl,
   });
 
-  // Only @example/provider-gateway qualifies (fallback was skipped, ssrf blocked, local entries ignored)
   assert.equal(result.cliUpdateAvailable, false);
   assert.equal(result.pendingExtensions.length, 1);
   assert.deepEqual(result.pendingExtensions[0], {
@@ -292,7 +354,7 @@ test('provider-extension discovery: probes npm entries, prefers disk version wit
   );
 });
 
-test('upgradePendingExtensions upgrades provider-extension via real npm registry preserving options & sanitized registry with fault isolation and SSRF guard', async (t) => {
+test('upgradePendingExtensions upgrades provider-extension via real npm registry preserving options & sanitized registry (including legacy credentialed prevEntry.registry fallback) with fault isolation and SSRF guard', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-au-prov-upg-'));
   const stateDir = join(root, 'state');
   const npmCache = join(root, 'npm-cache');
@@ -321,11 +383,17 @@ test('upgradePendingExtensions upgrades provider-extension via real npm registry
     '1.1.0',
     makeGwCode('Gateway v2'),
   );
+  const v3Bytes = await packModule(
+    root,
+    '@example/provider-gateway',
+    '1.2.0',
+    makeGwCode('Gateway v3'),
+  );
 
   let latestVer = '1.0.0';
   const registryUrl = await startMockRegistry(t, {
     '@example/provider-gateway': {
-      versions: { '1.0.0': v1Bytes, '1.1.0': v2Bytes },
+      versions: { '1.0.0': v1Bytes, '1.1.0': v2Bytes, '1.2.0': v3Bytes },
       latest: () => latestVer,
     },
   });
@@ -408,15 +476,12 @@ test('upgradePendingExtensions upgrades provider-extension via real npm registry
   );
 
   assert.equal(results.length, 3);
-  // 1. SSRF entry failed cleanly without aborting remaining items
   assert.equal(results[0].upgraded, false);
   assert.match(results[0].error ?? '', /Unsafe registry DNS resolution rejected/);
-  // 2. Real npm provider-extension upgraded cleanly with options & registry preserved
   assert.equal(results[1].kind, 'provider-extension');
   assert.equal(results[1].upgraded, true);
   assert.equal(results[1].preservedOptions, true);
   assert.equal(results[1].registry, registryUrl);
-  // 3. Missing entry skipped cleanly without error
   assert.equal(results[2].upgraded, false);
   assert.equal(results[2].error, undefined);
 
@@ -427,6 +492,32 @@ test('upgradePendingExtensions upgrades provider-extension via real npm registry
   assert.equal(upgraded.label, 'Gateway v2');
   assert.equal(upgraded.registry, registryUrl);
   assert.deepEqual(upgraded.options, {
+    baseUrl: 'https://gateway.example.test/v1',
+    region: 'ap-east',
+  });
+
+  // Verify provider-extensions.ts sanitizes a legacy credentialed prevEntry.registry on upgrade
+  const credentialedRegistry = registryUrl.replace('http://', 'http://legacy-user:legacy-secret@');
+  const legacyEntries = after.entries.map((entry) =>
+    entry.package === '@example/provider-gateway'
+      ? { ...entry, registry: credentialedRegistry }
+      : entry,
+  );
+  await writeFile(after.file, JSON.stringify(legacyEntries, null, 2));
+  latestVer = '1.2.0';
+  await addProviderExtensionEntries(stateDir, ['@example/provider-gateway@1.2.0'], {
+    upgrade: true,
+    env,
+  });
+  const afterSanitized = await readProviderExtensionEntries(stateDir, env);
+  const sanitizedEntry = afterSanitized.entries.find(
+    (e) => e.package === '@example/provider-gateway',
+  );
+  assert.ok(sanitizedEntry);
+  assert.equal(sanitizedEntry.version, '1.2.0');
+  assert.equal(sanitizedEntry.registry, registryUrl);
+  assert.ok(!sanitizedEntry.registry?.includes('legacy-secret'));
+  assert.deepEqual(sanitizedEntry.options, {
     baseUrl: 'https://gateway.example.test/v1',
     region: 'ap-east',
   });
@@ -494,24 +585,17 @@ test('wire RPC schemas and CLI auto-update surface accept provider-extension kin
   assert.equal(out.pendingExtensions[0].kind, 'provider-extension');
 });
 
-test('pier skill sync refreshes existing core & plugin skills, preserves hand-written skills, skips absent hosts, and isolates read-only target errors', async (t) => {
+test('pier skill sync refreshes drifted skills, performs zero-write idempotent no-op when unchanged, preserves hand-written skills, and skips absent hosts', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-skill-sync-cli-'));
   const stateDir = join(root, 'state');
   const homeDir = join(root, 'home');
   const customRoot = join(root, 'custom-skills');
   await mkdir(customRoot, { recursive: true });
-  t.after(async () => {
-    await chmod(join(homeDir, '.claude', 'skills'), 0o700).catch(() => {});
-    await rm(root, { recursive: true, force: true });
-  });
+  t.after(() => rm(root, { recursive: true, force: true }));
 
-  // Pre-seed ~/.agents with old ai-pier/SKILL.md + user hand-written skill + conflicting unmanaged skill.
-  // Leave ~/.codex absent to prove we never create absent host directories.
+  const agentsCorePath = join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md');
   await mkdir(join(homeDir, '.agents', 'skills', 'ai-pier'), { recursive: true });
-  await writeFile(
-    join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md'),
-    '<!-- pier-skill: cli=0.0.1 plugins=none -->\nOLD CORE SKILL\n',
-  );
+  await writeFile(agentsCorePath, '<!-- pier-skill: cli=0.0.1 plugins=none -->\nOLD CORE SKILL\n');
   await mkdir(join(homeDir, '.agents', 'skills', 'user-own'), { recursive: true });
   const userOwnPath = join(homeDir, '.agents', 'skills', 'user-own', 'SKILL.md');
   await writeFile(userOwnPath, '---\nname: user-own\n---\nHand-written\n');
@@ -554,28 +638,24 @@ test('pier skill sync refreshes existing core & plugin skills, preserves hand-wr
   delete env.PIER_PLUGINS_CONFIG;
   delete env.PIER_PLUGINS;
 
-  // Register plugin directly via addPluginEntries (simulating auto-update which does NOT invoke CLI reportChange)
   await addPluginEntries(stateDir, [pluginPath], { env });
-  assert.equal(existsSync(join(homeDir, '.agents', 'skills', 'demo-guide', 'SKILL.md')), false);
+  const agentsPluginSkill = join(homeDir, '.agents', 'skills', 'demo-guide', 'SKILL.md');
+  assert.equal(existsSync(agentsPluginSkill), false);
 
-  // Run `pier skill sync`
+  // First sync refreshes drifted core & plugin skills
   const syncRes = await runCli(['skill', 'sync'], env);
   assert.equal(syncRes.exitCode, 0, syncRes.stderr);
   const syncJson = JSON.parse(syncRes.stdout) as {
     refreshed: string[];
+    unchanged?: string[];
     skipped?: Array<{ name: string }>;
   };
-  assert.ok(syncJson.refreshed.includes(join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md')));
-  assert.ok(
-    syncJson.refreshed.includes(join(homeDir, '.agents', 'skills', 'demo-guide', 'SKILL.md')),
-  );
+  assert.ok(syncJson.refreshed.includes(agentsCorePath));
+  assert.ok(syncJson.refreshed.includes(agentsPluginSkill));
   assert.ok(syncJson.refreshed.includes(join(customRoot, 'demo-guide', 'SKILL.md')));
   assert.ok(syncJson.skipped?.some((s) => s.name === 'conflict-skill'));
 
-  const coreAfter = await readFile(
-    join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md'),
-    'utf8',
-  );
+  const coreAfter = await readFile(agentsCorePath, 'utf8');
   assert.match(coreAfter, /## Demo Guide v1\.2\.0/);
   assert.match(coreAfter, /demo-guide-plugin@1\.2\.0/);
   assert.equal(
@@ -593,169 +673,69 @@ test('pier skill sync refreshes existing core & plugin skills, preserves hand-wr
   assert.equal(existsSync(join(homeDir, '.codex')), false);
   assert.equal(existsSync(join(homeDir, '.claude')), false);
 
-  // Read-only target directory: fails gracefully, emits pier.auto_update.skill_sync_failed, never throws
-  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
-    const claudeSkillsDir = join(homeDir, '.claude', 'skills');
-    await mkdir(claudeSkillsDir, { recursive: true });
-    await chmod(claudeSkillsDir, 0o500);
-    const warnings: Array<{ event: string; fields: Record<string, unknown> }> = [];
-    const syncOutcome = await syncAgentSkillsAfterUpgrade({
-      entryScript: cliEntry,
-      stateDir,
-      env,
-      logWarn: (event, fields) => warnings.push({ event, fields }),
-    });
-    assert.equal(syncOutcome.ok, false);
-    assert.equal(warnings.length, 1);
-    assert.equal(warnings[0].event, 'pier.auto_update.skill_sync_failed');
-  }
+  // Second sync is a true zero-write no-op (mtime untouched)
+  const coreMtime1 = (await stat(agentsCorePath)).mtimeMs;
+  const pluginMtime1 = (await stat(agentsPluginSkill)).mtimeMs;
+  await delay(25);
+  const syncRes2 = await runCli(['skill', 'sync'], env);
+  assert.equal(syncRes2.exitCode, 0, syncRes2.stderr);
+  const syncJson2 = JSON.parse(syncRes2.stdout) as {
+    refreshed: string[];
+    unchanged?: string[];
+  };
+  assert.deepEqual(syncJson2.refreshed, []);
+  assert.ok(syncJson2.unchanged?.includes(agentsCorePath));
+  assert.ok(syncJson2.unchanged?.includes(agentsPluginSkill));
+  assert.equal((await stat(agentsCorePath)).mtimeMs, coreMtime1);
+  assert.equal((await stat(agentsPluginSkill)).mtimeMs, pluginMtime1);
 });
 
-test('executeRestartHandoffPlan runs skill sync strictly AFTER healthy switch with targetEntry, skips rollback and runtime-only updates, and isolates sync failure/timeout', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-au-handoff-sync-'));
+test('syncAgentSkillsAfterUpgrade preserves partial successes on non-zero exit and enforces bounded SIGKILL timeout', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-skill-sync-partial-'));
   const stateDir = join(root, 'state');
-  const homeDir = join(root, 'home');
-  await mkdir(stateDir, { recursive: true });
-  await mkdir(homeDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') await chmod(stateDir, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const oldEntry = join(root, 'old-cli.js');
-  const newEntry = join(root, 'new-cli.js');
-  await writeFile(oldEntry, '// old\n');
-  await writeFile(newEntry, '// new\n');
-
-  // 1. CLI upgrade: skill sync runs strictly AFTER runGuardedUpgrade completes (outside 503 freeze), using NEW targetEntry
-  const events: string[] = [];
-  let syncedEntry = '';
-  const cliResult = await executeRestartHandoffPlan(
-    oldEntry,
-    { stateDir, port: 4477, host: '127.0.0.1' },
-    '0.16.12',
-    { entry: newEntry, version: '0.16.13' },
-    {
-      runGuardedUpgradeFn: async (plan) => {
-        events.push('upgrade:start');
-        const installed = await plan.install!(async () => {});
-        assert.equal(installed.entry, newEntry);
-        events.push('upgrade:restarting_503_window');
-        events.push('upgrade:completed_healthy');
-        return { pid: 4242 };
-      },
-      syncSkillsFn: async (opts) => {
-        events.push('skill_sync:start');
-        syncedEntry = opts.entryScript;
-        return {
-          ok: true,
-          entryScript: opts.entryScript,
-          refreshed: [],
-          removed: [],
-          skippedCount: 0,
-        };
-      },
-    },
-  );
-  assert.deepEqual(cliResult, { pid: 4242 });
-  assert.equal(syncedEntry, newEntry);
-  assert.deepEqual(events, [
-    'upgrade:start',
-    'upgrade:restarting_503_window',
-    'upgrade:completed_healthy',
-    'skill_sync:start',
-  ]);
-
-  // 2. Rollback: runGuardedUpgrade throws -> skill sync MUST NEVER run!
-  let rollbackSyncCalled = false;
-  await assert.rejects(
-    () =>
-      executeRestartHandoffPlan(
-        oldEntry,
-        { stateDir, port: 4477, host: '127.0.0.1' },
-        '0.16.12',
-        { entry: newEntry, version: '0.16.13' },
-        {
-          runGuardedUpgradeFn: async (plan) => {
-            await plan.install!(async () => {});
-            throw new Error('health probe failed，已自动回退至 0.16.12');
+  // 1. Partial failure (exitCode=1 with stdout JSON containing refreshed + errors) must preserve refreshed/removed
+  const warnings: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  const partialOutcome = await syncAgentSkillsAfterUpgrade({
+    entryScript: cliEntry,
+    stateDir,
+    execImpl: async () => {
+      const err = new Error('Command failed') as Error & {
+        code: number;
+        stdout: string;
+        stderr: string;
+      };
+      err.code = 1;
+      err.stdout = JSON.stringify({
+        refreshed: ['/home/user/.agents/skills/ai-pier/SKILL.md'],
+        removed: ['/home/user/.agents/skills/old-skill'],
+        errors: [
+          {
+            target: 'claude',
+            path: '/home/user/.claude/skills',
+            error: 'EACCES: permission denied',
           },
-          syncSkillsFn: async (opts) => {
-            rollbackSyncCalled = true;
-            return {
-              ok: true,
-              entryScript: opts.entryScript,
-              refreshed: [],
-              removed: [],
-              skippedCount: 0,
-            };
-          },
-        },
-      ),
-    /已自动回退/,
-  );
-  assert.equal(rollbackSyncCalled, false, 'skill sync must never run when upgrade rolls back');
-
-  // 3. Pure runtime + provider-extension update -> skip skill sync!
-  let nonPluginSyncCalled = false;
-  await executeRestartHandoffPlan(
-    oldEntry,
-    { stateDir, port: 4477, host: '127.0.0.1' },
-    '0.16.12',
-    {
-      extensions: [
-        {
-          kind: 'runtime',
-          id: '@example/rt',
-          packageName: '@example/rt',
-          currentVersion: '1.0.0',
-          latestVersion: '1.1.0',
-        },
-        {
-          kind: 'provider-extension',
-          id: 'example-gw',
-          packageName: '@example/provider-gateway',
-          currentVersion: '1.0.0',
-          latestVersion: '1.1.0',
-        },
-      ],
+        ],
+      });
+      err.stderr = 'Skill 同步失败（/home/user/.claude/skills）：EACCES';
+      throw err;
     },
-    {
-      upgradeExtensionsFn: async (_dir, pending) =>
-        pending.map((item) => ({
-          kind: item.kind,
-          id: item.id,
-          packageName: item.packageName,
-          targetVersion: item.latestVersion,
-          preservedOptions: false,
-          upgraded: true,
-        })),
-      runGuardedUpgradeFn: async (plan) => {
-        await plan.install!(async () => {});
-        return { pid: 4343 };
-      },
-      syncSkillsFn: async (opts) => {
-        nonPluginSyncCalled = true;
-        return {
-          ok: true,
-          entryScript: opts.entryScript,
-          refreshed: [],
-          removed: [],
-          skippedCount: 0,
-        };
-      },
-    },
-  );
-  assert.equal(nonPluginSyncCalled, false);
-  assert.equal(
-    shouldSyncSkillsAfterAutoUpdate({
-      cliUpgraded: false,
-      extensionResults: [
-        { kind: 'runtime', upgraded: true },
-        { kind: 'provider-extension', upgraded: true },
-      ],
-    }),
-    false,
-  );
+    logWarn: (event, fields) => warnings.push({ event, fields }),
+  });
+  assert.equal(partialOutcome.ok, false);
+  assert.equal(partialOutcome.partial, true);
+  assert.deepEqual(partialOutcome.refreshed, ['/home/user/.agents/skills/ai-pier/SKILL.md']);
+  assert.deepEqual(partialOutcome.removed, ['/home/user/.agents/skills/old-skill']);
+  assert.equal(partialOutcome.errors.length, 1);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].event, 'pier.auto_update.skill_sync_failed');
+  assert.equal(warnings[0].fields.partial, true);
+  assert.equal(warnings[0].fields.refreshedCount, 1);
 
-  // 4. Skill sync failure or hang/timeout MUST NOT fail the upgrade
+  // 2. Bounded timeout + SIGKILL isolation
   const hangScript = join(root, 'hang-cli.js');
   await writeFile(hangScript, 'setTimeout(() => {}, 60_000);\n');
   const timeoutWarnings: Array<{ event: string; fields: Record<string, unknown> }> = [];
@@ -766,158 +746,324 @@ test('executeRestartHandoffPlan runs skill sync strictly AFTER healthy switch wi
     logWarn: (event, fields) => timeoutWarnings.push({ event, fields }),
   });
   assert.equal(timeoutOutcome.ok, false);
+  assert.equal(timeoutOutcome.partial, false);
   assert.equal(timeoutOutcome.timedOut, true);
   assert.equal(timeoutWarnings.length, 1);
   assert.equal(timeoutWarnings[0].event, 'pier.auto_update.skill_sync_failed');
   assert.equal(timeoutWarnings[0].fields.timedOut, true);
-
-  const okDespiteSyncThrow = await executeRestartHandoffPlan(
-    oldEntry,
-    { stateDir, port: 4477, host: '127.0.0.1' },
-    '0.16.12',
-    { entry: newEntry, version: '0.16.13' },
-    {
-      runGuardedUpgradeFn: async (plan) => {
-        await plan.install!(async () => {});
-        return { pid: 5151 };
-      },
-      syncSkillsFn: async () => {
-        throw new Error('simulated unexpected sync error');
-      },
-    },
-  );
-  assert.deepEqual(okDespiteSyncThrow, { pid: 5151 });
 });
 
-test('E2E plugin auto-update syncs updated progressive skills via CLI entry after healthy switch while preserving hand-written skills', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-au-e2e-skill-'));
+test('read-only host directory partial failure preserves writable target refresh via real CLI (skips under root/win32)', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) {
+    t.skip('POSIX non-root chmod 0o500 permission test skipped on Windows or root');
+    return;
+  }
+
+  const root = await mkdtemp(join(tmpdir(), 'pier-skill-sync-ro-'));
   const stateDir = join(root, 'state');
   const homeDir = join(root, 'home');
-  const npmCache = join(root, 'npm-cache');
-  await mkdir(stateDir, { recursive: true });
-  await mkdir(npmCache, { recursive: true });
-  await mkdir(join(homeDir, '.agents', 'skills', 'ai-pier'), { recursive: true });
-  await mkdir(join(homeDir, '.agents', 'skills', 'hand-written'), { recursive: true });
-  const handWrittenPath = join(homeDir, '.agents', 'skills', 'hand-written', 'SKILL.md');
-  await writeFile(handWrittenPath, '---\nname: hand-written\n---\nKeep intact\n');
-  await writeFile(
-    join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md'),
-    '<!-- pier-skill: cli=0.0.1 plugins=none -->\nOLD\n',
-  );
+  const customRoot = join(root, 'writable-skills');
+  const roSkillsDir = join(homeDir, '.claude', 'skills');
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await chmod(stateDir, 0o700);
+  await mkdir(customRoot, { recursive: true });
+  await mkdir(roSkillsDir, { recursive: true });
+  const writableCore = join(customRoot, 'ai-pier', 'SKILL.md');
+  await mkdir(join(customRoot, 'ai-pier'), { recursive: true });
+  await writeFile(writableCore, '<!-- pier-skill: cli=0.0.1 plugins=none -->\nSTALE\n');
   t.after(async () => {
-    await chmod(stateDir, 0o700).catch(() => {});
+    await chmod(roSkillsDir, 0o700).catch(() => {});
     await rm(root, { recursive: true, force: true });
   });
 
-  const makePluginCode = (ver: string) => `export default {
+  const pluginPath = join(root, 'ro-plugin.mjs');
+  await writeFile(
+    pluginPath,
+    `export default {
   protocolVersion: 1,
-  id: 'e2e-guide',
-  name: 'E2E Guide',
-  version: ${JSON.stringify(ver)},
-  skillSummary: '## E2E Guide v${ver}',
-  skills: [
-    {
-      name: 'e2e-playbook',
-      description: 'Playbook version ${ver}',
-      body: '# E2E Playbook v${ver}',
-      references: { 'steps.md': 'Steps for v${ver}' },
-    },
-  ],
-};\n`;
-
-  const v1Bytes = await packModule(
-    root,
-    '@example/plugin-e2e-guide',
-    '1.0.0',
-    makePluginCode('1.0.0'),
+  id: 'ro-test',
+  name: 'RO Test',
+  version: '1.0.0',
+  skills: [{ name: 'ro-guide', description: 'RO guide', body: '# RO Guide' }],
+};\n`,
   );
-  const v2Bytes = await packModule(
-    root,
-    '@example/plugin-e2e-guide',
-    '1.1.0',
-    makePluginCode('1.1.0'),
-  );
-  let latestVer = '1.0.0';
-  const registryUrl = await startMockRegistry(t, {
-    '@example/plugin-e2e-guide': {
-      versions: { '1.0.0': v1Bytes, '1.1.0': v2Bytes },
-      latest: () => latestVer,
-    },
-  });
-
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
     USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
-    npm_config_cache: npmCache,
-    npm_config_fetch_retries: '0',
+    PIER_SKILL_ROOTS: customRoot,
   };
   delete env.PIER_PLUGINS_CONFIG;
   delete env.PIER_PLUGINS;
+  await addPluginEntries(stateDir, [pluginPath], { env });
 
-  // Install v1.0.0 plugin and sync v1 skills
-  await addPluginEntries(stateDir, ['@example/plugin-e2e-guide'], { registry: registryUrl, env });
-  const initialSync = await runCli(['skill', 'sync'], env);
-  assert.equal(initialSync.exitCode, 0, initialSync.stderr);
-  assert.match(
-    await readFile(join(homeDir, '.agents', 'skills', 'e2e-playbook', 'SKILL.md'), 'utf8'),
-    /# E2E Playbook v1\.0\.0/,
+  await chmod(roSkillsDir, 0o500);
+  const warnings: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  const outcome = await syncAgentSkillsAfterUpgrade({
+    entryScript: cliEntry,
+    stateDir,
+    env,
+    logWarn: (event, fields) => warnings.push({ event, fields }),
+  });
+
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.partial, true);
+  assert.ok(outcome.refreshed.includes(writableCore));
+  assert.ok(outcome.refreshed.includes(join(customRoot, 'ro-guide', 'SKILL.md')));
+  assert.ok(outcome.errors.some((e) => e.target === 'claude'));
+  assert.equal(warnings[0]?.event, 'pier.auto_update.skill_sync_failed');
+  assert.equal(warnings[0]?.fields.partial, true);
+});
+
+test('startup Agent Skills reconciliation: closes first-hop bootstrap gap, enforces zero-write idempotency, never pollutes on rollback, and isolates errors', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-startup-skill-sync-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') await chmod(stateDir, 0o700);
+  await mkdir(join(homeDir, '.agents', 'skills', 'ai-pier'), { recursive: true });
+  await mkdir(join(homeDir, '.agents', 'skills', 'hand-written'), { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const corePath = join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md');
+  const handWrittenPath = join(homeDir, '.agents', 'skills', 'hand-written', 'SKILL.md');
+  const staleCoreBody = '<!-- pier-skill: cli=0.16.17 plugins=none -->\nOLD v0.16.17\n';
+  await writeFile(corePath, staleCoreBody);
+  await writeFile(handWrittenPath, '---\nname: hand-written\n---\nKeep me\n');
+
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = homeDir;
+  process.env.USERPROFILE = homeDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  });
+
+  const samplePluginV2: PierPlugin = {
+    protocolVersion: 1,
+    id: 'demo-startup-plugin',
+    name: 'Demo Startup Plugin',
+    version: '1.1.0',
+    skillSummary: '## Demo Startup Plugin v1.1.0',
+    skills: [
+      {
+        name: 'startup-playbook',
+        description: 'Startup playbook v1.1.0',
+        body: '# Startup Playbook v1.1.0',
+        references: { 'guide.md': 'Guide v1.1.0' },
+      },
+    ],
+  };
+
+  // 1. Rollback safety: booting during `verifying` then shutting down (or rolling back) NEVER writes disk skills!
+  saveUpgrade(stateDir, makeUpgradeState('verifying'));
+  let shuttingDown = false;
+  const rollbackHandle = scheduleStartupAgentSkillSync({
+    stateDir,
+    cliVersion: '0.16.18',
+    plugins: [samplePluginV2],
+    isShuttingDown: () => shuttingDown,
+    verifyPollIntervalMs: 30,
+    maxVerifyPolls: 20,
+  });
+  await delay(50);
+  // Still verifying -> must NOT have written yet!
+  assert.equal(await readFile(corePath, 'utf8'), staleCoreBody);
+  assert.equal(existsSync(join(homeDir, '.agents', 'skills', 'startup-playbook')), false);
+  // Rollback triggers shutdown before completion
+  saveUpgrade(stateDir, makeUpgradeState('rolling_back'));
+  shuttingDown = true;
+  rollbackHandle.cancel();
+  assert.equal(await rollbackHandle.done, null);
+  assert.equal(await readFile(corePath, 'utf8'), staleCoreBody);
+  assert.equal(existsSync(join(homeDir, '.agents', 'skills', 'startup-playbook')), false);
+
+  // Also aborts immediately when pluginLoadFailureCount > 0 during verifying
+  saveUpgrade(stateDir, makeUpgradeState('verifying'));
+  const pluginFailHandle = scheduleStartupAgentSkillSync({
+    stateDir,
+    cliVersion: '0.16.18',
+    plugins: [samplePluginV2],
+    pluginLoadFailureCount: 1,
+    verifyPollIntervalMs: 20,
+    maxVerifyPolls: 5,
+  });
+  assert.equal(await pluginFailHandle.done, null);
+  assert.equal(await readFile(corePath, 'utf8'), staleCoreBody);
+
+  // 2. First-hop success: booting during `verifying` -> transitions to `completed` -> automatically refreshes skills!
+  saveUpgrade(stateDir, makeUpgradeState('verifying'));
+  const infoLogs: string[] = [];
+  const firstHopHandle = scheduleStartupAgentSkillSync({
+    stateDir,
+    cliVersion: '0.16.18',
+    plugins: [samplePluginV2],
+    verifyPollIntervalMs: 30,
+    maxVerifyPolls: 20,
+    log: {
+      info: (_fields, msg) => infoLogs.push(msg),
+    },
+  });
+  await delay(45);
+  assert.equal(await readFile(corePath, 'utf8'), staleCoreBody);
+  saveUpgrade(stateDir, makeUpgradeState('completed'));
+  const firstHopRes = await firstHopHandle.done;
+  assert.ok(firstHopRes);
+  assert.equal(firstHopRes.ok, true);
+  assert.ok(firstHopRes.refreshed.includes(corePath));
+  assert.ok(
+    firstHopRes.refreshed.includes(
+      join(homeDir, '.agents', 'skills', 'startup-playbook', 'SKILL.md'),
+    ),
+  );
+  assert.ok(infoLogs.includes('pier.startup.skill_sync_completed'));
+  assert.match(await readFile(corePath, 'utf8'), /<!-- pier-skill: cli=0\.16\.18 /);
+  assert.match(await readFile(corePath, 'utf8'), /## Demo Startup Plugin v1\.1\.0/);
+  assert.equal(await readFile(handWrittenPath, 'utf8'), '---\nname: hand-written\n---\nKeep me\n');
+  assert.equal(existsSync(join(homeDir, '.claude')), false);
+  assert.equal(existsSync(join(homeDir, '.codex')), false);
+
+  // 3. Second startup with identical version + plugins: TRUE ZERO-WRITE NO-OP (mtime unchanged!)
+  const pluginSkillPath = join(homeDir, '.agents', 'skills', 'startup-playbook', 'SKILL.md');
+  const coreMtimeBefore = (await stat(corePath)).mtimeMs;
+  const pluginMtimeBefore = (await stat(pluginSkillPath)).mtimeMs;
+  await delay(25);
+  const secondRun = await reconcileStartupAgentSkills({
+    cliVersion: '0.16.18',
+    plugins: [samplePluginV2],
+  });
+  assert.equal(secondRun.ok, true);
+  assert.deepEqual(secondRun.refreshed, []);
+  assert.deepEqual(secondRun.removed, []);
+  assert.ok(secondRun.unchanged.includes(corePath));
+  assert.ok(secondRun.unchanged.includes(pluginSkillPath));
+  assert.equal((await stat(corePath)).mtimeMs, coreMtimeBefore);
+  assert.equal((await stat(pluginSkillPath)).mtimeMs, pluginMtimeBefore);
+
+  // 4. Error isolation: throwing env/path logs pier.startup.skill_sync_failed without throwing
+  const warnLogs: string[] = [];
+  const errOutcome = await reconcileStartupAgentSkills({
+    cliVersion: '0.16.18',
+    plugins: [],
+    env: { ...process.env, PIER_SKILL_ROOTS: 'relative/invalid/path' },
+    log: {
+      warn: (_fields, msg) => warnLogs.push(msg),
+    },
+  });
+  assert.equal(errOutcome.ok, false);
+  assert.ok(warnLogs.includes('pier.startup.skill_sync_failed'));
+});
+
+test('E2E real pier serve startup reconciles stale Agent Skills asynchronously after listen without blocking handoff', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-serve-skill-e2e-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') await chmod(stateDir, 0o700);
+  await mkdir(join(homeDir, '.agents', 'skills', 'ai-pier'), { recursive: true });
+  await mkdir(join(homeDir, '.agents', 'skills', 'user-handwritten'), { recursive: true });
+  const corePath = join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md');
+  const userPath = join(homeDir, '.agents', 'skills', 'user-handwritten', 'SKILL.md');
+  await writeFile(corePath, '<!-- pier-skill: cli=0.0.1 plugins=none -->\nSTALE FIRST HOP\n');
+  await writeFile(userPath, '---\nname: user-handwritten\n---\nUntouched\n');
+
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    PIER_STATE_DIR: stateDir,
+    PIER_PORT: String(port),
+    PIER_HOST: '127.0.0.1',
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+  delete env.PIER_RUNTIME_CONFIG;
+  delete env.PIER_PROVIDER_EXTENSIONS;
+  delete env.PIER_DATABASE_URL;
+
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  const child = spawn(process.execPath, [cliEntry, 'serve'], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk.toString('utf8')));
+  child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk.toString('utf8')));
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM');
+      await new Promise<void>((resolveExit) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          resolveExit();
+        }, 5000);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+      });
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Wait for daemon HTTP health check
+  const deadline = Date.now() + 15_000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(
+        `pier serve exited early (${child.exitCode}):\nSTDOUT:\n${stdoutChunks.join('')}\nSTDERR:\n${stderrChunks.join('')}`,
+      );
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/access/password/status`);
+      if (res.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      /* starting */
+    }
+    await delay(100);
+  }
+  assert.equal(
+    healthy,
+    true,
+    `pier serve must become healthy\nSTDOUT:\n${stdoutChunks.join('')}\nSTDERR:\n${stderrChunks.join('')}`,
   );
 
-  // Publish v1.1.0 and run executeRestartHandoffPlan (plugin upgrade -> healthy switch -> post-switch skill sync)
-  latestVer = '1.1.0';
-  const res = await executeRestartHandoffPlan(
+  // Wait for non-blocking startup reconciliation to refresh stale ai-pier/SKILL.md
+  const syncDeadline = Date.now() + 10_000;
+  let refreshedBody = '';
+  while (Date.now() < syncDeadline) {
+    refreshedBody = await readFile(corePath, 'utf8');
+    if (!refreshedBody.includes('STALE FIRST HOP')) break;
+    await delay(100);
+  }
+  assert.ok(!refreshedBody.includes('STALE FIRST HOP'), 'stale skill must be refreshed on startup');
+  assert.match(refreshedBody, /<!-- pier-skill: cli=\S+ plugins=none -->/);
+  assert.equal(await readFile(userPath, 'utf8'), '---\nname: user-handwritten\n---\nUntouched\n');
+  assert.equal(existsSync(join(homeDir, '.claude')), false);
+  assert.equal(existsSync(join(homeDir, '.codex')), false);
+
+  // Confirm executeRestartHandoffPlan delegates directly to runGuardedUpgrade with zero extra blocking
+  const handoffResult = await executeRestartHandoffPlan(
     cliEntry,
-    { stateDir, port: 4477, host: '127.0.0.1' },
-    '0.16.12',
+    { stateDir, port, host: '127.0.0.1' },
+    '0.16.17',
+    { entry: cliEntry, version: '0.16.18' },
     {
-      extensions: [
-        {
-          kind: 'plugin',
-          id: 'e2e-guide',
-          packageName: '@example/plugin-e2e-guide',
-          currentVersion: '1.0.0',
-          latestVersion: '1.1.0',
-          registry: registryUrl,
-        },
-      ],
-    },
-    {
-      env,
       runGuardedUpgradeFn: async (plan) => {
-        await plan.install!(async () => {});
-        // During install/switch, disk skill must STILL be v1.0.0 (not modified inside 503 window!)
-        assert.match(
-          await readFile(join(homeDir, '.agents', 'skills', 'e2e-playbook', 'SKILL.md'), 'utf8'),
-          /# E2E Playbook v1\.0\.0/,
-        );
-        return { pid: 6161 };
+        const installed = await plan.install!(async () => {});
+        assert.equal(installed.version, '0.16.18');
+        return { pid: 7777 };
       },
     },
   );
-  assert.deepEqual(res, { pid: 6161 });
-
-  // After healthy switch completes, disk skills are updated to v1.1.0!
-  assert.match(
-    await readFile(join(homeDir, '.agents', 'skills', 'e2e-playbook', 'SKILL.md'), 'utf8'),
-    /# E2E Playbook v1\.1\.0/,
-  );
-  assert.equal(
-    await readFile(
-      join(homeDir, '.agents', 'skills', 'e2e-playbook', 'references', 'steps.md'),
-      'utf8',
-    ),
-    'Steps for v1.1.0',
-  );
-  assert.match(
-    await readFile(join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md'), 'utf8'),
-    /## E2E Guide v1\.1\.0/,
-  );
-  assert.equal(
-    await readFile(handWrittenPath, 'utf8'),
-    '---\nname: hand-written\n---\nKeep intact\n',
-  );
-  assert.equal(existsSync(join(homeDir, '.claude')), false);
-  assert.equal(existsSync(join(homeDir, '.codex')), false);
+  assert.deepEqual(handoffResult, { pid: 7777 });
 });

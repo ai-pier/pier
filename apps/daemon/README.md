@@ -57,6 +57,8 @@ pier matter escalate <delegationId> --reason "..." --option "Option A"
 
 # Agent Skill self-discovery, sharing, capability grants & MCP
 pier skill print                                # Print bundled ai-pier SKILL.md for agents
+pier skill status                               # Check whether installed local Skills match current CLI & plugins
+pier skill sync                                 # Refresh already-installed core & detected-host plugin Skills (zero-write when unchanged)
 pier skill install --target all                 # Install Skill to ~/.agents, ~/.claude, ~/.codex
 pier share create <sessionId> --mode read-only --ttl 24
 pier grant create <sessionId> --mode read-only --ttl 3600
@@ -104,7 +106,7 @@ Older records can conflate an explicit permission with a default injected by eit
 - `pier send` / `pier create` / `pier fork`：支持 `--mention <sessionId[:auto|reference|summary]>` 附加原生 `@session` 提及，配合 `pier wait` 事件驱动等待终态。
 - `pier provider ...` / `pier provider extension ...` / `pier extension ...`：管理代理 API 网关、无损 Fork 切换，以及零 Fork 挂载网关插件与自定义 CLI 子命令（详见[扩展开发指南](../../docs/extensions.md)）。
 - `pier matter list|create|show|note|dispatch|assign|unassign|memory|delegate|escalate`：管理多级事项分组、祖先继承共享记忆与多主控递归托管（详见[多级事项指南](../../docs/matters.md)，按需安装）。
-- `pier skill print|path|install`：输出或一键安装内置的 `ai-pier` Agent Skill 到 `~/.agents/skills/`（及可选 `~/.claude/skills/`、`~/.codex/skills/`），让其他 Agent 零摸索掌握 `pier` CLI。
+- `pier skill print|path|status|sync|install`：输出、核查、幂等刷新（`sync` 仅刷新已存在/已检测宿主目录，不创建缺失宿主、不覆写手写 Skill）或一键安装内置 `ai-pier` Agent Skill 到 `~/.agents/skills/`（及可选 `~/.claude/skills/`、`~/.codex/skills/`），让其他 Agent 零摸索掌握 `pier` CLI。
 - `pier share ...` / `pier grant ...`：签发单会话密码分享链接或嵌入式组件免密能力凭证。
 - `pier mcp --access read | read-write`：以标准 stdio MCP 向 Agent 暴露16 个核心工具与已安装插件工具。
 - 更多命令与接口见 [CLI、MCP 与 HTTP 参考](../../docs/api.md)。

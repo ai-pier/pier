@@ -341,6 +341,7 @@ export function registerPluginsCommands(cli: CliContext) {
       output({
         refreshed: result.refreshed,
         ...(result.removed.length > 0 && { removed: result.removed }),
+        ...(result.unchanged.length > 0 && { unchanged: result.unchanged }),
         ...(result.skipped.length > 0 && { skipped: result.skipped }),
         ...(result.errors.length > 0 && { errors: result.errors }),
       });

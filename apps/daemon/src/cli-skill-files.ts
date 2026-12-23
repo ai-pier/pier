@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 
 import {
+  compareReferences,
   inspectSkillFile,
   skillEntry,
   skillPathKey,
@@ -48,10 +49,11 @@ export interface SkillSyncError {
 export interface SyncInstalledSkillsResult {
   refreshed: string[];
   removed: string[];
+  unchanged: string[];
   skipped: SkippedSkillConflict[];
   errors: SkillSyncError[];
 }
-export function skillFiles(cli: CliContext) {
+export function skillFiles(cli: Pick<CliContext, 'cliVersion' | 'plugins'>) {
   const { cliVersion } = cli;
   const skillTargetSpecs: ReadonlyArray<{ name: SkillTargetName; hostRel: string }> = [
     { name: 'agents', hostRel: '.agents' },
@@ -183,8 +185,15 @@ export function skillFiles(cli: CliContext) {
     skillRoot: string,
     ownedBundles: readonly OwnedSkillBundle[],
     activePluginIds: ReadonlySet<string>,
-  ): Promise<{ written: string[]; skipped: SkippedSkillConflict[]; removed: string[] }> {
+    opts: { onlyIfChanged?: boolean } = {},
+  ): Promise<{
+    written: string[];
+    unchanged: string[];
+    skipped: SkippedSkillConflict[];
+    removed: string[];
+  }> {
     const written: string[] = [];
+    const unchanged: string[] = [];
     const skipped: SkippedSkillConflict[] = [];
     const removed: string[] = [];
 
@@ -208,6 +217,15 @@ export function skillFiles(cli: CliContext) {
           path: skillMdPath,
           reason: `owned_by_${owner.pluginId}`,
         });
+        continue;
+      }
+      if (
+        opts.onlyIfChanged &&
+        owner.state === 'managed' &&
+        skillText(owner.content) === skillText(item.renderedSkillMd) &&
+        (await compareReferences(skillDir, item.bundle.references)).length === 0
+      ) {
+        unchanged.push(skillMdPath);
         continue;
       }
       await mkdir(skillDir, { recursive: true });
@@ -238,7 +256,7 @@ export function skillFiles(cli: CliContext) {
       }
     }
 
-    return { written, skipped, removed };
+    return { written, unchanged, skipped, removed };
   }
   async function removeManagedPluginSkills(removedPluginId: string): Promise<string[]> {
     const removed: string[] = [];
@@ -287,10 +305,16 @@ export function skillFiles(cli: CliContext) {
   }
   async function syncInstalledSkills(
     loaded: readonly PierPlugin[] = cli.plugins,
-    opts: { activePluginIds?: ReadonlySet<string>; env?: NodeJS.ProcessEnv } = {},
+    opts: {
+      activePluginIds?: ReadonlySet<string>;
+      env?: NodeJS.ProcessEnv;
+      onlyIfChanged?: boolean;
+    } = {},
   ): Promise<SyncInstalledSkillsResult> {
+    const onlyIfChanged = opts.onlyIfChanged ?? true;
     const refreshed: string[] = [];
     const removed: string[] = [];
+    const unchanged: string[] = [];
     const skipped: SkippedSkillConflict[] = [];
     const errors: SkillSyncError[] = [];
 
@@ -300,6 +324,13 @@ export function skillFiles(cli: CliContext) {
       const content = await composedSkill(loaded);
       for (const target of existingCore) {
         try {
+          if (onlyIfChanged && inspectSkillFile(target.path) === 'regular') {
+            const current = skillText(await readFile(target.path, 'utf8'));
+            if (current === content) {
+              unchanged.push(target.path);
+              continue;
+            }
+          }
           await writeSkillFile(target.path, content);
           refreshed.push(target.path);
         } catch (error) {
@@ -320,9 +351,12 @@ export function skillFiles(cli: CliContext) {
     for (const target of detectedTargets) {
       if (ownedBundles.length === 0 && !existsSync(target.skillRoot)) continue;
       try {
-        const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds);
+        const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds, {
+          onlyIfChanged,
+        });
         refreshed.push(...res.written);
         removed.push(...res.removed);
+        unchanged.push(...res.unchanged);
         skipped.push(...res.skipped);
       } catch (error) {
         errors.push({
@@ -333,7 +367,7 @@ export function skillFiles(cli: CliContext) {
       }
     }
 
-    return { refreshed, removed, skipped, errors };
+    return { refreshed, removed, unchanged, skipped, errors };
   }
   return {
     skillTargets,

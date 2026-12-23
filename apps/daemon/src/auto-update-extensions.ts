@@ -39,6 +39,8 @@ export interface UpgradeExtensionResult {
 export interface UpgradeExtensionsDeps {
   env?: NodeJS.ProcessEnv;
   installTimeoutMs?: number;
+  /** Whether to resolve remote registry hostnames via DNS for SSRF protection (defaults to `true`). */
+  resolveDns?: boolean;
   lookupImpl?: LookupLike;
   addPlugins?: typeof addPluginEntries;
   addRuntimes?: typeof addRuntimeEntries;
@@ -66,6 +68,7 @@ export async function upgradePendingExtensions(
   const runAddRuntimes = deps.addRuntimes ?? addRuntimeEntries;
   const runAddProviderExtensions = deps.addProviderExtensions ?? addProviderExtensionEntries;
   const runUpsertRuntimeMeta = deps.upsertRuntimeMeta ?? upsertRuntimePackage;
+  const shouldResolveDns = deps.resolveDns ?? true;
   const results: UpgradeExtensionResult[] = [];
 
   for (const item of pending) {
@@ -93,7 +96,6 @@ export async function upgradePendingExtensions(
         }
         // Prefer live installed registry from plugins.json over stale cached pending item.
         const rawRegistry = existing.registry ?? item.registry;
-        const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addPlugins;
         const registry = rawRegistry
           ? shouldResolveDns
             ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
@@ -146,7 +148,6 @@ export async function upgradePendingExtensions(
         }
         // Prefer live recorded registry from provider-extensions.json over stale cached pending item.
         const rawRegistry = existing.registry ?? item.registry;
-        const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addProviderExtensions;
         const registry = rawRegistry
           ? shouldResolveDns
             ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
@@ -204,7 +205,6 @@ export async function upgradePendingExtensions(
 
       // Prefer live recorded registry from runtime-packages/metadata.json over stale cache.
       const rawRegistry = metadata[item.packageName]?.registry ?? item.registry;
-      const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addRuntimes;
       const registry = rawRegistry
         ? shouldResolveDns
           ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
