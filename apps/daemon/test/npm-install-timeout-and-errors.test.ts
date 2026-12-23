@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { ExecFileOptions } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -19,8 +19,10 @@ import {
 } from '../src/npm-command.ts';
 import { addPluginEntries } from '../src/plugins.ts';
 import { addProviderExtensionEntries } from '../src/provider-extensions.ts';
+import { createRuntimeManagement } from '../src/runtime-management.ts';
 import {
   readRuntimePackageMetadata,
+  runtimePackageMetadataFile,
   upsertRuntimePackage,
 } from '../src/runtime-package-metadata.ts';
 import { addRuntimeEntries } from '../src/runtimes.ts';
@@ -125,6 +127,14 @@ test('formatNpmInstallError reports timeout duration/package/registry and extrac
     redactSecrets('Authorization: RawSecretToken123 x-auth-token: HiddenToken456'),
     /RawSecretToken123|HiddenToken456/,
   );
+
+  // 5. JSON-quoted authorization (Basic/Bearer) and header values are redacted cleanly
+  const jsonRedacted = redactSecrets(
+    '{"headers":{"authorization":"Basic dXNlcjpwYXNzMTIz","x-api-key":"json-secret-key-999"},"ok":false}',
+  );
+  assert.doesNotMatch(jsonRedacted, /dXNlcjpwYXNzMTIz|json-secret-key-999/);
+  assert.match(jsonRedacted, /"authorization":"Basic <redacted>"/);
+  assert.match(jsonRedacted, /"x-api-key":"<redacted>"/);
 });
 
 test('addRuntimeEntries, addPluginEntries, and addProviderExtensionEntries forward --registry, use 300s default timeout, and surface detailed redacted errors', async (t) => {
@@ -385,4 +395,64 @@ test('upgradePendingExtensions propagates 300s default installTimeoutMs via func
     (seenRuntimeOpts[0].env as NodeJS.ProcessEnv)?.PIER_RUNTIME_INSTALL_TIMEOUT_MS,
     undefined,
   );
+});
+
+test('runtime-management install and upsertRuntimePackage always strip registry credentials before persisting metadata.json', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-meta-redact-'));
+  const stateDir = join(root, 'state');
+  await mkdir(stateDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const env: NodeJS.ProcessEnv = { ...process.env, PIER_STATE_DIR: stateDir };
+  delete env.PIER_RUNTIME_CONFIG;
+
+  const credRegistry = 'https://bob:Secret123@mirror.example.com/';
+  const seenArgs: string[][] = [];
+  const runner: NpmRunner = async (args) => {
+    seenArgs.push(args);
+    const installDir = args[args.indexOf('--prefix') + 1];
+    const pkgDir = join(installDir, 'node_modules', '@acme', 'runtime-mgmt-priv');
+    await mkdir(pkgDir, { recursive: true });
+    await writeFile(
+      join(pkgDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/runtime-mgmt-priv',
+        version: '1.0.0',
+        type: 'module',
+        exports: './index.js',
+      }),
+    );
+    await writeFile(
+      join(pkgDir, 'index.js'),
+      `export default { protocolVersion: 1, id: 'acme-priv', label: 'Acme Priv', create() { return { source: 's', adapter: { agent: 'acme-priv', list: async () => [], lookup: async () => { throw new Error('x'); }, read: async () => { throw new Error('x'); }, send: async () => ({ nativeId: '1' }) } }; } };\n`,
+    );
+    return { stdout: '', stderr: '' };
+  };
+
+  const manage = await createRuntimeManagement({
+    state: stateDir,
+    env,
+    npmRunner: runner,
+    active: () => [],
+  });
+  await manage({ action: 'install', package: '@acme/runtime-mgmt-priv', registry: credRegistry });
+
+  assert.equal(seenArgs.length, 1);
+  assert.equal(seenArgs[0][seenArgs[0].indexOf('--registry') + 1], credRegistry);
+
+  const rawMetadata = await readFile(runtimePackageMetadataFile(stateDir), 'utf8');
+  assert.doesNotMatch(rawMetadata, /bob|Secret123/);
+  const parsed = await readRuntimePackageMetadata(stateDir);
+  assert.equal(parsed['@acme/runtime-mgmt-priv']?.registry, 'https://mirror.example.com/');
+
+  // Direct write through upsertRuntimePackage also strips credentials at the single write boundary
+  await upsertRuntimePackage(
+    stateDir,
+    '@acme/direct-pkg',
+    'https://alice:Pass456@reg.example.com/',
+  );
+  const rawAfterDirect = await readFile(runtimePackageMetadataFile(stateDir), 'utf8');
+  assert.doesNotMatch(rawAfterDirect, /alice|Pass456/);
+  const parsedAfterDirect = await readRuntimePackageMetadata(stateDir);
+  assert.equal(parsedAfterDirect['@acme/direct-pkg']?.registry, 'https://reg.example.com/');
 });

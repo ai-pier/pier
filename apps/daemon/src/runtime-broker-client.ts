@@ -254,7 +254,17 @@ export class RuntimeBrokerClient {
     const providerProfiles = await providers.listAsync();
     this.profiles = JSON.stringify(providerProfiles);
     const compatibleProviders = Object.fromEntries(
-      providerWireApis.map((api) => [api, providers.list({ wireApis: [api] }).map((p) => p.id)]),
+      providerWireApis.map((api) => [
+        api,
+        providerProfiles
+          .filter(
+            (p) =>
+              p.mode === 'native' ||
+              (p.wireApi !== undefined &&
+                (p.wireApi === api || providers.canServeWireApi?.(p.wireApi, api) === true)),
+          )
+          .map((p) => p.id),
+      ]),
     ) as Record<ProviderWireApi, string[]>;
     const hostEnv = this.options.env ?? process.env;
     return {

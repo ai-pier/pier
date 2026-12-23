@@ -176,6 +176,15 @@ test('hasResolvedExtensionCredentials evaluates sync/async resolvers and fails c
   };
   assert.equal(hasResolvedExtensionCredentials(asyncRejectDef), false);
   assert.equal(await hasResolvedExtensionCredentialsAsync(asyncRejectDef), false);
+
+  // Never-resolving async resolver hits bounded timeout and fails closed without hanging
+  const stalledDef = {
+    ...baseDef,
+    resolveCredentials: () => new Promise<undefined>(() => {}),
+  };
+  const startedAt = performance.now();
+  assert.equal(await hasResolvedExtensionCredentialsAsync(stalledDef, 30), false);
+  assert.ok(performance.now() - startedAt < 1_000, 'stalled resolver must fail closed quickly');
 });
 
 test('ProviderStore, HTTP API, DeviceNode RPC, and route recommend reflect real-time extension credentials without leaking secrets', async (t) => {
@@ -360,4 +369,46 @@ test('ProviderStore, HTTP API, DeviceNode RPC, and route recommend reflect real-
     listRes3.json<ProviderProfile[]>().find((p) => p.id === 'ext-sync-gw')?.hasCredentials,
     false,
   );
+
+  // 6. Keyless local custom proxy (e.g. local Ollama/LiteLLM) set as default gateway
+  //    MUST still be recommended by route recommend, while keyless extension stays blocked.
+  providers.upsert({
+    id: 'local-no-key-gw',
+    label: 'Local No-Key Proxy',
+    wireApi: 'openai-responses',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'local-coder-7b',
+    models: ['local-coder-7b'],
+  });
+  providers.setDefaultForWireApi('openai-responses', 'local-no-key-gw');
+
+  const listRes4 = await app.inject({ method: 'GET', url: '/api/providers', headers: auth });
+  const profiles4 = listRes4.json<ProviderProfile[]>();
+  assert.equal(profiles4.find((p) => p.id === 'local-no-key-gw')?.hasCredentials, false);
+  assert.equal(profiles4.find((p) => p.id === 'ext-sync-gw')?.hasCredentials, false);
+
+  const recCustomDefault = await app.inject({
+    method: 'POST',
+    url: '/api/routing/recommend',
+    headers: auth,
+    payload: { operation: 'create', role: 'work', target: { cwd: workDir } },
+  });
+  assert.equal(recCustomDefault.statusCode, 200);
+  const decisionCustom = recCustomDefault.json<RoutingDecision>();
+  assert.equal(decisionCustom.status, 'recommended');
+  assert.equal(decisionCustom.settings?.provider, 'local-no-key-gw');
+
+  const recStillBlockedExt = await app.inject({
+    method: 'POST',
+    url: '/api/routing/recommend',
+    headers: auth,
+    payload: {
+      operation: 'create',
+      role: 'work',
+      target: { cwd: workDir },
+      explicit: { agent: 'codex', provider: 'ext-sync-gw' },
+    },
+  });
+  assert.equal(recStillBlockedExt.statusCode, 200);
+  assert.equal(recStillBlockedExt.json<RoutingDecision>().status, 'blocked');
 });

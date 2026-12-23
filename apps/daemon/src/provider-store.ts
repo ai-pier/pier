@@ -456,6 +456,10 @@ export class ProviderStore {
     return true;
   }
 
+  canServeWireApi(wireApi: ProviderWireApi, expected: ProviderWireApi): boolean {
+    return this.canServe(wireApi, [expected]);
+  }
+
   private canServe(wireApi: ProviderWireApi, expected?: readonly ProviderWireApi[]): boolean {
     if (!expected?.length) return true;
     if (expected.includes(wireApi)) return true;

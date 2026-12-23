@@ -2,6 +2,8 @@ import type { ExtensionProviderDefinition } from '@ai-pier/core/runtime';
 
 const controlCharPattern = /[\x00-\x1f\x7f]/;
 
+export const DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS = 5_000;
+
 /**
  * Extracts a valid non-empty API key from an extension's resolved credentials object.
  * Returns `undefined` for missing, blank, non-string, or control-character-bearing values.
@@ -47,17 +49,29 @@ export function hasResolvedExtensionCredentials(definition: ExtensionProviderDef
 /**
  * Asynchronous single source of truth for checking whether an extension provider
  * currently resolves valid non-empty credentials (supports both sync and async resolvers).
- * Fail-closed: returns `false` on missing, empty, invalid, thrown, or rejected results.
+ * Bounded by `timeoutMs` (default 5s) so a stalled extension never blocks provider listing
+ * or routing. Fail-closed on missing, empty, invalid, thrown, rejected, or timed-out results.
  * Never logs or exposes credential values.
  */
 export async function hasResolvedExtensionCredentialsAsync(
   definition: ExtensionProviderDefinition,
+  timeoutMs: number = DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS,
 ): Promise<boolean> {
   if (typeof definition.resolveCredentials !== 'function') return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const resolved = await definition.resolveCredentials();
+    const pending = Promise.resolve().then(() => definition.resolveCredentials!());
+    pending.then(undefined, () => {});
+    const resolved = await Promise.race([
+      pending,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
     return Boolean(extractValidExtensionApiKey(resolved));
   } catch {
     return false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }

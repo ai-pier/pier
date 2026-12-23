@@ -191,7 +191,7 @@ test('reinstall preserves ACP preset options and recorded registry', async () =>
     const gemini = afterInstall.entries.find((entry) => entry.id === 'acp-gemini');
     assert.ok(gemini, 'gemini preset identity must resolve to acp-gemini');
     assert.equal(gemini?.packageSpec, '@ai-pier/runtime-acp');
-    assert.equal(gemini?.registry, 'https://reg.example.com');
+    assert.equal(gemini?.registry, 'https://reg.example.com/');
 
     calls.length = 0;
     const reinstalled = await manage({ action: 'reinstall', id: 'acp-gemini' });
@@ -199,7 +199,7 @@ test('reinstall preserves ACP preset options and recorded registry', async () =>
     assert.ok(reinstallCall, 'reinstall must invoke npm');
     assert.ok(reinstallCall?.includes('@ai-pier/runtime-acp@latest'));
     assert.ok(reinstallCall?.includes('--registry'));
-    assert.ok(reinstallCall?.includes('https://reg.example.com'));
+    assert.ok(reinstallCall?.includes('https://reg.example.com/'));
     const geminiAfter = reinstalled.entries.find((entry) => entry.id === 'acp-gemini');
     assert.ok(geminiAfter?.canReinstall);
 
