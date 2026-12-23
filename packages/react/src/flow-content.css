@@ -35,6 +35,8 @@
   font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
 }
 :where([data-pier-ui]) .entry-assistant {
+  min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 :where([data-pier-ui]) .flow-step {

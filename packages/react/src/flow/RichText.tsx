@@ -20,6 +20,7 @@ import { useThrottledText } from './rich-content/throttle.ts';
 import { HtmlPreview } from './HtmlPreview.tsx';
 import { CompatibleCard } from './Cards.tsx';
 import { Diagram } from './Diagram.tsx';
+import { markdownTableComponents } from './MarkdownTable.tsx';
 import { webLink } from './view-data.ts';
 import {
   classifyFileLinkIcon,
@@ -327,6 +328,7 @@ const components: Components = {
   pre: Fence,
   img: MarkdownImage,
   a: MarkdownLink,
+  ...markdownTableComponents,
   input: ({ checked }) => <input type="checkbox" checked={!!checked} disabled />,
 };
 

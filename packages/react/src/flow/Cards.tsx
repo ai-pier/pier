@@ -6,6 +6,7 @@ import { CardHost, useCardHost, useCardReceipt, composeCardReply } from './CardH
 import { HtmlPreview } from './HtmlPreview.tsx';
 import { CardField, fieldValue } from './CardField.tsx';
 import { CardChart } from './CardChart.tsx';
+import { MarkdownTable, MarkdownTableCell, MarkdownTableHeader } from './MarkdownTable.tsx';
 import { print, readView, record, rows, string, webLink, type CardItem } from './view-data.ts';
 
 function itemText(item: CardItem, ...fields: string[]) {
@@ -49,12 +50,12 @@ function Item({ item }: { item: CardItem }) {
       );
     case 'table':
       return (
-        <table>
+        <MarkdownTable>
           {string(item.caption) && <caption>{string(item.caption)}</caption>}
           <thead>
             <tr>
               {rows(item.columns).map((c, i) => (
-                <th key={i}>{string(c.title)}</th>
+                <MarkdownTableHeader key={i}>{string(c.title)}</MarkdownTableHeader>
               ))}
             </tr>
           </thead>
@@ -65,13 +66,13 @@ function Item({ item }: { item: CardItem }) {
                   Array.isArray(row) && (
                     <tr key={i}>
                       {row.map((c, j) => (
-                        <td key={j}>{string(c)}</td>
+                        <MarkdownTableCell key={j}>{string(c)}</MarkdownTableCell>
                       ))}
                     </tr>
                   ),
               )}
           </tbody>
-        </table>
+        </MarkdownTable>
       );
     case 'chart':
       return <CardChart item={item} />;

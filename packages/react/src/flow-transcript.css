@@ -29,6 +29,7 @@
   padding-left: min(12%, 2.75rem);
 }
 :where([data-pier-ui]) .flow-user-bubble {
+  min-width: 0;
   max-width: 100%;
   background: var(--pier-user-fill, var(--pier-preset-user-fill));
   color: var(--pier-text, #17171b);
@@ -36,6 +37,8 @@
   padding: var(--pier-preset-user-padding);
 }
 :where([data-pier-ui]) .flow-user-words {
+  min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   font-size: 15px;
@@ -131,18 +134,53 @@
 :where([data-pier-ui]) .flow-user-words.is-markdown del {
   opacity: 0.72;
 }
-:where([data-pier-ui]) .flow-user-words.is-markdown table {
+:where([data-pier-ui]) .flow-user-words.is-markdown .markdown-table-wrap {
+  margin: 0.45em 0;
+  border-radius: 7px;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown > .markdown-table-wrap:first-child {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown > .markdown-table-wrap:last-child {
+  margin-bottom: 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .markdown-table-wrap > table {
+  font-size: 0.88em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .markdown-table-wrap :is(th, td) {
+  padding: 0.34em 0.6em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .markdown-table-wrap td[data-cell-tier='sm'] {
+  min-width: 112px;
+}
+:where([data-pier-ui])
+  .flow-user-words.is-markdown
+  .markdown-table-wrap
+  thead
+  th[data-cell-wrap='true'],
+:where([data-pier-ui]) .flow-user-words.is-markdown .markdown-table-wrap td[data-cell-tier='md'] {
+  min-width: 168px;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .markdown-table-wrap td[data-cell-tier='lg'] {
+  min-width: 220px;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown > table {
   display: block;
   max-width: 100%;
   overflow-x: auto;
   border-collapse: collapse;
   margin: 0.45em 0;
   font-size: 0.9em;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
-:where([data-pier-ui]) .flow-user-words.is-markdown :is(th, td) {
+:where([data-pier-ui]) .flow-user-words.is-markdown > table :is(th, td) {
   border: 1px solid var(--pier-border, #dcdde2);
   padding: 0.24em 0.55em;
   text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 :where([data-pier-ui]) .flow-user-words[data-folded] {
   max-height: 10lh;

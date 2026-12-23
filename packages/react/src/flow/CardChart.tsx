@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Chart } from 'chart.js';
+import { MarkdownTable } from './MarkdownTable.tsx';
 import { rows, string, type CardItem, type Series } from './view-data.ts';
 
 // Persona's documented chart series and named role colors (UI version 6).
@@ -115,7 +116,7 @@ export function CardChart({ item }: { item: CardItem }) {
       )}
       <details>
         <summary>图表数据</summary>
-        <table>
+        <MarkdownTable>
           <thead>
             <tr>
               <th>数据项</th>
@@ -132,7 +133,7 @@ export function CardChart({ item }: { item: CardItem }) {
               )),
             )}
           </tbody>
-        </table>
+        </MarkdownTable>
       </details>
     </figure>
   );

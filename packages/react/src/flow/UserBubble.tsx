@@ -15,6 +15,7 @@ import remarkGfm from 'remark-gfm';
 import type { BubblePresentation } from '@ai-pier/core/plugin';
 import { parsePromptEnvelopes, type Message, type ParsedSessionMention } from '@ai-pier/core';
 import { HighlightedCode } from './HighlightedCode.tsx';
+import { markdownTableComponents } from './MarkdownTable.tsx';
 import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
@@ -317,6 +318,7 @@ const userMarkdownComponents: UserMarkdownComponents = {
   pre: UserCodeBlock,
   a: UserMarkdownLink,
   img: UserMarkdownImage,
+  ...markdownTableComponents,
   input: ({ checked }) => <input type="checkbox" checked={!!checked} disabled />,
   'pier-mention': UserMarkdownMention,
 };
