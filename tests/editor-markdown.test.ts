@@ -214,8 +214,9 @@ test(
     assert.equal(
       await editorValue(input),
       '回复草稿不要删',
-      'Ctrl+K focuses search without truncating the draft',
+      'Ctrl+K opens unified search without truncating the draft',
     );
+    await page.keyboard.press('Escape');
     await input.click();
     await page.keyboard.press('ControlOrMeta+Shift+k');
     assert.equal(
@@ -785,8 +786,9 @@ test(
         () => (document.activeElement as HTMLInputElement | null)?.type === 'search',
       ),
       true,
-      'Ctrl+K focuses the sidebar search box',
+      'Ctrl+K focuses the unified search input',
     );
+    await page.keyboard.press('Escape');
 
     // Non-image session must NOT swallow mixed (text/plain + image file) paste
     await input.click();
