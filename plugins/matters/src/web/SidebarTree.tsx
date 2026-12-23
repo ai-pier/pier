@@ -25,6 +25,7 @@ import type { SessionActions } from './session-actions.ts';
 import { createSessionRows } from './SidebarSessions.tsx';
 import { SidebarFilteredView, type ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 import { ParallelMatterTree } from './ParallelMatterTree.tsx';
+import { StandaloneMatterHint, countActiveStandaloneSessions } from './StandaloneMatterHint.tsx';
 import { useFocusedMatter } from './useFocusedMatter.tsx';
 import { useMatterPicker } from './useMatterPicker.tsx';
 
@@ -171,6 +172,10 @@ export function SidebarTree(props: SidebarProps) {
     [filtered, matterModel],
   );
   const standaloneAllCount = standaloneAll.length;
+  const activeStandaloneCount = useMemo(
+    () => countActiveStandaloneSessions(allSessions, matterModel.bindingBySession),
+    [allSessions, matterModel],
+  );
   const standaloneFilteredCount = standaloneFiltered.length;
   const standaloneSignalSource = hasActiveFilter ? standaloneFiltered : standaloneAll;
   const standaloneAttentionCount = useMemo(
@@ -403,6 +408,13 @@ export function SidebarTree(props: SidebarProps) {
             ? 'Group sessions by project with shared memory & a coordinator.'
             : '按项目归组会话，配独立共享记忆与专属主控。'}
         </p>
+        <StandaloneMatterHint
+          activeMattersCount={matterModel.activeMatters.length}
+          activeStandaloneCount={activeStandaloneCount}
+          hasActiveFilter={hasActiveFilter}
+          isEn={isEn}
+          onCreateMatter={() => create()}
+        />
         {archivedFold}
         {!hasActiveFilter && standaloneAllCount > 0 && (
           <div className="session-section-divider">

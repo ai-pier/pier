@@ -1,4 +1,5 @@
 @import './styles/scope-bar.css';
+@import './styles/standalone-hint.css';
 @import './styles/workspace.css';
 @import './styles/parallel-tree.css';
 @import './styles/picker.css';

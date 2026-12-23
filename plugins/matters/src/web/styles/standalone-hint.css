@@ -1,0 +1,94 @@
+/* Progressive Stage 2 Hint: suggest grouping >= 5 active standalone chats into a Matter */
+.matter-standalone-hint {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  margin: 4px 8px 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-subtle);
+}
+
+.matter-standalone-hint-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.matter-standalone-hint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.matter-standalone-hint-cta,
+.matter-standalone-hint-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 28px;
+  border-radius: var(--radius-xs, 6px);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.matter-standalone-hint-cta {
+  padding: 4px 10px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-weight: 550;
+}
+
+.matter-standalone-hint-cta:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong, var(--border-default));
+}
+
+.matter-standalone-hint-dismiss {
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.matter-standalone-hint-dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.matter-standalone-hint-cta:focus-visible,
+.matter-standalone-hint-dismiss:focus-visible {
+  outline: 2px solid var(--accent, var(--ink-primary));
+  outline-offset: 1px;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .matter-standalone-hint {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .matter-standalone-hint-cta,
+  .matter-standalone-hint-dismiss {
+    min-height: 36px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+  }
+}

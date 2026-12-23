@@ -462,8 +462,10 @@
 
 .matter-empty-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
 }
 
 .matter-create-import-entry {
