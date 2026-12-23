@@ -300,6 +300,7 @@ export async function probeBrokerStatus({
     activeSessions,
     unknownRuntimes,
     unackedDurableEvents,
+    pendingBindings,
     pendingApprovals,
     pendingQuestions,
     pendingUpgrade,
@@ -316,6 +317,7 @@ export function extractBlockingDetails(status: BrokerStatus): BrokerBlockingDeta
     activeOperations: status.activeOperations,
     unsettledReceipts: status.unsettledReceipts,
     unackedDurableEvents: status.unackedDurableEvents,
+    pendingBindings: status.pendingBindings ?? 0,
     pendingApprovals: status.pendingApprovals,
     pendingQuestions: status.pendingQuestions,
     unknownRuntimes: status.unknownRuntimes,
@@ -345,7 +347,8 @@ export function buildReloadRequiredError(status: BrokerStatus): PierError {
   } else if (
     status.activeOperations > 0 ||
     status.unsettledReceipts > 0 ||
-    status.unackedDurableEvents > 0
+    status.unackedDurableEvents > 0 ||
+    (status.pendingBindings ?? 0) > 0
   ) {
     message =
       '该运行时的环境或配置已变更，仍有未完成操作或待确认事件，请等待收尾或重载运行时后再新建或派生会话。';

@@ -366,6 +366,7 @@ export interface BrokerStatus {
   activeSessions: number;
   unknownRuntimes: number;
   unackedDurableEvents: number;
+  pendingBindings?: number;
   pendingApprovals: number;
   pendingQuestions: number;
   pendingUpgrade: boolean;

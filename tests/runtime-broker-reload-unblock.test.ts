@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -23,7 +23,12 @@ import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { openLocalPier } from '../packages/sdk/src/local.ts';
 import { isProcessAlive, readLiveDaemonPid } from '../apps/daemon/src/daemon-control.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
-import { inspectRuntimeBroker } from '../apps/daemon/src/runtime-broker-client.ts';
+import {
+  inspectRuntimeBroker,
+  RuntimeBrokerClient,
+} from '../apps/daemon/src/runtime-broker-client.ts';
+import { normalizeBrokerStatusSummary } from '../apps/daemon/src/runtime-broker-control.ts';
+import type { BrokerReplacement } from '../apps/daemon/src/runtime-broker-replacement.ts';
 import {
   buildReloadRequiredError,
   buildRuntimeBusyError,
@@ -31,7 +36,13 @@ import {
   type HostedRuntimeProbeTarget,
   type InFlightOperationMeta,
 } from '../apps/daemon/src/runtime-broker-status.ts';
-import type { BrokerOperationRecord } from '../apps/daemon/src/runtime-broker-protocol.ts';
+import {
+  BrokerPeer,
+  type BrokerAttachment,
+  type BrokerMessage,
+  type BrokerOperationRecord,
+  type BrokerStatus,
+} from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   formatBrokerBlockingSummary,
@@ -294,6 +305,202 @@ test('probeBrokerStatus protects real broker-managed turns and isolates per-runt
   assert.equal(busyErr.code, 'runtime_busy');
   assert.equal(busyErr.status, 409);
   assert.ok(parseBrokerBlockingDetails(busyErr.details));
+});
+
+test('normalizeBrokerStatusSummary includes pendingBindings in busy calculation matching server pending()', () => {
+  const baseStatus: BrokerStatus = {
+    ...baseMeta,
+    running: true,
+    runtimeFingerprints: [],
+    agents: ['codex'],
+    activeOperations: 0,
+    unsettledReceipts: 0,
+    activeSessions: 0,
+    unknownRuntimes: 0,
+    unackedDurableEvents: 0,
+    pendingBindings: 2,
+    pendingApprovals: 0,
+    pendingQuestions: 0,
+    pendingUpgrade: true,
+    reloadRecommended: false,
+    blockingRuntimes: [],
+    blockingSessions: [],
+  };
+
+  const busySummary = normalizeBrokerStatusSummary(baseStatus, {
+    hostVersion: '0.16.1',
+    replacementPending: true,
+    clientActiveOperations: 0,
+  });
+  assert.equal(busySummary.pendingBindings, 2);
+  assert.equal(busySummary.pendingUpgrade, true);
+  assert.equal(busySummary.reloadRecommended, false);
+
+  const idleSummary = normalizeBrokerStatusSummary(
+    { ...baseStatus, pendingBindings: 0, pendingUpgrade: false, reloadRecommended: true },
+    {
+      hostVersion: '0.16.1',
+      replacementPending: true,
+      clientActiveOperations: 0,
+    },
+  );
+  assert.equal(idleSummary.pendingBindings, 0);
+  assert.equal(idleSummary.pendingUpgrade, false);
+  assert.equal(idleSummary.reloadRecommended, true);
+});
+
+test('manual reload claims handoff and cancels BrokerReplacement retry before preflight status RPC', async (t) => {
+  const startFakeBroker = async (
+    handler: (message: BrokerMessage) => Promise<unknown> | unknown,
+  ): Promise<{ server: Server; port: number; close: () => Promise<void> }> => {
+    const server = createServer();
+    const peers = new Set<BrokerPeer>();
+    const sockets = new Set<Socket>();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      const peer = new BrokerPeer(socket, async (message) => handler(message));
+      peers.add(peer);
+      socket.on('close', () => {
+        peers.delete(peer);
+        sockets.delete(socket);
+      });
+    });
+    return {
+      server,
+      port: address.port,
+      close: async () => {
+        for (const peer of peers) peer.disconnect();
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  };
+
+  const connectSocket = async (port: number): Promise<Socket> => {
+    const socket = createConnection(port, '127.0.0.1');
+    await once(socket, 'connect');
+    return socket;
+  };
+
+  let oldShutdownCalls = 0;
+  let preflightStatusEnteredResolve: (() => void) | undefined;
+  const preflightStatusEntered = new Promise<void>((resolve) => {
+    preflightStatusEnteredResolve = resolve;
+  });
+
+  const makeAttachment = (epoch: string, brokerVersion: string): BrokerAttachment => ({
+    epoch,
+    brokerVersion,
+    bindings: [],
+    bindingMutations: [],
+    activeOperations: [],
+    settledOperations: [],
+    replayEvents: [],
+    reloadRecommended: false,
+    pendingUpgrade: brokerVersion !== '0.16.0',
+  });
+
+  const makeBrokerStatus = (pid: number, epoch: string, brokerVersion: string): BrokerStatus => ({
+    pid,
+    epoch,
+    socketPath: '/tmp/fake.sock',
+    startedAt: '2026-12-23T00:00:00.000Z',
+    brokerVersion,
+    running: true,
+    runtimeFingerprints: [],
+    agents: [],
+    activeOperations: 0,
+    unsettledReceipts: 0,
+    activeSessions: 0,
+    unknownRuntimes: 0,
+    unackedDurableEvents: 0,
+    pendingBindings: 0,
+    pendingApprovals: 0,
+    pendingQuestions: 0,
+    pendingUpgrade: false,
+    reloadRecommended: brokerVersion !== '0.16.0',
+    blockingRuntimes: [],
+    blockingSessions: [],
+  });
+
+  const oldBroker = await startFakeBroker(async (message) => {
+    if (message.method === 'broker.attach') return makeAttachment('epoch-old', '0.15.9');
+    if (message.method === 'broker.status') {
+      preflightStatusEnteredResolve?.();
+      // Hold preflight longer than replaceRetryDelayMs (25ms) to prove replacement timer cannot interleave.
+      await delay(90);
+      return makeBrokerStatus(1001, 'epoch-old', '0.15.9');
+    }
+    if (message.method === 'broker.shutdown') {
+      oldShutdownCalls += 1;
+      // First call is attach-time decideReplacement -> reject busy to arm the 25ms retry timer.
+      if (oldShutdownCalls === 1) {
+        throw new PierError('runtime_busy', 'busy on attach', 409);
+      }
+      return { stopped: true, pid: 1001 };
+    }
+    return {};
+  });
+  const newBroker = await startFakeBroker(async (message) => {
+    if (message.method === 'broker.attach') return makeAttachment('epoch-new', '0.16.0');
+    if (message.method === 'broker.status') return makeBrokerStatus(2002, 'epoch-new', '0.16.0');
+    return {};
+  });
+  t.after(async () => {
+    await oldBroker.close();
+    await newBroker.close();
+  });
+
+  let relaunchCalls = 0;
+  const socket = await connectSocket(oldBroker.port);
+  const client = new RuntimeBrokerClient(socket, {
+    stateDir: '/tmp/pier-p2-overlap-test',
+    journal: {
+      runtimeBindings: async () => ({ mcpAccess: [], sessionProviders: [] }),
+      applyRuntimeBinding: async () => undefined,
+      reconcileOperation: async () => undefined,
+    } as unknown as ConstructorParameters<typeof RuntimeBrokerClient>[1]['journal'],
+    events: {
+      brokerCursor: async () => 0,
+    } as unknown as ConstructorParameters<typeof RuntimeBrokerClient>[1]['events'],
+    providers: {
+      list: () => [],
+      listAsync: async () => [],
+    } as unknown as ConstructorParameters<typeof RuntimeBrokerClient>[1]['providers'],
+    servers: (() => ({})) as ConstructorParameters<typeof RuntimeBrokerClient>[1]['servers'],
+    hostVersion: '0.16.0',
+    replaceRetryDelayMs: 25,
+    relaunch: async () => {
+      relaunchCalls += 1;
+      return connectSocket(newBroker.port);
+    },
+  });
+  t.after(() => client.detachForShutdown().catch(() => undefined));
+
+  // Attach keeps stale broker alive and arms the 25ms replacement retry timer.
+  assert.equal(await client.attach(), true);
+  assert.equal(oldShutdownCalls, 1);
+
+  const replacement = (client as unknown as { replacement: BrokerReplacement }).replacement;
+  assert.equal(replacement.pending, true);
+
+  // Start manual reload immediately while the 25ms retry timer is armed.
+  const reloadPromise = client.reload({ force: false });
+  await preflightStatusEntered;
+  // Even a direct concurrent replacement attempt during preflight must be blocked by manualReloading.
+  assert.equal(await replacement.tryReplace(), 'busy');
+
+  const result = await reloadPromise;
+  assert.equal(result.reloaded, true);
+  assert.equal(result.forced, false);
+  assert.equal(result.previousPid, 1001);
+  assert.equal(result.status.pid, 2002);
+  assert.equal(oldShutdownCalls, 2, 'only one post-attach shutdown should execute (zero overlap)');
+  assert.equal(relaunchCalls, 1, 'exactly one relaunch should execute');
+  assert.equal(replacement.pending, false);
 });
 
 test('HTTP /api/runtime-broker/status and /reload enforce strict admin auth, validation, graceful busy 409, and force reload', async (t) => {

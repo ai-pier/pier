@@ -1048,7 +1048,7 @@ class GuardAdapter {
   }
   async list() {
     appendFileSync(listLogFile, process.pid + '\\n');
-    if (existsSync(delayFlag)) await delay(6000);
+    if (existsSync(delayFlag)) await delay(15000);
     return [this.session()];
   }
   async lookup(id) { return this.session(id); }
@@ -1143,7 +1143,7 @@ export default {
     await cli({ ANTHROPIC_BASE_URL: 'https://gw-3.example' }, 'connect', '--restart');
     const elapsed = Date.now() - started;
     assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
-    assert.ok(elapsed < 10_000, `slow list() restart should stay bounded, took ${elapsed}ms`);
+    assert.ok(elapsed < 12_000, `slow list() restart should stay bounded, took ${elapsed}ms`);
     await rm(delayFlag, { force: true });
     await cli({}, 'disconnect', '--stop', '--stop-runtimes');
 

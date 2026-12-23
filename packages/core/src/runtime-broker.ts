@@ -31,6 +31,7 @@ export interface BrokerBlockingDetails {
   activeOperations: number;
   unsettledReceipts: number;
   unackedDurableEvents: number;
+  pendingBindings?: number;
   pendingApprovals: number;
   pendingQuestions: number;
   unknownRuntimes: number;
@@ -55,6 +56,7 @@ export interface RuntimeBrokerStatusSummary {
   activeSessions: number;
   unknownRuntimes: number;
   unackedDurableEvents: number;
+  pendingBindings?: number;
   pendingApprovals: number;
   pendingQuestions: number;
   pendingUpgrade: boolean;

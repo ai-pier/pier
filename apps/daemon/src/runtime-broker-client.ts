@@ -166,6 +166,7 @@ export class RuntimeBrokerClient {
       },
       cancelReplacementRetry: () => this.replacement.cancelPendingRetry(),
       requestStatus: () => this.request<BrokerStatus>({ method: 'broker.status' }),
+      requestStatusRaw: () => this.peer.request<BrokerStatus>({ method: 'broker.status' }),
       requestShutdown: (shutdownOpts) =>
         this.peer.request<{ stopped?: boolean; pid?: number }>({
           method: 'broker.shutdown',
@@ -176,6 +177,9 @@ export class RuntimeBrokerClient {
       markConnected: () => this.reconnect.markConnected(),
       onReconnected: () => this.handleReconnected(),
       onReloadFinished: () => this.reconnect.onReplacementFinished(this.peer.isClosed),
+      onBusyRejected: () => {
+        if (!this.active.size) this.replacement.notifyBusy();
+      },
     });
   }
 

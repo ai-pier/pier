@@ -31,7 +31,10 @@ export interface BrokerControlHost {
   acquireHandoff(): () => void;
   setManualReloading(running: boolean): void;
   cancelReplacementRetry(): void;
+  /** Status query routed through the client handoff barrier (for external status probes). */
   requestStatus(): Promise<BrokerStatus>;
+  /** Direct raw-peer status query bypassing handoffGate (safe to call while holding handoff). */
+  requestStatusRaw(): Promise<BrokerStatus>;
   requestShutdown(options: {
     force?: boolean;
     timeoutMs?: number;
@@ -41,6 +44,7 @@ export interface BrokerControlHost {
   markConnected(): void;
   onReconnected(): void;
   onReloadFinished(): void;
+  onBusyRejected?(): void;
 }
 
 const RELAUNCH_RETRY_DELAYS_MS = [40, 80, 150, 250, 400, 600] as const;
@@ -60,6 +64,7 @@ export function emptyBrokerStatusSummary(
     activeSessions: 0,
     unknownRuntimes: 0,
     unackedDurableEvents: 0,
+    pendingBindings: 0,
     pendingApprovals: 0,
     pendingQuestions: 0,
     pendingUpgrade: false,
@@ -78,6 +83,7 @@ export function normalizeBrokerStatusSummary(
   },
 ): RuntimeBrokerStatusSummary {
   const activeOperations = Math.max(raw.activeOperations, options.clientActiveOperations);
+  const pendingBindings = raw.pendingBindings ?? 0;
   const stale =
     options.replacementPending ||
     raw.pendingUpgrade ||
@@ -88,7 +94,8 @@ export function normalizeBrokerStatusSummary(
     raw.unknownRuntimes > 0 ||
     activeOperations > 0 ||
     raw.unsettledReceipts > 0 ||
-    raw.unackedDurableEvents > 0;
+    raw.unackedDurableEvents > 0 ||
+    pendingBindings > 0;
   const pendingUpgrade = stale && busy;
   const reloadRecommended = stale && !busy;
   const suggestion =
@@ -112,6 +119,7 @@ export function normalizeBrokerStatusSummary(
     activeSessions: raw.activeSessions,
     unknownRuntimes: raw.unknownRuntimes,
     unackedDurableEvents: raw.unackedDurableEvents,
+    pendingBindings,
     pendingApprovals: raw.pendingApprovals,
     pendingQuestions: raw.pendingQuestions,
     pendingUpgrade,
@@ -172,6 +180,7 @@ function buildClientBusyError(
     activeOperations: Math.max(summary?.activeOperations ?? 0, activeCount),
     unsettledReceipts: summary?.unsettledReceipts ?? 0,
     unackedDurableEvents: summary?.unackedDurableEvents ?? 0,
+    pendingBindings: summary?.pendingBindings ?? 0,
     pendingApprovals: summary?.pendingApprovals ?? 0,
     pendingQuestions: summary?.pendingQuestions ?? 0,
     unknownRuntimes: summary?.unknownRuntimes ?? 0,
@@ -198,31 +207,37 @@ export async function executeBrokerReload(
 ): Promise<RuntimeBrokerReloadResult> {
   if (host.isDetaching()) throw new BrokerDetachedError();
   const force = options.force === true;
+  host.cancelReplacementRetry();
   await host.waitForHandoff();
   if (host.isDetaching()) throw new BrokerDetachedError();
 
-  let previousPid: number | undefined;
-  if (!host.isPeerClosed()) {
-    const before = await host.requestStatus().catch(() => undefined);
-    previousPid = before?.pid;
-    if (!force && host.hasActiveOperations()) {
-      const summary = before
-        ? normalizeBrokerStatusSummary(before, {
-            hostVersion: host.hostVersion,
-            replacementPending: host.isReplacementPending(),
-            clientActiveOperations: host.activeOperationCount(),
-          })
-        : undefined;
-      throw buildClientBusyError(summary, host.activeOperationCount());
-    }
-  } else if (!force && host.hasActiveOperations()) {
-    throw buildClientBusyError(undefined, host.activeOperationCount());
-  }
-
+  // Claim manual reload ownership and acquire handoff BEFORE preflight status RPC
+  // so BrokerReplacement's retry timer cannot race with preflight or shutdown.
   host.cancelReplacementRetry();
   host.setManualReloading(true);
   const releaseHandoff = host.acquireHandoff();
+  let previousPid: number | undefined;
+  let rejectedBusy = false;
   try {
+    if (!host.isPeerClosed()) {
+      const before = await host.requestStatusRaw().catch(() => undefined);
+      previousPid = before?.pid;
+      if (!force && host.hasActiveOperations()) {
+        rejectedBusy = true;
+        const summary = before
+          ? normalizeBrokerStatusSummary(before, {
+              hostVersion: host.hostVersion,
+              replacementPending: host.isReplacementPending(),
+              clientActiveOperations: host.activeOperationCount(),
+            })
+          : undefined;
+        throw buildClientBusyError(summary, host.activeOperationCount());
+      }
+    } else if (!force && host.hasActiveOperations()) {
+      rejectedBusy = true;
+      throw buildClientBusyError(undefined, host.activeOperationCount());
+    }
+
     if (!host.isPeerClosed()) {
       if (force) {
         try {
@@ -236,11 +251,16 @@ export async function executeBrokerReload(
           }
         }
       } else {
-        const stopped = await host.requestShutdown({
-          force: false,
-          timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS,
-        });
-        if (typeof stopped?.pid === 'number') previousPid = stopped.pid;
+        try {
+          const stopped = await host.requestShutdown({
+            force: false,
+            timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS,
+          });
+          if (typeof stopped?.pid === 'number') previousPid = stopped.pid;
+        } catch (error) {
+          if (error instanceof PierError && error.code === 'runtime_busy') rejectedBusy = true;
+          throw error;
+        }
       }
     } else if (force) {
       await stopRuntimeBroker(host.stateDir, { force: true }).catch(() => undefined);
@@ -261,6 +281,7 @@ export async function executeBrokerReload(
     host.setManualReloading(false);
     releaseHandoff();
     host.onReloadFinished();
+    if (rejectedBusy) host.onBusyRejected?.();
   }
 
   const status = await inspectBrokerControlStatus(host);
