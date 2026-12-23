@@ -208,8 +208,15 @@ export function registerSessionRoutes(
       },
     },
     async (req) => {
+      assertNoMatterGrant(req);
       const targetMatter = await store.requireMatter(req.params.matterId);
       await assertMatterAccess(req, 'write', targetMatter);
+      if (host.getRequestPrincipal(req)?.role === 'user') {
+        const allowed = await host.authorizeSession(req, 'reply', req.body.sessionId);
+        if (!allowed) {
+          throw new PierError('session_access_denied', '无权操作该会话。', 403);
+        }
+      }
       const existingBinding = await store.getBinding(req.body.sessionId);
       if (existingBinding && existingBinding.matterId !== req.params.matterId) {
         const previousMatter = await store.getMatter(existingBinding.matterId);
@@ -217,7 +224,7 @@ export function registerSessionRoutes(
       }
       const binding = await store.assignSession(req.params.matterId, req.body);
       host.notifyWorkspaceChange();
-      return binding.role === 'coordinator'
+      return binding.role === 'coordinator' && binding.contextMode === 'collaborate'
         ? { ...binding, coordinatorHint: formatCompactCoordinatorHint(targetMatter.title) }
         : binding;
     },

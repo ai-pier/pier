@@ -62,7 +62,7 @@ Whenever the user asks in **any** ordinary/standalone session to start a Matter,
 
 ## Critical Purity Rule (Zero Pollution)
 
-- Assign ordinary members in `organize` mode by default. Assigning a coordinator enables collaboration unless an explicit mode overrides it.
+- Assign ordinary members in `organize` mode by default. Assigning a coordinator enables collaboration unless an explicit mode overrides it. Both MCP `matter_assign` and CLI `pier matter assign` accept optional `role` (`member` | `coordinator`) and `contextMode` (`organize` | `collaborate`); moving an existing `coordinator` to a different Matter without explicit `role` is rejected (`409 coordinator_role_required`) to prevent silent demotion or accidental co-lead creation.
 - **Collaborating sessions (`--mode collaborate`)**: receive a compact, **one-time** `<pier-matter>` role pointer (on creation or on the next reply after switching an existing session to `collaborate`). Do NOT dump long context manually when shared memory is available.
 
 ## Dispatch modes and isolated work
@@ -193,7 +193,7 @@ When the user asks you to group existing sessions for a project/topic and summar
 When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI):
 
 1. Keep the coordinator responsive by focusing on goals, coordination and review. Check shared memory (especially `preferences`) and the roster via `matter_context` or `pier matter show`. Use `sessions_find` or `pier find` for sessions the user mentions. Read relevant progress via `session_read` or `pier read`.
-2. Follow user preferences and context. For related work, prefer resuming the original session via `session_send` or `pier send --as-agent`. Attach outside sessions first with `matter_assign` or `pier matter assign`.
+2. Follow user preferences and context. For related work, prefer resuming the original session via `session_send` or `pier send --as-agent`. Attach outside sessions first with `matter_assign` or `pier matter assign` (to promote an existing session to coordinator of an existing Matter or move a coordinator across Matters, pass `role: "coordinator"` / `--role coordinator`; to create a new Matter and become its coordinator in one step, prefer `matter_bootstrap`).
 3. Consider `matter_dispatch` or `pier matter dispatch` for independent parallel work, isolation or a different device or model. Prefer Matter sessions for ongoing collaboration, visibility or takeover. Private runtime subagents such as `spawn_agent` are invisible to users and peers in the Matter.
 4. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Omit `--mcp` / `pierMcp` by default so Pier automatically attaches `read-write` MCP on runtimes that support it and seamlessly dispatches CLI-capable desktop runtimes such as `agy-app` (`pierMcp: false`) without failing. Switch runtimes only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Hosts that expose `runtimes_list` or `devices_list` can also supply capability information. Use `session_send` or `pier send --as-agent` to identify coordinator updates.
 5. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.

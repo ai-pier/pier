@@ -14,9 +14,11 @@ import { maxBootstrapInitialMemories } from './starter-templates.ts';
 import {
   intakeRouteSchema,
   delegationStatuses,
+  matterContextModes,
   matterDefaultPermissionModes,
   matterLimits,
   matterMemoryKeyPattern,
+  matterSessionRoles,
   matterSessionWorkStates,
 } from './model.ts';
 const sessionId = z.string().min(1).max(200).describe('sessions_find 返回的完整会话 ID。');
@@ -237,7 +239,22 @@ const inputs = {
     matterId: z.string().min(1).max(128).describe('事项 ID。'),
     key: z.string().regex(matterMemoryKeyPattern).describe('要删除的记忆主题键。'),
   }),
-  matter_assign: z.strictObject({ matterId: z.string().min(1).max(128), sessionId }),
+  matter_assign: z.strictObject({
+    matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
+    sessionId,
+    role: z
+      .enum(matterSessionRoles)
+      .optional()
+      .describe(
+        '可选角色：member（普通成员，未归组会话默认）或 coordinator（主控会话，默认开启 collaborate）。不传时同事项保留原角色；跨事项移动已有主控时必须显式传入 role（保留主控传 coordinator，降级传 member）。',
+      ),
+    contextMode: z
+      .enum(matterContextModes)
+      .optional()
+      .describe(
+        '可选协作模式：organize（仅归类、零注入，member 默认）或 collaborate（参与协作、按需拉取共享记忆，coordinator 默认）。',
+      ),
+  }),
   matter_delegate: z.strictObject({
     delegationId: z
       .string()
@@ -331,7 +348,7 @@ const metadata = {
   matter_create: {
     title: '创建事项或子事项分组',
     description:
-      '在根层或指定 parentId 下新建多级事项分组，支持配置自动推进轮次上限和自动唤醒策略。',
+      '在根层或指定 parentId 下新建多级事项分组，支持配置自动推进轮次上限和自动唤醒策略。若新建后需立即由已有会话或新会话担任主控，优先使用 matter_bootstrap。',
 
     annotations: {
       readOnlyHint: false,
@@ -388,9 +405,9 @@ const metadata = {
     },
   },
   matter_assign: {
-    title: '归入已有会话',
+    title: '归入已有会话或切换事项角色',
     description:
-      '将用户指定的外部会话归入事项，若已绑定其他事项会改变归属。续聊另用 session_send。',
+      '将已有会话归入目标事项，或在已有事项内设为主控（role="coordinator"）/切换角色与协作模式。未归组会话不传 role 默认 member / organize（零注入）；跨事项移动已有主控须显式传 role 防静默降级；新建事项并切过去当主控优先用 matter_bootstrap。续聊另用 session_send。',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -528,7 +545,11 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
       request = {
         method: 'POST',
         url: '/api/matters/' + encodeURIComponent(call.args.matterId) + '/sessions',
-        payload: { sessionId: call.args.sessionId },
+        payload: {
+          sessionId: call.args.sessionId,
+          ...(call.args.role !== undefined && { role: call.args.role }),
+          ...(call.args.contextMode !== undefined && { contextMode: call.args.contextMode }),
+        },
       };
       break;
     case 'matter_delegate':

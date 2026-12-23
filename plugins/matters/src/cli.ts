@@ -48,9 +48,11 @@ import {
   type WorktreePolicy,
   intakeDecisions,
   intakeRouteSchema,
+  matterContextModes,
   matterDefaultPermissionModes,
   matterSessionRoles,
   matterSessionWorkStates,
+  type MatterContextMode,
   type MatterDefaultPermissionMode,
   type MatterPolicyInput,
   type MatterSessionRole,
@@ -484,20 +486,30 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('assign <matterId> <sessionId>')
-    .description('将会话归入事项（主控默认协作，成员默认仅归类）')
-    .option('--role <role>', '角色：member 或 coordinator', 'member')
-    .option('--mode <mode>', '协作模式：organize（仅归类）或 collaborate（参与协作）')
+    .description(
+      '将会话归入事项或切换角色（未归组默认成员仅归类；主控默认协作；跨事项移动主控须显式传 --role）',
+    )
+    .addOption(
+      new Option('--role <role>', '角色：member 或 coordinator（跨事项移动主控时必填）').choices([
+        ...matterSessionRoles,
+      ]),
+    )
+    .addOption(
+      new Option('--mode <mode>', '协作模式：organize（仅归类）或 collaborate（参与协作）').choices(
+        [...matterContextModes],
+      ),
+    )
     .action(
       async (
         matterId: string,
         sessionId: string,
-        opts: { role: 'member' | 'coordinator'; mode?: 'organize' | 'collaborate' },
+        opts: { role?: MatterSessionRole; mode?: MatterContextMode },
       ) =>
         output(
           await client().assignSessionMatter(matterId, {
             sessionId,
-            role: opts.role,
-            contextMode: opts.mode,
+            ...(opts.role !== undefined && { role: opts.role }),
+            ...(opts.mode !== undefined && { contextMode: opts.mode }),
           }),
         ),
     );

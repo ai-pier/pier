@@ -291,6 +291,86 @@ async function runSymmetricStoreContract(
     });
     assert.deepEqual((await store.requireDelegation(delB1.id)).receipt, receiptTargeted);
     assert.equal((await store.requireDelegation(delB2.id)).receipt, undefined);
+
+    // 11. assignSession role/contextMode preservation and cross-matter coordinator guard
+    const soloMember = await store.assignSession(created.id, { sessionId: 'solo-zero-pollute' });
+    assert.equal(soloMember.role, 'member');
+    assert.equal(soloMember.contextMode, 'organize');
+
+    // Same-matter re-assign omitting role/contextMode preserves both role and contextMode
+    await store.assignSession(created.id, {
+      sessionId: 'solo-zero-pollute',
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const sameMatterNoop = await store.assignSession(created.id, {
+      sessionId: 'solo-zero-pollute',
+    });
+    assert.equal(sameMatterNoop.role, 'member');
+    assert.equal(sameMatterNoop.contextMode, 'collaborate');
+
+    // Cross-matter move of a collaborating member without role resets to member/organize (zero-pollution)
+    const movedMember = await store.assignSession(matterB.id, {
+      sessionId: 'solo-zero-pollute',
+    });
+    assert.equal(movedMember.matterId, matterB.id);
+    assert.equal(movedMember.role, 'member');
+    assert.equal(movedMember.contextMode, 'organize');
+
+    // Existing coordinator in created: same-matter mode toggle without role keeps coordinator
+    await store.assignSession(created.id, {
+      sessionId: 'coord-guard',
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.markSessionIntroduced('coord-guard', `${created.id}:coordinator`, 'req-intro-1');
+    const sameMatterModeOnly = await store.assignSession(created.id, {
+      sessionId: 'coord-guard',
+      contextMode: 'organize',
+    });
+    assert.equal(sameMatterModeOnly.role, 'coordinator');
+    assert.equal(sameMatterModeOnly.contextMode, 'organize');
+    // Same-matter re-assign with explicit role applies default contextMode unless overridden
+    const restoredCoord = await store.assignSession(created.id, {
+      sessionId: 'coord-guard',
+      role: 'coordinator',
+    });
+    assert.equal(restoredCoord.role, 'coordinator');
+    assert.equal(restoredCoord.contextMode, 'collaborate');
+
+    // Cross-matter move of a coordinator without explicit role must fail with 409 coordinator_role_required
+    for (const badInput of [
+      { sessionId: 'coord-guard' },
+      { sessionId: 'coord-guard', contextMode: 'collaborate' as const },
+    ]) {
+      await assert.rejects(async () => store.assignSession(matterB.id, badInput), {
+        code: 'coordinator_role_required',
+        status: 409,
+      });
+    }
+    const stillInCreated = await store.getBinding('coord-guard');
+    assert.equal(stillInCreated?.matterId, created.id);
+    assert.equal(stillInCreated?.role, 'coordinator');
+    assert.equal(stillInCreated?.contextMode, 'collaborate');
+
+    // Cross-matter move of a coordinator WITH explicit role='coordinator' succeeds and clears introduction
+    const movedCoord = await store.assignSession(matterB.id, {
+      sessionId: 'coord-guard',
+      role: 'coordinator',
+    });
+    assert.equal(movedCoord.matterId, matterB.id);
+    assert.equal(movedCoord.role, 'coordinator');
+    assert.equal(movedCoord.contextMode, 'collaborate');
+    assert.equal(movedCoord.introducedSignature, undefined);
+
+    // Cross-matter move of a coordinator WITH explicit role='member' explicitly demotes to member/organize
+    const demotedCoord = await store.assignSession(created.id, {
+      sessionId: 'coord-guard',
+      role: 'member',
+    });
+    assert.equal(demotedCoord.matterId, created.id);
+    assert.equal(demotedCoord.role, 'member');
+    assert.equal(demotedCoord.contextMode, 'organize');
   } finally {
     await close();
   }

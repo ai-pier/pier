@@ -11,10 +11,7 @@ import {
 } from './context-pack.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import {
-  defaultMatterContextMode,
-  matterContextModes,
   matterLimits,
-  matterSessionRoles,
   matterSessionWorkStates,
   matterStatuses,
   type AssignMatterSessionInput,
@@ -34,6 +31,7 @@ import {
   cleanSessionTags,
   mapBinding,
   mapMatter,
+  resolveAssignSessionBinding,
 } from './store-logic.ts';
 import type { PostgresMattersTables } from './store-postgres-schema.ts';
 import type { BindingRow, MatterRow } from './store-types.ts';
@@ -245,14 +243,7 @@ export async function assignSessionPostgres(
     );
     const prevRow = prevRes.rows[0];
     const existing = prevRow ? mapBinding(prevRow) : undefined;
-    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
-    if (!matterSessionRoles.includes(role)) {
-      throw new PierError('invalid_request', '会话角色无效。', 400);
-    }
-    if (!matterContextModes.includes(contextMode)) {
-      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
-    }
+    const { role, contextMode } = resolveAssignSessionBinding(matterId, existing, input);
     const now = new Date().toISOString();
     const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
     const expectedSig = `${matterId}:${role}`;

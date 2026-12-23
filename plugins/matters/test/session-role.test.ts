@@ -92,3 +92,94 @@ test('session role honors matter ownership through requestAs and scopes matter g
     { status: 403 },
   );
 });
+
+test('POST /api/matters/:matterId/sessions and MCP matter_assign enforce user session ACL and block MatterGrant', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-matters-assign-acl-'));
+  const aliceSession = 'codex.src.alice-solo';
+  const bobSession = 'codex.src.bob-solo';
+  const hub = await createPierHub({
+    stateDir,
+    plugins: [createMattersPlugin()],
+    policy: {
+      async resolvePrincipal(req) {
+        const auth = req.headers.authorization;
+        if (auth === 'Bearer alice-tok') return { id: 'alice', role: 'user' };
+        if (auth === 'Bearer bob-tok') return { id: 'bob', role: 'user' };
+        return undefined;
+      },
+      async authorizeSession(principal, _action, ctx) {
+        if (principal.role === 'admin') return true;
+        return (
+          (principal.id === 'alice' && ctx.sessionId === aliceSession) ||
+          (principal.id === 'bob' && ctx.sessionId === bobSession)
+        );
+      },
+    },
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const injectJson = (token: string, method: 'GET' | 'POST', url: string, payload?: object) =>
+    hub.app.inject({
+      method,
+      url,
+      headers: { authorization: 'Bearer ' + token },
+      ...(payload !== undefined && { payload }),
+    });
+
+  const aliceMatterRes = await injectJson('alice-tok', 'POST', '/api/matters', {
+    title: 'Alice Matter',
+  });
+  assert.equal(aliceMatterRes.statusCode, 200);
+  const aliceMatterId = aliceMatterRes.json().id as string;
+
+  const bobMatterRes = await injectJson('bob-tok', 'POST', '/api/matters', {
+    title: 'Bob Matter',
+  });
+  assert.equal(bobMatterRes.statusCode, 200);
+  const bobMatterId = bobMatterRes.json().id as string;
+
+  // 1. Bob cannot assign Alice's standalone session via HTTP or MCP matter_assign
+  const httpHijack = await injectJson('bob-tok', 'POST', `/api/matters/${bobMatterId}/sessions`, {
+    sessionId: aliceSession,
+    role: 'coordinator',
+  });
+  assert.equal(httpHijack.statusCode, 403);
+  assert.equal(httpHijack.json().error.code, 'session_access_denied');
+
+  const mcpHijack = await injectJson('bob-tok', 'POST', '/api/agent/tools/matter_assign', {
+    matterId: bobMatterId,
+    sessionId: aliceSession,
+    role: 'coordinator',
+  });
+  assert.equal(mcpHijack.statusCode, 403);
+  assert.equal(mcpHijack.json().error.code, 'session_access_denied');
+
+  // 2. Collaborate MatterGrant cannot assign sessions or promote coordinators
+  const grantRes = await injectJson('alice-tok', 'POST', `/api/matters/${aliceMatterId}/grants`, {
+    mode: 'collaborate',
+  });
+  assert.equal(grantRes.statusCode, 200);
+  const collabToken = grantRes.json().token as string;
+  const grantAssign = await injectJson(
+    collabToken,
+    'POST',
+    `/api/matters/${aliceMatterId}/sessions`,
+    { sessionId: bobSession, role: 'coordinator' },
+  );
+  assert.equal(grantAssign.statusCode, 403);
+  assert.equal(grantAssign.json().error.code, 'matter_grant_denied');
+
+  // 3. Alice CAN promote her own session via HTTP and MCP matter_assign
+  const ownMcpAssign = await injectJson('alice-tok', 'POST', '/api/agent/tools/matter_assign', {
+    matterId: aliceMatterId,
+    sessionId: aliceSession,
+    role: 'coordinator',
+  });
+  assert.equal(ownMcpAssign.statusCode, 200);
+  assert.equal(ownMcpAssign.json().role, 'coordinator');
+  assert.equal(ownMcpAssign.json().contextMode, 'collaborate');
+  assert.match(String(ownMcpAssign.json().coordinatorHint ?? ''), /Alice Matter/);
+});

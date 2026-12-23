@@ -7,7 +7,9 @@ import {
   experimentalSettingsSchema,
   experimentalSettingsPatch,
   type MatterExperimentalSettings,
+  type AssignMatterSessionInput,
   type DelegationInput,
+  defaultMatterContextMode,
   delegationStatuses,
   matterContextModes,
   matterDefaultPermissionModes,
@@ -600,6 +602,34 @@ export function buildEscalationPayload(input: {
     raisedBy: input.raisedBy?.trim() || 'coordinator',
     raisedAt: new Date().toISOString(),
   };
+}
+
+export function resolveAssignSessionBinding(
+  matterId: string,
+  existing: MatterSessionBinding | undefined,
+  input: Pick<AssignMatterSessionInput, 'role' | 'contextMode'>,
+): { role: MatterSessionRole; contextMode: MatterContextMode } {
+  if (input.role !== undefined && !matterSessionRoles.includes(input.role)) {
+    throw new PierError('invalid_request', '会话角色无效。', 400);
+  }
+  if (input.contextMode !== undefined && !matterContextModes.includes(input.contextMode)) {
+    throw new PierError('invalid_request', '上下文协作模式无效。', 400);
+  }
+  const sameMatter = existing?.matterId === matterId;
+  if (existing && !sameMatter && existing.role === 'coordinator' && input.role === undefined) {
+    throw new PierError(
+      'coordinator_role_required',
+      '该会话当前是其他事项的主控（coordinator），跨事项移动时请显式指定 role：继续担任主控请传 "coordinator"，降为普通成员请传 "member"。',
+      409,
+    );
+  }
+  const role = input.role ?? (sameMatter ? existing.role : 'member');
+  const contextMode =
+    input.contextMode ??
+    (sameMatter && input.role === undefined
+      ? existing.contextMode
+      : defaultMatterContextMode(role));
+  return { role, contextMode };
 }
 
 export function hasDelegationCycleFromEdges(

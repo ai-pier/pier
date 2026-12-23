@@ -36,15 +36,12 @@ import { PierError } from '@ai-pier/core';
 import {
   compareMatterTimestamps,
   delegationStatuses,
-  matterContextModes,
   matterDefaultPermissionModes,
   matterGrantModes,
   matterLimits,
   matterMemoryKeyPattern,
-  defaultMatterContextMode,
   matterSessionWorkStates,
   type UpdateMatterSessionIndexInput,
-  matterSessionRoles,
   matterStatuses,
   type AssignMatterSessionInput,
   type CreateMatterInput,
@@ -89,6 +86,7 @@ import {
   buildEscalationClaimToken,
   isSameEscalationDecision,
   parseEscalationClaimToken,
+  resolveAssignSessionBinding,
   resolveEscalationDecision,
 } from './store-logic.ts';
 import {
@@ -1135,14 +1133,7 @@ export class MattersStore {
         .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
         .get(sessionId) as unknown as BindingRow | undefined;
       const existing = prevRow ? mapBinding(prevRow) : undefined;
-      const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-      const contextMode = input.contextMode ?? defaultMatterContextMode(role);
-      if (!matterSessionRoles.includes(role)) {
-        throw new PierError('invalid_request', '会话角色无效。', 400);
-      }
-      if (!matterContextModes.includes(contextMode)) {
-        throw new PierError('invalid_request', '上下文协作模式无效。', 400);
-      }
+      const { role, contextMode } = resolveAssignSessionBinding(matterId, existing, input);
       const now = new Date().toISOString();
       const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
       const expectedSig = `${matterId}:${role}`;

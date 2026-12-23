@@ -27,24 +27,58 @@ test('coordinator weighs preferences and existing work before opening a child', 
   }
 });
 
-test('dispatch describes reuse through a registered write tool', () => {
+test('dispatch describes reuse through a registered write tool', async () => {
   const dispatch = matterTools.find((tool) => tool.name === 'matter_dispatch');
   assert.ok(dispatch);
   assert.match(dispatch.description, /用户偏好.*session_send.*matter_assign.*新开/);
   const assign = matterTools.find((tool) => tool.name === 'matter_assign');
   assert.ok(assign);
   assert.equal(assign.access, 'read-write');
-  assert.throws(
-    () =>
-      assign.handler(
-        { matterId: 'root', sessionId: '' },
-        {
-          access: 'read-write',
-          request: async () => assert.fail('invalid session reached HTTP'),
-        },
-      ),
-    { code: 'invalid_request' },
+  const requests: Array<{ method: string; url: string; payload?: unknown }> = [];
+  const ctx = {
+    access: 'read-write' as const,
+    request: async (req: { method: string; url: string; payload?: unknown }) => {
+      requests.push(req);
+      return { ok: true };
+    },
+  };
+  await assign.handler({ matterId: 'root', sessionId: 'codex.src.1' }, ctx);
+  await assign.handler({ matterId: 'root', sessionId: 'codex.src.1', role: 'coordinator' }, ctx);
+  await assign.handler(
+    { matterId: 'root', sessionId: 'codex.src.1', role: 'member', contextMode: 'collaborate' },
+    ctx,
   );
+  assert.deepEqual(requests, [
+    {
+      method: 'POST',
+      url: '/api/matters/root/sessions',
+      payload: { sessionId: 'codex.src.1' },
+    },
+    {
+      method: 'POST',
+      url: '/api/matters/root/sessions',
+      payload: { sessionId: 'codex.src.1', role: 'coordinator' },
+    },
+    {
+      method: 'POST',
+      url: '/api/matters/root/sessions',
+      payload: { sessionId: 'codex.src.1', role: 'member', contextMode: 'collaborate' },
+    },
+  ]);
+  for (const invalid of [
+    { matterId: 'root', sessionId: '' },
+    { matterId: 'root', sessionId: 'codex.src.1', role: 'admin' },
+    { matterId: 'root', sessionId: 'codex.src.1', contextMode: 'verbose' },
+  ]) {
+    assert.throws(
+      () =>
+        assign.handler(invalid, {
+          access: 'read-write',
+          request: async () => assert.fail('invalid assign args reached HTTP'),
+        }),
+      { code: 'invalid_request' },
+    );
+  }
 });
 
 test('cold start asks about reuse, parallel execution and review in both languages', () => {

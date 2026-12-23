@@ -328,7 +328,48 @@ test('new P0 Matters CLI commands execute end-to-end against live daemon routes'
   assert.ok(created.id);
 
   await runCli(['matter', 'assign', created.id, leadId, '--role', 'coordinator']);
-  await runCli(['matter', 'assign', created.id, childId, '--role', 'member']);
+  // Omitting --role on an unassigned session defaults to member / organize (zero pollution)
+  const assignedChild = (await runCli(['matter', 'assign', created.id, childId])) as {
+    role: string;
+    contextMode: string;
+  };
+  assert.equal(assignedChild.role, 'member');
+  assert.equal(assignedChild.contextMode, 'organize');
+
+  // Omitting --role when toggling mode on a coordinator in the same matter preserves coordinator
+  const leadOrganize = (await runCli([
+    'matter',
+    'assign',
+    created.id,
+    leadId,
+    '--mode',
+    'organize',
+  ])) as { role: string; contextMode: string };
+  assert.equal(leadOrganize.role, 'coordinator');
+  assert.equal(leadOrganize.contextMode, 'organize');
+  await runCli(['matter', 'assign', created.id, leadId, '--role', 'coordinator']);
+
+  // Moving a coordinator to another matter without --role is rejected instead of silently demoting
+  const secondMatter = (await runCli(['matter', 'create', 'CLI Assign Target'])) as { id: string };
+  await assert.rejects(() => runCli(['matter', 'assign', secondMatter.id, leadId]), {
+    code: 'coordinator_role_required',
+    status: 409,
+  });
+  const movedLead = (await runCli([
+    'matter',
+    'assign',
+    secondMatter.id,
+    leadId,
+    '--role',
+    'coordinator',
+  ])) as { matterId: string; role: string; contextMode: string; coordinatorHint?: string };
+  assert.equal(movedLead.matterId, secondMatter.id);
+  assert.equal(movedLead.role, 'coordinator');
+  assert.equal(movedLead.contextMode, 'collaborate');
+  assert.match(movedLead.coordinatorHint ?? '', /CLI Assign Target/);
+  // Move back to created as coordinator for the rest of the CLI parity test
+  await runCli(['matter', 'assign', created.id, leadId, '--role', 'coordinator']);
+  await runCli(['matter', 'delete', secondMatter.id, '--yes']);
 
   // 1. pier matter session-context <sessionId> [--role-only] [--json]
   const leadRole = (await runCli([
