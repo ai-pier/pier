@@ -435,3 +435,33 @@ export function useSessionSend(
     },
   });
 }
+
+/** Direct thread message mutation sharing the same inflight abort registry and cache invalidation. */
+export function useDirectSessionSend(sessionId: string, client: PierClient) {
+  const cache = useQueryClient();
+  const keys = usePierKeys();
+  return useMutation({
+    mutationKey: ['reply', sessionId],
+    mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
+      const { entry, cleanup } = registerInflightSend(sessionId, requestId);
+      try {
+        const receipt = await client.send(sessionId, text, requestId, {
+          signal: entry.controller.signal,
+        });
+        return { receipt, cancelled: entry.cancelled || undefined };
+      } catch (error) {
+        if (entry.cancelled) throw new SendCancelledError();
+        throw error;
+      } finally {
+        cleanup();
+      }
+    },
+    onSettled: () => {
+      if (!sessionId) return;
+      void Promise.all([
+        cache.invalidateQueries({ queryKey: keys.session(sessionId) }),
+        cache.invalidateQueries({ queryKey: keys.catalog }),
+      ]);
+    },
+  });
+}

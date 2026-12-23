@@ -1,6 +1,6 @@
 import { PluginSlot, usePlugins } from './plugin-host.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { SubmissionPreview } from '@ai-pier/react';
 import {
   historyLimits,
@@ -11,9 +11,8 @@ import {
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
 import { SubmissionHandoff } from './SubmissionHandoff.tsx';
-import { registerInflightSend, SendCancelledError } from './useSessionSend.ts';
+import { useDirectSessionSend } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
-import { pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { Composer } from './Composer.tsx';
@@ -199,30 +198,7 @@ export function SessionThreadPane({
     isEn,
   });
   const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
-  const directSend = useMutation({
-    mutationKey: ['reply', selected],
-    mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
-      const { entry, cleanup } = registerInflightSend(selected, requestId);
-      try {
-        const receipt = await api.send(selected, text, requestId, {
-          signal: entry.controller.signal,
-        });
-        return { receipt, cancelled: entry.cancelled || undefined };
-      } catch (error) {
-        if (entry.cancelled) throw new SendCancelledError();
-        throw error;
-      } finally {
-        cleanup();
-      }
-    },
-    onSettled: () => {
-      if (!selected) return;
-      void Promise.all([
-        cache.invalidateQueries({ queryKey: pierKeys.session(selected) }),
-        cache.invalidateQueries({ queryKey: pierKeys.catalog }),
-      ]);
-    },
-  });
+  const directSend = useDirectSessionSend(selected, api);
   const sendDirectMessage = directSend.mutateAsync;
   const sendThreadMessage = useCallback(
     async (text: string) => {
