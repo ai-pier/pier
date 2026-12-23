@@ -55,8 +55,112 @@ function windowsProcessStartTicks(pid: number): string | undefined {
   return /^\d+$/.test(text) ? text : undefined;
 }
 
-function identity(pid: number) {
-  if (process.platform === 'linux') {
+export const UNIX_PS_TIMEOUT_MS = 10_000;
+
+export interface ProcessIdentity {
+  started: string | undefined;
+  entry: string | undefined;
+}
+
+export interface UnixPsOptions {
+  encoding: 'utf8';
+  timeout: number;
+  stdio: ['ignore', 'pipe', 'pipe'];
+  env: NodeJS.ProcessEnv;
+}
+
+export type UnixPsRunner = (args: string[], options: UnixPsOptions) => string;
+
+export interface ManagedOwnerOptions {
+  adoptLegacy?: boolean;
+  platform?: NodeJS.Platform;
+  runUnixPs?: UnixPsRunner;
+  execPath?: string;
+}
+
+const UNIX_PS_LSTART_AND_COMMAND_RE =
+  /^([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/;
+
+const defaultUnixPsRunner: UnixPsRunner = (args, options) => execFileSync('ps', args, options);
+
+export function parseUnixPsLstartAndCommand(
+  output: string,
+): { started: string; command: string } | undefined {
+  const trimmed = output.trim();
+  if (!trimmed) return undefined;
+  const match = UNIX_PS_LSTART_AND_COMMAND_RE.exec(trimmed);
+  if (!match) return undefined;
+  return { started: match[1], command: match[2] };
+}
+
+function outputText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (Buffer.isBuffer(value)) return value.toString('utf8').trim();
+  return '';
+}
+
+export function isMissingUnixPsProcessError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as {
+    code?: unknown;
+    status?: unknown;
+    signal?: unknown;
+    stdout?: unknown;
+    stderr?: unknown;
+  };
+  if (err.code !== undefined && err.code !== null) return false;
+  if (err.signal !== undefined && err.signal !== null) return false;
+  if (typeof err.status !== 'number' || err.status === 0) return false;
+  return outputText(err.stdout) === '' && outputText(err.stderr) === '';
+}
+
+export function inspectUnixPsIdentity(
+  pid: number,
+  {
+    runPs = defaultUnixPsRunner,
+    execPath = process.execPath,
+    env = process.env,
+  }: {
+    runPs?: UnixPsRunner;
+    execPath?: string;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): ProcessIdentity {
+  const psOptions: UnixPsOptions = {
+    encoding: 'utf8',
+    timeout: UNIX_PS_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...env, LC_ALL: 'C' },
+  };
+  const combined = runPs(['-ww', '-p', String(pid), '-o', 'lstart=', '-o', 'command='], psOptions);
+  const parsed = parseUnixPsLstartAndCommand(combined);
+  if (!parsed) return { started: undefined, entry: undefined };
+  const { started, command } = parsed;
+  if (!command.endsWith(' serve')) return { started, entry: undefined };
+  let executable: string | undefined;
+  if (command.startsWith(execPath + ' ')) {
+    executable = execPath;
+  } else {
+    const comm = runPs(['-ww', '-p', String(pid), '-o', 'comm='], psOptions).trim();
+    if (comm && command.startsWith(comm + ' ')) executable = comm;
+  }
+  const entry = executable ? command.slice(executable.length + 1, -6) : undefined;
+  return { started, entry: entry || undefined };
+}
+
+function identity(
+  pid: number,
+  {
+    platform = process.platform,
+    runUnixPs,
+    execPath,
+  }: {
+    platform?: NodeJS.Platform;
+    runUnixPs?: UnixPsRunner;
+    execPath?: string;
+  } = {},
+): ProcessIdentity {
+  if (platform === 'linux') {
     const stat = readFileSync('/proc/' + pid + '/stat', 'utf8');
     const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
     const [, entry, command, ...rest] = readFileSync('/proc/' + pid + '/cmdline', 'utf8').split(
@@ -64,26 +168,13 @@ function identity(pid: number) {
     );
     return { started, entry: command === 'serve' && rest.length === 1 ? entry : undefined };
   }
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     return { started: windowsProcessStartTicks(pid), entry: undefined };
   }
-  const ps = (field: string) =>
-    execFileSync('ps', ['-ww', '-p', String(pid), '-o', field + '='], {
-      encoding: 'utf8',
-      timeout: 2000,
-    }).trim();
-  const command = ps('command');
-  const executable = [process.execPath, ps('comm')].find((name) => command.startsWith(name + ' '));
-  return {
-    started: ps('lstart'),
-    entry:
-      executable && command.endsWith(' serve')
-        ? command.slice(executable.length + 1, -6)
-        : undefined,
-  };
+  return inspectUnixPsIdentity(pid, { runPs: runUnixPs, execPath });
 }
 
-let currentIdentity: ReturnType<typeof identity> | undefined;
+let currentIdentity: ProcessIdentity | undefined;
 
 function inspectIdentity(pid: number) {
   // The running process keeps its start time and launch arguments for its lifetime.
@@ -116,7 +207,12 @@ export function managedOwner(
   stateDir: string,
   pid: number,
   shutdownKey?: string,
-  { adoptLegacy = true }: { adoptLegacy?: boolean } = {},
+  {
+    adoptLegacy = true,
+    platform = process.platform,
+    runUnixPs,
+    execPath,
+  }: ManagedOwnerOptions = {},
 ): DaemonOwner | undefined {
   let owner: DaemonOwner | undefined;
   try {
@@ -125,18 +221,23 @@ export function managedOwner(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   if (owner ? owner.pid !== pid : !adoptLegacy) return;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     if (!owner) return;
     if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
     const { started } = inspectIdentity(pid);
     if (owner.started === started) return owner;
     return;
   }
-  let current;
+  const hasOverrides =
+    platform !== process.platform || runUnixPs !== undefined || execPath !== undefined;
+  let current: ProcessIdentity;
   try {
-    current = inspectIdentity(pid);
+    current = hasOverrides
+      ? identity(pid, { platform, runUnixPs, execPath })
+      : inspectIdentity(pid);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && process.platform === 'linux') return;
+    if (platform === 'linux' && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    if (platform !== 'linux' && isMissingUnixPsProcessError(error)) return;
     throw error;
   }
   if (!current.entry || !current.started) return;
@@ -144,7 +245,7 @@ export function managedOwner(
     const entry = realpathSync(current.entry);
     if (!/[/\\]apps[/\\]daemon[/\\]src[/\\]cli\.(js|ts)$/.test(entry)) return;
     if (
-      process.platform === 'linux' &&
+      platform === 'linux' &&
       !readFileSync('/proc/' + pid + '/environ', 'utf8')
         .split('\0')
         .includes('PIER_STATE_DIR=' + stateDir)
