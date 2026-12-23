@@ -538,6 +538,7 @@ export interface MatterIntakeRecord {
   duplicateSessionId?: string;
   createdMatterId?: string;
   createdTitle?: string;
+  createdSummary?: string;
   suggestion?: MatterIntakeSuggestion;
   suggestionShownAt?: string;
   suggestionDismissedAt?: string;

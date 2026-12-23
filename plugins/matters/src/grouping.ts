@@ -130,6 +130,18 @@ function wroteFiles(detail: Detail, turnId?: string) {
   });
 }
 
+function backgroundMemoryHint(matterId: string, hasMcp: boolean, joinedExisting: boolean) {
+  const read = hasMcp
+    ? `matter_context({ matterId: "${matterId}" })`
+    : `pier matter show ${matterId}`;
+  const write = hasMcp
+    ? `matter_memory_upsert({ matterId: "${matterId}", key: "<key>", title: "...", content: "..." })`
+    : `pier matter memory ${matterId} --set <key> --title ... --content ...`;
+  return `背景记忆（按需）：仅当升级前已有实质调研/讨论，并形成已确认目标、核实事实、范围或约束时才沉淀；首轮直接开工或尚无明确结论则跳过，不复读 title/goal。先用 ${read} 查上下文，避免与父事项/已有记忆重复，再按需用 ${write} 记录。${
+    joinedExisting ? '加入已有事项时，仅增量补充本轮新增的已确认结论，不覆盖已有记忆。' : ''
+  }仅记录客观事实与已定结论，不堆聊天流水账；准备派 plan 盲出方案前，勿将主控个人草案或倾向写入共享记忆。`;
+}
+
 export class Grouping {
   private readonly store: MattersStoreLike;
   private readonly host: PierPluginServerHost;
@@ -521,6 +533,7 @@ export class Grouping {
           matterId = randomUUID();
           next.createdMatterId = matterId;
           next.createdTitle = title;
+          next.createdSummary = (goal ?? '').slice(0, matterLimits.summaryChars);
         }
         next.targetMatterId = matterId;
         placement = {
@@ -547,7 +560,8 @@ export class Grouping {
       const intro = await this.coordinatorPrompt(
         matterId,
         hasMcp,
-        '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：',
+        '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：\n\n' +
+          backgroundMemoryHint(matterId, hasMcp, decision === 'join_as_coordinator'),
       );
       if (intro) {
         const targetSig = `${matterId}:coordinator`;
@@ -705,14 +719,15 @@ export class Grouping {
       ...i,
       pendingWakeup: { ...wake, sending: true },
     });
+    const hasMcp = wake.mode === 'apply' && (await this.sessionSupportsMcp(sessionId, session));
     const baseText =
       wake.mode === 'apply'
-        ? `用户已确认，你是事项 ${i.targetMatterId} 的主控。请先查询事项上下文，继续完成上一轮任务。`
+        ? `用户已确认，你是事项 ${i.targetMatterId} 的主控。请先查询事项上下文，继续完成上一轮任务。\n\n` +
+          backgroundMemoryHint(i.targetMatterId!, hasMcp, i.decision === 'join_as_coordinator')
         : '用户已确认在这里独立继续，请继续完成上一轮任务，无需再次归组。';
     let body = baseText;
     let intro: { prompt: string; counts: MemoryCounts } | undefined;
     if (wake.mode === 'apply' && i.targetMatterId) {
-      const hasMcp = await this.sessionSupportsMcp(sessionId, session);
       intro = await this.coordinatorPrompt(i.targetMatterId, hasMcp, baseText);
       if (intro) body = intro.prompt;
     }

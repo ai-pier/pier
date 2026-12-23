@@ -69,7 +69,8 @@ function IntakeSuggestionCard({
     .slice(0, 120);
   const titleValue = (editedTitle ?? defaultTitle).slice(0, 120);
   const cleanTitle = titleValue.trim();
-  const goal = suggestion?.goal || session.title?.slice(0, 1000) || cleanTitle || defaultTitle;
+  const suggestionGoal = suggestion?.goal?.trim();
+  const joinGoal = suggestionGoal || session.title?.slice(0, 1000) || cleanTitle || defaultTitle;
   const projectPaths = suggestion?.projectPaths?.length ? suggestion.projectPaths : undefined;
   const showCreateForm = !selectedMatter || createNewMode;
 
@@ -78,7 +79,7 @@ function IntakeSuggestionCard({
     onSubmit('apply', {
       decision: 'create_matter',
       title: cleanTitle,
-      goal,
+      ...(suggestionGoal && { goal: suggestionGoal }),
       ...(suggestion?.parentId && { parentId: suggestion.parentId }),
       ...(projectPaths && { projectPaths }),
     });
@@ -139,7 +140,7 @@ function IntakeSuggestionCard({
                 onSubmit('apply', {
                   decision: 'join_as_coordinator',
                   matterId: targetDuplicateMatter.id,
-                  goal,
+                  goal: joinGoal,
                   ...(projectPaths && { projectPaths }),
                 })
               }
@@ -232,7 +233,7 @@ function IntakeSuggestionCard({
                   onSubmit('apply', {
                     decision: 'join_as_coordinator',
                     matterId: selectedMatter.id,
-                    goal,
+                    goal: joinGoal,
                     ...(projectPaths && { projectPaths }),
                   })
                 }

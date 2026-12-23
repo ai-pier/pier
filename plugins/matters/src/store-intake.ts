@@ -54,6 +54,7 @@ export function mapIntake(row: Row): MatterIntakeRecord {
     duplicateSessionId: 'duplicate_session_id',
     createdMatterId: 'created_matter_id',
     createdTitle: 'created_title',
+    createdSummary: 'created_summary',
     suggestionShownAt: 'suggestion_shown_at',
     suggestionDismissedAt: 'suggestion_dismissed_at',
     undoneAt: 'undone_at',
@@ -93,7 +94,7 @@ function undoable(t: Tables) {
     AND NOT EXISTS(SELECT 1 FROM ${t.memory} e WHERE e.matter_id=i.target_matter_id AND (e.updated_by=i.session_id OR (e.updated_by IS NULL AND e.updated_at>=i.created_at)))
     AND ((i.decision='join_as_coordinator' AND i.created_matter_id IS NULL) OR
       (i.decision='create_matter' AND i.created_matter_id=i.target_matter_id
-      AND EXISTS(SELECT 1 FROM ${t.matters} m WHERE m.id=i.created_matter_id AND m.title=i.created_title AND m.summary='')
+      AND EXISTS(SELECT 1 FROM ${t.matters} m WHERE m.id=i.created_matter_id AND m.title=i.created_title AND m.summary=COALESCE(i.created_summary,''))
       AND NOT EXISTS(SELECT 1 FROM ${t.sessions} s WHERE s.matter_id=i.created_matter_id AND s.session_id<>i.session_id)
       AND NOT EXISTS(SELECT 1 FROM ${t.matters} m WHERE m.parent_id=i.created_matter_id)
       AND NOT EXISTS(SELECT 1 FROM ${t.grants} g WHERE g.matter_id=i.created_matter_id)
@@ -133,13 +134,13 @@ export function intakeSQL(t: Tables) {
     wakeups: `SELECT * FROM ${t.intakes} WHERE pending_wakeup_json IS NOT NULL AND NOT manual_override`,
     canUndo: `SELECT i.* FROM ${t.intakes} i WHERE i.request_id=$1 AND ${eligible}`,
     save: `UPDATE ${t.intakes} SET session_id=$1,root_key=$2,decision=$3,pending_json=$4,target_matter_id=$5,
-      duplicate_session_id=$6,created_matter_id=$7,created_title=$8,suggestion_json=$9,suggestion_shown_at=$10,
-      suggestion_dismissed_at=$11,undone_at=$12,locked_standalone=$13,input_rev=$14,manual_override=$15,
-      pending_wakeup_json=$16,updated_at=$17 WHERE request_id=$18 AND updated_at=$19 AND NOT manual_override
+      duplicate_session_id=$6,created_matter_id=$7,created_title=$8,created_summary=$9,suggestion_json=$10,suggestion_shown_at=$11,
+      suggestion_dismissed_at=$12,undone_at=$13,locked_standalone=$14,input_rev=$15,manual_override=$16,
+      pending_wakeup_json=$17,updated_at=$18 WHERE request_id=$19 AND updated_at=$20 AND NOT manual_override
       AND undone_at IS NULL AND (session_id IS NULL OR session_id=$1) RETURNING *`,
-    create: `INSERT INTO ${t.matters} (id,title,parent_id,created_at,updated_at)
-      SELECT $1,$2,$3,$4,$4 WHERE CAST($3 AS TEXT) IS NULL OR EXISTS(
-        SELECT 1 FROM ${t.matters} WHERE id=$3 AND status='active')`,
+    create: `INSERT INTO ${t.matters} (id,title,summary,parent_id,created_at,updated_at)
+      SELECT $1,$2,$3,$4,$5,$5 WHERE CAST($4 AS TEXT) IS NULL OR EXISTS(
+        SELECT 1 FROM ${t.matters} WHERE id=$4 AND status='active')`,
     bind: `INSERT INTO ${t.sessions} (session_id,matter_id,role,context_mode,summary,indexed_by,indexed_at,indexed_session_updated_at,joined_at,updated_at)
       SELECT $1,id,'coordinator','collaborate',$3,'intake',$4,$4,$4,$4 FROM ${t.matters} WHERE id=$2 AND status='active'
       ON CONFLICT(session_id) DO NOTHING RETURNING session_id`,
@@ -163,6 +164,7 @@ export function intakeValues(i: MatterIntakeRecord) {
     i.duplicateSessionId ?? null,
     i.createdMatterId ?? null,
     i.createdTitle ?? null,
+    i.createdSummary ?? null,
     JSON.stringify(i.suggestion) ?? null,
     i.suggestionShownAt ?? null,
     i.suggestionDismissedAt ?? null,

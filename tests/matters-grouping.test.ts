@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -416,6 +417,117 @@ test('duplicate and suggested tasks block dispatch and self-confirmation, then w
   }
 });
 
+function assertBackgroundHint(text: string, matterId: string, hasMcp: boolean, joined: boolean) {
+  assert.match(text, /仅当升级前已有实质调研\/讨论/);
+  assert.match(text, /已确认目标、核实事实、范围或约束/);
+  assert.match(text, /首轮直接开工或尚无明确结论则跳过/);
+  assert.match(text, /不复读 title\/goal/);
+  assert.match(text, /避免与父事项\/已有记忆重复/);
+  assert.match(text, /仅记录客观事实与已定结论，不堆聊天流水账/);
+  assert.match(text, /准备派 plan 盲出方案前，勿将主控个人草案或倾向写入共享记忆/);
+  if (hasMcp) {
+    assert.ok(text.includes(`matter_context({ matterId: "${matterId}" })`));
+    assert.ok(text.includes(`matter_memory_upsert({ matterId: "${matterId}"`));
+    assert.doesNotMatch(text, /pier matter memory/);
+  } else {
+    assert.ok(text.includes(`pier matter show ${matterId}`));
+    assert.ok(
+      text.includes(`pier matter memory ${matterId} --set <key> --title ... --content ...`),
+    );
+    assert.doesNotMatch(text, /matter_memory_upsert/);
+  }
+  if (joined) assert.match(text, /仅增量补充本轮新增的已确认结论，不覆盖已有记忆/);
+  else assert.doesNotMatch(text, /加入已有事项时/);
+}
+
+test('direct and card coordinator promotion give conditional background hints on MCP and CLI without writing memory', async (t) => {
+  const { create, client, sessions } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true });
+  const existing = await client.createMatter({ title: 'Existing', summary: 'Keep scope' });
+  await client.upsertMatterMemory(existing.id, {
+    key: 'memo',
+    title: 'Memo',
+    content: 'Keep facts',
+  });
+  for (const agent of ['codex', 'pi']) {
+    for (const decision of ['create_matter', 'join_as_coordinator'] as const) {
+      for (const card of [false, true]) {
+        const launch = await create(agent);
+        const goal = 'Confirmed scope '.repeat(50).trim();
+        if (card)
+          await client.routeIntake(launch.requestId, {
+            decision: 'suggest_only',
+            title: 'Suggested requirement',
+            goal,
+            matterId: existing.id,
+          });
+        const choice = {
+          decision,
+          ...(decision === 'join_as_coordinator' && { matterId: existing.id }),
+          ...(!card && { title: 'Direct requirement', goal }),
+        };
+        const direct = card ? undefined : await client.routeIntake(launch.requestId, choice);
+        const routed = direct ?? (await client.applyIntake(launch.sessionId, choice));
+        const matterId = routed.targetMatterId!;
+        const text = card
+          ? parseIntakeWakeupEnvelope(
+              sessions.get(launch.sessionId.split('.').at(-1)!)!.messages[0].text,
+            ).body!
+          : direct!.instruction!;
+        assertBackgroundHint(text, matterId, agent === 'codex', decision === 'join_as_coordinator');
+        const detail = await client.getMatter(matterId);
+        if (decision === 'create_matter') {
+          assert.equal(detail.matter.summary, goal);
+          assert.equal(routed.createdSummary, goal);
+          assert.equal(detail.members[0].summary, goal.slice(0, 500));
+          assert.deepEqual(detail.memory.own, []);
+          assert.equal((await client.getSessionIntake(launch.sessionId)).canUndo, true);
+          await client.undoIntake(launch.sessionId);
+          await assert.rejects(client.getMatter(matterId), { status: 404 });
+          assert.equal(
+            (await client.mattersWorkspace()).bindings.some(
+              (b) => b.sessionId === launch.sessionId,
+            ),
+            false,
+          );
+        } else {
+          assert.equal(detail.matter.summary, 'Keep scope');
+          assert.equal(detail.memory.own[0].content, 'Keep facts');
+        }
+      }
+    }
+  }
+});
+
+test('create_matter without goal remains empty and summary edits or clearing block undo through HTTP', async (t) => {
+  const { create, client } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true });
+  const empty = await create('pi');
+  const routed = await client.routeIntake(empty.requestId, {
+    decision: 'create_matter',
+    title: 'No goal',
+  });
+  assert.equal(routed.createdSummary, '');
+  const detail = await client.getMatter(routed.targetMatterId!);
+  assert.equal(detail.matter.summary, '');
+  assert.equal(detail.members[0].summary, 'No goal');
+  assert.equal((await client.getSessionIntake(empty.sessionId)).canUndo, true);
+  await client.undoIntake(empty.sessionId);
+  await assert.rejects(client.getMatter(routed.targetMatterId!), { status: 404 });
+  for (const summary of ['Changed', '']) {
+    const launch = await create('pi');
+    const created = await client.routeIntake(launch.requestId, {
+      decision: 'create_matter',
+      title: 'With goal',
+      goal: 'Initial scope',
+    });
+    await client.updateMatter(created.targetMatterId!, { summary });
+    assert.equal((await client.getSessionIntake(launch.sessionId)).canUndo, false);
+    await assert.rejects(client.undoIntake(launch.sessionId), { code: 'intake_undo_unsafe' });
+    assert.equal((await client.getMatter(created.targetMatterId!)).matter.summary, summary);
+  }
+});
+
 test('auto-grouped coordinators immediately receive coordinator instructions on direct route and card wakeup without duplicate injection', async (t) => {
   const { dir, create, client, call, sessions, hooks } = await fixture(t);
   await client.updateExperimentalSettings({ enabled: true });
@@ -467,14 +579,21 @@ test('auto-grouped coordinators immediately receive coordinator instructions on 
     const early = await client.routeIntake(requestId, {
       decision: 'create_matter',
       title: 'Early Pending Req',
+      goal: 'Pending confirmed scope '.repeat(30),
     });
     earlyInstruction = early.instruction;
   };
   const earlySession = await create('codex', dir);
   assert.ok(earlyInstruction);
   assert.ok(earlyInstruction.includes(DEFAULT_ROLE_PROMPTS.coordinator));
+  assert.doesNotMatch(earlyInstruction, /背景记忆（按需）/);
   const earlyIntake = await client.getSessionIntake(earlySession.sessionId);
   assert.ok(earlyIntake.createdMatterId);
+  assert.equal(earlyIntake.createdSummary, 'Pending confirmed scope '.repeat(30).trim());
+  const earlyMatter = await client.getMatter(earlyIntake.createdMatterId);
+  assert.equal(earlyMatter.matter.summary, earlyIntake.createdSummary);
+  assert.equal(earlyMatter.members[0].summary, earlyIntake.createdSummary.slice(0, 500));
+  assert.equal(earlyIntake.canUndo, true);
   const turn2 = await sendHuman(earlySession.sessionId, 'Second turn');
   assert.match(turn2, /<pier-matter>/);
   assert.ok(turn2.includes(`id=${earlyIntake.createdMatterId}`));
@@ -616,6 +735,110 @@ test('registered MCP and CLI accept the same public creation ID', async (t) => {
   const root = await matter('roots', id, '--add', dir);
   assert.equal((await matter('roots', id))[0].rootKey, root.rootKey);
   assert.ok((await matter('roots', id, '--remove', root.rootKey)).deleted);
+});
+
+test('SQLite upgrades a legacy intake table idempotently and keeps NULL summary undo safety', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-intake-legacy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const host = { notifyWorkspaceChange() {} } as unknown as PierPluginServerHost;
+  const original = new MattersStore(dir);
+  const grouping = new Grouping(original, host);
+  try {
+    for (const sessionId of ['legacy-undo', 'legacy-edit']) {
+      const requestId = randomUUID();
+      original.startIntake(requestId, dir);
+      await grouping.created(requestId, sessionId);
+      await grouping.route(requestId, { decision: 'create_matter', title: 'Legacy' });
+    }
+  } finally {
+    await grouping.close();
+    original.close();
+  }
+  const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+  try {
+    db.exec('ALTER TABLE matter_intakes DROP COLUMN created_summary');
+    assert.equal(
+      db
+        .prepare("PRAGMA table_info('matter_intakes')")
+        .all()
+        .some((c) => c.name === 'created_summary'),
+      false,
+    );
+  } finally {
+    db.close();
+  }
+  // Open twice: migration must add the nullable column exactly once, not rewrite old rows.
+  for (let n = 0; n < 2; n++) {
+    const migrated = new MattersStore(dir);
+    migrated.close();
+  }
+  const check = new DatabaseSync(join(dir, 'matters.sqlite'));
+  try {
+    assert.equal(
+      check
+        .prepare("PRAGMA table_info('matter_intakes')")
+        .all()
+        .filter((c) => c.name === 'created_summary').length,
+      1,
+    );
+    assert.equal(
+      check
+        .prepare('SELECT COUNT(*) AS count FROM matter_intakes WHERE created_summary IS NULL')
+        .get()!.count,
+      2,
+    );
+  } finally {
+    check.close();
+  }
+  const reopened = new MattersStore(dir);
+  const recovered = new Grouping(reopened, host);
+  try {
+    for (const sessionId of ['legacy-undo', 'legacy-edit']) {
+      const intake = reopened.getSessionIntake(sessionId)!;
+      assert.equal(intake.createdSummary, undefined);
+      assert.equal(reopened.requireMatter(intake.createdMatterId!).summary, '');
+      assert.equal((await recovered.show(sessionId)).canUndo, true);
+    }
+    const untouched = reopened.getSessionIntake('legacy-undo')!;
+    await recovered.undo('legacy-undo');
+    assert.equal(reopened.getMatter(untouched.createdMatterId!), undefined);
+    assert.equal(reopened.getBinding('legacy-undo'), undefined);
+    assert.deepEqual(reopened.listProjectRoots(untouched.createdMatterId!), []);
+    const edited = reopened.getSessionIntake('legacy-edit')!;
+    const writer = new DatabaseSync(join(dir, 'matters.sqlite'));
+    try {
+      writer
+        .prepare('UPDATE matters SET summary=? WHERE id=?')
+        .run('New scope', edited.createdMatterId!);
+      assert.equal((await recovered.show('legacy-edit')).manualOverride, false);
+      assert.equal((await recovered.show('legacy-edit')).canUndo, false);
+      assert.throws(() => reopened.undoIntake(edited), { code: 'intake_undo_unsafe' });
+      // Exercise the snapshot predicate itself, independently of API manual-override marking.
+      for (const summary of ['Changed scope', '']) {
+        const sessionId = `snapshot-${summary || 'clear'}`;
+        const requestId = randomUUID();
+        reopened.startIntake(requestId, dir);
+        await recovered.created(requestId, sessionId);
+        const created = await recovered.route(requestId, {
+          decision: 'create_matter',
+          title: 'Snapshot',
+          goal: 'Initial scope',
+        });
+        assert.equal((await recovered.show(sessionId)).canUndo, true);
+        writer
+          .prepare('UPDATE matters SET summary=? WHERE id=?')
+          .run(summary, created.createdMatterId!);
+        assert.equal((await recovered.show(sessionId)).manualOverride, false);
+        assert.equal((await recovered.show(sessionId)).canUndo, false);
+        assert.throws(() => reopened.undoIntake(created), { code: 'intake_undo_unsafe' });
+      }
+    } finally {
+      writer.close();
+    }
+  } finally {
+    await recovered.close();
+    reopened.close();
+  }
 });
 
 async function lifecycle(t: TestContext) {
@@ -969,6 +1192,50 @@ test('Web duplicate tasks support viewing, joining with undo, or staying standal
   await open(pending);
   await page.getByTestId('matter-intake-pending-reply').waitFor();
   assert.equal(await actions.count(), 0);
+});
+
+test('Web suggestion card create_matter keeps matters.summary empty when suggestion has no goal and preserves suggestion.goal when present', async (t) => {
+  const { client, base, journal, create } = await fixture(t);
+  await client.updateExperimentalSettings({ enabled: true });
+  const withoutGoal = await create('codex');
+  await client.routeIntake(withoutGoal.requestId, {
+    decision: 'suggest_only',
+    title: 'Card Without Goal',
+  });
+  const withGoal = await create('codex');
+  await client.routeIntake(withGoal.requestId, {
+    decision: 'suggest_only',
+    title: 'Card With Goal',
+    goal: 'Confirmed card scope',
+  });
+  const page = await browserPage(t);
+  await page.goto(
+    `${base}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(withoutGoal.sessionId)}`,
+  );
+  await page.getByTestId('matter-intake-confirm-create').click();
+  await page
+    .getByTestId('matter-intake-undo-bar')
+    .getByText(/Card Without Goal/)
+    .waitFor();
+  const emptyIntake = await client.getSessionIntake(withoutGoal.sessionId);
+  const emptyMatter = await client.getMatter(emptyIntake.createdMatterId!);
+  assert.equal(emptyIntake.createdSummary, '');
+  assert.equal(emptyMatter.matter.summary, '');
+  assert.equal(emptyMatter.members[0].summary, 'Card Without Goal');
+  assert.equal(emptyIntake.canUndo, true);
+
+  await page.goto(`${base}/#session=${encodeURIComponent(withGoal.sessionId)}`);
+  await page.getByTestId('matter-intake-confirm-create').click();
+  await page
+    .getByTestId('matter-intake-undo-bar')
+    .getByText(/Card With Goal/)
+    .waitFor();
+  const goalIntake = await client.getSessionIntake(withGoal.sessionId);
+  const goalMatter = await client.getMatter(goalIntake.createdMatterId!);
+  assert.equal(goalIntake.createdSummary, 'Confirmed card scope');
+  assert.equal(goalMatter.matter.summary, 'Confirmed card scope');
+  assert.equal(goalMatter.members[0].summary, 'Confirmed card scope');
+  assert.equal(goalIntake.canUndo, true);
 });
 
 test('Web sidebar keeps the last archived matter reachable and restores it from a collapsed list', async (t) => {

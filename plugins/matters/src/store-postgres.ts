@@ -208,12 +208,20 @@ export class PostgresMattersStore
       }
       const i = await this.writeIntake(tx, record);
       if (placement) {
-        const { createdMatterId, createdTitle, sessionId, targetMatterId, requestId, updatedAt } =
-          i;
+        const {
+          createdMatterId,
+          createdTitle,
+          createdSummary,
+          sessionId,
+          targetMatterId,
+          requestId,
+          updatedAt,
+        } = i;
         if (createdMatterId)
           await tx.query(this.sql.create, [
             createdMatterId,
             createdTitle,
+            createdSummary ?? '',
             placement.parentId ?? null,
             updatedAt,
           ]);

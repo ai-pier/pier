@@ -18,6 +18,8 @@ pier matter intake show "$SESSION_ID"
 ```
 
 - Create one matter per requirement. A unique manually bound project becomes the parent. Supply additional repositories via `projectPaths` or `--project-paths`.
+- `create_matter` stores `goal` (up to 1000 characters) as the matter summary (omitted means empty, never a repeated title). The session summary keeps its 500-character limit. Direct routing, pending receipt replay and card confirmation share this behavior; editing or clearing the initial matter summary prevents safe undo.
+- On direct coordinator promotion or card confirmation, preserve background memory only if earlier substantive research/discussion yielded confirmed goals, verified facts, scope or constraints; skip first-turn work or unsettled discussion and do not repeat `title`/`goal`. Read `matter_context` (CLI: `pier matter show <matterId>`) first to avoid duplicating parent/existing memory, then use `matter_memory_upsert` (CLI: `pier matter memory <matterId> --set <key> --title ... --content ...`) only as needed. When joining, add only newly confirmed conclusions without overwriting existing memory. Record facts and settled conclusions, not chat logs or the coordinator's personal draft/preferences before a blind `plan` dispatch.
 - Choose `join_as_coordinator` with `matterId` for parallel work on an existing requirement, or `standalone` to stay independent.
 - Report a running duplicate with `duplicate_in_progress` and `duplicateSessionId`. Use `suggest_only` with candidate `matterIds` when unsure. On `waiting_user_confirmation`, stop editing and dispatching, explain briefly and wait for the user's reply or a `<pier-intake-wakeup>` confirmation.
 

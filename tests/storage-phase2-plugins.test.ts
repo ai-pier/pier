@@ -220,8 +220,19 @@ async function groupingContract(store: MattersStoreLike) {
   const project = await store.createMatter({ title: 'Project' });
   const id = project.id;
   await store.addProjectRoot(id, 'manual', '/manual');
+  const wakes = new Map<string, string>();
   const host = {
     notifyWorkspaceChange() {},
+    log() {},
+    async readSession() {
+      return { messages: [] };
+    },
+    async readSessionConfiguration(sessionId: string) {
+      return { session: { id: sessionId, agent: 'future', activity: { state: 'idle' } } };
+    },
+    async sendSystemMessage(sessionId: string, text: string) {
+      wakes.set(sessionId, text);
+    },
     async readOperation(requestId: string) {
       return { requestId, state: 'completed', receipt: { sessionId: 'recovered' } };
     },
@@ -237,12 +248,16 @@ async function groupingContract(store: MattersStoreLike) {
     grouping.route(await begin(sessionId), { decision: 'join_as_coordinator', matterId: id });
   const pending = randomUUID();
   await store.startIntake(pending, process.cwd());
-  await grouping.route(pending, { decision: 'create_matter', title: 'Child', parentId: id });
+  const goal = 'Confirmed facts and scope. '.repeat(30).trim();
+  await grouping.route(pending, { decision: 'create_matter', title: 'Child', goal, parentId: id });
   assert.equal((await store.listPendingIntakes())[0].pending?.title, 'Child');
   await grouping.recover();
   const child = (await store.getIntake(pending))!;
   assert.equal(child.sessionId, 'recovered');
   assert.equal((await store.requireMatter(child.createdMatterId!)).parentId, id);
+  assert.equal(child.createdSummary, goal);
+  assert.equal((await store.requireMatter(child.createdMatterId!)).summary, goal);
+  assert.equal((await store.getBinding('recovered'))?.summary, goal.slice(0, 500));
   assert.equal((await store.listRootBindingsByRootKey(child.rootKey!))[0].createdByIntake, true);
   assert.equal((await store.listActiveIntakes())[0].canUndo, true);
   const grant = await store.issueMatterGrant(child.createdMatterId!);
@@ -251,6 +266,62 @@ async function groupingContract(store: MattersStoreLike) {
   await store.revokeMatterGrant(child.createdMatterId!, grant.grantId);
   assert.equal((await grouping.undo('recovered')).lockedStandalone, true);
   assert.equal(await store.getMatter(child.createdMatterId!), undefined);
+  assert.equal(await store.getBinding('recovered'), undefined);
+  assert.deepEqual(await store.listProjectRoots(child.createdMatterId!), []);
+  for (const initialGoal of [undefined, goal]) {
+    const sessionId = initialGoal ? 'direct-goal' : 'direct-empty';
+    const created = await grouping.route(await begin(sessionId), {
+      decision: 'create_matter',
+      title: 'Direct',
+      goal: initialGoal,
+    });
+    assert.equal(created.createdSummary, initialGoal ?? '');
+    assert.equal((await store.getIntake(created.requestId))?.createdSummary, initialGoal ?? '');
+    assert.equal((await store.requireMatter(created.createdMatterId!)).summary, initialGoal ?? '');
+    assert.equal(
+      (await store.getBinding(sessionId))?.summary,
+      initialGoal?.slice(0, 500) ?? 'Direct',
+    );
+    assert.equal((await grouping.show(sessionId)).canUndo, true);
+    assert.equal(
+      (await store.listActiveIntakes()).find((i) => i.requestId === created.requestId)?.canUndo,
+      true,
+    );
+    await grouping.undo(sessionId);
+    assert.equal(await store.getMatter(created.createdMatterId!), undefined);
+    assert.equal(await store.getBinding(sessionId), undefined);
+    assert.deepEqual(await store.listProjectRoots(created.createdMatterId!), []);
+  }
+  for (const summary of ['Edited scope', '']) {
+    const sessionId = summary ? 'edited-summary' : 'cleared-summary';
+    const created = await grouping.route(await begin(sessionId), {
+      decision: 'create_matter',
+      title: 'Summary safety',
+      goal,
+    });
+    await store.updateMatter(created.createdMatterId!, { summary });
+    assert.equal((await grouping.show(sessionId)).canUndo, false);
+    assert.equal((await store.getIntake(created.requestId))?.manualOverride, true);
+    await assert.rejects(async () => store.undoIntake(created), { code: 'intake_undo_unsafe' });
+    assert.equal((await store.requireMatter(created.createdMatterId!)).summary, summary);
+    await store.deleteMatter(created.createdMatterId!);
+  }
+  const cardId = await begin('card-goal');
+  await grouping.route(cardId, { decision: 'suggest_only', title: 'Card', goal });
+  const card = await grouping.apply('card-goal', { decision: 'create_matter' });
+  assert.equal(card.createdSummary, goal);
+  assert.equal((await store.requireMatter(card.createdMatterId!)).summary, goal);
+  assert.equal((await store.getBinding('card-goal'))?.summary, goal.slice(0, 500));
+  assert.equal((await grouping.show('card-goal')).canUndo, true);
+  assert.ok(
+    wakes.get('card-goal')?.includes(`pier matter memory ${card.createdMatterId} --set <key>`),
+  );
+  assert.match(
+    wakes.get('card-goal')!,
+    /准备派 plan 盲出方案前，勿将主控个人草案或倾向写入共享记忆/,
+  );
+  await grouping.undo('card-goal');
+  assert.equal(await store.getMatter(card.createdMatterId!), undefined);
   const first = await joinSession('join-1');
   const second = await joinSession('join-2');
   await grouping.undo('join-1');
@@ -1090,6 +1161,93 @@ async function runUsageStoreContract(
   }
 }
 
+test('PostgreSQL v13 upgrades legacy intake summaries once and preserves NULL undo safety', async (t) => {
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const db = makeDirectPluginDb(pg, 'pier_intake_legacy');
+  const host = { notifyWorkspaceChange() {} } as unknown as PierPluginServerHost;
+  const original = new PostgresMattersStore(db);
+  await original.init();
+  const grouping = new Grouping(original, host);
+  try {
+    for (const sessionId of ['legacy-undo', 'legacy-edit']) {
+      const requestId = randomUUID();
+      await original.startIntake(requestId, process.cwd());
+      await grouping.created(requestId, sessionId);
+      await grouping.route(requestId, { decision: 'create_matter', title: 'Legacy' });
+    }
+  } finally {
+    await grouping.close();
+    await original.close();
+  }
+  await db.query('ALTER TABLE pier_intake_legacy.pier_matters_intakes DROP COLUMN created_summary');
+  await db.query(
+    "DELETE FROM pier_intake_legacy.pier_plugin_migrations WHERE plugin_id='matters' AND version=13",
+  );
+  for (let n = 0; n < 2; n++) {
+    const migrated = new PostgresMattersStore(db);
+    await migrated.init();
+    await migrated.close();
+  }
+  const migration = await db.query(
+    "SELECT name FROM pier_intake_legacy.pier_plugin_migrations WHERE plugin_id='matters' AND version=13",
+  );
+  assert.deepEqual(migration.rows, [{ name: '013_matters_intake_created_summary' }]);
+  const rows = await db.query(
+    'SELECT created_summary FROM pier_intake_legacy.pier_matters_intakes',
+  );
+  assert.deepEqual(rows.rows, [{ created_summary: null }, { created_summary: null }]);
+  const reopened = new PostgresMattersStore(db);
+  await reopened.init();
+  const recovered = new Grouping(reopened, host);
+  try {
+    for (const sessionId of ['legacy-undo', 'legacy-edit']) {
+      const intake = (await reopened.getSessionIntake(sessionId))!;
+      assert.equal(intake.createdSummary, undefined);
+      assert.equal((await reopened.requireMatter(intake.createdMatterId!)).summary, '');
+      assert.equal((await recovered.show(sessionId)).canUndo, true);
+    }
+    const untouched = (await reopened.getSessionIntake('legacy-undo'))!;
+    await recovered.undo('legacy-undo');
+    assert.equal(await reopened.getMatter(untouched.createdMatterId!), undefined);
+    assert.equal(await reopened.getBinding('legacy-undo'), undefined);
+    assert.deepEqual(await reopened.listProjectRoots(untouched.createdMatterId!), []);
+    const edited = (await reopened.getSessionIntake('legacy-edit'))!;
+    await db.query('UPDATE pier_intake_legacy.pier_matters SET summary=$1 WHERE id=$2', [
+      'Changed scope',
+      edited.createdMatterId,
+    ]);
+    assert.equal((await recovered.show('legacy-edit')).manualOverride, false);
+    assert.equal((await recovered.show('legacy-edit')).canUndo, false);
+    await assert.rejects(async () => reopened.undoIntake(edited), { code: 'intake_undo_unsafe' });
+    // Real SQL edits isolate the snapshot predicate from API manual-override marking.
+    for (const summary of ['Changed scope', '']) {
+      const sessionId = `snapshot-${summary || 'clear'}`;
+      const requestId = randomUUID();
+      await reopened.startIntake(requestId, process.cwd());
+      await recovered.created(requestId, sessionId);
+      const created = await recovered.route(requestId, {
+        decision: 'create_matter',
+        title: 'Snapshot',
+        goal: 'Initial scope',
+      });
+      assert.equal((await recovered.show(sessionId)).canUndo, true);
+      await db.query('UPDATE pier_intake_legacy.pier_matters SET summary=$1 WHERE id=$2', [
+        summary,
+        created.createdMatterId,
+      ]);
+      assert.equal((await recovered.show(sessionId)).manualOverride, false);
+      assert.equal((await recovered.show(sessionId)).canUndo, false);
+      await assert.rejects(async () => reopened.undoIntake(created), {
+        code: 'intake_undo_unsafe',
+      });
+    }
+  } finally {
+    await recovered.close();
+    await reopened.close();
+  }
+});
+
 test(
   '1. Official plugin stores (cron, matters, usage) pass identical symmetric contracts on SQLite and PostgreSQL',
   { timeout: 60_000 },
@@ -1426,6 +1584,7 @@ test(
         { plugin_id: 'matters', version: 10 },
         { plugin_id: 'matters', version: 11 },
         { plugin_id: 'matters', version: 12 },
+        { plugin_id: 'matters', version: 13 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

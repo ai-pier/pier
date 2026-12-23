@@ -544,6 +544,8 @@ pier matter handover "$MATTER_ID" \
 
 自动归组时用 `matter_intake_candidates` 查询候选，再用 `matter_route` 提交归组决定。遇到 `waiting_user_confirmation` 时，等待用户确认后再派发。新增共享记忆可向 `POST /api/matters/:matterId/memory` 提交标题和内容，由服务端分配唯一键。指定键编辑仍用 `PUT /api/matters/:matterId/memory/:key`。
 
+自动归组的 `create_matter` 会将 `goal`（输入上限 1000 字）写入事项简介 `matters.summary`（省略时为空，不复读标题），会话摘要仍限 500 字；直接归组、回执前 pending 重放与卡片确认均一致。SQLite 幂等补列与 PostgreSQL v13 迁移保存初始简介，未改动时可安全撤销，修改或清空初始简介后拒绝撤销，历史空简介仍兼容。直接升级主控或卡片确认时，仅当此前实质调研/讨论已形成确认目标、核实事实、范围或约束才引导沉淀共享记忆，首轮直接开工或未定结论则跳过，不复读 `title`/`goal`；先用 `matter_context`（CLI：`pier matter show <matterId>`）去重父事项/已有记忆，再按需用 `matter_memory_upsert`（CLI：`pier matter memory <matterId> --set <key> --title ... --content ...`）记录。加入已有事项仅增量补充本轮新增的已确认结论，不覆盖已有记忆；仅写客观事实与已定结论，不堆聊天流水账，派 `plan` 盲出方案前勿写入主控个人草案或倾向。
+
 所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（包含统一自举端点 `POST /api/matters/bootstrap` 与原子主控交接端点 `POST /api/matters/:matterId/handover`，受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
 
 ### 卸载插件与自定义记忆后端（嵌入式 Hub）

@@ -468,7 +468,7 @@ export class MattersStore {
       CREATE TABLE IF NOT EXISTS matter_intakes (
         request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
         decision TEXT, pending_json TEXT, target_matter_id TEXT, duplicate_session_id TEXT,
-        created_matter_id TEXT, created_title TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
+        created_matter_id TEXT, created_title TEXT, created_summary TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
         suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone INTEGER NOT NULL DEFAULT 0,
         input_rev INTEGER NOT NULL DEFAULT 0, manual_override INTEGER NOT NULL DEFAULT 0,
         pending_wakeup_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -489,6 +489,10 @@ export class MattersStore {
         PRIMARY KEY(delegation_id, request_id)
       );`);
     // Safe idempotent migration for pre-existing matters.sqlite databases.
+    const intakeCols = this.db.prepare("PRAGMA table_info('matter_intakes')").all();
+    if (!intakeCols.some((c) => c.name === 'created_summary')) {
+      this.db.exec('ALTER TABLE matter_intakes ADD COLUMN created_summary TEXT');
+    }
     const matterCols = new Set(
       (this.db.prepare("PRAGMA table_info('matters')").all() as Array<{ name: string }>).map(
         (c) => c.name,
@@ -732,14 +736,22 @@ export class MattersStore {
     return this.transaction(() => {
       const saved = this.writeIntake(record);
       if (placement) {
-        const { createdMatterId, createdTitle, sessionId, targetMatterId, requestId, updatedAt } =
-          saved;
+        const {
+          createdMatterId,
+          createdTitle,
+          createdSummary,
+          sessionId,
+          targetMatterId,
+          requestId,
+          updatedAt,
+        } = saved;
         if (createdMatterId)
           this.db.prepare(sql.create).run({
             $1: createdMatterId,
             $2: createdTitle!,
-            $3: placement.parentId ?? null,
-            $4: updatedAt,
+            $3: createdSummary ?? '',
+            $4: placement.parentId ?? null,
+            $5: updatedAt,
           });
         if (
           !this.db
