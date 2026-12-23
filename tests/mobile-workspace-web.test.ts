@@ -358,7 +358,7 @@ async function checkDrawer(page: Page, name: string) {
     const parent = box('.session-list .runtime-badge');
     return {
       scopeFits:
-        scope.length === 4 &&
+        scope.length === 5 &&
         scope.every(
           (r, i) =>
             r.height >= 28 &&

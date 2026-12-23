@@ -316,6 +316,43 @@ test('ModelCatalogCache expires effort=false after no-effort max age and never s
   assert.equal(emptyCalls, 2);
   assert.equal(secondLoaded.controls?.effort, true);
 
+  // 1b. Current-only reply catalog ({ models: [], current }) caches in memory for matching revision,
+  // refreshes when revision changes, and is never persisted to disk as an empty snapshot
+  let currentOnlyCalls = 0;
+  const replyKey = ['reply', 'codexlike', 's1'];
+  const rCur1 = await cache.read(
+    replyKey,
+    async () => {
+      currentOnlyCalls += 1;
+      return { models: [], current: { model: `native-${currentOnlyCalls}` } };
+    },
+    false,
+    'rev-1',
+  );
+  assert.equal(rCur1.current?.model, 'native-1');
+  const rCur2 = await cache.read(
+    replyKey,
+    async () => {
+      currentOnlyCalls += 1;
+      return { models: [], current: { model: `native-${currentOnlyCalls}` } };
+    },
+    false,
+    'rev-1',
+  );
+  assert.equal(rCur2.current?.model, 'native-1');
+  assert.equal(currentOnlyCalls, 1);
+  const rCurRev2 = await cache.read(
+    replyKey,
+    async () => {
+      currentOnlyCalls += 1;
+      return { models: [], current: { model: `native-${currentOnlyCalls}` } };
+    },
+    false,
+    'rev-2',
+  );
+  assert.equal(rCurRev2.current?.model, 'native-2');
+  assert.equal(currentOnlyCalls, 2);
+
   // 2. controls.effort=false serves briefly while fresh, then synchronously refreshes after modelCatalogNoEffortMaxAgeMs (not 24h!)
   let phase = 0;
   const noEffortKey = ['local', 'provider', 'upgrading-gw'];

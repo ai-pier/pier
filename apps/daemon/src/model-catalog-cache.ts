@@ -51,8 +51,11 @@ function catalogFreshMs(catalog: z.infer<typeof catalogSchema>): number {
   return catalog.controls?.effort === false ? modelCatalogNoEffortFreshMs : modelCatalogFreshMs;
 }
 
-function catalogMaxAgeMs(catalog: z.infer<typeof catalogSchema>): number {
-  if (catalog.models.length === 0) return 0;
+function catalogMaxAgeMs(
+  catalog: z.infer<typeof catalogSchema>,
+  allowEmptyWithCurrent = false,
+): number {
+  if (catalog.models.length === 0 && !allowEmptyWithCurrent) return 0;
   return catalog.controls?.effort === false ? modelCatalogNoEffortMaxAgeMs : modelCatalogMaxAgeMs;
 }
 
@@ -118,9 +121,9 @@ export class ModelCatalogCache {
     const entry = this.entries.get(key);
     if (!refresh && entry) {
       const age = this.age(entry);
-      const maxAge = catalogMaxAgeMs(entry.catalog);
+      const currentMatches = revision === entry.revision && entry.current !== undefined;
+      const maxAge = catalogMaxAgeMs(entry.catalog, currentMatches);
       if (age < maxAge) {
-        const currentMatches = revision === entry.revision && entry.current !== undefined;
         if (
           age >= catalogFreshMs(entry.catalog) ||
           (revision !== undefined && entry.revision !== revision)
