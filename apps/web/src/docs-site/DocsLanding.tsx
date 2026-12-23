@@ -112,7 +112,7 @@ export function DocsLanding({
           <div className="hero-eyebrow" data-testid="hero-eyebrow">
             <span>{isEn ? 'Multi-Device Workbench' : '多设备 Agent 工作台'}</span>
             <span>·</span>
-            <span>{isEn ? '10 Official Plugins' : '10 大官方插件'}</span>
+            <span>{isEn ? '11 Official Plugins' : '11 大官方插件'}</span>
             <span>·</span>
             <span>MIT Open Source</span>
           </div>
@@ -254,12 +254,12 @@ export function DocsLanding({
           <h2>
             {isEn
               ? 'Six Complete Guides — From 1-Minute Setup & 10 Plugins to Platform Scale'
-              : '六大核心场景指南 — 从 1 分钟开箱、10 大插件到团队平台化'}
+              : '六大核心场景指南 — 从 1 分钟开箱、11 大插件到团队平台化'}
           </h2>
           <p>
             {isEn
-              ? 'Everything you need to start out of the box, use the 10 official cross-device plugins, pair machines over LAN HTTPS or Tailscale, customize with extensions, or centralize for your org.'
-              : '清晰回答如何 1 行开箱、用好 10 大跨设备插件工作台、局域网 HTTPS 或 Tailscale 多机互联与手机直连、自主定制开发及企业平台化托管。'}
+              ? 'Everything you need to start out of the box, use the 11 official cross-device plugins, pair machines over LAN HTTPS or Tailscale, customize with extensions, or centralize for your org.'
+              : '清晰回答如何 1 行开箱、用好 11 大跨设备插件工作台、局域网 HTTPS 或 Tailscale 多机互联与手机直连、自主定制开发及企业平台化托管。'}
           </p>
         </div>
 

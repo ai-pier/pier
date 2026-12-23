@@ -1016,6 +1016,9 @@ export function createExampleSource(
   let retroController:
     | import('./docs-site/showcase/ShowcaseRetroWallPlugin.tsx').ShowcaseRetroHotSwapController
     | null = null;
+  let overviewController:
+    | import('./docs-site/showcase/ShowcaseOverviewPlugin.tsx').ShowcaseOverviewController
+    | null = null;
 
   return {
     client,
@@ -1028,10 +1031,15 @@ export function createExampleSource(
       onRetroControllerReady: (ctrl) => {
         retroController = ctrl;
       },
+      onOverviewControllerReady: (ctrl) => {
+        overviewController = ctrl;
+      },
     }),
     onSelectShowcaseStep: (stepId: string) => {
       if (stepId === 'custom-plugin') retroController?.activateStep();
       else retroController?.deactivateStep();
+      if (stepId === 'overview') overviewController?.activateStep();
+      else overviewController?.deactivateStep();
     },
     disconnect: source.disconnect,
     reconnect: source.reconnect,

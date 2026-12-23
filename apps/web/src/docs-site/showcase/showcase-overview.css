@@ -1,0 +1,396 @@
+/* Overview (Stage ⑥ / Demo Step 05) — light on-demand hint + 2 minimal decision cards */
+.ov-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid color-mix(in srgb, var(--link-color) 30%, var(--border-default));
+  background: color-mix(in srgb, var(--link-color) 7%, var(--bg-elevated));
+  color: var(--ink-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  animation: ov-rise 0.22s ease-out;
+  min-width: 0;
+}
+
+.ov-hint-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--dot-attention);
+  flex-shrink: 0;
+}
+
+.ov-hint-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ov-hint-btn,
+.ov-batch-send {
+  border: 0;
+  border-radius: 99px;
+  background: var(--link-color);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 0 12px;
+  min-height: 28px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ov-hint-btn:hover,
+.ov-batch-send:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+[data-theme='dark'] .ov-hint-btn,
+[data-theme='dark'] .ov-batch-send {
+  color: #0b1120;
+}
+
+[data-theme='dark'] .ov-done-icon {
+  color: #052e16;
+}
+
+.ov-hint-btn:focus-visible,
+.ov-batch-send:focus-visible,
+.ov-chip:focus-visible,
+.ov-ghost-btn:focus-visible,
+.ov-batch-prefill:focus-visible {
+  outline: 2px solid var(--link-color);
+  outline-offset: 2px;
+}
+
+.ov-board {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  color: var(--ink-primary);
+  container-type: inline-size;
+}
+
+.ov-board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-board-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  min-width: 0;
+}
+
+.ov-count-pill {
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tone-attention);
+  background: var(--tone-attention-bg);
+  border: 1px solid var(--tone-attention-border);
+  white-space: nowrap;
+}
+
+.ov-count-pill.is-clear {
+  color: var(--tone-running);
+  background: var(--tone-running-bg);
+  border-color: color-mix(in srgb, var(--tone-running) 30%, transparent);
+}
+
+.ov-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border-default);
+  border-radius: 99px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  padding: 0 10px;
+  min-height: 26px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ov-ghost-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.ov-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ov-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-xs);
+  min-width: 0;
+  animation: ov-rise 0.2s ease-out;
+}
+
+.ov-card.is-decided {
+  background: color-mix(in srgb, var(--tone-running) 6%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--tone-running) 28%, var(--border-default));
+}
+
+.ov-card-matter {
+  font-size: 11px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ov-card-question {
+  font-size: 13.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.ov-card-context {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ov-card-decided {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--tone-running);
+  overflow-wrap: anywhere;
+}
+
+.ov-card-decided svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ov-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.ov-chip {
+  border: 1px solid var(--border-strong);
+  border-radius: 99px;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0 11px;
+  min-height: 30px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.ov-chip:hover {
+  border-color: var(--link-color);
+  background: color-mix(in srgb, var(--link-color) 8%, var(--bg-canvas));
+}
+
+.ov-done {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 14px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid color-mix(in srgb, var(--tone-running) 30%, var(--border-default));
+  background: color-mix(in srgb, var(--tone-running) 8%, var(--bg-elevated));
+  color: var(--ink-primary);
+  font-size: 13px;
+  animation: ov-rise 0.22s ease-out;
+}
+
+.ov-done strong {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ov-done-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 99px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--tone-running);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.ov-batch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-batch-prefill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 99px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  padding: 0 10px;
+  min-height: 32px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ov-batch-prefill:hover {
+  border-color: var(--link-color);
+  color: var(--link-color);
+}
+
+.ov-batch-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 99px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 12px;
+}
+
+.ov-batch-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.ov-batch-input:focus {
+  outline: none;
+  border-color: var(--link-color);
+}
+
+.ov-batch-send {
+  min-height: 32px;
+  flex-shrink: 0;
+}
+
+.ov-batch-send:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ov-batch-note {
+  margin: -4px 0 0;
+  font-size: 11.5px;
+  color: var(--tone-attention);
+}
+
+.ov-quote {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+@keyframes ov-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-hint,
+  .ov-card,
+  .ov-done {
+    animation: none;
+  }
+}
+
+/* /demo/ Step 05 placements: sidebar hint on wide layouts, thread hint on narrow ones */
+.ov-hint.is-sidebar {
+  margin: 2px 0 8px;
+}
+
+.ov-hint.is-thread {
+  display: none;
+  margin: 8px 12px 0;
+}
+
+.sc-ov-view {
+  height: 100%;
+  overflow-y: auto;
+  padding: 28px 20px 32px;
+  background: var(--bg-canvas);
+}
+
+.sc-ov-view .ov-board {
+  max-width: 760px;
+  margin: 0 auto;
+}
+
+@media (max-width: 760px) {
+  .ov-hint.is-thread {
+    display: flex;
+  }
+  .sc-ov-view {
+    padding: 14px 12px 24px;
+  }
+}
+
+/* Narrow board (phone, homepage mobile simulator, slim rails) — stack cards, wrap batch bar */
+@container (max-width: 520px) {
+  .ov-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ov-batch {
+    flex-wrap: wrap;
+  }
+  .ov-batch-input {
+    flex: 1 1 100%;
+    order: 3;
+    height: 38px;
+  }
+  .ov-batch-prefill,
+  .ov-batch-send {
+    min-height: 36px;
+  }
+  .ov-batch-send {
+    margin-left: auto;
+  }
+  .ov-chip {
+    min-height: 38px;
+  }
+}

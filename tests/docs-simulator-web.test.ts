@@ -303,16 +303,17 @@ test(
 
     const eyebrowText = await desktopPage.getByTestId('hero-eyebrow').innerText();
     assert.match(eyebrowText, /多设备 Agent 工作台/);
-    assert.match(eyebrowText, /10 大官方插件/);
+    assert.match(eyebrowText, /11 大官方插件/);
     assert.equal(await desktopPage.locator('select, datalist').count(), 0);
     assert.equal(await desktopPage.locator('[data-testid="hero-cta-row"] > *').count(), 2);
 
-    // Verify 5-stage progress pills in public build
+    // Verify 6-stage progress pills in public build
     assert.match(await desktopPage.getByTestId('lw-stage-pill-1').innerText(), /单个会话/);
     assert.match(await desktopPage.getByTestId('lw-stage-pill-2').innerText(), /升级事项/);
     assert.match(await desktopPage.getByTestId('lw-stage-pill-3').innerText(), /多事项隔离/);
     assert.match(await desktopPage.getByTestId('lw-stage-pill-4').innerText(), /多设备联合/);
     assert.match(await desktopPage.getByTestId('lw-stage-pill-5').innerText(), /自写插件魔改/);
+    assert.match(await desktopPage.getByTestId('lw-stage-pill-6').innerText(), /总览/);
 
     // Stage 1 initial cleanliness: zero Matter tree, zero Memory panel, zero "主控" wording, 1 device online
     assert.equal(await desktopPage.getByTestId('lw-matter-switcher').count(), 0);

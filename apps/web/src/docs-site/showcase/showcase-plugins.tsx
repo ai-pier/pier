@@ -16,6 +16,10 @@ import {
 import { ShowcaseChannelView } from './ShowcaseChannelView.tsx';
 import { ShowcaseLiveMatterStrip, ShowcaseMatterSidebar } from './ShowcaseLiveMatterStrip.tsx';
 import {
+  createShowcaseOverviewPlugin,
+  type ShowcaseOverviewController,
+} from './ShowcaseOverviewPlugin.tsx';
+import {
   ShowcaseCronView,
   ShowcaseDecisionCard,
   ShowcaseUsageView,
@@ -61,6 +65,7 @@ export interface ShowcasePluginsOptions {
   readonly overlay?: DocsOverlayManifest | null;
   readonly onInjectInboundContext?: (sessionId: string, text: string) => void;
   readonly onRetroControllerReady?: (controller: ShowcaseRetroHotSwapController) => void;
+  readonly onOverviewControllerReady?: (controller: ShowcaseOverviewController) => void;
 }
 
 export function createShowcasePlugins(
@@ -401,8 +406,11 @@ export function createShowcasePlugins(
   };
 
   const retroWallPlugin = createShowcaseRetroWallPlugin(locale, options.onRetroControllerReady);
+  // Registered first so its on-demand hint sits at the very top of the sidebar.
+  const overviewPlugin = createShowcaseOverviewPlugin(options.onOverviewControllerReady);
 
   const basePlugins: BuiltinWebPlugin[] = [
+    overviewPlugin,
     mattersPlugin,
     cronPlugin,
     usagePlugin,

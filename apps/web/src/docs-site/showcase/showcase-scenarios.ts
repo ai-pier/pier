@@ -2,7 +2,12 @@ import type { Message } from '@ai-pier/core';
 import { bundledPluginDisplay } from '../../../../../plugins/catalog.ts';
 import type { UiLocale } from '../../i18n.tsx';
 
-export type ShowcaseStepId = 'context' | 'matters' | 'ecosystem' | 'custom-plugin';
+export type ShowcaseStepId = 'context' | 'matters' | 'ecosystem' | 'custom-plugin' | 'overview';
+
+/** On-demand Step 05 Overview workspace view; its key is `<pluginId>:<viewId>`. */
+export const SHOWCASE_OVERVIEW_PLUGIN_ID = 'showcase-overview';
+export const SHOWCASE_OVERVIEW_VIEW_ID = 'overview';
+export const SHOWCASE_OVERVIEW_VIEW_KEY = `${SHOWCASE_OVERVIEW_PLUGIN_ID}:${SHOWCASE_OVERVIEW_VIEW_ID}`;
 
 export interface ShowcaseStepSpec {
   id: ShowcaseStepId;
@@ -58,6 +63,7 @@ export function resolveActiveShowcaseStep(
   view: string,
   selectedSessionId?: string,
 ): ShowcaseStepId {
+  if (view === SHOWCASE_OVERVIEW_VIEW_KEY) return 'overview';
   if (view === 'plugins' || view === 'cron:automations' || view === 'usage:dashboard') {
     return 'ecosystem';
   }
@@ -250,6 +256,18 @@ export const showcaseStepsByLocale: Record<UiLocale, readonly ShowcaseStepSpec[]
       targetSessionId: SHOWCASE_PRIMARY_SESSION_ID,
       explicitActive: true,
     },
+    {
+      id: 'overview',
+      index: '05',
+      name: '总览',
+      compactName: '总览',
+      shortName: '总览',
+      principle: '刚来的时候你甚至看不到它，不用担心要学一堆新概念；它会在需要的时候出现。',
+      actionHint: '两个事项都在等你拍板：点浮现的「打开总览」，一键或一句话把两张卡一起拍完。',
+      targetView: 'console',
+      targetSessionId: SHOWCASE_PRIMARY_SESSION_ID,
+      explicitActive: true,
+    },
   ],
   en: [
     {
@@ -300,6 +318,20 @@ export const showcaseStepsByLocale: Record<UiLocale, readonly ShowcaseStepSpec[]
         'Hot-swap theme, bubble pills, message actions, and side pane tabs in ~25 lines — disable anytime to restore pure UI while keeping saved cards.',
       actionHint:
         'Toggle pier-plugin-retro-wall above to pin assistant takeaways into the Retro Wall, export Markdown, and inspect the ~25-line source.',
+      targetView: 'console',
+      targetSessionId: SHOWCASE_PRIMARY_SESSION_ID,
+      explicitActive: true,
+    },
+    {
+      id: 'overview',
+      index: '05',
+      name: 'Overview',
+      compactName: 'Overview',
+      shortName: 'Overview',
+      principle:
+        "You won't even see it on day one—no extra concepts to learn. It simply shows up when you need it.",
+      actionHint:
+        'Two Matters are waiting on you: click the Open Overview hint, then clear both cards with one tap each or one line.',
       targetView: 'console',
       targetSessionId: SHOWCASE_PRIMARY_SESSION_ID,
       explicitActive: true,
