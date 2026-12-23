@@ -2,7 +2,7 @@ import type { Message } from '@ai-pier/core';
 import { bundledPluginDisplay } from '../../../../../plugins/catalog.ts';
 import type { UiLocale } from '../../i18n.tsx';
 
-export type ShowcaseStepId = 'context' | 'matters' | 'ecosystem';
+export type ShowcaseStepId = 'context' | 'matters' | 'ecosystem' | 'custom-plugin';
 
 export interface ShowcaseStepSpec {
   id: ShowcaseStepId;
@@ -14,6 +14,7 @@ export interface ShowcaseStepSpec {
   actionHint: string;
   targetView: 'console' | 'plugins';
   targetSessionId?: string;
+  explicitActive?: boolean;
 }
 
 export const SHOWCASE_PRIMARY_SESSION_ID = 'demo-mac-codex';
@@ -236,6 +237,19 @@ export const showcaseStepsByLocale: Record<UiLocale, readonly ShowcaseStepSpec[]
         '在「插件管理」与「定时任务」直接体验一句话代配，在「更多 → 用量」和「通道」查看统计与默认网关。',
       targetView: 'plugins',
     },
+    {
+      id: 'custom-plugin',
+      index: '04',
+      name: '自写插件魔改',
+      compactName: '自写插件魔改',
+      shortName: '自写插件',
+      principle: '25 行自写插件热插拔改样式、改交互、改功能；关闭瞬间还原纯净原貌且保留数据。',
+      actionHint:
+        '点顶部开关热挂载 pier-plugin-retro-wall，把助手结论一键收入右侧复盘墙并查看真实源码。',
+      targetView: 'console',
+      targetSessionId: SHOWCASE_PRIMARY_SESSION_ID,
+      explicitActive: true,
+    },
   ],
   en: [
     {
@@ -275,6 +289,20 @@ export const showcaseStepsByLocale: Record<UiLocale, readonly ShowcaseStepSpec[]
       actionHint:
         'Try one-line setup in Plugins & Cron, then check cross-device Usage under More or default Gateways.',
       targetView: 'plugins',
+    },
+    {
+      id: 'custom-plugin',
+      index: '04',
+      name: 'Custom Plugin Hot-Swap',
+      compactName: 'Custom Plugin',
+      shortName: 'Plugin',
+      principle:
+        'Hot-swap theme, bubble pills, message actions, and side pane tabs in ~25 lines — disable anytime to restore pure UI while keeping saved cards.',
+      actionHint:
+        'Toggle pier-plugin-retro-wall above to pin assistant takeaways into the Retro Wall, export Markdown, and inspect the ~25-line source.',
+      targetView: 'console',
+      targetSessionId: SHOWCASE_PRIMARY_SESSION_ID,
+      explicitActive: true,
     },
   ],
 };

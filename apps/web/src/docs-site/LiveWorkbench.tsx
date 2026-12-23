@@ -10,6 +10,13 @@ import {
   LiveWorkbenchMobileDrawer,
   LiveWorkbenchRail,
 } from './LiveWorkbenchRail.tsx';
+import { RETRO_PLUGIN_ID, createStage5Nodes } from './showcase/retro-wall-source.ts';
+import {
+  RetroPinIcon,
+  ShowcaseRetroSourceDrawer,
+  ShowcaseRetroWallPanel,
+} from './showcase/ShowcaseRetroWallPanel.tsx';
+import { useLiveRetroWall } from './useLiveRetroWall.ts';
 import { useLiveWorkbenchSim } from './useLiveWorkbenchSim.ts';
 
 export interface LiveWorkbenchProps {
@@ -40,6 +47,7 @@ function PhoneIcon() {
 
 export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveWorkbenchProps) {
   const sim = useLiveWorkbenchSim(locale, overlay);
+  const retro = useLiveRetroWall(locale);
   const {
     onboardingStage,
     stageSteps,
@@ -56,9 +64,19 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
   } = sim;
 
   const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
-  const [mobileDrawer, setMobileDrawer] = useState<'none' | 'matters' | 'memory'>('none');
+  const [mobileDrawer, setMobileDrawer] = useState<'none' | 'matters' | 'memory' | 'retro'>('none');
   const [activeMetricId, setActiveMetricId] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
+
+  const isStage5 = onboardingStage === 5;
+  const isRetroActive = isStage5 && retro.enabled;
+  const displayedNodes = isStage5 ? createStage5Nodes(retro.enabled) : current.nodes;
+
+  useEffect(() => {
+    if (!isRetroActive && mobileDrawer === 'retro') {
+      setMobileDrawer('none');
+    }
+  }, [isRetroActive, mobileDrawer]);
 
   useEffect(() => {
     if (!current.pdfPreviewOpen && mobileDrawer === 'none') return;
@@ -83,7 +101,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
     return () => window.cancelAnimationFrame(rafId);
   }, [current.messages, activeMatterId, viewportMode, mobileDrawer, onboardingStage]);
 
-  const toggleMobileDrawer = (target: 'matters' | 'memory') => {
+  const toggleMobileDrawer = (target: 'matters' | 'memory' | 'retro') => {
     setMobileDrawer((cur) => {
       const next = cur === target ? 'none' : target;
       if (next === 'memory') {
@@ -97,22 +115,29 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
   const composerValue = current.draftText || sim.prefilledPrompt;
   const showMobileNewMem = current.memoryFlash || current.memoryUnread;
 
-  const statusPillText =
-    devicesOnline === 2
+  const statusPillText = isRetroActive
+    ? isEn
+      ? `${RETRO_PLUGIN_ID} · Hot-Swapped`
+      : `${RETRO_PLUGIN_ID} · 已热挂载`
+    : isStage5
       ? isEn
-        ? '2 devices online · Federated'
-        : '2 台设备在线 · 跨机联邦'
-      : isStage1Plain
+        ? 'Pure Core · Plugin Ready'
+        : '纯净原生工作台 · 待挂载插件'
+      : devicesOnline === 2
         ? isEn
-          ? '1 device online · Native direct'
-          : '1 台设备在线 · 原生直连'
-        : hasMatterB
+          ? '2 devices online · Federated'
+          : '2 台设备在线 · 跨机联邦'
+        : isStage1Plain
           ? isEn
-            ? '2 Isolated Matters'
-            : '多事项独立记忆'
-          : isEn
-            ? '1 device online · Matter Active'
-            : '1 台设备在线 · 事项已启用';
+            ? '1 device online · Native direct'
+            : '1 台设备在线 · 原生直连'
+          : hasMatterB
+            ? isEn
+              ? '2 Isolated Matters'
+              : '多事项独立记忆'
+            : isEn
+              ? '1 device online · Matter Active'
+              : '1 台设备在线 · 事项已启用';
 
   return (
     <section
@@ -128,6 +153,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
         data-stage={current.stage}
         data-matter={activeMatterId}
         data-viewport={viewportMode}
+        data-retro-plugin={isRetroActive ? 'active' : 'off'}
       >
         <div className="lw-topbar" data-testid="lw-topbar">
           <div className="lw-topbar-left">
@@ -184,6 +210,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               data-testid="lw-reset-btn"
               onClick={() => {
                 setMobileDrawer('none');
+                retro.resetAll();
                 sim.resetAll();
               }}
             >
@@ -196,7 +223,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
         <nav
           className="lw-stage-bar"
           data-testid="lw-stage-bar"
-          aria-label={isEn ? '4-Stage Progressive Onboarding' : '四阶渐进式上手进度'}
+          aria-label={isEn ? '5-Stage Progressive Onboarding' : '五阶渐进式上手进度'}
         >
           {stageSteps.map((step, idx) => {
             const isCurrent = step.id === onboardingStage;
@@ -227,6 +254,50 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
             );
           })}
         </nav>
+
+        {isStage5 && (
+          <div
+            className={'rw-hotswap-bar' + (isRetroActive ? ' is-active' : '')}
+            data-testid="lw-retro-hotswap-bar"
+          >
+            <div className="rw-hotswap-info">
+              <span className="rw-hotswap-badge">{RETRO_PLUGIN_ID}</span>
+              <span className="rw-hotswap-desc">
+                {isEn
+                  ? 'Retro Wall + Custom Theme · live hot-swap demo'
+                  : '复盘收藏墙 + 自定义主题 · 三层热插拔演示'}
+              </span>
+            </div>
+            <div className="rw-hotswap-actions">
+              <button
+                type="button"
+                className={'rw-toggle-btn' + (isRetroActive ? ' is-enabled' : '')}
+                data-testid="lw-retro-toggle-btn"
+                aria-pressed={isRetroActive}
+                onClick={retro.togglePlugin}
+              >
+                <span>
+                  {isRetroActive
+                    ? isEn
+                      ? 'Disable Plugin (Restore Pure UI)'
+                      : '关闭插件（恢复纯净原貌）'
+                    : isEn
+                      ? `Enable Custom Plugin (${RETRO_PLUGIN_ID})`
+                      : `启用自写插件（${RETRO_PLUGIN_ID}）`}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="rw-mini-btn"
+                data-testid="lw-retro-source-btn"
+                onClick={retro.openSource}
+              >
+                <Icon name="code" size={12} />
+                <span>{isEn ? 'View Plugin Source (~25 lines)' : '查看插件源码（~25 行）'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="lw-mobile-bar" data-testid="lw-mobile-bar">
           <button
@@ -272,9 +343,23 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               )}
             </button>
           )}
+          {isRetroActive && (
+            <button
+              type="button"
+              className={'lw-mobile-pill' + (mobileDrawer === 'retro' ? ' is-active' : '')}
+              data-testid="lw-mobile-retro-trigger"
+              aria-expanded={mobileDrawer === 'retro'}
+              onClick={() => toggleMobileDrawer('retro')}
+            >
+              <RetroPinIcon size={13} />
+              <span>
+                {isEn ? `Retro (${retro.items.length}) ▾` : `复盘墙 (${retro.items.length}) ▾`}
+              </span>
+            </button>
+          )}
         </div>
 
-        <div className="lw-body">
+        <div className={'lw-body' + (isRetroActive ? ' has-retro-pane' : '')}>
           <LiveWorkbenchRail
             locale={locale}
             isEn={isEn}
@@ -287,7 +372,7 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
             matterSummaries={sim.matterSummaries}
             onSelectMatter={sim.setActiveMatterId}
             onAddSecondMatter={() => sim.jumpToStage(3)}
-            nodes={current.nodes}
+            nodes={displayedNodes}
             memories={current.memories}
             memoryFlash={current.memoryFlash}
           />
@@ -314,6 +399,10 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
                 setMobileDrawer('none');
                 setViewportMode('mobile');
               }}
+              retroPluginActive={isRetroActive}
+              savedRetroIds={retro.savedIds}
+              onSaveRetroMessage={retro.saveMessage}
+              onRemoveRetroItem={retro.removeItem}
               feedRef={feedRef}
             />
 
@@ -326,9 +415,12 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               hasMatterB={hasMatterB}
               activeRule={activeRule}
               stage4Step={stageSteps[3]}
+              stage5Step={stageSteps[4]}
               stage4OverlayOptions={stage4OverlayOptions}
               composerValue={composerValue}
               actionPending={actionPending}
+              retroPluginEnabled={isRetroActive}
+              retroStatusMessage={isStage5 ? retro.statusMessage : ''}
               onDraftChange={(draftText) =>
                 sim.updateMatter(activeMatterId, (prev) => ({ ...prev, draftText }))
               }
@@ -337,12 +429,51 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               onJumpStage={sim.jumpToStage}
               onRetryAnotherRule={sim.retryAnotherRule}
               onRunStage4Overlay={sim.runStage4Overlay}
+              onToggleRetroPlugin={retro.togglePlugin}
               onJumpQuickStart={onJumpQuickStart}
-              onResetAll={sim.resetAll}
             />
           </div>
 
-          {mobileDrawer !== 'none' && (
+          {isRetroActive && (
+            <div className="lw-desktop-retro-slot" data-testid="lw-desktop-retro-slot">
+              <ShowcaseRetroWallPanel
+                locale={locale}
+                isEn={isEn}
+                items={retro.items}
+                statusMessage={retro.statusMessage}
+                onRemoveItem={retro.removeItem}
+                onOpenSource={retro.openSource}
+              />
+            </div>
+          )}
+
+          {mobileDrawer === 'retro' && isRetroActive && (
+            <div
+              className="lw-mobile-retro-backdrop"
+              data-testid="lw-mobile-retro-drawer"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setMobileDrawer('none');
+              }}
+            >
+              <div className="lw-mobile-retro-sheet" role="dialog" aria-modal="false">
+                <ShowcaseRetroWallPanel
+                  locale={locale}
+                  isEn={isEn}
+                  items={retro.items}
+                  statusMessage={retro.statusMessage}
+                  onRemoveItem={retro.removeItem}
+                  onOpenSource={() => {
+                    setMobileDrawer('none');
+                    retro.openSource();
+                  }}
+                  onClose={() => setMobileDrawer('none')}
+                  compact
+                />
+              </div>
+            </div>
+          )}
+
+          {(mobileDrawer === 'matters' || mobileDrawer === 'memory') && (
             <LiveWorkbenchMobileDrawer
               drawer={mobileDrawer}
               locale={locale}
@@ -355,13 +486,17 @@ export function LiveWorkbench({ locale, isEn, overlay, onJumpQuickStart }: LiveW
               matterSummaries={sim.matterSummaries}
               onSelectMatter={sim.setActiveMatterId}
               onAddSecondMatter={() => sim.jumpToStage(3)}
-              nodes={current.nodes}
+              nodes={displayedNodes}
               memories={current.memories}
               onClose={() => setMobileDrawer('none')}
             />
           )}
         </div>
       </div>
+
+      {retro.sourceOpen && (
+        <ShowcaseRetroSourceDrawer locale={locale} isEn={isEn} onClose={retro.closeSource} />
+      )}
 
       <LiveWorkbenchMetrics
         locale={locale}

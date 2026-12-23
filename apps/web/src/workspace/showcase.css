@@ -176,6 +176,10 @@
   align-items: stretch;
 }
 
+.showcase-cards.is-four-col {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .showcase-card {
   padding: 10px 12px;
   border-radius: var(--radius-md);

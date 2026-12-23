@@ -23,6 +23,7 @@ import {
   STAGE2_RELAY_EVENT,
 } from './live-workbench-engine.ts';
 import { createStage3Nodes, createStage4Nodes } from './live-workbench-engine-multi.ts';
+import { createStage5Messages, createStage5Nodes } from './showcase/retro-wall-source.ts';
 
 export interface MatterSimState {
   readonly stage: LiveSimStage;
@@ -179,6 +180,20 @@ export function hydrateMatterAForStage4(prev: MatterSimState, hasOverlay: boolea
     stage: 's4_ready',
     nodes: createStage4Nodes('ready'),
     messages: [createStage4IntroEvent(hasOverlay)],
+    draftText: '',
+    pdfPreviewOpen: false,
+  };
+}
+
+export function hydrateMatterAForStage5(
+  prev: MatterSimState,
+  pluginEnabled: boolean,
+): MatterSimState {
+  return {
+    ...prev,
+    stage: 's5_ready',
+    nodes: createStage5Nodes(pluginEnabled),
+    messages: createStage5Messages(),
     draftText: '',
     pdfPreviewOpen: false,
   };

@@ -11,18 +11,20 @@ import {
 export function ShowcaseGuide({
   view,
   selectedSessionId,
+  activeStepOverride,
   onSelectStep,
   onOpenProtocol,
 }: {
   view: string;
   selectedSessionId?: string;
+  activeStepOverride?: ShowcaseStepSpec['id'];
   onSelectStep(step: ShowcaseStepSpec): void;
   onOpenProtocol(): void;
 }) {
   const { locale, isEn, setLocale } = useLocale();
   const [compact, setCompact] = useState(true);
   const specs = showcaseStepsByLocale[locale];
-  const activeStepId = resolveActiveShowcaseStep(view, selectedSessionId);
+  const activeStepId = activeStepOverride ?? resolveActiveShowcaseStep(view, selectedSessionId);
   const standalone = isStandaloneShowcase();
 
   return (
@@ -123,7 +125,7 @@ export function ShowcaseGuide({
 
       {!compact && (
         <div className="showcase-drawer" data-testid="showcase-guide-drawer">
-          <div className="showcase-cards is-three-col">
+          <div className="showcase-cards is-four-col">
             {specs.map((spec) => {
               const active = spec.id === activeStepId;
               return (

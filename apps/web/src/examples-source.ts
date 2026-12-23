@@ -1013,6 +1013,10 @@ export function createExampleSource(
     update(updated, 'turn.completed', turnId);
   }
 
+  let retroController:
+    | import('./docs-site/showcase/ShowcaseRetroWallPlugin.tsx').ShowcaseRetroHotSwapController
+    | null = null;
+
   return {
     client,
     scenarioId,
@@ -1021,7 +1025,14 @@ export function createExampleSource(
     builtinPlugins: createShowcasePlugins(locale, {
       overlay,
       onInjectInboundContext: injectInboundContext,
+      onRetroControllerReady: (ctrl) => {
+        retroController = ctrl;
+      },
     }),
+    onSelectShowcaseStep: (stepId: string) => {
+      if (stepId === 'custom-plugin') retroController?.activateStep();
+      else retroController?.deactivateStep();
+    },
     disconnect: source.disconnect,
     reconnect: source.reconnect,
     close: () => {

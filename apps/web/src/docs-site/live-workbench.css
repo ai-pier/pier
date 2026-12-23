@@ -139,11 +139,11 @@
   border-color: var(--border-strong);
 }
 
-/* Mobile 2-pill light drawer bar (>=40px touch height) */
+/* Mobile light drawer bar (>=40px touch height) */
 .lw-mobile-bar {
   display: none;
-  padding: 5px 10px;
-  gap: 8px;
+  padding: 5px 8px;
+  gap: 6px;
   align-items: center;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-rail);
@@ -153,20 +153,32 @@
 .lw-mobile-pill {
   flex: 1 1 0;
   min-height: 40px;
-  padding: 0 10px;
+  padding: 0 7px;
   border-radius: 10px;
   border: 1px solid var(--border-default);
   background: var(--bg-canvas);
   color: var(--ink-primary);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   cursor: pointer;
   white-space: nowrap;
   min-width: 0;
+}
+
+.lw-mobile-pill svg {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+
+.lw-mobile-pill > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .lw-mobile-pill.is-active {

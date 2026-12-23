@@ -161,6 +161,11 @@ export function AnswerMessageArticle({
   resolveMessageActions,
   children,
 }: AnswerMessageArticleProps) {
+  const transform = useContext(BubbleTransformer);
+  const pluginPills = useMemo(
+    () => (isStreaming || message.presentation ? [] : (transform(message.text).pills ?? [])),
+    [isStreaming, message.presentation, message.text, transform],
+  );
   const excerpt = useMemo(
     () => (isStreaming ? null : buildAssistantMessageExcerpt(sessionId, message)),
     [isStreaming, sessionId, message],
@@ -178,6 +183,22 @@ export function AnswerMessageArticle({
     if (excerpt) onToggleMultiSelect?.(excerpt);
   };
 
+  const pillsNode =
+    pluginPills.length > 0 ? (
+      <div className="flow-answer-plugin-pills" data-testid="answer-plugin-pills">
+        {pluginPills.map((pill, index) => (
+          <span
+            key={`${pill.label}-${index}`}
+            data-tone={pill.tone}
+            className="flow-plugin-tag"
+            title={pill.title}
+          >
+            {pill.label}
+          </span>
+        ))}
+      </div>
+    ) : null;
+
   return (
     <article
       className={
@@ -190,6 +211,7 @@ export function AnswerMessageArticle({
       data-message-id={message.id}
       data-selectable-message={excerpt ? 'true' : undefined}
       data-selected={isSelected ? 'true' : undefined}
+      data-has-plugin-pills={pluginPills.length > 0 ? 'true' : undefined}
       onClick={
         canSelect
           ? (event) => {
@@ -203,10 +225,16 @@ export function AnswerMessageArticle({
       {canSelect ? (
         <>
           <SelectCheckbox checked={isSelected} isEn={isEn} onToggle={handleToggle} />
-          <div className="flow-msg-select-body">{children}</div>
+          <div className="flow-msg-select-body">
+            {pillsNode}
+            {children}
+          </div>
         </>
       ) : (
-        children
+        <>
+          {pillsNode}
+          {children}
+        </>
       )}
       {!multiSelectActive && excerpt && (
         <MessageActionBar

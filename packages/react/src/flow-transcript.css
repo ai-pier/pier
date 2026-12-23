@@ -406,3 +406,23 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+:where([data-pier-ui]) .flow-answer-plugin-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+:where([data-pier-ui]) .flow-plugin-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle, var(--pier-border, rgba(17, 24, 39, 0.14)));
+  background: var(--bg-subtle, var(--pier-subtle-fill, rgba(17, 24, 39, 0.05)));
+  color: var(--ink-secondary, var(--pier-muted, #52525b));
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
