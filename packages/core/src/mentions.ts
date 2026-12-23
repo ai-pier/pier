@@ -1,6 +1,14 @@
 import { parsePeerMessageEnvelope } from './peer-message.ts';
 import type { Agent, Detail } from './index.ts';
 import { clipSummaryText, summaryExchange } from './exchange-summary.ts';
+import { sanitizeFailureDetail } from './turn-failure-parse.ts';
+
+const GENERIC_FAILURE_SUMMARIES = new Set([
+  '本轮执行失败',
+  'turn failed',
+  'execution failed',
+  'failed',
+]);
 
 export const sessionMentionModes = ['auto', 'reference', 'summary'] as const;
 export type SessionMentionMode = (typeof sessionMentionModes)[number];
@@ -97,7 +105,23 @@ export function extractMentionDigest(detail: Detail): string {
   if (!rows.length) return statusTag ? statusTag.trim() : '暂无历史消息';
   const notice = terminalNotice?.presentation;
   if (notice?.kind === 'notice') {
-    return sanitizeInlineField(statusTag + notice.title, sessionMentionLimits.summaryChars);
+    const rawFailureDetail =
+      notice.status === 'failed'
+        ? (detail.lastFailure?.detail ?? detail.session.lastFailure?.detail)
+        : undefined;
+    const failureDetail = rawFailureDetail ? sanitizeFailureDetail(rawFailureDetail) : '';
+    const titleLower = notice.title.trim().toLowerCase();
+    const detailLower = failureDetail.toLowerCase();
+    const summary =
+      !failureDetail ||
+      GENERIC_FAILURE_SUMMARIES.has(detailLower) ||
+      detailLower === titleLower ||
+      titleLower.includes(detailLower)
+        ? notice.title
+        : !GENERIC_FAILURE_SUMMARIES.has(titleLower) && detailLower.includes(titleLower)
+          ? failureDetail
+          : `${notice.title}：${failureDetail}`;
+    return sanitizeInlineField(statusTag + summary, sessionMentionLimits.summaryChars);
   }
 
   const cleanProse = (raw: string) =>

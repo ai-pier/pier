@@ -11,7 +11,10 @@ const QUOTED_SECRET_RE = new RegExp(
   `(['"]?\\b(?:${SECRET_KEYS})\\b['"]?\\s*[:=]\\s*)(['"])((?:\\\\.|[^'"\\\\])+)\\2`,
   'gi',
 );
-const BARE_SECRET_RE = new RegExp(`\\b(${SECRET_KEYS})\\s*([:=])\\s*([^\\s,;'"}\\]\\)]+)`, 'gi');
+const BARE_SECRET_RE = new RegExp(
+  `\\b(${SECRET_KEYS})\\s*([:=])\\s*(?:\\[REDACTED\\]|[^\\s,;'"}\\]\\)]+)`,
+  'gi',
+);
 const RESET_CONTEXT_RE =
   /(?:try again|retry|resets?|available|resume|unlocks?|after|until)\b.{0,32}$/i;
 

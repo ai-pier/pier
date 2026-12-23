@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { conversationLimits, selectConversation } from '../src/agent-view.ts';
-import { extractMentionDigest, type Detail, type Message, type TurnSummary } from '../src/index.ts';
+import {
+  classifyTurnFailure,
+  extractMentionDigest,
+  type Detail,
+  type Message,
+  type TurnSummary,
+} from '../src/index.ts';
 
 const reason = '本轮上下文过长';
 const question = 'q'.repeat(1400);
@@ -328,4 +334,55 @@ test('a final answer retains its full budget when it shares a native item with t
   assert.equal(exchange.messages[2].phase, 'final_answer');
   assert.equal(exchange.omittedMessages, 1);
   assert.equal(extractMentionDigest(input), reason);
+});
+
+test('failed mention digest includes redacted lastFailure detail without leaking raw notice detail or repeating generic titles', () => {
+  const genericFailure = notice('reason', 'failed', '本轮执行失败');
+  const withSpecificFailure: Detail = {
+    ...detail([prompt, genericFailure]),
+    session: {
+      ...detail([prompt, genericFailure]).session,
+      activity: { state: 'failed' },
+    },
+    lastFailure: {
+      kind: 'unknown',
+      detail: 'workspace routing discovery failed (Bearer sk-1234567890abcdef)',
+      retryable: false,
+    },
+  };
+  assert.equal(
+    extractMentionDigest(withSpecificFailure),
+    '[执行失败] 本轮执行失败：workspace routing discovery failed (Bearer [REDACTED])',
+  );
+  assert.doesNotMatch(extractMentionDigest(withSpecificFailure), /PRIVATE|sk-1234567890/);
+
+  const withClassifiedBareSecret: Detail = {
+    ...withSpecificFailure,
+    lastFailure: classifyTurnFailure({
+      text: '本轮执行失败',
+      detail:
+        'upstream failed: api_key=top_secret_val password=hunter2 Authorization: Bearer sk-1234567890abcdef',
+    }),
+  };
+  const bareSecretDigest = extractMentionDigest(withClassifiedBareSecret);
+  assert.doesNotMatch(bareSecretDigest, /top_secret_val|hunter2|sk-1234567890|\[REDACTED\]\]/);
+  assert.match(bareSecretDigest, /api_key=\[REDACTED\]/);
+  assert.match(bareSecretDigest, /password=\[REDACTED\]/);
+
+  const withGenericFallback: Detail = {
+    ...withSpecificFailure,
+    lastFailure: { kind: 'unknown', detail: 'Turn failed', retryable: false },
+  };
+  assert.equal(extractMentionDigest(withGenericFallback), '[执行失败] 本轮执行失败');
+
+  const interrupted = notice('stop', 'interrupted', '本轮已中断');
+  const interruptedWithPriorFailure: Detail = {
+    ...detail([prompt, interrupted], 'interrupted'),
+    lastFailure: {
+      kind: 'unknown',
+      detail: 'stale error from previous turn',
+      retryable: false,
+    },
+  };
+  assert.equal(extractMentionDigest(interruptedWithPriorFailure), '本轮已中断');
 });

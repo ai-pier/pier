@@ -131,6 +131,18 @@ test('sanitizeFailureDetail redacts secrets and enforces bounded length', () => 
   assert.match(redactedJson, /"password":"\[REDACTED\]"/);
   assert.match(redactedJson, /"api_key":"\[REDACTED\]"/);
   assert.match(redactedJson, /password='\[REDACTED\]'/);
+
+  // Redaction must be strictly idempotent across repeated passes (no `[REDACTED]]` corruption).
+  for (const sample of [
+    'Request failed with api_key=sk_live_secret password=hunter2 secret=top_secret',
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig failed',
+    jsonPayload,
+  ]) {
+    const once = sanitizeFailureDetail(sample, 280);
+    const twice = sanitizeFailureDetail(once, 280);
+    assert.equal(twice, once, `sanitizeFailureDetail must be idempotent for: ${sample}`);
+    assert.doesNotMatch(twice, /\[REDACTED\]\]/);
+  }
 });
 
 test('classifyTurnFailure guards out-of-range numeric timestamps and ignores past prose dates without reset context', () => {
