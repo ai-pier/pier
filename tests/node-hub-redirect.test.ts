@@ -203,6 +203,7 @@ test('pier open --print redirects to Hub in node mode, supports --local escape h
   };
   delete baseEnv.SSH_CONNECTION;
   delete baseEnv.SSH_TTY;
+  delete baseEnv.SSH_CLIENT;
 
   const runOpen = (...args: string[]) =>
     runFile(process.execPath, [cliPath, 'open', ...args], { env: baseEnv });

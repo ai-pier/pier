@@ -400,24 +400,31 @@ export function registerWorkspaceCommands(cli: CliContext) {
     } finally {
       await storage.close();
     }
+    const { formatBrowserFallbackHint, formatSshPortForwardHint, isSshSession, openUrlInBrowser } =
+      await import('./browser-open.ts');
     if (opts.print) {
       console.log(targetUrl);
       if (redirectedToHub) {
         console.error('当前设备为采集节点，已直接指向主汇总中心（如需节点本机运维页请加 --local）');
-      } else {
-        const isSshSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
-        if (isLoopback && isSshSession) {
-          console.error(
-            `提示：检测到 SSH 远程会话，在本地浏览器打开前请先将 ${config.port} 端口转发到本地（ssh -N -L ${config.port}:127.0.0.1:${config.port} <user>@<host>）或开启 IDE 端口转发；也可改用 pier expose tailscale + pier open --tailscale --print。`,
-          );
-        }
+      } else if (isLoopback && isSshSession(process.env)) {
+        console.error(formatSshPortForwardHint(config.port));
       }
-    } else {
+      return;
+    }
+    const launch = await openUrlInBrowser(targetUrl, {
+      platform: process.platform,
+      env: process.env,
+    });
+    if (!launch.opened) {
+      console.log(targetUrl);
       if (redirectedToHub) {
         console.error('当前设备为采集节点，已直接指向主汇总中心（如需节点本机运维页请加 --local）');
       }
-      const { default: open } = await import('open');
-      await open(targetUrl);
+      console.error(formatBrowserFallbackHint(launch, { port: config.port, isLoopback }));
+      return;
+    }
+    if (redirectedToHub) {
+      console.error('当前设备为采集节点，已直接指向主汇总中心（如需节点本机运维页请加 --local）');
     }
   }
 }
