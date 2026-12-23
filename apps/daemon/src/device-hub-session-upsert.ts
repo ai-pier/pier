@@ -1,4 +1,4 @@
-import { PierError, type Session } from '@ai-pier/core';
+import { PierError, sourceIdPattern, type Session } from '@ai-pier/core';
 import type { EventStorage } from './storage/event-types.ts';
 import type { DevicesStorage } from './storage/types.ts';
 import { rpcError, sessionUpsertSchema } from './device-wire.ts';
@@ -27,8 +27,13 @@ export async function handleDeviceSessionUpsert(
     throw rpcError(new PierError('invalid_session', '单条会话增量同步参数无效。', 400));
   }
   const raw = parsed.data.session as Session & Record<string, unknown>;
-  if (!raw.id.endsWith('.' + raw.nativeId)) {
-    throw rpcError(new PierError('invalid_session', '会话 ID 与原生会话 ID 不一致。', 400));
+  const segments = raw.id.split('.');
+  if (
+    segments.length !== 3 ||
+    !sourceIdPattern.test(`${segments[0]}.${segments[1]}`) ||
+    segments[2] !== raw.nativeId
+  ) {
+    throw rpcError(new PierError('invalid_session', '会话 ID 结构与原生会话 ID 不一致。', 400));
   }
   const claimedDevice = raw.device;
   if (claimedDevice !== undefined) {

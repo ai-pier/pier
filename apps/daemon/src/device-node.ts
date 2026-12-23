@@ -111,6 +111,8 @@ export class DeviceNode {
   private deviceStreams = false;
   private pumping = false;
   private activePump?: Promise<void>;
+  private syncChain: Promise<void> = Promise.resolve();
+  private syncDepth = 0;
   private closed = false;
   private started = false;
   private attempts = 0;
@@ -222,39 +224,52 @@ export class DeviceNode {
   }
   /**
    * Immediately replicate a single resolved session to the connected Hub:
+   * - Serialized against in-flight `pump()` via `runSerializedSync` so an older
+   *   `catalog` snapshot can never overtake `session.upsert` and clobber it.
    * - Incremental `session.upsert` RPC when the Hub advertises `sessionUpsert`.
-   * - Immediate `pump()` fallback when connected to an older Hub.
+   * - Immediate `pumpOnce()` fallback when connected to an older Hub.
    * - `{ synced: false, syncMode: 'offline' }` when disconnected.
    */
   async syncSession(
     session: Session,
   ): Promise<{ synced: boolean; syncMode: SessionResolveSyncMode }> {
     const rpc = this.rpc;
-    if (!this.ready || !rpc || this.socket?.readyState !== WebSocket.OPEN) {
+    if (this.closed || !this.ready || !rpc || this.socket?.readyState !== WebSocket.OPEN) {
       return { synced: false, syncMode: 'offline' };
-    }
-    if (this.sessionUpsertSupported) {
-      try {
-        await rpc.sendRequest('session.upsert', { session: normalizeSessionForWire(session) });
-        return { synced: true, syncMode: 'incremental' };
-      } catch (error) {
-        if (this.rpc !== rpc || !this.ready || this.socket?.readyState !== WebSocket.OPEN) {
-          return { synced: false, syncMode: 'offline' };
-        }
-        return fromRpc(error);
-      }
     }
     clearTimeout(this.eventTimer);
     this.eventTimer = undefined;
-    if (this.activePump) await this.activePump;
-    if (!this.ready || this.rpc !== rpc || this.socket?.readyState !== WebSocket.OPEN) {
-      return { synced: false, syncMode: 'offline' };
-    }
-    await this.pump();
-    if (!this.ready || this.rpc !== rpc || this.socket?.readyState !== WebSocket.OPEN) {
-      return { synced: false, syncMode: 'offline' };
-    }
-    return { synced: true, syncMode: 'catalog_pump' };
+    return this.runSerializedSync(async () => {
+      if (
+        this.closed ||
+        !this.ready ||
+        this.rpc !== rpc ||
+        this.socket?.readyState !== WebSocket.OPEN
+      ) {
+        return { synced: false, syncMode: 'offline' };
+      }
+      if (this.sessionUpsertSupported) {
+        try {
+          await rpc.sendRequest('session.upsert', { session: normalizeSessionForWire(session) });
+          return { synced: true, syncMode: 'incremental' };
+        } catch (error) {
+          if (this.rpc !== rpc || !this.ready || this.socket?.readyState !== WebSocket.OPEN) {
+            return { synced: false, syncMode: 'offline' };
+          }
+          return fromRpc(error);
+        }
+      }
+      await this.pumpOnce();
+      if (
+        this.closed ||
+        !this.ready ||
+        this.rpc !== rpc ||
+        this.socket?.readyState !== WebSocket.OPEN
+      ) {
+        return { synced: false, syncMode: 'offline' };
+      }
+      return { synced: true, syncMode: 'catalog_pump' };
+    });
   }
   status() {
     return this.connectionState;
@@ -445,16 +460,30 @@ export class DeviceNode {
     });
   }
   private scheduleEvents(ms = 100) {
-    if (this.closed || !this.ready || this.eventTimer || this.pumping) return;
+    if (this.closed || !this.ready || this.eventTimer || this.pumping || this.syncDepth > 0) return;
     this.eventTimer = setTimeout(() => {
       this.eventTimer = undefined;
       void this.pump();
     }, ms);
     this.eventTimer.unref();
   }
+  private runSerializedSync<T>(work: () => Promise<T>): Promise<T> {
+    this.syncDepth += 1;
+    const prev = this.syncChain;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.syncChain = next;
+    return prev.then(work).finally(() => {
+      this.syncDepth -= 1;
+      release();
+      if (this.syncDepth === 0) this.scheduleEvents();
+    });
+  }
   private pump(): Promise<void> {
     if (this.activePump) return this.activePump;
-    const run = this.pumpOnce().finally(() => {
+    const run = this.runSerializedSync(() => this.pumpOnce()).finally(() => {
       if (this.activePump === run) this.activePump = undefined;
     });
     this.activePump = run;

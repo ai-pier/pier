@@ -39,6 +39,7 @@ class MockRuntimeAdapter implements Adapter {
   hintCalls: Readonly<Record<string, string>>[] = [];
   createCalls: Array<{ cwd: string; text: string; settings?: ReplySettings }> = [];
   forkCalls: Array<{ nativeId: string; options: ForkAdapterOptions }> = [];
+  sendCalls: Array<{ nativeId: string; text: string; settings?: ReplySettings }> = [];
   private readonly enableResolveHint: boolean;
 
   constructor(options: {
@@ -123,7 +124,13 @@ class MockRuntimeAdapter implements Adapter {
     return { nativeId: childId };
   }
 
-  async send(nativeId: string) {
+  async send(
+    nativeId: string,
+    text: string,
+    _images?: readonly unknown[],
+    settings?: ReplySettings,
+  ) {
+    this.sendCalls.push({ nativeId, text, settings });
     return { nativeId };
   }
 }
@@ -841,4 +848,153 @@ test('Runtime broker protocol and proxy preserve resolveNativeSession and suppor
   assert.deepEqual(forwarded, [
     { method: 'resolveNativeSession', args: [{ file: '/tmp/a.jsonl' }] },
   ]);
+});
+
+test('P1-1: syncSession serializes strictly after an in-flight stale catalog pump so Hub never clobbers the resolved session', async (t) => {
+  const env = await setupPairedHubAndNode(t);
+
+  // Seed an earlier session and trigger a normal catalog pump whose Hub-side snapshot we pause in flight.
+  env.codexAdapter.seed('stale-old-1', env.workDir, 'Earlier Session');
+  const staleSession = await env.node.service.resolveSession({
+    agent: 'codex',
+    nativeId: 'stale-old-1',
+  });
+
+  const timeline: string[] = [];
+  let releaseCatalog!: () => void;
+  let markCatalogInFlight!: () => void;
+  const catalogInFlight = new Promise<void>((resolve) => {
+    markCatalogInFlight = resolve;
+  });
+  const catalogGate = new Promise<void>((resolve) => {
+    releaseCatalog = resolve;
+  });
+
+  const originalSnapshot = env.hub.hub.store.snapshot.bind(env.hub.hub.store);
+  let gated = false;
+  env.hub.hub.store.snapshot = async (id, sessions, issues) => {
+    if (!gated && sessions.some((s) => s.nativeId === 'stale-old-1')) {
+      gated = true;
+      timeline.push('catalog:start');
+      markCatalogInFlight();
+      await catalogGate;
+      const result = await originalSnapshot(id, sessions, issues);
+      timeline.push('catalog:end');
+      return result;
+    }
+    return originalSnapshot(id, sessions, issues);
+  };
+
+  const originalUpsert = env.hub.hub.store.upsertSession.bind(env.hub.hub.store);
+  env.hub.hub.store.upsertSession = async (id, session) => {
+    if (session.nativeId === 'race-new-1') {
+      timeline.push('session.upsert');
+    }
+    return originalUpsert(id, session);
+  };
+
+  // Trigger stale pump via local single-row upsert of the older session.
+  env.node.events.upsertCatalogSession(staleSession);
+  await catalogInFlight;
+
+  // While the stale catalog RPC is paused in flight, resolve a brand-new session concurrently.
+  env.codexAdapter.seed('race-new-1', env.workDir, 'Concurrent Newly Resolved');
+  const resolvePromise = env.node.client.resolveSession({
+    agent: 'codex',
+    nativeId: 'race-new-1',
+  });
+
+  // Give the event loop a tick; session.upsert must wait behind the in-flight catalog pump.
+  await delay(60);
+  assert.deepEqual(
+    timeline,
+    ['catalog:start'],
+    'session.upsert must not overtake an in-flight catalog pump',
+  );
+
+  // Release the stale catalog snapshot and await resolve completion.
+  releaseCatalog();
+  const resolved = await resolvePromise;
+  assert.equal(resolved.synced, true);
+  assert.equal(resolved.syncMode, 'incremental');
+  assert.deepEqual(
+    timeline,
+    ['catalog:start', 'catalog:end', 'session.upsert'],
+    'session.upsert must land strictly after the in-flight catalog pump settles',
+  );
+
+  // Confirm the newly resolved session is 100% preserved on the Hub (never clobbered by stale catalog).
+  const cached = await env.hub.hub.cachedSession(resolved.federatedSessionId);
+  assert.ok(cached, 'Newly resolved session must exist in Hub cache after stale catalog settles');
+  assert.equal(cached.title, 'Concurrent Newly Resolved');
+  const hubCatalog = await env.hub.client.list();
+  assert.ok(hubCatalog.sessions.some((s) => s.id === resolved.federatedSessionId));
+  assert.ok(
+    hubCatalog.sessions.some((s) => s.id === remoteSession(env.node.store.id, staleSession.id)),
+  );
+});
+
+test('P2-2 & P2-3: remote send normalizes disallowedTools (and fails closed), and session.upsert rejects malformed id/nativeId segments', async (t) => {
+  const env = await setupPairedHubAndNode(t, {
+    supportsDisallowedTools: true,
+    includeUnsupportedAgent: true,
+  });
+  env.codexAdapter.seed('send-codex-1', env.workDir, 'Remote Send Codex');
+  env.plainAdapter.seed('send-plain-1', env.workDir, 'Remote Send Plain');
+
+  const codexResolved = await env.node.client.resolveSession({
+    agent: 'codex',
+    nativeId: 'send-codex-1',
+  });
+  const plainResolved = await env.node.client.resolveSession({
+    agent: 'plain',
+    nativeId: 'send-plain-1',
+  });
+
+  // Remote send to supporting adapter forwards deduplicated disallowedTools
+  await env.hub.client.send(codexResolved.federatedSessionId, 'run check', randomUUID(), {
+    settings: { disallowedTools: ['Bash', 'Write', 'Bash'] },
+  });
+  assert.deepEqual(env.codexAdapter.sendCalls.at(-1)?.settings?.disallowedTools, ['Bash', 'Write']);
+
+  // Remote send to unsupported adapter fails closed with 409 tool_policy_unsupported
+  const plainSendsBefore = env.plainAdapter.sendCalls.length;
+  await assert.rejects(
+    () =>
+      env.hub.client.send(plainResolved.federatedSessionId, 'blocked send', randomUUID(), {
+        settings: { disallowedTools: ['Bash'] },
+      }),
+    (err: unknown) =>
+      err instanceof PierClientError &&
+      err.status === 409 &&
+      err.code === 'tool_policy_unsupported',
+  );
+  assert.equal(env.plainAdapter.sendCalls.length, plainSendsBefore);
+
+  // Remote send with empty disallowedTools: [] collapses to absent and succeeds even on unsupported adapter
+  await env.hub.client.send(plainResolved.federatedSessionId, 'empty ok', randomUUID(), {
+    settings: { disallowedTools: [] },
+  });
+  assert.equal(env.plainAdapter.sendCalls.at(-1)?.settings?.disallowedTools, undefined);
+
+  // P2-3: Strict 3-segment id/nativeId validation in handleDeviceSessionUpsert
+  const baseSession = codexResolved.session;
+  for (const malformed of [
+    { ...baseSession, nativeId: 'other-native-id' },
+    { ...baseSession, id: 'codex.0123456789abcdef01234567.prefix-send-codex-1' },
+  ]) {
+    await assert.rejects(
+      () =>
+        handleDeviceSessionUpsert({
+          deviceId: env.node.store.id,
+          ready: true,
+          store: env.hub.hub.store,
+          events: env.hub
+            .events as unknown as import('../apps/daemon/src/storage/event-types.ts').EventStorage,
+          remoteSessionId: remoteSession,
+          rawParams: { session: malformed },
+        }),
+      (err: unknown) => err instanceof Error && err.message.includes('原生会话 ID 不一致'),
+    );
+  }
 });

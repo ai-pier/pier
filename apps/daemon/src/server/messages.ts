@@ -4,6 +4,7 @@ import { BrokerDetachedError } from '../runtime-broker-protocol.ts';
 import {
   PierError,
   formatPeerMessageEnvelope,
+  normalizeReplySettings,
   parsePeerMessageEnvelope,
   type PeerMessageReplyMode,
   replyImageLimits,
@@ -72,12 +73,13 @@ export function registerMessageRoutes(
         text: rawText,
         requestId,
         images,
-        settings,
+        settings: rawSettings,
         mentions,
         delivery,
         fromSessionId,
         replyMode,
       } = req.body;
+      const settings = normalizeReplySettings(rawSettings);
       const peer = fromSessionId !== undefined || replyMode !== undefined;
       const internal = isInternalAgentToolRequest(req.headers);
       if (req.body.actor === 'agent' || (peer && !internal)) requireAdmin(req);
@@ -264,6 +266,13 @@ export function registerMessageRoutes(
         if (text.length > 64_000)
           throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
         let appliedPermission: string | undefined;
+        const remoteSettings =
+          effectiveSettings && !settings?.permissionMode
+            ? (() => {
+                const { permissionMode: _inherited, ...rest } = effectiveSettings;
+                return Object.keys(rest).length > 0 ? rest : undefined;
+              })()
+            : effectiveSettings;
         const remoteReceipt = await dispatch(async (begin) => {
           begin();
           const result = await dispatchRemoteMessage(
@@ -274,7 +283,7 @@ export function registerMessageRoutes(
               text,
               ...(delivery && { delivery }),
               ...(images?.length && { images }),
-              ...(settings && { settings }),
+              ...(remoteSettings && { settings: remoteSettings }),
             },
             effectiveSettings?.permissionMode,
           );
