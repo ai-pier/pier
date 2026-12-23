@@ -302,6 +302,8 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'DELETE /api/providers/:providerId': ['pier provider remove'],
   'POST /api/providers/:providerId/probe': ['pier provider test'],
   'GET /api/runtimes': ['pier status', 'pier doctor'],
+  'GET /api/runtime-broker/status': ['pier runtime status'],
+  'POST /api/runtime-broker/reload': ['pier runtime reload'],
 
   // Devices & workspace control
   'GET /api/daemon/status': ['pier status'],

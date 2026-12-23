@@ -334,6 +334,13 @@ export function registerProvidersCommands(cli: CliContext) {
       output(await stopRuntimeBroker(config.state, { force: opts.force }));
     });
   runtimeCommand
+    .command('reload')
+    .description('重载已变更版本或配置的本机运行时托管进程（默认优雅重载，可加 --force 强制重载）')
+    .option('--force', '忽略当前阻塞并强制重载运行时托管进程', false)
+    .action(async (opts: { force: boolean }) => {
+      output(await client().reloadRuntimeBroker({ force: opts.force }));
+    });
+  runtimeCommand
     .command('list')
     .description('列出当前已注册的本机运行时扩展')
     .action(async () => {
