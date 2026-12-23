@@ -363,14 +363,19 @@ test('formatMatterCallbackEnvelope escapes closing envelope tags in detail and g
   assert.equal(parsed.items[1]!.childSessionId, 'child-2');
 });
 
-test('coordinator prompt and SKILL.md document quota_exhausted reroute and --mention handoff', async () => {
+test('coordinator prompt and SKILL.md document quota_exhausted reroute with --ref-session and pier create --mention', async () => {
   assert.match(DEFAULT_ROLE_PROMPTS.coordinator, /failureKind=quota_exhausted/);
-  assert.match(DEFAULT_ROLE_PROMPTS.coordinator, /--mention/);
+  assert.match(DEFAULT_ROLE_PROMPTS.coordinator, /--ref-session <failedSessionId>/);
+  assert.match(
+    DEFAULT_ROLE_PROMPTS.coordinator,
+    /pier create --mention <failedSessionId>:reference/,
+  );
 
   const skillText = await readFile(
     new URL('../skills/pier-matters/SKILL.md', import.meta.url),
     'utf8',
   );
   assert.match(skillText, /failureKind=quota_exhausted/);
-  assert.match(skillText, /--mention/);
+  assert.match(skillText, /--ref-session <failedSessionId>/);
+  assert.match(skillText, /pier create --mention <failedSessionId>:reference/);
 });

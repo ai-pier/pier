@@ -103,6 +103,16 @@ test('expired resets wait for a new observation; amount/unlimited/unknown never 
   assert.equal(quotaCountdown(observedAt, Date.parse(observedAt), 'zh'), '等待新观测');
   assert.equal(quotaCountdown(undefined, Date.parse(observedAt), 'zh'), '上游未提供重置时间');
   assert.equal(
+    quotaCountdown('not-a-valid-date', Date.parse(observedAt), 'zh'),
+    '上游未提供重置时间',
+  );
+  assert.equal(
+    quotaCountdown('not-a-valid-date', Date.parse(observedAt), 'en'),
+    'Reset not provided',
+  );
+  assert.equal(quotaShortCountdown('not-a-valid-date', Date.parse(observedAt), 'zh'), undefined);
+  assert.equal(quotaShortCountdown('', Date.parse(observedAt), 'en'), undefined);
+  assert.equal(
     quotaMetricLabel(
       { kind: 'unlimited', used: '12345678901234567890.123', unit: 'credits' },
       'zh',

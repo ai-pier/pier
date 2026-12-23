@@ -7,11 +7,12 @@ import { chromium } from 'playwright';
 
 const root = resolve(import.meta.dirname, '..');
 async function readQuotaCss(): Promise<string> {
-  const [base, redesign] = await Promise.all([
+  const [base, redesign, webStyle] = await Promise.all([
     readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/ui/quota-card.css'), 'utf8'),
+    readFile(resolve(root, 'plugins/usage/src/web/style.css'), 'utf8'),
   ]);
-  return `${base}\n${redesign}`;
+  return `${base}\n${redesign}\n${webStyle.replace(/^@import[^\n]*\n/gm, '')}`;
 }
 const browserSource = `
 import React from 'react';
@@ -42,8 +43,10 @@ const staleMatchedSnapshot={version:1,target,label:'Profile A',observedAt:new Da
 {id:'long-matched',label:'Gemini Models · Very Long Weekly Limit Remaining Label',metric:{kind:'percent',usedPercent:38,remainingPercent:62},modelMatch:{kind:'all'},source:'active',observedAt:new Date(now-600000).toISOString(),windowSeconds:604800,resetsAt:new Date(now+7200000).toISOString()}]};
 const staleMatchedView={target,current:{kind:'available',snapshot:staleMatchedSnapshot},lastSnapshot:staleMatchedSnapshot,freshness:'stale',connectivity:'online'};
 const staleMatchedNative={version:1,attribution:{sessionId:'stale-matched',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'native',nativeMode:'subscription',quotaTarget:target,observedAt,model:{id:'model-a',basis:'selected',observedAt}},quotaVisibility:'visible',view:staleMatchedView,canRefresh:true};
+const longGatewayProvider={version:1,attribution:{sessionId:'long-provider',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'provider',providerId:'enterprise-gw',providerLabel:'Enterprise Multi-Region Gateway Channel Long Name',observedAt},quotaVisibility:'unavailable',canRefresh:false};
 const client={requestJson:async(path,init)=>{
 window.calls.push(path);
+if(path.includes('/sessions/long-provider/quota'))return longGatewayProvider;
 if(path.includes('/sessions/stale-partial/quota'))return stalePartialNative;
 if(path.includes('/sessions/stale-matched/quota'))return staleMatchedNative;
 if(path.includes('/sessions/proxy/quota'))return proxy;
@@ -1073,6 +1076,73 @@ test(
           } finally {
             await context.close();
           }
+        }
+      }
+
+      // Sheet (390px) & Menu (1440px) densities must wrap long badge text without single-line ellipsis clipping.
+      for (const [density, width] of [
+        ['sheet', 390],
+        ['menu', 1440],
+      ] as const) {
+        const context = await browser.newContext({
+          viewport: { width, height: 844 },
+          hasTouch: width === 390,
+        });
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on('pageerror', (error) => errors.push(error.message));
+        try {
+          await page.setContent(
+            `<html style="color-scheme:light"><head><style>${css}
+            .mock-density-box { display:flex; flex-direction:column; align-items:stretch; width:200px; border:1px solid #8884; padding:4px; }
+            .mock-slot { display:contents; }
+            </style></head><body style="margin:12px;background:#fff">
+              <div class="mock-density-box" data-pier-header-density="${density}">
+                <div class="mock-slot" data-pier-slot="session.header.actions">
+                  <div id="header-quota" style="display:contents"></div>
+                </div>
+              </div>
+            </body></html>`,
+          );
+          await page.addScriptTag({ content: bundle.outputFiles[0].text });
+          await page.evaluate(() => {
+            (
+              window as unknown as {
+                mountHeaderCompact(theme: string, sessionId: string): void;
+              }
+            ).mountHeaderCompact('light', 'long-provider');
+          });
+          const badge = page.getByTestId('pier-session-quota-badge');
+          await badge.waitFor();
+          const metrics = await badge.evaluate((button) => {
+            const textEl = button.querySelector('.pier-quota-badge-text') as HTMLElement;
+            const style = getComputedStyle(textEl);
+            const rect = textEl.getBoundingClientRect();
+            return {
+              whiteSpace: style.whiteSpace,
+              textOverflow: style.textOverflow,
+              overflowX: style.overflowX,
+              clipped: textEl.scrollWidth > textEl.clientWidth + 1,
+              height: rect.height,
+            };
+          });
+          assert.equal(metrics.whiteSpace, 'normal', `${density} density must wrap badge text`);
+          assert.equal(metrics.textOverflow, 'clip', `${density} density must not ellipsis-clip`);
+          assert.equal(
+            metrics.clipped,
+            false,
+            `${density} density must not horizontally clip text`,
+          );
+          assert.ok(
+            metrics.height > 28,
+            `${density} density long label must wrap onto multiple lines (got ${metrics.height}px)`,
+          );
+          await page.evaluate(() => {
+            (window as unknown as { disposeHeaderCompact(): void }).disposeHeaderCompact();
+          });
+          assert.deepEqual(errors, []);
+        } finally {
+          await context.close();
         }
       }
     } finally {

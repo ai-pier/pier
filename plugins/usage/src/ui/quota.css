@@ -221,6 +221,21 @@
   .pier-quota-root
   .pier-quota-badge {
   max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-pier-header-density='sheet']
+  [data-pier-slot='session.header.actions']
+  .pier-quota-root
+  .pier-quota-badge-text,
+[data-pier-header-density='menu']
+  [data-pier-slot='session.header.actions']
+  .pier-quota-root
+  .pier-quota-badge-text {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
 }
 .pier-quota-windows {
   list-style: none;
@@ -328,5 +343,20 @@
     .pier-quota-root
     .pier-quota-badge {
     max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  [data-pier-header-density='sheet']
+    [data-pier-slot='session.header.actions']
+    .pier-quota-root
+    .pier-quota-badge-text,
+  [data-pier-header-density='menu']
+    [data-pier-slot='session.header.actions']
+    .pier-quota-root
+    .pier-quota-badge-text {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 }

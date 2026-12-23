@@ -484,23 +484,38 @@ function stripFrontmatter(markdown: string): string {
   return match ? markdown.slice(match[0].length) : markdown;
 }
 
-function parseStandaloneSkillDescription(markdown: string): string {
+export function parseSkillFrontmatterDescription(markdown: string): string {
   const header = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown)?.[1];
-  const line = header?.match(/^description:\s*(.+)$/m)?.[1]?.trim();
-  if (!line) {
+  const raw = header?.match(/^description:\s*(.+)$/m)?.[1]?.trim();
+  if (!raw) {
     throw new Error('Missing frontmatter description in skills/pier-matters/SKILL.md');
   }
-  if (line.startsWith('"') && line.endsWith('"')) {
-    return JSON.parse(line) as string;
+  if (raw.startsWith('"')) {
+    const match = /^("(?:[^"\\]|\\.)*")(?:\s+#.*)?$/.exec(raw);
+    if (!match) {
+      throw new Error('Invalid double-quoted frontmatter description');
+    }
+    return JSON.parse(match[1]!) as string;
   }
-  return line.replace(/^'(.*)'$/, '$1');
+  if (raw.startsWith("'")) {
+    const match = /^'((?:[^']|'')*)'(?:\s+#.*)?$/.exec(raw);
+    if (!match) {
+      throw new Error('Invalid single-quoted frontmatter description');
+    }
+    return match[1]!.replace(/''/g, "'");
+  }
+  const unquoted = raw.replace(/\s+#.*$/, '').trim();
+  if (!unquoted) {
+    throw new Error('Missing frontmatter description in skills/pier-matters/SKILL.md');
+  }
+  return unquoted;
 }
 
 function readStandaloneSkillBody(): string {
   return stripFrontmatter(readFileSync(standaloneSkillPath, 'utf8')).trim();
 }
 
-export const mattersSkillDescription = parseStandaloneSkillDescription(
+export const mattersSkillDescription = parseSkillFrontmatterDescription(
   readFileSync(standaloneSkillPath, 'utf8'),
 );
 

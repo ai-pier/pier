@@ -3,9 +3,8 @@ name: ai-pier
 description: >-
   Operate and orchestrate multi-device coding-agent sessions with the AI Pier CLI (`pier`) and MCP tools.
   Use when the user asks to discover, read, follow up on, mention (`@session`), wait for, create, fork, share,
-  or group sessions across local and paired remote machines (Codex, Claude Code, Agy CLI/App), start or coordinate
-  a Matter with shared memory and delegated child sessions (use standalone `pier-matters` skill when installed),
-  or manage optional plugins, proxy providers, runtimes, or Tailscale zero-server exposure.
+  or group sessions across local and paired remote machines (Codex, Claude Code, Agy CLI/App), or to manage
+  optional plugins, proxy providers, runtimes, or Tailscale zero-server exposure.
 ---
 
 # AI Pier CLI & Multi-Device Session Orchestration

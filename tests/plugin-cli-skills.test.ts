@@ -1009,14 +1009,46 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
     await rm(root, { recursive: true, force: true });
   });
 
-  const { mattersPlugin, mattersSkillBundles, mattersSkillDescription, mattersSkillSummary } =
-    await import('../plugins/matters/src/index.ts');
+  const {
+    mattersPlugin,
+    mattersSkillBundles,
+    mattersSkillDescription,
+    mattersSkillSummary,
+    matterTools,
+    parseSkillFrontmatterDescription,
+  } = await import('../plugins/matters/src/index.ts');
 
-  // 1. Single source of truth checks on plugin exports.
+  // 1. Single source of truth, compact description budget (<= 380 chars), and frontmatter parser edge cases.
   assert.equal(mattersPlugin.skillSummary, mattersSkillSummary);
   assert.equal(mattersSkillBundles.length, 1);
   assert.equal(mattersSkillBundles[0]!.name, 'pier-matters');
   assert.equal(mattersSkillBundles[0]!.description, mattersSkillDescription);
+  assert.ok(
+    mattersSkillDescription.length <= 380,
+    `pier-matters description must stay <= 380 chars to minimize context tax, got ${mattersSkillDescription.length}`,
+  );
+  assert.equal(
+    parseSkillFrontmatterDescription(
+      "---\nname: demo\ndescription: 'It''s a ''quoted'' skill' # trailing\n---\nbody",
+    ),
+    "It's a 'quoted' skill",
+  );
+  assert.equal(
+    parseSkillFrontmatterDescription(
+      '---\nname: demo\ndescription: "Escaped \\"quote\\" ok" # note\n---\nbody',
+    ),
+    'Escaped "quote" ok',
+  );
+  assert.equal(
+    parseSkillFrontmatterDescription(
+      '---\nname: demo\ndescription: Plain unquoted value # comment\n---\nbody',
+    ),
+    'Plain unquoted value',
+  );
+  assert.throws(
+    () => parseSkillFrontmatterDescription('---\nname: demo\n---\nbody'),
+    /Missing frontmatter description/,
+  );
   assert.equal(
     existsSync(resolve('plugins/matters/SKILL.md')),
     false,
@@ -1062,8 +1094,14 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
   assert.equal(existsSync(coreSkillPath), true, 'ai-pier/SKILL.md must be installed');
   assert.equal(existsSync(mattersSkillPath), true, 'pier-matters/SKILL.md must be installed');
 
-  // 3. Composed ai-pier/SKILL.md embeds compact summary and stays strictly below the 46KB read cap.
+  // 3. Composed ai-pier/SKILL.md stays plugin-neutral in frontmatter, embeds compact summary, and stays < 46KB.
   const coreSkill = await readFile(coreSkillPath, 'utf8');
+  const coreFrontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(coreSkill)?.[1] ?? '';
+  assert.doesNotMatch(
+    coreFrontmatter,
+    /pier-matters|Matter\b/i,
+    'core ai-pier frontmatter description must remain plugin-neutral',
+  );
   const coreBytes = Buffer.byteLength(coreSkill, 'utf8');
   assert.ok(
     coreBytes < 46_080,
@@ -1073,23 +1111,21 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
   assert.match(coreSkill, /pier-matters/);
   assert.doesNotMatch(coreSkill, /Playbook 0: Zero-Friction Bootstrap/);
 
-  // 4. Standalone pier-matters/SKILL.md contains managed marker, 5 lifecycle trigger domains + scope boundary,
+  // 4. Standalone pier-matters/SKILL.md contains managed marker, compact 5-domain triggers + scope boundary,
   //    Playbook 0 first-turn actionability, accurate self-ID lookup, and list return-shape distinction.
   const mattersSkill = await readFile(mattersSkillPath, 'utf8');
   assert.match(mattersSkill, /^---\nname: pier-matters\ndescription: /);
   assert.match(mattersSkill, /<!-- pier-managed-skill: plugin=matters@/);
   for (const pattern of [
-    /start\/create a matter/i,
-    /当主控/,
-    /dispatch\/delegate child sessions/i,
-    /拆子任务/,
-    /shared matter memory/i,
-    /共享记忆/,
-    /nested sub-matters/i,
-    /归组\/移出会话/,
-    /hand over coordinator/i,
-    /主控一键交接/,
-    /do not trigger for standalone single-turn/i,
+    /start matters & act as coordinator/i,
+    /建事项\/当主控\/统筹/,
+    /dispatch & review child sessions\/worktrees/i,
+    /派子会话\/验收/,
+    /inherited shared memory & grouping/i,
+    /共享记忆\/归组/,
+    /escalate\/hand over/i,
+    /拍板\/交接/,
+    /skip for single-turn Q&A\/coding or external todo\/kanban apps/i,
     /Do NOT merely agree verbally/,
     /PIER_SESSION_ID/,
     /sessions_find/,
@@ -1098,6 +1134,7 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
     /pier matter list --parent root/,
     /bare \*\*array\*\*/i,
     /workspace snapshot \*\*object\*\*/i,
+    /--ref-session <failedSessionId>/,
   ]) {
     assert.match(mattersSkill, pattern, `pier-matters/SKILL.md must match ${pattern}`);
   }
@@ -1107,7 +1144,8 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
     'pier-matters/SKILL.md must not contain invalid `pier list --cwd` flag',
   );
 
-  // 5. Every `pier matter <subcommand>` referenced in pier-matters/SKILL.md must exist in real `pier matter --help`.
+  // 5. Every `pier matter <subcommand>` in both pier-matters/SKILL.md and mattersSkillSummary must exist in
+  //    real `pier matter --help`, and every MCP tool named in mattersSkillSummary must exist in matterTools.
   const matterHelpRes = await runCli(['matter', '--help'], env);
   assert.equal(matterHelpRes.exitCode, 0, matterHelpRes.stderr);
   const commandsSection = matterHelpRes.stdout.split(/\r?\nCommands:\r?\n/)[1] ?? '';
@@ -1132,6 +1170,25 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
     assert.ok(
       registeredSubcommands.has(sub),
       `pier-matters/SKILL.md references unknown subcommand \`pier matter ${sub}\``,
+    );
+  }
+  const summaryPipeMatch = /`pier matter ([a-z|-]+)`/.exec(mattersSkillSummary);
+  assert.ok(summaryPipeMatch, 'mattersSkillSummary must list pier matter subcommands');
+  for (const sub of summaryPipeMatch[1]!.split('|')) {
+    assert.ok(
+      registeredSubcommands.has(sub),
+      `mattersSkillSummary references unknown subcommand \`pier matter ${sub}\``,
+    );
+  }
+  const registeredTools = new Set(matterTools.map((tool) => tool.name));
+  const summaryTools = [...mattersSkillSummary.matchAll(/\b(matters?_[a-z_]+)\b/g)].map(
+    (match) => match[1]!,
+  );
+  assert.ok(summaryTools.length >= 4, 'mattersSkillSummary must list core matter MCP tools');
+  for (const toolName of summaryTools) {
+    assert.ok(
+      registeredTools.has(toolName),
+      `mattersSkillSummary references unknown MCP tool \`${toolName}\``,
     );
   }
 });

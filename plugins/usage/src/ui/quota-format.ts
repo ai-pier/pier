@@ -12,13 +12,19 @@ import type { UsageLocale } from './format.ts';
 export function quotaPercent(value: number): string {
   return `${Number(value.toFixed(1))}%`;
 }
+function parseResetMs(reset: string | undefined): number | undefined {
+  if (!reset) return undefined;
+  const resetMs = Date.parse(reset);
+  return Number.isFinite(resetMs) ? resetMs : undefined;
+}
 export function quotaCountdown(
   reset: string | undefined,
   now: number,
   locale: UsageLocale,
 ): string {
-  if (!reset) return locale === 'en' ? 'Reset not provided' : '上游未提供重置时间';
-  const seconds = Math.ceil((Date.parse(reset) - now) / 1000);
+  const resetMs = parseResetMs(reset);
+  if (resetMs === undefined) return locale === 'en' ? 'Reset not provided' : '上游未提供重置时间';
+  const seconds = Math.ceil((resetMs - now) / 1000);
   if (seconds <= 0) return locale === 'en' ? 'Waiting for a new observation' : '等待新观测';
   const units =
     seconds >= 86400
@@ -35,9 +41,8 @@ export function quotaShortCountdown(
   now: number,
   locale: UsageLocale,
 ): string | undefined {
-  if (!reset) return undefined;
-  const resetMs = Date.parse(reset);
-  if (!Number.isFinite(resetMs) || resetMs <= now) return undefined;
+  const resetMs = parseResetMs(reset);
+  if (resetMs === undefined || resetMs <= now) return undefined;
   return quotaCountdown(reset, now, locale);
 }
 export function quotaExactTime(value: string, locale: UsageLocale): string {

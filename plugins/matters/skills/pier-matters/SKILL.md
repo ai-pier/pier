@@ -1,6 +1,6 @@
 ---
 name: pier-matters
-description: 'Manage AI Pier Matters (`pier matter` CLI & `matter_*` MCP tools) for multi-session coordination. Use when the user asks to: (1) start/create a matter or ongoing workstream, act as coordinator/lead, promote the current session to coordinator, or link related work (开/建/立事项、建工作线/项目主线、当主控/总控/统筹/牵头、当前会话升格为主控、串联持续跟进); (2) split tasks, dispatch/delegate child sessions in parallel or isolated Git worktrees, and plan/review/accept/cancel/clean up delegations (拆子任务、派子会话并行开发/调研/评审、隔离 worktree、验收/清理托管); (3) read/write inherited shared matter memory, preferences/decisions, or session notes/roster (共享记忆、沉淀规范/偏好/决策、花名册与交付回执); (4) list matters, assign/unassign sessions, or organize nested sub-matters (查看事项进展、归组/移出会话、嵌套子事项); (5) escalate for user decision or hand over coordinator ownership when quota/context runs low (升级拍板、主控一键交接). Exclusively for AI Pier Matters; do not trigger for standalone single-turn Q&A/coding or external todo/kanban apps.'
+description: 'Manage AI Pier Matters (`pier matter`/`matter_*`): start matters & act as coordinator (建事项/当主控/统筹), dispatch & review child sessions/worktrees (派子会话/验收), manage inherited shared memory & grouping (共享记忆/归组), or escalate/hand over (拍板/交接). For AI Pier Matters only; skip for single-turn Q&A/coding or external todo/kanban apps.'
 ---
 
 # Recursive Matters, Shared Memory & Multi-Coordinator Delegation
@@ -165,7 +165,7 @@ When a session is forked (`pier fork <session>`) or switched to another runtime 
 - Source is a `member`/child: the successor joins the same Matter as `member`.
 - All **open** delegations are rebound: rows where the source was supervisor move to the successor as `supervisorSessionId`; rows where it was the child move as `childSessionId`. Completed/cancelled rows keep provenance. Open callback chains are flushed against the successor.
 
-Coordinators recovering a quota-exhausted child must never blindly retry against the exhausted channel: when a `<pier-matter-events>` callback reports `failureKind=quota_exhausted` (with `resetsAt` and sanitized `detail`), dispatch directly to another healthy runtime/channel (referencing the failed child session via `--mention` if partial progress should be handed off), or fork it onto a healthy target runtime so lineage inheritance rebinds the child-side delegation automatically.
+Coordinators recovering a quota-exhausted child must never blindly retry against the exhausted channel: when a `<pier-matter-events>` callback reports `failureKind=quota_exhausted` (with `resetsAt` and sanitized `detail`), dispatch directly to another healthy runtime/channel (referencing the failed child session via `--ref-session <failedSessionId>` for note/receipt handoff, or use `pier create --mention <failedSessionId>:reference` when full mention semantics are needed), or fork it onto a healthy target runtime so lineage inheritance rebinds the child-side delegation automatically.
 
 ## Standard Playbook: Organize & Summarize Existing Sessions into a Matter
 
