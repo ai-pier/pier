@@ -1191,6 +1191,48 @@ export function MatterDrawer({
 
                 {tab === 'memory' && (
                   <div className="matter-panel">
+                    {(detailQuery.data.memory.global?.length ?? 0) > 0 && (
+                      <section className="matter-card" data-testid="matter-drawer-global-memory">
+                        <div className="matter-card-head">
+                          <h3>
+                            {isEn
+                              ? 'Workspace Global Shared Memory (Read-only)'
+                              : '工作区全局公共记忆（只读，跨所有事项生效）'}
+                          </h3>
+                        </div>
+                        {(detailQuery.data.memory.global ?? []).map((entry) => {
+                          const overridden = detailQuery.data.memory.own.some(
+                            (own) => own.key === entry.key,
+                          );
+                          return (
+                            <article key={entry.id} className="matter-memory-item is-inherited">
+                              <header className="matter-memory-head">
+                                <div className="matter-memory-title">
+                                  <strong>{entry.title}</strong>{' '}
+                                  <code className="matter-memory-key">{entry.key}</code>{' '}
+                                  <span className="matter-dir-pill">
+                                    {entry.audience === 'collaborators'
+                                      ? isEn
+                                        ? 'All collaborators'
+                                        : '全部协作会话'
+                                      : isEn
+                                        ? 'Coordinators'
+                                        : '仅主控'}
+                                  </span>
+                                  {overridden && (
+                                    <span className="matter-dir-pill is-off">
+                                      {isEn ? 'Overridden locally' : '本事项已局部覆写'}
+                                    </span>
+                                  )}
+                                </div>
+                              </header>
+                              <pre className="matter-memory-content">{entry.content}</pre>
+                            </article>
+                          );
+                        })}
+                      </section>
+                    )}
+
                     {detailQuery.data.memory.ancestors.length > 0 && (
                       <section className="matter-card">
                         <div className="matter-card-head">

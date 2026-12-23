@@ -127,6 +127,12 @@ pier matter memory "$MATTER_ID"
 pier matter memory "$MATTER_ID" --set architecture --title "Architecture" --content "Key invariants..."
 pier matter memory delete "$MATTER_ID" architecture [--json]
 
+# 5b. Workspace Global Shared Memory (cross-matter rules; passively synced on coordinators' next turn)
+pier matter global-memory list [--audience coordinators|collaborators] [--json]
+pier matter global-memory get review-etiquette [--json]
+pier matter global-memory set review-etiquette --title "Review Etiquette" --summary "Keep pings short" --content "Detailed rule..." [--audience coordinators|collaborators] [--notify-running]
+pier matter global-memory delete review-etiquette [--notify-running]
+
 # 6. Recursive delegation, inspection, lifecycle closure, server-side resolve, handover & human escalation
 pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "Ship feature" --acceptance "Tests green"
 pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect delegations (omit matterId for all, or add --open)

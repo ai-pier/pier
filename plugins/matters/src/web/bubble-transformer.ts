@@ -1,5 +1,6 @@
 import type { BubblePresentation } from '@ai-pier/core/plugin';
 import { parseMatterCallbackEnvelope, parseMatterEnvelope } from '../model.ts';
+import { parseGlobalMemoryUpdatesEnvelope } from '../global-memory-model.ts';
 import { parseIntakeEnvelope, parseIntakeWakeupEnvelope } from '../intake.ts';
 
 /**
@@ -36,17 +37,25 @@ export function transformMatterBubble(text: string): BubblePresentation {
     return { text: '', pills: [{ label }] };
   }
   const intakeStripped = parseIntakeEnvelope(wakeup.isWakeup ? wakeup.text : text);
-  const parsed = parseMatterEnvelope(intakeStripped.text);
+  const globalStripped = parseGlobalMemoryUpdatesEnvelope(intakeStripped.text);
+  const parsed = parseMatterEnvelope(globalStripped.text);
   const m = parsed.matter;
+  const pills: BubblePresentation['pills'] = [];
+  if (m) {
+    pills.push({
+      label: '事项 · ' + m.matterTitle + (m.role === 'coordinator' ? ' · 主控' : ''),
+      title: m.path ?? m.matterTitle,
+    });
+  }
+  if (globalStripped.updates) {
+    const u = globalStripped.updates;
+    pills.push({
+      label: `全局记忆已同步 · ${u.count} 条`,
+      title: u.keys.length ? `v${u.revision}: ${u.keys.join(', ')}` : `v${u.revision}`,
+    });
+  }
   return {
     text: parsed.text,
-    pills: m
-      ? [
-          {
-            label: '事项 · ' + m.matterTitle + (m.role === 'coordinator' ? ' · 主控' : ''),
-            title: m.path ?? m.matterTitle,
-          },
-        ]
-      : [],
+    pills,
   };
 }

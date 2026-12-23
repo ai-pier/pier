@@ -8,6 +8,7 @@ import type {
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { ExternalDirectoryModal } from './ExternalDirectoryModal.tsx';
+import { GlobalMemoryModal } from './GlobalMemoryModal.tsx';
 import { ImportGroupsModal } from './ImportGroupsModal.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { PromoteSessionModal } from './PromoteSessionModal.tsx';
@@ -34,6 +35,7 @@ export interface MatterOverlayHostProps {
   promoteTarget: Session | null;
   importGroupsOpen: boolean;
   directoryOpen: boolean;
+  globalMemoryOpen: boolean;
   dismissError(): void;
   dismissQuickPromoteToast(): void;
   dismissSavedMemoryToast(): void;
@@ -44,6 +46,7 @@ export interface MatterOverlayHostProps {
   openImportGroups(): void;
   closeImportGroups(): void;
   closeDirectory(): void;
+  closeGlobalMemory(): void;
   closePromoteModal(): void;
   closeSaveMemoryModal(): void;
   onMemorySaved(result: {
@@ -74,6 +77,7 @@ export function MatterOverlayHost({
   promoteTarget,
   importGroupsOpen,
   directoryOpen,
+  globalMemoryOpen,
   dismissError,
   dismissQuickPromoteToast,
   dismissSavedMemoryToast,
@@ -84,6 +88,7 @@ export function MatterOverlayHost({
   openImportGroups,
   closeImportGroups,
   closeDirectory,
+  closeGlobalMemory,
   closePromoteModal,
   closeSaveMemoryModal,
   onMemorySaved,
@@ -205,6 +210,15 @@ export function MatterOverlayHost({
           selectedSessionId={host.getState().selectedSessionId}
           isEn={isEn}
           onClose={closeDirectory}
+        />
+      )}
+      {globalMemoryOpen && (
+        <GlobalMemoryModal
+          host={host}
+          canWrite={host.getState().principalRole !== 'user'}
+          isEn={isEn}
+          onClose={closeGlobalMemory}
+          onChanged={refreshWorkspaceNow}
         />
       )}
       {promoteTarget && workspace && (

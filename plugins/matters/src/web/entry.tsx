@@ -51,6 +51,7 @@ export function register(host: PierWebPluginHost) {
   let promoteTarget: Session | null = null;
   let importGroupsOpen = false;
   let directoryOpen = false;
+  let globalMemoryOpen = false;
   let error: MatterErrorState | null = null;
   let errorClosing = false;
   let errorSeq = 0;
@@ -199,6 +200,7 @@ export function register(host: PierWebPluginHost) {
       promoteTarget = null;
       importGroupsOpen = false;
       directoryOpen = false;
+      globalMemoryOpen = false;
     }
     host.invalidate();
   }
@@ -210,6 +212,7 @@ export function register(host: PierWebPluginHost) {
     active = '';
     promoteTarget = null;
     directoryOpen = false;
+    globalMemoryOpen = false;
     importGroupsOpen = true;
     host.invalidate();
   }
@@ -223,12 +226,26 @@ export function register(host: PierWebPluginHost) {
     active = '';
     promoteTarget = null;
     importGroupsOpen = false;
+    globalMemoryOpen = false;
     directoryOpen = true;
     host.invalidate();
   }
   function closeDirectory() {
     if (!directoryOpen) return;
     directoryOpen = false;
+    host.invalidate();
+  }
+  function openGlobalMemory() {
+    active = '';
+    promoteTarget = null;
+    importGroupsOpen = false;
+    directoryOpen = false;
+    globalMemoryOpen = true;
+    host.invalidate();
+  }
+  function closeGlobalMemory() {
+    if (!globalMemoryOpen) return;
+    globalMemoryOpen = false;
     host.invalidate();
   }
   function openPromoteModal(session: Session) {
@@ -259,6 +276,7 @@ export function register(host: PierWebPluginHost) {
   function refresh() {
     void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
+    void cache.invalidateQueries({ queryKey: ['matters-global-memory'] });
   }
   async function refreshWorkspaceNow() {
     scope.markRefreshed();
@@ -410,6 +428,7 @@ export function register(host: PierWebPluginHost) {
           createSession,
           openImportGroups,
           openDirectory,
+          openGlobalMemory,
           refreshWorkspaceNow,
         }}
       />
@@ -470,6 +489,7 @@ export function register(host: PierWebPluginHost) {
       promoteTarget={promoteTarget}
       importGroupsOpen={importGroupsOpen}
       directoryOpen={directoryOpen && host.getState().principalRole !== 'user'}
+      globalMemoryOpen={globalMemoryOpen}
       dismissError={dismissError}
       dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
       dismissSavedMemoryToast={saveMemoryCtrl.dismissToast}
@@ -480,6 +500,7 @@ export function register(host: PierWebPluginHost) {
       openImportGroups={openImportGroups}
       closeImportGroups={closeImportGroups}
       closeDirectory={closeDirectory}
+      closeGlobalMemory={closeGlobalMemory}
       closePromoteModal={closePromoteModal}
       closeSaveMemoryModal={saveMemoryCtrl.closeModal}
       onMemorySaved={async (saved) => {

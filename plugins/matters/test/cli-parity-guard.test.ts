@@ -21,6 +21,7 @@ import { registerHandoverRoute } from '../src/routes/handover.ts';
 import { registerMatterRoutes } from '../src/routes/matters.ts';
 import { registerNativeGroupsRoutes } from '../src/routes/native-groups.ts';
 import { registerDirectoryRoutes } from '../src/routes/directory.ts';
+import { registerGlobalMemoryRoutes } from '../src/routes/global-memory.ts';
 import { registerResolveRoute } from '../src/routes/resolve.ts';
 import { registerSessionRoutes } from '../src/routes/sessions.ts';
 import { registerSettingsRoutes } from '../src/routes/settings.ts';
@@ -32,6 +33,7 @@ const REGISTERED_ROUTE_FILES = new Set([
   'delegations.ts',
   'directory.ts',
   'dispatch.ts',
+  'global-memory.ts',
   'grouping.ts',
   'handover.ts',
   'matters.ts',
@@ -96,6 +98,10 @@ const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
   'DELETE /plugins/matters/directory/:id': 'matter directory remove',
   'POST /plugins/matters/directory/:id/call': 'matter directory call',
   'GET /plugins/matters/directory/calls': 'matter directory calls',
+  'GET /plugins/matters/global-memory': 'matter global-memory list',
+  'GET /plugins/matters/global-memory/:key': 'matter global-memory get',
+  'PUT /plugins/matters/global-memory/:key': 'matter global-memory set',
+  'DELETE /plugins/matters/global-memory/:key': 'matter global-memory delete',
 };
 
 // Explicit UI-only allowlist with rationale (every route outside ROUTE_TO_CLI_COMMAND must appear here).
@@ -130,6 +136,7 @@ function collectRegisteredRoutes(): string[] {
   registerResolveRoute(api, fakeCtx);
   registerNativeGroupsRoutes(api, fakeCtx);
   registerDirectoryRoutes(api, fakeCtx);
+  registerGlobalMemoryRoutes(api, fakeCtx);
   return routes.sort();
 }
 
