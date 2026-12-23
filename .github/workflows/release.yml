@@ -117,7 +117,7 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 17
+          test "${count}" -eq 18
       - name: Cache Playwright browsers
         uses: actions/cache@v4
         with:
@@ -168,7 +168,7 @@ jobs:
           find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
           count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
           echo "Collected ${count} distribution tarballs"
-          test "${count}" -eq 17
+          test "${count}" -eq 18
 
       - name: Publish packages to npmjs
         shell: bash
@@ -180,9 +180,9 @@ jobs:
         run: |
           set -euo pipefail
           REGISTRY="https://registry.npmjs.org/"
-          PACKAGES=(core sdk hub react vue cli setup plugin-matters plugin-terminal plugin-preview plugin-usage plugin-files plugin-git plugin-screen plugin-cron plugin-notify plugin-sync)
+          PACKAGES=(core sdk hub react vue cli setup plugin-matters plugin-terminal plugin-preview plugin-usage plugin-files plugin-git plugin-screen plugin-cron plugin-notify plugin-sync plugin-briefing)
           # Bounded concurrency keeps the registry/OIDC rate limits comfortable
-          # while cutting the serial RTT wait across 17 independent tarballs.
+          # while cutting the serial RTT wait across 18 independent tarballs.
           PUBLISH_CONCURRENCY=4
 
           # Use explicit NPM_TOKEN only when provided (e.g. bootstrapping a brand-new package);

@@ -20,6 +20,7 @@ import {
   type PierPluginWebSocketHandler,
   type PluginAgentToolDescriptor,
   type PluginAgentToolDefinition,
+  type PluginAttentionContext,
   type PluginAttentionProvider,
   type PluginEventInput,
   type PluginPrincipal,
@@ -31,14 +32,16 @@ import {
   type PluginRouteResolveInput,
   type PluginRoutingScopeAuthorizer,
   type PluginSessionAction,
+  type PluginSessionTopologyProvider,
   type PluginStreamTicketOptions,
   type PluginWebSocketHandle,
   type PluginWebSocketOptions,
   type PluginWorkspaceRole,
   type SessionCreationHook,
+  type SessionTopologyInfo,
   type TrustedCallerSession,
 } from '@ai-pier/core/plugin';
-import type { SessionList } from '@ai-pier/core';
+import type { AttentionItem, SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
 import {
@@ -116,6 +119,9 @@ export type PluginServerHost = Omit<
   | 'authorizeSession'
   | 'listSessionsForRequest'
   | 'registerAttentionProvider'
+  | 'listAttention'
+  | 'registerSessionTopologyProvider'
+  | 'readSessionTopology'
   | 'registerQuotaOverviewProvider'
   | 'registerRoutingScopeAuthorizer'
   | 'resolveRoute'
@@ -189,6 +195,9 @@ export interface PluginHostBindings {
   ): Promise<boolean>;
   listSessionsForRequest(request: unknown): Promise<SessionList>;
   registerAttentionProvider(pluginId: string, provider: PluginAttentionProvider): void;
+  listAttention(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
+  registerSessionTopologyProvider(pluginId: string, provider: PluginSessionTopologyProvider): void;
+  readSessionTopology(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
   emitPluginEvent(pluginId: string, event: PluginEventInput): void;
   forwardInternalAuth(req: FastifyRequest): {
     headers: Record<string, string>;
@@ -359,6 +368,15 @@ export function pluginServer(
             },
             registerAttentionProvider(provider) {
               bindings.registerAttentionProvider(id, provider);
+            },
+            listAttention(ctx) {
+              return bindings.listAttention(ctx);
+            },
+            registerSessionTopologyProvider(provider) {
+              bindings.registerSessionTopologyProvider(id, provider);
+            },
+            readSessionTopology() {
+              return bindings.readSessionTopology();
             },
             emitPluginEvent(event) {
               bindings.emitPluginEvent(id, event);

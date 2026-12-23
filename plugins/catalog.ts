@@ -59,4 +59,10 @@ export const bundledPluginDisplay = {
     zh: '跨设备双向同步记忆、技能、规则与 MCP 配置，零污染局部写入并支持一键回滚。',
     en: 'Bidirectional cross-device sync for memories, skills, rules and MCP configs with lossless rollback.',
   },
+  briefing: {
+    name: 'Briefing',
+    icon: 'bell',
+    zh: '待我处理队列与全局总控：0 Token 确定性事件底座、自动消单、可配总控记忆与定时归纳。',
+    en: 'Needs-You queue & Global Coordinator with 0-token deterministic event base, policy memory, and scheduled digests.',
+  },
 } as const;

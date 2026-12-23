@@ -1,0 +1,447 @@
+import type { Command } from 'commander';
+import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
+import type { PierClient } from '@ai-pier/sdk';
+import { BriefingClient } from './client.ts';
+import {
+  briefingPriorities,
+  briefingSources,
+  type BriefingConfigPatch,
+  type BriefingPriority,
+  type BriefingSource,
+} from './model.ts';
+
+function parseBool(raw: string, flag: string): boolean {
+  const v = raw.trim().toLowerCase();
+  if (v === 'true' || v === '1' || v === 'yes' || v === 'on') return true;
+  if (v === 'false' || v === '0' || v === 'no' || v === 'off') return false;
+  throw new PierPluginCliError(
+    'invalid_argument',
+    `${flag} must be boolean (true/false), got: ${raw}`,
+    {
+      exitCode: 2,
+      recoverable: true,
+    },
+  );
+}
+
+function parseIntOpt(raw: string, flag: string): number {
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new PierPluginCliError('invalid_argument', `${flag} must be a non-negative integer`, {
+      exitCode: 2,
+      recoverable: true,
+    });
+  }
+  return n;
+}
+
+function createClient(ctx: PierPluginCliContext): BriefingClient {
+  return new BriefingClient(ctx.client() as Pick<PierClient, 'requestJson'>);
+}
+
+function emitResult(
+  ctx: PierPluginCliContext,
+  program: Command,
+  opts: { json?: boolean },
+  data: unknown,
+  humanText: string,
+): void {
+  const globalJson = Boolean((program.opts() as { json?: boolean }).json);
+  if (opts.json || globalJson) {
+    ctx.output(data);
+    return;
+  }
+  process.stdout.write(humanText + '\n');
+}
+
+export function registerCli(ctx: PierPluginCliContext): void {
+  const program = ctx.program as Command;
+  const briefing = program
+    .command('briefing')
+    .description('待我处理队列与全局总控管理（@ai-pier/plugin-briefing）');
+
+  briefing
+    .command('status')
+    .description('查看待我处理统计、全局总控状态、最近整理结果与下次定时计划')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { json?: boolean }) => {
+      const data = await createClient(ctx).status();
+      const lines = [
+        `待我处理总数: ${data.counts.actionable}（🔴待拍板 ${data.counts.urgent} / ⚠️异常 ${data.counts.failed} / 🟡待验收 ${data.counts.review} / 📋简报 ${data.counts.digest} / 暂缓 ${data.counts.snoozed}）`,
+        `模式: ${data.config.deterministicOnly ? '仅确定性队列（0 模型）' : '确定性底座 + 全局总控归纳'}`,
+        `全局总控会话: ${data.config.coordinatorSessionId ?? '未绑定'}`,
+        `最近整理状态: ${data.digest.status}${data.digest.lastRunAt ? ` @ ${data.digest.lastRunAt}` : ''}${data.digest.lastError ? ` | 错误: ${data.digest.lastError}` : ''}`,
+        `待处理增量缓冲: ${data.digest.pendingBufferCount} 条${data.digest.nextScheduledAt ? ` | 下次定时: ${data.digest.nextScheduledAt}` : ''}`,
+      ];
+      emitResult(ctx, program, opts, data, lines.join('\n'));
+    });
+
+  briefing
+    .command('list')
+    .description('列出待我处理队列条目')
+    .option('--status <status>', '状态过滤（open,snoozed,resolved,dismissed,all）', 'open,snoozed')
+    .option('--priority <priority>', `优先级过滤（${briefingPriorities.join('|')}）`)
+    .option('--source <source>', `来源过滤（${briefingSources.join('|')}）`)
+    .option('--group <groupId>', '按所属分组/事项 ID 过滤')
+    .option('--session <sessionId>', '按会话 ID 过滤')
+    .option('--limit <n>', '最大返回条数', '50')
+    .option('--json', '以 JSON 格式输出')
+    .action(
+      async (opts: {
+        status?: string;
+        priority?: string;
+        source?: string;
+        group?: string;
+        session?: string;
+        limit?: string;
+        json?: boolean;
+      }) => {
+        if (opts.priority && !briefingPriorities.includes(opts.priority as BriefingPriority)) {
+          throw new PierPluginCliError(
+            'invalid_argument',
+            `Unsupported priority: ${opts.priority}`,
+            {
+              exitCode: 2,
+            },
+          );
+        }
+        if (opts.source && !briefingSources.includes(opts.source as BriefingSource)) {
+          throw new PierPluginCliError('invalid_argument', `Unsupported source: ${opts.source}`, {
+            exitCode: 2,
+          });
+        }
+        const data = await createClient(ctx).listItems({
+          status: opts.status,
+          priority: opts.priority as BriefingPriority | undefined,
+          source: opts.source as BriefingSource | undefined,
+          groupId: opts.group,
+          sessionId: opts.session,
+          limit: opts.limit ? parseIntOpt(opts.limit, '--limit') : 50,
+        });
+        const text =
+          data.items.length === 0
+            ? '当前无待处理条目。'
+            : data.items
+                .map(
+                  (item) =>
+                    `[${item.priority}/${item.source}/${item.status}] ${item.id} | ${item.title} (${item.sessionTitle})`,
+                )
+                .join('\n');
+        emitResult(ctx, program, opts, data, text);
+      },
+    );
+
+  briefing
+    .command('upsert')
+    .description('写入或更新一条全局总控归纳条目')
+    .requiredOption('--key <dedupeKey>', '去重键')
+    .requiredOption('--session <sessionId>', '目标会话 ID')
+    .requiredOption('--priority <priority>', `优先级（${briefingPriorities.join('|')}）`)
+    .requiredOption('--title <title>', '标题')
+    .requiredOption('--summary <summary>', '摘要')
+    .option('--reason <reason>', '原因标签', 'coordinator_digest')
+    .option('--options <csv>', '建议选项（逗号分隔）')
+    .option('--action <text>', '推荐动作')
+    .option('--json', '以 JSON 格式输出')
+    .action(
+      async (opts: {
+        key: string;
+        session: string;
+        priority: string;
+        title: string;
+        summary: string;
+        reason?: string;
+        options?: string;
+        action?: string;
+        json?: boolean;
+      }) => {
+        const data = await createClient(ctx).upsertItem({
+          dedupeKey: opts.key,
+          sessionId: opts.session,
+          priority: opts.priority as BriefingPriority,
+          reason: opts.reason,
+          title: opts.title,
+          summary: opts.summary,
+          ...(opts.options && {
+            suggestedOptions: opts.options
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          }),
+          ...(opts.action && { recommendedAction: opts.action }),
+        });
+        emitResult(ctx, program, opts, data, `已写入条目 ${data.item.id}: ${data.item.title}`);
+      },
+    );
+
+  briefing
+    .command('reply <id> <text>')
+    .description('原地快捷回复待办卡片目标会话并自动消单')
+    .option('--request-id <requestId>', '幂等请求 ID')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (id: string, text: string, opts: { requestId?: string; json?: boolean }) => {
+      const data = await createClient(ctx).replyItem(id, text, opts.requestId);
+      emitResult(
+        ctx,
+        program,
+        opts,
+        data,
+        `已发送回复到 ${data.item.sessionId} 并自动消单（requestId=${data.requestId}）。`,
+      );
+    });
+
+  briefing
+    .command('resolve <id>')
+    .description('将待办条目标记为已处理')
+    .option('--note <note>', '处理备注')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (id: string, opts: { note?: string; json?: boolean }) => {
+      const data = await createClient(ctx).resolveItem(id, opts.note);
+      emitResult(ctx, program, opts, data, `已消单: ${data.item.id} (${data.item.title})`);
+    });
+
+  briefing
+    .command('snooze <id>')
+    .description('暂缓待办条目')
+    .option('--minutes <n>', '暂缓分钟数（默认 30）')
+    .option('--until <iso>', '暂缓至指定 ISO 时间')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (id: string, opts: { minutes?: string; until?: string; json?: boolean }) => {
+      const data = await createClient(ctx).snoozeItem(id, {
+        ...(opts.until
+          ? { until: opts.until }
+          : { minutes: opts.minutes ? parseIntOpt(opts.minutes, '--minutes') : 30 }),
+      });
+      emitResult(
+        ctx,
+        program,
+        opts,
+        data,
+        `已暂缓至 ${data.item.snoozedUntil}: ${data.item.title}`,
+      );
+    });
+
+  briefing
+    .command('dismiss <id>')
+    .description('忽略/已阅待办条目')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (id: string, opts: { json?: boolean }) => {
+      const data = await createClient(ctx).dismissItem(id);
+      emitResult(ctx, program, opts, data, `已忽略: ${data.item.id} (${data.item.title})`);
+    });
+
+  briefing
+    .command('digest')
+    .description('手动触发一次待我处理整理（立即整理）')
+    .option('--no-force', '仅当存在新缓冲或待办时执行')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { force: boolean; json?: boolean }) => {
+      const data = await createClient(ctx).triggerDigest(opts.force);
+      const text = data.ok
+        ? `整理完成（trigger=${data.trigger}, deterministicOnly=${data.deterministicOnly}, items=${data.persistedItemsCount}, consumed=${data.consumedBufferCount}）`
+        : `整理失败（${data.errorCode ?? 'error'}）：${data.error ?? '未知错误'}`;
+      emitResult(ctx, program, opts, data, text);
+    });
+
+  briefing
+    .command('chat <text>')
+    .description('向全局总控会话发送一句话批量批示')
+    .option('--request-id <requestId>', '幂等请求 ID')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (text: string, opts: { requestId?: string; json?: boolean }) => {
+      const data = await createClient(ctx).coordinatorChat(text, opts.requestId);
+      emitResult(
+        ctx,
+        program,
+        opts,
+        data,
+        `已发送批示至全局总控会话 ${data.sessionId}（requestId=${data.requestId}）。`,
+      );
+    });
+
+  const coordinator = briefing.command('coordinator').description('全局总控会话管理');
+  coordinator
+    .command('create')
+    .description('一键创建并绑定新的全局总控标准会话')
+    .requiredOption('--agent <agent>', '运行时 Agent（如 codex / claude）')
+    .requiredOption('--cwd <cwd>', '工作目录')
+    .option('--device <deviceId>', '目标设备 ID')
+    .option('--initial-text <text>', '自定义初始化开场词')
+    .option('--json', '以 JSON 格式输出')
+    .action(
+      async (opts: {
+        agent: string;
+        cwd: string;
+        device?: string;
+        initialText?: string;
+        json?: boolean;
+      }) => {
+        const data = await createClient(ctx).createCoordinator({
+          agent: opts.agent,
+          cwd: opts.cwd,
+          ...(opts.device && { deviceId: opts.device }),
+          ...(opts.initialText && { initialText: opts.initialText }),
+        });
+        emitResult(ctx, program, opts, data, `已创建并绑定全局总控会话: ${data.sessionId}`);
+      },
+    );
+
+  const configCmd = briefing.command('config').description('查看或修改待我处理与全局总控配置');
+  configCmd
+    .command('get')
+    .description('读取当前配置与默认提示词')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { json?: boolean }) => {
+      const data = await createClient(ctx).getConfig();
+      emitResult(ctx, program, opts, data, JSON.stringify(data.config, null, 2));
+    });
+
+  configCmd
+    .command('set')
+    .description('更新全局总控绑定、0 模型开关、防抖、早晚定时、自定义 Cron 或默认提示词')
+    .option('--coordinator <sessionId>', '绑定全局总控会话 ID（传空字符串解绑）')
+    .option('--deterministic-only <bool>', '是否开启仅确定性队列（0 模型）模式')
+    .option('--debounce <seconds>', '静默防抖秒数（0 表示关闭）')
+    .option('--morning <bool>', '是否开启每日早上定时整理')
+    .option('--morning-time <hhmm>', '每日早上整理时间（HH:MM）')
+    .option('--evening <bool>', '是否开启每日晚上定时整理')
+    .option('--evening-time <hhmm>', '每日晚上整理时间（HH:MM）')
+    .option('--cron <expr>', '自定义 5 段 Cron 表达式（传空字符串清除）')
+    .option('--timezone <tz>', 'IANA 时区（如 Asia/Shanghai）')
+    .option('--notify <bool>', '早晚定时整理有待拍板项时是否发出摘要通知事件')
+    .option('--prompt <text>', '自定义默认行为提示词')
+    .option('--reset-prompt', '重置为内置默认行为提示词')
+    .option('--json', '以 JSON 格式输出')
+    .action(
+      async (opts: {
+        coordinator?: string;
+        deterministicOnly?: string;
+        debounce?: string;
+        morning?: string;
+        morningTime?: string;
+        evening?: string;
+        eveningTime?: string;
+        cron?: string;
+        timezone?: string;
+        notify?: string;
+        prompt?: string;
+        resetPrompt?: boolean;
+        json?: boolean;
+      }) => {
+        const patch: BriefingConfigPatch = {};
+        if (opts.coordinator !== undefined) {
+          patch.coordinatorSessionId = opts.coordinator.trim() ? opts.coordinator.trim() : null;
+        }
+        if (opts.deterministicOnly !== undefined) {
+          patch.deterministicOnly = parseBool(opts.deterministicOnly, '--deterministic-only');
+        }
+        if (opts.debounce !== undefined) {
+          patch.debounceSeconds = parseIntOpt(opts.debounce, '--debounce');
+        }
+        if (opts.morning !== undefined) patch.morningEnabled = parseBool(opts.morning, '--morning');
+        if (opts.morningTime !== undefined) patch.morningTime = opts.morningTime;
+        if (opts.evening !== undefined) patch.eveningEnabled = parseBool(opts.evening, '--evening');
+        if (opts.eveningTime !== undefined) patch.eveningTime = opts.eveningTime;
+        if (opts.cron !== undefined) patch.customCron = opts.cron.trim() ? opts.cron.trim() : null;
+        if (opts.timezone !== undefined) patch.timezone = opts.timezone;
+        if (opts.notify !== undefined) {
+          patch.notifyDigestEnabled = parseBool(opts.notify, '--notify');
+        }
+        if (opts.prompt !== undefined) patch.defaultPrompt = opts.prompt;
+        if (opts.resetPrompt) patch.resetPrompt = true;
+
+        const data = await createClient(ctx).updateConfig(patch);
+        emitResult(ctx, program, opts, data, '已更新 Briefing 配置。');
+      },
+    );
+
+  const memoryCmd = briefing.command('memory').description('管理全局总控持久化策略记忆');
+  memoryCmd
+    .command('list')
+    .description('列出全部策略记忆')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { json?: boolean }) => {
+      const data = await createClient(ctx).listMemories();
+      const text =
+        data.memories.length === 0
+          ? '暂无总控策略记忆。'
+          : data.memories.map((m) => `[${m.key}] ${m.title}: ${m.content}`).join('\n');
+      emitResult(ctx, program, opts, data, text);
+    });
+
+  memoryCmd
+    .command('upsert <key>')
+    .description('新增或更新一条总控策略记忆')
+    .requiredOption('--title <title>', '策略标题')
+    .requiredOption('--content <content>', '策略内容')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (key: string, opts: { title: string; content: string; json?: boolean }) => {
+      const data = await createClient(ctx).upsertMemory(key, {
+        title: opts.title,
+        content: opts.content,
+      });
+      emitResult(
+        ctx,
+        program,
+        opts,
+        data,
+        `已保存策略记忆 [${data.memory.key}] ${data.memory.title}`,
+      );
+    });
+
+  memoryCmd
+    .command('delete <key>')
+    .description('删除一条总控策略记忆')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (key: string, opts: { json?: boolean }) => {
+      const data = await createClient(ctx).deleteMemory(key);
+      emitResult(
+        ctx,
+        program,
+        opts,
+        data,
+        data.deleted ? `已删除策略记忆 ${key}` : `策略记忆 ${key} 不存在`,
+      );
+    });
+
+  briefing
+    .command('audits')
+    .description('查看全局总控已代办审计记录')
+    .option('--limit <n>', '最大返回条数', '50')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (opts: { limit?: string; json?: boolean }) => {
+      const limit = opts.limit ? parseIntOpt(opts.limit, '--limit') : 50;
+      const data = await createClient(ctx).listAudits(limit);
+      const text =
+        data.audits.length === 0
+          ? '暂无总控已代办记录。'
+          : data.audits.map((a) => `[${a.createdAt}] ${a.action}: ${a.summary}`).join('\n');
+      emitResult(ctx, program, opts, data, text);
+    });
+
+  briefing
+    .command('audit-add')
+    .description('写入一条全局总控已代办审计记录')
+    .requiredOption('--action <action>', '动作类型')
+    .requiredOption('--summary <summary>', '代办说明')
+    .option('--session <sessionId>', '关联会话 ID')
+    .option('--request-id <requestId>', '关联请求 ID')
+    .option('--json', '以 JSON 格式输出')
+    .action(
+      async (opts: {
+        action: string;
+        summary: string;
+        session?: string;
+        requestId?: string;
+        json?: boolean;
+      }) => {
+        const data = await createClient(ctx).recordAudit({
+          action: opts.action,
+          summary: opts.summary,
+          ...(opts.session && { sessionId: opts.session }),
+          ...(opts.requestId && { requestId: opts.requestId }),
+        });
+        emitResult(ctx, program, opts, data, `已记录代办审计: ${data.audit.id}`);
+      },
+    );
+}

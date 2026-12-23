@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
+import { briefingPlugin } from '../plugins/briefing/src/index.ts';
 import { cronPlugin } from '../plugins/cron/src/index.ts';
 import { filesPlugin } from '../plugins/files/src/index.ts';
 import { gitPlugin } from '../plugins/git/src/index.ts';
@@ -33,6 +34,7 @@ const OFFICIAL_PLUGINS: ReadonlyArray<{ id: string; plugin: PierPlugin }> = [
   { id: 'files', plugin: filesPlugin },
   { id: 'git', plugin: gitPlugin },
   { id: 'screen', plugin: screenPlugin },
+  { id: 'briefing', plugin: briefingPlugin },
 ];
 
 interface RouteCliMapping {
@@ -174,6 +176,64 @@ const ROUTE_TO_CLI_COMMAND_MAP: Readonly<Record<string, RouteCliMapping>> = {
   // screen
   'GET /plugins/screen/targets': { pluginId: 'screen', commandPath: ['screen', 'status'] },
   'GET /plugins/screen/status': { pluginId: 'screen', commandPath: ['screen', 'status'] },
+
+  // briefing
+  'GET /plugins/briefing/status': { pluginId: 'briefing', commandPath: ['briefing', 'status'] },
+  'GET /plugins/briefing/items': { pluginId: 'briefing', commandPath: ['briefing', 'list'] },
+  'POST /plugins/briefing/items/upsert': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'upsert'],
+  },
+  'POST /plugins/briefing/items/:id/reply': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'reply'],
+  },
+  'POST /plugins/briefing/items/:id/resolve': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'resolve'],
+  },
+  'POST /plugins/briefing/items/:id/snooze': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'snooze'],
+  },
+  'POST /plugins/briefing/items/:id/dismiss': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'dismiss'],
+  },
+  'POST /plugins/briefing/digest': { pluginId: 'briefing', commandPath: ['briefing', 'digest'] },
+  'POST /plugins/briefing/coordinator/chat': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'chat'],
+  },
+  'POST /plugins/briefing/coordinator/create': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'coordinator', 'create'],
+  },
+  'GET /plugins/briefing/config': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'config', 'get'],
+  },
+  'PATCH /plugins/briefing/config': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'config', 'set'],
+  },
+  'GET /plugins/briefing/memories': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'memory', 'list'],
+  },
+  'PUT /plugins/briefing/memories/:key': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'memory', 'upsert'],
+  },
+  'DELETE /plugins/briefing/memories/:key': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'memory', 'delete'],
+  },
+  'GET /plugins/briefing/audits': { pluginId: 'briefing', commandPath: ['briefing', 'audits'] },
+  'POST /plugins/briefing/audits': {
+    pluginId: 'briefing',
+    commandPath: ['briefing', 'audit-add'],
+  },
 };
 
 /**

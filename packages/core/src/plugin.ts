@@ -165,6 +165,16 @@ export interface PierPluginSummary extends Pick<
   };
   web?: { entryUrl: string; cssUrl?: string };
 }
+export type SessionTopologyRole = 'lead' | 'managed_child' | 'member';
+export interface SessionTopologyInfo {
+  groupId?: string;
+  groupTitle?: string;
+  role?: SessionTopologyRole;
+  isManagedChild?: boolean;
+}
+export type PluginSessionTopologyProvider = () =>
+  | Promise<ReadonlyMap<string, SessionTopologyInfo>>
+  | ReadonlyMap<string, SessionTopologyInfo>;
 export interface PluginAttentionContext {
   principal?: PluginPrincipal;
   sessionIds?: readonly string[];
@@ -410,6 +420,12 @@ export interface PierPluginServerHost {
   listRuntimeRoots(): PluginRuntimeRoot[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
   registerAttentionProvider(provider: PluginAttentionProvider): void;
+  /** Read-only merged view of current attention items across core and registered attention providers. */
+  listAttention?(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
+  /** Register a generic read-only session topology contributor (groups, lead/member roles, managed children). */
+  registerSessionTopologyProvider?(provider: PluginSessionTopologyProvider): void;
+  /** Read merged read-only session topology from registered providers (empty map when none registered). */
+  readSessionTopology?(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
   /** Publish metadata only. Never include content, paths, credentials or tool arguments/results. */
   emitPluginEvent(event: PluginEventInput): void;
   /** Observe committed plugin events, including those emitted by this plugin. */

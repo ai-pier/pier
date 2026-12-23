@@ -108,6 +108,7 @@ export function MobileTabBar({
         const title = localizedText(entry.view.title, isEn);
         const iconName = hasIconName(entry.view.icon) ? entry.view.icon : 'layers';
         const active = view === entry.key;
+        const badgeCount = entry.view.getBadgeCount?.() ?? 0;
         return (
           <button
             key={entry.key}
@@ -121,6 +122,15 @@ export function MobileTabBar({
           >
             <span className="mobile-tab-icon">
               <Icon name={iconName} size={22} />
+              {badgeCount > 0 && (
+                <span
+                  className="mobile-tab-badge"
+                  data-testid={`mobile-view-badge-${entry.view.id}`}
+                  aria-label={isEn ? `${badgeCount} pending` : `${badgeCount} 条待处理`}
+                >
+                  {formatBadgeCount(badgeCount)}
+                </span>
+              )}
             </span>
             <span className="mobile-tab-label">{title}</span>
           </button>

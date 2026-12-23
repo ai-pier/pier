@@ -116,6 +116,7 @@ export function CommandBar({
           const title = localizedText(entry.view.title, isEn);
           const desc = entry.view.description ? localizedText(entry.view.description, isEn) : title;
           const iconName = hasIconName(entry.view.icon) ? entry.view.icon : 'layers';
+          const badgeCount = entry.view.getBadgeCount?.() ?? 0;
           return (
             <button
               key={entry.key}
@@ -131,6 +132,15 @@ export function CommandBar({
             >
               <Icon name={iconName} size={16} />
               <span className="rail-label">{title}</span>
+              {badgeCount > 0 && (
+                <span
+                  className="rail-btn-badge"
+                  data-testid={`rail-view-badge-${entry.view.id}`}
+                  aria-label={isEn ? `${badgeCount} pending` : `${badgeCount} 条待处理`}
+                >
+                  {badgeCount > 99 ? '99+' : badgeCount}
+                </span>
+              )}
             </button>
           );
         })}
