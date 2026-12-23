@@ -27,6 +27,7 @@ import {
   isGenericFailureDigest,
 } from './failure-format.ts';
 import type { GlobalMemoryEntry } from './global-memory-model.ts';
+import type { MemoryBudgetSummary } from './memory-budget.ts';
 import {
   doneWhenInputArraySchema,
   formatDoneWhenCallbackField,
@@ -315,6 +316,7 @@ export interface EffectiveMatterMemory {
   global?: GlobalMemoryEntry[];
   ancestors: InheritedMemoryGroup[];
   own: MatterMemoryEntry[];
+  budget?: MemoryBudgetSummary;
 }
 
 export interface MatterEscalation {

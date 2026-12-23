@@ -536,6 +536,7 @@ export * from './directory-model.ts';
 export * from './directory-client.ts';
 export * from './global-memory-model.ts';
 export * from './global-memory-client.ts';
+export * from './memory-budget.ts';
 export * from './tools.ts';
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const webRoot = new URL(manifest.pierWeb, import.meta.url);

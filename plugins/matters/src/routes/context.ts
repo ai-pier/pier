@@ -18,6 +18,7 @@ import type { PierPluginServerHost, PluginResourceAction } from '@ai-pier/core/r
 import type { RecursiveDelegationEngine } from '../engine.ts';
 import type { MattersStoreLike } from '../store-types.ts';
 import { matchesGlobalMemoryAudience } from '../global-memory-model.ts';
+import { computeMatterMemoryBudget } from '../memory-budget.ts';
 import type { MatterStarterTemplate } from '../starter-templates.ts';
 import { BUILTIN_STARTER_TEMPLATES } from '../starter-templates-data.ts';
 
@@ -113,12 +114,17 @@ export function createMatterRouteContext(
 
   async function buildEffectiveMemoryForRequest(matterId: string, req?: unknown) {
     const memory = await store.effectiveMemory(matterId);
-    if (!req) return memory;
+    if (!req) {
+      return { ...memory, budget: computeMatterMemoryBudget(memory) };
+    }
     if (typeof req === 'object' && matterGrants.has(req)) {
-      return { matterId: memory.matterId, global: [], ancestors: [], own: memory.own };
+      const scoped = { matterId: memory.matterId, global: [], ancestors: [], own: memory.own };
+      return { ...scoped, budget: computeMatterMemoryBudget(scoped) };
     }
     const principal = host.getRequestPrincipal(req);
-    if (!principal || principal.role === 'admin') return memory;
+    if (!principal || principal.role === 'admin') {
+      return { ...memory, budget: computeMatterMemoryBudget(memory) };
+    }
     const visibleAncestors = [];
     for (const group of memory.ancestors) {
       const ancestor = await store.getMatter(group.matterId);
@@ -126,12 +132,13 @@ export function createMatterRouteContext(
         visibleAncestors.push(group);
       }
     }
-    return {
+    const scoped = {
       matterId: memory.matterId,
       ...(memory.global !== undefined && { global: memory.global }),
       ancestors: visibleAncestors,
       own: memory.own,
     };
+    return { ...scoped, budget: computeMatterMemoryBudget(scoped) };
   }
 
   async function buildMatterContext(

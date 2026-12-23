@@ -58,6 +58,7 @@ export interface MatterOverlayHostProps {
   createSession(matterId: string, role: MatterSessionRole): void;
   focusBootstrappedMatter(result: BootstrapMatterResult): Promise<void>;
   refreshWorkspaceNow(): Promise<void>;
+  resolvePreferredCoordinator?(): string | undefined;
 }
 
 export function MatterOverlayHost({
@@ -95,6 +96,7 @@ export function MatterOverlayHost({
   createSession,
   focusBootstrappedMatter,
   refreshWorkspaceNow,
+  resolvePreferredCoordinator,
 }: MatterOverlayHostProps) {
   const queryToastHidden = error?.source === 'query' && isConnectionOffline;
   const errorTitle = error ? (isEn ? error.title.en : error.title.zh) : '';
@@ -187,6 +189,11 @@ export function MatterOverlayHost({
             open('');
             host.selectSession(id);
           }}
+          onPrefillSessionDraft={async (sessionId, text) => {
+            await host.appendComposerContext({ sessionId, text, focus: true });
+            open('');
+            host.selectSession(sessionId);
+          }}
           onCreateSessionInMatter={createSession}
           onBootstrapped={focusBootstrappedMatter}
           onAssist={host.configureWithCoordinator}
@@ -215,10 +222,12 @@ export function MatterOverlayHost({
       {globalMemoryOpen && (
         <GlobalMemoryModal
           host={host}
+          workspace={workspace}
           canWrite={host.getState().principalRole !== 'user'}
           isEn={isEn}
           onClose={closeGlobalMemory}
           onChanged={refreshWorkspaceNow}
+          resolvePreferredCoordinator={resolvePreferredCoordinator}
         />
       )}
       {promoteTarget && workspace && (
