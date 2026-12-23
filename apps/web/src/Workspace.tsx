@@ -98,6 +98,9 @@ export function Workspace({
   const [showDevices, setShowDevices] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
+  const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
+    ShowcaseStepSpec['id'] | undefined
+  >(undefined);
   const providersQuery = useQuery({
     queryKey: ['providers'],
     queryFn: ({ signal }) => api.providers({ signal }),
@@ -283,6 +286,8 @@ export function Workspace({
   });
 
   const handleSelectShowcaseStep = (step: ShowcaseStepSpec) => {
+    setActiveShowcaseStepOverride(step.explicitActive ? step.id : undefined);
+    demo?.onSelectShowcaseStep?.(step.id);
     if (step.targetView !== 'console') return selectView(step.targetView);
     if (step.targetSessionId) navigate(step.targetSessionId);
     selectView('console');
@@ -413,6 +418,7 @@ export function Workspace({
                 <ShowcaseGuide
                   view={view}
                   selectedSessionId={selected}
+                  activeStepOverride={view === 'console' ? activeShowcaseStepOverride : undefined}
                   onSelectStep={handleSelectShowcaseStep}
                   onOpenProtocol={() => setShowProtocol(true)}
                 />

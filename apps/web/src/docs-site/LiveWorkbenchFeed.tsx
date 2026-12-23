@@ -8,6 +8,8 @@ import type {
   MatterKey,
   OnboardingStage,
 } from './live-workbench-data.ts';
+import { transformRetroBubble } from './showcase/retro-wall-source.ts';
+import { RetroPinIcon } from './showcase/ShowcaseRetroWallPanel.tsx';
 
 export interface LiveWorkbenchFeedProps {
   readonly locale: UiLocale;
@@ -20,6 +22,10 @@ export interface LiveWorkbenchFeedProps {
   readonly onTogglePdfPreview: () => void;
   readonly onClosePdfPreview: () => void;
   readonly onSwitchMobilePreview: () => void;
+  readonly retroPluginActive?: boolean;
+  readonly savedRetroIds?: ReadonlySet<string>;
+  readonly onSaveRetroMessage?: (msg: LiveSimMessage) => void;
+  readonly onRemoveRetroItem?: (retroId: string) => void;
   readonly feedRef: RefObject<HTMLDivElement | null>;
 }
 
@@ -84,6 +90,10 @@ export function LiveWorkbenchFeed({
   onTogglePdfPreview,
   onClosePdfPreview,
   onSwitchMobilePreview,
+  retroPluginActive = false,
+  savedRetroIds,
+  onSaveRetroMessage,
+  onRemoveRetroItem,
   feedRef,
 }: LiveWorkbenchFeedProps) {
   const isMatterBEmpty = onboardingStage >= 3 && activeMatterId === 'matter_b';
@@ -148,127 +158,197 @@ export function LiveWorkbenchFeed({
                 <p className="lw-msg-text">{msg.text[locale]}</p>
               </div>
             ) : (
-              <div className="lw-bubble">
-                <div className="lw-bubble-head">
-                  <span className="lw-role-label">
-                    {msg.senderLabel
-                      ? msg.senderLabel[locale]
-                      : msg.role === 'user'
-                        ? isEn
-                          ? 'You'
-                          : '你'
-                        : isEn
-                          ? 'Lead'
-                          : '主控'}
-                  </span>
-                  {msg.badges?.map((badge) => (
-                    <span key={badge.en} className={`lw-pill is-${badge.tone ?? 'info'}`}>
-                      {badge[locale]}
-                    </span>
-                  ))}
-                </div>
+              (() => {
+                const isAssistantLike = msg.role === 'assistant' || msg.role === 'coordinator';
+                const retroTransformed =
+                  retroPluginActive && isAssistantLike
+                    ? transformRetroBubble(msg.text[locale], locale)
+                    : null;
+                const retroPills = retroTransformed?.pills ?? [];
+                const retroId = `retro-${msg.id}`;
+                const isRetroSaved = Boolean(savedRetroIds?.has(retroId));
 
-                {msg.verifyBanner && (
-                  <div className="lw-verify-banner" data-testid="lw-verify-banner">
-                    {msg.verifyBanner[locale]}
-                  </div>
-                )}
-
-                <MessageBodyWithMention
-                  text={msg.text[locale]}
-                  mentionPeek={msg.mentionPeek}
-                  locale={locale}
-                  isEn={isEn}
-                />
-
-                {msg.dispatchChips && (
-                  <div className="lw-dispatch-row">
-                    {msg.dispatchChips.map((chip) => (
-                      <span key={chip.id} className={`lw-dispatch-chip is-${chip.status}`}>
-                        <span className={`lw-status-dot is-${chip.status}`} aria-hidden="true" />
-                        <span>{chip.label[locale]}</span>
-                        {chip.guardText && (
-                          <strong className="lw-chip-guard">{chip.guardText[locale]}</strong>
-                        )}
+                return (
+                  <div
+                    className={'lw-bubble' + (retroPills.length > 0 ? ' is-retro-transformed' : '')}
+                  >
+                    <div className="lw-bubble-head">
+                      <span className="lw-role-label">
+                        {msg.senderLabel
+                          ? msg.senderLabel[locale]
+                          : msg.role === 'user'
+                            ? isEn
+                              ? 'You'
+                              : '你'
+                            : isEn
+                              ? 'Lead'
+                              : '主控'}
                       </span>
-                    ))}
-                  </div>
-                )}
+                      {msg.badges?.map((badge) => (
+                        <span key={badge.en} className={`lw-pill is-${badge.tone ?? 'info'}`}>
+                          {badge[locale]}
+                        </span>
+                      ))}
+                      {retroPills.length > 0 && (
+                        <span
+                          className="rw-bubble-capsules"
+                          data-testid={`lw-retro-pills-${msg.id}`}
+                        >
+                          {retroPills.map((pill) => (
+                            <span
+                              key={pill.label}
+                              className={`rw-tag-pill is-${pill.tone ?? 'accent'}`}
+                              title={pill.title}
+                            >
+                              {pill.label}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </div>
 
-                {msg.verboseTable && (
-                  <div className="lw-mini-table-wrap" data-testid="lw-round1-table">
-                    <table className="lw-mini-table">
-                      <thead>
-                        <tr>
-                          <th>{isEn ? 'Track' : '子线'}</th>
-                          <th>{isEn ? 'Result' : '结果'}</th>
-                          <th>{isEn ? 'Effort' : '思考档位'}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {msg.verboseTable.map((row) => (
-                          <tr key={row.track.en}>
-                            <td>{row.track[locale]}</td>
-                            <td>{row.status[locale]}</td>
-                            <td>{row.effort[locale]}</td>
-                          </tr>
+                    {msg.verifyBanner && (
+                      <div className="lw-verify-banner" data-testid="lw-verify-banner">
+                        {msg.verifyBanner[locale]}
+                      </div>
+                    )}
+
+                    <MessageBodyWithMention
+                      text={msg.text[locale]}
+                      mentionPeek={msg.mentionPeek}
+                      locale={locale}
+                      isEn={isEn}
+                    />
+
+                    {msg.dispatchChips && (
+                      <div className="lw-dispatch-row">
+                        {msg.dispatchChips.map((chip) => (
+                          <span key={chip.id} className={`lw-dispatch-chip is-${chip.status}`}>
+                            <span
+                              className={`lw-status-dot is-${chip.status}`}
+                              aria-hidden="true"
+                            />
+                            <span>{chip.label[locale]}</span>
+                            {chip.guardText && (
+                              <strong className="lw-chip-guard">{chip.guardText[locale]}</strong>
+                            )}
+                          </span>
                         ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                      </div>
+                    )}
 
-                {msg.bullets && (
-                  <ul className="lw-bullet-list" data-testid="lw-round2-bullets">
-                    {msg.bullets.map((b) => (
-                      <li key={b.en}>{b[locale]}</li>
-                    ))}
-                  </ul>
-                )}
+                    {msg.verboseTable && (
+                      <div className="lw-mini-table-wrap" data-testid="lw-round1-table">
+                        <table className="lw-mini-table">
+                          <thead>
+                            <tr>
+                              <th>{isEn ? 'Track' : '子线'}</th>
+                              <th>{isEn ? 'Result' : '结果'}</th>
+                              <th>{isEn ? 'Effort' : '思考档位'}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {msg.verboseTable.map((row) => (
+                              <tr key={row.track.en}>
+                                <td>{row.track[locale]}</td>
+                                <td>{row.status[locale]}</td>
+                                <td>{row.effort[locale]}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
 
-                {msg.artifactLabel && (
-                  <div className="lw-artifact-row">
-                    <button
-                      type="button"
-                      className="lw-artifact-btn"
-                      data-testid="lw-artifact-chip"
-                      aria-expanded={pdfPreviewOpen}
-                      onClick={onTogglePdfPreview}
-                    >
-                      <Icon name="eye" size={13} />
-                      <code>{msg.artifactLabel}</code>
-                      <span>
-                        {pdfPreviewOpen
-                          ? isEn
-                            ? 'Hide preview'
-                            : '收起预览'
-                          : isEn
-                            ? 'Click to preview'
-                            : '点击预览'}
-                      </span>
-                    </button>
-                  </div>
-                )}
+                    {msg.bullets && (
+                      <ul className="lw-bullet-list" data-testid="lw-round2-bullets">
+                        {msg.bullets.map((b) => (
+                          <li key={b.en}>{b[locale]}</li>
+                        ))}
+                      </ul>
+                    )}
 
-                {msg.mobileHint && (
-                  <div className="lw-mobile-hint-row">
-                    <button
-                      type="button"
-                      className="lw-mobile-hint-btn"
-                      data-testid="lw-try-mobile-hint"
-                      onClick={onSwitchMobilePreview}
-                    >
-                      <span>{msg.mobileHint[locale]}</span>
-                    </button>
-                  </div>
-                )}
+                    {msg.artifactLabel && (
+                      <div className="lw-artifact-row">
+                        <button
+                          type="button"
+                          className="lw-artifact-btn"
+                          data-testid="lw-artifact-chip"
+                          aria-expanded={pdfPreviewOpen}
+                          onClick={onTogglePdfPreview}
+                        >
+                          <Icon name="eye" size={13} />
+                          <code>{msg.artifactLabel}</code>
+                          <span>
+                            {pdfPreviewOpen
+                              ? isEn
+                                ? 'Hide preview'
+                                : '收起预览'
+                              : isEn
+                                ? 'Click to preview'
+                                : '点击预览'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
 
-                {msg.reassureStrip && (
-                  <div className="lw-reassure-bar" data-testid="lw-stage1-reassure">
-                    {msg.reassureStrip[locale]}
+                    {msg.mobileHint && (
+                      <div className="lw-mobile-hint-row">
+                        <button
+                          type="button"
+                          className="lw-mobile-hint-btn"
+                          data-testid="lw-try-mobile-hint"
+                          onClick={onSwitchMobilePreview}
+                        >
+                          <span>{msg.mobileHint[locale]}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {msg.reassureStrip && (
+                      <div className="lw-reassure-bar" data-testid="lw-stage1-reassure">
+                        {msg.reassureStrip[locale]}
+                      </div>
+                    )}
+
+                    {retroPluginActive && isAssistantLike && (
+                      <div className="rw-msg-action-row" data-testid={`lw-retro-actions-${msg.id}`}>
+                        <button
+                          type="button"
+                          className={'rw-pin-btn' + (isRetroSaved ? ' is-saved' : '')}
+                          data-testid={`lw-retro-pin-${msg.id}`}
+                          onClick={() => onSaveRetroMessage?.(msg)}
+                        >
+                          {isRetroSaved ? (
+                            <Icon name="check" size={11} />
+                          ) : (
+                            <RetroPinIcon size={11} />
+                          )}
+                          <span>
+                            {isRetroSaved
+                              ? isEn
+                                ? 'Saved to Retro Wall'
+                                : '已收进复盘墙'
+                              : isEn
+                                ? 'Save to Retro Wall'
+                                : '收进复盘墙'}
+                          </span>
+                        </button>
+                        {isRetroSaved && (
+                          <button
+                            type="button"
+                            className="rw-undo-btn"
+                            data-testid={`lw-retro-undo-${msg.id}`}
+                            onClick={() => onRemoveRetroItem?.(retroId)}
+                          >
+                            {isEn ? 'Undo' : '撤销'}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()
             )}
           </div>
         ))

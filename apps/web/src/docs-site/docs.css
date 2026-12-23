@@ -8,6 +8,8 @@
 @import './live-workbench-stages.css';
 @import './live-workbench-chat.css';
 @import './live-workbench-mobile.css';
+@import './showcase/showcase-retro-wall.css';
+@import './showcase/showcase-retro-panel.css';
 @import './docs-reader.css';
 @import './docs-responsive.css';
 @import './architecture-views.css';

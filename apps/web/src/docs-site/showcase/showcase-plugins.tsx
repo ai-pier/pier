@@ -21,6 +21,10 @@ import {
   ShowcaseUsageView,
 } from './ShowcasePluginViews.tsx';
 import {
+  createShowcaseRetroWallPlugin,
+  type ShowcaseRetroHotSwapController,
+} from './ShowcaseRetroWallPlugin.tsx';
+import {
   SHOWCASE_MATTER_A_LEAD_ID,
   SHOWCASE_MATTER_B_LEAD_ID,
   SHOWCASE_MATTER_SESSION_IDS,
@@ -56,6 +60,7 @@ function mountReact<Ctx>(
 export interface ShowcasePluginsOptions {
   readonly overlay?: DocsOverlayManifest | null;
   readonly onInjectInboundContext?: (sessionId: string, text: string) => void;
+  readonly onRetroControllerReady?: (controller: ShowcaseRetroHotSwapController) => void;
 }
 
 export function createShowcasePlugins(
@@ -395,6 +400,8 @@ export function createShowcasePlugins(
     },
   };
 
+  const retroWallPlugin = createShowcaseRetroWallPlugin(locale, options.onRetroControllerReady);
+
   const basePlugins: BuiltinWebPlugin[] = [
     mattersPlugin,
     cronPlugin,
@@ -404,6 +411,7 @@ export function createShowcasePlugins(
     gitPlugin,
     previewPlugin,
     screenPlugin,
+    retroWallPlugin,
   ];
 
   const channelTab = overlay?.demoChannelTab;

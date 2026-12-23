@@ -19,17 +19,20 @@ export interface LiveWorkbenchComposerProps {
   readonly hasMatterB: boolean;
   readonly activeRule: BuiltinRuleOption;
   readonly stage4Step: StageStepDef;
+  readonly stage5Step: StageStepDef;
   readonly stage4OverlayOptions: readonly OverlayStage4Option[];
   readonly composerValue: string;
   readonly actionPending: boolean;
+  readonly retroPluginEnabled: boolean;
+  readonly retroStatusMessage: string;
   readonly onDraftChange: (value: string) => void;
   readonly onSend: () => void;
   readonly onApplyRuleSteer: (rule: BuiltinRuleOption, midRun: boolean) => void;
   readonly onJumpStage: (stage: OnboardingStage) => void;
   readonly onRetryAnotherRule: () => void;
   readonly onRunStage4Overlay: (option: OverlayStage4Option) => void;
+  readonly onToggleRetroPlugin: () => void;
   readonly onJumpQuickStart: () => void;
-  readonly onResetAll: () => void;
 }
 
 export function LiveWorkbenchComposer({
@@ -41,17 +44,20 @@ export function LiveWorkbenchComposer({
   hasMatterB,
   activeRule,
   stage4Step,
+  stage5Step,
   stage4OverlayOptions,
   composerValue,
   actionPending,
+  retroPluginEnabled,
+  retroStatusMessage,
   onDraftChange,
   onSend,
   onApplyRuleSteer,
   onJumpStage,
   onRetryAnotherRule,
   onRunStage4Overlay,
+  onToggleRetroPlugin,
   onJumpQuickStart,
-  onResetAll,
 }: LiveWorkbenchComposerProps) {
   const canSend = canSubmitCurrentStage(actionPending, activeMatterId, stage);
   const showStage2RuleChips =
@@ -194,25 +200,62 @@ export function LiveWorkbenchComposer({
         <div className="lw-finish-bar" data-testid="lw-finish-bar">
           <span className="lw-finish-copy">
             {isEn
-              ? 'Zero lock-in — switch back to your original CLI anytime.'
-              : '全链路零入侵，装上 1 分钟就能在自己机器上直接用'}
+              ? 'Next: see how a ~25-line custom plugin hot-swaps UI, actions & panels.'
+              : '下一步：体验 25 行自写插件如何热插拔改样式、改交互、改功能：'}
           </span>
           <div className="lw-finish-actions">
             <button
               type="button"
               className="btn btn-primary lw-finish-btn"
-              data-testid="lw-finish-install"
-              onClick={onJumpQuickStart}
+              data-testid="lw-next-stage-5"
+              onClick={() => onJumpStage(5)}
             >
-              {isEn ? '1-Min Install ↓' : '1 分钟本机安装 ↓'}
+              {`${stage5Step.numeral} ${stage5Step.label[locale]} →`}
             </button>
             <button
               type="button"
               className="btn lw-finish-btn"
-              data-testid="lw-replay-all"
-              onClick={onResetAll}
+              data-testid="lw-finish-install"
+              onClick={onJumpQuickStart}
             >
-              {isEn ? 'Replay ↺' : '从第 1 阶重来 ↺'}
+              {isEn ? '1-Min Install ↓' : '1 分钟安装 ↓'}
+            </button>
+          </div>
+        </div>
+      ) : onboardingStage === 5 ? (
+        <div className="lw-finish-bar" data-testid="lw-stage5-bar">
+          <span className="lw-finish-copy" role="status" data-testid="lw-stage5-status">
+            {retroStatusMessage ||
+              (retroPluginEnabled
+                ? isEn
+                  ? 'Try pinning a message above, filtering tags, exporting Markdown, or disabling the plugin to verify instant restore.'
+                  : '点上方助手消息「收进复盘墙」体验即时收入、导出 Markdown，或关闭插件验证瞬间还原与数据保留。'
+                : isEn
+                  ? 'Click Enable to watch custom theme, bubble capsules, message actions, and the Retro Wall mount live.'
+                  : '点击右侧按钮启用自写插件，立即查看主题强调色、气泡胶囊、消息按钮与复盘收藏墙热挂载。')}
+          </span>
+          <div className="lw-finish-actions">
+            <button
+              type="button"
+              className="btn btn-primary lw-finish-btn"
+              data-testid="lw-stage5-quick-toggle"
+              onClick={onToggleRetroPlugin}
+            >
+              {retroPluginEnabled
+                ? isEn
+                  ? 'Disable Plugin'
+                  : '关闭插件还原'
+                : isEn
+                  ? 'Enable Custom Plugin →'
+                  : '一键启用插件 →'}
+            </button>
+            <button
+              type="button"
+              className="btn lw-finish-btn"
+              data-testid="lw-finish-install"
+              onClick={onJumpQuickStart}
+            >
+              {isEn ? '1-Min Install ↓' : '1 分钟安装 ↓'}
             </button>
           </div>
         </div>

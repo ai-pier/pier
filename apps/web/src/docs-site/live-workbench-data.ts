@@ -9,7 +9,7 @@ import type {
 
 export type Localized = Record<UiLocale, string>;
 export type MatterKey = OverlayMatterScope;
-export type OnboardingStage = 1 | 2 | 3 | 4;
+export type OnboardingStage = 1 | 2 | 3 | 4 | 5;
 
 export type BuiltinRuleChoice = 'concise_and_review' | 'save_quota_no_xhigh';
 export type LiveRuleChoice = BuiltinRuleChoice | string;
@@ -28,7 +28,8 @@ export type LiveSimStage =
   | 's3_done'
   | 's4_ready'
   | 's4_running'
-  | 's4_done';
+  | 's4_done'
+  | 's5_ready';
 
 export type LiveNodeStatus = 'idle' | 'running' | 'done' | 'guard';
 
@@ -162,6 +163,7 @@ export const STAGE_STEPS_DEFAULT: readonly StageStepDef[] = [
   { id: 2, numeral: '②', label: { zh: '升级事项', en: 'Upgrade to Matter' } },
   { id: 3, numeral: '③', label: { zh: '多事项隔离', en: 'Multi-Matter' } },
   { id: 4, numeral: '④', label: { zh: '多设备联合', en: 'Multi-Device' } },
+  { id: 5, numeral: '⑤', label: { zh: '自写插件魔改', en: 'Custom Plugin' } },
 ];
 
 export function resolveStageSteps(overlay: DocsOverlayManifest | null): readonly StageStepDef[] {

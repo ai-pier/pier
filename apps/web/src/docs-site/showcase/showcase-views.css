@@ -1,4 +1,6 @@
 @import './showcase-live.css';
+@import './showcase-retro-wall.css';
+@import './showcase-retro-panel.css';
 /* Full workspace plugin pages (Cron & Usage) */
 .sc-page-wide {
   max-width: 920px;
@@ -458,6 +460,7 @@
 
 @media (max-width: 960px) {
   .showcase-cards.is-three-col,
+  .showcase-cards.is-four-col,
   .sc-decision-options,
   .sc-usage-grid {
     grid-template-columns: 1fr;

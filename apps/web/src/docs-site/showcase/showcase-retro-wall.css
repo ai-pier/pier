@@ -1,0 +1,323 @@
+/* Stage 5: Custom Plugin Hot-Swap (pier-plugin-retro-wall) — Theme Tokens, Hot-Swap Bar, Bubble Pills & Message Actions */
+
+:root {
+  --rw-accent: #7c3aed;
+  --rw-accent-strong: #6d28d9;
+  --rw-accent-soft: #f5f3ff;
+  --rw-accent-border: #c4b5fd;
+  --rw-accent-ink: #5b21b6;
+  --rw-good-bg: #ecfdf5;
+  --rw-good-ink: #047857;
+  --rw-good-border: #a7f3d0;
+  --rw-warn-bg: #fffbeb;
+  --rw-warn-ink: #b45309;
+  --rw-warn-border: #fde68a;
+}
+
+:root[data-theme='dark'] {
+  --rw-accent: #a78bfa;
+  --rw-accent-strong: #c4b5fd;
+  --rw-accent-soft: rgba(139, 92, 246, 0.16);
+  --rw-accent-border: rgba(167, 139, 250, 0.45);
+  --rw-accent-ink: #ddd6fe;
+  --rw-good-bg: rgba(16, 185, 129, 0.16);
+  --rw-good-ink: #6ee7b7;
+  --rw-good-border: rgba(52, 211, 153, 0.42);
+  --rw-warn-bg: rgba(245, 158, 11, 0.16);
+  --rw-warn-ink: #fcd34d;
+  --rw-warn-border: rgba(251, 191, 36, 0.42);
+}
+
+/* Custom Theme Accent Overlay when pier-plugin-retro-wall is active */
+.lw-frame[data-retro-plugin='active'] {
+  border-color: var(--rw-accent-border);
+  box-shadow:
+    var(--shadow-md),
+    0 0 0 1px var(--rw-accent-border);
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+.lw-frame[data-retro-plugin='active'] .lw-topbar {
+  background: color-mix(in srgb, var(--rw-accent) 9%, var(--bg-rail));
+  border-bottom-color: var(--rw-accent-border);
+}
+
+.lw-frame[data-retro-plugin='active'] .lw-stage-pill.is-active {
+  border-color: var(--rw-accent);
+  background: var(--rw-accent-soft);
+  color: var(--rw-accent-ink);
+}
+
+.lw-frame[data-retro-plugin='active'] .lw-scope-pill {
+  border-color: var(--rw-accent-border);
+  background: var(--rw-accent-soft);
+  color: var(--rw-accent-ink);
+}
+
+.lw-body.has-retro-pane {
+  grid-template-columns: 24% minmax(0, 1fr) 31%;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.lw-desktop-retro-slot {
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* /demo/ Fullscreen Theme Overlay when pier-plugin-retro-wall is active */
+html[data-retro-plugin='active'] .showcase-strip {
+  border-bottom-color: var(--rw-accent-border);
+  background: color-mix(in srgb, var(--rw-accent) 7%, var(--bg-rail));
+}
+
+html[data-retro-plugin='active'] .entry-assistant[data-has-plugin-pills='true'] {
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--rw-accent-border);
+  background: color-mix(in srgb, var(--rw-accent) 6%, var(--bg-elevated));
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+html[data-retro-plugin='active'] .entry-assistant > .flow-msg-actions {
+  position: static;
+  transform: none;
+  opacity: 1;
+  pointer-events: auto;
+  padding-top: 6px;
+}
+
+html[data-retro-plugin='active'] .flow-plugin-tag[data-tone='accent'] {
+  border-color: var(--rw-accent-border);
+  background: var(--rw-accent-soft);
+  color: var(--rw-accent-ink);
+}
+
+html[data-retro-plugin='active'] .flow-plugin-tag[data-tone='good'] {
+  border-color: var(--rw-good-border);
+  background: var(--rw-good-bg);
+  color: var(--rw-good-ink);
+}
+
+html[data-retro-plugin='active'] .flow-plugin-tag[data-tone='warn'] {
+  border-color: var(--rw-warn-border);
+  background: var(--rw-warn-bg);
+  color: var(--rw-warn-ink);
+}
+
+/* Hot-Swap Control Bar (used in both LiveWorkbench Stage 5 & /demo/ thread.top) */
+.rw-hotswap-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.rw-hotswap-bar.is-active {
+  background: var(--rw-accent-soft);
+  border-bottom-color: var(--rw-accent-border);
+}
+
+.rw-hotswap-bar.is-demo-strip {
+  max-width: 820px;
+  width: calc(100% - 32px);
+  margin: 8px auto 2px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.rw-hotswap-bar.is-demo-strip.is-active {
+  border-color: var(--rw-accent-border);
+}
+
+.rw-hotswap-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+
+.rw-hotswap-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+}
+
+.rw-hotswap-bar.is-active .rw-hotswap-badge {
+  border-color: var(--rw-accent-border);
+  background: var(--bg-canvas);
+  color: var(--rw-accent-ink);
+}
+
+.rw-hotswap-desc {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.rw-hotswap-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rw-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--rw-accent);
+  background: var(--rw-accent);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+:root[data-theme='dark'] .rw-toggle-btn {
+  color: #160c2e;
+}
+
+.rw-toggle-btn:hover {
+  filter: brightness(1.06);
+}
+
+.rw-toggle-btn.is-enabled {
+  background: var(--bg-canvas);
+  color: var(--rw-accent-ink);
+  border-color: var(--rw-accent-border);
+}
+
+.rw-toggle-btn.is-enabled:hover {
+  background: var(--bg-elevated);
+  border-color: var(--rw-accent);
+}
+
+/* Transformed Bubble Capsules & Message Action Row in LiveWorkbench */
+.lw-bubble.is-retro-transformed {
+  border-color: var(--rw-accent-border);
+  background: color-mix(in srgb, var(--rw-accent) 7%, var(--bg-elevated));
+  box-shadow: inset 3px 0 0 var(--rw-accent);
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.rw-bubble-capsules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.rw-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.rw-tag-pill.is-accent {
+  background: var(--rw-accent-soft);
+  color: var(--rw-accent-ink);
+  border-color: var(--rw-accent-border);
+}
+
+.rw-tag-pill.is-good {
+  background: var(--rw-good-bg);
+  color: var(--rw-good-ink);
+  border-color: var(--rw-good-border);
+}
+
+.rw-tag-pill.is-warn {
+  background: var(--rw-warn-bg);
+  color: var(--rw-warn-ink);
+  border-color: var(--rw-warn-border);
+}
+
+.rw-msg-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.rw-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--rw-accent-border);
+  background: var(--bg-canvas);
+  color: var(--rw-accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.rw-pin-btn:hover {
+  background: var(--rw-accent-soft);
+  border-color: var(--rw-accent);
+}
+
+.rw-pin-btn.is-saved {
+  border-color: var(--rw-good-border);
+  background: var(--rw-good-bg);
+  color: var(--rw-good-ink);
+}
+
+.rw-undo-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.rw-undo-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-default);
+}

@@ -41,6 +41,7 @@ import {
   ensureStage2DispatchPresent,
   hydrateMatterAForStage2,
   hydrateMatterAForStage4,
+  hydrateMatterAForStage5,
   markMessageChipsDone,
   resolvePrefilledPrompt,
   settleStage2MessagesBeforeAck,
@@ -141,7 +142,9 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
         setDevicesOnline(1);
         setActiveMatterId('matter_b');
         updateMatter('matter_a', (prev) =>
-          prev.stage.startsWith('s1_') || prev.stage.startsWith('s4_')
+          prev.stage.startsWith('s1_') ||
+          prev.stage.startsWith('s4_') ||
+          prev.stage.startsWith('s5_')
             ? hydrateMatterAForStage2(prev)
             : prev,
         );
@@ -150,14 +153,23 @@ export function useLiveWorkbenchSim(locale: UiLocale, overlay: DocsOverlayManife
         );
         return;
       }
-      setOnboardingStage(4);
+      if (target === 4) {
+        setOnboardingStage(4);
+        setHasMatterA(true);
+        setHasMatterB(true);
+        setDevicesOnline(2);
+        setActiveMatterId('matter_a');
+        updateMatter('matter_a', (prev) =>
+          hydrateMatterAForStage4(prev, stage4OverlayOptions.length > 0),
+        );
+        return;
+      }
+      setOnboardingStage(5);
       setHasMatterA(true);
       setHasMatterB(true);
       setDevicesOnline(2);
       setActiveMatterId('matter_a');
-      updateMatter('matter_a', (prev) =>
-        hydrateMatterAForStage4(prev, stage4OverlayOptions.length > 0),
-      );
+      updateMatter('matter_a', (prev) => hydrateMatterAForStage5(prev, false));
     },
     [clearTimers, resetAll, stage4OverlayOptions.length, updateMatter],
   );
