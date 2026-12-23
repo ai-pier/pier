@@ -6,6 +6,7 @@ import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { PierError, type EnableLanExposureInput, type LanExposureStatus } from '@ai-pier/core';
+import { closeLanCaDownload, startLanCaDownload } from './lan-ca-download.ts';
 import {
   detectLanIpv4,
   ensureLanCa,
@@ -13,6 +14,7 @@ import {
   formatLanAuthority,
   formatLanHttpsOrigin,
   hasCustomCertificatePaths,
+  isRfc1918Ipv4,
   LAN_CA_DOWNLOAD_FILENAME,
   MANAGED_LEAF_RENEW_WINDOW_MS,
   normalizeLanBindHost,
@@ -194,6 +196,7 @@ export class LanTlsManager {
   private pin?: string;
   private leafExpiresAt?: number;
   private ca?: LanCaInfo;
+  private caDownload?: import('node:http').Server;
   private usingCustomCert = false;
   private lastError?: string;
   private queue: Promise<void> = Promise.resolve();
@@ -234,6 +237,31 @@ export class LanTlsManager {
     return existing;
   }
 
+  private caDownloadSource() {
+    if (!this.active || !this.ca || !this.bindHost || !isRfc1918Ipv4(this.bindHost)) return;
+    return { bindHost: this.bindHost, ca: this.ca };
+  }
+
+  createLanCaDownload() {
+    return this.runSerialized(async () => {
+      const source = this.caDownloadSource();
+      if (!source) {
+        throw new PierError(
+          'lan_ca_download_unavailable',
+          '扫码下载需要在私有 IPv4 地址上开启使用托管根证书的局域网 HTTPS 入口。',
+          409,
+        );
+      }
+      closeLanCaDownload(this.caDownload);
+      const { server, download } = await startLanCaDownload(source.bindHost, source.ca);
+      this.caDownload = server;
+      server.once('close', () => {
+        if (this.caDownload === server) this.caDownload = undefined;
+      });
+      return download;
+    });
+  }
+
   status(): LanExposureStatus {
     const detectedLanIp = this.detectIp();
     const origin = this.origin();
@@ -241,6 +269,7 @@ export class LanTlsManager {
     return {
       enabled: this.enabled,
       active: this.active,
+      caDownloadAvailable: !!this.caDownloadSource(),
       ...(origin && { origin }),
       ...(this.bindHost && { bindHost: this.bindHost }),
       ...(this.port !== undefined && { port: this.port }),
@@ -456,6 +485,7 @@ export class LanTlsManager {
   }
 
   private async stopListener(): Promise<void> {
+    closeLanCaDownload(this.caDownload);
     const server = this.server;
     this.server = undefined;
     this.active = false;

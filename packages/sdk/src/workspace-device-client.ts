@@ -48,6 +48,12 @@ export class WorkspaceDeviceClient extends PierTransport {
       method: 'DELETE',
     });
   }
+  createLanCaDownload(options: { signal?: AbortSignal } = {}) {
+    return this.request<{ url: string; expiresIn: number; fingerprint: string }>(
+      '/api/devices/lan-exposure/ca-download',
+      { ...options, method: 'POST' },
+    );
+  }
   async downloadLanCaCertificate(
     options: { signal?: AbortSignal } = {},
   ): Promise<LanCaCertificateDownload> {
