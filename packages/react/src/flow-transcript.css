@@ -28,6 +28,11 @@
   box-sizing: border-box;
   padding-left: min(12%, 2.75rem);
 }
+:where([data-pier-ui]) .flow-user:has(> .flow-user-meta[data-pills-only='true']) {
+  width: 100%;
+  max-width: 100%;
+  padding-left: 0;
+}
 :where([data-pier-ui]) .flow-user-bubble {
   min-width: 0;
   max-width: 100%;
@@ -255,8 +260,12 @@
 }
 :where([data-pier-ui]) .flow-user-meta {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px 6px;
+  max-width: 100%;
+  min-width: 0;
   font-size: 11px;
   line-height: 1.4;
   color: var(--pier-muted, #696a73);
@@ -264,13 +273,21 @@
 :where([data-pier-ui]) .flow-user-meta:empty {
   display: none;
 }
-:where([data-pier-ui]) .flow-user-meta button {
+:where([data-pier-ui]) .flow-user-meta button:not(.flow-mention-chip) {
   font: inherit;
   background: transparent;
   color: inherit;
   border: 0;
   cursor: pointer;
   padding: 2px 4px;
+}
+:where([data-pier-ui]) .flow-user-meta .flow-mention-chip {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: start;
 }
 :where([data-pier-ui]) .flow-work {
   margin: 0;
@@ -455,12 +472,17 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 8px;
+  flex-shrink: 0;
+  max-width: 100%;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle, var(--pier-border, rgba(17, 24, 39, 0.14)));
   background: var(--bg-subtle, var(--pier-subtle-fill, rgba(17, 24, 39, 0.05)));
   color: var(--ink-secondary, var(--pier-muted, #52525b));
   font-size: 11px;
   font-weight: 600;
-  line-height: 1.5;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

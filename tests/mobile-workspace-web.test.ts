@@ -53,10 +53,13 @@ async function fixture(t: TestContext) {
   const messages: Message[] = Array.from({ length: 32 }, (_, i) => ({
     id: 'm' + i,
     role: i % 2 ? 'assistant' : 'user',
+    at: '2026-12-23T14:17:00.000Z',
     text:
       i % 2
         ? '已核对日程和项目资料，下一步将把各小组提交的方案合并到评审文档，并附上需要讨论的问题。'
-        : '请整理第 ' + (i / 2 + 1) + ' 轮反馈。',
+        : i === 30
+          ? '<pier-matter-events>\n- child=请对 `/workspace/.worktrees/feature-durable-batch-queue-1223`（分支 `feat/durable-queue`）执行严格只读性能与安全复审 | sessionId=codex.layout.first | delegationId=del-1 | matter=设计工作组 | status=reviewing | rounds=1/20\n</pier-matter-events>'
+          : '请整理第 ' + (i / 2 + 1) + ' 轮反馈。',
   }));
   const lookup = async (id: string) => {
     const record = sessions.find((s) => s.nativeId === id);
@@ -602,7 +605,54 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     });
     const fab = page.getByTestId('outline-fab');
     await fab.waitFor();
-    assert.equal((await fab.boundingBox())?.height, 44);
+    const fabBox = await fab.boundingBox();
+    assert.equal(fabBox?.height, 44);
+    const jumpBox = await page.locator('.jump-latest').boundingBox();
+    assert.ok(
+      fabBox && jumpBox && jumpBox.x + jumpBox.width + 8 <= fabBox.x,
+      JSON.stringify({ jumpBox, fabBox }),
+    );
+    const callbackGeometry = await page
+      .locator('[data-message-id="m30"] .flow-user-meta')
+      .evaluate((meta) => {
+        const tag = meta.querySelector<HTMLElement>('.flow-plugin-tag');
+        const chip = meta.querySelector<HTMLElement>('.flow-mention-chip');
+        const chipLabel = chip?.querySelector<HTMLElement>('.flow-mention-chip-label');
+        const tagRect = tag?.getBoundingClientRect();
+        const chipRect = chip?.getBoundingClientRect();
+        const metaRect = meta.getBoundingClientRect();
+        return {
+          pillsOnly: meta.getAttribute('data-pills-only'),
+          tagText: tag?.textContent?.trim(),
+          tagHeight: tagRect?.height ?? 0,
+          tagWhiteSpace: tag ? getComputedStyle(tag).whiteSpace : '',
+          chipHeight: chipRect?.height ?? 0,
+          chipBorderTop: chip ? parseFloat(getComputedStyle(chip).borderTopWidth) : 0,
+          chipTextAlign: chip ? getComputedStyle(chip).textAlign : '',
+          chipEllipsized: chipLabel
+            ? getComputedStyle(chipLabel).textOverflow === 'ellipsis'
+            : false,
+          withinMeta:
+            !!tagRect &&
+            !!chipRect &&
+            tagRect.right <= metaRect.right + 1 &&
+            chipRect.right <= metaRect.right + 1,
+        };
+      });
+    assert.equal(callbackGeometry.pillsOnly, 'true', JSON.stringify(callbackGeometry));
+    assert.equal(callbackGeometry.tagWhiteSpace, 'nowrap', JSON.stringify(callbackGeometry));
+    assert.ok(
+      callbackGeometry.tagHeight > 0 && callbackGeometry.tagHeight <= 28,
+      JSON.stringify(callbackGeometry),
+    );
+    assert.ok(
+      callbackGeometry.chipHeight > 0 && callbackGeometry.chipHeight <= 28,
+      JSON.stringify(callbackGeometry),
+    );
+    assert.ok(callbackGeometry.chipBorderTop >= 1, JSON.stringify(callbackGeometry));
+    assert.notEqual(callbackGeometry.chipTextAlign, 'center', JSON.stringify(callbackGeometry));
+    assert.equal(callbackGeometry.chipEllipsized, true, JSON.stringify(callbackGeometry));
+    assert.equal(callbackGeometry.withinMeta, true, JSON.stringify(callbackGeometry));
     await fab.click();
     await checkPopup('turn-outline');
     await fab.click();

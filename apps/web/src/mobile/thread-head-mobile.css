@@ -30,8 +30,10 @@
     font-weight: 600;
   }
   .thread-attention-count {
+    inset: 2px 0 auto auto;
     background: var(--tone-attention);
     color: var(--bg-canvas);
+    box-shadow: 0 0 0 1.5px var(--bg-canvas);
   }
   .thread-head-identity {
     min-width: 0;
@@ -69,7 +71,11 @@
   }
   .transcript-shell:has(.outline-fab) .jump-latest {
     left: auto;
-    right: 112px;
+    right: 118px;
     transform: none;
+  }
+  .transcript-shell:has(.outline-fab) .transcript,
+  .transcript-shell:has(.jump-latest) .transcript {
+    padding-bottom: 68px;
   }
 }

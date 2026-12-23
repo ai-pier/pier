@@ -562,9 +562,3 @@
 .quiet-link-btn.is-danger:hover:not(:disabled) {
   color: var(--pier-danger, var(--dot-attention, #dc2626));
 }
-
-.flow-plugin-tag {
-  font-size: 11px;
-  color: var(--ink-muted);
-  margin-right: 8px;
-}

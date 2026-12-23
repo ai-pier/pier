@@ -524,19 +524,32 @@ export function UserBubble({
           ))}
         </Disclosure>
       )}
-      <div className="flow-user-meta">
+      <div
+        className="flow-user-meta"
+        data-pills-only={
+          pills.length > 0 &&
+          !body &&
+          !parsed.peer &&
+          trailingMentions.length === 0 &&
+          !attachments &&
+          !card
+            ? 'true'
+            : undefined
+        }
+      >
         {pills.map(({ label, title, tone, sessionId }, index) =>
           sessionId && onOpenMention ? (
             <button
               key={index}
+              type="button"
               className="flow-mention-chip is-interactive"
-              title={title}
+              title={title ? `${title}\n${label}` : label}
               onClick={() => onOpenMention({ sessionId, title: label })}
             >
-              {label}
+              <span className="flow-mention-chip-label">{label}</span>
             </button>
           ) : (
-            <span key={index} data-tone={tone} className="flow-plugin-tag" title={title}>
+            <span key={index} data-tone={tone} className="flow-plugin-tag" title={title || label}>
               {label}
             </span>
           ),

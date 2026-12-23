@@ -47,7 +47,9 @@
 :where([data-pier-ui]) .markdown :not(pre) > code {
   background: var(--pier-code-fill, #f0f1f4);
   border-radius: 4px;
-  padding: 0.15em 0.35em;
+  padding: 0.08em 0.34em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 :where([data-pier-ui]) .markdown pre {
   padding: 12px 14px;
