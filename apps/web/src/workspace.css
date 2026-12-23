@@ -12,6 +12,7 @@
 @import './workspace/diagnostics.css';
 @import './workspace/escape-continuation.css';
 @import './workspace/failed-send.css';
+@import './workspace/runtime-reload.css';
 @import './workspace/settings-conflict.css';
 @import './workspace/composer-actions.css';
 @import './workspace/mentions.css';

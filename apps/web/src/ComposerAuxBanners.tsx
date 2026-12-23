@@ -1,7 +1,11 @@
 import { parsePromptEnvelopes, type Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
+import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
+import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
+import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
+import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
+import type { FailedSendRecord } from './environment.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
 
 export function ComposerRecoveryAlert({
@@ -147,5 +151,94 @@ export function ComposerContextBar({
       )}
       {resumesOnSend && <span className="compose-context-note">发送时自动恢复原会话</span>}
     </div>
+  );
+}
+
+export function ComposerInlineErrorAlert({
+  client,
+  sessionId,
+  message,
+  isEn,
+  reloadRequired,
+  reloadDetails,
+  onReloaded,
+}: {
+  client: PierClient;
+  sessionId: string;
+  message: string;
+  isEn: boolean;
+  reloadRequired: boolean;
+  reloadDetails?: unknown;
+  onReloaded(): void;
+}) {
+  return (
+    <>
+      <ProblemDiagnosticAlert
+        client={client}
+        sessionId={sessionId}
+        message={message}
+        testId="composer-error"
+        buttonTestId="composer-diagnostic-copy"
+      />
+      {reloadRequired && (
+        <RuntimeReloadAction
+          client={client}
+          details={reloadDetails}
+          isEn={isEn}
+          variant="inline"
+          onReloaded={onReloaded}
+        />
+      )}
+    </>
+  );
+}
+
+export function ComposerFailedSendBanner({
+  client,
+  sessionId,
+  failedSend,
+  retryDisabled,
+  isEn,
+  remoteDeviceId,
+  onRetry,
+  onDismiss,
+}: {
+  client: PierClient;
+  sessionId: string;
+  failedSend: FailedSendRecord;
+  retryDisabled: boolean;
+  isEn: boolean;
+  remoteDeviceId?: string;
+  onRetry(): void;
+  onDismiss(): void;
+}) {
+  return (
+    <FailedSendBanner
+      message={failedSend.message}
+      retryDisabled={retryDisabled}
+      isEn={isEn}
+      footer={
+        failedSend.code === RUNTIME_RELOAD_REQUIRED_CODE && !remoteDeviceId ? (
+          <RuntimeReloadAction
+            client={client}
+            details={failedSend.details}
+            isEn={isEn}
+            onReloaded={onDismiss}
+          />
+        ) : undefined
+      }
+      diagnosticAction={
+        <DiagnosticCopyButton
+          client={client}
+          sessionId={sessionId}
+          errorMessage={failedSend.message}
+          variant="inline"
+          showDownload
+          testId="failed-send-diagnostic-copy"
+        />
+      }
+      onRetry={onRetry}
+      onDismiss={onDismiss}
+    />
   );
 }

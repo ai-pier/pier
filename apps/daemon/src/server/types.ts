@@ -4,6 +4,7 @@ import type { PierPlugin } from '@ai-pier/core/plugin';
 import type { QuotaExhaustionStore } from '../quota-exhaustion.ts';
 import type { PluginLoadFailure, PluginManagement } from '../plugins.ts';
 import type { RuntimeManagement } from '../runtime-catalog.ts';
+import type { RuntimeBrokerControl } from '../runtime-broker-control.ts';
 import type { AutoUpdateApplyPlan, AutoUpdateScheduler } from '../auto-update-scheduler.ts';
 import type { HubEventBus } from '../storage/event-bus.ts';
 import type { EventStoreInput } from '../storage/event-types.ts';
@@ -59,6 +60,8 @@ export interface ServerDependencies {
   pluginManagement?: PluginManagement;
   /** Optional runtime inventory/mutation manager owned by the standalone CLI host. */
   runtimeManagement?: RuntimeManagement;
+  /** Optional detached runtime broker status & reload controller owned by the standalone CLI host. */
+  runtimeBroker?: RuntimeBrokerControl;
   /** Explicit self-restart capability for embedders. */
   canSelfRestart?: boolean;
   triggerRestart?: () => Promise<void> | void;

@@ -114,6 +114,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/wave2-frontend-unit.test.ts': 3,
     'tests/runtime-broker-event-buffer.test.ts': 1,
     'tests/runtime-broker-replacement.test.ts': 1,
+    'tests/runtime-broker-reload-unblock.test.ts': 6,
+    'tests/runtime-broker-reload-ux-web.test.ts': 10,
     'tests/journal-normalize-failure.test.ts': 1,
     'tests/terminal-device-acl.test.ts': 3,
     'tests/postgres-marks-maintenance.test.ts': 3,

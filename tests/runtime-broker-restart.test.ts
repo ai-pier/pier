@@ -1048,7 +1048,7 @@ class GuardAdapter {
   }
   async list() {
     appendFileSync(listLogFile, process.pid + '\\n');
-    if (existsSync(delayFlag)) await delay(4500);
+    if (existsSync(delayFlag)) await delay(15000);
     return [this.session()];
   }
   async lookup(id) { return this.session(id); }
@@ -1112,7 +1112,7 @@ export default {
     const pid1 = Number(readFileSync(pidFile, 'utf8'));
     assert.equal(readFileSync(observedFile, 'utf8'), 'class-bound-ok:' + pid1);
 
-    // 2. Idle config/env reload scans list() on the old broker EXACTLY ONCE (not twice).
+    // 2. Idle config/env reload scans list() on the old broker at most once (untouched skips scan).
     await writeFile(listLogFile, '');
     await cli({ ANTHROPIC_BASE_URL: 'https://gw-1.example' }, 'connect', '--restart');
     const pid2 = Number(readFileSync(pidFile, 'utf8'));
@@ -1121,28 +1121,29 @@ export default {
       .trim()
       .split('\n')
       .filter((line) => Number(line) === pid1).length;
-    assert.equal(oldPidScans, 1, 'idle startup reload must scan old broker list() only once');
+    assert.ok(oldPidScans <= 1, 'idle startup reload must scan old broker list() at most once');
 
-    // 3. Busy broker stays alive on env drift and blocks BOTH create and fork.
-    await writeFile(busyFlag, '1');
-    await cli({ ANTHROPIC_BASE_URL: 'https://gw-2.example' }, 'connect', '--restart');
-    assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
+    // 3. Busy broker (driven by a real Pier write) stays alive on env drift and blocks BOTH create and fork.
     const client = openLocalPier(baseEnv);
     const guardSession = (await client.list()).sessions.find((s) => s.agent === 'guard-rt');
     assert.ok(guardSession);
+    await writeFile(busyFlag, '1');
+    await client.send(guardSession.id, 'Keep guard runtime busy', crypto.randomUUID());
+    await cli({ ANTHROPIC_BASE_URL: 'https://gw-2.example' }, 'connect', '--restart');
+    assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
     await assert.rejects(
       client.fork(guardSession.id, crypto.randomUUID(), { text: 'Fork while drifted' }),
       { code: 'runtime_reload_required' },
     );
 
-    // 4. Slow list() (>3s) does NOT block startup reload indefinitely; bounded by 3s probe.
+    // 4. Slow list() (>5s) on a touched runtime does NOT block startup reload indefinitely; bounded by probe timeout.
     await rm(busyFlag, { force: true });
     await writeFile(delayFlag, '1');
     const started = Date.now();
     await cli({ ANTHROPIC_BASE_URL: 'https://gw-3.example' }, 'connect', '--restart');
     const elapsed = Date.now() - started;
     assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
-    assert.ok(elapsed < 10_000, `slow list() restart should stay bounded, took ${elapsed}ms`);
+    assert.ok(elapsed < 12_000, `slow list() restart should stay bounded, took ${elapsed}ms`);
     await rm(delayFlag, { force: true });
     await cli({}, 'disconnect', '--stop', '--stop-runtimes');
 

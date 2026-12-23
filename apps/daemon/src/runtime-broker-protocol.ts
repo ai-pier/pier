@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
+  type BrokerBlockingRuntime,
+  type BrokerBlockingSession,
   type LocalQuotaScope,
   PierError,
   type Adapter,
@@ -24,6 +26,8 @@ import type { OperationOutcome } from './storage/types.ts';
 
 export const runtimeBrokerCommand = '__runtime-broker';
 export const runtimeBrokerProtocolVersion = 1;
+export const DEFAULT_STATUS_PROBE_TIMEOUT_MS = 5_000;
+export const GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * Version of the daemon package running this code. The detached broker is a
@@ -362,10 +366,14 @@ export interface BrokerStatus {
   activeSessions: number;
   unknownRuntimes: number;
   unackedDurableEvents: number;
+  pendingBindings?: number;
   pendingApprovals: number;
   pendingQuestions: number;
   pendingUpgrade: boolean;
   reloadRecommended: boolean;
+  blockingRuntimes: BrokerBlockingRuntime[];
+  blockingSessions: BrokerBlockingSession[];
+  suggestion?: string;
 }
 export interface BrokerAttachment {
   epoch: string;

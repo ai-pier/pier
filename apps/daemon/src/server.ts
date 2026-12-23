@@ -65,6 +65,7 @@ import { registerTurnRoutes } from './server/turns.ts';
 import { registerShareRoutes } from './server/shares.ts';
 import { registerPluginRoutes } from './server/plugins.ts';
 import { registerDoctorRoutes } from './server/doctor.ts';
+import { registerRuntimeBrokerRoutes } from './server/runtime-broker-routes.ts';
 import { registerRoutingRoutes } from './server/routing.ts';
 import { registerServerShutdown } from './server/shutdown.ts';
 import { RoutingService } from './routing/service.ts';
@@ -112,6 +113,7 @@ function createRuntime({
   runtimeFailures = [],
   pluginManagement,
   runtimeManagement,
+  runtimeBroker,
   canSelfRestart,
   triggerRestart,
   restartManagedDaemon,
@@ -418,6 +420,7 @@ function createRuntime({
     resolveSuggestedOrigin,
     pluginManagement,
     runtimeManagement,
+    runtimeBroker,
     workspaceRestart,
     canSelfRestart,
     triggerAutoUpdate,
@@ -557,6 +560,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerTurnRoutes(api, context);
       registerShareRoutes(api, context);
       registerDoctorRoutes(api, context);
+      registerRuntimeBrokerRoutes(api, context);
       registerRoutingRoutes(api, context);
       registerAutoUpdateRoutes(
         api,

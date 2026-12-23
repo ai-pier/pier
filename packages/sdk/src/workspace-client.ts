@@ -21,6 +21,8 @@ import type {
   Receipt,
   ReplyModels,
   ReplySettings,
+  RuntimeBrokerReloadResult,
+  RuntimeBrokerStatusSummary,
   RuntimeSource,
   PermissionMode,
   SessionList,
@@ -90,6 +92,19 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
   /** Lightweight authenticated daemon status probe (`GET /api/daemon/status`, zero catalog fan-out). */
   daemonStatus(options: { signal?: AbortSignal } = {}) {
     return this.request<DaemonStatus>('/api/daemon/status', options);
+  }
+  /** Inspect the local detached runtime broker status and any upgrade blockers. */
+  runtimeBrokerStatus(options: { signal?: AbortSignal } = {}) {
+    return this.request<RuntimeBrokerStatusSummary>('/api/runtime-broker/status', options);
+  }
+  /** Gracefully or forcefully reload the local detached runtime broker. */
+  reloadRuntimeBroker(options: { force?: boolean; signal?: AbortSignal } = {}) {
+    return this.request<RuntimeBrokerReloadResult>('/api/runtime-broker/reload', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options.force ? { force: true } : {}),
+    });
   }
   pluginAgentTools(access: PierMcpAccess) {
     return this.request<PluginAgentToolDescriptor[]>(

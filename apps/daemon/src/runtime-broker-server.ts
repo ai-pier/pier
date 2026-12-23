@@ -41,12 +41,20 @@ import { normalizeSendFailure } from './storage/journal-logic.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import { explicitSessionProvider } from './storage/session-provider-provenance.ts';
 import {
+  buildReloadRequiredError,
+  buildRuntimeBusyError,
+  probeBrokerStatus,
+  type InFlightOperationMeta,
+} from './runtime-broker-status.ts';
+import {
   adapterMethods,
   BrokerPeer,
   brokerRuntimeEnv,
   brokerRuntimeEnvDigest,
   brokerRuntimeEnvKeys,
+  DEFAULT_STATUS_PROBE_TIMEOUT_MS,
   encodeBrokerImage,
+  GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS,
   runtimeBrokerCommand,
   runtimeBrokerPaths,
   runtimeBrokerProtocolVersion,
@@ -69,12 +77,14 @@ import {
 
 type Options = { stateDir: string; env?: NodeJS.ProcessEnv; version?: string };
 type Hosted = {
+  agent: string;
   binding: Binding;
   descriptor: BrokerBinding;
   syncedCapabilities?: string;
   prefix: string;
   fingerprint: RuntimeFingerprint;
-  touched: boolean;
+  writeTouched: boolean;
+  managedSessions: Set<string>;
   reachable: boolean;
   createBlocked: boolean;
   unobserve?: () => void;
@@ -261,6 +271,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
   let attaching: BrokerPeer | undefined;
   let closing = false;
   let changed = false;
+  let hostVersionDrifted = false;
   let idleTimer: NodeJS.Timeout | undefined;
   const idleMs = Number(env.PIER_RUNTIME_BROKER_IDLE_MS ?? 300000);
   const calls = new AsyncLocalStorage<
@@ -271,6 +282,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
   let bindingSeq = 0;
   const mutations: BrokerBindingMutation[] = [];
   const operations = new Map<string, BrokerOperationRecord>();
+  const operationMeta = new Map<string, InFlightOperationMeta>();
   const acknowledged = new LRUCache<string, true>({ max: ACKNOWLEDGED_OPERATION_LIMIT });
   const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
   let currentRuntimeEnv = brokerRuntimeEnv(env);
@@ -427,7 +439,6 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     runtime.observing = Promise.resolve()
       .then(() =>
         observe.call(runtime.binding.adapter, (change) => {
-          runtime.touched = true;
           if (nativeIdPattern.test(change.nativeId))
             emit({
               type: 'native_change',
@@ -505,12 +516,14 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       const descriptor = describe(binding, [...sources]);
       const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
       const runtime: Hosted = {
+        agent,
         binding,
         descriptor,
         syncedCapabilities: capabilitiesKey(descriptor),
         prefix,
         fingerprint: current,
-        touched: false,
+        writeTouched: false,
+        managedSessions: new Set<string>(),
         reachable: false,
         createBlocked: false,
       };
@@ -553,6 +566,9 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       const onStream = (nativeId: string, update: NativeStreamUpdate) => {
         if (!nativeIdPattern.test(nativeId))
           throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+        runtime.managedSessions.add(nativeId);
+        const opMeta = operationMeta.get(operationId);
+        if (opMeta && !opMeta.nativeId) opMeta.nativeId = nativeId;
         const session = { id: runtime.prefix + '.' + nativeId, cwd, agent };
         emit({ type: 'stream_update', epoch, seq: ++seq, session, request: operationId, update });
       };
@@ -613,17 +629,33 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     if (!runtime || typeof runtime.binding.adapter[call.method] !== 'function')
       throw new PierError('runtime_unavailable', '此运行时不支持该操作。', 409);
     const { method, operationId } = call;
-    if ((method === 'create' || method === 'fork') && runtime.createBlocked)
-      throw new PierError(
-        'runtime_reload_required',
-        '该运行时的环境或配置已变更，需等待活跃会话结束并重载后再新建或派生会话。',
-        409,
-      );
-    if (writeMethods.has(method)) runtime.touched = true;
+    if ((method === 'create' || method === 'fork') && runtime.createBlocked) {
+      const current = await status(2_000);
+      throw buildReloadRequiredError(current);
+    }
+    const targetNativeId =
+      method !== 'create' && method !== 'fork' && typeof call.args[0] === 'string'
+        ? call.args[0]
+        : undefined;
+    if (writeMethods.has(method)) {
+      runtime.writeTouched = true;
+      if (targetNativeId && method !== 'setPermissionMode') {
+        runtime.managedSessions.add(targetNativeId);
+      }
+    }
     const { scope, mcpServers, scopedMcpServers, mcpCeiling } = call;
     const invokeAdapter = () =>
       calls.run({ scope, mcpServers, scopedMcpServers, mcpCeiling }, () => invoke(runtime, call));
-    if (!operationId || !writeMethods.has(method)) return invokeAdapter();
+    if (!operationId || !writeMethods.has(method)) {
+      const result = await invokeAdapter();
+      if (method === 'create' || method === 'fork') {
+        const raw = result.value as Receipt | undefined;
+        if (raw?.nativeId && nativeIdPattern.test(raw.nativeId)) {
+          runtime.managedSessions.add(raw.nativeId);
+        }
+      }
+      return result;
+    }
     const prior = operations.get(operationId);
     if (prior || acknowledged.has(operationId)) {
       if (prior?.state === 'completed') return { value: prior.receipt };
@@ -632,6 +664,12 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       throw new PierError('delivery_unknown', '此操作已经登记，请查询原回执。', 409);
     }
     operations.set(operationId, { requestId: operationId, state: 'in_flight' });
+    operationMeta.set(operationId, {
+      requestId: operationId,
+      agent: call.agent,
+      method,
+      ...(targetNativeId ? { nativeId: targetNativeId } : {}),
+    });
     function settle(operation: BrokerOperationRecord) {
       operations.set(operation.requestId, operation);
       client?.send({ method: 'broker.operation', operation });
@@ -648,6 +686,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
           (method === 'send' && raw.nativeId !== nativeId)
         )
           throw new PierError('delivery_unknown', '原生回执未对应有效会话。', 502);
+        runtime.managedSessions.add(raw.nativeId);
         receipt =
           method === 'send' ? raw : { ...raw, sessionId: runtime.prefix + '.' + raw.nativeId };
       } else {
@@ -668,77 +707,20 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     }
   }
 
-  async function status(onlyTouched = false): Promise<BrokerStatus> {
-    const targets = [...hosted.values()].filter((runtime) => !onlyTouched || runtime.touched);
-    const settled = await Promise.allSettled(
-      targets.map(async (runtime) => {
-        let hadIssue = false;
-        const list = await runtime.binding.adapter.list((error) => {
-          if (error.code !== 'source_identity_conflict') hadIssue = true;
-        }, 'indexed');
-        return { list, hadIssue };
-      }),
-    );
-    const sessions: NativeSession[] = [];
-    let unknownRuntimes = 0;
-    for (const [index, outcome] of settled.entries()) {
-      const runtime = targets[index];
-      if (outcome.status === 'fulfilled') {
-        runtime.reachable = true;
-        sessions.push(...outcome.value.list);
-        if (outcome.value.hadIssue && runtime.touched) unknownRuntimes++;
-      } else {
-        log('status_list_failed');
-        if (runtime.touched || runtime.reachable) unknownRuntimes++;
-      }
-    }
-    const states = sessions.map((s) => s.activity?.state);
-    const pendingApprovals = states.filter((s) => s === 'waiting-approval').length;
-    const pendingQuestions = states.filter((s) => s === 'waiting-input').length;
-    const activeSessions =
-      states.filter((s) => s === 'running').length + pendingApprovals + pendingQuestions;
-    const activeOperations = [...operations.values()].filter(
-      (op) => op.state === 'in_flight',
-    ).length;
-    const unackedDurableEvents = events.durableCount();
-    const busy = activeSessions > 0 || unknownRuntimes > 0 || pending();
-    const runtimeFingerprints = [...hosted.entries()].map(([id, runtime]) => ({
-      id,
-      module: runtime.fingerprint.module,
-      mtimeMs: runtime.fingerprint.mtimeMs,
-      size: runtime.fingerprint.size,
-      optionsJson: runtime.fingerprint.optionsJson,
-    }));
-    return {
-      ...meta,
-      running: true,
-      runtimeFingerprints,
-      agents: [...hosted.keys()],
-      activeOperations,
-      unsettledReceipts: operations.size - activeOperations,
-      activeSessions,
-      unknownRuntimes,
-      unackedDurableEvents,
-      pendingApprovals,
-      pendingQuestions,
-      pendingUpgrade: changed && busy,
-      reloadRecommended: changed && !busy,
-    };
-  }
-
-  async function probeStatus(timeoutMs: number): Promise<BrokerStatus | undefined> {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([
-        status().catch(() => undefined),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), timeoutMs);
-          timer.unref();
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+  async function status(
+    perRuntimeTimeoutMs = DEFAULT_STATUS_PROBE_TIMEOUT_MS,
+  ): Promise<BrokerStatus> {
+    return probeBrokerStatus({
+      meta,
+      hosted,
+      operations,
+      operationMeta,
+      unackedDurableEvents: events.durableCount(),
+      pendingBindings: mutations.length,
+      changed: changed || hostVersionDrifted,
+      perRuntimeTimeoutMs,
+      log,
+    });
   }
 
   let checkingActivity = false;
@@ -748,7 +730,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     checkingActivity = true;
     let idle = false;
     try {
-      const current = await status(true);
+      const current = await status();
       idle = current.activeSessions === 0 && current.unknownRuntimes === 0;
     } catch {
       log('idle_check_failed');
@@ -772,24 +754,20 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         case 'broker.shutdown': {
           if (!request.force) {
             if (attaching || pending()) {
-              throw new PierError(
-                'runtime_busy',
-                '运行时仍有活跃会话、未确认事件或未完成操作，请先完成或使用 --force。',
-                409,
+              const current = await status(
+                request.timeoutMs && request.timeoutMs > 0
+                  ? Math.min(request.timeoutMs, 2_000)
+                  : 2_000,
               );
+              throw buildRuntimeBusyError(current);
             }
-            const current =
+            const probeTimeout =
               request.timeoutMs && request.timeoutMs > 0
-                ? await probeStatus(request.timeoutMs)
-                : await status();
-            if (!current || current.activeSessions || current.unknownRuntimes || pending()) {
-              throw new PierError(
-                'runtime_busy',
-                !current || current.unknownRuntimes
-                  ? '部分运行时状态暂不可确认，无法安全停止，请稍后重试或使用 --force。'
-                  : '运行时仍有活跃会话或未确认操作，请先完成或使用 --force。',
-                409,
-              );
+                ? request.timeoutMs
+                : GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS;
+            const current = await status(probeTimeout);
+            if (current.activeSessions || current.unknownRuntimes || pending()) {
+              throw buildRuntimeBusyError(current);
             }
           }
           await close(peer);
@@ -803,6 +781,9 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
           attaching = peer;
           try {
             syncHost(request.host);
+            hostVersionDrifted = Boolean(
+              request.hostVersion && request.hostVersion !== brokerVersion,
+            );
             const bindings = await load(
               request.host.runtimeEnv,
               request.host.expectedRuntimes,
@@ -819,7 +800,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
               settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
               replayEvents: events.replay(),
-              pendingUpgrade: changed,
+              pendingUpgrade: changed || hostVersionDrifted,
               reloadRecommended: false,
             } satisfies BrokerAttachment;
           } finally {
@@ -845,6 +826,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
             const op = operations.get(id);
             if (op && op.state !== 'in_flight') {
               operations.delete(id);
+              operationMeta.delete(id);
               acknowledged.set(id, true);
             }
           }

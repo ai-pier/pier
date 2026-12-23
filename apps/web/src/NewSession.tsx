@@ -5,6 +5,8 @@ import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
 import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
+import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
+import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import {
   aggregateRecentDirs,
@@ -162,6 +164,17 @@ export function NewSession(props: NewSessionProps) {
               message={failedSend.message}
               retryDisabled={submitDisabled}
               isEn={isEn}
+              footer={
+                failedSend.code === RUNTIME_RELOAD_REQUIRED_CODE && !deviceId ? (
+                  <RuntimeReloadAction
+                    client={client}
+                    details={failedSend.details}
+                    isEn={isEn}
+                    variant="banner"
+                    onReloaded={dismissFailedSend}
+                  />
+                ) : undefined
+              }
               onRetry={() => void submit()}
               onDismiss={dismissFailedSend}
             />

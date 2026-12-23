@@ -7,6 +7,7 @@ export interface FailedSendBannerProps {
   isEn?: boolean;
   className?: string;
   diagnosticAction?: ReactNode;
+  footer?: ReactNode;
   onRetry(): void;
   onDismiss(): void;
 }
@@ -17,6 +18,7 @@ export function FailedSendBanner({
   isEn = false,
   className = '',
   diagnosticAction,
+  footer,
   onRetry,
   onDismiss,
 }: FailedSendBannerProps) {
@@ -57,6 +59,7 @@ export function FailedSendBanner({
           {isEn ? 'Dismiss' : '关闭提示'}
         </button>
       </div>
+      {footer}
     </div>
   );
 }
