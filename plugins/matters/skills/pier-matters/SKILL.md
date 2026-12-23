@@ -141,6 +141,14 @@ pier matter handover "$MATTER_ID" --to "$NEW_LEAD_ID" [--from "$OLD_LEAD_ID"] [-
 pier matter groups [--include-directories] [--agent codex] [--json]
 pier matter import-groups --all-native [--learn-habits] [--dry-run] [--json]
 pier matter learn-habits "$MATTER_ID" [--max-sessions 12] [--json]
+
+# 8. External Coordinator Directory (central Hub cross-team calls with loop guards & audit)
+pier matter directory list [--query payments] [--enabled-only]
+pier matter directory register --name "Payments Lead" --module payments-api --session "$FED_SESSION_ID" --owner "Alice" --max-relay-rounds 3 --disallow-tool Bash
+pier matter directory update "$ENTRY_ID" --disable
+pier matter directory call "$ENTRY_ID" --text "Check v2 webhook schema" --from-session "$SELF_ID" --reply-mode send-back
+pier matter directory calls --directory "$ENTRY_ID" --limit 20
+pier matter directory remove "$ENTRY_ID"
 ```
 
 Human messages to a child keep delegation active. Review waits for delivered input to be processed, including queued messages. A direct reply leaves an outstanding decision pending. To pause automatic callbacks, explicitly take over with `pier matter takeover "$DELEGATION_ID"`. Use `pier matter resume "$DELEGATION_ID"` to check the latest child activity and resume callbacks.
@@ -194,7 +202,7 @@ When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI
 8. **Structured Delivery Receipts & Lean Review**: Have child sessions record a structured `receipt` via `matter_session_note` (`outcome`, `commitSha`, `branch`, `changedFilesCount`, `testStatus`, `testSummary`, `findings`, `artifacts`, `nextAction`). Routine clean callbacks include compact receipt fields so coordinators can decide directly and only call `session_read` on anomalies or P0/P1 findings. Configure shared dispatch rules once in `contextPacks` (`matter_context_pack_set`), pass `role`/`risk`/`needs`/`budget` and read-only `contextRefs` on `matter_dispatch`, and optionally enable `policy.callbackBatchWindowMs` (0–60000ms) to coalesce parallel child completions while keeping urgent/last-child callbacks immediate.
 9. **Review & escalate**: Send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
 
-Prefer MCP when mounted. The Matters plugin adds 20 tools.
+Prefer MCP when mounted. The Matters plugin adds 24 tools.
 
-- Read with `matters_list`, `matter_context`, `matter_context_pack_get`, `matter_native_groups_list`, `matter_intake_candidates`, and `matter_templates`.
-- With write access, use `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`, `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, and `matter_handover`.
+- Read with `matters_list`, `matter_context`, `matter_context_pack_get`, `matter_native_groups_list`, `matter_intake_candidates`, `matter_templates`, `matter_directory_list`, and `matter_directory_calls`.
+- With write access, use `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`, `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_directory_register`, and `matter_directory_call`.

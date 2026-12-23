@@ -2,16 +2,22 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
   PierError,
+  disallowedToolNamePattern,
+  disallowedToolsLimits,
   isReadOnlyPermissionMode,
+  normalizeDisallowedTools,
   resolvePermissionModeForCeiling,
   uplinkAccessLevels,
   type PermissionMode,
   type PierMcpAccess,
+  type ReplySettings,
   type Session,
   type UplinkPolicy,
 } from '@ai-pier/core';
 import { z } from 'zod';
 import { localSessionId } from './device-wire.ts';
+
+export const MAX_UPLINK_ALLOWED_SESSION_IDS = 64;
 
 export const DEFAULT_UPLINK_POLICY: Readonly<UplinkPolicy> = Object.freeze({
   access: 'read_only_fork',
@@ -25,17 +31,83 @@ const workspacePathSchema = z
   .max(4096)
   .refine((value) => !value.includes('\0') && value.trim().length > 0, '工作区路径无效。');
 
+const allowedSessionIdItemSchema = z
+  .string()
+  .min(1)
+  .max(146)
+  .refine((value) => localSessionId.safeParse(value.trim()).success, '白名单会话 ID 无效。');
+
+const policyDisallowedToolItemSchema = z
+  .string()
+  .min(1)
+  .max(disallowedToolsLimits.maxLength)
+  .refine(
+    (value) => disallowedToolNamePattern.test(value.trim()),
+    'disallowedTools 包含非法工具名称。',
+  );
+
 export const uplinkPolicySchema = z
   .object({
     access: z.enum(uplinkAccessLevels),
     allowedWorkspaces: z.array(workspacePathSchema).max(128).optional(),
     excludedWorkspaces: z.array(workspacePathSchema).max(128).optional(),
+    allowedSessionIds: z
+      .array(allowedSessionIdItemSchema)
+      .max(MAX_UPLINK_ALLOWED_SESSION_IDS)
+      .optional(),
+    disallowedTools: z
+      .array(policyDisallowedToolItemSchema)
+      .max(disallowedToolsLimits.maxItems)
+      .optional(),
     allowAutoUpdate: z.boolean().optional(),
     allowPlugins: z.boolean().optional(),
   })
   .strict();
 
 export const uplinkPolicyPatchSchema = uplinkPolicySchema.partial();
+
+/** Normalize and validate an optional list of local session IDs (max 64, deduped). */
+export function normalizeAllowedSessionIds(
+  raw: readonly string[] | undefined,
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (raw.length > MAX_UPLINK_ALLOWED_SESSION_IDS) {
+    throw new PierError(
+      'invalid_uplink_policy',
+      `白名单会话 ID 最多允许 ${MAX_UPLINK_ALLOWED_SESSION_IDS} 项。`,
+      400,
+    );
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const trimmed = entry.trim();
+    if (!localSessionId.safeParse(trimmed).success) {
+      throw new PierError('invalid_uplink_policy', '白名单会话 ID 必须为合法的本机会话 ID。', 400);
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+/** Normalize and validate optional uplink-level `disallowedTools` via core tool-policy rules. */
+export function normalizePolicyDisallowedTools(
+  raw: readonly string[] | undefined,
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.map((item) => (typeof item === 'string' ? item.trim() : item));
+  try {
+    return normalizeDisallowedTools(trimmed);
+  } catch (error) {
+    if (error instanceof PierError) {
+      throw new PierError('invalid_uplink_policy', error.message, 400);
+    }
+    throw error;
+  }
+}
 
 /** Normalize and validate an optional list of absolute workspace directories. */
 export function normalizeWorkspaceRoots(raw: readonly string[] | undefined): string[] | undefined {
@@ -76,6 +148,16 @@ export function normalizeUplinkPolicy(
       : base.excludedWorkspaces !== undefined
         ? { excludedWorkspaces: base.excludedWorkspaces }
         : {}),
+    ...(input?.allowedSessionIds !== undefined
+      ? { allowedSessionIds: input.allowedSessionIds }
+      : base.allowedSessionIds !== undefined
+        ? { allowedSessionIds: base.allowedSessionIds }
+        : {}),
+    ...(input?.disallowedTools !== undefined
+      ? { disallowedTools: input.disallowedTools }
+      : base.disallowedTools !== undefined
+        ? { disallowedTools: base.disallowedTools }
+        : {}),
     allowAutoUpdate: input?.allowAutoUpdate ?? base.allowAutoUpdate ?? false,
     allowPlugins: input?.allowPlugins ?? base.allowPlugins ?? false,
   };
@@ -85,10 +167,14 @@ export function normalizeUplinkPolicy(
   }
   const allowedWorkspaces = normalizeWorkspaceRoots(parsed.data.allowedWorkspaces);
   const excludedWorkspaces = normalizeWorkspaceRoots(parsed.data.excludedWorkspaces);
+  const allowedSessionIds = normalizeAllowedSessionIds(parsed.data.allowedSessionIds);
+  const disallowedTools = normalizePolicyDisallowedTools(parsed.data.disallowedTools);
   return {
     access: parsed.data.access,
     ...(allowedWorkspaces && { allowedWorkspaces }),
     ...(excludedWorkspaces && { excludedWorkspaces }),
+    ...(allowedSessionIds && { allowedSessionIds }),
+    ...(disallowedTools && { disallowedTools }),
     allowAutoUpdate: parsed.data.allowAutoUpdate === true,
     allowPlugins: parsed.data.allowPlugins === true,
   };
@@ -201,7 +287,14 @@ export function isWorkspaceAllowedByPolicy(cwd: string | undefined, policy: Upli
   return true;
 }
 
-export type UplinkSessionOperation = 'read' | 'fork' | 'write';
+export type UplinkSessionOperation =
+  | 'read'
+  | 'send'
+  | 'fork'
+  | 'create'
+  | 'interrupt'
+  | 'resolve'
+  | 'write';
 
 export interface EnforceForkPolicyInput {
   requestedMode?: string;
@@ -217,26 +310,43 @@ export interface EnforcedForkPolicyResult {
 
 /**
  * Fail-closed per-channel policy guard attached to an outbound Uplink `DeviceNode`.
- * Enforces workspace filtering (outbound + inbound), access ceilings, read-only fork
- * locking, plugin isolation, and auto-update restrictions.
+ * Enforces workspace & session-ID allowlist filtering (outbound + inbound), access ceilings,
+ * read-only fork locking, per-channel disallowedTools merging, plugin isolation, and
+ * auto-update restrictions.
  */
 export class UplinkPolicyGuard {
   readonly policy: UplinkPolicy;
+  private readonly allowedSessionIdSet?: ReadonlySet<string>;
 
   constructor(policy: UplinkPolicy) {
     this.policy = normalizeUplinkPolicy(policy);
+    if (this.policy.allowedSessionIds?.length) {
+      this.allowedSessionIdSet = new Set(this.policy.allowedSessionIds);
+    }
   }
 
   hasWorkspaceFilter(): boolean {
     return Boolean(this.policy.allowedWorkspaces?.length || this.policy.excludedWorkspaces?.length);
   }
 
+  hasSessionFilter(): boolean {
+    return this.policy.access === 'coordinator_inbox' || Boolean(this.allowedSessionIdSet?.size);
+  }
+
   allowsPlugins(): boolean {
-    return this.policy.access !== 'catalog_only' && this.policy.allowPlugins === true;
+    return (
+      this.policy.access !== 'catalog_only' &&
+      this.policy.access !== 'coordinator_inbox' &&
+      this.policy.allowPlugins === true
+    );
   }
 
   allowsAutoUpdate(): boolean {
-    return this.policy.access !== 'catalog_only' && this.policy.allowAutoUpdate === true;
+    return (
+      this.policy.access !== 'catalog_only' &&
+      this.policy.access !== 'coordinator_inbox' &&
+      this.policy.allowAutoUpdate === true
+    );
   }
 
   allowsAutoUpdateCheck(): boolean {
@@ -251,11 +361,37 @@ export class UplinkPolicyGuard {
     return isWorkspaceAllowedByPolicy(cwd, this.policy);
   }
 
-  /** Only local sessions belonging to this machine and passing workspace policy are published. */
+  /**
+   * Fail-closed session-ID allowlist check:
+   * - In `coordinator_inbox` mode, `allowedSessionIds` MUST be non-empty; empty denies all.
+   * - In any access mode, when `allowedSessionIds` is configured, only listed local session IDs pass.
+   */
+  allowsSessionId(sessionId: string): boolean {
+    if (!localSessionId.safeParse(sessionId).success) return false;
+    if (this.policy.access === 'coordinator_inbox') {
+      return Boolean(this.allowedSessionIdSet?.has(sessionId));
+    }
+    if (this.allowedSessionIdSet) {
+      return this.allowedSessionIdSet.has(sessionId);
+    }
+    return true;
+  }
+
+  /** Only local sessions belonging to this machine and passing session + workspace policy are published. */
   allowsOutboundSession(session: Pick<Session, 'id' | 'cwd' | 'device'>): boolean {
     if (session.device) return false;
-    if (!localSessionId.safeParse(session.id).success) return false;
+    if (!this.allowsSessionId(session.id)) return false;
     return this.allowsCwd(session.cwd);
+  }
+
+  assertSessionIdAllowed(sessionId: string): void {
+    if (!this.allowsSessionId(sessionId)) {
+      throw new PierError(
+        'uplink_policy_denied',
+        '目标会话未在当前上行通道白名单中，拒绝访问。',
+        403,
+      );
+    }
   }
 
   assertCwdAllowed(cwd: string | undefined): void {
@@ -276,13 +412,35 @@ export class UplinkPolicyGuard {
         403,
       );
     }
-    if (operation === 'write' && this.policy.access !== 'full') {
+    if (this.policy.access === 'coordinator_inbox') {
+      if (operation === 'read' || operation === 'send') return;
+      throw new PierError(
+        'uplink_policy_denied',
+        '当前上行通道仅暴露对外应答主控（coordinator_inbox），仅允许读取与协作投递白名单会话。',
+        403,
+      );
+    }
+    if (this.policy.access === 'read_only_fork') {
+      if (operation === 'read' || operation === 'fork') return;
       throw new PierError(
         'uplink_policy_denied',
         '当前上行通道未开放写入控制权限，仅允许只读查看与只读 Fork。',
         403,
       );
     }
+  }
+
+  /**
+   * Merge uplink-level `disallowedTools` into inbound send settings (union, deduped).
+   * When policy `disallowedTools` is unset/empty, returns `settings` untouched so runtimes
+   * without `disallowedTools` support remain unaffected.
+   */
+  applyDisallowedTools(settings: ReplySettings | undefined): ReplySettings | undefined {
+    const policyTools = this.policy.disallowedTools;
+    if (!policyTools?.length) return settings;
+    const merged = normalizeDisallowedTools([...(settings?.disallowedTools ?? []), ...policyTools]);
+    if (!merged?.length) return settings;
+    return { ...settings, disallowedTools: merged };
   }
 
   assertPluginAllowed(): void {

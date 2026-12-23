@@ -114,6 +114,26 @@ import {
   markHabitLearningRunningSqlite,
   settleHabitLearningSqlite,
 } from './store-native-groups.ts';
+import {
+  countRecentPairSentCallsSqlite,
+  createExternalCoordinatorSqlite,
+  deleteExternalCoordinatorSqlite,
+  ensureDirectoryTablesSqlite,
+  getExternalCoordinatorSqlite,
+  listDirectoryCallsSqlite,
+  listExternalCoordinatorsSqlite,
+  recordDirectoryCallSqlite,
+  updateExternalCoordinatorSqlite,
+} from './store-directory.ts';
+import type {
+  CreateExternalCoordinatorInput,
+  DirectoryCallAudit,
+  ExternalCoordinatorEntry,
+  ListDirectoryCallsFilter,
+  ListExternalCoordinatorsFilter,
+  RecordDirectoryCallInput,
+  UpdateExternalCoordinatorInput,
+} from './directory-model.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
@@ -536,6 +556,7 @@ export class MattersStore {
       started_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
+    ensureDirectoryTablesSqlite(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -2395,6 +2416,47 @@ export class MattersStore {
       return true;
     }
     return false;
+  }
+
+  listExternalCoordinators(filter?: ListExternalCoordinatorsFilter): ExternalCoordinatorEntry[] {
+    return listExternalCoordinatorsSqlite(this.db, filter);
+  }
+
+  getExternalCoordinator(id: string): ExternalCoordinatorEntry | undefined {
+    return getExternalCoordinatorSqlite(this.db, id);
+  }
+
+  createExternalCoordinator(input: CreateExternalCoordinatorInput): ExternalCoordinatorEntry {
+    const entry = createExternalCoordinatorSqlite(this.db, input);
+    this.touch();
+    return entry;
+  }
+
+  updateExternalCoordinator(
+    id: string,
+    input: UpdateExternalCoordinatorInput,
+  ): ExternalCoordinatorEntry {
+    const entry = updateExternalCoordinatorSqlite(this.db, id, input);
+    this.touch();
+    return entry;
+  }
+
+  deleteExternalCoordinator(id: string): boolean {
+    const deleted = deleteExternalCoordinatorSqlite(this.db, id);
+    if (deleted) this.touch();
+    return deleted;
+  }
+
+  recordDirectoryCall(input: RecordDirectoryCallInput): DirectoryCallAudit {
+    return recordDirectoryCallSqlite(this.db, input);
+  }
+
+  listDirectoryCalls(filter?: ListDirectoryCallsFilter): DirectoryCallAudit[] {
+    return listDirectoryCallsSqlite(this.db, filter);
+  }
+
+  countRecentPairSentCalls(sessionA: string, sessionB: string, sinceIso: string): number {
+    return countRecentPairSentCallsSqlite(this.db, sessionA, sessionB, sinceIso);
   }
 
   workspaceSnapshot(): MatterWorkspaceSnapshot {

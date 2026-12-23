@@ -49,6 +49,7 @@ export function register(host: PierWebPluginHost) {
   let parent: string | null = null;
   let promoteTarget: Session | null = null;
   let importGroupsOpen = false;
+  let directoryOpen = false;
   let error: MatterErrorState | null = null;
   let errorClosing = false;
   let errorSeq = 0;
@@ -196,6 +197,7 @@ export function register(host: PierWebPluginHost) {
     if (id) {
       promoteTarget = null;
       importGroupsOpen = false;
+      directoryOpen = false;
     }
     host.invalidate();
   }
@@ -206,12 +208,25 @@ export function register(host: PierWebPluginHost) {
   function openImportGroups() {
     active = '';
     promoteTarget = null;
+    directoryOpen = false;
     importGroupsOpen = true;
     host.invalidate();
   }
   function closeImportGroups() {
     if (!importGroupsOpen) return;
     importGroupsOpen = false;
+    host.invalidate();
+  }
+  function openDirectory() {
+    active = '';
+    promoteTarget = null;
+    importGroupsOpen = false;
+    directoryOpen = true;
+    host.invalidate();
+  }
+  function closeDirectory() {
+    if (!directoryOpen) return;
+    directoryOpen = false;
     host.invalidate();
   }
   function openPromoteModal(session: Session) {
@@ -387,6 +402,7 @@ export function register(host: PierWebPluginHost) {
           create,
           createSession,
           openImportGroups,
+          openDirectory,
           refreshWorkspaceNow,
         }}
       />
@@ -446,6 +462,7 @@ export function register(host: PierWebPluginHost) {
       parent={parent}
       promoteTarget={promoteTarget}
       importGroupsOpen={importGroupsOpen}
+      directoryOpen={directoryOpen}
       dismissError={dismissError}
       dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
       dismissSavedMemoryToast={saveMemoryCtrl.dismissToast}
@@ -455,6 +472,7 @@ export function register(host: PierWebPluginHost) {
       open={open}
       openImportGroups={openImportGroups}
       closeImportGroups={closeImportGroups}
+      closeDirectory={closeDirectory}
       closePromoteModal={closePromoteModal}
       closeSaveMemoryModal={saveMemoryCtrl.closeModal}
       onMemorySaved={async (saved) => {

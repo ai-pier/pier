@@ -65,8 +65,14 @@ export function PairConfirmView({
             access,
             ...(allowedWorkspaces.length > 0 && { allowedWorkspaces }),
             ...(excludedWorkspaces.length > 0 && { excludedWorkspaces }),
-            allowAutoUpdate,
-            allowPlugins,
+            ...(request.allowedSessionIds.length > 0 && {
+              allowedSessionIds: request.allowedSessionIds,
+            }),
+            ...(request.disallowedTools.length > 0 && {
+              disallowedTools: request.disallowedTools,
+            }),
+            allowAutoUpdate: access === 'coordinator_inbox' ? false : allowAutoUpdate,
+            allowPlugins: access === 'coordinator_inbox' ? false : allowPlugins,
           },
         });
       }

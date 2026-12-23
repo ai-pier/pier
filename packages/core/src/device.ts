@@ -5,13 +5,20 @@ export type SuggestedOriginSource = 'configured' | 'lan-https' | 'forwarded' | '
 
 export type DeviceConnectionState = 'disconnected' | 'connecting' | 'connected' | 'revoked';
 
-export const uplinkAccessLevels = ['catalog_only', 'read_only_fork', 'full'] as const;
+export const uplinkAccessLevels = [
+  'catalog_only',
+  'read_only_fork',
+  'coordinator_inbox',
+  'full',
+] as const;
 export type UplinkAccessLevel = (typeof uplinkAccessLevels)[number];
 
 export interface UplinkPolicy {
   access: UplinkAccessLevel;
   allowedWorkspaces?: string[];
   excludedWorkspaces?: string[];
+  allowedSessionIds?: string[];
+  disallowedTools?: string[];
   allowAutoUpdate?: boolean;
   allowPlugins?: boolean;
 }

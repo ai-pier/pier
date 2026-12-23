@@ -7,6 +7,7 @@ import type {
 } from '../model.ts';
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
+import { ExternalDirectoryModal } from './ExternalDirectoryModal.tsx';
 import { ImportGroupsModal } from './ImportGroupsModal.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { PromoteSessionModal } from './PromoteSessionModal.tsx';
@@ -32,6 +33,7 @@ export interface MatterOverlayHostProps {
   parent: string | null;
   promoteTarget: Session | null;
   importGroupsOpen: boolean;
+  directoryOpen: boolean;
   dismissError(): void;
   dismissQuickPromoteToast(): void;
   dismissSavedMemoryToast(): void;
@@ -41,6 +43,7 @@ export interface MatterOverlayHostProps {
   open(id: string, initialTab?: 'overview' | 'memory' | 'members'): void;
   openImportGroups(): void;
   closeImportGroups(): void;
+  closeDirectory(): void;
   closePromoteModal(): void;
   closeSaveMemoryModal(): void;
   onMemorySaved(result: {
@@ -70,6 +73,7 @@ export function MatterOverlayHost({
   parent,
   promoteTarget,
   importGroupsOpen,
+  directoryOpen,
   dismissError,
   dismissQuickPromoteToast,
   dismissSavedMemoryToast,
@@ -79,6 +83,7 @@ export function MatterOverlayHost({
   open,
   openImportGroups,
   closeImportGroups,
+  closeDirectory,
   closePromoteModal,
   closeSaveMemoryModal,
   onMemorySaved,
@@ -192,6 +197,14 @@ export function MatterOverlayHost({
           onImported={async () => {
             await refreshWorkspaceNow();
           }}
+        />
+      )}
+      {directoryOpen && (
+        <ExternalDirectoryModal
+          host={host}
+          selectedSessionId={host.getState().selectedSessionId}
+          isEn={isEn}
+          onClose={closeDirectory}
         />
       )}
       {promoteTarget && workspace && (

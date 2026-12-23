@@ -1,0 +1,376 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import {
+  PierError,
+  disallowedToolNamePattern,
+  disallowedToolsLimits,
+  peerMessageReplyModes,
+  peerSessionIdPattern,
+  type Receipt,
+} from '@ai-pier/core';
+import {
+  cleanDirectoryReplyMode,
+  cleanDirectorySessionId,
+  directoryLimits,
+  formatDirectoryCallEnvelope,
+  mergeDirectoryDisallowedTools,
+  sanitizeDirectoryMessagePreview,
+  type CallExternalCoordinatorInput,
+  type CallExternalCoordinatorResult,
+  type CreateExternalCoordinatorInput,
+  type DirectoryCallAudit,
+  type ExternalCoordinatorEntry,
+  type UpdateExternalCoordinatorInput,
+} from '../directory-model.ts';
+import type { MatterRouteContext } from './context.ts';
+import { uuidParam } from './schemas.ts';
+
+function parseBoolQuery(value: string | undefined): boolean {
+  return value === '1' || value === 'true';
+}
+
+const directoryIdParams = {
+  type: 'object',
+  required: ['id'],
+  properties: { id: uuidParam },
+};
+
+const disallowedToolsJsonSchema = {
+  type: 'array',
+  maxItems: disallowedToolsLimits.maxItems,
+  items: {
+    type: 'string',
+    minLength: 1,
+    maxLength: disallowedToolsLimits.maxLength,
+    pattern: disallowedToolNamePattern.source,
+  },
+};
+
+export function registerDirectoryRoutes(
+  api: FastifyInstance,
+  { host, store, assertNoMatterGrant }: MatterRouteContext,
+): void {
+  api.get<{ Querystring: { q?: string; enabledOnly?: string } }>(
+    '/plugins/matters/directory',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            q: { type: 'string', maxLength: 256 },
+            enabledOnly: { type: 'string', enum: ['0', '1', 'true', 'false'] },
+          },
+        },
+      },
+    },
+    async (req): Promise<{ entries: ExternalCoordinatorEntry[] }> => {
+      assertNoMatterGrant(req);
+      const entries = await store.listExternalCoordinators({
+        ...(req.query.q && { q: req.query.q }),
+        ...(parseBoolQuery(req.query.enabledOnly) && { enabledOnly: true }),
+      });
+      return { entries };
+    },
+  );
+
+  api.get<{ Querystring: { directoryId?: string; limit?: string } }>(
+    '/plugins/matters/directory/calls',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            directoryId: uuidParam,
+            limit: { type: 'string', pattern: '^[0-9]{1,4}$' },
+          },
+        },
+      },
+    },
+    async (req): Promise<{ calls: DirectoryCallAudit[] }> => {
+      assertNoMatterGrant(req);
+      const rawLimit = req.query.limit ? Number(req.query.limit) : undefined;
+      const calls = await store.listDirectoryCalls({
+        ...(req.query.directoryId && { directoryId: req.query.directoryId }),
+        ...(rawLimit !== undefined && { limit: rawLimit }),
+      });
+      return { calls };
+    },
+  );
+
+  api.post<{ Body: CreateExternalCoordinatorInput }>(
+    '/plugins/matters/directory',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['name', 'module', 'sessionId'],
+          properties: {
+            name: { type: 'string', minLength: 1, maxLength: directoryLimits.nameChars },
+            module: { type: 'string', minLength: 1, maxLength: directoryLimits.moduleChars },
+            description: { type: 'string', maxLength: directoryLimits.descriptionChars },
+            sessionId: {
+              type: 'string',
+              minLength: 1,
+              maxLength: directoryLimits.sessionIdChars,
+              pattern: peerSessionIdPattern.source,
+            },
+            matterId: { type: 'string', minLength: 1, maxLength: directoryLimits.matterIdChars },
+            ownerName: { type: 'string', minLength: 1, maxLength: directoryLimits.ownerNameChars },
+            enabled: { type: 'boolean' },
+            maxRelayRounds: {
+              type: 'integer',
+              minimum: directoryLimits.minRelayRounds,
+              maximum: directoryLimits.maxRelayRounds,
+            },
+            defaultDisallowedTools: disallowedToolsJsonSchema,
+          },
+        },
+      },
+    },
+    async (req, reply): Promise<ExternalCoordinatorEntry> => {
+      assertNoMatterGrant(req);
+      const entry = await store.createExternalCoordinator(req.body);
+      host.notifyWorkspaceChange();
+      reply.code(201);
+      return entry;
+    },
+  );
+
+  api.patch<{ Params: { id: string }; Body: UpdateExternalCoordinatorInput }>(
+    '/plugins/matters/directory/:id',
+    {
+      schema: {
+        params: directoryIdParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            name: { type: 'string', minLength: 1, maxLength: directoryLimits.nameChars },
+            module: { type: 'string', minLength: 1, maxLength: directoryLimits.moduleChars },
+            description: { type: 'string', maxLength: directoryLimits.descriptionChars },
+            sessionId: {
+              type: 'string',
+              minLength: 1,
+              maxLength: directoryLimits.sessionIdChars,
+              pattern: peerSessionIdPattern.source,
+            },
+            matterId: {
+              anyOf: [
+                { type: 'null' },
+                { type: 'string', minLength: 1, maxLength: directoryLimits.matterIdChars },
+              ],
+            },
+            ownerName: {
+              anyOf: [
+                { type: 'null' },
+                { type: 'string', minLength: 1, maxLength: directoryLimits.ownerNameChars },
+              ],
+            },
+            enabled: { type: 'boolean' },
+            maxRelayRounds: {
+              type: 'integer',
+              minimum: directoryLimits.minRelayRounds,
+              maximum: directoryLimits.maxRelayRounds,
+            },
+            defaultDisallowedTools: {
+              anyOf: [{ type: 'null' }, disallowedToolsJsonSchema],
+            },
+          },
+        },
+      },
+    },
+    async (req): Promise<ExternalCoordinatorEntry> => {
+      assertNoMatterGrant(req);
+      const entry = await store.updateExternalCoordinator(req.params.id, req.body);
+      host.notifyWorkspaceChange();
+      return entry;
+    },
+  );
+
+  api.delete<{ Params: { id: string } }>(
+    '/plugins/matters/directory/:id',
+    { schema: { params: directoryIdParams } },
+    async (req): Promise<{ deleted: boolean; id: string }> => {
+      assertNoMatterGrant(req);
+      const deleted = await store.deleteExternalCoordinator(req.params.id);
+      if (!deleted) {
+        throw new PierError('directory_entry_not_found', '对外应答主控名录项不存在。', 404);
+      }
+      host.notifyWorkspaceChange();
+      return { deleted: true, id: req.params.id };
+    },
+  );
+
+  api.post<{ Params: { id: string }; Body: CallExternalCoordinatorInput }>(
+    '/plugins/matters/directory/:id/call',
+    {
+      schema: {
+        params: directoryIdParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['text'],
+          properties: {
+            text: { type: 'string', minLength: 1, maxLength: directoryLimits.callTextChars },
+            fromSessionId: {
+              type: 'string',
+              minLength: 1,
+              maxLength: directoryLimits.sessionIdChars,
+              pattern: peerSessionIdPattern.source,
+            },
+            replyMode: { type: 'string', enum: [...peerMessageReplyModes] },
+            relayRound: { type: 'integer', minimum: 1, maximum: 100 },
+            requestId: { type: 'string', format: 'uuid' },
+            disallowedTools: disallowedToolsJsonSchema,
+          },
+        },
+      },
+    },
+    async (req): Promise<CallExternalCoordinatorResult> => {
+      assertNoMatterGrant(req);
+      const entry = await store.getExternalCoordinator(req.params.id);
+      if (!entry) {
+        throw new PierError('directory_entry_not_found', '对外应答主控名录项不存在。', 404);
+      }
+      const rawText = req.body.text.trim();
+      if (!rawText) {
+        throw new PierError('invalid_request', '呼叫消息内容不能为空。', 400);
+      }
+      const rawFrom =
+        req.body.fromSessionId?.trim() || host.getMcpCaller?.(req)?.sessionId?.trim() || undefined;
+      const fromSessionId = rawFrom ? cleanDirectorySessionId(rawFrom, '来源会话 ID') : undefined;
+      const replyMode = cleanDirectoryReplyMode(req.body.replyMode, Boolean(fromSessionId));
+      const relayRound = req.body.relayRound ?? 1;
+      const requestId = req.body.requestId ?? randomUUID();
+      const messagePreview = sanitizeDirectoryMessagePreview(rawText);
+
+      // 1. Disabled entry check (fail closed)
+      if (!entry.enabled) {
+        await store.recordDirectoryCall({
+          directoryId: entry.id,
+          directoryName: entry.name,
+          fromSessionId,
+          targetSessionId: entry.sessionId,
+          requestId,
+          relayRound,
+          replyMode,
+          status: 'failed',
+          errorCode: 'directory_entry_disabled',
+          messagePreview,
+        });
+        throw new PierError('directory_entry_disabled', '该对外应答主控已停用，禁止呼叫。', 403);
+      }
+
+      // 2. Self-call loop prevention
+      if (fromSessionId && fromSessionId === entry.sessionId) {
+        await store.recordDirectoryCall({
+          directoryId: entry.id,
+          directoryName: entry.name,
+          fromSessionId,
+          targetSessionId: entry.sessionId,
+          requestId,
+          relayRound,
+          replyMode,
+          status: 'blocked_loop',
+          errorCode: 'self_call_denied',
+          messagePreview,
+        });
+        throw new PierError(
+          'self_call_denied',
+          '来源会话与目标对外主控相同，已拦截自呼叫死循环。',
+          400,
+        );
+      }
+
+      // 3. Explicit relay round & short-window pair counter anti-loop guard
+      const sinceIso = new Date(Date.now() - directoryLimits.relayWindowMs).toISOString();
+      const recentPairCount = fromSessionId
+        ? await store.countRecentPairSentCalls(fromSessionId, entry.sessionId, sinceIso)
+        : 0;
+      if (relayRound > entry.maxRelayRounds || recentPairCount >= entry.maxRelayRounds) {
+        await store.recordDirectoryCall({
+          directoryId: entry.id,
+          directoryName: entry.name,
+          fromSessionId,
+          targetSessionId: entry.sessionId,
+          requestId,
+          relayRound,
+          replyMode,
+          status: 'blocked_loop',
+          errorCode: 'relay_loop_limit',
+          messagePreview,
+        });
+        throw new PierError(
+          'relay_loop_limit',
+          `跨主控呼叫已达到防环上限（maxRelayRounds=${entry.maxRelayRounds}），已阻断本次投递。`,
+          429,
+        );
+      }
+
+      // 4. Merge disallowedTools (only pass settings when non-empty)
+      const mergedTools = mergeDirectoryDisallowedTools(
+        entry.defaultDisallowedTools,
+        req.body.disallowedTools,
+      );
+
+      // 5. Anti-loop envelope + standard /api/sessions/:id/messages dispatch
+      const envelopedText = formatDirectoryCallEnvelope({
+        directoryName: entry.name,
+        relayRound,
+        maxRelayRounds: entry.maxRelayRounds,
+        replyMode,
+        text: rawText,
+      });
+
+      const subject = host.captureSubject(req);
+      if (!subject) {
+        throw new PierError('unauthorized', '当前请求缺少可验证的调用主体。', 401);
+      }
+
+      try {
+        const receipt = await host.requestAs<Receipt>(subject, {
+          origin: 'automation',
+          method: 'POST',
+          url: '/api/sessions/' + encodeURIComponent(entry.sessionId) + '/messages',
+          payload: {
+            text: envelopedText,
+            requestId,
+            replyMode,
+            ...(fromSessionId && { fromSessionId }),
+            ...(mergedTools?.length && { settings: { disallowedTools: mergedTools } }),
+          },
+        });
+        const call = await store.recordDirectoryCall({
+          directoryId: entry.id,
+          directoryName: entry.name,
+          fromSessionId,
+          targetSessionId: entry.sessionId,
+          requestId,
+          relayRound,
+          replyMode,
+          status: 'sent',
+          messagePreview,
+        });
+        return { entry, call, receipt };
+      } catch (error) {
+        const errorCode = error instanceof PierError ? error.code : 'call_failed';
+        await store.recordDirectoryCall({
+          directoryId: entry.id,
+          directoryName: entry.name,
+          fromSessionId,
+          targetSessionId: entry.sessionId,
+          requestId,
+          relayRound,
+          replyMode,
+          status: 'failed',
+          errorCode,
+          messagePreview,
+        });
+        throw error;
+      }
+    },
+  );
+}

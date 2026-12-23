@@ -27,6 +27,7 @@ import { registerDispatchRoute } from './routes/dispatch.ts';
 import { registerHandoverRoute } from './routes/handover.ts';
 import { registerResolveRoute } from './routes/resolve.ts';
 import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
+import { registerDirectoryRoutes } from './routes/directory.ts';
 import { reconcileHabitLearningOnEvent } from './habit-learning.ts';
 import {
   resolveStarterTemplates,
@@ -425,6 +426,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           registerHandoverRoute(api, context);
           registerResolveRoute(api, context);
           registerNativeGroupsRoutes(api, context);
+          registerDirectoryRoutes(api, context);
         },
         {
           allowUserPrincipals: true,
@@ -474,6 +476,8 @@ export * from './native-groups.ts';
 export * from './habit-learning.ts';
 export { executeCoordinatorHandover, assertNotDemotedCoordinator } from './handover.ts';
 export * from './client.ts';
+export * from './directory-model.ts';
+export * from './directory-client.ts';
 export * from './tools.ts';
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const webRoot = new URL(manifest.pierWeb, import.meta.url);

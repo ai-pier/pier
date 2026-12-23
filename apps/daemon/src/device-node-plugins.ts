@@ -22,26 +22,19 @@ import WebSocket from 'ws';
 
 export function registerDevicePluginHandlers(
   serve: DeviceRequestHandler,
-  {
-    getTarget,
-    maxStreams,
-    activeStreams,
-    logFn,
-    isReady,
-    getPlugins,
-    guard,
-  }: {
+  deps: {
     getTarget(): Promise<DeviceLinkTarget | undefined>;
     maxStreams: number;
     activeStreams: Set<WebSocketDeviceStream>;
     logFn?: DeviceNodeOptions['log'];
     isReady(): boolean;
     getPlugins(): Promise<NodePluginRuntime | undefined>;
-    guard?: UplinkPolicyGuard;
+    readonly guard?: UplinkPolicyGuard;
   },
 ) {
+  const { getTarget, maxStreams, activeStreams, logFn, isReady, getPlugins } = deps;
   async function requirePlugins(pluginId: string) {
-    guard?.assertPluginAllowed();
+    deps.guard?.assertPluginAllowed();
     const nodePlugins = await getPlugins();
     if (!nodePlugins) {
       throw new PierError(

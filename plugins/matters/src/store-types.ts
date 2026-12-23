@@ -6,6 +6,15 @@ import type {
   StoreHandoverCoordinatorResult,
 } from './handover-types.ts';
 import type {
+  CreateExternalCoordinatorInput,
+  DirectoryCallAudit,
+  ExternalCoordinatorEntry,
+  ListDirectoryCallsFilter,
+  ListExternalCoordinatorsFilter,
+  RecordDirectoryCallInput,
+  UpdateExternalCoordinatorInput,
+} from './directory-model.ts';
+import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
   CreateMatterInput,
@@ -451,5 +460,24 @@ export interface MattersStoreLike {
     },
   ): MaybePromise<{ delegation: MatterDelegation; settled: boolean }>;
   deleteDelegation(id: string): MaybePromise<boolean>;
+  listExternalCoordinators(
+    filter?: ListExternalCoordinatorsFilter,
+  ): MaybePromise<ExternalCoordinatorEntry[]>;
+  getExternalCoordinator(id: string): MaybePromise<ExternalCoordinatorEntry | undefined>;
+  createExternalCoordinator(
+    input: CreateExternalCoordinatorInput,
+  ): MaybePromise<ExternalCoordinatorEntry>;
+  updateExternalCoordinator(
+    id: string,
+    input: UpdateExternalCoordinatorInput,
+  ): MaybePromise<ExternalCoordinatorEntry>;
+  deleteExternalCoordinator(id: string): MaybePromise<boolean>;
+  recordDirectoryCall(input: RecordDirectoryCallInput): MaybePromise<DirectoryCallAudit>;
+  listDirectoryCalls(filter?: ListDirectoryCallsFilter): MaybePromise<DirectoryCallAudit[]>;
+  countRecentPairSentCalls(
+    sessionA: string,
+    sessionB: string,
+    sinceIso: string,
+  ): MaybePromise<number>;
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
 }

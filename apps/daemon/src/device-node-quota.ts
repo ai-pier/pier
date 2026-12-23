@@ -8,13 +8,14 @@ import type { UplinkPolicyGuard } from './uplink-policy.ts';
 export function registerDeviceQuotaHandler(
   serve: DeviceRequestHandler,
   quota: LocalQuotaService,
-  options?: { service?: PierService; guard?: UplinkPolicyGuard },
+  options?: { service?: PierService; readonly guard?: UplinkPolicyGuard },
 ): void {
   if (!quota) throw new Error('Device quota attribution requires an explicit LocalQuotaService');
   serve('quotaAttribution', z.strictObject({ id: localSessionId }), async ({ id }) => {
     const guard = options?.guard;
     if (guard) {
       guard.assertSessionAccess('read');
+      guard.assertSessionIdAllowed(id);
       if (guard.hasWorkspaceFilter()) {
         if (!options?.service) {
           guard.assertCwdAllowed(undefined);

@@ -6,6 +6,7 @@ import {
   type CreateMatterMemoryInput,
   type UpsertMatterMemoryInput,
 } from './model.ts';
+import { directoryLimits } from './directory-model.ts';
 import { memoryKeyCandidate, cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
 import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
 
@@ -25,6 +26,8 @@ export interface PostgresMattersTables {
   readonly delegationInputs: string;
   readonly delegations: string;
   readonly habitLearning: string;
+  readonly externalCoordinators: string;
+  readonly directoryCalls: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -47,6 +50,8 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     delegationInputs: q('pier_matters_delegation_inputs'),
     delegations: q('pier_matters_delegations'),
     habitLearning: q('pier_matters_habit_learning'),
+    externalCoordinators: q('matter_external_coordinators'),
+    directoryCalls: q('matter_directory_calls'),
   };
 }
 
@@ -448,6 +453,60 @@ export async function migrateMattersPostgresSchema(
       await tx.query(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name)
          VALUES ('matters', 13, '013_matters_intake_created_summary')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV14 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 14`,
+    );
+    if (!appliedV14.rows.length) {
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.externalCoordinators} (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          module TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          session_id TEXT NOT NULL,
+          matter_id TEXT,
+          owner_name TEXT,
+          enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          max_relay_rounds INTEGER NOT NULL DEFAULT ${directoryLimits.defaultRelayRounds} CHECK(max_relay_rounds BETWEEN ${directoryLimits.minRelayRounds} AND ${directoryLimits.maxRelayRounds}),
+          default_disallowed_tools_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_matter_ext_coord_enabled ON ${tables.externalCoordinators}(enabled, updated_at DESC)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_matter_ext_coord_session ON ${tables.externalCoordinators}(session_id)`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.directoryCalls} (
+          id TEXT PRIMARY KEY,
+          directory_id TEXT NOT NULL,
+          directory_name TEXT NOT NULL,
+          from_session_id TEXT,
+          target_session_id TEXT NOT NULL,
+          request_id TEXT NOT NULL,
+          relay_round INTEGER NOT NULL CHECK(relay_round >= 1),
+          reply_mode TEXT NOT NULL CHECK(reply_mode IN ('send-back','caller-waits','none')),
+          status TEXT NOT NULL CHECK(status IN ('sent','blocked_loop','failed')),
+          error_code TEXT,
+          message_preview TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_dir_created ON ${tables.directoryCalls}(directory_id, created_at DESC)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_matter_dir_calls_pair_created ON ${tables.directoryCalls}(from_session_id, target_session_id, created_at DESC)`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 14, '014_matters_external_coordinator_directory')
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }

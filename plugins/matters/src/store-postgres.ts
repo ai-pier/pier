@@ -66,6 +66,25 @@ import {
   markHabitLearningRunningPostgres,
   settleHabitLearningPostgres,
 } from './store-native-groups.ts';
+import {
+  countRecentPairSentCallsPostgres,
+  createExternalCoordinatorPostgres,
+  deleteExternalCoordinatorPostgres,
+  getExternalCoordinatorPostgres,
+  listDirectoryCallsPostgres,
+  listExternalCoordinatorsPostgres,
+  recordDirectoryCallPostgres,
+  updateExternalCoordinatorPostgres,
+} from './store-directory.ts';
+import type {
+  CreateExternalCoordinatorInput,
+  DirectoryCallAudit,
+  ExternalCoordinatorEntry,
+  ListDirectoryCallsFilter,
+  ListExternalCoordinatorsFilter,
+  RecordDirectoryCallInput,
+  UpdateExternalCoordinatorInput,
+} from './directory-model.ts';
 import type {
   StoreHandoverCoordinatorInput,
   StoreHandoverCoordinatorResult,
@@ -889,6 +908,63 @@ export class PostgresMattersStore
       this.touch();
     }
     return removed;
+  }
+
+  async listExternalCoordinators(
+    filter?: ListExternalCoordinatorsFilter,
+  ): Promise<ExternalCoordinatorEntry[]> {
+    this.ensureOpen();
+    return listExternalCoordinatorsPostgres(this.db, this.tables, filter);
+  }
+
+  async getExternalCoordinator(id: string): Promise<ExternalCoordinatorEntry | undefined> {
+    this.ensureOpen();
+    return getExternalCoordinatorPostgres(this.db, this.tables, id);
+  }
+
+  async createExternalCoordinator(
+    input: CreateExternalCoordinatorInput,
+  ): Promise<ExternalCoordinatorEntry> {
+    this.ensureOpen();
+    const entry = await createExternalCoordinatorPostgres(this.db, this.tables, input);
+    this.touch();
+    return entry;
+  }
+
+  async updateExternalCoordinator(
+    id: string,
+    input: UpdateExternalCoordinatorInput,
+  ): Promise<ExternalCoordinatorEntry> {
+    this.ensureOpen();
+    const entry = await updateExternalCoordinatorPostgres(this.db, this.tables, id, input);
+    this.touch();
+    return entry;
+  }
+
+  async deleteExternalCoordinator(id: string): Promise<boolean> {
+    this.ensureOpen();
+    const deleted = await deleteExternalCoordinatorPostgres(this.db, this.tables, id);
+    if (deleted) this.touch();
+    return deleted;
+  }
+
+  async recordDirectoryCall(input: RecordDirectoryCallInput): Promise<DirectoryCallAudit> {
+    this.ensureOpen();
+    return recordDirectoryCallPostgres(this.db, this.tables, input);
+  }
+
+  async listDirectoryCalls(filter?: ListDirectoryCallsFilter): Promise<DirectoryCallAudit[]> {
+    this.ensureOpen();
+    return listDirectoryCallsPostgres(this.db, this.tables, filter);
+  }
+
+  async countRecentPairSentCalls(
+    sessionA: string,
+    sessionB: string,
+    sinceIso: string,
+  ): Promise<number> {
+    this.ensureOpen();
+    return countRecentPairSentCallsPostgres(this.db, this.tables, sessionA, sessionB, sinceIso);
   }
 
   async workspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {

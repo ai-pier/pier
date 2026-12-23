@@ -37,6 +37,7 @@ export interface SidebarProps extends SidebarContext {
   open(id: string): void;
   create(): void;
   openImportGroups(): void;
+  openDirectory(): void;
   createSession(matterId: string, role: MatterSessionRole): void;
   refreshWorkspaceNow(): Promise<void>;
 }
@@ -52,6 +53,7 @@ export function SidebarTree(props: SidebarProps) {
     create,
     refreshWorkspaceNow,
     openImportGroups,
+    openDirectory,
     sessions: filtered,
     selectedSessionId,
     triage,
@@ -232,6 +234,7 @@ export function SidebarTree(props: SidebarProps) {
     },
     create,
     openImportGroups,
+    openDirectory,
   });
 
   const { renderSessionItem, buildMatterSessionLists } = createSessionRows(
@@ -310,6 +313,19 @@ export function SidebarTree(props: SidebarProps) {
             <span>{isEn ? 'Matters' : '事项'}</span>
           </span>
           <div className="matter-empty-actions">
+            <button
+              type="button"
+              className="matter-create-btn"
+              data-testid="open-directory-btn"
+              onClick={openDirectory}
+              aria-label={isEn ? 'External Coordinator Directory' : '对外主控名录'}
+              title={
+                isEn ? 'External Coordinator Directory' : '查看与呼叫中心 Hub 对外应答主控名录'
+              }
+            >
+              <Icon name="send" size={12} />
+              <span>{isEn ? 'Directory' : '对外名录'}</span>
+            </button>
             <button
               type="button"
               className="matter-create-btn"
