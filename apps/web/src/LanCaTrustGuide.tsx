@@ -60,7 +60,7 @@ export function LanCaTrustGuide({
   currentOrigin?: string;
   defaultPlatform?: PwaClientPlatform;
   defaultExpanded?: boolean;
-  mode?: 'settings' | 'devices';
+  mode?: 'settings' | 'devices' | 'banner';
 }) {
   const { locale, pick } = useLocale();
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -136,9 +136,19 @@ export function LanCaTrustGuide({
   return (
     <div
       className={`lan-ca-guide is-${mode}`}
-      data-testid={mode === 'devices' ? 'devices-lan-ca-guide' : 'settings-lan-ca-guide'}
+      data-testid={`${mode}-lan-ca-guide`}
       data-guide-status={guideStatus}
     >
+      {mode === 'banner' &&
+        (guideStatus === 'unknown' ||
+          (canDownloadManagedCa && lanExposure?.caDownloadAvailable)) && (
+          <p className="lan-ca-summary" data-testid="lan-ca-scan-hint">
+            {pick(
+              '若使用 Pier 内置局域网 HTTPS，请在可信电脑上查看「设备」。如有「手机扫码下载根证书」，可免登录扫码下载，安装前请核对完整指纹。',
+              'For built-in LAN HTTPS, look for Download CA on phone in Devices on a trusted computer. If available, scan without signing in and verify the full fingerprint before installing.',
+            )}
+          </p>
+        )}
       <div className="lan-ca-actions">
         {canDownloadManagedCa && client && (
           <button
@@ -169,18 +179,20 @@ export function LanCaTrustGuide({
               : pick('仅复制信任命令', 'Copy trust command')}
           </button>
         )}
-        <button
-          type="button"
-          className="lan-ca-toggle-btn"
-          data-testid="toggle-lan-ca-guide-btn"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((prev) => !prev)}
-        >
-          <Icon name="shield" size={13} />
-          {expanded
-            ? pick('收起信任步骤', 'Hide trust steps')
-            : pick('查看证书信任与 PWA 安装引导', 'How to trust & enable PWA')}
-        </button>
+        {mode !== 'banner' && (
+          <button
+            type="button"
+            className="lan-ca-toggle-btn"
+            data-testid="toggle-lan-ca-guide-btn"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            <Icon name="shield" size={13} />
+            {expanded
+              ? pick('收起信任步骤', 'Hide trust steps')
+              : pick('查看证书信任与 PWA 安装引导', 'How to trust & enable PWA')}
+          </button>
+        )}
       </div>
 
       {downloadedFile && (
@@ -219,25 +231,33 @@ export function LanCaTrustGuide({
           ) : guideStatus === 'unknown' ? (
             <p className="lan-ca-external-note" data-testid="lan-ca-unknown-note">
               {pick(
-                '无法自动确认当前 HTTPS 入口的根证书来源（可能为非管理员账号、非 Hub 节点或状态查询失败）。若使用 Pier 内置局域网 HTTPS，请联系管理员或在 Hub 本机执行 pier expose lan ca 核对并导出根证书；若使用外部反代（nginx / Caddy），请导入该反代对应的根证书并重启浏览器。',
-                'Unable to verify whether this origin uses Pier’s managed local Root CA (for example, non-admin account, non-Hub node, or status query failed). If using Pier built-in LAN HTTPS, ask an admin or run `pier expose lan ca` on the Hub host; if using an external reverse proxy, trust that proxy’s Root CA and restart your browser.',
+                '无法自动确认当前 HTTPS 入口的根证书来源（可能为非管理员账号、非 Hub 节点或状态查询失败）。若使用 Pier 内置局域网 HTTPS，请联系管理员或在 Hub 本机执行 pier expose lan ca 核对并导出根证书；若使用外部反代（nginx / Caddy），请联系管理员核实证书。',
+                'Unable to verify whether this origin uses Pier’s managed local Root CA (for example, non-admin account, non-Hub node, or status query failed). If using Pier built-in LAN HTTPS, ask an admin or run `pier expose lan ca` on the Hub host; if using an external reverse proxy, contact its administrator to verify the certificate.',
               )}
             </p>
           ) : guideStatus === 'external' ? (
             <p className="lan-ca-external-note" data-testid="lan-ca-external-note">
               {pick(
-                '当前访问地址未使用 Pier 正在运行的内置托管根证书（例如外部自签 nginx / Caddy 反代，或配置了自定义外部证书）。请将当前入口对应的根证书导入本机系统受信任根证书后重启浏览器；或改用「设备 → 开启局域网 HTTPS」、Tailscale HTTPS 或 SSH 本机 127.0.0.1 转发。',
-                'This HTTPS origin is not served by Pier’s active managed local Root CA (for example, an external reverse proxy or custom certificate). Import the Root CA for this origin into your OS trust store and restart your browser, or switch to Pier’s built-in LAN HTTPS (Devices), Tailscale HTTPS, or SSH 127.0.0.1 forwarding.',
+                '当前访问地址未使用 Pier 正在运行的内置托管根证书（例如外部自签 nginx / Caddy 反代，或配置了自定义外部证书）。请联系管理员核实当前入口的证书。',
+                'This HTTPS origin is not served by Pier’s active managed local Root CA (for example, an external reverse proxy or custom certificate). Ask the administrator to verify the certificate for this origin.',
               )}
             </p>
           ) : (
             <>
               <p className="lan-ca-summary">
                 {pick(
-                  '每台访问设备只需信任一次本机 Root CA；后续证书自动续期或局域网 IP 变更均自动受信任，地址栏消除红色警告后即可一键安装独立 PWA 应用与开启浏览器推送。',
-                  'Trust this host’s Root CA once per client device. Future renewals and LAN IP changes stay trusted automatically, unlocking standalone PWA install and browser push.',
+                  '安装前请在可信电脑上核对完整 SHA-256 指纹。新证书名称末尾的 8 位公钥标识仅用于区分。若同名旧证书的指纹不同，请确认它已停用，再移除旧证书并安装新证书。',
+                  'Verify the full SHA-256 fingerprint on a trusted computer before installing. The eight-character public key ID on new names is for identification only. If an older CA has the same name but a different fingerprint, confirm it is retired before replacing it.',
                 )}
               </p>
+              {mode !== 'banner' && (
+                <p className="lan-ca-summary">
+                  {pick(
+                    '每台访问设备只需信任一次本机 Root CA；后续证书自动续期或局域网 IP 变更均自动受信任，地址栏消除红色警告后即可一键安装独立 PWA 应用与开启浏览器推送。',
+                    'Trust this host’s Root CA once per client device. Future renewals and LAN IP changes stay trusted automatically, unlocking standalone PWA install and browser push.',
+                  )}
+                </p>
+              )}
 
               <div
                 className="lan-ca-tabs"
@@ -371,8 +391,8 @@ export function LanCaTrustGuide({
                   </li>
                   <li>
                     {pick(
-                      '重启 Chrome 刷新本页，即可在菜单或提示中安装独立应用。',
-                      'Restart Chrome and reload this page to install the standalone app.',
+                      '彻底退出并重新打开浏览器，再访问工作区。仅刷新页面可能不会加载新证书。',
+                      'Fully quit and reopen the browser before returning to the workspace. Reloading alone may not pick up the new CA.',
                     )}
                   </li>
                 </ol>
@@ -424,7 +444,10 @@ export function LanCaTrustGuide({
                   {fingerprint && (
                     <>
                       <div className="lan-ca-meta-row">
-                        <span>{pick('SHA-256 指纹', 'SHA-256')}</span>
+                        <span>
+                          {pick('证书 SHA-256', 'Certificate SHA-256')} ·{' '}
+                          {fingerprint.replaceAll(':', '').slice(0, 8)}
+                        </span>
                         <code className="lan-ca-fp" data-testid="lan-ca-fingerprint">
                           {fingerprint}
                         </code>

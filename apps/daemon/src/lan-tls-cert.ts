@@ -206,7 +206,9 @@ function isDisallowedIpv6BindGroups(groups: readonly number[]): boolean {
   return false;
 }
 
-function isRfc1918(octets: readonly [number, number, number, number]): boolean {
+export function isRfc1918Ipv4(address: string | undefined): boolean {
+  const octets = address && parseIpv4Bytes(address);
+  if (!octets) return false;
   const [a, b] = octets;
   if (a === 10) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
@@ -230,8 +232,7 @@ export function detectLanIpv4(
     for (const info of entries) {
       const isV4 = info.family === 'IPv4' || String(info.family) === '4';
       if (!isV4 || info.internal) continue;
-      const octets = parseIpv4Bytes(info.address);
-      if (!octets || !isRfc1918(octets)) continue;
+      if (!isRfc1918Ipv4(info.address)) continue;
       const ifaceRank = PHYSICAL_IFACE_PATTERN.test(name) ? 0 : 10;
       candidates.push({ address: info.address, rank: ifaceRank, order: order++ });
     }
@@ -351,13 +352,14 @@ function buildChainPem(leafCertPem: string, caCertPem?: string): string {
   return `${leaf}\n${caCertPem.trimEnd()}\n`;
 }
 
-function formatCaCommonName(rawHost = hostname()): string {
-  const clean = rawHost
+function formatCaCommonName(keyId: string): string {
+  const base = 'AI Pier Local Root CA';
+  const clean = hostname()
     .trim()
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
-  return clean ? `AI Pier Local Root CA (${clean})` : 'AI Pier Local Root CA';
+    .slice(0, 64 - `${base} () ${keyId}`.length);
+  return clean ? `${base} (${clean}) ${keyId}` : `${base} ${keyId}`;
 }
 
 function extractCommonName(subject: string): string {
@@ -504,11 +506,14 @@ export async function ensureLanCa(lanTlsDir: string): Promise<EnsuredLanCa> {
     'verify',
   ])) as unknown as CryptoKeyPair;
 
+  const spki = await webcrypto.subtle.exportKey('spki', caKeys.publicKey);
+  const digest = await webcrypto.subtle.digest('SHA-256', spki);
+  const keyId = Buffer.from(digest).toString('hex', 0, 4).toUpperCase();
   const ski = await SubjectKeyIdentifierExtension.create(caKeys.publicKey);
   const aki = await AuthorityKeyIdentifierExtension.create(caKeys.publicKey);
   const caCert = await X509CertificateGenerator.createSelfSigned({
     serialNumber: generatePositiveSerialHex(),
-    name: `O=AI Pier Local, CN=${formatCaCommonName()}`,
+    name: `O=AI Pier Local, CN=${formatCaCommonName(keyId)}`,
     notBefore,
     notAfter,
     signingAlgorithm: RSA_SIGN_ALGORITHM,

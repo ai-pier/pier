@@ -329,3 +329,21 @@ test('SDK SSE subscribe & SharedEventStream refresh expired token on 401 silentl
   assert.doesNotMatch(terminalErrors[0]!.message, /Non-200 status code/);
   assert.match(terminalErrors[0]!.message, /授权已失效.*401/);
 });
+
+test(
+  'a retryable SSE gateway failure keeps its HTTP status for connection diagnostics',
+  { timeout: 5000 },
+  async (t) => {
+    const client = new PierClient({
+      baseUrl: 'https://gateway.example.test',
+      fetch: async () => new Response(null, { status: 503 }),
+    });
+    const stream = createSharedEventStream(client);
+    t.after(() => stream.close());
+    const status = await new Promise<number | undefined>((resolve) => {
+      stream.subscribe(() => {}, { onError: (_, __, code) => resolve(code) });
+    });
+    assert.equal(status, 503);
+    assert.equal(stream.state, 'reconnecting');
+  },
+);

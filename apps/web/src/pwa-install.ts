@@ -16,6 +16,7 @@ export type PwaClientPlatform = 'macos' | 'windows' | 'ios' | 'android' | 'linux
 
 export interface PwaInstallSnapshot {
   readonly status: PwaInstallStatus;
+  readonly certUntrusted?: boolean;
   readonly browserHint: PwaBrowserInstallHint;
   readonly clientPlatform: PwaClientPlatform;
   readonly prompting: boolean;
@@ -367,6 +368,7 @@ function recomputeSnapshot() {
     clientPlatform: readClientPlatform(),
   });
   if (
+    certUntrusted === snapshot.certUntrusted &&
     next.status === snapshot.status &&
     next.browserHint === snapshot.browserHint &&
     next.clientPlatform === snapshot.clientPlatform &&
@@ -375,7 +377,7 @@ function recomputeSnapshot() {
   ) {
     return;
   }
-  snapshot = Object.freeze(next);
+  snapshot = Object.freeze({ ...next, certUntrusted });
   for (const listener of listeners) listener();
 }
 

@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
+  createHash,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
   X509Certificate,
 } from 'node:crypto';
+import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { createServer as createNetServer } from 'node:net';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import os, { tmpdir, type NetworkInterfaceInfo } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -377,7 +379,7 @@ test('ensureLanCertificate generates persistent Local Root CA + 395-day CA-signe
   }
 });
 
-test('managed CA limits the CN and exports only the parsed certificate', async (t) => {
+test('managed CA reserves the CN suffix for the SPKI ID and exports only the parsed certificate', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-lan-ca-'));
   const hostname = t.mock.method(os, 'hostname', () => 'a'.repeat(80));
   syncBuiltinESMExports();
@@ -387,12 +389,65 @@ test('managed CA limits the CN and exports only the parsed certificate', async (
     await rm(dir, { recursive: true, force: true });
   });
   const ca = await ensureLanCa(dir);
-  assert.equal(ca.subject, `AI Pier Local Root CA (${'a'.repeat(40)})`);
-  assert.ok(ca.subject.length <= 64);
+  const cert = new X509Certificate(ca.certPem);
+  const spki = cert.publicKey.export({ type: 'spki', format: 'der' });
+  const id = createHash('sha256').update(spki).digest('hex').slice(0, 8).toUpperCase();
+  assert.equal(ca.subject, `AI Pier Local Root CA (${'a'.repeat(31)}) ${id}`);
+  assert.equal(ca.subject.length, 64);
+  assert.equal(ca.fingerprint, cert.fingerprint256);
   await writeFile(ca.certPath, ca.certPem + '# local note\n');
-  const expected = `${new X509Certificate(ca.certPem).toString().trimEnd()}\n`;
+  const expected = `${cert.toString().trimEnd()}\n`;
   assert.equal(readExistingLanCaInfo(dir)?.certPem, expected);
   assert.equal((await ensureLanCa(dir)).certPem, expected);
+});
+
+test('a real legacy root without a key ID keeps its certificate, signing key and existing leaf pin', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-legacy-ca-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const {
+    X509CertificateGenerator,
+    BasicConstraintsExtension,
+    KeyUsagesExtension,
+    KeyUsageFlags,
+    SubjectKeyIdentifierExtension,
+    AuthorityKeyIdentifierExtension,
+  } = createRequire(cliEntry)('@peculiar/x509');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const signingAlgorithm = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
+  const keys = {
+    privateKey: privateKey.toCryptoKey(signingAlgorithm, false, ['sign']),
+    publicKey: publicKey.toCryptoKey(signingAlgorithm, true, ['verify']),
+  };
+  const subject = 'AI Pier Local Root CA (old-host)';
+  const legacy = await X509CertificateGenerator.createSelfSigned({
+    name: `O=AI Pier Local, CN=${subject}`,
+    notBefore: new Date(Date.now() - 300_000),
+    notAfter: new Date(Date.now() + 3650 * 86_400_000),
+    signingAlgorithm,
+    keys,
+    extensions: [
+      new BasicConstraintsExtension(true, 0, true),
+      new KeyUsagesExtension(KeyUsageFlags.keyCertSign | KeyUsageFlags.cRLSign, true),
+      await SubjectKeyIdentifierExtension.create(keys.publicKey),
+      await AuthorityKeyIdentifierExtension.create(keys.publicKey),
+    ],
+  });
+  const certPem = `${legacy.toString('pem').trimEnd()}\n`;
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  await writeFile(join(dir, 'ca.crt'), certPem);
+  await writeFile(join(dir, 'ca.key'), keyPem, { mode: 0o600 });
+
+  const ca = await ensureLanCa(dir);
+  assert.equal(ca.regenerated, false);
+  assert.equal(ca.subject, subject);
+  assert.equal(ca.fingerprint, new X509Certificate(certPem).fingerprint256);
+  const first = await ensureLanCertificate(dir, '192.168.1.10');
+  assert.ok(new X509Certificate(first.certPem).verify(publicKey));
+  const reused = await ensureLanCertificate(dir, '192.168.1.10');
+  assert.equal(reused.regenerated, false);
+  assert.equal(reused.pin, first.pin);
+  assert.equal(await readFile(ca.certPath, 'utf8'), certPem);
+  assert.equal(await readFile(ca.keyPath, 'utf8'), keyPem);
 });
 
 test('legacy 825-day upgrade and active same-IP renewal preserve the paired HTTPS pin', async (t) => {
@@ -436,6 +491,8 @@ test('legacy 825-day upgrade and active same-IP renewal preserve the paired HTTP
   }
   const active = await manager.enable({ host });
   assert.equal(active.pin, oldPin);
+  assert.equal(active.caDownloadAvailable, false);
+  await assert.rejects(manager.createLanCaDownload(), { code: 'lan_ca_download_unavailable' });
   assert.deepEqual(await pinnedGetText(`${active.origin}/`, oldPin), {
     status: 200,
     body: 'paired',
@@ -507,6 +564,8 @@ test('LAN preserves custom paths through IP mismatch and the one-day cutoff, the
     assert.equal(status.caAvailable, !useCustom);
     if (useCustom) {
       assert.equal(status.pin, certificatePin(custom.certPem));
+      assert.equal(status.caDownloadAvailable, false);
+      await assert.rejects(manager.createLanCaDownload(), { code: 'lan_ca_download_unavailable' });
     } else {
       assert.notEqual(status.pin, certificatePin(custom.certPem));
       assert.equal(status.caFingerprint, ca.fingerprint);
@@ -521,6 +580,148 @@ test('LAN preserves custom paths through IP mismatch and the one-day cutoff, the
     assert.equal(manager.status().caAvailable, false);
   }
 });
+
+test('only an admin on a hub can issue a LAN CA QR download, while authenticated CA access stays available', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-lan-ca-qr-'));
+  const ca = await ensureLanCa(join(stateDir, 'lan-tls'));
+  await writeFile(ca.certPath, ca.certPem + '# extra local content\n');
+  const journal = new SendJournal(stateDir);
+  const store = new DevicesStore(stateDir);
+  const hub = new DeviceHub(store);
+  const lanTls = new LanTlsManager({ stateDir, defaultPort: 4477, getTargetPort: () => 0 });
+  const app = buildServer({
+    service: new FederatedService([], () => true, hub, journal),
+    journal,
+    hub,
+    lanTls,
+    policy: {
+      resolvePrincipal: (req) =>
+        req.headers.authorization === 'Bearer member' ? { role: 'user', id: 'member' } : undefined,
+    },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const admin = new PierClient({ baseUrl, token: journal.token });
+  const member = new PierClient({ baseUrl, token: 'member' });
+  await assert.rejects(new PierClient({ baseUrl }).createLanCaDownload(), { status: 401 });
+  await assert.rejects(member.createLanCaDownload(), { status: 403 });
+  assert.equal((await member.downloadLanCaCertificate()).pem, ca.certPem);
+  assert.equal((await admin.lanExposure()).caDownloadAvailable, false);
+  await assert.rejects(admin.createLanCaDownload(), { code: 'lan_ca_download_unavailable' });
+  store.join({ id: 'other-hub', origin: 'https://hub.example.test', token: 'test' });
+  await assert.rejects(admin.createLanCaDownload(), { code: 'node_not_hub' });
+  store.leave();
+
+  await t.test('the independent HTTP port serves only the first exact private GET', async (t) => {
+    const host = detectLanIpv4();
+    if (!host) return t.skip('No RFC1918 IPv4 interface');
+    const status = await admin.enableLanExposure({ host, port: await freePort(host) });
+    assert.equal(status.caDownloadAvailable, true);
+    const ticket = await admin.createLanCaDownload();
+    const url = new URL(ticket.url);
+    assert.equal(url.protocol, 'http:');
+    assert.equal(url.hostname, host);
+    assert.ok(url.port && Number(url.port) !== status.port);
+    assert.match(url.pathname, /^\/[\w-]{32}\/ai-pier-root-ca\.crt$/);
+    assert.equal(ticket.expiresIn, 120);
+    assert.equal(ticket.fingerprint, new X509Certificate(ca.certPem).fingerprint256);
+
+    const local = httpRequest(url, {
+      signal: AbortSignal.timeout(3_000),
+      localAddress: '127.0.0.1',
+      headers: { 'x-forwarded-for': host },
+    });
+    local.end();
+    await assert.rejects(once(local, 'response'));
+    const upgrade = httpRequest(url, { headers: { connection: 'Upgrade', upgrade: 'websocket' } });
+    upgrade.end();
+    await assert.rejects(once(upgrade, 'response'));
+    for (const [method, path] of [
+      ['HEAD', url.pathname],
+      ['POST', url.pathname],
+      ['GET', '/healthz'],
+      ['GET', '/api/devices/lan-exposure/ca.crt'],
+      ['GET', url.pathname + '?extra=1'],
+    ]) {
+      const denied = await fetch(url.origin + path, { method });
+      assert.equal(denied.status, 404);
+      assert.equal(await denied.text(), '');
+    }
+
+    const attempts = await Promise.allSettled([fetch(url), fetch(url)]);
+    const successes = attempts.flatMap((r) =>
+      r.status === 'fulfilled' && r.value.ok ? [r.value] : [],
+    );
+    assert.equal(successes.length, 1);
+    const [response] = successes;
+    assert.equal(response.headers.get('content-type'), 'application/x-x509-ca-cert');
+    assert.match(response.headers.get('content-disposition') ?? '', /ai-pier-root-ca\.crt/);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(await response.text(), ca.certPem);
+    await assert.rejects(fetch(url));
+    assert.equal((await member.downloadLanCaCertificate()).pem, ca.certPem);
+  });
+});
+
+test(
+  'LAN CA reissue, expiry, disable and close release the port and pending connections',
+  { timeout: 15_000 },
+  async (t) => {
+    const host = detectLanIpv4();
+    if (!host) return t.skip('No RFC1918 IPv4 interface');
+    const stateDir = await mkdtemp(join(tmpdir(), 'pier-lan-ca-lifecycle-'));
+    const manager = new LanTlsManager({
+      stateDir,
+      defaultPort: await freePort(host),
+      getTargetPort: () => 0,
+    });
+    t.after(async () => {
+      await manager.close();
+      await rm(stateDir, { recursive: true, force: true });
+    });
+    await manager.enable({ host });
+    const [first, second] = await Promise.all([
+      manager.createLanCaDownload(),
+      manager.createLanCaDownload(),
+    ]);
+    const previous = new URL(first.url);
+    const current = new URL(second.url);
+    assert.notEqual(previous.pathname, current.pathname);
+    if (previous.port !== current.port) await assert.rejects(fetch(previous));
+    const stale = await fetch(current.origin + previous.pathname);
+    assert.equal(stale.status, 404);
+    assert.equal(await stale.text(), '');
+
+    // The deadline must hold even before the expiry timer gets its turn.
+    const now = Date.now();
+    const clock = t.mock.method(Date, 'now', () => now + 120_000);
+    await assert.rejects(fetch(current));
+    clock.mock.restore();
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expiring = new URL((await manager.createLanCaDownload()).url);
+    t.mock.timers.tick(119_999);
+    const pending = createConnection(Number(expiring.port), host);
+    await once(pending, 'connect');
+    const closed = once(pending, 'close').catch((err) => assert.equal(err.code, 'ECONNRESET'));
+    pending.write('GET / HTTP/1.1\r\n');
+    t.mock.timers.tick(1);
+    t.mock.timers.reset();
+    await closed;
+    await assert.rejects(fetch(expiring));
+
+    const disabled = await manager.createLanCaDownload();
+    assert.equal((await manager.disable()).caDownloadAvailable, false);
+    await assert.rejects(fetch(disabled.url));
+    await manager.enable({ host });
+    const beforeClose = await manager.createLanCaDownload();
+    await manager.close();
+    await assert.rejects(fetch(beforeClose.url));
+  },
+);
 
 test('hubOrigin HTTPS redline, PIER_PUBLIC_ORIGIN, 4-tier origin priority, and pair-code loopback warning', async () => {
   // Security redline: plaintext non-loopback HTTP remains strictly rejected!
@@ -1227,6 +1428,26 @@ test(
     await caGuide.getByTestId('lan-ca-steps-windows').waitFor();
     await caGuide.getByTestId('lan-ca-tab-macos').click();
     await caGuide.getByTestId('copy-lan-ca-cmd-btn').waitFor();
+
+    // An unauthenticated phone can download the exact same CA without contacting the TLS origin.
+    await dialog.getByTestId('create-lan-ca-qr').click();
+    const qr = dialog.getByTestId('lan-ca-qr');
+    await qr.locator('svg').waitFor();
+    await qr.locator('summary').click();
+    const url = new URL(await qr.locator('details code').innerText());
+    assert.equal(url.hostname, detectedIp);
+    assert.equal(url.protocol, 'http:');
+    assert.ok((await qr.innerText()).includes(downloadedCert.fingerprint256));
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const file = phone.waitForEvent('download');
+    await phone
+      .goto(url.href)
+      .catch((error: Error) => assert.match(error.message, /Download is starting/));
+    const mobileDownload = await file;
+    assert.equal(mobileDownload.suggestedFilename(), 'ai-pier-root-ca.crt');
+    const mobileCa = new X509Certificate(await readFile(await mobileDownload.path()));
+    assert.equal(mobileCa.fingerprint256, downloadedCert.fingerprint256);
+    await phone.close();
 
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');
     await suggestedHint.waitFor();
