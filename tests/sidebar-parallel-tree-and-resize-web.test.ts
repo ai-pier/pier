@@ -655,3 +655,172 @@ test('Parallel tree deduplicates historical vs active delegations and preserves 
     `restored session should not be muted: ${restoredClass}`,
   );
 });
+
+test('Parallel tree active row stands out against light/dark cards and shows collapsed-only active clues', async (t) => {
+  const fx = await setupFixture(t);
+  const client = new PierClient({ baseUrl: fx.base, token: fx.token });
+  const matters = new MattersClient(client);
+  // Put Beta Launch's session into Completed & History so history-fold active clue is also covered.
+  await matters.updateMatterSessionIndex(fx.ids.betaLead, { workState: 'archived' });
+
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, locale: 'zh-CN' });
+  page.setDefaultTimeout(8_000);
+  await page.addInitScript(() => {
+    window.localStorage.setItem('pier.matters.sidebar.parallelTree.v1', '1');
+  });
+
+  const readContrast = async (cardId: string, sessionId: string) =>
+    page.evaluate(
+      ({ cId, sId }) => {
+        const card = document.querySelector<HTMLElement>(`[data-parallel-matter-id="${cId}"]`);
+        const row = document.querySelector<HTMLElement>(
+          `[data-testid="session-row"][data-session-id="${sId}"]`,
+        );
+        if (!card || !row) return null;
+        const cardBg = getComputedStyle(card).backgroundColor;
+        const rowStyle = getComputedStyle(row);
+        const beforeStyle = getComputedStyle(row, '::before');
+        const titleEl = row.querySelector<HTMLElement>('.row-title strong');
+        return {
+          cardBg,
+          rowBg: rowStyle.backgroundColor,
+          rowShadow: rowStyle.boxShadow,
+          barWidth: parseFloat(beforeStyle.width) || 0,
+          barBg: beforeStyle.backgroundColor,
+          titleWeight: titleEl ? Number(getComputedStyle(titleEl).fontWeight) : 0,
+        };
+      },
+      { cId: cardId, sId: sessionId },
+    );
+
+  // 1. Light mode: active session row clearly contrasts with white matter card & shows 3px bar; expanded cards show 0 clues
+  await page.goto(`${fx.base}/#token=${encodeURIComponent(fx.token)}`);
+  await page.getByTestId('matter-parallel-tree').waitFor();
+  const alphaLeadRow = page.locator(
+    `[data-testid="session-row"][data-session-id="${fx.ids.alphaLead}"]`,
+  );
+  await alphaLeadRow.click();
+  await waitFor(async () => (await alphaLeadRow.getAttribute('aria-current')) === 'true');
+
+  const lightContrast = await readContrast(fx.alpha.id, fx.ids.alphaLead);
+  assert.ok(lightContrast, 'missing light contrast sample');
+  assert.notEqual(
+    lightContrast.rowBg,
+    lightContrast.cardBg,
+    `light active row bg must differ from card bg (${lightContrast.rowBg} vs ${lightContrast.cardBg})`,
+  );
+  assert.ok(
+    lightContrast.barWidth >= 2.5,
+    `expected left indicator bar, got ${lightContrast.barWidth}px`,
+  );
+  assert.ok(
+    lightContrast.titleWeight >= 600,
+    `expected bold active title, got ${lightContrast.titleWeight}`,
+  );
+  assert.equal(await page.getByTestId('matter-pt-active-clue').count(), 0);
+
+  // 2. Dark mode: active session row also clearly contrasts with dark matter card
+  await page.evaluate(() => window.localStorage.setItem('ai-pier.theme', 'dark'));
+  await page.reload();
+  await page.getByTestId('matter-parallel-tree').waitFor();
+  await waitFor(
+    async () =>
+      (await page
+        .locator(`[data-testid="session-row"][data-session-id="${fx.ids.alphaLead}"]`)
+        .getAttribute('aria-current')) === 'true',
+  );
+  const darkContrast = await readContrast(fx.alpha.id, fx.ids.alphaLead);
+  assert.ok(darkContrast, 'missing dark contrast sample');
+  assert.notEqual(
+    darkContrast.rowBg,
+    darkContrast.cardBg,
+    `dark active row bg must differ from card bg (${darkContrast.rowBg} vs ${darkContrast.cardBg})`,
+  );
+  assert.ok(
+    darkContrast.barWidth >= 2.5,
+    `expected dark left indicator bar, got ${darkContrast.barWidth}px`,
+  );
+
+  // Switch back to light for collapsed clue handoff checks
+  await page.evaluate(() => window.localStorage.setItem('ai-pier.theme', 'light'));
+  await page.reload();
+  await page.getByTestId('matter-parallel-tree').waitFor();
+
+  const alphaCard = page.locator(`[data-parallel-matter-id="${fx.alpha.id}"]`);
+  const hotSubNode = page.locator(`[data-parallel-matter-id="${fx.alphaHotSub.id}"]`);
+
+  // 3. Collapsed sub-matter clue handoff -> then collapsed root card clue handoff (no duplicates)
+  await page
+    .locator(`[data-testid="session-row"][data-session-id="${fx.ids.alphaHotSubLead}"]`)
+    .click();
+  await waitFor(
+    async () =>
+      (await page
+        .locator(`[data-testid="session-row"][data-session-id="${fx.ids.alphaHotSubLead}"]`)
+        .getAttribute('aria-current')) === 'true',
+  );
+  assert.equal(await page.getByTestId('matter-pt-active-clue').count(), 0);
+
+  await hotSubNode.locator('.matter-pt-chevron').click();
+  assert.equal(await hotSubNode.getByTestId('matter-pt-active-clue').count(), 1);
+  assert.equal(
+    await alphaCard.locator('> .matter-pt-root-head').getByTestId('matter-pt-active-clue').count(),
+    0,
+  );
+
+  await alphaCard.locator('> .matter-pt-root-head .matter-pt-chevron').click();
+  assert.equal(
+    await alphaCard.locator('> .matter-pt-root-head').getByTestId('matter-pt-active-clue').count(),
+    1,
+  );
+  // Expand root + sub again -> clues clear cleanly
+  await alphaCard.locator('> .matter-pt-root-head .matter-pt-chevron').click();
+  await hotSubNode.locator('.matter-pt-chevron').click();
+  assert.equal(await page.getByTestId('matter-pt-active-clue').count(), 0);
+
+  // 4. Delegated child strip collapsed clue
+  const childToggle = page.getByTestId(`matter-pt-children-toggle-${fx.ids.alphaLead}`);
+  await childToggle.click();
+  const childRunRow = page.locator(
+    `[data-testid="session-row"][data-session-id="${fx.ids.alphaChildRun}"]`,
+  );
+  await childRunRow.click();
+  await waitFor(async () => (await childRunRow.getAttribute('aria-current')) === 'true');
+  assert.equal(await childToggle.getByTestId('matter-pt-active-clue').count(), 0);
+  await childToggle.click();
+  assert.equal(await childToggle.getByTestId('matter-pt-active-clue').count(), 1);
+  assert.ok(((await childToggle.getAttribute('class')) ?? '').includes('has-hidden-selected'));
+
+  // 5. Completed & History collapsed clue + narrow 240px EN zero-overflow check
+  const betaCard = page.locator(`[data-parallel-matter-id="${fx.beta.id}"]`);
+  const betaHistToggle = betaCard.getByTestId('matter-history-toggle');
+  await betaHistToggle.click();
+  const betaHistRow = betaCard.locator(
+    `[data-testid="session-row"][data-session-id="${fx.ids.betaLead}"]`,
+  );
+  await betaHistRow.click();
+  await waitFor(async () => (await betaHistRow.getAttribute('aria-current')) === 'true');
+  await betaHistToggle.click();
+  assert.equal(await betaHistToggle.getByTestId('matter-pt-active-clue').count(), 1);
+  assert.ok(((await betaHistToggle.getAttribute('class')) ?? '').includes('has-hidden-selected'));
+
+  await page.evaluate(() => {
+    window.localStorage.setItem('ai-pier.locale', 'en');
+    window.localStorage.setItem('ai-pier.sidebar.width.v1', '240');
+  });
+  await page.reload();
+  await page.getByTestId('matter-parallel-tree').waitFor();
+  await waitFor(async () => (await betaCard.getByTestId('matter-history-toggle').count()) === 1);
+  assert.equal(
+    await betaCard
+      .getByTestId('matter-history-toggle')
+      .getByTestId('matter-pt-active-clue')
+      .count(),
+    1,
+  );
+  await assertNoHorizontalOverflow(page, 'parallel-tree-collapsed-clue-240px-en');
+});

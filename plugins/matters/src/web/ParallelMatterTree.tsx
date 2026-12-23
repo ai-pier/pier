@@ -591,14 +591,17 @@ export function ParallelMatterTree({
         {topClusters.map(({ binding: b, session: s, delEntries }) => {
           const isCoord = b.role === 'coordinator';
           const unread = isCoord && isCoordinatorUnread(b, coordReadAt);
-          const hasUrgentOrSelectedChild = delEntries.some(
-            (entry) =>
-              entry.delegation.status === 'needs-human' || entry.session.id === selectedSessionId,
+          const hasSelectedChild = delEntries.some(
+            (entry) => entry.session.id === selectedSessionId,
           );
+          const hasUrgentOrSelectedChild =
+            hasSelectedChild ||
+            delEntries.some((entry) => entry.delegation.status === 'needs-human');
           const delOpen =
             childrenExpanded[s.id] !== undefined
               ? childrenExpanded[s.id]
               : hasUrgentOrSelectedChild;
+          const hiddenSelectedChild = !delOpen && hasSelectedChild;
 
           return (
             <div key={s.id} className="matter-pt-session-cluster">
@@ -614,7 +617,9 @@ export function ParallelMatterTree({
                 <div className="matter-pt-branch is-delegation">
                   <button
                     type="button"
-                    className="matter-pt-child-strip"
+                    className={
+                      'matter-pt-child-strip' + (hiddenSelectedChild ? ' has-hidden-selected' : '')
+                    }
                     data-testid={`matter-pt-children-toggle-${s.id}`}
                     aria-expanded={delOpen}
                     onClick={() => toggleChildrenExpanded(s.id, delOpen)}
@@ -623,6 +628,7 @@ export function ParallelMatterTree({
                     <span className="matter-pt-child-strip-text">
                       {formatDelegationSummary(delEntries)}
                     </span>
+                    {hiddenSelectedChild && renderActiveClue()}
                     <span className="matter-pt-child-strip-chev" aria-hidden="true">
                       <Icon name={delOpen ? 'chevronDown' : 'chevronRight'} size={11} />
                     </span>
@@ -644,39 +650,61 @@ export function ParallelMatterTree({
           );
         })}
 
-        {nonDelegatedHistory.length > 0 && (
-          <div className="matter-history-group">
-            <button
-              type="button"
-              className="matter-history-toggle"
-              data-testid="matter-history-toggle"
-              aria-expanded={histOpen}
-              onClick={() => toggleHistory(matterId)}
-            >
-              <Icon name={histOpen ? 'chevronDown' : 'chevronRight'} size={12} />
-              <span>{isEn ? 'Completed & History' : '已完成与历史'}</span>
-              <span className="matter-node-count">{nonDelegatedHistory.length}</span>
-            </button>
-            {histOpen && (
-              <ul className="session-list">
-                {nonDelegatedHistory.map((b) => {
-                  const s = filteredById.get(b.sessionId);
-                  if (!s) return null;
-                  return renderSessionItem(s, { role: b.role, muted: true });
-                })}
-              </ul>
-            )}
-          </div>
-        )}
+        {nonDelegatedHistory.length > 0 &&
+          (() => {
+            const hiddenSelectedHistory =
+              !histOpen && nonDelegatedHistory.some((b) => b.sessionId === selectedSessionId);
+            return (
+              <div className="matter-history-group">
+                <button
+                  type="button"
+                  className={
+                    'matter-history-toggle' + (hiddenSelectedHistory ? ' has-hidden-selected' : '')
+                  }
+                  data-testid="matter-history-toggle"
+                  aria-expanded={histOpen}
+                  onClick={() => toggleHistory(matterId)}
+                >
+                  <Icon name={histOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+                  <span>{isEn ? 'Completed & History' : '已完成与历史'}</span>
+                  {hiddenSelectedHistory && renderActiveClue()}
+                  <span className="matter-node-count">{nonDelegatedHistory.length}</span>
+                </button>
+                {histOpen && (
+                  <ul className="session-list">
+                    {nonDelegatedHistory.map((b) => {
+                      const s = filteredById.get(b.sessionId);
+                      if (!s) return null;
+                      return renderSessionItem(s, { role: b.role, muted: true });
+                    })}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
       </>
     );
   }
 
-  function renderSignals(meta?: MatterTreeMeta) {
+  function renderActiveClue() {
+    return (
+      <span
+        className="matter-pt-active-clue"
+        data-testid="matter-pt-active-clue"
+        title={isEn ? 'Contains the active session' : '包含当前正在查看的会话'}
+      >
+        {isEn ? 'Active' : '当前'}
+      </span>
+    );
+  }
+
+  function renderSignals(meta?: MatterTreeMeta, collapsed = false) {
     if (!meta) return null;
-    const { stats, hasUnread } = meta;
+    const { stats, hasUnread, containsSelected } = meta;
+    const showActiveClue = collapsed && containsSelected;
     return (
       <span className="matter-pt-signals">
+        {showActiveClue && renderActiveClue()}
         {stats.needsHuman > 0 && (
           <span className="matter-alert-pill">
             {isEn ? `Alert ${stats.needsHuman}` : `待介入 ${stats.needsHuman}`}
@@ -799,7 +827,7 @@ export function ParallelMatterTree({
             </span>
             <span className="matter-pt-title-text">{sub.title}</span>
           </button>
-          {renderSignals(meta)}
+          {renderSignals(meta, !expanded)}
           {renderHoverActions(sub)}
           <button
             type="button"
@@ -888,7 +916,7 @@ export function ParallelMatterTree({
             </span>
             <span className="matter-pt-title-text">{matter.title}</span>
           </button>
-          {renderSignals(meta)}
+          {renderSignals(meta, !expanded)}
           {renderHoverActions(matter)}
           <button
             type="button"
