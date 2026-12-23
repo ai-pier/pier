@@ -1,4 +1,5 @@
 import { PierError } from '@ai-pier/core';
+import type { MemoryBudgetSummary } from './memory-budget.ts';
 import {
   matterLimits,
   matterMemoryKeyPattern,
@@ -77,6 +78,7 @@ export interface GlobalMemoryWorkspaceView {
   latestRevision: number;
   entries: GlobalMemoryEntry[];
   syncStatuses: GlobalMemoryCoordinatorSyncStatus[];
+  budget?: MemoryBudgetSummary;
 }
 
 export interface ParsedGlobalMemoryUpdatesEnvelope {

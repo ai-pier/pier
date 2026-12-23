@@ -1,0 +1,264 @@
+/* Shared memory soft-budget indicator & coordinator compaction draft bar */
+.matter-memory-budget {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle, var(--bg-elevated));
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.matter-memory-budget.is-warn {
+  border-color: color-mix(in srgb, var(--dot-attention) 34%, var(--border-default));
+  background: color-mix(in srgb, var(--dot-attention) 7%, var(--bg-subtle, var(--bg-elevated)));
+}
+
+.matter-memory-budget.is-high {
+  border-color: color-mix(in srgb, var(--dot-attention) 52%, var(--border-default));
+  background: color-mix(in srgb, var(--dot-attention) 11%, var(--bg-subtle, var(--bg-elevated)));
+}
+
+.matter-memory-budget-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.matter-memory-budget-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  flex: 1 1 210px;
+}
+
+.matter-memory-budget-stats {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.matter-memory-budget-stat {
+  font-weight: 550;
+  color: var(--ink-primary);
+}
+
+.matter-memory-budget-dot {
+  color: var(--ink-muted);
+}
+
+.matter-memory-budget-breakdown {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.matter-memory-budget-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill, 999px);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.matter-memory-budget-badge.is-ok {
+  background: var(--bg-elevated, var(--bg-surface));
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+}
+
+.matter-memory-budget-badge.is-warn,
+.matter-memory-budget-badge.is-high {
+  background: color-mix(in srgb, var(--dot-attention) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--dot-attention) 42%, transparent);
+  color: var(--tone-attention, var(--dot-attention));
+}
+
+.matter-memory-budget-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.matter-memory-budget-picker {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 170px;
+}
+
+.matter-memory-budget-picker > * {
+  max-width: 100%;
+}
+
+.matter-memory-budget-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated, var(--bg-surface));
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.matter-memory-budget-btn > svg {
+  flex-shrink: 0;
+}
+
+.matter-memory-budget-btn:hover:not(:disabled) {
+  border-color: var(--border-strong, var(--border-default));
+  background: var(--bg-hover);
+}
+
+.matter-memory-budget-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.matter-memory-budget-btn.is-warn {
+  border-color: color-mix(in srgb, var(--dot-attention) 48%, var(--border-default));
+  background: color-mix(in srgb, var(--dot-attention) 12%, var(--bg-elevated, var(--bg-surface)));
+  color: var(--ink-primary);
+}
+
+.matter-memory-budget-btn.is-warn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dot-attention) 18%, var(--bg-elevated, var(--bg-surface)));
+}
+
+.matter-memory-budget-btn.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--ink-inverse);
+}
+
+.matter-memory-budget-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--accent);
+}
+
+.matter-memory-budget-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-hover, color-mix(in srgb, var(--border-default) 45%, transparent));
+  overflow: hidden;
+}
+
+.matter-memory-budget-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 160ms ease;
+}
+
+.matter-memory-budget-fill.is-ok {
+  background: var(--tone-running, var(--accent));
+}
+
+.matter-memory-budget-fill.is-warn,
+.matter-memory-budget-fill.is-high {
+  background: var(--dot-attention);
+}
+
+.matter-memory-budget-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.matter-memory-budget-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated, var(--bg-surface));
+  min-width: 0;
+}
+
+.matter-memory-budget-panel-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.matter-memory-budget-panel-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.matter-memory-budget-copy-status {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--tone-running, var(--ink-secondary));
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .matter-memory-budget-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  .matter-memory-budget {
+    padding: 10px;
+  }
+
+  .matter-memory-budget-actions {
+    width: 100%;
+  }
+
+  .matter-memory-budget-picker {
+    flex: 1 1 100%;
+  }
+
+  .matter-memory-budget-actions > .matter-memory-budget-btn,
+  .matter-memory-budget-panel-controls > .matter-memory-budget-btn {
+    flex: 1 1 100%;
+    min-height: 44px;
+  }
+}

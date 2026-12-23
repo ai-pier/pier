@@ -4,15 +4,20 @@ import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { GlobalMemoryClient } from '../global-memory-client.ts';
 import type { GlobalMemoryAudience, GlobalMemoryEntry } from '../global-memory-model.ts';
+import { buildGlobalMemoryCompactPrompt, computeGlobalMemoryBudget } from '../memory-budget.ts';
+import type { MatterWorkspaceSnapshot } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { MemoryBudgetBar, buildGlobalCompactTargets } from './MemoryBudgetBar.tsx';
 import { sanitizeErrorReason } from './web-errors.ts';
 
 export interface GlobalMemoryModalProps {
   host: PierWebPluginHost;
+  workspace?: MatterWorkspaceSnapshot;
   canWrite: boolean;
   isEn: boolean;
   onClose(): void;
   onChanged(): Promise<void>;
+  resolvePreferredCoordinator?(): string | undefined;
 }
 
 interface EditorDraft {
@@ -37,10 +42,12 @@ const EMPTY_DRAFT: EditorDraft = {
 
 export function GlobalMemoryModal({
   host,
+  workspace,
   canWrite,
   isEn,
   onClose,
   onChanged,
+  resolvePreferredCoordinator,
 }: GlobalMemoryModalProps) {
   const gmClient = useMemo(() => new GlobalMemoryClient({ requestJson: host.request }), [host]);
   const cache = useQueryClient();
@@ -127,6 +134,16 @@ export function GlobalMemoryModal({
   const syncStatuses = query.data?.syncStatuses ?? [];
   const latestRevision = query.data?.latestRevision ?? 0;
   const pendingCoordinators = syncStatuses.filter((s) => !s.synced).length;
+  const globalBudget = query.data?.budget ?? computeGlobalMemoryBudget(entries);
+  const { sessions, selectedSessionId } = host.getState();
+  const compactRoute = buildGlobalCompactTargets({
+    sessions,
+    selectedSessionId,
+    preferredCoordinatorId: resolvePreferredCoordinator?.(),
+    workspace,
+    syncStatuses,
+    isEn,
+  });
 
   function openEdit(entry: GlobalMemoryEntry) {
     setBanner(null);
@@ -244,6 +261,25 @@ export function GlobalMemoryModal({
 
           {tab === 'entries' && (
             <>
+              {!query.isLoading && (
+                <MemoryBudgetBar
+                  scope="global"
+                  budget={globalBudget}
+                  isEn={isEn}
+                  promptText={buildGlobalMemoryCompactPrompt({
+                    budget: globalBudget,
+                    locale: isEn ? 'en' : 'zh',
+                  })}
+                  targets={compactRoute.targets}
+                  selectionMode="inline-picker"
+                  defaultTargetId={compactRoute.defaultTargetId}
+                  onPrefillDraft={async (sessionId, text) => {
+                    await host.appendComposerContext({ sessionId, text, focus: true });
+                    onClose();
+                    host.selectSession(sessionId);
+                  }}
+                />
+              )}
               {draft && canWrite && (
                 <form
                   className="matter-dir-form"

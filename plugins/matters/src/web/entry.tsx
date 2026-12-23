@@ -510,6 +510,9 @@ export function register(host: PierWebPluginHost) {
       createSession={createSession}
       focusBootstrappedMatter={focusBootstrappedMatter}
       refreshWorkspaceNow={refreshWorkspaceNow}
+      resolvePreferredCoordinator={() =>
+        scope.resolveActiveCoordinator({ targetScope: 'any-online' })
+      }
     />
   ));
 

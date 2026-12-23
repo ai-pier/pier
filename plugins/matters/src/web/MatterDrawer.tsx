@@ -36,7 +36,9 @@ import {
   parseMultilineDoneWhen,
 } from './DoneWhenChecklist.tsx';
 import { formatStallDuration } from '../stall-watchdog-model.ts';
+import { buildMatterMemoryCompactPrompt, computeMatterMemoryBudget } from '../memory-budget.ts';
 import { stripMarkdownInline } from './escalation-format.ts';
+import { MemoryBudgetBar, buildMatterCompactTargets } from './MemoryBudgetBar.tsx';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
 }
@@ -163,6 +165,7 @@ export function MatterDrawer({
   onClose,
   onSelectMatter,
   onPickSession,
+  onPrefillSessionDraft,
   onCreateSessionInMatter,
   onBootstrapped,
   onAssist,
@@ -180,6 +183,7 @@ export function MatterDrawer({
   onClose(): void;
   onSelectMatter(matterId: string): void;
   onPickSession(sessionId: string): void;
+  onPrefillSessionDraft?(sessionId: string, text: string): Promise<void>;
   onCreateSessionInMatter(matterId: string, role: MatterSessionRole): void;
   onBootstrapped?(result: BootstrapMatterResult): void | Promise<void>;
   onAssist?: PierWebPluginHost['configureWithCoordinator'];
@@ -496,6 +500,17 @@ export function MatterDrawer({
   const detailMembers = detailQuery.data?.members ?? [];
   const detailDelegations = detailQuery.data?.delegations ?? [];
   const coordinators = useMemo(() => coordinatorsOf(detailMembers), [detailMembers]);
+  const matterCompactTargets = useMemo(
+    () => buildMatterCompactTargets(coordinators, sessionsById),
+    [coordinators, sessionsById],
+  );
+  const matterMemoryBudget = useMemo(
+    () =>
+      detailQuery.data
+        ? (detailQuery.data.memory.budget ?? computeMatterMemoryBudget(detailQuery.data.memory))
+        : undefined,
+    [detailQuery.data],
+  );
   const bindableMembers = useMemo(
     () =>
       detailMembers.filter(
@@ -1265,6 +1280,46 @@ export function MatterDrawer({
 
                 {tab === 'memory' && (
                   <div className="matter-panel">
+                    {matterMemoryBudget && (
+                      <MemoryBudgetBar
+                        scope="matter"
+                        budget={matterMemoryBudget}
+                        ownCount={detailQuery.data.memory.own.length}
+                        inheritedCount={detailQuery.data.memory.ancestors.reduce(
+                          (sum, g) => sum + g.entries.length,
+                          0,
+                        )}
+                        isEn={isEn}
+                        promptText={buildMatterMemoryCompactPrompt({
+                          matterId: detailQuery.data.matter.id,
+                          matterTitle: detailQuery.data.matter.title,
+                          budget: matterMemoryBudget,
+                          ownCount: detailQuery.data.memory.own.length,
+                          inheritedCount: detailQuery.data.memory.ancestors.reduce(
+                            (sum, g) => sum + g.entries.length,
+                            0,
+                          ),
+                          locale: isEn ? 'en' : 'zh',
+                        })}
+                        targets={matterCompactTargets}
+                        selectionMode="confirm-multi"
+                        defaultTargetId={
+                          selectedSessionId &&
+                          matterCompactTargets.some((t) => t.sessionId === selectedSessionId)
+                            ? selectedSessionId
+                            : matterCompactTargets[0]?.sessionId
+                        }
+                        onPrefillDraft={async (sessionId, text) => {
+                          if (!onPrefillSessionDraft) {
+                            throw new Error(
+                              isEn ? 'Draft prefill is unavailable.' : '当前环境暂不支持预填草稿。',
+                            );
+                          }
+                          await onPrefillSessionDraft(sessionId, text);
+                        }}
+                        onCreateCoordinator={() => onCreateSessionInMatter(matterId, 'coordinator')}
+                      />
+                    )}
                     {(detailQuery.data.memory.global?.length ?? 0) > 0 && (
                       <section className="matter-card" data-testid="matter-drawer-global-memory">
                         <div className="matter-card-head">

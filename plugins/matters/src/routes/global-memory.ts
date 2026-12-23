@@ -13,6 +13,7 @@ import {
   type GlobalMemoryWorkspaceView,
   type UpsertGlobalMemoryInput,
 } from '../global-memory-model.ts';
+import { computeGlobalMemoryBudget } from '../memory-budget.ts';
 import type { MatterRouteContext } from './context.ts';
 
 function parseBoolQuery(value: string | undefined): boolean {
@@ -210,7 +211,12 @@ export function registerGlobalMemoryRoutes(
         store.listGlobalMemories({ includeDeleted: true }),
       ]);
       const syncStatuses = await buildSyncStatuses(req, allWithTombstones);
-      return { latestRevision, entries, syncStatuses };
+      return {
+        latestRevision,
+        entries,
+        syncStatuses,
+        budget: computeGlobalMemoryBudget(entries),
+      };
     },
   );
 
