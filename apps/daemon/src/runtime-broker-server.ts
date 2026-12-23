@@ -272,6 +272,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
   let closing = false;
   let changed = false;
   let hostVersionDrifted = false;
+  let hostEnvDrifted = false;
   let idleTimer: NodeJS.Timeout | undefined;
   const idleMs = Number(env.PIER_RUNTIME_BROKER_IDLE_MS ?? 300000);
   const calls = new AsyncLocalStorage<
@@ -285,8 +286,8 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
   const operationMeta = new Map<string, InFlightOperationMeta>();
   const acknowledged = new LRUCache<string, true>({ max: ACKNOWLEDGED_OPERATION_LIMIT });
   const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
+  const brokerProcessEnvDigest = brokerRuntimeEnvDigest(env);
   let currentRuntimeEnv = brokerRuntimeEnv(env);
-  let currentRuntimeEnvDigest = brokerRuntimeEnvDigest(env);
   function effectiveEnv(override: Record<string, string>): NodeJS.ProcessEnv {
     const merged: NodeJS.ProcessEnv = { ...env };
     for (const key of brokerRuntimeEnvKeys) {
@@ -470,7 +471,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     attachRuntimeEnvDigest?: string,
   ) {
     if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
-    if (attachRuntimeEnvDigest !== undefined) currentRuntimeEnvDigest = attachRuntimeEnvDigest;
+    const targetEnvDigest = attachRuntimeEnvDigest ?? brokerProcessEnvDigest;
     const loadEnv = effectiveEnv(currentRuntimeEnv);
     const { broker } = splitRuntimeEntries(
       (await resolveRuntimeEntriesResilient(stateDir, loadEnv, { bypassModuleCache: true }))
@@ -486,15 +487,16 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     }
     for (const entry of broker) {
       const agent = entry.identity.id;
-      const current = fingerprint(entry, currentRuntimeEnv, currentRuntimeEnvDigest);
+      const current = fingerprint(entry, currentRuntimeEnv, targetEnvDigest);
       const loaded = hosted.get(agent);
       if (loaded) {
         const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
-        if (!same) changed = true;
+        if (!same || hostEnvDrifted) changed = true;
         // Any fingerprint drift (including mtime/size after an in-place module
-        // reinstall) blocks NEW create/fork on the stale loaded module until the
-        // broker is replaced. Reads/lists keep serving the live process.
-        loaded.createBlocked = runtimeFingerprintDrifted(loaded.fingerprint, current);
+        // reinstall or broker-process PATH/env drift) blocks NEW create/fork on
+        // the stale process until the broker is replaced. Reads/lists stay live.
+        loaded.createBlocked =
+          runtimeFingerprintDrifted(loaded.fingerprint, current) || hostEnvDrifted;
         loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
         loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         startObserving(agent, loaded);
@@ -515,17 +517,23 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       );
       const descriptor = describe(binding, [...sources]);
       const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
+      // Record the broker process's own immutable env digest as the loaded fact
+      // so a runtime newly loaded into an already-drifted broker never masks
+      // stale PATH/env on subsequent attaches.
+      const actualFingerprint = fingerprint(entry, currentRuntimeEnv, brokerProcessEnvDigest);
+      const drifted = runtimeFingerprintDrifted(actualFingerprint, current) || hostEnvDrifted;
+      if (drifted) changed = true;
       const runtime: Hosted = {
         agent,
         binding,
         descriptor,
         syncedCapabilities: capabilitiesKey(descriptor),
         prefix,
-        fingerprint: current,
+        fingerprint: actualFingerprint,
         writeTouched: false,
         managedSessions: new Set<string>(),
         reachable: false,
-        createBlocked: false,
+        createBlocked: drifted,
       };
       hosted.set(agent, runtime);
       startObserving(agent, runtime);
@@ -717,7 +725,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       operationMeta,
       unackedDurableEvents: events.durableCount(),
       pendingBindings: mutations.length,
-      changed: changed || hostVersionDrifted,
+      changed: changed || hostVersionDrifted || hostEnvDrifted,
       perRuntimeTimeoutMs,
       log,
     });
@@ -784,6 +792,11 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
             hostVersionDrifted = Boolean(
               request.hostVersion && request.hostVersion !== brokerVersion,
             );
+            hostEnvDrifted = Boolean(
+              request.host.runtimeEnvDigest &&
+              request.host.runtimeEnvDigest !== brokerProcessEnvDigest,
+            );
+            if (hostEnvDrifted) log('env_drifted');
             const bindings = await load(
               request.host.runtimeEnv,
               request.host.expectedRuntimes,
@@ -800,7 +813,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
               settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
               replayEvents: events.replay(),
-              pendingUpgrade: changed || hostVersionDrifted,
+              pendingUpgrade: changed || hostVersionDrifted || hostEnvDrifted,
               reloadRecommended: false,
             } satisfies BrokerAttachment;
           } finally {

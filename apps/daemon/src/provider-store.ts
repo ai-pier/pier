@@ -52,6 +52,7 @@ import {
   providerCredentialDigest,
   redactResolvedProvider,
   resolveExtensionProviderCredentials,
+  runExtensionProbeWithColdRetry,
   toPublicProviderProfile,
   translateResolvedProvider,
   type ExtensionRegistrationMetadata,
@@ -455,9 +456,10 @@ export class ProviderStore {
     if (id === nativeProviderId) return { ok: true, latencyMs: 0, models: [] };
     const { entry: found, apiKey, extension } = await this.resolveStoredOrExtension(id);
     if (extension?.definition.probe) {
-      if (extension.definition.listModels) return extension.definition.probe();
+      const runExtProbe = () => runExtensionProbeWithColdRetry(() => extension.definition.probe!());
+      if (extension.definition.listModels) return runExtProbe();
       const generation = this.modelCache.begin(id);
-      const result = await extension.definition.probe();
+      const result = await runExtProbe();
       if (result.ok) {
         this.modelCache.commit(
           id,

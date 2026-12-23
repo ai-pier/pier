@@ -39,6 +39,7 @@ export class BrokerReplacement {
   /** Staleness detected at the latest attach; cleared after a successful replace. */
   pending = false;
   private running = false;
+  private deferredLogged = false;
   private retryTimer: NodeJS.Timeout | undefined;
   private readonly retryDelayMs: number;
   private readonly actions: BrokerReplacementActions;
@@ -60,6 +61,15 @@ export class BrokerReplacement {
     this.pending = true;
   }
 
+  /** Record once per staleness cycle that replacement was deferred to protect active turns. */
+  noteDeferred(reason: 'active_operations' | 'runtime_busy'): void {
+    if (!this.pending || this.deferredLogged) return;
+    this.deferredLogged = true;
+    console.info(
+      `[ai-pier] runtime broker reload deferred (${reason}); active turns stay untouched and broker will replace automatically once idle.`,
+    );
+  }
+
   /**
    * The broker rejected a graceful shutdown with `runtime_busy` even though the
    * client's own active set looked empty (the broker may still track work it
@@ -68,11 +78,13 @@ export class BrokerReplacement {
    */
   notifyBusy(): void {
     if (!this.pending || this.running) return;
+    this.noteDeferred('runtime_busy');
     this.scheduleRetry();
   }
 
   clear(): void {
     this.pending = false;
+    this.deferredLogged = false;
     this.cancelRetry();
   }
 
@@ -93,6 +105,7 @@ export class BrokerReplacement {
         await this.actions.requestShutdown(GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS);
       } catch (error) {
         if (error instanceof PierError && error.code === 'runtime_busy') {
+          this.noteDeferred('runtime_busy');
           this.scheduleRetry();
           return 'deferred';
         }
@@ -101,6 +114,7 @@ export class BrokerReplacement {
       const socket = await this.actions.relaunchSocket();
       await this.actions.adoptSocket(socket);
       this.pending = false;
+      this.deferredLogged = false;
       this.cancelRetry();
       return 'replaced';
     } finally {

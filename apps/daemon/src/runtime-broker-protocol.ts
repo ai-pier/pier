@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
   type BrokerBlockingRuntime,
@@ -91,6 +91,39 @@ const daemonOnlyPierEnv = new Set([
   'PIER_PROJECTS',
 ]);
 
+/**
+ * Canonicalize a PATH-like lookup list while preserving first-seen lookup
+ * order so newly added CLI bin dirs (e.g. ~/.local/bin) change the broker env
+ * digest deterministically without churn from trailing/empty delimiters.
+ */
+export function normalizeBrokerPathEnv(
+  raw: string | undefined,
+  pathDelimiter: string = delimiter,
+): string | undefined {
+  if (!raw) return undefined;
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const segment of raw.split(pathDelimiter)) {
+    const trimmed = segment.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    parts.push(trimmed);
+  }
+  return parts.length > 0 ? parts.join(pathDelimiter) : undefined;
+}
+
+function findCaseInsensitiveEnv(env: NodeJS.ProcessEnv, canonicalKey: string): string | undefined {
+  const direct = env[canonicalKey];
+  if (typeof direct === 'string' && direct.length > 0) return direct;
+  const target = canonicalKey.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === target && typeof value === 'string' && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 const runtimeEnvExactKeys = new Set<string>([
   ...brokerRuntimeEnvKeys,
   'HTTP_PROXY',
@@ -126,9 +159,13 @@ export function brokerRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Record<s
   return selected;
 }
 
-/** One-way digest of env vars that can affect native runtime endpoints, auth, proxies, or profiles. */
+/** One-way digest of env vars (including normalized PATH) that affect native CLI lookup, endpoints, auth, proxies, or profiles. */
 export function brokerRuntimeEnvDigest(env: NodeJS.ProcessEnv = process.env): string {
   const pairs: [string, string][] = [];
+  const normalizedPath = normalizeBrokerPathEnv(findCaseInsensitiveEnv(env, 'PATH'));
+  if (normalizedPath) pairs.push(['PATH', normalizedPath]);
+  const normalizedPathExt = normalizeBrokerPathEnv(findCaseInsensitiveEnv(env, 'PATHEXT'));
+  if (normalizedPathExt) pairs.push(['PATHEXT', normalizedPathExt]);
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined || daemonOnlyPierEnv.has(key)) continue;
     if (

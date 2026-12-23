@@ -283,22 +283,26 @@ export function registerProvidersCommands(cli: CliContext) {
         header: string[];
       }) => {
         const publicHeaders = parseHeaderPairs(opts.header);
-        output(
-          await client().probeProviderDraft({
-            wireApi: opts.wireApi,
-            baseUrl: opts.baseUrl,
-            ...(Object.keys(publicHeaders).length && { publicHeaders }),
-            ...(opts.apiKeyEnv && { apiKeyEnv: opts.apiKeyEnv }),
-            ...(opts.apiKey !== undefined && { apiKey: opts.apiKey }),
-            ...(opts.existingId && { existingId: opts.existingId }),
-          }),
-        );
+        const result = await client().probeProviderDraft({
+          wireApi: opts.wireApi,
+          baseUrl: opts.baseUrl,
+          ...(Object.keys(publicHeaders).length && { publicHeaders }),
+          ...(opts.apiKeyEnv && { apiKeyEnv: opts.apiKeyEnv }),
+          ...(opts.apiKey !== undefined && { apiKey: opts.apiKey }),
+          ...(opts.existingId && { existingId: opts.existingId }),
+        });
+        output(result);
+        if (!result.ok) process.exitCode = 1;
       },
     );
   providerCommand
     .command('test <id>')
     .description('测试模型通道连通性与可用模型探测')
-    .action(async (id: string) => output(await client().probeProvider(id)));
+    .action(async (id: string) => {
+      const result = await client().probeProvider(id);
+      output(result);
+      if (!result.ok) process.exitCode = 1;
+    });
   providerCommand
     .command('models <id>')
     .description('从上游代理网关拉取实时可用模型目录')
