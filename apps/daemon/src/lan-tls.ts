@@ -115,8 +115,7 @@ function buildForwardedHeaders(
 ): IncomingHttpHeaders {
   const headers = req.httpVersionMajor === 2 ? endToEndHeaders(req.headers) : { ...req.headers };
   const host = req.headers[':authority'] ?? req.headers.host;
-  const cleanHost =
-    typeof host === 'string' && !HEADER_CTRL_PATTERN.test(host) ? host.trim() : '';
+  const cleanHost = typeof host === 'string' && !HEADER_CTRL_PATTERN.test(host) ? host.trim() : '';
   headers.host = cleanHost || authoritativeHost;
   headers['x-forwarded-proto'] = 'https';
   headers['x-forwarded-host'] = authoritativeHost;
