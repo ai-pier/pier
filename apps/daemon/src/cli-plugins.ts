@@ -39,8 +39,7 @@ export function registerPluginsCommands(cli: CliContext) {
       { loadPluginsIsolated },
       {
         skillTargets,
-        collectPluginSkillBundles,
-        syncPluginSkillsInRoot,
+        syncInstalledSkills,
         removeManagedPluginSkills,
         composedSkill,
         writeSkillFile,
@@ -48,6 +47,23 @@ export function registerPluginsCommands(cli: CliContext) {
     ] = await Promise.all([import('./plugins.ts'), loadSkillTools()]);
     const { plugins: loaded, failures } = await loadPluginsIsolated(config.state, process.env);
     warnPluginFailures(failures);
+
+    if (opts.mode === 'add') {
+      const activeIds = new Set<string>([
+        ...loaded.map((p) => p.id),
+        ...(opts.addedPluginIds ?? []),
+      ]);
+      const synced = await syncInstalledSkills(loaded, { activePluginIds: activeIds });
+      refreshed.push(...synced.refreshed);
+      removed.push(...synced.removed);
+      skipped.push(...synced.skipped);
+      for (const item of synced.errors) {
+        console.error(
+          `本地 Skill 同步失败（${item.path}，可执行 pier skill install --target all 手动刷新）：${item.error}`,
+        );
+      }
+      return { refreshed, removed, skipped };
+    }
 
     const allTargets = skillTargets('all');
     const existingCore = allTargets.filter(({ path }) => existsSync(path));
@@ -59,24 +75,7 @@ export function registerPluginsCommands(cli: CliContext) {
       }
     }
 
-    if (opts.mode === 'add') {
-      const ownedBundles = await collectPluginSkillBundles(loaded);
-      const activeIds = new Set<string>([
-        ...loaded.map((p) => p.id),
-        ...(opts.addedPluginIds ?? []),
-      ]);
-      const detectedTargets = allTargets.filter(
-        (target) =>
-          existsSync(target.path) || existsSync(target.hostDir) || Boolean(target.fromEnv),
-      );
-      for (const target of detectedTargets) {
-        if (ownedBundles.length === 0 && !existsSync(target.skillRoot)) continue;
-        const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds);
-        refreshed.push(...res.written);
-        removed.push(...res.removed);
-        skipped.push(...res.skipped);
-      }
-    } else if (opts.removedPluginId) {
+    if (opts.removedPluginId) {
       removed.push(...(await removeManagedPluginSkills(opts.removedPluginId)));
     }
 
@@ -329,6 +328,33 @@ export function registerPluginsCommands(cli: CliContext) {
         console.error(
           `提示：已跳过插件 "${item.pluginId}" 的 Skill "${item.name}"（${item.path} 存在非托管或归属其他插件的 Skill，未覆盖）。`,
         );
+      }
+    });
+  skillCommand
+    .command('sync')
+    .description(
+      '仅刷新已存在的 ai-pier Skill 及已检测宿主目录中的插件独立 Skill（不创建不存在的宿主目录，不覆盖用户手写 Skill）',
+    )
+    .action(async () => {
+      const { syncInstalledSkills } = await loadSkillTools();
+      const result = await syncInstalledSkills(cli.plugins);
+      output({
+        refreshed: result.refreshed,
+        ...(result.removed.length > 0 && { removed: result.removed }),
+        ...(result.unchanged.length > 0 && { unchanged: result.unchanged }),
+        ...(result.skipped.length > 0 && { skipped: result.skipped }),
+        ...(result.errors.length > 0 && { errors: result.errors }),
+      });
+      for (const item of result.skipped) {
+        console.error(
+          `提示：已跳过插件 "${item.pluginId}" 的 Skill "${item.name}"（${item.path} 存在非托管或归属其他插件的 Skill，未覆盖）。`,
+        );
+      }
+      if (result.errors.length > 0) {
+        for (const item of result.errors) {
+          console.error(`Skill 同步失败（${item.path}）：${item.error}`);
+        }
+        process.exitCode = 1;
       }
     });
 }

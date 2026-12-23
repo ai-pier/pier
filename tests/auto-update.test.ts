@@ -464,6 +464,7 @@ test('upgradePendingExtensions preserves recorded registry and --options for plu
       },
     ],
     {
+      resolveDns: false,
       addPlugins: async (_state, targets, opts) => {
         pluginCalls.push({ targets, opts: (opts ?? {}) as Record<string, unknown> });
         return { file: join(dir, 'plugins.json'), added: [], restartRequired: true };
@@ -1019,6 +1020,7 @@ test('R2 P0/P1/P2 regressions: delayed reconcile, SSRF, leading zeros, fault iso
       },
     ],
     {
+      resolveDns: false,
       addPlugins: async (_state, targets) => {
         if (targets[0].startsWith('@acme/p1@')) throw new Error('broken tarball');
         return { file: join(isoDir, 'plugins.json'), added: [], restartRequired: true };

@@ -103,6 +103,7 @@ function createControlledScheduler(options: {
   stateDir: string;
   currentVersion: string;
   latestVersion: string | null;
+  pendingExtensions?: AutoUpdateApplyPlan['pendingExtensions'];
   entryScript: string;
   canSelfRestart: boolean;
   isBusy: () => boolean;
@@ -129,15 +130,19 @@ function createControlledScheduler(options: {
         activity: { state: options.isBusy() ? 'running' : 'idle' },
       },
     ],
-    checkUpdatesImpl: async () => ({
-      checkedAt: new Date().toISOString(),
-      cliLatest: options.latestVersion,
-      cliUpdateAvailable:
-        Boolean(options.latestVersion) && options.latestVersion !== options.currentVersion,
-      pendingExtensions: [],
-      hasUpdate: Boolean(options.latestVersion) && options.latestVersion !== options.currentVersion,
-      errors: [],
-    }),
+    checkUpdatesImpl: async () => {
+      const pending = [...(options.pendingExtensions ?? [])];
+      const cliAvailable =
+        Boolean(options.latestVersion) && options.latestVersion !== options.currentVersion;
+      return {
+        checkedAt: new Date().toISOString(),
+        cliLatest: cliAvailable ? options.latestVersion : null,
+        cliUpdateAvailable: cliAvailable,
+        pendingExtensions: pending,
+        hasUpdate: cliAvailable || pending.length > 0,
+        errors: [],
+      };
+    },
     triggerUpgrade: async (plan) => {
       options.onTrigger(plan);
     },
@@ -153,6 +158,7 @@ async function pairAndStartNode(options: {
   ownerId?: string;
   currentVersion: string;
   latestVersion: string | null;
+  pendingExtensions?: AutoUpdateApplyPlan['pendingExtensions'];
   canSelfRestart?: boolean;
   isBusy?: () => boolean;
   onTrigger?: (plan: AutoUpdateApplyPlan) => void;
@@ -173,6 +179,7 @@ async function pairAndStartNode(options: {
     stateDir: options.nodeDir,
     currentVersion: options.currentVersion,
     latestVersion: options.latestVersion,
+    pendingExtensions: options.pendingExtensions,
     entryScript,
     canSelfRestart: options.canSelfRestart ?? true,
     isBusy: options.isBusy ?? (() => false),
@@ -761,6 +768,16 @@ test('CLI E2E: createCoreCliProgram drives pier auto-update status|check|apply -
     nodeName: 'Remote Dev Box',
     currentVersion: '0.16.14',
     latestVersion: '0.16.15',
+    pendingExtensions: [
+      {
+        kind: 'provider-extension',
+        id: 'example-gw',
+        packageName: '@example/provider-gateway',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+        registry: 'https://registry.example.test/',
+      },
+    ],
     canSelfRestart: true,
     isBusy: () => false,
     onTrigger: (plan) => triggered.push(plan),
@@ -802,6 +819,9 @@ test('CLI E2E: createCoreCliProgram drives pier auto-update status|check|apply -
   assert.equal(checkOut.deviceId, remoteNode.deviceId);
   assert.equal(checkOut.hasUpdate, true);
   assert.equal(checkOut.lastKnownLatest, '0.16.15');
+  assert.equal(checkOut.pendingExtensions.length, 1);
+  assert.equal(checkOut.pendingExtensions[0].kind, 'provider-extension');
+  assert.equal(checkOut.pendingExtensions[0].packageName, '@example/provider-gateway');
 
   const applyOut = (await runCli(
     'auto-update',
@@ -815,9 +835,12 @@ test('CLI E2E: createCoreCliProgram drives pier auto-update status|check|apply -
   assert.equal(applyOut.updating, true);
   if (applyOut.updating) {
     assert.equal(applyOut.targetVersion, '0.16.15');
+    assert.equal(applyOut.pendingExtensions.length, 1);
+    assert.equal(applyOut.pendingExtensions[0].kind, 'provider-extension');
   }
   await until(() => triggered.length === 1, 'cli remote apply triggered');
   assert.equal(triggered[0]!.targetVersion, '0.16.15');
+  assert.equal(triggered[0]!.pendingExtensions[0]?.kind, 'provider-extension');
 });
 
 test('standalone non-hub mode allows admin on localDeviceId, blocks user with 403, and returns 404 for remote IDs', async (t) => {

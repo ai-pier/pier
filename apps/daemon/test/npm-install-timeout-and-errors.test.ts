@@ -371,6 +371,7 @@ test('upgradePendingExtensions propagates 300s default installTimeoutMs via func
     ],
     {
       env: cleanEnv,
+      resolveDns: false,
       addPlugins: async (_s, _t, opts) => {
         seenPluginOpts.push((opts ?? {}) as Record<string, unknown>);
         return { file: join(dir, 'plugins.json'), added: [], restartRequired: true };

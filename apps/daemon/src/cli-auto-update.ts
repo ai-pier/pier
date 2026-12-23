@@ -99,7 +99,7 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
   const cmd = program
     .command('auto-update')
     .description(
-      '管理自动更新与无感重启（默认预告倒计时，可选仅空闲模式；CLI + 已装插件 + 已装运行时）',
+      '管理自动更新与无感重启（默认预告倒计时，可选仅空闲模式；CLI + 已装插件 + 运行时 + 模型网关扩展）',
     );
 
   cmd
@@ -153,7 +153,7 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
       `仅空闲模式连续空闲等待秒数（${AUTO_UPDATE_MIN_IDLE_GRACE_SEC}..${AUTO_UPDATE_MAX_IDLE_GRACE_SEC}，默认 120）`,
       parseIntOption('--idle-sec', AUTO_UPDATE_MIN_IDLE_GRACE_SEC, AUTO_UPDATE_MAX_IDLE_GRACE_SEC),
     )
-    .option('--no-extensions', '仅检查 CLI，不同步升级已装插件与运行时')
+    .option('--no-extensions', '仅检查 CLI，不同步升级已装插件、运行时与模型网关扩展')
     .action(
       async (opts: {
         mode?: AutoUpdateMode;
@@ -240,7 +240,9 @@ export function registerAutoUpdateCommands(ctx: AutoUpdateCliContext) {
 
   cmd
     .command('check')
-    .description('立即检查本机或指定远端设备的 CLI 与已装插件/运行时是否有可用稳定更新')
+    .description(
+      '立即检查本机或指定远端设备的 CLI 与已装插件/运行时/模型网关扩展是否有可用稳定更新',
+    )
     .option(
       '--device <deviceId>',
       '触发指定已配对设备（或 Hub 本机 ID）立即检查更新',

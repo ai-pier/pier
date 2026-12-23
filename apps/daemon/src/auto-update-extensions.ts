@@ -1,13 +1,19 @@
 import { isAbsolute } from 'node:path';
+import type { AutoUpdateExtensionKind } from '@ai-pier/core';
 import type { PendingExtensionUpdate } from './auto-update-config.ts';
 import {
   assertSafeRegistryUrl,
   assertSafeRegistryUrlResolved,
   type LookupLike,
 } from './auto-update-checker.ts';
+import { extractManagedProviderExtensionPackage } from './auto-update-discovery.ts';
 import { DEFAULT_NPM_INSTALL_TIMEOUT_MS } from './npm-command.ts';
 import { readEntries } from './plugin-manifest.ts';
 import { addPluginEntries } from './plugins.ts';
+import {
+  addProviderExtensionEntries,
+  readProviderExtensionEntries,
+} from './provider-extensions.ts';
 import { readRuntimePackageMetadata, upsertRuntimePackage } from './runtime-package-metadata.ts';
 import {
   addRuntimeEntries,
@@ -20,7 +26,7 @@ import {
 export const AUTO_UPDATE_EXTENSION_INSTALL_TIMEOUT_MS = DEFAULT_NPM_INSTALL_TIMEOUT_MS;
 
 export interface UpgradeExtensionResult {
-  kind: 'plugin' | 'runtime';
+  kind: AutoUpdateExtensionKind;
   id: string;
   packageName: string;
   targetVersion: string;
@@ -33,17 +39,20 @@ export interface UpgradeExtensionResult {
 export interface UpgradeExtensionsDeps {
   env?: NodeJS.ProcessEnv;
   installTimeoutMs?: number;
+  /** Whether to resolve remote registry hostnames via DNS for SSRF protection (defaults to `true`). */
+  resolveDns?: boolean;
   lookupImpl?: LookupLike;
   addPlugins?: typeof addPluginEntries;
   addRuntimes?: typeof addRuntimeEntries;
+  addProviderExtensions?: typeof addProviderExtensionEntries;
   upsertRuntimeMeta?: typeof upsertRuntimePackage;
   npmRunner?: NpmRunner;
 }
 
 /**
- * Upgrades pending plugins and runtimes while preserving each extension's
- * live recorded `registry` and `--options` from `plugins.json` / `runtimes.json`
- * and `runtime-packages/metadata.json`.
+ * Upgrades pending plugins, runtimes, and provider extensions while preserving
+ * each extension's live recorded `registry` and `--options` from `plugins.json`,
+ * `runtimes.json` + `runtime-packages/metadata.json`, and `provider-extensions.json`.
  *
  * Fault-isolated: a single extension install failure is captured on its result
  * without aborting the remaining extensions or the CLI upgrade.
@@ -57,7 +66,9 @@ export async function upgradePendingExtensions(
   const env: NodeJS.ProcessEnv = deps.env ?? process.env;
   const runAddPlugins = deps.addPlugins ?? addPluginEntries;
   const runAddRuntimes = deps.addRuntimes ?? addRuntimeEntries;
+  const runAddProviderExtensions = deps.addProviderExtensions ?? addProviderExtensionEntries;
   const runUpsertRuntimeMeta = deps.upsertRuntimeMeta ?? upsertRuntimePackage;
+  const shouldResolveDns = deps.resolveDns ?? true;
   const results: UpgradeExtensionResult[] = [];
 
   for (const item of pending) {
@@ -85,7 +96,6 @@ export async function upgradePendingExtensions(
         }
         // Prefer live installed registry from plugins.json over stale cached pending item.
         const rawRegistry = existing.registry ?? item.registry;
-        const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addPlugins;
         const registry = rawRegistry
           ? shouldResolveDns
             ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
@@ -104,6 +114,59 @@ export async function upgradePendingExtensions(
         });
         results.push({
           kind: 'plugin',
+          id: item.id,
+          packageName: item.packageName,
+          targetVersion: item.latestVersion,
+          ...(registry ? { registry } : {}),
+          preservedOptions: Boolean(options),
+          upgraded: true,
+        });
+        continue;
+      }
+
+      if (item.kind === 'provider-extension') {
+        const { entries } = await readProviderExtensionEntries(stateDir, env);
+        const existing =
+          entries.find(
+            (entry) => extractManagedProviderExtensionPackage(stateDir, entry) === item.packageName,
+          ) ??
+          entries.find(
+            (entry) =>
+              entry.id === item.id &&
+              Boolean(extractManagedProviderExtensionPackage(stateDir, entry)),
+          );
+        if (!existing) {
+          results.push({
+            kind: 'provider-extension',
+            id: item.id,
+            packageName: item.packageName,
+            targetVersion: item.latestVersion,
+            preservedOptions: false,
+            upgraded: false,
+          });
+          continue;
+        }
+        // Prefer live recorded registry from provider-extensions.json over stale cached pending item.
+        const rawRegistry = existing.registry ?? item.registry;
+        const registry = rawRegistry
+          ? shouldResolveDns
+            ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })
+            : assertSafeRegistryUrl(rawRegistry)
+          : undefined;
+        const options =
+          existing.options && Object.keys(existing.options).length > 0
+            ? existing.options
+            : undefined;
+        await runAddProviderExtensions(stateDir, [`${item.packageName}@${item.latestVersion}`], {
+          upgrade: true,
+          ...(registry ? { registry } : {}),
+          ...(options ? { options } : {}),
+          installTimeoutMs: timeoutMs,
+          env,
+          ...(deps.npmRunner ? { npmRunner: deps.npmRunner } : {}),
+        });
+        results.push({
+          kind: 'provider-extension',
           id: item.id,
           packageName: item.packageName,
           targetVersion: item.latestVersion,
@@ -142,7 +205,6 @@ export async function upgradePendingExtensions(
 
       // Prefer live recorded registry from runtime-packages/metadata.json over stale cache.
       const rawRegistry = metadata[item.packageName]?.registry ?? item.registry;
-      const shouldResolveDns = Boolean(deps.lookupImpl) || !deps.addRuntimes;
       const registry = rawRegistry
         ? shouldResolveDns
           ? await assertSafeRegistryUrlResolved(rawRegistry, { lookupImpl: deps.lookupImpl })

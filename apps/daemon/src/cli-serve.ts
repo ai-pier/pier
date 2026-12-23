@@ -2,6 +2,10 @@ import { readFileSync, statSync } from 'node:fs';
 import type { SessionMcpProvider } from '@ai-pier/core';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { pierMcpServers } from '@ai-pier/sdk';
+import {
+  scheduleStartupAgentSkillSync,
+  type StartupSkillSyncHandle,
+} from './auto-update-skill-sync.ts';
 import { resolveLiveCatalogIssues } from './catalog-live-issues.ts';
 import { projectPolicy } from './config.ts';
 import { restartBackgroundDaemon } from './daemon-restart.ts';
@@ -63,6 +67,7 @@ export async function runServeCommand({
   let ownership: SqliteSessionOwnershipStore | undefined;
   let brokerClient: RuntimeBrokerClient | undefined;
   let lanTls: LanTlsManager | undefined;
+  let startupSkillSync: StartupSkillSyncHandle | undefined;
   try {
     const journal = storage.journal;
     const devices = storage.devices;
@@ -268,6 +273,7 @@ export async function runServeCommand({
     const gracefulShutdown = (signal: NodeJS.Signals | 'shutdown') => {
       if (shuttingDown) return;
       shuttingDown = true;
+      startupSkillSync?.cancel();
       shutdownPhases.runBegin();
       control?.close();
       const timeout = setTimeout(() => {
@@ -320,6 +326,18 @@ export async function runServeCommand({
       pluginIssues: pluginLoadFailures.length,
       canJoin: !(await devices.joined()) && (await devices.list()).length === 0,
     });
+    // Non-blocking, zero-write-when-unchanged Agent Skills reconciliation strictly
+    // after the daemon is listening and ready (resolves first-hop auto-updates without
+    // touching buildServer(), 503 switch windows, or upgrade handoff latency).
+    startupSkillSync = scheduleStartupAgentSkillSync({
+      stateDir: config.state,
+      cliVersion,
+      plugins,
+      pluginLoadFailureCount: pluginLoadFailures.length,
+      env: process.env,
+      isShuttingDown: () => shuttingDown,
+      log: app.log,
+    });
     app.log.info(
       { storage: storage.driver },
       '用 open 命令打开会话列表，用 doctor 命令查看来源状态',
@@ -331,6 +349,7 @@ export async function runServeCommand({
     }
   } catch (error) {
     try {
+      startupSkillSync?.cancel();
       await lanTls?.close().catch(() => {});
       await brokerClient?.detachForShutdown();
       await ownership?.close();

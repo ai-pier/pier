@@ -187,14 +187,15 @@ pier share revoke "$SESSION_ID" "$SHARE_ID"
 # Self-discovery & installing this Skill for other Agents
 pier skill print                                      # Print this SKILL.md (with version/plugin fingerprint) to stdout
 pier skill status                                     # Check whether installed local Skill files match current CLI & plugins
+pier skill sync                                       # Refresh already-installed core & detected-host plugin Skills without creating absent hosts
 pier skill install [--target agents|claude|codex|all] # Install or refresh ~/.agents/skills/ai-pier/SKILL.md
 ```
 
 ## 6. Keeping this Skill up to date
 
-Each generated `SKILL.md` embeds a compact fingerprint (`<!-- pier-skill: cli=<version> plugins=<id@ver,...> -->`). `pier plugin add` and `pier plugin remove` automatically refresh any already-installed local Skill files.
+Each generated `SKILL.md` embeds a compact fingerprint (`<!-- pier-skill: cli=<version> plugins=<id@ver,...> -->`). `pier plugin add`, `pier plugin remove`, and healthy daemon startup (after auto-updates or manual upgrades) automatically reconcile already-installed local Skill files with zero writes when unchanged and without touching unmanaged hand-written Skills.
 
 When you upgrade `@ai-pier/cli`, add/remove plugins, or notice command flags differ from this playbook:
 
 1. Run `pier skill status` to compare installed Skill fingerprints against the current CLI version and active plugins.
-2. If `upToDate` is `false` (or you want the latest combined playbook immediately), run `pier skill install --target all` (or `pier skill print` to read without writing) to refresh local Skill files.
+2. Run `pier skill sync` to refresh only already-installed/detected host Skill directories, or `pier skill install --target all` to install across all standard host roots (or `pier skill print` to read without writing).

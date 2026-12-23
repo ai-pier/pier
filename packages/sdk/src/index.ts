@@ -134,6 +134,7 @@ export type {
   AutoUpdateMode,
   AutoUpdatePhase,
   AutoUpdateIneligibleReason,
+  AutoUpdateExtensionKind,
   AutoUpdatePendingExtension,
   AutoUpdateStatus,
   AutoUpdateApplyResponse,
