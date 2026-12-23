@@ -20,10 +20,10 @@ const WEEKDAY_MAP: Readonly<Record<string, number>> = {
   Sat: 6,
 };
 
-const formatterCache = new Map<string, Intl.DateTimeFormat>();
+const dateTimeFormatCache = new Map<string, Intl.DateTimeFormat>();
 
-function getFormatter(timezone: string): Intl.DateTimeFormat {
-  let cached = formatterCache.get(timezone);
+function getDateTimeFormat(timezone: string): Intl.DateTimeFormat {
+  let cached = dateTimeFormatCache.get(timezone);
   if (!cached) {
     cached = new Intl.DateTimeFormat('en-US', {
       timeZone: timezone,
@@ -35,11 +35,11 @@ function getFormatter(timezone: string): Intl.DateTimeFormat {
       weekday: 'short',
       hourCycle: 'h23',
     });
-    if (formatterCache.size > 64) {
-      const oldest = formatterCache.keys().next().value;
-      if (oldest !== undefined) formatterCache.delete(oldest);
+    if (dateTimeFormatCache.size > 64) {
+      const oldest = dateTimeFormatCache.keys().next().value;
+      if (oldest !== undefined) dateTimeFormatCache.delete(oldest);
     }
-    formatterCache.set(timezone, cached);
+    dateTimeFormatCache.set(timezone, cached);
   }
   return cached;
 }
@@ -99,7 +99,7 @@ function getWallClockParts(tsMs: number, timezone: string): WallClockParts {
     };
   }
 
-  const parts = getFormatter(timezone).formatToParts(new Date(tsMs));
+  const parts = getDateTimeFormat(timezone).formatToParts(new Date(tsMs));
   let year = 1970;
   let month = 1;
   let day = 1;
