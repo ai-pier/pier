@@ -73,7 +73,7 @@ export function registerProviderRoutes(
         requireAdmin(req);
         targetDeviceId = localDeviceId;
         runtimes = service.runtimeSources();
-        providers = providerStore.list();
+        providers = await providerStore.listAsync();
         defaults = providerStore.getDefaults();
       }
       const exhaustions = remote ? [] : quotaExhaustions.listActive();
@@ -185,7 +185,7 @@ export function registerProviderRoutes(
         return service.remoteProviders(req.query.deviceId!, req.query.wireApi);
       }
       requireAdmin(req);
-      return providerStore.list({
+      return providerStore.listAsync({
         ...(req.query.agent && { agent: req.query.agent }),
         ...(req.query.wireApi && { wireApis: [req.query.wireApi] }),
       });

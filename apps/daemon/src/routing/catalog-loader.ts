@@ -143,7 +143,7 @@ export async function loadRuntimeInventory(
   }
   return {
     runtimes: deps.service.runtimeSources(),
-    providers: deps.providerStore.list(),
+    providers: await deps.providerStore.listAsync(),
     defaults: deps.providerStore.getDefaults(),
   };
 }
@@ -283,6 +283,13 @@ export async function loadAuthorizedChannels(
           continue;
         }
         if (!providerAllowsAgent(provider, runtime.id)) continue;
+        if (!provider.hasCredentials) {
+          const isExplicitCustom =
+            provider.source !== 'extension' &&
+            providerFilter !== undefined &&
+            normalizeRoutingProvider(provider.id) === providerFilter;
+          if (!isExplicitCustom) continue;
+        }
         providerIds.push(provider.id);
       }
     }

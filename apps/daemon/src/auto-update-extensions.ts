@@ -5,6 +5,7 @@ import {
   assertSafeRegistryUrlResolved,
   type LookupLike,
 } from './auto-update-checker.ts';
+import { DEFAULT_NPM_INSTALL_TIMEOUT_MS } from './npm-command.ts';
 import { readEntries } from './plugin-manifest.ts';
 import { addPluginEntries } from './plugins.ts';
 import { readRuntimePackageMetadata, upsertRuntimePackage } from './runtime-package-metadata.ts';
@@ -16,7 +17,7 @@ import {
   type NpmRunner,
 } from './runtimes.ts';
 
-export const AUTO_UPDATE_EXTENSION_INSTALL_TIMEOUT_MS = 120_000;
+export const AUTO_UPDATE_EXTENSION_INSTALL_TIMEOUT_MS = DEFAULT_NPM_INSTALL_TIMEOUT_MS;
 
 export interface UpgradeExtensionResult {
   kind: 'plugin' | 'runtime';
@@ -53,11 +54,7 @@ export async function upgradePendingExtensions(
   deps: UpgradeExtensionsDeps = {},
 ): Promise<UpgradeExtensionResult[]> {
   const timeoutMs = deps.installTimeoutMs ?? AUTO_UPDATE_EXTENSION_INSTALL_TIMEOUT_MS;
-  const env: NodeJS.ProcessEnv = {
-    ...(deps.env ?? process.env),
-    PIER_PLUGIN_INSTALL_TIMEOUT_MS: String(timeoutMs),
-    PIER_RUNTIME_INSTALL_TIMEOUT_MS: String(timeoutMs),
-  };
+  const env: NodeJS.ProcessEnv = deps.env ?? process.env;
   const runAddPlugins = deps.addPlugins ?? addPluginEntries;
   const runAddRuntimes = deps.addRuntimes ?? addRuntimeEntries;
   const runUpsertRuntimeMeta = deps.upsertRuntimeMeta ?? upsertRuntimePackage;
@@ -102,6 +99,7 @@ export async function upgradePendingExtensions(
           upgrade: true,
           ...(registry ? { registry } : {}),
           ...(options ? { options } : {}),
+          installTimeoutMs: timeoutMs,
           env,
         });
         results.push({
@@ -161,6 +159,7 @@ export async function upgradePendingExtensions(
           upgrade: idx === 0,
           ...(registry ? { registry } : {}),
           ...(options ? { options } : {}),
+          installTimeoutMs: timeoutMs,
           env,
           ...(deps.npmRunner ? { npmRunner: deps.npmRunner } : {}),
         });

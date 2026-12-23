@@ -65,7 +65,7 @@ export function registerDeviceCatalogMetaHandlers(
     async (p) => {
       guard?.assertSessionAccess('read');
       return node.providers
-        ? node.providers.list(p.wireApi ? { wireApis: [p.wireApi] } : undefined)
+        ? await node.providers.listAsync(p.wireApi ? { wireApis: [p.wireApi] } : undefined)
         : [
             {
               id: nativeProviderId,

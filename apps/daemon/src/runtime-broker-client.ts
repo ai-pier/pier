@@ -251,7 +251,7 @@ export class RuntimeBrokerClient {
 
   private async snapshot(): Promise<BrokerHost> {
     const { journal, providers } = this.options;
-    const providerProfiles = providers.list();
+    const providerProfiles = await providers.listAsync();
     this.profiles = JSON.stringify(providerProfiles);
     const compatibleProviders = Object.fromEntries(
       providerWireApis.map((api) => [api, providers.list({ wireApis: [api] }).map((p) => p.id)]),
@@ -520,7 +520,7 @@ export class RuntimeBrokerClient {
     if (this.detaching) throw new BrokerDetachedError();
     await this.waitForReady(true);
     const { journal, providers, servers } = this.options;
-    if (JSON.stringify(providers.list()) !== this.profiles) {
+    if (JSON.stringify(await providers.listAsync()) !== this.profiles) {
       await this.request({ method: 'broker.syncHost', host: await this.snapshot() }, false);
     }
     const context = writeMethods.has(method) ? brokerOperationScope.getStore() : undefined;

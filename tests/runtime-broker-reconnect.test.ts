@@ -137,7 +137,10 @@ function baseOptions(
         return counters?.catalogRequests ?? 1;
       },
     } as unknown as ClientOptions['events'],
-    providers: { list: () => [] } as unknown as ClientOptions['providers'],
+    providers: {
+      list: () => [],
+      listAsync: async () => [],
+    } as unknown as ClientOptions['providers'],
     servers: (() => ({})) as ClientOptions['servers'],
     hostVersion: '0.16.0',
     replaceRetryDelayMs: 15,

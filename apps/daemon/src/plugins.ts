@@ -31,6 +31,7 @@ import {
   redactSecrets,
   sanitizeRegistryUrl,
 } from './plugin-packages.ts';
+import type { NpmRunner } from './npm-command.ts';
 import {
   resolvePackageEntry,
   resolveRegisteredOptions,
@@ -389,6 +390,8 @@ type InstallOptions = {
   upgrade?: boolean;
   registry?: string;
   env?: NodeJS.ProcessEnv;
+  installTimeoutMs?: number;
+  npmRunner?: NpmRunner;
 };
 
 async function install(
