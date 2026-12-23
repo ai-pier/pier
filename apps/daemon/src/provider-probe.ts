@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import {
   normalizeEffortKinds,
@@ -30,12 +31,84 @@ import {
   type DiscoveredProviderModel,
 } from './provider-models.ts';
 
-export async function probeProviderTarget(target: {
-  wireApi: ProviderWireApi;
-  baseUrl: string;
-  publicHeaders?: Readonly<Record<string, string>>;
-  apiKey?: string;
-}): Promise<ProviderProbeResult & { discovered: DiscoveredProviderModel[] }> {
+export const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 10_000;
+export const COLD_PROBE_RETRY_DELAY_MS = 200;
+const MAX_COLD_TIMEOUT_RETRIES = 1;
+const PROBE_TIMEOUT_CODES = new Set([
+  'ABORT_ERR',
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+]);
+const PROBE_TIMEOUT_MESSAGE_PATTERN = /\b(?:timed?\s*out|aborted due to timeout)\b/i;
+
+/**
+ * True only when a probe failed due to a timeout before receiving HTTP headers
+ * (e.g. cold DNS/TLS/proxy handshake jitter right after daemon restart).
+ */
+export function isProbeTimeoutError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const rec = current as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    if (rec.name === 'TimeoutError' || rec.name === 'AbortError') return true;
+    if (typeof rec.code === 'string' && PROBE_TIMEOUT_CODES.has(rec.code)) return true;
+    if (typeof rec.message === 'string' && PROBE_TIMEOUT_MESSAGE_PATTERN.test(rec.message)) {
+      return true;
+    }
+    current = rec.cause;
+  }
+  return false;
+}
+
+/** True when a probe result failed with a timeout and received no HTTP status. */
+export function isColdTimeoutProbeResult(result: ProviderProbeResult): boolean {
+  return (
+    !result.ok &&
+    result.status === undefined &&
+    typeof result.error === 'string' &&
+    PROBE_TIMEOUT_MESSAGE_PATTERN.test(result.error)
+  );
+}
+
+/**
+ * Execute an extension's custom `probe()` with a single bounded short-backoff
+ * retry strictly for cold-start timeouts where no HTTP response status arrived.
+ * Real HTTP failures (401/403/404/5xx) are returned immediately without retry.
+ */
+export async function runExtensionProbeWithColdRetry(
+  probe: () => Promise<ProviderProbeResult>,
+  options: { retryDelayMs?: number; maxTimeoutRetries?: number } = {},
+): Promise<ProviderProbeResult> {
+  const retryDelayMs = options.retryDelayMs ?? COLD_PROBE_RETRY_DELAY_MS;
+  const maxRetries = options.maxTimeoutRetries ?? MAX_COLD_TIMEOUT_RETRIES;
+  let result = await probe();
+  for (let attempt = 0; attempt < maxRetries && isColdTimeoutProbeResult(result); attempt++) {
+    if (retryDelayMs > 0) await delay(retryDelayMs);
+    result = await probe();
+  }
+  return result;
+}
+
+export interface ProbeProviderTargetOptions {
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  maxTimeoutRetries?: number;
+  fetchFn?: typeof fetch;
+}
+
+export async function probeProviderTarget(
+  target: {
+    wireApi: ProviderWireApi;
+    baseUrl: string;
+    publicHeaders?: Readonly<Record<string, string>>;
+    apiKey?: string;
+  },
+  options: ProbeProviderTargetOptions = {},
+): Promise<ProviderProbeResult & { discovered: DiscoveredProviderModel[] }> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PROVIDER_PROBE_TIMEOUT_MS;
+  const retryDelayMs = options.retryDelayMs ?? COLD_PROBE_RETRY_DELAY_MS;
+  const maxTimeoutRetries = options.maxTimeoutRetries ?? MAX_COLD_TIMEOUT_RETRIES;
+  const fetchFn = options.fetchFn ?? fetch;
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...(target.publicHeaders ?? {}),
@@ -57,12 +130,22 @@ export async function probeProviderTarget(target: {
   let lastStatus: number | undefined;
   let lastError: string | undefined;
   for (const probeUrl of candidates) {
-    try {
-      const response = await fetch(probeUrl, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(8_000),
-      });
+    for (let attempt = 0; attempt <= maxTimeoutRetries; attempt++) {
+      let response: Response;
+      try {
+        response = await fetchFn(probeUrl, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : '无法连接到代理网关';
+        if (attempt < maxTimeoutRetries && isProbeTimeoutError(error)) {
+          if (retryDelayMs > 0) await delay(retryDelayMs);
+          continue;
+        }
+        break;
+      }
       const latencyMs = Math.round(performance.now() - started);
       lastStatus = response.status;
       if (!response.ok) {
@@ -74,7 +157,7 @@ export async function probeProviderTarget(target: {
           lastError = `网关返回 HTTP ${response.status}`;
         }
         if (response.status === 404 && candidates.length > 1 && probeUrl !== candidates.at(-1)) {
-          continue;
+          break;
         }
         return {
           ok: false,
@@ -96,8 +179,6 @@ export async function probeProviderTarget(target: {
         endpoint: probeUrl,
         discovered,
       };
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : '无法连接到代理网关';
     }
   }
   return {

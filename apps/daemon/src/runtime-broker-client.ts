@@ -474,7 +474,7 @@ export class RuntimeBrokerClient {
         if (!(error instanceof PierError && error.code === 'runtime_busy')) throw error;
         this.replacement.notifyBusy();
       }
-    }
+    } else this.replacement.noteDeferred('active_operations');
     return true;
   }
 

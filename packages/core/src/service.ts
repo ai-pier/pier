@@ -46,8 +46,10 @@ import {
   historyLimits,
   nativeIdPattern,
   nativeProviderId,
+  normalizeCliNotInstalledError,
   normalizeNativeGroups,
   normalizeSourceIssueSeverity,
+  resolveAdapterPermissionModes,
 } from './index.ts';
 import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
@@ -81,13 +83,20 @@ type Scope = (session: Pick<NativeSession, 'cwd'>) => boolean;
 // across asynchronous adapter calls without sharing mutable state between concurrent turns.
 const mcpScope = new AsyncLocalStorage<SessionMcpScope>();
 export const currentSessionMcpScope = () => mcpScope.getStore();
-async function validatePermission(adapter: Adapter, mode?: string, nativeId?: string) {
-  if (
-    mode &&
-    (!adapter.permissionModes ||
-      !(await adapter.permissionModes(nativeId)).some((item) => item.id === mode))
-  )
+async function validatePermission(
+  adapter: Adapter,
+  mode?: string,
+  nativeId?: string,
+  label?: string,
+) {
+  if (!mode) return;
+  if (!adapter.permissionModes) {
     throw new PierError('permission_mode_unavailable', '当前来源不支持此权限模式。', 409);
+  }
+  const modes = await resolveAdapterPermissionModes(adapter, nativeId, label);
+  if (!modes.some((item) => item.id === mode)) {
+    throw new PierError('permission_mode_unavailable', '当前来源不支持此权限模式。', 409);
+  }
 }
 function notFound(): never {
   throw new PierError('session_not_found', '当前来源或授权范围中没有这段会话', 404);
@@ -641,18 +650,22 @@ export class PierService {
   async permissionModes(agent: Agent) {
     const sources = [...this.bindings.values()].filter((adapter) => adapter.agent === agent);
     if (sources.length !== 1) throw new PierError('source_unavailable', '无法确定原生来源。', 409);
-    return (await sources[0].permissionModes?.()) ?? [];
+    return resolveAdapterPermissionModes(sources[0], undefined, this.labels.get(agent));
   }
 
   async sessionPermissionModes(id: string) {
     const { adapter, nativeId } = await this.authorize(id);
-    return (await adapter.permissionModes?.(nativeId)) ?? [];
+    return resolveAdapterPermissionModes(adapter, nativeId, this.labels.get(adapter.agent));
   }
 
   /** Apply a permission tier to a live session; the adapter owns protocol semantics. */
   async setSessionPermissionMode(id: string, mode: string) {
     const { adapter, nativeId } = await this.authorize(id, true);
-    const modes = (await adapter.permissionModes?.(nativeId)) ?? [];
+    const modes = await resolveAdapterPermissionModes(
+      adapter,
+      nativeId,
+      this.labels.get(adapter.agent),
+    );
     if (!modes.some((item) => item.id === mode))
       throw new PierError('permission_mode_unavailable', '该来源不支持此权限模式。', 409);
     if (!adapter.setPermissionMode)
@@ -731,7 +744,8 @@ export class PierService {
       cwd: directory,
       session: source + '.' + requestId,
       deliver: async (onStream?: (id: string, update: NativeStreamUpdate) => void) => {
-        await validatePermission(adapter, normalizedSettings?.permissionMode);
+        const label = this.labels.get(adapter.agent);
+        await validatePermission(adapter, normalizedSettings?.permissionMode, undefined, label);
         if (
           (normalizedSettings?.model || normalizedSettings?.effort) &&
           !adapter.createModels &&
@@ -751,19 +765,26 @@ export class PierService {
               requested: normalizedSettings,
             },
           );
-        const receipt = await mcpScope.run({ requestId }, () =>
-          adapter.create!(directory, text, images, normalizedSettings, {
-            requestId,
-            ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
-            ...(onStream && {
-              onStream: (nativeId: string, update: NativeStreamUpdate) => {
-                if (!nativeIdPattern.test(nativeId))
-                  throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-                onStream(source + '.' + nativeId, update);
-              },
+        let receipt;
+        try {
+          receipt = await mcpScope.run({ requestId }, () =>
+            adapter.create!(directory, text, images, normalizedSettings, {
+              requestId,
+              ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
+              ...(onStream && {
+                onStream: (nativeId: string, update: NativeStreamUpdate) => {
+                  if (!nativeIdPattern.test(nativeId))
+                    throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+                  onStream(source + '.' + nativeId, update);
+                },
+              }),
             }),
-          }),
-        );
+          );
+        } catch (error) {
+          const cliMissing = normalizeCliNotInstalledError(adapter.agent, error, label);
+          if (cliMissing) throw cliMissing;
+          throw error;
+        }
         if (!nativeIdPattern.test(receipt.nativeId))
           throw new PierError('delivery_unknown', '原生客户端未返回有效的会话身份。', 502);
         if (this.ownershipEnabled) {
@@ -815,25 +836,33 @@ export class PierService {
       agent: adapter.agent,
       session: source + '.' + requestId,
       deliver: async (onStream?: (sessionId: string, update: NativeStreamUpdate) => void) => {
+        const label = this.labels.get(adapter.agent);
         await this.authorize(id, true);
-        await validatePermission(adapter, normalizedSettings?.permissionMode, nativeId);
+        await validatePermission(adapter, normalizedSettings?.permissionMode, nativeId, label);
         this.ownership.assertRecord(id, true);
-        const receipt = await mcpScope.run({ requestId }, () =>
-          adapter.fork!(nativeId, {
-            ...(text !== undefined && { text }),
-            ...(images?.length && { images }),
-            ...(normalizedSettings && { settings: normalizedSettings }),
-            ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
-            requestId,
-            ...(onStream && {
-              onStream: (forkedNativeId: string, update: NativeStreamUpdate) => {
-                if (!nativeIdPattern.test(forkedNativeId))
-                  throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-                onStream(source + '.' + forkedNativeId, update);
-              },
+        let receipt;
+        try {
+          receipt = await mcpScope.run({ requestId }, () =>
+            adapter.fork!(nativeId, {
+              ...(text !== undefined && { text }),
+              ...(images?.length && { images }),
+              ...(normalizedSettings && { settings: normalizedSettings }),
+              ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
+              requestId,
+              ...(onStream && {
+                onStream: (forkedNativeId: string, update: NativeStreamUpdate) => {
+                  if (!nativeIdPattern.test(forkedNativeId))
+                    throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+                  onStream(source + '.' + forkedNativeId, update);
+                },
+              }),
             }),
-          }),
-        );
+          );
+        } catch (error) {
+          const cliMissing = normalizeCliNotInstalledError(adapter.agent, error, label);
+          if (cliMissing) throw cliMissing;
+          throw error;
+        }
         if (!nativeIdPattern.test(receipt.nativeId))
           throw new PierError('delivery_unknown', '原生客户端未返回有效的 Fork 会话身份。', 502);
         if (this.ownershipEnabled) {
@@ -880,7 +909,12 @@ export class PierService {
             undefined,
             { reason: 'active_turn', fields: Object.keys(normalizedSettings) as string[] },
           );
-        await validatePermission(adapter, normalizedSettings?.permissionMode, nativeId);
+        await validatePermission(
+          adapter,
+          normalizedSettings?.permissionMode,
+          nativeId,
+          this.labels.get(adapter.agent),
+        );
         if (images?.length && !adapter.supportsImageInput)
           throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
         if (

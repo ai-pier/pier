@@ -1,4 +1,6 @@
 import {
+  CLI_NOT_INSTALLED_CODE,
+  isIncompleteCatalogIssue,
   PierError,
   type BrokerBlockingDetails,
   type BrokerBlockingRuntime,
@@ -71,7 +73,9 @@ async function probeSingleRuntime(
   const listPromise = Promise.resolve()
     .then(() =>
       runtime.binding.adapter.list((error) => {
-        if (error.code !== 'source_identity_conflict') hadIssue = true;
+        if (error.code !== 'source_identity_conflict' && isIncompleteCatalogIssue(error)) {
+          hadIssue = true;
+        }
       }, 'indexed'),
     )
     .then(
@@ -237,6 +241,14 @@ export async function probeBrokerStatus({
       log('status_list_timeout', { agent: runtime.agent, timeoutMs: perRuntimeTimeoutMs });
       unknownRuntimes += 1;
       upsertBlockingRuntime({ agent: runtime.agent, reason: 'list-timeout' });
+    } else if (
+      outcome.code === CLI_NOT_INSTALLED_CODE &&
+      runtime.managedSessions.size === 0 &&
+      (inFlightCountByAgent.get(runtime.agent) ?? 0) === 0
+    ) {
+      // A missing CLI binary cannot host active managed turns; do not wedge
+      // graceful broker replacement (e.g. after installing the CLI and updating PATH).
+      runtime.reachable = true;
     } else {
       log('status_list_failed', {
         agent: runtime.agent,
