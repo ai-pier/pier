@@ -40,6 +40,7 @@ export interface SidebarProps extends SidebarContext {
   create(): void;
   openImportGroups(): void;
   openDirectory(): void;
+  openGlobalMemory(): void;
   createSession(matterId: string, role: MatterSessionRole): void;
   refreshWorkspaceNow(): Promise<void>;
 }
@@ -56,6 +57,7 @@ export function SidebarTree(props: SidebarProps) {
     refreshWorkspaceNow,
     openImportGroups,
     openDirectory,
+    openGlobalMemory,
     sessions: filtered,
     selectedSessionId,
     triage,
@@ -255,6 +257,8 @@ export function SidebarTree(props: SidebarProps) {
     create,
     openImportGroups,
     openDirectory,
+    openGlobalMemory,
+    globalMemoryCount: workspace.globalMemoryCount ?? 0,
     showDirectory: canAccessDirectory,
   });
 
@@ -334,6 +338,25 @@ export function SidebarTree(props: SidebarProps) {
             <span>{isEn ? 'Matters' : '事项'}</span>
           </span>
           <div className="matter-empty-actions">
+            <button
+              type="button"
+              className="matter-create-btn"
+              data-testid="open-global-memory-btn"
+              onClick={openGlobalMemory}
+              aria-label={isEn ? 'Global Shared Memory' : '全局公共记忆'}
+              title={
+                isEn
+                  ? 'Manage workspace-wide global shared memory'
+                  : '管理跨所有事项生效的全局公共记忆'
+              }
+            >
+              <Icon name="book" size={12} />
+              <span>
+                {isEn
+                  ? `Global${workspace.globalMemoryCount ? ` (${workspace.globalMemoryCount})` : ''}`
+                  : `全局记忆${workspace.globalMemoryCount ? ` (${workspace.globalMemoryCount})` : ''}`}
+              </span>
+            </button>
             {canAccessDirectory && (
               <button
                 type="button"
@@ -689,6 +712,21 @@ export function SidebarTree(props: SidebarProps) {
             </span>
           </button>
         )}
+
+        <button
+          type="button"
+          className="matter-scope-action-btn"
+          data-testid="sidebar-global-memory-btn"
+          aria-label={isEn ? 'Global Shared Memory' : '全局公共记忆'}
+          title={
+            isEn
+              ? `Global Shared Memory${workspace.globalMemoryCount ? ` (${workspace.globalMemoryCount})` : ''}`
+              : `全局公共记忆${workspace.globalMemoryCount ? `（${workspace.globalMemoryCount} 条）` : ''}`
+          }
+          onClick={openGlobalMemory}
+        >
+          <Icon name="book" size={12} />
+        </button>
 
         <button
           type="button"

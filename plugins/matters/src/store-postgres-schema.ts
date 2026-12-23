@@ -7,6 +7,7 @@ import {
   type UpsertMatterMemoryInput,
 } from './model.ts';
 import { migrateDirectoryPostgresV14 } from './store-directory-postgres.ts';
+import { migrateGlobalMemoryPostgresV15 } from './store-global-memory-postgres.ts';
 import { memoryKeyCandidate, cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
 import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
 
@@ -28,6 +29,8 @@ export interface PostgresMattersTables {
   readonly habitLearning: string;
   readonly externalCoordinators: string;
   readonly directoryCalls: string;
+  readonly globalMemory: string;
+  readonly globalMemorySync: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -52,6 +55,8 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     habitLearning: q('pier_matters_habit_learning'),
     externalCoordinators: q('matter_external_coordinators'),
     directoryCalls: q('matter_directory_calls'),
+    globalMemory: q('matter_global_memory'),
+    globalMemorySync: q('matter_global_memory_sync'),
   };
 }
 
@@ -457,6 +462,7 @@ export async function migrateMattersPostgresSchema(
       );
     }
     await migrateDirectoryPostgresV14(tx, tables);
+    await migrateGlobalMemoryPostgresV15(tx, tables);
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

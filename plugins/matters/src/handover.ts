@@ -264,9 +264,19 @@ export async function executeCoordinatorHandover(
       maxCardChars: input.maxCardChars,
       note: input.note,
     });
-    notifications.push(
-      await sendNotificationFailOpen(host, storeResult.toSessionId, 'to', cardText),
-    );
+    const toReceipt = await sendNotificationFailOpen(host, storeResult.toSessionId, 'to', cardText);
+    notifications.push(toReceipt);
+    if (toReceipt.status === 'sent') {
+      const latestGlobalRev = await store.getGlobalMemoryRevision();
+      if (latestGlobalRev > 0) {
+        await store.markSessionGlobalMemorySeen(
+          storeResult.toSessionId,
+          latestGlobalRev,
+          toReceipt.requestId,
+          latestGlobalRev,
+        );
+      }
+    }
   }
 
   // Immediately wake the new coordinator for any transferred reviewing or

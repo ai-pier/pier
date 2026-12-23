@@ -15,6 +15,12 @@ import type {
   UpdateExternalCoordinatorInput,
 } from './directory-model.ts';
 import type {
+  GlobalMemoryEntry,
+  GlobalMemorySyncState,
+  ListGlobalMemoriesFilter,
+  UpsertGlobalMemoryInput,
+} from './global-memory-model.ts';
+import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
   CreateMatterInput,
@@ -479,5 +485,28 @@ export interface MattersStoreLike {
     sessionB: string,
     sinceIso: string,
   ): MaybePromise<number>;
+  getGlobalMemoryRevision(): MaybePromise<number>;
+  listGlobalMemories(filter?: ListGlobalMemoriesFilter): MaybePromise<GlobalMemoryEntry[]>;
+  getGlobalMemory(
+    key: string,
+    options?: { includeDeleted?: boolean },
+  ): MaybePromise<GlobalMemoryEntry | undefined>;
+  upsertGlobalMemory(input: UpsertGlobalMemoryInput): MaybePromise<GlobalMemoryEntry>;
+  deleteGlobalMemory(
+    key: string,
+    updatedBy?: string,
+  ): MaybePromise<{ deleted: boolean; entry?: GlobalMemoryEntry }>;
+  listGlobalMemoryChangesSince(
+    sinceRevision: number,
+    maxRevision?: number,
+  ): MaybePromise<GlobalMemoryEntry[]>;
+  getSessionGlobalMemorySync(sessionId: string): MaybePromise<GlobalMemorySyncState | undefined>;
+  listSessionGlobalMemorySync(): MaybePromise<GlobalMemorySyncState[]>;
+  markSessionGlobalMemorySeen(
+    sessionId: string,
+    seenRevision: number,
+    requestId?: string,
+    previousRevision?: number,
+  ): MaybePromise<GlobalMemorySyncState>;
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
 }

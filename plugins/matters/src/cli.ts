@@ -33,6 +33,7 @@ import { registerGrantCli } from './cli-grants.ts';
 import { registerMatterOpsCli } from './cli-ops.ts';
 import { registerNativeGroupsCli } from './cli-native-groups.ts';
 import { registerDirectoryCli } from './cli-directory.ts';
+import { registerGlobalMemoryCli } from './cli-global-memory.ts';
 import { registerStarterTemplatesCli } from './cli-templates.ts';
 import {
   attachMatterJsonOption,
@@ -517,5 +518,6 @@ export function registerCli(ctx: PierPluginCliContext) {
   registerContextPackCli(matterCommand, client, output);
   registerNativeGroupsCli(matterCommand, client, output);
   registerDirectoryCli(matterCommand, pierClient, output);
+  registerGlobalMemoryCli(matterCommand, pierClient, output);
   attachMatterJsonOption(matterCommand);
 }
