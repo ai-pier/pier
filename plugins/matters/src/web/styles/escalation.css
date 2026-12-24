@@ -5,7 +5,7 @@
   flex-shrink: 0;
   min-height: 0;
   padding: 10px clamp(16px, 4vw, 44px);
-  border-bottom: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border-bottom: 1px solid var(--border-subtle);
   background: var(--pier-preset-canvas, var(--bg-canvas));
   max-height: min(calc(var(--pier-vv-height, 100vh) * 0.54), 520px);
   overflow-y: auto;
@@ -55,7 +55,7 @@
   width: 22px;
   height: 22px;
   border: 0;
-  border-radius: var(--pier-radius-xs, var(--radius-xs));
+  border-radius: var(--radius-xs);
   background: transparent;
   color: inherit;
   display: inline-flex;
@@ -88,7 +88,7 @@
   border: 1px solid var(--tone-attention-border);
   border-left: 3px solid var(--dot-attention);
   background: var(--pier-surface-elevated, var(--bg-elevated));
-  box-shadow: var(--pier-shadow-xs, var(--shadow-xs));
+  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -146,7 +146,7 @@
   gap: 4px;
   height: 20px;
   padding: 0 7px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs));
+  border-radius: var(--radius-xs);
   border: 1px solid var(--tone-attention-border);
   background: var(--tone-attention-bg);
   color: var(--tone-attention);
@@ -164,8 +164,8 @@
   height: 20px;
   max-width: 240px;
   padding: 0 7px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
   background: var(--pier-subtle-fill, var(--bg-subtle));
   color: var(--ink-secondary);
   font-size: 11px;
@@ -218,8 +218,8 @@
   gap: 3px;
   height: 22px;
   padding: 0 7px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--pier-muted, var(--ink-muted));
   font-size: 11px;
@@ -352,7 +352,7 @@
   border: 1px solid var(--pier-border, var(--border-default));
   background: var(--pier-preset-canvas, var(--bg-canvas));
   color: var(--pier-text, var(--ink-primary));
-  box-shadow: var(--pier-shadow-xs, var(--shadow-xs));
+  box-shadow: var(--shadow-xs);
   display: flex;
   align-items: center;
   gap: 9px;
@@ -368,7 +368,7 @@
 .matter-esc-option-key {
   width: 22px;
   height: 22px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs));
+  border-radius: var(--radius-xs);
   border: 1px solid var(--pier-border, var(--border-default));
   background: var(--pier-subtle-fill, var(--bg-subtle));
   color: var(--pier-text, var(--ink-primary));
@@ -404,7 +404,7 @@
   color: var(--accent);
   white-space: nowrap;
   padding: 2px 6px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs));
+  border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   transition:
     background 130ms ease,
@@ -434,7 +434,7 @@
   flex-wrap: wrap;
   gap: 6px;
   padding-top: 6px;
-  border-top: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border-top: 1px solid var(--border-subtle);
 }
 
 .matter-esc-actions-label {

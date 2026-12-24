@@ -5,6 +5,7 @@
 
 :root,
 [data-theme='light'] {
+  color-scheme: light;
   /* Core Surfaces */
   --bg-app: #f7f7f8;
   --bg-rail: #f7f7f8;
@@ -68,22 +69,47 @@
     'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
 
-  /* Pier React Renderer Alignment */
+  /* Pier React Renderer & Plugin Token Alignment */
   --pier-font: var(--font-sans);
   --pier-mono: var(--font-mono);
+  --pier-surface: var(--bg-canvas);
+  --pier-surface-elevated: var(--bg-elevated);
+  --pier-sidebar-surface: var(--bg-rail);
   --pier-text: var(--ink-primary);
   --pier-muted: var(--ink-muted);
   --pier-work-ink: var(--ink-secondary);
   --pier-thinking-ink: var(--ink-muted);
   --pier-work-rail: var(--border-strong);
   --pier-border: var(--border-default);
+  --pier-border-strong: var(--border-strong);
+  --pier-accent: var(--accent);
+  --pier-accent-fg: var(--ink-inverse);
   --pier-focus: var(--accent);
+  --pier-link: var(--link-color);
+  --pier-overlay: var(--bg-overlay);
   --pier-subtle-fill: var(--bg-subtle);
+  --pier-hover-fill: var(--bg-hover);
   --pier-detail-fill: var(--bg-subtle);
   --pier-tool-hover: var(--bg-hover);
   --pier-tool-control-hover: var(--bg-active);
   --pier-code-fill: var(--bg-code);
   --pier-error: var(--tone-danger);
+  --pier-danger: var(--tone-danger);
+  --pier-danger-bg: var(--tone-danger-bg);
+  --pier-danger-border: var(--tone-danger-border);
+  --pier-warning: var(--tone-attention);
+  --pier-warning-bg: var(--tone-attention-bg);
+  --pier-warning-border: var(--tone-attention-border);
+  --pier-success: var(--tone-running);
+  --pier-success-bg: var(--tone-running-bg);
+  --pier-info: var(--link-color);
+  --pier-info-bg: rgba(37, 99, 235, 0.1);
+  --pier-shadow-sm: var(--shadow-sm);
+  --pier-shadow-md: var(--shadow-md);
+  --pier-shadow-lg: var(--shadow-lg);
+  --pier-radius-sm: var(--radius-sm);
+  --pier-radius-md: var(--radius-md);
+  --pier-radius-lg: var(--radius-lg);
   --pier-preset-canvas: var(--bg-canvas);
   --pier-preset-user-fill: #f0f2f5;
   --pier-preset-user-radius: 12px;
@@ -91,6 +117,7 @@
 }
 
 [data-theme='dark'] {
+  color-scheme: dark;
   --bg-app: #0c0e12;
   --bg-rail: #101318;
   --bg-nav: #0b0d11;
@@ -136,19 +163,41 @@
   --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.48);
   --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.62);
 
+  --pier-surface: var(--bg-canvas);
+  --pier-surface-elevated: var(--bg-elevated);
+  --pier-sidebar-surface: var(--bg-rail);
   --pier-text: var(--ink-primary);
   --pier-muted: var(--ink-muted);
   --pier-work-ink: var(--ink-secondary);
   --pier-thinking-ink: var(--ink-muted);
   --pier-work-rail: var(--border-strong);
   --pier-border: var(--border-default);
+  --pier-border-strong: var(--border-strong);
+  --pier-accent: var(--accent);
+  --pier-accent-fg: var(--ink-inverse);
   --pier-focus: var(--accent);
+  --pier-link: var(--link-color);
+  --pier-overlay: var(--bg-overlay);
   --pier-subtle-fill: var(--bg-subtle);
+  --pier-hover-fill: var(--bg-hover);
   --pier-detail-fill: #1b202b;
   --pier-tool-hover: var(--bg-hover);
   --pier-tool-control-hover: var(--bg-active);
   --pier-code-fill: var(--bg-code);
   --pier-error: var(--tone-danger);
+  --pier-danger: var(--tone-danger);
+  --pier-danger-bg: var(--tone-danger-bg);
+  --pier-danger-border: var(--tone-danger-border);
+  --pier-warning: var(--tone-attention);
+  --pier-warning-bg: var(--tone-attention-bg);
+  --pier-warning-border: var(--tone-attention-border);
+  --pier-success: var(--tone-running);
+  --pier-success-bg: var(--tone-running-bg);
+  --pier-info: var(--link-color);
+  --pier-info-bg: rgba(96, 165, 250, 0.16);
+  --pier-shadow-sm: var(--shadow-sm);
+  --pier-shadow-md: var(--shadow-md);
+  --pier-shadow-lg: var(--shadow-lg);
   --pier-preset-canvas: var(--bg-canvas);
   --pier-preset-user-fill: #202634;
 }

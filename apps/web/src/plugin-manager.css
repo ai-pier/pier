@@ -544,7 +544,7 @@
 }
 
 .plugin-exec-picker-action {
-  color: var(--muted, #6b7280);
+  color: var(--ink-muted);
   font-size: 12px;
 }
 

@@ -5,6 +5,11 @@
   --pier-preset-user-padding: 10px 16px;
 }
 
+:where(:root[data-theme='dark'], :root[data-pier-theme='dark']) {
+  --pier-preset-canvas: #14171e;
+  --pier-preset-user-fill: #202634;
+}
+
 :where([data-pier-ui]) {
   min-width: 0;
   color: var(--pier-text, #17171b);

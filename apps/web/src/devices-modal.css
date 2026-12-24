@@ -3,8 +3,8 @@
   margin: 8px 0;
   padding: 9px 11px;
   border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 45%, var(--border-default));
-  background: color-mix(in srgb, var(--warn, #d97706) 11%, var(--bg-subtle));
+  border: 1px solid color-mix(in srgb, var(--dot-attention) 45%, var(--border-default));
+  background: color-mix(in srgb, var(--dot-attention) 11%, var(--bg-subtle));
   color: var(--ink-primary);
   font-size: 12.5px;
   line-height: 1.5;
@@ -61,7 +61,7 @@
   padding: 0 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
-  background: var(--bg-surface, var(--bg-subtle));
+  background: var(--bg-subtle);
   color: var(--ink-primary);
   font-size: 12px;
   font-weight: 500;

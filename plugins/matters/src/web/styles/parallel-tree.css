@@ -5,7 +5,7 @@
 
 /* Recessed sidebar scroll canvas when parallel tree is active so cards stand out */
 :where([data-pier-sidebar]) .side-scroll:has(.matter-pt-root) {
-  background: #eef0f4;
+  background: light-dark(#eef0f4, #0b0e14);
 }
 
 :where([data-theme='dark'], [data-pier-theme='dark'])

@@ -1,10 +1,19 @@
 @import './fonts/faces.css';
 @import '@ai-pier/vue/styles.css';
 
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+}
+
 body {
   margin: 0;
-  background: var(--pier-preset-canvas);
-  color: #19191d;
+  background: var(--pier-preset-canvas, light-dark(#ffffff, #14171e));
+  color: var(--pier-text, light-dark(#19191d, #f3f4f6));
   font:
     15px/1.55 Inter,
     system-ui,
@@ -17,7 +26,7 @@ body {
 }
 .vue-preview-header {
   padding: 22px 0 16px;
-  border-bottom: 1px solid #dddde3;
+  border-bottom: 1px solid var(--pier-border, light-dark(#dddde3, rgba(255, 255, 255, 0.12)));
   margin-bottom: 24px;
 }
 .vue-preview-header h1 {
@@ -39,10 +48,10 @@ body {
 }
 .vue-preview-source,
 .vue-preview-notice {
-  color: #565661;
+  color: var(--pier-muted, light-dark(#565661, #9ca3af));
 }
 .vue-preview a {
-  color: #0969be;
+  color: var(--pier-link, light-dark(#0969be, #60a5fa));
 }
 .vue-preview-body {
   flex: 1;
@@ -73,15 +82,15 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: #565661;
+  color: var(--pier-muted, light-dark(#565661, #9ca3af));
   font-size: 12.5px;
 }
 .vue-preview-history-spinner {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  border: 1.5px solid #cfd0d8;
-  border-top-color: #565661;
+  border: 1.5px solid var(--pier-border, light-dark(#cfd0d8, rgba(255, 255, 255, 0.2)));
+  border-top-color: var(--pier-muted, light-dark(#565661, #9ca3af));
   flex-shrink: 0;
   animation: vue-preview-history-spin 0.75s linear infinite;
 }
@@ -103,17 +112,17 @@ body {
   gap: 6px 10px;
   padding: 6px 11px;
   border-radius: 7px;
-  border: 1px solid rgba(180, 35, 24, 0.22);
-  background: #fef3f2;
-  color: #b42318;
+  border: 1px solid var(--pier-danger-border, rgba(180, 35, 24, 0.22));
+  background: var(--pier-danger-bg, light-dark(#fef3f2, rgba(239, 68, 68, 0.14)));
+  color: var(--pier-danger, light-dark(#b42318, #f87171));
   font-size: 12.5px;
 }
 .vue-preview-history-retry {
   padding: 2px 9px;
   border-radius: 5px;
-  border: 1px solid rgba(180, 35, 24, 0.28);
-  background: #ffffff;
-  color: #b42318;
+  border: 1px solid var(--pier-danger-border, rgba(180, 35, 24, 0.28));
+  background: var(--pier-surface-elevated, light-dark(#ffffff, #191d26));
+  color: var(--pier-danger, light-dark(#b42318, #f87171));
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -122,36 +131,36 @@ body {
 .vue-preview-history {
   background: transparent;
   border: 0;
-  color: #0969be;
+  color: var(--pier-link, light-dark(#0969be, #60a5fa));
   cursor: pointer;
   font: inherit;
   padding: 6px 0;
 }
 .vue-preview-history.is-subtle {
-  color: #8b8c98;
+  color: var(--pier-muted, light-dark(#8b8c98, #9ca3af));
   font-size: 12px;
   padding: 4px 10px;
   border-radius: 999px;
 }
 .vue-preview-history.is-subtle:hover {
-  background: rgba(17, 24, 39, 0.05);
-  color: #4b5563;
+  background: var(--pier-hover-fill, light-dark(rgba(17, 24, 39, 0.05), rgba(255, 255, 255, 0.08)));
+  color: var(--pier-text, light-dark(#4b5563, #f3f4f6));
 }
 .vue-preview-history.is-fallback {
   height: 28px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid #d5d7df;
-  background: #f3f4f6;
-  color: #374151;
+  border: 1px solid var(--pier-border, light-dark(#d5d7df, rgba(255, 255, 255, 0.14)));
+  background: var(--pier-subtle-fill, light-dark(#f3f4f6, #1d222c));
+  color: var(--pier-text, light-dark(#374151, #e5e7eb));
   font-size: 12.5px;
   font-weight: 500;
 }
 .vue-preview-history.is-fallback:hover {
-  background: #e9ecf0;
-  color: #111827;
+  background: var(--pier-hover-fill, light-dark(#e9ecf0, #242a37));
+  color: var(--pier-text, light-dark(#111827, #ffffff));
 }
 .vue-preview-history:disabled {
-  color: #565661;
+  color: var(--pier-muted, light-dark(#565661, #9ca3af));
   cursor: progress;
 }

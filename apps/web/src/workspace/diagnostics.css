@@ -55,8 +55,8 @@
 }
 
 .diagnostic-btn.is-success {
-  border-color: var(--tone-success-border, var(--border-strong));
-  color: var(--tone-success, var(--ink-primary));
+  border-color: color-mix(in srgb, var(--dot-running) 40%, var(--border-default));
+  color: var(--tone-running);
 }
 
 .diagnostic-btn-secondary {

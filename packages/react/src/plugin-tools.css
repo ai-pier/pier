@@ -145,7 +145,7 @@
   border: 1px solid var(--border-subtle, var(--pier-border));
   border-radius: 14px;
   background: var(--bg-subtle, var(--pier-subtle-fill));
-  color: var(--ink-secondary, var(--pier-text-secondary));
+  color: var(--ink-secondary, var(--pier-muted));
   display: flex;
   flex-direction: column;
   align-items: center;

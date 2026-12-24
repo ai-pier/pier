@@ -43,8 +43,8 @@
 
 .auto-update-banner.is-error {
   background: var(--tone-danger-bg, var(--bg-subtle));
-  color: var(--tone-danger, var(--status-error, #b91c1c));
-  border-bottom-color: var(--tone-danger-border, var(--status-error, #b91c1c));
+  color: var(--tone-danger);
+  border-bottom-color: var(--tone-danger-border);
 }
 
 .auto-update-banner.is-error > svg {
@@ -91,7 +91,7 @@
 .auto-update-banner-btn.is-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-ink, #fff);
+  color: var(--ink-inverse);
 }
 
 .auto-update-banner-btn.is-primary:hover:not(:disabled) {
@@ -195,13 +195,13 @@
 }
 
 .auto-update-pill.is-warn {
-  border-color: var(--status-waiting, #b45309);
-  color: var(--status-waiting, #b45309);
+  border-color: var(--tone-attention-border);
+  color: var(--tone-attention);
 }
 
 .auto-update-pill.is-error {
-  border-color: var(--status-error, #b91c1c);
-  color: var(--status-error, #b91c1c);
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
 }
 
 .auto-update-notice {
@@ -212,7 +212,7 @@
 }
 
 .auto-update-notice.is-error {
-  color: var(--status-error, #b91c1c);
+  color: var(--tone-danger);
 }
 
 .auto-update-ext-list {
@@ -275,7 +275,7 @@
 .auto-update-confirm {
   padding: 10px 12px;
   border-radius: var(--radius-sm, 6px);
-  border: 1px solid var(--status-error, #b91c1c);
+  border: 1px solid var(--tone-danger-border);
   background: var(--bg-canvas);
   display: flex;
   flex-direction: column;

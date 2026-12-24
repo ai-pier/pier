@@ -67,14 +67,14 @@
 }
 
 :where([data-pier-embed]) .dlg-embed-status.is-running {
-  background: #e7f6ec;
-  color: #157347;
+  background: var(--pier-success-bg, #e7f6ec);
+  color: var(--pier-success, #157347);
 }
 
 :where([data-pier-embed]) .dlg-embed-status.is-waiting-approval,
 :where([data-pier-embed]) .dlg-embed-status.is-waiting-input {
-  background: #fff4e5;
-  color: #b54708;
+  background: var(--pier-warning-bg, #fff4e5);
+  color: var(--pier-warning, #b54708);
 }
 
 :where([data-pier-embed]) .dlg-embed-actions {
@@ -105,15 +105,15 @@
 }
 
 :where([data-pier-embed]) .dlg-embed-btn.is-danger {
-  border-color: #f3c2c2;
-  color: #b42318;
+  border-color: var(--pier-danger-border, #f3c2c2);
+  color: var(--pier-danger, #b42318);
 }
 
 :where([data-pier-embed]) .dlg-embed-error {
   padding: 8px 10px;
   border-radius: 8px;
-  background: #fef3f2;
-  color: #b42318;
+  background: var(--pier-danger-bg, #fef3f2);
+  color: var(--pier-danger, #b42318);
   font-size: 12px;
 }
 
@@ -309,8 +309,8 @@
   gap: 10px;
   padding: 8px 10px;
   border-radius: 8px;
-  background: #fff9eb;
-  border: 1px solid #f7d99c;
+  background: var(--pier-warning-bg, #fff9eb);
+  border: 1px solid var(--pier-warning-border, #f7d99c);
   font-size: 12px;
 }
 

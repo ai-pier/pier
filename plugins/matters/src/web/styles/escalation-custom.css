@@ -112,7 +112,7 @@
 .matter-esc-custom-inline-slot {
   margin-top: 10px;
   padding-top: 10px;
-  border-top: 1px dashed var(--pier-border-subtle, var(--border-subtle));
+  border-top: 1px dashed var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;

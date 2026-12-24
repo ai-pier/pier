@@ -28,9 +28,9 @@
 }
 
 .matter-escape-primary-btn {
-  border: 1px solid var(--pier-focus-border, var(--accent, #2563eb));
-  background: var(--pier-focus-border, var(--accent, #2563eb));
-  color: #fff;
+  border: 1px solid var(--accent, var(--pier-accent));
+  background: var(--accent, var(--pier-accent));
+  color: var(--ink-inverse, var(--pier-accent-fg));
 }
 
 .matter-escape-primary-btn:hover:not(:disabled) {
@@ -38,13 +38,13 @@
 }
 
 .matter-escape-secondary-btn {
-  border: 1px solid var(--pier-border, var(--border-default, rgba(128, 128, 128, 0.3)));
-  background: var(--pier-surface, var(--bg-surface, transparent));
-  color: var(--pier-text, var(--ink-primary));
+  border: 1px solid var(--border-default, var(--pier-border));
+  background: var(--bg-canvas, var(--pier-surface));
+  color: var(--ink-primary, var(--pier-text));
 }
 
 .matter-escape-secondary-btn:hover:not(:disabled) {
-  background: var(--pier-subtle-fill, var(--bg-subtle));
+  background: var(--bg-subtle, var(--pier-subtle-fill));
 }
 
 .matter-escape-primary-btn:disabled,
@@ -73,11 +73,11 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-radius: var(--pier-radius-lg, var(--radius-lg, 14px));
-  border: 1px solid var(--pier-border, var(--border-default));
-  background: var(--pier-surface, var(--bg-surface, #fff));
-  color: var(--pier-text, var(--ink-primary));
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.32);
+  border-radius: var(--radius-lg, var(--pier-radius-lg, 14px));
+  border: 1px solid var(--border-default, var(--pier-border));
+  background: var(--bg-elevated, var(--pier-surface-elevated));
+  color: var(--ink-primary, var(--pier-text));
+  box-shadow: var(--shadow-lg, 0 20px 56px rgba(0, 0, 0, 0.32));
   box-sizing: border-box;
 }
 
@@ -87,7 +87,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 16px 18px 12px;
-  border-bottom: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+  border-bottom: 1px solid var(--border-subtle, var(--pier-border));
 }
 
 .matter-handover-escape-head-copy {
@@ -178,9 +178,9 @@
   max-width: 100%;
   padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
-  background: var(--pier-subtle-fill, var(--bg-subtle));
-  color: var(--pier-text, var(--ink-primary));
+  border: 1px solid var(--border-subtle, var(--pier-border));
+  background: var(--bg-subtle, var(--pier-subtle-fill));
+  color: var(--ink-primary, var(--pier-text));
   font-size: 11.5px;
   line-height: 1.35;
   overflow: hidden;
@@ -189,8 +189,8 @@
 }
 
 .matter-handover-escape-pill.is-mention {
-  color: var(--pier-focus-text, var(--accent));
-  border-color: var(--pier-focus-border, var(--accent));
+  color: var(--accent, var(--pier-accent));
+  border-color: var(--accent, var(--pier-accent));
 }
 
 .matter-handover-escape-section {
@@ -235,8 +235,8 @@
 }
 
 .matter-handover-channel-card.is-selected {
-  border-color: var(--pier-focus-border, var(--accent, #2563eb));
-  box-shadow: 0 0 0 1px var(--pier-focus-border, var(--accent, #2563eb));
+  border-color: var(--accent, var(--pier-accent));
+  box-shadow: 0 0 0 1px var(--accent, var(--pier-accent));
 }
 
 .matter-handover-channel-card.is-exhausted {
@@ -273,8 +273,8 @@
   border-radius: 999px;
   font-size: 10.5px;
   line-height: 1.4;
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
-  color: var(--pier-muted, var(--ink-secondary));
+  border: 1px solid var(--border-subtle, var(--pier-border));
+  color: var(--ink-secondary, var(--pier-muted));
 }
 
 .matter-handover-tag.is-exhausted {
@@ -306,9 +306,9 @@
 }
 
 .matter-handover-model-pill.is-selected {
-  border-color: var(--pier-focus-border, var(--accent, #2563eb));
-  background: var(--pier-focus-border, var(--accent, #2563eb));
-  color: #fff;
+  border-color: var(--accent, var(--pier-accent));
+  background: var(--accent, var(--pier-accent));
+  color: var(--ink-inverse, var(--pier-accent-fg));
 }
 
 .matter-handover-escape-input,
@@ -316,10 +316,10 @@
   width: 100%;
   box-sizing: border-box;
   padding: 7px 10px;
-  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
-  border: 1px solid var(--pier-border, var(--border-default));
-  background: var(--pier-input-bg, var(--pier-surface, transparent));
-  color: var(--pier-text, var(--ink-primary));
+  border-radius: var(--radius-sm, var(--pier-radius-sm, 7px));
+  border: 1px solid var(--border-default, var(--pier-border));
+  background: var(--bg-canvas, var(--pier-surface));
+  color: var(--ink-primary, var(--pier-text));
   font: inherit;
   font-size: 12.5px;
   line-height: 1.45;
@@ -347,8 +347,8 @@
   margin: 2px 0 0;
   flex-shrink: 0;
   border-radius: 4px;
-  border: 1.5px solid var(--pier-border, var(--border-default, rgba(128, 128, 128, 0.55)));
-  background: var(--pier-input-bg, var(--pier-surface, transparent));
+  border: 1.5px solid var(--border-strong, var(--pier-border));
+  background: var(--bg-canvas, var(--pier-surface));
   cursor: pointer;
   transition:
     background 0.14s ease,
@@ -357,18 +357,18 @@
 }
 
 .matter-handover-escape-checkbox:hover:not(:disabled) {
-  border-color: var(--pier-focus-border, var(--accent, #2563eb));
+  border-color: var(--accent, var(--pier-accent));
 }
 
 .matter-handover-escape-checkbox:focus-visible {
   outline: none;
-  border-color: var(--pier-focus-border, var(--accent, #2563eb));
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.28);
+  border-color: var(--accent, var(--pier-accent));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--link-color) 28%, transparent);
 }
 
 .matter-handover-escape-checkbox:checked {
-  border-color: var(--pier-focus-border, var(--accent, #2563eb));
-  background: var(--pier-focus-border, var(--accent, #2563eb));
+  border-color: var(--accent, var(--pier-accent));
+  background: var(--accent, var(--pier-accent));
 }
 
 .matter-handover-escape-checkbox:checked::after {
@@ -376,8 +376,8 @@
   width: 4px;
   height: 8px;
   margin-top: -1px;
-  border-right: 2px solid #fff;
-  border-bottom: 2px solid #fff;
+  border-right: 2px solid var(--ink-inverse, var(--pier-accent-fg));
+  border-bottom: 2px solid var(--ink-inverse, var(--pier-accent-fg));
   transform: rotate(45deg);
 }
 
@@ -397,7 +397,7 @@
 .matter-handover-escape-error {
   margin: 0;
   font-size: 12px;
-  color: var(--pier-danger, #dc2626);
+  color: var(--tone-danger, var(--pier-danger));
 }
 
 .matter-handover-escape-error-box {

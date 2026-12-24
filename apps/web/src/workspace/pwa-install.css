@@ -66,13 +66,13 @@
 }
 
 .pwa-status-pill.is-installed {
-  border-color: var(--tone-success-border, var(--border-strong));
-  color: var(--tone-success, var(--ink-primary));
+  border-color: color-mix(in srgb, var(--dot-running) 40%, var(--border-default));
+  color: var(--tone-running);
 }
 
 .pwa-status-pill.is-warn {
-  border-color: var(--status-waiting, #b45309);
-  color: var(--status-waiting, #b45309);
+  border-color: var(--tone-attention-border);
+  color: var(--tone-attention);
 }
 
 .pwa-install-hint {

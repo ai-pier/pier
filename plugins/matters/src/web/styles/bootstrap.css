@@ -7,7 +7,7 @@
   align-items: center;
   height: 18px;
   padding: 0 6px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border-radius: var(--radius-xs, 5px);
   border: 1px solid var(--pier-border, var(--border-default));
   background: var(--pier-preset-canvas, var(--bg-canvas));
   color: var(--pier-text, var(--ink-primary));
@@ -52,7 +52,7 @@
   justify-content: space-between;
   gap: 10px;
   padding-bottom: 10px;
-  border-bottom: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+  border-bottom: 1px solid var(--border-subtle, var(--pier-border));
 }
 
 .matter-promote-heading {
@@ -81,7 +81,7 @@
   height: 28px;
   padding: 0;
   border: 0;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border-radius: var(--radius-xs, 5px);
   background: transparent;
   color: var(--pier-muted, var(--ink-muted));
   display: inline-flex;
@@ -113,7 +113,7 @@
   min-width: 0;
   padding: 7px 10px;
   border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+  border: 1px solid var(--border-subtle, var(--pier-border));
   background: var(--pier-subtle-fill, var(--bg-subtle));
   font-size: 12px;
 }
@@ -205,7 +205,7 @@
   .matter-promote-dialog {
     width: 100%;
     padding: 16px 14px calc(16px + env(safe-area-inset-bottom, 0px));
-    border-radius: var(--pier-radius-xl, var(--radius-xl, 18px));
+    border-radius: var(--radius-xl, 18px);
   }
 
   .matter-promote-actions {
@@ -225,7 +225,7 @@
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--pier-text-secondary, var(--ink-secondary));
+  color: var(--ink-secondary, var(--pier-muted));
 }
 
 .matter-promote-field textarea {
@@ -256,7 +256,7 @@
   min-width: 0;
   padding: 10px;
   border-radius: var(--pier-radius-md, var(--radius-md, 10px));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+  border: 1px solid var(--border-subtle, var(--pier-border));
   background: var(--pier-subtle-fill, var(--bg-subtle));
 }
 
@@ -277,7 +277,7 @@
 .matter-promote-selected-count {
   font-size: 11px;
   font-weight: 600;
-  color: var(--pier-focus-text, var(--accent));
+  color: var(--accent, var(--pier-accent));
   white-space: nowrap;
 }
 
@@ -325,7 +325,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--pier-focus-text, var(--accent));
+  color: var(--accent, var(--pier-accent));
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -369,7 +369,7 @@
 
 .matter-promote-candidate.is-selected {
   border-color: var(--pier-focus, var(--accent));
-  background: var(--pier-focus-fill, var(--bg-selected, var(--pier-subtle-fill)));
+  background: var(--bg-active, var(--pier-subtle-fill));
 }
 
 .matter-promote-candidate.is-locked {
@@ -436,7 +436,7 @@
   max-width: 100%;
   height: 19px;
   padding: 0 6px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border-radius: var(--radius-xs, 5px);
   font-size: 10.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -445,19 +445,19 @@
 }
 
 .matter-promote-state-badge.is-running {
-  color: var(--pier-warning-text, var(--tone-warning));
-  background: var(--pier-warning-bg, var(--tone-warning-bg));
+  color: var(--tone-attention, var(--pier-warning));
+  background: var(--tone-attention-bg, var(--pier-warning-bg));
 }
 
 .matter-promote-state-badge.is-approval {
-  color: var(--pier-danger-text, var(--tone-danger));
-  background: var(--pier-danger-bg, var(--tone-danger-bg));
+  color: var(--tone-danger, var(--pier-danger));
+  background: var(--tone-danger-bg, var(--pier-danger-bg));
 }
 
 .matter-promote-assigned-badge {
-  color: var(--pier-text-secondary, var(--ink-secondary));
+  color: var(--ink-secondary, var(--pier-muted));
   background: var(--pier-subtle-fill, var(--bg-subtle));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+  border: 1px solid var(--border-subtle, var(--pier-border));
 }
 
 .matter-promote-delegation-option {

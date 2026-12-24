@@ -19,5 +19,5 @@
   content: '';
   flex: 1;
   height: 1px;
-  background: var(--pier-border-subtle, var(--border-subtle));
+  background: var(--border-subtle);
 }
