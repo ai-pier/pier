@@ -105,7 +105,9 @@ test('Federated sessionArtifactSchema enforces per-kind bounds, UTF-8/Base64 exa
     'not base64!!',
     'JVBERi0xLjQK\n',
     'AAA',
-    'YR==', // non-zero trailing padding bits
+    'YR==', // non-zero trailing padding bits (2 pads)
+    'AAB=', // non-zero trailing padding bits (1 pad)
+    'A===',
     '====',
   ]) {
     assert.equal(
@@ -121,6 +123,21 @@ test('Federated sessionArtifactSchema enforces per-kind bounds, UTF-8/Base64 exa
       `expected invalid base64 rejected: ${JSON.stringify(badBase64)}`,
     );
   }
+
+  // Max-sized 20 MiB PDF Base64 validates linearly without V8 RegExp stack overflow.
+  const fullPdfSize = artifactLimits.pdfBytes;
+  const fullPdfBase64 = Buffer.alloc(fullPdfSize, 0x41).toString('base64');
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/full-20mib.pdf',
+      name: 'full-20mib.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      size: fullPdfSize,
+      dataBase64: fullPdfBase64,
+    }).success,
+    true,
+  );
 
   // Oversized text (> 2 MiB), image (> 5 MiB), and PDF (> 20 MiB) -> REJECTED!
   assert.equal(

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
+import { isValidBase64 } from './base64.ts';
 import { rasterType } from './raster.ts';
 import { PierError, replyImageLimits, type ReplyImage } from '@ai-pier/core';
 
@@ -140,12 +141,7 @@ export async function prepareReplyImages(
   const normalizedImages: ReplyImage[] = [];
 
   for (const image of images) {
-    if (
-      !image.data.length ||
-      image.data.length % 4 !== 0 ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)
-    )
-      throw new PierError('invalid_image', '图片编码无效。', 400);
+    if (!isValidBase64(image.data)) throw new PierError('invalid_image', '图片编码无效。', 400);
     const bytes = Buffer.from(image.data, 'base64');
     rawTotal += bytes.length;
     if (bytes.length > replyImageLimits.bytesPerImage || rawTotal > replyImageLimits.totalBytes)

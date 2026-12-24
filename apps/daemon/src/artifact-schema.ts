@@ -1,21 +1,10 @@
 import { artifactLimits, imageMimeByExt } from '@ai-pier/core';
 import { z } from 'zod';
+import { exactCanonicalBase64ByteLength } from './base64.ts';
 
 const maxImageBase64Length = Math.ceil(artifactLimits.imageBytes / 3) * 4;
 const maxPdfBase64Length = Math.ceil(artifactLimits.pdfBytes / 3) * 4;
 const allowedImageMimeTypes = new Set(Object.values(imageMimeByExt));
-
-// Canonical RFC 4648 Base64 (no whitespace, valid padding & zeroed trailing pad bits).
-const canonicalBase64Pattern =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
-
-function exactBase64ByteLength(encoded: string): number | undefined {
-  if (!encoded || encoded.length % 4 !== 0 || !canonicalBase64Pattern.test(encoded)) {
-    return undefined;
-  }
-  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
-  return (encoded.length / 4) * 3 - padding;
-}
 
 const artifactBaseFields = {
   path: z.string().min(1).max(4096),
@@ -61,7 +50,7 @@ export const sessionArtifactSchema = z
   .superRefine((value, ctx) => {
     if (value.kind === 'image' || value.kind === 'pdf') {
       const limit = value.kind === 'pdf' ? artifactLimits.pdfBytes : artifactLimits.imageBytes;
-      const decodedBytes = exactBase64ByteLength(value.dataBase64);
+      const decodedBytes = exactCanonicalBase64ByteLength(value.dataBase64);
       if (decodedBytes === undefined) {
         ctx.addIssue({
           code: 'custom',
