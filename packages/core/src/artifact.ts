@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { open, realpath, stat } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, normalize } from 'node:path';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
@@ -7,13 +7,16 @@ import { gfm } from 'micromark-extension-gfm';
 import {
   findContainingAllowedDirs,
   hasSensitiveSegmentUnder,
-  isRootArtifactPath,
+  isBroadTopLevelDirectory,
   readDirectoryArtifact,
+  resolveBroadDirectorySet,
 } from './artifact-directory.ts';
 import {
   artifactLimits,
   classifyArtifactMetadata,
   findBareFileUriMatches,
+  isRootArtifactPath,
+  isSensitiveArtifactPath,
   parseFileLink,
   PierError,
   stripPathLineSuffix,
@@ -22,7 +25,7 @@ import {
   type SessionFileArtifactKind,
 } from './index.ts';
 
-export { artifactLimits };
+export { artifactLimits, isSensitiveArtifactPath };
 
 const windowsDrivePattern = /^[A-Za-z]:[\\/]/;
 const controlCharPattern = /[\u0000-\u001f\u007f]/;
@@ -173,61 +176,6 @@ export function extractSessionArtifactReferences(messages: readonly Message[]): 
   return [...refs];
 }
 
-const sensitiveDirSegments = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.codex', '.claude']);
-const sensitiveExactFiles = new Set([
-  '/etc/passwd',
-  '/etc/shadow',
-  '/etc/gshadow',
-  '/etc/sudoers',
-  '/etc/master.passwd',
-]);
-const sensitiveConfigDirFiles: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ['.docker', new Set(['config.json'])],
-  ['.git', new Set(['config', 'credentials'])],
-  ['ai-pier', new Set(['providers.json', 'token', 'devices.db', 'events.db', 'journal.db'])],
-  ['.ai-pier', new Set(['providers.json', 'token', 'devices.db', 'events.db', 'journal.db'])],
-  ['.gemini', new Set(['oauth_creds.json', 'google_accounts.json', 'settings.json'])],
-  ['gh', new Set(['hosts.yml'])],
-]);
-
-/** Hard blacklist for credentials, keys, env files, and sensitive system paths. */
-export function isSensitiveArtifactPath(filePath: string): boolean {
-  const posix = filePath.replace(/\\/g, '/').toLowerCase();
-  if (sensitiveExactFiles.has(posix)) return true;
-  if (posix.startsWith('/etc/sudoers.d/')) return true;
-  if (/^\/proc\/[^/]+\/(?:environ|mem|cmdline)$/.test(posix)) return true;
-
-  const segments = posix.split('/').filter(Boolean);
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (sensitiveDirSegments.has(seg)) return true;
-    const restrictedFiles = sensitiveConfigDirFiles.get(seg);
-    const next = segments[i + 1];
-    if (restrictedFiles && next && restrictedFiles.has(next)) return true;
-    if (seg.includes('secret') || seg.includes('credential')) return true;
-  }
-
-  const name = segments.at(-1) ?? '';
-  if (/^\.env(?:\..+)?$/.test(name)) return true;
-  if (
-    name === '.npmrc' ||
-    name === '.netrc' ||
-    name === '_netrc' ||
-    name === '.pypirc' ||
-    name === '.git-credentials' ||
-    name === '.pgpass' ||
-    name === '.my.cnf' ||
-    name === '.htpasswd' ||
-    name === 'auth.json'
-  ) {
-    return true;
-  }
-  if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/.test(name)) return true;
-  if (/\.(?:pem|key|p12|pfx|jks|keystore|kdbx|pkcs12)$/.test(name)) return true;
-
-  return false;
-}
-
 function formatLimitLabel(kind: SessionFileArtifactKind): string {
   if (kind === 'pdf') return '20 MiB';
   if (kind === 'image') return '5 MiB';
@@ -267,6 +215,15 @@ export async function readSessionArtifactFile(
     throw new PierError('artifact_forbidden', '禁止预览敏感文件或密钥路径。', 403);
   }
 
+  const broadDirs = await resolveBroadDirectorySet();
+  if (isBroadTopLevelDirectory(requestedPath, broadDirs)) {
+    throw new PierError(
+      'artifact_forbidden',
+      '禁止直接浏览系统顶层或用户主目录，请引用具体的项目子目录或文件。',
+      403,
+    );
+  }
+
   const rawRefSet = new Set(referencedPaths);
   const allowedRealPaths = new Set<string>();
   const allowedDirRealPaths = new Set<string>();
@@ -275,10 +232,14 @@ export async function readSessionArtifactFile(
     try {
       const resolved = await realpath(ref);
       if (isRootArtifactPath(resolved) || isSensitiveArtifactPath(resolved)) continue;
-      allowedRealPaths.add(resolved);
-      const refInfo = await stat(resolved);
+      const refInfo = await lstat(resolved);
+      if (refInfo.isSymbolicLink()) continue;
       if (refInfo.isDirectory()) {
+        if (isBroadTopLevelDirectory(resolved, broadDirs)) continue;
+        allowedRealPaths.add(resolved);
         allowedDirRealPaths.add(resolved);
+      } else {
+        allowedRealPaths.add(resolved);
       }
     } catch {
       /* Ignore missing or dangling references from older transcript turns. */
@@ -288,7 +249,12 @@ export async function readSessionArtifactFile(
   let targetRealPath: string;
   try {
     targetRealPath = await realpath(requestedPath);
-  } catch {
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+    if (code === 'ELOOP') {
+      throw new PierError('artifact_not_regular_file', '检测到循环软链接，禁止预览。', 403);
+    }
     if (rawRefSet.has(requestedPath)) {
       throw new PierError('artifact_not_found', '该产物文件不存在或软链已失效。', 404);
     }
@@ -297,6 +263,13 @@ export async function readSessionArtifactFile(
 
   if (isRootArtifactPath(targetRealPath) || isSensitiveArtifactPath(targetRealPath)) {
     throw new PierError('artifact_forbidden', '禁止预览敏感文件或密钥路径。', 403);
+  }
+  if (isBroadTopLevelDirectory(targetRealPath, broadDirs)) {
+    throw new PierError(
+      'artifact_forbidden',
+      '禁止直接浏览系统顶层或用户主目录，请引用具体的项目子目录或文件。',
+      403,
+    );
   }
 
   const exactAllowed = allowedRealPaths.has(targetRealPath);
@@ -321,7 +294,32 @@ export async function readSessionArtifactFile(
     const code =
       error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
     if (code === 'EISDIR') {
-      return readDirectoryArtifact(targetRealPath, allowedDirRealPaths, isSensitiveArtifactPath);
+      if (constants.O_DIRECTORY) {
+        try {
+          const dirHandle = await open(targetRealPath, openFlags | constants.O_DIRECTORY);
+          try {
+            const dirStat = await dirHandle.stat();
+            return await readDirectoryArtifact({
+              targetRealPath,
+              allowedDirRealPaths,
+              broadDirs,
+              isSensitive: isSensitiveArtifactPath,
+              dirHandle,
+              dirStat,
+            });
+          } finally {
+            await dirHandle.close();
+          }
+        } catch (dirError) {
+          if (dirError instanceof PierError) throw dirError;
+        }
+      }
+      return readDirectoryArtifact({
+        targetRealPath,
+        allowedDirRealPaths,
+        broadDirs,
+        isSensitive: isSensitiveArtifactPath,
+      });
     }
     if (code === 'ELOOP' || code === 'ENXIO' || code === 'EOPNOTSUPP') {
       throw new PierError('artifact_not_regular_file', '仅支持预览常规文件或目录。', 403);
@@ -329,87 +327,89 @@ export async function readSessionArtifactFile(
     throw new PierError('artifact_unavailable', '无法读取目标产物文件。', 404);
   }
 
-  let isDirectory = false;
   try {
     const info = await handle.stat();
     if (info.isDirectory()) {
-      isDirectory = true;
-    } else if (!info.isFile()) {
+      return await readDirectoryArtifact({
+        targetRealPath,
+        allowedDirRealPaths,
+        broadDirs,
+        isSensitive: isSensitiveArtifactPath,
+        dirHandle: handle,
+        dirStat: info,
+      });
+    }
+    if (!info.isFile()) {
       throw new PierError('artifact_not_regular_file', '仅支持预览常规文件或目录。', 403);
-    } else {
-      const spec = classifyArtifactMetadata(targetRealPath);
-      if (info.size > spec.maxBytes) {
+    }
+
+    const spec = classifyArtifactMetadata(targetRealPath);
+    if (info.size > spec.maxBytes) {
+      throw new PierError(
+        'artifact_too_large',
+        `产物文件超过 ${formatLimitLabel(spec.kind)} 预览上限。`,
+        413,
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > spec.maxBytes) {
         throw new PierError(
           'artifact_too_large',
           `产物文件超过 ${formatLimitLabel(spec.kind)} 预览上限。`,
           413,
         );
       }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    const data = Buffer.concat(chunks, total);
+    const name = basename(targetRealPath);
 
-      const chunks: Buffer[] = [];
-      let total = 0;
-      const chunkBuf = Buffer.allocUnsafe(64 * 1024);
-      while (true) {
-        const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, null);
-        if (bytesRead === 0) break;
-        total += bytesRead;
-        if (total > spec.maxBytes) {
-          throw new PierError(
-            'artifact_too_large',
-            `产物文件超过 ${formatLimitLabel(spec.kind)} 预览上限。`,
-            413,
-          );
-        }
-        chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
-      }
-      const data = Buffer.concat(chunks, total);
-      const name = basename(targetRealPath);
-
-      if (spec.kind === 'image') {
-        return {
-          path: targetRealPath,
-          name,
-          kind: 'image',
-          mimeType: spec.mimeType,
-          size: data.length,
-          dataBase64: data.toString('base64'),
-        };
-      }
-
-      if (spec.kind === 'pdf') {
-        if (!hasPdfMagic(data)) {
-          throw new PierError('artifact_invalid_pdf', '目标文件不是有效的 PDF 文档。', 415);
-        }
-        return {
-          path: targetRealPath,
-          name,
-          kind: 'pdf',
-          mimeType: spec.mimeType,
-          size: data.length,
-          dataBase64: data.toString('base64'),
-        };
-      }
-
-      if (looksBinary(data)) {
-        throw new PierError('artifact_unsupported_binary', '暂不支持预览二进制文件。', 415);
-      }
-
+    if (spec.kind === 'image') {
       return {
         path: targetRealPath,
         name,
-        kind: spec.kind,
+        kind: 'image',
         mimeType: spec.mimeType,
-        ...(spec.language && { language: spec.language }),
         size: data.length,
-        content: data.toString('utf8'),
+        dataBase64: data.toString('base64'),
       };
     }
+
+    if (spec.kind === 'pdf') {
+      if (!hasPdfMagic(data)) {
+        throw new PierError('artifact_invalid_pdf', '目标文件不是有效的 PDF 文档。', 415);
+      }
+      return {
+        path: targetRealPath,
+        name,
+        kind: 'pdf',
+        mimeType: spec.mimeType,
+        size: data.length,
+        dataBase64: data.toString('base64'),
+      };
+    }
+
+    if (looksBinary(data)) {
+      throw new PierError('artifact_unsupported_binary', '暂不支持预览二进制文件。', 415);
+    }
+
+    return {
+      path: targetRealPath,
+      name,
+      kind: spec.kind,
+      mimeType: spec.mimeType,
+      ...(spec.language && { language: spec.language }),
+      size: data.length,
+      content: data.toString('utf8'),
+    };
   } finally {
     await handle.close();
   }
-
-  if (isDirectory) {
-    return readDirectoryArtifact(targetRealPath, allowedDirRealPaths, isSensitiveArtifactPath);
-  }
-  throw new PierError('artifact_not_regular_file', '仅支持预览常规文件或目录。', 403);
 }

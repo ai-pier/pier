@@ -74,6 +74,7 @@ test(
     const npmrcFile = join(repoDir, '.npmrc');
     const gitConfigFile = join(gitDir, 'config');
     const outsideLeakFile = join(outsideDir, 'leak.txt');
+    const repoSymlink = join(root, 'repo-symlink');
 
     await Promise.all([
       writeFile(readmeFile, '# AI Pier Workspace\n\nDirectory preview root README.\n'),
@@ -85,7 +86,12 @@ test(
       writeFile(gitConfigFile, '[remote "origin"]\nurl = https://secret@example.com/repo.git\n'),
       writeFile(outsideLeakFile, 'must never be visible\n'),
     ]);
-    await symlink(outsideLeakFile, join(repoDir, 'escape-link.txt'));
+    await Promise.all([
+      symlink(outsideLeakFile, join(repoDir, 'escape-link.txt')),
+      symlink(repoDir, repoSymlink),
+      symlink(indexTs, join(repoDir, 'index-alias-a.ts')),
+      symlink(indexTs, join(repoDir, 'index-alias-b.ts')),
+    ]);
     tryMkfifo(join(repoDir, 'pipe.fifo'));
 
     const session: NativeSession = {
@@ -116,6 +122,7 @@ test(
               role: 'assistant',
               text: [
                 `仓库目录：[agent-dialogue-github](${pathToFileURL(repoDir).href})`,
+                `软链别名：[repo-symlink](${pathToFileURL(repoSymlink).href})`,
                 `文档子目录：[docs/](${pathToFileURL(docsDir).href}/)`,
               ].join('\n\n'),
             },
@@ -147,9 +154,15 @@ test(
     page.setDefaultTimeout(10_000);
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
+    const artifactRequests: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
     page.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('request', (req) => {
+      if (req.url().includes('/artifact?')) {
+        artifactRequests.push(req.url());
+      }
     });
 
     await page.addInitScript(() => {
@@ -169,10 +182,17 @@ test(
     await docsChip.waitFor();
     assert.equal(await docsChip.getAttribute('data-file-kind'), 'directory');
 
-    // 2. Click directory chip -> right side-pane opens directory browser (NO 403 error!)
-    await repoChip.click();
+    // 2. Click symlinked directory chip -> single artifact fetch (no duplicate canonical-path re-fetch!) & no duplicate-key warnings
+    const reqCountBefore = artifactRequests.length;
+    await page.getByTestId('file-link-chip').filter({ hasText: 'repo-symlink' }).click();
     const dirView = page.getByTestId('artifact-directory-view');
     await dirView.waitFor();
+    await page.waitForTimeout(120);
+    assert.equal(
+      artifactRequests.length - reqCountBefore,
+      1,
+      `expected exactly 1 artifact request for symlinked directory, got: ${JSON.stringify(artifactRequests.slice(reqCountBefore))}`,
+    );
     assert.equal(await page.getByTestId('artifact-error').count(), 0);
     assert.equal(await page.getByTestId('artifact-dir-parent').count(), 0);
 
@@ -232,6 +252,25 @@ test(
     // 7. Empty directory clean empty state + breadcrumb navigation back to root
     await page.getByTestId('artifact-dir-entry').filter({ hasText: 'empty-folder' }).click();
     await page.getByTestId('artifact-dir-empty').waitFor();
+    await page
+      .getByTestId('artifact-dir-crumb')
+      .filter({ hasText: 'agent-dialogue-github' })
+      .click();
+    await page.getByTestId('artifact-dir-entry').filter({ hasText: 'packages' }).waitFor();
+
+    // 7b. P2-3: Deep directory breadcrumbs (agent-dialogue-github / packages / core) survive switching to another tab and back
+    await page.getByTestId('artifact-dir-entry').filter({ hasText: 'packages' }).click();
+    await page.getByTestId('artifact-dir-entry').filter({ hasText: 'core' }).click();
+    await page.getByTestId('artifact-dir-entry').filter({ hasText: 'engine.ts' }).waitFor();
+    await page.getByTestId('side-pane-tab').filter({ hasText: 'guide.md' }).click();
+    await page.getByTestId('artifact-markdown-preview').waitFor();
+    await page.getByTestId('side-pane-tab').filter({ hasText: 'core' }).click();
+    await page.getByTestId('artifact-dir-entry').filter({ hasText: 'engine.ts' }).waitFor();
+    const preservedCrumbs = await page
+      .getByTestId('artifact-dir-breadcrumbs')
+      .locator('.pier-dir-crumb')
+      .allTextContents();
+    assert.deepEqual(preservedCrumbs, ['agent-dialogue-github', 'packages', 'core']);
     await page
       .getByTestId('artifact-dir-crumb')
       .filter({ hasText: 'agent-dialogue-github' })

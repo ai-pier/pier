@@ -343,7 +343,7 @@ export function ArtifactDirectoryView({
             {filteredEntries.map((entry) => {
               const sizeText = entry.kind === 'file' ? formatByteSize(entry.size) : '';
               return (
-                <li key={entry.path} className="pier-dir-item">
+                <li key={`${entry.kind}:${entry.name}`} className="pier-dir-item">
                   <button
                     type="button"
                     className={`pier-dir-entry is-${entry.kind}`}

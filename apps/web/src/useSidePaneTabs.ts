@@ -11,29 +11,26 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
 
   const openArtifactTab = useCallback((sourceSessionId: string, ref: FileLinkRef) => {
-    const existingByPath = entriesRef.current.find(
-      (item) =>
-        item.kind === 'artifact' && item.sessionId === sourceSessionId && item.path === ref.path,
-    );
+    const matchesRef = (item: SidePaneEntry) =>
+      item.kind === 'artifact' &&
+      item.sessionId === sourceSessionId &&
+      (item.path === ref.path || item.resolvedPath === ref.path);
+    const existingByPath = entriesRef.current.find(matchesRef);
     const id = existingByPath?.id ?? `artifact:${sourceSessionId}:${ref.path}`;
     setSidePaneEntries((prev) => {
       const match =
-        prev.find(
-          (item) =>
-            item.kind === 'artifact' &&
-            item.sessionId === sourceSessionId &&
-            item.path === ref.path,
-        ) ?? prev.find((item) => item.id === id && item.kind === 'artifact');
+        prev.find(matchesRef) ?? prev.find((item) => item.id === id && item.kind === 'artifact');
       if (match && match.kind === 'artifact') {
+        const sameTarget = match.path === ref.path || match.resolvedPath === ref.path;
         return prev.map((item) =>
           item.id === match.id && item.kind === 'artifact'
             ? {
                 ...item,
-                path: ref.path,
+                ...(sameTarget ? {} : { path: ref.path, resolvedPath: undefined }),
                 name: ref.name,
                 startLine: ref.startLine,
                 endLine: ref.endLine,
-                ...(item.path !== ref.path && { artifactKind: undefined, viewMode: 'preview' }),
+                ...(sameTarget ? {} : { artifactKind: undefined, viewMode: 'preview' }),
               }
             : item,
         );
@@ -110,7 +107,15 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
       patch: Partial<
         Pick<
           Extract<SidePaneEntry, { kind: 'artifact' }>,
-          'path' | 'startLine' | 'endLine' | 'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
+          | 'path'
+          | 'resolvedPath'
+          | 'knownRoots'
+          | 'startLine'
+          | 'endLine'
+          | 'viewMode'
+          | 'refreshKey'
+          | 'artifactKind'
+          | 'name'
         >
       >,
     ) => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionArtifact } from '@ai-pier/core';
 import { ArtifactCodeView } from './ArtifactCodeView.tsx';
 import { ArtifactDirectoryView } from './ArtifactDirectoryView.tsx';
@@ -47,6 +47,8 @@ export interface PierArtifactPreviewProps {
   onOpenFile?: (ref: FileLinkRef) => void;
   /** Navigate the current preview tab in-place (e.g. drilling into subdirectories or going up). */
   onNavigatePath?: (path: string, name: string) => void;
+  /** Optional persisted sandbox roots (e.g. from SidePaneEntry) to preserve deep breadcrumbs across tab switches. */
+  knownRoots?: readonly string[];
   className?: string;
 }
 
@@ -178,12 +180,13 @@ export function PierArtifactPreview({
   htmlSandboxUrl,
   onOpenFile,
   onNavigatePath,
+  knownRoots: persistedRoots,
   className,
 }: PierArtifactPreviewProps) {
   const isEn = locale === 'en';
   const [internalMode, setInternalMode] = useState<ArtifactViewMode>('preview');
   const [internalPath, setInternalPath] = useState<string | undefined>(undefined);
-  const [knownRoots, setKnownRoots] = useState<string[]>([]);
+  const [internalRoots, setInternalRoots] = useState<string[]>([]);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [copied, setCopied] = useState(false);
   const [state, setState] = useState<
@@ -194,13 +197,20 @@ export function PierArtifactPreview({
 
   const onLoadedRef = useRef(onArtifactLoaded);
   onLoadedRef.current = onArtifactLoaded;
+  const loadedRef = useRef<{
+    sessionId: string;
+    requestedPath: string;
+    canonicalPath: string;
+    refreshKey: number;
+    localRefresh: number;
+  } | null>(null);
 
   useEffect(() => {
     setInternalPath(undefined);
   }, [sessionId, path]);
 
   useEffect(() => {
-    setKnownRoots([]);
+    setInternalRoots([]);
   }, [sessionId]);
 
   const activePath = internalPath ?? path;
@@ -211,24 +221,53 @@ export function PierArtifactPreview({
   };
 
   useEffect(() => {
+    const prev = loadedRef.current;
+    if (
+      prev &&
+      prev.sessionId === sessionId &&
+      prev.refreshKey === refreshKey &&
+      prev.localRefresh === localRefresh &&
+      (prev.requestedPath === activePath || prev.canonicalPath === activePath)
+    ) {
+      return;
+    }
+
     const controller = new AbortController();
     setState({ status: 'loading' });
     void client
       .readArtifact(sessionId, activePath, { signal: controller.signal })
       .then((artifact) => {
         if (controller.signal.aborted) return;
+        loadedRef.current = {
+          sessionId,
+          requestedPath: activePath,
+          canonicalPath: artifact.path,
+          refreshKey,
+          localRefresh,
+        };
         setState({ status: 'ready', artifact });
         if (artifact.kind === 'directory' && !artifact.parentPath) {
-          setKnownRoots((prev) => (prev.includes(artifact.path) ? prev : [...prev, artifact.path]));
+          setInternalRoots((roots) =>
+            roots.includes(artifact.path) ? roots : [...roots, artifact.path],
+          );
         }
         onLoadedRef.current?.(artifact);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        loadedRef.current = null;
         setState({ status: 'error', error });
       });
     return () => controller.abort();
   }, [client, sessionId, activePath, refreshKey, localRefresh]);
+
+  const mergedRoots = useMemo(() => {
+    if (!persistedRoots?.length) return internalRoots;
+    if (!internalRoots.length) return persistedRoots;
+    const set = new Set<string>(persistedRoots);
+    for (const root of internalRoots) set.add(root);
+    return [...set];
+  }, [persistedRoots, internalRoots]);
 
   const artifact = state.status === 'ready' ? state.artifact : undefined;
   const supportsModeToggle = artifact?.kind === 'html' || artifact?.kind === 'markdown';
@@ -398,7 +437,7 @@ export function PierArtifactPreview({
             <ArtifactDirectoryView
               artifact={artifact}
               locale={locale}
-              knownRoots={knownRoots}
+              knownRoots={mergedRoots}
               onNavigateDirectory={handleNavigateDirectory}
               onOpenEntryFile={handleOpenEntryFile}
             />

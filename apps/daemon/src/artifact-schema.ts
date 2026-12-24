@@ -1,4 +1,10 @@
-import { artifactLimits, imageMimeByExt } from '@ai-pier/core';
+import {
+  artifactLimits,
+  imageMimeByExt,
+  isStrictAncestorArtifactPath,
+  isValidArtifactEntryName,
+  isValidArtifactSchemaPath,
+} from '@ai-pier/core';
 import { z } from 'zod';
 
 const maxImageBase64Length = Math.ceil(artifactLimits.imageBytes / 3) * 4;
@@ -31,10 +37,28 @@ const textArtifactFields = {
   content: z.string().max(artifactLimits.textBytes),
 };
 
+const safeDirectoryPathSchema = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine(
+    isValidArtifactSchemaPath,
+    'path must be a non-root, non-sensitive, traversal-free absolute path',
+  );
+
+const safeEntryNameSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine(
+    isValidArtifactEntryName,
+    'name must be a single path segment without slashes or control characters',
+  );
+
 const directoryEntrySchema = z
   .object({
-    name: z.string().min(1).max(512),
-    path: z.string().min(1).max(4096),
+    name: safeEntryNameSchema,
+    path: safeDirectoryPathSchema,
     kind: z.enum(['directory', 'file']),
     size: z.number().int().nonnegative().optional(),
     updatedAt: z.string().min(1).max(64).optional(),
@@ -69,18 +93,28 @@ export const sessionArtifactSchema = z
       .strict(),
     z
       .object({
-        path: z.string().min(1).max(4096),
-        name: z.string().min(1).max(512),
+        path: safeDirectoryPathSchema,
+        name: safeEntryNameSchema,
         kind: z.literal('directory'),
         entries: z.array(directoryEntrySchema).max(artifactLimits.directoryEntries),
         totalCount: z.number().int().nonnegative(),
         truncated: z.boolean(),
-        parentPath: z.string().min(1).max(4096).optional(),
+        parentPath: safeDirectoryPathSchema.optional(),
       })
       .strict(),
   ])
   .superRefine((value, ctx) => {
     if (value.kind === 'directory') {
+      if (
+        value.parentPath !== undefined &&
+        !isStrictAncestorArtifactPath(value.parentPath, value.path)
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['parentPath'],
+          message: 'parentPath must be a strict ancestor directory of path',
+        });
+      }
       if (value.totalCount < value.entries.length) {
         ctx.addIssue({
           code: 'custom',

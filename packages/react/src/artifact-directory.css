@@ -293,7 +293,7 @@
 }
 
 :where([data-pier-ui]) .pier-dir-entry-icon.is-image {
-  color: var(--tone-running, var(--dot-running, #047857));
+  color: var(--art-image);
 }
 
 :where([data-pier-ui]) .pier-dir-entry-icon.is-pdf {

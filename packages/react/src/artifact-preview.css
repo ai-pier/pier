@@ -15,6 +15,7 @@
   --art-muted: var(--ink-muted, var(--pier-muted, #6b7280));
   --art-link: var(--link-color, var(--pier-link, #2563eb));
   --art-folder: var(--tone-attention, #b45309);
+  --art-image: var(--tone-running, var(--pier-success, #047857));
   --art-notice-bg: var(--tone-attention-bg, #fffbeb);
   --art-notice-border: var(--tone-attention-border, rgba(217, 119, 6, 0.25));
   --art-danger: var(--tone-danger, var(--pier-error, #dc2626));
@@ -45,6 +46,7 @@
   --art-muted: var(--ink-muted, #9ca3af);
   --art-link: var(--link-color, #60a5fa);
   --art-folder: var(--tone-attention, #fbbf24);
+  --art-image: var(--tone-running, var(--pier-success, #34d399));
   --art-notice-bg: var(--tone-attention-bg, rgba(245, 158, 11, 0.12));
   --art-notice-border: var(--tone-attention-border, rgba(251, 191, 36, 0.24));
   --art-danger: var(--tone-danger, #f87171);

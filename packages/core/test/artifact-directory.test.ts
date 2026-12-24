@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { artifactLimits, classifyFileLinkIcon, type Message } from '../src/index.ts';
+import {
+  artifactLimits,
+  classifyFileLinkIcon,
+  isBroadStaticDirectoryPath,
+  type Message,
+} from '../src/index.ts';
 import {
   extractSessionArtifactReferences,
   isSensitiveArtifactPath,
@@ -276,7 +281,7 @@ test('readSessionArtifactFile directory sandbox blocks prefix collisions, escapi
   });
   await assert.rejects(() => readSessionArtifactFile('/etc/hosts', refs), {
     status: 403,
-    code: 'artifact_not_referenced',
+    code: 'artifact_forbidden',
   });
 
   // 4. Direct reads of sensitive files & descendants of sensitive segments -> 403 artifact_forbidden
@@ -308,4 +313,180 @@ test('readSessionArtifactFile directory sandbox blocks prefix collisions, escapi
       code: 'artifact_not_regular_file',
     });
   }
+});
+
+test('P0-1: recursive system sensitive prefixes and overly broad top-level directories are strictly blocked', async (t) => {
+  for (const sensitiveSystem of [
+    '/etc',
+    '/etc/passwd',
+    '/etc/sudoers.d',
+    '/etc/sudoers.d/custom',
+    '/private/etc',
+    '/private/etc/hosts',
+    '/proc',
+    '/proc/self/environ',
+    '/sys',
+    '/sys/class/net',
+    '/dev',
+    '/dev/null',
+    '/boot',
+    '/boot/grub',
+    '/root',
+    '/root/.bashrc',
+    '/run',
+    '/run/systemd',
+    '/var/run',
+    '/var/run/docker.sock',
+    '/private/var/run/syslog',
+    'C:\\Windows',
+    'C:\\Windows\\System32\\cmd.exe',
+  ]) {
+    assert.equal(
+      isSensitiveArtifactPath(sensitiveSystem),
+      true,
+      `expected sensitive system path blocked: ${sensitiveSystem}`,
+    );
+    await assert.rejects(() => readSessionArtifactFile(sensitiveSystem, [sensitiveSystem]), {
+      status: 403,
+      code: 'artifact_forbidden',
+    });
+  }
+
+  for (const broadStatic of [
+    '/home',
+    '/Users',
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/usr',
+    'C:\\Users',
+  ]) {
+    assert.equal(
+      isBroadStaticDirectoryPath(broadStatic),
+      true,
+      `expected broad top-level dir blocked: ${broadStatic}`,
+    );
+  }
+
+  // Broad top-level dirs (homedir, /tmp, /var) must NEVER enter allowedDirRealPaths
+  const home = homedir();
+  const root = await mkdtemp(join(tmpdir(), 'pier-broad-guard-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const unreferencedChild = join(root, 'unreferenced-sibling.txt');
+  const referencedProject = join(root, 'explicit-project');
+  const projectFile = join(referencedProject, 'index.ts');
+  await mkdir(referencedProject, { recursive: true });
+  await Promise.all([
+    writeFile(unreferencedChild, 'should not be reachable via /tmp'),
+    writeFile(projectFile, 'export const allowed = true;\n'),
+  ]);
+
+  const broadRefs = extractSessionArtifactReferences([
+    {
+      id: 'a1',
+      role: 'assistant',
+      text: [
+        `Broad refs: [home](${pathToFileURL(home).href}) [tmp](file:///tmp) [var](file:///var)`,
+        `Explicit child: [project](${pathToFileURL(referencedProject).href})`,
+      ].join('\n'),
+    },
+  ]);
+
+  for (const broadTarget of [home, '/tmp', '/var', '/usr', '/home']) {
+    await assert.rejects(() => readSessionArtifactFile(broadTarget, broadRefs), {
+      status: 403,
+      code: 'artifact_forbidden',
+    });
+  }
+
+  // Because /tmp did NOT enter allowedDirRealPaths, unreferenced files under /tmp stay blocked (403)
+  await assert.rejects(() => readSessionArtifactFile(unreferencedChild, broadRefs), {
+    status: 403,
+    code: 'artifact_not_referenced',
+  });
+
+  // Explicitly referenced child project directory and its files remain accessible
+  const projectListing = await readSessionArtifactFile(referencedProject, broadRefs);
+  assert.equal(projectListing.kind, 'directory');
+  assert.equal(projectListing.parentPath, undefined);
+  const loadedFile = await readSessionArtifactFile(projectFile, broadRefs);
+  assert.equal(loadedFile.kind, 'code');
+  assert.equal(loadedFile.content, 'export const allowed = true;\n');
+});
+
+test('P1-1 & P2-4: circular symlinks (ELOOP), oversized directory scan budget, and symlink flood budget', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dir-budget-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. Circular symlinks (loop-a -> loop-b -> loop-a)
+  const loopDir = join(root, 'loop-dir');
+  const loopA = join(loopDir, 'loop-a');
+  const loopB = join(loopDir, 'loop-b');
+  const okFile = join(loopDir, 'ok.txt');
+  await mkdir(loopDir, { recursive: true });
+  await Promise.all([
+    writeFile(okFile, 'still readable'),
+    symlink(loopB, loopA),
+    symlink(loopA, loopB),
+  ]);
+
+  const loopRefs = extractSessionArtifactReferences([
+    {
+      id: 'a1',
+      role: 'assistant',
+      text: `Check [loopDir](${pathToFileURL(loopDir).href}) and [loopA](${pathToFileURL(loopA).href})`,
+    },
+  ]);
+
+  const loopListing = await readSessionArtifactFile(loopDir, loopRefs);
+  assert.equal(loopListing.kind, 'directory');
+  assert.deepEqual(
+    loopListing.entries.map((e) => e.name),
+    ['ok.txt'],
+  );
+  await assert.rejects(() => readSessionArtifactFile(loopA, loopRefs), {
+    status: 403,
+    code: 'artifact_not_regular_file',
+  });
+  await assert.rejects(() => readSessionArtifactFile(loopB, loopRefs), {
+    status: 403,
+    code: 'artifact_not_regular_file',
+  });
+
+  // 2. Oversized directory exceeding directoryScanLimit (2000) stops cleanly with truncated=true
+  const hugeDir = join(root, 'huge-dir');
+  await mkdir(hugeDir, { recursive: true });
+  const totalHuge = artifactLimits.directoryScanLimit + 60;
+  for (let batch = 0; batch < totalHuge; batch += 200) {
+    const end = Math.min(totalHuge, batch + 200);
+    await Promise.all(
+      Array.from({ length: end - batch }, (_, idx) =>
+        writeFile(join(hugeDir, `f-${String(batch + idx).padStart(4, '0')}.txt`), ''),
+      ),
+    );
+  }
+  const hugeArtifact = await readSessionArtifactFile(hugeDir, [hugeDir]);
+  assert.equal(hugeArtifact.kind, 'directory');
+  assert.equal(hugeArtifact.entries.length, artifactLimits.directoryEntries);
+  assert.equal(hugeArtifact.truncated, true);
+  assert.ok(hugeArtifact.totalCount > hugeArtifact.entries.length);
+  assert.ok(hugeArtifact.totalCount <= artifactLimits.directoryScanLimit);
+
+  // 3. Symlink flood exceeding directorySymlinkResolveLimit (200) stops resolving cleanly with truncated=true
+  const symlinkFloodDir = join(root, 'symlink-flood');
+  await mkdir(symlinkFloodDir, { recursive: true });
+  const targetFile = join(symlinkFloodDir, 'real.txt');
+  await writeFile(targetFile, 'hello');
+  const totalLinks = artifactLimits.directorySymlinkResolveLimit + 40;
+  await Promise.all(
+    Array.from({ length: totalLinks }, (_, idx) =>
+      symlink(targetFile, join(symlinkFloodDir, `link-${String(idx).padStart(3, '0')}.txt`)),
+    ),
+  );
+  const floodArtifact = await readSessionArtifactFile(symlinkFloodDir, [symlinkFloodDir]);
+  assert.equal(floodArtifact.kind, 'directory');
+  assert.equal(floodArtifact.entries.length, artifactLimits.directoryEntries);
+  assert.equal(floodArtifact.truncated, true);
+  assert.ok(floodArtifact.totalCount > floodArtifact.entries.length);
 });

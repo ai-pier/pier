@@ -3,6 +3,8 @@ export const artifactLimits = {
   imageBytes: 5 * 1024 * 1024,
   pdfBytes: 20 * 1024 * 1024,
   directoryEntries: 200,
+  directoryScanLimit: 2000,
+  directorySymlinkResolveLimit: 200,
 } as const;
 
 export type SessionFileArtifactKind = 'html' | 'markdown' | 'code' | 'image' | 'pdf' | 'text';

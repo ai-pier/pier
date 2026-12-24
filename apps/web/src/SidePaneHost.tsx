@@ -23,6 +23,10 @@ export type SidePaneEntry =
       kind: 'artifact';
       sessionId: string;
       path: string;
+      /** Canonical resolved path returned by the server for subtitle display & Copy Path without triggering re-fetches. */
+      resolvedPath?: string;
+      /** Persisted sandbox directory roots so deep directory breadcrumbs survive tab switches. */
+      knownRoots?: readonly string[];
       name: string;
       startLine?: number;
       endLine?: number;
@@ -99,7 +103,15 @@ export function SidePaneHost({
     patch: Partial<
       Pick<
         Extract<SidePaneEntry, { kind: 'artifact' }>,
-        'path' | 'startLine' | 'endLine' | 'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
+        | 'path'
+        | 'resolvedPath'
+        | 'knownRoots'
+        | 'startLine'
+        | 'endLine'
+        | 'viewMode'
+        | 'refreshKey'
+        | 'artifactKind'
+        | 'name'
       >
     >,
   ): void;
@@ -117,7 +129,8 @@ export function SidePaneHost({
   for (const entry of entries) {
     if (entry.kind === 'artifact') {
       const canToggle = supportsSourceToggle(entry.name, entry.artifactKind);
-      const fullPath = entry.path + formatLineRange(entry.startLine, entry.endLine);
+      const displayPath = entry.resolvedPath ?? entry.path;
+      const fullPath = displayPath + formatLineRange(entry.startLine, entry.endLine);
       tabs.push({
         id: entry.id,
         title: entry.name,
@@ -170,7 +183,7 @@ export function SidePaneHost({
               aria-label={isEn ? 'Copy file path' : '复制路径'}
               title={isEn ? 'Copy path' : '复制路径'}
               onClick={() => {
-                void navigator.clipboard?.writeText(entry.path).then(() => {
+                void navigator.clipboard?.writeText(displayPath).then(() => {
                   setCopiedId(entry.id);
                   setTimeout(() => setCopiedId((cur) => (cur === entry.id ? '' : cur)), 1500);
                 });
@@ -200,24 +213,35 @@ export function SidePaneHost({
             viewMode={entry.viewMode}
             onViewModeChange={(viewMode) => onUpdateArtifact(entry.id, { viewMode })}
             onArtifactLoaded={(artifact) => {
+              const prevRoots = entry.knownRoots ?? [];
+              const nextRoots =
+                artifact.kind === 'directory' &&
+                !artifact.parentPath &&
+                !prevRoots.includes(artifact.path)
+                  ? [...prevRoots, artifact.path]
+                  : undefined;
               if (
                 artifact.kind !== entry.artifactKind ||
                 artifact.name !== entry.name ||
-                artifact.path !== entry.path
+                artifact.path !== entry.resolvedPath ||
+                nextRoots !== undefined
               ) {
                 onUpdateArtifact(entry.id, {
                   artifactKind: artifact.kind,
                   name: artifact.name,
-                  path: artifact.path,
+                  resolvedPath: artifact.path,
+                  ...(nextRoots !== undefined && { knownRoots: nextRoots }),
                 });
               }
             }}
             showToolbar={false}
             htmlSandboxUrl={appBase() + 'assets/pier-artifact-sandbox.html'}
+            knownRoots={entry.knownRoots}
             onOpenFile={(ref) => onOpenFile(entry.sessionId, ref)}
             onNavigatePath={(nextPath, nextName) =>
               onUpdateArtifact(entry.id, {
                 path: nextPath,
+                resolvedPath: undefined,
                 name: nextName,
                 startLine: undefined,
                 endLine: undefined,
