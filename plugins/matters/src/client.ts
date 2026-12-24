@@ -227,6 +227,15 @@ export class MattersClient {
       body: JSON.stringify(input),
     });
   }
+  async reorderMatters(matterIds: readonly string[], options: { signal?: AbortSignal } = {}) {
+    const res = await this.api.requestJson<{ matters: Matter[] }>('/api/matters/order', {
+      signal: options.signal,
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ matterIds: [...matterIds] }),
+    });
+    return res.matters;
+  }
   deleteMatter(
     matterId: string,
     opts: Partial<AtomicUndoDeleteGuard> & { signal?: AbortSignal } = {},

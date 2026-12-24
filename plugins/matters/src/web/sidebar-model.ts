@@ -8,6 +8,7 @@ import {
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import { compareMattersFixed } from './matter-order.ts';
 export const STANDALONE_SCOPE = '__standalone__';
 export const COORDINATORS_SCOPE = '__coordinators__';
 const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
@@ -95,6 +96,24 @@ export function isFocusVisibleSession(
   return true;
 }
 
+/**
+ * Whether a coordinator binding belongs in the primary active Leads view.
+ * Historical `workState === 'done'` coordinators (e.g. completed or handed-over leads)
+ * stay out of the active viewport unless currently running, needing attention, or in a live delegation.
+ */
+export function isActiveCoordinatorSession(
+  s: Session,
+  binding: MatterSessionBinding | undefined,
+  delegation: MatterDelegation | undefined,
+  needsHumanIds: ReadonlySet<string>,
+  dismissals?: Readonly<Record<string, string>>,
+): boolean {
+  if (!binding || binding.role !== 'coordinator' || binding.workState === 'archived') {
+    return false;
+  }
+  return isFocusVisibleSession(s, binding, delegation, needsHumanIds, dismissals);
+}
+
 export function isIdleArchivableSession(
   s: Session,
   binding: MatterSessionBinding | undefined,
@@ -121,6 +140,9 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     const list = childrenByParent.get(parentKey) ?? [];
     list.push(m);
     childrenByParent.set(parentKey, list);
+  }
+  for (const siblings of childrenByParent.values()) {
+    siblings.sort(compareMattersFixed);
   }
   const bindingBySession = new Map<string, MatterSessionBinding>();
   const bindingsByMatter = new Map<string, MatterSessionBinding[]>();

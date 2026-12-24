@@ -57,6 +57,7 @@ export type MatterRow = {
   title: string;
   summary: string;
   status: string;
+  sort_order?: number | string | null;
   owner_id: string | null;
   scope_key: string | null;
   source_group_key?: string | null;
@@ -322,6 +323,7 @@ export interface MattersStoreLike {
   subtreeIds(matterId: string): MaybePromise<Set<string>>;
   createMatter(input: CreateMatterInput): MaybePromise<Matter>;
   updateMatter(id: string, input: UpdateMatterInput): MaybePromise<Matter>;
+  reorderMatters(matterIds: readonly string[]): MaybePromise<Matter[]>;
   upsertContextPack(matterId: string, role: string, content: string): MaybePromise<Matter>;
   deleteContextPack(
     matterId: string,

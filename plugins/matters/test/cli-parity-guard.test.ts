@@ -50,6 +50,7 @@ const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
   'GET /matters/workspace': 'matter list',
   'GET /matters': 'matter list',
   'POST /matters': 'matter create',
+  'PUT /matters/order': 'matter reorder',
   'GET /matters/:matterId': 'matter show',
   'PATCH /matters/:matterId': 'matter update',
   'DELETE /matters/:matterId': 'matter delete',
@@ -563,6 +564,21 @@ test('new P0 Matters CLI commands execute end-to-end against live daemon routes'
     'Done',
   ])) as { status: string };
   assert.equal(closed.status, 'completed');
+
+  // 4b. pier matter reorder <matterIds...>
+  const reorderPeer = (await runCli(['matter', 'create', 'CLI Reorder Peer'])) as { id: string };
+  const reordered = (await runCli(['matter', 'reorder', reorderPeer.id, created.id])) as Array<{
+    id: string;
+    sortOrder?: number;
+  }>;
+  assert.deepEqual(
+    reordered.map((m) => [m.id, m.sortOrder]),
+    [
+      [reorderPeer.id, 0],
+      [created.id, 1],
+    ],
+  );
+  await runCli(['matter', 'delete', reorderPeer.id, '--yes']);
 
   // 5. pier matter delete <matterId> [--yes] [--json]
   await assert.rejects(() => runCli(['matter', 'delete', created.id]), /--yes/);

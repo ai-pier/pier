@@ -16,6 +16,7 @@ import {
   contextPackRolePattern,
   contextPacksPatchJsonSchema,
 } from '../context-pack.ts';
+import { MAX_REORDER_MATTERS } from '../store-order.ts';
 import type { MatterRouteContext } from './context.ts';
 import {
   uuidParam,
@@ -136,6 +137,38 @@ export function registerMatterRoutes(
       const matter = await store.createMatter({ ...req.body, ownerId });
       host.notifyWorkspaceChange();
       return matter;
+    },
+  );
+
+  api.put<{ Body: { matterIds: string[] } }>(
+    '/matters/order',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['matterIds'],
+          properties: {
+            matterIds: {
+              type: 'array',
+              minItems: 1,
+              maxItems: MAX_REORDER_MATTERS,
+              uniqueItems: true,
+              items: uuidParam,
+            },
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      for (const id of req.body.matterIds) {
+        const existing = await store.requireMatter(id);
+        await assertMatterAccess(req, 'write', existing);
+      }
+      const matters = await store.reorderMatters(req.body.matterIds);
+      host.notifyWorkspaceChange();
+      return { matters };
     },
   );
 

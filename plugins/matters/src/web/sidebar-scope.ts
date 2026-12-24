@@ -236,16 +236,20 @@ export function createSidebarScope(
       }
     }
     if (candidates.length === 0) return undefined;
-    // 2. Fallback to the most recently active unarchived coordinator (lastReplyAt || updatedAt desc).
+    // 2. Fallback to the most recently active unarchived coordinator (prefer workState === 'active' over 'done').
     const coordinators = candidates
       .filter((c) => c.binding.role === 'coordinator')
-      .sort(
-        (a, b) =>
+      .sort((a, b) => {
+        const aActive = a.binding.workState === 'active' ? 1 : 0;
+        const bActive = b.binding.workState === 'active' ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        return (
           compareMatterTimestamps(
             b.binding.lastReplyAt || b.session.updatedAt || '',
             a.binding.lastReplyAt || a.session.updatedAt || '',
-          ) || a.session.id.localeCompare(b.session.id),
-      );
+          ) || a.session.id.localeCompare(b.session.id)
+        );
+      });
     if (coordinators.length > 0) return coordinators[0].session.id;
     // 3. Fallback to the most recently active unarchived member session.
     const members = [...candidates].sort((a, b) => {

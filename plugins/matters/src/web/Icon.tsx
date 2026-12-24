@@ -29,6 +29,28 @@ const paths = {
   ),
   chevronRight: <path d="m9 18 6-6-6-6" />,
   chevronDown: <path d="m6 9 6 6 6-6" />,
+  chevronsUp: (
+    <g>
+      <path d="m17 11-5-5-5 5" />
+      <path d="m17 18-5-5-5 5" />
+    </g>
+  ),
+  chevronsDown: (
+    <g>
+      <path d="m7 6 5 5 5-5" />
+      <path d="m7 13 5 5 5-5" />
+    </g>
+  ),
+  gripVertical: (
+    <g>
+      <circle cx="9" cy="6" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="9" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="9" cy="18" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="6" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="18" r="1.25" fill="currentColor" stroke="none" />
+    </g>
+  ),
   layers: (
     <g>
       <path d="m12 3 9 4.5-9 4.5-9-4.5Z" />

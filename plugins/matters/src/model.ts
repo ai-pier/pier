@@ -175,6 +175,7 @@ export interface Matter {
   title: string;
   summary: string;
   status: MatterStatus;
+  sortOrder?: number;
   ownerId?: string;
   scopeKey?: string;
   sourceGroupKey?: string;

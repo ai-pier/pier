@@ -1,21 +1,62 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
 import type { Session } from '@ai-pier/core';
-import type { Matter, MatterSessionRole } from '../model.ts';
+import { compareMatterTimestamps, type Matter, type MatterSessionRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
-import { findRootMatterId, type MatterModel } from './sidebar-model.ts';
+import { findRootMatterId, maxTimestamp, type MatterModel } from './sidebar-model.ts';
+import { subscribeStorageKey } from './sidebar-storage.ts';
+import {
+  COORD_GROUPS_COLLAPSED_STORAGE_KEY,
+  compareMattersFixed,
+  computeReorderedSiblingIds,
+  readCoordCollapsedMap,
+  readCoordDoneExpanded,
+  readCoordGroupByMatter,
+  readMatterOrderMode,
+  subscribeCoordGroupByMatter,
+  subscribeMatterOrderMode,
+  writeCoordCollapsedMap,
+  writeCoordDoneExpanded,
+  writeCoordGroupByMatter,
+  writeMatterOrderMode,
+  type MatterOrderMode,
+} from './matter-order.ts';
+import { CoordinatorSectionHeader } from './CoordinatorSectionHeader.tsx';
+import {
+  SortableCoordinatorGroup,
+  type CoordinatorMatterGroup,
+} from './SortableCoordinatorGroup.tsx';
 import type { ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 
 export interface CoordinatorsByMatterListProps {
   entries: readonly ActiveCoordinatorEntry[];
+  doneEntries?: readonly ActiveCoordinatorEntry[];
+  rootMatters?: readonly Matter[];
   matterModel: MatterModel;
   isEn: boolean;
   showTopDivider?: boolean;
+  allowReorder?: boolean;
+  onReorderMatters?(orderedIds: readonly string[]): Promise<void> | void;
   onMarkCoordinatorRead(sessionId: string): void;
   onJumpToMatter?(rootId: string, drillId: string): void;
   renderSessionItem(
     s: Session,
     extra?: {
       role?: MatterSessionRole;
+      muted?: boolean;
       matterTag?: string;
       replyPreview?: string;
       unread?: boolean;
@@ -24,24 +65,54 @@ export interface CoordinatorsByMatterListProps {
   ): ReactNode;
 }
 
-interface CoordinatorMatterGroup {
-  matter: Matter;
-  entries: ActiveCoordinatorEntry[];
-  hasAttention: boolean;
-  hasUnread: boolean;
-  hasRunning: boolean;
+function compareGroupRecent(a: CoordinatorMatterGroup, b: CoordinatorMatterGroup): number {
+  const tier = (g: CoordinatorMatterGroup) =>
+    g.hasAttention ? 0 : g.hasUnread ? 1 : g.hasRunning ? 2 : 3;
+  const tierDiff = tier(a) - tier(b);
+  if (tierDiff !== 0) return tierDiff;
+  return (
+    compareMatterTimestamps(b.latestActivityAt, a.latestActivityAt) ||
+    compareMattersFixed(a.matter, b.matter)
+  );
 }
 
 export function CoordinatorsByMatterList({
   entries,
+  doneEntries = [],
+  rootMatters,
   matterModel,
   isEn,
   showTopDivider = true,
+  allowReorder = true,
+  onReorderMatters,
   onMarkCoordinatorRead,
   onJumpToMatter,
   renderSessionItem,
 }: CoordinatorsByMatterListProps) {
-  const [collapsedIds, setCollapsedIds] = useState<Readonly<Record<string, boolean>>>({});
+  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>(() =>
+    readCoordCollapsedMap(),
+  );
+  const [groupByMatter, setGroupByMatter] = useState<boolean>(() => readCoordGroupByMatter());
+  const [orderMode, setOrderMode] = useState<MatterOrderMode>(() => readMatterOrderMode());
+  const [doneExpanded, setDoneExpanded] = useState<boolean>(() => readCoordDoneExpanded());
+
+  useEffect(
+    () =>
+      subscribeStorageKey(COORD_GROUPS_COLLAPSED_STORAGE_KEY, () =>
+        setCollapsedIds(readCoordCollapsedMap()),
+      ),
+    [],
+  );
+  useEffect(
+    () => subscribeCoordGroupByMatter(() => setGroupByMatter(readCoordGroupByMatter())),
+    [],
+  );
+  useEffect(() => subscribeMatterOrderMode(() => setOrderMode(readMatterOrderMode())), []);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
   const groups = useMemo<CoordinatorMatterGroup[]>(() => {
     const byRoot = new Map<string, CoordinatorMatterGroup>();
@@ -56,6 +127,7 @@ export function CoordinatorsByMatterList({
           hasAttention: false,
           hasUnread: false,
           hasRunning: false,
+          latestActivityAt: '',
         };
         byRoot.set(rootMatter.id, group);
       }
@@ -63,95 +135,181 @@ export function CoordinatorsByMatterList({
       if (entry.attention) group.hasAttention = true;
       if (entry.unread) group.hasUnread = true;
       if (entry.running) group.hasRunning = true;
+      const entryTs = maxTimestamp(entry.binding.lastReplyAt, entry.session.updatedAt);
+      group.latestActivityAt = maxTimestamp(group.latestActivityAt, entryTs);
     }
-    return [...byRoot.values()];
-  }, [entries, matterModel]);
+    const list = [...byRoot.values()];
+    if (orderMode === 'recent') {
+      list.sort(compareGroupRecent);
+    } else {
+      list.sort((a, b) => compareMattersFixed(a.matter, b.matter));
+    }
+    return list;
+  }, [entries, matterModel, orderMode]);
+
+  const flatEntries = useMemo<readonly ActiveCoordinatorEntry[]>(() => {
+    if (orderMode === 'recent') return entries;
+    const rootRank = new Map<string, number>();
+    groups.forEach((group, idx) => rootRank.set(group.matter.id, idx));
+    return [...entries].sort((a, b) => {
+      const rootA = findRootMatterId(matterModel, a.matter.id) ?? a.matter.id;
+      const rootB = findRootMatterId(matterModel, b.matter.id) ?? b.matter.id;
+      const rankDiff = (rootRank.get(rootA) ?? 0) - (rootRank.get(rootB) ?? 0);
+      if (rankDiff !== 0) return rankDiff;
+      return 0;
+    });
+  }, [entries, groups, matterModel, orderMode]);
+
+  const allCollapsed =
+    groups.length > 0 && groups.every((group) => Boolean(collapsedIds[group.matter.id]));
+  const canDrag =
+    allowReorder &&
+    Boolean(onReorderMatters) &&
+    groupByMatter &&
+    orderMode === 'fixed' &&
+    groups.length > 1;
 
   const toggleGroup = (matterId: string) => {
-    setCollapsedIds((prev) => ({ ...prev, [matterId]: !prev[matterId] }));
+    setCollapsedIds((prev) => {
+      const next = { ...prev, [matterId]: !prev[matterId] };
+      writeCoordCollapsedMap(next);
+      return next;
+    });
+  };
+
+  const toggleCollapseAll = () => {
+    const nextCollapsed = !allCollapsed;
+    setCollapsedIds((prev) => {
+      const next = { ...prev };
+      for (const group of groups) {
+        next[group.matter.id] = nextCollapsed;
+      }
+      writeCoordCollapsedMap(next);
+      return next;
+    });
+  };
+
+  const handleGroupByMatterChange = (nextGrouped: boolean) => {
+    writeCoordGroupByMatter(nextGrouped);
+    setGroupByMatter(nextGrouped);
+  };
+
+  const handleOrderModeChange = (nextMode: MatterOrderMode) => {
+    writeMatterOrderMode(nextMode);
+    setOrderMode(nextMode);
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    if (!canDrag || !onReorderMatters) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const allSiblings =
+      rootMatters && rootMatters.length > 0
+        ? [...rootMatters].sort(compareMattersFixed)
+        : groups.map((g) => g.matter);
+    const nextIds = computeReorderedSiblingIds(allSiblings, String(active.id), String(over.id));
+    if (nextIds) {
+      void onReorderMatters(nextIds);
+    }
+  };
+
+  const toggleDoneExpanded = () => {
+    setDoneExpanded((prev) => {
+      const next = !prev;
+      writeCoordDoneExpanded(next);
+      return next;
+    });
   };
 
   return (
-    <div className="matter-coordinators-list" data-testid="matter-coordinators-list">
-      {showTopDivider && (
-        <div className="session-section-divider">
-          <span>{isEn ? 'Coordinators by Matter' : '按事项分组 · 主控会话'}</span>
-          <small>{entries.length}</small>
-        </div>
+    <div
+      className="matter-coordinators-list"
+      data-testid="matter-coordinators-list"
+      data-coord-layout={groupByMatter ? 'grouped' : 'flat'}
+      data-coord-order={orderMode}
+    >
+      {entries.length > 0 && (
+        <CoordinatorSectionHeader
+          isEn={isEn}
+          totalCount={entries.length}
+          groupCount={groups.length}
+          groupByMatter={groupByMatter}
+          orderMode={orderMode}
+          allCollapsed={allCollapsed}
+          showTitle={showTopDivider}
+          onToggleCollapseAll={toggleCollapseAll}
+          onChangeGroupByMatter={handleGroupByMatterChange}
+          onChangeOrderMode={handleOrderModeChange}
+        />
       )}
 
-      <div className="matter-coord-groups">
-        {groups.map((group) => {
-          const isCollapsed = Boolean(collapsedIds[group.matter.id]);
-          const dotTone = group.hasAttention
-            ? 'alert'
-            : group.hasUnread
-              ? 'unread'
-              : group.hasRunning
-                ? 'live'
-                : null;
-          return (
-            <section
-              key={group.matter.id}
-              className={`matter-coord-group${isCollapsed ? ' is-collapsed' : ''}`}
-              data-testid="matter-coord-group"
-              data-matter-id={group.matter.id}
-            >
-              <div className="matter-coord-group-head-row">
-                <button
-                  type="button"
-                  className="matter-coord-group-head"
-                  data-testid="matter-coord-group-header"
-                  aria-expanded={!isCollapsed}
-                  title={group.matter.title}
-                  onClick={() => toggleGroup(group.matter.id)}
-                >
-                  <span className="matter-coord-group-chevron" aria-hidden="true">
-                    <Icon name={isCollapsed ? 'chevronRight' : 'chevronDown'} size={11} />
-                  </span>
-                  <span className="matter-coord-group-folder" aria-hidden="true">
-                    <Icon name="folder" size={12} />
-                  </span>
-                  <span className="matter-coord-group-title">{group.matter.title}</span>
-                  {dotTone && (
-                    <span className={`matter-dot-only is-${dotTone}`} aria-hidden="true" />
-                  )}
-                  <span className="matter-coord-group-count">{group.entries.length}</span>
-                </button>
-                {onJumpToMatter && (
-                  <button
-                    type="button"
-                    className="matter-coord-group-jump"
-                    data-testid="matter-coord-group-jump"
-                    aria-label={
-                      isEn
-                        ? `Open matter ${group.matter.title}`
-                        : `进入事项「${group.matter.title}」`
-                    }
-                    title={isEn ? 'Open matter' : '进入该事项'}
-                    onClick={() => onJumpToMatter(group.matter.id, '')}
-                  >
-                    <Icon name="arrowRight" size={11} />
-                  </button>
-                )}
-              </div>
+      {entries.length === 0 ? (
+        <p className="matter-node-empty" data-testid="matter-coordinators-empty">
+          {isEn ? 'No active coordinator sessions yet.' : '当前各活跃事项暂无活跃主控会话'}
+        </p>
+      ) : groupByMatter ? (
+        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+          <SortableContext
+            items={groups.map((group) => group.matter.id)}
+            strategy={verticalListSortingStrategy}
+          >
+            <div className="matter-coord-groups">
+              {groups.map((group) => (
+                <SortableCoordinatorGroup
+                  key={group.matter.id}
+                  group={group}
+                  isCollapsed={Boolean(collapsedIds[group.matter.id])}
+                  draggable={canDrag}
+                  isEn={isEn}
+                  onToggleCollapse={toggleGroup}
+                  onMarkCoordinatorRead={onMarkCoordinatorRead}
+                  onJumpToMatter={onJumpToMatter}
+                  renderSessionItem={renderSessionItem}
+                />
+              ))}
+            </div>
+          </SortableContext>
+        </DndContext>
+      ) : (
+        <ul className="session-list" data-testid="matter-coord-flat-list">
+          {flatEntries.map(({ session, binding, matter, unread }) =>
+            renderSessionItem(session, {
+              matterTag: matter.title,
+              replyPreview: binding.lastReplyPreview,
+              unread,
+              onRowClick: () => onMarkCoordinatorRead(session.id),
+            }),
+          )}
+        </ul>
+      )}
 
-              {!isCollapsed && (
-                <ul className="session-list">
-                  {group.entries.map(({ session, binding, matter, unread }) =>
-                    renderSessionItem(session, {
-                      matterTag: matter.id !== group.matter.id ? matter.title : undefined,
-                      replyPreview: binding.lastReplyPreview,
-                      unread,
-                      onRowClick: () => onMarkCoordinatorRead(session.id),
-                    }),
-                  )}
-                </ul>
+      {doneEntries.length > 0 && (
+        <div className="matter-history-group matter-coord-done-group">
+          <button
+            type="button"
+            className="matter-history-toggle"
+            data-testid="matter-coord-done-toggle"
+            aria-expanded={doneExpanded}
+            onClick={toggleDoneExpanded}
+          >
+            <Icon name={doneExpanded ? 'chevronDown' : 'chevronRight'} size={12} />
+            <span>{isEn ? 'Completed leads' : '已完成主控'}</span>
+            <span className="matter-node-count">{doneEntries.length}</span>
+          </button>
+          {doneExpanded && (
+            <ul className="session-list" data-testid="matter-coord-done-list">
+              {doneEntries.map(({ session, binding, matter }) =>
+                renderSessionItem(session, {
+                  matterTag: matter.title,
+                  replyPreview: binding.lastReplyPreview,
+                  muted: true,
+                  onRowClick: () => onMarkCoordinatorRead(session.id),
+                }),
               )}
-            </section>
-          );
-        })}
-      </div>
+            </ul>
+          )}
+        </div>
+      )}
     </div>
   );
 }

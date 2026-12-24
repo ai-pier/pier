@@ -38,6 +38,7 @@ import {
   mapBinding,
   mapMatter,
 } from './store-logic.ts';
+import { MATTER_FIXED_ORDER_SQL, reorderMattersPostgres } from './store-order.ts';
 import {
   assignSessionPostgres,
   mutateContextPackPostgres,
@@ -333,7 +334,7 @@ export class PostgresMattersStore
     }
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
     const res = await this.db.query<MatterRow>(
-      `SELECT * FROM ${this.tables.matters}${where} ORDER BY updated_at DESC, created_at ASC`,
+      `SELECT * FROM ${this.tables.matters}${where} ORDER BY ${MATTER_FIXED_ORDER_SQL}`,
       params,
     );
     return res.rows.map(mapMatter);
@@ -626,6 +627,13 @@ export class PostgresMattersStore
     });
     this.touch();
     return mapMatter(row);
+  }
+
+  async reorderMatters(matterIds: readonly string[]): Promise<Matter[]> {
+    this.ensureOpen();
+    const updated = await reorderMattersPostgres(this.db, this.tables, matterIds);
+    this.touch();
+    return updated;
   }
 
   async upsertContextPack(matterId: string, rawRole: string, rawContent: string): Promise<Matter> {

@@ -3,6 +3,7 @@
 @import './styles/workspace.css';
 @import './styles/parallel-tree.css';
 @import './styles/picker.css';
+@import './styles/coordinators.css';
 @import './styles/badges.css';
 @import './styles/drawer.css';
 @import './styles/drawer-binding.css';

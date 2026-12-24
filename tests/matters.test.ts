@@ -5046,33 +5046,40 @@ test(
     assert.equal(await page.locator(`[data-session-id="${memberAId}"]`).count(), 0);
     assert.equal(await page.locator(`[data-session-id="${standaloneId}"]`).count(), 0);
 
-    // Coordinators are grouped by root Matter; group with unread coordinator sorts first!
+    // Coordinators are grouped by root Matter in stable fixed order (createdAt ASC):
+    // Matter A stays first and Matter B stays second even when Matter B receives an unread reply!
     const coordGroups = coordList.getByTestId('matter-coord-group');
     assert.equal(await coordGroups.count(), 2, 'Expected 2 Matter groups in Leads tab');
     const firstGroup = coordGroups.nth(0);
-    assert.equal(await firstGroup.getAttribute('data-matter-id'), matterB.id);
-    await firstGroup
+    const secondGroup = coordGroups.nth(1);
+    assert.equal(await firstGroup.getAttribute('data-matter-id'), matterA.id);
+    assert.equal(await secondGroup.getAttribute('data-matter-id'), matterB.id);
+    await secondGroup
       .getByTestId('matter-coord-group-header')
       .filter({ hasText: 'Release Ops' })
       .waitFor();
 
-    const coordIdsInOrder = await coordList
+    const matterBCoordIdsInOrder = await secondGroup
       .locator('[data-testid="session-row"]')
       .evaluateAll((els) => els.map((el) => el.getAttribute('data-session-id')));
-    assert.equal(coordIdsInOrder[0], coordBRecentId, 'Unread coordinator must sort first');
-    assert.equal(coordIdsInOrder.length, 3);
+    assert.equal(
+      matterBCoordIdsInOrder[0],
+      coordBRecentId,
+      'Unread coordinator must sort first inside its Matter group',
+    );
+    assert.equal(await coordList.locator('[data-testid="session-row"]').count(), 3);
 
-    const unreadItem = firstGroup.locator('li.session-item[data-coord-unread="true"]');
+    const unreadItem = secondGroup.locator('li.session-item[data-coord-unread="true"]');
     assert.equal(await unreadItem.count(), 1);
     await unreadItem
       .locator('.row-subtitle', { hasText: '发布检查通过：所有回归单测绿灯，可随时切流上线。' })
       .waitFor();
 
     // Collapsing and re-expanding a Matter group hides/restores its coordinators cleanly
-    await firstGroup.getByTestId('matter-coord-group-header').click();
-    assert.equal(await firstGroup.locator('[data-testid="session-row"]').count(), 0);
-    await firstGroup.getByTestId('matter-coord-group-header').click();
-    assert.equal(await firstGroup.locator('[data-testid="session-row"]').count(), 2);
+    await secondGroup.getByTestId('matter-coord-group-header').click();
+    assert.equal(await secondGroup.locator('[data-testid="session-row"]').count(), 0);
+    await secondGroup.getByTestId('matter-coord-group-header').click();
+    assert.equal(await secondGroup.locator('[data-testid="session-row"]').count(), 2);
 
     // Click unread coordinator -> switches right conversation, stays in「主控」tab, and immediately clears blue dot!
     await page.locator(`[data-session-id="${coordBRecentId}"]`).click();
@@ -5138,18 +5145,19 @@ test(
     await page.getByTestId('matter-scope-coordinators').click();
     await coordList.waitFor();
 
-    // 8. Attention priority: waiting-approval coordinator turns dot orange and sorts first
+    // 8. Attention priority: waiting-approval coordinator turns dot orange and sorts first inside its Matter group (without jumping Matter group order)
     mock.setActivity(coordBOldRec.nativeId, 'waiting-approval');
     await waitFor(
       async () =>
         (await page.getByTestId('matter-coordinators-dot').getAttribute('data-tone')) === 'alert',
     );
     await waitFor(async () => {
-      const firstId = await coordList
+      const firstIdInMatterB = await coordList
+        .locator(`[data-testid="matter-coord-group"][data-matter-id="${matterB.id}"]`)
         .locator('[data-testid="session-row"]')
         .first()
         .getAttribute('data-session-id');
-      return firstId === coordBOldId;
+      return firstIdInMatterB === coordBOldId;
     });
 
     // 9. Mobile viewport (390x844) single-row top bar check (the session list is the mobile root)
