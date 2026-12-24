@@ -211,7 +211,12 @@ export function SidebarTree(props: SidebarProps) {
       const s = allById.get(b.sessionId);
       if (!matter || !s) continue;
       const del = matterModel.delegationByChild.get(b.sessionId);
-      const attention = isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals);
+      const supervisedDelegations = matterModel.delegationsBySupervisor.get(b.sessionId);
+      const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId);
+      const hasSupervisedAttention = (needsHumanSupervised?.length ?? 0) > 0;
+      const unread = isCoordinatorUnread(b, coordReadAt);
+      const attention =
+        isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) || hasSupervisedAttention;
       const running = isLiveRunning(s);
       const isActive = isActiveCoordinatorSession(
         s,
@@ -219,13 +224,18 @@ export function SidebarTree(props: SidebarProps) {
         del,
         matterModel.needsHumanSessionIds,
         dismissals,
+        {
+          supervisedDelegations,
+          needsHumanSupervised,
+          unread,
+        },
       );
       const entry: ActiveCoordinatorEntry = {
         session: s,
         binding: b,
         matter,
         attention,
-        unread: isActive && isCoordinatorUnread(b, coordReadAt),
+        unread,
         running,
       };
       if (isActive) active.push(entry);

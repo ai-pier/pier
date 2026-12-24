@@ -357,6 +357,10 @@
     width: 40px;
     height: 40px;
   }
+
+  .matter-coord-done-group .matter-history-toggle {
+    min-height: 40px;
+  }
 }
 
 @media (hover: none) {

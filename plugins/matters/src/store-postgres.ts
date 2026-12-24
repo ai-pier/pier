@@ -584,7 +584,8 @@ export class PostgresMattersStore
       if (!curRes.rows[0]) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
       const current = mapMatter(curRes.rows[0]);
       const v = prepareUpdateMatterValues(current, input);
-      if (v.parentId !== current.parentId) {
+      const reparented = v.parentId !== current.parentId;
+      if (reparented) {
         await this.assertValidParent(id, v.parentId, tx);
       }
       await tx.query(manualOverrideSQL(this.tables.intakes, 'created_matter_id=$1'), [id]);
@@ -599,7 +600,9 @@ export class PostgresMattersStore
       const now = new Date().toISOString();
       const res = await tx.query<MatterRow>(
         `UPDATE ${this.tables.matters}
-            SET parent_id = $1, title = $2, summary = $3, status = $4, scope_key = $5,
+            SET parent_id = $1,
+                sort_order = CASE WHEN $15 THEN NULL ELSE sort_order END,
+                title = $2, summary = $3, status = $4, scope_key = $5,
                 default_max_auto_rounds = $6, auto_wake_supervisors = $7,
                 default_permission_mode = $8, callback_batch_window_ms = $9,
                 default_stall_timeout_ms = $10, stall_escalation_alerts = $11,
@@ -621,6 +624,7 @@ export class PostgresMattersStore
           v.contextPacksJson,
           now,
           id,
+          reparented,
         ],
       );
       return res.rows[0];
@@ -671,7 +675,7 @@ export class PostgresMattersStore
     if (!current) return false;
     await this.db.transaction(async (tx) => {
       await tx.query(
-        `UPDATE ${this.tables.matters} SET parent_id = $1, updated_at = $2 WHERE parent_id = $3`,
+        `UPDATE ${this.tables.matters} SET parent_id = $1, sort_order = NULL, updated_at = $2 WHERE parent_id = $3`,
         [current.parentId, new Date().toISOString(), id],
       );
       await tx.query(`DELETE FROM ${this.tables.matters} WHERE id = $1`, [id]);

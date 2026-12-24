@@ -21,7 +21,8 @@ import { subscribeStorageKey } from './sidebar-storage.ts';
 import {
   COORD_GROUPS_COLLAPSED_STORAGE_KEY,
   compareMattersFixed,
-  computeReorderedSiblingIds,
+  computeSameScopeReorderedRootIds,
+  pruneCollapsedMap,
   readCoordCollapsedMap,
   readCoordDoneExpanded,
   readCoordGroupByMatter,
@@ -109,6 +110,18 @@ export function CoordinatorsByMatterList({
   );
   useEffect(() => subscribeMatterOrderMode(() => setOrderMode(readMatterOrderMode())), []);
 
+  // Prune archived/deleted matter IDs from persisted collapsed state so localStorage stays bounded.
+  useEffect(() => {
+    if (matterModel.activeMatters.length === 0) return;
+    const validIds = new Set(matterModel.matterById.keys());
+    setCollapsedIds((prev) => {
+      const pruned = pruneCollapsedMap(prev, validIds);
+      if (Object.keys(pruned).length === Object.keys(prev).length) return prev;
+      writeCoordCollapsedMap(pruned);
+      return pruned;
+    });
+  }, [matterModel]);
+
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -162,16 +175,30 @@ export function CoordinatorsByMatterList({
 
   const allCollapsed =
     groups.length > 0 && groups.every((group) => Boolean(collapsedIds[group.matter.id]));
-  const canDrag =
-    allowReorder &&
-    Boolean(onReorderMatters) &&
-    groupByMatter &&
-    orderMode === 'fixed' &&
-    groups.length > 1;
+  const reorderEnabled =
+    allowReorder && Boolean(onReorderMatters) && groupByMatter && orderMode === 'fixed';
+
+  // Only true root matters (parentId === null) with >= 2 visible same-owner siblings are draggable.
+  const trueRootCountByOwner = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const group of groups) {
+      if (group.matter.parentId !== null) continue;
+      const key = group.matter.ownerId ?? '';
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [groups]);
+
+  const isGroupDraggable = (matter: Matter): boolean =>
+    reorderEnabled &&
+    matter.parentId === null &&
+    (trueRootCountByOwner.get(matter.ownerId ?? '') ?? 0) > 1;
 
   const toggleGroup = (matterId: string) => {
     setCollapsedIds((prev) => {
-      const next = { ...prev, [matterId]: !prev[matterId] };
+      const next = { ...prev };
+      if (next[matterId]) delete next[matterId];
+      else next[matterId] = true;
       writeCoordCollapsedMap(next);
       return next;
     });
@@ -182,7 +209,8 @@ export function CoordinatorsByMatterList({
     setCollapsedIds((prev) => {
       const next = { ...prev };
       for (const group of groups) {
-        next[group.matter.id] = nextCollapsed;
+        if (nextCollapsed) next[group.matter.id] = true;
+        else delete next[group.matter.id];
       }
       writeCoordCollapsedMap(next);
       return next;
@@ -200,14 +228,14 @@ export function CoordinatorsByMatterList({
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
-    if (!canDrag || !onReorderMatters) return;
+    if (!reorderEnabled || !onReorderMatters) return;
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const allSiblings =
-      rootMatters && rootMatters.length > 0
-        ? [...rootMatters].sort(compareMattersFixed)
-        : groups.map((g) => g.matter);
-    const nextIds = computeReorderedSiblingIds(allSiblings, String(active.id), String(over.id));
+    const activeMatter = groups.find((g) => g.matter.id === String(active.id))?.matter;
+    const overMatter = groups.find((g) => g.matter.id === String(over.id))?.matter;
+    const allRootCandidates =
+      rootMatters && rootMatters.length > 0 ? rootMatters : groups.map((g) => g.matter);
+    const nextIds = computeSameScopeReorderedRootIds(allRootCandidates, activeMatter, overMatter);
     if (nextIds) {
       void onReorderMatters(nextIds);
     }
@@ -250,7 +278,9 @@ export function CoordinatorsByMatterList({
       ) : groupByMatter ? (
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
           <SortableContext
-            items={groups.map((group) => group.matter.id)}
+            items={groups
+              .filter((group) => isGroupDraggable(group.matter))
+              .map((group) => group.matter.id)}
             strategy={verticalListSortingStrategy}
           >
             <div className="matter-coord-groups">
@@ -259,7 +289,7 @@ export function CoordinatorsByMatterList({
                   key={group.matter.id}
                   group={group}
                   isCollapsed={Boolean(collapsedIds[group.matter.id])}
-                  draggable={canDrag}
+                  draggable={isGroupDraggable(group.matter)}
                   isEn={isEn}
                   onToggleCollapse={toggleGroup}
                   onMarkCoordinatorRead={onMarkCoordinatorRead}

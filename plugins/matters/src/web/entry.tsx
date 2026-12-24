@@ -14,7 +14,7 @@ import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { isFocusVisibleSession, model, STANDALONE_SCOPE } from './sidebar-model.ts';
-import { applyOptimisticMatterOrder } from './matter-order.ts';
+import { createMatterReorderController } from './matter-reorder-controller.ts';
 import { subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import { createQuickPromoteController } from './quick-promote-controller.ts';
 import {
@@ -285,28 +285,23 @@ export function register(host: PierWebPluginHost) {
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
     host.refreshCatalog();
   }
-  let reorderSeq = 0;
-  async function reorderMatters(orderedIds: readonly string[]) {
-    const prev = workspace;
-    if (!prev || orderedIds.length === 0) return;
-    const seq = ++reorderSeq;
-    clearActionError();
-    const optimistic = applyOptimisticMatterOrder(prev, orderedIds);
-    cache.setQueryData(['matters-workspace'], optimistic);
-    try {
-      await client.reorderMatters(orderedIds);
-      if (seq === reorderSeq) {
-        await refreshWorkspaceNow();
-      }
-    } catch (err) {
-      if (seq === reorderSeq) {
-        cache.setQueryData(['matters-workspace'], prev);
-        showActionError(err, {
-          zh: '保存事项顺序失败',
-          en: 'Failed to save matter order',
-        });
-      }
-    }
+  const reorderCtrl = createMatterReorderController({
+    getWorkspace: () => workspace,
+    setWorkspace: (next) => {
+      cache.setQueryData(['matters-workspace'], next);
+    },
+    submit: (orderedIds) => client.reorderMatters(orderedIds),
+    refetchWorkspace: () => refreshWorkspaceNow(),
+    onBeforeSubmit: clearActionError,
+    onError: (err) => {
+      showActionError(err, {
+        zh: '保存事项顺序失败',
+        en: 'Failed to save matter order',
+      });
+    },
+  });
+  function reorderMatters(orderedIds: readonly string[]) {
+    return reorderCtrl.reorder(orderedIds);
   }
 
   const getWorkspace = () => workspace;

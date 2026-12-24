@@ -152,6 +152,7 @@ test(
     mock.addSession('lead-beta', 'Beta Release Lead', '2026-12-24T08:10:00.000Z');
     mock.addSession('lead-beta-sub-done', 'Beta Old Sub Lead', '2026-12-16T08:00:00.000Z');
     mock.addSession('lead-gamma', 'Gamma Ops Lead', '2026-12-24T08:20:00.000Z');
+    mock.addSession('lead-promoted-sub', 'Promoted Sub Lead', '2026-12-24T08:25:00.000Z');
     mock.addSession('solo-1', 'Standalone Chat', '2026-12-24T08:30:00.000Z');
 
     const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
@@ -183,6 +184,7 @@ test(
     const leadBetaId = byNative.get('lead-beta')!;
     const leadBetaSubDoneId = byNative.get('lead-beta-sub-done')!;
     const leadGammaId = byNative.get('lead-gamma')!;
+    const leadPromotedSubId = byNative.get('lead-promoted-sub')!;
 
     // Create 4 root matters in strict creation order (including 1 empty hidden root between Beta & Gamma).
     const matterAlpha = await matters.createMatter({ title: 'Alpha Core' });
@@ -192,6 +194,13 @@ test(
     const matterEmpty = await matters.createMatter({ title: 'Quiet Empty Matter' });
     await new Promise((r) => setTimeout(r, 15));
     const matterGamma = await matters.createMatter({ title: 'Gamma Infra' });
+    const archivedParent = await matters.createMatter({ title: 'Archived Parent' });
+    await new Promise((r) => setTimeout(r, 15));
+    const promotedChildMatter = await matters.createMatter({
+      title: 'Promoted Orphan Child',
+      parentId: archivedParent.id,
+    });
+    await matters.updateMatter(archivedParent.id, { status: 'archived' });
     const matterBetaSub = await matters.createMatter({
       title: 'Beta Dec16 Sub',
       parentId: matterBeta.id,
@@ -226,6 +235,11 @@ test(
       role: 'coordinator',
       contextMode: 'collaborate',
     });
+    await matters.assignSessionMatter(promotedChildMatter.id, {
+      sessionId: leadPromotedSubId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
 
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -250,12 +264,21 @@ test(
     const coordList = page.getByTestId('matter-coordinators-list');
     await coordList.waitFor();
 
-    // 1. Fixed default order [Alpha, Beta, Gamma] & historical done leads excluded from active viewport.
+    // 1. Fixed default order [Alpha, Beta, Gamma, PromotedChild] & historical done leads excluded from active viewport.
     assert.deepEqual(await getGroupMatterIds(page), [
       matterAlpha.id,
       matterBeta.id,
       matterGamma.id,
+      promotedChildMatter.id,
     ]);
+    // Promoted sub-matter (archived parent, parentId !== null) must NOT expose a drag handle (prevents 400 on root reorder).
+    assert.equal(
+      await page
+        .locator(`[data-testid="matter-coord-group"][data-matter-id="${promotedChildMatter.id}"]`)
+        .getByTestId('matter-coord-drag-handle')
+        .count(),
+      0,
+    );
     assert.equal(await coordList.locator(`[data-session-id="${leadAlphaDoneId}"]`).count(), 0);
     assert.equal(await coordList.locator(`[data-session-id="${leadBetaSubDoneId}"]`).count(), 0);
 
@@ -287,7 +310,7 @@ test(
     );
     assert.deepEqual(
       await getGroupMatterIds(page),
-      [matterAlpha.id, matterBeta.id, matterGamma.id],
+      [matterAlpha.id, matterBeta.id, matterGamma.id, promotedChildMatter.id],
       'New messages & alerts must NOT cause matter groups to jump in fixed mode',
     );
 
@@ -318,10 +341,18 @@ test(
     assert.equal(await collapseAllBtn.getAttribute('data-state'), 'collapsed');
     assert.equal(await coordList.locator('[data-testid="session-row"]').count(), 0);
 
-    // One-click Expand All -> restores all 3 groups.
+    // One-click Expand All -> restores all 4 groups & clears falsy keys from localStorage cleanly.
     await collapseAllBtn.click();
     assert.equal(await collapseAllBtn.getAttribute('data-state'), 'expanded');
-    assert.equal(await coordList.locator('[data-testid="session-row"]').count(), 3);
+    assert.equal(await coordList.locator('[data-testid="session-row"]').count(), 4);
+    const collapsedStorageAfterExpand = await page.evaluate(() =>
+      window.localStorage.getItem('pier.matters.sidebar.coordGroupsCollapsed.v1'),
+    );
+    assert.equal(
+      collapsedStorageAfterExpand,
+      null,
+      'Expanding all groups must remove empty collapsed map from localStorage',
+    );
 
     // 4. Restrained view options menu: Flat list toggle & Recent Activity sort toggle.
     await page.getByTestId('matter-coord-view-menu-btn').click();
@@ -339,18 +370,24 @@ test(
     await page.getByTestId('matter-coord-opt-recent').click();
     await waitFor(async () => {
       const ids = await getGroupMatterIds(page);
-      return ids[0] === matterBeta.id && ids[1] === matterGamma.id && ids[2] === matterAlpha.id;
+      return (
+        ids[0] === matterBeta.id &&
+        ids[1] === matterGamma.id &&
+        ids[2] === promotedChildMatter.id &&
+        ids[3] === matterAlpha.id
+      );
     });
     // Drag handles are hidden in recent-activity mode.
     assert.equal(await page.getByTestId('matter-coord-drag-handle').count(), 0);
 
-    // Switch back to fixed order -> returns to [Alpha, Beta, Gamma] with drag handles enabled.
+    // Switch back to fixed order -> returns to [Alpha, Beta, Gamma, PromotedChild] with 3 true-root drag handles enabled.
     await page.getByTestId('matter-coord-view-menu-btn').click();
     await page.getByTestId('matter-coord-opt-fixed').click();
     assert.deepEqual(await getGroupMatterIds(page), [
       matterAlpha.id,
       matterBeta.id,
       matterGamma.id,
+      promotedChildMatter.id,
     ]);
     assert.equal(await page.getByTestId('matter-coord-drag-handle').count(), 3);
 
@@ -368,13 +405,14 @@ test(
       return ids[0] === matterGamma.id && ids[1] === matterAlpha.id && ids[2] === matterBeta.id;
     });
 
-    // Reload desktop -> persisted [Gamma, Alpha, Beta].
+    // Reload desktop -> persisted [Gamma, Alpha, Beta, PromotedChild].
     await page.reload();
     await page.waitForSelector('[data-testid="matter-coordinators-list"]');
     assert.deepEqual(await getGroupMatterIds(page), [
       matterGamma.id,
       matterAlpha.id,
       matterBeta.id,
+      promotedChildMatter.id,
     ]);
 
     // Verify hidden root matter (matterEmpty) was preserved without sortOrder collision in DB.
@@ -396,13 +434,23 @@ test(
     );
     await gammaHandle.focus();
     await page.keyboard.press('Space');
-    await page
-      .locator(
-        `[data-testid="matter-coord-group"][data-matter-id="${matterGamma.id}"][data-dragging="true"]`,
-      )
-      .waitFor();
+    const draggingGamma = page.locator(
+      `[data-testid="matter-coord-group"][data-matter-id="${matterGamma.id}"][data-dragging="true"]`,
+    );
+    await draggingGamma.waitFor();
+    // Wait two animation frames so dnd-kit finishes measuring droppable rects before ArrowDown.
+    await page.evaluate(
+      () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+    );
+    const alphaGroup = page.locator(
+      `[data-testid="matter-coord-group"][data-matter-id="${matterAlpha.id}"]`,
+    );
     await page.keyboard.press('ArrowDown');
-    await new Promise((r) => setTimeout(r, 80));
+    // Wait until dnd-kit resolves `over = matterAlpha` (Alpha shifts upward out of the way).
+    await waitFor(async () => {
+      const transform = await alphaGroup.evaluate((el) => (el as HTMLElement).style.transform);
+      return Boolean(transform && !/^translate3d\(0px,\s*0px,\s*0(?:px)?\)$/.test(transform));
+    });
     await page.keyboard.press('Space');
     await kbReorderSynced;
     await waitFor(async () => {
@@ -443,10 +491,11 @@ test(
           matterAlpha.id,
           matterGamma.id,
           matterBeta.id,
+          promotedChildMatter.id,
         ]);
       }
 
-      // Verify >= 40px mobile touch targets & zero horizontal overflow.
+      // Verify >= 40px mobile touch targets (including Completed Leads toggle) & zero horizontal overflow.
       const mobileGeom = await mobilePage.evaluate(() => {
         const list = document.querySelector<HTMLElement>(
           '[data-testid="matter-coordinators-list"]',
@@ -464,6 +513,9 @@ test(
           '[data-testid="matter-coord-group-header"]',
         );
         const jump = document.querySelector<HTMLElement>('[data-testid="matter-coord-group-jump"]');
+        const doneToggleEl = document.querySelector<HTMLElement>(
+          '[data-testid="matter-coord-done-toggle"]',
+        );
         return {
           docOverflow: document.documentElement.scrollWidth > window.innerWidth,
           listOverflow: !!list && list.scrollWidth > list.clientWidth + 1,
@@ -473,6 +525,7 @@ test(
           handleTouchAction: handle ? getComputedStyle(handle).touchAction : '',
           headH: head?.getBoundingClientRect().height ?? 0,
           jumpH: jump?.getBoundingClientRect().height ?? 0,
+          doneToggleH: doneToggleEl?.getBoundingClientRect().height ?? 0,
         };
       });
       assert.equal(mobileGeom.docOverflow, false, `mobile-${theme} document horizontal overflow`);
@@ -497,6 +550,10 @@ test(
       assert.ok(
         mobileGeom.jumpH >= 40,
         `mobile-${theme} jump button height ${mobileGeom.jumpH} < 40`,
+      );
+      assert.ok(
+        mobileGeom.doneToggleH >= 40,
+        `mobile-${theme} done-leads toggle height ${mobileGeom.doneToggleH} < 40`,
       );
 
       // Menu popover fits cleanly within 390px viewport.
@@ -526,6 +583,7 @@ test(
           matterBeta.id,
           matterAlpha.id,
           matterGamma.id,
+          promotedChildMatter.id,
         ]);
       }
 

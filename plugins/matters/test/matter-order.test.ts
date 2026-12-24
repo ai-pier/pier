@@ -1,33 +1,58 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import type { Session } from '@ai-pier/core';
+import { PierError, type Adapter, type NativeSession, type Session } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
-import type { Matter, MatterSessionBinding, MatterWorkspaceSnapshot } from '../src/model.ts';
-import { MattersStore, PostgresMattersStore } from '../src/index.ts';
+import { PierService } from '@ai-pier/core/service';
+import { PierClient } from '@ai-pier/sdk';
+import { SendJournal } from '../../../apps/daemon/src/journal.ts';
+import { buildServer } from '../../../apps/daemon/src/server.ts';
+import { createPierHub } from '../../../packages/hub/src/index.ts';
+import type {
+  Matter,
+  MatterDelegation,
+  MatterSessionBinding,
+  MatterWorkspaceSnapshot,
+} from '../src/model.ts';
+import {
+  createMattersPlugin,
+  MattersClient,
+  MattersStore,
+  PostgresMattersStore,
+} from '../src/index.ts';
 import {
   applyOptimisticMatterOrder,
   compareMattersFixed,
   computeReorderedSiblingIds,
+  computeSameScopeReorderedRootIds,
+  pruneCollapsedMap,
 } from '../src/web/matter-order.ts';
+import { createMatterReorderController } from '../src/web/matter-reorder-controller.ts';
 import { isActiveCoordinatorSession } from '../src/web/sidebar-model.ts';
 
 function makeMatter(
   id: string,
   title: string,
   createdAt: string,
-  opts: { sortOrder?: number; updatedAt?: string } = {},
+  opts: {
+    parentId?: string | null;
+    ownerId?: string;
+    sortOrder?: number;
+    updatedAt?: string;
+  } = {},
 ): Matter {
   return {
     id,
-    parentId: null,
+    parentId: opts.parentId ?? null,
     title,
     summary: '',
     status: 'active',
+    ...(opts.ownerId && { ownerId: opts.ownerId }),
     ...(opts.sortOrder !== undefined && { sortOrder: opts.sortOrder }),
     policy: { defaultMaxAutoRounds: 5, autoWakeSupervisors: true },
     createdAt,
@@ -51,7 +76,26 @@ function makeSession(
   };
 }
 
-test('matter-order pure helpers: compareMattersFixed, computeReorderedSiblingIds, applyOptimisticMatterOrder', () => {
+function makeDelegation(status: MatterDelegation['status']): MatterDelegation {
+  const now = '2026-12-24T10:00:00.000Z';
+  return {
+    id: `del-${status}`,
+    matterId: 'm-1',
+    supervisorSessionId: 's-1',
+    childSessionId: 's-child',
+    goal: 'Subtask',
+    status,
+    autoRounds: 0,
+    maxAutoRounds: 5,
+    escalationRevision: 0,
+    inputRev: 1,
+    pendingCallback: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+test('matter-order pure helpers: fixed compare, same-scope root reorder, collapsed pruning & optimistic update', () => {
   const m1 = makeMatter('m-1', 'Alpha', '2026-12-20T01:00:00.000Z', {
     updatedAt: '2026-12-20T01:00:00.000Z',
   });
@@ -65,7 +109,6 @@ test('matter-order pure helpers: compareMattersFixed, computeReorderedSiblingIds
     sortOrder: 1,
   });
 
-  // Explicit sortOrder comes first ascending; unordered items follow by createdAt ascending (ignoring updatedAt!).
   const sorted = [m2, m1, m4, m3].sort(compareMattersFixed);
   assert.deepEqual(
     sorted.map((m) => m.id),
@@ -96,6 +139,29 @@ test('matter-order pure helpers: compareMattersFixed, computeReorderedSiblingIds
   ]);
   assert.equal(computeReorderedSiblingIds(all, 'm-1', 'm-1'), null);
 
+  // Same-scope root reorder excludes promoted sub-matters (archived parent) & cross-owner matters.
+  const aliceRoot1 = makeMatter('a-1', 'A1', '2026-12-20T01:00:00.000Z', { ownerId: 'alice' });
+  const aliceRoot2 = makeMatter('a-2', 'A2', '2026-12-20T02:00:00.000Z', { ownerId: 'alice' });
+  const promotedChild = makeMatter('a-sub', 'Promoted Sub', '2026-12-20T03:00:00.000Z', {
+    parentId: 'archived-parent',
+    ownerId: 'alice',
+  });
+  const bobRoot = makeMatter('b-1', 'B1', '2026-12-20T04:00:00.000Z', { ownerId: 'bob' });
+  const mixedRoots = [aliceRoot1, aliceRoot2, promotedChild, bobRoot];
+  assert.deepEqual(computeSameScopeReorderedRootIds(mixedRoots, aliceRoot2, aliceRoot1), [
+    'a-2',
+    'a-1',
+  ]);
+  assert.equal(computeSameScopeReorderedRootIds(mixedRoots, promotedChild, aliceRoot1), null);
+  assert.equal(computeSameScopeReorderedRootIds(mixedRoots, aliceRoot1, promotedChild), null);
+  assert.equal(computeSameScopeReorderedRootIds(mixedRoots, aliceRoot1, bobRoot), null);
+
+  // pruneCollapsedMap removes falsy flags and stale/archived matter IDs.
+  assert.deepEqual(
+    pruneCollapsedMap({ 'm-1': true, 'm-2': false, 'm-stale': true }, new Set(['m-1', 'm-2'])),
+    { 'm-1': true },
+  );
+
   // Optimistic update sets dense sortOrder without mutating source snapshot or updatedAt.
   const snap: MatterWorkspaceSnapshot = {
     enabled: true,
@@ -112,7 +178,7 @@ test('matter-order pure helpers: compareMattersFixed, computeReorderedSiblingIds
   assert.equal(nextSnap.matters.find((m) => m.id === 'm-2')?.updatedAt, m2.updatedAt);
 });
 
-test('isActiveCoordinatorSession excludes idle workState=done & archived coordinators while surfacing live ones', () => {
+test('isActiveCoordinatorSession surfaces done leads with live/needs-human child delegations or unread replies', () => {
   const baseBinding = (workState: MatterSessionBinding['workState']): MatterSessionBinding => ({
     sessionId: 's-1',
     matterId: 'm-1',
@@ -139,7 +205,8 @@ test('isActiveCoordinatorSession excludes idle workState=done & archived coordin
     isActiveCoordinatorSession(idle, baseBinding('archived'), undefined, emptyNeedsHuman),
     false,
   );
-  // A done coordinator that resumes running or enters attention surfaces back into active leads.
+
+  // Done lead resumes running or enters attention -> active.
   assert.equal(
     isActiveCoordinatorSession(running, baseBinding('done'), undefined, emptyNeedsHuman),
     true,
@@ -148,14 +215,154 @@ test('isActiveCoordinatorSession excludes idle workState=done & archived coordin
     isActiveCoordinatorSession(attention, baseBinding('done'), undefined, emptyNeedsHuman),
     true,
   );
-  // Archived coordinator stays excluded even if session activity changes.
+
+  // Done lead supervising an active / reviewing / waiting-approval / needs-human child -> active.
+  for (const status of ['active', 'reviewing', 'waiting-approval', 'needs-human'] as const) {
+    assert.equal(
+      isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
+        supervisedDelegations: [makeDelegation(status)],
+      }),
+      true,
+      `done lead supervising ${status} child must remain visible`,
+    );
+  }
   assert.equal(
-    isActiveCoordinatorSession(running, baseBinding('archived'), undefined, emptyNeedsHuman),
+    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
+      needsHumanSupervised: [makeDelegation('needs-human')],
+    }),
+    true,
+  );
+  // Done lead with unread reply -> active (never silently hidden).
+  assert.equal(
+    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
+      unread: true,
+    }),
+    true,
+  );
+  // Done lead with only closed child delegations and no unread -> folded.
+  assert.equal(
+    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
+      supervisedDelegations: [makeDelegation('completed'), makeDelegation('cancelled')],
+      unread: false,
+    }),
+    false,
+  );
+  // Archived coordinator stays excluded even if live/unread signals exist.
+  assert.equal(
+    isActiveCoordinatorSession(
+      running,
+      baseBinding('archived'),
+      undefined,
+      emptyNeedsHuman,
+      undefined,
+      {
+        supervisedDelegations: [makeDelegation('needs-human')],
+        unread: true,
+      },
+    ),
     false,
   );
 });
 
-test('Matter sortOrder: SQLite and PostgreSQL (PGlite) migration v17 & reorderMatters parity', async (t) => {
+test('createMatterReorderController: single-flight coalescing & failure refetch without stale prev clobber', async () => {
+  const m1 = makeMatter('m-1', 'Alpha', '2026-12-20T01:00:00.000Z');
+  const m2 = makeMatter('m-2', 'Beta', '2026-12-20T02:00:00.000Z');
+  const m3 = makeMatter('m-3', 'Gamma', '2026-12-20T03:00:00.000Z');
+  let liveWorkspace: MatterWorkspaceSnapshot = {
+    enabled: true,
+    revision: 1,
+    matters: [m1, m2, m3],
+    bindings: [],
+    delegations: [],
+    memoryCounts: {},
+  };
+
+  // 1. Rapid back-to-back drags coalesce into in-flight + latest pending (skipping middle stale order).
+  const submitted: string[][] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let refetchCount = 0;
+  const errors: unknown[] = [];
+
+  const ctrl = createMatterReorderController({
+    getWorkspace: () => liveWorkspace,
+    setWorkspace: (next) => {
+      liveWorkspace = next;
+    },
+    submit: async (ids) => {
+      submitted.push([...ids]);
+      if (submitted.length === 1) await firstGate;
+    },
+    refetchWorkspace: async () => {
+      refetchCount += 1;
+    },
+    onError: (err) => errors.push(err),
+  });
+
+  const p1 = ctrl.reorder(['m-2', 'm-1', 'm-3']);
+  const p2 = ctrl.reorder(['m-3', 'm-1', 'm-2']); // superseded while p1 is in flight
+  const p3 = ctrl.reorder(['m-3', 'm-2', 'm-1']); // latest coalesced target
+  assert.equal(liveWorkspace.matters.find((m) => m.id === 'm-3')?.sortOrder, 0);
+  releaseFirst();
+  await Promise.all([p1, p2, p3]);
+  assert.deepEqual(submitted, [
+    ['m-2', 'm-1', 'm-3'],
+    ['m-3', 'm-2', 'm-1'],
+  ]);
+  assert.equal(refetchCount, 1);
+  assert.equal(errors.length, 0);
+
+  // 2. Failure must NOT clobber concurrent SSE workspace mutations with a stale `prev`;
+  //    it surfaces the error and triggers refetchWorkspace() to align with server truth.
+  const serverTruth = {
+    ...liveWorkspace,
+    revision: 99,
+    matters: [
+      { ...m1, sortOrder: 0 },
+      { ...m2, sortOrder: 1 },
+      { ...m3, sortOrder: 2 },
+    ],
+    memoryCounts: { 'm-1': 7 },
+  };
+  let releaseFail!: () => void;
+  const failGate = new Promise<void>((resolve) => {
+    releaseFail = resolve;
+  });
+  let failRefetches = 0;
+  const failErrors: unknown[] = [];
+
+  const failingCtrl = createMatterReorderController({
+    getWorkspace: () => liveWorkspace,
+    setWorkspace: (next) => {
+      liveWorkspace = next;
+    },
+    submit: async () => {
+      await failGate;
+      throw new PierError('internal_error', '模拟排序保存失败', 500);
+    },
+    refetchWorkspace: async () => {
+      failRefetches += 1;
+      liveWorkspace = serverTruth;
+    },
+    onError: (err) => failErrors.push(err),
+  });
+
+  const failPromise = failingCtrl.reorder(['m-3', 'm-1', 'm-2']);
+  // Concurrent SSE update arrives while reorder request is in flight.
+  liveWorkspace = { ...liveWorkspace, revision: 50, memoryCounts: { 'm-1': 7 } };
+  releaseFail();
+  await failPromise;
+
+  assert.equal(failErrors.length, 1);
+  assert.equal(failRefetches, 1);
+  assert.equal(liveWorkspace.revision, 99);
+  assert.equal(liveWorkspace.memoryCounts['m-1'], 7);
+  assert.equal(liveWorkspace.matters.find((m) => m.id === 'm-1')?.sortOrder, 0);
+});
+
+test('Matter sortOrder: SQLite and PostgreSQL (PGlite) v17 migration, owner isolation, reparent reset & concurrent reorder parity', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-matter-order-store-'));
   const pg = new PGlite();
   t.after(async () => {
@@ -221,12 +428,6 @@ test('Matter sortOrder: SQLite and PostgreSQL (PGlite) migration v17 & reorderMa
       assert.equal(m.updatedAt, updatedAtBefore.get(m.id));
     }
 
-    const listedAfter = await store.listMatters({ parentId: null });
-    assert.deepEqual(
-      listedAfter.map((m) => m.id),
-      [c.id, a.id, b.id],
-    );
-
     // Partial reorder re-indexes remaining already-ordered siblings without sortOrder collision.
     await store.reorderMatters([b.id, a.id]);
     const afterPartial = await store.listMatters({ parentId: null });
@@ -249,9 +450,53 @@ test('Matter sortOrder: SQLite and PostgreSQL (PGlite) migration v17 & reorderMa
       [b.id, a.id, c.id, d.id],
     );
 
+    // Multi-tenant owner_id isolation: mixing different owner_ids throws 400 and leaves ALL tenants untouched!
+    const alice1 = await store.createMatter({ title: 'Alice 1', ownerId: 'alice' });
+    const alice2 = await store.createMatter({ title: 'Alice 2', ownerId: 'alice' });
+    const bob1 = await store.createMatter({ title: 'Bob 1', ownerId: 'bob' });
+    const bob2 = await store.createMatter({ title: 'Bob 2', ownerId: 'bob' });
+    await store.reorderMatters([alice2.id, alice1.id]);
+    await store.reorderMatters([bob2.id, bob1.id]);
+
+    await assert.rejects(async () => await store.reorderMatters([alice1.id, bob1.id]), {
+      code: 'invalid_request',
+      status: 400,
+    });
+    await assert.rejects(async () => await store.reorderMatters([a.id, alice1.id]), {
+      code: 'invalid_request',
+      status: 400,
+    });
+    // Bob's and Alice's sortOrders remain completely intact.
+    assert.equal((await store.requireMatter(bob2.id)).sortOrder, 0);
+    assert.equal((await store.requireMatter(bob1.id)).sortOrder, 1);
+    assert.equal((await store.requireMatter(alice2.id)).sortOrder, 0);
+    assert.equal((await store.requireMatter(alice1.id)).sortOrder, 1);
+
+    // Reparenting via updateMatter resets sortOrder = undefined; title-only update preserves sortOrder.
+    const keptOrder = await store.updateMatter(alice2.id, { title: 'Alice 2 Renamed' });
+    assert.equal(keptOrder.sortOrder, 0);
+    const reparented = await store.updateMatter(alice2.id, { parentId: alice1.id });
+    assert.equal(reparented.sortOrder, undefined);
+
+    // Deleting a parent promotes its children and resets their sortOrder = undefined.
+    const sub1 = await store.createMatter({ title: 'Sub 1', parentId: a.id });
+    const sub2 = await store.createMatter({ title: 'Sub 2', parentId: a.id });
+    await store.reorderMatters([sub2.id, sub1.id]);
+    assert.equal((await store.requireMatter(sub2.id)).sortOrder, 0);
+    const parentToDelete = await store.createMatter({ title: 'Temp Parent' });
+    const childOfTemp = await store.createMatter({
+      title: 'Child of Temp',
+      parentId: parentToDelete.id,
+    });
+    await store.reorderMatters([childOfTemp.id]);
+    assert.equal((await store.requireMatter(childOfTemp.id)).sortOrder, 0);
+    await store.deleteMatter(parentToDelete.id);
+    const promoted = await store.requireMatter(childOfTemp.id);
+    assert.equal(promoted.parentId, null);
+    assert.equal(promoted.sortOrder, undefined);
+
     // Rejects cross-parent mix, duplicates, empty array, and unknown IDs.
-    const sub = await store.createMatter({ title: 'Child of A', parentId: a.id });
-    await assert.rejects(async () => await store.reorderMatters([a.id, sub.id]), {
+    await assert.rejects(async () => await store.reorderMatters([a.id, sub1.id]), {
       code: 'invalid_request',
       status: 400,
     });
@@ -269,25 +514,206 @@ test('Matter sortOrder: SQLite and PostgreSQL (PGlite) migration v17 & reorderMa
     });
   }
 
+  // Postgres concurrent partial reorders must serialize cleanly with zero duplicate sortOrder values.
+  const pgM1 = await postgres.createMatter({ title: 'PG C1', ownerId: 'pg-race' });
+  const pgM2 = await postgres.createMatter({ title: 'PG C2', ownerId: 'pg-race' });
+  const pgM3 = await postgres.createMatter({ title: 'PG C3', ownerId: 'pg-race' });
+  await postgres.reorderMatters([pgM1.id, pgM2.id, pgM3.id]);
+  await Promise.all([
+    postgres.reorderMatters([pgM3.id, pgM1.id]),
+    postgres.reorderMatters([pgM2.id, pgM3.id]),
+    postgres.reorderMatters([pgM1.id, pgM2.id]),
+  ]);
+  const pgFinal = (await postgres.listMatters({ parentId: null })).filter(
+    (m) => m.ownerId === 'pg-race',
+  );
+  const pgOrders = pgFinal.map((m) => m.sortOrder);
+  assert.equal(new Set(pgOrders).size, 3, `Expected 3 unique sortOrder values, got ${pgOrders}`);
+  assert.deepEqual(
+    [...pgOrders].sort((x, y) => (x ?? 99) - (y ?? 99)),
+    [0, 1, 2],
+  );
+
   // Reopen a brand-new MattersStore instance on the same SQLite file to verify durable persistence.
   const reopened = new MattersStore(dir);
   t.after(() => reopened.close());
-  const persisted = reopened.listMatters({ parentId: null });
-  assert.equal(persisted[0]?.title, 'Second Created');
-  assert.equal(persisted[0]?.sortOrder, 0);
-  assert.equal(persisted[1]?.title, 'First Created');
-  assert.equal(persisted[1]?.sortOrder, 1);
-  assert.equal(persisted[2]?.title, 'Third Created');
-  assert.equal(persisted[2]?.sortOrder, 2);
-  assert.equal(persisted[3]?.title, 'Fourth Created');
-  assert.equal(persisted[3]?.sortOrder, undefined);
+  const persisted = reopened
+    .listMatters({ parentId: null })
+    .filter(
+      (m) =>
+        !m.ownerId &&
+        ['First Created', 'Second Created', 'Third Created', 'Fourth Created'].includes(m.title),
+    );
+  assert.deepEqual(
+    persisted.map((m) => [m.title, m.sortOrder]),
+    [
+      ['Second Created', 0],
+      ['First Created', 1],
+      ['Third Created', 2],
+      ['Fourth Created', undefined],
+    ],
+  );
+});
+
+test('HTTP PUT /api/matters/order: Share guest 403, MatterGrant 403, cross-tenant 403, cross-owner 400 & boundary checks', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matter-order-http-'));
+  const hubDir = join(dir, 'hub');
+  const daemonDir = join(dir, 'daemon');
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+
+  // Part A: Multi-tenant Hub (admin, Alice, Bob, MatterGrant read-only & collaborate)
+  const hub = await createPierHub({
+    stateDir: hubDir,
+    policy: {
+      async resolvePrincipal(req) {
+        const auth = String(req.headers.authorization ?? '');
+        if (auth === 'Bearer alice-tok') return { id: 'alice', role: 'user' };
+        if (auth === 'Bearer bob-tok') return { id: 'bob', role: 'user' };
+        return undefined;
+      },
+      async authorizeResource() {
+        return false;
+      },
+    },
+    plugins: [createMattersPlugin()],
+  });
+  const hubUrl = await hub.listen();
+  t.after(() => hub.close());
+
+  const adminMatters = new MattersClient(
+    new PierClient({ baseUrl: hubUrl, token: hub.masterToken }),
+  );
+  const aliceMatters = new MattersClient(new PierClient({ baseUrl: hubUrl, token: 'alice-tok' }));
+  const bobMatters = new MattersClient(new PierClient({ baseUrl: hubUrl, token: 'bob-tok' }));
+
+  const alice1 = await aliceMatters.createMatter({ title: 'Alice 1' });
+  const alice2 = await aliceMatters.createMatter({ title: 'Alice 2' });
+  const aliceSub = await aliceMatters.createMatter({ title: 'Alice Sub', parentId: alice1.id });
+  const bob1 = await bobMatters.createMatter({ title: 'Bob 1' });
+  const bob2 = await bobMatters.createMatter({ title: 'Bob 2' });
+
+  // Legitimate tenant reorder succeeds.
+  const aliceReordered = await aliceMatters.reorderMatters([alice2.id, alice1.id]);
+  assert.deepEqual(
+    aliceReordered.map((m) => [m.id, m.sortOrder]),
+    [
+      [alice2.id, 0],
+      [alice1.id, 1],
+    ],
+  );
+  await bobMatters.reorderMatters([bob2.id, bob1.id]);
+
+  // Cross-tenant user reorder is strictly rejected with 403.
+  await assert.rejects(() => bobMatters.reorderMatters([alice1.id, alice2.id]), { status: 403 });
+  await assert.rejects(() => bobMatters.reorderMatters([bob1.id, alice1.id]), { status: 403 });
+
+  // Admin mixing different owner_ids is rejected with 400 and leaves both tenants' sortOrder intact.
+  await assert.rejects(() => adminMatters.reorderMatters([alice1.id, bob1.id]), { status: 400 });
+  assert.deepEqual(
+    (await bobMatters.listMatters({ parentId: null })).map((m) => [m.id, m.sortOrder]),
+    [
+      [bob2.id, 0],
+      [bob1.id, 1],
+    ],
+  );
+
+  // MatterGrant (both read-only and collaborate) is rejected with 403.
+  const roGrant = await aliceMatters.issueMatterGrant(alice1.id, {
+    mode: 'read-only',
+    ttlSeconds: 300,
+  });
+  const collabGrant = await aliceMatters.issueMatterGrant(alice1.id, {
+    mode: 'collaborate',
+    ttlSeconds: 300,
+  });
+  const roMatters = new MattersClient(new PierClient({ baseUrl: hubUrl, token: roGrant.token }));
+  const collabMatters = new MattersClient(
+    new PierClient({ baseUrl: hubUrl, token: collabGrant.token }),
+  );
+  await assert.rejects(() => roMatters.reorderMatters([alice1.id]), { status: 403 });
+  await assert.rejects(() => collabMatters.reorderMatters([alice1.id]), { status: 403 });
+
+  // Boundary validation: empty array, >500 items, duplicate IDs, cross-parent mix -> 400.
+  await assert.rejects(() => aliceMatters.reorderMatters([]), { status: 400 });
+  await assert.rejects(
+    () => aliceMatters.reorderMatters(Array.from({ length: 501 }, () => randomUUID())),
+    { status: 400 },
+  );
+  await assert.rejects(() => aliceMatters.reorderMatters([alice1.id, alice1.id]), { status: 400 });
+  await assert.rejects(() => aliceMatters.reorderMatters([alice1.id, aliceSub.id]), {
+    status: 400,
+  });
+
+  // Part B: Share guest tokens (read-only & reply) -> 403 on PUT /api/matters/order
+  const now = new Date().toISOString();
+  const nativeSession: NativeSession = {
+    nativeId: 's-share-1',
+    title: 'Shared Session',
+    cwd: daemonDir,
+    updatedAt: now,
+    activity: { state: 'idle' },
+  };
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [nativeSession];
+    },
+    async lookup(id) {
+      if (id !== nativeSession.nativeId) throw new PierError('session_not_found', 'missing', 404);
+      return nativeSession;
+    },
+    async read(id) {
+      return {
+        session: await this.lookup(id),
+        messages: [],
+        turns: [],
+        access: { mode: 'reply' },
+      };
+    },
+    async send(id) {
+      return { nativeId: id, turnId: 't-1' };
+    },
+  };
+  const service = new PierService([{ adapter, source: 'src' }], () => true);
+  const journal = new SendJournal(daemonDir);
+  const daemon = buildServer({
+    service,
+    journal,
+    plugins: [createMattersPlugin()],
+  });
+  const daemonUrl = await daemon.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    await daemon.close();
+    journal.close();
+  });
+
+  const ownerClient = new PierClient({ baseUrl: daemonUrl, token: journal.token });
+  const ownerMatters = new MattersClient(ownerClient);
+  const anonClient = new PierClient({ baseUrl: daemonUrl, token: '' });
+  const sessId = (await service.list()).sessions[0]!.id;
+  const localM1 = await ownerMatters.createMatter({ title: 'Local M1' });
+  const localM2 = await ownerMatters.createMatter({ title: 'Local M2' });
+
+  for (const mode of ['read-only', 'reply'] as const) {
+    const share = await ownerClient.createSessionShare(sessId, {
+      password: `pw-${mode}-123`,
+      mode,
+      ttlHours: 1,
+    });
+    const guestAuth = await anonClient.loginShare(share.id, `pw-${mode}-123`);
+    const guestMatters = new MattersClient(
+      new PierClient({ baseUrl: daemonUrl, token: guestAuth.token }),
+    );
+    await assert.rejects(() => guestMatters.reorderMatters([localM2.id, localM1.id]), {
+      status: 403,
+    });
+  }
 });
 
 test('SQLite migration adds sort_order column cleanly to legacy matters.sqlite databases', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-matter-order-legacy-'));
   t.after(async () => rm(dir, { recursive: true, force: true }));
 
-  // Seed a minimal legacy `matters` table without `sort_order`.
   const dbPath = join(dir, 'matters.sqlite');
   const legacyDb = new DatabaseSync(dbPath);
   legacyDb.exec(`CREATE TABLE matters (

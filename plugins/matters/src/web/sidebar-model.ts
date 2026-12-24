@@ -99,7 +99,8 @@ export function isFocusVisibleSession(
 /**
  * Whether a coordinator binding belongs in the primary active Leads view.
  * Historical `workState === 'done'` coordinators (e.g. completed or handed-over leads)
- * stay out of the active viewport unless currently running, needing attention, or in a live delegation.
+ * stay out of the active viewport unless currently running, needing attention,
+ * supervising an open/needs-human child delegation, or carrying an unread reply.
  */
 export function isActiveCoordinatorSession(
   s: Session,
@@ -107,10 +108,18 @@ export function isActiveCoordinatorSession(
   delegation: MatterDelegation | undefined,
   needsHumanIds: ReadonlySet<string>,
   dismissals?: Readonly<Record<string, string>>,
+  extra?: {
+    supervisedDelegations?: readonly MatterDelegation[];
+    needsHumanSupervised?: readonly MatterDelegation[];
+    unread?: boolean;
+  },
 ): boolean {
   if (!binding || binding.role !== 'coordinator' || binding.workState === 'archived') {
     return false;
   }
+  if (extra?.unread) return true;
+  if ((extra?.needsHumanSupervised?.length ?? 0) > 0) return true;
+  if (extra?.supervisedDelegations?.some(isLiveDelegation)) return true;
   return isFocusVisibleSession(s, binding, delegation, needsHumanIds, dismissals);
 }
 

@@ -53,6 +53,26 @@ export function computeReorderedSiblingIds(
 }
 
 /**
+ * Compute a safe same-scope reorder payload for true root matters (`parentId === null`)
+ * belonging to the exact same `ownerId`. Promoted sub-matters whose parent was archived
+ * (`parentId !== null`) or cross-owner pairs are rejected cleanly (returns `null`).
+ */
+export function computeSameScopeReorderedRootIds(
+  allRootCandidates: readonly Matter[],
+  activeMatter: Matter | undefined,
+  overMatter: Matter | undefined,
+): string[] | null {
+  if (!activeMatter || !overMatter || activeMatter.id === overMatter.id) return null;
+  if (activeMatter.parentId !== null || overMatter.parentId !== null) return null;
+  const ownerId = activeMatter.ownerId ?? null;
+  if ((overMatter.ownerId ?? null) !== ownerId) return null;
+  const sameScopeSiblings = allRootCandidates
+    .filter((m) => m.parentId === null && (m.ownerId ?? null) === ownerId)
+    .sort(compareMattersFixed);
+  return computeReorderedSiblingIds(sameScopeSiblings, activeMatter.id, overMatter.id);
+}
+
+/**
  * Optimistically apply a new sibling `sortOrder` sequence to a workspace snapshot.
  */
 export function applyOptimisticMatterOrder(
@@ -106,12 +126,30 @@ export function subscribeCoordGroupByMatter(listener: () => void): () => void {
   };
 }
 
-export function readCoordCollapsedMap(): Record<string, boolean> {
-  return readStorageMap(COORD_GROUPS_COLLAPSED_STORAGE_KEY);
+export function pruneCollapsedMap(
+  map: Readonly<Record<string, boolean>>,
+  validIds?: ReadonlySet<string>,
+): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const [id, collapsed] of Object.entries(map)) {
+    if (collapsed === true && (!validIds || validIds.has(id))) {
+      out[id] = true;
+    }
+  }
+  return out;
 }
 
-export function writeCoordCollapsedMap(map: Record<string, boolean>) {
-  writeStorageMap(COORD_GROUPS_COLLAPSED_STORAGE_KEY, map);
+export function readCoordCollapsedMap(): Record<string, boolean> {
+  return pruneCollapsedMap(readStorageMap(COORD_GROUPS_COLLAPSED_STORAGE_KEY));
+}
+
+export function writeCoordCollapsedMap(map: Readonly<Record<string, boolean>>) {
+  const cleaned = pruneCollapsedMap(map);
+  if (Object.keys(cleaned).length === 0) {
+    writeStorageString(COORD_GROUPS_COLLAPSED_STORAGE_KEY, '');
+    return;
+  }
+  writeStorageMap(COORD_GROUPS_COLLAPSED_STORAGE_KEY, cleaned);
 }
 
 export function readCoordDoneExpanded(): boolean {
