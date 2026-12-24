@@ -27,6 +27,7 @@ import {
 } from './model.ts';
 import { withDiskSnapshot } from './session-health.ts';
 import { probeSessionDiskAsync } from './session-health-disk.ts';
+import { registerUsageSessionHealthProvider } from './session-health-provider.ts';
 import { UsageStore } from './store.ts';
 import { PostgresUsageStore } from './store-postgres.ts';
 import type { UsageStoreLike } from './store-types.ts';
@@ -356,6 +357,7 @@ export async function registerUsageServer(
   for (const tool of usageTools) {
     host.registerAgentTool(tool);
   }
+  registerUsageSessionHealthProvider(host, store, collector);
 
   host.registerRoutes(
     (apiInstance) => {

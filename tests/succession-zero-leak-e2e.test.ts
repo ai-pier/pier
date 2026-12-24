@@ -302,7 +302,17 @@ test('Zero-leak E2E: Scenarios A-I (callbacks, agent/peer/system redirect, multi
   await delay(50);
   mock.completeChildTurn('child-root', 'Root task finished cleanly');
   mock.completeChildTurn('child-sub', 'Subtree task finished cleanly');
-  await delay(400);
+  const callbackDeadline = Date.now() + 3_000;
+  while (Date.now() < callbackDeadline) {
+    const slice = mock.sent.slice(sentAfterCutover1);
+    if (
+      slice.some((m) => m.nativeId === gen2Native && m.text.includes('Root task')) &&
+      slice.some((m) => m.nativeId === gen2Native && m.text.includes('Subtree task'))
+    ) {
+      break;
+    }
+    await delay(50);
+  }
 
   const postCutoverSent = mock.sent.slice(sentAfterCutover1);
   assert.equal(

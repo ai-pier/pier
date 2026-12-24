@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import type { PierEvent } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost, SessionSuccessionVerifier } from '@ai-pier/core/plugin';
 import { EventStore } from '../../../apps/daemon/src/event-store.ts';
 import { makeDirectPluginDb } from '../../../tests/helpers/plugin-db.ts';
 import {
@@ -26,6 +26,7 @@ interface LoggedEntry {
 function createEventHost(stateDir: string, extra?: Partial<PierPluginServerHost>) {
   const listeners = new Set<(event: PierEvent) => void>();
   const logs: LoggedEntry[] = [];
+  const verifiers: SessionSuccessionVerifier[] = [];
   let workspaceNotifyCount = 0;
 
   const host: PierPluginServerHost = {
@@ -64,6 +65,9 @@ function createEventHost(stateDir: string, extra?: Partial<PierPluginServerHost>
     listProviders: () => [],
     listRuntimeRoots: () => [],
     registerAttentionProvider() {},
+    registerSessionSuccessionVerifier(verifier) {
+      verifiers.push(verifier);
+    },
     emitPluginEvent() {},
     onPluginEvent(listener) {
       listeners.add(listener);
@@ -106,6 +110,7 @@ function createEventHost(stateDir: string, extra?: Partial<PierPluginServerHost>
     host,
     listeners,
     logs,
+    verifiers,
     get workspaceNotifyCount() {
       return workspaceNotifyCount;
     },
@@ -346,6 +351,17 @@ test('cron server auto-rebinds enabled jobs on matters handover, skips disabled/
     ),
   );
 
+  // Verify SessionSuccessionVerifier reports remaining jobs before handover and 0 after rebind
+  assert.equal(harness.verifiers.length, 1, 'cron server must register one succession verifier');
+  const cronVerifier = harness.verifiers[0]!;
+  const beforeChecks = await cronVerifier({
+    fromSessionId: 'agy-app.old-coord-1',
+    toSessionId: 'agy-app.new-coord',
+  });
+  assert.equal(beforeChecks.length, 1);
+  assert.equal(beforeChecks[0]?.ok, false);
+  assert.equal(beforeChecks[0]?.remainingCount, 1);
+
   // 2. Genuine matters handover rebinds BOTH enabled jobs targeting demoted coordinators
   const handoverEvent = makeHandoverEvent({
     eventId: 'evt-genuine-1',
@@ -359,6 +375,13 @@ test('cron server auto-rebinds enabled jobs on matters handover, skips disabled/
   await flushMicrotasks();
 
   assert.equal((await server.store.requireJob(enabledJob1.id)).sessionId, 'agy-app.new-coord');
+  const afterChecks = await cronVerifier({
+    fromSessionId: 'agy-app.old-coord-1',
+    toSessionId: 'agy-app.new-coord',
+  });
+  assert.equal(afterChecks.length, 1);
+  assert.equal(afterChecks[0]?.ok, true);
+  assert.equal(afterChecks[0]?.remainingCount, 0);
   assert.equal((await server.store.requireJob(enabledJob1.id)).enabled, true);
   assert.equal((await server.store.requireJob(enabledJob2.id)).sessionId, 'agy-app.new-coord');
   // Disabled job stays untouched & disabled
