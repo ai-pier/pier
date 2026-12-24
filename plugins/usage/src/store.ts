@@ -66,9 +66,11 @@ import type {
 import {
   countDistinctSessions,
   querySessionSkeleton,
+  querySessionSourceInfo,
   sessionCacheKey,
   SessionQueryCache,
 } from './session-query.ts';
+import type { SessionHealthSourceInfo } from './session-health-disk.ts';
 
 export { resolveTimeRange, startOfLocalDayMs } from './store-helpers.ts';
 export type { QueryScopeOptions, ScanWatermark, StoredDeviceSyncState } from './store-types.ts';
@@ -2257,8 +2259,16 @@ export class UsageStore implements UsageStoreLike {
       byChannel,
       byModel,
       calls: skeleton.calls,
+      ...(skeleton.health && { health: skeleton.health }),
       ...(opts.devices && { devices: opts.devices }),
     };
+  }
+
+  getSessionSourceInfo(
+    sessionId: string,
+    opts: { device?: string } = {},
+  ): SessionHealthSourceInfo | undefined {
+    return querySessionSourceInfo(this.db, sessionId, opts.device);
   }
 
   querySessions(query: UsageSessionsQuery, opts: QueryScopeOptions = {}): UsageSessionsResponse {

@@ -32,6 +32,15 @@ export type {
 };
 export { UsageClient, type UsageJsonClient } from '../client.ts';
 export type {
+  SessionHealthActiveContextDimension,
+  SessionHealthCompactionDimension,
+  SessionHealthDimensionKey,
+  SessionHealthDiskDimension,
+  SessionHealthLevel,
+  SessionHealthLifecycleDimension,
+  SessionHealthReason,
+  SessionHealthStorageKind,
+  SessionHealthSummary,
   UsageAccuracy,
   UsageBreakdownResponse,
   UsageChannelInfo,

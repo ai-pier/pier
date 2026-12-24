@@ -32,8 +32,10 @@ import {
   queryPgCallsForExport,
   queryPgChannels,
   queryPgSession,
+  queryPgSessionSourceInfo,
   queryPgSessions,
 } from './store-postgres-detail.ts';
+import type { SessionHealthSourceInfo } from './session-health-disk.ts';
 import {
   deletePgCallsBySourceFile,
   prunePgDeviceCallsExcept,
@@ -480,6 +482,13 @@ export class PostgresUsageStore implements UsageStoreLike {
     } = {},
   ): Promise<UsageSessionResponse> {
     return queryPgSession(this.readCtx, sessionId, opts);
+  }
+
+  getSessionSourceInfo(
+    sessionId: string,
+    opts: { device?: string } = {},
+  ): Promise<SessionHealthSourceInfo | undefined> {
+    return queryPgSessionSourceInfo(this.readCtx, sessionId, opts);
   }
 
   querySessions(

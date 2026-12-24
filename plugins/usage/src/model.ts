@@ -1,4 +1,17 @@
 import type { PluginRuntimeRoot } from '@ai-pier/core/plugin';
+import type { SessionHealthSummary } from './session-health.ts';
+
+export type {
+  SessionHealthActiveContextDimension,
+  SessionHealthCompactionDimension,
+  SessionHealthDimensionKey,
+  SessionHealthDiskDimension,
+  SessionHealthLevel,
+  SessionHealthLifecycleDimension,
+  SessionHealthReason,
+  SessionHealthStorageKind,
+  SessionHealthSummary,
+} from './session-health.ts';
 
 export const usageAccuracies = ['exact', 'estimated'] as const;
 export type UsageAccuracy = (typeof usageAccuracies)[number];
@@ -440,6 +453,7 @@ export interface UsageSessionResponse {
   byChannel: UsageSessionChannelRow[];
   byModel: UsageSessionModelRow[];
   calls: UsageSessionCallItem[];
+  health?: SessionHealthSummary;
   devices?: UsageDeviceStatus[];
 }
 

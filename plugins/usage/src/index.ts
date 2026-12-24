@@ -7,6 +7,8 @@ import { registerUsageNode } from './node.ts';
 import { registerUsageServer } from './server.ts';
 
 export * from './model.ts';
+export * from './session-health.ts';
+export * from './session-health-disk.ts';
 export * from './client.ts';
 export * from './attribution.ts';
 export * from './export-format.ts';

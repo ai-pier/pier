@@ -12,6 +12,8 @@ import {
   type CronStoreLike,
   type InsertJobRecord,
   type InsertRunRecord,
+  type RebindSessionJobsInput,
+  type ReboundCronJob,
   type UpdateJobRecord,
 } from './store-types.ts';
 
@@ -391,6 +393,51 @@ export class PostgresCronStore implements CronStoreLike {
       params,
     );
     return res.rows[0] ? rowToCronJob(res.rows[0]) : undefined;
+  }
+
+  async rebindEnabledJobsForSessions(input: RebindSessionJobsInput): Promise<ReboundCronJob[]> {
+    this.ensureOpen();
+    const fromIds = [
+      ...new Set(input.fromSessionIds.filter((id) => id && id !== input.toSessionId)),
+    ];
+    if (fromIds.length === 0) return [];
+
+    return this.db.transaction(async (tx) => {
+      const params: unknown[] = [fromIds];
+      const ownerClause =
+        input.ownerId !== null
+          ? (params.push(input.ownerId), `owner_id = $${params.length}`)
+          : 'owner_id IS NULL';
+
+      const matched = await tx.query<{ id: string; session_id: string }>(
+        `SELECT id, session_id
+           FROM ${this.jobsTable}
+          WHERE enabled = TRUE
+            AND target_mode = 'existing-session'
+            AND session_id = ANY($1::text[])
+            AND ${ownerClause}
+          ORDER BY created_at ASC, id ASC
+          FOR UPDATE`,
+        params,
+      );
+
+      if (matched.rows.length === 0) return [];
+
+      const jobIds = matched.rows.map((r) => r.id);
+      await tx.query(
+        `UPDATE ${this.jobsTable}
+            SET session_id = $1,
+                updated_at = $2
+          WHERE id = ANY($3::text[])`,
+        [input.toSessionId, input.nowIso, jobIds],
+      );
+
+      return matched.rows.map((row) => ({
+        jobId: row.id,
+        fromSessionId: row.session_id,
+        toSessionId: input.toSessionId,
+      }));
+    });
   }
 
   async deleteJob(id: string): Promise<boolean> {

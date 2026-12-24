@@ -1,4 +1,5 @@
 import type { ProviderProfile } from '@ai-pier/core';
+import type { SessionHealthSourceInfo } from './session-health-disk.ts';
 import type {
   UsageCallRecord,
   UsageChannelsResponse,
@@ -144,6 +145,10 @@ export interface UsageStoreLike {
       devices?: UsageDeviceStatus[];
     },
   ): MaybePromise<UsageSessionResponse>;
+  getSessionSourceInfo?(
+    sessionId: string,
+    opts?: { device?: string },
+  ): MaybePromise<SessionHealthSourceInfo | undefined>;
   querySessions(
     query: UsageSessionsQuery,
     opts?: QueryScopeOptions,
