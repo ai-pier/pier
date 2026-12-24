@@ -50,6 +50,7 @@ export function RuntimeReloadAction({
       void Promise.all([
         cache.invalidateQueries({ queryKey: pierKeys.catalog }),
         cache.invalidateQueries({ queryKey: ['runtimes'] }),
+        cache.invalidateQueries({ queryKey: ['providers'] }),
         cache.invalidateQueries({ queryKey: ['create-catalog'] }),
         cache.invalidateQueries({ queryKey: ['creation-capabilities'] }),
         cache.invalidateQueries({ queryKey: ['permission-modes'] }),

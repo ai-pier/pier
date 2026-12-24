@@ -30,6 +30,7 @@ import {
   type BrokerNotification,
   type BrokerOperationRecord,
   type BrokerRequest,
+  type BrokerRuntimeFailure,
   type BrokerStatus,
 } from './runtime-broker-protocol.ts';
 import { createBrokerControl, type RuntimeBrokerControl } from './runtime-broker-control.ts';
@@ -52,6 +53,7 @@ export { inspectRuntimeBroker, stopRuntimeBroker } from './runtime-broker-proces
 
 export class RuntimeBrokerClient {
   readonly bindings: Binding[] = [];
+  private _runtimeFailures: BrokerRuntimeFailure[] = [];
   private readonly options: RuntimeBrokerClientOptions;
   private peer: BrokerPeer;
   private readonly hostVersion: string;
@@ -172,16 +174,16 @@ export class RuntimeBrokerClient {
   }
 
   private relaunchSocket(): Promise<Socket> {
-    if (!this.options.relaunch) {
-      return Promise.reject(
+    return (
+      this.options.relaunch?.() ??
+      Promise.reject(
         new PierError(
           'runtime_unavailable',
           '缺少运行时托管重启通道，无法自动恢复运行时托管进程。',
           503,
         ),
-      );
-    }
-    return this.options.relaunch();
+      )
+    );
   }
 
   private acquireHandoff(): () => void {
@@ -336,10 +338,14 @@ export class RuntimeBrokerClient {
     this.cursor = event.seq;
   }
 
-  private acknowledge(requestId: string) {
+  get runtimeFailures(): readonly BrokerRuntimeFailure[] {
+    return this._runtimeFailures;
+  }
+
+  private acknowledge(requestId: string, sendBrokerAck = true) {
     this.local.delete(requestId);
     this.active.delete(requestId);
-    if (!this.peer.isClosed && this.epoch) {
+    if (sendBrokerAck && !this.peer.isClosed && this.epoch) {
       this.peer.send({ method: 'broker.ack', epoch: this.epoch, operations: [requestId] });
     }
     this.replacement.onActiveDrained();
@@ -382,17 +388,16 @@ export class RuntimeBrokerClient {
     return next;
   }
 
-  async attach(): Promise<boolean> {
+  async attach(allowInitialShutdown = true): Promise<boolean> {
     const snapshot = await this.requestAttach();
     await this.applySnapshot(snapshot, 'initial');
-    const keep = await this.decideReplacement(snapshot);
-    if (keep) {
-      this.attached = true;
-      if (this.peer.isClosed && !this.detaching && this.options.relaunch) {
-        this.reconnect.markDisconnected({ immediate: true });
-      }
+    const keep = await this.decideReplacement(snapshot, allowInitialShutdown);
+    if (!keep) return false;
+    this.attached = true;
+    if (this.peer.isClosed && !this.detaching && this.options.relaunch) {
+      this.reconnect.markDisconnected({ immediate: true });
     }
-    return keep;
+    return true;
   }
 
   private async requestAttach(): Promise<BrokerAttachment> {
@@ -429,6 +434,7 @@ export class RuntimeBrokerClient {
       },
       { timeoutMs: BROKER_CONTROL_TIMEOUT_MS },
     );
+    this._runtimeFailures = [...(snapshot.runtimeFailures ?? [])];
     if (mode === 'initial') {
       for (const binding of snapshot.bindings) this.bindings.push(this.proxy(binding));
     } else {
@@ -439,25 +445,31 @@ export class RuntimeBrokerClient {
     await this.inbox;
   }
 
-  private async decideReplacement(snapshot: BrokerAttachment): Promise<boolean> {
+  private async decideReplacement(
+    snapshot: BrokerAttachment,
+    allowInitialShutdown = true,
+  ): Promise<boolean> {
     if (!brokerAttachmentIsStale(snapshot, this.hostVersion)) {
       this.replacement.clear();
       return true;
     }
     this.replacement.markStale();
-    if (this.active.size === 0) {
-      try {
-        await this.peer.request(
-          { method: 'broker.shutdown', timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS },
-          { timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS + 3_000 },
-        );
-        return false;
-      } catch (error) {
-        if (!(error instanceof PierError && error.code === 'runtime_busy')) throw error;
-        this.replacement.notifyBusy();
-      }
-    } else this.replacement.noteDeferred('active_operations');
-    return true;
+    if (!allowInitialShutdown || this.active.size > 0) {
+      if (this.active.size > 0) this.replacement.noteDeferred('active_operations');
+      else this.replacement.notifyBusy();
+      return true;
+    }
+    try {
+      await this.peer.request(
+        { method: 'broker.shutdown', timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS },
+        { timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS + 3_000 },
+      );
+      return false;
+    } catch (error) {
+      if (!(error instanceof PierError && error.code === 'runtime_busy')) throw error;
+      this.replacement.notifyBusy();
+      return true;
+    }
   }
 
   /** Swap in a freshly launched broker socket and re-run the attach handshake. */
@@ -490,9 +502,11 @@ export class RuntimeBrokerClient {
       fresh,
       bindings: this.bindings,
       proxiesByAgent: this.proxiesByAgent,
+      observers: this.observers,
+      hints: this.hints,
       createProxy: (descriptor) => this.proxy(descriptor),
     });
-    this.options.onBindingsChanged?.(this.bindings);
+    this.options.onBindingsChanged?.(this.bindings, this._runtimeFailures);
   }
 
   private proxy(descriptor: BrokerBinding): Binding {
@@ -529,7 +543,7 @@ export class RuntimeBrokerClient {
     if (operationId && context) {
       this.active.add(operationId);
       this.local.add(operationId);
-      context.onSettled = () => this.acknowledge(operationId);
+      context.onSettled = (persisted = true) => this.acknowledge(operationId, persisted);
     }
     try {
       return await this.request<BrokerCallResult>({ method: 'broker.call', call }, false);
@@ -562,17 +576,19 @@ export class RuntimeBrokerClient {
   }
 }
 
+const MAX_CONNECT_REPLACEMENT_ATTEMPTS = 3;
+
 export async function connectRuntimeBroker(
   entryScript: string,
   options: RuntimeBrokerClientOptions,
 ) {
   const relaunch = options.relaunch ?? (() => openOrLaunchBrokerSocket(entryScript, options));
   let socket = await openBrokerSocket(options.stateDir);
-  for (;;) {
+  for (let attempt = 1; attempt <= MAX_CONNECT_REPLACEMENT_ATTEMPTS; attempt += 1) {
     socket ??= await openOrLaunchBrokerSocket(entryScript, options);
     const client = new RuntimeBrokerClient(socket, { ...options, relaunch });
     try {
-      if (await client.attach()) return client;
+      if (await client.attach(attempt < MAX_CONNECT_REPLACEMENT_ATTEMPTS)) return client;
     } catch (error) {
       await client.detachForShutdown();
       throw error;
@@ -580,4 +596,5 @@ export async function connectRuntimeBroker(
     await client.detachForShutdown();
     socket = undefined;
   }
+  throw new PierError('runtime_unavailable', '运行时托管进程连接重试超过上限。', 503);
 }

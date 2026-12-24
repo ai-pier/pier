@@ -16,12 +16,15 @@ import {
   aggregateRecentDirs,
 } from './new-session-draft.ts';
 
-const NON_RETRYABLE_RUNTIME_QUERY_STATUSES = new Set([400, 401, 403, 404]);
-
-/** Retry transient transport/5xx failures during broker handoffs without hammering auth/4xx errors. */
+/** Retry transient transport/5xx/408 failures during broker handoffs without hammering deterministic 4xx errors. */
 export function shouldRetryRuntimeQuery(failureCount: number, error: unknown): boolean {
   if (failureCount >= 2) return false;
-  if (error instanceof PierClientError && NON_RETRYABLE_RUNTIME_QUERY_STATUSES.has(error.status)) {
+  if (
+    error instanceof PierClientError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  ) {
     return false;
   }
   return true;

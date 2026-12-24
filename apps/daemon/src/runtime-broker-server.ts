@@ -37,6 +37,7 @@ import {
   splitRuntimeEntries,
   type ResolvedRuntimeEntry,
 } from './runtimes.ts';
+import { readBrokerProcessIdentity } from './runtime-broker-identity.ts';
 import {
   closeHostedAdaptersBounded,
   loadBrokerRuntimeEntryResilient,
@@ -76,6 +77,7 @@ import {
   type BrokerExpectedRuntime,
   type BrokerHost,
   type BrokerOperationRecord,
+  type BrokerRuntimeFailure,
   type BrokerStatus,
   type RuntimeFingerprint,
 } from './runtime-broker-protocol.ts';
@@ -254,12 +256,15 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
   }
 
   const epoch = randomUUID();
+  const processStarted = readBrokerProcessIdentity(process.pid)?.started;
   const meta = {
     pid: process.pid,
     epoch,
     socketPath: paths.socketPath,
     startedAt: new Date().toISOString(),
     brokerVersion,
+    stateDir,
+    ...(processStarted ? { processStarted } : {}),
   };
   const log = (event: string, extra?: Record<string, unknown>) =>
     appendFileSync(
@@ -273,6 +278,28 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     log('native_diagnostic', { channel: channelName, ...fields });
   });
   const hosted = new Map<string, Hosted>();
+  const failedRuntimes = new Map<
+    string,
+    { failure: BrokerRuntimeFailure; fingerprint: RuntimeFingerprint }
+  >();
+  let resolveFailures: BrokerRuntimeFailure[] = [];
+  const currentRuntimeFailures = (): BrokerRuntimeFailure[] => {
+    const out: BrokerRuntimeFailure[] = [];
+    const seen = new Set<string>();
+    for (const item of [
+      ...resolveFailures,
+      ...[...failedRuntimes.values()].map((v) => v.failure),
+    ]) {
+      const key = item.id ?? item.module;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        ...item,
+        error: item.error.slice(0, 500),
+      });
+    }
+    return out;
+  };
   const peers = new Set<BrokerPeer>();
   let client: BrokerPeer | undefined;
   let attaching: BrokerPeer | undefined;
@@ -480,16 +507,22 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
     const targetEnvDigest = attachRuntimeEnvDigest ?? brokerProcessEnvDigest;
     const loadEnv = effectiveEnv(currentRuntimeEnv);
-    const { broker } = splitRuntimeEntries(
-      (await resolveRuntimeEntriesResilient(stateDir, loadEnv, { bypassModuleCache: true }))
-        .entries,
-    );
+    const resolved = await resolveRuntimeEntriesResilient(stateDir, loadEnv, {
+      bypassModuleCache: true,
+    });
+    resolveFailures = resolved.failures;
+    const { broker } = splitRuntimeEntries(resolved.entries);
     changed = false;
     const descriptors: BrokerBinding[] = [];
     for (const [id, loaded] of hosted) {
       if (!broker.some((entry) => entry.identity.id === id)) {
         changed = true;
         loaded.createBlocked = true;
+      }
+    }
+    for (const id of [...failedRuntimes.keys()]) {
+      if (!broker.some((entry) => entry.identity.id === id)) {
+        failedRuntimes.delete(id);
       }
     }
     for (const entry of broker) {
@@ -531,6 +564,26 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
           quotaStore.peekVerifiedScope(identity, accountIdentity),
       });
       if (!outcome.ok) {
+        let failedMtimeMs = -1;
+        let failedSize = -1;
+        try {
+          const st = statSync(entry.module);
+          failedMtimeMs = st.mtimeMs;
+          failedSize = st.size;
+        } catch {
+          /* module missing or unreadable */
+        }
+        failedRuntimes.set(agent, {
+          failure: outcome.failure,
+          fingerprint: {
+            module: entry.module,
+            mtimeMs: failedMtimeMs,
+            size: failedSize,
+            optionsJson: JSON.stringify(entry.options ?? {}),
+            runtimeEnvJson: JSON.stringify(currentRuntimeEnv),
+            runtimeEnvDigest: brokerProcessEnvDigest,
+          },
+        });
         log('runtime_load_failed', {
           agent,
           stage: outcome.failure.stage,
@@ -538,6 +591,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         });
         continue;
       }
+      failedRuntimes.delete(agent);
       const { binding, mtimeMs, size } = outcome;
       const descriptor = describe(binding, [...sources]);
       const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
@@ -577,15 +631,31 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     if (expectedRuntimes) {
       for (const expected of expectedRuntimes) {
         const loaded = hosted.get(expected.id);
-        if (
-          !loaded ||
-          loaded.fingerprint.module !== expected.module ||
-          loaded.fingerprint.mtimeMs !== expected.mtimeMs ||
-          loaded.fingerprint.size !== expected.size ||
-          loaded.fingerprint.optionsJson !== expected.optionsJson
-        ) {
-          changed = true;
+        if (loaded) {
+          if (
+            loaded.fingerprint.module !== expected.module ||
+            loaded.fingerprint.mtimeMs !== expected.mtimeMs ||
+            loaded.fingerprint.size !== expected.size ||
+            loaded.fingerprint.optionsJson !== expected.optionsJson
+          ) {
+            changed = true;
+          }
+          continue;
         }
+        const failed = failedRuntimes.get(expected.id);
+        if (
+          failed &&
+          !hostEnvDrifted &&
+          failed.fingerprint.module === expected.module &&
+          failed.fingerprint.mtimeMs === expected.mtimeMs &&
+          failed.fingerprint.size === expected.size &&
+          failed.fingerprint.optionsJson === expected.optionsJson
+        ) {
+          // Same broken module/options/env already isolated in this broker;
+          // restarting with identical bytes would fail identically in a loop.
+          continue;
+        }
+        changed = true;
       }
       for (const [id, loaded] of hosted) {
         if (!expectedRuntimes.some((expected) => expected.id === id)) {
@@ -774,6 +844,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       unackedDurableEvents: events.durableCount(),
       pendingBindings: mutations.length,
       changed: changed || hostVersionDrifted || hostEnvDrifted,
+      runtimeFailures: currentRuntimeFailures(),
       perRuntimeTimeoutMs,
       log,
     });
@@ -859,10 +930,12 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
             if (socket.destroyed || closing) return;
             client = peer;
             for (const waiter of [...hostWaiters]) waiter.resolve(peer);
+            const failures = currentRuntimeFailures();
             return {
               epoch,
               brokerVersion,
               bindings,
+              ...(failures.length ? { runtimeFailures: failures } : {}),
               bindingMutations: [...mutations],
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
               settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
@@ -923,19 +996,33 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     try {
       closeOutcome = await closeHostedAdaptersBounded(hosted.values());
     } finally {
-      log(
-        closeOutcome.timedOut
-          ? 'close_timeout'
-          : closeOutcome.hadFailure
-            ? 'close_failed'
-            : 'stopped',
+      const safe = (fn: () => void) => {
+        try {
+          fn();
+        } catch {
+          /* isolate cleanup failure so locks and socket files are always released */
+        }
+      };
+      safe(() =>
+        log(
+          closeOutcome.timedOut
+            ? 'close_timeout'
+            : closeOutcome.hadFailure
+              ? 'close_failed'
+              : 'stopped',
+        ),
       );
-      unsubscribeDiagnostics();
-      for (const path of [paths.pidFile, paths.metaFile, paths.socketPath])
-        rmSync(path, { force: true });
-      quotaStore.close();
-      control.close();
-      if (caller) setImmediate(() => caller.disconnect());
+      safe(() => unsubscribeDiagnostics());
+      for (const path of [paths.pidFile, paths.metaFile, paths.socketPath]) {
+        safe(() => rmSync(path, { force: true }));
+      }
+      safe(() => quotaStore.close());
+      safe(() => control.close());
+      if (caller) setImmediate(() => safe(() => caller.disconnect()));
+      if (closeOutcome.timedOut) {
+        // Bound orphaned broker lifetime when a hung adapter handle keeps the event loop alive.
+        setTimeout(() => process.exit(1), 250).unref();
+      }
     }
   }
 

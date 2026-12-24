@@ -27,6 +27,7 @@ import {
   type BrokerHost,
   type BrokerHostRequest,
   type BrokerMethod,
+  type BrokerRuntimeFailure,
 } from './runtime-broker-protocol.ts';
 
 import type { Socket } from 'node:net';
@@ -42,8 +43,11 @@ export interface RuntimeBrokerClientOptions {
   expectedRuntimes?: BrokerExpectedRuntime[];
   /** Dynamically resolve current on-disk runtime fingerprints on every attach/sync. */
   resolveExpectedRuntimes?: () => Promise<BrokerExpectedRuntime[] | undefined>;
-  /** Notified whenever broker reload/reconnect adds, updates, or removes bindings. */
-  onBindingsChanged?: (bindings: readonly Binding[]) => void;
+  /** Notified whenever broker reload/reconnect adds, updates, or removes bindings or load failures. */
+  onBindingsChanged?: (
+    bindings: readonly Binding[],
+    runtimeFailures: readonly BrokerRuntimeFailure[],
+  ) => void;
   /** Connecting daemon build; defaults to this package's version. */
   hostVersion?: string;
   /** Launch/open a fresh broker socket after a stale broker was shut down. */
@@ -128,7 +132,9 @@ export function createBrokerProxy(
       for (const hint of host.hints.get(agent) ?? []) listener(hint);
       host.hints.delete(agent);
       return () => {
-        host.observers.delete(agent);
+        if (host.observers.get(agent) === listener) {
+          host.observers.delete(agent);
+        }
       };
     },
   } as Adapter;
@@ -174,15 +180,19 @@ export function refreshBrokerBindings(params: {
   fresh: readonly BrokerBinding[];
   bindings: Binding[];
   proxiesByAgent: Map<string, BrokerProxyEntry>;
+  observers?: Map<string, (change: NativeChange) => void>;
+  hints?: Map<string, NativeChange[]>;
   createProxy: (descriptor: BrokerBinding) => Binding;
 }): void {
-  const { fresh, bindings, proxiesByAgent, createProxy } = params;
+  const { fresh, bindings, proxiesByAgent, observers, hints, createProxy } = params;
   const activeAgents = new Set(fresh.map((descriptor) => descriptor.adapter.agent));
   for (let i = bindings.length - 1; i >= 0; i -= 1) {
     const agent = bindings[i]!.adapter.agent;
     if (!activeAgents.has(agent)) {
       bindings.splice(i, 1);
       proxiesByAgent.delete(agent);
+      observers?.delete(agent);
+      hints?.delete(agent);
     }
   }
   for (const descriptor of fresh) {

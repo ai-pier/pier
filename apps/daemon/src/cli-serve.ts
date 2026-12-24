@@ -110,6 +110,19 @@ export async function runServeCommand({
     const { broker, inProcess } = splitRuntimeEntries(resolvedRuntimes.entries);
     let service: FederatedService | undefined;
     let inProcessBindings: readonly import('@ai-pier/core/service').Binding[] = [];
+    let staticRuntimeFailures: readonly RuntimeLoadFailure[] = [];
+    let liveBrokerRuntimeFailures: readonly RuntimeLoadFailure[] = [];
+    const mergedRuntimeFailures = (): RuntimeLoadFailure[] => {
+      const merged: RuntimeLoadFailure[] = [];
+      const seen = new Set<string>();
+      for (const item of [...staticRuntimeFailures, ...liveBrokerRuntimeFailures]) {
+        const key = item.id ?? item.module;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+      return merged;
+    };
     if (broker.length) {
       brokerClient = await connectRuntimeBroker(entryScript, {
         stateDir: config.state,
@@ -120,10 +133,12 @@ export async function runServeCommand({
         servers,
         resolveExpectedRuntimes: () =>
           resolveCurrentBrokerExpectedRuntimes(config.state, process.env),
-        onBindingsChanged: (brokerBindings) => {
+        onBindingsChanged: (brokerBindings, brokerFailures) => {
+          liveBrokerRuntimeFailures = brokerFailures;
           if (!service) return;
           try {
             service.syncBindings([...inProcessBindings, ...brokerBindings]);
+            service.setStartupIssues(runtimeFailuresToIssues(mergedRuntimeFailures()));
           } catch (error) {
             console.error(
               '[pier] 同步运行时绑定失败：',
@@ -132,6 +147,7 @@ export async function runServeCommand({
           }
         },
       });
+      liveBrokerRuntimeFailures = brokerClient.runtimeFailures;
     }
     const loadedInProcess = await loadRuntimeBindingsResilient(
       inProcess,
@@ -151,10 +167,8 @@ export async function runServeCommand({
         (a, b) => order.indexOf(a.adapter.agent) - order.indexOf(b.adapter.agent),
       );
     }
-    const runtimeFailures: RuntimeLoadFailure[] = [
-      ...resolvedRuntimes.failures,
-      ...loadedInProcess.failures,
-    ];
+    staticRuntimeFailures = [...resolvedRuntimes.failures, ...loadedInProcess.failures];
+    const runtimeFailures: RuntimeLoadFailure[] = mergedRuntimeFailures();
     for (const failure of runtimeFailures) {
       console.error(
         `[pier] 运行时扩展加载失败（${failure.stage}）${failure.id ? ' ' + failure.id : ''}：${failure.error}\n` +
@@ -224,6 +238,7 @@ export async function runServeCommand({
       pluginFailures: pluginLoadFailures,
       pluginManagement,
       runtimeFailures,
+      getRuntimeFailures: mergedRuntimeFailures,
       runtimeManagement,
       ...(brokerClient && { runtimeBroker: brokerClient.control() }),
       restartManagedDaemon: async (targetEntryScript) => {

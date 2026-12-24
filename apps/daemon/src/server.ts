@@ -111,6 +111,7 @@ function createRuntime({
   plugins = [],
   pluginFailures = [],
   runtimeFailures = [],
+  getRuntimeFailures,
   pluginManagement,
   runtimeManagement,
   runtimeBroker,
@@ -394,6 +395,13 @@ function createRuntime({
       ...routePluginFailures,
     ];
   };
+  const collectRuntimeFailures = (): readonly RuntimeLoadFailure[] => {
+    const source = getRuntimeFailures ? getRuntimeFailures() : startupRuntimeFailures;
+    return source.map((failure) => ({
+      ...failure,
+      hint: failure.hint || formatRuntimeRemediationHint(failure.stage),
+    }));
+  };
   const unsubscribeOnEvent = onEvent
     ? bindHubEventListener({ events, hub, onEvent, log: app.log })
     : undefined;
@@ -444,6 +452,7 @@ function createRuntime({
     app,
     routePluginFailures,
     runtimeFailures: startupRuntimeFailures,
+    collectRuntimeFailures,
     nativeDiagnostics,
     ownsEvents,
     events,

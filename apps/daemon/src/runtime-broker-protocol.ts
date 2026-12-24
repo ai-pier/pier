@@ -201,7 +201,7 @@ export function runtimeBrokerPaths(stateDir: string) {
 export interface BrokerDispatchContext {
   requestId: string;
   cwd: string;
-  onSettled?: () => void;
+  onSettled?: (persisted?: boolean) => void;
 }
 export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
 
@@ -389,6 +389,16 @@ export interface BrokerCallResult {
   capabilities?: Pick<BrokerBinding, 'adapter' | 'methods'>;
 }
 
+export interface BrokerRuntimeFailure {
+  module: string;
+  id?: string;
+  label?: string;
+  stage: 'import' | 'identity' | 'create' | 'validate';
+  code?: string;
+  error: string;
+  hint: string;
+}
+
 export interface BrokerStatus {
   running: true;
   pid: number;
@@ -399,6 +409,8 @@ export interface BrokerStatus {
   brokerVersion: string;
   /** On-disk module fingerprints the broker last loaded per runtime. */
   runtimeFingerprints: BrokerExpectedRuntime[];
+  /** Sanitized per-runtime load failures isolated by the broker. */
+  runtimeFailures?: BrokerRuntimeFailure[];
   agents: string[];
   activeOperations: number;
   unsettledReceipts: number;
@@ -419,6 +431,8 @@ export interface BrokerAttachment {
   /** Daemon package version the broker process is running. */
   brokerVersion: string;
   bindings: BrokerBinding[];
+  /** Sanitized per-runtime load failures isolated by the broker. */
+  runtimeFailures?: BrokerRuntimeFailure[];
   bindingMutations: BrokerBindingMutation[];
   activeOperations: BrokerOperationRecord[];
   settledOperations: BrokerOperationRecord[];

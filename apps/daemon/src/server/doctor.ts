@@ -7,7 +7,7 @@ export function registerDoctorRoutes(api: FastifyInstance, context: ServerContex
   api.get('/doctor', async (req) => {
     context.requireAdmin(req);
     return {
-      runtimeFailures: context.runtimeFailures ?? [],
+      runtimeFailures: context.collectRuntimeFailures(),
     };
   });
   registerDiagnosticBundleRoutes(api, context);

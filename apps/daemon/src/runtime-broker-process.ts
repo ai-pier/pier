@@ -8,6 +8,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PierError } from '@ai-pier/core';
 import { isProcessAlive } from './daemon-control.ts';
 import {
+  readBrokerOwnerMeta,
+  verifyBrokerOwnerForTermination,
+  type VerifyBrokerProcessOptions,
+} from './runtime-broker-identity.ts';
+import {
   BROKER_CONNECT_TIMEOUT_MS,
   BROKER_CONTROL_TIMEOUT_MS,
   BROKER_LAUNCH_TIMEOUT_MS,
@@ -53,23 +58,15 @@ function withTimeout<T>(
   });
 }
 
-function readBrokerPid(stateDir: string): number | undefined {
-  const { metaFile, pidFile } = runtimeBrokerPaths(stateDir);
-  try {
-    const parsed = JSON.parse(readFileSync(metaFile, 'utf8')) as { pid?: unknown };
-    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-      return parsed.pid;
+function cleanupStaleBrokerFiles(stateDir: string): void {
+  const paths = runtimeBrokerPaths(stateDir);
+  for (const file of [paths.pidFile, paths.metaFile, paths.socketPath]) {
+    try {
+      if (existsSync(file)) rmSync(file, { force: true });
+    } catch {
+      /* best-effort stale artifact cleanup */
     }
-  } catch {
-    /* Fall back to pidFile when metaFile is absent or truncated. */
   }
-  try {
-    const raw = Number(readFileSync(pidFile, 'utf8').trim());
-    if (Number.isInteger(raw) && raw > 0) return raw;
-  } catch {
-    /* Absent pidFile. */
-  }
-  return undefined;
 }
 
 async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
@@ -81,32 +78,56 @@ async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> 
   return true;
 }
 
-async function forceTerminateHungBroker(
+/**
+ * Terminate a hung runtime broker ONLY after strictly verifying its PID,
+ * kernel start time, broker command line, and stateDir ownership before both
+ * SIGTERM and SIGKILL. If metadata is stale or the PID was reused by another
+ * process, clean stale files without signaling any process.
+ */
+export async function forceTerminateHungBroker(
   stateDir: string,
+  options: VerifyBrokerProcessOptions & {
+    signalProcess?: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void;
+    waitExit?: (pid: number, timeoutMs: number) => Promise<boolean>;
+  } = {},
 ): Promise<{ stopped: boolean; pid?: number }> {
-  const pid = readBrokerPid(stateDir);
-  if (!pid || !isProcessAlive(pid)) return { stopped: false };
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch {
+  const meta = readBrokerOwnerMeta(stateDir);
+  const initial = verifyBrokerOwnerForTermination(stateDir, meta, options);
+  if (!initial.verified) {
+    if (initial.staleMetadata) cleanupStaleBrokerFiles(stateDir);
     return { stopped: false };
   }
-  let exited = await waitForPidExit(pid, FORCE_KILL_WAIT_MS);
-  if (!exited) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      /* Process exited right before SIGKILL. */
+  const { pid } = initial;
+  const signalProcess = options.signalProcess ?? ((targetPid, sig) => process.kill(targetPid, sig));
+  const waitExit = options.waitExit ?? waitForPidExit;
+  try {
+    signalProcess(pid, 'SIGTERM');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+      cleanupStaleBrokerFiles(stateDir);
+      return { stopped: false };
     }
-    exited = await waitForPidExit(pid, 1_000);
+    throw error;
+  }
+  let exited = await waitExit(pid, FORCE_KILL_WAIT_MS);
+  if (!exited) {
+    // Re-verify process identity right before SIGKILL to prevent TOCTOU PID reuse.
+    const recheck = verifyBrokerOwnerForTermination(stateDir, meta, options);
+    if (!recheck.verified) {
+      if (recheck.staleMetadata) cleanupStaleBrokerFiles(stateDir);
+      return { stopped: false };
+    }
+    try {
+      signalProcess(pid, 'SIGKILL');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+    exited = await waitExit(pid, 1_000);
   }
   if (!exited) {
     throw new PierError('runtime_unavailable', '无法终止无响应的运行时托管进程。', 503);
   }
-  const paths = runtimeBrokerPaths(stateDir);
-  for (const file of [paths.pidFile, paths.metaFile, paths.socketPath]) {
-    if (existsSync(file)) rmSync(file, { force: true });
-  }
+  cleanupStaleBrokerFiles(stateDir);
   return { stopped: true, pid };
 }
 

@@ -73,7 +73,7 @@ async function collectAdminPlugins(context: ServerContext): Promise<DiagnosticPl
 }
 
 async function collectAdminRuntimes(context: ServerContext): Promise<DiagnosticRuntimeInfo[]> {
-  const runtimeFailures = context.runtimeFailures ?? [];
+  const runtimeFailures = context.collectRuntimeFailures();
   if (context.runtimeManagement) {
     try {
       const inventory = await context.runtimeManagement(undefined, runtimeFailures);

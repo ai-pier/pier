@@ -28,7 +28,7 @@ export function registerAuthentication(
     requestAsRoutes,
     assetScopedRequests,
     collectPluginFailures,
-    runtimeFailures,
+    collectRuntimeFailures,
     shareGrants,
     principals,
     requireAdmin,
@@ -261,12 +261,8 @@ export function registerAuthentication(
       workspaceRestart,
     );
   if (runtimeManagement)
-    runtimeManagementRoutes(
-      api,
-      requireAdmin,
-      runtimeManagement,
-      workspaceRestart,
-      () => runtimeFailures,
+    runtimeManagementRoutes(api, requireAdmin, runtimeManagement, workspaceRestart, () =>
+      collectRuntimeFailures(),
     );
   workspaceRestartRoutes(api, requireAdmin, workspaceRestart);
 }

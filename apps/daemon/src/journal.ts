@@ -97,42 +97,47 @@ export async function deliverClaimedOperation(
   const context: BrokerDispatchContext = { requestId: id, cwd: scope.cwd };
   const deliver = () => brokerOperationScope.run(context, send);
   let receipt: Receipt;
+  let persisted = false;
   let detached = false;
   try {
-    if (!scope.creation && scope.settings?.permissionMode)
-      await journal.savePendingOperationSecurity(id, {
-        permissionMode: scope.settings.permissionMode,
-        ...('permissionRevision' in scope && {
-          permissionRevision: scope.permissionRevision,
-        }),
+    try {
+      if (!scope.creation && scope.settings?.permissionMode)
+        await journal.savePendingOperationSecurity(id, {
+          permissionMode: scope.settings.permissionMode,
+          ...('permissionRevision' in scope && {
+            permissionRevision: scope.permissionRevision,
+          }),
+        });
+      receipt = scope.creation
+        ? await journal.sessionCredentials.create(id, scope, deliver)
+        : await deliver();
+    } catch (cause) {
+      if (cause instanceof BrokerDetachedError) {
+        detached = true;
+        throw cause;
+      }
+      // Preserve the earliest bare-error facts (name/errno/stack) in daemon
+      // diagnostics before normalization discards them. Typed PierErrors already
+      // carry their stable code/message and need no raw-fact extraction.
+      if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
+      const error = normalizeSendFailure(cause);
+      await journal.reconcileOperation(id, {
+        state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',
+        error: {
+          code: error.code,
+          message: error.message,
+          status: error.status,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        },
       });
-    receipt = scope.creation
-      ? await journal.sessionCredentials.create(id, scope, deliver)
-      : await deliver();
-    await journal.reconcileOperation(id, { state: 'completed', receipt });
-    return receipt;
-  } catch (cause) {
-    if (cause instanceof BrokerDetachedError) {
-      detached = true;
-      throw cause;
+      persisted = true;
+      throw error;
     }
-    // Preserve the earliest bare-error facts (name/errno/stack) in daemon
-    // diagnostics before normalization discards them. Typed PierErrors already
-    // carry their stable code/message and need no raw-fact extraction.
-    if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
-    const error = normalizeSendFailure(cause);
-    await journal.reconcileOperation(id, {
-      state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',
-      error: {
-        code: error.code,
-        message: error.message,
-        status: error.status,
-        ...(error.details !== undefined ? { details: error.details } : {}),
-      },
-    });
-    throw error;
+    await journal.reconcileOperation(id, { state: 'completed', receipt });
+    persisted = true;
+    return receipt;
   } finally {
-    if (!detached) context.onSettled?.();
+    if (!detached) context.onSettled?.(persisted);
   }
 }
 

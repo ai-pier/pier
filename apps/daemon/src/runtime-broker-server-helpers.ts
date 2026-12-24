@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { SessionMcpProvider, SessionProviderResolver } from '@ai-pier/core';
 import type { RuntimeContext } from '@ai-pier/core/runtime';
 import type { Binding } from '@ai-pier/core/service';
@@ -11,8 +11,18 @@ export const DEFAULT_ADAPTER_CLOSE_TIMEOUT_MS = 3_000;
 /** Atomically persist small broker metadata/PID files so crashes never leave truncated JSON. */
 export function writeFileAtomic(filePath: string, content: string, mode = 0o600): void {
   const tempPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tempPath, content, { mode });
-  renameSync(tempPath, filePath);
+  try {
+    writeFileSync(tempPath, content, { mode });
+    if (process.platform !== 'win32') chmodSync(tempPath, mode);
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      /* ignore temp cleanup failure */
+    }
+    throw error;
+  }
 }
 
 /**

@@ -131,6 +131,18 @@ export function updatePluginDataRecord(
   return { next: { ...prev, [id]: value }, updated: true };
 }
 
+const RUNTIME_REFRESH_ERROR_CODES = new Set([
+  'invalid_directory',
+  'permission_mode_unavailable',
+  'create_unavailable',
+  'runtime_unavailable',
+]);
+
+/** True when a creation error indicates cached runtime metadata/boundCwd/permission modes may be stale. */
+export function shouldInvalidateRuntimesOnCreateError(error: unknown): boolean {
+  return error instanceof PierClientError && RUNTIME_REFRESH_ERROR_CODES.has(error.code);
+}
+
 /**
  * On NewSession, only uncertain delivery outcomes keep the original `requestId`
  * locked for operation reconciliation. Settings conflicts (`reply_settings_unavailable`)
@@ -143,14 +155,16 @@ export function shouldKeepNewSessionRequestId(error: unknown): boolean {
 
 export type UnknownCreationProbeResult =
   | { status: 'completed'; receipt: Receipt & { sessionId: string } }
+  | { status: 'completed-missing-id' }
   | { status: 'submitted' }
   | { status: 'failed' }
-  | { status: 'unknown' };
+  | { status: 'unknown' }
+  | { status: 'probe-error' };
 
 /**
  * Inspect the daemon's authoritative operation journal before retrying a
  * `delivery_unknown` creation so retries never double-create completed sessions
- * and never spin indefinitely on a dead `unknown` requestId.
+ * and never unlock fresh UUID rotation on transient probe/network/proxy errors.
  */
 export async function probeUnknownNewSessionCreation(
   client: PierClient,
@@ -158,25 +172,33 @@ export async function probeUnknownNewSessionCreation(
 ): Promise<UnknownCreationProbeResult> {
   try {
     const op = await client.operation(requestId);
-    if (op.state === 'completed' && op.receipt?.sessionId) {
-      return { status: 'completed', receipt: { ...op.receipt, sessionId: op.receipt.sessionId } };
+    if (op.state === 'completed') {
+      if (op.receipt?.sessionId) {
+        return { status: 'completed', receipt: { ...op.receipt, sessionId: op.receipt.sessionId } };
+      }
+      return { status: 'completed-missing-id' };
     }
     if (op.state === 'submitted') return { status: 'submitted' };
     if (op.state === 'failed') return { status: 'failed' };
-    return { status: 'unknown' };
+    if (op.state === 'unknown') return { status: 'unknown' };
+    return { status: 'probe-error' };
   } catch (error) {
-    if (
-      error instanceof PierClientError &&
-      (error.code === 'operation_not_found' || error.status === 404)
-    ) {
+    // Only an explicit daemon `operation_not_found` proves the request was never claimed.
+    // Generic 404 (e.g. proxy/gateway), 401/403, 5xx, and network errors stay `probe-error`.
+    if (error instanceof PierClientError && error.code === 'operation_not_found') {
       return { status: 'failed' };
     }
-    return { status: 'unknown' };
+    return { status: 'probe-error' };
   }
 }
 
 export type UnknownCreationResolution =
-  | { action: 'navigate'; sessionId: string; clearedHome: boolean }
+  | {
+      action: 'navigate';
+      sessionId: string;
+      receipt: Receipt & { sessionId: string };
+      clearedHome: boolean;
+    }
   | { action: 'retry-fresh' }
   | { action: 'update-message'; message: string; verifiedUnknown: boolean }
   | { action: 'abort' };
@@ -205,7 +227,21 @@ export async function resolveUnknownNewSessionRetry(input: {
       photos,
     );
     if (!matchesOwnershipScope(ownership)) return { action: 'abort' };
-    return { action: 'navigate', sessionId: outcome.receipt.sessionId, clearedHome };
+    return {
+      action: 'navigate',
+      sessionId: outcome.receipt.sessionId,
+      receipt: outcome.receipt,
+      clearedHome,
+    };
+  }
+  if (outcome.status === 'completed-missing-id') {
+    return {
+      action: 'update-message',
+      verifiedUnknown: false,
+      message: isEn
+        ? 'The session was already created, but its receipt is missing a session address. Refresh the session list instead of resending.'
+        : '原生会话已创建，但回执缺少会话地址，请刷新会话列表查找，不要重复提交。',
+    };
   }
   if (outcome.status === 'submitted') {
     return {
@@ -217,6 +253,15 @@ export async function resolveUnknownNewSessionRetry(input: {
     };
   }
   if (outcome.status === 'failed') return { action: 'retry-fresh' };
+  if (outcome.status === 'probe-error') {
+    return {
+      action: 'update-message',
+      verifiedUnknown: false,
+      message: isEn
+        ? 'Could not reach the daemon to verify the previous request. Please try checking again shortly without creating a duplicate.'
+        : '暂时无法连接服务端核对上次创建状态，请稍后重试核对，切勿重复创建。',
+    };
+  }
   return {
     action: 'update-message',
     verifiedUnknown: true,

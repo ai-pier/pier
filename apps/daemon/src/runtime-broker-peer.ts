@@ -100,12 +100,17 @@ export class BrokerPeer {
     });
   }
 
+  private encodeFrame(frame: Frame): string {
+    return (
+      JSON.stringify(frame)
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029') + '\n'
+    );
+  }
+
   send(frame: Frame) {
     if (!this.closed && this.socket.writable) {
-      const encoded = JSON.stringify(frame)
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
-      this.socket.write(encoded + '\n');
+      this.socket.write(this.encodeFrame(frame));
     }
   }
 
@@ -119,6 +124,12 @@ export class BrokerPeer {
       return Promise.reject(this.closed);
     }
     const id = ++this.nextId;
+    let payload: string;
+    try {
+      payload = this.encodeFrame({ ...request, id });
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const timeoutMs = options?.timeoutMs;
     return new Promise<T>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
@@ -146,7 +157,14 @@ export class BrokerPeer {
         }, timeoutMs);
         timer.unref();
       }
-      this.send({ ...request, id });
+      if (!this.closed && this.socket.writable) {
+        this.socket.write(payload);
+      } else {
+        this.pending.delete(id);
+        clear();
+        this.disconnect();
+        reject(this.closed);
+      }
     });
   }
 

@@ -16,10 +16,13 @@ import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { deliverClaimedOperation, SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import {
+  connectRuntimeBroker,
   RuntimeBrokerClient,
   stopRuntimeBroker,
 } from '../apps/daemon/src/runtime-broker-client.ts';
+import { verifyBrokerOwnerForTermination } from '../apps/daemon/src/runtime-broker-identity.ts';
 import {
+  forceTerminateHungBroker,
   openBrokerSocket,
   openOrLaunchBrokerSocket,
 } from '../apps/daemon/src/runtime-broker-process.ts';
@@ -211,7 +214,7 @@ test('closeHostedAdaptersBounded finishes within timeout even when an adapter cl
   assert.ok(elapsed < 500, `expected bounded close, took ${elapsed}ms`);
 });
 
-test('deliverClaimedOperation always invokes context.onSettled even when reconcileOperation throws', async (t) => {
+test('deliverClaimedOperation preserves completed receipt and skips broker.ack when reconcileOperation throws', async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-journal-settle-')));
   const journal = new SendJournal(root);
   t.after(async () => {
@@ -219,11 +222,13 @@ test('deliverClaimedOperation always invokes context.onSettled even when reconci
     await rm(root, { recursive: true, force: true });
   });
 
-  let settledCount = 0;
+  const settledArgs: Array<boolean | undefined> = [];
+  const reconcileStates: string[] = [];
   const failingJournal = {
     sessionCredentials: journal.sessionCredentials,
     savePendingOperationSecurity: () => undefined,
-    reconcileOperation: () => {
+    reconcileOperation: (_id: string, outcome: { state: string }) => {
+      reconcileStates.push(outcome.state);
       throw new Error('simulated sqlite write failure');
     },
   };
@@ -235,8 +240,8 @@ test('deliverClaimedOperation always invokes context.onSettled even when reconci
       async () => {
         const ctx = brokerOperationScope.getStore();
         assert.ok(ctx);
-        ctx.onSettled = () => {
-          settledCount += 1;
+        ctx.onSettled = (persisted) => {
+          settledArgs.push(persisted);
         };
         return { nativeId: 'n1', sessionId: 'codex.src.n1' };
       },
@@ -244,7 +249,96 @@ test('deliverClaimedOperation always invokes context.onSettled even when reconci
     ),
     /simulated sqlite write failure/,
   );
-  assert.equal(settledCount, 1, 'onSettled must run even if reconcileOperation throws');
+  assert.deepEqual(
+    reconcileStates,
+    ['completed'],
+    'reconcile failure on completed receipt must NEVER overwrite receipt with unknown/failed',
+  );
+  assert.deepEqual(
+    settledArgs,
+    [false],
+    'onSettled must receive persisted=false so local active clears without sending broker.ack',
+  );
+});
+
+test('P0-1: verifyBrokerOwnerForTermination and forceTerminateHungBroker defend against PID reuse, self-PID, and TOCTOU', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-pid-guard-')));
+  const state = join(root, 'state');
+  await mkdir(state, { mode: 0o700 });
+  const paths = runtimeBrokerPaths(state);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const makeLinuxStat = (startTicks: string) =>
+    `4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${startTicks} 0 0`;
+
+  assert.deepEqual(
+    verifyBrokerOwnerForTermination(
+      state,
+      { pid: process.pid, processStarted: '12345', stateDir: state },
+      { platform: 'linux' },
+    ),
+    { verified: false, reason: 'self_pid', staleMetadata: false },
+  );
+  assert.deepEqual(
+    verifyBrokerOwnerForTermination(state, { pid: 999999, stateDir: state }, { platform: 'linux' }),
+    { verified: false, reason: 'missing_start_identity', staleMetadata: false },
+  );
+
+  await writeFile(
+    paths.metaFile,
+    JSON.stringify({ pid: 4242, processStarted: '55555', stateDir: state }),
+    { mode: 0o600 },
+  );
+  await writeFile(paths.pidFile, '4242\n', { mode: 0o600 });
+  const signalsSent: Array<{ pid: number; sig: string }> = [];
+  const reusedOutcome = await forceTerminateHungBroker(state, {
+    platform: 'linux',
+    currentPid: 1111,
+    readLinuxProc: (path) => {
+      if (path === '/proc/4242/stat') return makeLinuxStat('99999');
+      if (path === '/proc/4242/cmdline') return '/usr/bin/python3\0server.py\0';
+      return '';
+    },
+    signalProcess: (pid, sig) => {
+      signalsSent.push({ pid, sig });
+    },
+  });
+  assert.equal(reusedOutcome.stopped, false);
+  assert.deepEqual(signalsSent, [], 'PID reuse must NEVER send any signal to unrelated process');
+  assert.equal(existsSync(paths.metaFile), false, 'stale metadata must be cleaned up');
+
+  await writeFile(
+    paths.metaFile,
+    JSON.stringify({ pid: 4242, processStarted: '55555', stateDir: state }),
+    { mode: 0o600 },
+  );
+  let procReads = 0;
+  const toctouSignals: string[] = [];
+  const toctouOutcome = await forceTerminateHungBroker(state, {
+    platform: 'linux',
+    currentPid: 1111,
+    readLinuxProc: (path) => {
+      if (path === '/proc/4242/stat') {
+        procReads += 1;
+        return makeLinuxStat(procReads === 1 ? '55555' : '77777');
+      }
+      if (path === '/proc/4242/cmdline') {
+        return `/usr/bin/node\0/app/cli.ts\0__runtime-broker\0--execute\0`;
+      }
+      if (path === '/proc/4242/environ') return `PIER_STATE_DIR=${state}\0`;
+      return '';
+    },
+    signalProcess: (_pid, sig) => {
+      toctouSignals.push(sig);
+    },
+    waitExit: async () => false,
+  });
+  assert.equal(toctouOutcome.stopped, false);
+  assert.deepEqual(
+    toctouSignals,
+    ['SIGTERM'],
+    'TOCTOU start-time drift must block SIGKILL after SIGTERM',
+  );
 });
 
 test(
@@ -382,7 +476,7 @@ test(
 );
 
 test(
-  'broken runtime extension in broker is isolated so healthy sibling runtimes still attach and create',
+  'P0-2 & P1-3: broken extension with resolveExpectedRuntimes + connectRuntimeBroker avoids infinite restart loop, surfaces runtimeFailures, and heals once fixed',
   unix,
   async (t) => {
     const { root, state, journal, events, providers, activeClients } = await createBrokerHarness(t);
@@ -408,20 +502,31 @@ test(
     );
 
     const env = { PATH: process.env.PATH, HOME: root, PIER_STATE_DIR: state };
-    const socket = await openOrLaunchBrokerSocket(entry, { stateDir: state, env });
-    const client = new RuntimeBrokerClient(socket, {
+    let service: PierService | undefined;
+    let latestFailures: readonly { id?: string; stage: string }[] = [];
+    const client = await connectRuntimeBroker(entry, {
       stateDir: state,
       env,
       journal: asJournalStorage(journal),
       events: asEventStorage(events),
       providers,
       servers: () => ({}),
-      relaunch: () => openOrLaunchBrokerSocket(entry, { stateDir: state, env }),
+      resolveExpectedRuntimes: () => resolveCurrentBrokerExpectedRuntimes(state, env),
+      onBindingsChanged: (bindings, failures) => {
+        latestFailures = failures;
+        service?.syncBindings(bindings);
+      },
     });
     activeClients.add(client);
-    assert.equal(await client.attach(), true);
 
-    const service = new PierService(client.bindings, () => true);
+    assert.equal(client.runtimeFailures.length, 1);
+    assert.equal(client.runtimeFailures[0]?.id, 'broken-rt');
+    assert.equal(client.runtimeFailures[0]?.stage, 'create');
+    const status = await client.inspectStatus();
+    assert.equal(status.pendingUpgrade, false);
+    assert.equal(status.reloadRecommended, false);
+
+    service = new PierService(client.bindings, () => true);
     assert.deepEqual(
       service.runtimeSources().map((r) => r.id),
       ['healthy-rt'],
@@ -430,8 +535,113 @@ test(
       await service.prepareCreate('healthy-rt', root, crypto.randomUUID(), 'still works')
     ).deliver();
     assert.match(created.nativeId, /^ok-/);
+
+    await delay(20);
+    await writeFile(
+      brokenPath,
+      makeSimpleRuntimeModule({
+        id: 'broken-rt',
+        label: 'Broken Fixed',
+        root,
+        versionTag: 'fixed-v2',
+        throwOnCreateAdapter: false,
+      }),
+    );
+    const reloaded = await client.reload({ force: false });
+    assert.equal(reloaded.reloaded, true);
+    assert.equal(reloaded.status.pendingUpgrade, false);
+    assert.equal(latestFailures.length, 0);
+    assert.deepEqual(
+      service
+        .runtimeSources()
+        .map((r) => r.id)
+        .sort(),
+      ['broken-rt', 'healthy-rt'],
+    );
+    const createdFixed = await (
+      await service.prepareCreate('broken-rt', root, crypto.randomUUID(), 'recovered')
+    ).deliver();
+    assert.match(createdFixed.nativeId, /^fixed-v2-/);
   },
 );
+
+test('P1-2: PierService.syncBindings updates ServiceOwnership claimants and cancels stale async observe()', async () => {
+  let resolveOldObserve: ((stop: () => void) => void) | undefined;
+  let oldStopCalled = 0;
+  let oldEmit: ((change: { nativeId: string; scope: 'session' }) => void) | undefined;
+  const observedIds: string[] = [];
+
+  const oldAdapter = {
+    agent: 'codex',
+    list: async () => [],
+    lookup: async () => {
+      throw new PierError('session_not_found', 'none', 404);
+    },
+    read: async () => {
+      throw new PierError('session_not_found', 'none', 404);
+    },
+    send: async (nativeId: string) => ({ nativeId }),
+    observe: (listener: (change: { nativeId: string; scope: 'session' }) => void) => {
+      oldEmit = listener;
+      return new Promise<() => void>((resolve) => {
+        resolveOldObserve = resolve;
+      });
+    },
+  };
+
+  let claimantCalls = 0;
+  const newClaimantAdapter = {
+    agent: 'codex',
+    list: async () => [],
+    lookup: async () => {
+      throw new PierError('session_not_found', 'none', 404);
+    },
+    read: async () => {
+      throw new PierError('session_not_found', 'none', 404);
+    },
+    send: async (nativeId: string) => ({ nativeId }),
+    externalSessionOwnership: async () => {
+      claimantCalls += 1;
+      return { revision: 'rev-1', claims: [], reservations: [], coverage: [] };
+    },
+    observe: async () => () => undefined,
+  };
+
+  const store = {
+    load: async () => [],
+    loadSnapshot: async () => ({
+      generation: 1,
+      claims: [],
+      state: { conflicts: [], reservations: [], coverage: [], known: [] },
+    }),
+    commit: async () => undefined,
+    close: async () => undefined,
+  };
+
+  const service = new PierService([{ source: '/src/old', adapter: oldAdapter }], () => true, {
+    ownership: store,
+  });
+
+  const observePromise = service.observe(
+    (id) => observedIds.push(id),
+    () => undefined,
+  );
+  await delay(5);
+
+  service.syncBindings([{ source: '/src/new', adapter: newClaimantAdapter }]);
+
+  resolveOldObserve?.(() => {
+    oldStopCalled += 1;
+  });
+  const stopAll = await observePromise;
+  assert.equal(oldStopCalled, 1, 'late-resolving observe on removed binding must be stopped');
+  oldEmit?.({ nativeId: 'stale-1', scope: 'session' });
+  assert.deepEqual(observedIds, [], 'callbacks from replaced binding must be suppressed');
+
+  await service.localCatalogScan('reconcile');
+  assert.equal(claimantCalls, 1, 'ServiceOwnership must refresh newly synced claimant bindings');
+  stopAll();
+});
 
 test('RuntimeBrokerClient triggers reconnect if peer closed between waitForReady and call dispatch', async (t) => {
   const descriptor: BrokerBinding = {
@@ -522,9 +732,9 @@ test('RuntimeBrokerClient triggers reconnect if peer closed between waitForReady
   assert.equal(receipt.nativeId, 'epoch-new-created');
 });
 
-test('Web NewSession helpers: bounded runtime query retries, settings-conflict rotation, and delivery_unknown reconciliation', async () => {
-  // 1. Runtime queries retry transient 5xx/network errors twice, never auth/4xx errors.
+test('P0-3 & P1-5: Web NewSession helpers enforce strict probe-error/404/4xx boundaries and prevent duplicate creation', async () => {
   assert.equal(shouldRetryRuntimeQuery(0, new Error('network drop')), true);
+  assert.equal(shouldRetryRuntimeQuery(0, new PierClientError('timeout', '408', 408)), true);
   assert.equal(
     shouldRetryRuntimeQuery(1, new PierClientError('runtime_unavailable', '503', 503)),
     true,
@@ -533,13 +743,14 @@ test('Web NewSession helpers: bounded runtime query retries, settings-conflict r
     shouldRetryRuntimeQuery(2, new PierClientError('runtime_unavailable', '503', 503)),
     false,
   );
-  assert.equal(shouldRetryRuntimeQuery(0, new PierClientError('unauthorized', '401', 401)), false);
-  assert.equal(
-    shouldRetryRuntimeQuery(0, new PierClientError('device_not_found', '404', 404)),
-    false,
-  );
+  for (const status of [400, 401, 403, 404, 409, 422, 429]) {
+    assert.equal(
+      shouldRetryRuntimeQuery(0, new PierClientError('client_err', String(status), status)),
+      false,
+      `status ${status} must not be retried`,
+    );
+  }
 
-  // 2. NewSession rotates requestId on settings conflict, keeps only delivery_unknown.
   assert.equal(
     shouldKeepNewSessionRequestId(
       new PierClientError('reply_settings_unavailable', 'managed', 409),
@@ -551,7 +762,6 @@ test('Web NewSession helpers: bounded runtime query retries, settings-conflict r
     true,
   );
 
-  // 3. delivery_unknown operation probe handles completed / submitted / failed / 404 / unknown cleanly.
   const makeClient = (impl: () => Promise<unknown>) =>
     ({ operation: impl }) as unknown as PierClient;
 
@@ -564,6 +774,13 @@ test('Web NewSession helpers: bounded runtime query retries, settings-conflict r
       'req-1',
     ),
     { status: 'completed', receipt: { nativeId: 'n1', sessionId: 'codex.src.n1' } },
+  );
+  assert.deepEqual(
+    await probeUnknownNewSessionCreation(
+      makeClient(async () => ({ state: 'completed', receipt: { nativeId: 'n1' } })),
+      'req-1',
+    ),
+    { status: 'completed-missing-id' },
   );
   assert.deepEqual(
     await probeUnknownNewSessionCreation(
@@ -588,15 +805,56 @@ test('Web NewSession helpers: bounded runtime query retries, settings-conflict r
     ),
     { status: 'failed' },
   );
-  assert.deepEqual(
-    await probeUnknownNewSessionCreation(
-      makeClient(async () => ({ state: 'unknown' })),
-      'req-1',
-    ),
-    { status: 'unknown' },
-  );
+  for (const probeErr of [
+    new PierClientError('http_error', 'nginx 404', 404),
+    new PierClientError('unauthorized', '401', 401),
+    new PierClientError('runtime_unavailable', '503', 503),
+    new TypeError('Failed to fetch'),
+  ]) {
+    assert.deepEqual(
+      await probeUnknownNewSessionCreation(
+        makeClient(async () => {
+          throw probeErr;
+        }),
+        'req-1',
+      ),
+      { status: 'probe-error' },
+    );
+    const res = await resolveUnknownNewSessionRetry({
+      client: makeClient(async () => {
+        throw probeErr;
+      }),
+      requestId: 'req-probe-err',
+      pendingKey: 'ai-pier.draft.new-session.test',
+      homeDraftId: 'home-composer.test',
+      ownership: { requestId: 'req-probe-err' },
+      photos: [],
+      isEn: true,
+    });
+    assert.equal(res.action, 'update-message');
+    if (res.action === 'update-message') {
+      assert.equal(
+        res.verifiedUnknown,
+        false,
+        'probe failure must NEVER unlock verifiedUnknown fresh UUID rotation',
+      );
+    }
+  }
 
-  // 4. resolveUnknownNewSessionRetry transitions unknown -> verifiedUnknown=true instead of 502-looping.
+  const missingIdRes = await resolveUnknownNewSessionRetry({
+    client: makeClient(async () => ({ state: 'completed', receipt: { nativeId: 'n1' } })),
+    requestId: 'req-completed-no-id',
+    pendingKey: 'ai-pier.draft.new-session.test',
+    homeDraftId: 'home-composer.test',
+    ownership: { requestId: 'req-completed-no-id' },
+    photos: [],
+    isEn: true,
+  });
+  assert.equal(missingIdRes.action, 'update-message');
+  if (missingIdRes.action === 'update-message') {
+    assert.equal(missingIdRes.verifiedUnknown, false);
+  }
+
   const unknownResolution = await resolveUnknownNewSessionRetry({
     client: makeClient(async () => ({ state: 'unknown' })),
     requestId: 'req-unknown',
