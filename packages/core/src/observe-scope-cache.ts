@@ -13,6 +13,7 @@ type ScopeCacheEntry =
       readonly scope: ObservedScope;
       readonly generation: number | undefined;
       readonly expiresAt: number;
+      readonly positiveSeq: number;
     }
   | {
       readonly ok: false;
@@ -38,7 +39,7 @@ interface DispatchChangeParams {
   change: NativeChange;
   generation: () => number | undefined;
   isVisible: (scope: ObservedScope) => boolean;
-  authorize: () => Promise<ObservedScope>;
+  authorize: (markGeneration: (gen: number | undefined) => void) => Promise<ObservedScope>;
   onVisible: (id: string, change: NativeChange) => void;
   onError: (error: unknown) => void;
 }
@@ -57,6 +58,7 @@ export class ObserveScopeCache {
   private readonly idRevisions = new Map<string, number>();
   private revision = 0;
   private evictedRevision = 0;
+  private positiveSeq = 0;
   private readonly scopeTtlMs: number;
   private readonly errorBackoffMs: number;
   private readonly now: () => number;
@@ -78,6 +80,11 @@ export class ObserveScopeCache {
     return this.revision;
   }
 
+  /** Monotonic counter incremented on every positive scope write (`remember*`). */
+  currentPositiveSeq(): number {
+    return this.positiveSeq;
+  }
+
   /** Current per-session invalidation token used to fence in-flight authorizations. */
   token(id: string): number {
     return this.idRevisions.get(id) ?? this.evictedRevision;
@@ -85,11 +92,13 @@ export class ObserveScopeCache {
 
   remember(scope: ObservedScope, generation: number | undefined, expectedToken?: number): boolean {
     if (expectedToken !== undefined && this.token(scope.id) !== expectedToken) return false;
+    this.positiveSeq += 1;
     this.put(scope.id, {
       ok: true,
       scope,
       generation,
       expiresAt: this.now() + this.scopeTtlMs,
+      positiveSeq: this.positiveSeq,
     });
     return true;
   }
@@ -101,17 +110,53 @@ export class ObserveScopeCache {
     sinceRevision: number,
   ): boolean {
     if (this.token(scope.id) > sinceRevision) return false;
+    this.positiveSeq += 1;
     this.put(scope.id, {
       ok: true,
       scope,
       generation,
       expiresAt: this.now() + this.scopeTtlMs,
+      positiveSeq: this.positiveSeq,
     });
     return true;
   }
 
   rememberFailure(id: string, generation: number | undefined, expectedToken?: number): boolean {
     if (expectedToken !== undefined && this.token(id) !== expectedToken) return false;
+    // Never let a stale failure overwrite an unexpired positive scope established
+    // concurrently in the same ownership generation (e.g. create() finishing while
+    // an early observe probe was still in flight).
+    if (this.lookup(id, generation)?.ok) return false;
+    this.put(id, {
+      ok: false,
+      generation,
+      expiresAt: this.now() + this.errorBackoffMs,
+    });
+    return true;
+  }
+
+  /**
+   * Atomically fence any older in-flight resolutions and cache negative backoff
+   * for an invisible session, unless a newer invalidation or concurrent positive
+   * `remember()` already superseded this check.
+   */
+  invalidateAndRememberFailure(
+    id: string,
+    generation: number | undefined,
+    expectedToken?: number,
+    expectedPositiveSeq?: number,
+  ): boolean {
+    if (expectedToken !== undefined && this.token(id) !== expectedToken) return false;
+    const existing = this.entries.get(id);
+    if (
+      existing?.ok &&
+      this.now() < existing.expiresAt &&
+      expectedPositiveSeq !== undefined &&
+      existing.positiveSeq > expectedPositiveSeq
+    ) {
+      return false;
+    }
+    this.forget(id);
     this.put(id, {
       ok: false,
       generation,
@@ -168,7 +213,10 @@ export class ObserveScopeCache {
   ): void {
     const { id, generation, isVisible, authorize, onVisible, onError } = params;
     const capturedToken = this.token(id);
-    const promise = authorize();
+    let effectiveGeneration = generation();
+    const promise = authorize((gen) => {
+      effectiveGeneration = gen;
+    });
     const record: PendingResolution = { promise, queue, token: capturedToken };
     this.pending.set(id, record);
 
@@ -187,13 +235,20 @@ export class ObserveScopeCache {
           }
           return;
         }
-        this.remember(scope, generation(), capturedToken);
+        this.remember(scope, effectiveGeneration, capturedToken);
         if (!isVisible(scope)) return;
         for (const item of record.queue) onVisible(id, item);
       },
       (error: unknown) => {
         if (this.pending.get(id) === record) this.pending.delete(id);
-        this.rememberFailure(id, generation(), capturedToken);
+        const currentGen = generation();
+        // Drop stale rejections when ownership generation advanced beyond the
+        // generation against which this authorization was evaluated.
+        if (currentGen !== effectiveGeneration) return;
+        // If a concurrent authorize()/create() already proved this session visible in
+        // this generation, drop the stale failure instead of poisoning the cache.
+        if (this.lookup(id, currentGen)?.ok) return;
+        this.rememberFailure(id, currentGen, capturedToken);
         onError(error);
       },
     );

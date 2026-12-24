@@ -19,6 +19,73 @@ export class PierClientError extends Error {
   }
 }
 
+function extractTransportCauseCode(error: unknown, depth = 0): string | undefined {
+  if (depth > 4 || !error || typeof error !== 'object') return undefined;
+  const rec = error as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (Array.isArray(rec.errors)) {
+    if (rec.errors.length === 0) return undefined;
+    const itemCodes = rec.errors.map((item) => extractTransportCauseCode(item, depth + 1));
+    const codes = itemCodes.filter((code): code is string => Boolean(code));
+    if (codes.length === rec.errors.length && codes.every((code) => code === 'ECONNREFUSED')) {
+      return 'ECONNREFUSED';
+    }
+    const nonRefused = codes.find((code) => code !== 'ECONNREFUSED');
+    if (nonRefused) return nonRefused;
+    return typeof rec.code === 'string' && rec.code && rec.code !== 'ECONNREFUSED'
+      ? rec.code
+      : undefined;
+  }
+  if (typeof rec.code === 'string' && rec.code) return rec.code;
+  return rec.cause !== undefined ? extractTransportCauseCode(rec.cause, depth + 1) : undefined;
+}
+
+function isLoopbackBaseUrl(baseUrl?: string): boolean {
+  if (!baseUrl) return true;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      /^127(?:\.\d{1,3}){3}$/.test(host)
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Normalize raw fetch/socket failures on idempotent write endpoints so callers
+ * never lose `requestId` or confuse post-connect timeouts with a clean refusal.
+ */
+export function wrapWriteTransportError(
+  error: unknown,
+  requestId: string | undefined,
+  unknownMessage: string,
+  signal?: AbortSignal,
+  baseUrl?: string,
+): never {
+  if (error instanceof PierClientError || signal?.aborted) throw error;
+  const causeCode = extractTransportCauseCode(error);
+  if (causeCode === 'ECONNREFUSED') {
+    const targetLabel = isLoopbackBaseUrl(baseUrl) ? '本机 Pier 服务' : '目标 Pier 服务';
+    throw new PierClientError(
+      'local_daemon_unavailable',
+      `无法连接${targetLabel}，请确认服务正在运行。`,
+      503,
+      requestId,
+      { causeCode },
+    );
+  }
+  throw new PierClientError(
+    'delivery_unknown',
+    unknownMessage,
+    502,
+    requestId,
+    causeCode ? { causeCode } : undefined,
+  );
+}
+
 export class PierTransport {
   protected readonly base: string;
   protected readonly token: string;

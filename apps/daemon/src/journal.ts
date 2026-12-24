@@ -597,8 +597,13 @@ export class SendJournal extends SqliteJournalAccess {
    * Remote fork/create operations have no Hub-local `sends` row, so reconcileOperation
    * cannot bind their security meta. Apply it to the settled real remote session once.
    */
-  applyPendingOperationSecurity(requestId: string, sessionId: string): boolean {
+  applyPendingOperationSecurity(
+    requestId: string,
+    sessionId: string,
+    options?: { queueSessionCreated?: boolean },
+  ): boolean {
     let queuedCreated = false;
+    const queueSessionCreated = options?.queueSessionCreated !== false;
     const changed = this.transaction(() => {
       const key = 'op-meta:' + requestId;
       const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as
@@ -610,7 +615,7 @@ export class SendJournal extends SqliteJournalAccess {
       if (meta.permissionMode)
         this.rememberPermission(sessionId, meta.permissionMode, pendingPermissionOptions(meta));
       if (meta.isolation) this.setSessionIsolation(sessionId, meta.isolation);
-      if (meta.sessionCreated) {
+      if (queueSessionCreated && meta.sessionCreated) {
         this.db
           .prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)')
           .run('op-created:' + requestId, JSON.stringify({ ...meta.sessionCreated, sessionId }));
@@ -622,6 +627,11 @@ export class SendJournal extends SqliteJournalAccess {
     if (changed && queuedCreated)
       for (const listener of [...this.pendingCreatedListeners]) listener();
     return changed;
+  }
+
+  clearPendingOperationSecurity(requestId: string): boolean {
+    const res = this.db.prepare('DELETE FROM settings WHERE key=?').run('op-meta:' + requestId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   /** A released session lock does not end operations still owned by the broker. */

@@ -21,6 +21,7 @@ import { resolveSessionOwner } from '../hub-policy.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
 import { maxPermissionModeSchema } from '../device-wire.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
+import { createRemoteSessionWithPendingSecurity } from './remote-session-create.ts';
 import { params } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -410,6 +411,7 @@ export function registerWorkspaceRoutes(
       ? {
           agent: creation.agent,
           cwd: creation.cwd,
+          ...(isTargetRemote && { deviceId }),
           requestId: creation.requestId,
           ...(creation.pierMcp && { pierMcp: creation.pierMcp }),
           ...(pluginData && { pluginData }),
@@ -427,21 +429,23 @@ export function registerWorkspaceRoutes(
       ...prepared,
       text: finalText,
     };
-    const receipt = isTargetRemote
-      ? await (async () => {
-          if (!(service instanceof FederatedService))
-            throw new PierError('device_not_found', '设备不存在。', 404);
-          // Persist the security intent before the RPC: a timeout/delivery_unknown after
-          // the node succeeds must still be reconciled from the operation poll.
-          if (permissionMode || effectiveMaxMode || isolation || lineageSessionCreated)
-            await journal.savePendingOperationSecurity(effectiveCreation.requestId, {
-              permissionMode,
-              maxPermissionMode: effectiveMaxMode,
-              isolation,
+    const remoteResult = isTargetRemote
+      ? await createRemoteSessionWithPendingSecurity(
+          { service, journal },
+          {
+            deviceId,
+            creation: effectiveCreation,
+            pendingSecurity: {
+              ...(permissionMode && { permissionMode }),
+              ...(effectiveMaxMode && { maxPermissionMode: effectiveMaxMode }),
+              ...(isolation && { isolation }),
               ...(lineageSessionCreated && { sessionCreated: lineageSessionCreated }),
-            });
-          return service.createRemoteSession(deviceId, effectiveCreation);
-        })()
+            },
+          },
+        )
+      : undefined;
+    const receipt = remoteResult
+      ? remoteResult.receipt
       : await (async () => {
           if (await hub?.store.operationRoute(effectiveCreation.requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
@@ -458,7 +462,7 @@ export function registerWorkspaceRoutes(
           );
         })();
     if (receipt.sessionId) {
-      if (isTargetRemote) {
+      if (isTargetRemote && !remoteResult?.consumedPending) {
         if (effectiveMaxMode)
           await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
         if (permissionMode)

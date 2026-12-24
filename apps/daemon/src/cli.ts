@@ -265,13 +265,19 @@ try {
   await program.parseAsync(process.argv, { from: 'node' });
 } catch (err) {
   if (err instanceof Error && err.name === 'PierClientError' && 'code' in err && 'status' in err) {
-    const clientErr = err as Error & { code: string; status: number; requestId?: string };
+    const clientErr = err as Error & {
+      code: string;
+      status: number;
+      requestId?: string;
+      details?: unknown;
+    };
     console.error(
       JSON.stringify({
         code: clientErr.code,
         message: clientErr.message,
         status: clientErr.status,
         httpRequestId: clientErr.requestId,
+        ...(clientErr.details !== undefined && { details: clientErr.details }),
       }),
     );
     process.exitCode = 1;

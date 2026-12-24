@@ -269,7 +269,13 @@ export interface JournalStorage {
    * Apply durable security meta to a settled remote operation's real session and consume it.
    * Remote operations have no local `sends` row, so `reconcileOperation` cannot bind their meta.
    */
-  applyPendingOperationSecurity(requestId: string, sessionId: string): Promise<boolean>;
+  applyPendingOperationSecurity(
+    requestId: string,
+    sessionId: string,
+    options?: { queueSessionCreated?: boolean },
+  ): Promise<boolean>;
+  /** Delete any pending `op-meta:<requestId>` without applying it (e.g. on definite failure). */
+  clearPendingOperationSecurity(requestId: string): Promise<boolean>;
   reconcileOperation(
     requestId: string,
     outcome: OperationOutcome,
@@ -469,7 +475,12 @@ export type JournalStoreInput =
         requestId: string,
         meta: PendingOperationSecurity,
       ): MaybePromise<void>;
-      applyPendingOperationSecurity(requestId: string, sessionId: string): MaybePromise<boolean>;
+      applyPendingOperationSecurity(
+        requestId: string,
+        sessionId: string,
+        options?: { queueSessionCreated?: boolean },
+      ): MaybePromise<boolean>;
+      clearPendingOperationSecurity?(requestId: string): MaybePromise<boolean>;
       reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
       rememberSessionPermissionMode(

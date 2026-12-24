@@ -164,7 +164,7 @@ export type {
   WorkspaceDiscovery,
   WorkspaceSessionMatches,
 } from '@ai-pier/core/agent-view';
-export { PierClientError } from './transport.ts';
+export { PierClientError, wrapWriteTransportError } from './transport.ts';
 export * from './client.ts';
 export type {
   PierDevice,

@@ -289,8 +289,13 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     };
   }
 
-  async applyPendingOperationSecurity(requestId: string, sessionId: string): Promise<boolean> {
+  async applyPendingOperationSecurity(
+    requestId: string,
+    sessionId: string,
+    options?: { queueSessionCreated?: boolean },
+  ): Promise<boolean> {
     const key = 'op-meta:' + requestId;
+    const queueSessionCreated = options?.queueSessionCreated !== false;
     let queuedCreated = false;
     const changed = await this.runner.transaction(async (tx) => {
       const pending = await tx.query<{ value: string }>(
@@ -308,7 +313,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
           pendingPermissionOptions(meta),
         );
       if (meta.isolation) await this.setSessionIsolation(sessionId, meta.isolation, tx);
-      if (meta.sessionCreated) {
+      if (queueSessionCreated && meta.sessionCreated) {
         await tx.query(
           `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
@@ -321,6 +326,14 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     if (changed && queuedCreated)
       for (const listener of [...this.pendingCreatedListeners]) listener();
     return changed;
+  }
+
+  async clearPendingOperationSecurity(requestId: string): Promise<boolean> {
+    const res = await this.runner.query(
+      `DELETE FROM ${this.tables.journalSettings} WHERE key = $1`,
+      ['op-meta:' + requestId],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {

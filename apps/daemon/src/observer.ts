@@ -95,8 +95,19 @@ export class NativeObserver {
         }
         this.schedule(150);
       },
-      (agent, error) =>
-        this.log.warn({ agent, code: failureCode(error) }, 'pier.events.source_subscription'),
+      (agent, error, sessionId) => {
+        const code = failureCode(error);
+        // A single observed session missing or outside visibility scope is not a
+        // broken runtime subscription; keep it quiet at debug like collectSession().
+        if (sessionId && code === 'session_not_found') {
+          this.log.debug({ agent, session: sessionId, code }, 'pier.events.session_unavailable');
+          return;
+        }
+        this.log.warn(
+          { agent, ...(sessionId && { session: sessionId }), code },
+          'pier.events.source_subscription',
+        );
+      },
     );
     this.schedule(0);
   }
