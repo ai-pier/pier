@@ -1,0 +1,597 @@
+import { randomUUID } from 'node:crypto';
+import { PierError, isPierTurnTerminal, type Activity, type PierEvent } from '@ai-pier/core';
+import type {
+  PierPluginServerHost,
+  SessionSuccessionCandidate,
+  SessionSuccessionTargetOverride,
+} from '@ai-pier/core/plugin';
+import { executeSuccessionProposal, verifySuccessionSafe } from './engine-executor.ts';
+import type {
+  SuccessionPluginOptions,
+  SuccessionPolicy,
+  SuccessionPolicyPatch,
+  SuccessionProposal,
+  TriggerSuccessionInput,
+} from './model.ts';
+import type { SuccessionStoreLike } from './store-types.ts';
+import {
+  evaluateAutoCutoverGate,
+  evaluateRetirementThresholds,
+  resolveSuccessionProfile,
+} from './strategy.ts';
+
+const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
+const MIN_TIMER_DELAY_MS = 25;
+
+export class SuccessionEngine {
+  private readonly store: SuccessionStoreLike;
+  private readonly host: PierPluginServerHost;
+  private readonly now: () => number;
+  private readonly sweepIntervalMs: number;
+  private readonly lastActivityAt = new Map<string, number>();
+  private readonly activityBySession = new Map<string, Activity>();
+  private readonly executingIds = new Set<string>();
+  private nextTimer: NodeJS.Timeout | null = null;
+  private nextTimerDueAt: number | null = null;
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private closed = false;
+
+  constructor(
+    store: SuccessionStoreLike,
+    host: PierPluginServerHost,
+    options: SuccessionPluginOptions = {},
+  ) {
+    this.store = store;
+    this.host = host;
+    this.now = options.now ?? (() => Date.now());
+    this.sweepIntervalMs = options.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+  }
+
+  async start(): Promise<void> {
+    if (this.closed) return;
+    // Recover any interrupted 'executing' proposals idempotently via their persisted executionRequestId.
+    const stuck = await this.store.listProposals({ statuses: ['executing'] });
+    for (const proposal of stuck) {
+      if (this.closed) return;
+      const resolved = await this.host.resolveSessionTarget?.(proposal.sessionId);
+      if (resolved?.targetSessionId) {
+        const receipt = await verifySuccessionSafe(
+          this.host,
+          proposal.sessionId,
+          resolved.targetSessionId,
+          proposal.groupId,
+        );
+        await this.store.updateProposal(proposal.id, {
+          status: 'completed',
+          toSessionId: resolved.targetSessionId,
+          ...(receipt && { verificationReceipt: receipt }),
+          completedAt: new Date(this.now()).toISOString(),
+        });
+      } else {
+        const shouldRestoreAuto =
+          proposal.profileMode === 'auto' && proposal.autoExecuteAt !== null;
+        await this.store.updateProposal(proposal.id, {
+          status: 'reminded',
+          autoExecuteAt: shouldRestoreAuto ? new Date(this.now()).toISOString() : null,
+        });
+      }
+    }
+    await this.armNextTimer();
+    if (this.sweepIntervalMs > 0) {
+      this.sweepTimer = setInterval(() => {
+        void this.evaluateAllCandidates().catch((error) => {
+          if (!this.closed) {
+            this.host.log('warn', 'pier.succession.sweep_failed', {
+              code: error instanceof PierError ? error.code : 'sweep_failed',
+            });
+          }
+        });
+      }, this.sweepIntervalMs);
+      this.sweepTimer.unref();
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.clearNextTimer();
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+    this.lastActivityAt.clear();
+    this.activityBySession.clear();
+  }
+
+  private clearNextTimer(): void {
+    if (this.nextTimer) {
+      clearTimeout(this.nextTimer);
+      this.nextTimer = null;
+      this.nextTimerDueAt = null;
+    }
+  }
+
+  private scheduleTimerAt(dueAtMs: number): void {
+    if (this.closed) return;
+    const delayMs = Math.max(MIN_TIMER_DELAY_MS, dueAtMs - this.now());
+    if (this.nextTimer && this.nextTimerDueAt !== null && this.nextTimerDueAt <= dueAtMs) {
+      return;
+    }
+    this.clearNextTimer();
+    this.nextTimerDueAt = dueAtMs;
+    this.nextTimer = setTimeout(() => {
+      this.nextTimer = null;
+      this.nextTimerDueAt = null;
+      void this.processDueProposals().catch((error) => {
+        if (!this.closed) {
+          this.host.log('warn', 'pier.succession.due_check_failed', {
+            code: error instanceof PierError ? error.code : 'due_check_failed',
+          });
+        }
+      });
+    }, delayMs);
+    this.nextTimer.unref();
+  }
+
+  async armNextTimer(): Promise<void> {
+    if (this.closed) return;
+    const open = await this.store.listProposals({ statuses: ['reminded', 'snoozed'] });
+    if (open.length === 0) {
+      this.clearNextTimer();
+      return;
+    }
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const p of open) {
+      const targetIso = p.status === 'snoozed' ? p.snoozedUntil : p.autoExecuteAt;
+      if (!targetIso) continue;
+      const ms = Date.parse(targetIso);
+      if (!Number.isNaN(ms) && ms < earliest) earliest = ms;
+    }
+    if (Number.isFinite(earliest)) {
+      this.clearNextTimer();
+      this.scheduleTimerAt(earliest);
+    } else {
+      this.clearNextTimer();
+    }
+  }
+
+  handleHumanSend(sessionId: string): void {
+    if (this.closed) return;
+    this.lastActivityAt.set(sessionId, this.now());
+  }
+
+  handleEvent(event: PierEvent): void {
+    if (this.closed) return;
+    const sid = event.sessionId;
+    if (!sid) return;
+    if (event.activity) {
+      this.activityBySession.set(sid, event.activity);
+    }
+    if (
+      event.type === 'turn.started' ||
+      isPierTurnTerminal(event.type) ||
+      event.type === 'message.added'
+    ) {
+      this.lastActivityAt.set(sid, this.now());
+    }
+    if (isPierTurnTerminal(event.type) || event.activity?.state === 'idle') {
+      void this.evaluateSession(sid).catch((error) => {
+        if (!this.closed) {
+          this.host.log('warn', 'pier.succession.evaluate_session_failed', {
+            sessionId: sid,
+            code: error instanceof PierError ? error.code : 'evaluate_failed',
+          });
+        }
+      });
+    }
+  }
+
+  async getPolicy(): Promise<SuccessionPolicy> {
+    return this.store.getPolicy();
+  }
+
+  async updatePolicy(patch: SuccessionPolicyPatch): Promise<SuccessionPolicy> {
+    const next = await this.store.updatePolicy(patch);
+    this.host.notifyWorkspaceChange();
+    await this.armNextTimer();
+    return next;
+  }
+
+  async evaluateAllCandidates(): Promise<SuccessionProposal[]> {
+    if (this.closed) return [];
+    const candidates = (await this.host.listSuccessionCandidates?.()) ?? [];
+    const created: SuccessionProposal[] = [];
+    for (const candidate of candidates) {
+      if (this.closed) break;
+      const proposal = await this.evaluateCandidate(candidate);
+      if (proposal) created.push(proposal);
+    }
+    await this.armNextTimer();
+    return created;
+  }
+
+  async evaluateSession(sessionId: string): Promise<SuccessionProposal | undefined> {
+    if (this.closed) return undefined;
+    const candidates = (await this.host.listSuccessionCandidates?.()) ?? [];
+    const candidate = candidates.find((c) => c.sessionId === sessionId);
+    if (!candidate) return undefined;
+    const proposal = await this.evaluateCandidate(candidate);
+    if (proposal) await this.armNextTimer();
+    return proposal;
+  }
+
+  private async resolveCandidateIdentity(
+    sessionId: string,
+    fallbackAgent?: string,
+  ): Promise<{ agent?: string; model?: string }> {
+    try {
+      const cfg = await this.host.readSessionConfiguration?.(sessionId);
+      if (cfg) {
+        return {
+          agent: cfg.session.agent || fallbackAgent,
+          model: cfg.replySelection?.model,
+        };
+      }
+    } catch {
+      // Fail-closed on model lookup: unknown model never matches a verified auto pattern.
+    }
+    return { agent: fallbackAgent, model: undefined };
+  }
+
+  private async evaluateCandidate(
+    candidate: SessionSuccessionCandidate,
+  ): Promise<SuccessionProposal | undefined> {
+    const policy = await this.store.getPolicy();
+    if (policy.exemptGroupIds.includes(candidate.groupId)) return undefined;
+
+    const health = await this.host.readSessionHealth?.(candidate.sessionId);
+    if (!health) return undefined;
+
+    const identity = await this.resolveCandidateIdentity(candidate.sessionId, health.agent);
+    const resolved = resolveSuccessionProfile(policy, identity);
+    if (resolved.mode === 'disabled') return undefined;
+
+    const evaluation = evaluateRetirementThresholds(
+      { ...health, ...(identity.agent && { agent: identity.agent }) },
+      resolved.thresholds,
+    );
+    if (!evaluation.shouldPropose) return undefined;
+
+    const computeAutoExecuteAt = (nowMs: number): string | null =>
+      resolved.mode === 'auto' && policy.autoEnabled
+        ? new Date(nowMs + resolved.graceMinutes * 60_000).toISOString()
+        : null;
+
+    const existing = await this.store.getActiveProposalForSession(candidate.sessionId);
+    if (existing) {
+      if (existing.status === 'snoozed') {
+        const untilMs = existing.snoozedUntil ? Date.parse(existing.snoozedUntil) : Number.NaN;
+        if (!Number.isNaN(untilMs) && untilMs > this.now()) {
+          return undefined;
+        }
+        const nowMs = this.now();
+        const reopened = await this.store.updateProposal(existing.id, {
+          status: 'reminded',
+          snoozedUntil: null,
+          profileId: resolved.profile.id,
+          profileMode: resolved.mode,
+          calibrationStatus: resolved.calibrationStatus,
+          autoExecuteAt: computeAutoExecuteAt(nowMs),
+          triggeredReasons: evaluation.reasons,
+          healthSnapshot: health,
+        });
+        if (reopened) {
+          this.emitRemindedEvent(reopened);
+          this.host.notifyWorkspaceChange();
+        }
+        return reopened;
+      }
+      // Refresh snapshot/reasons & align autoExecuteAt with live profile mode without resetting active countdown.
+      const nextAutoAt =
+        resolved.mode === 'auto' && policy.autoEnabled
+          ? (existing.autoExecuteAt ?? computeAutoExecuteAt(this.now()))
+          : null;
+      await this.store.updateProposal(existing.id, {
+        profileId: resolved.profile.id,
+        profileMode: resolved.mode,
+        calibrationStatus: resolved.calibrationStatus,
+        autoExecuteAt: nextAutoAt,
+        triggeredReasons: evaluation.reasons,
+        healthSnapshot: health,
+      });
+      return undefined;
+    }
+
+    // Do not spam a new proposal if the user already explicitly skipped this session recently.
+    const recentSkipped = await this.store.listProposals({
+      sessionId: candidate.sessionId,
+      statuses: ['skipped'],
+      limit: 1,
+    });
+    if (recentSkipped.length > 0) return undefined;
+
+    const nowMs = this.now();
+    const remindedAt = new Date(nowMs).toISOString();
+    const proposal = await this.store.createProposal({
+      id: randomUUID(),
+      sessionId: candidate.sessionId,
+      groupId: candidate.groupId,
+      groupTitle: candidate.groupTitle,
+      ...(candidate.ownerId && { ownerId: candidate.ownerId }),
+      reason: 'auto_retirement',
+      profileId: resolved.profile.id,
+      profileMode: resolved.mode,
+      calibrationStatus: resolved.calibrationStatus,
+      triggeredReasons: evaluation.reasons,
+      healthSnapshot: health,
+      remindedAt,
+      autoExecuteAt: computeAutoExecuteAt(nowMs),
+      executionRequestId: randomUUID(),
+    });
+    this.emitRemindedEvent(proposal);
+    this.host.notifyWorkspaceChange();
+    return proposal;
+  }
+
+  private emitRemindedEvent(proposal: SuccessionProposal): void {
+    this.host.emitPluginEvent({
+      type: 'succession.retirement_reminded',
+      resourceId: proposal.id,
+      sessionId: proposal.sessionId,
+      ...(proposal.ownerId && { ownerId: proposal.ownerId }),
+      payload: {
+        proposalId: proposal.id,
+        sessionId: proposal.sessionId,
+        groupId: proposal.groupId,
+        autoExecuteAt: proposal.autoExecuteAt,
+        reasonCount: proposal.triggeredReasons.length,
+      },
+    });
+  }
+
+  async processDueProposals(): Promise<void> {
+    if (this.closed) return;
+    const nowMs = this.now();
+    const open = await this.store.listProposals({ statuses: ['reminded', 'snoozed'] });
+    if (open.length === 0) {
+      this.clearNextTimer();
+      return;
+    }
+
+    const policy = await this.store.getPolicy();
+    const candidates = (await this.host.listSuccessionCandidates?.()) ?? [];
+    const candidateBySession = new Map(candidates.map((c) => [c.sessionId, c]));
+    let sessionsById: Map<string, Activity> | undefined;
+
+    let earliestNext = Number.POSITIVE_INFINITY;
+
+    for (const proposal of open) {
+      if (this.closed) return;
+      if (proposal.status === 'snoozed') {
+        const untilMs = proposal.snoozedUntil ? Date.parse(proposal.snoozedUntil) : Number.NaN;
+        if (!Number.isNaN(untilMs) && untilMs > nowMs) {
+          if (untilMs < earliestNext) earliestNext = untilMs;
+          continue;
+        }
+        // Snooze window expired: re-evaluate candidate.
+        const candidate = candidateBySession.get(proposal.sessionId);
+        if (!candidate) {
+          await this.store.updateProposal(proposal.id, { status: 'cancelled' });
+          continue;
+        }
+        await this.evaluateCandidate(candidate);
+        continue;
+      }
+
+      // remind_only proposals have autoExecuteAt === null and must NEVER auto-execute unattended.
+      if (!proposal.autoExecuteAt) continue;
+
+      const dueMs = Date.parse(proposal.autoExecuteAt);
+      if (!Number.isNaN(dueMs) && dueMs > nowMs) {
+        if (dueMs < earliestNext) earliestNext = dueMs;
+        continue;
+      }
+
+      const candidate = candidateBySession.get(proposal.sessionId);
+      if (!candidate) {
+        await this.store.updateProposal(proposal.id, {
+          status: 'cancelled',
+          completedAt: new Date(nowMs).toISOString(),
+        });
+        continue;
+      }
+
+      const identity = await this.resolveCandidateIdentity(
+        proposal.sessionId,
+        proposal.healthSnapshot?.agent,
+      );
+      const resolved = resolveSuccessionProfile(policy, identity);
+      if (resolved.mode !== 'auto') {
+        await this.store.updateProposal(proposal.id, {
+          profileId: resolved.profile.id,
+          profileMode: resolved.mode,
+          calibrationStatus: resolved.calibrationStatus,
+          autoExecuteAt: null,
+        });
+        continue;
+      }
+
+      if (!sessionsById) {
+        try {
+          const listed = await this.host.listSessions();
+          sessionsById = new Map(listed.sessions.map((s) => [s.id, s.activity]));
+        } catch {
+          sessionsById = new Map();
+        }
+      }
+      const activity =
+        sessionsById.get(proposal.sessionId) ?? this.activityBySession.get(proposal.sessionId);
+      const gate = evaluateAutoCutoverGate({
+        policy,
+        candidate,
+        activity,
+        lastActivityAtMs: this.lastActivityAt.get(proposal.sessionId),
+        nowMs,
+        profileMode: resolved.mode,
+        quietWindowMinutes: resolved.quietWindowMinutes,
+      });
+
+      if (!gate.allowed) {
+        if (gate.retryAfterMs !== undefined) {
+          const retryAt = nowMs + gate.retryAfterMs;
+          if (retryAt < earliestNext) earliestNext = retryAt;
+        }
+        continue;
+      }
+
+      await this.executeProposalInternal(proposal, {
+        distillBeforeCutover: resolved.distillBeforeCutover,
+        distillTimeoutMs: policy.distillTimeoutMs,
+      });
+    }
+
+    if (Number.isFinite(earliestNext)) {
+      this.clearNextTimer();
+      this.scheduleTimerAt(earliestNext);
+    } else {
+      await this.armNextTimer();
+    }
+  }
+
+  async executeProposalNow(
+    proposalId: string,
+    opts?: {
+      note?: string;
+      distillBeforeCutover?: boolean;
+      targetOverride?: SessionSuccessionTargetOverride;
+      request?: unknown;
+    },
+  ): Promise<SuccessionProposal> {
+    const existing = await this.store.getProposal(proposalId);
+    if (!existing) {
+      throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
+    }
+    if (existing.status === 'completed') return existing;
+    const policy = await this.store.getPolicy();
+    return this.executeProposalInternal(existing, {
+      note: opts?.note,
+      distillBeforeCutover: opts?.distillBeforeCutover ?? policy.distillBeforeCutover,
+      distillTimeoutMs: policy.distillTimeoutMs,
+      targetOverride: opts?.targetOverride,
+      request: opts?.request,
+    });
+  }
+
+  async triggerSessionSuccession(
+    sessionId: string,
+    input: TriggerSuccessionInput = {},
+    request?: unknown,
+  ): Promise<SuccessionProposal> {
+    const policy = await this.store.getPolicy();
+    const candidates = (await this.host.listSuccessionCandidates?.()) ?? [];
+    const candidate = candidates.find(
+      (c) => c.sessionId === sessionId && (!input.groupId || c.groupId === input.groupId),
+    );
+    if (!candidate) {
+      throw new PierError(
+        'succession_candidate_not_found',
+        `会话 ${sessionId} 当前不是可换代的活跃主控会话。`,
+        404,
+      );
+    }
+    const existing = await this.store.getActiveProposalForSession(sessionId);
+    const proposal =
+      existing ??
+      (await this.store.createProposal({
+        id: randomUUID(),
+        sessionId: candidate.sessionId,
+        groupId: candidate.groupId,
+        groupTitle: candidate.groupTitle,
+        ...(candidate.ownerId && { ownerId: candidate.ownerId }),
+        reason: 'manual',
+        triggeredReasons: ['用户主动触发主控换代交接'],
+        healthSnapshot: await this.host.readSessionHealth?.(sessionId),
+        remindedAt: new Date(this.now()).toISOString(),
+        autoExecuteAt: new Date(this.now()).toISOString(),
+        executionRequestId: randomUUID(),
+      }));
+
+    return this.executeProposalInternal(proposal, {
+      note: input.note,
+      distillBeforeCutover: input.distillBeforeCutover ?? policy.distillBeforeCutover,
+      distillTimeoutMs: policy.distillTimeoutMs,
+      targetOverride: input.targetOverride,
+      request,
+    });
+  }
+
+  async snoozeProposal(proposalId: string, minutes?: number): Promise<SuccessionProposal> {
+    const existing = await this.store.getProposal(proposalId);
+    if (!existing) {
+      throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
+    }
+    if (existing.status !== 'reminded' && existing.status !== 'snoozed') {
+      throw new PierError(
+        'invalid_proposal_state',
+        `当前提案状态为 ${existing.status}，无法暂缓。`,
+        409,
+      );
+    }
+    const policy = await this.store.getPolicy();
+    const durationMin = minutes ?? policy.snoozeDefaultMinutes;
+    const untilIso = new Date(this.now() + durationMin * 60_000).toISOString();
+    const updated = await this.store.updateProposal(proposalId, {
+      status: 'snoozed',
+      snoozedUntil: untilIso,
+      autoExecuteAt: existing.autoExecuteAt ? untilIso : null,
+    });
+    if (!updated) throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
+    this.host.notifyWorkspaceChange();
+    await this.armNextTimer();
+    return updated;
+  }
+
+  async skipProposal(proposalId: string): Promise<SuccessionProposal> {
+    const existing = await this.store.getProposal(proposalId);
+    if (!existing) {
+      throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
+    }
+    if (existing.status === 'completed' || existing.status === 'executing') {
+      throw new PierError(
+        'invalid_proposal_state',
+        `当前提案状态为 ${existing.status}，无法跳过。`,
+        409,
+      );
+    }
+    const updated = await this.store.updateProposal(proposalId, {
+      status: 'skipped',
+      completedAt: new Date(this.now()).toISOString(),
+    });
+    if (!updated) throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
+    this.host.notifyWorkspaceChange();
+    await this.armNextTimer();
+    return updated;
+  }
+
+  private executeProposalInternal(
+    proposal: SuccessionProposal,
+    opts: {
+      note?: string;
+      distillBeforeCutover: boolean;
+      distillTimeoutMs: number;
+      targetOverride?: SessionSuccessionTargetOverride;
+      request?: unknown;
+    },
+  ): Promise<SuccessionProposal> {
+    return executeSuccessionProposal(
+      {
+        store: this.store,
+        host: this.host,
+        now: this.now,
+        executingIds: this.executingIds,
+        armNextTimer: () => this.armNextTimer(),
+      },
+      proposal,
+      opts,
+    );
+  }
+}

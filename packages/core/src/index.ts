@@ -36,6 +36,7 @@ export * from './device.ts';
 export * from './routing-constants.ts';
 export * from './cron-parser.ts';
 export * from './cron-timezone.ts';
+export * from './succession.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;

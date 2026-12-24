@@ -142,6 +142,10 @@ export interface Receipt {
   clientMessageId?: string;
   /** The message was delivered, but the originating runtime reported a failed turn. */
   turnStatus?: 'failed';
+  /** Present when the host transparently redirected a non-human message from a retired session. */
+  redirectedFromSessionId?: string;
+  /** Present when the host transparently redirected a non-human message to the active successor. */
+  redirectedToSessionId?: string;
 }
 export const pierMcpAccessModes = ['read', 'read-write'] as const;
 export type PierMcpAccess = (typeof pierMcpAccessModes)[number];

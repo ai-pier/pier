@@ -1,0 +1,293 @@
+import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import {
+  DEFAULT_SUCCESSION_THRESHOLDS,
+  cloneDefaultProfiles,
+  defaultSuccessionPolicy,
+  type SuccessionPolicy,
+  type SuccessionPolicyPatch,
+  type SuccessionProposal,
+  type SuccessionProposalStatus,
+} from './model.ts';
+import { mapProposalRow, mergePolicyPatch } from './store-sqlite.ts';
+import type {
+  CreateProposalInput,
+  ListProposalsFilter,
+  SuccessionStoreLike,
+  UpdateProposalPatch,
+} from './store-types.ts';
+
+function q(schema: string, table: string): string {
+  return `"${schema.replaceAll('"', '""')}"."${table}"`;
+}
+
+export class PostgresSuccessionStore implements SuccessionStoreLike {
+  private readonly db: PluginPostgresDatabaseContext;
+  private readonly policyTable: string;
+  private readonly proposalsTable: string;
+
+  constructor(db: PluginPostgresDatabaseContext) {
+    this.db = db;
+    this.policyTable = q(db.schema, 'succession_policy');
+    this.proposalsTable = q(db.schema, 'succession_proposals');
+  }
+
+  async init(): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS ${this.policyTable} (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          policy_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS ${this.proposalsTable} (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          group_title TEXT NOT NULL,
+          owner_id TEXT,
+          status TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          profile_id TEXT,
+          profile_mode TEXT,
+          calibration_status TEXT,
+          triggered_reasons_json TEXT NOT NULL,
+          health_snapshot_json TEXT,
+          reminded_at TEXT NOT NULL,
+          auto_execute_at TEXT,
+          snoozed_until TEXT,
+          execution_request_id TEXT NOT NULL,
+          to_session_id TEXT,
+          distilled BOOLEAN,
+          transferred_work_count INTEGER,
+          rebound_directory_count INTEGER,
+          verification_receipt_json TEXT,
+          error_code TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        )
+      `);
+      await tx.query(`
+        ALTER TABLE ${this.proposalsTable}
+          ADD COLUMN IF NOT EXISTS profile_id TEXT,
+          ADD COLUMN IF NOT EXISTS profile_mode TEXT,
+          ADD COLUMN IF NOT EXISTS calibration_status TEXT
+      `);
+      await tx.query(`
+        ALTER TABLE ${this.proposalsTable}
+          ALTER COLUMN auto_execute_at DROP NOT NULL
+      `);
+      await tx.query(`
+        CREATE INDEX IF NOT EXISTS idx_succession_proposals_session_status
+          ON ${this.proposalsTable}(session_id, status, updated_at DESC)
+      `);
+      await tx.query(`
+        CREATE INDEX IF NOT EXISTS idx_succession_proposals_status_due
+          ON ${this.proposalsTable}(status, auto_execute_at ASC)
+      `);
+    });
+  }
+
+  async close(): Promise<void> {
+    // Pool lifecycle is owned by the Hub.
+  }
+
+  async getPolicy(): Promise<SuccessionPolicy> {
+    const res = await this.db.query<{ id: number; policy_json: string; updated_at: string }>(
+      `SELECT id, policy_json, updated_at FROM ${this.policyTable} WHERE id = 1`,
+    );
+    const row = res.rows[0];
+    if (!row) return defaultSuccessionPolicy();
+    let parsed: Partial<SuccessionPolicy> = {};
+    try {
+      parsed = JSON.parse(row.policy_json) as Partial<SuccessionPolicy>;
+    } catch {
+      parsed = {};
+    }
+    const base = defaultSuccessionPolicy(row.updated_at);
+    return {
+      ...base,
+      ...parsed,
+      exemptGroupIds: Array.isArray(parsed.exemptGroupIds) ? parsed.exemptGroupIds : [],
+      thresholds: { ...DEFAULT_SUCCESSION_THRESHOLDS, ...(parsed.thresholds ?? {}) },
+      profiles:
+        Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+          ? parsed.profiles
+          : cloneDefaultProfiles(),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async updatePolicy(patch: SuccessionPolicyPatch): Promise<SuccessionPolicy> {
+    const now = new Date().toISOString();
+    const current = await this.getPolicy();
+    const next = mergePolicyPatch(current, patch, now);
+    await this.db.query(
+      `INSERT INTO ${this.policyTable} (id, policy_json, updated_at)
+       VALUES (1, $1, $2)
+       ON CONFLICT(id) DO UPDATE SET
+         policy_json = EXCLUDED.policy_json,
+         updated_at = EXCLUDED.updated_at`,
+      [JSON.stringify(next), now],
+    );
+    return next;
+  }
+
+  async getProposal(id: string): Promise<SuccessionProposal | undefined> {
+    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+      `SELECT * FROM ${this.proposalsTable} WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+  }
+
+  async getActiveProposalForSession(sessionId: string): Promise<SuccessionProposal | undefined> {
+    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+      `SELECT * FROM ${this.proposalsTable}
+       WHERE session_id = $1 AND status IN ('reminded', 'snoozed', 'executing')
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [sessionId],
+    );
+    return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+  }
+
+  async listProposals(filter: ListProposalsFilter = {}): Promise<SuccessionProposal[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.sessionId) {
+      params.push(filter.sessionId);
+      clauses.push(`session_id = $${params.length}`);
+    }
+    if (filter.groupId) {
+      params.push(filter.groupId);
+      clauses.push(`group_id = $${params.length}`);
+    }
+    if (filter.statuses && filter.statuses.length > 0) {
+      params.push([...filter.statuses]);
+      clauses.push(`status = ANY($${params.length}::text[])`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 100));
+    params.push(limit);
+    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+      `SELECT * FROM ${this.proposalsTable}
+       ${where}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return res.rows.map(mapProposalRow);
+  }
+
+  async createProposal(input: CreateProposalInput): Promise<SuccessionProposal> {
+    const now = new Date().toISOString();
+    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+      `INSERT INTO ${this.proposalsTable} (
+         id, session_id, group_id, group_title, owner_id, status, reason,
+         profile_id, profile_mode, calibration_status,
+         triggered_reasons_json, health_snapshot_json, reminded_at, auto_execute_at,
+         execution_request_id, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, 'reminded', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       RETURNING *`,
+      [
+        input.id,
+        input.sessionId,
+        input.groupId,
+        input.groupTitle,
+        input.ownerId ?? null,
+        input.reason,
+        input.profileId ?? null,
+        input.profileMode ?? null,
+        input.calibrationStatus ?? null,
+        JSON.stringify(input.triggeredReasons),
+        input.healthSnapshot ? JSON.stringify(input.healthSnapshot) : null,
+        input.remindedAt,
+        input.autoExecuteAt,
+        input.executionRequestId,
+        now,
+        now,
+      ],
+    );
+    return mapProposalRow(res.rows[0]!);
+  }
+
+  async updateProposal(
+    id: string,
+    patch: UpdateProposalPatch,
+  ): Promise<SuccessionProposal | undefined> {
+    const existing = await this.getProposal(id);
+    if (!existing) return undefined;
+    const now = new Date().toISOString();
+    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+      `UPDATE ${this.proposalsTable}
+       SET status = $1,
+           profile_id = $2,
+           profile_mode = $3,
+           calibration_status = $4,
+           auto_execute_at = $5,
+           snoozed_until = $6,
+           triggered_reasons_json = $7,
+           health_snapshot_json = $8,
+           to_session_id = $9,
+           distilled = $10,
+           transferred_work_count = $11,
+           rebound_directory_count = $12,
+           verification_receipt_json = $13,
+           error_code = $14,
+           error_message = $15,
+           updated_at = $16,
+           completed_at = $17
+       WHERE id = $18
+       RETURNING *`,
+      [
+        patch.status ?? existing.status,
+        patch.profileId ?? existing.profileId ?? null,
+        patch.profileMode ?? existing.profileMode ?? null,
+        patch.calibrationStatus ?? existing.calibrationStatus ?? null,
+        patch.autoExecuteAt === null ? null : (patch.autoExecuteAt ?? existing.autoExecuteAt),
+        patch.snoozedUntil === null ? null : (patch.snoozedUntil ?? existing.snoozedUntil ?? null),
+        JSON.stringify(patch.triggeredReasons ?? existing.triggeredReasons),
+        patch.healthSnapshot !== undefined
+          ? JSON.stringify(patch.healthSnapshot)
+          : existing.healthSnapshot
+            ? JSON.stringify(existing.healthSnapshot)
+            : null,
+        patch.toSessionId ?? existing.toSessionId ?? null,
+        patch.distilled !== undefined ? patch.distilled : (existing.distilled ?? null),
+        patch.transferredWorkCount ?? existing.transferredWorkCount ?? null,
+        patch.reboundDirectoryCount ?? existing.reboundDirectoryCount ?? null,
+        patch.verificationReceipt !== undefined
+          ? JSON.stringify(patch.verificationReceipt)
+          : existing.verificationReceipt
+            ? JSON.stringify(existing.verificationReceipt)
+            : null,
+        patch.errorCode === null ? null : (patch.errorCode ?? existing.errorCode ?? null),
+        patch.errorMessage === null ? null : (patch.errorMessage ?? existing.errorMessage ?? null),
+        now,
+        patch.completedAt === null ? null : (patch.completedAt ?? existing.completedAt ?? null),
+        id,
+      ],
+    );
+    return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+  }
+
+  async claimProposalForExecution(
+    id: string,
+    expectedStatuses: readonly SuccessionProposalStatus[],
+  ): Promise<SuccessionProposal | undefined> {
+    if (expectedStatuses.length === 0) return undefined;
+    const now = new Date().toISOString();
+    const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
+      `UPDATE ${this.proposalsTable}
+       SET status = 'executing', updated_at = $1
+       WHERE id = $2 AND status = ANY($3::text[])
+       RETURNING *`,
+      [now, id, [...expectedStatuses]],
+    );
+    return res.rows[0] ? mapProposalRow(res.rows[0]) : undefined;
+  }
+}

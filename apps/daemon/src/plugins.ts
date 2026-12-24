@@ -86,6 +86,7 @@ export const builtinPluginAliases = {
   cron: '@ai-pier/plugin-cron',
   notify: '@ai-pier/plugin-notify',
   sync: '@ai-pier/plugin-sync',
+  succession: '@ai-pier/plugin-succession',
 };
 
 export interface LoadedPluginsResult {

@@ -91,6 +91,7 @@ export interface StoreHandoverCoordinatorResult {
   toSessionId: string;
   demotedCoordinatorIds: string[];
   transferredDelegations: MatterDelegation[];
+  reboundDirectoryIds: string[];
   alreadySoleCoordinator: boolean;
   releasedSupervisors: string[];
 }
@@ -109,6 +110,7 @@ export interface HandoverCoordinatorResult {
   toSessionId: string;
   demotedCoordinatorIds: string[];
   transferredDelegations: MatterDelegation[];
+  reboundDirectoryIds: string[];
   alreadySoleCoordinator: boolean;
   notifications: HandoverNotificationStatus[];
 }

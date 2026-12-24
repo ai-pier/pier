@@ -212,6 +212,13 @@ export class CallbackFlushScheduler {
     this.timers.set(supervisor, { timer, dueAt });
   }
 
+  cancel(supervisor: string): void {
+    const existing = this.timers.get(supervisor);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    this.timers.delete(supervisor);
+  }
+
   clear(): void {
     for (const entry of this.timers.values()) clearTimeout(entry.timer);
     this.timers.clear();

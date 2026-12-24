@@ -50,10 +50,24 @@ import type {
   PluginWebSocketHandle,
   PluginWebSocketOptions,
 } from './plugin-streams.ts';
+import type {
+  ExecuteSessionSuccessionInput,
+  ExecuteSessionSuccessionResult,
+  SessionHealthProvider,
+  SessionHealthSnapshot,
+  SessionSuccessionAdapter,
+  SessionSuccessionCandidate,
+  SessionSuccessionVerificationReceipt,
+  SessionSuccessionVerifier,
+  SessionSuccessionVerifyInput,
+  SessionTargetResolution,
+  SessionTargetResolver,
+} from './succession.ts';
 export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
 export type * from './plugin-routing.ts';
 export type * from './plugin-streams.ts';
+export type * from './succession.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
@@ -427,6 +441,28 @@ export interface PierPluginServerHost {
   registerSessionTopologyProvider?(provider: PluginSessionTopologyProvider): void;
   /** Read merged read-only session topology from registered providers (empty map when none registered). */
   readSessionTopology?(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  /** Register a generic retired-session target redirect resolver for non-human traffic. */
+  registerSessionTargetResolver?(resolver: SessionTargetResolver): void;
+  /** Resolve the active target session across any registered redirect chain (cycle-safe, max 8 hops). */
+  resolveSessionTarget?(sessionId: string): Promise<SessionTargetResolution | undefined>;
+  /** Register a generic read-only session health snapshot provider. */
+  registerSessionHealthProvider?(provider: SessionHealthProvider): void;
+  /** Read a generic session health snapshot from registered providers (undefined when none available). */
+  readSessionHealth?(sessionId: string): Promise<SessionHealthSnapshot | undefined>;
+  /** Register a generic session succession adapter for listing lead candidates and executing atomic cutovers. */
+  registerSessionSuccessionAdapter?(adapter: SessionSuccessionAdapter): void;
+  /** List lead/coordinating session candidates from all registered succession adapters. */
+  listSuccessionCandidates?(): Promise<readonly SessionSuccessionCandidate[]>;
+  /** Execute an atomic session succession cutover via registered adapters. */
+  executeSessionSuccession?(
+    input: ExecuteSessionSuccessionInput,
+  ): Promise<ExecuteSessionSuccessionResult>;
+  /** Register a post-succession verification check provider. */
+  registerSessionSuccessionVerifier?(verifier: SessionSuccessionVerifier): void;
+  /** Run all registered post-succession verifiers and return a structured verification receipt. */
+  verifySessionSuccession?(
+    input: SessionSuccessionVerifyInput,
+  ): Promise<SessionSuccessionVerificationReceipt>;
   /** Publish metadata only. Never include content, paths, credentials or tool arguments/results. */
   emitPluginEvent(event: PluginEventInput): void;
   /** Observe committed plugin events, including those emitted by this plugin. */
@@ -516,6 +552,7 @@ export interface PierPluginServerHost {
       images?: readonly ReplyImage[];
       queueIfBusy?: boolean;
       sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
+      skipTargetRedirect?: boolean;
     },
   ): Promise<Receipt>;
   /** Create a local or remote native session via Pier's standard creation pipeline. */

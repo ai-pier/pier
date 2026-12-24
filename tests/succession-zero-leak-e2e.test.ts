@@ -1,0 +1,563 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  PierError,
+  parsePeerMessageEnvelope,
+  type Adapter,
+  type NativeChange,
+  type NativeSession,
+  type ReplySettings,
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  SESSION_REDIRECT_NOTICE,
+  resolveSessionTargetChain,
+} from '../apps/daemon/src/session-target-redirect.ts';
+import {
+  createMattersPlugin,
+  ExternalDirectoryClient,
+  MattersClient,
+} from '../plugins/matters/src/index.ts';
+import { createSuccessionPlugin, SuccessionClient } from '../plugins/succession/src/index.ts';
+
+class SuccessionMockAdapter implements Adapter {
+  readonly agent = 'codex';
+  readonly label = 'Codex';
+  readonly supportsPierMcp = true;
+  readonly sessions = new Map<string, NativeSession>();
+  readonly messagesByNative = new Map<
+    string,
+    Array<{ role: 'user' | 'assistant'; text: string }>
+  >();
+  readonly sent: Array<{ nativeId: string; text: string; settings?: ReplySettings }> = [];
+  private listeners = new Set<(change: NativeChange) => void>();
+  private createdSeq = 0;
+
+  seed(
+    nativeId: string,
+    cwd: string,
+    title: string,
+    state: NativeSession['activity'] = { state: 'idle' },
+  ) {
+    this.sessions.set(nativeId, {
+      nativeId,
+      title,
+      cwd,
+      updatedAt: new Date().toISOString(),
+      activity: state,
+    });
+    this.messagesByNative.set(nativeId, [{ role: 'user', text: title }]);
+  }
+
+  emitChange(change: NativeChange) {
+    for (const fn of this.listeners) fn(change);
+  }
+
+  setActivity(nativeId: string, state: NonNullable<NativeSession['activity']>['state']) {
+    const s = this.sessions.get(nativeId);
+    if (!s) return;
+    s.activity = { state };
+    s.updatedAt = new Date().toISOString();
+    this.emitChange({ nativeId, scope: 'session' });
+  }
+
+  completeChildTurn(nativeId: string, replyText: string) {
+    const s = this.sessions.get(nativeId);
+    if (!s) return;
+    const msgs = this.messagesByNative.get(nativeId) ?? [];
+    msgs.push({ role: 'assistant', text: replyText });
+    this.messagesByNative.set(nativeId, msgs);
+    s.activity = { state: 'idle' };
+    s.updatedAt = new Date().toISOString();
+    this.emitChange({
+      nativeId,
+      scope: 'messages',
+      transition: { type: 'turn.completed', turnId: `t-${Date.now()}` },
+    });
+  }
+
+  async observe(listener: (change: NativeChange) => void) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  async list() {
+    return [...this.sessions.values()];
+  }
+
+  async lookup(nativeId: string) {
+    const s = this.sessions.get(nativeId);
+    if (!s) throw new PierError('session_not_found', '会话不存在。', 404);
+    return s;
+  }
+
+  async read(nativeId: string) {
+    const session = await this.lookup(nativeId);
+    const list = this.messagesByNative.get(nativeId) ?? [];
+    return {
+      session,
+      messages: list.map((m, idx) => ({
+        id: `m-${idx}`,
+        turnId: 't1',
+        role: m.role,
+        text: m.text,
+        at: session.updatedAt,
+      })),
+      turns: [{ id: 't1', status: 'completed' as const }],
+      access: { mode: 'reply' as const },
+    };
+  }
+
+  async create(cwd: string, text: string) {
+    this.createdSeq += 1;
+    const nativeId = `gen-next-${this.createdSeq}`;
+    this.seed(nativeId, cwd, `Coordinator Gen ${this.createdSeq + 1}`);
+    this.sent.push({ nativeId, text });
+    return { nativeId, turnId: `turn-create-${this.createdSeq}` };
+  }
+
+  async send(nativeId: string, text: string, _images?: unknown, settings?: ReplySettings) {
+    await this.lookup(nativeId);
+    this.sent.push({ nativeId, text, settings });
+    const msgs = this.messagesByNative.get(nativeId) ?? [];
+    msgs.push({ role: 'user', text });
+    this.messagesByNative.set(nativeId, msgs);
+    return { nativeId, turnId: `turn-${this.sent.length}` };
+  }
+}
+
+test('resolveSessionTargetChain handles multi-hop A->B->C and cycle protection (max 8 hops)', async () => {
+  const hops = new Map<string, string>([
+    ['a', 'b'],
+    ['b', 'c'],
+    ['c', 'd'],
+  ]);
+  const res = await resolveSessionTargetChain('a', [
+    {
+      pluginId: 'test',
+      item: (id) =>
+        hops.has(id) ? { targetSessionId: hops.get(id)!, reason: 'retired' } : undefined,
+    },
+  ]);
+  assert.equal(res?.targetSessionId, 'd');
+  assert.equal(res?.hops, 3);
+  assert.deepEqual(res?.chain, ['a', 'b', 'c', 'd']);
+
+  // Cycle protection: x -> y -> x must terminate cleanly without infinite loop
+  const cycle = new Map<string, string>([
+    ['x', 'y'],
+    ['y', 'x'],
+  ]);
+  const cycleRes = await resolveSessionTargetChain('x', [
+    {
+      pluginId: 'test',
+      item: (id) => (cycle.has(id) ? { targetSessionId: cycle.get(id)! } : undefined),
+    },
+  ]);
+  assert.equal(cycleRes?.targetSessionId, 'y');
+  assert.equal(cycleRes?.hops, 1);
+});
+
+test('Zero-leak E2E: Scenarios A-I (callbacks, agent/peer/system redirect, multi-hop, subtree delegations, directory rebind, restart, human send, verification receipt)', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-succession-e2e-'));
+  const mock = new SuccessionMockAdapter();
+  mock.seed('coord-gen1', stateDir, 'AI Pier 主控');
+  mock.seed('child-root', stateDir, 'Root Child', { state: 'running' });
+  mock.seed('child-sub', stateDir, 'Subtree Child', { state: 'running' });
+  mock.seed('peer-coord', stateDir, 'Sibling Coordinator');
+
+  const startServer = async () => {
+    const service = new PierService([{ adapter: mock, source: stateDir }], () => true);
+    const journal = new SendJournal(stateDir);
+    const app = buildServer({
+      service,
+      journal,
+      plugins: [
+        createMattersPlugin({ coalesceMs: 25 }),
+        createSuccessionPlugin({ sweepIntervalMs: 0 }),
+      ],
+    });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const api = new PierClient({ baseUrl, token: journal.token });
+    return { service, journal, app, baseUrl, api };
+  };
+
+  let srv = await startServer();
+  t.after(async () => {
+    await srv.app.close();
+    srv.journal.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const listed = (await srv.service.list()).sessions;
+  const idOf = (nativeId: string) => listed.find((s) => s.nativeId === nativeId)!.id;
+  const gen1Id = idOf('coord-gen1');
+  const childRootId = idOf('child-root');
+  const childSubId = idOf('child-sub');
+  const peerCoordId = idOf('peer-coord');
+
+  const matters = new MattersClient(srv.api);
+  const directory = new ExternalDirectoryClient(srv.api);
+  const succession = new SuccessionClient({
+    request: <T>(path: string, init?: RequestInit) => srv.api.requestJson<T>(path, init),
+  });
+
+  // Setup root matter + descendant sub-matter
+  const rootMatter = await matters.createMatter({ title: 'AI Pier Root' });
+  const subMatter = await matters.createMatter({
+    title: 'AI Pier Subtrack',
+    parentId: rootMatter.id,
+  });
+  await matters.assignSessionMatter(rootMatter.id, {
+    sessionId: gen1Id,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  await matters.assignSessionMatter(rootMatter.id, { sessionId: childRootId, role: 'member' });
+  await matters.assignSessionMatter(subMatter.id, { sessionId: childSubId, role: 'member' });
+
+  // Create delegations in BOTH root matter and descendant sub-matter supervised by Gen-1
+  const rootDel = await matters.createDelegation({
+    matterId: rootMatter.id,
+    supervisorSessionId: gen1Id,
+    childSessionId: childRootId,
+    goal: 'Root task',
+  });
+  const subDel = await matters.createDelegation({
+    matterId: subMatter.id,
+    supervisorSessionId: gen1Id,
+    childSessionId: childSubId,
+    goal: 'Subtree task',
+  });
+
+  // Register external_coordinators directory entry pointing to Gen-1 (Scenario E)
+  const dirEntry = await directory.register({
+    name: 'AI Pier Coordinator',
+    module: 'core',
+    description: 'Main coordinator',
+    sessionId: gen1Id,
+    matterId: rootMatter.id,
+  });
+
+  // Clear sent log before succession cutover (skip distill so we test pure zero-message post-cutover)
+  mock.sent.length = 0;
+
+  // Execute succession Gen-1 -> Gen-2 via plugin-succession API
+  const { proposal: cutover1 } = await succession.triggerSession(gen1Id, {
+    distillBeforeCutover: false,
+    note: 'Routine retirement to Gen 2',
+  });
+  assert.equal(cutover1.status, 'completed');
+  assert.ok(cutover1.toSessionId, 'expected Gen-2 sessionId');
+  const gen2Id = cutover1.toSessionId!;
+  const gen2Native = gen2Id.split('.').at(-1)!;
+
+  // Scenario I: VerificationReceipt all green with remainingCount === 0
+  assert.ok(cutover1.verificationReceipt, 'expected verificationReceipt');
+  assert.equal(cutover1.verificationReceipt!.ok, true);
+  for (const check of cutover1.verificationReceipt!.checks) {
+    assert.equal(check.ok, true, `check failed: ${check.name} (${check.detail})`);
+    assert.equal(check.remainingCount, 0, `remainingCount != 0 for ${check.name}`);
+  }
+  assert.ok(cutover1.verificationReceipt!.checks.length >= 5);
+
+  // Scenario D: Both root and descendant sub-matter delegations migrated to Gen-2
+  const postRootDel = (await matters.listDelegations({ matterId: rootMatter.id })).find(
+    (d) => d.id === rootDel.id,
+  );
+  const postSubDel = (await matters.listDelegations({ matterId: subMatter.id })).find(
+    (d) => d.id === subDel.id,
+  );
+  assert.equal(postRootDel?.supervisorSessionId, gen2Id);
+  assert.equal(postSubDel?.supervisorSessionId, gen2Id);
+
+  // Scenario E: External coordinator directory entry automatically rebound to Gen-2
+  const dirAfter = (await directory.list()).find((e) => e.id === dirEntry.id);
+  assert.equal(dirAfter?.sessionId, gen2Id);
+
+  // Record sent index right after cutover
+  const sentAfterCutover1 = mock.sent.length;
+
+  // Scenario A & D: Children run and complete AFTER cutover -> CallbackDelivery wakes ONLY Gen-2; Gen-1 gets 0!
+  mock.emitChange({
+    nativeId: 'child-root',
+    scope: 'messages',
+    transition: { type: 'turn.started', turnId: 't-root-1' },
+  });
+  mock.emitChange({
+    nativeId: 'child-sub',
+    scope: 'messages',
+    transition: { type: 'turn.started', turnId: 't-sub-1' },
+  });
+  await delay(50);
+  mock.completeChildTurn('child-root', 'Root task finished cleanly');
+  mock.completeChildTurn('child-sub', 'Subtree task finished cleanly');
+  await delay(400);
+
+  const postCutoverSent = mock.sent.slice(sentAfterCutover1);
+  assert.equal(
+    postCutoverSent.filter((m) => m.nativeId === 'coord-gen1').length,
+    0,
+    'Gen-1 must receive 0 callback messages after cutover',
+  );
+  assert.ok(
+    postCutoverSent.some((m) => m.nativeId === gen2Native && m.text.includes('Root task')),
+    'Gen-2 must receive root child callback',
+  );
+  assert.ok(
+    postCutoverSent.some((m) => m.nativeId === gen2Native && m.text.includes('Subtree task')),
+    'Gen-2 must receive subtree child callback',
+  );
+
+  // Scenario B: Agent send & peer send to Gen-1 transparently redirect to Gen-2 with <pier-peer-message> intact
+  const agentReceipt = await srv.api.requestJson<{
+    redirectedFromSessionId?: string;
+    redirectedToSessionId?: string;
+  }>(`/api/sessions/${encodeURIComponent(gen1Id)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'Status update from child worker',
+      requestId: randomUUID(),
+      actor: 'agent',
+    }),
+  });
+  assert.equal(agentReceipt.redirectedFromSessionId, gen1Id);
+  assert.equal(agentReceipt.redirectedToSessionId, gen2Id);
+  const lastAgentMsg = mock.sent.at(-1)!;
+  assert.equal(lastAgentMsg.nativeId, gen2Native);
+  assert.ok(lastAgentMsg.text.includes(SESSION_REDIRECT_NOTICE));
+
+  const peerReceipt = await srv.api.requestJson<{
+    redirectedFromSessionId?: string;
+    redirectedToSessionId?: string;
+  }>(`/api/sessions/${encodeURIComponent(gen1Id)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'Peer coordination ping',
+      requestId: randomUUID(),
+      fromSessionId: peerCoordId,
+      replyMode: 'none',
+    }),
+  });
+  assert.equal(peerReceipt.redirectedFromSessionId, gen1Id);
+  assert.equal(peerReceipt.redirectedToSessionId, gen2Id);
+  const lastPeerMsg = mock.sent.at(-1)!;
+  assert.equal(lastPeerMsg.nativeId, gen2Native);
+  assert.ok(
+    lastPeerMsg.text.startsWith('<pier-peer-message '),
+    'peer envelope must stay at offset 0',
+  );
+  const parsedPeer = parsePeerMessageEnvelope(lastPeerMsg.text);
+  assert.equal(parsedPeer.meta?.fromSessionId, peerCoordId);
+  assert.ok(parsedPeer.text.includes(SESSION_REDIRECT_NOTICE));
+  assert.ok(parsedPeer.text.includes('Peer coordination ping'));
+
+  // Gen-1 STILL has 0 messages since cutover!
+  assert.equal(
+    mock.sent.slice(sentAfterCutover1).filter((m) => m.nativeId === 'coord-gen1').length,
+    0,
+  );
+
+  // Scenario C: Multi-hop Gen-1 -> Gen-2 -> Gen-3
+  const { proposal: cutover2 } = await succession.triggerSession(gen2Id, {
+    distillBeforeCutover: false,
+    note: 'Promote to Gen 3',
+  });
+  assert.equal(cutover2.status, 'completed');
+  const gen3Id = cutover2.toSessionId!;
+  const gen3Native = gen3Id.split('.').at(-1)!;
+
+  const multiHopReceipt = await srv.api.requestJson<{
+    redirectedFromSessionId?: string;
+    redirectedToSessionId?: string;
+  }>(`/api/sessions/${encodeURIComponent(gen1Id)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'Multi-hop message targeting Gen-1',
+      requestId: randomUUID(),
+      actor: 'agent',
+    }),
+  });
+  assert.equal(multiHopReceipt.redirectedFromSessionId, gen1Id);
+  assert.equal(multiHopReceipt.redirectedToSessionId, gen3Id);
+  assert.equal(mock.sent.at(-1)!.nativeId, gen3Native);
+
+  // Verify PATCH /api/plugins/succession/policy profile override persists across server restart
+  const policyBefore = await succession.getPolicy();
+  await succession.updatePolicy({
+    profiles: policyBefore.policy.profiles.map((p) =>
+      p.id === 'codex-default' ? { ...p, mode: 'auto' } : p,
+    ),
+  });
+
+  // Scenario G: Restart server with fresh instance using same stateDir -> redirect chain & policy persist!
+  await srv.app.close();
+  srv.journal.close();
+  srv = await startServer();
+
+  const successionAfterRestart = new SuccessionClient({
+    request: <T>(path: string, init?: RequestInit) => srv.api.requestJson<T>(path, init),
+  });
+  const policyAfterRestart = await successionAfterRestart.getPolicy();
+  assert.equal(
+    policyAfterRestart.policy.profiles.find((p) => p.id === 'codex-default')?.mode,
+    'auto',
+    'profile override must persist across daemon restart',
+  );
+
+  const postRestartReceipt = await srv.api.requestJson<{
+    redirectedFromSessionId?: string;
+    redirectedToSessionId?: string;
+  }>(`/api/sessions/${encodeURIComponent(gen1Id)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'Post-restart agent message to Gen-1',
+      requestId: randomUUID(),
+      actor: 'agent',
+    }),
+  });
+  assert.equal(postRestartReceipt.redirectedFromSessionId, gen1Id);
+  assert.equal(postRestartReceipt.redirectedToSessionId, gen3Id);
+  assert.equal(mock.sent.at(-1)!.nativeId, gen3Native);
+
+  // Scenario H: Human send to Gen-1 is NOT hijacked and delivers directly to Gen-1
+  const humanReceipt = await srv.api.requestJson<{
+    redirectedFromSessionId?: string;
+    redirectedToSessionId?: string;
+  }>(`/api/sessions/${encodeURIComponent(gen1Id)}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'Human inspecting retired Gen-1 directly',
+      requestId: randomUUID(),
+    }),
+  });
+  assert.equal(humanReceipt.redirectedFromSessionId, undefined);
+  assert.equal(humanReceipt.redirectedToSessionId, undefined);
+  assert.equal(mock.sent.at(-1)!.nativeId, 'coord-gen1');
+});
+
+test('Scenario F: CallbackDelivery & StallWatchdog double-check binding and never send to demoted supervisor', async (t) => {
+  const { CallbackDelivery } = await import('../plugins/matters/src/callback-delivery.ts');
+  const { StallWatchdog } = await import('../plugins/matters/src/stall-watchdog.ts');
+  const { MattersStore } = await import('../plugins/matters/src/store.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-scene-f-'));
+  const store = new MattersStore(dir);
+  t.after(async () => {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const matter = store.createMatter({
+    title: 'Watchdog Matter',
+    policy: { defaultStallTimeoutMs: 50, stallEscalationAlerts: 0 },
+  });
+  store.assignSession(matter.id, { sessionId: 'sup-old', role: 'coordinator' });
+  store.assignSession(matter.id, { sessionId: 'child-1', role: 'member' });
+  const del = store.createDelegation({
+    matterId: matter.id,
+    supervisorSessionId: 'sup-old',
+    childSessionId: 'child-1',
+    goal: 'Stalled worker',
+    stallTimeoutMs: 50,
+  });
+
+  // Hand over sup-old -> sup-new
+  store.handoverCoordinator(matter.id, { toSessionId: 'sup-new', fromSessionId: 'sup-old' });
+
+  const sentTargets: string[] = [];
+  const rescheduled: string[] = [];
+  const fakeHost = {
+    log() {},
+    emitPluginEvent() {},
+    notifyWorkspaceChange() {},
+    async listSessions() {
+      return {
+        sessions: [
+          {
+            id: 'sup-old',
+            nativeId: 'sup-old',
+            agent: 'codex',
+            title: 'Old',
+            cwd: dir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          {
+            id: 'sup-new',
+            nativeId: 'sup-new',
+            agent: 'codex',
+            title: 'New',
+            cwd: dir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          {
+            id: 'child-1',
+            nativeId: 'child-1',
+            agent: 'codex',
+            title: 'Child',
+            cwd: dir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'running' },
+          },
+        ],
+        issues: [],
+      };
+    },
+    async sendSystemMessage(sessionId: string) {
+      sentTargets.push(sessionId);
+      return { nativeId: sessionId, turnId: 't-1' };
+    },
+  } as unknown as import('../packages/core/src/plugin.ts').PierPluginServerHost;
+
+  // 1. StallWatchdog firing after handover must send ONLY to sup-new (never sup-old)
+  let fakeNow = Date.now() + 5_000;
+  const watchdog = new StallWatchdog(store, fakeHost, {
+    readSession: async () => undefined,
+    getActivity: (id) => (id === 'child-1' ? { state: 'running' } : { state: 'idle' }),
+    scheduleSupervisorFlush: (sup) => rescheduled.push(sup),
+    stopped: () => false,
+    now: () => fakeNow,
+  });
+  await watchdog.checkDueNow();
+  watchdog.close();
+  assert.equal(sentTargets.includes('sup-old'), false, 'StallWatchdog must never send to sup-old');
+  assert.equal(sentTargets.includes('sup-new'), true, 'StallWatchdog must send to sup-new');
+
+  // 2. CallbackDelivery double-check aborts if invoked with a demoted supervisor ID
+  const delivery = new CallbackDelivery(store, fakeHost, {
+    stopped: () => false,
+    blocked: () => false,
+    schedule: () => {},
+    scheduleImmediate: (sup) => rescheduled.push(sup),
+    retryLimit: 3,
+  });
+  // Even if called with stale candidate referencing sup-old, claim/check ensures sup-old gets 0 sends
+  const sentBefore = sentTargets.length;
+  await delivery.send(
+    'sup-old',
+    [{ delegation: del, digest: 'done' }],
+    new Map(),
+    new Map([[matter.id, matter.title]]),
+  );
+  assert.equal(
+    sentTargets.slice(sentBefore).includes('sup-old'),
+    false,
+    'CallbackDelivery must never send to sup-old',
+  );
+});

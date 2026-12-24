@@ -63,6 +63,7 @@ export function createPluginBindings({
   notifySessionCreated,
   attentionProviders,
   sessionTopologyProviders,
+  successionRegistry,
   archiveScopeForPrincipal,
 }: HostContext) {
   const permissionDeps = createPermissionResolutionDeps({
@@ -522,27 +523,56 @@ export function createPluginBindings({
     registerSessionTopologyProvider(pluginId, provider) {
       sessionTopologyProviders.push({ pluginId, provider });
     },
-    async readSessionTopology() {
-      const merged = new Map<string, SessionTopologyInfo>();
-      for (const { pluginId, provider } of sessionTopologyProviders) {
-        try {
-          const supplied = await provider();
-          if (!supplied) continue;
-          for (const [sessionId, info] of supplied.entries()) {
-            const prev = merged.get(sessionId);
-            merged.set(sessionId, prev ? { ...prev, ...info } : { ...info });
+    readSessionTopology() {
+      return (async () => {
+        const merged = new Map<string, SessionTopologyInfo>();
+        for (const { pluginId, provider } of sessionTopologyProviders) {
+          try {
+            const supplied = await provider();
+            if (!supplied) continue;
+            for (const [sessionId, info] of supplied.entries()) {
+              const prev = merged.get(sessionId);
+              merged.set(sessionId, prev ? { ...prev, ...info } : { ...info });
+            }
+          } catch (err) {
+            app.log.warn(
+              {
+                plugin: pluginId,
+                code: err instanceof PierError ? err.code : 'session_topology_provider_failed',
+              },
+              'pier.plugin.session_topology_failed',
+            );
           }
-        } catch (err) {
-          app.log.warn(
-            {
-              plugin: pluginId,
-              code: err instanceof PierError ? err.code : 'session_topology_provider_failed',
-            },
-            'pier.plugin.session_topology_failed',
-          );
         }
-      }
-      return merged;
+        return merged;
+      })();
+    },
+    registerSessionTargetResolver(pluginId, item) {
+      successionRegistry.targetResolvers.push({ pluginId, item });
+    },
+    resolveSessionTarget(sessionId) {
+      return successionRegistry.resolveSessionTarget(sessionId);
+    },
+    registerSessionHealthProvider(pluginId, item) {
+      successionRegistry.healthProviders.push({ pluginId, item });
+    },
+    readSessionHealth(sessionId) {
+      return successionRegistry.readSessionHealth(sessionId);
+    },
+    registerSessionSuccessionAdapter(pluginId, item) {
+      successionRegistry.successionAdapters.push({ pluginId, item });
+    },
+    listSuccessionCandidates() {
+      return successionRegistry.listSuccessionCandidates();
+    },
+    executeSessionSuccession(input) {
+      return successionRegistry.executeSessionSuccession(input);
+    },
+    registerSessionSuccessionVerifier(pluginId, item) {
+      successionRegistry.successionVerifiers.push({ pluginId, item });
+    },
+    verifySessionSuccession(input) {
+      return successionRegistry.verifySessionSuccession(input);
     },
     emitPluginEvent(pluginId, event) {
       void events.publishPluginEvent(pluginId, event).catch((err) => {
@@ -586,6 +616,7 @@ export function createPluginBindings({
             sessionTopologyProviders.splice(i, 1);
           }
         }
+        successionRegistry.rollbackPlugin(pluginId);
       };
     },
     forwardInternalAuth(req) {

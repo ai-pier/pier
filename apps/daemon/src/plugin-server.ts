@@ -38,8 +38,19 @@ import {
   type PluginWebSocketOptions,
   type PluginWorkspaceRole,
   type SessionCreationHook,
+  type SessionHealthProvider,
+  type SessionHealthSnapshot,
+  type SessionSuccessionAdapter,
+  type SessionSuccessionCandidate,
+  type SessionSuccessionVerificationReceipt,
+  type SessionSuccessionVerifier,
+  type SessionSuccessionVerifyInput,
+  type SessionTargetResolution,
+  type SessionTargetResolver,
   type SessionTopologyInfo,
   type TrustedCallerSession,
+  type ExecuteSessionSuccessionInput,
+  type ExecuteSessionSuccessionResult,
 } from '@ai-pier/core/plugin';
 import type { AttentionItem, SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
@@ -122,6 +133,15 @@ export type PluginServerHost = Omit<
   | 'listAttention'
   | 'registerSessionTopologyProvider'
   | 'readSessionTopology'
+  | 'registerSessionTargetResolver'
+  | 'resolveSessionTarget'
+  | 'registerSessionHealthProvider'
+  | 'readSessionHealth'
+  | 'registerSessionSuccessionAdapter'
+  | 'listSuccessionCandidates'
+  | 'executeSessionSuccession'
+  | 'registerSessionSuccessionVerifier'
+  | 'verifySessionSuccession'
   | 'registerQuotaOverviewProvider'
   | 'registerRoutingScopeAuthorizer'
   | 'resolveRoute'
@@ -198,6 +218,19 @@ export interface PluginHostBindings {
   listAttention(ctx?: PluginAttentionContext): Promise<readonly AttentionItem[]>;
   registerSessionTopologyProvider(pluginId: string, provider: PluginSessionTopologyProvider): void;
   readSessionTopology(): Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+  registerSessionTargetResolver(pluginId: string, resolver: SessionTargetResolver): void;
+  resolveSessionTarget(sessionId: string): Promise<SessionTargetResolution | undefined>;
+  registerSessionHealthProvider(pluginId: string, provider: SessionHealthProvider): void;
+  readSessionHealth(sessionId: string): Promise<SessionHealthSnapshot | undefined>;
+  registerSessionSuccessionAdapter(pluginId: string, adapter: SessionSuccessionAdapter): void;
+  listSuccessionCandidates(): Promise<readonly SessionSuccessionCandidate[]>;
+  executeSessionSuccession(
+    input: ExecuteSessionSuccessionInput,
+  ): Promise<ExecuteSessionSuccessionResult>;
+  registerSessionSuccessionVerifier(pluginId: string, verifier: SessionSuccessionVerifier): void;
+  verifySessionSuccession(
+    input: SessionSuccessionVerifyInput,
+  ): Promise<SessionSuccessionVerificationReceipt>;
   emitPluginEvent(pluginId: string, event: PluginEventInput): void;
   forwardInternalAuth(req: FastifyRequest): {
     headers: Record<string, string>;
@@ -377,6 +410,33 @@ export function pluginServer(
             },
             readSessionTopology() {
               return bindings.readSessionTopology();
+            },
+            registerSessionTargetResolver(resolver) {
+              bindings.registerSessionTargetResolver(id, resolver);
+            },
+            resolveSessionTarget(sessionId) {
+              return bindings.resolveSessionTarget(sessionId);
+            },
+            registerSessionHealthProvider(provider) {
+              bindings.registerSessionHealthProvider(id, provider);
+            },
+            readSessionHealth(sessionId) {
+              return bindings.readSessionHealth(sessionId);
+            },
+            registerSessionSuccessionAdapter(adapter) {
+              bindings.registerSessionSuccessionAdapter(id, adapter);
+            },
+            listSuccessionCandidates() {
+              return bindings.listSuccessionCandidates();
+            },
+            executeSessionSuccession(input) {
+              return bindings.executeSessionSuccession(input);
+            },
+            registerSessionSuccessionVerifier(verifier) {
+              bindings.registerSessionSuccessionVerifier(id, verifier);
+            },
+            verifySessionSuccession(input) {
+              return bindings.verifySessionSuccession(input);
             },
             emitPluginEvent(event) {
               bindings.emitPluginEvent(id, event);

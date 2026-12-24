@@ -38,6 +38,7 @@ interface Options {
   stopped(): boolean;
   blocked(child: string): boolean;
   schedule(supervisor: string, attempt: number): void;
+  scheduleImmediate?(supervisor: string): void;
   retryLimit: number;
 }
 
@@ -154,6 +155,25 @@ export class CallbackDelivery {
       candidates: selected,
     });
     if (!claimed.length || this.options.stopped()) return false;
+    // Double-check supervisor has not been demoted/handed over right before sending.
+    const supervisorBinding = await this.store.getBinding(supervisor);
+    if (supervisorBinding?.handedOverTo) {
+      let liveTarget = supervisorBinding.handedOverTo;
+      const seen = new Set<string>([supervisor, liveTarget]);
+      for (let hop = 0; hop < 8; hop++) {
+        const nextBinding = await this.store.getBinding(liveTarget);
+        if (!nextBinding?.handedOverTo || seen.has(nextBinding.handedOverTo)) break;
+        seen.add(nextBinding.handedOverTo);
+        liveTarget = nextBinding.handedOverTo;
+      }
+      this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
+        supervisorSessionId: supervisor,
+        redirectedToSessionId: liveTarget,
+        delegationCount: claimed.length,
+      });
+      this.options.scheduleImmediate?.(liveTarget);
+      return false;
+    }
     const reports = new Map(selected.map((c) => [c.delegation.id, c]));
     const text = formatMatterCallbackEnvelope(
       claimed.map((d) => ({

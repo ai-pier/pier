@@ -59,4 +59,10 @@ export const bundledPluginDisplay = {
     zh: '跨设备双向同步记忆、技能、规则与 MCP 配置，零污染局部写入并支持一键回滚。',
     en: 'Bidirectional cross-device sync for memories, skills, rules and MCP configs with lossless rollback.',
   },
+  succession: {
+    name: 'Succession',
+    icon: 'refresh',
+    zh: '主控四维健康自动退休换代、KV-Cache 静默期切换与全链路零漏报核验。',
+    en: 'Automatic coordinator retirement with 4-dimension health thresholds, quiet-window cutover and zero-leak verification.',
+  },
 } as const;

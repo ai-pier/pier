@@ -1,0 +1,33 @@
+{
+  "name": "@ai-pier/plugin-succession",
+  "version": "0.1.0",
+  "description": "Official PierPlugin v1 coordinator auto-retirement & succession plugin for AI Pier (4-dimension orthogonal health thresholds, KV-cache quiet-window cutover, pre-retirement distillation, SQLite & Postgres persistence, CLI, MCP, and Web UI)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/succession"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "zod": "4.6.7",
+    "commander": "14.0.2"
+  },
+  "devDependencies": {
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "esbuild": "0.27.2"
+  },
+  "pierWeb": "../dist/web/"
+}
