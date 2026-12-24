@@ -395,10 +395,28 @@ test('Zero-leak E2E: Scenarios A-I (callbacks, agent/peer/system redirect, multi
   assert.equal(multiHopReceipt.redirectedToSessionId, gen3Id);
   assert.equal(mock.sent.at(-1)!.nativeId, gen3Native);
 
-  // Scenario G: Restart server with fresh instance using same stateDir -> redirect chain persists!
+  // Verify PATCH /api/plugins/succession/policy profile override persists across server restart
+  const policyBefore = await succession.getPolicy();
+  await succession.updatePolicy({
+    profiles: policyBefore.policy.profiles.map((p) =>
+      p.id === 'codex-default' ? { ...p, mode: 'auto' } : p,
+    ),
+  });
+
+  // Scenario G: Restart server with fresh instance using same stateDir -> redirect chain & policy persist!
   await srv.app.close();
   srv.journal.close();
   srv = await startServer();
+
+  const successionAfterRestart = new SuccessionClient({
+    request: <T>(path: string, init?: RequestInit) => srv.api.requestJson<T>(path, init),
+  });
+  const policyAfterRestart = await successionAfterRestart.getPolicy();
+  assert.equal(
+    policyAfterRestart.policy.profiles.find((p) => p.id === 'codex-default')?.mode,
+    'auto',
+    'profile override must persist across daemon restart',
+  );
 
   const postRestartReceipt = await srv.api.requestJson<{
     redirectedFromSessionId?: string;

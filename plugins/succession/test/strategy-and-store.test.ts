@@ -20,6 +20,7 @@ import {
   defaultSuccessionPolicy,
   evaluateAutoCutoverGate,
   evaluateRetirementThresholds,
+  resolveSuccessionProfile,
   type SuccessionStoreLike,
 } from '../src/index.ts';
 
@@ -228,14 +229,33 @@ async function runStoreContractTest(store: SuccessionStoreLike) {
   assert.equal(initial.graceMinutes, 30);
   assert.equal(initial.quietWindowMinutes, 5);
 
+  // Verify default profiles matrix persists & updates cleanly
+  assert.ok(
+    initial.profiles.some(
+      (p) => p.id === 'agy-neon' && p.mode === 'auto' && p.calibrationStatus === 'verified',
+    ),
+  );
+  assert.ok(
+    initial.profiles.some(
+      (p) =>
+        p.id === 'codex-default' &&
+        p.mode === 'remind_only' &&
+        p.calibrationStatus === 'experimental',
+    ),
+  );
+
   const updated = await store.updatePolicy({
     graceMinutes: 45,
     exemptGroupIds: ['g-1', 'g-1', 'g-2'],
     thresholds: { context200kRetireTokens: 150_000 },
+    profiles: initial.profiles.map((p) =>
+      p.id === 'codex-default' ? { ...p, mode: 'auto' as const } : p,
+    ),
   });
   assert.equal(updated.graceMinutes, 45);
   assert.deepEqual(updated.exemptGroupIds, ['g-1', 'g-2']);
   assert.equal(updated.thresholds.context200kRetireTokens, 150_000);
+  assert.equal(updated.profiles.find((p) => p.id === 'codex-default')?.mode, 'auto');
 
   const id = randomUUID();
   const reqId = randomUUID();
@@ -344,6 +364,20 @@ test('SuccessionEngine: remind -> snooze -> quiet-window auto-execute -> restart
     async readSessionHealth(id: string) {
       return id === 'coord-1' ? health : undefined;
     },
+    async readSessionConfiguration(id: string) {
+      return {
+        session: {
+          id,
+          nativeId: id,
+          agent: 'agy',
+          title: 'Coord',
+          cwd: dir,
+          updatedAt: new Date(fakeNow).toISOString(),
+          activity: { state: sessionState },
+        },
+        replySelection: { model: 'gemini-4-neon' },
+      };
+    },
     async resolveSessionTarget(id: string) {
       return id === 'coord-1' && resolvedTarget
         ? { targetSessionId: resolvedTarget, hops: 1, chain: [id, resolvedTarget] }
@@ -421,4 +455,163 @@ test('SuccessionEngine: remind -> snooze -> quiet-window auto-execute -> restart
   await engine2.processDueProposals();
   assert.equal(executedCount, 1);
   engine2.close();
+});
+
+test('Runtime × Model profile matrix: Neon defaults to verified+auto; codex/claude/relay/unknown default to experimental+remind_only and NEVER auto-execute', async (t) => {
+  const policy = defaultSuccessionPolicy();
+
+  // Verified auto matches
+  const agyNeon = resolveSuccessionProfile(policy, { agent: 'agy', model: 'gemini-4-neon' });
+  assert.equal(agyNeon.profile.id, 'agy-neon');
+  assert.equal(agyNeon.mode, 'auto');
+  assert.equal(agyNeon.calibrationStatus, 'verified');
+
+  const agyAppNeon = resolveSuccessionProfile(policy, {
+    agent: 'agy-app',
+    model: 'Gemini Neon (High)',
+  });
+  assert.equal(agyAppNeon.profile.id, 'agy-app-neon');
+  assert.equal(agyAppNeon.mode, 'auto');
+  assert.equal(agyAppNeon.calibrationStatus, 'verified');
+
+  // Unknown model on agy MUST NOT match *neon* -> conservatively falls back to remind_only
+  const agyUnknown = resolveSuccessionProfile(policy, { agent: 'agy', model: undefined });
+  assert.equal(agyUnknown.mode, 'remind_only');
+  assert.equal(agyUnknown.calibrationStatus, 'experimental');
+
+  // Uncalibrated runtimes default to experimental + remind_only
+  for (const agent of ['codex', 'claude', 'relay', 'other-runtime']) {
+    const res = resolveSuccessionProfile(policy, { agent, model: 'some-model' });
+    assert.equal(res.mode, 'remind_only', `${agent} must default to remind_only`);
+    assert.equal(res.calibrationStatus, 'experimental', `${agent} must be experimental`);
+  }
+
+  // Engine test: codex session triggers proposal with autoExecuteAt = null, never auto-executes after 60m,
+  // but manual execute works and explicit policy override to auto persists across restart.
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-remind-only-'));
+  let fakeNow = 1_700_000_000_000;
+  let executedCount = 0;
+
+  const host = {
+    stateDir: dir,
+    options: {},
+    log() {},
+    notifyWorkspaceChange() {},
+    emitPluginEvent() {},
+    async listSessions() {
+      return {
+        sessions: [
+          {
+            id: 'codex-1',
+            nativeId: 'codex-1',
+            agent: 'codex',
+            title: 'Codex Coord',
+            cwd: dir,
+            updatedAt: new Date(fakeNow).toISOString(),
+            activity: { state: 'idle' },
+          },
+        ],
+        issues: [],
+      };
+    },
+    async readSessionConfiguration(id: string) {
+      return {
+        session: {
+          id,
+          nativeId: id,
+          agent: 'codex',
+          title: 'Codex Coord',
+          cwd: dir,
+          updatedAt: new Date(fakeNow).toISOString(),
+          activity: { state: 'idle' },
+        },
+        replySelection: { model: 'gpt-5.4' },
+      };
+    },
+    async listSuccessionCandidates() {
+      return [
+        {
+          sessionId: 'codex-1',
+          groupId: 'matter-codex',
+          groupTitle: 'Codex Track',
+          isCutoverBlocked: false,
+          openWorkCount: 1,
+        },
+      ];
+    },
+    async readSessionHealth(id: string) {
+      return id === 'codex-1'
+        ? {
+            sessionId: id,
+            level: 'retire_recommended' as const,
+            activeContextTokens: 210_000,
+            contextWindowTokens: 272_000,
+            agent: 'codex',
+            reasons: ['context high'],
+          }
+        : undefined;
+    },
+    async executeSessionSuccession(input: { fromSessionId: string; groupId?: string }) {
+      executedCount += 1;
+      return {
+        fromSessionId: input.fromSessionId,
+        toSessionId: 'codex-2',
+        groupId: input.groupId ?? 'matter-codex',
+        distilled: false,
+        transferredWorkCount: 1,
+      };
+    },
+    async verifySessionSuccession(input: { fromSessionId: string; toSessionId: string }) {
+      return {
+        fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId,
+        verifiedAt: new Date(fakeNow).toISOString(),
+        ok: true,
+        checks: [{ verifierId: 'matters', name: 'old_demoted', ok: true, remainingCount: 0 }],
+      };
+    },
+  } as unknown as PierPluginServerHost;
+
+  const store = new SqliteSuccessionStore(dir);
+  const engine = new SuccessionEngine(store, host, { sweepIntervalMs: 0, now: () => fakeNow });
+
+  t.after(async () => {
+    engine.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await engine.start();
+  const created = await engine.evaluateAllCandidates();
+  assert.equal(created.length, 1);
+  assert.equal(created[0]!.profileId, 'codex-default');
+  assert.equal(created[0]!.profileMode, 'remind_only');
+  assert.equal(created[0]!.calibrationStatus, 'experimental');
+  assert.equal(created[0]!.autoExecuteAt, null);
+
+  // Even after 60m (> 30m grace + 5m quiet), unattended processDueProposals MUST NOT execute!
+  fakeNow += 60 * 60_000;
+  await engine.processDueProposals();
+  assert.equal(executedCount, 0, 'remind_only profile must never auto-execute unattended');
+
+  // Manual execute still works end-to-end with VerificationReceipt
+  const manualDone = await engine.executeProposalNow(created[0]!.id);
+  assert.equal(executedCount, 1);
+  assert.equal(manualDone.status, 'completed');
+  assert.equal(manualDone.verificationReceipt?.ok, true);
+
+  // Explicit policy override to auto persists across store reopen
+  const currentPolicy = await engine.getPolicy();
+  await engine.updatePolicy({
+    profiles: currentPolicy.profiles.map((p) =>
+      p.id === 'codex-default' ? { ...p, mode: 'auto' as const } : p,
+    ),
+  });
+  store.close();
+  const reopenedStore = new SqliteSuccessionStore(dir);
+  assert.equal(
+    reopenedStore.getPolicy().profiles.find((p) => p.id === 'codex-default')?.mode,
+    'auto',
+  );
+  reopenedStore.close();
 });

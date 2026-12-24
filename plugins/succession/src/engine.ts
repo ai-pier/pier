@@ -14,7 +14,11 @@ import type {
   TriggerSuccessionInput,
 } from './model.ts';
 import type { SuccessionStoreLike } from './store-types.ts';
-import { evaluateAutoCutoverGate, evaluateRetirementThresholds } from './strategy.ts';
+import {
+  evaluateAutoCutoverGate,
+  evaluateRetirementThresholds,
+  resolveSuccessionProfile,
+} from './strategy.ts';
 
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 const MIN_TIMER_DELAY_MS = 25;
@@ -135,8 +139,8 @@ export class SuccessionEngine {
     }
     let earliest = Number.POSITIVE_INFINITY;
     for (const p of open) {
-      const targetIso =
-        p.status === 'snoozed' ? (p.snoozedUntil ?? p.autoExecuteAt) : p.autoExecuteAt;
+      const targetIso = p.status === 'snoozed' ? p.snoozedUntil : p.autoExecuteAt;
+      if (!targetIso) continue;
       const ms = Date.parse(targetIso);
       if (!Number.isNaN(ms) && ms < earliest) earliest = ms;
     }
@@ -213,6 +217,24 @@ export class SuccessionEngine {
     return proposal;
   }
 
+  private async resolveCandidateIdentity(
+    sessionId: string,
+    fallbackAgent?: string,
+  ): Promise<{ agent?: string; model?: string }> {
+    try {
+      const cfg = await this.host.readSessionConfiguration?.(sessionId);
+      if (cfg) {
+        return {
+          agent: cfg.session.agent || fallbackAgent,
+          model: cfg.replySelection?.model,
+        };
+      }
+    } catch {
+      // Fail-closed on model lookup: unknown model never matches a verified auto pattern.
+    }
+    return { agent: fallbackAgent, model: undefined };
+  }
+
   private async evaluateCandidate(
     candidate: SessionSuccessionCandidate,
   ): Promise<SuccessionProposal | undefined> {
@@ -222,23 +244,36 @@ export class SuccessionEngine {
     const health = await this.host.readSessionHealth?.(candidate.sessionId);
     if (!health) return undefined;
 
-    const evaluation = evaluateRetirementThresholds(health, policy.thresholds);
+    const identity = await this.resolveCandidateIdentity(candidate.sessionId, health.agent);
+    const resolved = resolveSuccessionProfile(policy, identity);
+    if (resolved.mode === 'disabled') return undefined;
+
+    const evaluation = evaluateRetirementThresholds(
+      { ...health, ...(identity.agent && { agent: identity.agent }) },
+      resolved.thresholds,
+    );
     if (!evaluation.shouldPropose) return undefined;
+
+    const computeAutoExecuteAt = (nowMs: number): string | null =>
+      resolved.mode === 'auto' && policy.autoEnabled
+        ? new Date(nowMs + resolved.graceMinutes * 60_000).toISOString()
+        : null;
 
     const existing = await this.store.getActiveProposalForSession(candidate.sessionId);
     if (existing) {
       if (existing.status === 'snoozed') {
-        const untilMs = Date.parse(existing.snoozedUntil ?? existing.autoExecuteAt);
+        const untilMs = existing.snoozedUntil ? Date.parse(existing.snoozedUntil) : Number.NaN;
         if (!Number.isNaN(untilMs) && untilMs > this.now()) {
           return undefined;
         }
         const nowMs = this.now();
-        const nowIso = new Date(nowMs).toISOString();
-        const autoExecuteAt = new Date(nowMs + policy.graceMinutes * 60_000).toISOString();
         const reopened = await this.store.updateProposal(existing.id, {
           status: 'reminded',
           snoozedUntil: null,
-          autoExecuteAt,
+          profileId: resolved.profile.id,
+          profileMode: resolved.mode,
+          calibrationStatus: resolved.calibrationStatus,
+          autoExecuteAt: computeAutoExecuteAt(nowMs),
           triggeredReasons: evaluation.reasons,
           healthSnapshot: health,
         });
@@ -248,8 +283,16 @@ export class SuccessionEngine {
         }
         return reopened;
       }
-      // Refresh snapshot/reasons on already reminded proposal without resetting autoExecuteAt.
+      // Refresh snapshot/reasons & align autoExecuteAt with live profile mode without resetting active countdown.
+      const nextAutoAt =
+        resolved.mode === 'auto' && policy.autoEnabled
+          ? (existing.autoExecuteAt ?? computeAutoExecuteAt(this.now()))
+          : null;
       await this.store.updateProposal(existing.id, {
+        profileId: resolved.profile.id,
+        profileMode: resolved.mode,
+        calibrationStatus: resolved.calibrationStatus,
+        autoExecuteAt: nextAutoAt,
         triggeredReasons: evaluation.reasons,
         healthSnapshot: health,
       });
@@ -266,7 +309,6 @@ export class SuccessionEngine {
 
     const nowMs = this.now();
     const remindedAt = new Date(nowMs).toISOString();
-    const autoExecuteAt = new Date(nowMs + policy.graceMinutes * 60_000).toISOString();
     const proposal = await this.store.createProposal({
       id: randomUUID(),
       sessionId: candidate.sessionId,
@@ -274,10 +316,13 @@ export class SuccessionEngine {
       groupTitle: candidate.groupTitle,
       ...(candidate.ownerId && { ownerId: candidate.ownerId }),
       reason: 'auto_retirement',
+      profileId: resolved.profile.id,
+      profileMode: resolved.mode,
+      calibrationStatus: resolved.calibrationStatus,
       triggeredReasons: evaluation.reasons,
       healthSnapshot: health,
       remindedAt,
-      autoExecuteAt,
+      autoExecuteAt: computeAutoExecuteAt(nowMs),
       executionRequestId: randomUUID(),
     });
     this.emitRemindedEvent(proposal);
@@ -320,7 +365,7 @@ export class SuccessionEngine {
     for (const proposal of open) {
       if (this.closed) return;
       if (proposal.status === 'snoozed') {
-        const untilMs = Date.parse(proposal.snoozedUntil ?? proposal.autoExecuteAt);
+        const untilMs = proposal.snoozedUntil ? Date.parse(proposal.snoozedUntil) : Number.NaN;
         if (!Number.isNaN(untilMs) && untilMs > nowMs) {
           if (untilMs < earliestNext) earliestNext = untilMs;
           continue;
@@ -335,6 +380,9 @@ export class SuccessionEngine {
         continue;
       }
 
+      // remind_only proposals have autoExecuteAt === null and must NEVER auto-execute unattended.
+      if (!proposal.autoExecuteAt) continue;
+
       const dueMs = Date.parse(proposal.autoExecuteAt);
       if (!Number.isNaN(dueMs) && dueMs > nowMs) {
         if (dueMs < earliestNext) earliestNext = dueMs;
@@ -346,6 +394,21 @@ export class SuccessionEngine {
         await this.store.updateProposal(proposal.id, {
           status: 'cancelled',
           completedAt: new Date(nowMs).toISOString(),
+        });
+        continue;
+      }
+
+      const identity = await this.resolveCandidateIdentity(
+        proposal.sessionId,
+        proposal.healthSnapshot?.agent,
+      );
+      const resolved = resolveSuccessionProfile(policy, identity);
+      if (resolved.mode !== 'auto') {
+        await this.store.updateProposal(proposal.id, {
+          profileId: resolved.profile.id,
+          profileMode: resolved.mode,
+          calibrationStatus: resolved.calibrationStatus,
+          autoExecuteAt: null,
         });
         continue;
       }
@@ -366,6 +429,8 @@ export class SuccessionEngine {
         activity,
         lastActivityAtMs: this.lastActivityAt.get(proposal.sessionId),
         nowMs,
+        profileMode: resolved.mode,
+        quietWindowMinutes: resolved.quietWindowMinutes,
       });
 
       if (!gate.allowed) {
@@ -377,7 +442,7 @@ export class SuccessionEngine {
       }
 
       await this.executeProposalInternal(proposal, {
-        distillBeforeCutover: policy.distillBeforeCutover,
+        distillBeforeCutover: resolved.distillBeforeCutover,
         distillTimeoutMs: policy.distillTimeoutMs,
       });
     }
@@ -471,7 +536,7 @@ export class SuccessionEngine {
     const updated = await this.store.updateProposal(proposalId, {
       status: 'snoozed',
       snoozedUntil: untilIso,
-      autoExecuteAt: untilIso,
+      autoExecuteAt: existing.autoExecuteAt ? untilIso : null,
     });
     if (!updated) throw new PierError('proposal_not_found', '未找到指定的换代提案。', 404);
     this.host.notifyWorkspaceChange();

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import { SuccessionClient } from '../client.ts';
-import type { SuccessionPolicy, SuccessionProposal } from '../model.ts';
+import type { SuccessionPolicy, SuccessionProfileMode, SuccessionProposal } from '../model.ts';
+import { ProfileMatrixSection } from './ProfileMatrixSection.tsx';
 
 export interface SettingsPanelProps {
   host: PierWebPluginHost;
@@ -58,6 +59,7 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
         distillBeforeCutover: policy.distillBeforeCutover,
         exemptGroupIds,
         thresholds: policy.thresholds,
+        profiles: policy.profiles,
       });
       setPolicy(res.policy);
       setExemptInput(res.policy.exemptGroupIds.join(', '));
@@ -84,6 +86,13 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
     setPolicy({
       ...policy,
       thresholds: { ...policy.thresholds, [key]: Math.trunc(value) },
+    });
+  };
+
+  const updateProfileMode = (profileId: string, mode: SuccessionProfileMode) => {
+    setPolicy({
+      ...policy,
+      profiles: policy.profiles.map((p) => (p.id === profileId ? { ...p, mode } : p)),
     });
   };
 
@@ -293,6 +302,13 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
           onChange={(e) => setExemptInput(e.target.value)}
         />
       </label>
+
+      <ProfileMatrixSection
+        profiles={policy.profiles}
+        canEdit={canEdit}
+        isEn={isEn}
+        onChangeMode={updateProfileMode}
+      />
 
       <div className="psuc-history">
         <h5 className="psuc-subtitle">

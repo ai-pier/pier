@@ -1,6 +1,8 @@
 import type {
+  SuccessionCalibrationStatus,
   SuccessionPolicy,
   SuccessionPolicyPatch,
+  SuccessionProfileMode,
   SuccessionProposal,
   SuccessionProposalStatus,
 } from './model.ts';
@@ -21,16 +23,22 @@ export interface CreateProposalInput {
   groupTitle: string;
   ownerId?: string;
   reason: SuccessionProposal['reason'];
+  profileId?: string;
+  profileMode?: SuccessionProfileMode;
+  calibrationStatus?: SuccessionCalibrationStatus;
   triggeredReasons: string[];
   healthSnapshot?: SuccessionProposal['healthSnapshot'];
   remindedAt: string;
-  autoExecuteAt: string;
+  autoExecuteAt: string | null;
   executionRequestId: string;
 }
 
 export interface UpdateProposalPatch {
   status?: SuccessionProposalStatus;
-  autoExecuteAt?: string;
+  profileId?: string;
+  profileMode?: SuccessionProfileMode;
+  calibrationStatus?: SuccessionCalibrationStatus;
+  autoExecuteAt?: string | null;
   snoozedUntil?: string | null;
   triggeredReasons?: string[];
   healthSnapshot?: SuccessionProposal['healthSnapshot'];

@@ -1,6 +1,96 @@
 import type { Activity } from '@ai-pier/core';
 import type { SessionHealthSnapshot, SessionSuccessionCandidate } from '@ai-pier/core/plugin';
-import type { SuccessionPolicy, SuccessionThresholds } from './model.ts';
+import type {
+  SuccessionCalibrationStatus,
+  SuccessionPolicy,
+  SuccessionProfileMode,
+  SuccessionStrategyProfile,
+  SuccessionThresholds,
+} from './model.ts';
+
+export interface ResolvedSuccessionProfile {
+  profile: SuccessionStrategyProfile;
+  mode: SuccessionProfileMode;
+  calibrationStatus: SuccessionCalibrationStatus;
+  thresholds: SuccessionThresholds;
+  graceMinutes: number;
+  quietWindowMinutes: number;
+  distillBeforeCutover: boolean;
+}
+
+/**
+ * Case-insensitive wildcard (`*`) / substring matcher for model IDs.
+ * Fail-closed: an unknown/empty model NEVER matches a concrete `modelPattern`.
+ */
+export function matchesModelPattern(
+  model: string | undefined,
+  pattern: string | undefined,
+): boolean {
+  const trimmedPattern = pattern?.trim();
+  if (!trimmedPattern || trimmedPattern === '*') return true;
+  const normalizedModel = model?.trim().toLowerCase();
+  if (!normalizedModel) return false;
+  const normalizedPattern = trimmedPattern.toLowerCase();
+  if (!normalizedPattern.includes('*')) {
+    return normalizedModel.includes(normalizedPattern);
+  }
+  const escaped = normalizedPattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i').test(normalizedModel);
+}
+
+/**
+ * Resolve the effective `(runtime × model)` profile from `policy.profiles`.
+ * Priority:
+ *   4: exact agent + concrete modelPattern
+ *   3: exact agent + any model
+ *   2: any agent + concrete modelPattern
+ *   1: fallback (any agent + any model)
+ * Unknown models never match a concrete modelPattern and safely fall back to
+ * `experimental + remind_only`.
+ */
+export function resolveSuccessionProfile(
+  policy: SuccessionPolicy,
+  target: { agent?: string; model?: string },
+): ResolvedSuccessionProfile {
+  const targetAgent = target.agent?.trim().toLowerCase();
+  const targetModel = target.model?.trim();
+
+  let bestProfile: SuccessionStrategyProfile | undefined;
+  let bestScore = -1;
+
+  for (const profile of policy.profiles) {
+    const profileAgent = profile.agent?.trim().toLowerCase();
+    const hasAgent = Boolean(profileAgent && profileAgent !== '*');
+    if (hasAgent && profileAgent !== targetAgent) continue;
+
+    const pattern = profile.modelPattern?.trim();
+    const hasModel = Boolean(pattern && pattern !== '*');
+    if (hasModel && !matchesModelPattern(targetModel, pattern)) continue;
+
+    const score = (hasAgent ? 2 : 0) + (hasModel ? 1 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestProfile = profile;
+    }
+  }
+
+  const chosen: SuccessionStrategyProfile = bestProfile ?? {
+    id: 'default',
+    label: '默认兜底（未实测运行时/模型）',
+    mode: 'remind_only',
+    calibrationStatus: 'experimental',
+  };
+
+  return {
+    profile: chosen,
+    mode: chosen.mode,
+    calibrationStatus: chosen.calibrationStatus,
+    thresholds: { ...policy.thresholds, ...(chosen.thresholds ?? {}) },
+    graceMinutes: chosen.graceMinutes ?? policy.graceMinutes,
+    quietWindowMinutes: chosen.quietWindowMinutes ?? policy.quietWindowMinutes,
+    distillBeforeCutover: chosen.distillBeforeCutover ?? policy.distillBeforeCutover,
+  };
+}
 
 export type ThresholdSeverity = 'healthy' | 'notice' | 'retire';
 
@@ -205,12 +295,15 @@ export interface AutoCutoverGateInput {
   activity?: Activity;
   lastActivityAtMs?: number;
   nowMs: number;
+  profileMode?: SuccessionProfileMode;
+  quietWindowMinutes?: number;
 }
 
 export interface AutoCutoverGateResult {
   allowed: boolean;
   reason?:
     | 'auto_disabled'
+    | 'profile_not_auto'
     | 'group_exempt'
     | 'cutover_blocked'
     | 'session_not_idle'
@@ -220,16 +313,19 @@ export interface AutoCutoverGateResult {
 
 /**
  * Check all safety & KV-Cache boundary gates before auto-executing a due proposal:
- * 1. Global autoEnabled is true & group is not exempt.
+ * 1. Global autoEnabled is true, matched profile mode === 'auto', & group is not exempt.
  * 2. Adapter reports isCutoverBlocked === false.
  * 3. Session activity.state === 'idle' (never interrupt running/waiting-approval/waiting-input).
  * 4. Elapsed quiet time since last human/turn activity >= quietWindowMinutes (default 5m,
  *    aligned with KV Cache 5m TTL cliff so zero warm cache is wasted).
  */
 export function evaluateAutoCutoverGate(input: AutoCutoverGateInput): AutoCutoverGateResult {
-  const { policy, candidate, activity, lastActivityAtMs, nowMs } = input;
+  const { policy, candidate, activity, lastActivityAtMs, nowMs, profileMode } = input;
   if (!policy.autoEnabled) {
     return { allowed: false, reason: 'auto_disabled' };
+  }
+  if (profileMode && profileMode !== 'auto') {
+    return { allowed: false, reason: 'profile_not_auto' };
   }
   if (policy.exemptGroupIds.includes(candidate.groupId)) {
     return { allowed: false, reason: 'group_exempt' };
@@ -243,7 +339,8 @@ export function evaluateAutoCutoverGate(input: AutoCutoverGateInput): AutoCutove
   if (activity.waiting && activity.waiting.length > 0) {
     return { allowed: false, reason: 'session_not_idle', retryAfterMs: 30_000 };
   }
-  const quietMs = Math.max(0, policy.quietWindowMinutes) * 60_000;
+  const quietMin = input.quietWindowMinutes ?? policy.quietWindowMinutes;
+  const quietMs = Math.max(0, quietMin) * 60_000;
   if (quietMs > 0 && lastActivityAtMs !== undefined) {
     const elapsed = nowMs - lastActivityAtMs;
     if (elapsed < quietMs) {

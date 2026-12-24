@@ -18,6 +18,12 @@ export const successionProposalStatuses = [
 
 export type SuccessionProposalStatus = (typeof successionProposalStatuses)[number];
 
+export const successionProfileModes = ['auto', 'remind_only', 'disabled'] as const;
+export type SuccessionProfileMode = (typeof successionProfileModes)[number];
+
+export const successionCalibrationStatuses = ['verified', 'experimental'] as const;
+export type SuccessionCalibrationStatus = (typeof successionCalibrationStatuses)[number];
+
 export interface SuccessionThresholds {
   /** 200k-class context window (<= 250k) */
   context200kNoticeTokens: number;
@@ -47,6 +53,19 @@ export interface SuccessionThresholds {
   callCountRetire: number;
 }
 
+export interface SuccessionStrategyProfile {
+  id: string;
+  label: string;
+  agent?: string;
+  modelPattern?: string;
+  mode: SuccessionProfileMode;
+  calibrationStatus: SuccessionCalibrationStatus;
+  thresholds?: Partial<SuccessionThresholds>;
+  graceMinutes?: number;
+  quietWindowMinutes?: number;
+  distillBeforeCutover?: boolean;
+}
+
 export interface SuccessionPolicy {
   autoEnabled: boolean;
   graceMinutes: number;
@@ -56,6 +75,7 @@ export interface SuccessionPolicy {
   snoozeDefaultMinutes: number;
   exemptGroupIds: string[];
   thresholds: SuccessionThresholds;
+  profiles: SuccessionStrategyProfile[];
   updatedAt: string;
 }
 
@@ -82,6 +102,65 @@ export const DEFAULT_SUCCESSION_THRESHOLDS: Readonly<SuccessionThresholds> = {
   callCountRetire: 600,
 };
 
+export const DEFAULT_SUCCESSION_PROFILES: readonly SuccessionStrategyProfile[] = [
+  {
+    id: 'agy-neon',
+    label: 'Agy CLI × Neon',
+    agent: 'agy',
+    modelPattern: '*neon*',
+    mode: 'auto',
+    calibrationStatus: 'verified',
+    graceMinutes: 30,
+    quietWindowMinutes: 5,
+    distillBeforeCutover: true,
+  },
+  {
+    id: 'agy-app-neon',
+    label: 'Agy App × Neon',
+    agent: 'agy-app',
+    modelPattern: '*neon*',
+    mode: 'auto',
+    calibrationStatus: 'verified',
+    graceMinutes: 30,
+    quietWindowMinutes: 5,
+    distillBeforeCutover: true,
+  },
+  {
+    id: 'codex-default',
+    label: 'Codex（参考阈值）',
+    agent: 'codex',
+    mode: 'remind_only',
+    calibrationStatus: 'experimental',
+  },
+  {
+    id: 'claude-default',
+    label: 'Claude Code（参考阈值）',
+    agent: 'claude',
+    mode: 'remind_only',
+    calibrationStatus: 'experimental',
+  },
+  {
+    id: 'relay-default',
+    label: 'Relay（参考阈值）',
+    agent: 'relay',
+    mode: 'remind_only',
+    calibrationStatus: 'experimental',
+  },
+  {
+    id: 'default',
+    label: '默认兜底（未实测运行时/模型）',
+    mode: 'remind_only',
+    calibrationStatus: 'experimental',
+  },
+];
+
+export function cloneDefaultProfiles(): SuccessionStrategyProfile[] {
+  return DEFAULT_SUCCESSION_PROFILES.map((p) => ({
+    ...p,
+    ...(p.thresholds && { thresholds: { ...p.thresholds } }),
+  }));
+}
+
 export function defaultSuccessionPolicy(nowIso = new Date().toISOString()): SuccessionPolicy {
   return {
     autoEnabled: true,
@@ -92,6 +171,7 @@ export function defaultSuccessionPolicy(nowIso = new Date().toISOString()): Succ
     snoozeDefaultMinutes: 240,
     exemptGroupIds: [],
     thresholds: { ...DEFAULT_SUCCESSION_THRESHOLDS },
+    profiles: cloneDefaultProfiles(),
     updatedAt: nowIso,
   };
 }
@@ -104,10 +184,14 @@ export interface SuccessionProposal {
   ownerId?: string;
   status: SuccessionProposalStatus;
   reason: SessionSuccessionReason;
+  profileId?: string;
+  profileMode?: SuccessionProfileMode;
+  calibrationStatus?: SuccessionCalibrationStatus;
   triggeredReasons: string[];
   healthSnapshot?: SessionHealthSnapshot;
   remindedAt: string;
-  autoExecuteAt: string;
+  /** Null when the matched profile is `remind_only` (never auto-executes unattended). */
+  autoExecuteAt: string | null;
   snoozedUntil?: string;
   executionRequestId: string;
   toSessionId?: string;
@@ -165,6 +249,19 @@ export const thresholdsPatchSchema = z.strictObject({
   callCountRetire: z.number().int().min(20).max(50_000).optional(),
 });
 
+export const strategyProfileSchema = z.strictObject({
+  id: z.string().trim().min(1).max(80),
+  label: z.string().trim().min(1).max(120),
+  agent: z.string().trim().min(1).max(64).optional(),
+  modelPattern: z.string().trim().min(1).max(120).optional(),
+  mode: z.enum(successionProfileModes),
+  calibrationStatus: z.enum(successionCalibrationStatuses),
+  thresholds: thresholdsPatchSchema.optional(),
+  graceMinutes: z.number().int().min(1).max(1440).optional(),
+  quietWindowMinutes: z.number().int().min(0).max(120).optional(),
+  distillBeforeCutover: z.boolean().optional(),
+});
+
 export const policyPatchSchema = z.strictObject({
   autoEnabled: z.boolean().optional(),
   graceMinutes: z.number().int().min(1).max(1440).optional(),
@@ -174,6 +271,7 @@ export const policyPatchSchema = z.strictObject({
   snoozeDefaultMinutes: z.number().int().min(5).max(10_080).optional(),
   exemptGroupIds: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
   thresholds: thresholdsPatchSchema.optional(),
+  profiles: z.array(strategyProfileSchema).min(1).max(64).optional(),
 });
 
 export type SuccessionPolicyPatch = z.infer<typeof policyPatchSchema>;

@@ -55,15 +55,20 @@ export function registerCli(ctx: PierPluginCliContext): void {
         }
         const p = policyRes.policy;
         console.log(
-          `Auto-succession: ${p.autoEnabled ? 'enabled' : 'disabled'} | grace=${p.graceMinutes}m | quiet=${p.quietWindowMinutes}m | distill=${p.distillBeforeCutover ? 'on' : 'off'}`,
+          `Auto-succession: ${p.autoEnabled ? 'enabled' : 'disabled'} | grace=${p.graceMinutes}m | quiet=${p.quietWindowMinutes}m | distill=${p.distillBeforeCutover ? 'on' : 'off'} | profiles=${p.profiles.length}`,
         );
+        for (const prof of p.profiles) {
+          console.log(
+            `  profile ${prof.id}: agent=${prof.agent ?? '*'} model=${prof.modelPattern ?? '*'} mode=${prof.mode} (${prof.calibrationStatus})`,
+          );
+        }
         if (proposalsRes.proposals.length === 0) {
           console.log('No active proposals.');
           return;
         }
         for (const item of proposalsRes.proposals) {
           console.log(
-            `- [${item.status}] ${item.id} | ${item.groupTitle} (${item.sessionId}) | autoAt=${item.autoExecuteAt} | ${item.triggeredReasons.join('; ')}`,
+            `- [${item.status}/${item.profileMode ?? 'remind_only'}] ${item.id} | ${item.groupTitle} (${item.sessionId}) | autoAt=${item.autoExecuteAt ?? 'manual-only'} | ${item.triggeredReasons.join('; ')}`,
           );
         }
       } catch (err) {

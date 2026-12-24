@@ -94,6 +94,9 @@ export async function registerSuccessionServer(
         metadata: {
           proposalId: proposal.id,
           groupId: proposal.groupId,
+          profileId: proposal.profileId,
+          profileMode: proposal.profileMode ?? 'remind_only',
+          calibrationStatus: proposal.calibrationStatus ?? 'experimental',
           autoExecuteAt: proposal.autoExecuteAt,
           triggeredReasons: proposal.triggeredReasons,
         },

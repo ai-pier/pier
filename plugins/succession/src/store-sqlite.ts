@@ -3,9 +3,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_SUCCESSION_THRESHOLDS,
+  cloneDefaultProfiles,
   defaultSuccessionPolicy,
+  type SuccessionCalibrationStatus,
   type SuccessionPolicy,
   type SuccessionPolicyPatch,
+  type SuccessionProfileMode,
   type SuccessionProposal,
   type SuccessionProposalStatus,
 } from './model.ts';
@@ -30,10 +33,13 @@ export type ProposalRow = {
   owner_id: string | null;
   status: string;
   reason: string;
+  profile_id?: string | null;
+  profile_mode?: string | null;
+  calibration_status?: string | null;
   triggered_reasons_json: string;
   health_snapshot_json: string | null;
   reminded_at: string;
-  auto_execute_at: string;
+  auto_execute_at: string | null;
   snoozed_until: string | null;
   execution_request_id: string;
   to_session_id: string | null;
@@ -85,6 +91,17 @@ export function mergePolicyPatch(
       ...current.thresholds,
       ...(patch.thresholds ?? {}),
     },
+    profiles: patch.profiles
+      ? patch.profiles.map((p) => ({
+          ...p,
+          ...(p.thresholds && { thresholds: { ...p.thresholds } }),
+        }))
+      : current.profiles.length > 0
+        ? current.profiles.map((p) => ({
+            ...p,
+            ...(p.thresholds && { thresholds: { ...p.thresholds } }),
+          }))
+        : cloneDefaultProfiles(),
     updatedAt: nowIso,
   };
 }
@@ -98,6 +115,11 @@ export function mapProposalRow(row: ProposalRow): SuccessionProposal {
     ...(row.owner_id ? { ownerId: row.owner_id } : {}),
     status: row.status as SuccessionProposalStatus,
     reason: row.reason as SuccessionProposal['reason'],
+    ...(row.profile_id ? { profileId: row.profile_id } : {}),
+    ...(row.profile_mode ? { profileMode: row.profile_mode as SuccessionProfileMode } : {}),
+    ...(row.calibration_status
+      ? { calibrationStatus: row.calibration_status as SuccessionCalibrationStatus }
+      : {}),
     triggeredReasons: parseJsonSafe<string[]>(row.triggered_reasons_json, []),
     ...(row.health_snapshot_json
       ? {
@@ -108,7 +130,7 @@ export function mapProposalRow(row: ProposalRow): SuccessionProposal {
         }
       : {}),
     remindedAt: row.reminded_at,
-    autoExecuteAt: row.auto_execute_at,
+    autoExecuteAt: row.auto_execute_at ?? null,
     ...(row.snoozed_until ? { snoozedUntil: row.snoozed_until } : {}),
     executionRequestId: row.execution_request_id,
     ...(row.to_session_id ? { toSessionId: row.to_session_id } : {}),
@@ -139,6 +161,7 @@ export function mapProposalRow(row: ProposalRow): SuccessionProposal {
 
 export class SqliteSuccessionStore implements SuccessionStoreLike {
   private readonly db: DatabaseSync;
+  private closed = false;
 
   constructor(stateDir: string) {
     const dir = resolveSuccessionDataDir(stateDir);
@@ -163,10 +186,13 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
         owner_id TEXT,
         status TEXT NOT NULL,
         reason TEXT NOT NULL,
+        profile_id TEXT,
+        profile_mode TEXT,
+        calibration_status TEXT,
         triggered_reasons_json TEXT NOT NULL,
         health_snapshot_json TEXT,
         reminded_at TEXT NOT NULL,
-        auto_execute_at TEXT NOT NULL,
+        auto_execute_at TEXT,
         snoozed_until TEXT,
         execution_request_id TEXT NOT NULL,
         to_session_id TEXT,
@@ -185,9 +211,24 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       CREATE INDEX IF NOT EXISTS idx_succession_proposals_status_due
         ON succession_proposals(status, auto_execute_at ASC);
     `);
+    const cols = this.db.prepare('PRAGMA table_info(succession_proposals)').all() as Array<{
+      name: string;
+    }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('profile_id')) {
+      this.db.exec('ALTER TABLE succession_proposals ADD COLUMN profile_id TEXT');
+    }
+    if (!names.has('profile_mode')) {
+      this.db.exec('ALTER TABLE succession_proposals ADD COLUMN profile_mode TEXT');
+    }
+    if (!names.has('calibration_status')) {
+      this.db.exec('ALTER TABLE succession_proposals ADD COLUMN calibration_status TEXT');
+    }
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -203,6 +244,10 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       ...parsed,
       exemptGroupIds: Array.isArray(parsed.exemptGroupIds) ? parsed.exemptGroupIds : [],
       thresholds: { ...DEFAULT_SUCCESSION_THRESHOLDS, ...(parsed.thresholds ?? {}) },
+      profiles:
+        Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+          ? parsed.profiles
+          : cloneDefaultProfiles(),
       updatedAt: row.updated_at,
     };
   }
@@ -276,9 +321,10 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       .prepare(
         `INSERT INTO succession_proposals (
            id, session_id, group_id, group_title, owner_id, status, reason,
+           profile_id, profile_mode, calibration_status,
            triggered_reasons_json, health_snapshot_json, reminded_at, auto_execute_at,
            execution_request_id, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 'reminded', ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, 'reminded', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING *`,
       )
       .get(
@@ -288,6 +334,9 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
         input.groupTitle,
         input.ownerId ?? null,
         input.reason,
+        input.profileId ?? null,
+        input.profileMode ?? null,
+        input.calibrationStatus ?? null,
         JSON.stringify(input.triggeredReasons),
         input.healthSnapshot ? JSON.stringify(input.healthSnapshot) : null,
         input.remindedAt,
@@ -307,6 +356,9 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       .prepare(
         `UPDATE succession_proposals
          SET status = ?,
+             profile_id = ?,
+             profile_mode = ?,
+             calibration_status = ?,
              auto_execute_at = ?,
              snoozed_until = ?,
              triggered_reasons_json = ?,
@@ -325,7 +377,10 @@ export class SqliteSuccessionStore implements SuccessionStoreLike {
       )
       .get(
         patch.status ?? existing.status,
-        patch.autoExecuteAt ?? existing.autoExecuteAt,
+        patch.profileId ?? existing.profileId ?? null,
+        patch.profileMode ?? existing.profileMode ?? null,
+        patch.calibrationStatus ?? existing.calibrationStatus ?? null,
+        patch.autoExecuteAt === null ? null : (patch.autoExecuteAt ?? existing.autoExecuteAt),
         patch.snoozedUntil === null ? null : (patch.snoozedUntil ?? existing.snoozedUntil ?? null),
         JSON.stringify(patch.triggeredReasons ?? existing.triggeredReasons),
         patch.healthSnapshot !== undefined

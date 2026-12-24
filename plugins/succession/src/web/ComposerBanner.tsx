@@ -10,18 +10,24 @@ export interface ComposerBannerProps {
   catalogRevision?: number;
 }
 
-function formatCountdown(targetIso: string, nowMs: number, isEn: boolean): string {
+function formatCountdown(targetIso: string | null, nowMs: number, isEn: boolean): string {
+  if (!targetIso) {
+    return isEn
+      ? 'Remind only (uncalibrated model — will not auto-switch)'
+      : '仅提醒（当前模型待实测校准，不会自动换代）';
+  }
   const diffMs = Math.max(0, Date.parse(targetIso) - nowMs);
   const totalSec = Math.ceil(diffMs / 1000);
-  if (totalSec <= 0) return isEn ? 'Ready on quiet window' : '已到窗，等待静默期自动换代';
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
+  if (totalSec <= 0) return isEn ? 'Ready on quiet window' : '已到窗，等待空闲静默期自动换代';
+  const mins = Math.max(1, Math.ceil(totalSec / 60));
   if (mins >= 60) {
     const hrs = Math.floor(mins / 60);
     const remMin = mins % 60;
-    return isEn ? `Auto in ${hrs}h ${remMin}m` : `${hrs}小时${remMin}分后自动换代`;
+    return isEn
+      ? `Auto-switch in ${hrs}h ${remMin}m on idle`
+      : `若 ${hrs} 小时 ${remMin} 分钟内未操作将在空闲时自动换代`;
   }
-  return isEn ? `Auto in ${mins}m ${secs}s` : `${mins}分${secs}秒后自动换代`;
+  return isEn ? `Auto-switch in ${mins}m on idle` : `若 ${mins} 分钟内未操作将在空闲时自动换代`;
 }
 
 export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: ComposerBannerProps) {
@@ -48,7 +54,7 @@ export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: Compo
   }, [load, catalogRevision]);
 
   useEffect(() => {
-    if (!proposal) return;
+    if (!proposal || !proposal.autoExecuteAt) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, [proposal]);
@@ -106,15 +112,21 @@ export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: Compo
     }
   };
 
+  const isAutoMode = proposal.profileMode === 'auto' && Boolean(proposal.autoExecuteAt);
+
   return (
-    <div className="psuc-banner psuc-banner-reminded" data-testid="succession-reminded-banner">
+    <div
+      className="psuc-banner psuc-banner-reminded"
+      data-testid="succession-reminded-banner"
+      data-mode={isAutoMode ? 'auto' : 'remind_only'}
+    >
       <div className="psuc-banner-main">
-        <span className="psuc-badge psuc-badge-warning">
-          {isEn ? 'Succession Suggested' : '建议换代'}
+        <span className={`psuc-badge ${isAutoMode ? 'psuc-badge-warning' : 'psuc-badge-info'}`}>
+          {isAutoMode ? (isEn ? 'Auto-Succession' : '建议换代') : isEn ? 'Remind Only' : '仅提醒'}
         </span>
         <div className="psuc-banner-copy">
           <div className="psuc-banner-title">
-            <span>{formatCountdown(proposal.autoExecuteAt, nowMs, isEn)}</span>
+            <span>{formatCountdown(isAutoMode ? proposal.autoExecuteAt : null, nowMs, isEn)}</span>
           </div>
           {proposal.triggeredReasons.length > 0 && (
             <div className="psuc-reasons">

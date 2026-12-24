@@ -296,3 +296,58 @@
   cursor: pointer;
   text-decoration: underline;
 }
+
+.psuc-profiles {
+  border-top: 1px solid var(--pier-border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.psuc-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.psuc-profile-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--pier-border);
+  border-radius: var(--pier-radius-sm);
+  background: var(--pier-surface);
+}
+
+.psuc-profile-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.psuc-profile-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.psuc-profile-meta {
+  font-size: 11px;
+  font-family: var(--pier-mono);
+  color: var(--pier-muted);
+}
+
+.psuc-select {
+  padding: 5px 8px;
+  border: 1px solid var(--pier-border);
+  border-radius: var(--pier-radius-sm);
+  background: var(--pier-surface-elevated);
+  color: var(--pier-text);
+  font-size: 12px;
+}

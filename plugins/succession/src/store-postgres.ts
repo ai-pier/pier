@@ -1,6 +1,7 @@
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import {
   DEFAULT_SUCCESSION_THRESHOLDS,
+  cloneDefaultProfiles,
   defaultSuccessionPolicy,
   type SuccessionPolicy,
   type SuccessionPolicyPatch,
@@ -48,10 +49,13 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
           owner_id TEXT,
           status TEXT NOT NULL,
           reason TEXT NOT NULL,
+          profile_id TEXT,
+          profile_mode TEXT,
+          calibration_status TEXT,
           triggered_reasons_json TEXT NOT NULL,
           health_snapshot_json TEXT,
           reminded_at TEXT NOT NULL,
-          auto_execute_at TEXT NOT NULL,
+          auto_execute_at TEXT,
           snoozed_until TEXT,
           execution_request_id TEXT NOT NULL,
           to_session_id TEXT,
@@ -65,6 +69,16 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
           updated_at TEXT NOT NULL,
           completed_at TEXT
         )
+      `);
+      await tx.query(`
+        ALTER TABLE ${this.proposalsTable}
+          ADD COLUMN IF NOT EXISTS profile_id TEXT,
+          ADD COLUMN IF NOT EXISTS profile_mode TEXT,
+          ADD COLUMN IF NOT EXISTS calibration_status TEXT
+      `);
+      await tx.query(`
+        ALTER TABLE ${this.proposalsTable}
+          ALTER COLUMN auto_execute_at DROP NOT NULL
       `);
       await tx.query(`
         CREATE INDEX IF NOT EXISTS idx_succession_proposals_session_status
@@ -99,6 +113,10 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
       ...parsed,
       exemptGroupIds: Array.isArray(parsed.exemptGroupIds) ? parsed.exemptGroupIds : [],
       thresholds: { ...DEFAULT_SUCCESSION_THRESHOLDS, ...(parsed.thresholds ?? {}) },
+      profiles:
+        Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+          ? parsed.profiles
+          : cloneDefaultProfiles(),
       updatedAt: row.updated_at,
     };
   }
@@ -170,9 +188,10 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
       `INSERT INTO ${this.proposalsTable} (
          id, session_id, group_id, group_title, owner_id, status, reason,
+         profile_id, profile_mode, calibration_status,
          triggered_reasons_json, health_snapshot_json, reminded_at, auto_execute_at,
          execution_request_id, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, 'reminded', $6, $7, $8, $9, $10, $11, $12, $13)
+       ) VALUES ($1, $2, $3, $4, $5, 'reminded', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        RETURNING *`,
       [
         input.id,
@@ -181,6 +200,9 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
         input.groupTitle,
         input.ownerId ?? null,
         input.reason,
+        input.profileId ?? null,
+        input.profileMode ?? null,
+        input.calibrationStatus ?? null,
         JSON.stringify(input.triggeredReasons),
         input.healthSnapshot ? JSON.stringify(input.healthSnapshot) : null,
         input.remindedAt,
@@ -203,24 +225,30 @@ export class PostgresSuccessionStore implements SuccessionStoreLike {
     const res = await this.db.query<Parameters<typeof mapProposalRow>[0]>(
       `UPDATE ${this.proposalsTable}
        SET status = $1,
-           auto_execute_at = $2,
-           snoozed_until = $3,
-           triggered_reasons_json = $4,
-           health_snapshot_json = $5,
-           to_session_id = $6,
-           distilled = $7,
-           transferred_work_count = $8,
-           rebound_directory_count = $9,
-           verification_receipt_json = $10,
-           error_code = $11,
-           error_message = $12,
-           updated_at = $13,
-           completed_at = $14
-       WHERE id = $15
+           profile_id = $2,
+           profile_mode = $3,
+           calibration_status = $4,
+           auto_execute_at = $5,
+           snoozed_until = $6,
+           triggered_reasons_json = $7,
+           health_snapshot_json = $8,
+           to_session_id = $9,
+           distilled = $10,
+           transferred_work_count = $11,
+           rebound_directory_count = $12,
+           verification_receipt_json = $13,
+           error_code = $14,
+           error_message = $15,
+           updated_at = $16,
+           completed_at = $17
+       WHERE id = $18
        RETURNING *`,
       [
         patch.status ?? existing.status,
-        patch.autoExecuteAt ?? existing.autoExecuteAt,
+        patch.profileId ?? existing.profileId ?? null,
+        patch.profileMode ?? existing.profileMode ?? null,
+        patch.calibrationStatus ?? existing.calibrationStatus ?? null,
+        patch.autoExecuteAt === null ? null : (patch.autoExecuteAt ?? existing.autoExecuteAt),
         patch.snoozedUntil === null ? null : (patch.snoozedUntil ?? existing.snoozedUntil ?? null),
         JSON.stringify(patch.triggeredReasons ?? existing.triggeredReasons),
         patch.healthSnapshot !== undefined

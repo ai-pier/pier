@@ -181,6 +181,11 @@ test('Succession Web UI: non-blocking composer.top countdown banner, retired jum
 
     const banner = page.locator('[data-testid="succession-reminded-banner"]');
     await banner.waitFor({ state: 'visible', timeout: 10_000 });
+    assert.equal(
+      await banner.getAttribute('data-mode'),
+      'remind_only',
+      `[${q.name}] codex uncalibrated session should render remind_only banner`,
+    );
 
     // Composer input must remain completely unlocked & interactive
     const composer = page.locator('[data-testid="reply-input"]').first();
