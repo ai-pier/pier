@@ -35,7 +35,6 @@ export function BriefingItemList({
   isEn,
   isMobile,
   busyItemId,
-  onRefresh,
   onReply,
   onOpenMobileReply,
   onSnooze,
@@ -72,6 +71,8 @@ export function BriefingItemList({
     return [...map.entries()];
   }, [actionableItems, isEn]);
 
+  const showToolbar = !loading && (actionableItems.length > 0 || snoozedCount > 0);
+
   const renderCard = (item: BriefingItem) => (
     <BriefingCard
       key={item.id}
@@ -90,50 +91,48 @@ export function BriefingItemList({
 
   return (
     <>
-      <div className="pier-briefing-toolbar">
-        <div
-          className="pier-briefing-segmented"
-          role="tablist"
-          aria-label={pick(isEn, '分组视角', 'Group view')}
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'priority'}
-            className={`pier-briefing-seg-btn${viewMode === 'priority' ? ' is-active' : ''}`}
-            data-testid="briefing-view-priority"
-            onClick={() => setViewMode('priority')}
+      {showToolbar && (
+        <div className="pier-briefing-toolbar">
+          <div
+            className="pier-briefing-segmented"
+            role="tablist"
+            aria-label={pick(isEn, '分组视角', 'Group view')}
           >
-            {pick(isEn, '按优先级', 'By Priority')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'group'}
-            className={`pier-briefing-seg-btn${viewMode === 'group' ? ' is-active' : ''}`}
-            data-testid="briefing-view-group"
-            onClick={() => setViewMode('group')}
-          >
-            {pick(isEn, '按所属事项/分组', 'By Group')}
-          </button>
-        </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'priority'}
+              className={`pier-briefing-seg-btn${viewMode === 'priority' ? ' is-active' : ''}`}
+              data-testid="briefing-view-priority"
+              onClick={() => setViewMode('priority')}
+            >
+              {pick(isEn, '按优先级', 'Priority')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'group'}
+              className={`pier-briefing-seg-btn${viewMode === 'group' ? ' is-active' : ''}`}
+              data-testid="briefing-view-group"
+              onClick={() => setViewMode('group')}
+            >
+              {pick(isEn, '按事项', 'By Matter')}
+            </button>
+          </div>
 
-        <div className="pier-briefing-toolbar-right">
-          <label className="pier-briefing-check is-compact">
-            <input
-              type="checkbox"
-              checked={showSnoozed}
-              onChange={(e) => setShowSnoozed(e.target.checked)}
-            />
-            <span>
-              {pick(isEn, `显示已暂缓 (${snoozedCount})`, `Show snoozed (${snoozedCount})`)}
-            </span>
-          </label>
-          <button type="button" className="pier-briefing-btn is-ghost" onClick={onRefresh}>
-            {pick(isEn, '刷新', 'Refresh')}
-          </button>
+          {snoozedCount > 0 && (
+            <button
+              type="button"
+              className={`pier-briefing-btn is-sm${showSnoozed ? ' is-active-mode' : ' is-ghost'}`}
+              data-testid="briefing-snoozed-toggle"
+              aria-pressed={showSnoozed}
+              onClick={() => setShowSnoozed((v) => !v)}
+            >
+              {pick(isEn, `已暂缓 (${snoozedCount})`, `Snoozed (${snoozedCount})`)}
+            </button>
+          )}
         </div>
-      </div>
+      )}
 
       {loadError && (
         <div className="pier-briefing-error-banner" role="alert">
@@ -142,15 +141,32 @@ export function BriefingItemList({
       )}
 
       {loading ? (
-        <div className="pier-briefing-empty">{pick(isEn, '加载中…', 'Loading…')}</div>
+        <div className="pier-briefing-empty is-loading">
+          <span>{pick(isEn, '正在加载待处理事项…', 'Loading pending items…')}</span>
+        </div>
       ) : actionableItems.length === 0 ? (
         <div className="pier-briefing-empty" data-testid="briefing-empty-state">
-          <h2>{pick(isEn, '当前没有需要你拍板的条目', 'All clear — nothing needs your action')}</h2>
+          <div className="pier-briefing-empty-icon" aria-hidden="true">
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <path d="M8.5 12.5l2.3 2.3L15.8 9.8" />
+            </svg>
+          </div>
+          <h2>{pick(isEn, '当前没有待处理事项', 'All caught up')}</h2>
           <p>
             {pick(
               isEn,
-              '确定性事件底座正在 0 Token 实时值守。遇到审批、问答、失败或升级时将立即上屏。',
-              'Deterministic event collector is watching at 0 tokens. Approvals, questions, failures, and escalations appear here immediately.',
+              '任意会话等待审批、需要回复或执行失败时，都会自动汇集到这里。',
+              'Sessions waiting for approval, input, or recovery will appear here automatically.',
             )}
           </p>
         </div>
@@ -167,9 +183,11 @@ export function BriefingItemList({
                 data-testid={`briefing-section-${priority}`}
               >
                 <header className="pier-briefing-section-head">
-                  <h2>
-                    <span aria-hidden="true">{meta.badge}</span> {meta.label}
-                  </h2>
+                  <span
+                    className={`pier-briefing-section-dot is-${meta.tone}`}
+                    aria-hidden="true"
+                  />
+                  <h2>{meta.label}</h2>
                   <span className="pier-briefing-section-count">{bucket.length}</span>
                 </header>
                 <div className="pier-briefing-card-list">{bucket.map(renderCard)}</div>
@@ -204,8 +222,7 @@ export function BriefingItemList({
             onClick={() => setDigestExpanded((v) => !v)}
           >
             <span>
-              📋 {pick(isEn, '进展简报（折叠区，不占红点）', 'Progress Digest (No Red Badge)')} ·{' '}
-              {digestItems.length}
+              {pick(isEn, '进展简报', 'Progress Digest')} · {digestItems.length}
             </span>
             <span>{digestExpanded ? '▾' : '▸'}</span>
           </button>

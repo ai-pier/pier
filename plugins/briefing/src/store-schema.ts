@@ -106,6 +106,11 @@ export interface BriefingStoreLike {
 
   upsertItem(input: UpsertBriefingItemInput): MaybePromise<BriefingItem>;
   getItem(ownerId: string, id: string): MaybePromise<BriefingItem | undefined>;
+  getItemByDedupeKey?(
+    ownerId: string,
+    coordinatorId: string,
+    dedupeKey: string,
+  ): MaybePromise<BriefingItem | undefined>;
   listItems(query: ListBriefingItemsQuery): MaybePromise<BriefingItem[]>;
   updateItemStatus(
     ownerId: string,

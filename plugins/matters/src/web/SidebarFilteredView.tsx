@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { Matter, MatterSessionBinding, MatterSessionRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
 import {
   STANDALONE_SCOPE,
   COORDINATORS_SCOPE,
@@ -145,16 +146,15 @@ export function SidebarFilteredView({
       >
         {renderScopeBanner(summary, 'coordinators')}
         {count > 0 ? (
-          <ul className="session-list" data-testid="matter-coordinators-list">
-            {visibleCoordinatorEntries.map(({ session, binding, matter, unread }) =>
-              renderSessionItem(session, {
-                matterTag: matter.title,
-                replyPreview: binding.lastReplyPreview,
-                unread,
-                onRowClick: () => onMarkCoordinatorRead(session.id),
-              }),
-            )}
-          </ul>
+          <CoordinatorsByMatterList
+            entries={visibleCoordinatorEntries}
+            matterModel={matterModel}
+            isEn={isEn}
+            showTopDivider={false}
+            onMarkCoordinatorRead={onMarkCoordinatorRead}
+            onJumpToMatter={onJumpToMatter}
+            renderSessionItem={renderSessionItem}
+          />
         ) : (
           renderScopeEmpty(
             isEn

@@ -38,12 +38,12 @@ export function OverviewSettingsPanel({
             {overviewEnabled
               ? pick(
                   isEn,
-                  '当前已在主导航显示「总览」。点击进入后默认为 0 Token 确定性待办视图，可按需自助新建 AI 总控。',
-                  'Overview is visible in primary navigation. It runs as a 0-token deterministic queue by default; add AI coordinators anytime.',
+                  '当前已在主导航显示「总览」。打开后会自动汇总各会话待处理事项，并可随时安排 AI 总控统一统筹。',
+                  'Overview is visible in primary navigation. Pending items are gathered automatically, and you can assign an AI coordinator anytime.',
                 )
               : pick(
                   isEn,
-                  '当前默认隐藏以保持界面轻量。随时可零重启一键开启主导航入口，或在多会话待拍板积压超时后收到侧栏轻提示。',
+                  '默认隐藏以保持界面轻量。可随时一键开启，或在多会话待拍板积压超时后收到侧栏轻提示。',
                   'Hidden by default to keep navigation light. Enable anytime with zero restart, or wait for the sidebar reminder when pending decisions accumulate.',
                 )}
           </p>

@@ -23,6 +23,7 @@ import { readParallelTreeEnabled, subscribeParallelTreeEnabled } from './sidebar
 import type { SidebarScope } from './sidebar-scope.ts';
 import type { SessionActions } from './session-actions.ts';
 import { createSessionRows } from './SidebarSessions.tsx';
+import { CoordinatorsByMatterList } from './CoordinatorsByMatterList.tsx';
 import { SidebarFilteredView, type ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 import { ParallelMatterTree } from './ParallelMatterTree.tsx';
 import { StandaloneMatterHint, countActiveStandaloneSessions } from './StandaloneMatterHint.tsx';
@@ -435,22 +436,14 @@ export function SidebarTree(props: SidebarProps) {
       );
     }
     return (
-      <div className="matter-coordinators-list" data-testid="matter-coordinators-list">
-        <div className="session-section-divider">
-          <span>{isEn ? 'Coordinators' : '主控会话'}</span>
-          <small>{visibleCoordinatorEntries.length}</small>
-        </div>
-        <ul className="session-list">
-          {visibleCoordinatorEntries.map(({ session, binding, matter, unread }) =>
-            renderSessionItem(session, {
-              matterTag: matter.title,
-              replyPreview: binding.lastReplyPreview,
-              unread,
-              onRowClick: () => markCoordinatorRead(session.id),
-            }),
-          )}
-        </ul>
-      </div>
+      <CoordinatorsByMatterList
+        entries={visibleCoordinatorEntries}
+        matterModel={matterModel}
+        isEn={isEn}
+        onMarkCoordinatorRead={markCoordinatorRead}
+        onJumpToMatter={handleJumpToMatter}
+        renderSessionItem={renderSessionItem}
+      />
     );
   }
 

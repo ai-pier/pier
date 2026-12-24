@@ -446,7 +446,7 @@ export const briefingChatSchema = z.strictObject({
 export const briefingCoordinatorCreateSchema = z.strictObject({
   coordinatorId: z.string().trim().min(1).max(128).optional(),
   agent: z.string().trim().min(1).max(64),
-  cwd: z.string().trim().min(1).max(1024),
+  cwd: z.string().trim().min(1).max(1024).optional(),
   deviceId: z.string().trim().min(1).max(128).optional(),
   initialText: z.string().trim().max(2000).optional(),
 });

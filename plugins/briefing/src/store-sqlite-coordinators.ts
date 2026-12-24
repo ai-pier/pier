@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   createDefaultDigestState,
+  type BriefingAuditRecord,
   type BriefingCoordinator,
   type BriefingDigestState,
+  type BriefingMemoryEntry,
   type BriefingOwnerPrefs,
 } from './model.ts';
 import {
@@ -11,12 +14,18 @@ import {
   SQLITE_V2_SCHEMA_SQL,
 } from './store-migrations.ts';
 import {
+  rowToAudit,
   rowToCoordinator,
   rowToDigestState,
+  rowToMemory,
   rowToOwnerPrefs,
+  type BriefingAuditRow,
   type BriefingCoordinatorRow,
   type BriefingDigestRow,
+  type BriefingMemoryRow,
   type BriefingOwnerPrefsRow,
+  type RecordAuditInput,
+  type UpsertMemoryInput,
 } from './store-schema.ts';
 
 export function initSqliteBriefingSchema(db: DatabaseSync): void {
@@ -307,5 +316,98 @@ export class SqliteBriefingCoordinatorRepo {
         coordinatorId,
       );
     return this.getDigestState(state.ownerId, coordinatorId);
+  }
+
+  listMemories(ownerId: string, coordinatorId: string): BriefingMemoryEntry[] {
+    return this.queryAll<BriefingMemoryRow>(
+      'SELECT * FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? ORDER BY updated_at DESC, key ASC',
+      ownerId,
+      coordinatorId,
+    ).map(rowToMemory);
+  }
+
+  upsertMemory(input: UpsertMemoryInput): BriefingMemoryEntry {
+    const now = new Date().toISOString();
+    const existing = this.queryOne<BriefingMemoryRow>(
+      'SELECT * FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? AND key = ?',
+      input.ownerId,
+      input.coordinatorId,
+      input.key,
+    );
+    if (existing) {
+      this.db
+        .prepare(
+          'UPDATE briefing_memories SET title = ?, content = ?, updated_by = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(input.title, input.content, input.updatedBy, now, existing.id);
+      return rowToMemory(
+        this.queryOne<BriefingMemoryRow>(
+          'SELECT * FROM briefing_memories WHERE id = ?',
+          existing.id,
+        )!,
+      );
+    }
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO briefing_memories (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.ownerId,
+        input.coordinatorId,
+        input.key,
+        input.title,
+        input.content,
+        input.updatedBy,
+        now,
+        now,
+      );
+    return rowToMemory(
+      this.queryOne<BriefingMemoryRow>('SELECT * FROM briefing_memories WHERE id = ?', id)!,
+    );
+  }
+
+  deleteMemory(ownerId: string, coordinatorId: string, key: string): boolean {
+    const res = this.db
+      .prepare(
+        'DELETE FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? AND key = ?',
+      )
+      .run(ownerId, coordinatorId, key);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  recordAudit(input: RecordAuditInput): BriefingAuditRecord {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO briefing_audits (id, owner_id, coordinator_id, session_id, session_title, action, summary, request_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.ownerId,
+        input.coordinatorId,
+        input.sessionId ?? null,
+        input.sessionTitle ?? null,
+        input.action,
+        input.summary,
+        input.requestId ?? null,
+        now,
+      );
+    return rowToAudit(
+      this.queryOne<BriefingAuditRow>('SELECT * FROM briefing_audits WHERE id = ?', id)!,
+    );
+  }
+
+  listAudits(ownerId: string, coordinatorId: string, limit = 50): BriefingAuditRecord[] {
+    return this.queryAll<BriefingAuditRow>(
+      'SELECT * FROM briefing_audits WHERE owner_id = ? AND coordinator_id = ? ORDER BY created_at DESC LIMIT ?',
+      ownerId,
+      coordinatorId,
+      Math.max(1, Math.min(200, limit)),
+    ).map(rowToAudit);
   }
 }

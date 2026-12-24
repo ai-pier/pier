@@ -5046,19 +5046,33 @@ test(
     assert.equal(await page.locator(`[data-session-id="${memberAId}"]`).count(), 0);
     assert.equal(await page.locator(`[data-session-id="${standaloneId}"]`).count(), 0);
 
-    // Unread coordinator sorts first with blue unread marker, matter light tag, and 1-line reply preview
+    // Coordinators are grouped by root Matter; group with unread coordinator sorts first!
+    const coordGroups = coordList.getByTestId('matter-coord-group');
+    assert.equal(await coordGroups.count(), 2, 'Expected 2 Matter groups in Leads tab');
+    const firstGroup = coordGroups.nth(0);
+    assert.equal(await firstGroup.getAttribute('data-matter-id'), matterB.id);
+    await firstGroup
+      .getByTestId('matter-coord-group-header')
+      .filter({ hasText: 'Release Ops' })
+      .waitFor();
+
     const coordIdsInOrder = await coordList
       .locator('[data-testid="session-row"]')
       .evaluateAll((els) => els.map((el) => el.getAttribute('data-session-id')));
     assert.equal(coordIdsInOrder[0], coordBRecentId, 'Unread coordinator must sort first');
     assert.equal(coordIdsInOrder.length, 3);
 
-    const unreadItem = coordList.locator('li.session-item[data-coord-unread="true"]');
+    const unreadItem = firstGroup.locator('li.session-item[data-coord-unread="true"]');
     assert.equal(await unreadItem.count(), 1);
-    await unreadItem.locator('.sidebar-plugin-pill.is-muted', { hasText: 'Release Ops' }).waitFor();
     await unreadItem
       .locator('.row-subtitle', { hasText: '发布检查通过：所有回归单测绿灯，可随时切流上线。' })
       .waitFor();
+
+    // Collapsing and re-expanding a Matter group hides/restores its coordinators cleanly
+    await firstGroup.getByTestId('matter-coord-group-header').click();
+    assert.equal(await firstGroup.locator('[data-testid="session-row"]').count(), 0);
+    await firstGroup.getByTestId('matter-coord-group-header').click();
+    assert.equal(await firstGroup.locator('[data-testid="session-row"]').count(), 2);
 
     // Click unread coordinator -> switches right conversation, stays in「主控」tab, and immediately clears blue dot!
     await page.locator(`[data-session-id="${coordBRecentId}"]`).click();

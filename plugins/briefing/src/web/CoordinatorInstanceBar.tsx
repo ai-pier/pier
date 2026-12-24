@@ -27,15 +27,16 @@ export function CoordinatorInstanceBar({
   onSelectCoordinator,
   onCreateCoordinator,
 }: CoordinatorInstanceBarProps) {
+  if (coordinators.length === 0) return null;
+
   const groupTitleById = new Map(availableGroups.map((g) => [g.id, g.title]));
   const detActionable = deterministicCounts?.actionable ?? 0;
 
   return (
-    <div
+    <nav
       className="pier-briefing-instance-bar"
       data-testid="briefing-instance-bar"
-      role="navigation"
-      aria-label={pick(isEn, '总控实例切换', 'Coordinator instances')}
+      aria-label={pick(isEn, '视图与总控切换', 'Overview views & coordinators')}
     >
       <div className="pier-briefing-instance-tabs" role="tablist">
         <button
@@ -46,9 +47,8 @@ export function CoordinatorInstanceBar({
           data-testid="briefing-tab-deterministic"
           onClick={onSelectDeterministic}
         >
-          <span className="pier-briefing-instance-dot is-det" aria-hidden="true" />
           <span className="pier-briefing-instance-name">
-            {pick(isEn, '全部总览（0 模型确定性）', 'All Overview (0-Model)')}
+            {pick(isEn, '全部待处理', 'All Pending')}
           </span>
           {detActionable > 0 && (
             <span className="pier-briefing-instance-count" data-testid="briefing-det-count">
@@ -72,11 +72,19 @@ export function CoordinatorInstanceBar({
               onClick={() => onSelectCoordinator(coord.id)}
             >
               <span
-                className={`pier-briefing-instance-dot${coord.enabled ? ' is-on' : ' is-off'}`}
+                className={`pier-briefing-instance-dot${
+                  !coord.enabled || coord.deterministicOnly
+                    ? ' is-off'
+                    : coord.coordinatorSession && !coord.coordinatorSession.available
+                      ? ' is-warn'
+                      : ' is-on'
+                }`}
                 aria-hidden="true"
               />
               <span className="pier-briefing-instance-name">{coord.name}</span>
-              <span className="pier-briefing-instance-scope">{scopeText}</span>
+              {coord.scope.kind !== 'all' && (
+                <span className="pier-briefing-instance-scope">{scopeText}</span>
+              )}
               {coord.counts.actionable > 0 && (
                 <span className="pier-briefing-instance-count">{coord.counts.actionable}</span>
               )}
@@ -87,12 +95,12 @@ export function CoordinatorInstanceBar({
 
       <button
         type="button"
-        className="pier-briefing-btn pier-briefing-new-coord-btn"
+        className="pier-briefing-btn is-subtle pier-briefing-new-coord-btn"
         data-testid="briefing-new-coordinator-btn"
         onClick={onCreateCoordinator}
       >
         + {pick(isEn, '新建总控', 'New Coordinator')}
       </button>
-    </div>
+    </nav>
   );
 }

@@ -1591,3 +1591,269 @@ test('Full HTTP + MCP + CLI + Multi-instance CRUD + Progressive Hint + Matters s
   assert.equal(typeof BriefingService, 'function');
   assert.equal(typeof DEFAULT_BRIEFING_PROMPT, 'string');
 });
+
+test('Cold-start activateOverview immediately reconciles live /api/attention backlog, preserves Matters needs-human, is diff-only idempotent, respects dismiss until newer incident, and auto-resolves cleared attention', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-reconcile-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+  const sessions: NativeSession[] = [
+    {
+      nativeId: 's-wait-1',
+      title: 'Gateway Release',
+      cwd: dir,
+      updatedAt: new Date(nowMs - 45 * 60_000).toISOString(),
+      activity: { state: 'waiting-approval' },
+    },
+    {
+      nativeId: 's-fail-2',
+      title: 'Cron Worker',
+      cwd: dir,
+      updatedAt: new Date(nowMs - 40 * 60_000).toISOString(),
+      activity: { state: 'failed' },
+    },
+    {
+      nativeId: 's-lead',
+      title: 'Matter Lead',
+      cwd: dir,
+      updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+      activity: { state: 'idle' },
+    },
+    {
+      nativeId: 's-child-escalated',
+      title: 'Managed Child Task',
+      cwd: dir,
+      updatedAt: new Date(nowMs - 35 * 60_000).toISOString(),
+      activity: { state: 'waiting-input' },
+    },
+  ];
+
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async list() {
+      return [...sessions];
+    },
+    async lookup(nativeId) {
+      const found = sessions.find((s) => s.nativeId === nativeId);
+      if (!found) throw new PierError('not_found', 'Not found', 404);
+      return found;
+    },
+    async read(nativeId) {
+      const session = await this.lookup(nativeId);
+      return { session, access: { mode: 'reply' }, messages: [] };
+    },
+    async send(nativeId) {
+      await this.lookup(nativeId);
+      return { nativeId };
+    },
+    async create(cwd, text) {
+      const nativeId = `quick-coord-${sessions.length + 1}`;
+      sessions.push({
+        nativeId,
+        title: text.slice(0, 32),
+        cwd,
+        updatedAt: new Date(nowMs).toISOString(),
+        activity: { state: 'idle' },
+      });
+      return { nativeId };
+    },
+  };
+
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    journal,
+    service: new PierService([{ adapter, source: 'codex.aaaaaaaaaaaaaaaaaaaaaaaa' }], () => true),
+    plugins: [
+      createMattersPlugin(),
+      createBriefingPlugin({
+        digestTimeoutMs: 1000,
+        onboardingBacklogMs: 30 * 60_000,
+        now: () => nowMs,
+      }),
+    ],
+  });
+  t.after(() => server.close());
+  const headers = { authorization: `Bearer ${journal.token}` };
+
+  const catalog = (await server.inject({ method: 'GET', url: '/api/sessions', headers })).json<{
+    sessions: Array<{ id: string; title: string }>;
+  }>().sessions;
+  const wait1Id = catalog.find((s) => s.title === 'Gateway Release')!.id;
+  const fail2Id = catalog.find((s) => s.title === 'Cron Worker')!.id;
+  const leadId = catalog.find((s) => s.title === 'Matter Lead')!.id;
+  const childId = catalog.find((s) => s.title === 'Managed Child Task')!.id;
+
+  // Bind s-lead as coordinator & s-child-escalated as managed child with an explicit needs-human escalation
+  const matterId = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/matters',
+      headers,
+      payload: { title: 'Checkout Revamp' },
+    })
+  ).json<{ id: string }>().id;
+  await server.inject({
+    method: 'POST',
+    url: `/api/matters/${matterId}/sessions`,
+    headers,
+    payload: { sessionId: leadId, role: 'coordinator' },
+  });
+  const delRes = await server.inject({
+    method: 'POST',
+    url: '/api/matters/delegations',
+    headers,
+    payload: {
+      matterId,
+      supervisorSessionId: leadId,
+      childSessionId: childId,
+      goal: 'Migrate payment webhook',
+    },
+  });
+  assert.equal(delRes.statusCode, 200, delRes.body);
+  const delegationId = delRes.json<{ id: string }>().id;
+  const escRes = await server.inject({
+    method: 'POST',
+    url: `/api/matters/delegations/${delegationId}/escalate`,
+    headers,
+    payload: { reason: '请选择灰度比例：10% 还是 25%' },
+  });
+  assert.equal(escRes.statusCode, 200, escRes.body);
+
+  // 1. Before activation: sidebar hint detects backlog, and steady-state status stays read-only (overviewEnabled=false)
+  const preStatus = (
+    await server.inject({ method: 'GET', url: '/api/plugins/briefing/status', headers })
+  ).json<{
+    overviewEnabled: boolean;
+    counts: { actionable: number };
+    onboardingHint: { shouldShow: boolean; waitingCount: number };
+  }>();
+  assert.equal(preStatus.overviewEnabled, false);
+  assert.equal(preStatus.onboardingHint.shouldShow, true);
+  assert.ok(preStatus.onboardingHint.waitingCount >= 3);
+  assert.equal(
+    preStatus.counts.actionable,
+    1,
+    'Pre-activation status must not reconcile the 2 cold-start sessions (only the live escalated event is recorded)',
+  );
+
+  // 2. Activate Overview (ZERO prior /digest call) -> immediately reconciles all 3 actionable items
+  //    (wait1 core approval + fail2 core failed + Matters needs-human escalation; child's core waiting-input skipped!)
+  const activated = (
+    await server.inject({
+      method: 'POST',
+      url: '/api/plugins/briefing/onboarding/activate',
+      headers,
+      payload: {},
+    })
+  ).json<{
+    overviewEnabled: boolean;
+    counts: { actionable: number };
+    deterministicCounts: { actionable: number };
+  }>();
+  assert.equal(activated.overviewEnabled, true);
+  assert.equal(activated.counts.actionable, 3);
+  assert.equal(activated.deterministicCounts.actionable, 3);
+
+  const items1 = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/items?source=deterministic&status=open',
+      headers,
+    })
+  ).json<{ items: Array<{ id: string; sessionId: string; reason: string; updatedAt: string }> }>()
+    .items;
+  assert.equal(items1.length, 3);
+  assert.ok(items1.some((i) => i.sessionId === wait1Id && i.reason === 'waiting-approval'));
+  assert.ok(items1.some((i) => i.sessionId === fail2Id && i.reason === 'failed'));
+  assert.ok(
+    items1.some((i) => i.sessionId === childId && i.reason === 'needs-human'),
+    'Explicit Matters needs-human escalation must stay visible even for managed child sessions',
+  );
+  assert.equal(
+    items1.some((i) => i.sessionId === childId && i.reason === 'waiting-input'),
+    false,
+    'Managed child core attention must be skipped',
+  );
+
+  // 3. Repeated status/list reads perform 0 SQL writes (updatedAt remains identical)
+  nowMs += 60_000;
+  await server.inject({ method: 'GET', url: '/api/plugins/briefing/status', headers });
+  const items2 = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/items?source=deterministic&status=open',
+      headers,
+    })
+  ).json<{ items: Array<{ id: string; updatedAt: string }> }>().items;
+  const byId1 = new Map(items1.map((i) => [i.id, i.updatedAt]));
+  for (const row of items2) {
+    assert.equal(row.updatedAt, byId1.get(row.id), 'Steady-state reconcile must not rewrite items');
+  }
+
+  // 4. Dismiss fail2 -> stays dismissed on same attentionAt watermark
+  const failItem = items1.find((i) => i.sessionId === fail2Id)!;
+  await server.inject({
+    method: 'POST',
+    url: `/api/plugins/briefing/items/${failItem.id}/dismiss`,
+    headers,
+    payload: {},
+  });
+  const afterDismiss = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/items?source=deterministic&status=open',
+      headers,
+    })
+  ).json<{ items: Array<{ id: string }> }>().items;
+  assert.equal(
+    afterDismiss.some((i) => i.id === failItem.id),
+    false,
+  );
+
+  // 5. Strictly newer failure incident reopens fail2
+  nowMs += 5 * 60_000;
+  sessions[1] = { ...sessions[1]!, updatedAt: new Date(nowMs).toISOString() };
+  await server.inject({ method: 'POST', url: '/api/sessions/refresh', headers });
+  const afterNewIncident = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/items?source=deterministic&status=open',
+      headers,
+    })
+  ).json<{ items: Array<{ id: string; sessionId: string }> }>().items;
+  assert.ok(afterNewIncident.some((i) => i.sessionId === fail2Id));
+
+  // 6. External resolution (wait1 transitions back to idle) -> auto-resolves with attention_cleared
+  sessions[0] = {
+    ...sessions[0]!,
+    updatedAt: new Date(nowMs + 1000).toISOString(),
+    activity: { state: 'idle' },
+  };
+  await server.inject({ method: 'POST', url: '/api/sessions/refresh', headers });
+  const afterCleared = (
+    await server.inject({
+      method: 'GET',
+      url: '/api/plugins/briefing/items?source=deterministic&status=all',
+      headers,
+    })
+  ).json<{ items: Array<{ sessionId: string; status: string; resolvedBy?: string }> }>().items;
+  const resolvedWait1 = afterCleared.find((i) => i.sessionId === wait1Id);
+  assert.equal(resolvedWait1?.status, 'resolved');
+  assert.equal(resolvedWait1?.resolvedBy, 'attention_cleared');
+
+  // 7. 1-click coordinator creation without explicit cwd succeeds cleanly
+  const quickCreate = await server.inject({
+    method: 'POST',
+    url: '/api/plugins/briefing/coordinator/create',
+    headers,
+    payload: { agent: 'codex' },
+  });
+  assert.equal(quickCreate.statusCode, 200);
+  const quickBody = quickCreate.json<{
+    coordinator: { id: string; coordinatorSessionId?: string };
+    sessionId: string;
+  }>();
+  assert.ok(quickBody.sessionId);
+  assert.equal(quickBody.coordinator.coordinatorSessionId, quickBody.sessionId);
+});

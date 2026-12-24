@@ -9,6 +9,12 @@ import {
   type BriefingCoordinator,
   type BriefingPriority,
 } from './model.ts';
+import {
+  asRecord,
+  pickString,
+  pickStringArray,
+  reconcileAttentionItems,
+} from './attention-sync.ts';
 import type { BriefingStoreLike } from './store-schema.ts';
 
 export const DEFAULT_OWNER_ID = 'admin';
@@ -33,32 +39,6 @@ export function extractLastAssistantConclusion(
   }
   const fallback = [...candidates].reverse().find((m) => m.role === 'assistant' && m.text.trim());
   return fallback ? truncateUtf8(fallback.text, briefingLimits.excerptMaxBytes) : '';
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function pickString(
-  obj: Record<string, unknown> | undefined,
-  ...keys: string[]
-): string | undefined {
-  if (!obj) return undefined;
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim()) return val.trim();
-  }
-  return undefined;
-}
-
-function pickStringArray(obj: Record<string, unknown> | undefined, key: string): string[] {
-  const val = obj?.[key];
-  if (!Array.isArray(val)) return [];
-  return val
-    .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
-    .slice(0, briefingLimits.maxOptions);
 }
 
 function buildAncestorMetadata(
@@ -95,6 +75,7 @@ export class BriefingCollector {
   private readonly store: BriefingStoreLike;
   private readonly hooks: CollectorHooks;
   private readonly unsubscribes: Array<() => void> = [];
+  private readonly inFlightReconcile = new Map<string, Promise<number>>();
   private closed = false;
 
   constructor(host: PierPluginServerHost, store: BriefingStoreLike, hooks: CollectorHooks = {}) {
@@ -523,69 +504,88 @@ export class BriefingCollector {
 
   /**
    * Reconciles current merged attention items from the host (`listAttention`)
-   * into the deterministic queue (0 Token), skipping this plugin's own items
-   * and skipping every bound coordinator session across all instances.
+   * into the deterministic queue (0 Token), skipping this plugin's own items,
+   * managed child core items, and bound coordinator sessions.
+   * Deduplicated per owner via singleflight and diff-only (0 SQL writes on steady state).
    */
-  async reconcileAttention(ownerId: string, request?: unknown): Promise<number> {
-    if (!this.host.listAttention) return 0;
-    let items: readonly AttentionItem[];
-    try {
-      items = await this.host.listAttention(request ? { request } : undefined);
-    } catch (err) {
-      this.host.log('warn', 'pier.briefing.attention_reconcile_failed', {
-        ownerId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return 0;
-    }
-    const coordSessionIds = await this.getAllCoordinatorSessionIds();
-    const topoMap = await this.readTopologySafe();
-    let synced = 0;
+  async reconcileAttention(
+    ownerId: string,
+    request?: unknown,
+    options?: {
+      attentionItems?: readonly AttentionItem[];
+      topology?: ReadonlyMap<string, SessionTopologyInfo>;
+      sessionsById?: ReadonlyMap<string, Session>;
+      nowIso?: string;
+      notify?: boolean;
+    },
+  ): Promise<number> {
+    const existing = this.inFlightReconcile.get(ownerId);
+    if (existing) return existing;
+    const task = this.runReconcileAttention(ownerId, request, options).finally(() => {
+      this.inFlightReconcile.delete(ownerId);
+    });
+    this.inFlightReconcile.set(ownerId, task);
+    return task;
+  }
 
-    for (const att of items) {
-      if (att.source === 'briefing') continue;
-      const sessionId = att.sessionId;
-      if (!sessionId || coordSessionIds.has(sessionId)) continue;
+  private async runReconcileAttention(
+    ownerId: string,
+    request?: unknown,
+    options?: {
+      attentionItems?: readonly AttentionItem[];
+      topology?: ReadonlyMap<string, SessionTopologyInfo>;
+      sessionsById?: ReadonlyMap<string, Session>;
+      nowIso?: string;
+      notify?: boolean;
+    },
+  ): Promise<number> {
+    // Fail-closed multi-tenant guard: never reconcile unscoped host attention into a user partition.
+    if (ownerId !== DEFAULT_OWNER_ID && !request && !options?.attentionItems) return 0;
 
-      const reason = att.reason;
-      let priority: BriefingPriority;
-      if (reason === 'waiting-approval' || reason === 'waiting-input' || reason === 'needs-human') {
-        priority = 'urgent';
-      } else if (reason === 'failed' || reason === 'no_progress' || att.severity === 'urgent') {
-        priority = reason === 'failed' || reason === 'no_progress' ? 'failed' : 'urgent';
-      } else {
-        continue;
+    let items = options?.attentionItems;
+    if (!items) {
+      if (!this.host.listAttention) return 0;
+      try {
+        items = await this.host.listAttention(request ? { request } : undefined);
+      } catch (err) {
+        this.host.log('warn', 'pier.briefing.attention_reconcile_failed', {
+          ownerId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return 0;
       }
-
-      const topo = topoMap.get(sessionId);
-      const meta = asRecord(att.metadata);
-      const options = pickStringArray(meta, 'options');
-      const dedupeKey =
-        att.source === 'core'
-          ? `det:${reason === 'waiting-approval' ? 'approval' : reason}:${sessionId}`
-          : `det:plugin:${reason}:${att.resourceId || att.id}`;
-
-      await this.store.upsertItem({
-        ownerId,
-        coordinatorId: GLOBAL_COORDINATOR_ID,
-        dedupeKey,
-        sessionId,
-        sessionTitle: att.title || sessionId,
-        ...(topo?.groupId && { groupId: topo.groupId }),
-        ...(topo?.groupTitle && { groupTitle: topo.groupTitle }),
-        source: 'deterministic',
-        priority,
-        reason,
-        title: (att.title || sessionId).slice(0, briefingLimits.titleMaxChars),
-        summary: (att.summary || `状态：${reason}`).slice(0, briefingLimits.summaryMaxChars),
-        suggestedOptions: options,
-        metadata: buildAncestorMetadata(topo, { attentionId: att.id, attentionSource: att.source }),
-        reopenIfClosed: false,
-      });
-      synced += 1;
     }
 
-    if (synced > 0) this.hooks.onQueueChanged?.(ownerId);
-    return synced;
+    const [coordSessionIds, topology] = await Promise.all([
+      this.getAllCoordinatorSessionIds(),
+      options?.topology ? Promise.resolve(options.topology) : this.readTopologySafe(),
+    ]);
+
+    let sessionsById = options?.sessionsById;
+    if (!sessionsById) {
+      try {
+        const listed = request
+          ? await this.host.listSessionsForRequest(request)
+          : await this.host.listSessions();
+        sessionsById = new Map(listed.sessions.map((s) => [s.id, s]));
+      } catch {
+        sessionsById = undefined;
+      }
+    }
+
+    const result = await reconcileAttentionItems({
+      store: this.store,
+      ownerId,
+      attentionItems: items,
+      coordSessionIds,
+      topology,
+      sessionsById,
+      nowIso: options?.nowIso ?? new Date().toISOString(),
+    });
+
+    if (result.changed > 0 && options?.notify !== false) {
+      this.hooks.onQueueChanged?.(ownerId);
+    }
+    return result.changed;
   }
 }

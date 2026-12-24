@@ -6,6 +6,7 @@ import { BriefingMemoryModal } from './BriefingMemoryModal.tsx';
 import { CoordinatorBar } from './CoordinatorBar.tsx';
 import { CoordinatorEditorModal } from './CoordinatorEditorModal.tsx';
 import { CoordinatorInstanceBar } from './CoordinatorInstanceBar.tsx';
+import { OverviewQuickCoordinatorCard } from './OverviewQuickCoordinatorCard.tsx';
 import {
   makeRequestId,
   pick,
@@ -63,12 +64,20 @@ export function BriefingView({
 
   const [status, setStatus] = useState<BriefingStatusSnapshot | null>(null);
   const [selectedCoordId, setSelectedCoordId] = useState<string | null>(null);
+  const selectedCoordIdRef = useRef<string | null>(null);
   const initializedSelection = useRef(false);
+  const refreshSeqRef = useRef(0);
+
+  const selectCoord = useCallback((nextId: string | null) => {
+    selectedCoordIdRef.current = nextId;
+    setSelectedCoordId(nextId);
+  }, []);
 
   const [items, setItems] = useState<BriefingItem[]>([]);
   const [memories, setMemories] = useState<BriefingMemoryEntry[]>([]);
   const [audits, setAudits] = useState<BriefingAuditRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [digesting, setDigesting] = useState(false);
@@ -83,11 +92,14 @@ export function BriefingView({
 
   const refresh = useCallback(
     async (explicitCoordId?: string | null) => {
+      const seq = ++refreshSeqRef.current;
+      setRefreshing(true);
       try {
         const nextStatus = await client.request<BriefingStatusSnapshot>(
           '/api/plugins/briefing/status',
         );
-        let activeId = explicitCoordId !== undefined ? explicitCoordId : selectedCoordId;
+        if (seq !== refreshSeqRef.current) return;
+        let activeId = explicitCoordId !== undefined ? explicitCoordId : selectedCoordIdRef.current;
         if (!initializedSelection.current && explicitCoordId === undefined) {
           initializedSelection.current = true;
           activeId = nextStatus.activeCoordinatorId ?? null;
@@ -95,7 +107,7 @@ export function BriefingView({
         if (activeId && !nextStatus.coordinators.some((c) => c.id === activeId)) {
           activeId = nextStatus.coordinators[0]?.id ?? null;
         }
-        if (activeId !== selectedCoordId) setSelectedCoordId(activeId);
+        if (activeId !== selectedCoordIdRef.current) selectCoord(activeId);
 
         const itemsUrl = activeId
           ? `/api/plugins/briefing/items?status=open,snoozed&limit=150&coordinatorId=${encodeURIComponent(activeId)}`
@@ -113,6 +125,7 @@ export function BriefingView({
               )
             : Promise.resolve({ audits: [] }),
         ]);
+        if (seq !== refreshSeqRef.current) return;
 
         setStatus(nextStatus);
         setItems(nextItems.items);
@@ -122,12 +135,16 @@ export function BriefingView({
         onBadgeCountChange(nextStatus.counts.actionable);
         onStatusChange?.(nextStatus);
       } catch (err) {
+        if (seq !== refreshSeqRef.current) return;
         setLoadError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (seq === refreshSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [client, onBadgeCountChange, onStatusChange, selectedCoordId],
+    [client, onBadgeCountChange, onStatusChange, selectCoord],
   );
 
   useEffect(() => {
@@ -141,7 +158,7 @@ export function BriefingView({
 
   const handleSelectTab = (coordId: string | null) => {
     setChatFeedback(null);
-    setSelectedCoordId(coordId);
+    selectCoord(coordId);
     void refresh(coordId);
   };
 
@@ -154,7 +171,7 @@ export function BriefingView({
         body: JSON.stringify(input),
       },
     );
-    setSelectedCoordId(res.coordinator.id);
+    selectCoord(res.coordinator.id);
     await refresh(res.coordinator.id);
   };
 
@@ -171,21 +188,36 @@ export function BriefingView({
     await client.request(`/api/plugins/briefing/coordinators/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
-    setSelectedCoordId(null);
+    selectCoord(null);
     await refresh(null);
   };
 
   const handleCreateSession = async (input: {
-    coordinatorId: string;
+    coordinatorId?: string;
     agent: string;
-    cwd: string;
+    cwd?: string;
   }) => {
-    await client.request('/api/plugins/briefing/coordinator/create', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
+    const res = await client.request<{ coordinator: BriefingCoordinator }>(
+      '/api/plugins/briefing/coordinator/create',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+    selectCoord(res.coordinator.id);
+    await refresh(res.coordinator.id);
+  };
+
+  const handleQuickBindSession = async (sessionId: string) => {
+    await handleCreateCoordinator({
+      name: pick(isEn, '全局总控', 'Global Coordinator'),
+      scope: { kind: 'all' },
+      enabled: true,
+      coordinatorSessionId: sessionId,
+      deterministicOnly: false,
+      setAsDefault: true,
     });
-    await refresh(input.coordinatorId);
   };
 
   const handleTriggerDigest = async () => {
@@ -217,9 +249,7 @@ export function BriefingView({
           requestId: makeRequestId(),
         }),
       });
-      setChatFeedback(
-        pick(isEn, '已将批示派发给该总控会话。', 'Dispatched to coordinator session.'),
-      );
+      setChatFeedback(pick(isEn, '已发往总控会话处理。', 'Sent to coordinator session.'));
       await refresh(activeCoordinator.id);
       return true;
     } catch (err) {
@@ -310,15 +340,17 @@ export function BriefingView({
     await handleReplyItem(target, text);
   };
 
+  const coordinators = status?.coordinators ?? [];
+  const detActionable = status?.deterministicCounts.actionable ?? 0;
   const currentSnoozedCount = activeCoordinator
     ? activeCoordinator.counts.snoozed
     : (status?.deterministicCounts.snoozed ?? 0);
 
   return (
-    <div className="pier-briefing-root" data-theme={theme} data-testid="briefing-view-root">
+    <div className="pier-briefing-root" data-testid="briefing-view-root">
       <div className="pier-briefing-container">
         <CoordinatorInstanceBar
-          coordinators={status?.coordinators ?? []}
+          coordinators={coordinators}
           selectedCoordinatorId={selectedCoordId}
           deterministicCounts={status?.deterministicCounts}
           availableGroups={status?.availableGroups ?? []}
@@ -332,6 +364,8 @@ export function BriefingView({
           <CoordinatorBar
             coordinator={activeCoordinator}
             availableGroups={status?.availableGroups ?? []}
+            runtimes={runtimes}
+            sessions={sessions}
             isEn={isEn}
             digesting={digesting}
             sendingChat={sendingChat}
@@ -345,33 +379,64 @@ export function BriefingView({
             }
             onOpenMemory={() => setMemoryOpen(true)}
             onOpenSettings={() => setEditorMode('edit')}
+            onCreateSession={handleCreateSession}
             onDeleteCoordinator={() => handleDeleteCoordinator(activeCoordinator.id)}
             onSendChat={handleSendChat}
             onSelectSession={onSelectSession}
           />
         ) : (
-          <header className="pier-briefing-det-header" data-testid="briefing-deterministic-header">
-            <div className="pier-briefing-coord-title-group">
-              <h1 className="pier-briefing-title">
-                {pick(isEn, '总览', 'Overview')}
-                {status && status.deterministicCounts.actionable > 0 && (
-                  <span
-                    className="pier-briefing-count-pill"
-                    data-testid="briefing-actionable-count"
-                  >
-                    {status.deterministicCounts.actionable}
-                  </span>
-                )}
-              </h1>
-              <p className="pier-briefing-det-subtitle">
-                {pick(
-                  isEn,
-                  '0 模型确定性底座实时值守（审批 / 问答 / 失败 / 升级），按需可随时新建 AI 总控统一统筹多事项进展。',
-                  'Zero-token deterministic Overview watching approvals, inputs, failures & escalations. Create an AI coordinator anytime to unify parallel tracks.',
-                )}
-              </p>
+          <header className="pier-briefing-hero" data-testid="briefing-deterministic-header">
+            <div className="pier-briefing-hero-left">
+              <h1 className="pier-briefing-title">{pick(isEn, '总览', 'Overview')}</h1>
+              {status && (
+                <span
+                  className={`pier-briefing-hero-pill${detActionable > 0 ? ' is-pending' : ' is-clear'}`}
+                  data-testid="briefing-actionable-count"
+                >
+                  <span className="pier-briefing-status-dot" aria-hidden="true" />
+                  {detActionable > 0
+                    ? pick(isEn, `${detActionable} 项待处理`, `${detActionable} pending`)
+                    : pick(isEn, '已清空', 'All clear')}
+                </span>
+              )}
             </div>
+            <button
+              type="button"
+              className="pier-briefing-btn is-ghost is-sm"
+              disabled={refreshing}
+              onClick={() => void refresh()}
+              aria-label={pick(isEn, '刷新', 'Refresh')}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>{pick(isEn, '刷新', 'Refresh')}</span>
+            </button>
           </header>
+        )}
+
+        {!loading && coordinators.length === 0 && (
+          <OverviewQuickCoordinatorCard
+            isEn={isEn}
+            theme={theme}
+            compact={detActionable > 0}
+            runtimes={runtimes}
+            sessions={sessions}
+            onQuickCreateWithRuntime={(input) => handleCreateSession(input)}
+            onQuickBindSession={handleQuickBindSession}
+            onOpenCustomModal={() => setEditorMode('create')}
+          />
         )}
 
         <BriefingItemList
@@ -424,7 +489,7 @@ export function BriefingView({
               onChange={(e) => setMobileReplyText(e.target.value)}
               placeholder={pick(
                 isEn,
-                '输入回复并直接发往原会话，自动划掉此卡片…',
+                '输入回复并直接发往原会话，自动消单…',
                 'Reply directly to the session and auto-resolve…',
               )}
             />

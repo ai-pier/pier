@@ -246,6 +246,19 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
   }
 
+  async getItemByDedupeKey(
+    ownerId: string,
+    coordinatorId: string,
+    dedupeKey: string,
+  ): Promise<BriefingItem | undefined> {
+    this.ensureOpen();
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND dedupe_key = $3`,
+      [ownerId, coordinatorId, dedupeKey],
+    );
+    return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
+  }
+
   async listItems(query: ListBriefingItemsQuery): Promise<BriefingItem[]> {
     this.ensureOpen();
     const params: unknown[] = [query.ownerId];

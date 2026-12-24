@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { PierError, type AttentionItem, type Receipt, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
+import {
+  classifyActionableAttentionItems,
+  isAttentionSuppressedByExisting,
+} from './attention-sync.ts';
 import { BriefingScheduleError, parseCronExpression, validateTimezone } from './cron-schedule.ts';
 import {
   briefingLimits,
@@ -65,12 +70,16 @@ export function countBriefingItems(items: readonly BriefingItem[]): BriefingCoun
   return counts;
 }
 
-export function buildCoordinatorSessionInfo(
+export async function buildCoordinatorSessionInfo(
   sessionId: string | undefined,
   visibleById: ReadonlyMap<string, Session>,
-): BriefingCoordinatorSessionInfo | undefined {
+  readSession?: (sessionId: string) => Promise<Session | undefined>,
+): Promise<BriefingCoordinatorSessionInfo | undefined> {
   if (!sessionId) return undefined;
-  const found = visibleById.get(sessionId);
+  let found = visibleById.get(sessionId);
+  if (!found && readSession) {
+    found = await readSession(sessionId).catch(() => undefined);
+  }
   if (found) {
     return {
       id: found.id,
@@ -94,32 +103,29 @@ export function computeOnboardingHint(input: {
   prefs: BriefingOwnerPrefs;
   topology: ReadonlyMap<string, SessionTopologyInfo>;
   attentionItems: readonly AttentionItem[];
+  existingDeterministicByKey?: ReadonlyMap<string, BriefingItem>;
   nowMs: number;
   thresholdMs: number;
 }): BriefingOnboardingHint {
   const coordSessionIds = new Set(
     input.coordinators.map((c) => c.coordinatorSessionId).filter((id): id is string => Boolean(id)),
   );
+  const classified = classifyActionableAttentionItems({
+    attentionItems: input.attentionItems,
+    coordSessionIds,
+    topology: input.topology,
+  });
   const trackIds = new Set<string>();
   const sessionIds = new Set<string>();
   let oldestWaitingMs = 0;
 
-  for (const item of input.attentionItems) {
-    if (item.source === 'briefing') continue;
-    const sessionId = item.sessionId;
-    if (sessionId) {
-      if (coordSessionIds.has(sessionId)) continue;
-      if (input.topology.get(sessionId)?.isManagedChild) continue;
-      sessionIds.add(sessionId);
-    }
-    const topoGroupId = sessionId ? input.topology.get(sessionId)?.groupId : undefined;
-    const trackKey =
-      item.parentResourceId ?? topoGroupId ?? sessionId ?? item.resourceId ?? item.id;
-    trackIds.add(trackKey);
-
-    const atMs = Date.parse(item.at);
-    if (Number.isFinite(atMs)) {
-      const ageMs = Math.max(0, input.nowMs - atMs);
+  for (const entry of classified) {
+    const existing = input.existingDeterministicByKey?.get(entry.dedupeKey);
+    if (isAttentionSuppressedByExisting(existing, entry.attentionAt)) continue;
+    sessionIds.add(entry.sessionId);
+    trackIds.add(entry.trackKey);
+    if (entry.atMs !== undefined) {
+      const ageMs = Math.max(0, input.nowMs - entry.atMs);
       if (ageMs > oldestWaitingMs) oldestWaitingMs = ageMs;
     }
   }
@@ -289,7 +295,9 @@ export async function createCoordinatorRecord(input: {
 }
 
 export async function buildCoordinatorSummaries(input: {
+  host: PierPluginServerHost;
   store: BriefingStoreLike;
+  request: unknown;
   ownerId: string;
   coordinators: readonly BriefingCoordinator[];
   allOpenAndSnoozedItems: readonly BriefingItem[];
@@ -297,6 +305,15 @@ export async function buildCoordinatorSummaries(input: {
   visibleById: ReadonlyMap<string, Session>;
 }): Promise<BriefingCoordinatorSummary[]> {
   const summaries: BriefingCoordinatorSummary[] = [];
+  const readFallback = async (sessionId: string) => {
+    const principal = input.host.getRequestPrincipal(input.request);
+    if (principal?.role === 'user') {
+      const allowed = await input.host.authorizeSession(input.request, 'read', sessionId);
+      if (!allowed) return undefined;
+    }
+    const detail = await input.host.readSession(sessionId, 1);
+    return detail.session;
+  };
   for (const coord of input.coordinators) {
     const [digest, pendingBufferCount] = await Promise.all([
       input.store.getDigestState(input.ownerId, coord.id),
@@ -305,14 +322,16 @@ export async function buildCoordinatorSummaries(input: {
     const scopedItems = input.allOpenAndSnoozedItems.filter((item) =>
       itemMatchesCoordinator(item, coord, input.topology),
     );
+    const coordinatorSession = await buildCoordinatorSessionInfo(
+      coord.coordinatorSessionId,
+      input.visibleById,
+      readFallback,
+    );
     summaries.push({
       ...coord,
       digest: { ...digest, coordinatorId: coord.id, pendingBufferCount },
       counts: countBriefingItems(scopedItems),
-      coordinatorSession: buildCoordinatorSessionInfo(
-        coord.coordinatorSessionId,
-        input.visibleById,
-      ),
+      coordinatorSession,
     });
   }
   return summaries;
@@ -327,16 +346,21 @@ export async function buildBriefingStatusSnapshot(input: {
   topology: ReadonlyMap<string, SessionTopologyInfo>;
   nowMs?: number;
   onboardingBacklogMs?: number;
+  reconcileAttention?: (args: {
+    attentionItems: readonly AttentionItem[];
+    topology: ReadonlyMap<string, SessionTopologyInfo>;
+    sessionsById: ReadonlyMap<string, Session>;
+    nowIso: string;
+  }) => Promise<number>;
 }): Promise<BriefingStatusSnapshot> {
   const nowMs = input.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   await input.store.wakeSnoozedItems(input.ownerId, nowIso);
 
-  const [coordinators, prefs, visible, allOpenAndSnoozed, attentionItems] = await Promise.all([
+  const [coordinators, prefs, visible, attentionItems] = await Promise.all([
     input.store.listCoordinators(input.ownerId),
     input.store.getOwnerPrefs(input.ownerId),
     input.host.listSessionsForRequest(input.request),
-    input.store.listItems({ ownerId: input.ownerId, statuses: ['open', 'snoozed'], limit: 200 }),
     input.host.listAttention
       ? input.host.listAttention({ request: input.request }).catch(() => [] as AttentionItem[])
       : Promise.resolve([] as AttentionItem[]),
@@ -344,6 +368,28 @@ export async function buildBriefingStatusSnapshot(input: {
 
   const principal = input.host.getRequestPrincipal(input.request);
   const visibleById = new Map<string, Session>(visible.sessions.map((s) => [s.id, s]));
+
+  if (prefs.overviewEnabled && input.reconcileAttention) {
+    await input.reconcileAttention({
+      attentionItems,
+      topology: input.topology,
+      sessionsById: visibleById,
+      nowIso,
+    });
+  }
+
+  const [allOpenAndSnoozed, closedDeterministic] = await Promise.all([
+    input.store.listItems({ ownerId: input.ownerId, statuses: ['open', 'snoozed'], limit: 200 }),
+    prefs.overviewEnabled
+      ? Promise.resolve([] as BriefingItem[])
+      : input.store.listItems({
+          ownerId: input.ownerId,
+          source: 'deterministic',
+          statuses: ['resolved', 'dismissed'],
+          limit: 200,
+        }),
+  ]);
+
   const visibleItems =
     principal?.role === 'user'
       ? allOpenAndSnoozed.filter((item) => visibleById.has(item.sessionId))
@@ -354,7 +400,9 @@ export async function buildBriefingStatusSnapshot(input: {
   const totalCounts = countBriefingItems(visibleItems);
 
   const summaries = await buildCoordinatorSummaries({
+    host: input.host,
     store: input.store,
+    request: input.request,
     ownerId: input.ownerId,
     coordinators,
     allOpenAndSnoozedItems: visibleItems,
@@ -377,11 +425,15 @@ export async function buildBriefingStatusSnapshot(input: {
     if (!activeSummary && summaries.length > 0) activeSummary = summaries[0];
   }
 
+  const existingDeterministicByKey = new Map<string, BriefingItem>();
+  for (const item of closedDeterministic) existingDeterministicByKey.set(item.dedupeKey, item);
+
   const onboardingHint = computeOnboardingHint({
     coordinators,
     prefs,
     topology: input.topology,
     attentionItems,
+    existingDeterministicByKey,
     nowMs,
     thresholdMs: input.onboardingBacklogMs ?? briefingLimits.defaultOnboardingBacklogMs,
   });
@@ -469,7 +521,7 @@ export async function createCoordinatorSessionForInstance(input: {
   ownerId: string;
   coordinatorId?: string;
   agent: string;
-  cwd: string;
+  cwd?: string;
   deviceId?: string;
   initialText?: string;
   assertSessionAccess: (sessionId: string) => Promise<void>;
@@ -496,12 +548,13 @@ export async function createCoordinatorSessionForInstance(input: {
       assertSessionAccess: input.assertSessionAccess,
     });
   }
+  const resolvedCwd = input.cwd?.trim() || homedir() || process.cwd();
   const introText =
     input.initialText?.trim() ||
     `${coord.defaultPrompt}\n\n你已被绑定为总控「${coord.name}」（id=${coord.id}）。请先简短确认就绪，后续我会通过增量整理或快捷批示向你下发任务。`;
   const receipt = await input.host.createSession({
     agent: input.agent,
-    cwd: input.cwd,
+    cwd: resolvedCwd,
     ...(input.deviceId && { deviceId: input.deviceId }),
     text: introText,
     requestId: randomUUID(),

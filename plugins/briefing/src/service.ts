@@ -1,5 +1,6 @@
-import { PierError, type AttentionItem, type Receipt } from '@ai-pier/core';
+import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
+import { buildBriefingAttentionItems } from './attention-sync.ts';
 import {
   coordinatorToBriefingConfig,
   createDefaultBriefingConfig,
@@ -124,34 +125,10 @@ export class BriefingService {
     await this.scheduler.start();
     this.host.registerAttentionProvider(async (ctx) => {
       const ownerId = ctx.principal?.role === 'user' ? ctx.principal.id : DEFAULT_OWNER_ID;
-      await this.store.wakeSnoozedItems(ownerId, new Date().toISOString());
+      await this.store.wakeSnoozedItems(ownerId, new Date(this.now()).toISOString());
       const items = await this.store.listItems({ ownerId, statuses: ['open'], limit: 100 });
       const filterSet = ctx.sessionIds ? new Set(ctx.sessionIds) : undefined;
-      const result: AttentionItem[] = [];
-      for (const item of items) {
-        if (item.priority === 'digest' || item.source === 'deterministic') continue;
-        if (filterSet && !filterSet.has(item.sessionId)) continue;
-        result.push({
-          id: `plugin:briefing:item:${item.id}`,
-          source: 'briefing',
-          reason: item.reason,
-          severity: item.priority === 'urgent' || item.priority === 'failed' ? 'urgent' : 'info',
-          title: item.title,
-          summary: item.summary,
-          sessionId: item.sessionId,
-          resourceId: item.id,
-          ...(item.groupId && { parentResourceId: item.groupId }),
-          at: item.updatedAt,
-          dismissible: true,
-          metadata: {
-            priority: item.priority,
-            source: item.source,
-            coordinatorId: item.coordinatorId,
-            suggestedOptions: item.suggestedOptions,
-          },
-        });
-      }
-      return result;
+      return buildBriefingAttentionItems(items, filterSet);
     });
   }
 
@@ -217,6 +194,8 @@ export class BriefingService {
       topology: await this.readTopologySafe(),
       nowMs: this.now(),
       onboardingBacklogMs: this.onboardingBacklogMs,
+      reconcileAttention: (args) =>
+        this.collector.reconcileAttention(ownerId, request, { ...args, notify: false }),
     });
   }
 
@@ -352,6 +331,12 @@ export class BriefingService {
   ): Promise<BriefingItem[]> {
     const ownerId = this.resolveOwner(request);
     await this.assertOwnerAccess(request, ownerId, 'read');
+    if (query.source !== 'coordinator') {
+      await this.collector.reconcileAttention(ownerId, request, {
+        nowIso: new Date(this.now()).toISOString(),
+        notify: false,
+      });
+    }
     return listScopedBriefingItems(this.itemDeps(), request, ownerId, query);
   }
 
@@ -366,18 +351,26 @@ export class BriefingService {
     return replyToBriefingItem(this.itemDeps(), request, ownerId, id, text, requestId);
   }
 
-  async resolveItem(request: unknown, id: string, note?: string): Promise<BriefingItem> {
+  private async updateItemStatusOrThrow(
+    request: unknown,
+    id: string,
+    patch: Parameters<BriefingStoreLike['updateItemStatus']>[2],
+  ): Promise<BriefingItem> {
     const ownerId = this.resolveOwner(request);
     await this.assertOwnerAccess(request, ownerId, 'write');
-    const updated = await this.store.updateItemStatus(ownerId, id, {
-      status: 'resolved',
-      snoozedUntil: null,
-      resolvedAt: new Date().toISOString(),
-      resolvedBy: note?.trim() ? `manual:${note.trim().slice(0, 80)}` : 'manual',
-    });
+    const updated = await this.store.updateItemStatus(ownerId, id, patch);
     if (!updated) throw new PierError('not_found', '待办条目不存在。', 404);
     this.host.notifyWorkspaceChange();
     return updated;
+  }
+
+  async resolveItem(request: unknown, id: string, note?: string): Promise<BriefingItem> {
+    return this.updateItemStatusOrThrow(request, id, {
+      status: 'resolved',
+      snoozedUntil: null,
+      resolvedAt: new Date(this.now()).toISOString(),
+      resolvedBy: note?.trim() ? `manual:${note.trim().slice(0, 80)}` : 'manual',
+    });
   }
 
   async snoozeItem(
@@ -385,34 +378,24 @@ export class BriefingService {
     id: string,
     input: { minutes?: number; until?: string },
   ): Promise<BriefingItem> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
     const untilIso = input.until
       ? new Date(input.until).toISOString()
-      : new Date(Date.now() + (input.minutes ?? 30) * 60_000).toISOString();
-    const updated = await this.store.updateItemStatus(ownerId, id, {
+      : new Date(this.now() + (input.minutes ?? 30) * 60_000).toISOString();
+    return this.updateItemStatusOrThrow(request, id, {
       status: 'snoozed',
       snoozedUntil: untilIso,
       resolvedAt: null,
       resolvedBy: null,
     });
-    if (!updated) throw new PierError('not_found', '待办条目不存在。', 404);
-    this.host.notifyWorkspaceChange();
-    return updated;
   }
 
   async dismissItem(request: unknown, id: string): Promise<BriefingItem> {
-    const ownerId = this.resolveOwner(request);
-    await this.assertOwnerAccess(request, ownerId, 'write');
-    const updated = await this.store.updateItemStatus(ownerId, id, {
+    return this.updateItemStatusOrThrow(request, id, {
       status: 'dismissed',
       snoozedUntil: null,
-      resolvedAt: new Date().toISOString(),
+      resolvedAt: new Date(this.now()).toISOString(),
       resolvedBy: 'dismissed',
     });
-    if (!updated) throw new PierError('not_found', '待办条目不存在。', 404);
-    this.host.notifyWorkspaceChange();
-    return updated;
   }
 
   async upsertCoordinatorItem(
@@ -475,7 +458,7 @@ export class BriefingService {
     input: {
       coordinatorId?: string;
       agent: string;
-      cwd: string;
+      cwd?: string;
       deviceId?: string;
       initialText?: string;
     },

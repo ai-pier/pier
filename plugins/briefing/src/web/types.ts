@@ -58,33 +58,72 @@ export function formatShortTime(iso: string | undefined, isEn: boolean): string 
   }
 }
 
+export function formatWaitingAge(item: BriefingItem, isEn: boolean): string | null {
+  const rawAt =
+    typeof item.metadata?.attentionAt === 'string' && item.metadata.attentionAt.trim()
+      ? item.metadata.attentionAt
+      : item.createdAt;
+  const ms = Date.parse(rawAt);
+  if (!Number.isFinite(ms)) return null;
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+  if (diffMin < 1) return pick(isEn, '刚刚', 'Just now');
+  if (diffMin < 60) return pick(isEn, `已等 ${diffMin} 分钟`, `${diffMin}m waiting`);
+  const hours = Math.floor(diffMin / 60);
+  if (hours < 24) return pick(isEn, `已等 ${hours} 小时`, `${hours}h waiting`);
+  const days = Math.floor(hours / 24);
+  return pick(isEn, `已等 ${days} 天`, `${days}d waiting`);
+}
+
+export function reasonBadgeMeta(
+  reason: string,
+  priority: BriefingPriority,
+  isEn: boolean,
+): { text: string; tone: 'danger' | 'attention' | 'mesh' | 'muted' } {
+  switch (reason) {
+    case 'waiting-approval':
+    case 'approval.requested':
+      return { text: pick(isEn, '待审批', 'Approval'), tone: 'danger' };
+    case 'waiting-input':
+      return { text: pick(isEn, '待回复', 'Needs Reply'), tone: 'danger' };
+    case 'needs-human':
+      return { text: pick(isEn, '待拍板', 'Decision'), tone: 'danger' };
+    case 'failed':
+    case 'turn.failed':
+      return { text: pick(isEn, '执行失败', 'Failed'), tone: 'attention' };
+    case 'no_progress':
+      return { text: pick(isEn, '疑似卡住', 'Stalled'), tone: 'attention' };
+    default:
+      if (priority === 'urgent')
+        return { text: pick(isEn, '待处理', 'Action Needed'), tone: 'danger' };
+      if (priority === 'failed') return { text: pick(isEn, '异常', 'Issue'), tone: 'attention' };
+      if (priority === 'review') return { text: pick(isEn, '待验收', 'Review'), tone: 'mesh' };
+      return { text: pick(isEn, '进展简报', 'Digest'), tone: 'muted' };
+  }
+}
+
 export function priorityMeta(
   priority: BriefingPriority,
   isEn: boolean,
-): { badge: string; label: string; tone: string } {
+): { label: string; tone: string } {
   switch (priority) {
     case 'urgent':
       return {
-        badge: '🔴',
-        label: pick(isEn, '待你拍板 / 审批 / 缺输入', 'Needs Decision / Approval'),
+        label: pick(isEn, '待拍板与审批', 'Decisions & Approvals'),
         tone: 'urgent',
       };
     case 'failed':
       return {
-        badge: '⚠️',
-        label: pick(isEn, '失败 / 疑似卡死', 'Failed / Stalled'),
+        label: pick(isEn, '异常与阻塞', 'Failures & Stalls'),
         tone: 'failed',
       };
     case 'review':
       return {
-        badge: '🟡',
-        label: pick(isEn, '已完成待验收 / 下一步确认', 'Ready for Review'),
+        label: pick(isEn, '待验收确认', 'Ready for Review'),
         tone: 'review',
       };
     case 'digest':
       return {
-        badge: '📋',
-        label: pick(isEn, '进展简报（不占红点）', 'Progress Digest (No Badge)'),
+        label: pick(isEn, '进展简报', 'Progress Digest'),
         tone: 'digest',
       };
   }

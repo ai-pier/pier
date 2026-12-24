@@ -19,16 +19,12 @@ import {
   type BriefingWatermark,
 } from './model.ts';
 import {
-  rowToAudit,
   rowToBuffer,
   rowToItem,
-  rowToMemory,
   rowToWatermark,
   type AppendBufferInput,
-  type BriefingAuditRow,
   type BriefingBufferRow,
   type BriefingItemRow,
-  type BriefingMemoryRow,
   type BriefingStoreLike,
   type BriefingWatermarkRow,
   type ListBriefingItemsQuery,
@@ -84,52 +80,42 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     this.ensureOpen();
     return this.coords.getOwnerPrefs(ownerId);
   }
-
   saveOwnerPrefs(prefs: BriefingOwnerPrefs): BriefingOwnerPrefs {
     this.ensureOpen();
     return this.coords.saveOwnerPrefs(prefs);
   }
-
   listKnownOwners(): string[] {
     this.ensureOpen();
     return this.coords.listKnownOwners();
   }
-
   listCoordinators(ownerId: string): BriefingCoordinator[] {
     this.ensureOpen();
     return this.coords.listCoordinators(ownerId);
   }
-
   listAllCoordinators(): BriefingCoordinator[] {
     this.ensureOpen();
     return this.coords.listAllCoordinators();
   }
-
   getCoordinator(ownerId: string, id: string): BriefingCoordinator | undefined {
     this.ensureOpen();
     return this.coords.getCoordinator(ownerId, id);
   }
-
   findCoordinatorsBySessionId(sessionId: string): BriefingCoordinator[] {
     this.ensureOpen();
     return this.coords.findCoordinatorsBySessionId(sessionId);
   }
-
   saveCoordinator(coord: BriefingCoordinator): BriefingCoordinator {
     this.ensureOpen();
     return this.coords.saveCoordinator(coord);
   }
-
   deleteCoordinator(ownerId: string, id: string): boolean {
     this.ensureOpen();
     return this.coords.deleteCoordinator(ownerId, id);
   }
-
   getDigestState(ownerId: string, coordinatorId: string): BriefingDigestState {
     this.ensureOpen();
     return this.coords.getDigestState(ownerId, coordinatorId);
   }
-
   saveDigestState(coordinatorId: string, state: BriefingDigestState): BriefingDigestState {
     this.ensureOpen();
     return this.coords.saveDigestState(coordinatorId, state);
@@ -228,6 +214,21 @@ export class SqliteBriefingStore implements BriefingStoreLike {
       'SELECT * FROM briefing_items WHERE owner_id = ? AND id = ?',
       ownerId,
       id,
+    );
+    return row ? rowToItem(row) : undefined;
+  }
+
+  getItemByDedupeKey(
+    ownerId: string,
+    coordinatorId: string,
+    dedupeKey: string,
+  ): BriefingItem | undefined {
+    this.ensureOpen();
+    const row = this.queryOne<BriefingItemRow>(
+      'SELECT * FROM briefing_items WHERE owner_id = ? AND coordinator_id = ? AND dedupe_key = ?',
+      ownerId,
+      coordinatorId,
+      dedupeKey,
     );
     return row ? rowToItem(row) : undefined;
   }
@@ -492,99 +493,26 @@ export class SqliteBriefingStore implements BriefingStoreLike {
 
   listMemories(ownerId: string, coordinatorId: string): BriefingMemoryEntry[] {
     this.ensureOpen();
-    return this.queryAll<BriefingMemoryRow>(
-      'SELECT * FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? ORDER BY updated_at DESC, key ASC',
-      ownerId,
-      coordinatorId,
-    ).map(rowToMemory);
+    return this.coords.listMemories(ownerId, coordinatorId);
   }
 
   upsertMemory(input: UpsertMemoryInput): BriefingMemoryEntry {
     this.ensureOpen();
-    const now = new Date().toISOString();
-    const existing = this.queryOne<BriefingMemoryRow>(
-      'SELECT * FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? AND key = ?',
-      input.ownerId,
-      input.coordinatorId,
-      input.key,
-    );
-    if (existing) {
-      this.db
-        .prepare(
-          'UPDATE briefing_memories SET title = ?, content = ?, updated_by = ?, updated_at = ? WHERE id = ?',
-        )
-        .run(input.title, input.content, input.updatedBy, now, existing.id);
-      return rowToMemory(
-        this.queryOne<BriefingMemoryRow>(
-          'SELECT * FROM briefing_memories WHERE id = ?',
-          existing.id,
-        )!,
-      );
-    }
-    const id = randomUUID();
-    this.db
-      .prepare(
-        `INSERT INTO briefing_memories (id, owner_id, coordinator_id, key, title, content, updated_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.ownerId,
-        input.coordinatorId,
-        input.key,
-        input.title,
-        input.content,
-        input.updatedBy,
-        now,
-        now,
-      );
-    return rowToMemory(
-      this.queryOne<BriefingMemoryRow>('SELECT * FROM briefing_memories WHERE id = ?', id)!,
-    );
+    return this.coords.upsertMemory(input);
   }
 
   deleteMemory(ownerId: string, coordinatorId: string, key: string): boolean {
     this.ensureOpen();
-    const res = this.db
-      .prepare(
-        'DELETE FROM briefing_memories WHERE owner_id = ? AND coordinator_id = ? AND key = ?',
-      )
-      .run(ownerId, coordinatorId, key);
-    return Number(res.changes ?? 0) > 0;
+    return this.coords.deleteMemory(ownerId, coordinatorId, key);
   }
 
   recordAudit(input: RecordAuditInput): BriefingAuditRecord {
     this.ensureOpen();
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO briefing_audits (id, owner_id, coordinator_id, session_id, session_title, action, summary, request_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.ownerId,
-        input.coordinatorId,
-        input.sessionId ?? null,
-        input.sessionTitle ?? null,
-        input.action,
-        input.summary,
-        input.requestId ?? null,
-        now,
-      );
-    return rowToAudit(
-      this.queryOne<BriefingAuditRow>('SELECT * FROM briefing_audits WHERE id = ?', id)!,
-    );
+    return this.coords.recordAudit(input);
   }
 
   listAudits(ownerId: string, coordinatorId: string, limit = 50): BriefingAuditRecord[] {
     this.ensureOpen();
-    return this.queryAll<BriefingAuditRow>(
-      'SELECT * FROM briefing_audits WHERE owner_id = ? AND coordinator_id = ? ORDER BY created_at DESC LIMIT ?',
-      ownerId,
-      coordinatorId,
-      Math.max(1, Math.min(200, limit)),
-    ).map(rowToAudit);
+    return this.coords.listAudits(ownerId, coordinatorId, limit);
   }
 }
