@@ -513,7 +513,10 @@ export async function registerUsageServer(
             devicesById: deviceSnap.devicesById,
             devices: deviceSnap.devices,
           });
-          if (sessionResp.health && store.getSessionSourceInfo) {
+          const isLocalSession =
+            (!sessionResp.deviceId || sessionResp.deviceId === localDevice.id) &&
+            (!targetDevice || targetDevice === localDevice.id);
+          if (sessionResp.health && isLocalSession && store.getSessionSourceInfo) {
             try {
               const sourceInfo = await store.getSessionSourceInfo(req.params.sessionId, {
                 ...(normalizedDevice && { device: normalizedDevice }),

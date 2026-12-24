@@ -118,6 +118,22 @@ function createEventHost(stateDir: string, extra?: Partial<PierPluginServerHost>
 }
 
 function makeHandoverEvent(overrides: Partial<PierEvent> = {}): PierEvent {
+  const defaultPayload = {
+    matterId: 'matter-1',
+    toSessionId: 'agy-app.new-coord',
+    demotedCoordinatorIds: ['agy-app.old-coord'],
+    transferredDelegationIds: [],
+    transferredCount: 0,
+  };
+  const payload = 'payload' in overrides ? overrides.payload : defaultPayload;
+  const derivedMatterId =
+    payload && typeof payload === 'object' && typeof payload.matterId === 'string'
+      ? payload.matterId
+      : 'matter-1';
+  const derivedToSessionId =
+    payload && typeof payload === 'object' && typeof payload.toSessionId === 'string'
+      ? payload.toSessionId
+      : 'agy-app.new-coord';
   return {
     cursor: 1,
     eventId: 'evt-1',
@@ -125,16 +141,10 @@ function makeHandoverEvent(overrides: Partial<PierEvent> = {}): PierEvent {
     source: 'plugin',
     pluginId: MATTERS_HANDOVER_PLUGIN_ID,
     agent: MATTERS_HANDOVER_PLUGIN_ID,
-    sessionId: 'agy-app.new-coord',
-    resourceId: 'matter-1',
+    sessionId: derivedToSessionId,
+    resourceId: derivedMatterId,
     observedAt: '2026-12-25T00:00:00.000Z',
-    payload: {
-      matterId: 'matter-1',
-      toSessionId: 'agy-app.new-coord',
-      demotedCoordinatorIds: ['agy-app.old-coord'],
-      transferredDelegationIds: [],
-      transferredCount: 0,
-    },
+    payload,
     ...overrides,
   };
 }
@@ -202,6 +212,32 @@ test('parseCoordinatorHandoverEvent rejects forged sources, non-plugin events, a
       { kind: 'rejected', reason: 'invalid_payload' },
     );
   }
+
+  // Envelope mismatch: resourceId !== payload.matterId or sessionId !== payload.toSessionId -> rejected
+  assert.deepEqual(
+    parseCoordinatorHandoverEvent(
+      makeHandoverEvent({
+        resourceId: 'other-matter',
+      }),
+    ),
+    { kind: 'rejected', reason: 'invalid_payload' },
+  );
+  assert.deepEqual(
+    parseCoordinatorHandoverEvent(
+      makeHandoverEvent({
+        sessionId: 'agy-app.other-session',
+      }),
+    ),
+    { kind: 'rejected', reason: 'invalid_payload' },
+  );
+  assert.deepEqual(
+    parseCoordinatorHandoverEvent(
+      makeHandoverEvent({
+        sessionId: '',
+      }),
+    ),
+    { kind: 'rejected', reason: 'invalid_payload' },
+  );
 
   // Valid event deduplicates demotedCoordinatorIds and extracts ownerId cleanly
   const valid = parseCoordinatorHandoverEvent(
@@ -586,4 +622,56 @@ test('real daemon EventStore publishPluginEvent("matters", ...) drives cron auto
   });
   const handle = registerCronHandoverRebind({ store: pgStore, host: harness.host });
   await handle.close();
+});
+
+test('concurrent close() calls share one closePromise and wait until in-flight rebind drains', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-cron-handover-close-'));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+
+  let markStarted!: () => void;
+  let releaseRebind!: () => void;
+  let rebindFinished = false;
+  const rebindStarted = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+
+  const delayedStore = {
+    isClosed: () => false,
+    rebindEnabledJobsForSessions: async () => {
+      markStarted();
+      await new Promise<void>((resolve) => {
+        releaseRebind = resolve;
+      });
+      rebindFinished = true;
+      return [
+        {
+          jobId: 'job-1',
+          fromSessionId: 'agy-app.old-coord',
+          toSessionId: 'agy-app.new-coord',
+        },
+      ];
+    },
+  } as unknown as Parameters<typeof registerCronHandoverRebind>[0]['store'];
+
+  const harness = createEventHost(dir);
+  const handle = registerCronHandoverRebind({ store: delayedStore, host: harness.host });
+  const inFlight = handle.handleEvent(makeHandoverEvent({ eventId: 'evt-slow' }));
+  await rebindStarted;
+
+  let firstClosedEarly = false;
+  let secondClosedEarly = false;
+  const c1 = handle.close().then(() => {
+    if (!rebindFinished) firstClosedEarly = true;
+  });
+  const c2 = handle.close().then(() => {
+    if (!rebindFinished) secondClosedEarly = true;
+  });
+
+  await flushMicrotasks();
+  assert.equal(firstClosedEarly, false, 'first close() must wait for in-flight queue');
+  assert.equal(secondClosedEarly, false, 'concurrent close() must also await shared closePromise');
+
+  releaseRebind();
+  await Promise.all([c1, c2, inFlight]);
+  assert.equal(rebindFinished, true);
 });

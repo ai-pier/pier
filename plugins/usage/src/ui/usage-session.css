@@ -50,11 +50,11 @@
 }
 
 .pier-usage-badge-health-dot.is-warn {
-  background: var(--dot-attention, var(--pier-warning));
+  background: var(--dot-attention, var(--pier-warning, light-dark(#f59e0b, #fbbf24)));
 }
 
 .pier-usage-badge-health-dot.is-retire {
-  background: var(--dot-danger, var(--pier-danger));
+  background: var(--dot-danger, var(--pier-danger, light-dark(#ef4444, #f87171)));
 }
 
 /* Inside a session header the badge follows the shared header control height

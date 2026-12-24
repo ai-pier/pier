@@ -69,6 +69,13 @@ export function parseCoordinatorHandoverEvent(event: PierEvent): HandoverEventPa
     return { kind: 'rejected', reason: 'invalid_payload' };
   }
 
+  if (
+    (event.resourceId !== undefined && event.resourceId.trim() !== parsed.data.matterId) ||
+    (event.sessionId !== undefined && event.sessionId.trim() !== parsed.data.toSessionId)
+  ) {
+    return { kind: 'rejected', reason: 'invalid_payload' };
+  }
+
   const dedupedDemoted = [...new Set(parsed.data.demotedCoordinatorIds)];
   const ownerId =
     typeof event.ownerId === 'string' && event.ownerId.trim().length > 0
@@ -109,6 +116,7 @@ export function registerCronHandoverRebind(
   const now = options.now ?? (() => Date.now());
   const seenEventIds = new Set<string>();
   let closed = false;
+  let closePromise: Promise<void> | undefined;
   let queue: Promise<void> = Promise.resolve();
   let unsubscribe: (() => void) | undefined;
 
@@ -192,18 +200,21 @@ export function registerCronHandoverRebind(
     async waitForIdle() {
       await queue;
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      const unsub = unsubscribe;
-      unsubscribe = undefined;
-      try {
-        unsub?.();
-      } catch {
-        /* ignore cleanup errors */
+    close() {
+      if (!closePromise) {
+        closed = true;
+        const unsub = unsubscribe;
+        unsubscribe = undefined;
+        try {
+          unsub?.();
+        } catch {
+          /* ignore cleanup errors */
+        }
+        closePromise = queue.then(() => {
+          seenEventIds.clear();
+        });
       }
-      await queue;
-      seenEventIds.clear();
+      return closePromise;
     },
   };
 }

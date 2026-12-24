@@ -168,7 +168,11 @@ export async function queryPgSession(
     }))
     .sort((a, b) => b.metrics.totalTokens - a.metrics.totalTokens);
 
-  const mainRowsAsc = rows.filter((r) => r.session_id === sessionId).reverse();
+  const mainRowsAsc = rows
+    .filter((r) => r.session_id === sessionId)
+    .sort(
+      (a, b) => parseIntNum(a.ts_ms) - parseIntNum(b.ts_ms) || a.call_key.localeCompare(b.call_key),
+    );
   let latestSourceFile: string | null = null;
   let latestSourceKind: string | null = null;
   for (let i = mainRowsAsc.length - 1; i >= 0; i -= 1) {

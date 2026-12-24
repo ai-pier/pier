@@ -438,6 +438,37 @@ test('SQLite and Postgres UsageStore compute identical health unaffected by limi
   // Unknown session without data returns undefined health safely
   assert.equal(sqliteStore.querySession('missing-session').health, undefined);
   assert.equal((await pgStore.querySession('missing-session')).health, undefined);
+
+  // Same-millisecond tie-breaking symmetry: SQLite (ts_ms ASC, call_key ASC) vs Postgres
+  const sameTsRecords: UsageCallRecord[] = [
+    makeCallRecord({
+      callKey: 'k1',
+      sessionId: 'claude.same-ts',
+      tsMs: BASE_TS + 9999,
+      inputTokens: 10_000,
+      cacheReadTokens: 150_000, // 160k peak first (k1 < k2)
+    }),
+    makeCallRecord({
+      callKey: 'k2',
+      sessionId: 'claude.same-ts',
+      tsMs: BASE_TS + 9999,
+      inputTokens: 4_000,
+      cacheReadTokens: 38_000, // 42k post-compaction floor second (k2 > k1)
+    }),
+  ];
+  sqliteStore.upsertCalls(sameTsRecords);
+  await pgStore.upsertCalls(sameTsRecords);
+  const sqliteSameTs = sqliteStore.querySession('claude.same-ts');
+  const pgSameTs = await pgStore.querySession('claude.same-ts');
+  assert.ok(sqliteSameTs.health);
+  assert.deepEqual(
+    pgSameTs.health,
+    sqliteSameTs.health,
+    'Postgres must sort same-ms calls by call_key ASC identically to SQLite',
+  );
+  assert.equal(sqliteSameTs.health.dimensions.activeContext.tokens, 42_000);
+  assert.equal(sqliteSameTs.health.dimensions.compaction.count, 1);
+  assert.equal(sqliteSameTs.health.dimensions.compaction.postCompactFloorTokens, 42_000);
 });
 
 test('HTTP GET /api/plugins/usage/sessions/:id enriches health via on-demand file stat without leaking paths', async (t) => {
@@ -559,6 +590,28 @@ test('HTTP GET /api/plugins/usage/sessions/:id enriches health via on-demand fil
   assert.equal(body.health.dimensions.disk.bytes, 16 * MB);
   assert.equal(body.health.dimensions.disk.storageKind, 'jsonl');
   assert.equal(body.health.dimensions.disk.level, 'warn');
+
+  // Remote-device session MUST NOT stat local disk even if sourceFile matches a local path
+  await serverHandle.store.upsertCalls([
+    makeCallRecord({
+      callKey: 'http-remote-c1',
+      sessionId: 'claude.remote-s1',
+      deviceId: 'remote-node-99',
+      inputTokens: 5_000,
+      cacheReadTokens: 20_000,
+      sourceFile: liveFile,
+      sourceKind: 'claude_jsonl',
+    }),
+  ]);
+  const remoteRes = await app.inject({
+    method: 'GET',
+    url: '/api/plugins/usage/sessions/claude.remote-s1',
+  });
+  assert.equal(remoteRes.statusCode, 200);
+  const remoteBody = JSON.parse(remoteRes.body) as UsageSessionResponse;
+  assert.ok(remoteBody.health);
+  assert.equal(remoteBody.health.dimensions.disk.bytes, 0);
+  assert.equal(remoteBody.health.dimensions.disk.storageKind, 'unknown');
 
   // Empty / unknown session stays backward-compatible without crashing
   const emptyRes = await app.inject({
