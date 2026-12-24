@@ -18,7 +18,7 @@ import { type PierLocale, type PierTheme } from './primitives/shared.ts';
 import { useEmbedSession } from './useEmbedSession.ts';
 import { useEmbedActions } from './useEmbedActions.ts';
 import { EmbedComposer } from './EmbedComposer.tsx';
-import { formatApprovalTitle, parsePromptEnvelopes } from '@ai-pier/core';
+import { formatApprovalTitle, stripQueuedMessagePreview } from '@ai-pier/core';
 import type { ReadOnlyRecoveryRuntimeRequest } from './ReadOnlyRecoveryActions.tsx';
 
 export type PierSessionEmbedClient = Pick<
@@ -469,13 +469,16 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
               {isEn ? `${queuedMessages.length} queued` : `已排队 ${queuedMessages.length} 条`}
             </span>
             <span className="pier-delivery-queue-next">
-              {parsePromptEnvelopes(queuedMessages[0].text).text || (isEn ? 'Image' : '图片')}
+              {stripQueuedMessagePreview(queuedMessages[0].text).text || (isEn ? 'Image' : '图片')}
             </span>
           </summary>
           <ol className="pier-delivery-queue-list">
             {queuedMessages.map((item) => (
               <li key={item.id}>
-                {parsePromptEnvelopes(item.text).text || (isEn ? 'Image' : '图片')}
+                <span>
+                  {item.sender?.label ? `[${item.sender.label}] ` : ''}
+                  {stripQueuedMessagePreview(item.text).text || (isEn ? 'Image' : '图片')}
+                </span>
               </li>
             ))}
           </ol>

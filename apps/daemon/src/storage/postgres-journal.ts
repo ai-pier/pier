@@ -56,10 +56,13 @@ import {
 } from './permission-revision.ts';
 import { PostgresWorkspacePermissionSettings } from './postgres-workspace-permissions.ts';
 import { PostgresJournalSessions } from './postgres-journal-sessions.ts';
+import { PostgresSessionQueueStore } from './postgres-session-queue.ts';
+import type { SessionQueueStore } from '../session-queue-types.ts';
 
 export class PostgresJournalStorage extends PostgresJournalSessions implements JournalStorage {
   readonly directory: string;
   readonly workspacePermissionSettings: PostgresWorkspacePermissionSettings;
+  readonly sessionQueue: SessionQueueStore;
   private credentials!: SessionMcpCredentials;
   get sessionCredentials() {
     return this.credentials;
@@ -89,6 +92,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     super(runner, tables);
     this.directory = directory;
     this.workspacePermissionSettings = new PostgresWorkspacePermissionSettings(runner, tables);
+    this.sessionQueue = new PostgresSessionQueueStore(runner, tables);
     this.leaseOwner = new JournalLeaseOwner(leaseOptions);
   }
 
@@ -554,6 +558,19 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         );
       this.activeSessionLocks.delete(session);
     }
+  }
+
+  async hasActiveSend(session: string): Promise<boolean> {
+    if (this.activeSessionLocks.has(session)) return true;
+    return this.runner.transaction(async (tx) => {
+      await this.lockSendSessionInTx(session, tx);
+      await this.settleUnowned(session, tx);
+      const res = await tx.query<{ ok: number }>(
+        `SELECT 1 AS ok FROM ${this.tables.sends} WHERE session = $1 AND state = 'submitted' LIMIT 1`,
+        [session],
+      );
+      return res.rows.length > 0;
+    });
   }
 
   async hasOperation(requestId: string): Promise<boolean> {

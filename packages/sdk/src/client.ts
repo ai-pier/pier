@@ -1,5 +1,6 @@
 import { readQuotaAttribution } from './quota-attribution.ts';
 import { resolveSessionRequest } from './session-resolve.ts';
+import { cancelSessionQueuedMessage, readSessionQueue } from './session-queue.ts';
 import type { Conversation } from '@ai-pier/core/agent-view';
 import type { Agent, ReplyImage, ResolveSessionInput } from '@ai-pier/core';
 import type {
@@ -42,55 +43,26 @@ import type {
 import type { PeerMessageReplyMode } from '@ai-pier/core';
 import { WorkspaceClient, type ConversationRead } from './workspace-client.ts';
 import { PierClientError } from './transport.ts';
-export interface CreateSessionOptions {
-  /** Optional short custom title; same 160-char rule as renaming. Blank restores the runtime title. */
-  title?: string;
-  images?: readonly ReplyImage[];
-  settings?: ReplySettings;
-  mentions?: readonly SessionMention[];
-  pierMcp?: PierMcpAccess;
-  pluginData?: Record<string, unknown>;
-  /** Optional immutable server-enforced permission mode ceiling (e.g. `'read-only'`, `'plan'`, `'ask'`). */
-  maxPermissionMode?: string;
-  /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
-  visibility?: SessionVisibility;
-  /** Marks the session as temporary/ephemeral. */
-  ephemeral?: boolean;
-  /** Optional delegated principal ID for restricted read-only access (admin only on create). */
-  delegatedOwnerId?: string;
-  /** Trusted calling session whose effective permission tier is inherited (CLI/MCP identity). */
-  callerSessionId?: string;
-  /** Supervising coordinator session for delegated children. */
-  supervisorSessionId?: string;
-  /** Durable public ID of the source session this creation is derived from (lineage). */
-  sourceSessionId?: string;
-  /** How the new session relates to the source: runtime switch or ordinary creation. */
-  lineageKind?: 'fork' | 'switch-runtime';
-}
-
-export interface ForkSessionOptions {
-  text?: string;
-  images?: readonly ReplyImage[];
-  settings?: ReplySettings;
-  mentions?: readonly SessionMention[];
-  pierMcp?: PierMcpAccess;
-  /** Target runtime/agent; when it differs from the source, the fork becomes a cross-runtime switch. */
-  agent?: Agent;
-  /** Optional immutable server-enforced permission mode ceiling for the forked session. */
-  maxPermissionMode?: string;
-  /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
-  visibility?: SessionVisibility;
-  /** Marks the forked session as temporary/ephemeral. */
-  ephemeral?: boolean;
-  /** Optional delegated principal ID (admin, or self for read-only fork). */
-  delegatedOwnerId?: string;
-  signal?: AbortSignal;
-}
+import type { CreateSessionOptions, ForkSessionOptions } from './session-options.ts';
+export type { CreateSessionOptions, ForkSessionOptions };
 
 export class PierClient extends WorkspaceClient {
   /** Lightweight source attribution, with no transcript or quota account data required. */
   quotaAttribution(sessionId: string, options: { signal?: AbortSignal } = {}) {
     return readQuotaAttribution(this, sessionId, options);
+  }
+  /** Read the active durable and native message queue for a session. */
+  sessionQueue(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return readSessionQueue((path, init) => this.request(path, init), sessionId, options);
+  }
+  /** Cancel a still-queued daemon message before it begins dispatching. */
+  cancelQueuedMessage(sessionId: string, queuedId: string, options: { signal?: AbortSignal } = {}) {
+    return cancelSessionQueuedMessage(
+      (path, init) => this.request(path, init),
+      sessionId,
+      queuedId,
+      options,
+    );
   }
   /** Resolve a native session directly by nativeId or adapter hint without scanning the full catalog. */
   resolveSession(input: ResolveSessionInput, options: { signal?: AbortSignal } = {}) {
@@ -562,6 +534,7 @@ export class PierClient extends WorkspaceClient {
       signal?: AbortSignal;
       images?: readonly ReplyImage[];
       delivery?: TurnDelivery;
+      queueIfBusy?: boolean;
       settings?: ReplySettings;
       mentions?: readonly SessionMention[];
       actor?: 'agent';
@@ -584,6 +557,7 @@ export class PierClient extends WorkspaceClient {
         ...(options.settings && { settings: options.settings }),
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.delivery && { delivery: options.delivery }),
+        ...(options.queueIfBusy !== undefined && { queueIfBusy: options.queueIfBusy }),
       }),
     }).catch((error: unknown) => {
       if (error instanceof PierClientError || options.signal?.aborted) throw error;

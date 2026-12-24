@@ -149,6 +149,10 @@ export const agentToolInputs = {
     images: imagesSchema,
     settings: settingsSchema.optional(),
     mentions: mentionsSchema,
+    queueIfBusy: z
+      .boolean()
+      .optional()
+      .describe('目标会话忙碌时是否自动进入持久队列等待空闲发送（默认 true）。'),
     requestId,
   }),
   session_fork: z.strictObject({

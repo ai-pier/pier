@@ -179,9 +179,13 @@ export function parseDraftRecord(raw: string): Draft | undefined {
     const requestDelivery: TurnDelivery | undefined =
       requestId &&
       rawDelivery &&
-      (rawDelivery.mode === 'queue' || rawDelivery.mode === 'steer') &&
-      typeof rawDelivery.turnId === 'string'
-        ? { mode: rawDelivery.mode, turnId: rawDelivery.turnId }
+      ((rawDelivery.mode === 'steer' && typeof rawDelivery.turnId === 'string') ||
+        (rawDelivery.mode === 'queue' &&
+          (rawDelivery.turnId === undefined || typeof rawDelivery.turnId === 'string')))
+        ? {
+            mode: rawDelivery.mode,
+            ...(typeof rawDelivery.turnId === 'string' && { turnId: rawDelivery.turnId }),
+          }
         : undefined;
     return {
       text: parsed.text,

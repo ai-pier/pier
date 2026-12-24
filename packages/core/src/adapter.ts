@@ -21,6 +21,8 @@ import type {
   ProviderWireApi,
 } from './index.ts';
 import type { ActivePlan } from './timeline.ts';
+import type { QueuedMessage, QueuedMessageSender, QueuedMessageSenderKind } from './queue.ts';
+export type { QueuedMessage, QueuedMessageSender, QueuedMessageSenderKind };
 import type {
   ExternalSessionOwnershipSnapshot,
   NativeOwnershipCandidate,
@@ -63,13 +65,13 @@ export interface NativeHistoryPage extends TranscriptPage {
 }
 export interface TurnDelivery {
   mode: 'steer' | 'queue';
-  turnId: string;
+  turnId?: string;
 }
 export interface NativeDetail extends TranscriptPage {
   /** Only the origin may offer delivery to an active turn or its native queue. */
   steerableTurnId?: string;
   queueableTurnId?: string;
-  queuedMessages?: { id: string; text: string; clientMessageId: string }[];
+  queuedMessages?: QueuedMessage[];
   /** Only requests this source can currently answer, independent of ordinary message access. */
   pendingQuestions?: PendingQuestion[];
   interruptibleTurnId?: string;
@@ -101,6 +103,8 @@ export interface NativeDetail extends TranscriptPage {
 }
 export interface Detail extends Omit<NativeDetail, 'session'> {
   acceptsImages: boolean;
+  /** Whether the daemon supports durable FIFO queueing for this session. */
+  queueable?: boolean;
   session: Session;
   /** Live projection already incorporated in this history snapshot. */
   liveVersion?: LiveVersion;
@@ -127,7 +131,11 @@ export interface NativeObservation {
 }
 export interface Receipt {
   nativeId: string;
+  /** True when the message was persisted into a queue instead of starting a turn immediately. */
+  queued?: boolean;
   queuedId?: string;
+  /** 1-based FIFO position in the session queue at enqueue time. */
+  queuePosition?: number;
   turnId?: string;
   sessionId?: string;
   /** Client message identity supplied to the source for correlation with history. */

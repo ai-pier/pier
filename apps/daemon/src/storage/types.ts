@@ -18,6 +18,7 @@ import type {
 
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import type { WorkspacePermissionSettings } from '../permission-defaults.ts';
+import type { SessionQueueStore } from '../session-queue-types.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
@@ -251,6 +252,8 @@ export interface DevicesStorage extends UplinkStorageAsync {
 export interface JournalStorage {
   /** Required for PostgreSQL. Local journals use the state directory's JSON settings. */
   readonly workspacePermissionSettings?: WorkspacePermissionSettings;
+  /** Durable FIFO per-session message queue backed by the same database. */
+  readonly sessionQueue?: SessionQueueStore;
   readonly sessionCredentials: Pick<
     import('../journal.ts').SessionMcpCredentials,
     'resolve' | 'readCreatedSessionId' | 'isRestrictedSession' | 'restrictedNativeIds'
@@ -347,6 +350,7 @@ export interface JournalStorage {
     send: () => Promise<Receipt>,
     scope: JournalDispatchScope,
   ): Promise<Receipt>;
+  hasActiveSend?(session: string): Promise<boolean>;
   hasOperation(requestId: string): Promise<boolean>;
   operation(
     requestId: string,
@@ -460,6 +464,7 @@ export type JournalStoreInput =
   | {
       readonly token: string;
       readonly directory: string;
+      readonly sessionQueue?: SessionQueueStore;
       generatedPassword(): MaybePromise<string | undefined>;
       sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
       runtimeBindings(): MaybePromise<RuntimeBindings>;
@@ -543,6 +548,7 @@ export type JournalStoreInput =
         send: () => Promise<Receipt>,
         scope: JournalDispatchScope,
       ): Promise<Receipt>;
+      hasActiveSend?(session: string): MaybePromise<boolean>;
       hasOperation(requestId: string): MaybePromise<boolean>;
       operation(
         requestId: string,

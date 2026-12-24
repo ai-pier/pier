@@ -29,6 +29,8 @@ export const SETTINGS_CONFLICT_CODE = 'reply_settings_unavailable';
 export interface ReplySubmissionFacts {
   steerableTurnId?: string;
   queueableTurnId?: string;
+  /** Daemon-level durable FIFO queueing available while the session is busy. */
+  canDaemonQueue?: boolean;
   activityState?: string;
   /** User delivery preference; true means queue when a queue target exists. */
   preferQueue?: boolean;
@@ -49,14 +51,16 @@ export function compactReplySettings(settings?: ReplySettings | null): ReplySett
 
 /** Resolve the explicit steer/queue target for the current turn. */
 export function resolveCurrentDelivery(facts: ReplySubmissionFacts): TurnDelivery | undefined {
-  const { steerableTurnId, queueableTurnId, preferQueue } = facts;
+  const { steerableTurnId, queueableTurnId, canDaemonQueue, preferQueue } = facts;
   if (preferQueue) {
     if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
+    if (canDaemonQueue) return { mode: 'queue' };
     if (steerableTurnId) return { mode: 'steer', turnId: steerableTurnId };
     return undefined;
   }
   if (steerableTurnId) return { mode: 'steer', turnId: steerableTurnId };
   if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
+  if (canDaemonQueue) return { mode: 'queue' };
   return undefined;
 }
 
@@ -64,9 +68,13 @@ export function resolveCurrentDelivery(facts: ReplySubmissionFacts): TurnDeliver
  * Whether the next outbound message is consumed by a live turn. A running
  * activity without a resolvable steer id is still an active-turn input because
  * adapters classify the implicit send as a steer themselves.
+ *
+ * Daemon-level queue entries (`mode: 'queue'` with no native `turnId`) dispatch
+ * as a fresh next turn once idle, so staged next-turn settings may travel with them.
  */
 export function isActiveTurnInput(facts: ReplySubmissionFacts): boolean {
-  if (resolveCurrentDelivery(facts)) return true;
+  const delivery = resolveCurrentDelivery(facts);
+  if (delivery) return !(delivery.mode === 'queue' && !delivery.turnId);
   return facts.activityState === 'running';
 }
 
@@ -145,6 +153,7 @@ export function resolveReplySubmission(
     const facts: ReplySubmissionFacts = {
       steerableTurnId: input.steerableTurnId,
       queueableTurnId: input.queueableTurnId,
+      canDaemonQueue: input.canDaemonQueue,
       activityState: input.activityState,
       preferQueue: input.preferQueue,
     };

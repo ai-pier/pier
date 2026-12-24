@@ -19,6 +19,7 @@ export type {
 export * from './approval-display.ts';
 export * from './execution-presets.ts';
 export * from './waiting.ts';
+export * from './queue.ts';
 export * from './adapter.ts';
 export * from './providers.ts';
 export type * from './session-ownership.ts';

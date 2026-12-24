@@ -436,6 +436,8 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--model <model>', '可选本轮模型名称')
     .option('--effort <effort>', '可选本轮思考深度')
     .option('--permission-mode <mode>', '可选本轮权限模式')
+    .option('--queue', '显式加入该会话的持久消息队列，空闲时按 FIFO 顺序自动发送')
+    .option('--no-queue', '目标会话忙碌时直接返回冲突错误，不自动排队')
     .option(
       '--mention <sessionId[:mode]>',
       '提及关联会话（可重复，支持 :auto / :reference / :summary）',
@@ -455,6 +457,7 @@ export function registerSessionsCommands(cli: CliContext) {
           from?: string;
           replyMode?: PeerMessageReplyMode;
           replyBack?: boolean;
+          queue?: boolean;
           mention: SessionMention[];
           requestId?: string;
         },
@@ -475,13 +478,20 @@ export function registerSessionsCommands(cli: CliContext) {
               }
             : undefined;
         console.error('operationId=' + requestId);
-        output(
-          await client().send(id, text, requestId, {
-            ...(asAgent && { actor: 'agent', fromSessionId, replyMode }),
-            ...(settings && { settings }),
-            ...(options.mention.length && { mentions: options.mention }),
-          }),
-        );
+        const receipt = await client().send(id, text, requestId, {
+          ...(asAgent && { actor: 'agent', fromSessionId, replyMode }),
+          ...(settings && { settings }),
+          ...(options.mention.length && { mentions: options.mention }),
+          ...(options.queue === true && { delivery: { mode: 'queue' } }),
+          ...(options.queue === false && { queueIfBusy: false }),
+        });
+        if (receipt.queued) {
+          const pos = receipt.queuePosition !== undefined ? `#${receipt.queuePosition}` : '';
+          console.error(
+            `queued=true queuedId=${receipt.queuedId ?? ''}${pos ? ` position=${pos}` : ''}`,
+          );
+        }
+        output(receipt);
       },
     );
   program

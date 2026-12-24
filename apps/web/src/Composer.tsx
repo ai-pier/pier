@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { ReadOnlyComposer } from './ReadOnlyComposer.tsx';
 import { writeComposerDraft } from './composer-draft.ts';
 import { PluginSlot } from './plugin-host.ts';
+import { ComposerDeliveryIndicator } from './SessionQueueBar.tsx';
 import {
   ComposerContextBar,
   ComposerFailedSendBanner,
@@ -24,7 +25,11 @@ import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
-import { deriveComposerPlaceholder, deriveComposerStatusText } from './composer-send-state.ts';
+import {
+  deriveComposerPlaceholder,
+  deriveComposerSendButtonMeta,
+  deriveComposerStatusText,
+} from './composer-send-state.ts';
 
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
 const write = writeComposerDraft;
@@ -50,6 +55,7 @@ export function Composer(props: ComposerProps) {
   const {
     questions,
     occupied,
+    occupiedBlocked,
     isEn,
     draft,
     fileInput,
@@ -92,6 +98,7 @@ export function Composer(props: ComposerProps) {
     attach,
     removeMention,
     canSteer,
+    canQueue,
     readOnly,
     updateText,
     voice,
@@ -152,10 +159,15 @@ export function Composer(props: ComposerProps) {
     receiptStatus,
     stale,
     livePermissionPending: livePermission.isPending,
-    occupied,
+    occupied: occupiedBlocked,
     settingsPending,
     conflictBlocked: Boolean(showConflict && conflictDecision.blocked),
     conflictHoldsSettings: Boolean(showConflict && conflictDecision.holdsSettings),
+    isEn,
+  });
+  const sendButtonMeta = deriveComposerSendButtonMeta({
+    pendingFork: Boolean(pendingFork),
+    queue: queue && !canSteer,
     isEn,
   });
   return (
@@ -256,7 +268,13 @@ export function Composer(props: ComposerProps) {
               onDismiss={dismissFailedSend}
             />
           ) : null}
-          <QueuedMessagesSummary messages={queuedMessages} />
+          <QueuedMessagesSummary
+            messages={queuedMessages}
+            sessionId={id}
+            client={client}
+            onOpenSession={onPreviewSession}
+            isEn={isEn}
+          />
           {questions.panel}
           {showComposerEscapeStrip && (
             <div className="session-escape-strip" data-testid="composer-escape-strip">
@@ -530,28 +548,19 @@ export function Composer(props: ComposerProps) {
                   <span role="status" className="compose-status" title={connectionStatusText}>
                     {connectionStatusText}
                   </span>
+                  {!pendingFork && (
+                    <ComposerDeliveryIndicator
+                      canSteer={canSteer}
+                      canQueue={canQueue}
+                      isEn={isEn}
+                    />
+                  )}
                   {voice.button ?? (
                     <button
                       type="submit"
                       data-testid="send"
-                      aria-label={
-                        pendingFork
-                          ? isEn
-                            ? 'Fork & Send'
-                            : 'Fork 并发送'
-                          : isEn
-                            ? 'Send'
-                            : '发送'
-                      }
-                      title={
-                        pendingFork
-                          ? isEn
-                            ? 'Confirm fork into new session and send'
-                            : '确认 Fork 新会话并发送'
-                          : isEn
-                            ? 'Send'
-                            : '发送'
-                      }
+                      aria-label={sendButtonMeta.label}
+                      title={sendButtonMeta.title}
                       className={pendingFork ? 'send-icon is-fork' : 'send-icon'}
                       disabled={sendDisabled}
                     >

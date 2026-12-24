@@ -102,7 +102,7 @@ export function registerInflightSend(
 /** Only a native input with this request identity takes over a local copy.
  * The receipt alone never identifies which user message opened a turn. */
 export function useSubmissionPreviews(detail: Detail) {
-  const { messages, session, access, steerableTurnId, queueableTurnId } = detail;
+  const { messages, session, access, steerableTurnId, queueableTurnId, queueable } = detail;
   const cache = useQueryClient();
   const [decoded, setDecoded] = useState(() => new Set<string>());
   const [clockTick, setClockTick] = useState(0);
@@ -110,7 +110,7 @@ export function useSubmissionPreviews(detail: Detail) {
   const canCompose =
     access.mode === 'reply' ||
     access.reasonCode === 'session_in_use' ||
-    Boolean(steerableTurnId || queueableTurnId);
+    Boolean(steerableTurnId || queueableTurnId || queueable);
 
   const mutations = useMutationState({
     filters: { mutationKey: ['reply', session.id], exact: true },
@@ -130,6 +130,7 @@ export function useSubmissionPreviews(detail: Detail) {
     clientId?: string;
     images?: ReplyImage[];
     stored?: boolean;
+    queuedReceipt?: boolean;
   };
   const sends = new Map<string, Send>();
   for (const key of JSON.parse(keys) as string[]) {
@@ -154,6 +155,7 @@ export function useSubmissionPreviews(detail: Detail) {
       images: result?.images,
       clientId: result?.receipt.clientMessageId,
       stored: sends.has(outgoing.requestId),
+      queuedReceipt: Boolean(result?.receipt.queued || result?.receipt.queuedId),
     });
   }
   const photos = [...sends.values()].flatMap((s) => s.outgoing.images ?? []);
@@ -229,7 +231,7 @@ export function useSubmissionPreviews(detail: Detail) {
   const claimedMessageIds = new Set<string>();
   const allLocalRequestIds = new Set<string>(sends.keys());
   for (const send of sends.values()) {
-    if (send.outgoing.delivery?.mode === 'queue') continue;
+    if (send.outgoing.delivery?.mode === 'queue' || send.queuedReceipt) continue;
     const { requestId } = send.outgoing;
     const input = messages.filter((m) => m.role === 'user' && m.sourceMessageId === requestId);
     const linked =
@@ -252,7 +254,7 @@ export function useSubmissionPreviews(detail: Detail) {
   // Pass 2: reconcile, classify, and attach actions.
   for (const send of sends.values()) {
     const { status, outgoing, clientId } = send;
-    if (outgoing.delivery?.mode === 'queue') {
+    if (outgoing.delivery?.mode === 'queue' || send.queuedReceipt) {
       if (status === 'success') settled.push(send);
       continue;
     }

@@ -270,6 +270,8 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'POST /api/sessions': ['pier create'],
   'POST /api/workspace/sessions': ['pier create'],
   'POST /api/sessions/:id/messages': ['pier send'],
+  'GET /api/sessions/:id/queue': ['pier queue'],
+  'DELETE /api/sessions/:id/queue/:queuedId': ['pier queue cancel'],
   'POST /api/sessions/:id/fork': ['pier fork'],
   'POST /api/sessions/:id/wait': ['pier wait'],
   'GET /api/events': ['pier events'],

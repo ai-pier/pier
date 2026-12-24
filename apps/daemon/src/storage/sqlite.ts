@@ -142,6 +142,7 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
   const wrapped: TaggedJournalStorage = {
     [ASYNC_JOURNAL_STORAGE]: true,
     sessionCredentials: journal.sessionCredentials,
+    sessionQueue: journal.sessionQueue,
     get token() {
       return journal.token;
     },
@@ -298,6 +299,9 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     dispatch(session, text, id, send, scope) {
       return journal.dispatch(session, text, id, send, scope);
     },
+    async hasActiveSend(session) {
+      return journal.hasActiveSend(session);
+    },
     async hasOperation(requestId) {
       return journal.hasOperation(requestId);
     },
@@ -366,6 +370,12 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     },
     async trackedScope(id) {
       return store.trackedScope(id);
+    },
+    async observedActivityState(id) {
+      return store.observedActivityState(id);
+    },
+    async notifySessionCapabilities(session) {
+      store.notifySessionCapabilities(session);
     },
     async requestCatalog() {
       return store.requestCatalog();

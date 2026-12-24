@@ -14,6 +14,7 @@ import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { prepareReplyImages } from '../reply-images.ts';
 import { annotateSession } from '../session-annotations.ts';
+import { extractNativeIdFromSessionId, projectQueueOntoDetail } from '../session-queue-manager.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
 export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
@@ -130,12 +131,19 @@ export function createSessionState({ service, hub, journal, events, directory }:
     detail: Detail,
     archiveScope?: string,
   ): Promise<Detail> {
-    const [replySelection, session] = await Promise.all([
+    const [replySelection, session, projected] = await Promise.all([
       applyRememberedPermissionMode(sessionId, detail.replySelection),
       annotateSingleSession(sessionId, detail.session, archiveScope),
+      projectQueueOntoDetail(sessionId, detail, journal.sessionQueue),
     ]);
-    if (replySelection === detail.replySelection && session === detail.session) return detail;
-    return { ...detail, replySelection, session };
+    if (
+      replySelection === projected.replySelection &&
+      session === projected.session &&
+      projected === detail
+    ) {
+      return detail;
+    }
+    return { ...projected, replySelection, session };
   }
 
   async function readRecordedOperation(requestId: string) {
@@ -149,11 +157,88 @@ export function createSessionState({ service, hub, journal, events, directory }:
         return remote;
       }
     }
-    return journal.operation(requestId, (id, cwd) =>
-      service instanceof FederatedService
-        ? service.authorizeRecordAsync(id, cwd)
-        : service.authorizeRecord(id, cwd),
-    );
+    try {
+      return await journal.operation(requestId, (id, cwd) =>
+        service instanceof FederatedService
+          ? service.authorizeRecordAsync(id, cwd)
+          : service.authorizeRecord(id, cwd),
+      );
+    } catch (error) {
+      if (
+        !(error instanceof PierError) ||
+        error.code !== 'operation_not_found' ||
+        !journal.sessionQueue
+      ) {
+        throw error;
+      }
+      const queued = await journal.sessionQueue.findByRequestId(requestId);
+      if (!queued) throw error;
+      await verifyShareableSession(queued.sessionId);
+      const nativeId = extractNativeIdFromSessionId(queued.sessionId);
+      if (queued.status === 'queued' || queued.status === 'dispatching') {
+        const active = await journal.sessionQueue.listActive(queued.sessionId);
+        const idx = active.findIndex((item) => item.id === queued.id);
+        return {
+          requestId,
+          sessionId: queued.sessionId,
+          cwd: '',
+          kind: 'message' as const,
+          recordedAt: queued.createdAt,
+          state: 'submitted' as const,
+          receipt: {
+            nativeId,
+            sessionId: queued.sessionId,
+            queued: true,
+            queuedId: queued.id,
+            queuePosition: idx >= 0 ? idx + 1 : 1,
+            clientMessageId: requestId,
+          },
+        };
+      }
+      if (queued.status === 'cancelled') {
+        return {
+          requestId,
+          sessionId: queued.sessionId,
+          cwd: '',
+          kind: 'message' as const,
+          recordedAt: queued.createdAt,
+          state: 'failed' as const,
+          error: {
+            code: 'queue_cancelled',
+            message: '排队消息已取消。',
+            status: 409,
+          },
+        };
+      }
+      if (queued.status === 'failed') {
+        return {
+          requestId,
+          sessionId: queued.sessionId,
+          cwd: '',
+          kind: 'message' as const,
+          recordedAt: queued.createdAt,
+          state: 'failed' as const,
+          error: {
+            code: queued.errorCode ?? 'send_failed',
+            message: queued.errorMessage ?? '排队消息投递失败。',
+            status: 500,
+          },
+        };
+      }
+      return {
+        requestId,
+        sessionId: queued.sessionId,
+        cwd: '',
+        kind: 'message' as const,
+        recordedAt: queued.createdAt,
+        state: 'completed' as const,
+        receipt: {
+          nativeId,
+          sessionId: queued.sessionId,
+          clientMessageId: requestId,
+        },
+      };
+    }
   }
 
   async function sendSystemCallbackMessage(

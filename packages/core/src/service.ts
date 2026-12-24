@@ -301,6 +301,15 @@ export class PierService {
     return [...this.bindings].map(([prefix, { agent }]) => ({ prefix, agent }));
   }
 
+  supportsNativeTurnDelivery(id: string): boolean {
+    const split = id.lastIndexOf('.');
+    if (split <= 0) return false;
+    const key = id.slice(0, split);
+    const nativeId = id.slice(split + 1);
+    if (!nativeIdPattern.test(nativeId)) return false;
+    return this.bindings.get(key)?.supportsTurnDelivery === true;
+  }
+
   private target(id: string) {
     const split = id.lastIndexOf('.');
     const key = id.slice(0, split);
@@ -902,7 +911,7 @@ export class PierService {
       agent: adapter.agent,
       deliver: async (onStream?: (update: NativeStreamUpdate) => void) => {
         await this.authorize(id, true);
-        if (delivery && (!adapter.supportsTurnDelivery || !requestId))
+        if (delivery && (!adapter.supportsTurnDelivery || !requestId || !delivery.turnId?.trim()))
           throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
         if (delivery && normalizedSettings)
           throw new PierError(

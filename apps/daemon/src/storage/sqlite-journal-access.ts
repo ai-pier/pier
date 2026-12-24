@@ -151,6 +151,23 @@ export abstract class SqliteJournalAccess {
         title TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS session_message_queue (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL UNIQUE,
+        owner_id TEXT,
+        seq INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','dispatching','delivered','cancelled','failed')),
+        error_code TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS session_message_queue_session_status_seq
+        ON session_message_queue(session_id, status, seq);
+      CREATE INDEX IF NOT EXISTS session_message_queue_status_updated
+        ON session_message_queue(status, updated_at);
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
     migrateSessionProviderQuotaScope(this.db);
     migrateSessionPermissionRevision(this.db);

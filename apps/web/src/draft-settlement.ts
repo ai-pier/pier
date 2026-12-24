@@ -19,7 +19,11 @@ export function settleDraft(
   if (current.requestId !== requestId) return;
   // Transfer the references before clearing the editable draft. The transcript
   // owns them until the exact native input and its thumbnails are ready.
-  if (current.requestDelivery?.mode !== 'queue') {
+  const isQueued =
+    current.requestDelivery?.mode === 'queue' ||
+    receipt?.queued === true ||
+    Boolean(receipt?.queuedId);
+  if (!isQueued) {
     const { text, mentions, images } = current;
     const effectiveSubmittedAt =
       typeof submittedAt === 'number' && Number.isFinite(submittedAt) && submittedAt > 0

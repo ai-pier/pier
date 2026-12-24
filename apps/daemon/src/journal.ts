@@ -62,6 +62,8 @@ import {
   decodeSessionQuotaScope,
 } from './storage/session-provider-provenance.ts';
 import { SqliteJournalAccess } from './storage/sqlite-journal-access.ts';
+import { SqliteSessionQueueStore } from './session-queue-store.ts';
+import type { SessionQueueStore } from './session-queue-types.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import {
   encodePendingSecurity,
@@ -134,6 +136,7 @@ export async function deliverClaimedOperation(
 
 export class SendJournal extends SqliteJournalAccess {
   readonly sessionCredentials: SessionMcpCredentials;
+  readonly sessionQueue: SessionQueueStore;
   private isActive?: (requestId: string) => boolean;
   private readonly pendingCreatedListeners = new Set<() => void>();
   private readonly operationReconciledListeners = new Set<
@@ -155,6 +158,7 @@ export class SendJournal extends SqliteJournalAccess {
         saveCredential.run(key, value);
       },
     );
+    this.sessionQueue = new SqliteSessionQueueStore(this.db);
     this.initializePassword();
   }
 
@@ -691,6 +695,21 @@ export class SendJournal extends SqliteJournalAccess {
         .run(id, session, scope.cwd, scope.kind, digest);
       if (!claim.changes) return this.recall(id, session, digest)!;
       return await deliverClaimedOperation(this, id, send, scope);
+    } finally {
+      lock.close();
+    }
+  }
+
+  hasActiveSend(session: string): boolean {
+    const lock = this.trySessionLock(session);
+    if (!lock) return true;
+    try {
+      this.settleUnowned(session);
+      return Boolean(
+        this.db
+          .prepare("SELECT 1 FROM sends WHERE session=? AND state='submitted' LIMIT 1")
+          .get(session),
+      );
     } finally {
       lock.close();
     }

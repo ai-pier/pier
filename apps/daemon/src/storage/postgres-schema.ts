@@ -33,6 +33,7 @@ export interface PostgresTableNames {
   readonly sessionPermissionLocks: string;
   readonly sessionIsolation: string;
   readonly sessionTitles: string;
+  readonly sessionMessageQueue: string;
 }
 
 /**
@@ -90,6 +91,7 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     sessionPermissionLocks: qualifiedTable(schema, 'pier_session_permission_locks'),
     sessionIsolation: qualifiedTable(schema, 'pier_session_isolation'),
     sessionTitles: qualifiedTable(schema, 'pier_session_titles'),
+    sessionMessageQueue: qualifiedTable(schema, 'pier_session_message_queue'),
   };
 }
 
@@ -310,6 +312,32 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
           event_epoch TEXT,
           event_cursor BIGINT
         )`,
+      ];
+    },
+  },
+  {
+    version: 13,
+    name: '013_session_message_queue',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `CREATE TABLE IF NOT EXISTS ${t.sessionMessageQueue} (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          request_id TEXT NOT NULL UNIQUE,
+          owner_id TEXT,
+          seq BIGINT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('queued', 'dispatching', 'delivered', 'cancelled', 'failed')),
+          error_code TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_session_message_queue_session_status_seq_idx
+          ON ${t.sessionMessageQueue}(session_id, status, seq)`,
+        `CREATE INDEX IF NOT EXISTS pier_session_message_queue_status_updated_idx
+          ON ${t.sessionMessageQueue}(status, updated_at)`,
       ];
     },
   },

@@ -1,0 +1,383 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  PierError,
+  type Activity,
+  type Adapter,
+  type Approval,
+  type NativeChange,
+  type NativeSession,
+  type PendingQuestion,
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { configuration } from '../apps/daemon/src/config.ts';
+import { createCoreCliProgram } from '../apps/daemon/src/cli-program.ts';
+import type { HubAuthPolicy } from '../apps/daemon/src/hub-policy.ts';
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
+test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval hold, cancel race, and CLI parity', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-queue-http-'));
+  const targetNative = 'claude-target';
+  const sourceNative = 'codex-lead';
+  let targetActivity: Activity = { state: 'running', since: '2026-12-24T12:00:00.000Z' };
+  let targetApprovals: Approval[] = [];
+  let targetQuestions: PendingQuestion[] = [];
+  let notifyChange: ((change: NativeChange) => void) | undefined;
+  let holdSendGate: Promise<void> | undefined;
+  let releaseSendGate: (() => void) | undefined;
+  let onSendEntered: (() => void) | undefined;
+  const delivered: Array<{ nativeId: string; text: string; requestId?: string }> = [];
+
+  const claudeAdapter: Adapter = {
+    agent: 'claude',
+    async observe(listener) {
+      notifyChange = listener;
+      return () => {
+        notifyChange = undefined;
+      };
+    },
+    async list(): Promise<NativeSession[]> {
+      return [
+        {
+          nativeId: targetNative,
+          title: 'Claude Worker',
+          cwd: dir,
+          updatedAt: '2026-12-24T12:00:00.000Z',
+          activity: targetActivity,
+        },
+      ];
+    },
+    async lookup(id: string): Promise<NativeSession> {
+      if (id !== targetNative) throw new PierError('session_not_found', '会话不存在', 404);
+      return {
+        nativeId: targetNative,
+        title: 'Claude Worker',
+        cwd: dir,
+        updatedAt: '2026-12-24T12:00:00.000Z',
+        activity: targetActivity,
+      };
+    },
+    async read(id: string) {
+      const session = await this.lookup(id);
+      return {
+        session,
+        messages: [],
+        approvals: targetApprovals,
+        pendingQuestions: targetQuestions,
+        access:
+          targetActivity.state === 'running'
+            ? {
+                mode: 'read-only' as const,
+                reason: '执行中',
+                reasonCode: 'session_in_use' as const,
+              }
+            : { mode: 'reply' as const },
+      };
+    },
+    async send(id, text, _images, _settings, context) {
+      onSendEntered?.();
+      if (holdSendGate) await holdSendGate;
+      delivered.push({ nativeId: id, text, requestId: context?.requestId });
+      return {
+        nativeId: id,
+        turnId: `turn-${delivered.length}`,
+        clientMessageId: context?.requestId,
+      };
+    },
+  };
+
+  const codexAdapter: Adapter = {
+    agent: 'codex',
+    async list(): Promise<NativeSession[]> {
+      return [
+        {
+          nativeId: sourceNative,
+          title: '研发主控（权威标题）',
+          cwd: dir,
+          updatedAt: '2026-12-24T12:00:00.000Z',
+          activity: { state: 'idle' },
+        },
+      ];
+    },
+    async lookup(id: string): Promise<NativeSession> {
+      if (id !== sourceNative) throw new PierError('session_not_found', '会话不存在', 404);
+      return {
+        nativeId: sourceNative,
+        title: '研发主控（权威标题）',
+        cwd: dir,
+        updatedAt: '2026-12-24T12:00:00.000Z',
+        activity: { state: 'idle' },
+      };
+    },
+    async read(id: string) {
+      return {
+        session: await this.lookup(id),
+        messages: [],
+        access: { mode: 'reply' as const },
+      };
+    },
+    async send(id) {
+      return { nativeId: id };
+    },
+  };
+
+  const policy: HubAuthPolicy = {
+    resolvePrincipal(req) {
+      const auth = req.headers.authorization;
+      if (auth === 'Bearer user-alice') {
+        return { id: 'alice', role: 'user', metadata: { displayName: 'Alice Wang' } };
+      }
+      if (auth === 'Bearer user-bob') {
+        return { id: 'bob', role: 'user', metadata: { displayName: 'Bob Lin' } };
+      }
+      return undefined;
+    },
+    authorizeSession(principal, _action, ctx) {
+      // Alice owns targetSession, Bob has no access to it.
+      return principal.id === 'alice' && ctx.sessionId.endsWith(targetNative);
+    },
+  };
+
+  const journal = new SendJournal(join(dir, 'state'));
+  const service = new PierService(
+    [
+      { adapter: claudeAdapter, source: 'claude-src' },
+      { adapter: codexAdapter, source: 'codex-src' },
+    ],
+    () => true,
+  );
+  const server = buildServer({ service, journal, policy });
+  t.after(async () => {
+    releaseSendGate?.();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+  const adminClient = new PierClient({ baseUrl, token: journal.token });
+  const aliceClient = new PierClient({ baseUrl, token: 'user-alice' });
+  const bobClient = new PierClient({ baseUrl, token: 'user-bob' });
+
+  const listed = (await adminClient.list()).sessions;
+  const targetId = listed.find((s) => s.nativeId === targetNative)!.id;
+  const sourceId = listed.find((s) => s.nativeId === sourceNative)!.id;
+
+  // 1. Cross-session send to running Claude session auto-queues (HTTP 200, zero 409) with authoritative sender!
+  const peerReqId = randomUUID();
+  const peerReceipt = await adminClient.send(targetId, '请同步检查边界条件', peerReqId, {
+    actor: 'agent',
+    fromSessionId: sourceId,
+    replyMode: 'send-back',
+  });
+  assert.equal(peerReceipt.queued, true);
+  assert.ok(peerReceipt.queuedId);
+  assert.equal(peerReceipt.queuePosition, 1);
+
+  // Idempotent retry returns the exact same receipt without duplicating
+  const peerReplay = await adminClient.send(targetId, '请同步检查边界条件', peerReqId, {
+    actor: 'agent',
+    fromSessionId: sourceId,
+    replyMode: 'send-back',
+  });
+  assert.deepEqual(peerReplay, peerReceipt);
+
+  // 2. Spoofed internal sender headers from external user client are completely ignored;
+  //    server derives authoritative user sender with principal displayName.
+  const spoofReqId = randomUUID();
+  const aliceRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(targetId)}/messages`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer user-alice',
+      'content-type': 'application/json',
+      'x-pier-internal-origin': 'automation',
+      'x-pier-internal-sender-kind': 'system',
+      'x-pier-internal-sender-label': 'Fake System Admin',
+    },
+    body: JSON.stringify({ text: '来自 Alice 的排队追问', requestId: spoofReqId }),
+  });
+  const aliceBody = await aliceRes.text();
+  assert.equal(aliceRes.status, 200, aliceBody);
+  const aliceReceipt = JSON.parse(aliceBody) as {
+    queued?: boolean;
+    queuedId?: string;
+    queuePosition?: number;
+  };
+  assert.equal(aliceReceipt.queued, true);
+  assert.equal(aliceReceipt.queuePosition, 2);
+
+  const queueSnapshot = await adminClient.sessionQueue(targetId);
+  assert.equal(queueSnapshot.queueable, true);
+  assert.equal(queueSnapshot.items.length, 2);
+  assert.equal(queueSnapshot.items[0]!.sender?.kind, 'agent');
+  assert.equal(queueSnapshot.items[0]!.sender?.label, '研发主控（权威标题）');
+  assert.equal(queueSnapshot.items[0]!.sender?.sessionId, sourceId);
+  assert.equal(queueSnapshot.items[0]!.sender?.agent, 'codex');
+  assert.equal(queueSnapshot.items[0]!.sender?.replyMode, 'send-back');
+  assert.equal(queueSnapshot.items[0]!.cancellable, true);
+  assert.equal(queueSnapshot.items[1]!.sender?.kind, 'user');
+  assert.equal(queueSnapshot.items[1]!.sender?.label, 'Alice Wang');
+
+  // 3. Multi-tenant isolation: Bob cannot read or cancel Alice's session queue (403)
+  await assert.rejects(bobClient.sessionQueue(targetId), (err: unknown) => {
+    return (
+      err instanceof PierClientError && err.status === 403 && err.code === 'session_access_denied'
+    );
+  });
+  await assert.rejects(
+    bobClient.cancelQueuedMessage(targetId, aliceReceipt.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 403 && err.code === 'session_access_denied',
+  );
+  // Alice CAN read her own authorized session queue
+  assert.equal((await aliceClient.sessionQueue(targetId)).items.length, 2);
+
+  // 4. Share guest (reply mode) is denied queue read/cancel/enqueue and sees no queue fields in detail
+  const grant = await adminClient.issueSessionGrant(targetId, { mode: 'reply', ttlSeconds: 600 });
+  const guestClient = new PierClient({ baseUrl, token: grant.token });
+  const guestDetail = await guestClient.read(targetId);
+  assert.equal(guestDetail.queuedMessages, undefined);
+  assert.equal(guestDetail.queueable, undefined);
+  await assert.rejects(
+    guestClient.sessionQueue(targetId),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 403 && err.code === 'share_scope_denied',
+  );
+  await assert.rejects(
+    guestClient.cancelQueuedMessage(targetId, peerReceipt.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 403 && err.code === 'share_scope_denied',
+  );
+  await assert.rejects(
+    guestClient.send(targetId, 'guest queue attempt', randomUUID(), { queueIfBusy: true }),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 403 && err.code === 'share_scope_denied',
+  );
+
+  // 5. Waiting-approval and waiting-input MUST NOT trigger premature drain!
+  targetActivity = { state: 'waiting-approval', since: '2026-12-24T12:00:10.000Z' };
+  targetApprovals = [
+    { key: 'appr-1', title: 'Run shell', description: 'ls', choices: ['accept', 'decline'] },
+  ];
+  notifyChange?.({ nativeId: targetNative, scope: 'session' });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(delivered.length, 0, 'drainer must NOT dispatch while waiting-approval');
+
+  targetApprovals = [];
+  targetActivity = { state: 'waiting-input', since: '2026-12-24T12:00:15.000Z' };
+  targetQuestions = [
+    {
+      key: 'q-1',
+      turnId: 'turn-0',
+      blocking: true,
+      skip: 'decline',
+      questions: [{ id: 'ans', title: 'Proceed?', allowCustom: true }],
+    },
+  ];
+  notifyChange?.({ nativeId: targetNative, scope: 'session' });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(delivered.length, 0, 'drainer must NOT dispatch while waiting-input');
+
+  // 6. CLI commands: `pier send --queue`, `pier queue <id>`, `pier queue cancel <id> <queuedId>`
+  const runCli = async (args: string[]) => {
+    let captured: unknown;
+    const program = createCoreCliProgram({
+      config: configuration({ PIER_PORT: new URL(baseUrl).port, PIER_STATE_DIR: dir }),
+      base: baseUrl,
+      client: () => adminClient,
+      output: (val) => {
+        captured = val;
+      },
+      exitOverride: true,
+    });
+    program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
+    await program.parseAsync(['node', 'pier', ...args]);
+    return captured;
+  };
+
+  const cliSendRes = (await runCli([
+    'send',
+    targetId,
+    '--queue',
+    '--text',
+    'CLI 显式排队消息',
+  ])) as { queued?: boolean; queuedId?: string; queuePosition?: number };
+  assert.equal(cliSendRes.queued, true);
+  assert.equal(cliSendRes.queuePosition, 3);
+
+  const cliQueueList = (await runCli(['queue', targetId, '--json'])) as {
+    items: Array<{ id: string }>;
+  };
+  assert.equal(cliQueueList.items.length, 3);
+
+  const cliCancelRes = (await runCli([
+    'queue',
+    'cancel',
+    targetId,
+    cliSendRes.queuedId!,
+    '--json',
+  ])) as { cancelled: boolean; queuedId: string };
+  assert.equal(cliCancelRes.cancelled, true);
+  assert.equal(cliCancelRes.queuedId, cliSendRes.queuedId);
+
+  // Cancel Alice's item via SDK as well so only peerReceipt remains, then test dispatching cancel race (409)
+  await aliceClient.cancelQueuedMessage(targetId, aliceReceipt.queuedId!);
+  assert.equal((await adminClient.sessionQueue(targetId)).items.length, 1);
+
+  holdSendGate = new Promise<void>((resolve) => {
+    releaseSendGate = resolve;
+  });
+  let enteredDispatch!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => {
+    enteredDispatch = resolve;
+  });
+  onSendEntered = () => enteredDispatch();
+
+  // Transition cleanly to idle -> drainer claims peerReceipt into `dispatching`
+  targetQuestions = [];
+  targetActivity = { state: 'idle' };
+  notifyChange?.({ nativeId: targetNative, scope: 'session' });
+  await enteredPromise;
+
+  // Trying to cancel while `dispatching` MUST fail with 409 queue_dispatching
+  await assert.rejects(
+    adminClient.cancelQueuedMessage(targetId, peerReceipt.queuedId!),
+    (err: unknown) =>
+      err instanceof PierClientError && err.status === 409 && err.code === 'queue_dispatching',
+  );
+
+  // Concurrent send while the first send holds SendJournal lock auto-queues without 409!
+  const concurrentReqId = randomUUID();
+  const concurrentReceipt = await adminClient.send(
+    targetId,
+    '并发抢锁自动排队消息',
+    concurrentReqId,
+  );
+  assert.equal(concurrentReceipt.queued, true);
+  assert.ok(concurrentReceipt.queuedId);
+
+  // Release first send -> both messages deliver cleanly in FIFO order!
+  onSendEntered = undefined;
+  holdSendGate = undefined;
+  releaseSendGate?.();
+
+  await waitFor(() => delivered.length === 2);
+  assert.match(delivered[0]!.text, /请同步检查边界条件/);
+  assert.match(delivered[0]!.text, /<pier-peer-message /);
+  assert.equal(delivered[1]!.text, '并发抢锁自动排队消息');
+  await waitFor(async () => (await adminClient.sessionQueue(targetId)).items.length === 0);
+});

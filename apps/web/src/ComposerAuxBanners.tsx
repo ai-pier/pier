@@ -1,9 +1,10 @@
-import { parsePromptEnvelopes, type Detail } from '@ai-pier/core';
+import type { Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
 import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
 import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
+import { SessionQueueBar, type SessionQueueBarProps } from './SessionQueueBar.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
 import type { FailedSendRecord } from './environment.ts';
 import type { ComposerForkPlan } from './useComposerFork.ts';
@@ -92,21 +93,10 @@ export function ComposerRecoveryAlert({
   );
 }
 
-export function QueuedMessagesSummary({ messages }: { messages?: Detail['queuedMessages'] }) {
-  if (!messages?.length) return null;
-  return (
-    <details className="reply-queue" data-testid="reply-queue">
-      <summary>
-        已排队 {messages.length} 条
-        <span>{parsePromptEnvelopes(messages[0].text).text || '图片'}</span>
-      </summary>
-      <ol>
-        {messages.map((m) => (
-          <li key={m.id}>{parsePromptEnvelopes(m.text).text || '图片'}</li>
-        ))}
-      </ol>
-    </details>
-  );
+export function QueuedMessagesSummary(
+  props: { messages?: Detail['queuedMessages'] } & Omit<SessionQueueBarProps, 'messages'>,
+) {
+  return <SessionQueueBar {...props} />;
 }
 
 export function ForkArmedBanner({

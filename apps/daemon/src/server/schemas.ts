@@ -200,6 +200,14 @@ export const sessionGrantParams = {
     grantId: { type: 'string', format: 'uuid' },
   },
 };
+export const sessionQueueItemParams = {
+  type: 'object',
+  required: ['id', 'queuedId'],
+  properties: {
+    id: { type: 'string', maxLength: 200 },
+    queuedId: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' },
+  },
+};
 export const createGrantSchema = {
   type: 'object',
   additionalProperties: false,
@@ -305,12 +313,13 @@ export const messageBody = {
     delivery: {
       type: 'object',
       additionalProperties: false,
-      required: ['mode', 'turnId'],
+      required: ['mode'],
       properties: {
         mode: { type: 'string', enum: ['steer', 'queue'] },
         turnId: { type: 'string', minLength: 1, maxLength: 256 },
       },
     },
+    queueIfBusy: { type: 'boolean' },
     mentions: sessionMentionsSchema,
     requestId: { type: 'string', format: 'uuid' },
   },

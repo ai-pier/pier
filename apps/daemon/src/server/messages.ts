@@ -20,9 +20,13 @@ import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { stripEffortSetting } from '../provider-models.ts';
+import { computeQueueRequestDigest } from '../session-queue-types.ts';
+import { isBusyActivityState } from '../session-queue-manager.ts';
+import { buildAuthoritativeQueuedSender } from './message-queue-helpers.ts';
 import { params, messageBody } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
+
 export function registerMessageRoutes(
   api: FastifyInstance,
   {
@@ -33,6 +37,7 @@ export function registerMessageRoutes(
     directory,
     localDeviceName,
     enforceMessagePermissionCeiling,
+    verifyShareableSession,
     shareGrants,
     principals,
     archiveScopeForPrincipal,
@@ -40,6 +45,7 @@ export function registerMessageRoutes(
     authorizePrincipalSession,
     isInternalAgentToolRequest,
     isInternalAutomationRequest,
+    internalSenderMeta,
     humanSendListeners,
     humanSendLifecycleListeners,
     emitHumanSend,
@@ -47,6 +53,7 @@ export function registerMessageRoutes(
     applySendPromptContributors,
     providerStore,
     routingService,
+    sessionQueue,
   }: ServerContext,
 ) {
   api.post<{
@@ -57,6 +64,7 @@ export function registerMessageRoutes(
       images?: ReplyImage[];
       settings?: ReplySettings;
       delivery?: TurnDelivery;
+      queueIfBusy?: boolean;
       mentions?: SessionMention[];
       actor?: 'agent';
       fromSessionId?: string;
@@ -76,24 +84,25 @@ export function registerMessageRoutes(
         settings: rawSettings,
         mentions,
         delivery,
+        queueIfBusy,
         fromSessionId,
         replyMode,
       } = req.body;
       const settings = normalizeReplySettings(rawSettings);
       const peer = fromSessionId !== undefined || replyMode !== undefined;
       const internal = isInternalAgentToolRequest(req.headers);
+      const isAutomation = isInternalAutomationRequest(req.headers);
+      const internalSender = internalSenderMeta(req.headers);
       if (req.body.actor === 'agent' || (peer && !internal)) requireAdmin(req);
       if (replyMode === 'send-back' && (!fromSessionId || fromSessionId === req.params.id))
         throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
+      if (delivery?.mode === 'steer' && !delivery.turnId?.trim())
+        throw new PierError('invalid_request', 'steer 模式需要提供活跃轮次 turnId。', 400);
       const principal = principals.get(req);
       if (fromSessionId && principal?.role === 'user')
         await authorizePrincipalSession(principal, 'mention', fromSessionId, req);
-      const isHumanSend =
-        !peer &&
-        req.body.actor !== 'agent' &&
-        !internal &&
-        !isInternalAutomationRequest(req.headers);
-      if (delivery && shareGrants.has(req))
+      const isHumanSend = !peer && req.body.actor !== 'agent' && !internal && !isAutomation;
+      if ((delivery || queueIfBusy === true) && shareGrants.has(req))
         throw new PierError('share_scope_denied', '分享链接不支持引导或排队。', 403);
       assertMentionsAllowed(shareGrants.has(req), mentions);
       const forwarded = parsePeerMessageEnvelope(rawText);
@@ -101,9 +110,22 @@ export function registerMessageRoutes(
         throw new PierError('invalid_request', '请通过结构化字段指定跨会话来源。', 400);
       if (!forwarded.text.trim() && !images?.length && !mentions?.length)
         throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+
+      const isRemoteMessage =
+        service instanceof FederatedService && Boolean(parseRemote(req.params.id));
+      const mcpCallerSessionId =
+        internal && typeof req.headers['x-pier-mcp-session-id'] === 'string'
+          ? req.headers['x-pier-mcp-session-id']
+          : undefined;
       const contribute = !shareGrants.has(req) && sendPromptContributors.length > 0;
       let sessions: readonly Session[] = [];
-      if (fromSessionId || mentions?.length || contribute) {
+      if (
+        fromSessionId ||
+        mcpCallerSessionId ||
+        mentions?.length ||
+        contribute ||
+        isRemoteMessage
+      ) {
         try {
           sessions = (await directory.read()).sessions;
         } catch (error) {
@@ -117,11 +139,12 @@ export function registerMessageRoutes(
         }
       }
       const receiver = sessions.find((s) => s.id === req.params.id);
+
       // Rebuild a forwarded header from authorized fields. Never reuse a supplied display title.
-      let text = forwarded.text;
+      let envelopeText = forwarded.text;
       if (peer) {
         const sender = fromSessionId ? sessions.find((s) => s.id === fromSessionId) : undefined;
-        text = formatPeerMessageEnvelope(text, {
+        envelopeText = formatPeerMessageEnvelope(envelopeText, {
           fromSessionId,
           replyMode,
           ...(sender && {
@@ -133,7 +156,7 @@ export function registerMessageRoutes(
       }
       if (mentions?.length) {
         const resolved = await resolveAndFormatMentions({
-          text,
+          text: envelopeText,
           catalog: sessions,
           mentions,
           receiverSessionId: req.params.id,
@@ -147,8 +170,178 @@ export function registerMessageRoutes(
               ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
               : undefined,
         });
-        text = resolved.text;
+        envelopeText = resolved.text;
       }
+
+      const isNativeTurnQueue = delivery?.mode === 'queue' && Boolean(delivery.turnId?.trim());
+      const explicitDaemonQueue = delivery?.mode === 'queue' && !isNativeTurnQueue;
+      const allowAutoQueue =
+        sessionQueue.enabled &&
+        !shareGrants.has(req) &&
+        delivery?.mode !== 'steer' &&
+        !isNativeTurnQueue &&
+        queueIfBusy !== false;
+
+      const enforced = await enforceMessagePermissionCeiling(
+        req.params.id,
+        settings,
+        explicitDaemonQueue ? undefined : delivery,
+      );
+      let effectiveSettings = enforced.settings;
+      if (!isRemoteMessage && effectiveSettings?.effort) {
+        try {
+          const detail = await service.read(req.params.id, {
+            recentTurns: 1,
+            toolBodies: 'on-demand',
+          });
+          const boundProvider = detail.provider ?? detail.session.provider;
+          if (boundProvider) {
+            effectiveSettings = await providerStore.sanitizeProxySettings(
+              boundProvider,
+              effectiveSettings,
+              detail.replySelection?.model,
+            );
+          }
+        } catch (error) {
+          req.log.warn(
+            {
+              session: req.params.id,
+              operationId: requestId,
+              code: error instanceof PierError ? error.code : 'session_read_failed',
+            },
+            'pier.send.proxy_effort_context_unavailable',
+          );
+          effectiveSettings = stripEffortSetting(effectiveSettings);
+        }
+      }
+      if (!shareGrants.has(req)) {
+        await routingService.assertSessionMessageAllowed(req, req.params.id, effectiveSettings);
+      }
+
+      const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
+      const authoritativeSender = buildAuthoritativeQueuedSender({
+        fromSessionId,
+        replyMode,
+        actor: req.body.actor,
+        isInternalAgentTool: internal,
+        isInternalAutomation: isAutomation,
+        internalSenderMeta: internalSender,
+        mcpCallerSessionId,
+        sessions,
+        localDeviceName,
+        principal,
+      });
+
+      const enqueueToDaemon = async (): Promise<Receipt> => {
+        if (isRemoteMessage) {
+          if (envelopeText.length > 64_000)
+            throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
+          await verifyShareableSession(req.params.id);
+        } else {
+          if (await hub?.store.operationRoute(requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          // Validate target authorization, provider fork requirement, and disallowedTools fail-closed before queueing.
+          await service.prepareSend(
+            req.params.id,
+            envelopeText,
+            preparedImages?.images,
+            settings,
+            requestId,
+          );
+        }
+        const digest = computeQueueRequestDigest({
+          text: envelopeText,
+          imageFingerprints: preparedImages?.fingerprints,
+          settings,
+          fromSessionId,
+          replyMode,
+          actor: req.body.actor,
+        });
+        const { receipt } = await sessionQueue.enqueue({
+          sessionId: req.params.id,
+          requestId,
+          ...(principal?.role === 'user' && { ownerId: principal.id }),
+          payload: {
+            text: envelopeText,
+            ...(images?.length && { images }),
+            ...(settings && { settings }),
+            ...(mentions?.length && { mentionCount: mentions.length }),
+            ...(req.body.actor && { actor: req.body.actor }),
+            ...(fromSessionId && { fromSessionId }),
+            ...(replyMode && { replyMode }),
+            isHumanSend,
+            ...(!shareGrants.has(req) && { archiveScope: archiveScopeForPrincipal(principal) }),
+            sender: authoritativeSender,
+            digest,
+          },
+        });
+        req.log.info(
+          {
+            session: req.params.id,
+            operationId: requestId,
+            queuedId: receipt.queuedId,
+            queuePosition: receipt.queuePosition,
+            senderKind: authoritativeSender.kind,
+          },
+          'pier.queue.enqueued',
+        );
+        return receipt;
+      };
+
+      // Idempotency: if this requestId already lives in the daemon queue, always resolve through it.
+      if (sessionQueue.enabled && !shareGrants.has(req)) {
+        const existingQueued = await sessionQueue.findByRequestId(requestId);
+        if (existingQueued) {
+          return await enqueueToDaemon();
+        }
+      }
+
+      if (explicitDaemonQueue) {
+        return await enqueueToDaemon();
+      }
+
+      if (allowAutoQueue) {
+        const alreadyRecorded =
+          (await journal.hasOperation(requestId)) ||
+          Boolean(await hub?.store.operationRoute(requestId));
+        if (!alreadyRecorded) {
+          if (await sessionQueue.hasActive(req.params.id)) {
+            return await enqueueToDaemon();
+          }
+          if (await journal.hasActiveSend?.(req.params.id)) {
+            return await enqueueToDaemon();
+          }
+          let busyState = isRemoteMessage
+            ? receiver?.activity.state
+            : await events.observedActivityState?.(req.params.id);
+          if (
+            !isRemoteMessage &&
+            !busyState &&
+            (peer || req.body.actor === 'agent' || queueIfBusy === true || internal || isAutomation)
+          ) {
+            try {
+              const probed = await service.read(req.params.id, {
+                recentTurns: 1,
+                toolBodies: 'on-demand',
+              });
+              busyState = probed.session.activity.state;
+              if (
+                probed.access.mode === 'read-only' &&
+                probed.access.reasonCode === 'session_in_use'
+              ) {
+                return await enqueueToDaemon();
+              }
+            } catch {
+              // Fall through to standard authorization/dispatch path to surface real error.
+            }
+          }
+          if (isBusyActivityState(busyState)) {
+            return await enqueueToDaemon();
+          }
+        }
+      }
+
+      let text = envelopeText;
       let onSendDelivered: Array<() => void | Promise<void>> = [];
       if (contribute) {
         const contributed = await applySendPromptContributors({
@@ -199,39 +392,7 @@ export function registerMessageRoutes(
           );
         }
       };
-      const enforced = await enforceMessagePermissionCeiling(req.params.id, settings, delivery);
-      let effectiveSettings = enforced.settings;
-      const isRemoteMessage =
-        service instanceof FederatedService && Boolean(parseRemote(req.params.id));
-      if (!isRemoteMessage && effectiveSettings?.effort) {
-        try {
-          const detail = await service.read(req.params.id, {
-            recentTurns: 1,
-            toolBodies: 'on-demand',
-          });
-          const boundProvider = detail.provider ?? detail.session.provider;
-          if (boundProvider) {
-            effectiveSettings = await providerStore.sanitizeProxySettings(
-              boundProvider,
-              effectiveSettings,
-              detail.replySelection?.model,
-            );
-          }
-        } catch (error) {
-          req.log.warn(
-            {
-              session: req.params.id,
-              operationId: requestId,
-              code: error instanceof PierError ? error.code : 'session_read_failed',
-            },
-            'pier.send.proxy_effort_context_unavailable',
-          );
-          effectiveSettings = stripEffortSetting(effectiveSettings);
-        }
-      }
-      if (!shareGrants.has(req)) {
-        await routingService.assertSessionMessageAllowed(req, req.params.id, effectiveSettings);
-      }
+
       const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
         const target = { sessionId: req.params.id, requestId };
         const mode = delivery?.mode ?? 'start';
@@ -262,6 +423,7 @@ export function registerMessageRoutes(
           throw error;
         }
       };
+
       if (service instanceof FederatedService && parseRemote(req.params.id)) {
         if (text.length > 64_000)
           throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
@@ -273,34 +435,47 @@ export function registerMessageRoutes(
                 return Object.keys(rest).length > 0 ? rest : undefined;
               })()
             : effectiveSettings;
-        const remoteReceipt = await dispatch(async (begin) => {
-          begin();
-          const result = await dispatchRemoteMessage(
-            service,
-            req.params.id,
-            requestId,
-            {
-              text,
-              ...(delivery && { delivery }),
-              ...(images?.length && { images }),
-              ...(remoteSettings && { settings: remoteSettings }),
-            },
-            effectiveSettings?.permissionMode,
-          );
-          appliedPermission = result.appliedPermission;
-          return result.receipt;
-        });
+        let remoteReceipt: Receipt;
+        try {
+          remoteReceipt = await dispatch(async (begin) => {
+            begin();
+            const result = await dispatchRemoteMessage(
+              service,
+              req.params.id,
+              requestId,
+              {
+                text,
+                ...(delivery && { delivery }),
+                ...(images?.length && { images }),
+                ...(remoteSettings && { settings: remoteSettings }),
+              },
+              effectiveSettings?.permissionMode,
+            );
+            appliedPermission = result.appliedPermission;
+            return result.receipt;
+          });
+        } catch (error) {
+          if (
+            allowAutoQueue &&
+            error instanceof PierError &&
+            (error.code === 'send_in_progress' || error.code === 'session_in_use')
+          ) {
+            return await enqueueToDaemon();
+          }
+          throw error;
+        }
         if (appliedPermission) {
           await journal.rememberSessionPermissionMode(req.params.id, appliedPermission, {
             expectedRevision: enforced.permissionRevision,
           });
         }
         await commitSendDelivered();
+        sessionQueue.notifySessionIdleHint(req.params.id);
         return remoteReceipt;
       }
+
       if (await hub?.store.operationRoute(requestId))
         throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-      const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
       // Authorize before serving a retained receipt, including after a change of project scope.
       const { cwd, agent, deliver } = await service.prepareSend(
         req.params.id,
@@ -311,36 +486,52 @@ export function registerMessageRoutes(
         delivery,
       );
       const fingerprints = preparedImages?.fingerprints;
-      const receipt = await dispatch((begin) =>
-        journal.dispatch(
-          req.params.id,
-          text,
-          requestId,
-          async () => {
-            // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
-            begin();
-            if (isHumanSend && humanSendLifecycleListeners.size) {
-              await journal.savePendingOperationSecurity(requestId, {
-                humanSend: { delivery: delivery?.mode ?? 'start' },
-              });
-            }
-            req.log.info({ session: req.params.id, operationId: requestId }, 'pier.send.dispatch');
-            return deliver(sessionStream(events, { id: req.params.id, cwd, agent }, requestId));
-          },
-          {
-            cwd,
-            kind: 'message',
-            images: fingerprints,
-            settings: effectiveSettings,
-            identitySettings: settings ?? null,
-            delivery,
-            ...(enforced.permissionRevision !== undefined && {
-              permissionRevision: enforced.permissionRevision,
-            }),
-          },
-        ),
-      );
+      let receipt: Receipt;
+      try {
+        receipt = await dispatch((begin) =>
+          journal.dispatch(
+            req.params.id,
+            text,
+            requestId,
+            async () => {
+              // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
+              begin();
+              if (isHumanSend && humanSendLifecycleListeners.size) {
+                await journal.savePendingOperationSecurity(requestId, {
+                  humanSend: { delivery: delivery?.mode ?? 'start' },
+                });
+              }
+              req.log.info(
+                { session: req.params.id, operationId: requestId },
+                'pier.send.dispatch',
+              );
+              return deliver(sessionStream(events, { id: req.params.id, cwd, agent }, requestId));
+            },
+            {
+              cwd,
+              kind: 'message',
+              images: fingerprints,
+              settings: effectiveSettings,
+              identitySettings: settings ?? null,
+              delivery,
+              ...(enforced.permissionRevision !== undefined && {
+                permissionRevision: enforced.permissionRevision,
+              }),
+            },
+          ),
+        );
+      } catch (error) {
+        if (
+          allowAutoQueue &&
+          error instanceof PierError &&
+          (error.code === 'send_in_progress' || error.code === 'session_in_use')
+        ) {
+          return await enqueueToDaemon();
+        }
+        throw error;
+      }
       await commitSendDelivered();
+      sessionQueue.notifySessionIdleHint(req.params.id);
       req.log.info(
         {
           session: req.params.id,

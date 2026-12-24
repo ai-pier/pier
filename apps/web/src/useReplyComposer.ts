@@ -48,7 +48,7 @@ import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
 import { deriveComposerRecovery } from './composer-recovery.ts';
-import { deriveComposerSendDisabled } from './composer-send-state.ts';
+import { deriveComposerQueueState, deriveComposerSendDisabled } from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
 import {
   SETTINGS_CONFLICT_CODE,
@@ -116,7 +116,6 @@ export function useReplyComposer({
     operationOptions,
     shortcutsActive,
   });
-  const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const mountedNamespace = useRef(getDraftStorageNamespace());
@@ -311,15 +310,19 @@ export function useReplyComposer({
     !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
   const compactStagedSettings = compactReplySettings(draft.settings);
   const hasStagedSettings = !!compactStagedSettings;
-  // Settings are held for the next turn whenever this send targets a live turn
-  // (explicit steer/queue or a running activity the adapter will steer
-  // implicitly) or the route does not permit configuration. The running-state
-  // guard also covers a stale `canConfigureReply` snapshot.
+  const { occupied, occupiedBlocked, canSteer, canDaemonQueue, canQueue, queue, readOnly } =
+    deriveComposerQueueState({
+      detail,
+      pendingFork: Boolean(pendingFork),
+      preferredMode: sendMode,
+    });
   const settingsHeldForNextTurn =
     hasStagedSettings &&
     isActiveTurnInput({
       steerableTurnId,
       queueableTurnId,
+      canDaemonQueue,
+      preferQueue: queue,
       activityState: detail.session.activity.state,
     });
   const settingsPending =
@@ -349,9 +352,6 @@ export function useReplyComposer({
     removeDraftMention(id, targetSessionId);
   }
 
-  const canSteer = !!steerableTurnId && !pendingFork;
-  const canQueue = !!queueableTurnId && !pendingFork;
-  const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue;
   function updateText(text: string) {
     try {
       write(id, {
@@ -377,14 +377,13 @@ export function useReplyComposer({
     },
     readOnly || locked || busy || choosing || hasPayload || questions.expanded,
   );
-  const queue = canQueue && (!canSteer || sendMode === 'queue');
   const sendDisabled = deriveComposerSendDisabled({
     voiceActive: voice.active,
     hasPayload,
     stale,
     busy,
     locked,
-    occupied,
+    occupied: occupiedBlocked,
     choosing,
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
@@ -437,6 +436,7 @@ export function useReplyComposer({
     const decision = resolveReplySubmission({
       steerableTurnId,
       queueableTurnId,
+      canDaemonQueue,
       activityState: detail.session.activity.state,
       canConfigureReply: detail.canConfigureReply,
       preferQueue: queue,
@@ -542,6 +542,7 @@ export function useReplyComposer({
     livePermission,
     questions,
     occupied,
+    occupiedBlocked,
     isEn,
     draft,
     fileInput,
@@ -583,6 +584,7 @@ export function useReplyComposer({
     attach,
     removeMention,
     canSteer,
+    canQueue,
     readOnly,
     updateText,
     voice,
