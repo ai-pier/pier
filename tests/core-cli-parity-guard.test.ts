@@ -402,7 +402,11 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
   'POST /api/devices/maintenance':
     'Internal upgrade-guard maintenance broadcast over SSE/device-link',
   'POST /api/devices/lan-exposure/ca-download':
-    'Browser QR code for a one-time mobile download of the managed LAN root certificate',
+    'Browser QR code for temporary LAN CA setup on a phone',
+  'GET /api/devices/lan-exposure/ca.mobileconfig': 'Apple configuration profile for Safari',
+  'GET /api/devices/lan-exposure/ca.cer': 'DER certificate for Android file pickers',
+  'POST /api/devices/lan-exposure/ca-ticket': 'Issue a short-lived browser CA download ticket',
+  'GET /api/devices/lan-exposure/ca-ticket/:token/:filename': 'Native browser CA download',
   'POST /api/sessions/refresh': 'Web UI manual catalog force-refresh button',
   'POST /api/sessions/status': 'SDK/Web/plugin batch session-status hydration endpoint',
   'GET /api/sessions/:id/history': 'Web UI infinite-scroll transcript pagination cursor',

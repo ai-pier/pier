@@ -16,6 +16,8 @@ import { ensureLanCertificate, LanTlsManager } from '../apps/daemon/src/lan-tls.
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   derivePwaInstallState,
+  detectAndroidBrand,
+  detectMobileBrowser,
   detectBrowserInstallHint,
   detectClientPlatform,
   getLanCaTrustCommand,
@@ -233,6 +235,23 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     ),
     'linux',
   );
+
+  for (const [ua, brand] of [
+    ['Redmi', 'xiaomi'],
+    ['HONOR', 'huawei'],
+    ['Realme', 'oppo'],
+    ['iQOO', 'vivo'],
+    ['SM-S9280', 'samsung'],
+    ['Pixel 8', 'stock'],
+  ])
+    assert.equal(detectAndroidBrand('Android 14; ' + ua), brand);
+  for (const browser of ['MicroMessenger', 'Lark', 'DingTalk', 'QQ/8', 'Weibo', 'Aweme']) {
+    assert.equal(detectMobileBrowser('Android Chrome/131 ' + browser), 'in-app');
+  }
+  assert.equal(detectMobileBrowser('iPhone Safari/604.1'), 'ios');
+  assert.equal(detectMobileBrowser('Android Chrome/131 EdgA/131'), 'edge');
+  assert.equal(detectMobileBrowser('Android Chrome/131 MiuiBrowser/18'), 'other');
+  assert.equal(detectMobileBrowser('Android Chrome/131'), 'chrome');
 
   // 4b. One-click OS trust command generation and filename sanitization
   assert.equal(
@@ -488,6 +507,10 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       await page.getByRole('searchbox', { name: '搜索设置' }).fill('');
       await page.getByRole('button', { name: '返回应用' }).click();
       await page.locator('.transcript [data-message-id]').first().waitFor();
+
+      await page.getByTestId('command-palette-trigger').click();
+      await page.locator('[data-command-id="install-guide"]').waitFor();
+      await page.keyboard.press('Escape');
 
       // 4. Fire beforeinstallprompt: rail install button, Command Palette command, and Settings button all activate
       await page.evaluate(() => {
@@ -793,18 +816,25 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
       Object.defineProperty(navigator.serviceWorker, 'register', {
         configurable: true,
         value: () =>
-          Promise.reject(
-            new DOMException(
-              'Failed to register a ServiceWorker: An SSL certificate error occurred when fetching the script.',
-              'SecurityError',
-            ),
-          ),
+          localStorage.getItem('test-sw-trusted')
+            ? Promise.resolve({})
+            : Promise.reject(
+                new DOMException(
+                  'Failed to register a ServiceWorker: An SSL certificate error occurred when fetching the script.',
+                  'SecurityError',
+                ),
+              ),
       });
     }
   });
   const page = await context.newPage();
   await page.goto(`${exposed.origin}/#token=${journal.token}`);
-  await page.getByRole('button', { name: '设置' }).click();
+  const nav = page.getByTestId('nav-install-guide-btn');
+  await nav.locator('.rail-btn-dot.is-warn').waitFor();
+  await page.getByTestId('command-palette-trigger').click();
+  await page.locator('[data-command-id="install-guide"]').waitFor();
+  await page.keyboard.press('Escape');
+  await nav.click();
 
   const status = page.getByTestId('settings-pwa-status');
   await status.waitFor();
@@ -874,6 +904,117 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await guide.getByTestId('lan-ca-tab-ios').click();
   assert.equal(await guide.getByTestId('copy-lan-ca-action-btn').count(), 0);
   assert.equal(await guide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
+
+  assert.equal(await guide.locator('[data-testid="lan-ca-steps-ios"] li').count(), 4);
+  for (const [testId, suffix] of [
+    ['download-lan-ca-mobileconfig-btn', 'mobileconfig'],
+    ['download-lan-ca-btn', 'crt'],
+  ]) {
+    const [download, request] = await Promise.all([
+      page.waitForEvent('download', { timeout: 8000 }),
+      page.waitForRequest((req) => req.url().includes('/ca-ticket/'), { timeout: 8000 }),
+      guide.getByTestId(testId).click(),
+    ]);
+    assert.ok(request.isNavigationRequest());
+    assert.equal(request.headers().authorization, undefined);
+    assert.equal(new URL(request.url()).origin, exposed.origin);
+    assert.equal(download.url(), request.url());
+    assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.' + suffix);
+    const bytes = await readFile(await download.path());
+    if (suffix === 'mobileconfig') {
+      assert.match(bytes.toString(), /com\.apple\.security\.root/);
+    } else assert.equal(new X509Certificate(bytes).fingerprint256, exposed.caFingerprint);
+  }
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate((value) => {
+      document.documentElement.dataset.theme = value;
+    }, theme);
+    assert.ok(
+      await status.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth === innerWidth,
+      ),
+    );
+  }
+  const mobile = await context.newPage();
+  mobile.setDefaultTimeout(8000);
+  await mobile.setViewportSize({ width: 390, height: 844 });
+  await mobile.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Android 14; HONOR Chrome/131 EdgA/131',
+    });
+  });
+  await mobile.goto(`${exposed.origin}/#token=${journal.token}`);
+  await mobile.getByTestId('mobile-tab-more').click();
+  const entry = mobile.getByTestId('mobile-install-guide-btn');
+  await entry.getByText(/需先信任证书/).waitFor();
+  for (const theme of ['light', 'dark']) {
+    await mobile.evaluate((value) => {
+      document.documentElement.dataset.theme = value;
+    }, theme);
+    assert.ok(
+      await entry.evaluate(
+        (el) =>
+          el.getBoundingClientRect().top < innerHeight / 2 &&
+          el.scrollWidth <= el.clientWidth &&
+          document.documentElement.scrollWidth === innerWidth,
+      ),
+    );
+  }
+  await entry.click();
+  const group = mobile.locator('#setting-group-desktop-app');
+  await group.getByTestId('lan-ca-steps-android').waitFor();
+  assert.ok(await group.evaluate((el) => el.getBoundingClientRect().top < innerHeight / 2));
+  assert.equal(await group.getByTestId('lan-ca-brand-huawei').getAttribute('aria-pressed'), 'true');
+  for (const [id, menu] of [
+    ['xiaomi', '更多设置'],
+    ['huawei', '从存储设备安装'],
+    ['oppo', '凭据存储'],
+    ['vivo', 'OriginOS'],
+    ['samsung', '从设备存储空间安装'],
+    ['stock', '更多安全与隐私'],
+  ]) {
+    await group.getByTestId('lan-ca-brand-' + id).click();
+    assert.ok((await group.getByTestId('lan-ca-android-path').innerText()).includes(menu));
+    await group.getByTestId('copy-lan-ca-search-btn').click();
+    assert.equal(
+      await mobile.evaluate(() =>
+        (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1),
+      ),
+      id === 'huawei' ? '从存储设备安装' : 'CA 证书',
+    );
+  }
+  const [cer] = await Promise.all([
+    mobile.waitForEvent('download'),
+    group.getByTestId('download-lan-ca-cer-btn').click(),
+  ]);
+  assert.equal(cer.suggestedFilename(), 'ai-pier-root-ca.cer');
+  assert.deepEqual(await readFile(await cer.path()), cert.raw);
+  for (const theme of ['light', 'dark']) {
+    await mobile.evaluate((value) => {
+      document.documentElement.dataset.theme = value;
+    }, theme);
+    assert.ok(
+      await group.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth === innerWidth,
+      ),
+    );
+  }
+  await mobile.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
+  await mobile.goto(`${exposed.origin}/#token=${journal.token}`);
+  await mobile.getByTestId('mobile-tab-more').click();
+  await entry.getByText(/添加到主屏幕/).waitFor();
+  await entry.click();
+  await group.getByTestId('pwa-just-trusted').waitFor();
+  assert.match(await group.innerText(), /添加到手机/);
+  await group.getByTestId('download-lan-ca-btn').waitFor();
+  await group.getByTestId('pwa-just-trusted').getByRole('button').click();
+  await mobile.reload();
+  await group.getByTestId('download-lan-ca-btn').waitFor();
+  assert.equal(await group.getByTestId('pwa-just-trusted').count(), 0);
+  await mobile.evaluate(() => localStorage.removeItem('test-sw-trusted'));
+  await mobile.close();
 
   // Simulate the SW certificate signal separately from failed event handshakes on a phone.
   const phone = await context.newPage();
@@ -1001,6 +1142,13 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await proxyBanner.getByTestId('lan-ca-external-note').waitFor();
   assert.equal(await proxyBanner.getByTestId('download-lan-ca-btn').count(), 0);
   assert.doesNotMatch(await proxyBanner.innerText(), /手机扫码下载根证书/);
+  // A trusted external HTTPS proxy also must not be misidentified as the managed LAN listener.
+  await proxyPage.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
+  await proxyPage.reload();
+  await proxyPage.locator('[data-testid="settings-pwa-status"][data-status="manual"]').waitFor();
+  assert.equal(await proxyPage.getByTestId('download-lan-ca-btn').count(), 0);
+  assert.equal(await proxyPage.getByTestId('create-lan-ca-qr').count(), 0);
+  await proxyPage.evaluate(() => localStorage.removeItem('test-sw-trusted'));
   await proxyPage.close();
 
   // Case B: built-in LAN HTTPS disabled (CA remains on disk), external reverse proxy still hides Pier CA

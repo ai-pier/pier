@@ -138,6 +138,7 @@ export function Workspace({
     sidePaneOpen,
     mainShortcutsActive,
   } = useSidePaneTabs(sessions);
+  const [settingsFocus, setSettingsFocus] = useState<string>();
   const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
   const [sidebarScrollEl, setSidebarScrollEl] = useState<HTMLDivElement | null>(null);
   const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
@@ -172,7 +173,12 @@ export function Workspace({
   useEffect(() => {
     if (showCompose && !composeMounted) setComposeMounted(true);
   }, [showCompose, composeMounted]);
+  const openInstallGuide = () => {
+    setSettingsFocus('desktop-app');
+    selectView('settings');
+  };
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
+    if (next === 'settings') setSettingsFocus(undefined);
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
   };
@@ -402,6 +408,7 @@ export function Workspace({
               api={confirmedAdmin ? api : undefined}
               view={view}
               onChangeView={navigateView}
+              onOpenInstallGuide={openInstallGuide}
               onOpenSession={openInConsole}
               sessions={sessions}
               dismissals={dismissals}
@@ -449,6 +456,7 @@ export function Workspace({
             {view === 'settings' && (
               <Suspense fallback={null}>
                 <SettingsPage
+                  focusGroup={settingsFocus}
                   client={api}
                   sendMode={sendMode}
                   editorMarkdown={editorMarkdown}
@@ -602,6 +610,7 @@ export function Workspace({
             theme={theme}
             onToggleTheme={onToggleTheme}
             onViewTap={navigateView}
+            onOpenInstallGuide={openInstallGuide}
             onConsoleAttention={attentionTriage.jumpToAttention}
             onConsoleHome={openMobileConsole}
             onMoreTap={openMobileMore}

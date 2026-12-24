@@ -270,7 +270,9 @@ export class LanTlsManager {
         );
       }
       closeLanCaDownload(this.caDownload);
-      const { server, download } = await startLanCaDownload(source.bindHost, source.ca);
+      const { server, download } = await startLanCaDownload(source.bindHost, source.ca, {
+        workspaceOrigin: this.origin(),
+      });
       this.caDownload = server;
       server.once('close', () => {
         if (this.caDownload === server) this.caDownload = undefined;

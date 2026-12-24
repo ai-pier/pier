@@ -23,6 +23,7 @@ export interface MobileMorePageProps {
   onOpenProviders(): void;
   onOpenPlugins(): void;
   onOpenSettings(): void;
+  onOpenInstallGuide?: () => void;
 }
 
 function MoreRow({
@@ -85,8 +86,9 @@ export function MobileMorePage({
   onOpenProviders,
   onOpenPlugins,
   onOpenSettings,
+  onOpenInstallGuide,
 }: MobileMorePageProps) {
-  const { isEn } = useLocale();
+  const { isEn, pick } = useLocale();
   const pwa = usePwaInstall({ disabled: demo });
   const access = useWorkspaceAccess(api);
   const devicesQuery = useQuery({
@@ -125,6 +127,31 @@ export function MobileMorePage({
       <header className="mobile-more-header">
         <h1>{isEn ? 'More' : '更多'}</h1>
       </header>
+
+      {pwa.status !== 'installed' && pwa.status !== 'unavailable' && (
+        <div className="mobile-more-group mobile-more-list mobile-install">
+          {pwa.status === 'prompt-ready' ? (
+            <MoreRow
+              icon="download"
+              title={pick('安装独立应用', 'Install app')}
+              summary={pick('以独立窗口快速启动', 'Add to home screen / desktop')}
+              testId="mobile-install-pwa-btn"
+              onClick={() => void pwa.install()}
+            />
+          ) : (
+            <MoreRow
+              icon={pwa.status === 'cert-untrusted' ? 'shield' : 'download'}
+              title={
+                pwa.status === 'cert-untrusted'
+                  ? pick('安装到主屏幕 · 需先信任证书', 'Install · Trust certificate first')
+                  : pick('添加到主屏幕 / 证书指引', 'Add to Home Screen / Certificates')
+              }
+              testId="mobile-install-guide-btn"
+              onClick={onOpenInstallGuide ?? onOpenSettings}
+            />
+          )}
+        </div>
+      )}
 
       {overflowViews.length > 0 && (
         <div className="mobile-more-group">
@@ -188,15 +215,6 @@ export function MobileMorePage({
             summary={hasPendingUpdate ? (isEn ? 'Update available' : '有可用更新') : undefined}
             onClick={onOpenSettings}
           />
-          {pwa.status === 'prompt-ready' && (
-            <MoreRow
-              icon="download"
-              title={isEn ? 'Install app' : '安装独立应用'}
-              summary={isEn ? 'Add to home screen / desktop' : '以独立窗口快速启动'}
-              testId="mobile-install-pwa-btn"
-              onClick={() => void pwa.install()}
-            />
-          )}
         </div>
       </div>
     </section>

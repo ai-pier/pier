@@ -31,6 +31,7 @@ export interface MobileChromeProps {
   onConsoleAttention(): void;
   onConsoleHome(): void;
   onMoreTap(): void;
+  onOpenInstallGuide?: () => void;
   onNewChat(): void;
   onPrewarmNewSession?(): void;
   onOpenSession(sessionId: string): void;
@@ -55,6 +56,7 @@ export function MobileChrome({
   onConsoleAttention,
   onConsoleHome,
   onMoreTap,
+  onOpenInstallGuide,
   onNewChat,
   onPrewarmNewSession,
   onOpenSession,
@@ -93,6 +95,7 @@ export function MobileChrome({
             onOpenDevices={() => onOpenOverlay('devices')}
             onOpenProviders={() => onOpenOverlay('providers')}
             onOpenPlugins={() => onViewTap('plugins')}
+            onOpenInstallGuide={onOpenInstallGuide}
             onOpenSettings={() => onViewTap('settings')}
           />
         </Suspense>

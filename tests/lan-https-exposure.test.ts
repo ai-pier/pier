@@ -37,6 +37,10 @@ import {
   isLoopbackOriginUrl,
   resolveForwardedHttpsOrigin,
 } from '../apps/daemon/src/hub-origin-suggest.ts';
+import {
+  buildLanCaMobileConfig,
+  renderLanCaMobileGuideHtml,
+} from '../apps/daemon/src/lan-ca-mobile-guide.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import {
   detectLanIpv4,
@@ -611,59 +615,173 @@ test('only an admin on a hub can issue a LAN CA QR download, while authenticated
   assert.equal((await member.downloadLanCaCertificate()).pem, ca.certPem);
   assert.equal((await admin.lanExposure()).caDownloadAvailable, false);
   await assert.rejects(admin.createLanCaDownload(), { code: 'lan_ca_download_unavailable' });
+  await t.test(
+    'browser tickets grant only bounded public CA downloads without a Bearer',
+    async (t) => {
+      const prefix = '/api/devices/lan-exposure/';
+      const cert = new X509Certificate(ca.certPem);
+      const profile = buildLanCaMobileConfig(ca);
+      assert.match(profile, /<string>com.apple.security.root<\/string>/);
+      assert.match(
+        profile,
+        /<key>PayloadCertificateFileName<\/key>\s*<string>ai-pier-root-ca.cer<\/string>/,
+      );
+      const uuids = [
+        ...profile.matchAll(/<key>PayloadUUID<\/key>\s*<string>([a-f0-9-]{36})<\/string>/gi),
+      ];
+      assert.equal(new Set(uuids.map((m) => m[1])).size, 2);
+      const lines = /<data>([^<]+)<\/data>/.exec(profile)![1].trim().split('\n');
+      assert.ok(lines.slice(0, -1).every((line) => line.length === 76));
+      assert.deepEqual(Buffer.from(lines.join(''), 'base64'), cert.raw);
+      const escaped = { ...ca, subject: '<script>&"\'' };
+      assert.match(buildLanCaMobileConfig(escaped), /&lt;script&gt;&amp;&quot;&apos;/);
+      const html = renderLanCaMobileGuideHtml(escaped, {
+        path: '/test',
+        workspaceOrigin: 'javascript:alert(1)',
+      });
+      assert.doesNotMatch(html, /javascript:|<script>&|PRIVATE KEY/);
+      await assert.rejects(new PierClient({ baseUrl }).createLanCaBrowserTicket(), { status: 401 });
+      for (const ext of ['mobileconfig', 'cer', 'crt']) {
+        const url = baseUrl + prefix + 'ca.' + ext;
+        assert.equal((await fetch(url)).status, 401);
+        const direct = await fetch(url, { headers: { authorization: 'Bearer member' } });
+        assert.equal(direct.status, 200);
+        if (ext === 'mobileconfig') assert.equal(await direct.text(), profile);
+      }
+      assert.deepEqual(Buffer.from(await member.downloadLanCaCer()), cert.raw);
+      const ticket = await member.createLanCaBrowserTicket();
+      assert.equal(ticket.expiresIn, 60);
+      assert.match(ticket.token, /^[\w-]{32}$/);
+      const path = prefix + 'ca-ticket/' + ticket.token + '/';
+      assert.equal(ticket.mobileConfigUrl, path + 'ai-pier-root-ca.mobileconfig');
+      assert.equal((await fetch(baseUrl + path + 'ca.key')).status, 404);
+      assert.equal(
+        (await fetch(baseUrl + ticket.crtUrl.replace(ticket.token, 'unknown'))).status,
+        404,
+      );
+      assert.equal((await fetch(baseUrl + ticket.crtUrl + '?extra')).status, 404);
+      assert.equal((await fetch(baseUrl + ticket.crtUrl, { method: 'HEAD' })).status, 401);
+      assert.equal((await fetch(baseUrl + '/api/devices')).status, 401);
+      for (const [path, mime, body] of [
+        [ticket.mobileConfigUrl, 'application/x-apple-aspen-config', Buffer.from(profile)],
+        [ticket.cerUrl, 'application/pkix-cert', cert.raw],
+        [ticket.crtUrl, 'application/x-x509-ca-cert', Buffer.from(ca.certPem)],
+      ] as const) {
+        const res = await fetch(baseUrl + path);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('content-type'), mime);
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()), body);
+      }
+      assert.equal((await fetch(baseUrl + ticket.crtUrl)).status, 410);
+      const expiring = await admin.createLanCaBrowserTicket();
+      const now = Date.now();
+      const clock = t.mock.method(Date, 'now', () => now + 60_000);
+      assert.equal((await fetch(baseUrl + expiring.cerUrl)).status, 410);
+      clock.mock.restore();
+      const oldest = await admin.createLanCaBrowserTicket();
+      for (let i = 0; i < 64; i++) await admin.createLanCaBrowserTicket();
+      assert.equal((await fetch(baseUrl + oldest.crtUrl)).status, 404);
+    },
+  );
   store.join({ id: 'other-hub', origin: 'https://hub.example.test', token: 'test' });
   await assert.rejects(admin.createLanCaDownload(), { code: 'node_not_hub' });
+  await assert.rejects(member.createLanCaBrowserTicket(), { code: 'node_not_hub' });
+  await assert.rejects(member.downloadLanCaCer(), { code: 'node_not_hub' });
   store.leave();
 
-  await t.test('the independent HTTP port serves only the first exact private GET', async (t) => {
-    const host = detectLanIpv4();
-    if (!host) return t.skip('No RFC1918 IPv4 interface');
-    const status = await admin.enableLanExposure({ host, port: await freePort(host) });
-    assert.equal(status.caDownloadAvailable, true);
-    const ticket = await admin.createLanCaDownload();
-    const url = new URL(ticket.url);
-    assert.equal(url.protocol, 'http:');
-    assert.equal(url.hostname, host);
-    assert.ok(url.port && Number(url.port) !== status.port);
-    assert.match(url.pathname, /^\/[\w-]{32}\/ai-pier-root-ca\.crt$/);
-    assert.equal(ticket.expiresIn, 120);
-    assert.equal(ticket.fingerprint, new X509Certificate(ca.certPem).fingerprint256);
+  await t.test(
+    'the private HTTP port separates guide and file quotas and rejects other requests',
+    async (t) => {
+      const host = detectLanIpv4();
+      if (!host) return t.skip('No RFC1918 IPv4 interface');
+      const status = await admin.enableLanExposure({ host, port: await freePort(host) });
+      assert.equal(status.caDownloadAvailable, true);
+      const ticket = await admin.createLanCaDownload();
+      const url = new URL(ticket.url);
+      assert.equal(url.protocol, 'http:');
+      assert.equal(url.hostname, host);
+      assert.ok(url.port && Number(url.port) !== status.port);
+      assert.match(url.pathname, /^\/[\w-]{32}$/);
+      assert.equal(ticket.expiresIn, 180);
+      assert.equal(ticket.fingerprint, new X509Certificate(ca.certPem).fingerprint256);
 
-    const local = httpRequest(url, {
-      signal: AbortSignal.timeout(3_000),
-      localAddress: '127.0.0.1',
-      headers: { 'x-forwarded-for': host },
-    });
-    local.end();
-    await assert.rejects(once(local, 'response'));
-    const upgrade = httpRequest(url, { headers: { connection: 'Upgrade', upgrade: 'websocket' } });
-    upgrade.end();
-    await assert.rejects(once(upgrade, 'response'));
-    for (const [method, path] of [
-      ['HEAD', url.pathname],
-      ['POST', url.pathname],
-      ['GET', '/healthz'],
-      ['GET', '/api/devices/lan-exposure/ca.crt'],
-      ['GET', url.pathname + '?extra=1'],
-    ]) {
-      const denied = await fetch(url.origin + path, { method });
-      assert.equal(denied.status, 404);
-      assert.equal(await denied.text(), '');
-    }
+      const local = httpRequest(url, {
+        signal: AbortSignal.timeout(3_000),
+        localAddress: '127.0.0.1',
+        headers: { 'x-forwarded-for': host },
+      });
+      local.end();
+      await assert.rejects(once(local, 'response'));
+      const upgrade = httpRequest(url, {
+        headers: { connection: 'Upgrade', upgrade: 'websocket' },
+      });
+      upgrade.end();
+      await assert.rejects(once(upgrade, 'response'));
+      for (const [method, path] of [
+        ['HEAD', url.pathname],
+        ['POST', url.pathname],
+        ['GET', '/healthz'],
+        ['GET', '/api/devices/lan-exposure/ca.crt'],
+        ['GET', url.pathname + '?extra=1'],
+      ]) {
+        const denied = await fetch(url.origin + path, { method });
+        assert.equal(denied.status, 404);
+        assert.equal(await denied.text(), '');
+      }
 
-    const attempts = await Promise.allSettled([fetch(url), fetch(url)]);
-    const successes = attempts.flatMap((r) =>
-      r.status === 'fulfilled' && r.value.ok ? [r.value] : [],
-    );
-    assert.equal(successes.length, 1);
-    const [response] = successes;
-    assert.equal(response.headers.get('content-type'), 'application/x-x509-ca-cert');
-    assert.match(response.headers.get('content-disposition') ?? '', /ai-pier-root-ca\.crt/);
-    assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.equal(await response.text(), ca.certPem);
-    await assert.rejects(fetch(url));
-    assert.equal((await member.downloadLanCaCertificate()).pem, ca.certPem);
-  });
+      const guide = await fetch(url);
+      assert.equal(guide.headers.get('content-type'), 'text/html; charset=utf-8');
+      assert.equal(
+        guide.headers.get('content-security-policy'),
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      );
+      assert.equal(guide.headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(guide.headers.get('x-frame-options'), 'DENY');
+      assert.equal(guide.headers.get('cache-control'), 'no-store');
+      assert.equal(guide.headers.get('x-content-type-options'), 'nosniff');
+      const html = await guide.text();
+      for (const text of [
+        status.origin!,
+        ca.subject,
+        ca.fingerprint,
+        '证书信任设置',
+        '从存储设备安装',
+        '仍然安装',
+      ])
+        assert.ok(html.includes(text), text);
+      assert.doesNotMatch(html, /PRIVATE KEY|extra local content|<a [^>]*\bdownload\b/);
+      assert.equal((await fetch(ticket.url + '/')).status, 200);
+      for (const [path, mime, body] of [
+        [
+          ticket.mobileConfigUrl,
+          'application/x-apple-aspen-config',
+          Buffer.from(buildLanCaMobileConfig(ca)),
+        ],
+        [ticket.cerUrl, 'application/pkix-cert', new X509Certificate(ca.certPem).raw],
+        [ticket.certUrl, 'application/x-x509-ca-cert', Buffer.from(ca.certPem)],
+      ] as const) {
+        assert.ok(path && path.startsWith(ticket.url + '/'));
+        const res = await fetch(path);
+        assert.equal(res.headers.get('content-type'), mime);
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        assert.ok(res.headers.get('content-disposition')?.includes(path.split('/').at(-1)!));
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()), body);
+      }
+      for (let i = 0; i < 3; i++) assert.equal((await fetch(ticket.certUrl!)).status, 200);
+      assert.equal((await fetch(ticket.cerUrl!)).status, 410);
+      assert.equal((await fetch(ticket.mobileConfigUrl!)).status, 410);
+      assert.equal((await fetch(url)).status, 200);
+      const fresh = await admin.createLanCaDownload();
+      for (let i = 0; i < 20; i++) assert.equal((await fetch(fresh.url)).status, 200);
+      assert.equal((await fetch(fresh.url)).status, 410);
+      assert.equal((await fetch(fresh.certUrl!)).status, 200);
+      for (let i = 0; i < 10; i++) assert.equal((await fetch(fresh.url + '?extra')).status, 404);
+      await assert.rejects(fetch(fresh.url));
+      assert.equal((await member.downloadLanCaCertificate()).pem, ca.certPem);
+    },
+  );
 });
 
 test(
@@ -697,13 +815,13 @@ test(
 
     // The deadline must hold even before the expiry timer gets its turn.
     const now = Date.now();
-    const clock = t.mock.method(Date, 'now', () => now + 120_000);
+    const clock = t.mock.method(Date, 'now', () => now + 180_000);
     await assert.rejects(fetch(current));
     clock.mock.restore();
 
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const expiring = new URL((await manager.createLanCaDownload()).url);
-    t.mock.timers.tick(119_999);
+    t.mock.timers.tick(179_999);
     const pending = createConnection(Number(expiring.port), host);
     await once(pending, 'connect');
     const closed = once(pending, 'close').catch((err) => assert.equal(err.code, 'ECONNRESET'));
@@ -1401,6 +1519,12 @@ test(
     assert.equal(await pairBtn.isDisabled(), true);
     assert.equal(await inviteBtn.isDisabled(), true);
 
+    // This window caches /devices before LAN is enabled in the other window.
+    const settings = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    settings.setDefaultTimeout(8000);
+    await settings.goto(hubUrl + '/#token=' + journal.token);
+    await settings.getByTestId('command-palette-trigger').waitFor();
+
     // 2. Click one-click "一键开启局域网 HTTPS 入口"
     await dialog.getByTestId('devices-enable-lan-https').click();
     const originInput = dialog.getByLabel('工作区地址');
@@ -1438,16 +1562,94 @@ test(
     assert.equal(url.hostname, detectedIp);
     assert.equal(url.protocol, 'http:');
     assert.ok((await qr.innerText()).includes(downloadedCert.fingerprint256));
-    const phone = await browser.newPage({ viewport: { width: 390, height: 844 } });
-    const file = phone.waitForEvent('download');
-    await phone
-      .goto(url.href)
-      .catch((error: Error) => assert.match(error.message, /Download is starting/));
-    const mobileDownload = await file;
+    const phone = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; HONOR) MicroMessenger/8',
+    });
+    phone.setDefaultTimeout(5000);
+    await phone.goto(url.href);
+    await phone.locator('#embedded').waitFor();
+    assert.equal(await phone.locator('#term').textContent(), '从存储设备安装');
+    assert.equal(await phone.locator('#workspace').getAttribute('href'), expectedOrigin);
+    await phone.locator('#copy-link').click();
+    assert.equal(await phone.locator('#copy-link').textContent(), '已复制');
+    assert.equal(await phone.locator('nav button').count(), 7);
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await phone.emulateMedia({ colorScheme });
+      for (const width of [320, 390, 430]) {
+        await phone.setViewportSize({ width, height: 844 });
+        for (const id of ['ios', 'xiaomi', 'huawei', 'oppo', 'vivo', 'samsung', 'stock']) {
+          await phone.locator('[data-id="' + id + '"]').click();
+          assert.ok(await phone.locator(id === 'ios' ? '#ios' : '#android').isVisible());
+          assert.equal(
+            await phone.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+            0,
+            id + width + colorScheme,
+          );
+        }
+      }
+    }
+    assert.equal(await phone.locator('#ios a[download]').count(), 0);
+    const [mobileDownload] = await Promise.all([
+      phone.waitForEvent('download'),
+      phone.locator('#android a.primary').click(),
+    ]);
     assert.equal(mobileDownload.suggestedFilename(), 'ai-pier-root-ca.crt');
     const mobileCa = new X509Certificate(await readFile(await mobileDownload.path()));
     assert.equal(mobileCa.fingerprint256, downloadedCert.fingerprint256);
     await phone.close();
+
+    const iphone = await browser.newPage({
+      userAgent: 'iPhone Safari/604.1',
+      viewport: { width: 320, height: 640 },
+    });
+    await iphone.goto(url.href + '/');
+    assert.ok(await iphone.locator('#ios').isVisible());
+    assert.equal(await iphone.locator('#embedded').isVisible(), false);
+    const [profile] = await Promise.all([
+      iphone.waitForEvent('download'),
+      iphone.locator('#ios a.primary').click(),
+    ]);
+    assert.equal(profile.suggestedFilename(), 'ai-pier-root-ca.mobileconfig');
+    const xml = await readFile(await profile.path(), 'utf8');
+    const data = await iphone.evaluate(
+      (value) =>
+        new DOMParser()
+          .parseFromString(value, 'application/xml')
+          .querySelector('plist > dict > array > dict > data')?.textContent,
+      xml,
+    );
+    assert.ok(data);
+    assert.deepEqual(Buffer.from(data, 'base64'), downloadedCert.raw);
+    await iphone.close();
+
+    // Manual mode must refresh stale /devices even without opening the Devices dialog.
+    await settings.getByTestId('command-palette-trigger').click();
+    await Promise.all([
+      settings.waitForResponse(hubUrl + '/api/devices'),
+      settings.locator('[data-command-id="install-guide"]').click(),
+    ]);
+    await settings.setViewportSize({ width: 390, height: 844 });
+    const control = settings.getByTestId('settings-pwa-status');
+    await control.getByTestId('create-lan-ca-qr').click();
+    assert.equal(await control.getAttribute('data-status'), 'manual');
+    await control.getByTestId('lan-ca-qr-fingerprint').waitFor();
+    await control.getByTestId('download-lan-ca-btn').waitFor();
+    assert.ok(await control.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await settings.evaluate(() => {
+      window.dispatchEvent(
+        Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
+          prompt: async () => {},
+          userChoice: Promise.resolve({ outcome: 'dismissed' }),
+        }),
+      );
+    });
+    await settings
+      .locator('[data-status="prompt-ready"] [data-testid="create-lan-ca-qr"]')
+      .waitFor();
+    await settings.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
+    await settings.locator('[data-status="installed"] [data-testid="create-lan-ca-qr"]').waitFor();
+    await settings.close();
 
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');
     await suggestedHint.waitFor();

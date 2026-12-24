@@ -33,6 +33,7 @@ export function CommandBar({
   onToggleTheme,
   onOpenDevices,
   onOpenProviders,
+  onOpenInstallGuide,
 }: {
   api?: Pick<PierClient, 'requestJson'>;
   isAdmin?: boolean;
@@ -47,6 +48,7 @@ export function CommandBar({
   onToggleTheme(): void;
   onOpenDevices(): void;
   onOpenProviders(): void;
+  onOpenInstallGuide?: () => void;
 }) {
   const { isEn } = useLocale();
   const plugins = usePlugins();
@@ -64,6 +66,19 @@ export function CommandBar({
   const { status: pwaStatus, install: installPwa } = pwa;
   const paletteCommands = useMemo<readonly PierRegisteredCommand[]>(() => {
     const items: PierRegisteredCommand[] = [...sessionCommands, ...basePaletteCommands];
+    if ((pwaStatus === 'cert-untrusted' || pwaStatus === 'manual') && onOpenInstallGuide) {
+      items.push({
+        id: 'install-guide',
+        key: 'host:install-guide',
+        pluginId: 'host',
+        title: isEn ? 'Install app & trust certificate' : '安装应用与证书指引',
+        subtitle: isEn
+          ? 'PWA setup for computers and phones'
+          : 'PWA 安装、手机扫码与根证书信任步骤',
+        group: isEn ? 'App' : '应用',
+        run: onOpenInstallGuide,
+      });
+    }
     if (pwaStatus !== 'prompt-ready') return items;
     return [
       ...items,
@@ -81,7 +96,7 @@ export function CommandBar({
         },
       },
     ];
-  }, [sessionCommands, basePaletteCommands, installPwa, isEn, pwaStatus]);
+  }, [sessionCommands, basePaletteCommands, installPwa, isEn, pwaStatus, onOpenInstallGuide]);
   const autoUpdateQuery = useAutoUpdateStatus(api, !demo && Boolean(api) && isAdmin);
   const hasPendingUpdate = Boolean(autoUpdateQuery.data?.hasUpdate);
   const settingsLabel = isEn ? 'Settings' : '设置';
@@ -204,6 +219,20 @@ export function CommandBar({
           <span className="rail-label">{isEn ? 'Devices' : '设备'}</span>
         </button>
 
+        {pwa.status === 'cert-untrusted' && onOpenInstallGuide && (
+          <button
+            type="button"
+            className="rail-btn"
+            onClick={onOpenInstallGuide}
+            aria-label={isEn ? 'Install app and trust certificate' : '安装应用与证书指引'}
+            title={isEn ? 'Trust the certificate before installing' : '安装前需先信任证书'}
+            data-testid="nav-install-guide-btn"
+          >
+            <Icon name="download" size={16} />
+            <span className="rail-label">{isEn ? 'Install' : '安装'}</span>
+            <span className="rail-btn-dot is-warn" aria-hidden="true" />
+          </button>
+        )}
         {pwa.status === 'prompt-ready' && (
           <button
             type="button"

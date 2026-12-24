@@ -289,3 +289,73 @@
   color: var(--accent);
   cursor: pointer;
 }
+
+.rail-btn-dot.is-warn {
+  background: var(--status-waiting, #d97706);
+}
+
+#setting-group-desktop-app {
+  scroll-margin-top: 14px;
+  overflow-wrap: anywhere;
+}
+
+.lan-ca-search,
+.lan-ca-trusted {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-canvas));
+  color: var(--ink-primary);
+  font-size: 13px;
+}
+
+.lan-ca-search strong {
+  color: var(--accent);
+}
+
+.lan-ca-trusted {
+  background: var(--tone-running-bg);
+  color: var(--tone-running);
+}
+
+.lan-ca-guide,
+.lan-ca-qr {
+  overflow-wrap: anywhere;
+}
+
+.pwa-install-control .lan-ca-qr {
+  flex: none;
+  width: 100%;
+}
+
+.lan-ca-qr svg {
+  max-width: 100%;
+  height: auto;
+}
+
+@media (max-width: 760px) {
+  .mobile-install .mobile-more-row-title,
+  .mobile-install .mobile-more-row-icon {
+    color: var(--accent);
+    white-space: normal;
+  }
+
+  .lan-ca-actions button,
+  .lan-ca-secondary-btn,
+  .lan-ca-tab,
+  .lan-ca-search button,
+  .pwa-install-control .pwa-status-pill {
+    min-height: 36px;
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .lan-ca-steps,
+  .lan-ca-tab,
+  .lan-ca-summary {
+    font-size: 13px;
+  }
+}
