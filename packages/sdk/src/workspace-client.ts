@@ -28,7 +28,7 @@ import type {
   SessionList,
   UpsertProviderInput,
 } from '@ai-pier/core';
-import { PierClientError } from './transport.ts';
+import { PierClientError, wrapWriteTransportError } from './transport.ts';
 import { WorkspaceDeviceClient } from './workspace-device-client.ts';
 import type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 import type {
@@ -408,7 +408,13 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
     return this.workspaceTool<Receipt>('workspace_session_create', {
       ...input,
       pierMcp: input.pierMcp ?? 'read-write',
-    });
+    }).catch((error: unknown) =>
+      wrapWriteTransportError(
+        error,
+        input.requestId,
+        '未收到跨设备建会话回执，请按操作标识核对操作状态。',
+      ),
+    );
   }
 
   async findWorkspaceSessions(query = '', { signal, ...options }: WorkspaceSearchOptions = {}) {

@@ -542,7 +542,7 @@ export function registerDispatchRoute(
             ['delivery_unknown', 'plugin_binding_failed'].includes(error.code)
           )
         )
-          await cleanupWorktree(worktree, { cancel: true });
+          await cleanupWorktree(worktree, { cancel: true, authorizeDirectory });
         throw error;
       }
       const childSessionId = receipt.sessionId;

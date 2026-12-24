@@ -203,7 +203,7 @@ export class FederatedService extends PierService {
   }
   override async observe(
     onChange: (id: string, change: NativeChange) => void,
-    onError: (agent: Agent, error: unknown) => void,
+    onError: (agent: Agent, error: unknown, sessionId?: string) => void,
   ) {
     return super.observe(onChange, onError);
   }

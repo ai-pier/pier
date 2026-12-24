@@ -42,7 +42,8 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
   const repo = join(dir, 'repo');
   const worktreeBase = join(dir, 'copies');
   await mkdir(repo);
-  await git(repo, 'init', '-b', 'main');
+  await git(repo, 'init');
+  await git(repo, 'checkout', '-b', 'main');
   await writeFile(join(repo, 'file.txt'), 'original');
   await git(repo, 'add', '.');
   await git(repo, 'commit', '-m', 'initial baseline');
@@ -431,13 +432,16 @@ for (const backend of ['SQLite', 'PGlite']) {
         assert.equal(replay.worktree?.path, path);
         assert.equal(launches.size, count);
         assert.equal(
-          await git(repo, 'branch', '--list', 'pier/*'),
-          '+ pier/' + requestId.slice(0, 12),
+          await git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/pier/*'),
+          'pier/' + requestId.slice(0, 12),
         );
         await assert.rejects(dispatch({ ...opts, text: 'Different' }), {
           code: 'request_conflict',
         });
-        assert.equal(await git(path, 'branch', '--show-current'), first.delegation.worktreeBranch);
+        assert.equal(
+          await git(path, 'symbolic-ref', '--short', 'HEAD'),
+          first.delegation.worktreeBranch,
+        );
       },
     );
     await t.test(
@@ -602,11 +606,11 @@ test('manual cleanup verifies ownership and the merge target before removing the
     code: 'worktree_unmerged',
   });
   await git(repo, 'merge', '--ff-only', d.worktreeBranch!);
-  await git(d.cwd!, 'switch', '--detach');
+  await git(d.cwd!, 'checkout', '--detach');
   await assert.rejects(client.cleanupDelegationWorktree(d.id, { targetBranch: 'main' }), {
     code: 'worktree_unmanaged',
   });
-  await git(d.cwd!, 'switch', d.worktreeBranch!);
+  await git(d.cwd!, 'checkout', d.worktreeBranch!);
   await client.cleanupDelegationWorktree(d.id, { targetBranch: 'main' });
   assert.equal(
     (await client.listDelegations()).find((item) => item.id === d.id)?.worktreeManaged,

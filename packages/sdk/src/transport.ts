@@ -19,6 +19,53 @@ export class PierClientError extends Error {
   }
 }
 
+function extractTransportCauseCode(error: unknown, depth = 0): string | undefined {
+  if (depth > 4 || !error || typeof error !== 'object') return undefined;
+  const rec = error as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (typeof rec.code === 'string' && rec.code) return rec.code;
+  if (Array.isArray(rec.errors) && rec.errors.length > 0) {
+    const codes = rec.errors
+      .map((item) => extractTransportCauseCode(item, depth + 1))
+      .filter((code): code is string => Boolean(code));
+    if (codes.length > 0) {
+      return codes.every((code) => code === 'ECONNREFUSED')
+        ? 'ECONNREFUSED'
+        : (codes.find((code) => code !== 'ECONNREFUSED') ?? codes[0]);
+    }
+  }
+  return rec.cause !== undefined ? extractTransportCauseCode(rec.cause, depth + 1) : undefined;
+}
+
+/**
+ * Normalize raw fetch/socket failures on idempotent write endpoints so callers
+ * never lose `requestId` or confuse post-connect timeouts with a clean refusal.
+ */
+export function wrapWriteTransportError(
+  error: unknown,
+  requestId: string | undefined,
+  unknownMessage: string,
+  signal?: AbortSignal,
+): never {
+  if (error instanceof PierClientError || signal?.aborted) throw error;
+  const causeCode = extractTransportCauseCode(error);
+  if (causeCode === 'ECONNREFUSED') {
+    throw new PierClientError(
+      'local_daemon_unavailable',
+      '无法连接本机 Pier 服务，请确认服务正在运行。',
+      503,
+      requestId,
+      { causeCode },
+    );
+  }
+  throw new PierClientError(
+    'delivery_unknown',
+    unknownMessage,
+    502,
+    requestId,
+    causeCode ? { causeCode } : undefined,
+  );
+}
+
 export class PierTransport {
   protected readonly base: string;
   protected readonly token: string;

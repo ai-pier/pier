@@ -30,6 +30,84 @@ export interface GitBaseline {
 }
 
 const execute = promisify(execFile);
+
+export interface WorktreeGitFailureDetails {
+  command: string;
+  subcommand?: string;
+  exitCode?: number;
+  signal?: string;
+  errno?: string;
+  stderr?: string;
+}
+
+const MAX_GIT_STDERR_CHARS = 240;
+
+function sanitizeGitStderr(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let text = raw
+    .replace(/\r?\n+/g, ' | ')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  const home = homedir();
+  if (home && home.length > 3 && home !== '/') {
+    const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    text = text.replace(new RegExp(escaped, 'g'), '~');
+  }
+  text = text
+    .replace(/\/data\d+\/home\/[^/\s'"`\\,;:)}\]]+/g, '~')
+    .replace(/\/home\/[^/\s'"`\\,;:)}\]]+/g, '~')
+    .replace(/\/Users\/[^/\s'"`\\,;:)}\]]+/g, '~')
+    .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1<redacted>@')
+    .replace(
+      /((?:authorization|bearer|token|password|passwd|secret|api[_-]?key)\s*[:=]\s*)\S+/gi,
+      '$1<redacted>',
+    );
+  if (text.length > MAX_GIT_STDERR_CHARS) {
+    text = text.slice(0, MAX_GIT_STDERR_CHARS - 1) + '…';
+  }
+  return text;
+}
+
+function buildWorktreeGitFailure(
+  args: readonly string[],
+  error: unknown,
+): { message: string; details: WorktreeGitFailureDetails } {
+  const rec = (error && typeof error === 'object' ? error : {}) as {
+    stderr?: unknown;
+    code?: unknown;
+    signal?: unknown;
+  };
+  const command = args[0] ?? 'git';
+  const rawSub = args[1];
+  const subcommand = rawSub && /^[a-z0-9-]+$/i.test(rawSub) ? rawSub : undefined;
+  const exitCode = typeof rec.code === 'number' ? rec.code : undefined;
+  const errno = typeof rec.code === 'string' ? rec.code : undefined;
+  const signal = typeof rec.signal === 'string' ? rec.signal : undefined;
+  const stderr = sanitizeGitStderr(rec.stderr);
+  const details: WorktreeGitFailureDetails = {
+    command,
+    ...(subcommand && { subcommand }),
+    ...(exitCode !== undefined && { exitCode }),
+    ...(signal && { signal }),
+    ...(errno && { errno }),
+    ...(stderr && { stderr }),
+  };
+  const label = subcommand ? `git ${command} ${subcommand}` : `git ${command}`;
+  const reason =
+    stderr ??
+    (errno
+      ? `errno=${errno}`
+      : signal
+        ? `signal=${signal}`
+        : exitCode !== undefined
+          ? `exit=${exitCode}`
+          : undefined);
+  const message = reason ? `无法执行 ${label}：${reason}` : `无法执行 ${label}。`;
+  return { message, details };
+}
+
 async function git(cwd: string, ...args: string[]) {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')),
@@ -55,7 +133,8 @@ async function git(cwd: string, ...args: string[]) {
       stderr?.startsWith('fatal: this operation must be run in a work tree')
     )
       throw new PierError('not_a_git_repo', '新建工作副本需要本地 Git 工作目录。');
-    throw new PierError('worktree_git_failed', '无法执行 git ' + args[0] + '。', 409);
+    const failure = buildWorktreeGitFailure(args, error);
+    throw new PierError('worktree_git_failed', failure.message, 409, undefined, failure.details);
   }
 }
 
@@ -115,16 +194,19 @@ export async function collectDiffFromCommit(
 }
 
 async function worktrees(root: string) {
-  const list = await git(root, 'worktree', 'list', '--porcelain', '-z');
+  // Standard `--porcelain` (Git >= 2.7) paired with `core.quotePath=false` works across
+  // Git 2.20+ (whereas `worktree list -z` requires Git >= 2.36).
+  const list = await git(root, 'worktree', 'list', '--porcelain');
   return list
-    .split('\0\0')
+    .split(/\r?\n\r?\n/)
     .filter(Boolean)
     .map((entry) => {
-      const lines = entry.split('\0');
+      const lines = entry.split(/\r?\n/).filter(Boolean);
       const value = (prefix: string) =>
         lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
       return { path: value('worktree '), branch: value('branch '), head: value('HEAD ') };
-    });
+    })
+    .filter((entry) => Boolean(entry.path));
 }
 
 async function resolveBranch(root: string, name: string) {

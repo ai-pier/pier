@@ -413,6 +413,7 @@ export class PierService {
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(session)) {
       this.observeScopes.forget(id);
+      this.observeScopes.rememberFailure(id, this.ownership.generation);
       this.visibilityExcluded.add(id);
       return notFound();
     }
@@ -460,7 +461,7 @@ export class PierService {
 
   async observe(
     onChange: (id: string, change: NativeChange) => void,
-    onError: (agent: Agent, error: unknown) => void,
+    onError: (agent: Agent, error: unknown, sessionId?: string) => void,
   ) {
     const stops = await Promise.all(
       [...this.bindings].map(async ([source, adapter]) => {
@@ -483,7 +484,7 @@ export class PierService {
                 return { id, cwd: session.cwd, agent: adapter.agent };
               },
               onVisible: onChange,
-              onError: (error) => onError(adapter.agent, error),
+              onError: (error) => onError(adapter.agent, error, id),
             });
           });
         } catch (error) {

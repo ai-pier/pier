@@ -112,6 +112,10 @@ export class ObserveScopeCache {
 
   rememberFailure(id: string, generation: number | undefined, expectedToken?: number): boolean {
     if (expectedToken !== undefined && this.token(id) !== expectedToken) return false;
+    // Never let a stale failure overwrite an unexpired positive scope established
+    // concurrently in the same ownership generation (e.g. create() finishing while
+    // an early observe probe was still in flight).
+    if (this.lookup(id, generation)?.ok) return false;
     this.put(id, {
       ok: false,
       generation,
@@ -193,7 +197,11 @@ export class ObserveScopeCache {
       },
       (error: unknown) => {
         if (this.pending.get(id) === record) this.pending.delete(id);
-        this.rememberFailure(id, generation(), capturedToken);
+        const gen = generation();
+        // If a concurrent authorize()/create() already proved this session visible in
+        // this generation, drop the stale failure instead of poisoning the cache.
+        if (this.lookup(id, gen)?.ok) return;
+        this.rememberFailure(id, gen, capturedToken);
         onError(error);
       },
     );

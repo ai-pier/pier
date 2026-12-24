@@ -41,7 +41,7 @@ import type {
 } from '@ai-pier/core';
 import type { PeerMessageReplyMode } from '@ai-pier/core';
 import { WorkspaceClient, type ConversationRead } from './workspace-client.ts';
-import { PierClientError } from './transport.ts';
+import { PierClientError, wrapWriteTransportError } from './transport.ts';
 export interface CreateSessionOptions {
   /** Optional short custom title; same 160-char rule as renaming. Blank restores the runtime title. */
   title?: string;
@@ -385,7 +385,9 @@ export class PierClient extends WorkspaceClient {
         ...(lineageKind && { lineageKind }),
         pluginData,
       }),
-    });
+    }).catch((err: unknown) =>
+      wrapWriteTransportError(err, requestId, '未收到建会话回执，请按操作标识核对会话与操作状态。'),
+    );
   }
   fork(id: string, requestId: string, options: ForkSessionOptions = {}) {
     return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/fork', {
@@ -409,15 +411,14 @@ export class PierClient extends WorkspaceClient {
           delegatedOwnerId: options.delegatedOwnerId,
         }),
       }),
-    }).catch((error: unknown) => {
-      if (error instanceof PierClientError || options.signal?.aborted) throw error;
-      throw new PierClientError(
-        'delivery_unknown',
-        '未收到 Fork 回执，请核对原会话与会话列表。',
-        502,
+    }).catch((err: unknown) =>
+      wrapWriteTransportError(
+        err,
         requestId,
-      );
-    });
+        '未收到 Fork 回执，请核对原会话与会话列表。',
+        options.signal,
+      ),
+    );
   }
   async readConversation(
     id: string,
@@ -585,14 +586,8 @@ export class PierClient extends WorkspaceClient {
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.delivery && { delivery: options.delivery }),
       }),
-    }).catch((error: unknown) => {
-      if (error instanceof PierClientError || options.signal?.aborted) throw error;
-      throw new PierClientError(
-        'delivery_unknown',
-        '未收到投递回执，等待确认送达状态。',
-        502,
-        requestId,
-      );
-    });
+    }).catch((err: unknown) =>
+      wrapWriteTransportError(err, requestId, '未收到投递回执，等待确认送达状态。', options.signal),
+    );
   }
 }

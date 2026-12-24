@@ -171,11 +171,25 @@ export function createPluginBindings({
               throw new PierError('device_not_found', '设备不存在。', 404);
             }
             const permissionMode = resolvedSettings?.permissionMode;
-            if (permissionMode)
-              await journal.savePendingOperationSecurity(input.requestId, { permissionMode });
+            const remotePierMcp = input.pierMcp ?? 'read-write';
+            const sessionCreated = input.pluginData
+              ? {
+                  agent: input.agent,
+                  cwd: input.cwd,
+                  deviceId: input.deviceId!,
+                  requestId: input.requestId,
+                  pierMcp: remotePierMcp,
+                  pluginData: input.pluginData,
+                }
+              : undefined;
+            if (permissionMode || sessionCreated)
+              await journal.savePendingOperationSecurity(input.requestId, {
+                ...(permissionMode && { permissionMode }),
+                ...(sessionCreated && { sessionCreated }),
+              });
             return service.createRemoteSession(input.deviceId!, {
               ...creationPayload,
-              pierMcp: input.pierMcp ?? 'read-write',
+              pierMcp: remotePierMcp,
             });
           })()
         : await createNativeSession(
