@@ -3,6 +3,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   isPermissionModeWithinCeiling,
   nativeProviderId,
+  permissionPrivilegeRank,
+  resolveInheritedPermissionMode,
   type Detail,
   type ExecutionPreset,
   type ProviderProfile,
@@ -23,7 +25,8 @@ import { useExecutionPresets } from './useExecutionPresets.ts';
 import { useLocale } from './i18n.tsx';
 import type { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
-import { resolveValidatedForkEffort } from './execution-labels.ts';
+import { resolveValidatedForkSettings } from './execution-labels.ts';
+import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { loadModelCatalog } from './model-catalog-cache.ts';
 import { navigate, problem } from './environment.ts';
 import { pierKeys } from './pier-cache.ts';
@@ -55,13 +58,22 @@ export function ForkProviderDialog({
   const { isEn } = useLocale();
   const presets = useExecutionPresets(client);
   const [applyingPreset, setApplyingPreset] = useState(false);
+  const [presetError, setPresetError] = useState('');
   const [targetProvider, setTargetProvider] = useState(initialProvider);
   const [agent, setAgent] = useState(detail.session.agent);
   const [effort, setEffort] = useState<string>();
   const [permissionMode, setPermissionMode] = useState<string>();
-  const agentLabel = choices.availableRuntimes.find((runtime) => runtime.id === agent)?.label;
+  const targetRuntime = choices.availableRuntimes.find((runtime) => runtime.id === agent);
+  const agentLabel = targetRuntime?.label;
 
   const isTargetProxy = targetProvider.id !== nativeProviderId;
+  const isCrossRuntime = agent !== detail.session.agent;
+  const targetBoundCwd = isCrossRuntime ? targetRuntime?.boundCwd?.trim() || undefined : undefined;
+  const cwdAlignedToBound = Boolean(
+    targetBoundCwd && !isPathWithinBoundCwd(detail.session.cwd, targetBoundCwd),
+  );
+  const effectiveCwd = cwdAlignedToBound && targetBoundCwd ? targetBoundCwd : detail.session.cwd;
+  const modelConfigurable = isTargetProxy || targetRuntime?.canListModels !== false;
   const [model, setModel] = useState(
     targetProvider.mode === 'proxy' ? (targetProvider.defaultModel ?? '') : '',
   );
@@ -69,7 +81,9 @@ export function ForkProviderDialog({
   const [requestId, setRequestId] = useState(() => newForkRequestId());
   const rotateRequestId = () => setRequestId(newForkRequestId());
 
-  const requiresPrompt = detail.forkRequiresPrompt === true;
+  // Cross-runtime fork builds a handoff prompt automatically, so prompt input is only
+  // mandatory for same-runtime forks when the source runtime requires it.
+  const requiresPrompt = !isCrossRuntime && detail.forkRequiresPrompt === true;
   const trimmedText = text.trim();
   const trimmedModel = model.trim();
   const selection = presetSelection(client, deviceId, { agent, agentLabel }, targetProvider, {
@@ -81,6 +95,8 @@ export function ForkProviderDialog({
     provider: targetProvider,
     agent,
     agentLabel,
+    canListModels: targetRuntime?.canListModels,
+    boundCwd: targetRuntime?.boundCwd,
     model: trimmedModel || undefined,
     effort,
     permissionMode,
@@ -108,47 +124,86 @@ export function ForkProviderDialog({
   async function apply(preset: ExecutionPreset) {
     if (applyingPreset || unavailable(preset)) return false;
     setApplyingPreset(true);
+    setPresetError('');
     try {
       const provider = providerFor(preset)!;
+      const presetRuntime = choices.availableRuntimes.find((rt) => rt.id === preset.agent);
+      const presetCrossRuntime = preset.agent !== detail.session.agent;
+      const presetBoundCwd = presetCrossRuntime
+        ? presetRuntime?.boundCwd?.trim() || undefined
+        : undefined;
+      const presetCwd =
+        presetBoundCwd && !isPathWithinBoundCwd(detail.session.cwd, presetBoundCwd)
+          ? presetBoundCwd
+          : detail.session.cwd;
+      let resolvedPermission = preset.permissionMode;
       if (preset.permissionMode) {
         const modes =
           preset.agent === detail.session.agent
             ? await client.sessionPermissionModes(detail.session.id)
             : await client.permissionModes(preset.agent, { deviceId });
-        const mode = modes.find(({ id }) => id === preset.permissionMode);
-        if (!mode)
-          throw new Error(isEn ? 'Permission mode unavailable' : '该运行时不支持此权限模式');
-        if (
-          !(await confirmPresetPermission(
-            confirm,
-            mode,
-            permissionMode ?? detail.replySelection?.permissionMode,
-            isEn,
-          ))
-        )
-          return false;
+        if (modes.length === 0) {
+          // Target runtime has no permission tiers: align with backend fail-closed policy
+          // — reject any non-full-access preset or restricted ceiling instead of escalating.
+          if (
+            permissionPrivilegeRank(preset.permissionMode) !== 3 ||
+            (detail.session.maxPermissionMode &&
+              permissionPrivilegeRank(detail.session.maxPermissionMode) !== 3)
+          ) {
+            throw new Error(
+              isEn
+                ? 'Target runtime does not support permission control for this restricted mode'
+                : '目标运行时不支持权限控制，无法保持受限权限模式',
+            );
+          }
+          resolvedPermission = undefined;
+        } else {
+          const direct = modes.find(({ id }) => id === preset.permissionMode);
+          const mappedId =
+            direct?.id ?? resolveInheritedPermissionMode(preset.permissionMode, modes);
+          const mode = mappedId ? modes.find(({ id }) => id === mappedId) : undefined;
+          if (!mode) {
+            throw new Error(isEn ? 'Permission mode unavailable' : '该运行时不支持此权限模式');
+          }
+          if (
+            !(await confirmPresetPermission(
+              confirm,
+              mode,
+              permissionMode ?? detail.replySelection?.permissionMode,
+              isEn,
+            ))
+          )
+            return false;
+          resolvedPermission = mode.id;
+        }
       }
-      const validatedEffort = await resolveValidatedForkEffort({
-        effort: preset.effort,
+      const validated = await resolveValidatedForkSettings({
         model: preset.model,
+        effort: preset.effort,
         provider,
+        allowModelFallback: true,
+        canListModels: presetRuntime?.canListModels,
         loadCatalog: () =>
           loadModelCatalog(cache, {
             client,
             deviceId,
             agent: preset.agent,
             providerId: provider.id,
-            cwd: detail.session.cwd,
+            cwd: presetCwd,
             proxy: provider.id !== nativeProviderId,
           }),
       });
       setAgent(preset.agent);
       setTargetProvider(provider);
-      setModel(preset.model ?? '');
-      setEffort(validatedEffort);
-      setPermissionMode(preset.permissionMode);
+      setModel(validated.model ?? '');
+      setEffort(validated.effort);
+      setPermissionMode(resolvedPermission);
+      forkMutation.reset();
       rotateRequestId();
       return true;
+    } catch (cause) {
+      setPresetError(problem(cause, isEn ? 'en' : 'zh'));
+      return false;
     } finally {
       setApplyingPreset(false);
     }
@@ -156,28 +211,31 @@ export function ForkProviderDialog({
 
   const forkMutation = useMutation({
     mutationFn: async () => {
-      const effectiveEffort = await resolveValidatedForkEffort({
-        effort,
+      const validated = await resolveValidatedForkSettings({
         model: plan.model,
+        effort,
         provider: targetProvider,
+        allowModelFallback: isCrossRuntime || targetProvider.id !== fromProvider.id,
+        canListModels: targetRuntime?.canListModels,
         loadCatalog: () =>
           loadModelCatalog(cache, {
             client,
             deviceId,
             agent,
             providerId: targetProvider.id,
-            cwd: detail.session.cwd,
+            cwd: effectiveCwd,
             proxy: isTargetProxy,
           }),
       });
       return client.fork(detail.session.id, requestId, {
         ...(trimmedText ? { text: trimmedText } : {}),
-        agent: agent !== detail.session.agent ? agent : undefined,
+        agent: isCrossRuntime ? agent : undefined,
+        ...(isCrossRuntime && cwdAlignedToBound && { cwd: effectiveCwd }),
         settings: {
           provider: targetProvider.id,
-          model: plan.model,
-          ...(effectiveEffort && { effort: effectiveEffort }),
-          permissionMode,
+          ...(validated.model && { model: validated.model }),
+          ...(validated.effort && { effort: validated.effort }),
+          ...(permissionMode && { permissionMode }),
         },
       });
     },
@@ -280,36 +338,46 @@ export function ForkProviderDialog({
             unavailable={unavailable}
             apply={apply}
           />
-          {(isTargetProxy || agent !== detail.session.agent || trimmedModel || effort) && (
+          {(isTargetProxy || modelConfigurable || isCrossRuntime || trimmedModel || effort) && (
             <div className="fork-model-row">
               <span className="launch-label">目标模型</span>
               <div data-testid="fork-model-picker">
                 <ReplyModelPicker
                   agent={agent}
-                  cwd={detail.session.cwd}
+                  cwd={effectiveCwd}
                   client={client}
                   deviceId={deviceId}
                   providerId={targetProvider.id}
                   providerDefaultModel={targetProvider.defaultModel}
                   hideAgentLogo
-                  allowManualModel
+                  allowManualModel={isTargetProxy}
                   placement="bottom-start"
                   value={
                     trimmedModel || effort
                       ? { model: trimmedModel || undefined, effort }
                       : undefined
                   }
-                  configurable={true}
+                  configurable={modelConfigurable}
                   disabled={forkMutation.isPending}
                   onChange={(settings) => {
                     setModel(settings?.model ?? '');
                     setEffort(settings?.effort);
+                    setPresetError('');
+                    forkMutation.reset();
                     // Content changed: the previous id now names a different request.
                     rotateRequestId();
                   }}
                 />
               </div>
             </div>
+          )}
+
+          {cwdAlignedToBound && targetBoundCwd && (
+            <p className="share-panel-sub" data-testid="fork-bound-cwd-hint">
+              {isEn
+                ? `Target runtime is bound to ${targetBoundCwd}; Fork will automatically align the workspace directory.`
+                : `目标运行时当前绑定项目目录 ${targetBoundCwd}，Fork 时将自动对齐该目录。`}
+            </p>
           )}
 
           <label>
@@ -328,10 +396,17 @@ export function ForkProviderDialog({
               data-testid="fork-prompt-input"
               onChange={(event) => {
                 setText(event.target.value);
+                forkMutation.reset();
                 rotateRequestId();
               }}
             />
           </label>
+
+          {presetError && !forkMutation.error && (
+            <p role="alert" className="problem" data-testid="fork-preset-error">
+              {presetError}
+            </p>
+          )}
 
           {forkMutation.error && (
             <>

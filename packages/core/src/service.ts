@@ -283,6 +283,7 @@ export class PierService {
       const matching = entries.map(([, adapter]) => adapter);
       const creators = entries.filter(([, adapter]) => adapter.create);
       const boundCwd = creators.length === 1 ? resolveAdapterBoundCwd(creators[0]![1]) : undefined;
+      const supportsPierMcp = creators.length === 1 && adapterSupportsMcp(creators[0]![1]);
       const wireApis = [...new Set(matching.flatMap((a) => a.supportedWireApis ?? []))];
       return {
         id,
@@ -290,6 +291,7 @@ export class PierService {
         canCreate: creators.length === 1,
         ...(creators.length === 1 && { sourceBindingId: creators[0]![0] }),
         ...(creators.length === 1 && creators[0]![1].createModels && { canListModels: true }),
+        ...(supportsPierMcp && { supportsPierMcp: true }),
         ...(boundCwd && { boundCwd }),
         ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
         ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
@@ -553,6 +555,14 @@ export class PierService {
     if (!this.visible(detail.session)) return notFound();
     detail = this.ownership.detail(id, detail);
     const scoped = attachScopedDetailFailure(detail, this.summary(id, adapter, detail.session));
+    const readOnlyForkable =
+      detail.access.mode === 'read-only' &&
+      (detail.access.reasonCode === 'session_in_use' ||
+        (!detail.access.reasonCode &&
+          (scoped.session.activity.state === 'running' ||
+            scoped.session.activity.state === 'waiting-approval' ||
+            scoped.session.activity.state === 'waiting-input' ||
+            scoped.session.activity.state === 'failed')));
     return {
       ...scoped,
       acceptsImages:
@@ -562,7 +572,7 @@ export class PierService {
       canFork:
         !!adapter.fork &&
         detail.canFork !== false &&
-        (detail.access.mode === 'reply' || detail.canFork === true),
+        (detail.access.mode === 'reply' || detail.canFork === true || readOnlyForkable),
       ...(adapter.forkRequiresPrompt && { forkRequiresPrompt: true }),
     };
   }
@@ -820,7 +830,7 @@ export class PierService {
   ) {
     const { adapter, nativeId, session } = await this.authorize(id, true);
     if (!adapter.fork) throw new PierError('fork_unavailable', '当前来源暂不支持 Fork 会话。', 409);
-    const forkableDetail = await this.read(id);
+    const forkableDetail = await this.read(id, { recentTurns: 1, toolBodies: 'on-demand' });
     if (forkableDetail.canFork !== true)
       throw new PierError('fork_unavailable', '当前会话暂不支持 Fork。', 409);
     this.authorizeDirectory(forkableDetail.session.cwd);

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
+  isPreDeliveryRejectionError,
   nativeProviderId,
   type CreateCatalogSnapshot,
   type Receipt,
@@ -32,6 +33,19 @@ const OPEN_DELEGATION_STATUSES = new Set([
   'needs-human',
   'paused-by-human',
 ]);
+
+function normalizePathPrefix(raw: string): string {
+  const clean = raw.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return clean || '/';
+}
+
+function isPathWithinBound(target: string, bound: string): boolean {
+  const t = normalizePathPrefix(target);
+  const b = normalizePathPrefix(bound);
+  if (t === b) return true;
+  if (b === '/') return t.startsWith('/');
+  return t.startsWith(b + '/');
+}
 
 export function CoordinatorHandoverEscapeModal({
   matter,
@@ -109,6 +123,18 @@ export function CoordinatorHandoverEscapeModal({
     () => catalogQuery.data?.runtimes.find((r) => r.id === selectedChannel?.agent),
     [catalogQuery.data?.runtimes, selectedChannel?.agent],
   );
+  const canConfigureModel = Boolean(
+    selectedChannel &&
+    (selectedChannel.mode === 'proxy' || selectedRuntime?.canListModels !== false),
+  );
+  const boundCwd = selectedRuntime?.boundCwd?.trim() || undefined;
+  const cwdAlignedToBound = Boolean(boundCwd && !isPathWithinBound(detail.session.cwd, boundCwd));
+  const effectiveCwd = cwdAlignedToBound && boundCwd ? boundCwd : detail.session.cwd;
+  const canInheritPierMcp = Boolean(
+    detail.session.pierMcp &&
+    (selectedRuntime?.supportsPierMcp === true ||
+      (Boolean(deviceId) && selectedRuntime?.supportsPierMcp === undefined)),
+  );
 
   const modelsQuery = useQuery({
     queryKey: [
@@ -116,12 +142,12 @@ export function CoordinatorHandoverEscapeModal({
       selectedChannel?.agent ?? '',
       selectedChannel?.providerId ?? '',
       deviceId ?? '',
-      detail.session.cwd,
+      effectiveCwd,
     ],
     queryFn: ({ signal }) => {
       if (!selectedChannel) return Promise.resolve<CreateModelListResponse>({ models: [] });
       const params = new URLSearchParams();
-      if (detail.session.cwd) params.set('cwd', detail.session.cwd);
+      if (effectiveCwd) params.set('cwd', effectiveCwd);
       if (selectedChannel.providerId) params.set('provider', selectedChannel.providerId);
       if (deviceId) params.set('deviceId', deviceId);
       return host.request<CreateModelListResponse>(
@@ -129,10 +155,7 @@ export function CoordinatorHandoverEscapeModal({
         { signal },
       );
     },
-    enabled: Boolean(
-      selectedChannel &&
-      (selectedChannel.mode === 'proxy' || selectedRuntime?.canListModels !== false),
-    ),
+    enabled: canConfigureModel,
     staleTime: 30_000,
     retry: false,
   });
@@ -223,7 +246,7 @@ export function CoordinatorHandoverEscapeModal({
           mode: 'summary',
         },
       ];
-      const trimmedModel = model.trim();
+      const trimmedModel = canConfigureModel ? model.trim() : '';
       const settings = {
         provider: selectedChannel.providerId,
         ...(trimmedModel && { model: trimmedModel }),
@@ -231,12 +254,12 @@ export function CoordinatorHandoverEscapeModal({
 
       const createPayload = {
         agent: selectedChannel.agent,
-        cwd: detail.session.cwd,
+        cwd: effectiveCwd,
         text: promptText,
         requestId,
         settings,
         mentions,
-        ...(detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+        ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
         sourceSessionId: context.sessionId,
         lineageKind: 'switch-runtime' as const,
       };
@@ -274,6 +297,7 @@ export function CoordinatorHandoverEscapeModal({
             : `新主控会话（${nextSessionId}）已创建，但主控权交接失败：${reason}。请点击下方「重试主控交接」完成切换，不会重复建会话。`,
         );
       } else {
+        if (isPreDeliveryRejectionError(err)) rotateRequestId();
         setErrorMessage(reason);
       }
     } finally {
@@ -377,15 +401,19 @@ export function CoordinatorHandoverEscapeModal({
             catalogLoading={catalogQuery.isLoading}
             catalogError={catalogQuery.error}
             availableModels={modelsQuery.data?.models ?? []}
+            canConfigureModel={canConfigureModel}
+            boundCwdHint={cwdAlignedToBound ? boundCwd : undefined}
             model={model}
             disabled={submitting || Boolean(createdSessionId)}
             isEn={isEn}
             onSelectChannel={(key) => {
               setSelectedKey(key);
+              setErrorMessage('');
               rotateRequestId();
             }}
             onModelChange={(next) => {
               setModel(next);
+              setErrorMessage('');
               rotateRequestId();
             }}
           />
@@ -439,7 +467,10 @@ export function CoordinatorHandoverEscapeModal({
               value={note}
               disabled={submitting}
               data-testid="matter-handover-escape-note"
-              onChange={(e) => setNote(e.target.value)}
+              onChange={(e) => {
+                setNote(e.target.value);
+                rotateRequestId();
+              }}
             />
           </label>
 

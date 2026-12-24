@@ -25,6 +25,8 @@ export function HandoverChannelPicker({
   catalogLoading,
   catalogError,
   availableModels,
+  canConfigureModel = true,
+  boundCwdHint,
   model,
   disabled,
   isEn,
@@ -39,6 +41,8 @@ export function HandoverChannelPicker({
   catalogLoading: boolean;
   catalogError: unknown;
   availableModels: readonly CreateModelItem[];
+  canConfigureModel?: boolean;
+  boundCwdHint?: string;
   model: string;
   disabled: boolean;
   isEn: boolean;
@@ -128,7 +132,7 @@ export function HandoverChannelPicker({
         )}
       </div>
 
-      {selectedChannel && (
+      {selectedChannel && canConfigureModel && (
         <div className="matter-handover-escape-section">
           <span className="matter-handover-escape-label">
             {isEn ? 'Target Model (optional)' : '目标模型（可选）'}
@@ -173,6 +177,14 @@ export function HandoverChannelPicker({
             onChange={(e) => onModelChange(e.target.value)}
           />
         </div>
+      )}
+
+      {boundCwdHint && (
+        <p className="matter-handover-escape-hint" data-testid="matter-handover-bound-cwd-hint">
+          {isEn
+            ? `Target runtime is bound to ${boundCwdHint}; the replacement lead will align to that directory.`
+            : `目标运行时当前绑定项目目录 ${boundCwdHint}，新主控将自动对齐该目录。`}
+        </p>
       )}
     </>
   );

@@ -119,6 +119,7 @@ export async function loadRuntimeInventory(
   deps: RoutingCatalogLoaderDeps,
   request: unknown,
   deviceId: string,
+  options?: { internalForbidCheck?: boolean },
 ): Promise<{
   runtimes: RuntimeSource[];
   providers: ProviderProfile[];
@@ -126,7 +127,9 @@ export async function loadRuntimeInventory(
 }> {
   const isRemote = deps.isRemoteDevice(deviceId);
   if (isRemote) {
-    await deps.assertDeviceOwner(request, deviceId);
+    if (!options?.internalForbidCheck) {
+      await deps.assertDeviceOwner(request, deviceId);
+    }
     if (!(deps.service instanceof FederatedService)) {
       throw new PierError('device_not_found', '设备不存在。', 404);
     }
@@ -137,9 +140,11 @@ export async function loadRuntimeInventory(
     ]);
     return { runtimes, providers, defaults };
   }
-  const principal = deps.getPrincipal(request);
-  if (principal && principal.role !== 'admin') {
-    throw new PierError('device_access_denied', '无权读取本机模型目录。', 403);
+  if (!options?.internalForbidCheck) {
+    const principal = deps.getPrincipal(request);
+    if (principal && principal.role !== 'admin') {
+      throw new PierError('device_access_denied', '无权读取本机模型目录。', 403);
+    }
   }
   return {
     runtimes: deps.service.runtimeSources(),
@@ -174,6 +179,61 @@ export async function readCreateCatalog(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Resolve effective `(provider, providerDefaultModel, catalog)` for server-side
+ * `forbid` enforcement. Never discloses inventory to callers, so non-admin users
+ * cannot bypass default-gateway or `profile.defaultModel` forbid rules via 403.
+ */
+export async function resolveDispatchForbidCatalog(
+  deps: RoutingCatalogLoaderDeps,
+  request: unknown,
+  input: { deviceId: string; agent: string; provider?: string; cwd?: string },
+): Promise<{
+  provider: string;
+  providerDefaultModel?: string;
+  catalog?: ReplyModels;
+}> {
+  let effectiveProvider = input.provider?.trim();
+  let providerDefaultModel: string | undefined;
+  let catalog: ReplyModels | undefined;
+  try {
+    const { runtimes, providers, defaults } = await loadRuntimeInventory(
+      deps,
+      request,
+      input.deviceId,
+      { internalForbidCheck: true },
+    );
+    const runtime = runtimes.find((r) => r.id === input.agent);
+    if (!effectiveProvider) {
+      effectiveProvider =
+        defaultGatewayForRuntime(runtime, providers, defaults) ?? nativeProviderId;
+    }
+    const matched =
+      effectiveProvider !== nativeProviderId
+        ? providers.find((p) => p.id === effectiveProvider && p.mode === 'proxy')
+        : undefined;
+    providerDefaultModel = matched?.defaultModel?.trim() || undefined;
+    catalog = await readCreateCatalog(
+      deps,
+      input.deviceId,
+      input.agent,
+      effectiveProvider,
+      input.cwd,
+    );
+  } catch {
+    effectiveProvider = normalizeRoutingProvider(effectiveProvider);
+    if (effectiveProvider !== nativeProviderId && !deps.isRemoteDevice(input.deviceId)) {
+      providerDefaultModel ??=
+        deps.providerStore.get(effectiveProvider)?.defaultModel?.trim() || undefined;
+    }
+  }
+  return {
+    provider: normalizeRoutingProvider(effectiveProvider),
+    providerDefaultModel,
+    catalog,
+  };
 }
 
 function resolveSessionSourceBindingId(

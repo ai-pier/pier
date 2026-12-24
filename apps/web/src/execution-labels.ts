@@ -118,6 +118,86 @@ export function sanitizeModelSettingsForCatalog(input: {
 }
 
 /**
+ * Validate a preset or staged Fork model & effort against the target provider's catalog,
+ * loading it on demand when cold so stale models/efforts cannot slip through into 400/409.
+ *
+ * When `allowModelFallback` is true (switching channel/runtime or applying a preset) and
+ * the target catalog is non-empty, an unrecognized model falls back to the target default
+ * (`provider.defaultModel` for proxy, or undefined for native) instead of being sent raw.
+ */
+export async function resolveValidatedForkSettings(input: {
+  model: string | undefined;
+  effort: string | undefined;
+  provider: Pick<ProviderProfile, 'id' | 'defaultModel'>;
+  allowModelFallback?: boolean;
+  canListModels?: boolean;
+  loadCatalog: () => Promise<Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined>;
+}): Promise<{ model?: string; effort?: string }> {
+  const { effort, provider, allowModelFallback = false, canListModels, loadCatalog } = input;
+  const trimmedModel = input.model?.trim() || undefined;
+  const isProxy = provider.id !== nativeProviderId;
+  if (!isProxy && canListModels === false) {
+    return {};
+  }
+  if (!trimmedModel && !effort) return {};
+
+  let catalog: Pick<ReplyModels, 'controls' | 'models' | 'current'> | undefined;
+  try {
+    catalog = await loadCatalog();
+  } catch {
+    return {
+      ...(trimmedModel && { model: trimmedModel }),
+      ...(!isProxy && effort && { effort }),
+    };
+  }
+  if (!catalog) {
+    return {
+      ...(trimmedModel && { model: trimmedModel }),
+      ...(!isProxy && effort && { effort }),
+    };
+  }
+
+  let effectiveModel = trimmedModel;
+  if (
+    allowModelFallback &&
+    effectiveModel &&
+    catalog.models.length > 0 &&
+    !findReplyModel(catalog.models, effectiveModel)
+  ) {
+    effectiveModel = isProxy ? provider.defaultModel?.trim() || undefined : undefined;
+  }
+
+  const lookupModelId =
+    effectiveModel ||
+    (isProxy ? provider.defaultModel : undefined) ||
+    catalog.current?.model ||
+    catalog.models.find((m) => m.isDefault)?.id;
+  const selectedModel = findReplyModel(catalog.models, lookupModelId);
+  let effectiveEffort: string | undefined;
+  if (effort) {
+    const sanitized = sanitizeModelSettingsForCatalog({
+      catalog,
+      isProxy,
+      selectedModel,
+      value: { ...(effectiveModel && { model: effectiveModel }), effort },
+    });
+    if (sanitized?.effort) {
+      effectiveEffort = sanitized.effort;
+    } else {
+      const catalogAllowsEffort =
+        catalog.controls?.effort !== false && (!isProxy || catalog.controls?.effort === true);
+      if (catalogAllowsEffort && selectedModel?.defaultEffort) {
+        effectiveEffort = selectedModel.defaultEffort;
+      }
+    }
+  }
+  return {
+    ...(effectiveModel && { model: effectiveModel }),
+    ...(effectiveEffort && { effort: effectiveEffort }),
+  };
+}
+
+/**
  * Validate a preset or staged Fork effort against the target provider's catalog,
  * loading it on demand when cold so stale efforts cannot slip through before the picker opens.
  */

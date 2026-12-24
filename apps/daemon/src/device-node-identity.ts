@@ -37,6 +37,7 @@ export function deviceNodeIdentity(
     runtimeBoundCwds: Object.fromEntries(
       runtimes.flatMap(({ id, boundCwd }) => (boundCwd ? [[id, boundCwd]] : [])),
     ),
+    runtimeForkable: Object.fromEntries(runtimes.map(({ id, canFork }) => [id, canFork === true])),
     plugins: advertisedPlugins,
     capabilities: {
       chunkedRpc: true,

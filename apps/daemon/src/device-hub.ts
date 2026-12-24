@@ -81,6 +81,7 @@ interface Link {
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
   runtimeBoundCwds?: Record<string, string>;
+  runtimeForkable?: Record<string, boolean>;
   plugins?: PierDevicePluginDescriptor[];
   capabilities?: PierDeviceCapabilities;
 }
@@ -306,6 +307,9 @@ export class DeviceHub {
   runtimeBoundCwds(id: string) {
     return this.links.get(id)?.runtimeBoundCwds;
   }
+  runtimeForkable(id: string) {
+    return this.links.get(id)?.runtimeForkable;
+  }
   supportsRuntimeBoundCwdsRpc(id: string) {
     return this.links.get(id)?.runtimeBoundCwdsRpc === true;
   }
@@ -480,6 +484,7 @@ export class DeviceHub {
             .record(z.string().regex(agentIdPattern), z.array(z.enum(providerWireApis)).max(8))
             .optional(),
           runtimeBoundCwds: runtimeBoundCwdsSchema.optional(),
+          runtimeForkable: z.record(z.string().regex(agentIdPattern), z.boolean()).optional(),
           plugins: z.array(devicePluginDescriptorSchema).max(64).optional(),
           capabilities: deviceCapabilitiesSchema.optional(),
         })
@@ -520,6 +525,7 @@ export class DeviceHub {
       link.artifacts = hello.artifacts;
       link.runtimeWireApis = hello.runtimeWireApis;
       link.runtimeBoundCwds = hello.runtimeBoundCwds;
+      link.runtimeForkable = hello.runtimeForkable;
       link.plugins = hello.plugins?.map((plugin) => ({
         id: plugin.id,
         version: plugin.version,

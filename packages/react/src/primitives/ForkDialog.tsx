@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   findReplyModel,
+  isPreDeliveryRejectionError,
   type Detail,
   type PermissionMode,
   type Receipt,
   type SessionVisibility,
 } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { PermissionGuardBanner } from '../composer/ComposerControls.tsx';
 import {
   formatEffortLabel,
@@ -229,6 +230,9 @@ export function PierForkDialog({
       onForked?.(receipt);
       onClose?.();
     } catch (cause) {
+      if (cause instanceof PierClientError && isPreDeliveryRejectionError(cause)) {
+        setRequestId(makeUuid());
+      }
       const err = new Error(formatError(cause, isEn ? 'Failed to fork session' : 'Fork 会话失败'));
       setSubmitError(err.message);
       onError?.(err);
