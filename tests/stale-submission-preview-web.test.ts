@@ -862,12 +862,14 @@ test(
     const cancelBtn = preview.getByTestId('submission-cancel');
     await cancelBtn.waitFor();
     assert.match((await cancelBtn.getAttribute('title')) ?? '', /不会撤回/);
-    assert.equal(await input.isDisabled(), true);
+    assert.equal(await input.isEnabled(), true);
+    assert.equal(await page.getByTestId('send').isDisabled(), true);
 
     await cancelBtn.click();
     await preview.waitFor({ state: 'detached' });
     await page.waitForFunction(() => true);
     assert.equal(await input.isEnabled(), true);
+    assert.equal(await page.getByTestId('send').isEnabled(), true);
     assert.equal(await editorValue(input), '卡住的在途消息内容');
 
     // Verify fetch was truly aborted via AbortSignal and zero red error alerts appeared
