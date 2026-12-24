@@ -91,8 +91,8 @@ export const docCatalog: readonly DocNavItem[] = [
     slug: 'plugins',
     group: 'customize',
     title: {
-      zh: 'PierPlugin v1 全栈插件与 11 大官方插件',
-      en: 'PierPlugin v1 & 11 Official Plugins',
+      zh: 'PierPlugin v1 全栈插件与 10 大官方插件',
+      en: 'PierPlugin v1 & 10 Official Plugins',
     },
     summary: {
       zh: '一行装齐 matters/terminal/preview/files/git/screen/cron/usage/notify/sync，基于 node()、openDeviceStream、watchVisibility、placement 与启动故障隔离构建跨设备插件。',

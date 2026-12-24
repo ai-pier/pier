@@ -59,10 +59,4 @@ export const bundledPluginDisplay = {
     zh: '跨设备双向同步记忆、技能、规则与 MCP 配置，零污染局部写入并支持一键回滚。',
     en: 'Bidirectional cross-device sync for memories, skills, rules and MCP configs with lossless rollback.',
   },
-  briefing: {
-    name: 'Overview',
-    icon: 'bell',
-    zh: '总览 · 统一收拢待拍板、多事项统筹与 0 Token 确定性队列，默认静默按需开启。',
-    en: 'Overview · Unify pending decisions and multi-matter coordination with a 0-token deterministic queue, enabled on demand.',
-  },
 } as const;

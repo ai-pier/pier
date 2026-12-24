@@ -3,28 +3,23 @@ import { pick, type BriefingOnboardingHint } from './types.ts';
 export interface OverviewSettingsPanelProps {
   isEn: boolean;
   overviewEnabled: boolean;
-  onboardingHint: BriefingOnboardingHint | null;
+  onboardingHint?: BriefingOnboardingHint | null;
   busy: boolean;
   error: string | null;
   onActivate(): void;
   onHide(): void;
   onOpenOverview(): void;
-  onResetHint(): void;
 }
 
 export function OverviewSettingsPanel({
   isEn,
   overviewEnabled,
-  onboardingHint,
   busy,
   error,
   onActivate,
   onHide,
   onOpenOverview,
-  onResetHint,
 }: OverviewSettingsPanelProps) {
-  const hintDismissed = Boolean(onboardingHint?.dismissed);
-
   return (
     <section
       className="pier-briefing-settings-panel"
@@ -43,8 +38,8 @@ export function OverviewSettingsPanel({
                 )
               : pick(
                   isEn,
-                  '默认隐藏以保持界面轻量。可随时一键开启，或在多会话待拍板积压超时后收到侧栏轻提示。',
-                  'Hidden by default to keep navigation light. Enable anytime with zero restart, or wait for the sidebar reminder when pending decisions accumulate.',
+                  '默认隐藏以保持界面轻量，不会主动弹出开启提示；如需使用可随时在此一键开启。',
+                  'Hidden by default to keep navigation quiet with no proactive prompts. Enable anytime here with zero restart.',
                 )}
           </p>
         </div>
@@ -91,18 +86,6 @@ export function OverviewSettingsPanel({
             {busy
               ? pick(isEn, '开启中…', 'Enabling…')
               : pick(isEn, '开启主导航「总览」入口并打开', 'Enable & Open Overview')}
-          </button>
-        )}
-
-        {hintDismissed && (
-          <button
-            type="button"
-            className="pier-briefing-btn is-ghost"
-            data-testid="briefing-settings-reset-hint-btn"
-            disabled={busy}
-            onClick={onResetHint}
-          >
-            {pick(isEn, '恢复积压提醒', 'Restore Backlog Reminder')}
           </button>
         )}
       </div>

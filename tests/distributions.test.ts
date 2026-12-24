@@ -92,7 +92,6 @@ test(
       'cron',
       'notify',
       'sync',
-      'briefing',
     ];
     const allPackageNames = [
       'core',
@@ -105,7 +104,7 @@ test(
       ...officialPluginIds.map((id) => 'plugin-' + id),
     ];
     const tarballs = await readdir(join(root, 'dist/packages'));
-    assert.equal(tarballs.filter((name) => name.endsWith(`-${version}.tgz`)).length, 18);
+    assert.equal(tarballs.filter((name) => name.endsWith(`-${version}.tgz`)).length, 17);
     for (const name of allPackageNames) {
       const tgz = join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`);
       assert.equal(existsSync(tgz), true, `missing distribution tarball: ${tgz}`);
@@ -173,10 +172,6 @@ test(
       'node_modules/@ai-pier/plugin-sync/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-sync/web/entry.js',
       'node_modules/@ai-pier/plugin-sync/SKILL.md',
-      'node_modules/@ai-pier/plugin-briefing/dist/index.js',
-      'node_modules/@ai-pier/plugin-briefing/dist/index.d.ts',
-      'node_modules/@ai-pier/plugin-briefing/web/entry.js',
-      'node_modules/@ai-pier/plugin-briefing/SKILL.md',
       ...officialPluginIds.flatMap((id) => [
         'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
         'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
@@ -324,7 +319,6 @@ test(
     import { createCronPlugin } from '@ai-pier/plugin-cron';
     import { createNotifyPlugin } from '@ai-pier/plugin-notify';
     import { createSyncPlugin } from '@ai-pier/plugin-sync';
-    import { createBriefingPlugin } from '@ai-pier/plugin-briefing';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
@@ -355,7 +349,6 @@ test(
       createCronPlugin(),
       createNotifyPlugin(),
       createSyncPlugin(),
-      createBriefingPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
     void [pluginOptions, new MattersClient(client)];

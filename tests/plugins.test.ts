@@ -370,7 +370,7 @@ test('plugin add/remove auto-refreshes only already-installed local Skills and s
   assert.equal(afterRemoveStatus.upToDate, true);
 });
 
-test('builtinPluginAliases registers all 11 official plugins without core coupling', async () => {
+test('builtinPluginAliases registers all 10 official plugins without core coupling', async () => {
   assert.deepEqual(builtinPluginAliases, {
     matters: '@ai-pier/plugin-matters',
     terminal: '@ai-pier/plugin-terminal',
@@ -382,7 +382,6 @@ test('builtinPluginAliases registers all 11 official plugins without core coupli
     cron: '@ai-pier/plugin-cron',
     notify: '@ai-pier/plugin-notify',
     sync: '@ai-pier/plugin-sync',
-    briefing: '@ai-pier/plugin-briefing',
   });
 });
 

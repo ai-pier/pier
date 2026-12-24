@@ -188,36 +188,29 @@ test(
     );
     await mobileFresh.close();
 
-    // --- 2. Advance clock by 40m (>=30m overdue backlog for 2 sessions) -> sidebar banner appears ---
+    // --- 2. Advance clock by 40m (>=30m overdue backlog for 2 sessions) -> sidebar banner stays SILENT ---
     nowMs += 40 * 60_000;
     await desktop.reload();
-    const sidebarHint = desktop.getByTestId('briefing-sidebar-onboarding-hint');
-    await sidebarHint.waitFor();
-    assert.match(
-      await sidebarHint.innerText(),
-      /发现有 2 个会话待拍板已积压，开启「总览」统一处理与统筹/,
-    );
-    await assertNoHorizontalOverflow(desktop, 'desktop sidebar hint light');
-
-    // Dismiss hint -> disappears and persists across reload!
-    await desktop.getByTestId('briefing-sidebar-onboarding-dismiss-btn').click();
-    await sidebarHint.waitFor({ state: 'hidden' });
-    await desktop.reload();
     await desktop.getByText('API Gateway Lead').waitFor();
-    assert.equal(await desktop.getByTestId('briefing-sidebar-onboarding-hint').count(), 0);
+    assert.equal(
+      await desktop.getByTestId('briefing-sidebar-onboarding-hint').count(),
+      0,
+      'Proactive sidebar onboarding hint must stay disabled even when >=2 sessions are overdue',
+    );
+    assert.equal(
+      await desktop.locator('[data-workspace-view-tab="briefing"]').count(),
+      0,
+      'Overview tab must remain hidden until explicitly enabled by the user',
+    );
 
-    // --- 3. Plugin Manager -> restore hint -> activate via sidebar banner -> TRUE COLD-START CLOSURE ---
+    // --- 3. Plugin Manager -> manual opt-in via Settings -> TRUE COLD-START CLOSURE ---
     await desktop.getByRole('tab', { name: '插件管理' }).click();
     const briefingPluginRow = desktop.getByTestId('plugin-briefing');
     await briefingPluginRow.waitFor();
     await briefingPluginRow.getByRole('button', { name: '配置' }).click();
     await desktop.getByTestId('briefing-settings-panel').waitFor();
-    await desktop.getByTestId('briefing-settings-reset-hint-btn').click();
-    await desktop.getByTestId('briefing-settings-reset-hint-btn').waitFor({ state: 'hidden' });
-
-    await desktop.getByRole('tab', { name: '会话工作台' }).click();
-    await sidebarHint.waitFor();
-    await desktop.getByTestId('briefing-sidebar-onboarding-enable-btn').click();
+    assert.equal(await desktop.getByTestId('briefing-settings-reset-hint-btn').count(), 0);
+    await desktop.getByTestId('briefing-settings-enable-btn').click();
 
     const briefingTab = desktop.locator('[data-workspace-view-tab="briefing"]');
     await briefingTab.waitFor();
