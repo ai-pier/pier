@@ -16,6 +16,11 @@ export interface OverlayDocItem {
   sourceUrl?: Record<UiLocale, string>;
 }
 
+export interface OverlayExternalLink {
+  label: Record<UiLocale, string>;
+  url: Record<UiLocale, string>;
+}
+
 export interface OverlayQuickStartTab extends QuickStartTab {
   position?: OverlayPosition;
 }
@@ -102,6 +107,7 @@ export interface OverlayDemoChannelTab {
 export interface DocsOverlayManifest {
   siteBadge?: Record<UiLocale, string>;
   imagesBaseUrl?: string;
+  headerLinks?: OverlayExternalLink[];
   extraGroups?: OverlayDocGroup[];
   extraDocs?: OverlayDocItem[];
   extraQuickStartTabs?: OverlayQuickStartTab[];
@@ -199,7 +205,36 @@ export function resolveDocImageUrl(
 }
 
 function isHttpUrl(value: unknown): value is string {
-  return typeof value === 'string' && /^https?:\/\//i.test(value.trim());
+  if (typeof value !== 'string' || CONTROL_CHAR_PATTERN.test(value)) return false;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeExternalLink(value: unknown): OverlayExternalLink | undefined {
+  if (!isRecord(value)) return undefined;
+  const label = readLocalizedText(value.label);
+  const url = readLocalizedUrl(value.url);
+  if (!label || !url) return undefined;
+  return { label, url };
+}
+
+const MAX_HEADER_LINKS = 2;
+
+function sanitizeHeaderLinks(input: unknown): OverlayExternalLink[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  const links: OverlayExternalLink[] = [];
+  for (const item of input) {
+    if (links.length >= MAX_HEADER_LINKS) break;
+    const link = sanitizeExternalLink(item);
+    if (link) links.push(link);
+  }
+  return links.length > 0 ? links : undefined;
 }
 
 function readLocalizedUrl(value: unknown): Record<UiLocale, string> | undefined {
@@ -477,6 +512,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
       const kind = item.kind === 'prompt' || item.kind === 'command' ? item.kind : undefined;
       const docSlug =
         typeof item.docSlug === 'string' && item.docSlug.trim() ? item.docSlug.trim() : undefined;
+      const externalLink = sanitizeExternalLink(item.externalLink);
       extraQuickStartTabs.push({
         id: item.id.trim(),
         label,
@@ -484,6 +520,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
         ...(note ? { note } : {}),
         ...(kind ? { kind } : {}),
         ...(docSlug ? { docSlug } : {}),
+        ...(externalLink ? { externalLink } : {}),
         position: readPosition(item.position),
       });
     }
@@ -501,6 +538,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
     }
   }
   const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
+  const headerLinks = sanitizeHeaderLinks(input.headerLinks);
   const liveWorkbenchOverlay = sanitizeLiveWorkbenchOverlay(input.liveWorkbenchOverlay);
   const demoChannelTab = sanitizeDemoChannelTab(input.demoChannelTab);
   const trustCardNotes = sanitizeTrustCardNotes(input.trustCardNotes);
@@ -508,6 +546,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
   return {
     ...(siteBadge ? { siteBadge } : {}),
     ...(imagesBaseUrl ? { imagesBaseUrl } : {}),
+    ...(headerLinks ? { headerLinks } : {}),
     extraGroups,
     extraDocs,
     extraQuickStartTabs,

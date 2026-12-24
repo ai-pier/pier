@@ -15,6 +15,7 @@ export {
   type DocsOverlayManifest,
   type OverlayDocGroup,
   type OverlayDocItem,
+  type OverlayExternalLink,
   type OverlayLiveWorkbenchConfig,
   type OverlayLiveWorkbenchRule,
   type OverlayPosition,

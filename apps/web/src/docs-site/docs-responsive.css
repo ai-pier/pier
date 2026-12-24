@@ -23,6 +23,45 @@
   .site-nav {
     display: none;
   }
+  .site-header-inner:has(.site-nav-ext) {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 56px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    row-gap: 6px;
+  }
+  .site-header-left:has(.site-nav-ext) {
+    display: contents;
+  }
+  .site-header-inner:has(.site-nav-ext) .mobile-docs-toggle {
+    order: 0;
+  }
+  .site-header-inner:has(.site-nav-ext) .site-brand {
+    order: 1;
+    margin-right: auto;
+  }
+  .site-header-inner:has(.site-nav-ext) .site-header-right {
+    order: 2;
+  }
+  .site-nav:has(.site-nav-ext) {
+    display: flex;
+    order: 3;
+    flex: 1 0 100%;
+    margin-left: 0;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    gap: 6px;
+    overflow-x: auto;
+  }
+  .site-nav:has(.site-nav-ext) > a:not(.site-nav-ext) {
+    display: none;
+  }
+  .site-nav a.site-nav-ext {
+    margin-left: 0;
+    padding: 4px 10px;
+    font-size: 12.5px;
+  }
   .mobile-docs-toggle {
     display: inline-flex;
   }

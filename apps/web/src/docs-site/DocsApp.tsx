@@ -72,12 +72,14 @@ function parseHashRoute(
   return { page: 'home', slug: 'quick-start', archTab: 'layers' };
 }
 
-export function DocsApp() {
+export function DocsApp({ initialOverlay }: { initialOverlay?: DocsOverlayManifest | null } = {}) {
   const { locale, isEn, setLocale } = useLocale();
   const { theme, toggle: toggleTheme } = useTheme();
   const overlayEnabled = useMemo(() => hasDocsOverlayMeta(), []);
   const metaImagesBaseUrl = useMemo(() => readImagesBaseMeta(), []);
-  const [overlay, setOverlay] = useState<DocsOverlayManifest | null>(null);
+  const [overlay, setOverlay] = useState<DocsOverlayManifest | null>(() =>
+    initialOverlay ? sanitizeDocsOverlay(initialOverlay) : null,
+  );
   const [overlayStatus, setOverlayStatus] = useState<'none' | 'loading' | 'ready' | 'error'>(
     overlayEnabled ? 'loading' : 'none',
   );
@@ -348,6 +350,18 @@ export function DocsApp() {
                 <Icon name="sparkles" size={13} />
                 <span>{isEn ? 'Live Demo' : '在线 Demo'}</span>
               </a>
+              {overlay?.headerLinks?.map((link, idx) => (
+                <a
+                  key={`${idx}-${link.url[locale]}`}
+                  href={link.url[locale]}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="site-nav-ext"
+                  data-testid={`nav-overlay-link-${idx}`}
+                >
+                  {link.label[locale]}
+                </a>
+              ))}
             </nav>
           </div>
 

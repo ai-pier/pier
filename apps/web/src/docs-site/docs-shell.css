@@ -138,6 +138,21 @@ body {
   border-color: var(--border-strong);
 }
 
+.site-nav a.site-nav-ext {
+  color: var(--ink-primary);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  font-weight: 550;
+  white-space: nowrap;
+  margin-left: 2px;
+}
+
+.site-nav a.site-nav-ext:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+  text-decoration: none;
+}
+
 .lang-switch {
   display: inline-flex;
   align-items: center;

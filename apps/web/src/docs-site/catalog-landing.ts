@@ -1,5 +1,5 @@
 import type { UiLocale } from '../i18n.tsx';
-import type { DocSlug } from './catalog.ts';
+import type { DocSlug, OverlayExternalLink } from './catalog.ts';
 
 export interface QuickStartTab {
   id: string;
@@ -8,6 +8,7 @@ export interface QuickStartTab {
   code: Record<UiLocale, string>;
   kind?: 'command' | 'prompt';
   docSlug?: DocSlug;
+  externalLink?: OverlayExternalLink;
 }
 
 export const quickStartTabs: readonly QuickStartTab[] = [

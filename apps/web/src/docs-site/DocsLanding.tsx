@@ -111,6 +111,7 @@ export function DocsLanding({
     mergedQuickStartTabs[0];
   const quickTabNote = quickTab.note?.[locale]?.trim() ?? '';
   const quickTabDocSlug = quickTab.docSlug;
+  const quickTabExternalLink = quickTab.externalLink;
 
   const jumpToQuickStart = () => {
     document.getElementById('quick-start-tabs')?.scrollIntoView({ behavior: 'smooth' });
@@ -241,17 +242,32 @@ export function DocsLanding({
             ))}
           </div>
           <div className="quickstart-body">
-            {(quickTabNote || quickTabDocSlug) && (
+            {(quickTabNote || quickTabDocSlug || quickTabExternalLink) && (
               <div className="quickstart-note-row">
                 <p>{quickTabNote}</p>
-                {quickTabDocSlug && (
-                  <button
-                    type="button"
-                    className="quiet-link-btn"
-                    onClick={() => onNavigateDoc(quickTabDocSlug)}
-                  >
-                    {isEn ? 'Full guide →' : '查看完整文档 →'}
-                  </button>
+                {(quickTabExternalLink || quickTabDocSlug) && (
+                  <div className="quickstart-note-actions">
+                    {quickTabExternalLink && (
+                      <a
+                        href={quickTabExternalLink.url[locale]}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="quiet-link-btn"
+                        data-testid="qs-external-link"
+                      >
+                        {quickTabExternalLink.label[locale]}
+                      </a>
+                    )}
+                    {quickTabDocSlug && (
+                      <button
+                        type="button"
+                        className="quiet-link-btn"
+                        onClick={() => onNavigateDoc(quickTabDocSlug)}
+                      >
+                        {isEn ? 'Full guide →' : '查看完整文档 →'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
