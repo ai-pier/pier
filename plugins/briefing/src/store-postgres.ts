@@ -259,6 +259,15 @@ export class PostgresBriefingStore implements BriefingStoreLike {
     return res.rows[0] ? rowToItem(res.rows[0]) : undefined;
   }
 
+  async listActiveDeterministicItems(ownerId: string): Promise<BriefingItem[]> {
+    this.ensureOpen();
+    const res = await this.db.query<BriefingItemRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.t.items} WHERE owner_id = $1 AND coordinator_id = $2 AND source = 'deterministic' AND status IN ('open', 'snoozed') ORDER BY updated_at DESC`,
+      [ownerId, GLOBAL_COORDINATOR_ID],
+    );
+    return res.rows.map(rowToItem);
+  }
+
   async listItems(query: ListBriefingItemsQuery): Promise<BriefingItem[]> {
     this.ensureOpen();
     const params: unknown[] = [query.ownerId];

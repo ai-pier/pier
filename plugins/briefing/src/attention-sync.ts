@@ -296,13 +296,15 @@ export async function reconcileAttentionItems(input: {
     sessionsById: input.sessionsById,
   });
 
-  const existingRows = await input.store.listItems({
-    ownerId: input.ownerId,
-    coordinatorId: GLOBAL_COORDINATOR_ID,
-    statuses: ['open', 'snoozed'],
-    source: 'deterministic',
-    limit: briefingLimits.maxListLimit,
-  });
+  const existingRows = input.store.listActiveDeterministicItems
+    ? await input.store.listActiveDeterministicItems(input.ownerId)
+    : await input.store.listItems({
+        ownerId: input.ownerId,
+        coordinatorId: GLOBAL_COORDINATOR_ID,
+        statuses: ['open', 'snoozed'],
+        source: 'deterministic',
+        limit: briefingLimits.maxListLimit,
+      });
   const existingByKey = new Map<string, BriefingItem>();
   for (const row of existingRows) {
     existingByKey.set(row.dedupeKey, row);

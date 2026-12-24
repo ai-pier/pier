@@ -233,6 +233,18 @@ export class SqliteBriefingStore implements BriefingStoreLike {
     return row ? rowToItem(row) : undefined;
   }
 
+  listActiveDeterministicItems(ownerId: string): BriefingItem[] {
+    this.ensureOpen();
+    return this.queryAll<BriefingItemRow>(
+      `SELECT * FROM briefing_items
+        WHERE owner_id = ? AND coordinator_id = ? AND source = 'deterministic'
+          AND status IN ('open', 'snoozed')
+        ORDER BY updated_at DESC`,
+      ownerId,
+      GLOBAL_COORDINATOR_ID,
+    ).map(rowToItem);
+  }
+
   listItems(query: ListBriefingItemsQuery): BriefingItem[] {
     this.ensureOpen();
     const clauses = ['owner_id = ?'];

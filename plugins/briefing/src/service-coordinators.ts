@@ -357,19 +357,30 @@ export async function buildBriefingStatusSnapshot(input: {
   const nowIso = new Date(nowMs).toISOString();
   await input.store.wakeSnoozedItems(input.ownerId, nowIso);
 
-  const [coordinators, prefs, visible, attentionItems] = await Promise.all([
+  const [coordinators, prefs, visible, attentionResult] = await Promise.all([
     input.store.listCoordinators(input.ownerId),
     input.store.getOwnerPrefs(input.ownerId),
     input.host.listSessionsForRequest(input.request),
     input.host.listAttention
-      ? input.host.listAttention({ request: input.request }).catch(() => [] as AttentionItem[])
-      : Promise.resolve([] as AttentionItem[]),
+      ? input.host
+          .listAttention({ request: input.request })
+          .then((items) => ({ ok: true as const, items }))
+          .catch((err) => {
+            input.host.log('warn', 'pier.briefing.status_attention_read_failed', {
+              ownerId: input.ownerId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return { ok: false as const, items: [] as AttentionItem[] };
+          })
+      : Promise.resolve({ ok: false as const, items: [] as AttentionItem[] }),
   ]);
+  const attentionItems = attentionResult.items;
 
   const principal = input.host.getRequestPrincipal(input.request);
   const visibleById = new Map<string, Session>(visible.sessions.map((s) => [s.id, s]));
 
-  if (prefs.overviewEnabled && input.reconcileAttention) {
+  // Only reconcile when listAttention succeeded; never treat a read failure as an empty snapshot.
+  if (prefs.overviewEnabled && attentionResult.ok && input.reconcileAttention) {
     await input.reconcileAttention({
       attentionItems,
       topology: input.topology,

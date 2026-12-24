@@ -4,8 +4,10 @@ import {
   formatCoordinatorScopeLabel,
   formatShortTime,
   pick,
+  resolveQuickCreateTarget,
   type BriefingAvailableGroup,
   type BriefingCoordinatorSummary,
+  type BriefingDeviceInfo,
 } from './types.ts';
 
 export interface CoordinatorBarProps {
@@ -13,6 +15,8 @@ export interface CoordinatorBarProps {
   availableGroups: readonly BriefingAvailableGroup[];
   runtimes: readonly RuntimeSource[];
   sessions: readonly Session[];
+  devices?: readonly BriefingDeviceInfo[];
+  principalRole?: 'admin' | 'user';
   isEn: boolean;
   digesting: boolean;
   sendingChat: boolean;
@@ -22,7 +26,12 @@ export interface CoordinatorBarProps {
   onToggleDeterministicOnly(next: boolean): void;
   onOpenMemory(): void;
   onOpenSettings(): void;
-  onCreateSession(input: { coordinatorId: string; agent: string; cwd?: string }): Promise<void>;
+  onCreateSession(input: {
+    coordinatorId: string;
+    agent: string;
+    cwd?: string;
+    deviceId?: string;
+  }): Promise<void>;
   onDeleteCoordinator(): Promise<void>;
   onSendChat(text: string): Promise<boolean>;
   onSelectSession(sessionId: string): void;
@@ -48,6 +57,8 @@ export function CoordinatorBar({
   availableGroups,
   runtimes,
   sessions,
+  devices,
+  principalRole,
   isEn,
   digesting,
   sendingChat,
@@ -67,15 +78,16 @@ export function CoordinatorBar({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [creatingSession, setCreatingSession] = useState(false);
-  const [bindError, setBindError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
 
   const creatableRuntimes = useMemo(() => runtimes.filter((r) => r.canCreate), [runtimes]);
-  const defaultCwd = useMemo(
-    () => sessions.find((s) => !s.archived && s.cwd?.trim())?.cwd ?? sessions[0]?.cwd,
-    [sessions],
+  const createTarget = useMemo(
+    () => resolveQuickCreateTarget({ sessions, devices, principalRole, isEn }),
+    [sessions, devices, principalRole, isEn],
   );
+  const canInlineCreate = creatableRuntimes.length > 0 && createTarget.canCreate;
   const [selectedAgent, setSelectedAgent] = useState(() => creatableRuntimes[0]?.id ?? '');
 
   useEffect(() => {
@@ -146,17 +158,18 @@ export function CoordinatorBar({
   };
 
   const handleQuickCreateSession = async () => {
-    if (!selectedAgent || creatingSession) return;
+    if (!selectedAgent || !canInlineCreate || creatingSession) return;
     setCreatingSession(true);
-    setBindError(null);
+    setActionError(null);
     try {
       await onCreateSession({
         coordinatorId: coordinator.id,
         agent: selectedAgent,
-        cwd: defaultCwd,
+        ...(createTarget.cwd && { cwd: createTarget.cwd }),
+        ...(createTarget.deviceId && { deviceId: createTarget.deviceId }),
       });
     } catch (err) {
-      setBindError(err instanceof Error ? err.message : String(err));
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setCreatingSession(false);
     }
@@ -164,8 +177,11 @@ export function CoordinatorBar({
 
   const handleConfirmDelete = async () => {
     setDeleting(true);
+    setActionError(null);
     try {
       await onDeleteCoordinator();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setDeleting(false);
       setConfirmDelete(false);
@@ -418,7 +434,7 @@ export function CoordinatorBar({
             </span>
           </div>
           <div className="pier-briefing-unbound-actions">
-            {creatableRuntimes.length > 0 && (
+            {canInlineCreate && (
               <>
                 <div className="pier-briefing-runtime-pills">
                   {creatableRuntimes.slice(0, 3).map((rt) => (
@@ -449,7 +465,6 @@ export function CoordinatorBar({
               {pick(isEn, '绑定已有会话', 'Bind Existing')}
             </button>
           </div>
-          {bindError && <p className="pier-briefing-form-error">{bindError}</p>}
         </div>
       ) : (
         <div className="pier-briefing-command-box">
@@ -514,6 +529,12 @@ export function CoordinatorBar({
             </div>
           )}
         </div>
+      )}
+
+      {actionError && (
+        <p className="pier-briefing-form-error" role="alert">
+          {actionError}
+        </p>
       )}
 
       {metaParts.length > 0 && (

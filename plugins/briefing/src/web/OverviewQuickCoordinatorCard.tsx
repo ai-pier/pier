@@ -4,7 +4,7 @@ import {
   PierSelect,
   type PierSelectOption,
 } from '../../../../packages/react/src/primitives/PierSelect.tsx';
-import { pick } from './types.ts';
+import { pick, resolveQuickCreateTarget, type BriefingDeviceInfo } from './types.ts';
 
 export interface OverviewQuickCoordinatorCardProps {
   isEn: boolean;
@@ -12,7 +12,13 @@ export interface OverviewQuickCoordinatorCardProps {
   compact: boolean;
   runtimes: readonly RuntimeSource[];
   sessions: readonly Session[];
-  onQuickCreateWithRuntime(input: { agent: string; cwd?: string }): Promise<void>;
+  devices?: readonly BriefingDeviceInfo[];
+  principalRole?: 'admin' | 'user';
+  onQuickCreateWithRuntime(input: {
+    agent: string;
+    cwd?: string;
+    deviceId?: string;
+  }): Promise<void>;
   onQuickBindSession(sessionId: string): Promise<void>;
   onOpenCustomModal(): void;
 }
@@ -23,17 +29,19 @@ export function OverviewQuickCoordinatorCard({
   compact,
   runtimes,
   sessions,
+  devices,
+  principalRole,
   onQuickCreateWithRuntime,
   onQuickBindSession,
   onOpenCustomModal,
 }: OverviewQuickCoordinatorCardProps) {
   const creatableRuntimes = useMemo(() => runtimes.filter((r) => r.canCreate), [runtimes]);
   const bindableSessions = useMemo(() => sessions.filter((s) => !s.archived), [sessions]);
-  const defaultCwd = useMemo(
-    () =>
-      bindableSessions.find((s) => s.cwd?.trim())?.cwd ?? sessions.find((s) => s.cwd?.trim())?.cwd,
-    [bindableSessions, sessions],
+  const createTarget = useMemo(
+    () => resolveQuickCreateTarget({ sessions, devices, principalRole, isEn }),
+    [sessions, devices, principalRole, isEn],
   );
+  const canQuickCreateRuntime = creatableRuntimes.length > 0 && createTarget.canCreate;
 
   const [selectedAgent, setSelectedAgent] = useState<string>(() => creatableRuntimes[0]?.id ?? '');
   const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
@@ -73,8 +81,12 @@ export function OverviewQuickCoordinatorCard({
     setBusy(true);
     setError(null);
     try {
-      if (creatableRuntimes.length > 0 && selectedAgent) {
-        await onQuickCreateWithRuntime({ agent: selectedAgent, cwd: defaultCwd });
+      if (canQuickCreateRuntime && selectedAgent) {
+        await onQuickCreateWithRuntime({
+          agent: selectedAgent,
+          ...(createTarget.cwd && { cwd: createTarget.cwd }),
+          ...(createTarget.deviceId && { deviceId: createTarget.deviceId }),
+        });
       } else if (selectedSessionId) {
         await onQuickBindSession(selectedSessionId);
       } else {
@@ -148,15 +160,21 @@ export function OverviewQuickCoordinatorCard({
       </div>
 
       <div className="pier-briefing-setup-controls">
-        {creatableRuntimes.length === 1 ? (
+        {canQuickCreateRuntime && creatableRuntimes.length === 1 ? (
           <span
             className="pier-briefing-runtime-single"
             data-testid={`briefing-quick-runtime-${creatableRuntimes[0]!.id}`}
           >
             {pick(isEn, '运行引擎：', 'Runtime: ')}
             <strong>{creatableRuntimes[0]!.label}</strong>
+            {createTarget.deviceName && (
+              <span>
+                {' · '}
+                {createTarget.deviceName}
+              </span>
+            )}
           </span>
-        ) : creatableRuntimes.length > 1 ? (
+        ) : canQuickCreateRuntime && creatableRuntimes.length > 1 ? (
           <div
             className="pier-briefing-runtime-pills"
             role="radiogroup"
@@ -203,7 +221,7 @@ export function OverviewQuickCoordinatorCard({
           >
             {busy
               ? pick(isEn, '安排中…', 'Setting up…')
-              : creatableRuntimes.length > 0
+              : canQuickCreateRuntime
                 ? pick(isEn, '一键安排总控', 'Assign Coordinator')
                 : bindableSessions.length > 0
                   ? pick(isEn, '设为总览总控', 'Use as Coordinator')

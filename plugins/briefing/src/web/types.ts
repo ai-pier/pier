@@ -1,3 +1,4 @@
+import type { Session } from '@ai-pier/core';
 import type {
   BriefingAuditRecord,
   BriefingAvailableGroup,
@@ -138,4 +139,78 @@ export function makeRequestId(): string {
       .toString(16)
       .padStart(4, '0');
   return `${hex(0xffff)}${hex(0xffff)}-${hex(0xffff)}-4${hex(0x0fff).slice(1)}-a${hex(0x0fff).slice(1)}-${hex(0xffff)}${hex(0xffff)}${hex(0xffff)}`;
+}
+
+export interface BriefingDeviceInfo {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface QuickCreateTarget {
+  cwd?: string;
+  deviceId?: string;
+  deviceName?: string;
+  canCreate: boolean;
+  blockedReason?: string;
+}
+
+/**
+ * Resolves an atomic `(deviceId, cwd)` target for 1-click coordinator creation:
+ * - Never steals a remote session's `cwd` for Hub-local creation.
+ * - For `principalRole === 'user'`, strictly requires an online owned remote device + cwd
+ *   so quick-setup never fires a Hub-local call that fails with `device_access_denied`.
+ */
+export function resolveQuickCreateTarget(input: {
+  sessions: readonly Session[];
+  devices?: readonly BriefingDeviceInfo[];
+  principalRole?: 'admin' | 'user';
+  isEn: boolean;
+}): QuickCreateTarget {
+  const active = input.sessions.filter((s) => !s.archived);
+  const devices = input.devices ?? [];
+  const onlineIds = new Set(devices.filter((d) => d.online).map((d) => d.id));
+  const isDeviceOnline = (deviceId: string, sessionOnline?: boolean): boolean =>
+    devices.length > 0 ? onlineIds.has(deviceId) : sessionOnline !== false;
+
+  const pickOnlineRemote = (): QuickCreateTarget | undefined => {
+    for (const s of active) {
+      const devId = s.device?.id?.trim();
+      const cwd = s.cwd?.trim();
+      if (devId && cwd && isDeviceOnline(devId, s.device?.online)) {
+        return {
+          deviceId: devId,
+          deviceName: s.device?.name || devId,
+          cwd,
+          canCreate: true,
+        };
+      }
+    }
+    return undefined;
+  };
+
+  if (input.principalRole === 'user') {
+    const remote = pickOnlineRemote();
+    if (remote) return remote;
+    return {
+      canCreate: false,
+      blockedReason: pick(
+        input.isEn,
+        '当前账号需在已配对在线设备上创建会话，请先绑定已有会话或点击「自定义设置…」。',
+        'Non-admin accounts require an online paired device session; bind an existing session or use Customize…',
+      ),
+    };
+  }
+
+  const localSession = active.find((s) => !s.device?.id && Boolean(s.cwd?.trim()));
+  if (localSession?.cwd?.trim()) {
+    return { cwd: localSession.cwd.trim(), canCreate: true };
+  }
+
+  const remote = pickOnlineRemote();
+  if (remote) return remote;
+
+  // Brand-new local machine with 0 sessions (or only offline remote sessions):
+  // omit cwd so the local Hub falls back safely to its own home directory.
+  return { canCreate: true };
 }

@@ -246,7 +246,7 @@ export class BriefingCollector {
 
     if (event.type === 'approval.requested') {
       const { session, title, topo } = await this.resolveSessionMeta(sessionId);
-      if (session?.archived) return;
+      if (session?.archived || topo?.isManagedChild) return;
       const approvalTitle = pickString(payload, 'title', 'tool', 'command') || '需要审批确认';
       const approvalDesc =
         pickString(payload, 'description', 'summary', 'reason') ||
@@ -290,7 +290,7 @@ export class BriefingCollector {
       const state = pickString(payload, 'state', 'activityState');
       if (state === 'waiting-input' || state === 'waiting-approval') {
         const { session, title, topo } = await this.resolveSessionMeta(sessionId);
-        if (session?.archived) return;
+        if (session?.archived || topo?.isManagedChild) return;
         const isApproval = state === 'waiting-approval';
         await this.store.upsertItem({
           ownerId,
@@ -329,7 +329,7 @@ export class BriefingCollector {
 
     if (event.type === 'turn.failed') {
       const { session, title, topo } = await this.resolveSessionMeta(sessionId);
-      if (session?.archived) return;
+      if (session?.archived || topo?.isManagedChild) return;
       const errMsg =
         pickString(payload, 'message', 'error', 'reason', 'code') || '本轮执行失败或通道异常。';
       await this.store.upsertItem({

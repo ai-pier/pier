@@ -111,6 +111,7 @@ export interface BriefingStoreLike {
     coordinatorId: string,
     dedupeKey: string,
   ): MaybePromise<BriefingItem | undefined>;
+  listActiveDeterministicItems?(ownerId: string): MaybePromise<BriefingItem[]>;
   listItems(query: ListBriefingItemsQuery): MaybePromise<BriefingItem[]>;
   updateItemStatus(
     ownerId: string,

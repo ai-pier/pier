@@ -9,7 +9,7 @@ import {
 export interface CoordinatorInstanceBarProps {
   coordinators: readonly BriefingCoordinatorSummary[];
   selectedCoordinatorId: string | null;
-  deterministicCounts: BriefingCounts | undefined;
+  totalCounts: BriefingCounts | undefined;
   availableGroups: readonly BriefingAvailableGroup[];
   isEn: boolean;
   onSelectDeterministic(): void;
@@ -20,7 +20,7 @@ export interface CoordinatorInstanceBarProps {
 export function CoordinatorInstanceBar({
   coordinators,
   selectedCoordinatorId,
-  deterministicCounts,
+  totalCounts,
   availableGroups,
   isEn,
   onSelectDeterministic,
@@ -30,7 +30,7 @@ export function CoordinatorInstanceBar({
   if (coordinators.length === 0) return null;
 
   const groupTitleById = new Map(availableGroups.map((g) => [g.id, g.title]));
-  const detActionable = deterministicCounts?.actionable ?? 0;
+  const totalActionable = totalCounts?.actionable ?? 0;
 
   return (
     <nav
@@ -50,9 +50,9 @@ export function CoordinatorInstanceBar({
           <span className="pier-briefing-instance-name">
             {pick(isEn, '全部待处理', 'All Pending')}
           </span>
-          {detActionable > 0 && (
+          {totalActionable > 0 && (
             <span className="pier-briefing-instance-count" data-testid="briefing-det-count">
-              {detActionable}
+              {totalActionable}
             </span>
           )}
         </button>

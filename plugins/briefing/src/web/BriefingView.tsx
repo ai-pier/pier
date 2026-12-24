@@ -14,6 +14,7 @@ import {
   type BriefingCoordinator,
   type BriefingCoordinatorCreateInput,
   type BriefingCoordinatorPatch,
+  type BriefingDeviceInfo,
   type BriefingItem,
   type BriefingMemoryEntry,
   type BriefingStatusSnapshot,
@@ -25,6 +26,8 @@ export interface BriefingViewProps {
   theme: 'light' | 'dark';
   sessions: readonly Session[];
   runtimes: readonly RuntimeSource[];
+  devices?: readonly BriefingDeviceInfo[];
+  principalRole?: 'admin' | 'user';
   catalogRevision?: number;
   onSelectSession(sessionId: string): void;
   onOpenSidePaneTab(tabId: string): void;
@@ -53,6 +56,8 @@ export function BriefingView({
   theme,
   sessions,
   runtimes,
+  devices,
+  principalRole,
   catalogRevision,
   onSelectSession,
   onOpenSidePaneTab,
@@ -111,7 +116,7 @@ export function BriefingView({
 
         const itemsUrl = activeId
           ? `/api/plugins/briefing/items?status=open,snoozed&limit=150&coordinatorId=${encodeURIComponent(activeId)}`
-          : '/api/plugins/briefing/items?status=open,snoozed&limit=150&source=deterministic';
+          : '/api/plugins/briefing/items?status=open,snoozed&limit=150';
         const [nextItems, nextMemories, nextAudits] = await Promise.all([
           client.request<{ items: BriefingItem[] }>(itemsUrl),
           activeId
@@ -196,6 +201,7 @@ export function BriefingView({
     coordinatorId?: string;
     agent: string;
     cwd?: string;
+    deviceId?: string;
   }) => {
     const res = await client.request<{ coordinator: BriefingCoordinator }>(
       '/api/plugins/briefing/coordinator/create',
@@ -341,10 +347,10 @@ export function BriefingView({
   };
 
   const coordinators = status?.coordinators ?? [];
-  const detActionable = status?.deterministicCounts.actionable ?? 0;
+  const allActionable = status?.counts.actionable ?? 0;
   const currentSnoozedCount = activeCoordinator
     ? activeCoordinator.counts.snoozed
-    : (status?.deterministicCounts.snoozed ?? 0);
+    : (status?.counts.snoozed ?? 0);
 
   return (
     <div className="pier-briefing-root" data-testid="briefing-view-root">
@@ -352,7 +358,7 @@ export function BriefingView({
         <CoordinatorInstanceBar
           coordinators={coordinators}
           selectedCoordinatorId={selectedCoordId}
-          deterministicCounts={status?.deterministicCounts}
+          totalCounts={status?.counts}
           availableGroups={status?.availableGroups ?? []}
           isEn={isEn}
           onSelectDeterministic={() => handleSelectTab(null)}
@@ -366,6 +372,8 @@ export function BriefingView({
             availableGroups={status?.availableGroups ?? []}
             runtimes={runtimes}
             sessions={sessions}
+            devices={devices}
+            principalRole={principalRole}
             isEn={isEn}
             digesting={digesting}
             sendingChat={sendingChat}
@@ -390,12 +398,12 @@ export function BriefingView({
               <h1 className="pier-briefing-title">{pick(isEn, '总览', 'Overview')}</h1>
               {status && (
                 <span
-                  className={`pier-briefing-hero-pill${detActionable > 0 ? ' is-pending' : ' is-clear'}`}
+                  className={`pier-briefing-hero-pill${allActionable > 0 ? ' is-pending' : ' is-clear'}`}
                   data-testid="briefing-actionable-count"
                 >
                   <span className="pier-briefing-status-dot" aria-hidden="true" />
-                  {detActionable > 0
-                    ? pick(isEn, `${detActionable} 项待处理`, `${detActionable} pending`)
+                  {allActionable > 0
+                    ? pick(isEn, `${allActionable} 项待处理`, `${allActionable} pending`)
                     : pick(isEn, '已清空', 'All clear')}
                 </span>
               )}
@@ -430,9 +438,11 @@ export function BriefingView({
           <OverviewQuickCoordinatorCard
             isEn={isEn}
             theme={theme}
-            compact={detActionable > 0}
+            compact={allActionable > 0}
             runtimes={runtimes}
             sessions={sessions}
+            devices={devices}
+            principalRole={principalRole}
             onQuickCreateWithRuntime={(input) => handleCreateSession(input)}
             onQuickBindSession={handleQuickBindSession}
             onOpenCustomModal={() => setEditorMode('create')}

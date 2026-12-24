@@ -282,6 +282,8 @@ export function register(host: PierWebPluginHost) {
             theme={currentCtx.theme}
             sessions={currentState.sessions}
             runtimes={currentState.runtimes}
+            devices={currentState.devices}
+            principalRole={currentState.principalRole}
             catalogRevision={currentState.catalogRevision}
             onSelectSession={(sessionId) => currentCtx.selectSession(sessionId)}
             onOpenSidePaneTab={(tabId) => currentCtx.openSidePaneTab(tabId)}

@@ -42,6 +42,9 @@ import {
   type BriefingStoreLike,
 } from '../plugins/briefing/src/index.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
+import { reconcileAttentionItems } from '../plugins/briefing/src/attention-sync.ts';
+import { buildBriefingStatusSnapshot } from '../plugins/briefing/src/service-coordinators.ts';
+import { resolveQuickCreateTarget } from '../plugins/briefing/src/web/types.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -1856,4 +1859,178 @@ test('Cold-start activateOverview immediately reconciles live /api/attention bac
   }>();
   assert.ok(quickBody.sessionId);
   assert.equal(quickBody.coordinator.coordinatorSessionId, quickBody.sessionId);
+});
+
+test('SSD regression guards: listAttention failure never auto-resolves open items, >200 active items still clear stale low-priority synced rows, and quick-create pairs atomic (deviceId, cwd)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-briefing-ssd-guards-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SqliteBriefingStore(dir);
+  t.after(() => store.close());
+
+  const nowIso = '2026-12-24T12:00:00.000Z';
+  store.saveOwnerPrefs({ ownerId: 'admin', overviewEnabled: true, updatedAt: nowIso });
+  const seeded = store.upsertItem({
+    ownerId: 'admin',
+    coordinatorId: GLOBAL_COORDINATOR_ID,
+    dedupeKey: 'det:approval:sess-keep',
+    sessionId: 'sess-keep',
+    sessionTitle: 'Keep Alive Session',
+    source: 'deterministic',
+    priority: 'urgent',
+    reason: 'waiting-approval',
+    title: 'Keep Alive Session · 等待审批',
+    summary: 'Waiting',
+    metadata: { attentionId: 'session:sess-keep', attentionSource: 'core', attentionAt: nowIso },
+  });
+
+  // P1-1: When host.listAttention throws, buildBriefingStatusSnapshot MUST abort reconcile and preserve open items
+  const warnings: string[] = [];
+  let reconcileCalled = 0;
+  const failingHost = {
+    getRequestPrincipal: () => ({ role: 'admin', id: 'admin' }),
+    listSessionsForRequest: async () => ({ sessions: [], issues: [] }),
+    listAttention: async () => {
+      throw new Error('directory temporarily unavailable');
+    },
+    log: (_level: string, event: string) => {
+      warnings.push(event);
+    },
+  } as unknown as PierPluginServerHost;
+
+  const snap = await buildBriefingStatusSnapshot({
+    host: failingHost,
+    store,
+    request: {},
+    ownerId: 'admin',
+    topology: new Map(),
+    nowMs: Date.parse(nowIso),
+    reconcileAttention: async () => {
+      reconcileCalled += 1;
+      return 0;
+    },
+  });
+  assert.equal(reconcileCalled, 0, 'listAttention failure must abort reconciliation completely');
+  assert.ok(warnings.includes('pier.briefing.status_attention_read_failed'));
+  assert.equal(store.getItem('admin', seeded.id)?.status, 'open');
+  assert.equal(snap.counts.actionable, 1);
+
+  // P2: >200 open urgent deterministic items must NOT block clearing a stale lower-priority synced item
+  const liveAttention = [];
+  for (let i = 0; i < 205; i += 1) {
+    const sid = `sess-urgent-${i}`;
+    store.upsertItem({
+      ownerId: 'admin',
+      coordinatorId: GLOBAL_COORDINATOR_ID,
+      dedupeKey: `det:approval:${sid}`,
+      sessionId: sid,
+      sessionTitle: sid,
+      source: 'deterministic',
+      priority: 'urgent',
+      reason: 'waiting-approval',
+      title: `${sid} · 等待审批`,
+      summary: 'Waiting',
+      metadata: { attentionId: `session:${sid}`, attentionSource: 'core', attentionAt: nowIso },
+    });
+    liveAttention.push({
+      id: `session:${sid}`,
+      source: 'core' as const,
+      reason: 'waiting-approval',
+      severity: 'urgent' as const,
+      title: sid,
+      sessionId: sid,
+      at: nowIso,
+      dismissible: false,
+    });
+  }
+  const staleFailed = store.upsertItem({
+    ownerId: 'admin',
+    coordinatorId: GLOBAL_COORDINATOR_ID,
+    dedupeKey: 'det:failed:sess-stale-low',
+    sessionId: 'sess-stale-low',
+    sessionTitle: 'Stale Low Priority',
+    source: 'deterministic',
+    priority: 'failed',
+    reason: 'failed',
+    title: 'Stale Low Priority · 执行失败',
+    summary: 'Old error',
+    metadata: {
+      attentionId: 'session:sess-stale-low',
+      attentionSource: 'core',
+      attentionAt: nowIso,
+    },
+  });
+
+  const recRes = await reconcileAttentionItems({
+    store,
+    ownerId: 'admin',
+    attentionItems: liveAttention,
+    coordSessionIds: new Set(),
+    topology: new Map(),
+    nowIso,
+  });
+  assert.ok(recRes.resolved >= 1);
+  const clearedRow = store.getItem('admin', staleFailed.id);
+  assert.equal(clearedRow?.status, 'resolved');
+  assert.equal(clearedRow?.resolvedBy, 'attention_cleared');
+
+  // P1-2: Quick-create resolves atomic (deviceId, cwd) without leaking remote cwd to Hub-local or breaking user principals
+  const remoteSess = {
+    id: 'remote-1',
+    nativeId: 'remote-1',
+    agent: 'claude',
+    title: 'Remote Work',
+    cwd: '/Users/alice/remote-repo',
+    updatedAt: nowIso,
+    activity: { state: 'idle' as const },
+    device: { id: 'dev-mac', name: 'MacBook', online: true },
+  };
+  const localSess = {
+    id: 'local-1',
+    nativeId: 'local-1',
+    agent: 'claude',
+    title: 'Local Work',
+    cwd: '/srv/hub-repo',
+    updatedAt: nowIso,
+    activity: { state: 'idle' as const },
+  };
+  const devices = [{ id: 'dev-mac', name: 'MacBook', online: true }];
+
+  const adminMixed = resolveQuickCreateTarget({
+    sessions: [remoteSess, localSess],
+    devices,
+    principalRole: 'admin',
+    isEn: false,
+  });
+  assert.equal(adminMixed.canCreate, true);
+  assert.equal(adminMixed.deviceId, undefined);
+  assert.equal(adminMixed.cwd, '/srv/hub-repo', 'Admin must not leak remote cwd to Hub-local');
+
+  const adminRemoteOnly = resolveQuickCreateTarget({
+    sessions: [remoteSess],
+    devices,
+    principalRole: 'admin',
+    isEn: false,
+  });
+  assert.equal(adminRemoteOnly.canCreate, true);
+  assert.equal(adminRemoteOnly.deviceId, 'dev-mac');
+  assert.equal(adminRemoteOnly.cwd, '/Users/alice/remote-repo');
+
+  const userWithOnlineDevice = resolveQuickCreateTarget({
+    sessions: [remoteSess],
+    devices,
+    principalRole: 'user',
+    isEn: false,
+  });
+  assert.equal(userWithOnlineDevice.canCreate, true);
+  assert.equal(userWithOnlineDevice.deviceId, 'dev-mac');
+  assert.equal(userWithOnlineDevice.cwd, '/Users/alice/remote-repo');
+
+  const userOfflineOnly = resolveQuickCreateTarget({
+    sessions: [remoteSess],
+    devices: [{ id: 'dev-mac', name: 'MacBook', online: false }],
+    principalRole: 'user',
+    isEn: false,
+  });
+  assert.equal(userOfflineOnly.canCreate, false);
+  assert.ok(userOfflineOnly.blockedReason);
 });
