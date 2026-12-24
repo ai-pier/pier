@@ -57,6 +57,10 @@ export const pierCreationSource = z.strictObject({
   source: z.string().regex(sourceIdPattern),
   label: z.string().min(1).max(80).optional(),
 });
+export const runtimeBoundCwdsSchema = z.record(
+  z.string().regex(agentIdPattern),
+  z.string().min(1).max(4096),
+);
 export const devicePluginDescriptorSchema = z
   .object({
     id: z.string().regex(pluginIdPattern),

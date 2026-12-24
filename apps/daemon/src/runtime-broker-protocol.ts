@@ -361,7 +361,7 @@ export interface BrokerBinding extends Omit<Binding, 'adapter'> {
     | 'supportedWireApis'
     | 'forkRequiresPrompt'
     | 'supportsImageInput'
-  >;
+  > & { boundCwd?: string };
   methods: BrokerMethod[];
   mcpSources: string[];
 }

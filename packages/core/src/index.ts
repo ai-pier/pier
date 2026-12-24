@@ -55,6 +55,8 @@ export interface RuntimeSource {
   supportedWireApis?: readonly ProviderWireApi[];
   /** Unique source binding ID when this agent has an unambiguous creation binding on the device. */
   sourceBindingId?: string;
+  /** Workspace directory bound to this runtime when creation is restricted to a project subtree. */
+  boundCwd?: string;
 }
 export interface DirectoryEntry {
   path: string;

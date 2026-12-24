@@ -18,6 +18,7 @@ import { LRUCache } from 'lru-cache';
 import {
   nativeIdPattern,
   PierError,
+  resolveAdapterBoundCwd,
   type Adapter,
   type LocalQuotaScope,
   type NativeSession,
@@ -125,6 +126,7 @@ function describe(
     supportsImageInput,
   } = adapter;
   const legacy = adapter as Adapter & { supportsDialogueMcp?: boolean };
+  const boundCwd = resolveAdapterBoundCwd(adapter);
   return {
     source,
     label,
@@ -139,6 +141,7 @@ function describe(
       forkRequiresPrompt,
       supportsImageInput,
       supportsPierMcp: adapter.supportsPierMcp ?? legacy.supportsDialogueMcp,
+      ...(boundCwd && { boundCwd }),
     },
     methods: adapterMethods.filter((name) => typeof adapter[name] === 'function'),
   };
@@ -492,11 +495,9 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       if (loaded) {
         const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
         if (!same || hostEnvDrifted) changed = true;
-        // Any fingerprint drift (including mtime/size after an in-place module
-        // reinstall or broker-process PATH/env drift) blocks NEW create/fork on
-        // the stale process until the broker is replaced. Reads/lists stay live.
-        loaded.createBlocked =
-          runtimeFingerprintDrifted(loaded.fingerprint, current) || hostEnvDrifted;
+        // Healthy registered runtimes never block create/fork while a pending
+        // upgrade or env/config drift waits for active sessions to drain.
+        loaded.createBlocked = false;
         loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
         loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         startObserving(agent, loaded);
@@ -533,7 +534,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         writeTouched: false,
         managedSessions: new Set<string>(),
         reachable: false,
-        createBlocked: drifted,
+        createBlocked: false,
       };
       hosted.set(agent, runtime);
       startObserving(agent, runtime);
@@ -550,7 +551,6 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
           loaded.fingerprint.optionsJson !== expected.optionsJson
         ) {
           changed = true;
-          if (loaded) loaded.createBlocked = true;
         }
       }
       for (const id of hosted.keys()) {

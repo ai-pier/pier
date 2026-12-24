@@ -84,6 +84,9 @@ export function createBrokerProxy(
 
   const syncCapabilities = (caps: Pick<BrokerBinding, 'adapter' | 'methods'>) => {
     Object.assign(adapter, caps.adapter);
+    if (caps.adapter.boundCwd === undefined) {
+      delete (adapter as { boundCwd?: string }).boundCwd;
+    }
     descriptor.adapter = caps.adapter;
     descriptor.methods = caps.methods;
     const allowed = new Set(caps.methods);

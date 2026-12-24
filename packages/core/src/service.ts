@@ -48,6 +48,7 @@ import {
   nativeProviderId,
   normalizeCliNotInstalledError,
   normalizeNativeGroups,
+  resolveAdapterBoundCwd,
   normalizeSourceIssueSeverity,
   resolveAdapterPermissionModes,
 } from './index.ts';
@@ -281,6 +282,7 @@ export class PierService {
       const entries = [...this.bindings.entries()].filter(([, adapter]) => adapter.agent === id);
       const matching = entries.map(([, adapter]) => adapter);
       const creators = entries.filter(([, adapter]) => adapter.create);
+      const boundCwd = creators.length === 1 ? resolveAdapterBoundCwd(creators[0]![1]) : undefined;
       const wireApis = [...new Set(matching.flatMap((a) => a.supportedWireApis ?? []))];
       return {
         id,
@@ -288,6 +290,7 @@ export class PierService {
         canCreate: creators.length === 1,
         ...(creators.length === 1 && { sourceBindingId: creators[0]![0] }),
         ...(creators.length === 1 && creators[0]![1].createModels && { canListModels: true }),
+        ...(boundCwd && { boundCwd }),
         ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
         ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
       };

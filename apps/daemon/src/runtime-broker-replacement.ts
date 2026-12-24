@@ -6,8 +6,9 @@ import { GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS } from './runtime-broker-protocol.ts
  * U23 replacement state machine for a detached runtime broker whose build or
  * runtime-module fingerprints no longer match the connecting daemon.
  *
- * The broker keeps serving read/list traffic while stale, but the server blocks
- * create/fork with `runtime_reload_required`. Replacement is attempted as soon
+ * The broker keeps serving read/list/create/fork traffic for healthy registered
+ * runtimes while stale (only explicitly removed runtimes are blocked with
+ * `runtime_reload_required`). Replacement is attempted as soon
  * as the client has no tracked active operation: immediately on attach when
  * idle, otherwise when the active set drains. A broker-side `runtime_busy`
  * rejection re-arms a bounded delayed retry so a long native turn does not pin

@@ -186,10 +186,12 @@ export default {
               ]
             : [];
         },
-        decideApproval(_nativeId, key, decision) {
+        decideApproval(nativeId, key, decision) {
+          id = nativeId;
           return write('decideApproval', { key, decision });
         },
-        answerQuestion(_nativeId, response, requestId) {
+        answerQuestion(nativeId, response, requestId) {
+          id = nativeId;
           return write('answerQuestion', { ...response, requestId });
         },
         async close() {

@@ -1,6 +1,7 @@
 import { useCreationExecutionPresets } from './useCreationExecutionPresets.ts';
 import { presetModelSettings } from './execution-preset-selection.ts';
 import { useNewSessionRuntime } from './useNewSessionRuntime.ts';
+import { useBoundCwdSync } from './useBoundCwdSync.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -155,6 +156,13 @@ export function useNewSession({
     effectivePermissionMode,
     defaultCompatibleProvider,
   } = runtime;
+  const { clearAutoBoundCwd } = useBoundCwdSync({
+    deviceId,
+    agent,
+    boundCwd: selectedRuntime?.boundCwd,
+    cwd,
+    setCwd,
+  });
   const rememberedModelState = useMemo(() => {
     if (demo || !agent) return { stored: undefined, resolved: undefined };
     const stored = readLastUsedModel(agent, activeProviderId);
@@ -451,14 +459,15 @@ export function useNewSession({
     }
   }
 
-  async function submit() {
+  async function submit(options?: { cwd?: string }) {
+    const submitCwd = (options?.cwd ?? cwd).trim();
     if (
       voice.active ||
       busy ||
       presets.applying ||
       !canCreate ||
       pendingFiles.current ||
-      !cwd.trim() ||
+      !submitCwd ||
       (!text.trim() && !photos.length)
     )
       return;
@@ -474,7 +483,6 @@ export function useNewSession({
       storageNamespace: submitNamespace,
     };
     const submitText = text;
-    const submitCwd = cwd.trim();
     const submitMentions = mentions.length ? mentions.slice() : undefined;
     setBusy(true);
     setError('');
@@ -647,6 +655,7 @@ export function useNewSession({
     enableMcp,
     disableMcp,
     selectRuntime,
+    clearAutoBoundCwd,
     add,
     submit,
   };

@@ -7,6 +7,7 @@ import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
 import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
+import { extractBoundCwdFromError, INVALID_DIRECTORY_CODE } from './bound-cwd.ts';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import {
   aggregateRecentDirs,
@@ -76,6 +77,7 @@ export function NewSession(props: NewSessionProps) {
     enableMcp,
     disableMcp,
     selectRuntime,
+    clearAutoBoundCwd,
     add,
     submit,
   } = useNewSession(props);
@@ -97,14 +99,20 @@ export function NewSession(props: NewSessionProps) {
     capabilities,
     effectivePermissionMode,
   } = runtime;
-  const submitDisabled =
+  const payloadSubmitDisabled =
     voice.active ||
     busy ||
     presets.applying ||
     !canCreate ||
-    !cwd.trim() ||
     (!text.trim() && !photos.length) ||
     (Boolean(deviceId) && !remoteAgents?.includes(agent));
+  const submitDisabled = payloadSubmitDisabled || !cwd.trim();
+  const recoveryBoundCwd =
+    failedSend?.code === INVALID_DIRECTORY_CODE
+      ? (failedSend.boundCwd ??
+        extractBoundCwdFromError(failedSend.details, failedSend.message) ??
+        selectedRuntime?.boundCwd)
+      : undefined;
 
   return (
     <main
@@ -162,7 +170,14 @@ export function NewSession(props: NewSessionProps) {
             <FailedSendBanner
               className="home-failed-send"
               message={failedSend.message}
-              retryDisabled={submitDisabled}
+              retryLabel={
+                recoveryBoundCwd
+                  ? isEn
+                    ? 'Switch to bound directory & send'
+                    : '切到绑定目录并立即发送'
+                  : undefined
+              }
+              retryDisabled={recoveryBoundCwd ? payloadSubmitDisabled : submitDisabled}
               isEn={isEn}
               footer={
                 failedSend.code === RUNTIME_RELOAD_REQUIRED_CODE && !deviceId ? (
@@ -175,7 +190,16 @@ export function NewSession(props: NewSessionProps) {
                   />
                 ) : undefined
               }
-              onRetry={() => void submit()}
+              onRetry={() => {
+                if (recoveryBoundCwd) {
+                  clearAutoBoundCwd();
+                  setCwdTouched(true);
+                  setCwd(recoveryBoundCwd);
+                  void submit({ cwd: recoveryBoundCwd });
+                  return;
+                }
+                void submit();
+              }}
               onDismiss={dismissFailedSend}
             />
           )}
@@ -382,6 +406,7 @@ export function NewSession(props: NewSessionProps) {
             remoteDevices={remoteDevices}
             remoteAgents={remoteAgents}
             cwd={cwd}
+            boundCwd={selectedRuntime?.boundCwd}
             recentDirs={recentDirs}
             agent={agent}
             supportsPierMcp={capabilities.data?.pierMcp}
@@ -390,6 +415,7 @@ export function NewSession(props: NewSessionProps) {
             photosCount={photos.length}
             pluginData={pluginData}
             onChangeCwd={(nextCwd) => {
+              clearAutoBoundCwd();
               setCwdTouched(true);
               setCwd(nextCwd);
               setModelSettings(undefined);

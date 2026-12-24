@@ -3,6 +3,7 @@ import { Icon } from './Icon.tsx';
 
 export interface FailedSendBannerProps {
   message: string;
+  retryLabel?: string;
   retryDisabled?: boolean;
   isEn?: boolean;
   className?: string;
@@ -14,6 +15,7 @@ export interface FailedSendBannerProps {
 
 export function FailedSendBanner({
   message,
+  retryLabel,
   retryDisabled = false,
   isEn = false,
   className = '',
@@ -47,7 +49,7 @@ export function FailedSendBanner({
           disabled={retryDisabled}
           onClick={onRetry}
         >
-          {isEn ? 'Retry send' : '立即重发'}
+          {retryLabel ?? (isEn ? 'Retry send' : '立即重发')}
         </button>
         {diagnosticAction}
         <button

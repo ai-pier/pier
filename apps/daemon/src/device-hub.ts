@@ -31,6 +31,7 @@ import {
   deviceCapabilitiesSchema,
   devicePluginDescriptorSchema,
   pierCreationSource,
+  runtimeBoundCwdsSchema,
   eventBatchSchema,
   fromRpc,
   hubOrigin,
@@ -77,6 +78,7 @@ interface Link {
   artifacts?: boolean;
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
+  runtimeBoundCwds?: Record<string, string>;
   plugins?: PierDevicePluginDescriptor[];
   capabilities?: PierDeviceCapabilities;
 }
@@ -299,6 +301,9 @@ export class DeviceHub {
   runtimeWireApis(id: string) {
     return this.links.get(id)?.runtimeWireApis;
   }
+  runtimeBoundCwds(id: string) {
+    return this.links.get(id)?.runtimeBoundCwds;
+  }
   pierCreationSources(id: string) {
     return this.links.get(id)?.creationSources ?? [];
   }
@@ -464,6 +469,7 @@ export class DeviceHub {
           runtimeWireApis: z
             .record(z.string().regex(agentIdPattern), z.array(z.enum(providerWireApis)).max(8))
             .optional(),
+          runtimeBoundCwds: runtimeBoundCwdsSchema.optional(),
           plugins: z.array(devicePluginDescriptorSchema).max(64).optional(),
           capabilities: deviceCapabilitiesSchema.optional(),
         })
@@ -502,6 +508,7 @@ export class DeviceHub {
       link.creationControls = hello.creationControls;
       link.artifacts = hello.artifacts;
       link.runtimeWireApis = hello.runtimeWireApis;
+      link.runtimeBoundCwds = hello.runtimeBoundCwds;
       link.plugins = hello.plugins?.map((plugin) => ({
         id: plugin.id,
         version: plugin.version,

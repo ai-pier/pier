@@ -32,6 +32,9 @@ export function deviceNodeIdentity(
         supportedWireApis?.length ? [[id, supportedWireApis]] : [],
       ),
     ),
+    runtimeBoundCwds: Object.fromEntries(
+      runtimes.flatMap(({ id, boundCwd }) => (boundCwd ? [[id, boundCwd]] : [])),
+    ),
     plugins: advertisedPlugins,
     capabilities: {
       chunkedRpc: true,

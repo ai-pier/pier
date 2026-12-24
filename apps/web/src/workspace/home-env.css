@@ -109,6 +109,13 @@
 .home-env-summary.is-open .home-env-action svg {
   transform: rotate(180deg);
 }
+.home-env-bound-hint {
+  margin: 6px 4px 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
 
 /* Unified Floating Panel */
 :is(.home-env-panel.is-closed, .home-env-context-section.is-empty) {

@@ -278,17 +278,19 @@ export class FederatedService extends PierService {
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     const sources = this.hub.pierCreationSources(deviceId);
     const reportedWires = this.hub.runtimeWireApis(deviceId);
+    const reportedBoundCwds = this.hub.runtimeBoundCwds(deviceId);
     const supportsControls = this.hub.supportsCreationControls(deviceId);
-    const defaultWireFor = (agent: Agent): readonly ProviderWireApi[] | undefined => {
-      if (reportedWires?.[agent]?.length) return reportedWires[agent];
-      if (agent === 'codex') return ['openai-responses'];
-      if (agent === 'claude') return ['anthropic-messages'];
-      return undefined;
-    };
+    const defaultWireFor = (agent: Agent): readonly ProviderWireApi[] | undefined =>
+      reportedWires?.[agent]?.length
+        ? reportedWires[agent]
+        : agent === 'codex'
+          ? ['openai-responses']
+          : agent === 'claude'
+            ? ['anthropic-messages']
+            : undefined;
     const agentCounts = new Map<string, number>();
-    for (const source of sources) {
+    for (const source of sources)
       agentCounts.set(source.agent, (agentCounts.get(source.agent) ?? 0) + 1);
-    }
     return sources.map((source) => {
       const supportedWireApis = defaultWireFor(source.agent);
       return {
@@ -299,6 +301,7 @@ export class FederatedService extends PierService {
         ...(supportsControls && { canListModels: true }),
         ...(supportsControls && supportedWireApis?.length && { canFork: true }),
         ...(supportedWireApis?.length && { supportedWireApis }),
+        ...(reportedBoundCwds?.[source.agent] && { boundCwd: reportedBoundCwds[source.agent] }),
       };
     });
   }
