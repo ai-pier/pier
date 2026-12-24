@@ -40,6 +40,7 @@ import {
 } from './starter-templates.ts';
 import { BUILTIN_STARTER_TEMPLATES } from './starter-templates-data.ts';
 import { createMatterTopologyProvider } from './topology-provider.ts';
+import { registerMatterSuccessionHooks } from './succession-adapter.ts';
 
 export * from './intake.ts';
 export { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
@@ -177,6 +178,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // Register read-only session topology contributor so generic consumers can
       // group sessions and skip managed child sessions without coupling to Matters.
       host.registerSessionTopologyProvider?.(createMatterTopologyProvider(store));
+      registerMatterSuccessionHooks(host, store, engine);
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
       host.registerAttentionProvider(async (ctx) => {

@@ -1,0 +1,119 @@
+export interface SessionTargetResolverResult {
+  targetSessionId: string;
+  reason?: string;
+}
+
+export interface SessionTargetResolution {
+  targetSessionId: string;
+  reason?: string;
+  hops: number;
+  chain: readonly string[];
+}
+
+export type SessionTargetResolver = (
+  sessionId: string,
+) => SessionTargetResolverResult | undefined | Promise<SessionTargetResolverResult | undefined>;
+
+export type SessionHealthLevel = 'healthy' | 'notice' | 'retire_recommended';
+
+export interface SessionHealthSnapshot {
+  sessionId: string;
+  level: SessionHealthLevel;
+  activeContextTokens?: number;
+  contextWindowTokens?: number;
+  compactionCount?: number;
+  postCompactFloorTokens?: number;
+  diskBytes?: number;
+  callCount?: number;
+  humanTurns?: number;
+  agent?: string;
+  observedAt?: string;
+  reasons: readonly string[];
+}
+
+export type SessionHealthProvider = (
+  sessionId: string,
+) => SessionHealthSnapshot | undefined | Promise<SessionHealthSnapshot | undefined>;
+
+export interface SessionSuccessionCandidate {
+  sessionId: string;
+  groupId: string;
+  groupTitle: string;
+  isCutoverBlocked: boolean;
+  blockedReason?: string;
+  openWorkCount: number;
+  ownerId?: string;
+  scopeKey?: string;
+}
+
+export type SessionSuccessionReason = 'manual' | 'auto_retirement' | 'escape';
+
+export interface SessionSuccessionTargetOverride {
+  agent?: string;
+  cwd?: string;
+  deviceId?: string;
+  provider?: string;
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export interface ExecuteSessionSuccessionInput {
+  fromSessionId: string;
+  groupId?: string;
+  reason: SessionSuccessionReason;
+  requestId: string;
+  distillBeforeCutover?: boolean;
+  distillTimeoutMs?: number;
+  note?: string;
+  targetOverride?: SessionSuccessionTargetOverride;
+}
+
+export interface ExecuteSessionSuccessionResult {
+  fromSessionId: string;
+  toSessionId: string;
+  groupId: string;
+  groupTitle?: string;
+  distilled: boolean;
+  distillNote?: string;
+  transferredWorkCount: number;
+  reboundDirectoryCount?: number;
+  alreadyCompleted?: boolean;
+}
+
+export interface SessionSuccessionAdapter {
+  listCandidates():
+    | readonly SessionSuccessionCandidate[]
+    | Promise<readonly SessionSuccessionCandidate[]>;
+  execute(
+    input: ExecuteSessionSuccessionInput,
+  ): Promise<ExecuteSessionSuccessionResult | undefined>;
+}
+
+export interface SessionSuccessionVerifyInput {
+  fromSessionId: string;
+  toSessionId: string;
+  groupId?: string;
+}
+
+export interface SessionSuccessionVerificationCheck {
+  verifierId: string;
+  name: string;
+  ok: boolean;
+  remainingCount: number;
+  detail?: string;
+}
+
+export interface SessionSuccessionVerificationReceipt {
+  fromSessionId: string;
+  toSessionId: string;
+  verifiedAt: string;
+  ok: boolean;
+  checks: readonly SessionSuccessionVerificationCheck[];
+}
+
+export type SessionSuccessionVerifier = (
+  input: SessionSuccessionVerifyInput,
+) =>
+  | readonly Omit<SessionSuccessionVerificationCheck, 'verifierId'>[]
+  | Promise<readonly Omit<SessionSuccessionVerificationCheck, 'verifierId'>[]>;

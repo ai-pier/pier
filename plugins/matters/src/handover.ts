@@ -62,6 +62,7 @@ function selectHandoverMemorySummaries(memory: EffectiveMatterMemory): HandoverM
 
 export interface HandoverWake {
   scheduleFlush(supervisorSessionId: string, delayMs?: number): void;
+  cancelSupervisorTimers?(supervisorSessionId: string): void;
 }
 
 export interface CoordinatorHandoverDeps {
@@ -106,7 +107,12 @@ async function sendNotificationFailOpen(
 ): Promise<HandoverNotificationStatus> {
   const requestId = randomUUID();
   try {
-    await host.sendSystemMessage(sessionId, text, requestId);
+    await host.sendSystemMessage(
+      sessionId,
+      text,
+      requestId,
+      role === 'from' ? { skipTargetRedirect: true } : undefined,
+    );
     return { sessionId, role, status: 'sent', requestId };
   } catch (error) {
     const errorCode = error instanceof PierError ? error.code : 'send_failed';
@@ -141,6 +147,9 @@ export async function executeCoordinatorHandover(
   });
 
   if (!storeResult.alreadySoleCoordinator) {
+    for (const oldId of storeResult.demotedCoordinatorIds) {
+      wake?.cancelSupervisorTimers?.(oldId);
+    }
     host.emitPluginEvent({
       type: 'matter.coordinator_handed_over',
       resourceId: matterId,
@@ -152,9 +161,26 @@ export async function executeCoordinatorHandover(
         demotedCoordinatorIds: storeResult.demotedCoordinatorIds,
         transferredDelegationIds: storeResult.transferredDelegations.map((d) => d.id),
         transferredCount: storeResult.transferredDelegations.length,
+        reboundDirectoryIds: storeResult.reboundDirectoryIds,
+        reboundDirectoryCount: storeResult.reboundDirectoryIds.length,
         ...(input.requestId && { requestId: input.requestId }),
       },
     });
+    for (const oldId of storeResult.demotedCoordinatorIds) {
+      host.emitPluginEvent({
+        type: 'session.succeeded',
+        resourceId: matterId,
+        sessionId: storeResult.toSessionId,
+        ...(matter.ownerId && { ownerId: matter.ownerId }),
+        payload: {
+          fromSessionId: oldId,
+          toSessionId: storeResult.toSessionId,
+          groupId: matterId,
+          transferredCount: storeResult.transferredDelegations.length,
+          reboundDirectoryCount: storeResult.reboundDirectoryIds.length,
+        },
+      });
+    }
     host.notifyWorkspaceChange();
   }
 
@@ -298,6 +324,7 @@ export async function executeCoordinatorHandover(
     toSessionId: storeResult.toSessionId,
     demotedCoordinatorIds: storeResult.demotedCoordinatorIds,
     transferredDelegations: storeResult.transferredDelegations,
+    reboundDirectoryIds: storeResult.reboundDirectoryIds,
     alreadySoleCoordinator: storeResult.alreadySoleCoordinator,
     notifications,
   };

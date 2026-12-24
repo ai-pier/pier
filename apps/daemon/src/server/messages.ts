@@ -20,6 +20,10 @@ import { parseRemote } from '../device-hub.ts';
 import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { stripEffortSetting } from '../provider-models.ts';
+import {
+  annotateRedirectReceipt,
+  prependSessionRedirectNotice,
+} from '../session-target-redirect.ts';
 import { params, messageBody } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -47,6 +51,7 @@ export function registerMessageRoutes(
     applySendPromptContributors,
     providerStore,
     routingService,
+    successionRegistry,
   }: ServerContext,
 ) {
   api.post<{
@@ -93,6 +98,17 @@ export function registerMessageRoutes(
         req.body.actor !== 'agent' &&
         !internal &&
         !isInternalAutomationRequest(req.headers);
+      const requestedSessionId = req.params.id;
+      const redirectedTarget = !isHumanSend
+        ? await successionRegistry.resolveSessionTarget(requestedSessionId)
+        : undefined;
+      const targetSessionId = redirectedTarget?.targetSessionId ?? requestedSessionId;
+      if (redirectedTarget) {
+        if (replyMode === 'send-back' && fromSessionId === targetSessionId)
+          throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
+        if (principal?.role === 'user')
+          await authorizePrincipalSession(principal, 'reply', targetSessionId, req);
+      }
       if (delivery && shareGrants.has(req))
         throw new PierError('share_scope_denied', '分享链接不支持引导或排队。', 403);
       assertMentionsAllowed(shareGrants.has(req), mentions);
@@ -116,7 +132,7 @@ export function registerMessageRoutes(
           );
         }
       }
-      const receiver = sessions.find((s) => s.id === req.params.id);
+      const receiver = sessions.find((s) => s.id === targetSessionId);
       // Rebuild a forwarded header from authorized fields. Never reuse a supplied display title.
       let text = forwarded.text;
       if (peer) {
@@ -131,15 +147,18 @@ export function registerMessageRoutes(
           }),
         });
       }
+      if (redirectedTarget) {
+        text = prependSessionRedirectNotice(text);
+      }
       if (mentions?.length) {
         const resolved = await resolveAndFormatMentions({
           text,
           catalog: sessions,
           mentions,
-          receiverSessionId: req.params.id,
-          receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
+          receiverSessionId: targetSessionId,
+          receiverDeviceId: parseRemote(targetSessionId)?.device ?? receiver?.device?.id,
           receiverHasMcp:
-            !!receiver?.pierMcp && !journal.sessionCredentials.isRestrictedSession(req.params.id),
+            !!receiver?.pierMcp && !journal.sessionCredentials.isRestrictedSession(targetSessionId),
           service,
           directory,
           authorizeMention:
@@ -152,7 +171,7 @@ export function registerMessageRoutes(
       let onSendDelivered: Array<() => void | Promise<void>> = [];
       if (contribute) {
         const contributed = await applySendPromptContributors({
-          sessionId: req.params.id,
+          sessionId: targetSessionId,
           text,
           requestId,
           pierMcp: receiver?.pierMcp,
@@ -163,7 +182,7 @@ export function registerMessageRoutes(
       }
       if (isHumanSend) {
         for (const listener of [...humanSendListeners]) {
-          listener(req.params.id);
+          listener(targetSessionId);
         }
       }
       const commitSendDelivered = async () => {
@@ -172,7 +191,7 @@ export function registerMessageRoutes(
             await cb();
           } catch {
             req.log.error(
-              { requestId, sessionId: req.params.id },
+              { requestId, sessionId: targetSessionId },
               'pier.plugin.delivery_hook_failed',
             );
             throw new PierError(
@@ -185,27 +204,27 @@ export function registerMessageRoutes(
         if (shareGrants.has(req)) return;
         const scope = archiveScopeForPrincipal(principals.get(req));
         try {
-          if (await journal.isSessionArchived(req.params.id, scope)) {
-            await journal.setSessionArchived(req.params.id, false, scope);
+          if (await journal.isSessionArchived(targetSessionId, scope)) {
+            await journal.setSessionArchived(targetSessionId, false, scope);
             await events.notifyDirectoryChange();
           }
         } catch (err) {
           req.log.warn(
             {
-              session: req.params.id,
+              session: targetSessionId,
               code: err instanceof PierError ? err.code : 'archive_restore_failed',
             },
             'pier.session.archive_restore_failed',
           );
         }
       };
-      const enforced = await enforceMessagePermissionCeiling(req.params.id, settings, delivery);
+      const enforced = await enforceMessagePermissionCeiling(targetSessionId, settings, delivery);
       let effectiveSettings = enforced.settings;
       const isRemoteMessage =
-        service instanceof FederatedService && Boolean(parseRemote(req.params.id));
+        service instanceof FederatedService && Boolean(parseRemote(targetSessionId));
       if (!isRemoteMessage && effectiveSettings?.effort) {
         try {
-          const detail = await service.read(req.params.id, {
+          const detail = await service.read(targetSessionId, {
             recentTurns: 1,
             toolBodies: 'on-demand',
           });
@@ -220,7 +239,7 @@ export function registerMessageRoutes(
         } catch (error) {
           req.log.warn(
             {
-              session: req.params.id,
+              session: targetSessionId,
               operationId: requestId,
               code: error instanceof PierError ? error.code : 'session_read_failed',
             },
@@ -230,10 +249,10 @@ export function registerMessageRoutes(
         }
       }
       if (!shareGrants.has(req)) {
-        await routingService.assertSessionMessageAllowed(req, req.params.id, effectiveSettings);
+        await routingService.assertSessionMessageAllowed(req, targetSessionId, effectiveSettings);
       }
       const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
-        const target = { sessionId: req.params.id, requestId };
+        const target = { sessionId: targetSessionId, requestId };
         const mode = delivery?.mode ?? 'start';
         let started = false;
         const begin = () => {
@@ -262,7 +281,7 @@ export function registerMessageRoutes(
           throw error;
         }
       };
-      if (service instanceof FederatedService && parseRemote(req.params.id)) {
+      if (service instanceof FederatedService && parseRemote(targetSessionId)) {
         if (text.length > 64_000)
           throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
         let appliedPermission: string | undefined;
@@ -277,7 +296,7 @@ export function registerMessageRoutes(
           begin();
           const result = await dispatchRemoteMessage(
             service,
-            req.params.id,
+            targetSessionId,
             requestId,
             {
               text,
@@ -291,19 +310,21 @@ export function registerMessageRoutes(
           return result.receipt;
         });
         if (appliedPermission) {
-          await journal.rememberSessionPermissionMode(req.params.id, appliedPermission, {
+          await journal.rememberSessionPermissionMode(targetSessionId, appliedPermission, {
             expectedRevision: enforced.permissionRevision,
           });
         }
         await commitSendDelivered();
-        return remoteReceipt;
+        return redirectedTarget
+          ? annotateRedirectReceipt(remoteReceipt, requestedSessionId, targetSessionId)
+          : remoteReceipt;
       }
       if (await hub?.store.operationRoute(requestId))
         throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
       const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
       // Authorize before serving a retained receipt, including after a change of project scope.
       const { cwd, agent, deliver } = await service.prepareSend(
-        req.params.id,
+        targetSessionId,
         text,
         preparedImages?.images,
         effectiveSettings,
@@ -313,7 +334,7 @@ export function registerMessageRoutes(
       const fingerprints = preparedImages?.fingerprints;
       const receipt = await dispatch((begin) =>
         journal.dispatch(
-          req.params.id,
+          targetSessionId,
           text,
           requestId,
           async () => {
@@ -324,8 +345,15 @@ export function registerMessageRoutes(
                 humanSend: { delivery: delivery?.mode ?? 'start' },
               });
             }
-            req.log.info({ session: req.params.id, operationId: requestId }, 'pier.send.dispatch');
-            return deliver(sessionStream(events, { id: req.params.id, cwd, agent }, requestId));
+            req.log.info(
+              {
+                session: targetSessionId,
+                ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
+                operationId: requestId,
+              },
+              'pier.send.dispatch',
+            );
+            return deliver(sessionStream(events, { id: targetSessionId, cwd, agent }, requestId));
           },
           {
             cwd,
@@ -343,14 +371,17 @@ export function registerMessageRoutes(
       await commitSendDelivered();
       req.log.info(
         {
-          session: req.params.id,
+          session: targetSessionId,
+          ...(redirectedTarget && { redirectedFromSessionId: requestedSessionId }),
           operationId: requestId,
           nativeTurn: receipt.turnId,
           turnStatus: receipt.turnStatus,
         },
         'pier.send.acknowledged',
       );
-      return receipt;
+      return redirectedTarget
+        ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
+        : receipt;
     },
   );
 }

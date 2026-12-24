@@ -364,26 +364,39 @@ export class StallWatchdog {
         this.host.notifyWorkspaceChange();
 
         if (matter.policy.autoWakeSupervisors) {
+          // Re-verify latest delegation supervisor & binding right before dispatch so a
+          // demoted coordinator never receives a stale stall alert.
+          const latestDelegation = await this.store.getDelegation(updated.id);
+          if (!latestDelegation || latestDelegation.status !== 'active') continue;
+          let targetSupervisor = latestDelegation.supervisorSessionId;
+          const seenSupervisors = new Set<string>([targetSupervisor]);
+          for (let hop = 0; hop < 8; hop++) {
+            const binding = await this.store.getBinding(targetSupervisor);
+            if (!binding?.handedOverTo || seenSupervisors.has(binding.handedOverTo)) break;
+            seenSupervisors.add(binding.handedOverTo);
+            targetSupervisor = binding.handedOverTo;
+          }
           const rawDigest = detail ? extractMentionDigest(detail) : undefined;
           const digest =
             rawDigest?.trim() ||
             `已持续 ${durationLabel} 无实质进展（最后观察状态：${lastActivityLabel}）`;
           const text = formatMatterCallbackEnvelope([
             {
-              delegationId: updated.id,
-              childSessionId: updated.childSessionId,
+              delegationId: latestDelegation.id,
+              childSessionId: latestDelegation.childSessionId,
               childTitle:
-                sessionsById?.get(updated.childSessionId)?.title || updated.childSessionId,
+                sessionsById?.get(latestDelegation.childSessionId)?.title ||
+                latestDelegation.childSessionId,
               matterId: matter.id,
               matterTitle: matter.title,
-              goal: updated.goal,
-              status: updated.status,
-              autoRounds: updated.autoRounds,
-              maxAutoRounds: updated.maxAutoRounds,
+              goal: latestDelegation.goal,
+              status: latestDelegation.status,
+              autoRounds: latestDelegation.autoRounds,
+              maxAutoRounds: latestDelegation.maxAutoRounds,
               digest,
-              receipt: updated.receipt,
-              lastChildActivity: liveActivity?.state ?? updated.lastChildActivity,
-              doneWhen: updated.doneWhen,
+              receipt: latestDelegation.receipt,
+              lastChildActivity: liveActivity?.state ?? latestDelegation.lastChildActivity,
+              doneWhen: latestDelegation.doneWhen,
               eventType: 'no_progress',
               stalledMs,
               stallAlertCount: nextAlertCount,
@@ -392,18 +405,18 @@ export class StallWatchdog {
           ]);
           const requestId = randomUUID();
           try {
-            await this.host.sendSystemMessage(updated.supervisorSessionId, text, requestId);
+            await this.host.sendSystemMessage(targetSupervisor, text, requestId);
             this.host.log('info', 'pier.matters.stall_alert_sent', {
-              delegationId: updated.id,
-              supervisorSessionId: updated.supervisorSessionId,
+              delegationId: latestDelegation.id,
+              supervisorSessionId: targetSupervisor,
               requestId,
               alertCount: nextAlertCount,
               stalledMs,
             });
           } catch (error) {
             this.host.log('warn', 'pier.matters.stall_alert_send_failed', {
-              delegationId: updated.id,
-              supervisorSessionId: updated.supervisorSessionId,
+              delegationId: latestDelegation.id,
+              supervisorSessionId: targetSupervisor,
               requestId,
               code: error instanceof PierError ? error.code : 'send_failed',
             });

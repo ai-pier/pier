@@ -117,6 +117,7 @@ export class RecursiveDelegationEngine {
             this.transientRetryBaseMs + (attempt - 1) * TRANSIENT_WAKE_STEP_MS,
           ),
         ),
+      scheduleImmediate: (supervisor) => this.scheduleFlush(supervisor, 0),
     });
     store.callbackReleases.on('released', this.onCallbackReleased);
     this.watchdog = new StallWatchdog(store, host, {
@@ -670,6 +671,10 @@ export class RecursiveDelegationEngine {
   scheduleFlush(supervisorSessionId: string, delayMs = this.coalesceMs) {
     if (this.closed) return;
     this.flushScheduler.schedule(supervisorSessionId, delayMs);
+  }
+
+  cancelSupervisorTimers(supervisorSessionId: string) {
+    this.flushScheduler.cancel(supervisorSessionId);
   }
 
   async recordCoordinatorReply(sessionId: string) {

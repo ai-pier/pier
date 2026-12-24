@@ -139,6 +139,9 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/proxy-effort-catalog-invalidation.test.ts': 3,
     'tests/proxy-effort-web.test.ts': 16,
     'tests/matters-global-memory-web.test.ts': 10,
+    'tests/succession-zero-leak-e2e.test.ts': 8,
+    'tests/succession-web.test.ts': 14,
+    'plugins/succession/test/strategy-and-store.test.ts': 5,
     'plugins/matters/test/external-directory.test.ts': 8,
   }),
 );

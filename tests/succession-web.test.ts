@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { PierError, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
+import type { PierPlugin } from '../packages/core/src/plugin.ts';
+import { pluginProtocolVersion } from '../packages/core/src/plugin.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
+import { createSuccessionPlugin } from '../plugins/succession/src/index.ts';
+
+const webDistDir = fileURLToPath(new URL('../apps/web/dist', import.meta.url));
+
+function createAdapter(cwd: string) {
+  const sessions = new Map<string, NativeSession>();
+  let createdSeq = 0;
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async list() {
+      return [...sessions.values()];
+    },
+    async lookup(nativeId) {
+      const s = sessions.get(nativeId);
+      if (!s) throw new PierError('session_not_found', '会话不存在。', 404);
+      return s;
+    },
+    async read(nativeId) {
+      const s = await this.lookup(nativeId);
+      return {
+        session: s,
+        messages: [{ id: 'm1', turnId: 't1', role: 'user', text: s.title, at: s.updatedAt }],
+        turns: [{ id: 't1', status: 'completed' }],
+        access: { mode: 'reply' },
+      };
+    },
+    async create(targetCwd, text) {
+      createdSeq += 1;
+      const nativeId = `coord-gen-${createdSeq + 1}`;
+      sessions.set(nativeId, {
+        nativeId,
+        title: `Main Coordinator · 第${createdSeq + 1}代`,
+        cwd: targetCwd,
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
+      });
+      return { nativeId, turnId: `t-create-${createdSeq}`, clientMessageId: text.slice(0, 8) };
+    },
+    async send(nativeId) {
+      await this.lookup(nativeId);
+      return { nativeId, turnId: `turn-${randomUUID().slice(0, 6)}` };
+    },
+  };
+  return {
+    adapter,
+    addSession(nativeId: string, title: string) {
+      sessions.set(nativeId, {
+        nativeId,
+        title,
+        cwd,
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
+      });
+    },
+  };
+}
+
+function createMockHealthPlugin(retireSessionId: () => string): PierPlugin {
+  return {
+    protocolVersion: pluginProtocolVersion,
+    id: 'mock-health-test',
+    name: 'Mock Health Provider',
+    server(host) {
+      host.registerSessionHealthProvider?.((sessionId) => {
+        if (sessionId !== retireSessionId()) return undefined;
+        return {
+          sessionId,
+          level: 'retire_recommended',
+          activeContextTokens: 155_000,
+          contextWindowTokens: 200_000,
+          compactionCount: 3,
+          diskBytes: 58 * 1024 * 1024,
+          agent: 'codex',
+          reasons: ['活跃上下文达 155k', '已压缩 3 次'],
+        };
+      });
+    },
+  };
+}
+
+test('Succession Web UI: non-blocking composer.top countdown banner, retired jump banner, light/dark & 390px mobile zero overflow', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-succession-web-'));
+  const mock = createAdapter(stateDir);
+  mock.addSession('coord-main', 'Main Coordinator');
+
+  let coordId = '';
+  const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
+  const journal = new SendJournal(stateDir);
+  const app = buildServer({
+    service,
+    journal,
+    webRoot: webDistDir,
+    plugins: [
+      createMattersPlugin({ coalesceMs: 30 }),
+      createMockHealthPlugin(() => coordId),
+      createSuccessionPlugin({ sweepIntervalMs: 120 }),
+    ],
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const api = new PierClient({ baseUrl, token: journal.token });
+  const matters = new MattersClient(api);
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+
+  t.after(async () => {
+    await browser.close();
+    await app.close();
+    journal.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const listed = (await service.list()).sessions;
+  coordId = listed.find((s) => s.nativeId === 'coord-main')!.id;
+  const matter = await matters.createMatter({ title: 'Release Train' });
+  await matters.assignSessionMatter(matter.id, {
+    sessionId: coordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  // Wait briefly for sweep to create reminded proposal
+  for (let i = 0; i < 20; i++) {
+    const res = await api.requestJson<{ proposals: Array<{ id: string }> }>(
+      `/api/plugins/succession/proposals?sessionId=${encodeURIComponent(coordId)}&status=reminded`,
+    );
+    if (res.proposals.length > 0) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+
+  const quadrants: Array<{
+    name: string;
+    viewport: { width: number; height: number };
+    theme: 'light' | 'dark';
+  }> = [
+    { name: 'desktop-light', viewport: { width: 1280, height: 800 }, theme: 'light' },
+    { name: 'desktop-dark', viewport: { width: 1280, height: 800 }, theme: 'dark' },
+    { name: 'mobile-light', viewport: { width: 390, height: 844 }, theme: 'light' },
+    { name: 'mobile-dark', viewport: { width: 390, height: 844 }, theme: 'dark' },
+  ];
+
+  for (const q of quadrants) {
+    const context = await browser.newContext({ viewport: q.viewport, colorScheme: q.theme });
+    const page = await context.newPage();
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && !msg.text().includes('status of 404')) {
+        consoleErrors.push(`[${q.name}] ${msg.text()}`);
+      }
+    });
+    page.on('pageerror', (err) => pageErrors.push(`[${q.name}] ${err.message}`));
+    await page.addInitScript((mode) => {
+      localStorage.setItem('pier.theme', mode);
+    }, q.theme);
+
+    await page.goto(
+      `${baseUrl}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(coordId)}`,
+      {
+        waitUntil: 'domcontentloaded',
+      },
+    );
+
+    const banner = page.locator('[data-testid="succession-reminded-banner"]');
+    await banner.waitFor({ state: 'visible', timeout: 10_000 });
+
+    // Composer input must remain completely unlocked & interactive
+    const composer = page.locator('[data-testid="reply-input"]').first();
+    await composer.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(
+      await composer.getAttribute('aria-disabled'),
+      null,
+      `[${q.name}] composer must never be disabled`,
+    );
+
+    // Zero horizontal overflow
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    assert.ok(overflow <= 2, `[${q.name}] horizontal overflow ${overflow}px`);
+    await context.close();
+  }
+
+  // Disable distillation in mock adapter without native event stream so click cutover completes immediately
+  await api.requestJson('/api/plugins/succession/policy', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ distillBeforeCutover: false }),
+  });
+
+  // Trigger cutover via UI button on desktop-dark and verify jump to successor + retired banner on old session
+  const ctx = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    colorScheme: 'dark',
+  });
+  const page = await ctx.newPage();
+  await page.addInitScript(() => localStorage.setItem('pier.theme', 'dark'));
+  await page.goto(
+    `${baseUrl}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(coordId)}`,
+    {
+      waitUntil: 'domcontentloaded',
+    },
+  );
+  const execDone = page.waitForResponse(
+    (res) =>
+      res.url().includes('/api/plugins/succession/proposals/') &&
+      res.url().endsWith('/execute') &&
+      res.status() === 200,
+  );
+  await page.locator('[data-testid="succession-execute-now"]').click();
+  await execDone;
+
+  // Navigate back to retired Gen-1 and confirm retired banner + jump button appear
+  await page.goto(
+    `${baseUrl}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(coordId)}`,
+    {
+      waitUntil: 'domcontentloaded',
+    },
+  );
+  const retiredBanner = page.locator('[data-testid="succession-retired-banner"]');
+  await retiredBanner.waitFor({ state: 'visible', timeout: 10_000 });
+  await ctx.close();
+
+  assert.deepEqual(consoleErrors, []);
+  assert.deepEqual(pageErrors, []);
+});

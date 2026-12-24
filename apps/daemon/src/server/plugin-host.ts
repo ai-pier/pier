@@ -6,6 +6,11 @@ import { FederatedService } from '../federated-service.ts';
 import type { RoutingContext } from '../server.ts';
 import { createPluginRequests } from './plugin-requests.ts';
 import { createPluginSubscriptions } from './plugin-subscriptions.ts';
+import {
+  annotateRedirectReceipt,
+  createSessionSuccessionRegistry,
+  prependSessionRedirectNotice,
+} from '../session-target-redirect.ts';
 
 export function createPluginHost(context: RoutingContext) {
   const {
@@ -37,6 +42,9 @@ export function createPluginHost(context: RoutingContext) {
     pluginId: string;
     provider: PluginSessionTopologyProvider;
   }> = [];
+  const successionRegistry = createSessionSuccessionRegistry((fields, message) => {
+    app.log.warn(fields, message);
+  });
   const extensionHost: PluginServerHost = {
     stateDir: journal.directory,
     ...requests.methods,
@@ -182,12 +190,27 @@ export function createPluginHost(context: RoutingContext) {
       }
       return service.permissionModes(agent);
     },
-    sendSystemMessage(sessionId, text, requestId, options) {
-      return sendSystemCallbackMessage(sessionId, text, requestId, {
-        ...options,
-        beforeSend: (effectiveSettings) =>
-          routingService.assertSessionMessageAllowed(undefined, sessionId, effectiveSettings),
-      });
+    async sendSystemMessage(sessionId, text, requestId, options) {
+      const redirected = options?.skipTargetRedirect
+        ? undefined
+        : await successionRegistry.resolveSessionTarget(sessionId);
+      const effectiveSessionId = redirected?.targetSessionId ?? sessionId;
+      const effectiveText = redirected ? prependSessionRedirectNotice(text) : text;
+      const receipt = await sendSystemCallbackMessage(
+        effectiveSessionId,
+        effectiveText,
+        requestId,
+        {
+          ...options,
+          beforeSend: (effectiveSettings) =>
+            routingService.assertSessionMessageAllowed(
+              undefined,
+              effectiveSessionId,
+              effectiveSettings,
+            ),
+        },
+      );
+      return redirected ? annotateRedirectReceipt(receipt, sessionId, effectiveSessionId) : receipt;
     },
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);
@@ -198,6 +221,7 @@ export function createPluginHost(context: RoutingContext) {
   return {
     attentionProviders,
     sessionTopologyProviders,
+    successionRegistry,
     extensionHost,
     requestAsRoutes: requests.requestAsRoutes,
     syncWorkspaceInfo: subscriptions.syncWorkspaceInfo,
