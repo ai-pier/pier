@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { PGlite } from '@electric-sql/pglite';
@@ -21,7 +21,12 @@ import {
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
-import { collectGitBaseline, collectDiffFromCommit } from '../plugins/matters/src/worktree.ts';
+import {
+  cleanupWorktree,
+  collectGitBaseline,
+  collectDiffFromCommit,
+  normalizeWorktreeBranch,
+} from '../plugins/matters/src/worktree.ts';
 import {
   createMattersPlugin,
   MattersClient,
@@ -413,26 +418,29 @@ for (const backend of ['SQLite', 'PGlite']) {
       assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
     });
     await t.test(
-      'retries reuse the original managed checkout, even after child commits',
+      'retries reuse the original managed checkout, even after child commits, while distinct requestIds with a shared prefix do not collide',
       async () => {
         const requestId = randomUUID();
         const opts = { requestId, worktree: 'create' } as const;
         const first = await dispatch(opts);
         const count = launches.size;
         const path = first.delegation.worktreePath!;
-        await assert.rejects(
-          dispatch({ ...opts, requestId: requestId.slice(0, 12) + randomUUID().slice(12) }),
-          { code: 'worktree_conflict' },
-        );
+        const sibling = await dispatch({
+          ...opts,
+          requestId: requestId.slice(0, 12) + randomUUID().slice(12),
+        });
+        assert.notEqual(sibling.delegation.worktreeBranch, first.delegation.worktreeBranch);
+        assert.notEqual(sibling.delegation.worktreePath, path);
+        assert.equal((await client.cancelDelegation(sibling.delegation.id)).worktreeManaged, false);
         await git(path, 'commit', '--allow-empty', '-m', 'progress');
         const replay = await dispatch(opts);
         assert.equal(replay.receipt.sessionId, first.receipt.sessionId);
         assert.equal(replay.delegation.id, first.delegation.id);
         assert.equal(replay.worktree?.path, path);
-        assert.equal(launches.size, count);
+        assert.equal(launches.size, count + 1);
         assert.equal(
           await git(repo, 'branch', '--list', 'pier/*'),
-          '+ pier/' + requestId.slice(0, 12),
+          '+ ' + first.delegation.worktreeBranch,
         );
         await assert.rejects(dispatch({ ...opts, text: 'Different' }), {
           code: 'request_conflict',
@@ -528,7 +536,7 @@ test('automatic copies isolate committed code, preserve subdirectories, and stay
   const d = task.delegation;
   assert.equal(d.worktreeManaged, true);
   assert.match(task.worktree!.warning!, /未提交改动/);
-  assert.match(d.worktreeBranch!, /^pier\/.{12}$/);
+  assert.match(d.worktreeBranch!, /^pier\/goal-[0-9a-f]{8}$/);
   const path = join(worktreeBase, 'repo', d.worktreeBranch!.slice(5));
   assert.equal(d.worktreePath, path);
   assert.equal(d.worktreeRepoRoot, repo);
@@ -674,10 +682,14 @@ test('MCP and CLI expose the same dispatch, role and lifecycle options', async (
     'work',
     '--worktree',
     'create',
+    '--branch',
+    'feat/cli-branch',
     '--base-branch',
     'main',
   );
   assert.ok(task.worktree.managed);
+  assert.equal(task.worktree.branch, 'pier/feat/cli-branch');
+  assert.equal(basename(task.worktree.path), 'feat-cli-branch');
   const review = (await api.callPluginAgentTool(
     'matter_dispatch',
     { ...input, mode: 'review', targetDelegationId: task.delegationId, worktree: 'none' },
@@ -737,4 +749,168 @@ test('Web delegation bar starts collapsed, supports takeover and resume, then cl
   await toggle.waitFor({ state: 'detached' });
   assert.equal((await client.listDelegations())[0].worktreeManaged, false);
   assert.equal(await git(repo, 'branch', '--list', 'pier/*'), '');
+});
+
+test('semantic pier/ branches normalize names, resolve collisions, support fallback goals, and clean both new and legacy worktrees', async (t) => {
+  const { repo, worktreeBase, client, dispatch } = await fixture(t);
+
+  // 1. Clean semantic branch without hash suffix when free, with flat directory layout.
+  const clean = await dispatch({
+    worktree: 'create',
+    branch: 'feat/table-batch-import',
+    goal: 'Deploy P1：新增模型表级批量写入',
+  });
+  assert.equal(clean.delegation.worktreeBranch, 'pier/feat/table-batch-import');
+  assert.equal(
+    clean.delegation.worktreePath,
+    join(worktreeBase, 'repo', 'feat-table-batch-import'),
+  );
+  assert.equal(
+    await git(clean.delegation.worktreePath!, 'branch', '--show-current'),
+    'pier/feat/table-batch-import',
+  );
+
+  // 2. Strips duplicate pier/ prefix and normalizes casing.
+  const prefixed = await dispatch({
+    worktree: 'create',
+    branch: 'PIER/Fix/DoorGod_500',
+  });
+  assert.equal(prefixed.delegation.worktreeBranch, 'pier/fix/doorgod_500');
+  assert.equal(prefixed.delegation.worktreePath, join(worktreeBase, 'repo', 'fix-doorgod_500'));
+
+  // 3. Name collision automatically appends deterministic 6-char hash; same requestId retry still reuses it.
+  const collidedRequestId = randomUUID();
+  const collided = await dispatch({
+    requestId: collidedRequestId,
+    worktree: 'create',
+    branch: 'feat/table-batch-import',
+  });
+  assert.match(collided.delegation.worktreeBranch!, /^pier\/feat\/table-batch-import-[0-9a-f]{6}$/);
+  const collidedHash = collided.delegation.worktreeBranch!.slice(-6);
+  assert.equal(
+    collided.delegation.worktreePath,
+    join(worktreeBase, 'repo', 'feat-table-batch-import-' + collidedHash),
+  );
+  await git(collided.delegation.worktreePath!, 'commit', '--allow-empty', '-m', 'collided work');
+  const collidedReplay = await dispatch({
+    requestId: collidedRequestId,
+    worktree: 'create',
+    branch: 'feat/table-batch-import',
+  });
+  assert.equal(collidedReplay.delegation.id, collided.delegation.id);
+  assert.equal(collidedReplay.worktree?.branch, collided.delegation.worktreeBranch);
+  assert.equal(collidedReplay.worktree?.path, collided.delegation.worktreePath);
+
+  // 4. Flat-directory collision across distinct slash placements also falls back cleanly.
+  const slashA = await dispatch({ worktree: 'create', branch: 'feat/foo-bar' });
+  const slashB = await dispatch({ worktree: 'create', branch: 'feat-foo/bar' });
+  assert.equal(slashA.delegation.worktreeBranch, 'pier/feat/foo-bar');
+  assert.equal(basename(slashA.delegation.worktreePath!), 'feat-foo-bar');
+  assert.match(slashB.delegation.worktreeBranch!, /^pier\/feat-foo\/bar-[0-9a-f]{6}$/);
+  assert.match(basename(slashB.delegation.worktreePath!), /^feat-foo-bar-[0-9a-f]{6}$/);
+
+  // 5. Git ref D/F conflict (existing `pier/hotfix` branch blocks `pier/hotfix/*`) flattens slash.
+  await git(repo, 'branch', 'pier/hotfix');
+  const dfFallback = await dispatch({ worktree: 'create', branch: 'hotfix/urgent-fix' });
+  assert.match(dfFallback.delegation.worktreeBranch!, /^pier\/hotfix-urgent-fix-[0-9a-f]{6}$/);
+  assert.equal(
+    await git(dfFallback.delegation.worktreePath!, 'branch', '--show-current'),
+    dfFallback.delegation.worktreeBranch,
+  );
+
+  // 6. Malformed branch names fail fast with invalid_branch.
+  for (const bad of [
+    '../escape',
+    'feat//bar',
+    'feat/name.lock',
+    '-leading-dash',
+    '修复门神',
+    'a/b/c/d',
+    'pier/',
+    'feat/has space',
+  ]) {
+    assert.throws(() => normalizeWorktreeBranch(bad), { code: 'invalid_branch' });
+    await assert.rejects(dispatch({ worktree: 'create', branch: bad }), {
+      code: 'invalid_branch',
+      status: 400,
+    });
+  }
+
+  // 7. Omitted branch falls back to goal ASCII slug + 8-char hash, or pure 10-char hash for Chinese-only goals,
+  // and placeholder UUIDs with identical 12-char prefixes never collide or leak raw digits.
+  const mixed = await dispatch({
+    requestId: '11111111-1111-4111-8111-111111111101',
+    worktree: 'create',
+    goal: 'Deploy P1：新增模型表级 batch import',
+  });
+  assert.match(mixed.delegation.worktreeBranch!, /^pier\/deploy-p1-batch-import-[0-9a-f]{8}$/);
+  assert.ok(!mixed.delegation.worktreeBranch!.includes('11111111'));
+
+  const chinese = await dispatch({
+    requestId: '11111111-1111-4111-8111-111111111102',
+    worktree: 'create',
+    goal: '修复门神 500 报警',
+  });
+  assert.match(chinese.delegation.worktreeBranch!, /^pier\/[0-9a-f]{10}$/);
+  assert.ok(!chinese.delegation.worktreeBranch!.includes('11111111'));
+
+  // 8. Semantic managed worktree cleans up cleanly after merge; unmanaged pier/ worktree without marker is refused.
+  await writeFile(join(clean.delegation.worktreePath!, 'file.txt'), 'semantic delivery');
+  await git(clean.delegation.worktreePath!, 'commit', '-am', 'semantic delivery');
+  await git(repo, 'merge', '--ff-only', clean.delegation.worktreeBranch!);
+  await client.updateDelegation(clean.delegation.id, { status: 'completed' });
+  assert.equal(
+    (await client.cleanupDelegationWorktree(clean.delegation.id)).worktreeManaged,
+    false,
+  );
+  assert.equal(await git(repo, 'branch', '--list', 'pier/feat/table-batch-import'), '');
+
+  const manualPath = join(worktreeBase, 'repo', 'feat-manual');
+  const head = await git(repo, 'rev-parse', 'HEAD');
+  await git(repo, 'worktree', 'add', '-b', 'pier/feat/manual', manualPath, head);
+  await assert.rejects(
+    cleanupWorktree(
+      {
+        managed: true,
+        path: manualPath,
+        branch: 'pier/feat/manual',
+        repoRoot: repo,
+        baseBranch: 'refs/heads/main',
+        baseCommit: head,
+      },
+      { targetBranch: 'main' },
+    ),
+    { code: 'worktree_unmanaged' },
+  );
+
+  // 9. Legacy pre-upgrade worktree (`pier/<8hex>-<3hex>` without `branch` field in marker) remains cleanable.
+  const legacySlug = 'deadbeef-123';
+  const legacyPath = join(worktreeBase, 'repo', legacySlug);
+  const legacyBranch = 'pier/' + legacySlug;
+  await git(repo, 'worktree', 'add', '-b', legacyBranch, legacyPath, head);
+  const legacyGitDir = await git(legacyPath, 'rev-parse', '--absolute-git-dir');
+  await writeFile(
+    join(legacyGitDir, 'pier-request-id'),
+    JSON.stringify({
+      requestId: 'deadbeef-1234-4567-89ab-cdef01234567',
+      cwd: legacyPath,
+      baseBranch: 'refs/heads/main',
+      baseCommit: head,
+    }),
+  );
+  assert.equal(
+    await cleanupWorktree(
+      {
+        managed: true,
+        path: legacyPath,
+        branch: legacyBranch,
+        repoRoot: repo,
+        baseBranch: 'refs/heads/main',
+        baseCommit: head,
+      },
+      { targetBranch: 'main' },
+    ),
+    true,
+  );
+  assert.equal(await git(repo, 'branch', '--list', legacyBranch), '');
 });

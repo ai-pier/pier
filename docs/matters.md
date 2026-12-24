@@ -309,7 +309,16 @@ pier matter memory "$ROOT_ID"
 要在同一仓库里稳定同时跑 3～5 个研发子会话并把合并冲突降到最低，事前把「物理目录」和「逻辑写边界」同时切干净是最省心的做法：
 
 ```sh
-# 1. 主控在仓库根目录为每条并行线准备独立 worktree（基于最新 next）
+# 1. 可用 `--worktree create --branch <语义名>` 让 Pier 自动建隔离 worktree（生成 pier/<语义名> 分支，不撞名时不带哈希，撞名自动补短哈希）：
+pier matter dispatch "$RELEASE_ID" \
+  --supervisor "$LEAD_SESSION_ID" \
+  --worktree create \
+  --branch feat/api-cache \
+  --base-branch next \
+  --goal "实现服务端列表响应缓存与 ETag 校验" \
+  --acceptance "仅改 packages/api/**；单测全绿；本地 commit，不 push"
+
+# 或手动在仓库根目录为每条并行线准备独立 worktree（基于最新 next）
 cd ~/workspace/acme-app
 WT_BASE=~/.pier-worktrees/acme-app
 git worktree add -b feat/api-cache "$WT_BASE/api-cache" next

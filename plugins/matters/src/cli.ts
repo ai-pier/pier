@@ -355,6 +355,10 @@ export function registerCli(ctx: PierPluginCliContext) {
     .addOption(new Option('--mode <mode>', '执行、只读方案或只读审查').choices([...dispatchModes]))
     .option('--target-delegation <id>', '审查关联的执行或方案托管单')
     .addOption(new Option('--worktree <policy>', 'Git 工作副本策略').choices([...worktreePolicies]))
+    .option(
+      '--branch <name>',
+      '新建工作副本的语义分支名（如 feat/table-batch-import，服务端统一加 pier/ 前缀）',
+    )
     .option('--base-branch <branch>', '新建工作副本的起点分支')
     .option('--no-delegate', '仅派发事项成员会话，不自动建立托管回调')
     .addOption(
@@ -397,6 +401,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           mode?: DispatchMode;
           targetDelegation?: string;
           worktree?: WorktreePolicy;
+          branch?: string;
           baseBranch?: string;
           agent?: string;
           goal: string;
@@ -456,6 +461,7 @@ export function registerCli(ctx: PierPluginCliContext) {
             mode: opts.mode,
             targetDelegationId: opts.targetDelegation,
             worktree: opts.worktree,
+            ...(opts.branch && { branch: opts.branch }),
             baseBranch: opts.baseBranch,
             agent: opts.agent,
             cwd: opts.cwd ?? (noDelegate ? process.cwd() : undefined),

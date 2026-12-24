@@ -381,6 +381,7 @@ export interface DispatchMatterInput {
   mode?: DispatchMode;
   targetDelegationId?: string;
   worktree?: WorktreePolicy;
+  branch?: string;
   baseBranch?: string;
 }
 

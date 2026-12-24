@@ -4,6 +4,7 @@ import {
   cleanupWorktree,
   collectDiffFromCommit,
   collectGitBaseline,
+  normalizeWorktreeBranch,
   prepareWorktree,
 } from '../worktree.ts';
 import { needsConfirmation } from '../grouping.ts';
@@ -125,6 +126,7 @@ export function registerDispatchRoute(
             mode: { type: 'string', enum: [...dispatchModes] },
             targetDelegationId: uuidParam,
             worktree: { type: 'string', enum: [...worktreePolicies] },
+            branch: { type: 'string', minLength: 1, maxLength: 128 },
             baseBranch: { type: 'string', minLength: 1, maxLength: 256 },
             supervisorSessionId: sessionIdParam,
             callerSessionId: sessionIdParam,
@@ -193,6 +195,7 @@ export function registerDispatchRoute(
         delegate = true,
         mode = 'work',
         targetDelegationId,
+        branch,
         baseBranch,
         text,
         goal,
@@ -236,6 +239,7 @@ export function registerDispatchRoute(
       await assertMatterAccess(req, 'write', matter);
       if (!goal.trim() || !text.trim())
         throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
+      const normalizedBranch = branch !== undefined ? normalizeWorktreeBranch(branch) : undefined;
       const normalizedDoneWhen = normalizeDoneWhenInput(doneWhen);
       const normalizedStallTimeoutMs = clampDelegationStallTimeoutMs(stallTimeoutMs);
       const bindings = await store.listBindings(matterId);
@@ -470,6 +474,8 @@ export function registerDispatchRoute(
         cwd: target.cwd,
         mode,
         worktree: worktreePolicy,
+        branch: normalizedBranch,
+        goal,
         baseBranch,
         worktreeBase,
         readOnly,

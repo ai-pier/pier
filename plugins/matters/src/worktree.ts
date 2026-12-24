@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -7,6 +8,156 @@ import { PierError } from '@ai-pier/core';
 import type { DispatchMode, WorktreePolicy } from './model.ts';
 
 type Authorize = (dir: string) => void;
+
+const LEGACY_PIER_BRANCH = /^pier\/[0-9a-f]{8}-[0-9a-f]{3}$/;
+
+interface WorktreeMarker {
+  requestId?: string;
+  cwd?: string;
+  branch?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+}
+
+interface WorktreeCandidate {
+  branch: string;
+  dirName: string;
+}
+
+function isValidBranchSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    !segment.startsWith('-') &&
+    !segment.startsWith('.') &&
+    !segment.endsWith('.') &&
+    !segment.endsWith('.lock') &&
+    !segment.includes('..') &&
+    /^[a-z0-9][a-z0-9._-]*$/.test(segment)
+  );
+}
+
+/**
+ * Normalize a caller-supplied semantic worktree branch name (without the `pier/` prefix).
+ * Accepts 1-3 Git-safe lowercase segments such as `feat/table-batch-import` or `fix/doorgod-500`,
+ * stripping a single leading `pier/` prefix if already present.
+ */
+export function normalizeWorktreeBranch(raw: string): string {
+  const invalid = new PierError(
+    'invalid_branch',
+    '工作副本分支名仅支持 1-3 段小写字母、数字、点、下划线或连字符（如 feat/table-batch-import）。',
+    400,
+  );
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) throw invalid;
+  const lower = trimmed.replace(/^pier\//i, '').toLowerCase();
+  if (!lower || lower.length > 64) throw invalid;
+  const segments = lower.split('/');
+  if (segments.length < 1 || segments.length > 3 || !segments.every(isValidBranchSegment))
+    throw invalid;
+  return segments.join('/');
+}
+
+/** Validate that a full local branch name is a Pier-managed `pier/...` branch. */
+export function isManagedPierBranch(branch: string): boolean {
+  if (!branch.startsWith('pier/')) return false;
+  const rel = branch.slice('pier/'.length);
+  if (!rel || rel.length > 80) return false;
+  const segments = rel.split('/');
+  return segments.length >= 1 && segments.length <= 3 && segments.every(isValidBranchSegment);
+}
+
+function requestHash(requestId: string, length: number): string {
+  return createHash('sha256').update(requestId.toLowerCase()).digest('hex').slice(0, length);
+}
+
+function goalSlug(goal?: string): string {
+  if (!goal) return '';
+  const words = goal.toLowerCase().match(/[a-z0-9]+/g);
+  if (!words?.length) return '';
+  const parts: string[] = [];
+  let len = 0;
+  for (const word of words) {
+    const nextLen = len ? len + 1 + word.length : word.length;
+    if (nextLen > 36) break;
+    parts.push(word);
+    len = nextLen;
+    if (parts.length >= 5) break;
+  }
+  const slug = parts.join('-');
+  if (slug.length < 3 || !/[a-z]/.test(slug)) return '';
+  return slug;
+}
+
+function buildWorktreeCandidates(input: {
+  requestId: string;
+  branch?: string;
+  goal?: string;
+}): WorktreeCandidate[] {
+  if (input.branch !== undefined) {
+    const normalized = normalizeWorktreeBranch(input.branch);
+    const flat = normalized.replace(/\//g, '-');
+    const hash6 = requestHash(input.requestId, 6);
+    const candidates: WorktreeCandidate[] = [
+      { branch: 'pier/' + normalized, dirName: flat },
+      { branch: 'pier/' + normalized + '-' + hash6, dirName: flat + '-' + hash6 },
+    ];
+    if (normalized.includes('/')) {
+      candidates.push({ branch: 'pier/' + flat + '-' + hash6, dirName: flat + '-' + hash6 });
+    }
+    return candidates;
+  }
+  const slug = goalSlug(input.goal);
+  if (slug) {
+    const name = slug + '-' + requestHash(input.requestId, 8);
+    return [{ branch: 'pier/' + name, dirName: name }];
+  }
+  const hash10 = requestHash(input.requestId, 10);
+  return [{ branch: 'pier/' + hash10, dirName: hash10 }];
+}
+
+function parseWorktreeMarker(raw?: string): WorktreeMarker | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as WorktreeMarker) : { requestId: raw };
+  } catch {
+    return { requestId: raw };
+  }
+}
+
+async function readWorktreeMarkerFast(worktreePath: string): Promise<WorktreeMarker | undefined> {
+  const gitFile = await readFile(join(worktreePath, '.git'), 'utf8').catch(() => undefined);
+  const match = gitFile?.match(/^gitdir:\s*(.+?)\s*$/m);
+  if (!match) return undefined;
+  const gitDir = resolve(worktreePath, match[1]);
+  const raw = await readFile(join(gitDir, 'pier-request-id'), 'utf8').catch(() => undefined);
+  return parseWorktreeMarker(raw);
+}
+
+function hasRefConflict(existingRefs: ReadonlySet<string>, candidateRef: string): boolean {
+  const lower = candidateRef.toLowerCase();
+  for (const ref of existingRefs) {
+    const existing = ref.toLowerCase();
+    if (
+      existing === lower ||
+      existing.startsWith(lower + '/') ||
+      lower.startsWith(existing + '/')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  return stat(targetPath).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    },
+  );
+}
 
 export interface WorktreeInfo {
   managed: boolean;
@@ -150,12 +301,19 @@ async function prepareParent(parent: string, authorize?: Authorize) {
   return dir;
 }
 
+async function listPierRefs(repoRoot: string): Promise<Set<string>> {
+  const raw = await git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/pier');
+  return new Set(raw ? raw.split(/\r?\n/).filter(Boolean) : []);
+}
+
 export async function prepareWorktree(input: {
   requestId: string;
   hasOperation: boolean;
   cwd: string;
   mode: DispatchMode;
   worktree: WorktreePolicy;
+  branch?: string;
+  goal?: string;
   baseBranch?: string;
   worktreeBase?: string;
   readOnly: boolean;
@@ -163,6 +321,8 @@ export async function prepareWorktree(input: {
   authorizeDirectory?: Authorize;
 }): Promise<{ cwd: string; worktree: WorktreeInfo; created?: boolean }> {
   const { cwd, mode, worktree, remote, readOnly, authorizeDirectory: authorize } = input;
+  const normalizedBranch =
+    input.branch !== undefined ? normalizeWorktreeBranch(input.branch) : undefined;
   const unchanged = { cwd, worktree: { managed: false } };
   if (worktree !== 'create' && (remote || readOnly || mode !== 'work')) return unchanged;
   if (remote) throw new PierError('worktree_remote', '暂不支持在远程设备新建工作副本。');
@@ -231,39 +391,66 @@ export async function prepareWorktree(input: {
     authorize,
   );
   const subdir = relative(root, await realpath(cwd));
-  const slug = input.requestId.slice(0, 12).toLowerCase();
-  const branch = 'pier/' + slug;
-  const path = join(parent, slug);
-  const info: WorktreeInfo = {
-    managed: true,
-    path,
-    branch,
-    repoRoot,
-    baseBranch,
-    baseCommit,
-    ...(dirty && { warning: '工作副本基于已提交的代码创建，原目录中的未提交改动未带入。' }),
-  };
-  const existing = registered.find((entry) => entry.path === path);
-  const marker = async () =>
-    join(await git(path, 'rev-parse', '--absolute-git-dir'), 'pier-request-id');
-  if (existing) {
-    authorize?.(path);
-    // The prefix locates the checkout. The private per-worktree Git directory
-    // records its full owner and original dispatch facts, and disappears with git worktree remove.
-    const rawMarker = await readFile(await marker(), 'utf8').catch(() => undefined);
-    let saved:
-      | { requestId?: string; cwd?: string; baseBranch?: string; baseCommit?: string }
-      | undefined;
-    if (rawMarker) {
-      try {
-        saved = JSON.parse(rawMarker) as typeof saved;
-      } catch {
-        saved = { requestId: rawMarker };
+  const candidates = buildWorktreeCandidates({
+    requestId: input.requestId,
+    branch: normalizedBranch,
+    goal: input.goal,
+  });
+  const candidatePaths = new Set(candidates.map((c) => join(parent, c.dirName)));
+  const registeredByPath = new Map(
+    registered.flatMap((entry) => (entry.path ? [[entry.path, entry] as const] : [])),
+  );
+  const dirtyWarning = dirty
+    ? { warning: '工作副本基于已提交的代码创建，原目录中的未提交改动未带入。' }
+    : {};
+
+  // Locate an existing worktree owned by this requestId (O(1) across candidates first).
+  let existing: { path: string; branch?: string; head?: string } | undefined;
+  for (const candidatePath of candidatePaths) {
+    const entry = registeredByPath.get(candidatePath);
+    if (!entry?.path) continue;
+    const markerData = await readWorktreeMarkerFast(entry.path);
+    if (markerData?.requestId === input.requestId) {
+      existing = { path: entry.path, branch: entry.branch, head: entry.head };
+      break;
+    }
+  }
+  if (!existing && input.hasOperation) {
+    for (const entry of registered) {
+      if (
+        !entry.path ||
+        entry.path === repoRoot ||
+        dirname(entry.path) !== parent ||
+        candidatePaths.has(entry.path)
+      )
+        continue;
+      const markerData = await readWorktreeMarkerFast(entry.path);
+      if (markerData?.requestId === input.requestId) {
+        existing = { path: entry.path, branch: entry.branch, head: entry.head };
+        break;
       }
     }
+  }
+  if (existing) {
+    const path = existing.path;
+    authorize?.(path);
+    // The private per-worktree Git directory records its full owner and original dispatch facts,
+    // and disappears with `git worktree remove`.
+    const rawMarker = await readFile(
+      join(await git(path, 'rev-parse', '--absolute-git-dir'), 'pier-request-id'),
+      'utf8',
+    ).catch(() => undefined);
+    const saved = parseWorktreeMarker(rawMarker);
+    const effectiveBranch =
+      saved?.branch ??
+      (existing.branch?.startsWith('refs/heads/')
+        ? existing.branch.slice('refs/heads/'.length)
+        : undefined);
     const effectiveBaseCommit = saved?.baseCommit ?? baseCommit;
     if (
-      existing.branch !== 'refs/heads/' + branch ||
+      !effectiveBranch ||
+      !isManagedPierBranch(effectiveBranch) ||
+      existing.branch !== 'refs/heads/' + effectiveBranch ||
       (!input.hasOperation && existing.head !== effectiveBaseCommit) ||
       (await realpath(path)) !== path ||
       (await commonDir(path)) !== (await commonDir(root)) ||
@@ -281,26 +468,82 @@ export async function prepareWorktree(input: {
       created: false,
       cwd: savedCwd,
       worktree: {
-        ...info,
+        managed: true,
+        path,
+        branch: effectiveBranch,
+        repoRoot,
         baseBranch: saved.baseBranch ?? baseBranch,
         baseCommit: effectiveBaseCommit,
+        ...dirtyWarning,
       },
     };
   }
   if (input.hasOperation)
     throw new PierError('worktree_unavailable', '该请求已有操作记录，原工作副本不可用。', 409);
-  await git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
+
+  const existingRefs = await listPierRefs(repoRoot);
+  let createdCandidate: { branch: string; path: string } | undefined;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const candidatePath = join(parent, candidate.dirName);
+    const candidateRef = 'refs/heads/' + candidate.branch;
+    if (
+      hasRefConflict(existingRefs, candidateRef) ||
+      registeredByPath.has(candidatePath) ||
+      (await pathExists(candidatePath))
+    )
+      continue;
+    try {
+      await git(root, 'worktree', 'add', '-b', candidate.branch, candidatePath, baseCommit);
+      createdCandidate = { branch: candidate.branch, path: candidatePath };
+      break;
+    } catch (error) {
+      if (
+        i + 1 < candidates.length &&
+        error instanceof PierError &&
+        error.code === 'worktree_git_failed' &&
+        (hasRefConflict(await listPierRefs(repoRoot), candidateRef) ||
+          (await pathExists(candidatePath)))
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  if (!createdCandidate)
+    throw new PierError('worktree_conflict', '同名工作副本不属于本次派发或基线已变化。', 409);
+
+  const { branch, path } = createdCandidate;
+  const info: WorktreeInfo = {
+    managed: true,
+    path,
+    branch,
+    repoRoot,
+    baseBranch,
+    baseCommit,
+    ...dirtyWarning,
+  };
   const target = join(path, subdir);
   const child = subdir && (await realpath(target).catch(() => undefined));
   const resolvedCwd = child && child.startsWith(path + sep) ? child : path;
   try {
+    const gitDir = await git(path, 'rev-parse', '--absolute-git-dir');
     await writeFile(
-      await marker(),
-      JSON.stringify({ requestId: input.requestId, cwd: resolvedCwd, baseBranch, baseCommit }),
+      join(gitDir, 'pier-request-id'),
+      JSON.stringify({
+        requestId: input.requestId,
+        cwd: resolvedCwd,
+        branch,
+        baseBranch,
+        baseCommit,
+      }),
       { flag: 'wx', mode: 0o600 },
     );
   } catch (error) {
-    await cleanupWorktree(info, { cancel: true, authorizeDirectory: authorize });
+    await git(repoRoot, 'worktree', 'remove', '--', path).catch(() => undefined);
+    await git(repoRoot, 'update-ref', '-d', 'refs/heads/' + branch, baseCommit).catch(
+      () => undefined,
+    );
     throw error;
   }
   return {
@@ -332,8 +575,7 @@ export async function cleanupWorktree(
       !repoRoot ||
       !baseCommit ||
       !branch ||
-      branch !== 'pier/' + basename(path) ||
-      !/^pier\/[0-9a-f]{8}-[0-9a-f]{3}$/.test(branch)
+      !isManagedPierBranch(branch)
     )
       throw unsafe;
     options.authorizeDirectory?.(repoRoot);
@@ -349,6 +591,14 @@ export async function cleanupWorktree(
       (await git(path, 'symbolic-ref', 'HEAD')) !== ref
     )
       throw unsafe;
+    const rawMarker = await readFile(
+      join(await git(path, 'rev-parse', '--absolute-git-dir'), 'pier-request-id'),
+      'utf8',
+    ).catch(() => undefined);
+    const saved = parseWorktreeMarker(rawMarker);
+    const legacyMatch = branch === 'pier/' + basename(path) && LEGACY_PIER_BRANCH.test(branch);
+    const markerBranchMatch = typeof saved?.branch === 'string' && saved.branch === branch;
+    if (!markerBranchMatch && !legacyMatch) throw unsafe;
     if (
       await git(
         path,
