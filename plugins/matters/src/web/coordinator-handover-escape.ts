@@ -1,4 +1,5 @@
 import {
+  isAbnormalReadOnlyAccess,
   sanitizeFailureDetail,
   type ChannelQuotaExhaustion,
   type CreateCatalogChannel,
@@ -62,8 +63,9 @@ export function isEscapeEligibleState(detail: Detail, lastFailure?: SessionTurnF
     state === 'unknown' ||
     state === 'waiting-approval' ||
     state === 'waiting-input' ||
+    detail.approvals?.length ||
     detail.staleApproval ||
-    detail.access.mode === 'read-only',
+    isAbnormalReadOnlyAccess(detail.access),
   );
 }
 

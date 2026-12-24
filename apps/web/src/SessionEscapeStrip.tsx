@@ -9,7 +9,13 @@ import {
 import type { PierClient } from '@ai-pier/sdk';
 import { ContinueInNewSessionDialog } from './ContinueInNewSessionDialog.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
-import { formatFailureSummary, pickHealthyBackupProvider } from './escape-continuation.ts';
+import {
+  formatFailureSummary,
+  pickHealthyBackupProvider,
+  shouldShowComposerEscapeStrip,
+  shouldShowReadOnlyEscapeActions,
+} from './escape-continuation.ts';
+export { shouldShowComposerEscapeStrip, shouldShowReadOnlyEscapeActions };
 import { navigate, problem } from './environment.ts';
 import { newForkRequestId } from './fork-request-id.ts';
 import { Icon } from './Icon.tsx';
@@ -29,6 +35,7 @@ export interface SessionEscapeActionsProps {
   reasonText?: string;
   onFork?: () => void;
   onForkProvider?: (provider: ProviderProfile) => void;
+  onPrefillRetry?: (text: string) => void;
   testIdPrefix: string;
 }
 
@@ -44,6 +51,7 @@ export function SessionEscapeActions({
   reasonText,
   onFork,
   onForkProvider,
+  onPrefillRetry,
   testIdPrefix,
 }: SessionEscapeActionsProps) {
   const cache = useQueryClient();
@@ -151,6 +159,11 @@ export function SessionEscapeActions({
 
   const showDefaultContinuation = !hasEscapePlugin || !suppressDefaultContinuation;
   const diagnosticReason = lastFailure?.detail ?? reasonText;
+  const showPrefillRetry = Boolean(
+    onPrefillRetry &&
+    lastFailedUserText &&
+    (lastFailure?.retryable || (detail?.session.activity.state === 'failed' && !lastFailure)),
+  );
 
   return (
     <>
@@ -168,6 +181,18 @@ export function SessionEscapeActions({
         </div>
       )}
       <div className="escape-actions-row">
+        {showPrefillRetry && lastFailedUserText && onPrefillRetry && (
+          <button
+            type="button"
+            className="escape-continue-btn"
+            data-testid={`${testIdPrefix}-prefill-retry`}
+            disabled={disabled || quickForkMutation.isPending}
+            onClick={() => onPrefillRetry(lastFailedUserText)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>{isEn ? 'Retry in input' : '填入重试'}</span>
+          </button>
+        )}
         {detail && (
           <PluginSlot
             name="session-escape-actions"
@@ -264,54 +289,4 @@ export function SessionEscapeActions({
       )}
     </>
   );
-}
-
-export function shouldShowComposerEscapeStrip({
-  detail,
-  occupied,
-  readOnly,
-  questionsExpanded,
-}: {
-  detail: Detail;
-  occupied: boolean;
-  readOnly: boolean;
-  questionsExpanded: boolean;
-}): boolean {
-  if (readOnly && !questionsExpanded) return false;
-  const state = detail.session.activity.state;
-  return (
-    occupied ||
-    questionsExpanded ||
-    state === 'waiting-approval' ||
-    state === 'waiting-input' ||
-    state === 'failed' ||
-    state === 'unknown' ||
-    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
-    Boolean(detail.approvals?.length) ||
-    Boolean(detail.staleApproval)
-  );
-}
-
-export function shouldShowReadOnlyEscapeActions({
-  detail,
-  canEscapeFork,
-  explained,
-}: {
-  detail: Detail;
-  canEscapeFork: boolean;
-  explained: boolean;
-}): boolean {
-  if (canEscapeFork) return true;
-  const state = detail.session.activity.state;
-  const stalledOrBroken =
-    state === 'waiting-approval' ||
-    state === 'waiting-input' ||
-    state === 'failed' ||
-    state === 'unknown' ||
-    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
-    Boolean(detail.approvals?.length) ||
-    Boolean(detail.staleApproval);
-  if (stalledOrBroken) return true;
-  if (explained) return false;
-  return detail.access.mode === 'read-only' && detail.access.reason !== 'capability_insufficient';
 }

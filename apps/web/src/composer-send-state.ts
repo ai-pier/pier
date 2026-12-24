@@ -41,6 +41,7 @@ export interface ComposerStatusTextInput {
   stale: boolean;
   livePermissionPending: boolean;
   occupied: boolean;
+  forkContinueOnError?: boolean;
   settingsPending: boolean;
   conflictBlocked: boolean;
   conflictHoldsSettings: boolean;
@@ -63,6 +64,11 @@ export function deriveComposerStatusText(input: ComposerStatusTextInput): string
       ? 'Session in use. You can edit your draft and settings, then send manually when available.'
       : '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送';
   }
+  if (input.forkContinueOnError) {
+    return input.isEn
+      ? 'Session errored · Sending forks a new session with context'
+      : '原会话报错，发送将自动 Fork 新会话继续（保留上下文）';
+  }
   if (input.settingsPending && !input.conflictHoldsSettings && !input.conflictBlocked) {
     return input.isEn ? 'Settings apply next turn' : '设置将在下一轮生效';
   }
@@ -74,6 +80,7 @@ export interface ComposerPlaceholderInput {
   awaitingDelivery: boolean;
   busy: boolean;
   occupied: boolean;
+  forkContinueOnError?: boolean;
   queue: boolean;
   canSteer: boolean;
   running: boolean;
@@ -88,6 +95,11 @@ export function deriveComposerPlaceholder(input: ComposerPlaceholderInput): stri
     return input.isEn
       ? 'Session is active elsewhere; you can still draft a message…'
       : '会话正在使用中，可以先输入草稿…';
+  }
+  if (input.forkContinueOnError) {
+    return input.isEn
+      ? 'Type to retry in a forked session, or switch model/channel first…'
+      : '输入消息以 Fork 新会话重试或继续，也可先切换模型/通道…';
   }
   if (input.queue) return input.isEn ? 'Queue a message for the next turn…' : '给下一轮发送消息…';
   if (input.canSteer || input.running) {

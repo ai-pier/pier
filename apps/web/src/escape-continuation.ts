@@ -1,7 +1,9 @@
 import {
+  isAbnormalReadOnlyAccess,
   nativeProviderId,
   type ChannelQuotaExhaustion,
   type CreateCatalogChannel,
+  type Detail,
   type ProviderProfile,
   type SessionTurnFailure,
 } from '@ai-pier/core';
@@ -163,4 +165,52 @@ export function buildContinuePromptText(params: {
   return params.isEn
     ? `${lead}\n\nUnfinished request to continue:\n${instruction}`
     : `${lead}\n\n需要继续完成的指令：\n${instruction}`;
+}
+
+export function shouldShowComposerEscapeStrip({
+  detail,
+  readOnly,
+  questionsExpanded,
+}: {
+  detail: Detail;
+  occupied?: boolean;
+  readOnly: boolean;
+  questionsExpanded: boolean;
+}): boolean {
+  if (readOnly && !questionsExpanded) return false;
+  const state = detail.session.activity.state;
+  return (
+    questionsExpanded ||
+    state === 'waiting-approval' ||
+    state === 'waiting-input' ||
+    state === 'failed' ||
+    state === 'unknown' ||
+    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
+    Boolean(detail.approvals?.length) ||
+    Boolean(detail.staleApproval)
+  );
+}
+
+export function shouldShowReadOnlyEscapeActions({
+  detail,
+  canEscapeFork,
+  explained,
+}: {
+  detail: Detail;
+  canEscapeFork: boolean;
+  explained: boolean;
+}): boolean {
+  if (canEscapeFork) return true;
+  const state = detail.session.activity.state;
+  const stalledOrBroken =
+    state === 'waiting-approval' ||
+    state === 'waiting-input' ||
+    state === 'failed' ||
+    state === 'unknown' ||
+    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
+    Boolean(detail.approvals?.length) ||
+    Boolean(detail.staleApproval);
+  if (stalledOrBroken) return true;
+  if (explained) return false;
+  return isAbnormalReadOnlyAccess(detail.access);
 }

@@ -18,8 +18,10 @@ import { extractBoundCwdFromError, INVALID_DIRECTORY_CODE } from './bound-cwd.ts
 
 export const DELIVERY_UNKNOWN_CODE = 'delivery_unknown';
 
-const DEFINITE_HTTP_REJECT_STATUSES = new Set([400, 401, 403, 404, 405, 413, 415, 422]);
-const UNCERTAIN_HTTP_STATUSES = new Set([0, 408, 502, 504]);
+const DEFINITE_HTTP_REJECT_STATUSES = new Set([
+  400, 401, 402, 403, 404, 405, 409, 410, 412, 413, 415, 422, 429,
+]);
+const UNCERTAIN_STRUCTURED_STATUSES = new Set([0, 408, 504]);
 const UNCERTAIN_ERROR_CODES = new Set([
   DELIVERY_UNKNOWN_CODE,
   'timeout',
@@ -32,19 +34,25 @@ const UNCERTAIN_ERROR_CODES = new Set([
 /**
  * True when an error leaves server delivery/creation uncertain (network drop,
  * TypeError/AbortError/NetworkError, non-JSON gateway 5xx/502/504 `http_error`,
- * missing status, or explicit `delivery_unknown`). Callers MUST retain the
- * original `requestId` so retries stay idempotent instead of double-delivering.
+ * timeout codes, missing status, or explicit `delivery_unknown`). Callers MUST
+ * retain the original `requestId` so retries stay idempotent instead of
+ * double-delivering.
+ *
+ * Definite rejections — including HTTP 429/409 `http_error` and structured
+ * daemon `PierError` codes (even HTTP 502 protocol/source rejections whose code
+ * is not `delivery_unknown` or `*_timeout`) — return `false` so the composer
+ * stays unlocked for immediate retry or model/channel switching.
  */
 export function isDeliveryUnknownError(error: unknown): boolean {
   if (!(error instanceof PierClientError)) return true;
   const code = error.code?.trim();
   if (!code) return true;
   if (code === SETTINGS_CONFLICT_CODE) return false;
-  if (UNCERTAIN_ERROR_CODES.has(code)) return true;
+  if (UNCERTAIN_ERROR_CODES.has(code) || code.endsWith('_timeout')) return true;
   if (code === 'http_error') {
     return !DEFINITE_HTTP_REJECT_STATUSES.has(error.status);
   }
-  if (!Number.isInteger(error.status) || UNCERTAIN_HTTP_STATUSES.has(error.status)) {
+  if (!Number.isInteger(error.status) || UNCERTAIN_STRUCTURED_STATUSES.has(error.status)) {
     return true;
   }
   return false;

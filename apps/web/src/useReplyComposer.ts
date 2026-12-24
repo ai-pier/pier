@@ -9,17 +9,13 @@ import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-quer
 import {
   submissionObserved,
   submissionProgress,
-  type Agent,
   type ReplySettings,
-  type Detail,
   type ProviderProfile,
   type Session,
-  type SessionMention,
-  type TurnDelivery,
 } from '@ai-pier/core';
-import type { FileLinkRef } from '@ai-pier/react';
-import { PierClientError, type PierClient } from '@ai-pier/sdk';
-import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
+import { PierClientError } from '@ai-pier/sdk';
+import type { ComposerProps } from './composer-types.ts';
+export type { ComposerProps } from './composer-types.ts';
 import { getDraftStorageNamespace, loadDraft, problem } from './environment.ts';
 import {
   applyDraftMention,
@@ -50,6 +46,7 @@ import { useLocale } from './i18n.tsx';
 import { deriveComposerRecovery } from './composer-recovery.ts';
 import { deriveComposerSendDisabled } from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
+import { canForkContinueOnError, resolveActiveForkPlan } from './composer-access.ts';
 import {
   SETTINGS_CONFLICT_CODE,
   buildModelSettings,
@@ -61,38 +58,6 @@ import {
 const subscribe = subscribeComposerDraft;
 const write = writeComposerDraft;
 
-export interface ComposerProps {
-  id: string;
-  sendMode?: TurnDelivery['mode'];
-  editorMarkdown?: boolean;
-  deferRichEditor?: boolean;
-  detail: Detail;
-  sessions?: readonly Session[];
-  client: PierClient;
-  stale: boolean;
-  offline: boolean;
-  /** Global Hub/browser connectivity is down; drafts remain local. */
-  connectionDisconnected?: boolean;
-  operationOptions: ReturnType<typeof createPierLifecycle>['operationOptions'];
-  canReview?: boolean;
-  photosInThread: ReadonlySet<string>;
-  example?: { text: string; label: string };
-  onManageProviders?(): void;
-  onSwitchRuntime?(seed: {
-    sourceSessionId?: string;
-    deviceId?: string;
-    agent: Agent;
-    cwd?: string;
-    text?: string;
-    permissionMode?: string;
-  }): void;
-  onPreviewSession?(sessionId: string): void;
-  onOpenFile?(ref: FileLinkRef): void;
-  onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
-  shortcutsActive?: boolean;
-  /** Incrementing trigger from sibling thread controls (e.g. Approvals bar) to open the Fork escape dialog. */
-  externalForkRequestSeq?: number;
-}
 export function useReplyComposer({
   id,
   sendMode = 'steer',
@@ -351,7 +316,9 @@ export function useReplyComposer({
 
   const canSteer = !!steerableTurnId && !pendingFork;
   const canQueue = !!queueableTurnId && !pendingFork;
-  const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue;
+  const forkContinueOnError = !pendingFork && canForkContinueOnError(detail, offline);
+  const forkMode = Boolean(pendingFork || forkContinueOnError);
+  const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue && !forkMode;
   function updateText(text: string) {
     try {
       write(id, {
@@ -367,6 +334,10 @@ export function useReplyComposer({
       setFileError(problem(err));
       throw err;
     }
+  }
+  function prefillRetry(text: string) {
+    updateText(text);
+    editorRef.current?.focus();
   }
   const voice = useDictation(
     editorRef,
@@ -384,7 +355,7 @@ export function useReplyComposer({
     stale,
     busy,
     locked,
-    occupied,
+    occupied: occupied && !pendingFork,
     choosing,
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
@@ -403,8 +374,15 @@ export function useReplyComposer({
   });
   const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;
   function submit() {
+    const activeFork = resolveActiveForkPlan({
+      pendingFork,
+      forkContinueOnError,
+      currentProvider: runtimes.currentProvider,
+      draftSettings: draft.settings,
+      replySelection: detail.replySelection,
+    });
     if (
-      (!canSteer && !canQueue && access.mode !== 'reply') ||
+      (!activeFork && !canSteer && !canQueue && access.mode !== 'reply') ||
       sendDisabled ||
       attaching.current ||
       cache.isMutating({ mutationKey: key, exact: true })
@@ -412,14 +390,14 @@ export function useReplyComposer({
       return;
     picker.close();
     if (draft.mentions?.length) onMentionSent?.(id, draft.mentions);
-    if (pendingFork) {
+    if (activeFork) {
       setForkError('');
       forkSendMutation.mutate({
-        ...pendingFork,
+        ...activeFork,
         text: draft.text,
         images: draft.images,
         mentions: draft.mentions,
-        permissionMode: pendingFork.permissionMode ?? draft.settings?.permissionMode,
+        permissionMode: activeFork.permissionMode ?? draft.settings?.permissionMode,
         requestId: draft.requestId || crypto.randomUUID(),
       });
       return;
@@ -512,7 +490,7 @@ export function useReplyComposer({
     sessionId: id,
     activityState: detail.session.activity.state,
     currentMode: detail.replySelection?.permissionMode,
-    enabled: !pendingFork && !occupied && !connectionDisconnected && !stale,
+    enabled: !forkMode && !occupied && !connectionDisconnected && !stale,
   });
   function changePermission(permissionMode?: string) {
     livePermission.clearError();
@@ -583,8 +561,11 @@ export function useReplyComposer({
     attach,
     removeMention,
     canSteer,
+    forkContinueOnError,
+    forkMode,
     readOnly,
     updateText,
+    prefillRetry,
     voice,
     queue,
     sendDisabled,

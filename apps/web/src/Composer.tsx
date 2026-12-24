@@ -92,8 +92,11 @@ export function Composer(props: ComposerProps) {
     attach,
     removeMention,
     canSteer,
+    forkContinueOnError,
+    forkMode,
     readOnly,
     updateText,
+    prefillRetry,
     voice,
     queue,
     sendDisabled,
@@ -128,7 +131,6 @@ export function Composer(props: ComposerProps) {
   const canEscapeFork = detail.canFork === true && !(detail.session.device && offline);
   const showComposerEscapeStrip = shouldShowComposerEscapeStrip({
     detail,
-    occupied,
     readOnly,
     questionsExpanded: questions.expanded,
   });
@@ -153,6 +155,7 @@ export function Composer(props: ComposerProps) {
     stale,
     livePermissionPending: livePermission.isPending,
     occupied,
+    forkContinueOnError,
     settingsPending,
     conflictBlocked: Boolean(showConflict && conflictDecision.blocked),
     conflictHoldsSettings: Boolean(showConflict && conflictDecision.holdsSettings),
@@ -272,6 +275,9 @@ export function Composer(props: ComposerProps) {
                 reasonText={escapeReasonText}
                 onFork={() => setForkTarget(currentProvider)}
                 onForkProvider={(provider) => setForkTarget(provider)}
+                onPrefillRetry={
+                  access.mode === 'reply' || forkContinueOnError ? prefillRetry : undefined
+                }
                 testIdPrefix="composer-escape"
               />
             </div>
@@ -387,6 +393,7 @@ export function Composer(props: ComposerProps) {
                   awaitingDelivery,
                   busy,
                   occupied,
+                  forkContinueOnError,
                   queue,
                   canSteer,
                   running: detail.session.activity.state === 'running',
@@ -460,7 +467,7 @@ export function Composer(props: ComposerProps) {
                     mode="session"
                     client={client}
                     deviceId={remoteDeviceId}
-                    sessionId={id}
+                    sessionId={forkContinueOnError ? undefined : id}
                     cwd={detail.session.cwd}
                     agent={detail.session.agent}
                     agentLabel={detail.session.agentLabel}
@@ -498,9 +505,12 @@ export function Composer(props: ComposerProps) {
                           }
                         : undefined
                     }
-                    modelConfigurable={pendingFork ? true : !!detail.canConfigureReply}
-                    modelDisabled={occupied}
-                    useProviderModels={!!pendingFork && pendingFork.provider.mode === 'proxy'}
+                    modelConfigurable={forkMode ? true : !!detail.canConfigureReply}
+                    modelDisabled={occupied && !pendingFork}
+                    useProviderModels={Boolean(
+                      (pendingFork && pendingFork.provider.mode === 'proxy') ||
+                      (forkContinueOnError && currentProvider.mode === 'proxy'),
+                    )}
                     providerDefaultModel={
                       pendingFork
                         ? pendingFork.provider.defaultModel
@@ -535,16 +545,10 @@ export function Composer(props: ComposerProps) {
                       type="submit"
                       data-testid="send"
                       aria-label={
-                        pendingFork
-                          ? isEn
-                            ? 'Fork & Send'
-                            : 'Fork 并发送'
-                          : isEn
-                            ? 'Send'
-                            : '发送'
+                        forkMode ? (isEn ? 'Fork & Send' : 'Fork 并发送') : isEn ? 'Send' : '发送'
                       }
                       title={
-                        pendingFork
+                        forkMode
                           ? isEn
                             ? 'Confirm fork into new session and send'
                             : '确认 Fork 新会话并发送'
@@ -552,10 +556,10 @@ export function Composer(props: ComposerProps) {
                             ? 'Send'
                             : '发送'
                       }
-                      className={pendingFork ? 'send-icon is-fork' : 'send-icon'}
+                      className={forkMode ? 'send-icon is-fork' : 'send-icon'}
                       disabled={sendDisabled}
                     >
-                      <Icon name={pendingFork ? 'gitBranch' : 'up'} size={15} />
+                      <Icon name={forkMode ? 'gitBranch' : 'up'} size={15} />
                     </button>
                   )}
                 </div>
@@ -576,12 +580,12 @@ export function Composer(props: ComposerProps) {
           initialPrompt={draft.text}
           close={() => setForkTarget(null)}
           onArmComposer={
-            readOnly
-              ? undefined
-              : (plan) => {
+            canEscapeFork
+              ? (plan) => {
                   setPendingFork(plan);
                   setForkError('');
                 }
+              : undefined
           }
         />
       )}

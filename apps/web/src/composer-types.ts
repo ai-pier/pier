@@ -1,0 +1,37 @@
+import type { Agent, Detail, Session, SessionMention, TurnDelivery } from '@ai-pier/core';
+import type { FileLinkRef } from '@ai-pier/react';
+import type { PierClient } from '@ai-pier/sdk';
+import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
+
+export interface ComposerProps {
+  id: string;
+  sendMode?: TurnDelivery['mode'];
+  editorMarkdown?: boolean;
+  deferRichEditor?: boolean;
+  detail: Detail;
+  sessions?: readonly Session[];
+  client: PierClient;
+  stale: boolean;
+  offline: boolean;
+  /** Global Hub/browser connectivity is down; drafts remain local. */
+  connectionDisconnected?: boolean;
+  operationOptions: ReturnType<typeof createPierLifecycle>['operationOptions'];
+  canReview?: boolean;
+  photosInThread: ReadonlySet<string>;
+  example?: { text: string; label: string };
+  onManageProviders?(): void;
+  onSwitchRuntime?(seed: {
+    sourceSessionId?: string;
+    deviceId?: string;
+    agent: Agent;
+    cwd?: string;
+    text?: string;
+    permissionMode?: string;
+  }): void;
+  onPreviewSession?(sessionId: string): void;
+  onOpenFile?(ref: FileLinkRef): void;
+  onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
+  shortcutsActive?: boolean;
+  /** Incrementing trigger from sibling thread controls (e.g. Approvals bar) to open the Fork escape dialog. */
+  externalForkRequestSeq?: number;
+}

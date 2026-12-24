@@ -1,4 +1,12 @@
-import type { Agent, Detail, Message, NativeDetail, Session, TurnSummary } from './index.ts';
+import type {
+  Access,
+  Agent,
+  Detail,
+  Message,
+  NativeDetail,
+  Session,
+  TurnSummary,
+} from './index.ts';
 import { parsePromptEnvelopes } from './mentions.ts';
 import {
   collectFailureFields,
@@ -284,4 +292,22 @@ export function attachScopedDetailFailure(
     session: lastFailure ? { ...baseSession, lastFailure } : baseSession,
     ...(lastFailure && { lastFailure }),
   };
+}
+
+/**
+ * True when `access` represents an abnormal/unrecoverable read-only block
+ * (e.g. native context unavailable, ownership conflict, runtime systemError,
+ * missing workspace) rather than a normal in-use turn (`session_in_use`),
+ * transient identity verification (`identity_pending`), or viewer permission
+ * ceiling (`capability_insufficient`).
+ */
+export function isAbnormalReadOnlyAccess(access: Access): boolean {
+  if (access.mode !== 'read-only') return false;
+  if (access.reasonCode === 'session_in_use' || access.reasonCode === 'identity_pending') {
+    return false;
+  }
+  if (access.reason.trim() === 'capability_insufficient') {
+    return false;
+  }
+  return true;
 }
