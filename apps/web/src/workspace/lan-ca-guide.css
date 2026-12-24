@@ -11,11 +11,6 @@
   min-width: 0;
 }
 
-.lan-ca-guide.is-devices,
-.lan-ca-qr {
-  width: 100%;
-}
-
 .lan-ca-actions,
 .lan-ca-cmd,
 .lan-ca-search,
@@ -241,9 +236,7 @@
 }
 
 .lan-ca-body .pwa-install-head {
-  margin: 0;
-  padding: 4px 2px;
-  flex-wrap: nowrap;
+  padding: 0 2px;
   gap: 8px;
 }
 

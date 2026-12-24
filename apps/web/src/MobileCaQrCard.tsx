@@ -5,13 +5,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 
-export function MobileCaQrCard({
-  client,
-  autoGenerate = false,
-}: {
-  client: PierClient;
-  autoGenerate?: boolean;
-}) {
+export function MobileCaQrCard({ client }: { client: PierClient }) {
   const { locale, pick } = useLocale();
   const { data, error, isPending, mutate, reset } = useMutation({
     mutationFn: () => client.createLanCaDownload(),
@@ -19,8 +13,8 @@ export function MobileCaQrCard({
     retry: false,
   });
   useEffect(() => {
-    if (autoGenerate) mutate();
-  }, [autoGenerate, mutate]);
+    mutate();
+  }, [mutate]);
   useEffect(() => {
     if (!data) return;
     const timer = window.setTimeout(reset, data.expiresIn * 1000);
@@ -37,11 +31,7 @@ export function MobileCaQrCard({
           disabled={isPending}
           onClick={() => mutate()}
         >
-          {isPending
-            ? pick('正在生成…', 'Generating…')
-            : autoGenerate
-              ? pick('刷新二维码', 'Refresh QR code')
-              : pick('手机扫码下载根证书', 'Download CA on phone')}
+          {isPending ? pick('正在生成…', 'Generating…') : pick('刷新二维码', 'Refresh QR code')}
         </button>
         {error && (
           <div role="alert" className="lan-ca-error">

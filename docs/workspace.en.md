@@ -15,14 +15,16 @@ Run `pier open` (or `pnpm open` from source) on the machine running Pier. By def
 
 ## Install AI Pier
 
-Open the workspace at `http://127.0.0.1` or a trusted HTTPS address. Go to **Settings → General → Install AI Pier** and click **Install AI Pier** when available. In Safari on macOS, use **File → Add to Dock**.
+Open the workspace at `http://127.0.0.1` or an HTTPS address. Click **Install** in the desktop sidebar or press `⌘K` / `Ctrl+K` and search for “Install”. If the browser offers an install prompt, it opens directly. Otherwise, the **Install AI Pier** guide opens over your current session. After installation, the sidebar button disappears. You can still search for **Install on phone** in the command palette. In Safari on macOS, use **File → Add to Dock**.
+
+On your phone, tap the install card at the top of **More** to open the full-screen guide. Tap **×** or use the system Back action to return to **More**.
 
 - **This computer**. If built-in LAN HTTPS needs approval, click **Download and copy command**. Run the command in your terminal, then quit and reopen the browser to install. You only need to do this once per computer.
-- **Phone**. On a trusted computer, an administrator can select **Phone** to generate a QR code or choose **Download CA on phone** in Devices. Connect the phone to the same trusted LAN and scan with its camera. Switch from WeChat or Lark to the system browser. If signed in, you can also open the guide from the top of **More**.
+- **Phone**. On a trusted computer, an administrator can enable managed LAN HTTPS in **Devices** and click **Install on computer / phone**. The guide opens on **Phone** and generates a QR code. Switching targets in the same dialog keeps the current code. Connect the phone to the same trusted LAN and scan with its camera. Switch from WeChat or Lark to the system browser.
   - On iPhone, allow the profile download in Safari. Install it in **Settings → Profile Downloaded**, then [enable full trust](https://support.apple.com/en-us/102390) in **General → About → Certificate Trust Settings**. Return to the workspace and tap **Share → Add to Home Screen**.
   - On Android, set a screen lock and download the `.crt` file. Use `.cer` if the file is greyed out. Search Settings for **CA certificate** or **Install from storage** on Huawei and Honor. Import the file, quit and reopen the browser, then select **Install app** or **Add to Home screen**.
 
-QR setup requires a managed private IPv4 listener. The temporary HTTP link lasts 180 seconds, with up to 20 views, 6 downloads and 32 requests total. Refreshing the code or disabling LAN access invalidates the old link. Use only a trusted network. Administrators can run `pier expose lan ca` on the host to view the fingerprint or `pier expose lan ca --out ./ai-pier-root-ca.crt` to export the certificate for transfer over a trusted channel.
+QR setup requires a managed private IPv4 listener. The temporary HTTP link lasts 180 seconds, with up to 20 views, 6 downloads and 32 requests total. Refreshing the code, generating another code after reopening the guide, or disabling LAN access invalidates the old link. Use only a trusted network. Administrators can run `pier expose lan ca` on the host to view the fingerprint or `pier expose lan ca --out ./ai-pier-root-ca.crt` to export the certificate for transfer over a trusted channel.
 
 When the browser reports a certificate error and live updates repeatedly fail, open **Certificate help** in the banner. Direct download is available only for the active managed origin. The built-in listener supports HTTP/2 and uses HTTP/1.1 for WebSocket upgrades. Returning to the foreground checks the last event or heartbeat and resumes from the saved cursor if needed.
 

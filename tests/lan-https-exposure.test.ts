@@ -1549,10 +1549,13 @@ test(
     assert.equal(await inviteBtn.isDisabled(), true);
 
     // This window caches /devices before LAN is enabled in the other window.
-    const settings = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    settings.setDefaultTimeout(8000);
-    await settings.goto(hubUrl + '/#token=' + journal.token);
-    await settings.getByTestId('command-palette-trigger').waitFor();
+    const otherPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    otherPage.setDefaultTimeout(8000);
+    await otherPage.goto(hubUrl + '/#token=' + journal.token);
+    await otherPage.getByTestId('command-palette-trigger').waitFor();
+
+    const openGuide = dialog.getByTestId('devices-open-install-guide');
+    assert.equal(await openGuide.count(), 0);
 
     // 2. Click one-click "一键开启局域网 HTTPS 入口"
     await dialog.getByTestId('devices-enable-lan-https').click();
@@ -1562,9 +1565,20 @@ test(
     assert.equal(await originInput.inputValue(), expectedOrigin);
     assert.equal(await warning.count(), 0);
 
-    // 2b. Verify one-click Local Root CA download and guided OS trust steps in Devices modal
-    const caGuide = dialog.getByTestId('devices-lan-ca-guide');
-    await caGuide.waitFor();
+    // Devices hands off to the phone tab, with no second certificate guide in the LAN bar.
+    assert.equal(await dialog.locator('.lan-ca-guide, .lan-ca-qr').count(), 0);
+    await openGuide.click();
+    const install = page.getByTestId('install-app-dialog');
+    const qr = install.getByTestId('lan-ca-qr');
+    await qr.locator('svg').waitFor();
+    assert.equal(await dialog.count(), 0);
+    const phoneTab = install.getByRole('button', { name: '装到手机' });
+    assert.equal(await phoneTab.getAttribute('aria-pressed'), 'true');
+    const issued = await qr.locator('details code').textContent();
+
+    await install.getByRole('button', { name: '装到这台电脑' }).click();
+    const caGuide = install.getByTestId('install-lan-ca-guide');
+    await caGuide.getByTestId('toggle-lan-ca-guide-btn').click();
     const [download] = await Promise.all([
       page.waitForEvent('download'),
       caGuide.getByTestId('download-lan-ca-btn').click(),
@@ -1587,12 +1601,10 @@ test(
     await caGuide.getByTestId('copy-lan-ca-cmd-btn').waitFor();
 
     // An unauthenticated phone can download the exact same CA without contacting the TLS origin.
-    assert.equal(await dialog.getByTestId('lan-ca-qr').count(), 0);
-    await dialog.getByRole('button', { name: '手机扫码下载根证书' }).click();
-    const qr = dialog.getByTestId('lan-ca-qr');
-    await qr.locator('svg').waitFor();
+    await phoneTab.click();
     await qr.locator('summary').click();
     const url = new URL(await qr.locator('details code').innerText());
+    assert.equal(url.href, issued);
     assert.equal(url.hostname, detectedIp);
     assert.equal(url.protocol, 'http:');
     assert.doesNotMatch(await qr.innerText(), noCertificateDetails);
@@ -1687,14 +1699,21 @@ test(
     assert.ok(data);
     assert.deepEqual(Buffer.from(data, 'base64'), downloadedCert.raw);
     await iphone.close();
+    await install.getByRole('button', { name: '关闭', exact: true }).click();
+    await install.waitFor({ state: 'detached' });
 
     // Manual mode must refresh stale /devices even without opening the Devices dialog.
-    await settings.getByTestId('command-palette-trigger').click();
+    let generated = 0;
+    otherPage.on('request', (request) => {
+      if (request.url().endsWith('/lan-exposure/ca-download') && request.method() === 'POST')
+        generated++;
+    });
+    await otherPage.keyboard.press('Control+k');
     await Promise.all([
-      settings.waitForResponse(hubUrl + '/api/devices'),
-      settings.locator('[data-command-id="install-guide"]').click(),
+      otherPage.waitForResponse(hubUrl + '/api/devices'),
+      otherPage.locator('[data-command-id="install-guide"]').click(),
     ]);
-    const control = settings.getByTestId('settings-pwa-status');
+    const control = otherPage.getByTestId('install-app-dialog');
     const desktopTarget = control.getByRole('button', { name: '装到这台电脑' });
     const phoneTarget = control.getByRole('button', { name: '装到手机' });
     await desktopTarget.waitFor();
@@ -1703,43 +1722,52 @@ test(
     assert.equal(await control.getByTestId('download-lan-ca-btn').count(), 0);
     await control.getByTestId('toggle-lan-ca-guide-btn').click();
     await control.getByTestId('download-lan-ca-btn').waitFor();
-    let generated = 0;
-    settings.on('request', (request) => {
-      if (request.url().endsWith('/lan-exposure/ca-download') && request.method() === 'POST')
-        generated++;
-    });
+    assert.equal(generated, 0);
     await phoneTarget.click();
-    const settingsQr = control.getByTestId('lan-ca-qr');
-    await settingsQr.locator('svg').waitFor();
+    const guideQr = control.getByTestId('lan-ca-qr');
+    await guideQr.locator('svg').waitFor();
     assert.equal(generated, 1);
     assert.equal(await control.getByTestId('download-lan-ca-btn').isVisible(), false);
-    assert.equal(await settingsQr.locator('details code').isVisible(), false);
-    assert.match(await settingsQr.innerText(), /180 秒有效/);
+    assert.equal(await guideQr.locator('details code').isVisible(), false);
+    assert.match(await guideQr.innerText(), /180 秒有效/);
     assert.doesNotMatch((await control.textContent())!, noCertificateDetails);
-    const firstUrl = await settingsQr.locator('details code').textContent();
+    const firstUrl = await guideQr.locator('details code').textContent();
     assert.ok(firstUrl);
-    await settingsQr.getByRole('button', { name: '刷新' }).click();
-    await settingsQr
+    await desktopTarget.click();
+    assert.equal(await guideQr.count(), 1);
+    assert.equal(await guideQr.isVisible(), false);
+    await phoneTarget.click();
+    await guideQr.locator('svg').waitFor();
+    assert.equal(await guideQr.locator('details code').textContent(), firstUrl);
+    assert.equal(generated, 1);
+
+    await guideQr.getByRole('button', { name: '刷新' }).click();
+    await guideQr
       .locator('details code')
       .filter({ hasNotText: firstUrl })
       .waitFor({ state: 'attached' });
+    const refreshedUrl = await guideQr.locator('details code').textContent();
+    assert.notEqual(refreshedUrl, firstUrl);
     assert.equal(generated, 2);
-    await settingsQr.locator('summary').click();
+    await guideQr.locator('summary').click();
     for (const width of [1440, 390]) {
-      await settings.setViewportSize({ width, height: 844 });
+      await otherPage.setViewportSize({ width, height: 844 });
       for (const theme of ['light', 'dark']) {
-        await settings.evaluate((value) => {
+        await otherPage.evaluate((value) => {
           document.documentElement.dataset.theme = value;
         }, theme);
         assert.ok(
-          await control.evaluate(
-            (el) =>
-              el.scrollWidth <= el.clientWidth &&
-              document.documentElement.scrollWidth === innerWidth,
-          ),
+          await control.evaluate((el) => {
+            const body = el.querySelector('.pwa-install-control')!;
+            return (
+              el.scrollWidth === el.clientWidth &&
+              body.scrollWidth === body.clientWidth &&
+              document.documentElement.scrollWidth === innerWidth
+            );
+          }),
         );
         assert.equal(
-          await settingsQr.evaluate(
+          await guideQr.evaluate(
             (el) =>
               el.querySelector('.lan-ca-qr-steps')!.getBoundingClientRect().top >=
               el.querySelector('svg')!.getBoundingClientRect().bottom,
@@ -1748,10 +1776,11 @@ test(
         );
       }
     }
+    await otherPage.setViewportSize({ width: 1440, height: 900 });
     await desktopTarget.click();
-    assert.equal(await settingsQr.count(), 0);
+    assert.equal(await guideQr.isVisible(), false);
     await control.getByTestId('download-lan-ca-btn').waitFor();
-    await settings.evaluate(() => {
+    await otherPage.evaluate(() => {
       window.dispatchEvent(
         Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
           prompt: async () => {},
@@ -1759,14 +1788,24 @@ test(
         }),
       );
     });
-    await control.getByTestId('settings-install-pwa-btn').waitFor();
+    await control.getByTestId('install-pwa-btn').waitFor();
     await phoneTarget.waitFor();
-    await settings.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
+    await otherPage.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
     await control.getByText(/已作为独立应用运行/).waitFor();
+    await control.getByTestId('toggle-lan-ca-guide-btn').click();
+    await control.getByTestId('download-lan-ca-btn').waitFor();
     await phoneTarget.click();
-    await settingsQr.locator('svg').waitFor();
+    await guideQr.locator('svg').waitFor();
+    assert.equal(generated, 2);
+    await otherPage.keyboard.press('Escape');
+    await control.waitFor({ state: 'detached' });
+    await otherPage.keyboard.press('Control+k');
+    await otherPage.getByTestId('command-palette-search').fill('装到手机');
+    await otherPage.locator('[data-command-id="install-guide"]').click();
+    await guideQr.locator('svg').waitFor();
+    assert.notEqual(await guideQr.locator('details code').textContent(), refreshedUrl);
     assert.equal(generated, 3);
-    await settings.close();
+    await otherPage.close();
 
     const member = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await member.goto(hubUrl + '/#token=member');
@@ -1783,16 +1822,21 @@ test(
         }),
       );
     });
-    await member.getByTestId('mobile-install-pwa-btn').click();
+    await guideEntry.click();
+    const sheet = member.getByTestId('install-app-dialog');
+    await sheet.getByTestId('install-pwa-btn').click();
+    await sheet.getByText(/已取消安装/).waitFor();
+    await sheet.getByRole('button', { name: '关闭' }).click();
     assert.equal(await member.locator('body').getAttribute('data-prompted'), 'yes');
     assert.equal(await guideEntry.locator('strong').innerText(), '添加到主屏幕');
     assert.doesNotMatch(await guideEntry.innerText(), /证书|授权/);
     await guideEntry.click();
-    await member.getByTestId('settings-pwa-status').waitFor();
+    await sheet.waitFor();
     assert.equal(await member.getByTestId('toggle-lan-ca-guide-btn').count(), 0);
     assert.equal(await member.getByText('装到手机', { exact: true }).count(), 0);
     await member.close();
 
+    await page.getByRole('button', { name: '设备', exact: true }).click();
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');
     await suggestedHint.waitFor();
     assert.match(

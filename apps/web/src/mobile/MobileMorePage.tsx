@@ -24,7 +24,7 @@ export interface MobileMorePageProps {
   onOpenProviders(): void;
   onOpenPlugins(): void;
   onOpenSettings(): void;
-  onOpenInstallGuide?: () => void;
+  onOpenInstallGuide(target: 'local'): void;
 }
 
 function MoreRow({
@@ -91,7 +91,6 @@ export function MobileMorePage({
 }: MobileMorePageProps) {
   const { isEn, pick } = useLocale();
   const pwa = usePwaInstall({ disabled: demo });
-  const canInstall = pwa.status === 'prompt-ready';
   const access = useWorkspaceAccess(api);
   const devicesQuery = useQuery({
     queryKey: ['devices'],
@@ -134,9 +133,9 @@ export function MobileMorePage({
         <button
           type="button"
           className="mobile-more-group mobile-install"
-          data-testid={canInstall ? 'mobile-install-pwa-btn' : 'mobile-install-guide-btn'}
+          data-testid="mobile-install-guide-btn"
           disabled={pwa.prompting}
-          onClick={canInstall ? () => void pwa.install() : (onOpenInstallGuide ?? onOpenSettings)}
+          onClick={() => onOpenInstallGuide('local')}
         >
           <BrandMark size={36} />
           <span>
@@ -157,7 +156,7 @@ export function MobileMorePage({
                   )}
             </small>
           </span>
-          <b>{canInstall ? pick('安装 ›', 'Install ›') : pick('去设置 ›', 'Settings ›')}</b>
+          <b>{pick('安装 ›', 'Install ›')}</b>
         </button>
       )}
 

@@ -1,11 +1,6 @@
-#setting-group-desktop-app {
-  scroll-margin-top: 14px;
-}
-
-.pwa-install-control,
+.install-app-dialog,
 .mobile-install,
-.lan-ca-guide,
-.lan-ca-qr {
+.lan-ca-guide {
   --pwa-blue: #2563eb;
   --pwa-blue-soft: #eff6ff;
   --pwa-blue-border: #bfdbfe;
@@ -26,7 +21,7 @@
   line-height: 1.5;
 }
 
-[data-theme='dark'] :is(.pwa-install-control, .mobile-install, .lan-ca-guide, .lan-ca-qr) {
+[data-theme='dark'] :is(.install-app-dialog, .mobile-install, .lan-ca-guide) {
   --pwa-blue: #3b82f6;
   --pwa-blue-soft: #3b82f624;
   --pwa-blue-border: #60a5fa52;
@@ -47,19 +42,61 @@
   --ink-inverse: #111827;
 }
 
-.pwa-install-control {
-  padding: 22px 24px;
-  border-radius: 16px;
+.install-app-dialog {
+  width: min(680px, 100% - 40px);
+  max-height: calc(var(--pier-vv-height) - 48px);
+  padding: 0;
   border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
   background: var(--bg-canvas);
-  box-shadow: var(--shadow-xs), var(--shadow-md);
+  box-shadow: var(--shadow-lg);
 }
 
-.pwa-install-control.is-mobile-guide {
-  padding: 0;
+.install-app-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.install-app-dialog::backdrop {
+  background: var(--bg-overlay);
+  backdrop-filter: blur(4px);
+}
+
+.install-app-dialog > header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 18px 16px 24px;
+  border-bottom: 1px solid var(--border-default);
+}
+
+.install-app-dialog h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.install-app-dialog > header button {
+  margin-left: auto;
+  width: 36px;
+  height: 36px;
   border: 0;
+  border-radius: var(--radius-md);
   background: transparent;
-  box-shadow: none;
+  color: var(--ink-secondary);
+  font-size: 24px;
+  line-height: 1;
+}
+
+.install-app-dialog > header button:hover {
+  color: var(--ink-primary);
+  background: var(--bg-hover);
+}
+
+.install-app-body {
+  padding: 20px 24px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .pwa-install-head,
@@ -70,13 +107,6 @@
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.pwa-install-head {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-bottom: 18px;
 }
 
 .pwa-brand {
@@ -93,6 +123,7 @@
   font-weight: 650;
 }
 
+.install-app-dialog .brand-mark,
 .pwa-brand .brand-mark,
 .mobile-install .brand-mark {
   background: var(--pwa-logo);
@@ -101,6 +132,7 @@
 }
 
 .pwa-target {
+  margin-bottom: 18px;
   padding: 3px;
   gap: 2px;
   border-radius: 10px;
@@ -109,6 +141,7 @@
 }
 
 .pwa-target button {
+  flex: 1;
   border: 0;
   background: transparent;
   padding: 6px 14px;
@@ -131,7 +164,7 @@
 }
 
 .pwa-install-hint {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--ink-secondary);
 }
 
@@ -201,10 +234,44 @@
   background: var(--status-waiting, #d97706);
 }
 
-@media (max-width: 540px) {
-  .pwa-install-control {
-    padding: 16px;
+@media (max-width: 760px) {
+  .install-app-dialog {
+    inset: var(--pier-vv-top, 0px) 0 auto;
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    height: var(--pier-vv-height);
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
   }
+
+  .install-app-dialog > header {
+    padding: calc(8px + env(safe-area-inset-top)) 8px 8px 16px;
+  }
+
+  .install-app-dialog > header button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .install-app-body {
+    flex: 1;
+    padding: 16px 16px max(16px, var(--pier-safe-bottom));
+    background: var(--bg-subtle);
+  }
+
+  .pwa-target {
+    border-color: var(--border-strong);
+  }
+
+  .pwa-target button {
+    min-height: 38px;
+  }
+}
+
+@media (max-width: 540px) {
   .lan-ca-strip {
     flex-wrap: wrap;
     gap: 6px;

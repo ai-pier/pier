@@ -3,6 +3,8 @@ import type { LanExposureStatus } from '@ai-pier/core';
 import { ANDROID_BRAND_GUIDES, IN_APP_BROWSER } from '../../mobile-ca-guides.ts';
 import { isStandaloneShowcase, shareInUrl } from './environment.ts';
 
+export type PwaInstallTarget = 'local' | 'phone';
+
 export type PwaInstallStatus =
   | 'unavailable'
   | 'installed'
@@ -244,7 +246,7 @@ function normalizeOrigin(raw: string | undefined): string | undefined {
  * when they are visiting an unrelated external reverse proxy (nginx / Caddy) or
  * when built-in LAN HTTPS is inactive / using a custom external certificate.
  */
-export function resolveSettingsLanCaStatus(input: {
+export function resolveLanCaStatus(input: {
   loading?: boolean;
   error?: boolean;
   lanExposure?: LanExposureStatus;

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { AutoUpdateSettings } from './AutoUpdateSettings.tsx';
@@ -7,8 +7,6 @@ import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode, useEditorMarkdown, useSendMode } from './orchestration.ts';
 import { useCoordinatorAssistBridge, type CoordinatorAssistHandler } from './plugin-host.ts';
-import { PwaInstallControl } from './PwaInstallSettings.tsx';
-import { usePwaInstall } from './pwa-install.ts';
 import type { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 
 interface SettingChoice {
@@ -39,8 +37,8 @@ type SettingItem =
   | {
       id: string;
       kind: 'custom';
-      title?: string;
-      description?: string;
+      title: string;
+      description: string;
       control: ReactNode;
       keywords?: string;
     };
@@ -69,8 +67,6 @@ export function SettingsPage({
   workspacePermission,
   isAdmin = true,
   showAutoUpdate = true,
-  showDesktopApp = true,
-  focusGroup,
   onAssist,
 }: {
   client?: PierClient;
@@ -83,20 +79,13 @@ export function SettingsPage({
   workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
   isAdmin?: boolean;
   showAutoUpdate?: boolean;
-  showDesktopApp?: boolean;
-  focusGroup?: string;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
-  const pwa = usePwaInstall({ disabled: !showDesktopApp });
   const bridgeAssist = useCoordinatorAssistBridge();
   const handleAssist = onAssist ?? bridgeAssist;
   const [section, setSection] = useState('general');
   const [search, setSearch] = useState('');
-  useEffect(() => {
-    if (focusGroup)
-      document.getElementById(`setting-group-${focusGroup}`)?.scrollIntoView({ block: 'start' });
-  }, [focusGroup]);
   const query = search.trim().toLowerCase();
   const matches = (text: string) => !query || text.toLowerCase().includes(query);
 
@@ -146,23 +135,6 @@ export function SettingsPage({
             },
           ],
         },
-        ...(showDesktopApp && pwa.status !== 'unavailable'
-          ? [
-              {
-                id: 'desktop-app',
-                title: '',
-                items: [
-                  {
-                    id: 'pwa-install',
-                    kind: 'custom' as const,
-                    keywords:
-                      '安装 AI Pier 独立应用 安装应用与证书 pwa 手机 电脑 主屏幕 扫码 iOS Android 桌面 独立窗口 快捷方式 程序坞 任务栏 根证书 https 信任 ca ssl tls 系统消息推送 standalone desktop app install dock taskbar certificate trust',
-                    control: <PwaInstallControl key="pwa-install" pwa={pwa} client={client} />,
-                  },
-                ],
-              },
-            ]
-          : []),
         ...(client
           ? [
               {
@@ -283,8 +255,8 @@ export function SettingsPage({
 
   const matchesItem = (item: SettingItem) =>
     [
-      item.title ?? '',
-      item.description ?? '',
+      item.title,
+      item.description,
       item.keywords ?? '',
       ...(item.kind === 'radio' ? item.choices.map((c) => c.label) : []),
     ].some(matches);
@@ -440,10 +412,9 @@ export function SettingsPage({
                 </div>
               )}
               {current.groups.map((group) => (
-                <section className="settings-group" key={group.id} id={`setting-group-${group.id}`}>
-                  {group.title && <h2>{group.title}</h2>}
+                <section className="settings-group" key={group.id}>
+                  <h2>{group.title}</h2>
                   {group.items.map((item) => {
-                    if (item.kind === 'custom' && !item.title) return item.control;
                     const titleId = `setting-${item.id}-title`;
                     const descId = `setting-${item.id}-description`;
                     return (

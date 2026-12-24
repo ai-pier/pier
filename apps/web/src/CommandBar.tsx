@@ -14,7 +14,7 @@ import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
 import { isAttentionSession, isRunningSession, type ThemeMode } from './orchestration.ts';
-import { usePwaInstall } from './pwa-install.ts';
+import { usePwaInstall, type PwaInstallTarget } from './pwa-install.ts';
 import { RailMoreViewsMenu, RailMoreViewsTrigger } from './RailMoreViewsMenu.tsx';
 import { useRailMoreViewsMenu } from './useRailMoreViewsMenu.ts';
 import { localizedText, useWorkspaceViewPartition } from './useWorkspaceViewPartition.ts';
@@ -48,9 +48,9 @@ export function CommandBar({
   onToggleTheme(): void;
   onOpenDevices(): void;
   onOpenProviders(): void;
-  onOpenInstallGuide?: () => void;
+  onOpenInstallGuide(target: PwaInstallTarget): void;
 }) {
-  const { isEn } = useLocale();
+  const { isEn, pick } = useLocale();
   const plugins = usePlugins();
   const partition = useMemo(() => plugins.partition(sessions), [plugins, sessions]);
   const hasAttention = sessions.some(
@@ -66,37 +66,41 @@ export function CommandBar({
   const { status: pwaStatus, install: installPwa } = pwa;
   const paletteCommands = useMemo<readonly PierRegisteredCommand[]>(() => {
     const items: PierRegisteredCommand[] = [...sessionCommands, ...basePaletteCommands];
-    if ((pwaStatus === 'cert-untrusted' || pwaStatus === 'manual') && onOpenInstallGuide) {
+    if (pwaStatus === 'prompt-ready') {
+      items.push({
+        id: 'install-pwa',
+        key: 'host:install-pwa',
+        pluginId: 'host',
+        title: pick('安装桌面应用', 'Install desktop app'),
+        subtitle: pick(
+          '将 AI Pier 安装为独立桌面应用窗口',
+          'Open AI Pier as a standalone desktop window',
+        ),
+        group: pick('应用', 'App'),
+        run: () => void installPwa(),
+      });
+    } else if (pwaStatus !== 'unavailable') {
+      const installed = pwaStatus === 'installed';
       items.push({
         id: 'install-guide',
         key: 'host:install-guide',
         pluginId: 'host',
-        title: isEn ? 'Install app & trust certificate' : '安装应用与证书指引',
-        subtitle: isEn
-          ? 'PWA setup for computers and phones'
-          : 'PWA 安装、手机扫码与根证书信任步骤',
-        group: isEn ? 'App' : '应用',
-        run: onOpenInstallGuide,
+        title: installed
+          ? pick('装到手机', 'Install on phone')
+          : pick('安装独立应用', 'Install app'),
+        subtitle: installed
+          ? pick('安装独立应用 · 手机安装指引', 'Set up the standalone app on your phone')
+          : pick('PWA 安装、装到手机与证书指引', 'PWA setup, phone QR code and certificate help'),
+        group: pick('应用', 'App'),
+        run: () => onOpenInstallGuide(installed ? 'phone' : 'local'),
       });
     }
-    if (pwaStatus !== 'prompt-ready') return items;
-    return [
-      ...items,
-      {
-        id: 'install-pwa',
-        key: 'host:install-pwa',
-        pluginId: 'host',
-        title: isEn ? 'Install desktop app' : '安装桌面应用',
-        subtitle: isEn
-          ? 'Open AI Pier as a standalone desktop window'
-          : '将 AI Pier 安装为独立桌面应用窗口',
-        group: isEn ? 'App' : '应用',
-        run: () => {
-          void installPwa();
-        },
-      },
-    ];
-  }, [sessionCommands, basePaletteCommands, installPwa, isEn, pwaStatus, onOpenInstallGuide]);
+    return items;
+  }, [sessionCommands, basePaletteCommands, installPwa, pick, pwaStatus, onOpenInstallGuide]);
+  const untrusted = pwaStatus === 'cert-untrusted';
+  const guideLabel = untrusted
+    ? pick('安装应用与证书指引', 'Install app and trust certificate')
+    : pick('安装独立应用', 'Install app');
   const autoUpdateQuery = useAutoUpdateStatus(api, !demo && Boolean(api) && isAdmin);
   const hasPendingUpdate = Boolean(autoUpdateQuery.data?.hasUpdate);
   const settingsLabel = isEn ? 'Settings' : '设置';
@@ -219,18 +223,22 @@ export function CommandBar({
           <span className="rail-label">{isEn ? 'Devices' : '设备'}</span>
         </button>
 
-        {pwa.status === 'cert-untrusted' && onOpenInstallGuide && (
+        {(untrusted || pwaStatus === 'manual') && (
           <button
             type="button"
             className="rail-btn"
-            onClick={onOpenInstallGuide}
-            aria-label={isEn ? 'Install app and trust certificate' : '安装应用与证书指引'}
-            title={isEn ? 'Trust the certificate before installing' : '安装前需先信任证书'}
+            onClick={() => onOpenInstallGuide('local')}
+            aria-label={guideLabel}
+            title={
+              untrusted
+                ? pick('安装前需先信任证书', 'Trust the certificate before installing')
+                : guideLabel
+            }
             data-testid="nav-install-guide-btn"
           >
             <Icon name="download" size={16} />
             <span className="rail-label">{isEn ? 'Install' : '安装'}</span>
-            <span className="rail-btn-dot is-warn" aria-hidden="true" />
+            {untrusted && <span className="rail-btn-dot is-warn" aria-hidden="true" />}
           </button>
         )}
         {pwa.status === 'prompt-ready' && (

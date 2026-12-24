@@ -31,7 +31,7 @@ export interface MobileChromeProps {
   onConsoleAttention(): void;
   onConsoleHome(): void;
   onMoreTap(): void;
-  onOpenInstallGuide?: () => void;
+  onOpenInstallGuide(target: 'local'): void;
   onNewChat(): void;
   onPrewarmNewSession?(): void;
   onOpenSession(sessionId: string): void;

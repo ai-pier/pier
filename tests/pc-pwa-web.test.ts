@@ -7,7 +7,7 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { createHubPublicPinResolver } from '../apps/daemon/src/hub-origin-suggest.ts';
@@ -23,7 +23,7 @@ import {
   getLanCaTrustCommand,
   isTlsCertificateSwError,
   resolveLaunchNavigation,
-  resolveSettingsLanCaStatus,
+  resolveLanCaStatus,
   resolveSwRegistrationTarget,
 } from '../apps/web/src/pwa-install.ts';
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
@@ -320,7 +320,7 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     true,
   );
 
-  // 4b. Settings LAN CA origin/active guard (P1-3: never guide Pier CA for unrelated external proxy)
+  // 4b. Install guide LAN CA origin/active guard (P1-3: never guide Pier CA for unrelated external proxy)
   const activeLan = {
     enabled: true,
     active: true,
@@ -329,21 +329,21 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     caFingerprint: 'AA:BB',
   };
   assert.equal(
-    resolveSettingsLanCaStatus({
+    resolveLanCaStatus({
       lanExposure: activeLan,
       currentOrigin: 'https://10.0.0.8:4477',
     }),
     'managed',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({
+    resolveLanCaStatus({
       lanExposure: { ...activeLan, origin: 'https://10.0.0.8:443' },
       currentOrigin: 'https://10.0.0.8',
     }),
     'managed',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({
+    resolveLanCaStatus({
       lanExposure: activeLan,
       currentOrigin: 'https://10.0.0.8:8443',
     }),
@@ -351,30 +351,30 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     'external reverse proxy origin must never offer Pier Root CA even while LAN HTTPS is active',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({
+    resolveLanCaStatus({
       lanExposure: { ...activeLan, enabled: false, active: false },
       currentOrigin: 'https://10.0.0.8:4477',
     }),
     'external',
-    'disabled LAN HTTPS with leftover CA on disk must not offer Pier Root CA in Settings',
+    'disabled LAN HTTPS with leftover CA on disk must not offer Pier Root CA in the install guide',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({
+    resolveLanCaStatus({
       lanExposure: { ...activeLan, caAvailable: false },
       currentOrigin: 'https://10.0.0.8:4477',
     }),
     'external',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({ loading: true, currentOrigin: 'https://10.0.0.8:4477' }),
+    resolveLanCaStatus({ loading: true, currentOrigin: 'https://10.0.0.8:4477' }),
     'loading',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({ error: true, currentOrigin: 'https://10.0.0.8:4477' }),
+    resolveLanCaStatus({ error: true, currentOrigin: 'https://10.0.0.8:4477' }),
     'unknown',
   );
   assert.equal(
-    resolveSettingsLanCaStatus({
+    resolveLanCaStatus({
       lanExposure: undefined,
       currentOrigin: 'https://10.0.0.8:4477',
     }),
@@ -493,26 +493,41 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       // 2. Dynamic desktop window title tracks session & views
       assert.equal(await page.title(), 'PC 桌面 PWA 验收会话 · AI Pier');
 
-      // 3. Before beforeinstallprompt, rail has no install button; Settings shows manual install guidance
+      // Manual setup overlays the current thread and never navigates to Settings.
+      const threadUrl = page.url();
+      const guideButton = page.getByTestId('nav-install-guide-btn');
+      const dialog = page.getByTestId('install-app-dialog');
       assert.equal(await page.getByTestId('nav-install-pwa-btn').count(), 0);
-      await page.getByRole('button', { name: '设置' }).click();
-      const settingsStatus = page.getByTestId('settings-pwa-status');
-      await settingsStatus.waitFor();
-      assert.equal(await settingsStatus.getAttribute('data-status'), 'manual');
-      assert.equal(await page.title(), '设置 · AI Pier');
+      assert.equal(await guideButton.locator('.rail-btn-dot').count(), 0);
+      await guideButton.click();
+      await dialog.waitFor();
+      assert.equal(await dialog.getAttribute('data-status'), 'manual');
+      assert.equal(await dialog.getAttribute('aria-modal'), 'true');
+      assert.equal(page.url(), threadUrl);
+      assert.equal(await page.locator('.transcript [data-message-id]').first().isVisible(), true);
+      assert.equal(await page.locator('.settings-page').count(), 0);
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'detached' });
 
-      // Searchable in Settings
-      await page.getByRole('searchbox', { name: '搜索设置' }).fill('PWA');
-      await settingsStatus.waitFor();
-      await page.getByRole('searchbox', { name: '搜索设置' }).fill('');
+      await page.keyboard.press('Control+k');
+      await page.getByTestId('command-palette-search').fill('安装独立应用');
+      await page.locator('[data-command-id="install-guide"]').click();
+      await dialog.getByRole('button', { name: '关闭' }).click();
+      await dialog.waitFor({ state: 'detached' });
+      assert.equal(page.url(), threadUrl);
+
+      await page.getByRole('button', { name: '设置' }).click();
+      await page.getByRole('heading', { name: '常规' }).waitFor();
+      assert.equal(await page.title(), '设置 · AI Pier');
+      const settings = page.locator('.settings-page');
+      assert.equal(await settings.locator('.pwa-install-control').count(), 0);
+      assert.doesNotMatch(await settings.innerText(), /安装 AI Pier|独立应用|PWA/i);
+      await settings.getByRole('searchbox', { name: '搜索设置' }).fill('PWA');
+      await settings.getByText('没有找到匹配的设置').waitFor();
       await page.getByRole('button', { name: '返回应用' }).click();
       await page.locator('.transcript [data-message-id]').first().waitFor();
 
-      await page.getByTestId('command-palette-trigger').click();
-      await page.locator('[data-command-id="install-guide"]').waitFor();
-      await page.keyboard.press('Escape');
-
-      // 4. Fire beforeinstallprompt: rail install button, Command Palette command, and Settings button all activate
+      // A native prompt replaces the guide in both desktop entry points.
       await page.evaluate(() => {
         const w = window as unknown as { __promptCalls?: number; __resolveChoice?: () => void };
         w.__promptCalls = 0;
@@ -531,6 +546,7 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
 
       const railInstallBtn = page.getByTestId('nav-install-pwa-btn');
       await railInstallBtn.waitFor();
+      assert.equal(await guideButton.count(), 0);
 
       // Command Palette includes host:install-pwa command when prompt-ready
       await page.getByTestId('command-palette-trigger').click();
@@ -538,6 +554,7 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
         '[data-testid="plugin-command-item"][data-plugin="host"][data-command-id="install-pwa"]',
       );
       await paletteInstallItem.waitFor();
+      assert.equal(await page.locator('[data-command-id="install-guide"]').count(), 0);
       await page.keyboard.press('Escape');
 
       // Trigger install via rail button and accept
@@ -554,14 +571,15 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
         1,
       );
 
-      // Settings now reports installed state
-      await page.getByRole('button', { name: '设置' }).click();
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector('[data-testid="settings-pwa-status"]')
-            ?.getAttribute('data-status') === 'installed',
-      );
+      assert.equal(await guideButton.count(), 0);
+      assert.equal(await dialog.count(), 0);
+      await page.keyboard.press('Control+k');
+      await page.getByTestId('command-palette-search').fill('装到手机');
+      await page.locator('[data-command-id="install-guide"]').click();
+      await dialog.getByText(/已作为独立应用运行/).waitFor();
+      await dialog.getByText(/手机浏览器登录工作区/).waitFor();
+      await page.mouse.click(10, 10);
+      await dialog.waitFor({ state: 'detached' });
       assert.deepEqual(errors, []);
     },
   );
@@ -585,18 +603,13 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
         window.dispatchEvent(evt);
       });
 
-      await page.getByRole('button', { name: '设置' }).click();
-      const settingsInstallBtn = page.getByTestId('settings-install-pwa-btn');
-      await settingsInstallBtn.waitFor();
-      await settingsInstallBtn.click();
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector('[data-testid="settings-pwa-status"]')
-            ?.getAttribute('data-status') === 'manual',
-      );
-      const hintText = await page.getByTestId('settings-pwa-status').innerText();
-      assert.match(hintText, /已取消|dismissed/i);
+      await page.keyboard.press('Control+k');
+      await page.locator('[data-command-id="install-pwa"]').click();
+      await page.getByTestId('nav-install-guide-btn').click();
+      const dialog = page.getByTestId('install-app-dialog');
+      await dialog.waitFor();
+      assert.equal(await dialog.getAttribute('data-status'), 'manual');
+      assert.match(await dialog.innerText(), /已取消|dismissed/i);
 
       const standaloneContext = await browser.newContext({
         viewport: { width: 1440, height: 900 },
@@ -624,10 +637,13 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       await standalonePage.goto(thread);
       await standalonePage.locator('.transcript [data-message-id]').first().waitFor();
       assert.equal(await standalonePage.getByTestId('nav-install-pwa-btn').count(), 0);
-      await standalonePage.getByRole('button', { name: '设置' }).click();
-      const standaloneStatus = standalonePage.getByTestId('settings-pwa-status');
-      await standaloneStatus.waitFor();
-      assert.equal(await standaloneStatus.getAttribute('data-status'), 'installed');
+      assert.equal(await standalonePage.getByTestId('nav-install-guide-btn').count(), 0);
+      await standalonePage.keyboard.press('Control+k');
+      await standalonePage.locator('[data-command-id="install-guide"]').click();
+      await standalonePage
+        .getByTestId('install-app-dialog')
+        .getByText(/已作为独立应用运行/)
+        .waitFor();
     },
   );
 
@@ -697,7 +713,7 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
           window as unknown as { __launchConsumer?: (p: { targetURL: string }) => void }
         ).__launchConsumer?.({ targetURL: url });
       }, base + '/?view=settings');
-      await page.getByTestId('settings-pwa-status').waitFor();
+      await page.getByRole('searchbox', { name: '搜索设置' }).waitFor();
       assert.equal(
         await page.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('session')),
         id,
@@ -738,6 +754,13 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
       window.dispatchEvent(evt);
     });
     assert.equal(await page.getByTestId('nav-install-pwa-btn').count(), 0);
+    assert.equal(await page.getByTestId('nav-install-guide-btn').count(), 0);
+    await page.keyboard.press('Control+k');
+    await page.getByTestId('command-palette-search').waitFor();
+    assert.equal(
+      await page.locator('[data-command-id^="install-"][data-plugin="host"]').count(),
+      0,
+    );
     const reg = await page.evaluate(async () => {
       if (!('serviceWorker' in navigator)) return null;
       return (await navigator.serviceWorker.getRegistration()) ?? null;
@@ -746,7 +769,40 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
   });
 });
 
-test('Settings Desktop App detects untrusted HTTPS certificate and guides one-click Local Root CA download', async (t) => {
+async function checkInstallLayout(page: Page, width: 390 | 1440) {
+  const dialog = page.getByTestId('install-app-dialog');
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate((value) => {
+      document.documentElement.dataset.theme = value;
+    }, theme);
+    const layout = await dialog.evaluate((el) => {
+      const body = el.querySelector('.pwa-install-control')!;
+      const rect = el.getBoundingClientRect();
+      return {
+        width: rect.width,
+        height: rect.height,
+        centered:
+          rect.left * 2 + rect.width === innerWidth &&
+          Math.abs(rect.top * 2 + rect.height - innerHeight) < 1,
+        overflow: Math.max(
+          document.documentElement.scrollWidth - innerWidth,
+          el.scrollWidth - el.clientWidth,
+          body.scrollWidth - body.clientWidth,
+        ),
+      };
+    });
+    assert.equal(layout.overflow, 0, theme + ' ' + width);
+    assert.ok(layout.centered);
+    assert.equal(layout.width, width === 390 ? 390 : 680);
+    if (width === 390) assert.equal(layout.height, 844);
+    else assert.ok(layout.height < 900);
+    await page.screenshot({
+      path: resolve('node_modules/.cache/mobile-pwa', `install-${width}-${theme}.png`),
+    });
+  }
+}
+
+test('Install dialog detects untrusted HTTPS certificate and guides one-click Local Root CA download', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-pc-pwa-ca-'));
   const stateDir = join(dir, 'state');
   await mkdir(stateDir, { mode: 0o700 });
@@ -836,26 +892,23 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await page.keyboard.press('Escape');
   await nav.click();
 
-  const status = page.getByTestId('settings-pwa-status');
+  const status = page.getByTestId('install-app-dialog');
   await status.waitFor();
-  await page.waitForFunction(
-    () =>
-      document.querySelector('[data-testid="settings-pwa-status"]')?.getAttribute('data-status') ===
-      'cert-untrusted',
-  );
-  const guide = page.getByTestId('settings-lan-ca-guide');
+  assert.equal(await status.getAttribute('data-status'), 'cert-untrusted');
+  const guide = status.getByTestId('install-lan-ca-guide');
   await guide.getByTestId('lan-ca-guide-body').waitFor();
   assert.equal(await guide.getAttribute('data-guide-status'), 'managed');
   const noCertificateDetails =
     /SHA-256|指纹|短标识|Local Root CA|pier expose lan ca|(?:[0-9a-f]{2}:){31}[0-9a-f]{2}|\b[0-9a-f]{8}\b/i;
   assert.doesNotMatch((await status.textContent())!, noCertificateDetails);
-  assert.match(await status.innerText(), /安装 AI Pier 独立应用/);
+  assert.equal(await status.getByRole('heading').innerText(), '安装 AI Pier');
   assert.match(await guide.innerText(), /还差 1 步/);
   assert.equal(
     await status.getByText('装到手机', { exact: true }).count(),
     0,
     'loopback has no QR port',
   );
+  await checkInstallLayout(page, 1440);
   const picker = guide.getByTestId('lan-ca-picker');
   const defaultOS = await page.evaluate(() => navigator.platform);
   assert.match(
@@ -938,17 +991,6 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
       .evaluate((el) => getComputedStyle(el).whiteSpace),
     'nowrap',
   );
-  for (const theme of ['light', 'dark']) {
-    await page.evaluate((value) => {
-      document.documentElement.dataset.theme = value;
-    }, theme);
-    assert.ok(
-      await status.evaluate(
-        (el) =>
-          el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth === innerWidth,
-      ),
-    );
-  }
   const mobile = await context.newPage();
   mobile.setDefaultTimeout(8000);
   await mobile.setViewportSize({ width: 390, height: 844 });
@@ -962,7 +1004,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   const entry = mobile.getByTestId('mobile-install-guide-btn');
   await entry.getByText(/需先完成 1 次安全授权/).waitFor();
   assert.equal(await entry.locator('strong').innerText(), '安装到手机桌面');
-  assert.match(await entry.innerText(), /去设置/);
+  assert.doesNotMatch(await entry.innerText(), /去设置/);
   for (const theme of ['light', 'dark']) {
     await mobile.evaluate((value) => {
       document.documentElement.dataset.theme = value;
@@ -976,10 +1018,37 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
       ),
     );
   }
+  const moreUrl = mobile.url();
+  const group = mobile.getByTestId('install-app-dialog');
   await entry.click();
-  const group = mobile.locator('#setting-group-desktop-app');
   await group.getByTestId('lan-ca-steps-android').waitFor();
-  assert.ok(await group.evaluate((el) => el.getBoundingClientRect().top < innerHeight / 2));
+  assert.equal(mobile.url(), moreUrl);
+  assert.equal(await mobile.locator('.settings-page').count(), 0);
+  assert.equal(await group.getByRole('heading').innerText(), '安装 AI Pier');
+  await mobile.waitForFunction(() => history.state?.pierOverlay === 'install');
+  await mobile.goBack();
+  await group.waitFor({ state: 'detached' });
+  assert.equal(mobile.url(), moreUrl);
+  await entry.click();
+  await group.getByRole('button', { name: '关闭', exact: true }).click();
+  await group.waitFor({ state: 'detached' });
+  await mobile.waitForFunction(() => !history.state?.pierOverlay);
+  assert.equal(mobile.url(), moreUrl);
+
+  // The handoff replaces Devices in history. One Back must reveal More.
+  await mobile.getByTestId('mobile-more-page').getByRole('button', { name: /设备/ }).click();
+  await mobile.waitForFunction(() => history.state?.pierOverlay === 'devices');
+  await mobile.getByTestId('devices-open-install-guide').click();
+  await group.getByTestId('lan-ca-steps-android').waitFor();
+  assert.equal(await mobile.locator('.devices-panel').count(), 0);
+  await mobile.waitForFunction(() => history.state?.pierOverlay === 'install');
+  await mobile.goBack();
+  await group.waitFor({ state: 'detached' });
+  assert.equal(await mobile.evaluate(() => history.state?.pierOverlay), undefined);
+  assert.equal(mobile.url(), moreUrl);
+  await entry.click();
+  await group.getByTestId('lan-ca-steps-android').waitFor();
+  await checkInstallLayout(mobile, 390);
   const model = group.getByTestId('lan-ca-picker');
   assert.equal(await model.innerText(), '华为 / 荣耀 ▾');
   assert.equal(await model.getAttribute('aria-expanded'), 'false');
@@ -1013,17 +1082,6 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   ]);
   assert.equal(cer.suggestedFilename(), 'ai-pier-root-ca.cer');
   assert.deepEqual(await readFile(await cer.path()), cert.raw);
-  for (const theme of ['light', 'dark']) {
-    await mobile.evaluate((value) => {
-      document.documentElement.dataset.theme = value;
-    }, theme);
-    assert.ok(
-      await group.evaluate(
-        (el) =>
-          el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth === innerWidth,
-      ),
-    );
-  }
   await model.click();
   await group.getByTestId('lan-ca-tab-ios').click();
   assert.equal(await model.innerText(), 'iPhone ▾');
@@ -1050,8 +1108,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
     } else assert.equal(new X509Certificate(bytes).fingerprint256, exposed.caFingerprint);
   }
   await mobile.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
-  await mobile.goto(`${exposed.origin}/#token=${journal.token}`);
-  await mobile.getByTestId('mobile-tab-more').click();
+  await mobile.reload();
   await entry.getByText(/固定到手机主屏幕/).waitFor();
   await entry.click();
   await group.getByTestId('pwa-just-trusted').waitFor();
@@ -1061,6 +1118,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await group.getByTestId('download-lan-ca-btn').waitFor();
   await group.getByTestId('pwa-just-trusted').getByRole('button').click();
   await mobile.reload();
+  await entry.click();
   await group.getByTestId('toggle-lan-ca-guide-btn').waitFor();
   assert.equal(await group.getByTestId('pwa-just-trusted').count(), 0);
   await mobile.evaluate(() => localStorage.removeItem('test-sw-trusted'));
@@ -1095,7 +1153,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   assert.doesNotMatch(await banner.innerText(), noCertificateDetails);
   assert.doesNotMatch(
     await banner.innerText(),
-    /手机扫码下载根证书/,
+    /安装到电脑 \/ 手机/,
     'loopback has no QR endpoint',
   );
   assert.ok(await banner.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
@@ -1176,28 +1234,24 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   const proxyPage = await context.newPage();
   await proxyPage.route('**/api/events*', (route) => route.abort('failed'));
   await proxyPage.goto(`${externalProxyOrigin}/#token=${journal.token}`);
-  await proxyPage.getByRole('button', { name: '设置' }).click();
-  await proxyPage.waitForFunction(
-    () =>
-      document
-        .querySelector('[data-testid="settings-lan-ca-guide"]')
-        ?.getAttribute('data-guide-status') === 'external',
-  );
-  const proxyGuide = proxyPage.getByTestId('settings-lan-ca-guide');
+  await proxyPage.getByTestId('nav-install-guide-btn').click();
+  await proxyPage.getByTestId('install-lan-ca-guide').getByTestId('lan-ca-external-note').waitFor();
+  const proxyGuide = proxyPage.getByTestId('install-lan-ca-guide');
   assert.equal(await proxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
   assert.equal(await proxyGuide.getByTestId('lan-ca-picker').count(), 0);
   assert.equal(await proxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
-  await proxyGuide.getByTestId('lan-ca-external-note').waitFor();
   assert.equal(await proxyPage.getByText('装到手机', { exact: true }).count(), 0);
+  await proxyPage.keyboard.press('Escape');
   const proxyBanner = proxyPage.getByTestId('connection-banner');
   await proxyBanner.getByTestId('connection-ca-help').click();
   await proxyBanner.getByTestId('lan-ca-external-note').waitFor();
   assert.equal(await proxyBanner.getByTestId('download-lan-ca-btn').count(), 0);
-  assert.doesNotMatch(await proxyBanner.innerText(), /手机扫码下载根证书/);
+  assert.doesNotMatch(await proxyBanner.innerText(), /安装到电脑 \/ 手机/);
   // A trusted external HTTPS proxy also must not be misidentified as the managed LAN listener.
   await proxyPage.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
   await proxyPage.reload();
-  await proxyPage.locator('[data-testid="settings-pwa-status"][data-status="manual"]').waitFor();
+  await proxyPage.getByTestId('nav-install-guide-btn').click();
+  await proxyPage.locator('[data-testid="install-app-dialog"][data-status="manual"]').waitFor();
   assert.equal(await proxyPage.getByTestId('download-lan-ca-btn').count(), 0);
   assert.equal(await proxyPage.getByText('装到手机', { exact: true }).count(), 0);
   await proxyPage.evaluate(() => localStorage.removeItem('test-sw-trusted'));
@@ -1205,6 +1259,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   // A failed devices query cannot turn an unknown origin into a managed download.
   await proxyPage.route('**/api/devices', (route) => route.abort('failed'));
   await proxyPage.reload();
+  await proxyPage.getByTestId('nav-install-guide-btn').click();
   await proxyGuide.getByTestId('lan-ca-unknown-note').waitFor({ timeout: 8000 });
   assert.doesNotMatch(await proxyGuide.innerText(), noCertificateDetails);
   assert.equal(await proxyGuide.getByRole('button').count(), 0);
@@ -1215,16 +1270,13 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await lanTls.disable();
   const disabledProxyPage = await context.newPage();
   await disabledProxyPage.goto(`${externalProxyOrigin}/#token=${journal.token}`);
-  await disabledProxyPage.getByRole('button', { name: '设置' }).click();
-  await disabledProxyPage.waitForFunction(
-    () =>
-      document
-        .querySelector('[data-testid="settings-lan-ca-guide"]')
-        ?.getAttribute('data-guide-status') === 'external',
-  );
-  const disabledProxyGuide = disabledProxyPage.getByTestId('settings-lan-ca-guide');
+  await disabledProxyPage.getByTestId('nav-install-guide-btn').click();
+  await disabledProxyPage
+    .getByTestId('install-lan-ca-guide')
+    .getByTestId('lan-ca-external-note')
+    .waitFor();
+  const disabledProxyGuide = disabledProxyPage.getByTestId('install-lan-ca-guide');
   assert.equal(await disabledProxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
   assert.equal(await disabledProxyGuide.getByTestId('lan-ca-picker').count(), 0);
   assert.equal(await disabledProxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
-  await disabledProxyGuide.getByTestId('lan-ca-external-note').waitFor();
 });

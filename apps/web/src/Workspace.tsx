@@ -9,6 +9,7 @@ import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
 import type { ManagerTab } from './PluginManager.tsx';
+import type { PwaInstallTarget } from './pwa-install.ts';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
 import { Sidebar } from './Sidebar.tsx';
@@ -103,6 +104,7 @@ export function Workspace({
   useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision, catalogData?.sessions);
 
   const [showDevices, setShowDevices] = useState(false);
+  const [installDialog, setInstallDialog] = useState<PwaInstallTarget | null>(null);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
@@ -138,7 +140,6 @@ export function Workspace({
     sidePaneOpen,
     mainShortcutsActive,
   } = useSidePaneTabs(sessions);
-  const [settingsFocus, setSettingsFocus] = useState<string>();
   const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
   const [sidebarScrollEl, setSidebarScrollEl] = useState<HTMLDivElement | null>(null);
   const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
@@ -173,12 +174,8 @@ export function Workspace({
   useEffect(() => {
     if (showCompose && !composeMounted) setComposeMounted(true);
   }, [showCompose, composeMounted]);
-  const openInstallGuide = () => {
-    setSettingsFocus('desktop-app');
-    selectView('settings');
-  };
+  const openInstallDialog = (target: PwaInstallTarget = 'local') => setInstallDialog(target);
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
-    if (next === 'settings') setSettingsFocus(undefined);
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
   };
@@ -186,6 +183,7 @@ export function Workspace({
   useMobileOverlay(Boolean(shareTarget), 'share', () => setShareTarget(null));
   useMobileOverlay(showProtocol, 'protocol', () => setShowProtocol(false));
   useMobileOverlay(showDevices, 'devices', () => setShowDevices(false));
+  useMobileOverlay(Boolean(installDialog), 'install', () => setInstallDialog(null));
   useMobileOverlay(showProviders, 'providers', () => setShowProviders(false));
   const pullRefreshEnabled = isMobileViewport && view === 'console' && mobileLayer === 'list';
   const pullRefreshState = useWorkspacePullRefresh({
@@ -282,6 +280,7 @@ export function Workspace({
       setShowProtocol(false);
       setShowDevices(false);
       setShowProviders(false);
+      setInstallDialog(null);
       if (isMobileViewport) closeSidePane();
     },
     selectSession: openInConsole,
@@ -408,7 +407,7 @@ export function Workspace({
               api={confirmedAdmin ? api : undefined}
               view={view}
               onChangeView={navigateView}
-              onOpenInstallGuide={openInstallGuide}
+              onOpenInstallGuide={openInstallDialog}
               onOpenSession={openInConsole}
               sessions={sessions}
               dismissals={dismissals}
@@ -456,7 +455,6 @@ export function Workspace({
             {view === 'settings' && (
               <Suspense fallback={null}>
                 <SettingsPage
-                  focusGroup={settingsFocus}
                   client={api}
                   sendMode={sendMode}
                   editorMarkdown={editorMarkdown}
@@ -471,7 +469,6 @@ export function Workspace({
                   workspacePermission={workspacePermission}
                   isAdmin={isAdmin}
                   showAutoUpdate={!demo}
-                  showDesktopApp={!demo}
                 />
               </Suspense>
             )}
@@ -610,7 +607,7 @@ export function Workspace({
             theme={theme}
             onToggleTheme={onToggleTheme}
             onViewTap={navigateView}
-            onOpenInstallGuide={openInstallGuide}
+            onOpenInstallGuide={openInstallDialog}
             onConsoleAttention={attentionTriage.jumpToAttention}
             onConsoleHome={openMobileConsole}
             onMoreTap={openMobileMore}
@@ -629,6 +626,9 @@ export function Workspace({
             onCloseProtocol={() => setShowProtocol(false)}
             showDevices={showDevices}
             onCloseDevices={() => setShowDevices(false)}
+            installDialog={installDialog}
+            onOpenInstallGuide={openInstallDialog}
+            onCloseInstall={() => setInstallDialog(null)}
             showProviders={showProviders}
             onCloseProviders={() => setShowProviders(false)}
           />

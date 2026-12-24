@@ -1,12 +1,11 @@
 import { maintenanceLabel, type SuggestedOriginSource } from '@ai-pier/core';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { MobileCaQrCard } from './MobileCaQrCard.tsx';
 import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { useConfirm } from './ConfirmDialog.tsx';
-import { LanCaTrustGuide } from './LanCaTrustGuide.tsx';
-import { usePwaInstall } from './pwa-install.ts';
+import { useLocale } from './i18n.tsx';
+import { usePwaInstall, type PwaInstallTarget } from './pwa-install.ts';
 import { UplinkManagerSection } from './UplinkManagerSection.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
@@ -52,7 +51,16 @@ async function copyText(value: string): Promise<boolean> {
   }
 }
 
-export function Devices({ client, close }: { client: PierClient; close(): void }) {
+export function Devices({
+  client,
+  close,
+  onOpenInstallGuide,
+}: {
+  client: PierClient;
+  close(): void;
+  onOpenInstallGuide(target: PwaInstallTarget): void;
+}) {
+  const { pick } = useLocale();
   const pwa = usePwaInstall();
   const cache = useQueryClient();
   const confirm = useConfirm();
@@ -250,21 +258,18 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                         >
                           {disableLan.isPending ? '关闭中…' : '关闭局域网 HTTPS'}
                         </button>
-                        {lanExposure.caDownloadAvailable && (
-                          <MobileCaQrCard
-                            key={lanExposure.origin + lanExposure.caFingerprint}
-                            client={client}
-                          />
-                        )}
-                        {lanExposure.caAvailable && (
-                          <LanCaTrustGuide
-                            client={client}
-                            lanExposure={lanExposure}
-                            defaultPlatform={pwa.clientPlatform}
-                            defaultAndroidBrand={pwa.androidBrand}
-                            defaultExpanded={false}
-                            mode="devices"
-                          />
+                        {lanExposure.caAvailable && pwa.status !== 'unavailable' && (
+                          <button
+                            type="button"
+                            className="device-lan-primary"
+                            data-testid="devices-open-install-guide"
+                            onClick={() => {
+                              close();
+                              onOpenInstallGuide('phone');
+                            }}
+                          >
+                            {pick('安装到电脑 / 手机', 'Install on computer / phone')}
+                          </button>
                         )}
                       </>
                     ) : (

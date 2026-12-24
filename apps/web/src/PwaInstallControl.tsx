@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
-import { BrandMark } from './AgentLogo.tsx';
 import { useLocale } from './i18n.tsx';
 import { LanCaTrustGuide } from './LanCaTrustGuide.tsx';
 import { MobileCaQrCard } from './MobileCaQrCard.tsx';
 import {
   dismissTrustedCert,
-  resolveSettingsLanCaStatus,
+  resolveLanCaStatus,
   type PwaInstallController,
+  type PwaInstallTarget,
 } from './pwa-install.ts';
 
 function ManualInstallHint({ pwa }: { pwa: PwaInstallController }) {
@@ -46,41 +46,40 @@ function ManualInstallHint({ pwa }: { pwa: PwaInstallController }) {
 export function PwaInstallControl({
   pwa,
   client,
+  initialTarget = 'local',
+  inDialog,
 }: {
   pwa: PwaInstallController;
-  client?: PierClient;
+  client: PierClient;
+  initialTarget?: PwaInstallTarget;
+  inDialog?: boolean;
 }) {
   const { pick } = useLocale();
   const devicesQuery = useQuery({
     queryKey: ['devices'],
-    queryFn: ({ signal }) => client!.devices({ signal }),
-    enabled: Boolean(client),
+    queryFn: ({ signal }) => client.devices({ signal }),
     retry: false,
   });
   const lanExposure = devicesQuery.data?.lanExposure;
-  const [phone, setPhone] = useState(false);
+  const [target, setTarget] = useState(initialTarget);
+  const [phoneVisited, setPhoneVisited] = useState(initialTarget === 'phone');
   const mobile = pwa.clientPlatform === 'android' || pwa.clientPlatform === 'ios';
   const untrusted = pwa.status === 'cert-untrusted';
   const embedded = pwa.mobileBrowser === 'in-app';
-  const guideStatus = resolveSettingsLanCaStatus({
-    loading: Boolean(client) && devicesQuery.isPending,
+  const guideStatus = resolveLanCaStatus({
+    loading: devicesQuery.isPending,
     error: devicesQuery.isError,
     lanExposure,
-    // HTTP settings can provision the separate LAN listener, just like Devices.
+    // The HTTP workspace can provision the separate LAN listener, just like Devices.
     currentOrigin: location.protocol === 'http:' ? lanExposure?.origin : location.origin,
   });
-  const managed = guideStatus === 'managed' && !!client;
+  const managed = guideStatus === 'managed';
   const canScan = !mobile && managed && lanExposure?.active && lanExposure.caDownloadAvailable;
-  const scanning = canScan && phone;
-  const mobileGuide = mobile && untrusted && managed;
+  const scanning = canScan && target === 'phone';
 
   if (pwa.status === 'unavailable') return null;
   return (
-    <div
-      className={'pwa-install-control' + (mobileGuide ? ' is-mobile-guide' : '')}
-      data-testid="settings-pwa-status"
-      data-status={pwa.status}
-    >
+    <div className={'pwa-install-control' + (inDialog ? ' install-app-body' : '')}>
       {embedded && (
         <div className="lan-ca-strip is-warm" role="note">
           {pick(
@@ -89,42 +88,31 @@ export function PwaInstallControl({
           )}
         </div>
       )}
-      {!mobileGuide && (
-        <div className="pwa-install-head">
-          <div className="pwa-brand">
-            <BrandMark size={38} />
-            <div>
-              <h2>{pick('安装 AI Pier 独立应用', 'Install AI Pier')}</h2>
-              <span>
-                {pick(
-                  '像原生 App 一样固定到桌面或手机主屏幕，并支持系统消息推送',
-                  'Pin AI Pier to your desktop or Home Screen and get notifications.',
-                )}
-              </span>
-            </div>
-          </div>
-          {canScan && (
-            <div
-              className="pwa-target"
-              role="group"
-              aria-label={pick('选择安装目标', 'Install on')}
-            >
-              <button type="button" aria-pressed={!phone} onClick={() => setPhone(false)}>
-                {pick('装到这台电脑', 'This computer')}
-              </button>
-              <button type="button" aria-pressed={phone} onClick={() => setPhone(true)}>
-                {pick('装到手机', 'Phone')}
-              </button>
-            </div>
-          )}
+      {canScan && (
+        <div className="pwa-target" role="group" aria-label={pick('选择安装目标', 'Install on')}>
+          <button type="button" aria-pressed={!scanning} onClick={() => setTarget('local')}>
+            {pick('装到这台电脑', 'This computer')}
+          </button>
+          <button
+            type="button"
+            aria-pressed={scanning}
+            onClick={() => {
+              setPhoneVisited(true);
+              setTarget('phone');
+            }}
+          >
+            {pick('装到手机', 'Phone')}
+          </button>
         </div>
       )}
-      {scanning && (
-        <MobileCaQrCard
-          key={lanExposure.origin + ':' + lanExposure.caFingerprint}
-          client={client}
-          autoGenerate
-        />
+      {/* Issuing a new code invalidates the link already open on the phone. */}
+      {canScan && phoneVisited && (
+        <div hidden={!scanning}>
+          <MobileCaQrCard
+            key={lanExposure.origin + ':' + lanExposure.caFingerprint}
+            client={client}
+          />
+        </div>
       )}
       <div className="pwa-local" hidden={scanning}>
         {pwa.justTrustedCert && (
@@ -134,7 +122,7 @@ export function PwaInstallControl({
               '✓ Certificate trusted. You can now install AI Pier.',
             )}
             <button type="button" className="lan-ca-quiet" onClick={dismissTrustedCert}>
-              {pick('关闭', 'Dismiss')}
+              {pick('知道了', 'Dismiss')}
             </button>
           </div>
         )}
@@ -143,11 +131,19 @@ export function PwaInstallControl({
             {pick('✓ 已作为独立应用运行', '✓ Running as a standalone app')}
           </div>
         )}
+        {!mobile && target === 'phone' && !canScan && !devicesQuery.isPending && (
+          <div className="pwa-install-hint">
+            {pick(
+              '当前无法扫码。请在手机浏览器登录工作区，点「更多」顶部的安装卡片。',
+              'QR setup is unavailable. Sign in on your phone and tap the install card at the top of More.',
+            )}
+          </div>
+        )}
         {pwa.status === 'prompt-ready' && (
           <button
             type="button"
             className="pwa-install-btn"
-            data-testid="settings-install-pwa-btn"
+            data-testid="install-pwa-btn"
             disabled={pwa.prompting}
             onClick={() => void pwa.install()}
           >
@@ -170,7 +166,7 @@ export function PwaInstallControl({
             <ManualInstallHint pwa={pwa} />
           </div>
         )}
-        {(untrusted || (managed && pwa.status === 'manual')) && (
+        {(untrusted || managed) && (
           <LanCaTrustGuide
             key={pwa.status}
             client={client}

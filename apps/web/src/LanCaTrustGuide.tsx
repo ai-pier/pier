@@ -10,7 +10,7 @@ import {
   getAndroidBrandGuide,
   getLanCaTrustCommand,
   type AndroidBrand,
-  resolveSettingsLanCaStatus,
+  resolveLanCaStatus,
   type LanCaGuideStatus,
   type PwaClientPlatform,
 } from './pwa-install.ts';
@@ -40,10 +40,8 @@ function triggerCertDownload(data: string | ArrayBuffer, filename: string) {
 export function LanCaTrustGuide({
   client,
   lanExposure,
-  mode = 'settings',
-  guideStatus = mode === 'devices' && lanExposure?.active && lanExposure.caAvailable
-    ? 'managed'
-    : resolveSettingsLanCaStatus({ lanExposure, currentOrigin: location.origin }),
+  mode = 'install',
+  guideStatus = resolveLanCaStatus({ lanExposure, currentOrigin: location.origin }),
   defaultPlatform = 'macos',
   defaultAndroidBrand = 'stock',
   defaultExpanded = false,
@@ -54,7 +52,7 @@ export function LanCaTrustGuide({
   defaultPlatform?: PwaClientPlatform;
   defaultAndroidBrand?: AndroidBrand;
   defaultExpanded?: boolean;
-  mode?: 'settings' | 'devices' | 'banner';
+  mode?: 'install' | 'banner';
 }) {
   const { locale, pick } = useLocale();
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -122,7 +120,6 @@ export function LanCaTrustGuide({
   }
 
   if (guideStatus !== 'managed' || !client) {
-    if (mode === 'devices') return null;
     return (
       <div
         className="lan-ca-guide lan-ca-strip is-warm"
@@ -215,14 +212,13 @@ export function LanCaTrustGuide({
       {mode === 'banner' && lanExposure?.caDownloadAvailable && (
         <div data-testid="lan-ca-scan-hint">
           {pick(
-            '也可在可信电脑的「设备」中点「手机扫码下载根证书」。',
-            'You can also choose Download CA on phone in Devices on a trusted computer.',
+            '也可在可信电脑的「设备」中点「安装到电脑 / 手机」。',
+            'You can also choose Install on computer / phone in Devices on a trusted computer.',
           )}
         </div>
       )}
       {!defaultExpanded && (
         <div className="lan-ca-actions">
-          {mode === 'devices' && !expanded && downloadButton}
           <button
             type="button"
             className="lan-ca-quiet"
@@ -246,12 +242,10 @@ export function LanCaTrustGuide({
           {mobile ? (
             <div className="pwa-install-head">
               <div className="pwa-brand">
-                <BrandMark size={34} />
+                {mode === 'banner' && <BrandMark size={34} />}
                 <div>
-                  <h2>{pick('安装 AI Pier', 'Install AI Pier')}</h2>
-                  <span>
-                    {pick('3 步完成授权并添加到主屏幕', 'Set up and add to Home Screen in 3 steps')}
-                  </span>
+                  {mode === 'banner' && <h2>{pick('安装 AI Pier', 'Install AI Pier')}</h2>}
+                  {pick('3 步完成授权并添加到主屏幕', 'Set up and add to Home Screen in 3 steps')}
                 </div>
               </div>
               {selector}
