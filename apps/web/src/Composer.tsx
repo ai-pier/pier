@@ -31,12 +31,14 @@ export function Composer(props: ComposerProps) {
     connectionDisconnected = false,
     externalForkRequestSeq = 0,
     example,
+    onPreviewSession,
   } = props;
   const { queuedMessages, access } = detail;
   const composer = useReplyComposer(props);
   const {
     questions,
     occupied,
+    occupiedBlocked,
     isEn,
     draft,
     fileError,
@@ -120,7 +122,7 @@ export function Composer(props: ComposerProps) {
     receiptStatus,
     stale,
     livePermissionPending: livePermission.isPending,
-    occupied,
+    occupied: occupiedBlocked,
     forkContinueOnError,
     readOnlyHint: nonBlockingReadOnlyHint,
     settingsPending,
@@ -129,7 +131,6 @@ export function Composer(props: ComposerProps) {
     isEn,
   });
   const canForceResend = !busy && !stale && !connectionDisconnected && !readOnly;
-
   return (
     <>
       <div className="composer">
@@ -231,7 +232,13 @@ export function Composer(props: ComposerProps) {
               onDismiss={dismissFailedSend}
             />
           ) : null}
-          <QueuedMessagesSummary messages={queuedMessages} />
+          <QueuedMessagesSummary
+            messages={queuedMessages}
+            sessionId={id}
+            client={client}
+            onOpenSession={onPreviewSession}
+            isEn={isEn}
+          />
           {questions.panel}
           {showComposerEscapeStrip && (
             <div className="session-escape-strip" data-testid="composer-escape-strip">

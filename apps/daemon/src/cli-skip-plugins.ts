@@ -35,6 +35,7 @@ export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
   'rename',
   'create',
   'send',
+  'queue',
   'fork',
   'interrupt',
   'approvals',

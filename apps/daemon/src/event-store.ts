@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  Activity,
   Agent,
   Detail,
   EventKind,
@@ -213,6 +214,17 @@ export class EventStore {
     return this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?').get(id) as
       | Scope
       | undefined;
+  }
+  observedActivityState(id: string): Activity['state'] | undefined {
+    const row = this.db.prepare('SELECT state FROM observed WHERE id=?').get(id) as
+      | { state?: string }
+      | undefined;
+    return row?.state as Activity['state'] | undefined;
+  }
+  notifySessionCapabilities(session: Scope) {
+    this.transaction(() => {
+      this.emit(session, { type: 'session.capabilities' });
+    });
   }
   requestCatalog() {
     return this.observations.requestCatalog();

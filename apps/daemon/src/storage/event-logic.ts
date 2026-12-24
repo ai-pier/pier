@@ -154,8 +154,19 @@ export function detailCapabilitiesHash(detail: Detail): string {
     detail.access,
     Boolean(detail.canReview),
     ...(detail.pendingQuestions?.length ? [['questions', detail.pendingQuestions]] : []),
-    ...(detail.steerableTurnId || detail.queueableTurnId || detail.queuedMessages?.length
-      ? [['delivery', detail.steerableTurnId, detail.queueableTurnId, detail.queuedMessages]]
+    ...(detail.steerableTurnId ||
+    detail.queueableTurnId ||
+    detail.queueable ||
+    detail.queuedMessages?.length
+      ? [
+          [
+            'delivery',
+            detail.steerableTurnId,
+            detail.queueableTurnId,
+            Boolean(detail.queueable),
+            detail.queuedMessages,
+          ],
+        ]
       : []),
     ...(detail.interruptibleTurnId ? [detail.interruptibleTurnId] : []),
     ...(detail.acceptsImages ? [true] : []),

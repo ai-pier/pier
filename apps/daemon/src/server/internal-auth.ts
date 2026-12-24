@@ -1,5 +1,12 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  normalizeQueuedSenderLabel,
+  queuedMessageSenderKinds,
+  type QueuedMessageSenderKind,
+} from '@ai-pier/core';
 import type { HubPrincipal } from '../hub-policy.ts';
+
+const VALID_SENDER_KINDS = new Set<string>(queuedMessageSenderKinds);
 
 // Only in-process HTTP injections can present this server's secret and a live principal nonce.
 export function createInternalAuth() {
@@ -47,6 +54,20 @@ export function createInternalAuth() {
     },
     isInternalAutomationRequest(headers: Record<string, unknown>) {
       return headers['x-pier-internal-origin'] === 'automation' && hasInternalSecret(headers);
+    },
+    internalSenderMeta(
+      headers: Record<string, unknown>,
+    ): { kind?: QueuedMessageSenderKind; label?: string } | undefined {
+      if (!hasInternalSecret(headers)) return undefined;
+      const rawKind = headers['x-pier-internal-sender-kind'];
+      const kind =
+        typeof rawKind === 'string' && VALID_SENDER_KINDS.has(rawKind)
+          ? (rawKind as QueuedMessageSenderKind)
+          : undefined;
+      const rawLabel = headers['x-pier-internal-sender-label'];
+      const label = typeof rawLabel === 'string' ? normalizeQueuedSenderLabel(rawLabel) : undefined;
+      if (!kind && !label) return undefined;
+      return { ...(kind && { kind }), ...(label && { label }) };
     },
   };
 }

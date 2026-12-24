@@ -1,0 +1,286 @@
+/* ==========================================================================
+   Session Queue Bar — Transparent FIFO message queue above composer
+   Uses strictly design-system.css tokens (zero hardcoded #fff / undefined vars)
+   ========================================================================== */
+
+.session-queue-bar {
+  margin: 0 0 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  overflow: hidden;
+}
+
+.session-queue-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+}
+
+.session-queue-summary::-webkit-details-marker {
+  display: none;
+}
+
+.session-queue-summary:hover {
+  background: var(--bg-hover);
+}
+
+.session-queue-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ink-primary);
+}
+
+.session-queue-heading strong {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.session-queue-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--dot-attention);
+  flex-shrink: 0;
+}
+
+.session-queue-head-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--ink-secondary);
+}
+
+.session-queue-bar[open] .session-queue-head-preview {
+  display: none;
+}
+
+.session-queue-head-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-queue-chevron {
+  margin-left: auto;
+  color: var(--ink-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+.session-queue-bar[open] .session-queue-chevron {
+  transform: rotate(180deg);
+}
+
+.session-queue-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 10px 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--tone-danger-bg);
+  border: 1px solid var(--tone-danger-border);
+  color: var(--tone-danger);
+  font-size: 12px;
+}
+
+.session-queue-error-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.session-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(220px, calc(var(--pier-vv-height, 100dvh) * 0.28));
+  overflow-y: auto;
+}
+
+.session-queue-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.session-queue-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.session-queue-pos {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.session-queue-sender {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.session-queue-sender.is-user {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--ink-primary);
+}
+
+.session-queue-sender.is-agent {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.session-queue-sender.is-cron,
+.session-queue-sender.is-plugin {
+  background: var(--tone-attention-bg);
+  border-color: var(--tone-attention-border);
+  color: var(--tone-attention);
+}
+
+.session-queue-sender.is-link {
+  cursor: pointer;
+  color: var(--link-color);
+}
+
+.session-queue-sender.is-link:hover {
+  background: var(--bg-hover);
+  text-decoration: underline;
+}
+
+.session-queue-sender-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.session-queue-sender-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 200px;
+}
+
+.session-queue-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-faint);
+  flex-shrink: 0;
+}
+
+.session-queue-meta-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.session-queue-cancel {
+  margin-left: auto;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.session-queue-cancel:hover:not(:disabled) {
+  background: var(--tone-danger-bg);
+  border-color: var(--tone-danger-border);
+  color: var(--tone-danger);
+}
+
+.session-queue-item-body {
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Composer inline queue indicator when runtime has no live steer */
+.session-delivery-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 560px) {
+  .session-queue-summary {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .session-queue-sender-text {
+    max-width: 130px;
+  }
+
+  .session-queue-cancel {
+    height: 30px;
+    padding: 0 10px;
+  }
+}

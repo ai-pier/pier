@@ -43,6 +43,7 @@ export function registerServerShutdown(context: ServerContext): void {
     unsubscribeDeviceDisconnect,
     closePluginSubscriptions,
     closeSessionHooks,
+    sessionQueue,
     activePluginWsConnections,
     pluginStreamTickets,
   } = context;
@@ -51,6 +52,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'beforeTransport',
     'stop-streams-and-abort',
     () => {
+      sessionQueue.close();
       events.stopStreams?.();
       shutdown.abort();
     },

@@ -29,6 +29,7 @@ import {
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
   findEarliestMessageTimestamp,
+  normalizeSubmissionText,
 } from './submission-reconcile.ts';
 
 export interface Outgoing {
@@ -102,7 +103,15 @@ export function registerInflightSend(
 /** Only a native input with this request identity takes over a local copy.
  * The receipt alone never identifies which user message opened a turn. */
 export function useSubmissionPreviews(detail: Detail) {
-  const { messages, session, access, steerableTurnId, queueableTurnId } = detail;
+  const {
+    messages,
+    session,
+    access,
+    steerableTurnId,
+    queueableTurnId,
+    queueable,
+    queuedMessages = [],
+  } = detail;
   const cache = useQueryClient();
   const [decoded, setDecoded] = useState(() => new Set<string>());
   const [clockTick, setClockTick] = useState(0);
@@ -110,7 +119,7 @@ export function useSubmissionPreviews(detail: Detail) {
   const canCompose =
     access.mode === 'reply' ||
     access.reasonCode === 'session_in_use' ||
-    Boolean(steerableTurnId || queueableTurnId);
+    Boolean(steerableTurnId || queueableTurnId || queueable);
 
   const mutations = useMutationState({
     filters: { mutationKey: ['reply', session.id], exact: true },
@@ -130,10 +139,13 @@ export function useSubmissionPreviews(detail: Detail) {
     clientId?: string;
     images?: ReplyImage[];
     stored?: boolean;
+    queuedReceipt?: boolean;
+    queuedId?: string;
   };
   const sends = new Map<string, Send>();
   for (const key of JSON.parse(keys) as string[]) {
-    const { requestId, text, images, mentions, receiptClientId, submittedAt } = loadDraft(key);
+    const { requestId, text, images, mentions, receiptClientId, queued, queuedId, submittedAt } =
+      loadDraft(key);
     if (requestId && key === sentDraftId(session.id, requestId))
       sends.set(requestId, {
         outgoing: { requestId, text, images, mentions },
@@ -141,19 +153,26 @@ export function useSubmissionPreviews(detail: Detail) {
         stored: true,
         at: submittedAt,
         clientId: receiptClientId,
+        queuedReceipt: Boolean(queued || queuedId),
+        queuedId,
       });
   }
   for (const { mutation, outgoing, status, result, at } of mutations) {
     if (status !== 'success' && status !== 'pending') continue;
     if (result?.cancelled) continue;
+    const prev = sends.get(outgoing.requestId);
     sends.set(outgoing.requestId, {
       mutation,
       outgoing,
       status,
       at,
       images: result?.images,
-      clientId: result?.receipt.clientMessageId,
-      stored: sends.has(outgoing.requestId),
+      clientId: result?.receipt.clientMessageId ?? prev?.clientId,
+      stored: Boolean(prev?.stored),
+      queuedReceipt: Boolean(
+        result?.receipt.queued || result?.receipt.queuedId || prev?.queuedReceipt,
+      ),
+      queuedId: result?.receipt.queuedId ?? prev?.queuedId,
     });
   }
   const photos = [...sends.values()].flatMap((s) => s.outgoing.images ?? []);
@@ -224,19 +243,35 @@ export function useSubmissionPreviews(detail: Detail) {
     requestComposerFocus(session.id);
   }
 
-  // Pass 1: collect strict exact-ID matches so auto-reconcile never claims another send's message.
-  const exactMatches = new Map<string, { input: Detail['messages']; linked: boolean }>();
+  // Pass 1: collect strict exact-ID matches against *committed* (non-provisional) native inputs
+  // so provisional overlays never destroy durable local copies and auto-reconcile never double-claims.
+  const exactMatches = new Map<
+    string,
+    { input: Detail['messages']; linked: boolean; provisionalVisible: boolean }
+  >();
   const claimedMessageIds = new Set<string>();
   const allLocalRequestIds = new Set<string>(sends.keys());
   for (const send of sends.values()) {
-    if (send.outgoing.delivery?.mode === 'queue') continue;
-    const { requestId } = send.outgoing;
-    const input = messages.filter((m) => m.role === 'user' && m.sourceMessageId === requestId);
+    const { requestId, text } = send.outgoing;
+    const normalizedText = normalizeSubmissionText(text);
+    const input = messages.filter(
+      (m) => m.role === 'user' && !m.provisional && m.sourceMessageId === requestId,
+    );
     const linked =
       input.length > 0 &&
       (send.clientId === undefined || send.clientId === requestId) &&
       input.every((m) => m.turnId === input[0].turnId);
-    exactMatches.set(requestId, { input, linked });
+    const provisionalVisible =
+      !linked &&
+      messages.some(
+        (m) =>
+          m.role === 'user' &&
+          Boolean(m.provisional) &&
+          m.presentation?.kind !== 'attachment' &&
+          (m.sourceMessageId === requestId ||
+            (normalizedText.length > 0 && normalizeSubmissionText(m.text) === normalizedText)),
+      );
+    exactMatches.set(requestId, { input, linked, provisionalVisible });
     if (linked) {
       for (const message of input) claimedMessageIds.add(message.id);
     }
@@ -252,15 +287,29 @@ export function useSubmissionPreviews(detail: Detail) {
   // Pass 2: reconcile, classify, and attach actions.
   for (const send of sends.values()) {
     const { status, outgoing, clientId } = send;
-    if (outgoing.delivery?.mode === 'queue') {
-      if (status === 'success') settled.push(send);
-      continue;
-    }
     const { requestId, images = [] } = outgoing;
-    for (const photo of images) photosInThread.add(photo.key);
+    const isQueuedSend = outgoing.delivery?.mode === 'queue' || Boolean(send.queuedReceipt);
     const exact = exactMatches.get(requestId);
     const input = exact?.input ?? [];
     const linked = exact?.linked ?? false;
+    const provisionalVisible = exact?.provisionalVisible ?? false;
+
+    if (isQueuedSend) {
+      const inAuthoritativeQueue = queuedMessages.some(
+        (item) =>
+          item.clientMessageId === requestId ||
+          (Boolean(clientId) && item.clientMessageId === clientId) ||
+          (Boolean(send.queuedId) && item.id === send.queuedId),
+      );
+      if (status === 'success' && (inAuthoritativeQueue || linked)) {
+        settled.push(send);
+        continue;
+      }
+      // Still pending or waiting for `detail.queuedMessages` / committed transcript handoff:
+      // fall through to standard preview & bounded reconcile so queued messages never vanish.
+    }
+
+    for (const photo of images) photosInThread.add(photo.key);
     const attachments = input.flatMap((m) =>
       m.presentation?.kind === 'attachment' && m.presentation.imageKey
         ? [m.presentation.imageKey]
@@ -275,6 +324,14 @@ export function useSubmissionPreviews(detail: Detail) {
           unlinked: false,
           cancelSend: () => cancelPendingSend(send),
         });
+        continue;
+      }
+
+      // A transient provisional overlay is currently visible in the transcript for this send:
+      // keep the durable local copy intact (never release/evict it) while avoiding a duplicate
+      // text bubble on screen; if the provisional overlay expires before commit, this local copy
+      // seamlessly takes over immediately.
+      if (!isQueuedSend && provisionalVisible && !images.length) {
         continue;
       }
 
@@ -296,6 +353,7 @@ export function useSubmissionPreviews(detail: Detail) {
         earliestMessageAt,
         otherLocalRequestIds,
         claimedMessageIds,
+        sessionActivityState: session.activity.state,
         now,
       });
 

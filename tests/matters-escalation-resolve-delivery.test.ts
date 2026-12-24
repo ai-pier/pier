@@ -28,6 +28,7 @@ interface SessionSimState {
   session: NativeSession;
   messages: Message[];
   turns: TurnSummary[];
+  access?: { mode: 'reply' } | { mode: 'read-only'; reason: string };
   steerableTurnId?: string;
   queueableTurnId?: string;
   interruptibleTurnId?: string;
@@ -127,7 +128,7 @@ async function createDeliveryFixture(
             ? [{ id: activeTurnId, status: 'running' as const }]
             : []),
         ],
-        access: { mode: 'reply' },
+        access: state.access ?? { mode: 'reply' },
         ...(state.steerableTurnId && { steerableTurnId: state.steerableTurnId }),
         ...(state.queueableTurnId && { queueableTurnId: state.queueableTurnId }),
         ...(state.interruptibleTurnId && { interruptibleTurnId: state.interruptibleTurnId }),
@@ -442,10 +443,137 @@ test('resolve route selects queue/steer/start delivery, guards queued old-turn i
     assert.equal(res.delegation.pendingEscalationClaim, undefined);
   }
 
-  // 3. Target running + neither queueableTurnId nor steerableTurnId -> releases claim and returns clear 409 without calling send
+  // 3. Target running + neither queueableTurnId nor steerableTurnId -> automatically enters Daemon
+  //    durable session queue (HTTP 200, zero 409!) with authoritative human sender, then drains on idle!
   {
     const supState = f.states.get(f.supNativeId)!;
     supState.session = { ...supState.session, activity: { state: 'running' } };
+    supState.queueableTurnId = undefined;
+    supState.steerableTurnId = undefined;
+    supState.sendHandler = undefined;
+    f.emitChange({ nativeId: f.supNativeId, scope: 'session' });
+
+    const escalated = await createEscalatedDelegation(
+      f.matters,
+      f.matterId,
+      f.supSessionId,
+      f.childSessionId,
+    );
+    const sendsBefore = f.sends.length;
+    const queuedReqId = randomUUID();
+    const res = await f.matters.resolveDelegationEscalation(escalated.id, {
+      requestId: queuedReqId,
+      escalationRevision: escalated.escalationRevision,
+      target: 'supervisor',
+      optionIndex: 0,
+    });
+    assert.equal(
+      res.receipt?.queued,
+      true,
+      'must enqueue into Daemon queue instead of throwing 409',
+    );
+    assert.ok(res.receipt?.queuedId);
+    assert.equal(res.receipt?.queuePosition, 1);
+    assert.equal(res.delegation.pendingEscalationClaim, undefined);
+    assert.equal(f.sends.length, sendsBefore, 'queued decision must wait until target turns idle');
+
+    // Verify authoritative sender & queue visibility
+    const queue = await f.client.sessionQueue(f.supSessionId);
+    assert.equal(queue.items.length, 1);
+    assert.equal(queue.items[0]!.id, res.receipt?.queuedId);
+    assert.equal(queue.items[0]!.sender?.kind, 'user');
+    assert.equal(queue.items[0]!.sender?.label, '人工拍板');
+    assert.equal(queue.items[0]!.cancellable, true);
+    assert.match(queue.items[0]!.text, /方案 A：立即推进/);
+
+    // Transition supervisor to idle -> drainer dispatches queued decision automatically!
+    f.emitIdle(f.supNativeId, 'turn-sup-running');
+    await waitForCondition(async () => f.sends.length === sendsBefore + 1);
+    assert.equal(f.sends.at(-1)!.nativeId, f.supNativeId);
+    assert.equal(f.sends.at(-1)!.requestId, queuedReqId);
+    assert.equal(f.sends.at(-1)!.delivery, undefined);
+    assert.match(f.sends.at(-1)!.text, /方案 A：立即推进/);
+    assert.equal((await f.client.sessionQueue(f.supSessionId)).items.length, 0);
+  }
+
+  // 3b. Child target running without native queue/steer -> enters Daemon queue, guards old-turn idle,
+  //     auto-drains when old turn finishes, and advances to reviewing after queued turn completes!
+  {
+    const childState = f.states.get(f.childNativeId)!;
+    f.setRunning(f.childNativeId, 'turn-child-nosteer-1');
+    childState.queueableTurnId = undefined;
+    childState.steerableTurnId = undefined;
+    childState.sendHandler = undefined;
+
+    const escalated = await createEscalatedDelegation(
+      f.matters,
+      f.matterId,
+      f.supSessionId,
+      f.childSessionId,
+    );
+    const childSendsBefore = f.sends.filter((s) => s.nativeId === f.childNativeId).length;
+    const supSendsBefore = f.sends.filter((s) => s.nativeId === f.supNativeId).length;
+    const childReqId = randomUUID();
+    const res = await f.matters.resolveDelegationEscalation(escalated.id, {
+      requestId: childReqId,
+      escalationRevision: escalated.escalationRevision,
+      target: 'child',
+      optionIndex: 0,
+    });
+    assert.equal(res.receipt?.queued, true);
+    assert.ok(res.receipt?.queuedId);
+    assert.equal(res.delegation.status, 'active');
+    assert.equal(res.delegation.lastChildActivity, 'running');
+    assert.equal(
+      f.sends.filter((s) => s.nativeId === f.childNativeId).length,
+      childSendsBefore,
+      'must hold in Daemon queue while old turn runs',
+    );
+
+    // Old turn ends -> Daemon drainer dispatches queued decision to child; Matters must NOT
+    // prematurely complete review on the old turn.
+    childState.sendHandler = async ({ requestId }) => {
+      f.setRunning(f.childNativeId, 'turn-child-nosteer-2');
+      return {
+        nativeId: f.childNativeId,
+        turnId: 'turn-child-nosteer-2',
+        clientMessageId: requestId,
+      };
+    };
+    f.emitIdle(f.childNativeId, 'turn-child-nosteer-1', {
+      assistantText: '旧轮次阶段输出（尚未执行拍板）。',
+    });
+    await waitForCondition(
+      async () =>
+        f.sends.filter((s) => s.nativeId === f.childNativeId).length === childSendsBefore + 1,
+    );
+    childState.sendHandler = undefined;
+    assert.equal(
+      f.sends.filter((s) => s.nativeId === f.supNativeId).length,
+      supSendsBefore,
+      'must NOT wake supervisor before queued turn completes',
+    );
+
+    // Queued turn completes -> delegation transitions to reviewing and notifies supervisor!
+    f.emitIdle(f.childNativeId, 'turn-child-nosteer-2', {
+      userMessage: { text: '人工拍板决定：方案 A：立即推进', sourceMessageId: childReqId },
+      assistantText: '已通过通用队列收到拍板并完成任务。',
+    });
+    await waitForCondition(async () => {
+      const ws = await f.matters.mattersWorkspace();
+      const current = ws.delegations.find((d) => d.id === escalated.id);
+      return (
+        current?.status === 'reviewing' &&
+        f.sends.filter((s) => s.nativeId === f.supNativeId).length === supSendsBefore + 1
+      );
+    });
+  }
+
+  // 3c. Target running AND read-only (`queueable: false`) -> releases claim and returns 409 without sending
+  {
+    const supState = f.states.get(f.supNativeId)!;
+    supState.session = { ...supState.session, activity: { state: 'running' } };
+    supState.access = { mode: 'read-only', reason: '只读会话' };
     supState.queueableTurnId = undefined;
     supState.steerableTurnId = undefined;
     supState.sendHandler = undefined;
@@ -469,18 +597,19 @@ test('resolve route selects queue/steer/start delivery, guards queued old-turn i
         assert.ok(error instanceof Error);
         assert.equal((error as { status?: number }).status, 409);
         assert.equal((error as { code?: string }).code, 'send_in_progress');
-        assert.match(error.message, /暂不支持排队或运行中插话/);
         return true;
       },
     );
-    assert.equal(f.sends.length, sendsBefore, 'must not dispatch when running without capability');
+    assert.equal(f.sends.length, sendsBefore);
     const ws = await f.matters.mattersWorkspace();
     const refreshed = ws.delegations.find((d) => d.id === escalated.id)!;
     assert.equal(refreshed.status, 'needs-human');
     assert.equal(refreshed.pendingEscalationClaim, undefined, 'claim must be released cleanly');
 
-    // 4. Same delegation after target becomes idle -> sends normal start (no delivery)
+    // 4. Same delegation after target becomes writable + idle -> sends normal start (no delivery)
+    supState.access = { mode: 'reply' };
     supState.session = { ...supState.session, activity: { state: 'idle' } };
+    f.emitChange({ nativeId: f.supNativeId, scope: 'session' });
     const retryReqId = randomUUID();
     const res = await f.matters.resolveDelegationEscalation(escalated.id, {
       requestId: retryReqId,
@@ -718,8 +847,11 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
 
   // 4. Error banner stays readable & sticky in 390x667 when scrolled to bottom, and does not squeeze buttons
   await page.setViewportSize({ width: 390, height: 667 });
-  supState.steerableTurnId = undefined;
+  supState.steerableTurnId = 'turn-live-agy';
   supState.queueableTurnId = undefined;
+  supState.sendHandler = () => {
+    throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
+  };
   await strip.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
@@ -727,7 +859,7 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
 
   const errBanner = page.getByTestId('escalation-action-error');
   await errBanner.waitFor({ timeout: 10_000 });
-  assert.match((await errBanner.textContent()) ?? '', /暂不支持排队或运行中插话/);
+  assert.match((await errBanner.textContent()) ?? '', /当前轮次刚刚结束或已变更/);
 
   for (const theme of themes) {
     await page.evaluate((nextTheme) => {
@@ -755,8 +887,60 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
     );
   }
 
-  // 5. Clicking last option while running with steerableTurnId shows "发送中…" then delivers via steer
-  supState.steerableTurnId = 'turn-live-agy';
+  // 5. Clicking option while running WITHOUT native steer/queue clears error banner, enqueues into
+  //    Daemon queue with clear queued notice, shows in SessionQueueBar with cancel support, and auto-drains on idle!
+  supState.steerableTurnId = undefined;
+  supState.queueableTurnId = undefined;
+  supState.sendHandler = undefined;
+  f.emitChange({ nativeId: f.supNativeId, scope: 'session' });
+
+  await strip.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await card.getByTestId('escalation-option-btn').last().click();
+  await card.waitFor({ state: 'detached', timeout: 10_000 });
+  assert.equal(await errBanner.count(), 0, 'red error banner must clear on queued resolve');
+
+  const queuedNotice = page.getByTestId('escalation-queued-notice');
+  await queuedNotice.waitFor({ timeout: 10_000 });
+  assert.match((await queuedNotice.textContent()) ?? '', /已加入队列.*本轮结束后自动投递/);
+
+  // SessionQueueBar displays the queued escalation decision with sender badge and cancel button
+  const queueBar = page.getByTestId('reply-queue');
+  await queueBar.getByText('已排队 1 条 · 等待发送').waitFor({ timeout: 10_000 });
+  await queueBar.locator('summary').click();
+  await queueBar
+    .getByTestId('queue-item')
+    .getByTestId('queue-sender-badge')
+    .getByText('人工拍板')
+    .waitFor();
+  await queueBar.getByTestId('queue-item-cancel').waitFor();
+  assert.match(await queueBar.getByTestId('queue-item-preview').innerText(), /方案 C/);
+
+  // Supervisor goes idle -> drainer dispatches queued decision and clears queue bar
+  const sendsBeforeIdle = f.sends.length;
+  f.emitIdle(f.supNativeId, 'turn-live-agy');
+  await queueBar.waitFor({ state: 'detached', timeout: 10_000 });
+  assert.equal(f.sends.length, sendsBeforeIdle + 1);
+  assert.match(f.sends.at(-1)!.text, /方案 C/);
+
+  // 6. Fresh escalation while running WITH steerableTurnId still shows "发送中…" then delivers via steer
+  supState.session = { ...supState.session, activity: { state: 'running' } };
+  supState.steerableTurnId = 'turn-live-agy-2';
+  supState.interruptibleTurnId = 'turn-live-agy-2';
+  f.emitChange({ nativeId: f.supNativeId, scope: 'session' });
+  const escalated2 = await createEscalatedDelegation(
+    f.matters,
+    f.matterId,
+    f.supSessionId,
+    f.childSessionId,
+    longOptions,
+  );
+  const card2 = page.locator(
+    `[data-testid="thread-escalation-card"][data-delegation-id="${escalated2.id}"]`,
+  );
+  await card2.waitFor({ timeout: 10_000 });
+
   let releaseSend!: () => void;
   const sendGate = new Promise<void>((resolve) => {
     releaseSend = resolve;
@@ -765,7 +949,7 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
     await sendGate;
     return {
       nativeId: f.supNativeId,
-      turnId: delivery?.turnId ?? 'turn-live-agy',
+      turnId: delivery?.turnId ?? 'turn-live-agy-2',
       clientMessageId: requestId,
     };
   };
@@ -773,13 +957,13 @@ test('mobile ThreadTopEscalations stays bounded and scrollable without overlappi
   await strip.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
-  const lastOptionBtn = card.getByTestId('escalation-option-btn').last();
+  const lastOptionBtn = card2.getByTestId('escalation-option-btn').last();
   await lastOptionBtn.click();
   await lastOptionBtn.getByText('发送中…', { exact: true }).waitFor({ timeout: 5_000 });
   assert.equal(await lastOptionBtn.isDisabled(), true, 'button must be disabled while sending');
 
   releaseSend();
-  await card.waitFor({ state: 'detached', timeout: 10_000 });
-  assert.equal(f.sends.length, 1);
-  assert.deepEqual(f.sends[0]!.delivery, { mode: 'steer', turnId: 'turn-live-agy' });
+  await card2.waitFor({ state: 'detached', timeout: 10_000 });
+  assert.equal(f.sends.length, sendsBeforeIdle + 2);
+  assert.deepEqual(f.sends.at(-1)!.delivery, { mode: 'steer', turnId: 'turn-live-agy-2' });
 });

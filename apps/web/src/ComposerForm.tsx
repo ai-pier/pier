@@ -5,7 +5,8 @@ import { ForkArmedBanner } from './ComposerAuxBanners.tsx';
 import { Icon } from './Icon.tsx';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
-import { deriveComposerPlaceholder } from './composer-send-state.ts';
+import { ComposerDeliveryIndicator } from './SessionQueueBar.tsx';
+import { deriveComposerPlaceholder, deriveComposerSendButtonMeta } from './composer-send-state.ts';
 import type { ComposerProps } from './composer-types.ts';
 import type { useReplyComposer } from './useReplyComposer.ts';
 
@@ -29,7 +30,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     onPreviewSession,
   } = props;
   const {
-    occupied,
+    occupiedBlocked,
     isEn,
     draft,
     fileInput,
@@ -52,6 +53,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     removeMention,
     removePhoto,
     canSteer,
+    canQueue,
     forkContinueOnError,
     forkMode,
     updateText,
@@ -69,6 +71,12 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     compatibleProviders,
     currentProvider,
   } = runtimes;
+
+  const sendButtonMeta = deriveComposerSendButtonMeta({
+    pendingFork: forkMode,
+    queue: queue && !canSteer,
+    isEn,
+  });
 
   return (
     <form
@@ -137,7 +145,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
           voiceActive: voice.active,
           awaitingDelivery,
           busy,
-          occupied,
+          occupied: occupiedBlocked,
           forkContinueOnError,
           queue,
           canSteer,
@@ -248,7 +256,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
                 : undefined
             }
             modelConfigurable={forkMode ? true : !!detail.canConfigureReply}
-            modelDisabled={occupied && !pendingFork}
+            modelDisabled={occupiedBlocked && !pendingFork}
             useProviderModels={Boolean(
               (pendingFork && pendingFork.provider.mode === 'proxy') ||
               (forkContinueOnError && currentProvider.mode === 'proxy'),
@@ -283,22 +291,15 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
           <span role="status" className="compose-status" title={connectionStatusText}>
             {connectionStatusText}
           </span>
+          {!forkMode && (
+            <ComposerDeliveryIndicator canSteer={canSteer} canQueue={canQueue} isEn={isEn} />
+          )}
           {voice.button ?? (
             <button
               type="submit"
               data-testid="send"
-              aria-label={
-                forkMode ? (isEn ? 'Fork & Send' : 'Fork 并发送') : isEn ? 'Send' : '发送'
-              }
-              title={
-                forkMode
-                  ? isEn
-                    ? 'Confirm fork into new session and send'
-                    : '确认 Fork 新会话并发送'
-                  : isEn
-                    ? 'Send'
-                    : '发送'
-              }
+              aria-label={sendButtonMeta.label}
+              title={sendButtonMeta.title}
               className={forkMode ? 'send-icon is-fork' : 'send-icon'}
               disabled={sendDisabled}
             >

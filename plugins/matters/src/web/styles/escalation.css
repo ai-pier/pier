@@ -22,6 +22,32 @@
   gap: 8px;
 }
 
+.matter-esc-queued {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm));
+  border: 1px solid var(--tone-attention-border);
+  background-color: var(--pier-surface-elevated, var(--bg-elevated));
+  background-image: linear-gradient(var(--tone-attention-bg), var(--tone-attention-bg));
+  color: var(--tone-attention);
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.matter-esc-queued > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .matter-esc-error {
   position: sticky;
   top: 0;

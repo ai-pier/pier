@@ -889,6 +889,7 @@ test(
         { version: 10, name: '010_stream_ends' },
         { version: 11, name: '011_session_permission_revision' },
         { version: 12, name: '012_hub_uplinks' },
+        { version: 13, name: '013_session_message_queue' },
       ],
     );
 

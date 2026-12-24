@@ -51,6 +51,8 @@ export interface PluginRequestAsInput {
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   url: string;
   payload?: object;
+  senderKind?: 'user' | 'agent' | 'cron' | 'plugin' | 'system';
+  senderLabel?: string;
 }
 export interface PluginEventWatchOptions {
   types: readonly string[];

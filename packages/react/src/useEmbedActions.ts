@@ -147,8 +147,14 @@ export function useEmbedActions(
   const canSteer = Boolean(
     enableDeliveryControls && mode !== 'read-only' && detail?.steerableTurnId,
   );
+  const isBusyActivity =
+    detail?.session.activity.state === 'running' ||
+    detail?.session.activity.state === 'waiting-approval' ||
+    detail?.session.activity.state === 'waiting-input';
   const canQueue = Boolean(
-    enableDeliveryControls && mode !== 'read-only' && detail?.queueableTurnId,
+    enableDeliveryControls &&
+    mode !== 'read-only' &&
+    (detail?.queueableTurnId || (detail?.queueable && isBusyActivity)),
   );
   const activeDelivery = useMemo(
     () =>

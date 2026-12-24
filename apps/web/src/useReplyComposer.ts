@@ -32,7 +32,7 @@ import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
 import { deriveComposerRecovery } from './composer-recovery.ts';
-import { deriveComposerSendDisabled } from './composer-send-state.ts';
+import { deriveComposerQueueState, deriveComposerSendDisabled } from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
 import {
   canForkContinueOnError,
@@ -74,7 +74,6 @@ export function useReplyComposer({
     operationOptions,
     shortcutsActive,
   });
-  const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const mountedNamespace = useRef(getDraftStorageNamespace());
@@ -268,18 +267,24 @@ export function useReplyComposer({
   const hasPayload =
     !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
   const hasStagedSettings = !!compactReplySettings(draft.settings);
+  const { occupied, occupiedBlocked, canSteer, canDaemonQueue, canQueue, queue } =
+    deriveComposerQueueState({
+      detail,
+      pendingFork: Boolean(pendingFork),
+      preferredMode: sendMode,
+    });
   const settingsHeldForNextTurn =
     hasStagedSettings &&
     isActiveTurnInput({
       steerableTurnId,
       queueableTurnId,
+      canDaemonQueue,
+      preferQueue: queue,
       activityState: detail.session.activity.state,
     });
   const settingsPending =
     hasStagedSettings && (!detail.canConfigureReply || settingsHeldForNextTurn);
   const draftPhotos = draft.images?.filter((photo) => !photosInThread.has(photo.key));
-  const canSteer = !!steerableTurnId && !pendingFork;
-  const canQueue = !!queueableTurnId && !pendingFork;
   const forkContinueOnError = !pendingFork && canForkContinueOnError(detail, offline);
   const forkMode = Boolean(pendingFork || forkContinueOnError);
   // Only external public read-only shares hide the composer; personal workbench
@@ -294,14 +299,13 @@ export function useReplyComposer({
     },
     readOnly || locked || busy || draftActions.choosing || hasPayload || questions.expanded,
   );
-  const queue = canQueue && (!canSteer || sendMode === 'queue');
   const sendDisabled = deriveComposerSendDisabled({
     voiceActive: voice.active,
     hasPayload,
     stale,
     busy,
     locked,
-    occupied,
+    occupied: occupiedBlocked,
     choosing: draftActions.choosing,
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
@@ -375,6 +379,7 @@ export function useReplyComposer({
     const decision = resolveReplySubmission({
       steerableTurnId,
       queueableTurnId,
+      canDaemonQueue,
       activityState: detail.session.activity.state,
       canConfigureReply: detail.canConfigureReply,
       preferQueue: queue,
@@ -432,6 +437,7 @@ export function useReplyComposer({
     livePermission,
     questions,
     occupied,
+    occupiedBlocked,
     isEn,
     draft,
     fileInput,
@@ -475,6 +481,7 @@ export function useReplyComposer({
     removeMention: draftActions.removeMention,
     removePhoto: draftActions.removePhoto,
     canSteer,
+    canQueue,
     forkContinueOnError,
     forkMode,
     readOnly,

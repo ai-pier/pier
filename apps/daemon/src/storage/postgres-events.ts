@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import type { EventKind, NativeTransition, PierEvent, Session, SessionList } from '@ai-pier/core';
+import type {
+  Activity,
+  EventKind,
+  NativeTransition,
+  PierEvent,
+  Session,
+  SessionList,
+} from '@ai-pier/core';
 import { buildPluginEventBody, EVENT_PAGE_LIMIT, formatStoredEventRow } from './event-logic.ts';
 import type {
   CatalogWorkState,
   DeviceCatalogSync,
   EventBounds,
   EventReplayResult,
+  EventSessionScope,
   EventStorage,
   EventStoreListener,
   PluginEventPublishInput,
@@ -262,6 +270,20 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         issues: JSON.parse(String(row.issues)),
       } as SessionList,
     };
+  }
+
+  async observedActivityState(id: string): Promise<Activity['state'] | undefined> {
+    const res = await this.runner.query<{ state: string }>(
+      `SELECT state FROM ${this.tables.observed} WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0]?.state as Activity['state'] | undefined;
+  }
+
+  async notifySessionCapabilities(session: EventSessionScope): Promise<void> {
+    await this.txWithNotifications(async (tx, batch) => {
+      await this.emitInTx(tx, batch, session, { type: 'session.capabilities' });
+    });
   }
 
   async notifyDirectoryChange(): Promise<number> {

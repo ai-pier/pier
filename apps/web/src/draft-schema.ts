@@ -77,6 +77,8 @@ export interface FailedSendRecord {
 
 export interface Draft {
   receiptClientId?: string;
+  queued?: boolean;
+  queuedId?: string;
   submittedAt?: number;
   images?: DraftImage[];
   mentions?: SessionMention[];
@@ -180,14 +182,21 @@ export function parseDraftRecord(raw: string): Draft | undefined {
     const requestDelivery: TurnDelivery | undefined =
       requestId &&
       rawDelivery &&
-      (rawDelivery.mode === 'queue' || rawDelivery.mode === 'steer') &&
-      typeof rawDelivery.turnId === 'string'
-        ? { mode: rawDelivery.mode, turnId: rawDelivery.turnId }
+      ((rawDelivery.mode === 'steer' && typeof rawDelivery.turnId === 'string') ||
+        (rawDelivery.mode === 'queue' &&
+          (rawDelivery.turnId === undefined || typeof rawDelivery.turnId === 'string')))
+        ? {
+            mode: rawDelivery.mode,
+            ...(typeof rawDelivery.turnId === 'string' && { turnId: rawDelivery.turnId }),
+          }
         : undefined;
     return {
       text: parsed.text,
       receiptClientId:
         typeof parsed.receiptClientId === 'string' ? parsed.receiptClientId : undefined,
+      queued: parsed.queued === true ? true : undefined,
+      queuedId:
+        typeof parsed.queuedId === 'string' && parsed.queuedId.trim() ? parsed.queuedId : undefined,
       submittedAt:
         typeof parsed.submittedAt === 'number' &&
         Number.isFinite(new Date(parsed.submittedAt).getTime())

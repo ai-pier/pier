@@ -83,10 +83,12 @@ const sessionReadRoutes = new Set([
   '/api/sessions/:id/artifact',
   '/api/sessions/:id/models',
   '/api/sessions/:id/permission-modes',
+  '/api/sessions/:id/queue',
   '/api/sessions/:id/wait',
 ]);
 const sessionReplyRoutes = new Set([
   '/api/sessions/:id/messages',
+  '/api/sessions/:id/queue/:queuedId',
   '/api/sessions/:id/interrupt',
   '/api/sessions/:id/approvals/inspect',
   '/api/sessions/:id/approvals/decision',
@@ -134,6 +136,7 @@ export function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail 
     pendingQuestions: _omitQuestions,
     steerableTurnId: _omitSteer,
     queueableTurnId: _omitQueue,
+    queueable: _omitQueueable,
     queuedMessages: _omitQueued,
     ...restDetail
   } = detail;

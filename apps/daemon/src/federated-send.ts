@@ -11,7 +11,9 @@ import type { FederatedService } from './federated-service.ts';
 
 const receipt = z.strictObject({
   nativeId: z.string().regex(nativeIdPattern),
+  queued: z.boolean().optional(),
   queuedId: z.string().optional(),
+  queuePosition: z.number().int().positive().optional(),
   turnId: z.string().optional(),
   sessionId: z.string().optional(),
   clientMessageId: z.string().optional(),

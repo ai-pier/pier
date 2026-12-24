@@ -375,17 +375,27 @@ export function compactReplySettings(settings?: ReplySettings): ReplySettings | 
 
 /** Resolve the effective in-flight turn delivery target from runtime capabilities and user preference. */
 export function resolveTurnDelivery(
-  capabilities: { steerableTurnId?: string; queueableTurnId?: string },
+  capabilities: {
+    steerableTurnId?: string;
+    queueableTurnId?: string;
+    queueable?: boolean;
+    session?: { activity?: { state?: string } };
+  },
   preferredMode: TurnDelivery['mode'] = 'steer',
 ): TurnDelivery | undefined {
-  const { steerableTurnId, queueableTurnId } = capabilities;
-  if (steerableTurnId && queueableTurnId) {
-    return preferredMode === 'queue'
-      ? { mode: 'queue', turnId: queueableTurnId }
-      : { mode: 'steer', turnId: steerableTurnId };
+  const { steerableTurnId, queueableTurnId, queueable } = capabilities;
+  const state = capabilities.session?.activity?.state;
+  const busy = state === 'running' || state === 'waiting-approval' || state === 'waiting-input';
+  const hasDaemonQueue = Boolean(queueable && busy);
+  if (steerableTurnId && (queueableTurnId || hasDaemonQueue)) {
+    if (preferredMode === 'queue') {
+      return queueableTurnId ? { mode: 'queue', turnId: queueableTurnId } : { mode: 'queue' };
+    }
+    return { mode: 'steer', turnId: steerableTurnId };
   }
   if (steerableTurnId) return { mode: 'steer', turnId: steerableTurnId };
   if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
+  if (hasDaemonQueue) return { mode: 'queue' };
   return undefined;
 }
 

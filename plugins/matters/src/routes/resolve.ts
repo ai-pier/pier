@@ -36,17 +36,23 @@ function parseResolveDecision(body: ResolveDelegationEscalationInput): ResolveDe
   return { optionIndex: body.optionIndex };
 }
 
-function resolveTargetDelivery(detail: Detail): TurnDelivery | undefined {
+function resolveTargetDelivery(detail: Detail): {
+  delivery?: TurnDelivery;
+  queueIfBusy?: boolean;
+} {
   if (detail.session.activity.state !== 'running') {
-    return undefined;
+    return detail.queueable ? { queueIfBusy: true } : {};
   }
   const queueableTurnId = detail.queueableTurnId?.trim();
   if (queueableTurnId) {
-    return { mode: 'queue', turnId: queueableTurnId };
+    return { delivery: { mode: 'queue', turnId: queueableTurnId } };
   }
   const steerableTurnId = detail.steerableTurnId?.trim();
   if (steerableTurnId) {
-    return { mode: 'steer', turnId: steerableTurnId };
+    return { delivery: { mode: 'steer', turnId: steerableTurnId } };
+  }
+  if (detail.queueable) {
+    return { delivery: { mode: 'queue' }, queueIfBusy: true };
   }
   throw new PierError(
     'send_in_progress',
@@ -59,8 +65,8 @@ function isQueuedDelivery(
   receipt: Receipt | undefined,
   delivery: TurnDelivery | undefined,
 ): boolean {
-  if (receipt?.turnStatus === 'failed') return false;
-  return Boolean(receipt?.queuedId || delivery?.mode === 'queue');
+  if (receipt?.turnStatus === 'failed' && !receipt?.queued && !receipt?.queuedId) return false;
+  return Boolean(receipt?.queued || receipt?.queuedId || delivery?.mode === 'queue');
 }
 
 function buildResolvedChildInput(
@@ -69,11 +75,12 @@ function buildResolvedChildInput(
   receipt: Receipt | undefined,
   delivery: TurnDelivery | undefined,
 ): DelegationInput | undefined {
-  if (receipt?.turnStatus === 'failed' && !receipt?.queuedId) {
+  const queued = Boolean(receipt?.queued || receipt?.queuedId || delivery?.mode === 'queue');
+  if (receipt?.turnStatus === 'failed' && !queued) {
     return undefined;
   }
   const mode: DelegationInput['delivery'] =
-    delivery?.mode ?? (receipt?.queuedId ? 'queue' : 'start');
+    delivery?.mode ?? (receipt?.queued || receipt?.queuedId ? 'queue' : 'start');
   const turnId = receipt?.turnId ?? (mode === 'steer' ? delivery?.turnId : undefined);
   return {
     requestId,
@@ -356,13 +363,16 @@ export function registerResolveRoute(
         }
       };
       let delivery: TurnDelivery | undefined;
+      let queueIfBusy = false;
       try {
         const targetDetail = await host.requestAs<Detail>(subject, {
           origin: 'automation',
           method: 'GET',
           url: '/api/sessions/' + encodeURIComponent(targetSessionId) + '?turns=1',
         });
-        delivery = resolveTargetDelivery(targetDetail);
+        const resolvedDelivery = resolveTargetDelivery(targetDetail);
+        delivery = resolvedDelivery.delivery;
+        queueIfBusy = Boolean(resolvedDelivery.queueIfBusy);
       } catch (error) {
         await releaseCurrentClaimSafely('preflight');
         throw error;
@@ -371,12 +381,15 @@ export function registerResolveRoute(
       try {
         receipt = await host.requestAs<Receipt>(subject, {
           origin: 'automation',
+          senderKind: 'user',
+          senderLabel: '人工拍板',
           method: 'POST',
           url: '/api/sessions/' + encodeURIComponent(targetSessionId) + '/messages',
           payload: {
             text: messageText,
             requestId,
             ...(delivery && { delivery }),
+            ...(queueIfBusy && { queueIfBusy: true }),
           },
         });
       } catch (error) {

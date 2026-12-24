@@ -1,4 +1,5 @@
 import type {
+  Activity,
   Agent,
   CatalogScan,
   Detail,
@@ -102,6 +103,8 @@ export interface EventStorage {
     update: NativeStreamUpdate,
   ): Promise<boolean>;
   trackedScope(id: string): Promise<EventSessionScope | undefined>;
+  observedActivityState?(id: string): Promise<Activity['state'] | undefined>;
+  notifySessionCapabilities?(session: EventSessionScope): Promise<void>;
   requestCatalog(): Promise<number>;
   catalogWork(): Promise<CatalogWorkState>;
   catalogNeedsScan(): Promise<boolean>;
@@ -179,6 +182,8 @@ export type EventStoreInput =
         update: NativeStreamUpdate,
       ): MaybePromise<boolean>;
       trackedScope(id: string): MaybePromise<EventSessionScope | undefined>;
+      observedActivityState?(id: string): MaybePromise<Activity['state'] | undefined>;
+      notifySessionCapabilities?(session: EventSessionScope): MaybePromise<void>;
       requestCatalog(): MaybePromise<number>;
       catalogWork(): MaybePromise<CatalogWorkState>;
       catalogNeedsScan(): MaybePromise<boolean>;

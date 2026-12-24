@@ -31,6 +31,8 @@ function createRequestAsRoutes() {
   allow('POST', '/api/sessions/:id/approvals/decision');
   allow('POST', '/api/sessions/:id/questions/answer');
   allow('POST', '/api/sessions/:id/messages');
+  allow('GET', '/api/sessions/:id/queue');
+  allow('DELETE', '/api/sessions/:id/queue/:queuedId');
   allow('POST', '/api/workspace/sessions');
   allow('GET', '/api/operations/:requestId');
   allow('GET', '/api/attention');
@@ -168,6 +170,8 @@ export function createPluginRequests({
             authorization: 'Bearer ' + journal.token,
             ...scope.headers,
             'x-pier-internal-origin': input.origin,
+            ...(input.senderKind && { 'x-pier-internal-sender-kind': input.senderKind }),
+            ...(input.senderLabel && { 'x-pier-internal-sender-label': input.senderLabel }),
           },
         });
         if (res.statusCode >= 400) {

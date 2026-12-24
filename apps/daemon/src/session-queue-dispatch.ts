@@ -1,0 +1,341 @@
+import {
+  PierError,
+  type Detail,
+  type QueuedMessage,
+  type Receipt,
+  type ReplySettings,
+} from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
+import { parseRemote } from './device-hub.ts';
+import { dispatchRemoteMessage } from './federated-send.ts';
+import { FederatedService } from './federated-service.ts';
+import { prepareReplyImages } from './reply-images.ts';
+import { stripEffortSetting } from './provider-models.ts';
+import type { ProviderStore } from './provider-store.ts';
+import { BrokerDetachedError } from './runtime-broker-protocol.ts';
+import type { RoutingService } from './routing/service.ts';
+import { sessionStream } from './stream-callback.ts';
+import type { EventStorage } from './storage/event-types.ts';
+import type { JournalStorage } from './storage/types.ts';
+import {
+  toQueuedMessage,
+  type SessionQueueStore,
+  type StoredQueuedMessageRow,
+} from './session-queue-types.ts';
+
+export interface QueuedDispatchDeps {
+  store: SessionQueueStore;
+  service: PierService;
+  journal: JournalStorage;
+  events: EventStorage;
+  providerStore: ProviderStore;
+  routingService: RoutingService;
+  enforceMessagePermissionCeiling(
+    sessionId: string,
+    settings: ReplySettings | undefined,
+  ): Promise<{ settings?: ReplySettings; permissionRevision?: number }>;
+  applySendPromptContributors(input: {
+    sessionId: string;
+    text: string;
+    requestId: string;
+    pierMcp?: Detail['session']['pierMcp'];
+    isHumanSend: boolean;
+  }): Promise<{ text: string; onDelivered: Array<() => void | Promise<void>> }>;
+  emitHumanSend(event: HumanSendLifecycleEvent): void;
+  humanSendLifecycleListeners: ReadonlySet<(event: HumanSendLifecycleEvent) => void>;
+  notifyQueueChanged(sessionId: string): Promise<void>;
+  scheduleDrain(sessionId: string, delayMs?: number): void;
+  log: {
+    info(fields: Record<string, unknown>, msg: string): void;
+    warn(fields: Record<string, unknown>, msg: string): void;
+    error(fields: Record<string, unknown>, msg: string): void;
+  };
+}
+
+export const TRANSIENT_REQUEUE_BACKOFF_MS = 1_200;
+
+export function extractNativeIdFromSessionId(sessionId: string): string {
+  const localId = parseRemote(sessionId)?.session ?? sessionId;
+  const split = localId.lastIndexOf('.');
+  return split > 0 ? localId.slice(split + 1) : localId;
+}
+
+export function isDetailQueueable(detail: Detail): boolean {
+  if (detail.access.mode === 'reply') return true;
+  if (detail.queueableTurnId || detail.steerableTurnId) return true;
+  if (detail.access.reasonCode === 'session_in_use') return true;
+  const state = detail.session.activity.state;
+  if (
+    (state === 'waiting-approval' || state === 'waiting-input') &&
+    detail.access.reasonCode === undefined
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isBusyActivityState(state?: string): boolean {
+  return state === 'running' || state === 'waiting-approval' || state === 'waiting-input';
+}
+
+export function isDetailReadyForDrain(detail: Detail): boolean {
+  if (detail.session.device && !detail.session.device.online) return false;
+  const state = detail.session.activity.state;
+  if (state === 'running' || state === 'waiting-approval' || state === 'waiting-input') {
+    return false;
+  }
+  if (state === 'unknown') return false;
+  if (detail.approvals?.some((approval) => !approval.outcome)) return false;
+  if (detail.pendingQuestions?.length) return false;
+  if (detail.access.mode === 'read-only' && detail.access.reasonCode === 'session_in_use') {
+    return false;
+  }
+  return true;
+}
+
+export async function projectQueueOntoDetail(
+  sessionId: string,
+  detail: Detail,
+  store?: SessionQueueStore,
+): Promise<Detail> {
+  const queueable = store ? isDetailQueueable(detail) : undefined;
+  const daemonItems = store ? (await store.listActive(sessionId)).map(toQueuedMessage) : [];
+  const nativeItems: QueuedMessage[] = (detail.queuedMessages ?? []).map((item) => ({
+    ...item,
+    source: item.source ?? 'native',
+    cancellable: item.cancellable ?? false,
+  }));
+
+  let merged: QueuedMessage[] | undefined;
+  if (nativeItems.length > 0 || daemonItems.length > 0) {
+    const seen = new Set<string>();
+    merged = [];
+    for (const item of [...nativeItems, ...daemonItems]) {
+      const key = item.clientMessageId || item.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+
+  if (queueable === detail.queueable && merged === undefined && !detail.queuedMessages) {
+    return detail;
+  }
+  return {
+    ...detail,
+    ...(queueable !== undefined && { queueable }),
+    ...(merged !== undefined && { queuedMessages: merged }),
+  };
+}
+
+function isTransientDrainError(error: unknown): boolean {
+  if (!(error instanceof PierError)) return false;
+  return (
+    error.code === 'send_in_progress' ||
+    error.code === 'session_in_use' ||
+    error.code === 'device_offline'
+  );
+}
+
+export async function dispatchQueuedRow(
+  deps: QueuedDispatchDeps,
+  row: StoredQueuedMessageRow,
+  probedDetail?: Detail,
+): Promise<void> {
+  const { store } = deps;
+  const { sessionId, requestId, payload } = row;
+  const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
+
+  let startedHumanLifecycle = false;
+  const beginHumanLifecycle = () => {
+    if (!payload.isHumanSend || !deps.humanSendLifecycleListeners.size) return;
+    startedHumanLifecycle = true;
+    deps.emitHumanSend({
+      sessionId,
+      requestId,
+      phase: 'dispatching',
+      delivery: 'queue',
+      textPreview: payload.text.slice(0, 240),
+    });
+  };
+
+  try {
+    const enforced = await deps.enforceMessagePermissionCeiling(sessionId, payload.settings);
+    let effectiveSettings = enforced.settings;
+    if (!isRemote && effectiveSettings?.effort) {
+      try {
+        const detail =
+          probedDetail ??
+          (await deps.service.read(sessionId, {
+            recentTurns: 1,
+            toolBodies: 'on-demand',
+          }));
+        const boundProvider = detail.provider ?? detail.session.provider;
+        if (boundProvider) {
+          effectiveSettings = await deps.providerStore.sanitizeProxySettings(
+            boundProvider,
+            effectiveSettings,
+            detail.replySelection?.model,
+          );
+        }
+      } catch {
+        effectiveSettings = stripEffortSetting(effectiveSettings);
+      }
+    }
+
+    await deps.routingService.assertSessionMessageAllowed(undefined, sessionId, effectiveSettings);
+
+    const contributed = await deps.applySendPromptContributors({
+      sessionId,
+      text: payload.text,
+      requestId,
+      pierMcp: probedDetail?.session.pierMcp,
+      isHumanSend: payload.isHumanSend,
+    });
+    const finalText = contributed.text;
+
+    let receipt: Receipt;
+    if (isRemote && deps.service instanceof FederatedService) {
+      if (finalText.length > 64_000) {
+        throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
+      }
+      const remoteSettings =
+        effectiveSettings && !payload.settings?.permissionMode
+          ? (() => {
+              const { permissionMode: _inherited, ...rest } = effectiveSettings;
+              return Object.keys(rest).length > 0 ? rest : undefined;
+            })()
+          : effectiveSettings;
+      beginHumanLifecycle();
+      const remoteResult = await dispatchRemoteMessage(
+        deps.service,
+        sessionId,
+        requestId,
+        {
+          text: finalText,
+          ...(payload.images?.length && { images: payload.images }),
+          ...(remoteSettings && { settings: remoteSettings }),
+        },
+        effectiveSettings?.permissionMode,
+      );
+      receipt = remoteResult.receipt;
+      if (remoteResult.appliedPermission) {
+        await deps.journal.rememberSessionPermissionMode(
+          sessionId,
+          remoteResult.appliedPermission,
+          {
+            expectedRevision: enforced.permissionRevision,
+          },
+        );
+      }
+    } else {
+      const preparedImages = payload.images?.length
+        ? await prepareReplyImages(payload.images)
+        : undefined;
+      const { cwd, agent, deliver } = await deps.service.prepareSend(
+        sessionId,
+        finalText,
+        preparedImages?.images,
+        effectiveSettings,
+        requestId,
+      );
+      receipt = await deps.journal.dispatch(
+        sessionId,
+        finalText,
+        requestId,
+        async () => {
+          beginHumanLifecycle();
+          if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
+            await deps.journal.savePendingOperationSecurity(requestId, {
+              humanSend: { delivery: 'queue' },
+            });
+          }
+          return deliver(sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId));
+        },
+        {
+          cwd,
+          kind: 'message',
+          images: preparedImages?.fingerprints,
+          settings: effectiveSettings,
+          identitySettings: payload.settings ?? null,
+          ...(enforced.permissionRevision !== undefined && {
+            permissionRevision: enforced.permissionRevision,
+          }),
+        },
+      );
+    }
+
+    await store.markDelivered(row.id);
+    if (startedHumanLifecycle) {
+      deps.emitHumanSend({
+        sessionId,
+        requestId,
+        phase: 'delivered',
+        delivery: 'queue',
+        receipt,
+      });
+    }
+    for (const cb of contributed.onDelivered) {
+      try {
+        await cb();
+      } catch {
+        deps.log.error(
+          { sessionId, operationId: requestId, queuedId: row.id },
+          'pier.queue.plugin_delivery_hook_failed',
+        );
+      }
+    }
+    if (payload.archiveScope) {
+      try {
+        if (await deps.journal.isSessionArchived(sessionId, payload.archiveScope)) {
+          await deps.journal.setSessionArchived(sessionId, false, payload.archiveScope);
+          await deps.events.notifyDirectoryChange();
+        }
+      } catch {
+        // Best-effort unarchive after delivery.
+      }
+    }
+    await deps.notifyQueueChanged(sessionId);
+    deps.log.info(
+      {
+        sessionId,
+        queuedId: row.id,
+        operationId: requestId,
+        nativeTurn: receipt.turnId,
+      },
+      'pier.queue.delivered',
+    );
+    if (await store.hasActive(sessionId)) {
+      deps.scheduleDrain(sessionId, 120);
+    }
+  } catch (error) {
+    if (error instanceof BrokerDetachedError) return;
+    if (isTransientDrainError(error)) {
+      await store.requeue(row.id);
+      await deps.notifyQueueChanged(sessionId);
+      deps.scheduleDrain(sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
+      return;
+    }
+    const code = error instanceof PierError ? error.code : 'delivery_unknown';
+    const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
+    await store.markFailed(row.id, code, message);
+    if (startedHumanLifecycle) {
+      deps.emitHumanSend({
+        sessionId,
+        requestId,
+        phase: 'failed',
+        code,
+        deliveryUnknown: code === 'delivery_unknown',
+      });
+    }
+    await deps.notifyQueueChanged(sessionId);
+    deps.log.warn(
+      { sessionId, queuedId: row.id, operationId: requestId, code },
+      'pier.queue.dispatch_failed',
+    );
+    if (await store.hasActive(sessionId)) {
+      deps.scheduleDrain(sessionId, 120);
+    }
+  }
+}

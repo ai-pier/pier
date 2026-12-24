@@ -16,6 +16,7 @@ export function createPluginHost(context: RoutingContext) {
     journal,
     providerStore,
     routingService,
+    sessionQueue,
     app,
     events,
     directory,
@@ -185,6 +186,7 @@ export function createPluginHost(context: RoutingContext) {
     sendSystemMessage(sessionId, text, requestId, options) {
       return sendSystemCallbackMessage(sessionId, text, requestId, {
         ...options,
+        sessionQueue,
         beforeSend: (effectiveSettings) =>
           routingService.assertSessionMessageAllowed(undefined, sessionId, effectiveSettings),
       });

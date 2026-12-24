@@ -60,6 +60,7 @@ import { registerCatalogRoutes } from './server/catalog.ts';
 import { registerSessionResolveRoutes } from './server/session-resolve.ts';
 import { registerCreateRoutes } from './server/create.ts';
 import { registerMessageRoutes } from './server/messages.ts';
+import { registerQueueRoutes } from './server/queue.ts';
 import { registerForkRoutes } from './server/fork.ts';
 import { registerTurnRoutes } from './server/turns.ts';
 import { registerShareRoutes } from './server/shares.ts';
@@ -69,6 +70,7 @@ import { registerRuntimeBrokerRoutes } from './server/runtime-broker-routes.ts';
 import { registerRoutingRoutes } from './server/routing.ts';
 import { registerServerShutdown } from './server/shutdown.ts';
 import { RoutingService } from './routing/service.ts';
+import { createServerSessionQueue, type SessionQueueManager } from './session-queue-manager.ts';
 import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
@@ -482,7 +484,10 @@ export type SessionContext = ServerRuntime & ReturnType<typeof createSessionStat
 export type AccessContext = SessionContext & ReturnType<typeof createAccessPolicy>;
 export type StreamContext = AccessContext & ReturnType<typeof createPluginStreams>;
 export type HookContext = StreamContext & ReturnType<typeof createSessionHooks>;
-export type RoutingContext = HookContext & { routingService: RoutingService };
+export type RoutingContext = HookContext & {
+  routingService: RoutingService;
+  sessionQueue: SessionQueueManager;
+};
 export type HostContext = RoutingContext & ReturnType<typeof createPluginHost>;
 export type ServerContext = HostContext & ReturnType<typeof createPluginBindings>;
 
@@ -518,7 +523,8 @@ export function buildServer(dependencies: ServerDependencies) {
       hooks.assertDeviceOwner(request as import('fastify').FastifyRequest, deviceId),
     requireAdmin: (request) => hooks.requireAdmin(request as object),
   });
-  const routingCtx: RoutingContext = { ...hooks, routingService };
+  const sessionQueue = createServerSessionQueue(hooks, routingService);
+  const routingCtx: RoutingContext = { ...hooks, routingService, sessionQueue };
   const host = { ...routingCtx, ...createPluginHost(routingCtx) };
   const context = { ...host, ...createPluginBindings(host) };
   const resolvedAutoUpdateScheduler = attachAutoUpdateToServer(context);
@@ -537,6 +543,7 @@ export function buildServer(dependencies: ServerDependencies) {
   app.addHook('onReady', async () => {
     await routingService.ensureReady();
     await onPluginsReady();
+    await sessionQueue.start();
     await context.uplinkManager?.start();
   });
   app.addHook('onClose', async () => {
@@ -565,6 +572,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerQuotaAttributionRoutes(api, context);
       registerCreateRoutes(api, context);
       registerMessageRoutes(api, context);
+      registerQueueRoutes(api, context);
       registerForkRoutes(api, context);
       registerTurnRoutes(api, context);
       registerShareRoutes(api, context);
