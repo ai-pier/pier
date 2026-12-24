@@ -1,97 +1,212 @@
-.pwa-install-control {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
-  flex: 0 1 280px;
-  min-width: 0;
-  max-width: 100%;
+#setting-group-desktop-app {
+  scroll-margin-top: 14px;
 }
 
-.settings-row:has(.pwa-install-control.is-wide) {
+.pwa-install-control,
+.mobile-install,
+.lan-ca-guide,
+.lan-ca-qr {
+  --pwa-blue: #2563eb;
+  --pwa-blue-soft: #eff6ff;
+  --pwa-blue-border: #bfdbfe;
+  --pwa-link: #1d4ed8;
+  --pwa-logo: #111827;
+  --pwa-warm: #fffbeb;
+  --pwa-warm-border: #fcd34d;
+  --pwa-warm-ink: #92400e;
+  --pwa-green: #ecfdf5;
+  --pwa-green-border: #a7f3d0;
+  --pwa-green-ink: #065f46;
+  --bg-subtle: #f5f7fa;
+  --border-default: #e5e7eb;
+  --border-strong: #d1d5db;
+  min-width: 0;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+[data-theme='dark'] :is(.pwa-install-control, .mobile-install, .lan-ca-guide, .lan-ca-qr) {
+  --pwa-blue: #3b82f6;
+  --pwa-blue-soft: #3b82f624;
+  --pwa-blue-border: #60a5fa52;
+  --pwa-link: #93c5fd;
+  --pwa-logo: #2563eb;
+  --pwa-warm: #f59e0b24;
+  --pwa-warm-border: #fbbf2459;
+  --pwa-warm-ink: #fde68a;
+  --pwa-green: #10b98124;
+  --pwa-green-border: #34d39952;
+  --pwa-green-ink: #a7f3d0;
+  --bg-canvas: #141821;
+  --bg-subtle: #1b212e;
+  --border-default: #262f40;
+  --border-strong: #374151;
+  --ink-secondary: #cbd5e1;
+  --ink-muted: #94a3b8;
+  --ink-inverse: #111827;
+}
+
+.pwa-install-control {
+  padding: 22px 24px;
+  border-radius: 16px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-xs), var(--shadow-md);
+}
+
+.pwa-install-control.is-mobile-guide {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.pwa-install-head,
+.pwa-brand,
+.pwa-target,
+.lan-ca-strip,
+.mobile-install {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pwa-install-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.pwa-brand {
+  min-width: 0;
+  flex: 1 1 300px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.pwa-brand h2 {
+  margin: 0 0 2px;
+  color: var(--ink-primary);
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.pwa-brand .brand-mark,
+.mobile-install .brand-mark {
+  background: var(--pwa-logo);
+  color: #fff;
+  border-radius: 10px;
+}
+
+.pwa-target {
+  padding: 3px;
+  gap: 2px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+
+.pwa-target button {
+  border: 0;
+  background: transparent;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+  border-radius: 7px;
+}
+
+.pwa-target button[aria-pressed='true'] {
+  color: var(--ink-primary);
+  background: var(--bg-canvas);
+  box-shadow: 0 1px 3px #00000014;
+}
+
+.pwa-local:not([hidden]) {
+  display: flex;
   flex-direction: column;
-  align-items: stretch;
   gap: 12px;
 }
 
-.pwa-install-control.is-wide {
-  align-items: flex-start;
-  flex: none;
-  width: 100%;
-}
-
-.pwa-install-control.is-wide .pwa-install-hint {
-  text-align: left;
+.pwa-install-hint {
+  font-size: 13px;
+  color: var(--ink-secondary);
 }
 
 .pwa-install-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 5px 12px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-md);
+  align-self: flex-start;
+  min-height: 36px;
+  padding: 6px 16px;
+  border: 0;
+  border-radius: 9px;
   background: var(--accent);
   color: var(--ink-inverse);
   font-size: 13px;
-  font-weight: 550;
-  line-height: 1.3;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: opacity 120ms ease;
+  font-weight: 600;
 }
 
-.pwa-install-btn:hover:not(:disabled) {
-  opacity: 0.9;
-}
-
-.pwa-install-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.pwa-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
+.lan-ca-strip {
+  padding: 10px 14px;
   border: 1px solid var(--border-default);
   background: var(--bg-subtle);
+  border-radius: 11px;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.pwa-install-control > .lan-ca-strip {
+  margin-bottom: 12px;
+}
+
+.lan-ca-strip.is-warm,
+.lan-ca-ios.is-warm {
+  border: 1px solid var(--pwa-warm-border);
+  background: var(--pwa-warm);
+  color: var(--pwa-warm-ink);
+}
+
+.lan-ca-strip.is-trusted {
+  background: var(--pwa-green);
+  border-color: var(--pwa-green-border);
+  color: var(--pwa-green-ink);
+}
+
+.mobile-install {
+  width: 100%;
+  padding: 14px 15px;
+  gap: 12px;
+  border-radius: 16px;
+  border: 1px solid var(--pwa-blue-border);
+  background: linear-gradient(135deg, var(--pwa-blue-soft), var(--bg-canvas));
+  text-align: left;
+  font-size: 14.5px;
+}
+
+.mobile-install small {
+  display: block;
   color: var(--ink-secondary);
   font-size: 12px;
-  font-weight: 550;
+  margin-top: 2px;
+}
+
+.mobile-install b {
   white-space: nowrap;
+  margin-left: auto;
+  color: var(--pwa-link);
 }
 
-.pwa-status-pill.is-installed {
-  border-color: var(--tone-success-border, var(--border-strong));
-  color: var(--tone-success, var(--ink-primary));
-}
-
-.pwa-status-pill.is-warn {
-  border-color: var(--status-waiting, #b45309);
-  color: var(--status-waiting, #b45309);
-}
-
-.pwa-install-hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--ink-muted);
-  text-align: right;
-  overflow-wrap: anywhere;
+.rail-btn-dot.is-warn {
+  background: var(--status-waiting, #d97706);
 }
 
 @media (max-width: 540px) {
   .pwa-install-control {
-    align-items: flex-start;
-    flex-basis: auto;
-    width: 100%;
+    padding: 16px;
   }
-
-  .pwa-install-hint {
-    text-align: left;
+  .lan-ca-strip {
+    flex-wrap: wrap;
+    gap: 6px;
   }
 }

@@ -254,7 +254,6 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                           <MobileCaQrCard
                             key={lanExposure.origin + lanExposure.caFingerprint}
                             client={client}
-                            subject={lanExposure.caSubject}
                           />
                         )}
                         {lanExposure.caAvailable && (

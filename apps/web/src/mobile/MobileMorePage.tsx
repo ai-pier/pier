@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useWorkspaceAccess } from '@ai-pier/react/shell';
 import type { PierClient } from '@ai-pier/sdk';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
+import { BrandMark } from '../AgentLogo.tsx';
 import { useAutoUpdateStatus } from '../AutoUpdateSettings.tsx';
 import { useLocale } from '../i18n.tsx';
 import { hasIconName, Icon } from '../Icon.tsx';
@@ -90,6 +91,7 @@ export function MobileMorePage({
 }: MobileMorePageProps) {
   const { isEn, pick } = useLocale();
   const pwa = usePwaInstall({ disabled: demo });
+  const canInstall = pwa.status === 'prompt-ready';
   const access = useWorkspaceAccess(api);
   const devicesQuery = useQuery({
     queryKey: ['devices'],
@@ -129,30 +131,34 @@ export function MobileMorePage({
       </header>
 
       {pwa.status !== 'installed' && pwa.status !== 'unavailable' && (
-        <div className="mobile-more-group mobile-more-list mobile-install">
-          {pwa.status === 'prompt-ready' ? (
-            <MoreRow
-              icon="download"
-              title={pick('安装独立应用', 'Install app')}
-              summary={pick('以独立窗口快速启动', 'Add to home screen / desktop')}
-              testId="mobile-install-pwa-btn"
-              onClick={() => void pwa.install()}
-            />
-          ) : (
-            <MoreRow
-              icon={pwa.status === 'cert-untrusted' ? 'shield' : 'download'}
-              title={
-                pwa.status === 'cert-untrusted'
-                  ? pick('安装到主屏幕 · 需先信任证书', 'Install · Trust certificate first')
-                  : access.isAdmin
-                    ? pick('添加到主屏幕 / 证书指引', 'Add to Home Screen / Certificates')
-                    : pick('添加到主屏幕', 'Add to Home Screen')
-              }
-              testId="mobile-install-guide-btn"
-              onClick={onOpenInstallGuide ?? onOpenSettings}
-            />
-          )}
-        </div>
+        <button
+          type="button"
+          className="mobile-more-group mobile-install"
+          data-testid={canInstall ? 'mobile-install-pwa-btn' : 'mobile-install-guide-btn'}
+          disabled={pwa.prompting}
+          onClick={canInstall ? () => void pwa.install() : (onOpenInstallGuide ?? onOpenSettings)}
+        >
+          <BrandMark size={36} />
+          <span>
+            <strong>
+              {pwa.status === 'manual' && !access.isAdmin
+                ? pick('添加到主屏幕', 'Add to Home Screen')
+                : pick('安装到手机桌面', 'Install on your phone')}
+            </strong>
+            <small>
+              {pwa.status === 'cert-untrusted'
+                ? pick(
+                    '需先完成 1 次安全授权 · 约 30 秒',
+                    'One-time security setup · About 30 seconds',
+                  )
+                : pick(
+                    '固定到手机主屏幕，像原生 App 一样打开',
+                    'Launch AI Pier from your Home Screen like any other app',
+                  )}
+            </small>
+          </span>
+          <b>{canInstall ? pick('安装 ›', 'Install ›') : pick('去设置 ›', 'Settings ›')}</b>
+        </button>
       )}
 
       {overflowViews.length > 0 && (

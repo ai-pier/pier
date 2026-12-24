@@ -846,14 +846,34 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   const guide = page.getByTestId('settings-lan-ca-guide');
   await guide.getByTestId('lan-ca-guide-body').waitFor();
   assert.equal(await guide.getAttribute('data-guide-status'), 'managed');
+  const noCertificateDetails =
+    /SHA-256|指纹|短标识|Local Root CA|pier expose lan ca|(?:[0-9a-f]{2}:){31}[0-9a-f]{2}|\b[0-9a-f]{8}\b/i;
+  assert.doesNotMatch((await status.textContent())!, noCertificateDetails);
+  assert.match(await status.innerText(), /安装 AI Pier 独立应用/);
+  assert.match(await guide.innerText(), /还差 1 步/);
   assert.equal(
-    (await guide.getByTestId('lan-ca-fingerprint').textContent())?.trim(),
-    exposed.caFingerprint,
+    await status.getByText('装到手机', { exact: true }).count(),
+    0,
+    'loopback has no QR port',
   );
-
-  // Switch to macOS tab explicitly so desktop one-click download + auto-copy is deterministic on Linux CI too
+  const picker = guide.getByTestId('lan-ca-picker');
+  const defaultOS = await page.evaluate(() => navigator.platform);
+  assert.match(
+    await picker.innerText(),
+    /Win/.test(defaultOS) ? /^Windows/ : /Mac/.test(defaultOS) ? /^macOS/ : /^Linux/,
+  );
+  assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+  assert.equal(await guide.locator('[data-testid^="lan-ca-tab-"]').count(), 0);
+  await picker.click();
+  assert.equal(await guide.locator('[data-testid^="lan-ca-tab-"]').count(), 3);
   await guide.getByTestId('lan-ca-tab-macos').click();
-  await guide.getByTestId('copy-lan-ca-action-btn').waitFor();
+  assert.equal(await picker.innerText(), 'macOS · 切换系统 ▾');
+  assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+  assert.equal(await guide.locator('.lan-ca-step').count(), 3);
+  assert.equal(await guide.locator('.lan-ca-step.is-primary .lan-ca-number').innerText(), '1');
+  assert.equal(await guide.locator('details').getAttribute('open'), null);
+  await guide.locator('summary').click();
+  assert.match(await guide.innerText(), /\(1\)\.crt/);
 
   const [download] = await Promise.all([
     page.waitForEvent('download'),
@@ -871,16 +891,20 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   );
   assert.equal(copiedAfterMacDownload.at(-1), getLanCaTrustCommand('macos'));
 
-  // Verify Windows and Linux tabs expose copyable one-click commands, never misreport
-  // another platform's auto-copied command, and iOS hides the desktop copy action.
+  assert.equal(await guide.locator('.is-done .lan-ca-number').innerText(), '✓');
+  assert.match(await guide.getByTestId('download-lan-ca-btn').innerText(), /已下载并复制/);
+  assert.equal(await guide.locator('.lan-ca-step.is-primary .lan-ca-number').innerText(), '2');
+
+  // A previous download must not mark a different system's command as copied.
+  await picker.click();
   await guide.getByTestId('lan-ca-tab-windows').click();
-  const winFeedback = (await guide.getByTestId('lan-ca-download-ok').textContent()) ?? '';
-  assert.doesNotMatch(winFeedback, /并复制了 Windows|copied the Windows/);
+  assert.equal(await guide.getByTestId('lan-ca-download-ok').count(), 0);
+  assert.match(await guide.innerText(), /终端（管理员）/);
   assert.equal(
     (await guide.getByTestId('lan-ca-cmd-code').textContent())?.trim(),
     getLanCaTrustCommand('windows'),
   );
-  await guide.getByTestId('copy-lan-ca-action-btn').click();
+  await guide.getByTestId('copy-lan-ca-cmd-btn').click();
   assert.equal(
     await page.evaluate(() =>
       (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1),
@@ -888,6 +912,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
     getLanCaTrustCommand('windows'),
   );
 
+  await picker.click();
   await guide.getByTestId('lan-ca-tab-linux').click();
   assert.equal(
     (await guide.getByTestId('lan-ca-cmd-code').textContent())?.trim(),
@@ -901,30 +926,18 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
     getLanCaTrustCommand('linux'),
   );
 
-  await guide.getByTestId('lan-ca-tab-ios').click();
-  assert.equal(await guide.getByTestId('copy-lan-ca-action-btn').count(), 0);
-  assert.equal(await guide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
-
-  assert.equal(await guide.locator('[data-testid="lan-ca-steps-ios"] li').count(), 4);
-  for (const [testId, suffix] of [
-    ['download-lan-ca-mobileconfig-btn', 'mobileconfig'],
-    ['download-lan-ca-btn', 'crt'],
-  ]) {
-    const [download, request] = await Promise.all([
-      page.waitForEvent('download', { timeout: 8000 }),
-      page.waitForRequest((req) => req.url().includes('/ca-ticket/'), { timeout: 8000 }),
-      guide.getByTestId(testId).click(),
-    ]);
-    assert.ok(request.isNavigationRequest());
-    assert.equal(request.headers().authorization, undefined);
-    assert.equal(new URL(request.url()).origin, exposed.origin);
-    assert.equal(download.url(), request.url());
-    assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.' + suffix);
-    const bytes = await readFile(await download.path());
-    if (suffix === 'mobileconfig') {
-      assert.match(bytes.toString(), /com\.apple\.security\.root/);
-    } else assert.equal(new X509Certificate(bytes).fingerprint256, exposed.caFingerprint);
-  }
+  assert.equal(
+    await guide
+      .getByTestId('lan-ca-cmd-code')
+      .evaluate((el) => el.scrollHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1),
+    true,
+  );
+  assert.equal(
+    await guide
+      .getByTestId('copy-lan-ca-cmd-btn')
+      .evaluate((el) => getComputedStyle(el).whiteSpace),
+    'nowrap',
+  );
   for (const theme of ['light', 'dark']) {
     await page.evaluate((value) => {
       document.documentElement.dataset.theme = value;
@@ -947,7 +960,9 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await mobile.goto(`${exposed.origin}/#token=${journal.token}`);
   await mobile.getByTestId('mobile-tab-more').click();
   const entry = mobile.getByTestId('mobile-install-guide-btn');
-  await entry.getByText(/需先信任证书/).waitFor();
+  await entry.getByText(/需先完成 1 次安全授权/).waitFor();
+  assert.equal(await entry.locator('strong').innerText(), '安装到手机桌面');
+  assert.match(await entry.innerText(), /去设置/);
   for (const theme of ['light', 'dark']) {
     await mobile.evaluate((value) => {
       document.documentElement.dataset.theme = value;
@@ -965,7 +980,12 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   const group = mobile.locator('#setting-group-desktop-app');
   await group.getByTestId('lan-ca-steps-android').waitFor();
   assert.ok(await group.evaluate((el) => el.getBoundingClientRect().top < innerHeight / 2));
-  assert.equal(await group.getByTestId('lan-ca-brand-huawei').getAttribute('aria-pressed'), 'true');
+  const model = group.getByTestId('lan-ca-picker');
+  assert.equal(await model.innerText(), '华为 / 荣耀 ▾');
+  assert.equal(await model.getAttribute('aria-expanded'), 'false');
+  assert.doesNotMatch((await group.textContent())!, noCertificateDetails);
+  assert.equal(await group.locator('.lan-ca-mobile section').count(), 3);
+  assert.equal(await group.getByText('装到手机', { exact: true }).count(), 0);
   for (const [id, menu] of [
     ['xiaomi', '更多设置'],
     ['huawei', '从存储设备安装'],
@@ -974,7 +994,10 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
     ['samsung', '从设备存储空间安装'],
     ['stock', '更多安全与隐私'],
   ]) {
+    await model.click();
+    assert.equal(await group.locator('.lan-ca-options button').count(), 7);
     await group.getByTestId('lan-ca-brand-' + id).click();
+    assert.equal(await model.getAttribute('aria-expanded'), 'false');
     assert.ok((await group.getByTestId('lan-ca-android-path').innerText()).includes(menu));
     await group.getByTestId('copy-lan-ca-search-btn').click();
     assert.equal(
@@ -1001,17 +1024,44 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
       ),
     );
   }
+  await model.click();
+  await group.getByTestId('lan-ca-tab-ios').click();
+  assert.equal(await model.innerText(), 'iPhone ▾');
+  assert.equal(await group.locator('[data-testid="lan-ca-steps-ios"] section').count(), 3);
+  assert.match(await group.innerText(), /必做 · 容易漏/);
+  assert.doesNotMatch((await group.textContent())!, noCertificateDetails);
+  for (const [testId, suffix] of [
+    ['download-lan-ca-mobileconfig-btn', 'mobileconfig'],
+    ['download-lan-ca-btn', 'crt'],
+  ]) {
+    const [download, request] = await Promise.all([
+      mobile.waitForEvent('download', { timeout: 8000 }),
+      mobile.waitForRequest((req) => req.url().includes('/ca-ticket/'), { timeout: 8000 }),
+      group.getByTestId(testId).click(),
+    ]);
+    assert.ok(request.isNavigationRequest());
+    assert.equal(request.headers().authorization, undefined);
+    assert.equal(new URL(request.url()).origin, exposed.origin);
+    assert.equal(download.url(), request.url());
+    assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.' + suffix);
+    const bytes = await readFile(await download.path());
+    if (suffix === 'mobileconfig') {
+      assert.match(bytes.toString(), /com\.apple\.security\.root/);
+    } else assert.equal(new X509Certificate(bytes).fingerprint256, exposed.caFingerprint);
+  }
   await mobile.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
   await mobile.goto(`${exposed.origin}/#token=${journal.token}`);
   await mobile.getByTestId('mobile-tab-more').click();
-  await entry.getByText(/添加到主屏幕/).waitFor();
+  await entry.getByText(/固定到手机主屏幕/).waitFor();
   await entry.click();
   await group.getByTestId('pwa-just-trusted').waitFor();
   assert.match(await group.innerText(), /添加到手机/);
+  assert.equal(await group.getByTestId('download-lan-ca-btn').count(), 0);
+  await group.getByTestId('toggle-lan-ca-guide-btn').click();
   await group.getByTestId('download-lan-ca-btn').waitFor();
   await group.getByTestId('pwa-just-trusted').getByRole('button').click();
   await mobile.reload();
-  await group.getByTestId('download-lan-ca-btn').waitFor();
+  await group.getByTestId('toggle-lan-ca-guide-btn').waitFor();
   assert.equal(await group.getByTestId('pwa-just-trusted').count(), 0);
   await mobile.evaluate(() => localStorage.removeItem('test-sw-trusted'));
   await mobile.close();
@@ -1042,6 +1092,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   assert.ok(attempts >= 2);
   await help.click();
   await banner.getByTestId('lan-ca-steps-android').waitFor();
+  assert.doesNotMatch(await banner.innerText(), noCertificateDetails);
   assert.doesNotMatch(
     await banner.innerText(),
     /手机扫码下载根证书/,
@@ -1134,9 +1185,10 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   );
   const proxyGuide = proxyPage.getByTestId('settings-lan-ca-guide');
   assert.equal(await proxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
-  assert.equal(await proxyGuide.getByTestId('copy-lan-ca-action-btn').count(), 0);
+  assert.equal(await proxyGuide.getByTestId('lan-ca-picker').count(), 0);
   assert.equal(await proxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
   await proxyGuide.getByTestId('lan-ca-external-note').waitFor();
+  assert.equal(await proxyPage.getByText('装到手机', { exact: true }).count(), 0);
   const proxyBanner = proxyPage.getByTestId('connection-banner');
   await proxyBanner.getByTestId('connection-ca-help').click();
   await proxyBanner.getByTestId('lan-ca-external-note').waitFor();
@@ -1147,8 +1199,16 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   await proxyPage.reload();
   await proxyPage.locator('[data-testid="settings-pwa-status"][data-status="manual"]').waitFor();
   assert.equal(await proxyPage.getByTestId('download-lan-ca-btn').count(), 0);
-  assert.equal(await proxyPage.getByTestId('create-lan-ca-qr').count(), 0);
+  assert.equal(await proxyPage.getByText('装到手机', { exact: true }).count(), 0);
   await proxyPage.evaluate(() => localStorage.removeItem('test-sw-trusted'));
+
+  // A failed devices query cannot turn an unknown origin into a managed download.
+  await proxyPage.route('**/api/devices', (route) => route.abort('failed'));
+  await proxyPage.reload();
+  await proxyGuide.getByTestId('lan-ca-unknown-note').waitFor({ timeout: 8000 });
+  assert.doesNotMatch(await proxyGuide.innerText(), noCertificateDetails);
+  assert.equal(await proxyGuide.getByRole('button').count(), 0);
+  assert.equal(await proxyPage.getByText('装到手机', { exact: true }).count(), 0);
   await proxyPage.close();
 
   // Case B: built-in LAN HTTPS disabled (CA remains on disk), external reverse proxy still hides Pier CA
@@ -1164,7 +1224,7 @@ test('Settings Desktop App detects untrusted HTTPS certificate and guides one-cl
   );
   const disabledProxyGuide = disabledProxyPage.getByTestId('settings-lan-ca-guide');
   assert.equal(await disabledProxyGuide.getByTestId('download-lan-ca-btn').count(), 0);
-  assert.equal(await disabledProxyGuide.getByTestId('copy-lan-ca-action-btn').count(), 0);
+  assert.equal(await disabledProxyGuide.getByTestId('lan-ca-picker').count(), 0);
   assert.equal(await disabledProxyGuide.getByTestId('copy-lan-ca-cmd-btn').count(), 0);
   await disabledProxyGuide.getByTestId('lan-ca-external-note').waitFor();
 });

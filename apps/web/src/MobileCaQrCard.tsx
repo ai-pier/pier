@@ -5,7 +5,13 @@ import { QRCodeSVG } from 'qrcode.react';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 
-export function MobileCaQrCard({ client, subject }: { client: PierClient; subject?: string }) {
+export function MobileCaQrCard({
+  client,
+  autoGenerate = false,
+}: {
+  client: PierClient;
+  autoGenerate?: boolean;
+}) {
   const { locale, pick } = useLocale();
   const { data, error, isPending, mutate, reset } = useMutation({
     mutationFn: () => client.createLanCaDownload(),
@@ -13,71 +19,97 @@ export function MobileCaQrCard({ client, subject }: { client: PierClient; subjec
     retry: false,
   });
   useEffect(() => {
+    if (autoGenerate) mutate();
+  }, [autoGenerate, mutate]);
+  useEffect(() => {
     if (!data) return;
     const timer = window.setTimeout(reset, data.expiresIn * 1000);
     return () => window.clearTimeout(timer);
   }, [data, reset]);
 
+  if (!data)
+    return (
+      <>
+        <button
+          type="button"
+          className="lan-ca-mini-btn"
+          data-testid="create-lan-ca-qr"
+          disabled={isPending}
+          onClick={() => mutate()}
+        >
+          {isPending
+            ? pick('正在生成…', 'Generating…')
+            : autoGenerate
+              ? pick('刷新二维码', 'Refresh QR code')
+              : pick('手机扫码下载根证书', 'Download CA on phone')}
+        </button>
+        {error && (
+          <div role="alert" className="lan-ca-error">
+            {problem(error, locale)}
+          </div>
+        )}
+      </>
+    );
+
   return (
-    <>
-      <button
-        type="button"
-        className="lan-ca-secondary-btn"
-        data-testid="create-lan-ca-qr"
-        disabled={isPending}
-        onClick={() => mutate()}
-      >
-        {isPending
-          ? pick('正在生成…', 'Generating…')
-          : data
-            ? pick('重新生成二维码', 'New QR code')
-            : pick('手机扫码下载根证书', 'Download CA on phone')}
-      </button>
-      {error && (
-        <p role="alert" className="lan-ca-feedback is-err">
-          {problem(error, locale)}
-        </p>
-      )}
-      {data && (
-        <div className="lan-ca-qr" data-testid="lan-ca-qr">
+    <div className="lan-ca-qr" data-testid="lan-ca-qr">
+      <div className="lan-ca-qr-split">
+        <div className="lan-ca-qr-box">
           <QRCodeSVG
             value={data.url}
-            size={184}
+            size={164}
             marginSize={4}
             level="M"
-            title={pick('手机扫码下载根证书', 'Scan to download the Root CA')}
+            title={pick('用手机自带相机扫码', 'Scan with your phone camera')}
           />
-          <div className="lan-ca-meta">
-            <strong>
-              {pick(
-                `同一局域网扫码，${data.expiresIn} 秒内可切换浏览器，最多下载 6 次`,
-                `Scan on this LAN for up to 6 downloads within ${data.expiresIn} seconds`,
-              )}
-            </strong>
-            <span>
-              {pick(
-                '临时链接使用 HTTP。安装前请将系统证书详情中的完整 SHA-256 证书指纹与下方值逐位核对。无法核对或不一致时请勿安装，改用可信渠道传送电脑下载的证书。',
-                'This temporary link uses HTTP. Compare the full SHA-256 fingerprint in the system certificate details with the value below. If you cannot verify a match, stop and transfer the certificate from this computer over a trusted channel.',
-              )}
-            </span>
-            {subject && <code>{subject}</code>}
-            <span>{pick('证书指纹 SHA-256', 'Certificate SHA-256')}</span>
-            <code className="lan-ca-qr-fingerprint" data-testid="lan-ca-qr-fingerprint">
-              {data.fingerprint}
-            </code>
-            <span>
-              {pick(
-                'Android 在系统设置中安装 CA 证书后彻底退出并重开浏览器。iOS 用 Safari 下载描述文件，点「更多详情」，确认仅包含这 1 个 AI Pier 根证书且指纹与上方一致，再点「安装」。然后在「关于本机 → 证书信任设置」启用完全信任。',
-                'On Android, install the CA in Settings and fully restart the browser. On iOS, download in Safari and tap More Details. Tap Install only if the profile contains just this one AI Pier root certificate and its fingerprint matches the value above. Then enable full trust in About → Certificate Trust Settings.',
-              )}
-            </span>
-            <details>
-              <summary>{pick('查看临时下载地址', 'Show temporary URL')}</summary>
-              <code>{data.url}</code>
-            </details>
+          <div>
+            {pick(`${data.expiresIn} 秒有效`, `Valid for ${data.expiresIn}s`)}
+            <button
+              type="button"
+              className="lan-ca-mini-btn"
+              data-testid="create-lan-ca-qr"
+              onClick={() => mutate()}
+            >
+              {pick('刷新', 'Refresh')}
+            </button>
           </div>
         </div>
-      )}
-    </>
+        <div className="lan-ca-qr-steps">
+          <div>
+            <strong>{pick('用手机自带相机扫码', 'Scan with your phone camera')}</strong>
+            <small>
+              {pick(
+                '保持手机与电脑在同一可信局域网。若用微信或飞书扫码，按提示切到系统浏览器。',
+                'Use the same trusted network. From WeChat or Lark, switch to your system browser.',
+              )}
+            </small>
+          </div>
+          <div>
+            <strong>{pick('按手机上的机型向导完成授权', 'Follow the steps for your phone')}</strong>
+            <small>
+              {pick(
+                '页面会自动识别 iPhone / 小米 / 华为 / OPPO / vivo / 三星，约 30 秒完成。',
+                'The guide detects your phone. Setup takes about 30 seconds.',
+              )}
+            </small>
+          </div>
+          <div>
+            <strong>
+              {pick('添加到主屏幕，随时像原生 App 一样使用', 'Add AI Pier to your Home Screen')}
+            </strong>
+            <small>
+              {pick(
+                '每台手机只需配置一次，后续自动保持可用。',
+                'Set up each phone once and launch it like any other app.',
+              )}
+            </small>
+          </div>
+        </div>
+      </div>
+      <details className="lan-ca-details">
+        <summary>{pick('查看链接', 'Show link')}</summary>
+        <code>{data.url}</code>
+      </details>
+    </div>
   );
 }

@@ -635,11 +635,11 @@ test('only an admin on a hub can issue a LAN CA QR download, while authenticated
       assert.deepEqual(Buffer.from(lines.join(''), 'base64'), cert.raw);
       const escaped = { ...ca, subject: '<script>&"\'' };
       assert.match(buildLanCaMobileConfig(escaped), /&lt;script&gt;&amp;&quot;&apos;/);
-      const html = renderLanCaMobileGuideHtml(escaped, {
+      const html = renderLanCaMobileGuideHtml({
         path: '/test',
         workspaceOrigin: 'javascript:alert(1)',
       });
-      assert.doesNotMatch(html, /javascript:|<script>&|PRIVATE KEY/);
+      assert.doesNotMatch(html, /javascript:|<script>&|PRIVATE KEY|<a id="workspace"/);
       await assert.rejects(new PierClient({ baseUrl }).createLanCaBrowserTicket(), { status: 401 });
       for (const ext of ['mobileconfig', 'cer', 'crt']) {
         const url = baseUrl + prefix + 'ca.' + ext;
@@ -749,15 +749,22 @@ test('only an admin on a hub can issue a LAN CA QR download, while authenticated
       assert.equal(guide.headers.get('x-content-type-options'), 'nosniff');
       for (const text of [
         status.origin!,
-        ca.subject,
-        ca.fingerprint,
-        '系统证书详情中的完整 SHA-256 证书指纹',
-        '更多详情',
+        '3 步完成授权并添加到主屏幕',
+        '必做 · 容易漏',
         '证书信任设置',
         '从存储设备安装',
         '仍然安装',
       ])
         assert.ok(html.includes(text), text);
+      assert.doesNotMatch(html, /SHA-256|指纹|短标识|Local Root CA|pier expose lan ca/i);
+      for (const value of [
+        ca.subject,
+        ca.subject.slice(-8),
+        ca.fingerprint,
+        ca.fingerprint.replaceAll(':', '').slice(0, 8),
+      ]) {
+        assert.ok(!html.includes(value));
+      }
       assert.doesNotMatch(html, /PRIVATE KEY|extra local content|<a [^>]*\bdownload\b/);
       assert.equal((await fetch(ticket.url + '/')).status, 200);
       for (const [path, mime, body] of [
@@ -1569,21 +1576,26 @@ test(
     assert.equal(downloadedCert.ca, true);
     assert.equal(downloadedCert.fingerprint256, lanTls.caCertificate()?.fingerprint);
     await caGuide.getByTestId('lan-ca-download-ok').waitFor();
-    await caGuide.getByTestId('lan-ca-fingerprint').waitFor();
+    const noCertificateDetails =
+      /SHA-256|指纹|短标识|Local Root CA|pier expose lan ca|(?:[0-9a-f]{2}:){31}[0-9a-f]{2}|\b[0-9a-f]{8}\b/i;
+    assert.doesNotMatch((await caGuide.textContent())!, noCertificateDetails);
+    await caGuide.getByTestId('lan-ca-picker').click();
     await caGuide.getByTestId('lan-ca-tab-windows').click();
     await caGuide.getByTestId('lan-ca-steps-windows').waitFor();
+    await caGuide.getByTestId('lan-ca-picker').click();
     await caGuide.getByTestId('lan-ca-tab-macos').click();
     await caGuide.getByTestId('copy-lan-ca-cmd-btn').waitFor();
 
     // An unauthenticated phone can download the exact same CA without contacting the TLS origin.
-    await dialog.getByTestId('create-lan-ca-qr').click();
+    assert.equal(await dialog.getByTestId('lan-ca-qr').count(), 0);
+    await dialog.getByRole('button', { name: '手机扫码下载根证书' }).click();
     const qr = dialog.getByTestId('lan-ca-qr');
     await qr.locator('svg').waitFor();
     await qr.locator('summary').click();
     const url = new URL(await qr.locator('details code').innerText());
     assert.equal(url.hostname, detectedIp);
     assert.equal(url.protocol, 'http:');
-    assert.ok((await qr.innerText()).includes(downloadedCert.fingerprint256));
+    assert.doesNotMatch(await qr.innerText(), noCertificateDetails);
     const phone = await browser.newPage({
       viewport: { width: 390, height: 844 },
       userAgent: 'Mozilla/5.0 (Linux; Android 14; HONOR) MicroMessenger/8',
@@ -1595,13 +1607,41 @@ test(
     assert.equal(await phone.locator('#workspace').getAttribute('href'), expectedOrigin);
     await phone.locator('#copy-link').click();
     assert.equal(await phone.locator('#copy-link').textContent(), '已复制');
+    const picker = phone.locator('#device');
+    assert.equal(await picker.innerText(), '华为 / 荣耀 ▾');
+    assert.equal(await phone.locator('nav').isVisible(), false);
+    assert.doesNotMatch(await phone.locator('body').innerText(), noCertificateDetails);
+    await phone.evaluate(() => {
+      document.addEventListener('copy', () => {
+        const input = document.activeElement as HTMLTextAreaElement;
+        document.body.dataset.copied = input.value.slice(input.selectionStart, input.selectionEnd);
+      });
+    });
+    await phone.locator('#copy-term').click();
+    assert.equal(await phone.locator('body').getAttribute('data-copied'), '从存储设备安装');
+    const [alternate] = await Promise.all([
+      phone.waitForEvent('download'),
+      phone.locator('#android a[href$=".cer"]').click(),
+    ]);
+    assert.deepEqual(await readFile(await alternate.path()), downloadedCert.raw);
     assert.equal(await phone.locator('nav button').count(), 7);
     for (const colorScheme of ['light', 'dark'] as const) {
       await phone.emulateMedia({ colorScheme });
       for (const width of [320, 390, 430]) {
         await phone.setViewportSize({ width, height: 844 });
         for (const id of ['ios', 'xiaomi', 'huawei', 'oppo', 'vivo', 'samsung', 'stock']) {
+          await picker.click();
+          assert.equal(await phone.locator('nav button:visible').count(), 7);
+          assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), width);
           await phone.locator('[data-id="' + id + '"]').click();
+          assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+          assert.equal(await phone.locator('section:visible').count(), 3);
+          if (id !== 'ios') {
+            assert.equal(
+              await phone.locator('#term').innerText(),
+              id === 'huawei' ? '从存储设备安装' : 'CA 证书',
+            );
+          }
           assert.ok(await phone.locator(id === 'ios' ? '#ios' : '#android').isVisible());
           assert.equal(
             await phone.evaluate(() => document.documentElement.scrollWidth - innerWidth),
@@ -1627,6 +1667,9 @@ test(
     });
     await iphone.goto(url.href + '/');
     assert.ok(await iphone.locator('#ios').isVisible());
+    assert.equal(await iphone.locator('#device').innerText(), 'iPhone ▾');
+    assert.match(await iphone.locator('#ios').innerText(), /必做 · 容易漏/);
+    assert.equal(await iphone.locator('#workspace').innerText(), '已完成，打开 AI Pier 工作区 →');
     assert.equal(await iphone.locator('#embedded').isVisible(), false);
     const [profile] = await Promise.all([
       iphone.waitForEvent('download'),
@@ -1651,13 +1694,63 @@ test(
       settings.waitForResponse(hubUrl + '/api/devices'),
       settings.locator('[data-command-id="install-guide"]').click(),
     ]);
-    await settings.setViewportSize({ width: 390, height: 844 });
     const control = settings.getByTestId('settings-pwa-status');
-    await control.getByTestId('create-lan-ca-qr').click();
+    const desktopTarget = control.getByRole('button', { name: '装到这台电脑' });
+    const phoneTarget = control.getByRole('button', { name: '装到手机' });
+    await desktopTarget.waitFor();
     assert.equal(await control.getAttribute('data-status'), 'manual');
-    await control.getByTestId('lan-ca-qr-fingerprint').waitFor();
+    assert.equal(await desktopTarget.getAttribute('aria-pressed'), 'true');
+    assert.equal(await control.getByTestId('download-lan-ca-btn').count(), 0);
+    await control.getByTestId('toggle-lan-ca-guide-btn').click();
     await control.getByTestId('download-lan-ca-btn').waitFor();
-    assert.ok(await control.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    let generated = 0;
+    settings.on('request', (request) => {
+      if (request.url().endsWith('/lan-exposure/ca-download') && request.method() === 'POST')
+        generated++;
+    });
+    await phoneTarget.click();
+    const settingsQr = control.getByTestId('lan-ca-qr');
+    await settingsQr.locator('svg').waitFor();
+    assert.equal(generated, 1);
+    assert.equal(await control.getByTestId('download-lan-ca-btn').isVisible(), false);
+    assert.equal(await settingsQr.locator('details code').isVisible(), false);
+    assert.match(await settingsQr.innerText(), /180 秒有效/);
+    assert.doesNotMatch((await control.textContent())!, noCertificateDetails);
+    const firstUrl = await settingsQr.locator('details code').textContent();
+    assert.ok(firstUrl);
+    await settingsQr.getByRole('button', { name: '刷新' }).click();
+    await settingsQr
+      .locator('details code')
+      .filter({ hasNotText: firstUrl })
+      .waitFor({ state: 'attached' });
+    assert.equal(generated, 2);
+    await settingsQr.locator('summary').click();
+    for (const width of [1440, 390]) {
+      await settings.setViewportSize({ width, height: 844 });
+      for (const theme of ['light', 'dark']) {
+        await settings.evaluate((value) => {
+          document.documentElement.dataset.theme = value;
+        }, theme);
+        assert.ok(
+          await control.evaluate(
+            (el) =>
+              el.scrollWidth <= el.clientWidth &&
+              document.documentElement.scrollWidth === innerWidth,
+          ),
+        );
+        assert.equal(
+          await settingsQr.evaluate(
+            (el) =>
+              el.querySelector('.lan-ca-qr-steps')!.getBoundingClientRect().top >=
+              el.querySelector('svg')!.getBoundingClientRect().bottom,
+          ),
+          width === 390,
+        );
+      }
+    }
+    await desktopTarget.click();
+    assert.equal(await settingsQr.count(), 0);
+    await control.getByTestId('download-lan-ca-btn').waitFor();
     await settings.evaluate(() => {
       window.dispatchEvent(
         Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
@@ -1666,18 +1759,38 @@ test(
         }),
       );
     });
-    await settings
-      .locator('[data-status="prompt-ready"] [data-testid="create-lan-ca-qr"]')
-      .waitFor();
+    await control.getByTestId('settings-install-pwa-btn').waitFor();
+    await phoneTarget.waitFor();
     await settings.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
-    await settings.locator('[data-status="installed"] [data-testid="create-lan-ca-qr"]').waitFor();
+    await control.getByText(/已作为独立应用运行/).waitFor();
+    await phoneTarget.click();
+    await settingsQr.locator('svg').waitFor();
+    assert.equal(generated, 3);
     await settings.close();
 
     const member = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await member.goto(hubUrl + '/#token=member');
     await member.getByTestId('mobile-tab-more').click();
     const guideEntry = member.getByTestId('mobile-install-guide-btn');
-    assert.equal(await guideEntry.innerText(), '添加到主屏幕');
+    await guideEntry.getByText('添加到主屏幕', { exact: true }).waitFor();
+    await member.evaluate(() => {
+      window.dispatchEvent(
+        Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
+          prompt: async () => {
+            document.body.dataset.prompted = 'yes';
+          },
+          userChoice: Promise.resolve({ outcome: 'dismissed' }),
+        }),
+      );
+    });
+    await member.getByTestId('mobile-install-pwa-btn').click();
+    assert.equal(await member.locator('body').getAttribute('data-prompted'), 'yes');
+    assert.equal(await guideEntry.locator('strong').innerText(), '添加到主屏幕');
+    assert.doesNotMatch(await guideEntry.innerText(), /证书|授权/);
+    await guideEntry.click();
+    await member.getByTestId('settings-pwa-status').waitFor();
+    assert.equal(await member.getByTestId('toggle-lan-ca-guide-btn').count(), 0);
+    assert.equal(await member.getByText('装到手机', { exact: true }).count(), 0);
     await member.close();
 
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');

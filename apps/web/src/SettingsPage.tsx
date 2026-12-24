@@ -39,8 +39,8 @@ type SettingItem =
   | {
       id: string;
       kind: 'custom';
-      title: string;
-      description: string;
+      title?: string;
+      description?: string;
       control: ReactNode;
       keywords?: string;
     };
@@ -150,22 +150,14 @@ export function SettingsPage({
           ? [
               {
                 id: 'desktop-app',
-                title: pick(
-                  '安装应用与证书（电脑 / 手机）',
-                  'Install app & certificates (desktop / mobile)',
-                ),
+                title: '',
                 items: [
                   {
                     id: 'pwa-install',
                     kind: 'custom' as const,
-                    title: pick('独立应用窗口（PWA）', 'Standalone app (PWA)'),
-                    description: pick(
-                      '可添加到手机主屏幕，或在电脑上固定到任务栏或程序坞。本机 127.0.0.1 授权或开启远程密码登录可在重开窗口时自动保持登录态。',
-                      'Add AI Pier to your Home Screen or pin it to your Dock or taskbar. Local 127.0.0.1 authorization or password login persists sessions across restarts.',
-                    ),
                     keywords:
-                      'pwa 手机 电脑 主屏幕 扫码 iOS Android 桌面 应用 安装 独立窗口 快捷方式 程序坞 任务栏 证书 根证书 https 信任 ca ssl tls standalone desktop app install dock taskbar certificate trust',
-                    control: <PwaInstallControl pwa={pwa} client={client} />,
+                      '安装 AI Pier 独立应用 安装应用与证书 pwa 手机 电脑 主屏幕 扫码 iOS Android 桌面 独立窗口 快捷方式 程序坞 任务栏 根证书 https 信任 ca ssl tls 系统消息推送 standalone desktop app install dock taskbar certificate trust',
+                    control: <PwaInstallControl key="pwa-install" pwa={pwa} client={client} />,
                   },
                 ],
               },
@@ -291,8 +283,8 @@ export function SettingsPage({
 
   const matchesItem = (item: SettingItem) =>
     [
-      item.title,
-      item.description,
+      item.title ?? '',
+      item.description ?? '',
       item.keywords ?? '',
       ...(item.kind === 'radio' ? item.choices.map((c) => c.label) : []),
     ].some(matches);
@@ -449,8 +441,9 @@ export function SettingsPage({
               )}
               {current.groups.map((group) => (
                 <section className="settings-group" key={group.id} id={`setting-group-${group.id}`}>
-                  <h2>{group.title}</h2>
+                  {group.title && <h2>{group.title}</h2>}
                   {group.items.map((item) => {
+                    if (item.kind === 'custom' && !item.title) return item.control;
                     const titleId = `setting-${item.id}-title`;
                     const descId = `setting-${item.id}-description`;
                     return (

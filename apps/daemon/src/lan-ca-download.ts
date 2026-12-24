@@ -38,7 +38,7 @@ export async function startLanCaDownload(
   { workspaceOrigin }: { workspaceOrigin?: string },
 ) {
   const path = `/${randomBytes(24).toString('base64url')}`;
-  const html = renderLanCaMobileGuideHtml(ca, { path, workspaceOrigin });
+  const html = renderLanCaMobileGuideHtml({ path, workspaceOrigin });
   let requests = 0;
   let reads = 0;
   let downloads = 0;

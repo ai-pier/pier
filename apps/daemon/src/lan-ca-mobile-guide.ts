@@ -66,10 +66,13 @@ ${escapeXml(data)}
 </plist>`;
 }
 
-export function renderLanCaMobileGuideHtml(
-  ca: LanCaInfo,
-  { path, workspaceOrigin }: { path: string; workspaceOrigin?: string },
-): string {
+export function renderLanCaMobileGuideHtml({
+  path,
+  workspaceOrigin,
+}: {
+  path: string;
+  workspaceOrigin?: string;
+}): string {
   const origin =
     workspaceOrigin?.startsWith('https://') && URL.canParse(workspaceOrigin)
       ? new URL(workspaceOrigin)
@@ -84,11 +87,9 @@ export function renderLanCaMobileGuideHtml(
       ? origin.origin
       : null;
   const base = escapeXml(path);
-  const shortId =
-    ca.subject.match(/\b[0-9A-F]{8}$/i)?.[0] ?? ca.fingerprint.replaceAll(':', '').slice(0, 8);
   const brands = ANDROID_BRAND_GUIDES.map(
     (guide) =>
-      `<button data-id="${guide.id}" data-pattern="${escapeXml(guide.pattern.source)}" data-path="${escapeXml(guide.system + ' · ' + guide.path)}">${escapeXml(guide.label)}</button>`,
+      `<button data-id="${guide.id}" data-pattern="${escapeXml(guide.pattern.source)}" data-system="${escapeXml(guide.system)}" data-path="${escapeXml(guide.path)}">${escapeXml(guide.label)}</button>`,
   ).join('');
   return `<!doctype html>
 <html lang="zh-CN">
@@ -96,59 +97,92 @@ export function renderLanCaMobileGuideHtml(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>AI Pier · 手机安装指引</title>
+<title>安装 AI Pier</title>
 <style>
-:root{color-scheme:light dark;--bg:#f3f6fa;--card:#fff;--ink:#182238;--sub:#465773;--line:#dae1ec;--link:#1753bc;--info:#eaf3ff;--warn:#fff2d6;--alert:#854400}
-@media(prefers-color-scheme:dark){:root{--bg:#10151e;--card:#1b2331;--ink:#eff4ff;--sub:#c0cce0;--line:#37445c;--link:#9ac5ff;--info:#1c3452;--warn:#392d1c;--alert:#ffd289}}
+:root{color-scheme:light dark;--bg:#eef1f5;--card:#fff;--subtle:#f5f7fa;--ink:#111827;--sub:#4b5563;--muted:#6b7280;--line:#e5e7eb;--border:#d1d5db;--accent:#18181b;--inverse:#fff;--logo:#111827;--blue:#2563eb;--link:#1d4ed8;--info:#eff6ff;--edge:#bfdbfe;--warn:#fffbeb;--amber:#fcd34d;--alert:#92400e}
+@media(prefers-color-scheme:dark){
+:root{--bg:#0b0e14;--card:#141821;--subtle:#1b212e;--ink:#f3f4f6;--sub:#cbd5e1;--muted:#94a3b8;--line:#262f40;--border:#374151;--accent:#f3f4f6;--inverse:#111827;--logo:#2563eb;--blue:#3b82f6;--link:#93c5fd;--info:#3b82f624;--edge:#60a5fa52;--warn:#f59e0b24;--amber:#fbbf2459;--alert:#fde68a}}
 *{box-sizing:border-box}
-body{margin:0 auto;max-width:520px;padding:18px 14px 32px;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
-h1{font-size:22px;margin:0}p,ol{margin:10px 0}ol{padding-left:1.5em}li{margin:8px 0}li::marker{color:var(--link);font-weight:bold}
-section,aside{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-top:14px}
-nav{display:flex;gap:7px;flex-wrap:wrap;margin-top:12px}
-button,a{font:inherit;color:var(--link);cursor:pointer}
-button{background:var(--card);border:1px solid var(--line);border-radius:24px;font-size:14px;padding:8px 12px}
-a{display:block;padding:8px 0}
-.primary,button[aria-pressed=true]{background:#225dc8;color:white;border-color:transparent}
-.primary{border-radius:12px;padding:12px;text-decoration:none;text-align:center;font-weight:600}
-aside,strong{color:var(--alert)}aside{background:var(--warn);margin:0 0 12px}
-.info{background:var(--info);border-radius:10px;padding:12px;margin:0 0 12px}
-small,code{color:var(--sub);font-size:13px}code{display:block;word-break:break-all}
-#workspace{margin-top:16px}textarea{max-width:100%;font-size:16px}
+[hidden]{display:none}
+body,main,section{display:flex;flex-direction:column;gap:12px}
+body{margin:0 auto;max-width:520px;padding:16px 16px 24px;background:var(--bg);color:var(--ink);font:12px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}
+button,a{font:inherit;cursor:pointer;color:var(--link);text-decoration:none}
+button{padding:4px 12px;border:1px solid var(--line);border-radius:99px;background:var(--card);color:var(--sub)}
+header,aside,.search,h2,.row{display:flex;align-items:center;gap:10px}
+header{padding:4px 2px}
+.logo,.icon,h2 span{flex:none;display:grid;place-items:center}
+.logo{width:34px;height:34px;border-radius:10px;background:var(--logo);color:white}
+h1,h2,p{margin:0}
+h1{font-size:17px;line-height:1.25}
+header div,p{color:var(--muted)}
+header h1{color:var(--ink)}
+#device,#copy-link{flex:none;white-space:nowrap;font-weight:600;color:var(--ink);border-color:var(--border)}
+#device{margin-left:auto;padding:6px 11px}
+nav{display:flex;flex-wrap:wrap;gap:6px;padding:10px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+button[aria-pressed=true],#workspace,#finish h2 span{background:var(--accent);color:var(--inverse);border-color:var(--accent)}
+section{padding:16px;border-radius:16px;border:1px solid var(--line);background:var(--card)}
+h2{gap:9px;font-size:14.5px;font-weight:650}
+h2 span{width:22px;height:22px;border-radius:50%;font-size:12px;font-weight:700}
+.primary,#workspace{display:flex;align-items:center;justify-content:center;min-height:46px;border-radius:12px;font-size:15px;font-weight:650;text-align:center}
+.primary,h2 span,#copy-term{background:var(--blue);color:white}
+p{text-align:center;margin-top:-4px}
+.row{align-items:flex-start;gap:11px;padding:11px 12px;border-radius:12px;background:var(--subtle);color:var(--sub)}
+.icon{width:28px;height:28px;border-radius:8px;background:var(--card);border:1px solid var(--line);font-size:14px}
+.row b{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13.5px;color:var(--ink);margin-bottom:2px}
+.row small{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:99px;background:#d97706;color:white}
+.must,aside{background:var(--warn);border:1px solid var(--amber)}
+aside{color:var(--alert);padding:10px 12px;border-radius:12px;font-size:12.5px;font-weight:550}
+#copy-link{padding:5px 8px;border-radius:7px;font-size:12px}
+.search{justify-content:space-between;gap:8px;padding:8px 8px 8px 13px;background:var(--info);border:1px solid var(--edge);border-radius:12px;color:var(--link);font-size:15px}
+#copy-term{flex:none;border:0;border-radius:8px;padding:7px 14px;font-size:12.5px;font-weight:600}
+.path{background:var(--subtle);border-radius:10px;color:var(--sub);padding:9px 11px}
+.path b{color:var(--ink)}
+#android section:last-child p{text-align:left;font-size:11.5px}
+#finish{padding:14px 16px;gap:8px}
+#workspace{min-height:44px;border-radius:11px;font-size:14px}
+#finish p{margin:0}
+textarea{width:100%;font-size:16px}
+@media(max-width:360px){body{padding:12px}header,.search{gap:6px}#device,#copy-term{padding:6px 8px}.search{padding-left:8px;font-size:14px}}
 </style>
 </head>
 <body>
-<aside id="embedded" hidden>请点右上角「⋯」选择在 Safari / 系统浏览器中打开。内置浏览器可能拦截下载。
-<button id="copy-link">复制当前引导链接</button></aside>
-<h1>AI Pier · 手机安装指引</h1>
-<small>安装前请用可信电脑核对完整的 SHA-256 证书指纹。机型不符时可手动切换。</small>
-<nav aria-label="手机系统和品牌"><button data-id="ios">iPhone / iPad</button>${brands}</nav>
-<section id="ios">
-<a class="primary" href="${base}/${LAN_CA_MOBILECONFIG_FILENAME}">下载配置描述文件 (.mobileconfig)</a>
-<a href="${base}/${LAN_CA_DOWNLOAD_FILENAME}">下载本地根证书 (.crt)</a>
-<ol>
-<li>请在 Safari 中下载，弹出「允许下载配置描述文件」时点「允许」。</li>
-<li>打开系统「设置」，点顶部「已下载描述文件」（或「通用 → VPN 与设备管理」），点「更多详情」。确认仅包含这 1 个 AI Pier 根证书，且完整 SHA-256 证书指纹与可信电脑一致，再点「安装」。</li>
-<li><strong>最容易漏</strong> · 打开「设置 → 通用 → 关于本机 → 证书信任设置」，打开对应根证书的完全信任开关。</li>
-<li>回到 Safari 打开工作区，点底部「分享 ↑ → 添加到主屏幕」。</li>
-</ol>
+<aside id="embedded" hidden><span>请点右上角「⋯」，在系统浏览器中打开后再下载 ↗</span><button id="copy-link">复制链接</button></aside>
+<header>
+<span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4.5 7.5 12 3.5l7.5 4v9L12 20.5l-7.5-4v-9Z"/><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/><path d="M12 3.5v5.9M19.5 7.5l-5.2 3.1M4.5 16.5l5.2-3.1" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+<div><h1>安装 AI Pier</h1>3 步完成授权并添加到主屏幕</div>
+<button id="device" aria-expanded="false" aria-controls="models">iPhone ▾</button>
+</header>
+<nav id="models" aria-label="手机系统和品牌" hidden><button data-id="ios">iPhone / iPad</button>${brands}</nav>
+<main id="ios">
+<section>
+<h2><span>1</span>下载本机安全描述文件</h2>
+<a class="primary" href="${base}/${LAN_CA_MOBILECONFIG_FILENAME}">⬇ 下载并打开系统安装提示</a>
+<p>在 Safari 弹窗中点「允许」 · <a href="${base}/${LAN_CA_DOWNLOAD_FILENAME}">备用证书 (.crt)</a></p>
 </section>
-<section id="android" hidden>
-<div class="info"><b>通用 1 秒直达法</b><br>打开系统「设置」，顶栏直接搜「<b id="term"></b>」。
-<button id="copy-term">复制搜索词</button></div>
-<a class="primary" href="${base}/${LAN_CA_DOWNLOAD_FILENAME}">下载本地根证书 (.crt)</a>
-<a href="${base}/${LAN_CA_CER_FILENAME}">备用下载 (.cer) · 文件选择器中 .crt 灰置时改下 .cer</a>
-<small>Android 11+ 限制网页直接启动 CA 安装器，请在设置中手动导入。</small>
-<ol>
-<li>前置要求：手机需已设锁屏密码。下载上方证书，在设置中搜索，或按以下路径查找。<p id="path"></p></li>
-<li>从「下载」选择证书。系统弹窗「网络可能会受到监控」属正常提示，核对指纹无误后点「仍然安装」。</li>
-<li><strong>必须从后台彻底划掉并重开浏览器</strong>，再打开工作区。仅刷新页面可能无效。</li>
-<li>Chrome 右上角「⋮ → 安装应用 / 添加到主屏幕」，Edge 底部「≡ → 添加到手机」，国产浏览器底部菜单选「添加到主屏幕」，也可在工作区点「更多 → 安装独立应用」。</li>
-</ol>
+<section>
+<h2><span>2</span>在系统「设置」点 2 下完成授权</h2>
+<div class="row"><span class="icon">⚙️</span><div><b>安装描述文件</b>打开「设置」→ 点最顶部<strong>「已下载描述文件」</strong>→ 点右上角安装（若顶部未出现，进「通用 → VPN 与设备管理」）</div></div>
+<div class="row must"><span class="icon">🛡️</span><div><b>开启完全信任 <small>必做 · 容易漏</small></b><strong>设置 → 通用 → 关于本机 → 证书信任设置</strong> → 打开 AI Pier 开关</div></div>
 </section>
-<section><b>${escapeXml(ca.subject)}</b><br>短标识 · ${escapeXml(shortId)}
-<p>本页通过临时 HTTP 提供。请将系统证书详情中的完整 SHA-256 证书指纹与可信电脑上显示的值核对。<strong>无法核对或不一致时请勿安装。</strong>请改用可信渠道传送电脑下载的证书。</p>
-<code>${escapeXml(ca.fingerprint)}</code></section>
-${workspace ? `<a id="workspace" class="primary" href="${escapeXml(workspace)}">装好证书并重开浏览器后，点此打开 AI Pier 工作区</a>` : ''}
+</main>
+<main id="android" hidden>
+<section>
+<h2><span>1</span>下载安全证书到手机</h2>
+<a class="primary" href="${base}/${LAN_CA_DOWNLOAD_FILENAME}">⬇ 下载安全证书 (.crt)</a>
+<p>文件选择器里如变灰不可点？<a href="${base}/${LAN_CA_CER_FILENAME}">改下 .cer 备用版</a></p>
+</section>
+<section>
+<h2><span>2</span>打开手机「设置」搜索导入</h2>
+<div class="search"><strong>🔍 <span id="term"></span></strong><button id="copy-term">复制搜索词</button></div>
+<div class="path"><b id="system"></b><span id="path"></span></div>
+<p>需已设锁屏密码，导入时若提示「网络可能会受到监控」，点「仍然安装」即可。</p>
+</section>
+</main>
+<section id="finish">
+<h2><span>3</span><b id="finish-title"></b></h2>
+${workspace ? `<a id="workspace" href="${escapeXml(workspace)}"></a>` : ''}
+<p id="finish-note"></p>
+</section>
 <script>${LAN_CA_MOBILE_GUIDE_SCRIPT}</script>
 </body></html>`;
 }
@@ -157,25 +191,40 @@ export const LAN_CA_MOBILE_GUIDE_SCRIPT = `
 const byId = id => document.getElementById(id);
 const ua = navigator.userAgent;
 const tabs = Array.from(document.querySelectorAll('nav button'));
+const device = byId('device');
 byId('embedded').hidden = !${IN_APP_BROWSER}.test(ua);
 const text = document.createElement('textarea');
 text.readOnly = true;
+function showModels(show) {
+  byId('models').hidden = !show;
+  device.setAttribute('aria-expanded', String(show));
+}
+device.onclick = () => showModels(byId('models').hidden);
 function select(tab) {
   text.remove();
+  byId('copy-link').textContent = '复制链接';
   const id = tab.dataset.id;
+  const apple = id === 'ios';
+  device.textContent = (apple ? 'iPhone' : tab.textContent) + ' ▾';
+  showModels(false);
   for (const item of tabs) item.setAttribute('aria-pressed', String(tab === item));
-  byId('ios').hidden = id !== 'ios';
-  byId('android').hidden = id === 'ios';
+  byId('ios').hidden = !apple;
+  byId('android').hidden = apple;
+  byId('system').textContent = apple ? '' : tab.dataset.system + ' 手动路径：';
   byId('path').textContent = tab.dataset.path || '';
   byId('term').textContent = id === 'huawei' ? '从存储设备安装' : 'CA 证书';
   byId('copy-term').textContent = '复制搜索词';
+  byId('finish-title').textContent = apple ? '打开并添加到主屏幕' : '彻底划掉重开浏览器，再打开';
+  const workspace = byId('workspace');
+  if (workspace) workspace.textContent = apple ? '已完成，打开 AI Pier 工作区 →' : '重开后打开 AI Pier 工作区 →';
+  byId('finish-note').textContent = apple ? '打开后点 Safari 底部「分享 ↑ → 添加到主屏幕」' : '进入后点浏览器菜单「安装应用 / 添加到主屏幕」';
 }
 for (const tab of tabs) tab.onclick = () => select(tab);
 const ios = /iPhone|iPad|iPod/i.test(ua) || (/Mac/i.test(navigator.platform) && navigator.maxTouchPoints > 1);
 select(ios ? tabs[0] : tabs.find(tab => tab.dataset.pattern && new RegExp(tab.dataset.pattern,'i').test(ua)) || tabs[tabs.length-1]);
 function copy(button, value) {
   text.value = value;
-  button.after(text);
+  button.parentElement.after(text);
   text.select();
   text.setSelectionRange(0, value.length);
   if (document.execCommand?.('copy')) {
