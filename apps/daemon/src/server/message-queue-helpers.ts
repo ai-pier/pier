@@ -55,10 +55,21 @@ export function buildAuthoritativeQueuedSender(input: {
   }
 
   if (input.internalSenderMeta?.kind) {
-    const label = normalizeQueuedSenderLabel(input.internalSenderMeta.label);
+    const internalLabel = normalizeQueuedSenderLabel(input.internalSenderMeta.label);
+    if (input.internalSenderMeta.kind === 'user') {
+      const principalLabel = readPrincipalDisplayLabel(input.principal);
+      const label =
+        principalLabel && internalLabel
+          ? normalizeQueuedSenderLabel(`${principalLabel} · ${internalLabel}`)
+          : (principalLabel ?? internalLabel);
+      return {
+        kind: 'user',
+        ...(label && { label }),
+      };
+    }
     return {
       kind: input.internalSenderMeta.kind,
-      ...(label && { label }),
+      ...(internalLabel && { label: internalLabel }),
     };
   }
 

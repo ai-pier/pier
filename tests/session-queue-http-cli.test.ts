@@ -14,6 +14,11 @@ import {
   type PendingQuestion,
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import {
+  pluginProtocolVersion,
+  type PierPlugin,
+  type PierPluginServerHost,
+} from '../packages/core/src/plugin.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -161,7 +166,17 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
     ],
     () => true,
   );
-  const server = buildServer({ service, journal, policy });
+  let pluginHost: PierPluginServerHost | undefined;
+  const probePlugin: PierPlugin = {
+    protocolVersion: pluginProtocolVersion,
+    id: 'test-system-queue-probe',
+    name: 'Test System Queue Probe',
+    version: '1.0.0',
+    server(host) {
+      pluginHost = host;
+    },
+  };
+  const server = buildServer({ service, journal, policy, plugins: [probePlugin] });
   t.after(async () => {
     releaseSendGate?.();
     await server.close();
@@ -370,14 +385,62 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
   assert.equal(concurrentReceipt.queued, true);
   assert.ok(concurrentReceipt.queuedId);
 
-  // Release first send -> both messages deliver cleanly in FIFO order!
+  // Plugin host.sendSystemMessage({ queueIfBusy: true, sender }) also queues cleanly while busy!
+  assert.ok(pluginHost);
+  const sysReqId = randomUUID();
+  const sysReceipt = await pluginHost!.sendSystemMessage(
+    targetId,
+    '定时巡检系统排队消息',
+    sysReqId,
+    {
+      queueIfBusy: true,
+      sender: { kind: 'cron', label: '巡检任务' },
+    },
+  );
+  assert.equal(sysReceipt.queued, true);
+  assert.ok(sysReceipt.queuedId);
+
+  // Trusted plugin requestAs with senderKind: 'user' combines authoritative principal displayName + action label
+  const trustedUserReqId = randomUUID();
+  const trustedUserReceipt = await pluginHost!.requestAs<{
+    queued?: boolean;
+    queuedId?: string;
+  }>(
+    { id: 'alice', role: 'user', metadata: { displayName: 'Alice Wang' } },
+    {
+      origin: 'automation',
+      senderKind: 'user',
+      senderLabel: '人工拍板',
+      method: 'POST',
+      url: `/api/sessions/${encodeURIComponent(targetId)}/messages`,
+      payload: {
+        text: '人工拍板决定：继续推进',
+        requestId: trustedUserReqId,
+        delivery: { mode: 'queue' },
+      },
+    },
+  );
+  assert.equal(trustedUserReceipt.queued, true);
+  assert.ok(trustedUserReceipt.queuedId);
+
+  const busyQueue = await adminClient.sessionQueue(targetId);
+  const sysItem = busyQueue.items.find((item) => item.id === sysReceipt.queuedId);
+  assert.equal(sysItem?.sender?.kind, 'cron');
+  assert.equal(sysItem?.sender?.label, '巡检任务');
+  const trustedUserItem = busyQueue.items.find((item) => item.id === trustedUserReceipt.queuedId);
+  assert.equal(trustedUserItem?.sender?.kind, 'user');
+  assert.equal(trustedUserItem?.sender?.label, 'Alice Wang · 人工拍板');
+
+  // Release first send -> all 4 messages deliver cleanly in FIFO order!
   onSendEntered = undefined;
   holdSendGate = undefined;
   releaseSendGate?.();
 
-  await waitFor(() => delivered.length === 2);
+  await waitFor(() => delivered.length === 4);
   assert.match(delivered[0]!.text, /请同步检查边界条件/);
   assert.match(delivered[0]!.text, /<pier-peer-message /);
   assert.equal(delivered[1]!.text, '并发抢锁自动排队消息');
+  assert.equal(delivered[2]!.text, '定时巡检系统排队消息');
+  assert.equal(delivered[3]!.text, '人工拍板决定：继续推进');
   await waitFor(async () => (await adminClient.sessionQueue(targetId)).items.length === 0);
 });

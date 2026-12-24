@@ -40,6 +40,7 @@ export function ThreadTopEscalations({
   const [busyId, setBusyId] = useState('');
   const [busyDecisionKey, setBusyDecisionKey] = useState('');
   const [actionError, setActionError] = useState('');
+  const [queuedNotice, setQueuedNotice] = useState('');
   const [expandedReasons, setExpandedReasons] = useState<Record<string, boolean>>({});
   const [collapsedCards, setCollapsedCards] = useState<Record<string, boolean>>({});
   const [compactExpanded, setCompactExpanded] = useState(false);
@@ -51,6 +52,7 @@ export function ThreadTopEscalations({
 
   useEffect(() => {
     setActionError('');
+    setQueuedNotice('');
     setCompactExpanded(false);
     setCompactError('');
     setPendingResolves(loadPendingResolveMap());
@@ -96,7 +98,7 @@ export function ThreadTopEscalations({
     return childAll.find((d) => d.worktreeManaged);
   }, [workspace.delegations, session.id]);
 
-  if (entries.length === 0 && !compactDelegation) return null;
+  if (entries.length === 0 && !compactDelegation && !queuedNotice) return null;
 
   async function handleStatusAction(d: MatterDelegation, nextStatus: EscalationStatusAction) {
     if (busyId) return;
@@ -167,14 +169,27 @@ export function ThreadTopEscalations({
     setBusyId(d.id);
     setBusyDecisionKey(busyKey);
     setActionError('');
+    setQueuedNotice('');
     try {
-      await client.resolveDelegationEscalation(d.id, {
+      const res = await client.resolveDelegationEscalation(d.id, {
         requestId,
         escalationRevision,
         target,
         ...decision,
       });
       clearPendingForDelegation(d.id);
+      if (res.receipt?.queued || res.receipt?.queuedId) {
+        const pos = res.receipt.queuePosition;
+        setQueuedNotice(
+          isEn
+            ? pos
+              ? `Decision queued (#${pos}); it will be delivered automatically when the current turn finishes.`
+              : 'Decision queued; it will be delivered automatically when the current turn finishes.'
+            : pos
+              ? `已加入队列（#${pos}），本轮结束后自动投递。`
+              : '已加入队列，本轮结束后自动投递。',
+        );
+      }
       await refreshWorkspaceNow();
       host.refreshCatalog();
     } catch (err) {
@@ -374,13 +389,30 @@ export function ThreadTopEscalations({
           )}
         </div>
       )}
-      {entries.length > 0 && (
+      {(entries.length > 0 || queuedNotice) && (
         <section
           className="matter-escalation-strip"
           data-testid="thread-escalation-strip"
           aria-label={isEn ? 'Matter escalations requiring decision' : '事项待拍板队列'}
         >
           <div className="matter-escalation-stack">
+            {queuedNotice && (
+              <div
+                className="matter-esc-queued"
+                role="status"
+                data-testid="escalation-queued-notice"
+              >
+                <span>{queuedNotice}</span>
+                <button
+                  type="button"
+                  className="matter-esc-error-close"
+                  aria-label={isEn ? 'Dismiss notice' : '关闭提示'}
+                  onClick={() => setQueuedNotice('')}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+            )}
             {actionError && (
               <div className="matter-esc-error" role="alert" data-testid="escalation-action-error">
                 <span>{actionError}</span>

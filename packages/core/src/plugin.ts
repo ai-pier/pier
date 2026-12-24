@@ -512,7 +512,11 @@ export interface PierPluginServerHost {
     sessionId: string,
     text: string,
     requestId: string,
-    options?: { images?: readonly ReplyImage[] },
+    options?: {
+      images?: readonly ReplyImage[];
+      queueIfBusy?: boolean;
+      sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
+    },
   ): Promise<Receipt>;
   /** Create a local or remote native session via Pier's standard creation pipeline. */
   createSession(input: {

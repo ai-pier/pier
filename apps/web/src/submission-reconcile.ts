@@ -1,5 +1,10 @@
-import { parsePromptEnvelopes, type Message, type SessionMention } from '@ai-pier/core';
-import { sessionMentionLimits } from '@ai-pier/core';
+import {
+  parsePromptEnvelopes,
+  sessionMentionLimits,
+  type Activity,
+  type Message,
+  type SessionMention,
+} from '@ai-pier/core';
 import type { DraftImage } from './draft-images.ts';
 import type { Draft } from './draft-schema.ts';
 import { combineDraftText } from './draft-events.ts';
@@ -81,6 +86,19 @@ export function normalizeSubmissionText(text: string): string {
   return text.replace(/\r\n?/g, '\n').trim();
 }
 
+const AUTOMATED_USER_ENVELOPE =
+  /^\s*<pier-(?:[a-z0-9-]+-events|peer-message|(?:system|cron|automation|callback|notification)(?:-[a-z0-9-]+)?)(?:\s[^>]*)?>\r?\n/i;
+
+/**
+ * Identify structured automated callback / peer-forwarded messages stored under `role === 'user'`.
+ * Used to prevent automatic callbacks or cross-session deliveries from evicting an unlinked human send.
+ */
+export function isAutomatedOrForwardedUserMessage(text: string): boolean {
+  if (!text) return false;
+  if (parsePromptEnvelopes(text).peer) return true;
+  return AUTOMATED_USER_ENVELOPE.test(text);
+}
+
 function matchesOutgoingText(message: Message, normalizedTarget: string): boolean {
   if (!normalizedTarget) return false;
   if (normalizeSubmissionText(message.text) === normalizedTarget) return true;
@@ -94,6 +112,7 @@ function countLandedAttachmentsForUserMessage(messages: readonly Message[], inde
     let count = 0;
     for (const message of messages) {
       if (
+        !message.provisional &&
         message.role === 'user' &&
         message.sourceMessageId === target.sourceMessageId &&
         message.presentation?.kind === 'attachment' &&
@@ -109,13 +128,23 @@ function countLandedAttachmentsForUserMessage(messages: readonly Message[], inde
   // Scan contiguous user attachment messages immediately before/after the prompt within the same turn.
   for (let i = index - 1; i >= 0; i -= 1) {
     const candidate = messages[i];
-    if (candidate.role !== 'user' || candidate.presentation?.kind !== 'attachment') break;
+    if (
+      candidate.provisional ||
+      candidate.role !== 'user' ||
+      candidate.presentation?.kind !== 'attachment'
+    )
+      break;
     if (target.turnId !== undefined && candidate.turnId !== target.turnId) break;
     if (candidate.presentation.imageKey) count += 1;
   }
   for (let i = index + 1; i < messages.length; i += 1) {
     const candidate = messages[i];
-    if (candidate.role !== 'user' || candidate.presentation?.kind !== 'attachment') break;
+    if (
+      candidate.provisional ||
+      candidate.role !== 'user' ||
+      candidate.presentation?.kind !== 'attachment'
+    )
+      break;
     if (target.turnId !== undefined && candidate.turnId !== target.turnId) break;
     if (candidate.presentation.imageKey) count += 1;
   }
@@ -125,6 +154,7 @@ function countLandedAttachmentsForUserMessage(messages: readonly Message[], inde
 export function findEarliestMessageTimestamp(messages: readonly Message[]): number | undefined {
   let earliest: number | undefined;
   for (const message of messages) {
+    if (message.provisional) continue;
     const ms = parseMessageTimestamp(message.at);
     if (ms !== undefined && (earliest === undefined || ms < earliest)) {
       earliest = ms;
@@ -150,9 +180,17 @@ export function evaluateUnlinkedSubmission(input: {
   earliestMessageAt?: number;
   otherLocalRequestIds: ReadonlySet<string>;
   claimedMessageIds: ReadonlySet<string>;
+  sessionActivityState?: Activity['state'];
   now: number;
 }): UnlinkedEvaluation {
-  const { candidate, messages, otherLocalRequestIds, claimedMessageIds, now } = input;
+  const {
+    candidate,
+    messages,
+    otherLocalRequestIds,
+    claimedMessageIds,
+    sessionActivityState,
+    now,
+  } = input;
   if (candidate.status !== 'success') {
     return { autoSettled: false, unlinked: false, canManage: false };
   }
@@ -160,6 +198,7 @@ export function evaluateUnlinkedSubmission(input: {
   const submittedAt = isValidTimestamp(candidate.at) ? candidate.at : undefined;
   const hasImages = candidate.imageCount > 0;
   const normalizedTarget = normalizeSubmissionText(candidate.text);
+  const candidateIsAutomated = isAutomatedOrForwardedUserMessage(candidate.text);
 
   if (submittedAt !== undefined) {
     const earliestMessageAt = input.earliestMessageAt ?? findEarliestMessageTimestamp(messages);
@@ -177,14 +216,23 @@ export function evaluateUnlinkedSubmission(input: {
       };
     }
 
-    // (b) A strictly newer user turn (`> submittedAt + 5s`) already exists in authoritative history.
-    // For image-bearing sends whose native attachments have not landed yet, keep the local photo
-    // preview alive (relying on rule (c) once attachments land, rule (a) if history compacts past
-    // this send, or the bounded 15s timeout) instead of dropping it prematurely on a newer text turn.
-    if (!hasImages) {
+    // (b) A strictly newer *direct human* committed user turn (`> submittedAt + 5s`) already exists
+    // in authoritative history after the session has settled back to an inactive state.
+    // Never evict an unlinked local copy while the session is still running/waiting (rapid back-to-back
+    // sends can commit out of order) or because of provisional overlays, automated event callbacks,
+    // cross-session peer envelopes, or sibling local submissions.
+    const isActiveSession =
+      sessionActivityState === 'running' ||
+      sessionActivityState === 'waiting-approval' ||
+      sessionActivityState === 'waiting-input';
+    if (!hasImages && !isActiveSession) {
       for (const message of messages) {
+        if (message.provisional) continue;
         if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
         if (message.sourceMessageId === candidate.requestId) continue;
+        if (claimedMessageIds.has(message.id)) continue;
+        if (message.sourceMessageId && otherLocalRequestIds.has(message.sourceMessageId)) continue;
+        if (isAutomatedOrForwardedUserMessage(message.text)) continue;
         const msgAt = parseMessageTimestamp(message.at);
         if (msgAt === undefined || msgAt <= submittedAt + NEWER_USER_TURN_GRACE_MS) continue;
         return {
@@ -197,15 +245,17 @@ export function evaluateUnlinkedSubmission(input: {
     }
 
     // (c) Restart/lost-mapping: strict same normalized text within `[submittedAt - 5s, submittedAt + 120s]`,
-    // not bound to another local requestId and not already claimed.
+    // committed (never provisional), not bound to another local requestId and not already claimed.
     if (normalizedTarget.length > 0) {
       const windowStart = submittedAt - TEXT_MATCH_BEFORE_MS;
       const windowEnd = submittedAt + TEXT_MATCH_AFTER_MS;
       for (let i = 0; i < messages.length; i += 1) {
         const message = messages[i];
+        if (message.provisional) continue;
         if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
         if (claimedMessageIds.has(message.id)) continue;
         if (message.sourceMessageId && otherLocalRequestIds.has(message.sourceMessageId)) continue;
+        if (!candidateIsAutomated && isAutomatedOrForwardedUserMessage(message.text)) continue;
         const msgAt = parseMessageTimestamp(message.at);
         if (msgAt === undefined || msgAt < windowStart || msgAt > windowEnd) continue;
         if (!matchesOutgoingText(message, normalizedTarget)) continue;

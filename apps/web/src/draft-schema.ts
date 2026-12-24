@@ -77,6 +77,8 @@ export interface FailedSendRecord {
 
 export interface Draft {
   receiptClientId?: string;
+  queued?: boolean;
+  queuedId?: string;
   submittedAt?: number;
   images?: DraftImage[];
   mentions?: SessionMention[];
@@ -191,6 +193,9 @@ export function parseDraftRecord(raw: string): Draft | undefined {
       text: parsed.text,
       receiptClientId:
         typeof parsed.receiptClientId === 'string' ? parsed.receiptClientId : undefined,
+      queued: parsed.queued === true ? true : undefined,
+      queuedId:
+        typeof parsed.queuedId === 'string' && parsed.queuedId.trim() ? parsed.queuedId : undefined,
       submittedAt:
         typeof parsed.submittedAt === 'number' &&
         Number.isFinite(new Date(parsed.submittedAt).getTime())

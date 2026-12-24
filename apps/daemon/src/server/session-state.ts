@@ -1,8 +1,10 @@
 import {
   PierError,
   isPermissionModeWithinCeiling,
+  normalizeQueuedSenderLabel,
   replyImageLimits,
   type Detail,
+  type QueuedMessageSender,
   type Receipt,
   type ReplyImage,
   type ReplySettings,
@@ -14,7 +16,13 @@ import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { prepareReplyImages } from '../reply-images.ts';
 import { annotateSession } from '../session-annotations.ts';
-import { extractNativeIdFromSessionId, projectQueueOntoDetail } from '../session-queue-manager.ts';
+import { isBusyActivityState } from '../session-queue-dispatch.ts';
+import { computeQueueRequestDigest } from '../session-queue-types.ts';
+import {
+  extractNativeIdFromSessionId,
+  projectQueueOntoDetail,
+  type SessionQueueManager,
+} from '../session-queue-manager.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
 export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
@@ -247,6 +255,9 @@ export function createSessionState({ service, hub, journal, events, directory }:
     requestId: string,
     options?: {
       images?: readonly ReplyImage[];
+      queueIfBusy?: boolean;
+      sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
+      sessionQueue?: SessionQueueManager;
       beforeSend?: (effectiveSettings?: ReplySettings) => Promise<void>;
     },
   ): Promise<Receipt> {
@@ -257,20 +268,94 @@ export function createSessionState({ service, hub, journal, events, directory }:
     const policy = await resolvePermissionPolicy(sessionId, undefined);
     const effectiveSettings = policy.settings;
     await options?.beforeSend?.(effectiveSettings);
-    if (service instanceof FederatedService && parseRemote(sessionId)) {
-      const result = await dispatchRemoteMessage(
-        service,
+
+    const queue =
+      options?.queueIfBusy && options.sessionQueue?.enabled ? options.sessionQueue : undefined;
+    const isRemote = service instanceof FederatedService && Boolean(parseRemote(sessionId));
+    const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
+    const enqueueSystem = async (): Promise<Receipt> => {
+      if (!queue) {
+        throw new PierError('send_in_progress', '目标会话当前正在发送消息，请稍后再试。', 409);
+      }
+      const label = normalizeQueuedSenderLabel(options?.sender?.label);
+      const sender: QueuedMessageSender = {
+        kind: options?.sender?.kind ?? 'plugin',
+        ...(label && { label }),
+      };
+      const digest = computeQueueRequestDigest({
+        text,
+        imageFingerprints: preparedImages?.fingerprints,
+        settings: effectiveSettings,
+      });
+      const { receipt } = await queue.enqueue({
         sessionId,
         requestId,
-        { text, ...(images?.length && { images: [...images] }) },
-        effectiveSettings?.permissionMode,
-      );
-      return result.receipt;
+        payload: {
+          text,
+          ...(images?.length && { images: [...images] }),
+          ...(effectiveSettings && { settings: effectiveSettings }),
+          sender,
+          isHumanSend: false,
+          digest,
+        },
+      });
+      return receipt;
+    };
+
+    if (queue) {
+      const existingQueued = await journal.sessionQueue?.findByRequestId(requestId);
+      if (
+        existingQueued &&
+        (existingQueued.status === 'queued' || existingQueued.status === 'dispatching')
+      ) {
+        return enqueueSystem();
+      }
+      const observed = await events.observedActivityState?.(sessionId);
+      let busy =
+        isBusyActivityState(observed) ||
+        Boolean(await journal.hasActiveSend?.(sessionId)) ||
+        (await queue.hasActive(sessionId));
+      if (!busy && !isRemote && observed === undefined) {
+        try {
+          const snapshot = await service.read(sessionId, {
+            recentTurns: 1,
+            toolBodies: 'on-demand',
+          });
+          busy = isBusyActivityState(snapshot.session.activity.state);
+        } catch {
+          // Proceed to normal authorization/send path on read errors.
+        }
+      }
+      if (busy) {
+        return enqueueSystem();
+      }
+    }
+
+    if (isRemote && service instanceof FederatedService) {
+      try {
+        const result = await dispatchRemoteMessage(
+          service,
+          sessionId,
+          requestId,
+          { text, ...(images?.length && { images: [...images] }) },
+          effectiveSettings?.permissionMode,
+        );
+        options?.sessionQueue?.notifySessionIdleHint(sessionId);
+        return result.receipt;
+      } catch (error) {
+        if (
+          queue &&
+          error instanceof PierError &&
+          (error.code === 'send_in_progress' || error.code === 'session_in_use')
+        ) {
+          return enqueueSystem();
+        }
+        throw error;
+      }
     }
     if (await hub?.store.operationRoute(requestId)) {
       throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
     }
-    const preparedImages = images?.length ? await prepareReplyImages(images) : undefined;
     const { cwd, agent, deliver } = await service.prepareSend(
       sessionId,
       text,
@@ -278,20 +363,33 @@ export function createSessionState({ service, hub, journal, events, directory }:
       effectiveSettings,
       requestId,
     );
-    return journal.dispatch(
-      sessionId,
-      text,
-      requestId,
-      () => deliver(sessionStream(events, { id: sessionId, cwd, agent }, requestId)),
-      {
-        cwd,
-        kind: 'message',
-        ...(preparedImages?.fingerprints && { images: preparedImages.fingerprints }),
-        identitySettings: null,
-        ...(effectiveSettings && { settings: effectiveSettings }),
-        ...(policy.settings?.permissionMode && { permissionRevision: policy.permissionRevision }),
-      },
-    );
+    try {
+      const receipt = await journal.dispatch(
+        sessionId,
+        text,
+        requestId,
+        () => deliver(sessionStream(events, { id: sessionId, cwd, agent }, requestId)),
+        {
+          cwd,
+          kind: 'message',
+          ...(preparedImages?.fingerprints && { images: preparedImages.fingerprints }),
+          identitySettings: null,
+          ...(effectiveSettings && { settings: effectiveSettings }),
+          ...(policy.settings?.permissionMode && { permissionRevision: policy.permissionRevision }),
+        },
+      );
+      options?.sessionQueue?.notifySessionIdleHint(sessionId);
+      return receipt;
+    } catch (error) {
+      if (
+        queue &&
+        error instanceof PierError &&
+        (error.code === 'send_in_progress' || error.code === 'session_in_use')
+      ) {
+        return enqueueSystem();
+      }
+      throw error;
+    }
   }
 
   async function verifyShareableSession(id: string) {

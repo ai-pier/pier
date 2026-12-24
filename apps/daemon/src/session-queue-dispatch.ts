@@ -66,12 +66,11 @@ export function isDetailQueueable(detail: Detail): boolean {
   if (detail.queueableTurnId || detail.steerableTurnId) return true;
   if (detail.access.reasonCode === 'session_in_use') return true;
   const state = detail.session.activity.state;
-  if (state === 'running' || state === 'waiting-approval' || state === 'waiting-input') {
-    return (
-      detail.access.reasonCode !== 'ownership_conflict' &&
-      detail.access.reasonCode !== 'ownership_unavailable' &&
-      detail.access.reasonCode !== 'native_context_unavailable'
-    );
+  if (
+    (state === 'waiting-approval' || state === 'waiting-input') &&
+    detail.access.reasonCode === undefined
+  ) {
+    return true;
   }
   return false;
 }
