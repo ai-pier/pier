@@ -181,6 +181,7 @@ export function ParallelMatterTree({
       let directSelected = false;
       let directSessionTs = '';
       let directLive = false;
+      let hasUnarchivedCoordinator = false;
 
       for (const b of directBindings) {
         const s = allById.get(b.sessionId);
@@ -198,6 +199,7 @@ export function ParallelMatterTree({
         }
         if (s.id === selectedSessionId) directSelected = true;
         if (b.role === 'coordinator' && b.workState !== 'archived') {
+          hasUnarchivedCoordinator = true;
           if (isCoordinatorUnread(b, coordReadAt)) directUnread = true;
           directSessionTs = maxTimestamp(directSessionTs, b.lastReplyAt);
         }
@@ -229,6 +231,7 @@ export function ParallelMatterTree({
 
       const directHot =
         pinnedOrder.has(matterId) ||
+        hasUnarchivedCoordinator ||
         directLive ||
         directUnread ||
         directSelected ||

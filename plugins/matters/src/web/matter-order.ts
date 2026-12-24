@@ -12,7 +12,6 @@ export type MatterOrderMode = 'fixed' | 'recent';
 export const COORD_GROUPS_COLLAPSED_STORAGE_KEY = 'pier.matters.sidebar.coordGroupsCollapsed.v1';
 export const COORD_GROUP_BY_MATTER_STORAGE_KEY = 'pier.matters.sidebar.coordGroupByMatter.v1';
 export const MATTER_ORDER_MODE_STORAGE_KEY = 'pier.matters.sidebar.matterOrderMode.v1';
-export const COORD_DONE_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.coordDoneExpanded.v1';
 
 const orderModeListeners = new Set<() => void>();
 const groupByMatterListeners = new Set<() => void>();
@@ -150,12 +149,4 @@ export function writeCoordCollapsedMap(map: Readonly<Record<string, boolean>>) {
     return;
   }
   writeStorageMap(COORD_GROUPS_COLLAPSED_STORAGE_KEY, cleaned);
-}
-
-export function readCoordDoneExpanded(): boolean {
-  return readStorageString(COORD_DONE_EXPANDED_STORAGE_KEY) === '1';
-}
-
-export function writeCoordDoneExpanded(expanded: boolean) {
-  writeStorageString(COORD_DONE_EXPANDED_STORAGE_KEY, expanded ? '1' : '');
 }

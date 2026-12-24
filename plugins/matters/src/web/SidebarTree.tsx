@@ -202,46 +202,29 @@ export function SidebarTree(props: SidebarProps) {
     [standaloneSignalSource],
   );
 
-  const { activeCoordinatorEntries, doneCoordinatorEntries } = useMemo(() => {
+  const activeCoordinatorEntries = useMemo(() => {
     const active: ActiveCoordinatorEntry[] = [];
-    const done: ActiveCoordinatorEntry[] = [];
     for (const b of matterModel.bindingBySession.values()) {
-      if (b.role !== 'coordinator' || b.workState === 'archived') continue;
+      if (!isActiveCoordinatorSession(b)) continue;
       const matter = matterModel.matterById.get(b.matterId);
       const s = allById.get(b.sessionId);
       if (!matter || !s) continue;
-      const del = matterModel.delegationByChild.get(b.sessionId);
-      const supervisedDelegations = matterModel.delegationsBySupervisor.get(b.sessionId);
       const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId);
       const hasSupervisedAttention = (needsHumanSupervised?.length ?? 0) > 0;
       const unread = isCoordinatorUnread(b, coordReadAt);
       const attention =
         isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) || hasSupervisedAttention;
       const running = isLiveRunning(s);
-      const isActive = isActiveCoordinatorSession(
-        s,
-        b,
-        del,
-        matterModel.needsHumanSessionIds,
-        dismissals,
-        {
-          supervisedDelegations,
-          needsHumanSupervised,
-          unread,
-        },
-      );
-      const entry: ActiveCoordinatorEntry = {
+      active.push({
         session: s,
         binding: b,
         matter,
         attention,
         unread,
         running,
-      };
-      if (isActive) active.push(entry);
-      else done.push(entry);
+      });
     }
-    const compareEntry = (a: ActiveCoordinatorEntry, b: ActiveCoordinatorEntry) => {
+    active.sort((a, b) => {
       const tier = (entry: ActiveCoordinatorEntry) =>
         entry.attention ? 0 : entry.unread ? 1 : entry.running ? 2 : 3;
       const tierDiff = tier(a) - tier(b);
@@ -249,19 +232,13 @@ export function SidebarTree(props: SidebarProps) {
       const timeA = maxTimestamp(a.binding.lastReplyAt, a.session.updatedAt);
       const timeB = maxTimestamp(b.binding.lastReplyAt, b.session.updatedAt);
       return compareMatterTimestamps(timeB, timeA) || a.session.id.localeCompare(b.session.id);
-    };
-    active.sort(compareEntry);
-    done.sort(compareEntry);
-    return { activeCoordinatorEntries: active, doneCoordinatorEntries: done };
+    });
+    return active;
   }, [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion]);
 
   const visibleCoordinatorEntries = useMemo(
     () => activeCoordinatorEntries.filter((e) => filteredById.has(e.session.id)),
     [activeCoordinatorEntries, filteredById],
-  );
-  const visibleDoneCoordinatorEntries = useMemo(
-    () => doneCoordinatorEntries.filter((e) => filteredById.has(e.session.id)),
-    [doneCoordinatorEntries, filteredById],
   );
   const coordSignalSource = hasActiveFilter ? visibleCoordinatorEntries : activeCoordinatorEntries;
   const coordinatorsAttentionCount = useMemo(
@@ -468,7 +445,7 @@ export function SidebarTree(props: SidebarProps) {
   }
 
   function renderCoordinatorsView() {
-    if (visibleCoordinatorEntries.length === 0 && visibleDoneCoordinatorEntries.length === 0) {
+    if (visibleCoordinatorEntries.length === 0) {
       return (
         <p className="matter-node-empty" data-testid="matter-coordinators-empty">
           {isEn ? 'No active coordinator sessions yet.' : '当前各活跃事项暂无主控会话'}
@@ -478,7 +455,6 @@ export function SidebarTree(props: SidebarProps) {
     return (
       <CoordinatorsByMatterList
         entries={visibleCoordinatorEntries}
-        doneEntries={visibleDoneCoordinatorEntries}
         rootMatters={rootMatters}
         matterModel={matterModel}
         isEn={isEn}

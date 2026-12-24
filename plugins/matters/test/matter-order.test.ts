@@ -25,6 +25,7 @@ import {
   MattersStore,
   PostgresMattersStore,
 } from '../src/index.ts';
+import { matterTools } from '../src/tools.ts';
 import {
   applyOptimisticMatterOrder,
   compareMattersFixed,
@@ -33,7 +34,7 @@ import {
   pruneCollapsedMap,
 } from '../src/web/matter-order.ts';
 import { createMatterReorderController } from '../src/web/matter-reorder-controller.ts';
-import { isActiveCoordinatorSession } from '../src/web/sidebar-model.ts';
+import { isActiveCoordinatorSession, isFocusVisibleSession } from '../src/web/sidebar-model.ts';
 
 function makeMatter(
   id: string,
@@ -178,11 +179,14 @@ test('matter-order pure helpers: fixed compare, same-scope root reorder, collaps
   assert.equal(nextSnap.matters.find((m) => m.id === 'm-2')?.updatedAt, m2.updatedAt);
 });
 
-test('isActiveCoordinatorSession surfaces done leads with live/needs-human child delegations or unread replies', () => {
-  const baseBinding = (workState: MatterSessionBinding['workState']): MatterSessionBinding => ({
+test('coordinator-never-auto-history: unarchived coordinators stay unconditionally focus-visible & active', () => {
+  const makeBinding = (
+    role: MatterSessionBinding['role'],
+    workState: MatterSessionBinding['workState'],
+  ): MatterSessionBinding => ({
     sessionId: 's-1',
     matterId: 'm-1',
-    role: 'coordinator',
+    role,
     contextMode: 'collaborate',
     workState,
     joinedAt: '2026-12-20T00:00:00.000Z',
@@ -190,78 +194,278 @@ test('isActiveCoordinatorSession surfaces done leads with live/needs-human child
   });
   const idle = makeSession('s-1', 'idle');
   const running = makeSession('s-1', 'running');
-  const attention = makeSession('s-1', 'waiting-approval');
   const emptyNeedsHuman = new Set<string>();
+  const completedDel = makeDelegation('completed');
+  const cancelledDel = makeDelegation('cancelled');
 
+  // Unarchived coordinator is ALWAYS focus-visible & active, even with legacy workState='done'
+  // or a historical completed/cancelled delegation.
   assert.equal(
-    isActiveCoordinatorSession(idle, baseBinding('active'), undefined, emptyNeedsHuman),
+    isFocusVisibleSession(idle, makeBinding('coordinator', 'active'), undefined, emptyNeedsHuman),
     true,
   );
   assert.equal(
-    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman),
-    false,
-  );
-  assert.equal(
-    isActiveCoordinatorSession(idle, baseBinding('archived'), undefined, emptyNeedsHuman),
-    false,
-  );
-
-  // Done lead resumes running or enters attention -> active.
-  assert.equal(
-    isActiveCoordinatorSession(running, baseBinding('done'), undefined, emptyNeedsHuman),
+    isFocusVisibleSession(idle, makeBinding('coordinator', 'done'), undefined, emptyNeedsHuman),
     true,
   );
   assert.equal(
-    isActiveCoordinatorSession(attention, baseBinding('done'), undefined, emptyNeedsHuman),
-    true,
-  );
-
-  // Done lead supervising an active / reviewing / waiting-approval / needs-human child -> active.
-  for (const status of ['active', 'reviewing', 'waiting-approval', 'needs-human'] as const) {
-    assert.equal(
-      isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
-        supervisedDelegations: [makeDelegation(status)],
-      }),
-      true,
-      `done lead supervising ${status} child must remain visible`,
-    );
-  }
-  assert.equal(
-    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
-      needsHumanSupervised: [makeDelegation('needs-human')],
-    }),
-    true,
-  );
-  // Done lead with unread reply -> active (never silently hidden).
-  assert.equal(
-    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
-      unread: true,
-    }),
-    true,
-  );
-  // Done lead with only closed child delegations and no unread -> folded.
-  assert.equal(
-    isActiveCoordinatorSession(idle, baseBinding('done'), undefined, emptyNeedsHuman, undefined, {
-      supervisedDelegations: [makeDelegation('completed'), makeDelegation('cancelled')],
-      unread: false,
-    }),
-    false,
-  );
-  // Archived coordinator stays excluded even if live/unread signals exist.
-  assert.equal(
-    isActiveCoordinatorSession(
-      running,
-      baseBinding('archived'),
-      undefined,
+    isFocusVisibleSession(
+      idle,
+      makeBinding('coordinator', 'active'),
+      completedDel,
       emptyNeedsHuman,
-      undefined,
-      {
-        supervisedDelegations: [makeDelegation('needs-human')],
-        unread: true,
-      },
     ),
+    true,
+  );
+  assert.equal(
+    isFocusVisibleSession(idle, makeBinding('coordinator', 'done'), cancelledDel, emptyNeedsHuman),
+    true,
+  );
+  assert.equal(isActiveCoordinatorSession(makeBinding('coordinator', 'active')), true);
+  assert.equal(isActiveCoordinatorSession(makeBinding('coordinator', 'done')), true);
+
+  // Explicitly archived coordinator or member is excluded from active leads.
+  assert.equal(isActiveCoordinatorSession(makeBinding('coordinator', 'archived')), false);
+  assert.equal(isActiveCoordinatorSession(makeBinding('member', 'active')), false);
+  assert.equal(
+    isFocusVisibleSession(idle, makeBinding('coordinator', 'archived'), undefined, emptyNeedsHuman),
     false,
   );
+  // Members marked done still fold into Completed & History when idle (and surface if running).
+  assert.equal(
+    isFocusVisibleSession(idle, makeBinding('member', 'done'), undefined, emptyNeedsHuman),
+    false,
+  );
+  assert.equal(
+    isFocusVisibleSession(running, makeBinding('member', 'done'), undefined, emptyNeedsHuman),
+    true,
+  );
+});
+
+test('coordinator_cannot_mark_done: SQLite, Postgres (PGlite), HTTP PATCH & MCP matter_session_note reject marking coordinator done while preserving legacy compatibility', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-coord-no-done-'));
+  const pg = new PGlite();
+  t.after(async () => {
+    await pg.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const makeExecutor = (runner: Pick<PGlite, 'query'>): PluginSqlExecutor => ({
+    async query<TRow extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      const res = await runner.query<TRow>(sql, params ? [...params] : undefined);
+      return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+    },
+  });
+  const dbCtx: PluginPostgresDatabaseContext = {
+    driver: 'postgres',
+    schema: 'public',
+    ...makeExecutor(pg),
+    async ping() {
+      return true;
+    },
+    async transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T> {
+      return pg.transaction((tx) => fn(makeExecutor(tx)));
+    },
+  };
+
+  const sqlite = new MattersStore(dir);
+  const postgres = new PostgresMattersStore(dbCtx);
+  await postgres.init();
+  t.after(async () => {
+    sqlite.close();
+    await postgres.close();
+  });
+
+  for (const [label, store] of [
+    ['sqlite', sqlite],
+    ['postgres', postgres],
+  ] as const) {
+    const m = await store.createMatter({ title: `Guard ${label}` });
+    await store.assignSession(m.id, {
+      sessionId: `coord-${label}`,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(m.id, {
+      sessionId: `member-${label}`,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+
+    // Rejects marking coordinator as done with 409 coordinator_cannot_mark_done.
+    await assert.rejects(
+      async () => await store.updateSessionIndex(`coord-${label}`, { workState: 'done' }),
+      { code: 'coordinator_cannot_mark_done', status: 409 },
+    );
+    assert.equal((await store.getBinding(`coord-${label}`))?.workState, 'active');
+
+    // Member can still be marked done normally.
+    const doneMember = await store.updateSessionIndex(`member-${label}`, { workState: 'done' });
+    assert.equal(doneMember.workState, 'done');
+
+    // Coordinator can still write summary/tags, toggle archived/active, and demote cleanly via handover.
+    const noted = await store.updateSessionIndex(`coord-${label}`, {
+      summary: 'Active coordinator progress',
+      tags: ['lead'],
+      indexedSessionUpdatedAt: '2026-12-24T12:00:00.000Z',
+    });
+    assert.equal(noted.summary, 'Active coordinator progress');
+    assert.equal(noted.workState, 'active');
+
+    const archived = await store.updateSessionIndex(`coord-${label}`, { workState: 'archived' });
+    assert.equal(archived.workState, 'archived');
+    const restored = await store.updateSessionIndex(`coord-${label}`, { workState: 'active' });
+    assert.equal(restored.workState, 'active');
+
+    // Handover still demotes old coordinator to role='member', workState='done'.
+    await store.handoverCoordinator(m.id, {
+      fromSessionId: `coord-${label}`,
+      toSessionId: `coord-next-${label}`,
+    });
+    const handedOver = await store.getBinding(`coord-${label}`);
+    assert.equal(handedOver?.role, 'member');
+    assert.equal(handedOver?.workState, 'done');
+  }
+
+  // Legacy DB row already having role='coordinator' AND work_state='done' remains compatible:
+  // summary/tags, restoring active, and archiving succeed; explicitly passing workState='done' still rejects 409.
+  const legacyMatter = sqlite.createMatter({ title: 'Legacy Done Coord' });
+  sqlite.assignSession(legacyMatter.id, {
+    sessionId: 'coord-legacy-done',
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  const rawDb = new DatabaseSync(join(dir, 'matters.sqlite'));
+  rawDb
+    .prepare("UPDATE matter_sessions SET work_state = 'done' WHERE session_id = ?")
+    .run('coord-legacy-done');
+  rawDb.close();
+
+  const updatedSummary = sqlite.updateSessionIndex('coord-legacy-done', {
+    summary: 'Legacy note still writable',
+    tags: ['legacy'],
+    indexedSessionUpdatedAt: '2026-12-24T13:00:00.000Z',
+  });
+  assert.equal(updatedSummary.summary, 'Legacy note still writable');
+  assert.equal(updatedSummary.workState, 'done');
+  assert.throws(() => sqlite.updateSessionIndex('coord-legacy-done', { workState: 'done' }), {
+    code: 'coordinator_cannot_mark_done',
+    status: 409,
+  });
+  assert.equal(
+    sqlite.updateSessionIndex('coord-legacy-done', { workState: 'active' }).workState,
+    'active',
+  );
+
+  // HTTP PATCH /api/matters/sessions/:id/index & MCP matter_session_note return 409 coordinator_cannot_mark_done.
+  const httpDir = join(dir, 'http-guard');
+  const now = new Date().toISOString();
+  const mockSessions = new Map<string, NativeSession>([
+    [
+      'http-coord',
+      {
+        nativeId: 'http-coord',
+        title: 'HTTP Lead',
+        cwd: httpDir,
+        updatedAt: now,
+        activity: { state: 'idle' },
+      },
+    ],
+    [
+      'http-member',
+      {
+        nativeId: 'http-member',
+        title: 'HTTP Worker',
+        cwd: httpDir,
+        updatedAt: now,
+        activity: { state: 'idle' },
+      },
+    ],
+  ]);
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [...mockSessions.values()];
+    },
+    async lookup(id) {
+      const s = mockSessions.get(id);
+      if (!s) throw new PierError('session_not_found', 'missing', 404);
+      return s;
+    },
+    async read(id) {
+      return { session: await this.lookup(id), messages: [], turns: [], access: { mode: 'reply' } };
+    },
+    async send(id) {
+      return { nativeId: id, turnId: 't-1' };
+    },
+  };
+  const service = new PierService([{ adapter, source: 'src' }], () => true);
+  const journal = new SendJournal(httpDir);
+  const daemon = buildServer({ service, journal, plugins: [createMattersPlugin()] });
+  const baseUrl = await daemon.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    await daemon.close();
+    journal.close();
+  });
+
+  const pierClient = new PierClient({ baseUrl, token: journal.token });
+  const matters = new MattersClient(pierClient);
+  const listed = (await service.list()).sessions;
+  const coordId = listed.find((s) => s.nativeId === 'http-coord')!.id;
+  const memberId = listed.find((s) => s.nativeId === 'http-member')!.id;
+  const httpMatter = await matters.createMatter({ title: 'HTTP Guard Matter' });
+  await matters.assignSessionMatter(httpMatter.id, {
+    sessionId: coordId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  await matters.assignSessionMatter(httpMatter.id, {
+    sessionId: memberId,
+    role: 'member',
+    contextMode: 'collaborate',
+  });
+
+  await assert.rejects(() => matters.updateMatterSessionIndex(coordId, { workState: 'done' }), {
+    code: 'coordinator_cannot_mark_done',
+    status: 409,
+  });
+
+  const noteTool = matterTools.find((tool) => tool.name === 'matter_session_note');
+  assert.ok(noteTool);
+  await assert.rejects(
+    async () =>
+      await noteTool.handler(
+        { sessionId: coordId, workState: 'done' },
+        {
+          access: 'read-write',
+          request: ({ method, url, payload }) =>
+            pierClient.requestJson(url, {
+              method,
+              ...(payload !== undefined && {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+              }),
+            }),
+        },
+      ),
+    { code: 'coordinator_cannot_mark_done', status: 409 },
+  );
+  // Member succeeds via MCP matter_session_note.
+  const memberRes = (await noteTool.handler(
+    { sessionId: memberId, workState: 'done', summary: 'Member done' },
+    {
+      access: 'read-write',
+      request: ({ method, url, payload }) =>
+        pierClient.requestJson(url, {
+          method,
+          ...(payload !== undefined && {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          }),
+        }),
+    },
+  )) as { binding: MatterSessionBinding };
+  assert.equal(memberRes.binding.workState, 'done');
 });
 
 test('createMatterReorderController: single-flight coalescing & failure refetch without stale prev clobber', async () => {

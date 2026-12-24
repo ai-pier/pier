@@ -399,7 +399,7 @@ const metadata = {
   matter_session_note: {
     title: '更新事项会话索引',
     description:
-      '深读或验收后回写短摘要、标签和工作状态。非空摘要默认使用当前会话更新时间，空摘要清除水位，空数组清除标签。仅写事项库。',
+      '深读或验收后回写短摘要、标签和工作状态。非空摘要默认使用当前会话更新时间，空摘要清除水位，空数组清除标签。workState="done" 仅用于已完结的成员子会话，不可用于主控会话。仅写事项库。',
 
     annotations: {
       readOnlyHint: false,

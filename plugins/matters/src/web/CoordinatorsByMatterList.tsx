@@ -15,7 +15,6 @@ import {
 } from '@dnd-kit/sortable';
 import type { Session } from '@ai-pier/core';
 import { compareMatterTimestamps, type Matter, type MatterSessionRole } from '../model.ts';
-import { Icon } from './Icon.tsx';
 import { findRootMatterId, maxTimestamp, type MatterModel } from './sidebar-model.ts';
 import { subscribeStorageKey } from './sidebar-storage.ts';
 import {
@@ -24,13 +23,11 @@ import {
   computeSameScopeReorderedRootIds,
   pruneCollapsedMap,
   readCoordCollapsedMap,
-  readCoordDoneExpanded,
   readCoordGroupByMatter,
   readMatterOrderMode,
   subscribeCoordGroupByMatter,
   subscribeMatterOrderMode,
   writeCoordCollapsedMap,
-  writeCoordDoneExpanded,
   writeCoordGroupByMatter,
   writeMatterOrderMode,
   type MatterOrderMode,
@@ -44,7 +41,6 @@ import type { ActiveCoordinatorEntry } from './SidebarFilteredView.tsx';
 
 export interface CoordinatorsByMatterListProps {
   entries: readonly ActiveCoordinatorEntry[];
-  doneEntries?: readonly ActiveCoordinatorEntry[];
   rootMatters?: readonly Matter[];
   matterModel: MatterModel;
   isEn: boolean;
@@ -79,7 +75,6 @@ function compareGroupRecent(a: CoordinatorMatterGroup, b: CoordinatorMatterGroup
 
 export function CoordinatorsByMatterList({
   entries,
-  doneEntries = [],
   rootMatters,
   matterModel,
   isEn,
@@ -95,7 +90,6 @@ export function CoordinatorsByMatterList({
   );
   const [groupByMatter, setGroupByMatter] = useState<boolean>(() => readCoordGroupByMatter());
   const [orderMode, setOrderMode] = useState<MatterOrderMode>(() => readMatterOrderMode());
-  const [doneExpanded, setDoneExpanded] = useState<boolean>(() => readCoordDoneExpanded());
 
   useEffect(
     () =>
@@ -241,14 +235,6 @@ export function CoordinatorsByMatterList({
     }
   };
 
-  const toggleDoneExpanded = () => {
-    setDoneExpanded((prev) => {
-      const next = !prev;
-      writeCoordDoneExpanded(next);
-      return next;
-    });
-  };
-
   return (
     <div
       className="matter-coordinators-list"
@@ -311,34 +297,6 @@ export function CoordinatorsByMatterList({
             }),
           )}
         </ul>
-      )}
-
-      {doneEntries.length > 0 && (
-        <div className="matter-history-group matter-coord-done-group">
-          <button
-            type="button"
-            className="matter-history-toggle"
-            data-testid="matter-coord-done-toggle"
-            aria-expanded={doneExpanded}
-            onClick={toggleDoneExpanded}
-          >
-            <Icon name={doneExpanded ? 'chevronDown' : 'chevronRight'} size={12} />
-            <span>{isEn ? 'Completed leads' : '已完成主控'}</span>
-            <span className="matter-node-count">{doneEntries.length}</span>
-          </button>
-          {doneExpanded && (
-            <ul className="session-list" data-testid="matter-coord-done-list">
-              {doneEntries.map(({ session, binding, matter }) =>
-                renderSessionItem(session, {
-                  matterTag: matter.title,
-                  replyPreview: binding.lastReplyPreview,
-                  muted: true,
-                  onRowClick: () => onMarkCoordinatorRead(session.id),
-                }),
-              )}
-            </ul>
-          )}
-        </div>
       )}
     </div>
   );

@@ -141,6 +141,13 @@ export function prepareSessionIndexUpdateValues(
   binding: MatterSessionBinding,
   input: UpdateMatterSessionIndexInput,
 ) {
+  if (binding.role === 'coordinator' && input.workState === 'done') {
+    throw new PierError(
+      'coordinator_cannot_mark_done',
+      '当前会话为事项主控，不能直接标为 done；主控应保持活跃，如需卸任请先执行主控交接或降级为成员，或由人工显式归档。',
+      409,
+    );
+  }
   const workState = input.workState === undefined ? binding.workState : input.workState;
   if (!matterSessionWorkStates.includes(workState)) {
     throw new PierError('invalid_request', '会话工作状态无效。', 400);

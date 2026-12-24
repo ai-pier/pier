@@ -318,12 +318,6 @@
   opacity: 1;
 }
 
-.matter-coord-done-group {
-  margin-top: 6px;
-  padding-top: 4px;
-  border-top: 1px solid var(--border-subtle);
-}
-
 @media (max-width: 760px) {
   .matter-coord-bar {
     min-height: 40px;
@@ -356,10 +350,6 @@
   .matter-coord-group-jump {
     width: 40px;
     height: 40px;
-  }
-
-  .matter-coord-done-group .matter-history-toggle {
-    min-height: 40px;
   }
 }
 

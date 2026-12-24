@@ -19,10 +19,10 @@ test('coordinator weighs preferences and existing work before opening a child', 
     assert.doesNotMatch(hint, /必须用|严禁|仅允许|主控直办/);
     if (hasMcp) {
       assert.match(hint, /session_send.*matter_assign.*归入再续聊.*matter_dispatch/);
-      assert.match(hint, /matter_session_note.*workState="done"/);
+      assert.match(hint, /matter_session_note.*workState="done".*仅用于已完结的成员子会话/);
     } else {
       assert.match(hint, /pier send --as-agent.*pier matter assign.*pier matter dispatch/);
-      assert.match(hint, /pier matter note.*--state done/);
+      assert.match(hint, /pier matter note.*--state done.*仅用于已完结的成员子会话/);
     }
   }
 });
