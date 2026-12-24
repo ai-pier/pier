@@ -136,6 +136,8 @@ function FileTypeIcon({ kind }: { kind: FileLinkIconKind }) {
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
           <path d="M14 2v6h6M8 13h8M8 17h5" />
         </>
+      ) : kind === 'directory' ? (
+        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
       ) : (
         <>
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -197,7 +199,10 @@ function FileLinkChip({
   label?: ReactNode;
   onOpen: (ref: FileLinkRef) => void;
 }) {
-  const kind = classifyFileLinkIcon(file.name);
+  const rawWithoutAnchor = file.rawHref.split(/[?#]/, 1)[0];
+  const kind = classifyFileLinkIcon(
+    rawWithoutAnchor.endsWith('/') || rawWithoutAnchor.endsWith('\\') ? `${file.name}/` : file.name,
+  );
   const lineSuffix = formatLineSuffix(file.startLine, file.endLine);
   const fullTarget = file.path + lineSuffix;
   const display = resolveFileChipDisplay(label, file, lineSuffix);

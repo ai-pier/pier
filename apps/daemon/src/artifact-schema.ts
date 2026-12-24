@@ -31,6 +31,16 @@ const textArtifactFields = {
   content: z.string().max(artifactLimits.textBytes),
 };
 
+const directoryEntrySchema = z
+  .object({
+    name: z.string().min(1).max(512),
+    path: z.string().min(1).max(4096),
+    kind: z.enum(['directory', 'file']),
+    size: z.number().int().nonnegative().optional(),
+    updatedAt: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
 export const sessionArtifactSchema = z
   .discriminatedUnion('kind', [
     z.object({ ...textArtifactFields, kind: z.literal('text') }).strict(),
@@ -57,8 +67,37 @@ export const sessionArtifactSchema = z
         dataBase64: z.string().min(1).max(maxPdfBase64Length),
       })
       .strict(),
+    z
+      .object({
+        path: z.string().min(1).max(4096),
+        name: z.string().min(1).max(512),
+        kind: z.literal('directory'),
+        entries: z.array(directoryEntrySchema).max(artifactLimits.directoryEntries),
+        totalCount: z.number().int().nonnegative(),
+        truncated: z.boolean(),
+        parentPath: z.string().min(1).max(4096).optional(),
+      })
+      .strict(),
   ])
   .superRefine((value, ctx) => {
+    if (value.kind === 'directory') {
+      if (value.totalCount < value.entries.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['totalCount'],
+          message: `totalCount (${value.totalCount}) cannot be smaller than entries.length (${value.entries.length})`,
+        });
+      }
+      if (value.truncated !== value.totalCount > value.entries.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['truncated'],
+          message: 'truncated must match whether totalCount exceeds entries.length',
+        });
+      }
+      return;
+    }
+
     if (value.kind === 'image' || value.kind === 'pdf') {
       const limit = value.kind === 'pdf' ? artifactLimits.pdfBytes : artifactLimits.imageBytes;
       const decodedBytes = exactBase64ByteLength(value.dataBase64);

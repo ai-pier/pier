@@ -55,8 +55,8 @@ export function describeArtifactError(error: unknown, locale: 'zh' | 'en'): Arti
       return {
         title: isEn ? 'Unsupported file target' : '无法预览该路径',
         detail: isEn
-          ? 'Only regular files can be previewed (directories and special files are blocked).'
-          : '仅支持预览常规文件（不支持目录或特殊设备文件）。',
+          ? 'Only regular files and directories can be previewed (special device files, FIFOs, and sockets are blocked).'
+          : '仅支持预览常规文件或目录（不支持特殊设备文件、命名管道或套接字）。',
         status,
         code,
         retryable: false,

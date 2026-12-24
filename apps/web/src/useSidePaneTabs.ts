@@ -1,21 +1,40 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { FileLinkRef } from '@ai-pier/react';
 import type { Session } from '@ai-pier/core';
 import type { SidePaneEntry } from './SidePaneHost.tsx';
 
 export function useSidePaneTabs(sessions: readonly Session[]) {
   const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
+  const entriesRef = useRef<SidePaneEntry[]>(sidePaneEntries);
+  entriesRef.current = sidePaneEntries;
   const [activeSideTabId, setActiveSideTabId] = useState<string>('');
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
 
   const openArtifactTab = useCallback((sourceSessionId: string, ref: FileLinkRef) => {
-    const id = `artifact:${sourceSessionId}:${ref.path}`;
+    const existingByPath = entriesRef.current.find(
+      (item) =>
+        item.kind === 'artifact' && item.sessionId === sourceSessionId && item.path === ref.path,
+    );
+    const id = existingByPath?.id ?? `artifact:${sourceSessionId}:${ref.path}`;
     setSidePaneEntries((prev) => {
-      const existing = prev.find((item) => item.id === id);
-      if (existing && existing.kind === 'artifact') {
+      const match =
+        prev.find(
+          (item) =>
+            item.kind === 'artifact' &&
+            item.sessionId === sourceSessionId &&
+            item.path === ref.path,
+        ) ?? prev.find((item) => item.id === id && item.kind === 'artifact');
+      if (match && match.kind === 'artifact') {
         return prev.map((item) =>
-          item.id === id && item.kind === 'artifact'
-            ? { ...item, name: ref.name, startLine: ref.startLine, endLine: ref.endLine }
+          item.id === match.id && item.kind === 'artifact'
+            ? {
+                ...item,
+                path: ref.path,
+                name: ref.name,
+                startLine: ref.startLine,
+                endLine: ref.endLine,
+                ...(item.path !== ref.path && { artifactKind: undefined, viewMode: 'preview' }),
+              }
             : item,
         );
       }
@@ -91,7 +110,7 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
       patch: Partial<
         Pick<
           Extract<SidePaneEntry, { kind: 'artifact' }>,
-          'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
+          'path' | 'startLine' | 'endLine' | 'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
         >
       >,
     ) => {

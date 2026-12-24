@@ -1299,10 +1299,15 @@ test('Task 5: secure file:// artifact preview (local + federated RPC, whitelist,
     });
   }
 
-  // 4. Directory -> 403, dangling symlink -> 404
-  await assert.rejects(() => alice.readArtifact(sessionId, subDir), {
+  // 4. Referenced directory -> safe directory listing over federated WSS RPC, dangling symlink -> 404
+  const dirArtifact = await alice.readArtifact(sessionId, subDir);
+  assert.equal(dirArtifact.kind, 'directory');
+  assert.equal(dirArtifact.name, 'subdir');
+  assert.equal(dirArtifact.truncated, false);
+  assert.equal(dirArtifact.parentPath, undefined);
+  await assert.rejects(() => bob.readArtifact(sessionId, subDir), {
     status: 403,
-    code: 'artifact_not_regular_file',
+    code: 'session_access_denied',
   });
   await assert.rejects(() => alice.readArtifact(sessionId, danglingSymlink), {
     status: 404,
@@ -1325,10 +1330,14 @@ test('Task 5: secure file:// artifact preview (local + federated RPC, whitelist,
     code: 'session_access_denied',
   });
 
-  // 7. External SessionGrant guest -> 403 share_scope_denied
+  // 7. External SessionGrant guest -> 403 share_scope_denied (both regular files and directories)
   const guestGrant = await hub.issueSessionGrant(sessionId, { mode: 'read-only' });
   const guestClient = new PierClient({ baseUrl, token: guestGrant.token });
   await assert.rejects(() => guestClient.readArtifact(sessionId, htmlFile), {
+    status: 403,
+    code: 'share_scope_denied',
+  });
+  await assert.rejects(() => guestClient.readArtifact(sessionId, subDir), {
     status: 403,
     code: 'share_scope_denied',
   });

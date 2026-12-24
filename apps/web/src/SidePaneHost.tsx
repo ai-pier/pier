@@ -49,6 +49,7 @@ function supportsSourceToggle(name: string, kind?: SessionArtifactKind): boolean
 }
 
 function artifactTabIcon(name: string, kind?: SessionArtifactKind): PierSidePaneTabIcon {
+  if (kind === 'directory') return 'directory';
   if (kind === 'html') return 'html';
   if (kind === 'markdown') return 'markdown';
   if (kind === 'image') return 'image';
@@ -98,7 +99,7 @@ export function SidePaneHost({
     patch: Partial<
       Pick<
         Extract<SidePaneEntry, { kind: 'artifact' }>,
-        'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
+        'path' | 'startLine' | 'endLine' | 'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
       >
     >,
   ): void;
@@ -199,16 +200,31 @@ export function SidePaneHost({
             viewMode={entry.viewMode}
             onViewModeChange={(viewMode) => onUpdateArtifact(entry.id, { viewMode })}
             onArtifactLoaded={(artifact) => {
-              if (artifact.kind !== entry.artifactKind || artifact.name !== entry.name) {
+              if (
+                artifact.kind !== entry.artifactKind ||
+                artifact.name !== entry.name ||
+                artifact.path !== entry.path
+              ) {
                 onUpdateArtifact(entry.id, {
                   artifactKind: artifact.kind,
                   name: artifact.name,
+                  path: artifact.path,
                 });
               }
             }}
             showToolbar={false}
             htmlSandboxUrl={appBase() + 'assets/pier-artifact-sandbox.html'}
             onOpenFile={(ref) => onOpenFile(entry.sessionId, ref)}
+            onNavigatePath={(nextPath, nextName) =>
+              onUpdateArtifact(entry.id, {
+                path: nextPath,
+                name: nextName,
+                startLine: undefined,
+                endLine: undefined,
+                viewMode: 'preview',
+                artifactKind: 'directory',
+              })
+            }
           />
         ),
       });

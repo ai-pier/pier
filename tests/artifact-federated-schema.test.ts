@@ -203,6 +203,108 @@ test('Federated sessionArtifactSchema enforces per-kind bounds, UTF-8/Base64 exa
     }).success,
     false,
   );
+
+  // Directory artifact schema: valid root & child payloads
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [
+        {
+          name: 'src',
+          path: '/tmp/repo/src',
+          kind: 'directory',
+          updatedAt: '2026-12-25T00:00:00.000Z',
+        },
+        {
+          name: 'README.md',
+          path: '/tmp/repo/README.md',
+          kind: 'file',
+          size: 42,
+          updatedAt: '2026-12-25T00:00:00.000Z',
+        },
+      ],
+      totalCount: 2,
+      truncated: false,
+    }).success,
+    true,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo/src',
+      name: 'src',
+      kind: 'directory',
+      entries: [{ name: 'index.ts', path: '/tmp/repo/src/index.ts', kind: 'file', size: 12 }],
+      totalCount: 250,
+      truncated: true,
+      parentPath: '/tmp/repo',
+    }).success,
+    true,
+  );
+
+  // Directory artifact schema rejections: count/truncated mismatch, >200 cap, extra fields
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a.txt', path: '/tmp/repo/a.txt', kind: 'file', size: 1 }],
+      totalCount: 0,
+      truncated: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a.txt', path: '/tmp/repo/a.txt', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: true,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a.txt', path: '/tmp/repo/a.txt', kind: 'file', size: 1 }],
+      totalCount: 2,
+      truncated: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: Array.from({ length: artifactLimits.directoryEntries + 1 }, (_, i) => ({
+        name: `f${i}.txt`,
+        path: `/tmp/repo/f${i}.txt`,
+        kind: 'file' as const,
+        size: 1,
+      })),
+      totalCount: artifactLimits.directoryEntries + 1,
+      truncated: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+      content: 'unexpected',
+    }).success,
+    false,
+  );
 });
 
 test('normalizeMath preserves multiline and escaped-paren CommonMark link destinations identically to backend AST extraction', () => {
