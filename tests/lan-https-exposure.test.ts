@@ -748,7 +748,7 @@ test('only an admin on a hub can issue a LAN CA QR download, while authenticated
       assert.equal(guide.headers.get('cache-control'), 'no-store');
       assert.equal(guide.headers.get('x-content-type-options'), 'nosniff');
       for (const text of [
-        status.origin!,
+        `<a id="workspace" href="${status.origin}/?install=1">`,
         '3 步完成授权并添加到主屏幕',
         '必做 · 容易漏',
         '证书信任设置',
@@ -1623,7 +1623,10 @@ test(
     await phone.goto(url.href);
     await phone.locator('#embedded').waitFor();
     assert.equal(await phone.locator('#term').textContent(), '从存储设备安装');
-    assert.equal(await phone.locator('#workspace').getAttribute('href'), expectedOrigin);
+    assert.equal(
+      await phone.locator('#workspace').getAttribute('href'),
+      `${expectedOrigin}/?install=1`,
+    );
     await phone.locator('#copy-link').click();
     assert.equal(await phone.locator('#copy-link').textContent(), '已复制');
     const picker = phone.locator('#device');

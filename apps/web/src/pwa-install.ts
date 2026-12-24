@@ -214,7 +214,10 @@ export function getLanCaDesktopFilename(
   baseFilename = DEFAULT_CA_FILENAME,
 ): string {
   const safeBase = SAFE_CA_FILENAME_RE.test(baseFilename) ? baseFilename : DEFAULT_CA_FILENAME;
-  const tag = caFingerprint?.replace(/[^0-9a-f]/gi, '').slice(0, 8).toLowerCase();
+  const tag = caFingerprint
+    ?.replace(/[^0-9a-f]/gi, '')
+    .slice(0, 8)
+    .toLowerCase();
   if (tag?.length !== 8) return safeBase;
   return safeBase.endsWith('.crt') ? `${safeBase.slice(0, -4)}-${tag}.crt` : `${safeBase}-${tag}`;
 }
@@ -393,6 +396,21 @@ export function dismissTrustedCert() {
   certTrustMarker('clear');
   justTrustedCert = false;
   recomputeSnapshot();
+}
+
+export function consumeInstallUrlIntent(): boolean {
+  if (
+    typeof window === 'undefined' ||
+    typeof location === 'undefined' ||
+    typeof history === 'undefined' ||
+    shareInUrl() ||
+    new URLSearchParams(location.search).get('install') !== '1'
+  )
+    return false;
+  const cleanUrl = new URL(location.href);
+  cleanUrl.searchParams.delete('install');
+  history.replaceState(history.state, '', cleanUrl);
+  return true;
 }
 
 function readManifestHref(): string | null {

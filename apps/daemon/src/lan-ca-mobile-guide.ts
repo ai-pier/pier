@@ -180,7 +180,7 @@ textarea{width:100%;font-size:16px}
 </main>
 <section id="finish">
 <h2><span>3</span><b id="finish-title"></b></h2>
-${workspace ? `<a id="workspace" href="${escapeXml(workspace)}"></a>` : ''}
+${workspace ? `<a id="workspace" href="${escapeXml(workspace + '/?install=1')}"></a>` : ''}
 <p id="finish-note"></p>
 </section>
 <script>${LAN_CA_MOBILE_GUIDE_SCRIPT}</script>

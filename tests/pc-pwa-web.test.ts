@@ -796,8 +796,10 @@ test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     t.after(() => context.close());
     const page = await context.newPage();
-    await page.goto(base + '/examples/');
+    await page.goto(base + '/examples/?install=1');
     await page.locator('.nav-rail').waitFor();
+    assert.equal(new URL(page.url()).search, '?install=1');
+    assert.equal(await page.getByTestId('install-app-dialog').count(), 0);
     await page.evaluate(() => {
       const evt = new Event('beforeinstallprompt', { cancelable: true }) as Event & {
         prompt(): Promise<void>;
@@ -895,15 +897,57 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   hubPort = addr.port;
   const exposed = await lanTls.enable({ host: '127.0.0.1', port: tlsPort });
   assert.equal(exposed.caAvailable, true);
+  assert.ok(exposed.pin);
 
+  // Chromium's Service Worker fetch needs the fixture's certificate trusted too.
+  const spki = Buffer.from(exposed.pin, 'base64url').toString('base64');
   const browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    args: [`--ignore-certificate-errors-spki-list=${spki}`],
   });
   t.after(async () => {
     await browser.close();
     await lanTls.close();
     await server.close();
     await rm(dir, { recursive: true, force: true });
+  });
+
+  const pendingCert = () => localStorage.getItem('ai-pier.pwa.cert-untrusted');
+  await t.test('a fresh phone opens the guide once after login unless installed', async () => {
+    const phone = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+      userAgent: 'Android 14 Chrome/131',
+    });
+    phone.setDefaultTimeout(8000);
+    const dialog = phone.getByTestId('install-app-dialog');
+    const password = journal.generatedPassword();
+    assert.ok(password);
+    await phone.goto(`${exposed.origin}/?install=1`);
+    await phone.getByLabel('工作区密码').fill(password);
+    await phone.waitForFunction(() => navigator.serviceWorker.ready);
+    assert.equal(phone.url(), `${exposed.origin}/?install=1`);
+    assert.equal(await dialog.count(), 0);
+    assert.equal(await phone.evaluate(pendingCert), null);
+    await phone.evaluate(() => history.replaceState({ fromGuide: true }, ''));
+    await phone.getByRole('button', { name: '登录', exact: true }).click();
+    await dialog.waitFor();
+    assert.equal(phone.url(), `${exposed.origin}/`);
+    assert.equal(await dialog.getByTestId('pwa-just-trusted').count(), 0);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await phone.waitForFunction(() => !history.state?.pierOverlay);
+    assert.deepEqual(await phone.evaluate(() => history.state), { fromGuide: true });
+    await phone.reload();
+    await phone.getByTestId('mobile-tab-more').waitFor();
+    assert.equal(await dialog.count(), 0);
+
+    await phone.addInitScript(() => {
+      Object.defineProperty(navigator, 'standalone', { value: true });
+    });
+    await phone.goto(`${exposed.origin}/?install=1&keep=yes#more=1`);
+    await phone.waitForURL(`${exposed.origin}/?keep=yes#more=1`);
+    await phone.getByTestId('mobile-more-page').waitFor();
+    assert.equal(await dialog.count(), 0);
+    await phone.close();
   });
 
   const context = await browser.newContext({
@@ -1170,18 +1214,31 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   }
   await mobile.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
   await mobile.reload();
-  await entry.getByText(/固定到手机主屏幕/).waitFor();
-  await entry.click();
   await group.getByTestId('pwa-just-trusted').waitFor();
+  await entry.getByText(/固定到手机主屏幕/).waitFor();
   assert.match(await group.innerText(), /添加到手机/);
   assert.equal(await group.getByTestId('download-lan-ca-btn').count(), 0);
   await group.getByTestId('toggle-lan-ca-guide-btn').click();
   await group.getByTestId('download-lan-ca-btn').waitFor();
   await group.getByTestId('pwa-just-trusted').getByRole('button').click();
+  assert.equal(await mobile.evaluate(pendingCert), null);
   await mobile.reload();
+  await entry.getByText(/固定到手机主屏幕/).waitFor();
+  assert.equal(await group.count(), 0);
   await entry.click();
   await group.getByTestId('toggle-lan-ca-guide-btn').waitFor();
   assert.equal(await group.getByTestId('pwa-just-trusted').count(), 0);
+
+  // System Back closes via the mobile overlay stack instead of the dialog's close button.
+  await mobile.evaluate(() => localStorage.removeItem('test-sw-trusted'));
+  await mobile.reload();
+  await entry.getByText(/需先完成 1 次安全授权/).waitFor();
+  await mobile.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
+  await mobile.reload();
+  await group.getByTestId('pwa-just-trusted').waitFor();
+  await mobile.goBack();
+  await group.waitFor({ state: 'detached' });
+  assert.equal(await mobile.evaluate(pendingCert), null);
   await mobile.evaluate(() => localStorage.removeItem('test-sw-trusted'));
   await mobile.close();
 
@@ -1312,10 +1369,17 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   // A trusted external HTTPS proxy also must not be misidentified as the managed LAN listener.
   await proxyPage.evaluate(() => localStorage.setItem('test-sw-trusted', '1'));
   await proxyPage.reload();
-  await proxyPage.getByTestId('nav-install-guide-btn').click();
-  await proxyPage.locator('[data-testid="install-app-dialog"][data-status="manual"]').waitFor();
+  const proxyInstall = proxyPage.getByTestId('install-app-dialog');
+  await proxyInstall.getByTestId('pwa-just-trusted').waitFor();
+  assert.equal(await proxyInstall.getAttribute('data-status'), 'manual');
   assert.equal(await proxyPage.getByTestId('download-lan-ca-btn').count(), 0);
   assert.equal(await proxyPage.getByText('装到手机', { exact: true }).count(), 0);
+  await proxyPage.keyboard.press('Escape');
+  await proxyInstall.waitFor({ state: 'detached' });
+  assert.equal(await proxyPage.evaluate(pendingCert), null);
+  await proxyPage.reload();
+  await proxyPage.getByTestId('nav-install-guide-btn').waitFor();
+  assert.equal(await proxyInstall.count(), 0);
   await proxyPage.evaluate(() => localStorage.removeItem('test-sw-trusted'));
 
   // A failed devices query cannot turn an unknown origin into a managed download.

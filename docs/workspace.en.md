@@ -19,6 +19,8 @@ Open the workspace at `http://127.0.0.1` or an HTTPS address. Click **Install** 
 
 On your phone, tap the install card at the top of **More** to open the full-screen guide. Tap **×** or use the system Back action to return to **More**.
 
+When you return after your browser confirms certificate trust or open the workspace from step 3 of the QR guide, the installation guide opens once you're signed in. Close it or tap **Dismiss** to keep it from reopening on refresh.
+
 - **This computer**. If built-in LAN HTTPS needs approval, click **Download and copy command**. Run the command in your terminal, then quit and reopen the browser to install. You only need to do this once per computer.
 - **Phone**. On a trusted computer, an administrator can enable managed LAN HTTPS in **Devices** and click **Install on computer / phone**. The guide opens on **Phone** and generates a QR code. Switching targets in the same dialog keeps the current code. Connect the phone to the same trusted LAN and scan with its camera. Switch from WeChat or Lark to the system browser.
   - On iPhone, allow the profile download in Safari. Install it in **Settings → Profile Downloaded**, then [enable full trust](https://support.apple.com/en-us/102390) in **General → About → Certificate Trust Settings**. Return to the workspace and tap **Share → Add to Home Screen**.
