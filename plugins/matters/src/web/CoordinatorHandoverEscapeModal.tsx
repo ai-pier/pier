@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
+  isPreDeliveryRejectionError,
   nativeProviderId,
   type CreateCatalogSnapshot,
   type Receipt,
@@ -44,13 +45,6 @@ function isPathWithinBound(target: string, bound: string): boolean {
   if (t === b) return true;
   if (b === '/') return t.startsWith('/');
   return t.startsWith(b + '/');
-}
-
-function shouldRotateHandoverRequestId(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const candidate = err as { status?: unknown; code?: unknown };
-  if (candidate.code === 'delivery_unknown') return false;
-  return typeof candidate.status === 'number' && candidate.status >= 400;
 }
 
 export function CoordinatorHandoverEscapeModal({
@@ -303,7 +297,7 @@ export function CoordinatorHandoverEscapeModal({
             : `新主控会话（${nextSessionId}）已创建，但主控权交接失败：${reason}。请点击下方「重试主控交接」完成切换，不会重复建会话。`,
         );
       } else {
-        if (shouldRotateHandoverRequestId(err)) rotateRequestId();
+        if (isPreDeliveryRejectionError(err)) rotateRequestId();
         setErrorMessage(reason);
       }
     } finally {
@@ -473,7 +467,10 @@ export function CoordinatorHandoverEscapeModal({
               value={note}
               disabled={submitting}
               data-testid="matter-handover-escape-note"
-              onChange={(e) => setNote(e.target.value)}
+              onChange={(e) => {
+                setNote(e.target.value);
+                rotateRequestId();
+              }}
             />
           </label>
 

@@ -27,12 +27,10 @@ import type { ProviderStore } from '../provider-store.ts';
 import type { QuotaExhaustionStore } from '../quota-exhaustion.ts';
 import {
   catalogDigest,
-  defaultGatewayForRuntime,
   loadAuthorizedChannels,
   loadQuotaDevice,
-  loadRuntimeInventory,
-  readCreateCatalog,
   resolveCatalogModelAndEffort,
+  resolveDispatchForbidCatalog,
 } from './catalog-loader.ts';
 import { loadRoutingPolicyPack, type LoadedRoutingPolicy } from './policy-loader.ts';
 import type {
@@ -384,38 +382,26 @@ export class RoutingService {
       };
     }
 
-    let effectiveProvider = input.provider?.trim();
-    let catalog: ReplyModels | undefined;
-    try {
-      const { runtimes, providers, defaults } = await loadRuntimeInventory(
-        this.deps,
-        request,
-        targetDeviceId,
-      );
-      const runtime = runtimes.find((r) => r.id === input.agent);
-      if (!effectiveProvider) {
-        effectiveProvider =
-          defaultGatewayForRuntime(runtime, providers, defaults) ?? nativeProviderId;
-      }
-      catalog = await readCreateCatalog(
-        this.deps,
-        targetDeviceId,
-        input.agent,
-        effectiveProvider,
-        input.cwd,
-      );
-    } catch {
-      effectiveProvider = normalizeRoutingProvider(effectiveProvider);
-    }
+    const {
+      provider: effectiveProvider,
+      providerDefaultModel,
+      catalog,
+    } = await resolveDispatchForbidCatalog(this.deps, request, {
+      deviceId: targetDeviceId,
+      agent: input.agent,
+      provider: input.provider,
+      cwd: input.cwd,
+    });
 
     const resolved = resolveCatalogModelAndEffort(catalog, {
       explicitModel: input.model,
       explicitEffort: input.effort,
+      currentModel: providerDefaultModel,
     });
     const selection: EffectiveRoutingSelection = {
       role: input.role,
       agent: input.agent,
-      provider: normalizeRoutingProvider(effectiveProvider),
+      provider: effectiveProvider,
       ...resolved,
     };
     await this.validateEffectiveSelection(request, selection, { preloadedForbids: allForbids });

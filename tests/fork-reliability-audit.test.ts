@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   PierError,
+  isPreDeliveryRejectionError,
   nativeProviderId,
   type Activity,
   type Adapter,
@@ -161,19 +162,24 @@ test('PierService scopedDetail keeps canFork true across active/error/in-use rea
   assert.equal(rt?.canFork, true);
 });
 
-test('PierService authorizeDirectory & prepareFork accept symlinked cwd when visible matches symlink path', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-fork-symlink-'));
+test('PierService authorizeDirectory & creationDirectory block .. traversal and symlink escapes outside visible root while permitting internal symlinks', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-fork-symlink-')));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const realDir = join(root, 'real-project');
-  const linkDir = join(root, 'link-project');
-  await mkdir(realDir, { recursive: true });
-  await symlink(realDir, linkDir);
+  const allowedDir = join(root, 'allowed');
+  const insideSub = join(allowedDir, 'sub');
+  const internalLink = join(allowedDir, 'internal-link');
+  const outsideDir = join(root, 'outside');
+  const escapeLink = join(allowedDir, 'escape-link');
+  await mkdir(insideSub, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  await symlink(insideSub, internalLink);
+  await symlink(outsideDir, escapeLink);
 
   let forked = false;
   const session: NativeSession = {
     nativeId: 'sym-session',
-    cwd: linkDir,
-    title: 'Symlink session',
+    cwd: internalLink,
+    title: 'Internal symlink session',
     updatedAt: '2026-12-24T00:00:00.000Z',
     activity: { state: 'idle' },
   };
@@ -188,17 +194,40 @@ test('PierService authorizeDirectory & prepareFork accept symlinked cwd when vis
       messages: [{ id: 'u1', role: 'user', text: 'hello' }],
     }),
     send: async (nativeId) => ({ nativeId }),
+    create: async () => ({ nativeId: 'created-ok' }),
     fork: async () => {
       forked = true;
       return { nativeId: 'sym-forked' };
     },
   };
 
-  // Visibility policy only recognizes the symlinked path string (e.g. /workspace -> /mnt/data/workspace).
   const service = new PierService(
     [{ source: 'codex-sym', adapter }],
-    ({ cwd }) => cwd === linkDir || cwd.startsWith(linkDir + '/'),
+    ({ cwd }) => cwd === allowedDir || cwd.startsWith(allowedDir + '/'),
   );
+
+  // 1. Lexical `..` traversal escaping `allowedDir` MUST be rejected (404 session_not_found).
+  const traversalPath = join(allowedDir, '..', 'outside');
+  assert.throws(
+    () => service.authorizeDirectory(traversalPath),
+    (err: unknown) => err instanceof PierError && err.status === 404,
+  );
+  await assert.rejects(
+    () => service.prepareCreate('codex', traversalPath, randomUUID(), 'escape'),
+    (err: unknown) => err instanceof PierError && err.status === 404,
+  );
+
+  // 2. Symlink inside `allowedDir` pointing to `outsideDir` MUST be rejected (404 session_not_found).
+  assert.throws(
+    () => service.authorizeDirectory(escapeLink),
+    (err: unknown) => err instanceof PierError && err.status === 404,
+  );
+  await assert.rejects(
+    () => service.prepareCreate('codex', escapeLink, randomUUID(), 'escape'),
+    (err: unknown) => err instanceof PierError && err.status === 404,
+  );
+
+  // 3. Symlink staying within `allowedDir` resolves safely and forks cleanly.
   const { sessions } = await service.list();
   const id = sessions[0]!.id;
   const prepared = await service.prepareFork(id, { requestId: randomUUID() });
@@ -207,8 +236,8 @@ test('PierService authorizeDirectory & prepareFork accept symlinked cwd when vis
   assert.ok(receipt.sessionId.endsWith('.sym-forked'));
 });
 
-test('resolveForkPermissionSettings enforces no silent escalation while ignoring unsupported modes on permissionless runtimes', () => {
-  // 1. Target has no permission modes (e.g. sidecar) + non-restricted request -> smoothly omitted (no 409)
+test('resolveForkPermissionSettings enforces no silent escalation across all restricted tiers and ceilings', () => {
+  // 1. Target has no permission modes (e.g. sidecar) + full-access (rank 3) & no ceiling -> smoothly omitted
   const omitted = resolveForkPermissionSettings({
     settings: { provider: nativeProviderId, permissionMode: 'full-access' },
     requestedMode: 'full-access',
@@ -220,19 +249,22 @@ test('resolveForkPermissionSettings enforces no silent escalation while ignoring
   assert.equal(omitted.settings?.permissionMode, undefined);
   assert.equal(omitted.effectiveMaxPermissionMode, undefined);
 
-  // 2. Target has no permission modes + read-only request -> must reject (never silently escalate)
-  assert.throws(
-    () =>
-      resolveForkPermissionSettings({
-        settings: { permissionMode: 'read-only' },
-        requestedMode: 'read-only',
-        targetCeiling: 'read-only',
-        availableModes: [],
-        crossRuntime: true,
-        authorizedViaReadOnlyFork: false,
-      }),
-    (err: unknown) => err instanceof PierError && err.code === 'permission_mode_unavailable',
-  );
+  // 2. Target has no permission modes + ANY non-full-access explicit mode (rank 0/1/2/unknown) -> MUST reject!
+  for (const restrictedMode of ['read-only', 'plan', 'ask-user', 'auto-review', 'custom-limited']) {
+    assert.throws(
+      () =>
+        resolveForkPermissionSettings({
+          settings: { permissionMode: restrictedMode },
+          requestedMode: restrictedMode,
+          targetCeiling: undefined,
+          availableModes: [],
+          crossRuntime: true,
+          authorizedViaReadOnlyFork: false,
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'permission_mode_unavailable',
+      `permissionless target must reject restricted mode ${restrictedMode}`,
+    );
+  }
 
   // 3. Target has no permission modes + parent auto ceiling -> must reject (never silently escalate)
   assert.throws(
@@ -248,7 +280,43 @@ test('resolveForkPermissionSettings enforces no silent escalation while ignoring
     (err: unknown) => err instanceof PierError && err.code === 'permission_mode_unavailable',
   );
 
-  // 4. Cross-runtime semantic mapping without escalation (Codex auto-review -> Claude acceptEdits)
+  // 4. targetCeiling is rank 2 (auto) and requestedMode is rank 1 (ask-user), but target lacks rank 1:
+  //    MUST downgrade to rank 0 (plan), NEVER escalate to rank 2 (acceptEdits)!
+  const noAskModesWithPlan: PermissionMode[] = [
+    { id: 'plan', label: '规划', description: 'plan' },
+    { id: 'acceptEdits', label: '自动编辑', description: 'auto' },
+    { id: 'bypassPermissions', label: '全权', description: 'full', requiresConfirmation: true },
+  ];
+  const downgraded = resolveForkPermissionSettings({
+    settings: { permissionMode: 'ask-user' },
+    requestedMode: 'ask-user',
+    targetCeiling: 'auto-review',
+    availableModes: noAskModesWithPlan,
+    crossRuntime: true,
+    authorizedViaReadOnlyFork: false,
+  });
+  assert.equal(downgraded.settings?.permissionMode, 'plan');
+  assert.equal(downgraded.effectiveMaxPermissionMode, 'acceptEdits');
+
+  // 5. Same scenario when target has NO mode <= requestedMode (only rank 2 & 3) -> MUST reject 409!
+  const highOnlyModes: PermissionMode[] = [
+    { id: 'acceptEdits', label: '自动编辑', description: 'auto' },
+    { id: 'bypassPermissions', label: '全权', description: 'full', requiresConfirmation: true },
+  ];
+  assert.throws(
+    () =>
+      resolveForkPermissionSettings({
+        settings: { permissionMode: 'ask-user' },
+        requestedMode: 'ask-user',
+        targetCeiling: 'auto-review',
+        availableModes: highOnlyModes,
+        crossRuntime: true,
+        authorizedViaReadOnlyFork: false,
+      }),
+    (err: unknown) => err instanceof PierError && err.code === 'permission_mode_unavailable',
+  );
+
+  // 6. Cross-runtime semantic mapping without escalation (Codex auto-review -> Claude acceptEdits)
   const mappedAuto = resolveForkPermissionSettings({
     settings: { permissionMode: 'auto-review' },
     requestedMode: 'auto-review',
@@ -259,7 +327,7 @@ test('resolveForkPermissionSettings enforces no silent escalation while ignoring
   });
   assert.equal(mappedAuto.settings?.permissionMode, 'acceptEdits');
 
-  // 5. Cross-runtime read-only mapping (Claude plan -> Codex read-only)
+  // 7. Cross-runtime read-only mapping (Claude plan -> Codex read-only)
   const mappedReadOnly = resolveForkPermissionSettings({
     settings: { permissionMode: 'plan' },
     requestedMode: 'plan',
@@ -272,7 +340,7 @@ test('resolveForkPermissionSettings enforces no silent escalation while ignoring
   assert.equal(mappedReadOnly.effectiveMaxPermissionMode, 'read-only');
 });
 
-test('resolveCrossRuntimeForkCwd normalizes symlinked boundCwd and aligns out-of-bounds source cwd', async (t) => {
+test('resolveCrossRuntimeForkCwd normalizes local symlinked boundCwd, aligns out-of-bounds cwd, and never touches Hub fs for remote paths', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-fork-boundcwd-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const boundReal = join(root, 'bound-ws');
@@ -295,6 +363,24 @@ test('resolveCrossRuntimeForkCwd normalizes symlinked boundCwd and aligns out-of
   });
   assert.equal(aligned.cwd, boundReal);
   assert.equal(aligned.alignedToBoundCwd, true);
+
+  // Remote target: preserves remote subdirectory without calling Hub realpathSync
+  const remoteSub = resolveCrossRuntimeForkCwd({
+    sourceCwd: '/remote-only/repo/packages/app',
+    boundCwd: '/remote-only/repo',
+    isRemote: true,
+  });
+  assert.equal(remoteSub.cwd, '/remote-only/repo/packages/app');
+  assert.equal(remoteSub.alignedToBoundCwd, false);
+
+  // Remote target: lexical `..` escaping remote boundCwd aligns to boundCwd rather than matching Hub symlinks
+  const remoteEscape = resolveCrossRuntimeForkCwd({
+    sourceCwd: '/remote-only/repo/../other',
+    boundCwd: '/remote-only/repo',
+    isRemote: true,
+  });
+  assert.equal(remoteEscape.cwd, '/remote-only/repo');
+  assert.equal(remoteEscape.alignedToBoundCwd, true);
 });
 
 test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permissions, aligns boundCwd, and avoids forbid false-positives on provider switch', async (t) => {
@@ -618,24 +704,50 @@ test('HTTP /fork sanitizes stale model/effort, skips unsupported pierMcp/permiss
   );
 });
 
-test('shouldRotateForkRequestId rotates on deterministic 4xx and 5xx errors but preserves delivery_unknown and transport errors', () => {
-  assert.equal(
-    shouldRotateForkRequestId(new PierClientError('request_conflict', 'conflict', 409)),
-    true,
-  );
-  assert.equal(shouldRotateForkRequestId(new PierClientError('invalid_request', 'bad', 400)), true);
-  assert.equal(
-    shouldRotateForkRequestId(new PierClientError('cli_not_installed', 'missing cli', 503)),
-    true,
-  );
-  assert.equal(
-    shouldRotateForkRequestId(new PierClientError('permissions_unavailable', 'broken', 502)),
-    true,
-  );
-  assert.equal(
-    shouldRotateForkRequestId(new PierClientError('delivery_unknown', 'unknown', 502)),
-    false,
-  );
+test('shouldRotateForkRequestId & isPreDeliveryRejectionError strictly block rotation on post-delivery/ambiguous failures', () => {
+  const rotatable: Array<[string, number]> = [
+    ['request_conflict', 409],
+    ['invalid_request', 400],
+    ['permission_locked', 403],
+    ['session_not_found', 404],
+    ['permission_mode_unavailable', 409],
+    ['http_error', 400],
+    ['cli_not_installed', 503],
+    ['device_offline', 503],
+    ['server_shutting_down', 503],
+    ['runtime_unavailable', 503],
+    ['runtime_resource_exhausted', 503],
+    ['permissions_unavailable', 502],
+  ];
+  for (const [code, status] of rotatable) {
+    const err = new PierClientError(code, 'rejected', status);
+    assert.equal(isPreDeliveryRejectionError(err), true, `expected rotatable: ${status} ${code}`);
+    assert.equal(shouldRotateForkRequestId(err), true, `expected rotatable: ${status} ${code}`);
+  }
+
+  const nonRotatable: Array<[string, number]> = [
+    ['delivery_unknown', 502],
+    ['delivery_unknown', 409],
+    ['send_in_progress', 409],
+    ['request_timeout', 408],
+    ['rate_limited', 429],
+    ['client_closed', 499],
+    ['http_error', 500],
+    ['http_error', 502],
+    ['http_error', 504],
+    ['plugin_binding_failed', 500],
+    ['internal_error', 500],
+    ['device_error', 502],
+    ['rpc_serialization_failed', 502],
+    ['source_identity_mismatch', 502],
+    ['gateway_timeout', 504],
+  ];
+  for (const [code, status] of nonRotatable) {
+    const err = new PierClientError(code, 'ambiguous', status);
+    assert.equal(isPreDeliveryRejectionError(err), false, `MUST NOT rotate: ${status} ${code}`);
+    assert.equal(shouldRotateForkRequestId(err), false, `MUST NOT rotate: ${status} ${code}`);
+  }
+  assert.equal(isPreDeliveryRejectionError(new Error('Failed to fetch')), false);
   assert.equal(shouldRotateForkRequestId(new Error('Failed to fetch')), false);
 });
 

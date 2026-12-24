@@ -48,16 +48,36 @@ function stripModelSetting(settings: ReplySettings | undefined): ReplySettings |
   return compactSettings(rest);
 }
 
+function findBestDowngradedMode(
+  availableModes: readonly PermissionMode[],
+  requestedMode: string,
+  ceilingMode: string,
+): string | undefined {
+  let best: { id: string; rank: number } | undefined;
+  for (const mode of availableModes) {
+    if (mode.requiresConfirmation) continue;
+    if (!isPermissionModeWithinCeiling(mode.id, requestedMode)) continue;
+    if (!isPermissionModeWithinCeiling(mode.id, ceilingMode)) continue;
+    const rank = permissionPrivilegeRank(mode.id);
+    if (rank === undefined) continue;
+    if (!best || rank > best.rank) {
+      best = { id: mode.id, rank };
+    }
+  }
+  return best?.id;
+}
+
 /**
  * Resolve effective permission settings for a Fork (same-runtime or cross-runtime).
  *
  * Security invariants:
  * - Never silently escalate privilege: if a ceiling (read-only lock or restricted
- *   `maxPermissionMode`) or an explicit read-only request cannot be enforced on
- *   the target runtime, reject instead of dropping the restriction.
+ *   `maxPermissionMode`) or any non-full-access explicit mode (rank !== 3) cannot
+ *   be enforced on the target runtime, reject or downgrade without ever exceeding
+ *   the requested mode or ceiling.
  * - When the target runtime has no permission-mode control (empty catalog, e.g.
- *   sidecar runtimes without permission tiers) and no restricted ceiling applies,
- *   smoothly omit `permissionMode` instead of rejecting with 409.
+ *   sidecar runtimes without permission tiers), only unrestricted / full-access
+ *   requests smoothly omit `permissionMode` instead of rejecting with 409.
  * - When switching runtimes with an explicit mode from the source runtime, map
  *   it via `resolveInheritedPermissionMode` without escalating privilege.
  */
@@ -77,15 +97,15 @@ export function resolveForkPermissionSettings(input: {
   const targetCeiling = input.targetCeiling?.trim() || undefined;
 
   if (availableModes.length === 0) {
-    const restrictedCeiling = Boolean(
+    const restricted = Boolean(
       authorizedViaReadOnlyFork ||
       (targetCeiling && permissionPrivilegeRank(targetCeiling) !== 3) ||
-      (requestedMode && isReadOnlyPermissionMode(requestedMode)),
+      (requestedMode && permissionPrivilegeRank(requestedMode) !== 3),
     );
-    if (restrictedCeiling) {
+    if (restricted) {
       throw new PierError(
         'permission_mode_unavailable',
-        '目标运行时不支持权限控制，无法保持只读或受限权限上限。',
+        '目标运行时不支持权限控制，无法保持只读或受限权限模式。',
         409,
       );
     }
@@ -121,19 +141,22 @@ export function resolveForkPermissionSettings(input: {
         (isReadOnlyPermissionMode(resolvedMode)
           ? resolvePermissionModeForCeiling(resolvedMode, availableModes)
           : undefined);
-      if (mapped && isPermissionModeWithinCeiling(mapped, resolvedCeiling)) {
+      if (
+        mapped &&
+        isPermissionModeWithinCeiling(mapped, resolvedMode) &&
+        isPermissionModeWithinCeiling(mapped, resolvedCeiling)
+      ) {
         resolvedMode = mapped;
-      } else if (isReadOnlyPermissionMode(resolvedMode)) {
-        if (!isReadOnlyPermissionMode(resolvedCeiling)) {
+      } else {
+        const downgraded = findBestDowngradedMode(availableModes, resolvedMode, resolvedCeiling);
+        if (!downgraded) {
           throw new PierError(
             'permission_mode_unavailable',
-            '目标运行时不支持只读权限模式，无法执行只读 Fork。',
+            '目标运行时不支持不高于所选权限的兼容模式，无法在不提权的前提下执行 Fork。',
             409,
           );
         }
-        resolvedMode = resolvedCeiling;
-      } else {
-        resolvedMode = resolvedCeiling;
+        resolvedMode = downgraded;
       }
     }
     return {
@@ -269,6 +292,14 @@ export async function sanitizeForkModelAndEffort(input: {
         return stripModelAndEffort(effective);
       }
       onWarn?.(code);
+      if (
+        allowModelFallback &&
+        effective?.model &&
+        sourceModel &&
+        effective.model === sourceModel
+      ) {
+        effective = stripModelSetting(effective);
+      }
       return allowModelFallback ? stripEffortSetting(effective) : effective;
     }
   }
@@ -329,11 +360,41 @@ function safeRealpath(path: string): string | undefined {
   }
 }
 
+function normalizeLexicalPath(raw: string): string {
+  const unified = raw.trim().replace(/\\/g, '/');
+  if (!unified) return '';
+  const winDrive = /^[A-Za-z]:/.exec(unified);
+  const prefix = winDrive ? winDrive[0].toUpperCase() + '/' : unified.startsWith('/') ? '/' : '';
+  const body = winDrive ? unified.slice(2) : unified;
+  const parts: string[] = [];
+  for (const segment of body.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (parts.length > 0) parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  if (!prefix) return parts.join('/');
+  return parts.length > 0 ? prefix + parts.join('/') : prefix;
+}
+
+function isLexicallyWithin(candidate: string, bound: string): boolean {
+  const c = normalizeLexicalPath(candidate);
+  const b = normalizeLexicalPath(bound);
+  if (!c || !b) return false;
+  if (c === b) return true;
+  const prefix = b.endsWith('/') ? b : b + '/';
+  return c.startsWith(prefix);
+}
+
 /**
  * Resolve the effective working directory for a cross-runtime Fork.
  *
- * - Normalizes symlink-equivalent paths against `boundCwd` so sidecar runtimes
- *   never reject a symlinked alias of their own bound project directory.
+ * - Local targets normalize symlink-equivalent paths against `boundCwd` via
+ *   `realpathSync` so sidecar runtimes never reject symlink aliases.
+ * - Remote targets (`isRemote: true`) NEVER inspect the Hub filesystem; they
+ *   use pure lexical containment and leave realpath validation to the remote node.
  * - When a target runtime is bound to a single workspace (`boundCwd`) and the
  *   source session lives outside it, aligns to `boundCwd` (once authorized) so
  *   switching runtimes does not fail with a 409 directory mismatch.
@@ -342,15 +403,25 @@ export function resolveCrossRuntimeForkCwd(input: {
   requestedCwd?: string;
   sourceCwd: string;
   boundCwd?: string;
+  isRemote?: boolean;
   authorizeDirectory?: (cwd: string) => void;
 }): { cwd: string; alignedToBoundCwd: boolean } {
-  const { requestedCwd, sourceCwd, boundCwd, authorizeDirectory } = input;
+  const { requestedCwd, sourceCwd, boundCwd, isRemote = false, authorizeDirectory } = input;
   const candidate = requestedCwd?.trim() || sourceCwd;
   if (requestedCwd?.trim()) {
     authorizeDirectory?.(candidate);
   }
   if (!boundCwd) {
     return { cwd: candidate, alignedToBoundCwd: false };
+  }
+  if (isRemote) {
+    if (isLexicallyWithin(candidate, boundCwd)) {
+      return { cwd: candidate, alignedToBoundCwd: false };
+    }
+    if (requestedCwd?.trim()) {
+      return { cwd: candidate, alignedToBoundCwd: false };
+    }
+    return { cwd: boundCwd, alignedToBoundCwd: true };
   }
   const candidateReal = safeRealpath(candidate);
   const boundReal = safeRealpath(boundCwd);
@@ -372,4 +443,99 @@ export function resolveCrossRuntimeForkCwd(input: {
   }
   authorizeDirectory?.(boundCwd);
   return { cwd: boundCwd, alignedToBoundCwd: true };
+}
+
+/**
+ * Node-side preparation for a cross-runtime switch (`lineageKind === 'switch-runtime'`)
+ * or permission-locked remote creation: normalizes `boundCwd` on the node's own
+ * filesystem, enforces permission ceilings without escalation, and sanitizes
+ * stale model/effort against the node's target runtime/provider catalog.
+ */
+export async function prepareNodeCreateSettings(input: {
+  service: PierService;
+  providerStore?: ProviderStore;
+  agent: Agent;
+  cwd: string;
+  isSwitchRuntime: boolean;
+  localSourceId?: string;
+  settings?: ReplySettings;
+  maxPermissionMode?: string;
+  assertCwdAllowed?: (cwd: string) => void;
+}): Promise<{
+  cwd: string;
+  settings?: ReplySettings;
+  maxPermissionMode?: string;
+}> {
+  const { service, providerStore, agent, isSwitchRuntime, localSourceId, assertCwdAllowed } = input;
+  let effectiveCwd = input.cwd;
+  let effectiveSettings = input.settings;
+  let effectiveMaxMode = input.maxPermissionMode;
+  const targetRuntime = isSwitchRuntime
+    ? service.runtimeSources().find((rt) => rt.id === agent && rt.canCreate)
+    : undefined;
+
+  if (isSwitchRuntime && targetRuntime?.boundCwd) {
+    effectiveCwd = resolveCrossRuntimeForkCwd({
+      sourceCwd: input.cwd,
+      boundCwd: targetRuntime.boundCwd,
+      authorizeDirectory: (dir) => service.authorizeDirectory(dir),
+    }).cwd;
+    assertCwdAllowed?.(effectiveCwd);
+  }
+
+  if (effectiveMaxMode || (isSwitchRuntime && effectiveSettings?.permissionMode)) {
+    if (
+      effectiveMaxMode &&
+      effectiveSettings?.permissionMode &&
+      !isPermissionModeWithinCeiling(effectiveSettings.permissionMode, effectiveMaxMode)
+    ) {
+      throw new PierError(
+        'permission_locked',
+        '所选权限模式超出该会话的 maxPermissionMode 上限。',
+        403,
+      );
+    }
+    const availableModes = await service.permissionModes(agent);
+    const resolvedPerms = resolveForkPermissionSettings({
+      settings: effectiveSettings,
+      requestedMode: effectiveSettings?.permissionMode,
+      targetCeiling: effectiveMaxMode,
+      availableModes,
+      crossRuntime: isSwitchRuntime,
+      authorizedViaReadOnlyFork: false,
+    });
+    effectiveSettings = resolvedPerms.settings;
+    effectiveMaxMode = resolvedPerms.effectiveMaxPermissionMode;
+  }
+
+  if (isSwitchRuntime && (effectiveSettings?.model || effectiveSettings?.effort)) {
+    const sourceDetail = localSourceId
+      ? await service
+          .read(localSourceId, { recentTurns: 1, toolBodies: 'on-demand' })
+          .catch(() => undefined)
+      : undefined;
+    const targetProviderId =
+      effectiveSettings.provider ??
+      providerStore?.defaultForWireApis(targetRuntime?.supportedWireApis, agent) ??
+      nativeProviderId;
+    effectiveSettings = await sanitizeForkModelAndEffort({
+      service,
+      providerStore,
+      sourceId: localSourceId ?? '',
+      sourceProviderId:
+        sourceDetail?.provider ?? sourceDetail?.session.provider ?? nativeProviderId,
+      sourceModel: sourceDetail?.replySelection?.model,
+      targetAgent: agent,
+      targetProviderId,
+      targetCwd: effectiveCwd,
+      crossRuntime: true,
+      settings: effectiveSettings,
+    });
+  }
+
+  return {
+    cwd: effectiveCwd,
+    settings: effectiveSettings,
+    maxPermissionMode: effectiveMaxMode,
+  };
 }

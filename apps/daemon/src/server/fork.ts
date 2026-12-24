@@ -219,12 +219,14 @@ export function registerForkRoutes(
       let effectiveSettings = settings;
       let effectiveMaxPermissionMode: string | undefined;
       if (targetCeiling || requestedMode) {
+        // Permissionless adapters return `[]` without throwing; propagate real lookup
+        // errors fail-closed instead of masking them as `[]` and stripping modes.
         const availableModes =
           crossRuntime && targetAgent
             ? isRemoteSource && service instanceof FederatedService && remoteRef
-              ? await service.remotePermissionModes(remoteRef.device, targetAgent).catch(() => [])
-              : await service.permissionModes(targetAgent).catch(() => [])
-            : await service.sessionPermissionModes(sourceId).catch(() => []);
+              ? await service.remotePermissionModes(remoteRef.device, targetAgent)
+              : await service.permissionModes(targetAgent)
+            : await service.sessionPermissionModes(sourceId);
         const resolvedPermissions = resolveForkPermissionSettings({
           settings: effectiveSettings,
           requestedMode,
@@ -249,6 +251,7 @@ export function registerForkRoutes(
             requestedCwd,
             sourceCwd: sourceDetail.session.cwd,
             boundCwd: targetRemoteRuntime?.boundCwd,
+            isRemote: true,
           });
         } else {
           const localRuntime = service
@@ -266,8 +269,9 @@ export function registerForkRoutes(
       let cachedForkSource: Detail | undefined = sourceDetail;
       let switchedProvider = false;
       const needsSourceContext = Boolean(
-        !isRemoteSource &&
-        (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.provider),
+        (!isRemoteSource &&
+          (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.provider)) ||
+        (isRemoteSource && !crossRuntime && effectiveSettings?.provider),
       );
       if (needsSourceContext) {
         try {
@@ -280,18 +284,18 @@ export function registerForkRoutes(
           const resolvedTargetAgent =
             crossRuntime && targetAgent ? targetAgent : cachedForkSource.session.agent;
           const targetRuntime =
-            crossRuntime && targetAgent
+            !isRemoteSource && crossRuntime && targetAgent
               ? service.runtimeSources().find((rt) => rt.id === targetAgent && rt.canCreate)
               : undefined;
           const explicitProvider = effectiveSettings?.provider;
           const targetProviderId =
             explicitProvider ??
-            (crossRuntime && targetAgent
+            (!isRemoteSource && crossRuntime && targetAgent
               ? (providerStore.defaultForWireApis(targetRuntime?.supportedWireApis, targetAgent) ??
                 nativeProviderId)
               : sourceProviderId);
           switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
-          if (effectiveSettings?.model || effectiveSettings?.effort) {
+          if (!isRemoteSource && (effectiveSettings?.model || effectiveSettings?.effort)) {
             effectiveSettings = await sanitizeForkModelAndEffort({
               service,
               providerStore,
@@ -321,7 +325,7 @@ export function registerForkRoutes(
             'pier.fork.proxy_effort_context_unavailable',
           );
           const explicitProvider = effectiveSettings?.provider;
-          if (effectiveSettings?.effort) {
+          if (!isRemoteSource && effectiveSettings?.effort) {
             effectiveSettings =
               explicitProvider && explicitProvider !== nativeProviderId
                 ? await providerStore.sanitizeProxySettings(explicitProvider, effectiveSettings)

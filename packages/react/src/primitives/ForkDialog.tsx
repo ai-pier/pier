@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   findReplyModel,
+  isPreDeliveryRejectionError,
   type Detail,
   type PermissionMode,
   type Receipt,
@@ -229,11 +230,7 @@ export function PierForkDialog({
       onForked?.(receipt);
       onClose?.();
     } catch (cause) {
-      if (
-        cause instanceof PierClientError &&
-        cause.code !== 'delivery_unknown' &&
-        cause.status >= 400
-      ) {
+      if (cause instanceof PierClientError && isPreDeliveryRejectionError(cause)) {
         setRequestId(makeUuid());
       }
       const err = new Error(formatError(cause, isEn ? 'Failed to fork session' : 'Fork 会话失败'));

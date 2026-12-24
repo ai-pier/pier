@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   isPermissionModeWithinCeiling,
-  isReadOnlyPermissionMode,
   nativeProviderId,
+  permissionPrivilegeRank,
   resolveInheritedPermissionMode,
   type Detail,
   type ExecutionPreset,
@@ -95,6 +95,8 @@ export function ForkProviderDialog({
     provider: targetProvider,
     agent,
     agentLabel,
+    canListModels: targetRuntime?.canListModels,
+    boundCwd: targetRuntime?.boundCwd,
     model: trimmedModel || undefined,
     effort,
     permissionMode,
@@ -138,20 +140,20 @@ export function ForkProviderDialog({
       if (preset.permissionMode) {
         const modes =
           preset.agent === detail.session.agent
-            ? await client.sessionPermissionModes(detail.session.id).catch(() => [])
-            : await client.permissionModes(preset.agent, { deviceId }).catch(() => []);
+            ? await client.sessionPermissionModes(detail.session.id)
+            : await client.permissionModes(preset.agent, { deviceId });
         if (modes.length === 0) {
-          // Target runtime has no permission tiers: never silently drop a read-only
-          // restriction, otherwise smoothly omit instead of failing preset selection.
+          // Target runtime has no permission tiers: align with backend fail-closed policy
+          // — reject any non-full-access preset or restricted ceiling instead of escalating.
           if (
-            isReadOnlyPermissionMode(preset.permissionMode) ||
+            permissionPrivilegeRank(preset.permissionMode) !== 3 ||
             (detail.session.maxPermissionMode &&
-              isReadOnlyPermissionMode(detail.session.maxPermissionMode))
+              permissionPrivilegeRank(detail.session.maxPermissionMode) !== 3)
           ) {
             throw new Error(
               isEn
-                ? 'Target runtime does not support read-only permission enforcement'
-                : '目标运行时不支持权限控制，无法保持只读权限模式',
+                ? 'Target runtime does not support permission control for this restricted mode'
+                : '目标运行时不支持权限控制，无法保持受限权限模式',
             );
           }
           resolvedPermission = undefined;

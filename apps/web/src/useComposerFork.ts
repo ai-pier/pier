@@ -14,6 +14,7 @@ import { pierKeys } from './pier-cache.ts';
 import { presetSelection } from './execution-preset-selection.ts';
 import type { ExecutionPresetState } from './useExecutionPresets.ts';
 import { resolveValidatedForkSettings } from './execution-labels.ts';
+import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { loadModelCatalog } from './model-catalog-cache.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
 
@@ -21,6 +22,8 @@ export interface ComposerForkPlan {
   provider: ProviderProfile;
   agent?: string;
   agentLabel?: string;
+  canListModels?: boolean;
+  boundCwd?: string;
   model?: string;
   effort?: string;
   permissionMode?: string;
@@ -38,12 +41,13 @@ function forkAttemptSignature(
     sessionId,
     plan.agent ?? '',
     plan.provider.id,
+    plan.boundCwd ?? '',
     plan.model ?? '',
     plan.effort ?? '',
     plan.permissionMode ?? '',
     plan.text,
     plan.images?.map((i) => i.key) ?? [],
-    plan.mentions?.map((m) => m.sessionId) ?? [],
+    plan.mentions?.map((m) => `${m.sessionId}:${m.mode ?? ''}`) ?? [],
   ]);
 }
 
@@ -83,26 +87,35 @@ export function useComposerFork({
       }
       const forkRequestId = activeAttemptRef.current.requestId;
       const targetAgent = plan.agent ?? agent;
+      const isCrossRuntime = targetAgent !== agent;
       const isProxy = plan.provider.id !== nativeProviderId;
       const currentProviderId = detail.provider ?? detail.session.provider ?? nativeProviderId;
+      const targetBoundCwd = isCrossRuntime ? plan.boundCwd?.trim() || undefined : undefined;
+      const cwdAlignedToBound = Boolean(
+        targetBoundCwd && !isPathWithinBoundCwd(detail.session.cwd, targetBoundCwd),
+      );
+      const effectiveCwd =
+        cwdAlignedToBound && targetBoundCwd ? targetBoundCwd : detail.session.cwd;
       const validated = await resolveValidatedForkSettings({
         model: plan.model,
         effort: plan.effort,
         provider: plan.provider,
-        allowModelFallback: targetAgent !== agent || plan.provider.id !== currentProviderId,
+        allowModelFallback: isCrossRuntime || plan.provider.id !== currentProviderId,
+        canListModels: plan.canListModels,
         loadCatalog: () =>
           loadModelCatalog(cache, {
             client,
             deviceId,
             agent: targetAgent,
             providerId: plan.provider.id,
-            cwd: detail.session.cwd,
+            cwd: effectiveCwd,
             proxy: isProxy,
           }),
       });
       const images = plan.images?.length ? await encodeImages(plan.images) : undefined;
       const receipt = await client.fork(id, forkRequestId, {
-        agent: targetAgent !== agent ? targetAgent : undefined,
+        agent: isCrossRuntime ? targetAgent : undefined,
+        ...(isCrossRuntime && cwdAlignedToBound && { cwd: effectiveCwd }),
         text: plan.text,
         images,
         mentions: plan.mentions,

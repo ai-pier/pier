@@ -514,7 +514,7 @@ export class PierService {
     } catch {
       throw new PierError('invalid_directory', '工作目录不存在或不可访问。', 400);
     }
-    if (!this.visible({ cwd: directory }) && !this.visible({ cwd })) return notFound();
+    if (!this.visible({ cwd: directory })) return notFound();
   }
 
   async read(id: string, options?: DetailReadOptions): Promise<Detail> {
@@ -701,7 +701,7 @@ export class PierService {
     } catch {
       throw new PierError('invalid_directory', '工作目录不存在或不可访问。', 400);
     }
-    if (!this.visible({ cwd: directory }) && !this.visible({ cwd })) return notFound();
+    if (!this.visible({ cwd: directory })) return notFound();
     return directory;
   }
 
