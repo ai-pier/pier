@@ -18,8 +18,20 @@ import { successionTools } from './tools.ts';
 
 function requireAdminForPolicy(host: PierPluginServerHost, req: FastifyRequest): void {
   const principal = host.getRequestPrincipal(req);
-  if (principal && principal.role !== 'admin') {
+  if (!principal || principal.role !== 'admin') {
     throw new PierError('forbidden', '仅管理员可修改全局自动换代策略。', 403);
+  }
+}
+
+function assertTargetOverrideAllowed(
+  host: PierPluginServerHost,
+  req: FastifyRequest,
+  targetOverride: unknown,
+): void {
+  if (targetOverride === undefined) return;
+  const principal = host.getRequestPrincipal(req);
+  if (!principal || principal.role !== 'admin') {
+    throw new PierError('forbidden', '仅管理员可指定 targetOverride 覆写目标会话配置。', 403);
   }
 }
 
@@ -30,7 +42,8 @@ async function authorizeProposalAccess(
   proposal: SuccessionProposal,
 ): Promise<boolean> {
   const principal = host.getRequestPrincipal(req);
-  if (!principal || principal.role === 'admin') return true;
+  if (!principal) return false;
+  if (principal.role === 'admin') return true;
   const resourceOk = await host.authorizeResource(req, action, {
     type: 'succession_proposal',
     id: proposal.id,
@@ -110,11 +123,14 @@ export async function registerSuccessionServer(
       const api = rawApi as FastifyInstance;
 
       api.get('/plugins/succession/policy', async (req) => {
-        const policy = await engine.getPolicy();
         const principal = host.getRequestPrincipal(req);
+        if (!principal) {
+          throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
+        }
+        const policy = await engine.getPolicy();
         return {
           policy,
-          canEdit: !principal || principal.role === 'admin',
+          canEdit: principal.role === 'admin',
         };
       });
 
@@ -164,10 +180,16 @@ export async function registerSuccessionServer(
         if (req.query.sessionId) {
           const resolved = await host.resolveSessionTarget?.(req.query.sessionId);
           if (resolved?.targetSessionId) {
-            redirect = {
-              targetSessionId: resolved.targetSessionId,
-              ...(resolved.reason && { reason: resolved.reason }),
-            };
+            const [canReadFrom, canReadTo] = await Promise.all([
+              host.authorizeSession(req, 'read', req.query.sessionId),
+              host.authorizeSession(req, 'read', resolved.targetSessionId),
+            ]);
+            if (canReadFrom && canReadTo) {
+              redirect = {
+                targetSessionId: resolved.targetSessionId,
+                ...(resolved.reason && { reason: resolved.reason }),
+              };
+            }
           }
         }
         return { proposals: visible, ...(redirect && { redirect }) };
@@ -201,10 +223,12 @@ export async function registerSuccessionServer(
           if (!body.success) {
             throw new PierError('invalid_request', '执行参数无效。', 400);
           }
+          assertTargetOverrideAllowed(host, req, body.data.targetOverride);
           const updated = await engine.executeProposalNow(req.params.id, {
             note: body.data.note,
             distillBeforeCutover: body.data.distillBeforeCutover,
             targetOverride: body.data.targetOverride,
+            request: req,
           });
           return { proposal: updated };
         },
@@ -260,7 +284,8 @@ export async function registerSuccessionServer(
               400,
             );
           }
-          const proposal = await engine.triggerSessionSuccession(sessionId, parsed.data);
+          assertTargetOverrideAllowed(host, req, parsed.data.targetOverride);
+          const proposal = await engine.triggerSessionSuccession(sessionId, parsed.data, req);
           return { proposal };
         },
       );

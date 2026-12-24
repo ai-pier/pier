@@ -24,7 +24,7 @@ function collectSubtreeMatterIdsSqlite(db: DatabaseSync, rootMatterId: string): 
     .prepare(
       `WITH RECURSIVE subtree(id) AS (
          SELECT ?
-         UNION ALL
+         UNION
          SELECT m.id FROM matters m INNER JOIN subtree s ON m.parent_id = s.id
        )
        SELECT id FROM subtree`,

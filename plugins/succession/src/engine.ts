@@ -68,9 +68,11 @@ export class SuccessionEngine {
           completedAt: new Date(this.now()).toISOString(),
         });
       } else {
+        const shouldRestoreAuto =
+          proposal.profileMode === 'auto' && proposal.autoExecuteAt !== null;
         await this.store.updateProposal(proposal.id, {
           status: 'reminded',
-          autoExecuteAt: new Date(this.now()).toISOString(),
+          autoExecuteAt: shouldRestoreAuto ? new Date(this.now()).toISOString() : null,
         });
       }
     }
@@ -461,6 +463,7 @@ export class SuccessionEngine {
       note?: string;
       distillBeforeCutover?: boolean;
       targetOverride?: SessionSuccessionTargetOverride;
+      request?: unknown;
     },
   ): Promise<SuccessionProposal> {
     const existing = await this.store.getProposal(proposalId);
@@ -474,12 +477,14 @@ export class SuccessionEngine {
       distillBeforeCutover: opts?.distillBeforeCutover ?? policy.distillBeforeCutover,
       distillTimeoutMs: policy.distillTimeoutMs,
       targetOverride: opts?.targetOverride,
+      request: opts?.request,
     });
   }
 
   async triggerSessionSuccession(
     sessionId: string,
     input: TriggerSuccessionInput = {},
+    request?: unknown,
   ): Promise<SuccessionProposal> {
     const policy = await this.store.getPolicy();
     const candidates = (await this.host.listSuccessionCandidates?.()) ?? [];
@@ -515,6 +520,7 @@ export class SuccessionEngine {
       distillBeforeCutover: input.distillBeforeCutover ?? policy.distillBeforeCutover,
       distillTimeoutMs: policy.distillTimeoutMs,
       targetOverride: input.targetOverride,
+      request,
     });
   }
 
@@ -573,6 +579,7 @@ export class SuccessionEngine {
       distillBeforeCutover: boolean;
       distillTimeoutMs: number;
       targetOverride?: SessionSuccessionTargetOverride;
+      request?: unknown;
     },
   ): Promise<SuccessionProposal> {
     return executeSuccessionProposal(

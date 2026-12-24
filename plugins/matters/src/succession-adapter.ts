@@ -134,10 +134,15 @@ async function runBoundedDistillation(
     };
   }
   const state = detail.session.activity.state;
-  if (state !== 'idle' || detail.session.lastFailure) {
+  if (detail.access.mode !== 'reply' || state !== 'idle' || detail.session.lastFailure) {
     return {
       distilled: false,
-      note: detail.session.lastFailure ? 'skip_last_failure' : `skip_state_${state}`,
+      note:
+        detail.access.mode !== 'reply'
+          ? `skip_read_only:${detail.access.reasonCode ?? 'read_only'}`
+          : detail.session.lastFailure
+            ? 'skip_last_failure'
+            : `skip_state_${state}`,
     };
   }
 
@@ -269,11 +274,13 @@ export function registerMatterSuccessionHooks(
         const supervised = openDelegations.filter(
           (d) => d.supervisorSessionId === binding.sessionId && subtreeIds.has(d.matterId),
         );
+        const hasEscalationInProgress = supervised.some((d) => Boolean(d.pendingEscalationClaim));
         candidates.push({
           sessionId: binding.sessionId,
           groupId: matter.id,
           groupTitle: matter.title,
-          isCutoverBlocked: false,
+          isCutoverBlocked: hasEscalationInProgress,
+          ...(hasEscalationInProgress && { blockedReason: 'escalation_resolve_in_progress' }),
           openWorkCount: supervised.length,
           ...(matter.ownerId && { ownerId: matter.ownerId }),
           ...(matter.scopeKey && { scopeKey: matter.scopeKey }),
@@ -388,6 +395,7 @@ export function registerMatterSuccessionHooks(
             contextMode: 'collaborate',
           },
         },
+        ...(input.request !== undefined && { request: input.request }),
         callerSessionId: input.fromSessionId,
       });
       const toSessionId = receipt.sessionId;

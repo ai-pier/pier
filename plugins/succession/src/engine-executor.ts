@@ -38,6 +38,7 @@ export interface ExecuteProposalOptions {
   distillBeforeCutover: boolean;
   distillTimeoutMs: number;
   targetOverride?: SessionSuccessionTargetOverride;
+  request?: unknown;
 }
 
 export async function executeSuccessionProposal(
@@ -72,6 +73,7 @@ export async function executeSuccessionProposal(
       distillTimeoutMs: opts.distillTimeoutMs,
       ...(opts.note && { note: opts.note }),
       ...(opts.targetOverride && { targetOverride: opts.targetOverride }),
+      ...(opts.request !== undefined && { request: opts.request }),
     });
 
     const receipt = await verifySuccessionSafe(

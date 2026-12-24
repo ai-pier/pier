@@ -46,7 +46,7 @@ export async function handoverCoordinatorPostgres(
     const subtreeRes = await tx.query<{ id: string; auto_wake_supervisors: boolean }>(
       `WITH RECURSIVE subtree(id, auto_wake_supervisors) AS (
          SELECT id, auto_wake_supervisors FROM ${tables.matters} WHERE id = $1
-         UNION ALL
+         UNION
          SELECT m.id, m.auto_wake_supervisors
          FROM ${tables.matters} m
          INNER JOIN subtree s ON m.parent_id = s.id

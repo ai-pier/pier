@@ -67,6 +67,8 @@ export interface ExecuteSessionSuccessionInput {
   distillTimeoutMs?: number;
   note?: string;
   targetOverride?: SessionSuccessionTargetOverride;
+  /** Optional authenticated HTTP request propagated for multi-tenant device/route ACL enforcement. */
+  request?: unknown;
 }
 
 export interface ExecuteSessionSuccessionResult {
