@@ -14,6 +14,7 @@ import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { isFocusVisibleSession, model, STANDALONE_SCOPE } from './sidebar-model.ts';
+import { createMatterReorderController } from './matter-reorder-controller.ts';
 import { subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import { createQuickPromoteController } from './quick-promote-controller.ts';
 import {
@@ -284,6 +285,24 @@ export function register(host: PierWebPluginHost) {
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
     host.refreshCatalog();
   }
+  const reorderCtrl = createMatterReorderController({
+    getWorkspace: () => workspace,
+    setWorkspace: (next) => {
+      cache.setQueryData(['matters-workspace'], next);
+    },
+    submit: (orderedIds) => client.reorderMatters(orderedIds),
+    refetchWorkspace: () => refreshWorkspaceNow(),
+    onBeforeSubmit: clearActionError,
+    onError: (err) => {
+      showActionError(err, {
+        zh: '保存事项顺序失败',
+        en: 'Failed to save matter order',
+      });
+    },
+  });
+  function reorderMatters(orderedIds: readonly string[]) {
+    return reorderCtrl.reorder(orderedIds);
+  }
 
   const getWorkspace = () => workspace;
   const saveMemoryCtrl = createSaveMemoryController({
@@ -430,6 +449,7 @@ export function register(host: PierWebPluginHost) {
           openDirectory,
           openGlobalMemory,
           refreshWorkspaceNow,
+          reorderMatters,
         }}
       />
     ) : null;

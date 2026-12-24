@@ -8,6 +8,7 @@ import {
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import { compareMattersFixed } from './matter-order.ts';
 export const STANDALONE_SCOPE = '__standalone__';
 export const COORDINATORS_SCOPE = '__coordinators__';
 const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
@@ -78,6 +79,9 @@ export function isFocusVisibleSession(
   needsHumanIds: ReadonlySet<string>,
   dismissals?: Readonly<Record<string, string>>,
 ): boolean {
+  // Unarchived coordinators are never auto-relegated to Completed & History,
+  // regardless of legacy workState='done', historical completed delegations, or idle status.
+  if (binding?.role === 'coordinator' && binding.workState !== 'archived') return true;
   if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return true;
   if (isLiveDelegation(delegation)) return true;
   if (binding?.workState === 'done' || binding?.workState === 'archived') {
@@ -93,6 +97,16 @@ export function isFocusVisibleSession(
     if (!restoredAfterCompletion) return false;
   }
   return true;
+}
+
+/**
+ * Whether a coordinator binding belongs in the primary active Leads view.
+ * Every unarchived coordinator (`role === 'coordinator' && workState !== 'archived'`)
+ * remains unconditionally visible in the active Leads view; handed-over leads are demoted
+ * to `role === 'member'` by handover, and explicitly archived leads have `workState === 'archived'`.
+ */
+export function isActiveCoordinatorSession(binding: MatterSessionBinding | undefined): boolean {
+  return Boolean(binding && binding.role === 'coordinator' && binding.workState !== 'archived');
 }
 
 export function isIdleArchivableSession(
@@ -121,6 +135,9 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     const list = childrenByParent.get(parentKey) ?? [];
     list.push(m);
     childrenByParent.set(parentKey, list);
+  }
+  for (const siblings of childrenByParent.values()) {
+    siblings.sort(compareMattersFixed);
   }
   const bindingBySession = new Map<string, MatterSessionBinding>();
   const bindingsByMatter = new Map<string, MatterSessionBinding[]>();

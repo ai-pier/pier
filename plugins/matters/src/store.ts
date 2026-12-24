@@ -95,6 +95,7 @@ import {
   resolveAssignSessionBinding,
   resolveEscalationDecision,
 } from './store-logic.ts';
+import { MATTER_FIXED_ORDER_SQL, reorderMattersSqlite } from './store-order.ts';
 import {
   mutateContextPackSqlite,
   prepareCreateMatterValues,
@@ -187,6 +188,7 @@ interface MatterRow {
   title: string;
   summary: string;
   status: string;
+  sort_order?: number | null;
   owner_id: string | null;
   scope_key: string | null;
   source_group_key?: string | null;
@@ -438,6 +440,7 @@ export class MattersStore {
         title TEXT NOT NULL,
         summary TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+        sort_order INTEGER,
         owner_id TEXT,
         scope_key TEXT,
         default_max_auto_rounds INTEGER NOT NULL DEFAULT ${matterLimits.defaultMaxAutoRounds},
@@ -569,6 +572,9 @@ export class MattersStore {
     }
     if (!matterCols.has('source_group_key')) {
       this.db.exec('ALTER TABLE matters ADD COLUMN source_group_key TEXT');
+    }
+    if (!matterCols.has('sort_order')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN sort_order INTEGER');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS matters_owner ON matters(owner_id)');
     this.db.exec(
@@ -865,7 +871,7 @@ export class MattersStore {
     }
     const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
     const rows = this.db
-      .prepare('SELECT * FROM matters' + where + ' ORDER BY updated_at DESC, created_at ASC')
+      .prepare('SELECT * FROM matters' + where + ' ORDER BY ' + MATTER_FIXED_ORDER_SQL)
       .all(...params) as unknown as MatterRow[];
     return rows.map(mapMatter);
   }
@@ -1075,18 +1081,20 @@ export class MattersStore {
         );
       }
       const v = prepareUpdateMatterValues(current, input);
-      if (v.parentId !== current.parentId) {
+      const reparented = v.parentId !== current.parentId;
+      if (reparented) {
         this.assertValidParent(id, v.parentId);
       }
       const now = new Date().toISOString();
       this.db
         .prepare(
           `UPDATE matters
-           SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, default_stall_timeout_ms = ?, stall_escalation_alerts = ?, context_packs_json = ?, updated_at = ?
+           SET parent_id = ?, sort_order = CASE WHEN ? THEN NULL ELSE sort_order END, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, callback_batch_window_ms = ?, default_stall_timeout_ms = ?, stall_escalation_alerts = ?, context_packs_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           v.parentId,
+          reparented ? 1 : 0,
           v.title,
           v.summary,
           v.status,
@@ -1113,6 +1121,12 @@ export class MattersStore {
     return this.requireMatter(id);
   }
 
+  reorderMatters(matterIds: readonly string[]): Matter[] {
+    const updated = reorderMattersSqlite(this.db, matterIds);
+    this.touch();
+    return updated;
+  }
+
   upsertContextPack(matterId: string, rawRole: string, rawContent: string): Matter {
     const { matter } = mutateContextPackSqlite(this.db, matterId, rawRole, rawContent);
     this.touch();
@@ -1130,9 +1144,11 @@ export class MattersStore {
     if (!current) return false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      // Promote direct children up to deleted matter's parent so nested matters aren't orphaned.
+      // Promote direct children up to deleted matter's parent and reset sort_order so old sibling ranks cannot collide.
       this.db
-        .prepare('UPDATE matters SET parent_id = ?, updated_at = ? WHERE parent_id = ?')
+        .prepare(
+          'UPDATE matters SET parent_id = ?, sort_order = NULL, updated_at = ? WHERE parent_id = ?',
+        )
         .run(current.parentId, new Date().toISOString(), id);
       this.db.prepare('DELETE FROM matters WHERE id = ?').run(id);
       this.db.exec('COMMIT');

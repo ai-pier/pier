@@ -324,6 +324,9 @@ export function mapMatter(row: MatterRow): Matter {
       ? rawEscalationAlerts
       : undefined;
   const contextPacks = parseStoredContextPacks(row.context_packs_json);
+  const rawSortOrder =
+    row.sort_order !== null && row.sort_order !== undefined ? Number(row.sort_order) : Number.NaN;
+  const sortOrder = Number.isInteger(rawSortOrder) && rawSortOrder >= 0 ? rawSortOrder : undefined;
   return {
     id: row.id,
     parentId: row.parent_id,
@@ -332,6 +335,7 @@ export function mapMatter(row: MatterRow): Matter {
     status: (matterStatuses.includes(row.status as MatterStatus)
       ? row.status
       : 'active') as MatterStatus,
+    ...(sortOrder !== undefined && { sortOrder }),
     ...(row.owner_id && { ownerId: row.owner_id }),
     ...(row.scope_key && { scopeKey: row.scope_key }),
     ...(row.source_group_key && { sourceGroupKey: row.source_group_key }),

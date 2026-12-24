@@ -12,6 +12,7 @@ import {
   COORDINATORS_SCOPE,
   maxTimestamp,
   isCoordinatorUnread,
+  isActiveCoordinatorSession,
   isLiveRunning,
   isLiveAttention,
   model,
@@ -19,6 +20,11 @@ import {
   type SubtreeStats,
   computeSubtreeStats,
 } from './sidebar-model.ts';
+import {
+  readMatterOrderMode,
+  subscribeMatterOrderMode,
+  type MatterOrderMode,
+} from './matter-order.ts';
 import { readParallelTreeEnabled, subscribeParallelTreeEnabled } from './sidebar-storage.ts';
 import type { SidebarScope } from './sidebar-scope.ts';
 import type { SessionActions } from './session-actions.ts';
@@ -45,6 +51,7 @@ export interface SidebarProps extends SidebarContext {
   openGlobalMemory(): void;
   createSession(matterId: string, role: MatterSessionRole): void;
   refreshWorkspaceNow(): Promise<void>;
+  reorderMatters(orderedIds: readonly string[]): Promise<void>;
 }
 
 export function SidebarTree(props: SidebarProps) {
@@ -57,6 +64,7 @@ export function SidebarTree(props: SidebarProps) {
     open,
     create,
     refreshWorkspaceNow,
+    reorderMatters,
     openImportGroups,
     openDirectory,
     openGlobalMemory,
@@ -75,6 +83,7 @@ export function SidebarTree(props: SidebarProps) {
   const [parallelTreeEnabled, setParallelTreeEnabled] = useState<boolean>(() =>
     readParallelTreeEnabled(),
   );
+  const [orderMode, setOrderMode] = useState<MatterOrderMode>(() => readMatterOrderMode());
   const [revealRequest, setRevealRequest] = useState<{ matterId: string; nonce: number } | null>(
     null,
   );
@@ -82,6 +91,7 @@ export function SidebarTree(props: SidebarProps) {
     () => subscribeParallelTreeEnabled(() => setParallelTreeEnabled(readParallelTreeEnabled())),
     [],
   );
+  useEffect(() => subscribeMatterOrderMode(() => setOrderMode(readMatterOrderMode())), []);
   const archivedMatters = useMemo(
     () =>
       workspace.matters
@@ -149,8 +159,9 @@ export function SidebarTree(props: SidebarProps) {
     return map;
   }, [hasActiveFilter, rootStatsMap, rootMatters, matterModel, filteredById, dismissals]);
 
-  // Prioritize matters needing attention or actively running so live telemetry surfaces first in picker.
+  // Default fixed mode keeps root matters in stable custom/createdAt order; recent mode surfaces live/recent matters first.
   const orderedRoots = useMemo(() => {
+    if (orderMode === 'fixed') return [...rootMatters];
     return [...rootMatters].sort((a, b) => {
       const sa = rootStatsMap.get(a.id);
       const sb = rootStatsMap.get(b.id);
@@ -160,9 +171,9 @@ export function SidebarTree(props: SidebarProps) {
       const aRun = (sa?.running ?? 0) > 0 ? 1 : 0;
       const bRun = (sb?.running ?? 0) > 0 ? 1 : 0;
       if (aRun !== bRun) return bRun - aRun;
-      return 0;
+      return compareMatterTimestamps(b.updatedAt, a.updatedAt);
     });
-  }, [rootMatters, rootStatsMap]);
+  }, [rootMatters, rootStatsMap, orderMode]);
 
   const standaloneAll = useMemo(
     () => allSessions.filter((s) => !matterModel.bindingBySession.has(s.id)),
@@ -192,22 +203,28 @@ export function SidebarTree(props: SidebarProps) {
   );
 
   const activeCoordinatorEntries = useMemo(() => {
-    const entries: ActiveCoordinatorEntry[] = [];
+    const active: ActiveCoordinatorEntry[] = [];
     for (const b of matterModel.bindingBySession.values()) {
-      if (b.role !== 'coordinator' || b.workState === 'archived') continue;
+      if (!isActiveCoordinatorSession(b)) continue;
       const matter = matterModel.matterById.get(b.matterId);
       const s = allById.get(b.sessionId);
       if (!matter || !s) continue;
-      entries.push({
+      const needsHumanSupervised = matterModel.needsHumanBySupervisor.get(b.sessionId);
+      const hasSupervisedAttention = (needsHumanSupervised?.length ?? 0) > 0;
+      const unread = isCoordinatorUnread(b, coordReadAt);
+      const attention =
+        isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals) || hasSupervisedAttention;
+      const running = isLiveRunning(s);
+      active.push({
         session: s,
         binding: b,
         matter,
-        attention: isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals),
-        unread: isCoordinatorUnread(b, coordReadAt),
-        running: isLiveRunning(s),
+        attention,
+        unread,
+        running,
       });
     }
-    entries.sort((a, b) => {
+    active.sort((a, b) => {
       const tier = (entry: ActiveCoordinatorEntry) =>
         entry.attention ? 0 : entry.unread ? 1 : entry.running ? 2 : 3;
       const tierDiff = tier(a) - tier(b);
@@ -216,7 +233,7 @@ export function SidebarTree(props: SidebarProps) {
       const timeB = maxTimestamp(b.binding.lastReplyAt, b.session.updatedAt);
       return compareMatterTimestamps(timeB, timeA) || a.session.id.localeCompare(b.session.id);
     });
-    return entries;
+    return active;
   }, [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion]);
 
   const visibleCoordinatorEntries = useMemo(
@@ -438,8 +455,10 @@ export function SidebarTree(props: SidebarProps) {
     return (
       <CoordinatorsByMatterList
         entries={visibleCoordinatorEntries}
+        rootMatters={rootMatters}
         matterModel={matterModel}
         isEn={isEn}
+        onReorderMatters={reorderMatters}
         onMarkCoordinatorRead={markCoordinatorRead}
         onJumpToMatter={handleJumpToMatter}
         renderSessionItem={renderSessionItem}
@@ -773,6 +792,7 @@ export function SidebarTree(props: SidebarProps) {
         <ParallelMatterTree
           matterModel={matterModel}
           rootMatters={rootMatters}
+          orderMode={orderMode}
           allById={allById}
           filteredById={filteredById}
           selectedSessionId={selectedSessionId}

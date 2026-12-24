@@ -489,6 +489,20 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV17 = await tx.query(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 17`,
+    );
+    if (!appliedV17.rows.length) {
+      await tx.query(
+        `ALTER TABLE ${tables.matters}
+           ADD COLUMN IF NOT EXISTS sort_order INTEGER`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 17, '017_matters_sort_order')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

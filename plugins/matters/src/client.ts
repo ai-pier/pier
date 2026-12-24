@@ -55,14 +55,14 @@ export class MattersClient {
   constructor(api: JsonClient) {
     this.api = api;
   }
-  private sendJson<T>(
+  private json<T>(
     method: 'POST' | 'PUT' | 'PATCH',
     path: string,
     body: unknown,
-    signal?: AbortSignal,
+    options: { signal?: AbortSignal } = {},
   ) {
     return this.api.requestJson<T>(path, {
-      ...(signal && { signal }),
+      ...(options.signal && { signal: options.signal }),
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -76,11 +76,11 @@ export class MattersClient {
     return response.roots;
   }
   addProjectRoot(matterId: string, path: string, options: { signal?: AbortSignal } = {}) {
-    return this.sendJson<MatterProjectRoot>(
+    return this.json<MatterProjectRoot>(
       'POST',
       '/api/matters/' + encodeURIComponent(matterId) + '/roots',
       { path },
-      options.signal,
+      options,
     );
   }
   removeProjectRoot(matterId: string, rootKey: string, options: { signal?: AbortSignal } = {}) {
@@ -98,11 +98,11 @@ export class MattersClient {
     input: MatterIntakeRouteInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.sendJson<MatterIntakeResult>(
+    return this.json<MatterIntakeResult>(
       'POST',
       '/api/matters/intake/route',
       { ...input, intakeId },
-      options.signal,
+      options,
     );
   }
   getSessionIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
@@ -116,11 +116,11 @@ export class MattersClient {
     input: MatterIntakeRouteInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.sendJson<MatterIntakeRecord>(
+    return this.json<MatterIntakeRecord>(
       'POST',
       '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/intake/apply',
       input,
-      options.signal,
+      options,
     );
   }
   dismissIntake(sessionId: string, options: { signal?: AbortSignal } = {}) {
@@ -144,12 +144,7 @@ export class MattersClient {
     patch: Partial<MatterExperimentalSettings>,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.api.requestJson<MatterExperimentalSettings>('/api/matters/settings', {
-      signal: options.signal,
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
+    return this.json<MatterExperimentalSettings>('PATCH', '/api/matters/settings', patch, options);
   }
   mattersWorkspace(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<MatterWorkspaceSnapshot>('/api/matters/workspace', options);
@@ -183,15 +178,10 @@ export class MattersClient {
     return res.matters;
   }
   createMatter(input: CreateMatterInput, options: { signal?: AbortSignal } = {}) {
-    return this.sendJson<Matter>('POST', '/api/matters', input, options.signal);
+    return this.json<Matter>('POST', '/api/matters', input, options);
   }
   bootstrapMatter(input: BootstrapMatterInput, options: { signal?: AbortSignal } = {}) {
-    return this.sendJson<BootstrapMatterResult>(
-      'POST',
-      '/api/matters/bootstrap',
-      input,
-      options.signal,
-    );
+    return this.json<BootstrapMatterResult>('POST', '/api/matters/bootstrap', input, options);
   }
   getMatter(
     matterId: string,
@@ -212,24 +202,33 @@ export class MattersClient {
     input: UpdateMatterSessionIndexInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.api.requestJson<{
+    return this.json<{
       binding: MatterSessionBinding;
       indexStatus: MatterSessionIndexStatus;
       dirty: boolean;
-    }>('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/index', {
-      signal: options.signal,
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
+    }>(
+      'PATCH',
+      '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/index',
+      input,
+      options,
+    );
   }
   updateMatter(matterId: string, input: UpdateMatterInput, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<Matter>('/api/matters/' + encodeURIComponent(matterId), {
-      signal: options.signal,
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
+    return this.json<Matter>(
+      'PATCH',
+      '/api/matters/' + encodeURIComponent(matterId),
+      input,
+      options,
+    );
+  }
+  async reorderMatters(matterIds: readonly string[], options: { signal?: AbortSignal } = {}) {
+    const res = await this.json<{ matters: Matter[] }>(
+      'PUT',
+      '/api/matters/order',
+      { matterIds: [...matterIds] },
+      options,
+    );
+    return res.matters;
   }
   deleteMatter(
     matterId: string,
@@ -404,12 +403,12 @@ export class MattersClient {
     });
   }
   dispatchMatterSession(input: DispatchMatterInput, options: { signal?: AbortSignal } = {}) {
-    return this.sendJson<{
+    return this.json<{
       receipt: Receipt;
       delegation?: MatterDelegation;
       worktree?: WorktreeInfo;
       collisionWarning?: string;
-    }>('POST', '/api/matters/dispatch', input, options.signal).catch((error: unknown) =>
+    }>('POST', '/api/matters/dispatch', input, options).catch((error: unknown) =>
       wrapWriteTransportError(
         error,
         input.requestId,
@@ -429,11 +428,11 @@ export class MattersClient {
     delegationId: string,
     options: { targetBranch?: string; signal?: AbortSignal } = {},
   ) {
-    return this.sendJson<MatterDelegation>(
+    return this.json<MatterDelegation>(
       'POST',
       '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/worktree/cleanup',
       { targetBranch: options.targetBranch },
-      options.signal,
+      options,
     );
   }
   updateDelegation(
@@ -441,11 +440,11 @@ export class MattersClient {
     input: UpdateDelegationInput,
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.sendJson<MatterDelegation & { worktreePreserved?: boolean }>(
+    return this.json<MatterDelegation & { worktreePreserved?: boolean }>(
       'PATCH',
       '/api/matters/delegations/' + encodeURIComponent(delegationId),
       input,
-      options.signal,
+      options,
     );
   }
   takeoverDelegation(delegationId: string, options: { signal?: AbortSignal } = {}) {
@@ -570,14 +569,11 @@ export class MattersClient {
     );
   }
   importNativeGroups(input: ImportNativeGroupsInput, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<ImportNativeGroupsResult>(
+    return this.json<ImportNativeGroupsResult>(
+      'POST',
       '/api/plugins/matters/native-groups/import',
-      {
-        signal: options.signal,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
+      input,
+      options,
     );
   }
   learnMatterHabits(
@@ -585,14 +581,11 @@ export class MattersClient {
     input: LearnMatterHabitsInput = {},
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.api.requestJson<LearnMatterHabitsResult>(
+    return this.json<LearnMatterHabitsResult>(
+      'POST',
       '/api/plugins/matters/' + encodeURIComponent(matterId) + '/learn-habits',
-      {
-        signal: options.signal,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
+      input,
+      options,
     );
   }
 }

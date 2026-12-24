@@ -190,7 +190,7 @@ async function setupFixture(t: TestContext) {
   });
   await matters.assignSessionMatter(alphaColdSub.id, {
     sessionId: idOf('alpha-cold-sub-lead'),
-    role: 'coordinator',
+    role: 'member',
     contextMode: 'collaborate',
   });
   await matters.assignSessionMatter(beta.id, {

@@ -19,6 +19,7 @@ import {
   type MatterModel,
   type SubtreeStats,
 } from './sidebar-model.ts';
+import { compareMattersFixed, type MatterOrderMode } from './matter-order.ts';
 import {
   PINNED_MATTERS_STORAGE_KEY,
   TREE_CHILDREN_EXPANDED_STORAGE_KEY,
@@ -40,6 +41,7 @@ const MAX_DEFAULT_EXPANDED_PASSIVE_ROOTS = 8;
 export interface ParallelMatterTreeProps {
   matterModel: MatterModel;
   rootMatters: readonly Matter[];
+  orderMode?: MatterOrderMode;
   allById: ReadonlyMap<string, Session>;
   filteredById: ReadonlyMap<string, Session>;
   selectedSessionId?: string;
@@ -80,6 +82,7 @@ function isRecentTimestamp(ts: string, nowMs: number): boolean {
 export function ParallelMatterTree({
   matterModel,
   rootMatters,
+  orderMode = 'fixed',
   allById,
   filteredById,
   selectedSessionId,
@@ -178,6 +181,7 @@ export function ParallelMatterTree({
       let directSelected = false;
       let directSessionTs = '';
       let directLive = false;
+      let hasUnarchivedCoordinator = false;
 
       for (const b of directBindings) {
         const s = allById.get(b.sessionId);
@@ -195,6 +199,7 @@ export function ParallelMatterTree({
         }
         if (s.id === selectedSessionId) directSelected = true;
         if (b.role === 'coordinator' && b.workState !== 'archived') {
+          hasUnarchivedCoordinator = true;
           if (isCoordinatorUnread(b, coordReadAt)) directUnread = true;
           directSessionTs = maxTimestamp(directSessionTs, b.lastReplyAt);
         }
@@ -226,6 +231,7 @@ export function ParallelMatterTree({
 
       const directHot =
         pinnedOrder.has(matterId) ||
+        hasUnarchivedCoordinator ||
         directLive ||
         directUnread ||
         directSelected ||
@@ -262,6 +268,9 @@ export function ParallelMatterTree({
       if (bPin === undefined) return -1;
       return aPin - bPin;
     }
+    if (orderMode === 'fixed') {
+      return compareMattersFixed(a, b);
+    }
     const ma = metaById.get(a.id);
     const mb = metaById.get(b.id);
     const tier = (m?: MatterTreeMeta) =>
@@ -286,7 +295,7 @@ export function ParallelMatterTree({
       hotRoots: sorted.slice(0, FALLBACK_HOT_ROOT_COUNT),
       coldRoots: sorted.slice(FALLBACK_HOT_ROOT_COUNT),
     };
-  }, [rootMatters, metaById, pinnedOrder]);
+  }, [rootMatters, metaById, pinnedOrder, orderMode]);
 
   // Bound default auto-expanded passive roots on large workspaces so DOM/menu work stays O(active).
   const defaultExpandedRootIds = useMemo(() => {

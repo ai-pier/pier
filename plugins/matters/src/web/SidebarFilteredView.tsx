@@ -40,6 +40,7 @@ export interface SidebarFilteredViewProps {
     s: Session,
     extra?: {
       role?: MatterSessionRole;
+      muted?: boolean;
       matterTag?: string;
       replyPreview?: string;
       unread?: boolean;
@@ -151,6 +152,7 @@ export function SidebarFilteredView({
             matterModel={matterModel}
             isEn={isEn}
             showTopDivider={false}
+            allowReorder={false}
             onMarkCoordinatorRead={onMarkCoordinatorRead}
             onJumpToMatter={onJumpToMatter}
             renderSessionItem={renderSessionItem}

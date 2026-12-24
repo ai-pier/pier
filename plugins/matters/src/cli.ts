@@ -249,6 +249,10 @@ export function registerCli(ctx: PierPluginCliContext) {
       },
     );
   matterCommand
+    .command('reorder <matterIds...>')
+    .description('按给定顺序持久化同级事项的固定展示位置')
+    .action(async (matterIds: string[]) => output(await client().reorderMatters(matterIds)));
+  matterCommand
     .command('show <matterId>')
     .alias('get')
     .description('查看事项上下文、继承记忆、成员会话与托管进度')

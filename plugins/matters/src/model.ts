@@ -175,6 +175,7 @@ export interface Matter {
   title: string;
   summary: string;
   status: MatterStatus;
+  sortOrder?: number;
   ownerId?: string;
   scopeKey?: string;
   sourceGroupKey?: string;
@@ -872,8 +873,8 @@ export function formatMatterEnvelope(
       '默认继承主控运行时、目录、设备与兼容配置，切换前可用 workspace_devices 或 pier doctor 确认能力。',
       `冲突感知与周知：需求变化涉及冲突或依赖时，用 ${send} 通知受影响会话并告知用户。`,
       info.hasMcp
-        ? '沉淀背景记忆：用 matter_memory_upsert 共享约束和决策。回调后用 session_read 验收，缺漏用 session_send 跟进，达标用 matter_delegate(status="completed") 收口。用 matter_session_note 记录摘要、标签，完结的会话标记 workState="done"。需人工决策时用 matter_escalate。'
-        : '用 pier matter memory 记录约束和决策，验收后用 pier matter note 回写摘要和标签，完结的会话标记 --state done。遇到阻塞向用户说明。',
+        ? '沉淀背景记忆：用 matter_memory_upsert 共享约束和决策。回调后用 session_read 验收，缺漏用 session_send 跟进，达标用 matter_delegate(status="completed") 收口。用 matter_session_note 记录摘要、标签；workState="done" 仅用于已完结的成员子会话，勿用于主控会话。需人工决策时用 matter_escalate。'
+        : '用 pier matter memory 记录约束和决策，验收后用 pier matter note 回写摘要和标签；--state done 仅用于已完结的成员子会话，勿用于主控会话。遇到阻塞向用户说明。',
     );
     if (info.coordinatorHintAddon?.trim()) {
       lines.push(cleanInline(info.coordinatorHintAddon, 80));
