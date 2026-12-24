@@ -1,20 +1,44 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, type RefObject } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   nativeProviderId,
   providerAllowsAgent,
   resolveInheritedPermissionMode,
   type Agent,
+  type ReplySettings,
   type Session,
 } from '@ai-pier/core';
+import { focusInputIfDesktop } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
+import type { EditorHandle } from './MarkdownEditor.tsx';
 import { agentName } from './environment.ts';
 import type { RuntimeChoice } from './ExecutionPanel.tsx';
+import { readModelCatalog } from './model-catalog-cache.ts';
 import {
   readLastUsedAgent,
+  readLastUsedCwd,
+  readLastUsedModel,
   readLastUsedPermission,
+  resolveRememberedModelSettings,
+  saveLastUsedModel,
   aggregateRecentDirs,
 } from './new-session-draft.ts';
+
+export function resolveInitialCreationCwd(input: {
+  initialCwd?: string;
+  pendingCwd?: string;
+  seededDevice: string;
+  demo: boolean;
+  sessions: readonly Session[];
+}): string {
+  return (
+    input.initialCwd ??
+    input.pendingCwd ??
+    (!input.demo ? readLastUsedCwd(input.seededDevice) : undefined) ??
+    aggregateRecentDirs(input.sessions, input.seededDevice)[0]?.path ??
+    ''
+  );
+}
 
 export function useNewSessionRuntime({
   client,
@@ -178,4 +202,148 @@ export function useNewSessionRuntime({
     effectivePermissionMode,
     defaultCompatibleProvider,
   };
+}
+
+export function useRememberedCreationModel(input: {
+  client: PierClient;
+  deviceId: string;
+  demo: boolean;
+  agent: Agent;
+  activeProviderId: string;
+  usingProxy: boolean;
+  providerDefaultModel?: string;
+  modelTouched: boolean;
+  modelSettings?: ReplySettings;
+  proxyModel: string;
+}): { effectiveModelSettings?: ReplySettings; effectiveProxyModel: string } {
+  const {
+    client,
+    deviceId,
+    demo,
+    agent,
+    activeProviderId,
+    usingProxy,
+    providerDefaultModel,
+    modelTouched,
+    modelSettings,
+    proxyModel,
+  } = input;
+  const rememberedModelState = useMemo(() => {
+    if (demo || !agent) return { stored: undefined, resolved: undefined };
+    const stored = readLastUsedModel(agent, activeProviderId);
+    if (!stored) return { stored: undefined, resolved: undefined };
+    const cachedCatalog = readModelCatalog({
+      client,
+      deviceId: deviceId || undefined,
+      agent,
+      providerId: activeProviderId,
+    });
+    const resolved = resolveRememberedModelSettings({
+      remembered: stored,
+      catalog: cachedCatalog,
+      isProxy: usingProxy,
+      providerDefaultModel,
+    });
+    return { stored, resolved };
+  }, [demo, agent, activeProviderId, client, deviceId, usingProxy, providerDefaultModel]);
+  const rememberedModel = rememberedModelState.resolved;
+  useEffect(() => {
+    if (demo || !agent || modelTouched) return;
+    const { stored, resolved } = rememberedModelState;
+    if (!stored) return;
+    if (stored.model !== resolved?.model || stored.effort !== resolved?.effort) {
+      saveLastUsedModel(agent, resolved, activeProviderId);
+    }
+  }, [demo, agent, activeProviderId, modelTouched, rememberedModelState]);
+  const effectiveModelSettings = modelTouched
+    ? modelSettings
+    : usingProxy
+      ? rememberedModel?.effort
+        ? { effort: rememberedModel.effort }
+        : undefined
+      : rememberedModel;
+  const effectiveProxyModel = modelTouched ? proxyModel : (rememberedModel?.model ?? '');
+  return { effectiveModelSettings, effectiveProxyModel };
+}
+
+export function useCreationSeedSync(input: {
+  seedNonce: number;
+  initialPluginData?: Record<string, unknown>;
+  initialPreset: string;
+  initialDeviceId?: string;
+  initialAgent?: Agent;
+  preferredAgent?: Agent;
+  preferredPermissionMode?: string;
+  initialCwd?: string;
+  initialText?: string;
+  preserveForm: boolean;
+  promptRef: RefObject<EditorHandle | null>;
+  changed: () => void;
+  clearAutoBoundCwd: () => void;
+  setData: (v: Record<string, unknown>) => void;
+  setPierMcp: (v: boolean) => void;
+  setDeviceId: (v: string) => void;
+  setAgent: (v: Agent) => void;
+  setCwd: (v: string) => void;
+  setCwdTouched: (v: boolean) => void;
+  setPermissionMode: (v: string | undefined) => void;
+  setPermissionTouched: (v: boolean) => void;
+  setModelSettings: (v: ReplySettings | undefined) => void;
+  setProxyModel: (v: string) => void;
+  setModelTouched: (v: boolean) => void;
+  setText: (v: string) => void;
+}): void {
+  const appliedSeedRef = useRef(input.seedNonce);
+  useEffect(() => {
+    if (appliedSeedRef.current === input.seedNonce) return;
+    appliedSeedRef.current = input.seedNonce;
+    if (input.initialPluginData !== undefined) {
+      input.setData(input.initialPluginData);
+      input.setPierMcp(input.initialPreset !== 'standard');
+    } else if (
+      input.initialText === undefined &&
+      input.initialAgent === undefined &&
+      input.initialDeviceId === undefined
+    ) {
+      input.setData({});
+      input.setPierMcp(input.initialPreset !== 'standard');
+    } else if (input.initialPreset !== 'standard') {
+      input.setPierMcp(true);
+    }
+    if (!input.preserveForm) {
+      if (input.initialDeviceId !== undefined) input.setDeviceId(input.initialDeviceId);
+      if (input.initialAgent !== undefined) input.setAgent(input.initialAgent);
+      else if (input.preferredAgent) input.setAgent('');
+      if (input.initialCwd !== undefined) {
+        input.clearAutoBoundCwd();
+        input.setCwd(input.initialCwd);
+        input.setCwdTouched(Boolean(input.initialCwd));
+      }
+      if (input.preferredPermissionMode !== undefined || input.initialAgent !== undefined) {
+        input.setPermissionMode(undefined);
+        input.setPermissionTouched(false);
+      }
+      if (input.initialAgent !== undefined || input.initialDeviceId !== undefined) {
+        input.setModelSettings(undefined);
+        input.setProxyModel('');
+        input.setModelTouched(false);
+      }
+    }
+    if (input.initialText !== undefined) input.setText(input.initialText);
+    input.changed();
+    focusInputIfDesktop(input.promptRef.current);
+  }, [
+    input.seedNonce,
+    input.initialPluginData,
+    input.initialPreset,
+    input.initialDeviceId,
+    input.initialAgent,
+    input.preferredAgent,
+    input.preferredPermissionMode,
+    input.initialCwd,
+    input.initialText,
+    input.preserveForm,
+    input.changed,
+    input.clearAutoBoundCwd,
+  ]);
 }

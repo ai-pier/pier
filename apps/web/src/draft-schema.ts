@@ -82,6 +82,7 @@ export interface Draft {
   mentions?: SessionMention[];
   text: string;
   requestId?: string;
+  forkRequestId?: string;
   requestSettings?: ReplySettings | null;
   requestDelivery?: TurnDelivery;
   settings?: ReplySettings;
@@ -195,6 +196,10 @@ export function parseDraftRecord(raw: string): Draft | undefined {
       images: parseDraftImages(parsed.images),
       mentions: draftMentions(parsed.mentions),
       requestId,
+      forkRequestId:
+        typeof parsed.forkRequestId === 'string' && parsed.forkRequestId.trim()
+          ? parsed.forkRequestId
+          : undefined,
       requestDelivery,
       requestSettings:
         parsed.requestSettings === null ? null : draftSettings(parsed.requestSettings),

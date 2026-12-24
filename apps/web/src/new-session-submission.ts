@@ -1,11 +1,19 @@
-import type { Agent, PierMcpAccess, ReplySettings, SessionMention } from '@ai-pier/core';
+import type { Agent, PierMcpAccess, Receipt, ReplySettings, SessionMention } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { discardImages, encodeImages, type DraftImage } from './draft-images.ts';
+import {
+  discardImages,
+  encodeImages,
+  storeImages,
+  validateImages,
+  type DraftImage,
+} from './draft-images.ts';
 import { getDraftStorageNamespace, saveDraft } from './draft-persistence.ts';
+import { readModelCatalog } from './model-catalog-cache.ts';
 import {
   clearHomeDraftIfOwned,
   clearPendingCreationIfOwned,
   filterUnreferencedHomeImages,
+  resolveCreationExecutionOptions,
   saveHomeDraftIfOwned,
   savePendingCreation,
   savePendingCreationIfOwned,
@@ -37,6 +45,52 @@ export function stageHomeCreationSubmission(
   } catch (storageError) {
     console.warn('[ai-pier] Failed to stamp home composer draft version:', storageError);
   }
+}
+
+export type ReconciledNewSessionRequest =
+  | { kind: 'completed'; receipt: Receipt & { sessionId: string } }
+  | { kind: 'rotate'; nextRequestId: string }
+  | { kind: 'reuse' };
+
+/**
+ * Reconcile a retained creation requestId before retrying:
+ * - settled `completed`: recover the already-created session without duplicate creation;
+ * - settled `failed`: rotate to a fresh requestId so SendJournal does not replay the cached failure forever;
+ * - `pending`/`unknown`/not-found: reuse the original requestId to preserve idempotency.
+ */
+export async function reconcilePendingNewSessionRequest(
+  client: PierClient,
+  requestId: string,
+): Promise<ReconciledNewSessionRequest> {
+  try {
+    const operation = await client.operation(requestId);
+    if (operation.state === 'completed' && operation.receipt?.sessionId) {
+      return {
+        kind: 'completed',
+        receipt: { ...operation.receipt, sessionId: operation.receipt.sessionId },
+      };
+    }
+    if (operation.state === 'failed') {
+      return { kind: 'rotate', nextRequestId: crypto.randomUUID() };
+    }
+    return { kind: 'reuse' };
+  } catch {
+    return { kind: 'reuse' };
+  }
+}
+
+export async function attachHomeDraftImages(
+  existing: readonly DraftImage[],
+  files: File[],
+): Promise<DraftImage[] | null> {
+  const attachNamespace = getDraftStorageNamespace();
+  validateImages(existing, files);
+  const added = await storeImages(files);
+  if (getDraftStorageNamespace() !== attachNamespace) {
+    await discardImages(added);
+    return null;
+  }
+  return [...existing, ...added];
 }
 
 export async function dispatchNewSessionCreation(input: {
@@ -154,5 +208,146 @@ export function persistHomeCreationFailure(
   } catch (storageError) {
     console.warn('[ai-pier] Failed to persist home composer failure state:', storageError);
     return false;
+  }
+}
+
+export type NewSessionSubmissionAttemptOutcome =
+  | { kind: 'stale' }
+  | {
+      kind: 'ok';
+      receipt: { sessionId: string; nativeId?: string };
+      requestId: string;
+      ownership: CreationDraftOwnership;
+      effectiveSettings?: ReplySettings;
+    }
+  | {
+      kind: 'error';
+      cause: unknown;
+      requestId: string;
+      ownership: CreationDraftOwnership;
+      snapshot: PendingCreation;
+    };
+
+export async function executeNewSessionCreationAttempt(input: {
+  client: PierClient;
+  key: string;
+  homeDraftId: string;
+  submitNamespace: string;
+  initialRequestId: string;
+  draftVersion: string;
+  hadPriorFailedSend: boolean;
+  deviceId: string;
+  agent: Agent;
+  cwd: string;
+  text: string;
+  photos: readonly DraftImage[];
+  mentions: readonly SessionMention[];
+  pluginData: Record<string, unknown>;
+  usingProxy: boolean;
+  defaultCompatibleProvider: boolean;
+  activeProviderId: string;
+  proxyModel: string;
+  providerDefaultModel?: string;
+  modelSettings?: ReplySettings;
+  effectivePermissionMode?: string;
+  effectivePierMcp: boolean;
+  sourceSessionId?: string;
+  lineageKind?: 'fork' | 'switch-runtime';
+  onRequestIdRotated: (nextRequestId: string) => void;
+  onStaged: (snapshot: PendingCreation) => void;
+}): Promise<NewSessionSubmissionAttemptOutcome> {
+  let submitRequestId = input.initialRequestId;
+  const now = Date.now();
+  let ownership: CreationDraftOwnership = {
+    requestId: submitRequestId,
+    draftVersion: input.draftVersion,
+    storageNamespace: input.submitNamespace,
+  };
+  let snapshot: PendingCreation = {
+    deviceId: input.deviceId,
+    agent: input.agent,
+    cwd: input.cwd,
+    text: input.text,
+    images: [...input.photos],
+    requestId: submitRequestId,
+    draftVersion: input.draftVersion,
+    draftUpdatedAt: now,
+    updatedAt: now,
+    permissionMode: input.effectivePermissionMode,
+    modelSettings: input.modelSettings,
+    providerId: input.activeProviderId,
+    proxyModel: input.proxyModel,
+    pierMcp: input.effectivePierMcp,
+    mentions: [...input.mentions],
+    pluginData: input.pluginData,
+  };
+  try {
+    let reconciledReceipt: { sessionId: string; nativeId?: string } | undefined;
+    if (input.hadPriorFailedSend) {
+      const reconciled = await reconcilePendingNewSessionRequest(input.client, submitRequestId);
+      if (getDraftStorageNamespace() !== input.submitNamespace) return { kind: 'stale' };
+      if (reconciled.kind === 'completed') {
+        reconciledReceipt = reconciled.receipt;
+      } else if (reconciled.kind === 'rotate') {
+        submitRequestId = reconciled.nextRequestId;
+        input.onRequestIdRotated(submitRequestId);
+        ownership = { ...ownership, requestId: submitRequestId };
+        snapshot = { ...snapshot, requestId: submitRequestId };
+      }
+    }
+    input.onStaged(snapshot);
+    stageHomeCreationSubmission(input.key, input.homeDraftId, snapshot);
+    const cachedCatalog = readModelCatalog({
+      client: input.client,
+      deviceId: input.deviceId || undefined,
+      agent: input.agent,
+      providerId: input.activeProviderId,
+    });
+    const { effectiveSettings, localMcpAccess, remoteMcpAccess } = resolveCreationExecutionOptions({
+      usingProxy: input.usingProxy,
+      defaultCompatibleProvider: input.defaultCompatibleProvider,
+      activeProviderId: input.activeProviderId,
+      proxyModel: input.proxyModel,
+      providerDefaultModel: input.providerDefaultModel,
+      catalog: cachedCatalog,
+      modelSettings: input.modelSettings,
+      effectivePermissionMode: input.effectivePermissionMode,
+      effectivePierMcp: input.effectivePierMcp,
+    });
+    const receipt =
+      reconciledReceipt ??
+      (await dispatchNewSessionCreation({
+        client: input.client,
+        deviceId: input.deviceId,
+        agent: input.agent,
+        cwd: input.cwd,
+        text: input.text,
+        requestId: submitRequestId,
+        photos: input.photos,
+        mentions: input.mentions.length ? input.mentions.slice() : undefined,
+        pluginData: input.pluginData,
+        effectiveSettings,
+        localMcpAccess,
+        remoteMcpAccess,
+        sourceSessionId: input.sourceSessionId,
+        lineageKind: input.lineageKind,
+      }));
+    if (getDraftStorageNamespace() !== input.submitNamespace) return { kind: 'stale' };
+    return {
+      kind: 'ok',
+      receipt,
+      requestId: submitRequestId,
+      ownership,
+      effectiveSettings,
+    };
+  } catch (cause) {
+    if (getDraftStorageNamespace() !== input.submitNamespace) return { kind: 'stale' };
+    return {
+      kind: 'error',
+      cause,
+      requestId: submitRequestId,
+      ownership,
+      snapshot,
+    };
   }
 }

@@ -1,9 +1,11 @@
+import { useRef } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Detail, ProviderProfile, SessionMention } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { encodeImages, discardImages, type DraftImage } from './draft-images.ts';
 import { loadDraft, navigate, problem } from './environment.ts';
 import { writeComposerDraft } from './composer-draft.ts';
+import { shouldRotateForkRequestId } from './fork-request-id.ts';
 import { pierKeys } from './pier-cache.ts';
 import { presetSelection } from './execution-preset-selection.ts';
 import type { ExecutionPresetState } from './useExecutionPresets.ts';
@@ -16,6 +18,13 @@ export interface ComposerForkPlan {
   effort?: string;
   permissionMode?: string;
 }
+
+export type ComposerForkPayload = ComposerForkPlan & {
+  text: string;
+  images?: DraftImage[];
+  mentions?: SessionMention[];
+  requestId: string;
+};
 
 export function useComposerFork({
   detail,
@@ -33,16 +42,10 @@ export function useComposerFork({
   onError(error: string): void;
 }) {
   const cache = useQueryClient();
+  const inFlightRef = useRef(false);
   const { id, agent, agentLabel } = detail.session;
-  return useMutation({
-    mutationFn: async (
-      plan: ComposerForkPlan & {
-        text: string;
-        images?: DraftImage[];
-        mentions?: SessionMention[];
-        requestId: string;
-      },
-    ) => {
+  const mutation = useMutation({
+    mutationFn: async (plan: ComposerForkPayload) => {
       const images = plan.images?.length ? await encodeImages(plan.images) : undefined;
       return client.fork(id, plan.requestId, {
         agent: plan.agent,
@@ -75,6 +78,29 @@ export function useComposerFork({
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
       if (receipt.sessionId) navigate(receipt.sessionId);
     },
-    onError: (cause) => onError(problem(cause)),
+    onError: (cause, plan) => {
+      if (shouldRotateForkRequestId(cause)) {
+        const current = loadDraft(id);
+        if (current.forkRequestId === plan.requestId) {
+          writeComposerDraft(id, { ...current, forkRequestId: undefined });
+        }
+      }
+      onError(problem(cause));
+    },
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
+
+  function submitFork(plan: ComposerForkPayload) {
+    if (inFlightRef.current || mutation.isPending) return;
+    inFlightRef.current = true;
+    mutation.mutate(plan);
+  }
+
+  return {
+    isPending: mutation.isPending,
+    error: mutation.error,
+    submitFork,
+  };
 }

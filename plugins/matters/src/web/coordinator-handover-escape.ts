@@ -56,9 +56,10 @@ export function isChannelExhaustedNow(
 }
 
 export function isEscapeEligibleState(detail: Detail, lastFailure?: SessionTurnFailure): boolean {
+  const effectiveFailure = lastFailure ?? detail.lastFailure ?? detail.session.lastFailure;
   const state = detail.session.activity.state;
   return Boolean(
-    lastFailure ||
+    effectiveFailure ||
     state === 'failed' ||
     state === 'unknown' ||
     state === 'waiting-approval' ||

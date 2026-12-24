@@ -1,5 +1,6 @@
 import {
   isAbnormalReadOnlyAccess,
+  isShareReadOnlyAccess,
   type Access,
   type Detail,
   type ProviderProfile,
@@ -11,6 +12,7 @@ type ReadOnlyAccess = Extract<Access, { mode: 'read-only' }>;
 
 const reasons = {
   session_in_use: ['会话正在使用中，暂时无法发送。', 'This session is in use. Sending is paused.'],
+  share_read_only: ['当前为只读分享会话，仅可查看内容。', 'This shared session is view-only.'],
   native_context_unavailable: [
     '原会话上下文不可用，暂时无法发送。',
     'The original session context is unavailable. Sending is paused.',
@@ -40,11 +42,18 @@ export function readOnlyReason(access: ReadOnlyAccess, isEn: boolean): string | 
 }
 
 /**
+ * Only external public read-only share visitors hide the composer. Personal
+ * workbench sessions ALWAYS render a live editable composer so stale or buggy
+ * read-only projections never lock the user out of typing or sending.
+ */
+export function isComposerHiddenReadOnly(access: Access): boolean {
+  return isShareReadOnlyAccess(access);
+}
+
+/**
  * True when an errored/interrupted session cannot accept direct replies in place
  * (`access.mode === 'read-only'` for an abnormal runtime reason such as Codex
  * `systemError`), yet the runtime proves the session is forkable and reachable.
- * Keeping the composer open in Fork-and-Send mode preserves single-source-of-truth
- * access facts while never locking the user out of retrying or switching models/channels.
  */
 export function canForkContinueOnError(detail: Detail, offline: boolean): boolean {
   if (detail.access.mode !== 'read-only') return false;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,10 +31,18 @@ interface ErrorEscapeFixture {
   runningCoordSessionId: string;
   rateLimitedSessionId: string;
   codexSystemErrorSessionId: string;
-  unrecoverableReadOnlySessionId: string;
-  setSendMode: (mode: 'ok' | 'rate-limit-429') => void;
+  workbenchReadOnlySessionId: string;
+  staleApprovalSessionId: string;
+  setSendMode: (mode: 'ok' | 'rate-limit-429' | 'delivery-unknown-502') => void;
+  setForkConflictOnce: (enabled: boolean) => void;
   sendCalls: Array<{ nativeId: string; text: string; settings?: ReplySettings }>;
-  forkCalls: Array<{ nativeId: string; text?: string; settings?: ReplySettings }>;
+  forkCalls: Array<{
+    nativeId: string;
+    text?: string;
+    requestId?: string;
+    settings?: ReplySettings;
+  }>;
+  getStaleApprovalReadCount: () => number;
 }
 
 async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
@@ -42,11 +50,15 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
   const runningCoordNativeId = '11111111-1111-4111-8111-111111111111';
   const rateLimitedNativeId = '22222222-2222-4222-8222-222222222222';
   const codexErrorNativeId = '33333333-3333-4333-8333-333333333333';
-  const unrecoverableNativeId = '44444444-4444-4444-8444-444444444444';
+  const workbenchReadOnlyNativeId = '44444444-4444-4444-8444-444444444444';
+  const staleApprovalNativeId = '55555555-5555-4555-8555-555555555555';
 
   const sendCalls: ErrorEscapeFixture['sendCalls'] = [];
   const forkCalls: ErrorEscapeFixture['forkCalls'] = [];
-  let sendMode: 'ok' | 'rate-limit-429' = 'ok';
+  let sendMode: 'ok' | 'rate-limit-429' | 'delivery-unknown-502' = 'ok';
+  let forkConflictOnce = false;
+  let staleApprovalCleared = false;
+  let staleApprovalReadCount = 0;
 
   const relaySessions = new Map<string, NativeSession>([
     [
@@ -83,13 +95,23 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
       },
     ],
     [
-      unrecoverableNativeId,
+      workbenchReadOnlyNativeId,
       {
-        nativeId: unrecoverableNativeId,
-        title: '不可恢复只读会话',
+        nativeId: workbenchReadOnlyNativeId,
+        title: '工作台只读投影会话',
         activity: { state: 'failed' },
         cwd: root,
         updatedAt: '2026-12-24T12:03:00.000Z',
+      },
+    ],
+    [
+      staleApprovalNativeId,
+      {
+        nativeId: staleApprovalNativeId,
+        title: '空审批自愈会话',
+        activity: { state: 'waiting-approval' },
+        cwd: root,
+        updatedAt: '2026-12-24T12:04:00.000Z',
       },
     ],
   ]);
@@ -147,23 +169,34 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
             title: '本轮执行失败',
             status: 'failed',
             detail: {
-              code: 'rate_limit_exceeded',
-              status: 429,
-              message: '429 Too Many Requests: upstream transient rate limit.',
+              code: 'usage_limit_exceeded',
+              message: 'You hit your usage limit.',
             },
           },
         },
       ],
     ],
     [
-      unrecoverableNativeId,
+      workbenchReadOnlyNativeId,
       [
         {
           id: 'ur-u1',
           turnId: 'ur-t1',
           role: 'user',
-          text: '读取已删除目录中的文件',
+          text: '查看工作台常驻输入框',
           at: '2026-12-24T12:02:30.000Z',
+        },
+      ],
+    ],
+    [
+      staleApprovalNativeId,
+      [
+        {
+          id: 'sa-u1',
+          turnId: 'sa-t1',
+          role: 'user',
+          text: '执行命令并等待审批',
+          at: '2026-12-24T12:03:30.000Z',
         },
       ],
     ],
@@ -254,13 +287,29 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
           canFork: true,
         };
       }
-      if (nativeId === unrecoverableNativeId) {
+      if (nativeId === workbenchReadOnlyNativeId) {
         return {
           session: s,
           messages,
           turns: [{ id: 'ur-t1', status: 'failed' }],
           access: { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史。' },
           canFork: false,
+        };
+      }
+      if (nativeId === staleApprovalNativeId) {
+        staleApprovalReadCount += 1;
+        return {
+          session: {
+            ...s,
+            activity: { state: staleApprovalCleared ? 'idle' : 'waiting-approval' },
+          },
+          messages,
+          turns: [{ id: 'sa-t1', status: staleApprovalCleared ? 'completed' : 'running' }],
+          access: staleApprovalCleared
+            ? { mode: 'reply' }
+            : { mode: 'read-only', reason: '正在等待原生审批。' },
+          canReview: !staleApprovalCleared,
+          canFork: true,
         };
       }
       return {
@@ -271,6 +320,25 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
         canConfigureReply: true,
         canFork: true,
       };
+    },
+    async inspectApprovals(nativeId) {
+      if (nativeId === staleApprovalNativeId) {
+        staleApprovalCleared = true;
+        return [];
+      }
+      return [];
+    },
+    async permissionModes() {
+      return [
+        { id: 'read-only', label: '只读', description: '仅读取文件' },
+        { id: 'ask', label: '请求批准', description: '需要审批', isDefault: true },
+        {
+          id: 'full-access',
+          label: '完全访问',
+          description: '直接执行',
+          requiresConfirmation: true,
+        },
+      ];
     },
     async createModels() {
       return {
@@ -324,6 +392,9 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
       if (sendMode === 'rate-limit-429') {
         throw new PierError('rate_limited', '请求触发限流（429），请稍后重试。', 429);
       }
+      if (sendMode === 'delivery-unknown-502') {
+        throw new PierError('delivery_unknown', '未收到原生回执，请核对原会话。', 502);
+      }
       sendCalls.push({ nativeId, text, settings });
       const list = codexHistories.get(nativeId) ?? [];
       list.push({
@@ -342,7 +413,16 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
       return { nativeId, clientMessageId: context?.requestId };
     },
     async fork(nativeId, opts) {
-      forkCalls.push({ nativeId, text: opts.text, settings: opts.settings });
+      if (forkConflictOnce) {
+        forkConflictOnce = false;
+        throw new PierError('request_conflict', '这个请求标识已用于另一次操作', 409);
+      }
+      forkCalls.push({
+        nativeId,
+        text: opts.text,
+        requestId: opts.requestId,
+        settings: opts.settings,
+      });
       const forkedId = 'codex-forked-' + Math.random().toString(36).slice(2, 10);
       codexSessions.set(forkedId, {
         nativeId: forkedId,
@@ -383,13 +463,50 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
   const runningCoordSessionId = all.find((s) => s.nativeId === runningCoordNativeId)!.id;
   const rateLimitedSessionId = all.find((s) => s.nativeId === rateLimitedNativeId)!.id;
   const codexSystemErrorSessionId = all.find((s) => s.nativeId === codexErrorNativeId)!.id;
-  const unrecoverableReadOnlySessionId = all.find((s) => s.nativeId === unrecoverableNativeId)!.id;
+  const workbenchReadOnlySessionId = all.find((s) => s.nativeId === workbenchReadOnlyNativeId)!.id;
+  const staleApprovalSessionId = all.find((s) => s.nativeId === staleApprovalNativeId)!.id;
 
-  const journal = new SendJournal(join(root, 'journal'));
+  const journalDir = join(root, 'journal');
+  const journal = new SendJournal(journalDir);
+  journal.lockSessionPermissionMode(codexSystemErrorSessionId, 'read-only');
+  await writeFile(
+    join(journalDir, 'workspace-settings.json'),
+    JSON.stringify({ version: 1, diagnosticPromptPrefix: '/support-triage' }),
+    'utf8',
+  );
+
   const server = buildServer({
     service,
     journal,
     providers,
+    runtimeBroker: {
+      async status() {
+        return {
+          running: true,
+          hosted: true,
+          brokerVersion: '0.16.23',
+          hostVersion: '0.16.24',
+          agents: ['codex', 'relay'],
+          activeOperations: 1,
+          unsettledReceipts: 0,
+          activeSessions: 1,
+          unknownRuntimes: 0,
+          unackedDurableEvents: 0,
+          pendingBindings: 0,
+          pendingApprovals: 0,
+          pendingQuestions: 0,
+          pendingUpgrade: true,
+          reloadRecommended: false,
+          blockingRuntimes: [{ agent: 'relay', reason: 'active-session', activeSessions: 1 }],
+          blockingSessions: [
+            { sessionId: runningCoordSessionId, agent: 'relay', state: 'running' as const },
+          ],
+        };
+      },
+      async reload() {
+        throw new PierError('runtime_busy', 'busy', 409);
+      },
+    },
     plugins: [createMattersPlugin({ coalesceMs: 60_000 })],
     webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
   });
@@ -424,12 +541,17 @@ async function createFixture(t: TestContext): Promise<ErrorEscapeFixture> {
     runningCoordSessionId,
     rateLimitedSessionId,
     codexSystemErrorSessionId,
-    unrecoverableReadOnlySessionId,
+    workbenchReadOnlySessionId,
+    staleApprovalSessionId,
     setSendMode: (mode) => {
       sendMode = mode;
     },
+    setForkConflictOnce: (enabled) => {
+      forkConflictOnce = enabled;
+    },
     sendCalls,
     forkCalls,
+    getStaleApprovalReadCount: () => staleApprovalReadCount,
   };
 }
 
@@ -445,7 +567,19 @@ async function openSessionPage(
   });
   const errors: string[] = [];
   page.on('pageerror', (err) => errors.push(err.message));
-  await page.addInitScript((theme) => localStorage.setItem('ai-pier.theme', theme), opts.theme);
+  await page.addInitScript((theme) => {
+    localStorage.setItem('ai-pier.theme', theme);
+    const writes: string[] = [];
+    (window as unknown as Record<string, unknown>).__clipboardWrites = writes;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text);
+        },
+      },
+    });
+  }, opts.theme);
   await page.goto(
     `${env.base}/#token=${encodeURIComponent(env.token)}&session=${encodeURIComponent(sessionId)}`,
   );
@@ -454,7 +588,7 @@ async function openSessionPage(
 }
 
 test(
-  'normal running active coordinator with session_in_use never renders false escape or handover strip while preserving send mutual exclusion',
+  'normal running active coordinator with session_in_use never renders false escape, handover, or diagnostic buttons while keeping composer live and sendable',
   { timeout: 120_000 },
   async (t) => {
     const env = await createFixture(t);
@@ -465,20 +599,39 @@ test(
       { ...PHONE, theme: 'dark' as const },
     ];
     for (const view of views) {
-      const { page, errors } = await openSessionPage(env, env.runningCoordSessionId, view);
+      const page = await env.browser.newPage({
+        viewport: { width: view.width, height: view.height },
+        locale: 'zh-CN',
+        serviceWorkers: 'block',
+      });
+      const errors: string[] = [];
+      page.on('pageerror', (err) => errors.push(err.message));
+      await page.addInitScript((theme) => localStorage.setItem('ai-pier.theme', theme), view.theme);
+      const mattersLoaded = page.waitForResponse(
+        (res) => res.url().includes('/api/matters') && res.status() === 200,
+      );
+      await page.goto(
+        `${env.base}/#token=${encodeURIComponent(env.token)}&session=${encodeURIComponent(env.runningCoordSessionId)}`,
+      );
+      await page.locator(`html[data-theme="${view.theme}"]`).waitFor();
+      await mattersLoaded;
       const input = page.getByTestId('reply-input');
       await input.waitFor();
-      // Give plugin slot / workspace queries a moment to settle so a false escape would show if broken.
-      await page.waitForTimeout(300);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
 
       assert.equal(await page.getByTestId('composer-escape-strip').count(), 0);
       assert.equal(await page.getByTestId('matter-coordinator-handover-escape-btn').count(), 0);
       assert.equal(await page.getByTestId('matter-coordinator-plain-continue-btn').count(), 0);
+      assert.equal(await page.locator('.composer .diagnostic-actions').count(), 0);
 
-      // User can draft, while Send stays disabled to protect running-turn mutual exclusion.
       await input.fill('首轮运行中预写的下一条草稿');
       assert.equal(await editorValue(input), '首轮运行中预写的下一条草稿');
-      assert.equal(await page.getByTestId('send').isDisabled(), true);
+      assert.equal(await page.getByTestId('send').isDisabled(), false);
 
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
@@ -494,7 +647,7 @@ test(
 );
 
 test(
-  'rate-limited 429 session keeps composer editable, prefills retry, never locks on 429 rejection, and recovers cleanly',
+  'error strip renders only 2 clean buttons, copies self-service prompt with configured prefix & broker summary, handles 429 & delivery_unknown force-resend',
   { timeout: 120_000 },
   async (t) => {
     const env = await createFixture(t);
@@ -507,27 +660,54 @@ test(
     await input.waitFor();
     await page.getByTestId('composer-escape-failure-summary').waitFor();
 
-    // 1-click Retry-in-input button prefills the last failed user prompt into the unlocked composer.
-    const prefillBtn = page.getByTestId('composer-escape-prefill-retry');
-    await prefillBtn.waitFor();
-    await prefillBtn.click();
-    assert.equal(await editorValue(input), '请继续排查线上 429 问题');
+    // Minimal 2-button escape strip: ONLY "Continue in New Chat" + "Copy diagnostic info" (zero fork/quick-fork/prefill/download clutter).
+    await page.getByTestId('composer-escape-continue-new-chat').waitFor();
+    const copyDiagBtn = page.getByTestId('composer-escape-diagnostic-copy');
+    await copyDiagBtn.waitFor();
+    assert.equal(await page.getByTestId('composer-escape-quick-fork-backup').count(), 0);
+    assert.equal(await page.getByTestId('composer-escape-fork-escape').count(), 0);
+    assert.equal(await page.getByTestId('composer-escape-prefill-retry').count(), 0);
+    assert.equal(await page.getByTestId('composer-escape-diagnostic-download').count(), 0);
 
-    // Sending into a 429 rate-limit rejection surfaces FailedSendBanner without locking input or ExecutionPanel.
+    // Copying diagnostic clues produces a ready-to-paste self-service prompt with workspace prefix & Runtime Broker status.
+    await copyDiagBtn.click();
+    await page.waitForFunction(
+      () => ((window as unknown as Record<string, string[]>).__clipboardWrites?.length ?? 0) >= 1,
+    );
+    const copiedPrompt = await page.evaluate(
+      () => (window as unknown as Record<string, string[]>).__clipboardWrites[0],
+    );
+    assert.ok(copiedPrompt.startsWith('/support-triage 请根据以下 AI Pier 自动采集的脱敏诊断线索'));
+    assert.match(
+      copiedPrompt,
+      /Runtime Broker.*broker=`0\.16\.23` vs host=`0\.16\.24` \(mismatch\)/,
+    );
+    assert.match(copiedPrompt, /pendingUpgrade=true/);
+    assert.match(copiedPrompt, /blockingSessions=1/);
+
+    // Sending into a 429 rejection shows FailedSendBanner with copy-only diagnostic button and keeps input + ExecutionPanel enabled.
+    await input.fill('请继续排查线上 429 问题（重试）');
     env.setSendMode('rate-limit-429');
     await page.getByTestId('send').click();
     await page.getByTestId('failed-send-banner').waitFor();
     assert.equal(await page.getByTestId('recovery-alert').count(), 0);
+    assert.equal(await page.getByTestId('failed-send-diagnostic-copy').count(), 1);
+    assert.equal(await page.getByTestId('failed-send-diagnostic-download').count(), 0);
     assert.equal(await page.getByTestId('composer-exec-trigger').isDisabled(), false);
 
-    // User can edit their draft immediately and retry successfully.
-    await input.fill('请继续排查线上 429 问题（已补充日志）');
-    assert.equal(await editorValue(input), '请继续排查线上 429 问题（已补充日志）');
-    env.setSendMode('ok');
+    // P0-1: delivery_unknown keeps recovery alert, keeps input editable & offers force-resend.
+    env.setSendMode('delivery-unknown-502');
     await page.getByTestId('send').click();
+    await page.getByTestId('recovery-alert').waitFor();
+    assert.equal(await page.getByTestId('composer-exec-trigger').isDisabled(), false);
+    const forceResendBtn = page.getByTestId('recovery-force-resend');
+    await forceResendBtn.waitFor();
+
+    env.setSendMode('ok');
+    await forceResendBtn.click();
     await page
       .getByTestId('transcript')
-      .getByText('请继续排查线上 429 问题（已补充日志）', { exact: true })
+      .getByText('请继续排查线上 429 问题（重试）', { exact: true })
       .waitFor();
     assert.equal(env.sendCalls.length, 1);
     assert.equal(await editorValue(input), '');
@@ -537,7 +717,7 @@ test(
 );
 
 test(
-  'errored forkable read-only session keeps composer open for Fork-and-Send across desktop & 390px mobile Light/Dark, while unrecoverable read-only stays read-only',
+  'errored forkable read-only preserves session permission ceiling, rotates 409 forkRequestId, always keeps workbench composer open, and self-heals empty approvals',
   { timeout: 180_000 },
   async (t) => {
     const env = await createFixture(t);
@@ -565,19 +745,33 @@ test(
       await page.close();
     }
 
-    // Submitting in Fork-continue mode calls fork() (never send()) and navigates to the new session.
+    // P1-3 & P1-4a: ExecutionPanel queries session permission-modes (respecting maxPermissionMode)
+    // and 409 rotates forkRequestId cleanly on retry!
     {
       const { page, errors } = await openSessionPage(env, env.codexSystemErrorSessionId, {
         ...PHONE,
         theme: 'dark',
       });
+      const permReqPromise = page.waitForRequest((req) =>
+        req
+          .url()
+          .includes(
+            `/api/sessions/${encodeURIComponent(env.codexSystemErrorSessionId)}/permission-modes`,
+          ),
+      );
+      await page.getByTestId('composer-exec-trigger').click();
+      await permReqPromise;
+      await page.keyboard.press('Escape');
+
       const input = page.getByTestId('reply-input');
-      await input.waitFor();
-      await page.getByTestId('composer-escape-prefill-retry').click();
-      assert.equal(await editorValue(input), '帮我修复构建脚本并跑单测');
-      const sendBtn = page.getByTestId('send');
-      assert.equal(await sendBtn.isDisabled(), false);
-      await sendBtn.click();
+      await input.fill('帮我修复构建脚本并跑单测');
+
+      env.setForkConflictOnce(true);
+      await page.getByTestId('send').click();
+      await page.getByTestId('composer-error').waitFor();
+      assert.equal(await page.getByTestId('composer-diagnostic-download').count(), 0);
+
+      await page.getByTestId('send').click();
       await page.waitForFunction(
         (oldId) =>
           window.location.hash.includes('session=') && !window.location.hash.includes(oldId),
@@ -586,19 +780,39 @@ test(
       await page.getByTestId('transcript').getByText('已通过 Fork 恢复执行').waitFor();
       assert.equal(env.forkCalls.length, 1);
       assert.equal(env.forkCalls[0]!.text, '帮我修复构建脚本并跑单测');
-      assert.equal(env.sendCalls.length, 0);
       assert.deepEqual(errors, []);
       await page.close();
     }
 
-    // Truly unrecoverable read-only (canFork: false) MUST keep ReadOnlyComposer and never fake writability.
+    // Item 8: Non-forkable personal workbench read-only still renders live editable composer + subtle notice.
     {
-      const { page, errors } = await openSessionPage(env, env.unrecoverableReadOnlySessionId, {
+      const { page, errors } = await openSessionPage(env, env.workbenchReadOnlySessionId, {
+        ...DESKTOP,
+        theme: 'dark',
+      });
+      const input = page.getByTestId('reply-input');
+      await input.waitFor();
+      assert.equal(await page.getByTestId('read-only').count(), 0);
+      await page.getByTestId('composer-access-notice').waitFor();
+      await input.fill('仍然允许本人打字');
+      assert.equal(await editorValue(input), '仍然允许本人打字');
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+
+    // Item 10: Clicking "查看待确认操作" returning [] invalidates session detail and exits stuck waiting-approval.
+    {
+      const { page, errors } = await openSessionPage(env, env.staleApprovalSessionId, {
         ...DESKTOP,
         theme: 'light',
       });
-      await page.getByTestId('read-only').waitFor();
-      assert.equal(await page.getByTestId('reply-input').count(), 0);
+      await page.getByTestId('inspect-approvals').waitFor();
+      assert.equal(await page.locator('.approvals .diagnostic-actions').count(), 0);
+      assert.equal(await page.getByTestId('composer-escape-diagnostic-copy').count(), 0);
+      const readsBefore = env.getStaleApprovalReadCount();
+      await page.getByTestId('inspect-approvals').click();
+      await page.getByTestId('approvals-section').waitFor({ state: 'detached' });
+      assert.ok(env.getStaleApprovalReadCount() > readsBefore);
       assert.deepEqual(errors, []);
       await page.close();
     }

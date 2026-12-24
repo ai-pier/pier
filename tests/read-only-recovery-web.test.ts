@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { chromium, type Page } from 'playwright';
-import { listPierSelectOptions, pickPierSelectOption } from './helpers/pier-select.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -194,29 +193,32 @@ async function assertNoHorizontalOverflow(page: Page, width: number) {
     () => document.documentElement.scrollWidth - window.innerWidth,
   );
   assert.equal(overflow, 0, 'horizontal overflow px');
-  const box = await page.getByTestId('read-only').evaluate((element) => {
-    const rect = element.getBoundingClientRect();
-    return { left: rect.left, right: rect.right };
-  });
-  assert.ok(
-    box.left >= 0 && box.right <= width,
-    `readonly box ${JSON.stringify(box)} beyond ${width}`,
-  );
-  const recovery = page.getByTestId('readonly-recovery-actions');
-  if (await recovery.count()) {
-    const recoveryBox = await recovery.evaluate((element) => {
+  const notice = page.getByTestId('composer-access-notice');
+  if (await notice.count()) {
+    const box = await notice.evaluate((element) => {
       const rect = element.getBoundingClientRect();
       return { left: rect.left, right: rect.right };
     });
     assert.ok(
-      recoveryBox.left >= 0 && recoveryBox.right <= width,
-      `recovery box ${JSON.stringify(recoveryBox)} beyond ${width}`,
+      box.left >= 0 && box.right <= width,
+      `notice box ${JSON.stringify(box)} beyond ${width}`,
+    );
+  }
+  const strip = page.getByTestId('composer-escape-strip');
+  if (await strip.count()) {
+    const stripBox = await strip.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, right: rect.right };
+    });
+    assert.ok(
+      stripBox.left >= 0 && stripBox.right <= width,
+      `escape strip box ${JSON.stringify(stripBox)} beyond ${width}`,
     );
   }
 }
 
 test(
-  'read-only recovery actions stay capable and overflow-free at 390/1440 in light/dark',
+  'personal workbench read-only sessions keep live composer + non-blocking notice + minimal Continue-in-New-Chat escape overflow-free at 390/1440 in light/dark',
   { timeout: 180_000 },
   async (t) => {
     const env = await createFixture(t);
@@ -232,32 +234,19 @@ test(
         sessionId: env.okId,
       });
       try {
-        const readOnly = page.getByTestId('read-only');
-        await readOnly.waitFor();
-        assert.match((await readOnly.textContent()) ?? '', /仅可查看/);
-        assert.equal((await readOnly.innerText()).split(SYSTEM_ERROR_REASON).length - 1, 1);
+        assert.equal(await page.getByTestId('read-only').count(), 0);
+        const input = page.getByTestId('reply-input');
+        await input.waitFor();
+        assert.equal(await input.isEditable(), true);
 
-        const recovery = page.getByTestId('readonly-recovery-actions');
-        await recovery.waitFor();
-        await recovery.getByText('切换通道（Fork）').waitFor();
-        await recovery.getByText('切换 Runtime').waitFor();
+        const notice = page.getByTestId('composer-access-notice');
+        await notice.waitFor();
+        assert.equal((await notice.innerText()).split(SYSTEM_ERROR_REASON).length - 1, 1);
 
-        const providerSelect = page.getByTestId('readonly-provider-select');
-        await providerSelect.waitFor();
-        assert.equal(
-          (await listPierSelectOptions(page, providerSelect)).filter(
-            (opt) => opt.value === 'proxy-recovery',
-          ).length,
-          1,
-        );
-        const runtimeSelect = page.getByTestId('readonly-runtime-select');
-        await runtimeSelect.waitFor();
-        assert.equal(
-          (await listPierSelectOptions(page, runtimeSelect)).filter(
-            (opt) => opt.value === 'alt-runtime',
-          ).length,
-          1,
-        );
+        const continueBtn = page.getByTestId('composer-escape-continue-new-chat');
+        await continueBtn.waitFor();
+        assert.match((await continueBtn.textContent()) ?? '', /在新会话中继续/);
+        assert.equal(await page.getByTestId('composer-escape-fork-escape').count(), 0);
 
         await assertNoHorizontalOverflow(page, view.width);
         assert.deepEqual(errors, [], `page errors at ${view.width} ${view.theme}`);
@@ -274,10 +263,9 @@ test(
       sessionId: env.okId,
     });
     try {
-      const recovery = english.page.getByTestId('readonly-recovery-actions');
-      await recovery.waitFor();
-      await recovery.getByText('Switch channel (Fork)').waitFor();
-      await recovery.getByText('Switch Runtime').waitFor();
+      const continueBtn = english.page.getByTestId('composer-escape-continue-new-chat');
+      await continueBtn.waitFor();
+      assert.match((await continueBtn.textContent()) ?? '', /Continue in New Chat/);
       await assertNoHorizontalOverflow(english.page, PHONE.width);
       assert.deepEqual(english.errors, []);
     } finally {
@@ -287,7 +275,7 @@ test(
 );
 
 test(
-  'read-only Fork dialog has no composer arm dead-end and Runtime switch seeds a new session',
+  'abnormal read-only escape opens ContinueInNewSessionDialog cleanly across runtimes and channels',
   { timeout: 120_000 },
   async (t) => {
     const env = await createFixture(t);
@@ -298,40 +286,14 @@ test(
       sessionId: env.okId,
     });
     try {
-      await page.getByTestId('readonly-recovery-actions').waitFor();
-
-      await pickPierSelectOption(
-        page,
-        page.getByTestId('readonly-provider-select'),
-        'proxy-recovery',
-      );
-      const dialog = page.getByTestId('fork-provider-dialog');
-      await dialog.waitFor();
-      // Read-only mode hides the composer, so the "arm composer then send" path must not exist.
-      assert.equal(await page.getByTestId('fork-arm-btn').count(), 0);
-      const prompt = page.getByTestId('fork-prompt-input');
-      await prompt.waitFor();
-      const confirm = page.getByTestId('fork-confirm-btn');
-      assert.equal(await confirm.isEnabled(), false);
-      await prompt.fill('请在切换后的通道继续恢复任务');
-      await confirm.waitFor({ state: 'visible' });
-      assert.equal(await confirm.isEnabled(), true);
-      await page.getByRole('button', { name: '取消' }).click();
+      const continueBtn = page.getByTestId('composer-escape-continue-new-chat');
+      await continueBtn.waitFor();
+      await continueBtn.click();
+      const dialog = page.getByTestId('continue-session-dialog');
+      await dialog.waitFor({ state: 'visible' });
+      assert.match((await dialog.innerText()) ?? '', /测试通道|alt-runtime/);
+      await dialog.locator('header button').click();
       await dialog.waitFor({ state: 'detached' });
-
-      await pickPierSelectOption(page, page.getByTestId('readonly-runtime-select'), 'alt-runtime');
-      const home = page.getByTestId('home-composer');
-      await home.waitFor();
-      await home.getByTestId('home-env-summary').click();
-      const envPanel = home.getByTestId('home-env-panel');
-      await envPanel.waitFor({ state: 'visible' });
-      assert.equal(await envPanel.getByTestId('new-session-cwd-input').inputValue(), env.root);
-      await envPanel.getByRole('button', { name: '关闭', exact: true }).click();
-      await envPanel.waitFor({ state: 'hidden' });
-      await page.getByTestId('new-session-exec-trigger').click();
-      const runtimeOption = page.getByTestId('exec-runtime-alt-runtime');
-      await runtimeOption.waitFor();
-      assert.equal(await runtimeOption.getAttribute('aria-checked'), 'true');
       assert.deepEqual(errors, []);
     } finally {
       await page.close();
@@ -340,7 +302,7 @@ test(
 );
 
 test(
-  'canFork false keeps the read-only notice but hides every recovery action',
+  'canFork false still keeps the personal workbench composer editable with non-blocking notice and Continue-in-New-Chat escape',
   { timeout: 90_000 },
   async (t) => {
     const env = await createFixture(t);
@@ -351,13 +313,14 @@ test(
       sessionId: env.deadId,
     });
     try {
-      const readOnly = page.getByTestId('read-only');
-      await readOnly.waitFor();
-      assert.match((await readOnly.textContent()) ?? '', /仅可查看/);
-      assert.equal(await page.getByTestId('readonly-recovery-actions').count(), 0);
-      assert.equal(await page.getByTestId('readonly-provider-select').count(), 0);
-      assert.equal(await page.getByTestId('readonly-runtime-select').count(), 0);
-      assert.equal(await page.getByTestId('reply-input').count(), 0);
+      assert.equal(await page.getByTestId('read-only').count(), 0);
+      const input = page.getByTestId('reply-input');
+      await input.waitFor();
+      assert.equal(await input.isEditable(), true);
+      const notice = page.getByTestId('composer-access-notice');
+      await notice.waitFor();
+      assert.match((await notice.textContent()) ?? '', new RegExp(SYSTEM_ERROR_REASON));
+      await page.getByTestId('composer-escape-continue-new-chat').waitFor();
       await assertNoHorizontalOverflow(page, PHONE.width);
       assert.deepEqual(errors, []);
     } finally {

@@ -65,6 +65,20 @@ export interface DiagnosticUpgradeInfo {
   lastError?: string | null;
 }
 
+export interface DiagnosticRuntimeBrokerInfo {
+  running: boolean;
+  hosted: boolean;
+  brokerVersion?: string;
+  hostVersion?: string;
+  pendingUpgrade: boolean;
+  reloadRecommended: boolean;
+  activeSessions: number;
+  activeOperations: number;
+  blockingSessionCount: number;
+  blockingRuntimes?: string[];
+  error?: string;
+}
+
 export interface DiagnosticSessionFocus {
   sessionId: string;
   agent?: string;
@@ -137,6 +151,7 @@ export interface DiagnosticBundle {
   };
   plugins?: DiagnosticPluginInfo[];
   runtimes?: DiagnosticRuntimeInfo[];
+  runtimeBroker?: DiagnosticRuntimeBrokerInfo;
   upgradeState?: DiagnosticUpgradeInfo;
   session?: DiagnosticSessionFocus;
   logs: DiagnosticLogEntry[];
@@ -158,6 +173,7 @@ export interface BuildDiagnosticBundleInput {
   sessions?: readonly (Detail | Session)[];
   sessionLookupError?: string;
   runtimes?: readonly DiagnosticRuntimeInfo[];
+  runtimeBroker?: DiagnosticRuntimeBrokerInfo;
   plugins?: readonly DiagnosticPluginInfo[];
   upgradeState?: UpgradeState | DiagnosticUpgradeInfo;
   generatedAt?: string;
@@ -275,6 +291,33 @@ function sanitizeRuntimes(runtimes?: readonly DiagnosticRuntimeInfo[]): Diagnost
   }));
 }
 
+function sanitizeRuntimeBroker(
+  broker?: DiagnosticRuntimeBrokerInfo,
+): DiagnosticRuntimeBrokerInfo | undefined {
+  if (!broker) return undefined;
+  return {
+    running: Boolean(broker.running),
+    hosted: Boolean(broker.hosted),
+    ...(broker.brokerVersion && {
+      brokerVersion: clampSingleLine(redactDiagnosticText(broker.brokerVersion), 64),
+    }),
+    ...(broker.hostVersion && {
+      hostVersion: clampSingleLine(redactDiagnosticText(broker.hostVersion), 64),
+    }),
+    pendingUpgrade: Boolean(broker.pendingUpgrade),
+    reloadRecommended: Boolean(broker.reloadRecommended),
+    activeSessions: Math.max(0, Math.trunc(broker.activeSessions || 0)),
+    activeOperations: Math.max(0, Math.trunc(broker.activeOperations || 0)),
+    blockingSessionCount: Math.max(0, Math.trunc(broker.blockingSessionCount || 0)),
+    ...(broker.blockingRuntimes?.length && {
+      blockingRuntimes: broker.blockingRuntimes
+        .slice(0, 20)
+        .map((item) => clampSingleLine(redactDiagnosticText(item), 64)),
+    }),
+    ...(broker.error && { error: clampSingleLine(redactDiagnosticText(broker.error), 240) }),
+  };
+}
+
 function sanitizeUpgrade(
   upgradeState?: UpgradeState | DiagnosticUpgradeInfo,
 ): DiagnosticUpgradeInfo | undefined {
@@ -366,6 +409,8 @@ export async function buildDiagnosticBundle(
     environment,
     ...(isAdmin && { plugins: sanitizePlugins(input.plugins) }),
     ...(isAdmin && { runtimes: sanitizeRuntimes(input.runtimes) }),
+    ...(isAdmin &&
+      input.runtimeBroker && { runtimeBroker: sanitizeRuntimeBroker(input.runtimeBroker) }),
     ...(isAdmin && input.upgradeState && { upgradeState: sanitizeUpgrade(input.upgradeState) }),
     ...(session && { session }),
     logs,
@@ -378,133 +423,9 @@ export async function buildDiagnosticBundle(
   };
 }
 
-export function formatDiagnosticMarkdown(bundle: DiagnosticBundle): string {
-  const lines: string[] = [];
-  const env = bundle.environment;
-  lines.push('### AI Pier 诊断线索（已自动脱敏，不含对话正文与密钥）');
-  lines.push(
-    `- **时间**: \`${bundle.generatedAt}\` · **版本**: \`${env.version}\` · **环境**: \`${env.platform}/${env.arch}\` · **Node**: \`${env.nodeVersion}\``,
-  );
-  const roleParts = [`角色=${env.role}`, `在线=${env.online ? 'yes' : 'no'}`];
-  if (env.connection) roleParts.push(`连接=${env.connection}`);
-  if (env.daemonReachable === false) roleParts.push('Daemon=offline');
-  else if (env.daemonHttpError) roleParts.push('Daemon=reachable (HTTP error)');
-  if (env.deviceCount !== undefined) {
-    roleParts.push(`设备=${env.onlineDeviceCount ?? 0}/${env.deviceCount} 在线`);
-  }
-  lines.push(`- **运行态**: ${roleParts.join(' · ')}`);
-  if (env.daemonError) lines.push(`- **Daemon 状态异常**: \`${env.daemonError}\``);
-  if (env.daemonHttpError) lines.push(`- **Daemon 接口异常**: \`${env.daemonHttpError}\``);
-
-  if (bundle.context?.requestId || bundle.context?.errorMessage) {
-    const parts: string[] = [];
-    if (bundle.context.requestId) parts.push(`requestId=\`${bundle.context.requestId}\``);
-    if (bundle.context.errorMessage) parts.push(`错误=\`${bundle.context.errorMessage}\``);
-    lines.push(`- **触发上下文**: ${parts.join(' · ')}`);
-  }
-
-  if (bundle.session) {
-    const s = bundle.session;
-    lines.push('');
-    lines.push('#### 聚焦会话元数据');
-    const idParts = [`sessionId=\`${s.sessionId}\``];
-    if (s.agent) idParts.push(`agent=\`${s.agent}\``);
-    if (s.provider) idParts.push(`provider=\`${s.provider}\``);
-    lines.push(`- ${idParts.join(' · ')}`);
-    if (s.activity) {
-      const actParts = [`state=\`${s.activity.state}\``];
-      if (s.activity.since) actParts.push(`since=\`${s.activity.since}\``);
-      if (s.activity.focus?.text) actParts.push(`focus=\`${s.activity.focus.text}\``);
-      if (s.activity.waiting?.length) actParts.push(`waiting=${s.activity.waiting.length}`);
-      lines.push(`- **活动态**: ${actParts.join(' · ')}`);
-    }
-    if (s.access) {
-      const accParts = [`mode=\`${s.access.mode}\``];
-      if (s.access.reasonCode) accParts.push(`reasonCode=\`${s.access.reasonCode}\``);
-      if (s.access.reason) accParts.push(`reason=\`${s.access.reason}\``);
-      lines.push(`- **访问能力**: ${accParts.join(' · ')}`);
-    }
-    const capParts: string[] = [];
-    if (s.canReview !== undefined) capParts.push(`canReview=${s.canReview}`);
-    if (s.canFork !== undefined) capParts.push(`canFork=${s.canFork}`);
-    if (s.interruptibleTurnId) capParts.push(`interruptibleTurnId=\`${s.interruptibleTurnId}\``);
-    if (s.staleApproval) capParts.push('staleApproval=true');
-    if (capParts.length) lines.push(`- **控制能力**: ${capParts.join(' · ')}`);
-    if (s.replySelection) {
-      const selParts = Object.entries(s.replySelection)
-        .filter(([, val]) => Boolean(val))
-        .map(([k, val]) => `${k}=\`${val}\``);
-      if (selParts.length) lines.push(`- **回复配置**: ${selParts.join(' · ')}`);
-    }
-    if (s.lookupError) lines.push(`- **会话读取异常**: \`${s.lookupError}\``);
-  }
-
-  if (bundle.runtimes?.length) {
-    lines.push('');
-    lines.push('#### 运行时清单');
-    for (const rt of bundle.runtimes) {
-      const flags = [
-        rt.package,
-        rt.version ? `v${rt.version}` : undefined,
-        rt.degraded ? 'degraded' : undefined,
-        rt.warning ? `warning: ${rt.warning}` : undefined,
-        rt.failure ? `failure: ${rt.failure}` : undefined,
-      ].filter(Boolean);
-      lines.push(`- \`${rt.agent}\`${flags.length ? `: ${flags.join(' | ')}` : ''}`);
-    }
-  }
-
-  if (bundle.plugins?.length) {
-    lines.push('');
-    lines.push('#### 插件清单');
-    for (const plugin of bundle.plugins) {
-      const flags = [
-        plugin.version ? `v${plugin.version}` : undefined,
-        plugin.failure ? `failure: ${plugin.failure}` : undefined,
-      ].filter(Boolean);
-      lines.push(`- \`${plugin.id}\`${flags.length ? `: ${flags.join(' | ')}` : ''}`);
-    }
-  }
-
-  if (bundle.upgradeState) {
-    const up = bundle.upgradeState;
-    lines.push('');
-    lines.push(
-      `- **升级状态**: \`${up.kind}/${up.phase}\` (${up.fromVersion} -> ${up.targetVersion}, updatedAt=${up.updatedAt})${up.lastError ? ` · lastError=\`${up.lastError}\`` : ''}`,
-    );
-  }
-
-  const readErrors = (bundle.logSources ?? []).filter((item) => item.status === 'read_error');
-  if (readErrors.length > 0) {
-    const summary = readErrors
-      .map((item) => `${item.source} (${item.errorCode ?? 'READ_ERROR'})`)
-      .join(', ');
-    lines.push('');
-    lines.push(`- **日志读取异常**: \`${summary}\``);
-  }
-
-  if (bundle.logs.length > 0) {
-    lines.push('');
-    lines.push(`#### 聚焦日志切片（共 ${bundle.logs.length} 行，已脱敏）`);
-    lines.push('```text');
-    for (const entry of bundle.logs) {
-      lines.push(`[${entry.source}][${entry.match}] ${entry.line}`);
-    }
-    lines.push('```');
-  } else if (bundle.logsOmittedReason === 'non-admin') {
-    lines.push('');
-    lines.push('_注：当前为非管理员会话视图，已按多租户边界省略全局 Daemon/Broker 日志。_');
-  } else if (bundle.logSources?.length) {
-    const summary = bundle.logSources
-      .map((item) =>
-        item.status === 'read_error'
-          ? `${item.source}=read_error(${item.errorCode ?? 'READ_ERROR'})`
-          : `${item.source}=${item.status}`,
-      )
-      .join(', ');
-    lines.push('');
-    lines.push(`_日志采集状态：${summary}（无匹配或告警日志行）。_`);
-  }
-
-  return lines.join('\n');
-}
+export {
+  formatDiagnosticMarkdown,
+  MAX_DIAGNOSTIC_PROMPT_PREFIX_CHARS,
+  normalizeDiagnosticPromptPrefix,
+  type FormatDiagnosticMarkdownOptions,
+} from './diagnostic-markdown.ts';

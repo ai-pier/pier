@@ -230,6 +230,7 @@ export function SessionThreadPane({
       <ThreadHeader
         prompts={prompts}
         key={selected}
+        client={api}
         session={session}
         detail={current}
         providerLabels={providerLabels}
@@ -271,7 +272,7 @@ export function SessionThreadPane({
             sessionId={selected || undefined}
             errorMessage={problem(transportError, isEn ? 'en' : 'zh')}
             variant="inline"
-            showDownload
+            showDownload={false}
             testId="thread-error-diagnostic-copy"
           />
         </div>

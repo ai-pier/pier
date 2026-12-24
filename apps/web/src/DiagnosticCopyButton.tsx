@@ -277,7 +277,7 @@ export function ProblemDiagnosticAlert({
         requestId={requestId}
         errorMessage={message}
         variant="inline"
-        showDownload
+        showDownload={false}
         testId={buttonTestId}
       />
     </div>

@@ -3,24 +3,14 @@ import { useExecutionPresets } from './useExecutionPresets.ts';
 import { presetSelection } from './execution-preset-selection.ts';
 import { useReplyRuntimes } from './useReplyRuntimes.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
-import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  submissionObserved,
-  submissionProgress,
-  type ReplySettings,
-  type ProviderProfile,
-  type Session,
-} from '@ai-pier/core';
+import { submissionObserved, submissionProgress, type ProviderProfile } from '@ai-pier/core';
 import { PierClientError } from '@ai-pier/sdk';
 import type { ComposerProps } from './composer-types.ts';
 export type { ComposerProps } from './composer-types.ts';
 import { getDraftStorageNamespace, loadDraft, problem } from './environment.ts';
 import {
-  applyDraftMention,
-  attachDraftImages,
-  removeDraftMention,
   subscribeComposerDraft,
   subscribeComposerFocus,
   writeComposerDraft,
@@ -36,20 +26,24 @@ import {
   recordRecoveredOperationFailure,
   releaseMissingOperationLock,
 } from './composer-failed-send.ts';
-
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
-import { clearDraftPermissionMode, useLivePermissionSwitch } from './useLivePermissionSwitch.ts';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
 import { deriveComposerRecovery } from './composer-recovery.ts';
 import { deriveComposerSendDisabled } from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
-import { canForkContinueOnError, resolveActiveForkPlan } from './composer-access.ts';
+import {
+  canForkContinueOnError,
+  isComposerHiddenReadOnly,
+  resolveActiveForkPlan,
+} from './composer-access.ts';
+import { newForkRequestId } from './fork-request-id.ts';
+import { useComposerDraftActions } from './useComposerDraftActions.ts';
+import { useComposerSettingsControls } from './useComposerSettingsControls.ts';
 import {
   SETTINGS_CONFLICT_CODE,
-  buildModelSettings,
   compactReplySettings,
   isActiveTurnInput,
   resolveReplySubmission,
@@ -72,8 +66,7 @@ export function useReplyComposer({
   onMentionSent,
   shortcutsActive = true,
 }: ComposerProps) {
-  const { access } = detail;
-  const { steerableTurnId, queueableTurnId } = detail;
+  const { access, steerableTurnId, queueableTurnId } = detail;
   const questions = useQuestionCard(detail.pendingQuestions, {
     id,
     client,
@@ -90,15 +83,17 @@ export function useReplyComposer({
   const fileInput = useRef<HTMLInputElement>(null);
   const editorRef = useRef<EditorHandle>(null);
   const formRef = useRef<HTMLFormElement>(null);
-  const attaching = useRef(false);
-  const [choosing, setChoosing] = useState(false);
-  const [fileError, setFileError] = useState('');
   const [forkTarget, setForkTarget] = useState<ProviderProfile | null>(null);
   const [pendingFork, setPendingFork] = useState<ComposerForkPlan | null>(null);
   const [forkError, setForkError] = useState('');
+  const draftActions = useComposerDraftActions({
+    id,
+    acceptsImages: detail.acceptsImages,
+    editorRef,
+  });
   const picker = useMentionPicker({
     sessions,
-    onPick: pickMention,
+    onPick: draftActions.pickMention,
     mentions: draft.mentions,
     excludeSessionId: id,
     currentTitle: detail.session.title,
@@ -110,7 +105,6 @@ export function useReplyComposer({
     setPendingFork(null);
     setForkError('');
   }, [id]);
-
   useEffect(() => subscribeComposerFocus(id, () => editorRef.current), [id]);
 
   const runtimes = useReplyRuntimes(client, detail, offline);
@@ -196,7 +190,6 @@ export function useReplyComposer({
   const recovery = useQuery({
     ...operationOptions(id, draft.requestId ?? ''),
     enabled: recovering && !stale,
-    // Check the original journal while it reports a live submission. Never send in this query.
     refetchInterval: (query) =>
       query.state.status === 'success' && query.state.data?.state === 'submitted' ? 1000 : false,
   });
@@ -213,26 +206,28 @@ export function useReplyComposer({
     recoveryIsFetching: recovery.isFetching,
     stale,
   });
-  const settled = recoveryState.settled;
   const awaitingReceipt = recoveryState.awaitingReceipt;
   const locked = awaitingDelivery || recoveryState.locked;
-  // A failed recovery lookup (503/500/network) is surfaced explicitly so the
-  // user can retry the query or unlock the draft instead of being stuck.
   const recoveryHardError = recoveryState.hardLookupError;
   const recoveryErrorText = recoveryHardError ? problem(recovery.error) : undefined;
   function retryRecovery() {
     void recovery.refetch();
   }
-  function unlockRecovery() {
-    const current = loadDraft(id);
-    if (current.requestId !== draft.requestId) return;
-    write(id, {
+  function clearDraftLock(current: ReturnType<typeof loadDraft>) {
+    const unlocked = {
       ...current,
       requestId: undefined,
       requestSettings: undefined,
       requestDelivery: undefined,
       failedSend: undefined,
-    });
+    };
+    write(id, unlocked);
+    return unlocked;
+  }
+  function unlockRecovery() {
+    const current = loadDraft(id);
+    if (current.requestId !== draft.requestId) return;
+    clearDraftLock(current);
   }
   function dismissFailedSend() {
     dismissDraftFailedSend(id);
@@ -269,17 +264,10 @@ export function useReplyComposer({
     localError,
     locale,
   });
-  const needsVerification = recoveryState.needsVerification;
-  const canConfirmUndelivered = recoveryState.canConfirmUndelivered;
-  const receiptStatus = needsVerification ? '送达结果待核对' : '等待确认送达';
+  const receiptStatus = recoveryState.needsVerification ? '送达结果待核对' : '等待确认送达';
   const hasPayload =
     !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
-  const compactStagedSettings = compactReplySettings(draft.settings);
-  const hasStagedSettings = !!compactStagedSettings;
-  // Settings are held for the next turn whenever this send targets a live turn
-  // (explicit steer/queue or a running activity the adapter will steer
-  // implicitly) or the route does not permit configuration. The running-state
-  // guard also covers a stale `canConfigureReply` snapshot.
+  const hasStagedSettings = !!compactReplySettings(draft.settings);
   const settingsHeldForNextTurn =
     hasStagedSettings &&
     isActiveTurnInput({
@@ -290,63 +278,21 @@ export function useReplyComposer({
   const settingsPending =
     hasStagedSettings && (!detail.canConfigureReply || settingsHeldForNextTurn);
   const draftPhotos = draft.images?.filter((photo) => !photosInThread.has(photo.key));
-  async function attach(files: File[]) {
-    if (!files.length || attaching.current || !detail.acceptsImages || locked) return;
-    attaching.current = true;
-    setChoosing(true);
-    setFileError('');
-    try {
-      await attachDraftImages(id, files);
-    } catch (err) {
-      setFileError(problem(err));
-    } finally {
-      attaching.current = false;
-      setChoosing(false);
-    }
-  }
-  function pickMention(target: Session, mentionRange: ActiveMentionRange | null) {
-    const caret = editorRef.current?.getCaret() ?? loadDraft(id).text.length;
-    const nextCaret = applyDraftMention(id, target, mentionRange, caret);
-    editorRef.current?.queueCaret(nextCaret);
-    editorRef.current?.focus();
-  }
-  function removeMention(targetSessionId: string) {
-    removeDraftMention(id, targetSessionId);
-  }
-
   const canSteer = !!steerableTurnId && !pendingFork;
   const canQueue = !!queueableTurnId && !pendingFork;
   const forkContinueOnError = !pendingFork && canForkContinueOnError(detail, offline);
   const forkMode = Boolean(pendingFork || forkContinueOnError);
-  const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue && !forkMode;
-  function updateText(text: string) {
-    try {
-      write(id, {
-        ...loadDraft(id),
-        text,
-        requestId: undefined,
-        requestSettings: undefined,
-        requestDelivery: undefined,
-        failedSend: undefined,
-      });
-      setFileError('');
-    } catch (err) {
-      setFileError(problem(err));
-      throw err;
-    }
-  }
-  function prefillRetry(text: string) {
-    updateText(text);
-    editorRef.current?.focus();
-  }
+  // Only external public read-only shares hide the composer; personal workbench
+  // sessions always render a live editable composer.
+  const readOnly = isComposerHiddenReadOnly(access);
   const voice = useDictation(
     editorRef,
     awaitingDelivery || delivered ? '' : draft.text,
     (text) => {
-      updateText(text);
+      draftActions.updateText(text);
       picker.close();
     },
-    readOnly || locked || busy || choosing || hasPayload || questions.expanded,
+    readOnly || locked || busy || draftActions.choosing || hasPayload || questions.expanded,
   );
   const queue = canQueue && (!canSteer || sendMode === 'queue');
   const sendDisabled = deriveComposerSendDisabled({
@@ -355,8 +301,8 @@ export function useReplyComposer({
     stale,
     busy,
     locked,
-    occupied: occupied && !pendingFork,
-    choosing,
+    occupied,
+    choosing: draftActions.choosing,
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
   });
@@ -373,7 +319,17 @@ export function useReplyComposer({
     currentSettings: detail.replySelection,
   });
   const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;
+
   function submit() {
+    if (
+      readOnly ||
+      sendDisabled ||
+      draftActions.attaching.current ||
+      cache.isMutating({ mutationKey: key, exact: true })
+    )
+      return;
+    picker.close();
+    if (draft.mentions?.length) onMentionSent?.(id, draft.mentions);
     const activeFork = resolveActiveForkPlan({
       pendingFork,
       forkContinueOnError,
@@ -381,36 +337,40 @@ export function useReplyComposer({
       draftSettings: draft.settings,
       replySelection: detail.replySelection,
     });
-    if (
-      (!activeFork && !canSteer && !canQueue && access.mode !== 'reply') ||
-      sendDisabled ||
-      attaching.current ||
-      cache.isMutating({ mutationKey: key, exact: true })
-    )
-      return;
-    picker.close();
-    if (draft.mentions?.length) onMentionSent?.(id, draft.mentions);
     if (activeFork) {
       setForkError('');
-      forkSendMutation.mutate({
+      const current = loadDraft(id);
+      const forkRequestId = current.forkRequestId || newForkRequestId();
+      if (current.forkRequestId !== forkRequestId) write(id, { ...current, forkRequestId });
+      forkSendMutation.submitFork({
         ...activeFork,
-        text: draft.text,
-        images: draft.images,
-        mentions: draft.mentions,
-        permissionMode: activeFork.permissionMode ?? draft.settings?.permissionMode,
-        requestId: draft.requestId || crypto.randomUUID(),
+        text: current.text,
+        images: current.images,
+        mentions: current.mentions,
+        permissionMode: activeFork.permissionMode ?? current.settings?.permissionMode,
+        requestId: forkRequestId,
       });
       return;
     }
     commitSubmission(draft, errorCode);
   }
 
-  // Single envelope producer for both the normal send and the explicit
-  // settings-conflict recovery. `code` is the last definitive error; the pure
-  // resolver owns idempotent replay versus a fresh safe envelope.
+  function forceResend() {
+    if (
+      readOnly ||
+      busy ||
+      stale ||
+      connectionDisconnected ||
+      draftActions.attaching.current ||
+      cache.isMutating({ mutationKey: key, exact: true })
+    )
+      return;
+    const current = loadDraft(id);
+    if (!current.text.trim() && !current.images?.length && !current.mentions?.length) return;
+    commitSubmission(clearDraftLock(current), undefined);
+  }
+
   function commitSubmission(current: ReturnType<typeof loadDraft>, code: string | undefined) {
-    // A manual repeat of an unchanged draft uses the same operation ID after an uncertain transport outcome.
-    // `turn_changed` invalidates the old envelope; a definitive settings conflict rebuilds a safe one.
     const replayRequestId = code === 'turn_changed' ? undefined : current.requestId;
     const decision = resolveReplySubmission({
       steerableTurnId,
@@ -444,15 +404,10 @@ export function useReplyComposer({
     mutation.mutate(outgoing);
   }
 
-  // Explicit recovery action for a definitive `reply_settings_unavailable`.
-  // It reuses the single producer with fresh facts: while the turn is live it
-  // sends a settings-free interjection and retains settings for the next turn;
-  // if the turn already ended it sends a genuine new turn with the retained
-  // settings. Never invoked automatically.
   function resendAsInterjection() {
     if (
       recoveryActionDisabled ||
-      attaching.current ||
+      draftActions.attaching.current ||
       cache.isMutating({ mutationKey: key, exact: true })
     )
       return;
@@ -461,60 +416,17 @@ export function useReplyComposer({
     commitSubmission(current, SETTINGS_CONFLICT_CODE);
   }
 
-  function changeModel(settings?: ReplySettings) {
-    if (pendingFork) {
-      setPendingFork({ ...pendingFork, model: settings?.model, effort: settings?.effort });
-      return;
-    }
-    const current = loadDraft(id);
-    if (
-      settings?.model === current.settings?.model &&
-      settings?.effort === current.settings?.effort
-    )
-      return;
-    const nextSettings = buildModelSettings({
-      next: settings,
-      retainedPermissionMode: current.settings?.permissionMode,
-      effective: detail.replySelection,
-    });
-    write(id, {
-      ...current,
-      settings: nextSettings,
-      requestId: undefined,
-      requestSettings: undefined,
-      ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
-    });
-  }
-  const livePermission = useLivePermissionSwitch({
+  const { livePermission, changeModel, changePermission } = useComposerSettingsControls({
+    id,
     client,
-    sessionId: id,
-    activityState: detail.session.activity.state,
-    currentMode: detail.replySelection?.permissionMode,
-    enabled: !forkMode && !occupied && !connectionDisconnected && !stale,
+    detail,
+    pendingFork,
+    setPendingFork,
+    forkMode,
+    occupied,
+    connectionDisconnected,
+    stale,
   });
-  function changePermission(permissionMode?: string) {
-    livePermission.clearError();
-    if (pendingFork) {
-      setPendingFork({ ...pendingFork, permissionMode });
-    } else if (permissionMode && livePermission.canHotSwitch) {
-      if (permissionMode === detail.replySelection?.permissionMode) {
-        clearDraftPermissionMode(id);
-        return;
-      }
-      livePermission.applyLive(permissionMode);
-      return;
-    }
-    const current = loadDraft(id);
-    const { permissionMode: _previous, ...other } = current.settings ?? {};
-    const settings = { ...other, ...(permissionMode && { permissionMode }) };
-    write(id, {
-      ...current,
-      settings: Object.keys(settings).length ? settings : undefined,
-      requestId: undefined,
-      requestSettings: undefined,
-      ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
-    });
-  }
 
   return {
     livePermission,
@@ -525,7 +437,7 @@ export function useReplyComposer({
     fileInput,
     editorRef,
     formRef,
-    fileError,
+    fileError: draftActions.fileError,
     forkTarget,
     setForkTarget,
     pendingFork,
@@ -549,23 +461,24 @@ export function useReplyComposer({
     recoveryErrorText,
     retryRecovery,
     unlockRecovery,
+    forceResend,
     dismissFailedSend,
-    canConfirmUndelivered,
+    canConfirmUndelivered: recoveryState.canConfirmUndelivered,
     receiptStatus,
     changeModel,
     changePermission,
-    choosing,
-    setFileError,
+    choosing: draftActions.choosing,
+    setFileError: draftActions.setFileError,
     settingsPending,
     draftPhotos,
-    attach,
-    removeMention,
+    attach: (files: File[]) => draftActions.attach(files, locked),
+    removeMention: draftActions.removeMention,
+    removePhoto: draftActions.removePhoto,
     canSteer,
     forkContinueOnError,
     forkMode,
     readOnly,
-    updateText,
-    prefillRetry,
+    updateText: draftActions.updateText,
     voice,
     queue,
     sendDisabled,

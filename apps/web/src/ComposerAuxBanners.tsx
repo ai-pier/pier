@@ -18,9 +18,11 @@ export function ComposerRecoveryAlert({
   canConfirmUndelivered,
   errorCode,
   awaitingReceipt,
+  canForceResend = false,
   onRetryRecovery,
   onClearRequest,
   onUnlockRecovery,
+  onForceResend,
 }: {
   client: PierClient;
   sessionId: string;
@@ -31,23 +33,28 @@ export function ComposerRecoveryAlert({
   canConfirmUndelivered: boolean;
   errorCode?: string;
   awaitingReceipt: boolean;
+  canForceResend?: boolean;
   onRetryRecovery(): void;
   onClearRequest(): void;
   onUnlockRecovery(): void;
+  onForceResend?(): void;
 }) {
+  const showDiagnostic = recoveryHardError || Boolean(errorCode);
   return (
     <div role="alert" className="problem" data-testid="recovery-alert">
       <div className="problem-with-diagnostic">
         <span>{message}</span>
-        <DiagnosticCopyButton
-          client={client}
-          sessionId={sessionId}
-          requestId={requestId}
-          errorMessage={message}
-          variant="inline"
-          showDownload
-          testId="recovery-diagnostic-copy"
-        />
+        {showDiagnostic && (
+          <DiagnosticCopyButton
+            client={client}
+            sessionId={sessionId}
+            requestId={requestId}
+            errorMessage={message}
+            variant="inline"
+            showDownload={false}
+            testId="recovery-diagnostic-copy"
+          />
+        )}
       </div>
       {recoveryHardError && (
         <div data-testid="recovery-hard-error-actions">
@@ -77,7 +84,7 @@ export function ComposerRecoveryAlert({
         </div>
       )}
       {awaitingReceipt && requestId && (
-        <div>
+        <div className="recovery-inline-actions">
           <button
             type="button"
             className="text-button"
@@ -86,6 +93,16 @@ export function ComposerRecoveryAlert({
           >
             取消核对，重新编辑
           </button>
+          {canForceResend && onForceResend && (
+            <button
+              type="button"
+              className="text-button"
+              data-testid="recovery-force-resend"
+              onClick={onForceResend}
+            >
+              强制作为新消息发送
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -233,7 +250,7 @@ export function ComposerFailedSendBanner({
           sessionId={sessionId}
           errorMessage={failedSend.message}
           variant="inline"
-          showDownload
+          showDownload={false}
           testId="failed-send-diagnostic-copy"
         />
       }

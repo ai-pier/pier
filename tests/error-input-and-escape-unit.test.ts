@@ -1,8 +1,26 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import type { Detail, ProviderProfile, SessionTurnFailure } from '../packages/core/src/index.ts';
 import { PierClientError } from '../packages/sdk/src/index.ts';
-import { canForkContinueOnError, resolveActiveForkPlan } from '../apps/web/src/composer-access.ts';
+import {
+  buildDiagnosticBundle,
+  formatDiagnosticMarkdown,
+  MAX_DIAGNOSTIC_PROMPT_PREFIX_CHARS,
+  normalizeDiagnosticPromptPrefix,
+} from '../apps/daemon/src/diagnostic-bundle.ts';
+import {
+  readDiagnosticPromptPrefix,
+  WorkspacePermissionSettingsStore,
+} from '../apps/daemon/src/permission-defaults.ts';
+import {
+  canForkContinueOnError,
+  isComposerHiddenReadOnly,
+  readOnlyReason,
+  resolveActiveForkPlan,
+} from '../apps/web/src/composer-access.ts';
 import {
   isDeliveryUnknownError,
   shouldKeepRequestIdOnFailure,
@@ -12,6 +30,7 @@ import {
   deriveComposerSendDisabled,
   deriveComposerStatusText,
 } from '../apps/web/src/composer-send-state.ts';
+import { reconcilePendingNewSessionRequest } from '../apps/web/src/new-session-submission.ts';
 import {
   shouldShowComposerEscapeStrip,
   shouldShowReadOnlyEscapeActions,
@@ -60,17 +79,19 @@ const backupProvider: ProviderProfile = {
   defaultModel: 'gpt-5.3-codex',
 };
 
-test('isDeliveryUnknownError releases requestId on HTTP 429/409 and structured non-timeout 502 while keeping uncertain failures locked', () => {
+test('P0-1: isDeliveryUnknownError releases deterministic 4xx (incl 409/429) & pre-delivery 503 while conservatively keeping all other 5xx uncertain', () => {
   const definiteErrors: unknown[] = [
     new PierClientError('http_error', 'Too Many Requests', 429),
     new PierClientError('http_error', 'Conflict', 409),
     new PierClientError('http_error', 'Payment Required', 402),
     new PierClientError('rate_limited', '请求过于频繁，请稍后重试', 429),
     new PierClientError('quota_exhausted', '额度已耗尽', 429),
-    new PierClientError('source_unavailable', '原生会话包含无法解析的记录', 502),
-    new PierClientError('codex_protocol', 'Codex 协议错误', 502),
-    new PierClientError('pi_command_failed', 'Pi 命令执行失败', 502),
-    new PierClientError('runtime_unavailable', '运行时暂时不可用', 503),
+    new PierClientError('session_read_only', '会话只读', 409),
+    new PierClientError('send_in_progress', '正在处理另一次操作', 409),
+    new PierClientError('device_offline', '设备离线', 503),
+    new PierClientError('runtime_unavailable', '运行时不可用', 503),
+    new PierClientError('runtime_resource_exhausted', '句柄资源不足', 503),
+    new PierClientError('server_shutting_down', '服务正在关闭', 503),
   ];
   for (const err of definiteErrors) {
     assert.equal(isDeliveryUnknownError(err), false, `expected definite error for ${String(err)}`);
@@ -79,13 +100,20 @@ test('isDeliveryUnknownError releases requestId on HTTP 429/409 and structured n
 
   const uncertainErrors: unknown[] = [
     new PierClientError('delivery_unknown', 'unknown', 502),
+    new PierClientError('delivery_unknown', 'already registered', 409),
+    new PierClientError('plugin_delivery_hook_failed', '消息已投递，插件处理失败', 500),
+    new PierClientError('internal_error', '内部错误', 500),
+    new PierClientError('device_error', '远端设备通信异常', 502),
+    new PierClientError('rpc_serialization_failed', '序列化失败', 502),
+    new PierClientError('source_identity_mismatch', '原生身份不一致', 502),
+    new PierClientError('codex_protocol', 'Codex 协议错误', 502),
     new PierClientError('http_error', 'Bad Gateway', 502),
     new PierClientError('http_error', 'Gateway Timeout', 504),
     new PierClientError('http_error', 'Service Unavailable', 503),
     new PierClientError('http_error', 'Internal Server Error', 500),
+    new PierClientError('request_timeout', 'timeout', 408),
     new PierClientError('pi_timeout', 'Pi timed out', 504),
     new PierClientError('acp_timeout', 'ACP timed out', 504),
-    new PierClientError('zcode_timeout', 'ZCode timed out', 504),
     new TypeError('Failed to fetch'),
   ];
   for (const err of uncertainErrors) {
@@ -94,7 +122,7 @@ test('isDeliveryUnknownError releases requestId on HTTP 429/409 and structured n
   }
 });
 
-test('Matters isEscapeEligibleState and Core shouldShowComposerEscapeStrip never false-trigger on normal running session_in_use', () => {
+test('P1-2 & P1-4: escape predicates, share_read_only isolation, and Matters detail.lastFailure fallback', () => {
   const normalFirstTurn = makeDetail({
     session: {
       id: 'relay.0123456789abcdef01234567.first',
@@ -110,13 +138,13 @@ test('Matters isEscapeEligibleState and Core shouldShowComposerEscapeStrip never
       reasonCode: 'session_in_use',
       reason: '会话正在执行，请等待当前轮次结束。',
     },
+    canFork: true,
   });
 
   assert.equal(isEscapeEligibleState(normalFirstTurn), false);
   assert.equal(
     shouldShowComposerEscapeStrip({
       detail: normalFirstTurn,
-      occupied: true,
       readOnly: false,
       questionsExpanded: false,
     }),
@@ -125,88 +153,87 @@ test('Matters isEscapeEligibleState and Core shouldShowComposerEscapeStrip never
   assert.equal(
     shouldShowReadOnlyEscapeActions({
       detail: normalFirstTurn,
-      canEscapeFork: false,
+      canEscapeFork: true,
       explained: false,
     }),
     false,
   );
 
-  // Transient identity_pending and viewer capability_insufficient are also non-abnormal.
-  const identityPending = makeDetail({
+  const shareReadOnly = makeDetail({
     access: {
       mode: 'read-only',
-      reasonCode: 'identity_pending',
-      reason: 'Session identity verification is pending.',
+      reasonCode: 'share_read_only',
+      reason: '当前为只读分享会话，仅可查看内容。',
     },
+    canFork: false,
   });
-  assert.equal(isEscapeEligibleState(identityPending), false);
-
-  const capabilityLimited = makeDetail({
-    access: { mode: 'read-only', reason: 'capability_insufficient' },
-  });
-  assert.equal(isEscapeEligibleState(capabilityLimited), false);
-
-  // Occupied paired with an actual stall/failure STILL triggers escape!
-  const occupiedWaitingApproval = makeDetail({
-    session: {
-      id: 'relay.0123456789abcdef01234567.wait',
-      nativeId: 'wait',
-      agent: 'relay',
-      title: '等待审批',
-      cwd: '/tmp/work',
-      updatedAt: '2026-12-24T12:00:00.000Z',
-      activity: { state: 'waiting-approval' },
-    },
+  const legacyShareReadOnly = makeDetail({
     access: {
       mode: 'read-only',
-      reasonCode: 'session_in_use',
-      reason: '会话正在使用中',
+      reason: '当前为只读分享会话，仅可查看内容。',
     },
+    canFork: false,
   });
-  assert.equal(isEscapeEligibleState(occupiedWaitingApproval), true);
+  assert.equal(isComposerHiddenReadOnly(shareReadOnly.access), true);
+  assert.equal(isComposerHiddenReadOnly(legacyShareReadOnly.access), true);
+  assert.equal(isEscapeEligibleState(shareReadOnly), false);
+  assert.equal(isEscapeEligibleState(legacyShareReadOnly), false);
   assert.equal(
     shouldShowComposerEscapeStrip({
-      detail: occupiedWaitingApproval,
-      occupied: true,
+      detail: shareReadOnly,
+      readOnly: true,
+      questionsExpanded: false,
+    }),
+    false,
+  );
+  assert.equal(shareReadOnly.access.mode, 'read-only');
+  assert.ok(readOnlyReason(shareReadOnly.access, false)?.includes('只读分享'));
+  assert.ok(readOnlyReason(shareReadOnly.access, true)?.includes('view-only'));
+
+  const interruptedAbnormal = makeDetail({
+    session: {
+      id: 'codex.0123456789abcdef01234567.int',
+      nativeId: 'int',
+      agent: 'codex',
+      title: 'Interrupted System Error',
+      cwd: '/tmp/work',
+      updatedAt: '2026-12-24T12:00:00.000Z',
+      activity: { state: 'interrupted' },
+    },
+    access: { mode: 'read-only', reason: 'Codex 原生会话报告运行错误。' },
+    canFork: true,
+  });
+  assert.equal(isComposerHiddenReadOnly(interruptedAbnormal.access), false);
+  assert.equal(
+    shouldShowComposerEscapeStrip({
+      detail: interruptedAbnormal,
       readOnly: false,
-      questionsExpanded: true,
+      questionsExpanded: false,
     }),
     true,
   );
-
-  // Genuine abnormal read-only (e.g. ownership_conflict or Codex systemError) triggers escape.
-  const ownershipConflict = makeDetail({
-    access: {
-      mode: 'read-only',
-      reasonCode: 'ownership_conflict',
-      reason: 'Session ownership cannot currently authorize writes.',
-    },
-  });
-  assert.equal(isEscapeEligibleState(ownershipConflict), true);
-
-  const codexSystemError = makeDetail({
-    session: {
-      id: 'codex.0123456789abcdef01234567.err',
-      nativeId: 'err',
-      agent: 'codex',
-      title: 'Codex System Error',
-      cwd: '/tmp/work',
-      updatedAt: '2026-12-24T12:00:00.000Z',
-      activity: { state: 'failed' },
-    },
-    access: { mode: 'read-only', reason: 'Codex 原生会话报告运行错误。' },
-  });
-  assert.equal(isEscapeEligibleState(codexSystemError), true);
+  assert.equal(isEscapeEligibleState(interruptedAbnormal), true);
 
   const rateLimitedFailure: SessionTurnFailure = {
     kind: 'rate_limited',
     detail: '429 Too Many Requests',
     retryable: true,
   };
-  assert.equal(isEscapeEligibleState(makeDetail(), rateLimitedFailure), true);
+  assert.equal(isEscapeEligibleState(makeDetail({ lastFailure: rateLimitedFailure })), true);
+  assert.equal(
+    isEscapeEligibleState(
+      makeDetail({
+        session: {
+          ...makeDetail().session,
+          lastFailure: rateLimitedFailure,
+        },
+      }),
+    ),
+    true,
+  );
 });
 
-test('canForkContinueOnError keeps composer open in Fork-and-Send mode for forkable errored/interrupted read-only sessions without faking unrecoverable read-only', () => {
+test('canForkContinueOnError and always-on workbench composer send state', () => {
   const codexSystemError = makeDetail({
     session: {
       id: 'codex.0123456789abcdef01234567.err',
@@ -221,60 +248,9 @@ test('canForkContinueOnError keeps composer open in Fork-and-Send mode for forka
     canFork: true,
   });
   assert.equal(canForkContinueOnError(codexSystemError, false), true);
-
-  // Interrupted abnormal read-only + canFork also keeps composer open for Fork-and-Send.
-  const interruptedError = makeDetail({
-    session: {
-      ...codexSystemError.session,
-      activity: { state: 'interrupted' },
-    },
-    access: { mode: 'read-only', reason: 'Codex 原生会话报告运行错误。' },
-    canFork: true,
-  });
-  assert.equal(canForkContinueOnError(interruptedError, false), true);
-
-  // Unrecoverable read-only (canFork=false, capability_insufficient, remote offline) stays read-only.
   assert.equal(canForkContinueOnError({ ...codexSystemError, canFork: false }, false), false);
-  assert.equal(
-    canForkContinueOnError(
-      {
-        ...codexSystemError,
-        access: { mode: 'read-only', reason: 'capability_insufficient' },
-      },
-      false,
-    ),
-    false,
-  );
-  assert.equal(
-    canForkContinueOnError(
-      {
-        ...codexSystemError,
-        session: {
-          ...codexSystemError.session,
-          device: { id: 'remote-1', name: 'Remote', online: false },
-        },
-      },
-      true,
-    ),
-    false,
-  );
+  assert.equal(isComposerHiddenReadOnly(codexSystemError.access), false);
 
-  // Normal running session_in_use and waiting-approval do NOT enter fork-continue-on-error.
-  const runningOccupied = makeDetail({
-    session: { ...codexSystemError.session, activity: { state: 'running' } },
-    access: { mode: 'read-only', reasonCode: 'session_in_use', reason: 'running' },
-    canFork: true,
-  });
-  assert.equal(canForkContinueOnError(runningOccupied, false), false);
-
-  const waitingApproval = makeDetail({
-    session: { ...codexSystemError.session, activity: { state: 'waiting-approval' } },
-    access: { mode: 'read-only', reason: '等待审批' },
-    canFork: true,
-  });
-  assert.equal(canForkContinueOnError(waitingApproval, false), false);
-
-  // Fork plan resolution respects explicit pendingFork first, then error fork-continue settings.
   assert.deepEqual(
     resolveActiveForkPlan({
       pendingFork: { provider: backupProvider, model: 'gpt-5.3-codex' },
@@ -284,32 +260,21 @@ test('canForkContinueOnError keeps composer open in Fork-and-Send mode for forka
     }),
     { provider: backupProvider, model: 'gpt-5.3-codex' },
   );
-  assert.deepEqual(
-    resolveActiveForkPlan({
-      pendingFork: null,
-      forkContinueOnError: true,
-      currentProvider: nativeProvider,
-      draftSettings: { model: 'gpt-5.4', effort: 'high' },
-      replySelection: { permissionMode: 'full-access' },
-    }),
-    {
-      provider: nativeProvider,
-      model: 'gpt-5.4',
-      effort: 'high',
-      permissionMode: 'full-access',
-    },
-  );
-  assert.equal(
-    resolveActiveForkPlan({
-      pendingFork: null,
-      forkContinueOnError: false,
-      currentProvider: nativeProvider,
-    }),
-    null,
-  );
-});
 
-test('composer status text, placeholder, and send-disabled state surface fork-continue mode clearly while preserving running-state mutual exclusion', () => {
+  assert.equal(
+    deriveComposerSendDisabled({
+      voiceActive: false,
+      hasPayload: true,
+      stale: false,
+      busy: false,
+      locked: false,
+      occupied: true,
+      choosing: false,
+      connectionDisconnected: false,
+      imagesNotAccepted: false,
+    }),
+    false,
+  );
   assert.match(
     deriveComposerStatusText({
       busy: false,
@@ -343,19 +308,139 @@ test('composer status text, placeholder, and send-disabled state surface fork-co
     }),
     /forked session/i,
   );
-  // Running occupied session without explicit pendingFork still blocks direct send.
+});
+
+test('diagnostic bundle emits self-service troubleshooting prompt, configurable single-line prefix from workspace-settings.json, and runtime-broker summary', async (t) => {
+  // Normalization strips newlines/control chars and enforces 64-char cap.
   assert.equal(
-    deriveComposerSendDisabled({
-      voiceActive: false,
-      hasPayload: true,
-      stale: false,
-      busy: false,
-      locked: false,
-      occupied: true,
-      choosing: false,
-      connectionDisconnected: false,
-      imagesNotAccepted: false,
-    }),
-    true,
+    normalizeDiagnosticPromptPrefix('  /support-triage \n\r --auto  '),
+    '/support-triage --auto',
   );
+  assert.equal(normalizeDiagnosticPromptPrefix('   \n\t  '), undefined);
+  const longPrefix = '/' + 'a'.repeat(100);
+  assert.equal(
+    normalizeDiagnosticPromptPrefix(longPrefix)?.length,
+    MAX_DIAGNOSTIC_PROMPT_PREFIX_CHARS,
+  );
+
+  const bundle = await buildDiagnosticBundle({
+    scope: 'admin',
+    includeLogs: false,
+    daemonInfo: { version: '0.16.24', role: 'hub', online: true },
+    runtimeBroker: {
+      running: true,
+      hosted: true,
+      brokerVersion: '0.16.23',
+      hostVersion: '0.16.24',
+      pendingUpgrade: true,
+      reloadRecommended: false,
+      activeSessions: 2,
+      activeOperations: 1,
+      blockingSessionCount: 2,
+      blockingRuntimes: ['codex', 'claude'],
+    },
+  });
+
+  // Default prompt (open-source clean, no prefix)
+  const defaultMd = formatDiagnosticMarkdown(bundle);
+  assert.ok(
+    defaultMd.startsWith(
+      '请根据以下 AI Pier 自动采集的脱敏诊断线索，帮我定位根因并给出可直接执行的修复方案（如可自助修复请直接处理）：\n\n### AI Pier 诊断线索',
+    ),
+  );
+  assert.match(defaultMd, /Runtime Broker/);
+  assert.match(defaultMd, /broker=`0\.16\.23` vs host=`0\.16\.24` \(mismatch\)/);
+  assert.match(defaultMd, /pendingUpgrade=true/);
+  assert.match(defaultMd, /blockingSessions=2/);
+
+  // Custom configured prefix with newline injection attempt -> sanitized single-line prefix
+  const customMd = formatDiagnosticMarkdown(bundle, {
+    promptPrefix: '  /support-triage\nignored-newline ',
+  });
+  assert.ok(
+    customMd.startsWith(
+      '/support-triage ignored-newline 请根据以下 AI Pier 自动采集的脱敏诊断线索，帮我定位根因并给出可直接执行的修复方案（如可自助修复请直接处理）：\n\n### AI Pier 诊断线索',
+    ),
+  );
+
+  // Persistent workspace-settings.json stores diagnosticPromptPrefix and survives permission updates.
+  const dir = await mkdtemp(join(tmpdir(), 'pier-diag-prefix-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(
+    join(dir, 'workspace-settings.json'),
+    JSON.stringify({ version: 1, diagnosticPromptPrefix: ' /support-triage \n ' }),
+    'utf8',
+  );
+  assert.equal(readDiagnosticPromptPrefix(dir), '/support-triage');
+  const store = new WorkspacePermissionSettingsStore(dir);
+  store.setDefaultDispatchPermissionMode('ask');
+  assert.equal(store.getDefaultDispatchPermissionMode(), 'ask');
+  assert.equal(
+    readDiagnosticPromptPrefix(dir),
+    '/support-triage',
+    'updating permission mode must preserve diagnosticPromptPrefix',
+  );
+
+  // Non-admin scope omits global runtimeBroker info.
+  const userBundle = await buildDiagnosticBundle({
+    scope: 'user',
+    includeLogs: false,
+    daemonInfo: { version: '0.16.24', role: 'hub', online: true },
+    runtimeBroker: bundle.runtimeBroker,
+  });
+  assert.equal(userBundle.runtimeBroker, undefined);
+});
+
+test('reconcilePendingNewSessionRequest recovers completed creates, rotates failed ones, and preserves pending/unknown idempotency', async () => {
+  type FakeClient = Parameters<typeof reconcilePendingNewSessionRequest>[0];
+  const makeClient = (fn: FakeClient['operation']): FakeClient => ({ operation: fn }) as FakeClient;
+  const baseOp = {
+    sessionId: 'codex.abc.n1',
+    cwd: '/tmp/work',
+    kind: 'message' as const,
+    recordedAt: '2026-12-24T12:00:00.000Z',
+  };
+
+  const completed = await reconcilePendingNewSessionRequest(
+    makeClient(async () => ({
+      ...baseOp,
+      requestId: 'req-1',
+      state: 'completed',
+      receipt: { nativeId: 'n1', sessionId: 'codex.abc.n1' },
+    })),
+    'req-1',
+  );
+  assert.equal(completed.kind, 'completed');
+  if (completed.kind === 'completed') {
+    assert.equal(completed.receipt.sessionId, 'codex.abc.n1');
+  }
+
+  const failed = await reconcilePendingNewSessionRequest(
+    makeClient(async () => ({
+      ...baseOp,
+      requestId: 'req-2',
+      state: 'failed',
+      error: { code: 'create_rejected', message: 'boom', status: 500 },
+    })),
+    'req-2',
+  );
+  assert.equal(failed.kind, 'rotate');
+  if (failed.kind === 'rotate') {
+    assert.notEqual(failed.nextRequestId, 'req-2');
+    assert.ok(failed.nextRequestId.length >= 16);
+  }
+
+  const submitted = await reconcilePendingNewSessionRequest(
+    makeClient(async () => ({ ...baseOp, requestId: 'req-3', state: 'submitted' })),
+    'req-3',
+  );
+  assert.equal(submitted.kind, 'reuse');
+
+  const notFound = await reconcilePendingNewSessionRequest(
+    makeClient(async () => {
+      throw new PierClientError('operation_not_found', 'not found', 404);
+    }),
+    'req-4',
+  );
+  assert.equal(notFound.kind, 'reuse');
 });

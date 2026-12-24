@@ -76,6 +76,7 @@ export function ExecutionPanel({
   modelCurrent,
   lastReplyModel,
   useProviderModels = false,
+  useCreateModels = false,
   providerDefaultModel,
   onChangeModel,
   showPermissions = true,
@@ -108,6 +109,7 @@ export function ExecutionPanel({
   modelCurrent?: ReplySettings;
   lastReplyModel?: string;
   useProviderModels?: boolean;
+  useCreateModels?: boolean;
   providerDefaultModel?: string;
   onChangeModel?(settings?: ReplySettings): void;
   showPermissions?: boolean;
@@ -143,7 +145,15 @@ export function ExecutionPanel({
   const needsCwd = mode === 'create' && !proxyActive && cwd?.trim() === '';
   const canQueryModels = !disabled && !modelDisabled && modelConfigurable && !!agent && !needsCwd;
   const modelCatalog = useModelCatalog(
-    { client, deviceId, agent, providerId, sessionId, cwd, proxy: proxyActive },
+    {
+      client,
+      deviceId,
+      agent,
+      providerId,
+      sessionId: useCreateModels ? undefined : sessionId,
+      cwd,
+      proxy: proxyActive,
+    },
     canQueryModels,
     open,
   );

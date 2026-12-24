@@ -263,7 +263,7 @@ test(
       const row = (title: string) => page.getByTestId('session-row').filter({ hasText: title });
       await page.getByTestId('home-composer').waitFor();
       await row('登录排查').click();
-      await page.getByTestId('read-only').getByText('原执行端未连接').waitFor();
+      await page.getByTestId('composer-access-notice').getByText('原执行端未连接').waitFor();
       assert.ok(!page.url().includes(journal.token));
       assert.ok(!page.url().includes(invite));
       assert.equal(new URL(page.url()).searchParams.has('open'), false);
@@ -275,7 +275,8 @@ test(
         .waitFor();
       assert.equal(await secondTab.getByTestId('session-row').count(), 0);
       await secondTab.close();
-      assert.equal(await page.getByTestId('reply-input').count(), 0);
+      assert.equal(await page.getByTestId('read-only').count(), 0);
+      assert.equal(await page.getByTestId('reply-input').isEditable(), true);
 
       await row('报表修改').click();
       await observed(reading.promise, 'Codex read started');
@@ -317,7 +318,7 @@ test(
       await page.getByLabel('选择回复图片').setInputFiles(photo);
       await page.getByAltText('report.png', { exact: true }).waitFor();
       await row('登录排查').click();
-      await page.getByTestId('read-only').waitFor();
+      await page.getByTestId('composer-access-notice').waitFor();
       await row('报表修改').click();
       assert.equal(await editorValue(input), '按月份分组');
       const picker = page.getByTestId('composer-exec-trigger');
@@ -361,7 +362,8 @@ test(
       );
       assert.equal(await page.getByText('等待本轮结果…', { exact: true }).count(), 0);
       assert.equal(await editorValue(input), '', 'submitted text leaves the input immediately');
-      assert.equal(await input.isDisabled(), true);
+      assert.equal(await input.isDisabled(), false, 'personal workbench editor stays editable');
+      assert.equal(await page.getByTestId('send').isDisabled(), true);
       assert.equal(await input.getAttribute('placeholder'), '');
       assert.equal(await page.getByTestId('submission-preview').getByText('按月份分组').count(), 1);
       await page.getByTestId('submission-preview').getByAltText('report.png').waitFor();
@@ -391,7 +393,7 @@ test(
       publishStream({ type: 'delta', messageId: 'fixture:0', text: '完成分组。' });
       await page.getByTestId('transcript').getByText('按月份完成分组。', { exact: true }).waitFor();
       await row('登录排查').click();
-      await page.getByTestId('read-only').waitFor();
+      await page.getByTestId('composer-access-notice').waitFor();
       finishSend.resolve();
       assert.equal((await authorReply).status(), 200);
       assert.deepEqual(sent, ['按月份分组']);
@@ -464,7 +466,7 @@ test(
       await row('登录排查').click();
       const draft = page.getByTestId('reply-input');
       await draft.waitFor();
-      await page.getByText('会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送').waitFor();
+      await page.getByText('会话正在使用中，仍可继续输入或尝试发送').waitFor();
       assert.equal(await page.getByTestId('read-only').count(), 0);
       await draft.fill('等待之后继续');
       await page.getByTestId('composer-exec-trigger').click();
@@ -474,12 +476,10 @@ test(
       assert.ok(
         (await page.getByTestId('composer-exec-trigger').textContent())?.includes('自动接受编辑'),
       );
-      assert.equal(await page.getByTestId('send').isDisabled(), true);
+      assert.equal(await page.getByTestId('send').isEnabled(), true);
       claudeState = 'ready';
       publishClaude({ nativeId, scope: 'session' });
-      await page
-        .getByText('会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送')
-        .waitFor({ state: 'detached' });
+      await page.getByText('会话正在使用中，仍可继续输入或尝试发送').waitFor({ state: 'detached' });
       assert.equal(await editorValue(draft), '等待之后继续');
       assert.equal(await page.getByTestId('send').isEnabled(), true);
       assert.equal(sent.length, 1, 'the draft was not sent automatically');

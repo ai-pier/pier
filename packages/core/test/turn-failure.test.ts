@@ -5,6 +5,7 @@ import {
   extractLastFailedUserText,
   extractLastTurnFailure,
   isAbnormalReadOnlyAccess,
+  isShareReadOnlyAccess,
   parseResetTimestamp,
   sanitizeFailureDetail,
   type Detail,
@@ -269,6 +270,44 @@ test('isAbnormalReadOnlyAccess separates normal in-use/pending/capability restri
     isAbnormalReadOnlyAccess({
       mode: 'read-only',
       reason: 'capability_insufficient',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'share_read_only',
+      reason: '当前为只读分享会话，仅可查看内容。',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reason: '当前为只读分享会话，仅可查看内容。',
+    }),
+    false,
+  );
+  assert.equal(
+    isShareReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'share_read_only',
+      reason: 'View only',
+    }),
+    true,
+  );
+  assert.equal(
+    isShareReadOnlyAccess({
+      mode: 'read-only',
+      reason: '当前为只读分享会话，仅可查看内容。',
+    }),
+    true,
+  );
+  assert.equal(
+    isShareReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'session_in_use',
+      reason: 'In use',
     }),
     false,
   );

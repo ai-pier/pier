@@ -1,0 +1,312 @@
+import { acceptImages, discardImages } from './draft-images.ts';
+import { DraftPhotoStrip } from './DraftPhoto.tsx';
+import { ExecutionPanel } from './ExecutionPanel.tsx';
+import { ForkArmedBanner } from './ComposerAuxBanners.tsx';
+import { Icon } from './Icon.tsx';
+import { MarkdownEditor } from './MarkdownEditor.tsx';
+import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
+import { deriveComposerPlaceholder } from './composer-send-state.ts';
+import type { ComposerProps } from './composer-types.ts';
+import type { useReplyComposer } from './useReplyComposer.ts';
+
+interface ComposerFormProps {
+  props: ComposerProps;
+  composer: ReturnType<typeof useReplyComposer>;
+  connectionStatusText: string;
+}
+
+export function ComposerForm({ props, composer, connectionStatusText }: ComposerFormProps) {
+  const {
+    id,
+    editorMarkdown = true,
+    deferRichEditor = false,
+    detail,
+    client,
+    stale,
+    offline,
+    onManageProviders,
+    onSwitchRuntime,
+    onPreviewSession,
+  } = props;
+  const {
+    occupied,
+    isEn,
+    draft,
+    fileInput,
+    editorRef,
+    formRef,
+    pendingFork,
+    setPendingFork,
+    setForkTarget,
+    setForkError,
+    picker,
+    busy,
+    delivered,
+    awaitingDelivery,
+    locked,
+    changeModel,
+    changePermission,
+    choosing,
+    draftPhotos,
+    attach,
+    removeMention,
+    removePhoto,
+    canSteer,
+    forkContinueOnError,
+    forkMode,
+    updateText,
+    voice,
+    queue,
+    sendDisabled,
+    submit,
+    runtimes,
+  } = composer;
+  const {
+    remoteDeviceId,
+    canSwitchProvider,
+    availableRuntimes,
+    currentProviderId,
+    compatibleProviders,
+    currentProvider,
+  } = runtimes;
+
+  return (
+    <form
+      ref={formRef}
+      onPaste={(e) => {
+        const images = Array.from(e.clipboardData.files);
+        if (detail.acceptsImages && images.length) {
+          e.preventDefault();
+          void attach(images);
+        }
+      }}
+      onDragOver={(e) => {
+        if (detail.acceptsImages && e.dataTransfer.types.includes('Files')) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (detail.acceptsImages && e.dataTransfer.files.length) {
+          e.preventDefault();
+          void attach(Array.from(e.dataTransfer.files));
+        }
+      }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
+    >
+      {pendingFork && (
+        <ForkArmedBanner
+          plan={pendingFork}
+          busy={busy}
+          onCancel={() => {
+            setPendingFork(null);
+            setForkError('');
+          }}
+        />
+      )}
+      {!delivered && !!draftPhotos?.length && (
+        <DraftPhotoStrip
+          images={draftPhotos}
+          disabled={choosing}
+          onRemove={(photo) => removePhoto(draft, photo, discardImages)}
+        />
+      )}
+      {!delivered && !!draft.mentions?.length && (
+        <SessionMentionChips
+          mentions={draft.mentions}
+          sessionsById={picker.sessionsById}
+          disabled={busy}
+          onRemove={removeMention}
+          onPreview={onPreviewSession}
+        />
+      )}
+      <label className="sr-only" htmlFor="reply">
+        {isEn ? 'Reply to session' : '回复当前会话'}
+      </label>
+      <MarkdownEditor
+        ref={editorRef}
+        markdown={editorMarkdown}
+        deferLoad={deferRichEditor}
+        variant="composer"
+        resetKey={id}
+        id="reply"
+        rows={2}
+        ariaLabel={isEn ? 'Reply to session' : '回复当前会话'}
+        testId="reply-input"
+        placeholder={deriveComposerPlaceholder({
+          voiceActive: voice.active,
+          awaitingDelivery,
+          busy,
+          occupied,
+          forkContinueOnError,
+          queue,
+          canSteer,
+          running: detail.session.activity.state === 'running',
+          mentionSupported: picker.supported,
+          isEn,
+        })}
+        value={voice.text}
+        readOnly={voice.active}
+        disabled={false}
+        acceptsFiles={detail.acceptsImages}
+        submitOnEnter
+        mentionTitles={picker.mentionTitles}
+        onChange={(nextText, caret) => {
+          updateText(nextText);
+          picker.trackQuery(nextText, caret);
+        }}
+        onSelectionChange={picker.trackQuery}
+        onSubmit={submit}
+        onMentionKeyDown={picker.onMentionKeyDown}
+      />
+      {picker.supported && <SessionMentionPopover picker={picker.popover} anchorRef={formRef} />}
+      {voice.notice}
+      <div className="compose-actions">
+        <div className="compose-controls">
+          {detail.acceptsImages && (
+            <>
+              <input
+                hidden
+                ref={fileInput}
+                type="file"
+                accept={acceptImages}
+                multiple
+                aria-label="选择回复图片"
+                onChange={(e) => {
+                  void attach(Array.from(e.currentTarget.files ?? []));
+                  e.currentTarget.value = '';
+                }}
+              />
+              <button
+                className="compose-attach"
+                type="button"
+                aria-label={isEn ? 'Attach image' : '添加图片'}
+                title={isEn ? 'Attach image' : '添加图片'}
+                disabled={busy || locked || choosing}
+                onClick={() => fileInput.current?.click()}
+              >
+                <Icon name="plus" size={15} />
+              </button>
+            </>
+          )}
+          {picker.supported && (
+            <button
+              className={'compose-attach' + (picker.open ? ' is-active' : '')}
+              type="button"
+              aria-label={isEn ? 'Mention session' : '提及会话'}
+              title={isEn ? 'Mention peer session (@)' : '提及关联会话 (@)'}
+              data-testid="compose-mention-btn"
+              disabled={busy}
+              onClick={picker.toggle}
+            >
+              <Icon name="atSign" size={14} />
+            </button>
+          )}
+          {(detail.acceptsImages || picker.supported) && (
+            <span className="compose-sep" aria-hidden="true" />
+          )}
+
+          <ExecutionPanel
+            mode="session"
+            client={client}
+            deviceId={remoteDeviceId}
+            sessionId={id}
+            cwd={detail.session.cwd}
+            agent={detail.session.agent}
+            agentLabel={detail.session.agentLabel}
+            deviceLabel={detail.session.device?.name}
+            runtimes={availableRuntimes}
+            onSelectRuntime={
+              onSwitchRuntime && (!detail.session.device || !offline)
+                ? (runtimeId) =>
+                    onSwitchRuntime({
+                      sourceSessionId: id,
+                      ...(detail.session.device && { deviceId: detail.session.device.id }),
+                      agent: runtimeId,
+                      cwd: detail.session.cwd,
+                      text: draft.text,
+                      permissionMode:
+                        draft.settings?.permissionMode ?? detail.replySelection?.permissionMode,
+                    })
+                : undefined
+            }
+            providers={canSwitchProvider ? compatibleProviders : []}
+            providerId={pendingFork ? pendingFork.provider.id : currentProviderId}
+            currentProviderId={currentProviderId}
+            forkArmed={!!pendingFork}
+            onManageProviders={onManageProviders}
+            onSelectProvider={
+              canSwitchProvider
+                ? (target) => {
+                    if (target.id === currentProviderId) {
+                      setPendingFork(null);
+                      setForkError('');
+                      return;
+                    }
+                    setForkTarget(target);
+                  }
+                : undefined
+            }
+            modelConfigurable={forkMode ? true : !!detail.canConfigureReply}
+            modelDisabled={occupied && !pendingFork}
+            useProviderModels={Boolean(
+              (pendingFork && pendingFork.provider.mode === 'proxy') ||
+              (forkContinueOnError && currentProvider.mode === 'proxy'),
+            )}
+            useCreateModels={forkMode}
+            providerDefaultModel={
+              pendingFork
+                ? pendingFork.provider.defaultModel
+                : currentProvider.mode === 'proxy'
+                  ? currentProvider.defaultModel
+                  : undefined
+            }
+            modelValue={
+              pendingFork
+                ? { model: pendingFork.model, effort: pendingFork.effort }
+                : draft.settings?.model || draft.settings?.effort
+                  ? { model: draft.settings.model, effort: draft.settings.effort }
+                  : undefined
+            }
+            modelCurrent={pendingFork ? undefined : detail.replySelection}
+            lastReplyModel={pendingFork ? undefined : detail.lastReplyModel}
+            onChangeModel={changeModel}
+            showPermissions
+            permissionMode={pendingFork?.permissionMode ?? draft.settings?.permissionMode}
+            onChangePermission={changePermission}
+            disabled={busy || stale}
+            testId="composer-exec-trigger"
+          />
+        </div>
+
+        <div className="compose-right">
+          <span role="status" className="compose-status" title={connectionStatusText}>
+            {connectionStatusText}
+          </span>
+          {voice.button ?? (
+            <button
+              type="submit"
+              data-testid="send"
+              aria-label={
+                forkMode ? (isEn ? 'Fork & Send' : 'Fork 并发送') : isEn ? 'Send' : '发送'
+              }
+              title={
+                forkMode
+                  ? isEn
+                    ? 'Confirm fork into new session and send'
+                    : '确认 Fork 新会话并发送'
+                  : isEn
+                    ? 'Send'
+                    : '发送'
+              }
+              className={forkMode ? 'send-icon is-fork' : 'send-icon'}
+              disabled={sendDisabled}
+            >
+              <Icon name={forkMode ? 'gitBranch' : 'up'} size={15} />
+            </button>
+          )}
+        </div>
+      </div>
+    </form>
+  );
+}

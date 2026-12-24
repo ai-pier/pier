@@ -294,15 +294,31 @@ export function attachScopedDetailFailure(
   };
 }
 
+const LEGACY_SHARE_READ_ONLY_REASON = '当前为只读分享会话，仅可查看内容。';
+
+/**
+ * True when `access` represents an external public read-only share grant
+ * (structured `share_read_only`, or legacy nodes that only supply the share
+ * read-only reason text).
+ */
+export function isShareReadOnlyAccess(access: Access): boolean {
+  if (access.mode !== 'read-only') return false;
+  return (
+    access.reasonCode === 'share_read_only' ||
+    access.reason.trim() === LEGACY_SHARE_READ_ONLY_REASON
+  );
+}
+
 /**
  * True when `access` represents an abnormal/unrecoverable read-only block
  * (e.g. native context unavailable, ownership conflict, runtime systemError,
  * missing workspace) rather than a normal in-use turn (`session_in_use`),
- * transient identity verification (`identity_pending`), or viewer permission
- * ceiling (`capability_insufficient`).
+ * transient identity verification (`identity_pending`), read-only share grant
+ * (`share_read_only`), or viewer permission ceiling (`capability_insufficient`).
  */
 export function isAbnormalReadOnlyAccess(access: Access): boolean {
   if (access.mode !== 'read-only') return false;
+  if (isShareReadOnlyAccess(access)) return false;
   if (access.reasonCode === 'session_in_use' || access.reasonCode === 'identity_pending') {
     return false;
   }

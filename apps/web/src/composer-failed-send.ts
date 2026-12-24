@@ -21,7 +21,13 @@ export const DELIVERY_UNKNOWN_CODE = 'delivery_unknown';
 const DEFINITE_HTTP_REJECT_STATUSES = new Set([
   400, 401, 402, 403, 404, 405, 409, 410, 412, 413, 415, 422, 429,
 ]);
-const UNCERTAIN_STRUCTURED_STATUSES = new Set([0, 408, 504]);
+/** Deterministic pre-delivery 503 rejections that never reached the native runtime. */
+const DEFINITE_PRE_DELIVERY_503_CODES = new Set([
+  'device_offline',
+  'runtime_unavailable',
+  'runtime_resource_exhausted',
+  'server_shutting_down',
+]);
 const UNCERTAIN_ERROR_CODES = new Set([
   DELIVERY_UNKNOWN_CODE,
   'timeout',
@@ -33,15 +39,16 @@ const UNCERTAIN_ERROR_CODES = new Set([
 
 /**
  * True when an error leaves server delivery/creation uncertain (network drop,
- * TypeError/AbortError/NetworkError, non-JSON gateway 5xx/502/504 `http_error`,
- * timeout codes, missing status, or explicit `delivery_unknown`). Callers MUST
- * retain the original `requestId` so retries stay idempotent instead of
- * double-delivering.
+ * TypeError/AbortError/NetworkError, timeout codes, missing/non-integer status,
+ * explicit `delivery_unknown`, HTTP 408, or any 5xx — including structured
+ * 500/502 like `plugin_delivery_hook_failed` / `device_error` — except known
+ * deterministic pre-delivery 503 codes). Callers MUST retain the original
+ * `requestId` so recovery reconciles against `/api/operations/:requestId`
+ * instead of blindly double-delivering.
  *
- * Definite rejections — including HTTP 429/409 `http_error` and structured
- * daemon `PierError` codes (even HTTP 502 protocol/source rejections whose code
- * is not `delivery_unknown` or `*_timeout`) — return `false` so the composer
- * stays unlocked for immediate retry or model/channel switching.
+ * Definite pre-delivery rejections — deterministic 4xx (including 409/429,
+ * excluding 408 and `delivery_unknown`) plus known pre-delivery 503 codes —
+ * return `false` so `requestId` is released immediately for 1-click retry.
  */
 export function isDeliveryUnknownError(error: unknown): boolean {
   if (!(error instanceof PierClientError)) return true;
@@ -49,13 +56,17 @@ export function isDeliveryUnknownError(error: unknown): boolean {
   if (!code) return true;
   if (code === SETTINGS_CONFLICT_CODE) return false;
   if (UNCERTAIN_ERROR_CODES.has(code) || code.endsWith('_timeout')) return true;
+  if (!Number.isInteger(error.status)) return true;
   if (code === 'http_error') {
     return !DEFINITE_HTTP_REJECT_STATUSES.has(error.status);
   }
-  if (!Number.isInteger(error.status) || UNCERTAIN_STRUCTURED_STATUSES.has(error.status)) {
-    return true;
+  if (error.status >= 400 && error.status < 500) {
+    return error.status === 408;
   }
-  return false;
+  if (error.status === 503 && DEFINITE_PRE_DELIVERY_503_CODES.has(code)) {
+    return false;
+  }
+  return true;
 }
 
 /**

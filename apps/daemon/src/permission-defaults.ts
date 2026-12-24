@@ -53,9 +53,12 @@ export function parseWorkspaceDispatchPermissionModeOption(
   return isWorkspaceDispatchPermissionMode(trimmed) ? trimmed : undefined;
 }
 
+import { normalizeDiagnosticPromptPrefix } from './diagnostic-bundle.ts';
+
 interface WorkspaceSettingsFile {
   version: 1;
   defaultDispatchPermissionMode?: WorkspaceDispatchPermissionMode | null;
+  diagnosticPromptPrefix?: string | null;
 }
 
 type WorkspaceModeResult = WorkspaceDispatchPermissionMode | undefined;
@@ -94,10 +97,18 @@ export class WorkspacePermissionSettingsStore implements WorkspacePermissionSett
     if (mode !== undefined && mode !== null && !isWorkspaceDispatchPermissionMode(mode)) {
       throw new Error('workspace-settings.json 中的默认权限档位无效。');
     }
+    const rawPrefix = record.diagnosticPromptPrefix;
+    const diagnosticPromptPrefix =
+      rawPrefix === undefined || rawPrefix === null
+        ? rawPrefix
+        : normalizeDiagnosticPromptPrefix(rawPrefix);
     return {
       version: 1,
       ...(mode !== undefined && {
         defaultDispatchPermissionMode: mode,
+      }),
+      ...(diagnosticPromptPrefix !== undefined && {
+        diagnosticPromptPrefix,
       }),
     };
   }
@@ -107,18 +118,36 @@ export class WorkspacePermissionSettingsStore implements WorkspacePermissionSett
     return mode ?? undefined;
   }
 
+  getDiagnosticPromptPrefix(): string | undefined {
+    const prefix = this.read().diagnosticPromptPrefix;
+    return prefix ? normalizeDiagnosticPromptPrefix(prefix) : undefined;
+  }
+
   setDefaultDispatchPermissionMode(
     mode: WorkspaceDispatchPermissionMode | null,
   ): WorkspaceDispatchPermissionMode | undefined {
+    const existing = this.read();
     const next: WorkspaceSettingsFile = {
       version: 1,
       defaultDispatchPermissionMode: mode,
+      ...(existing.diagnosticPromptPrefix !== undefined && {
+        diagnosticPromptPrefix: existing.diagnosticPromptPrefix,
+      }),
     };
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = this.file + '.tmp-' + process.pid;
     writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
     renameSync(tmp, this.file);
     return mode ?? undefined;
+  }
+}
+
+/** Read optional single-line diagnostic prompt prefix from persistent `workspace-settings.json`. */
+export function readDiagnosticPromptPrefix(stateDir: string): string | undefined {
+  try {
+    return new WorkspacePermissionSettingsStore(stateDir).getDiagnosticPromptPrefix();
+  } catch {
+    return undefined;
   }
 }
 

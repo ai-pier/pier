@@ -6,8 +6,10 @@ import {
   formatDiagnosticMarkdown,
   type DiagnosticBundle,
   type DiagnosticPluginInfo,
+  type DiagnosticRuntimeBrokerInfo,
   type DiagnosticRuntimeInfo,
 } from '../diagnostic-bundle.ts';
+import { readDiagnosticPromptPrefix } from '../permission-defaults.ts';
 import { readUpgrade, type UpgradeState } from '../upgrade-state.ts';
 import type { ServerContext } from '../server.ts';
 
@@ -119,6 +121,52 @@ async function collectAdminRuntimes(context: ServerContext): Promise<DiagnosticR
   return [...byAgent.values()];
 }
 
+async function collectAdminRuntimeBroker(
+  context: ServerContext,
+): Promise<DiagnosticRuntimeBrokerInfo> {
+  if (!context.runtimeBroker) {
+    return {
+      running: false,
+      hosted: false,
+      hostVersion: context.serverVersion,
+      pendingUpgrade: false,
+      reloadRecommended: false,
+      activeSessions: 0,
+      activeOperations: 0,
+      blockingSessionCount: 0,
+    };
+  }
+  try {
+    const status = await context.runtimeBroker.status();
+    return {
+      running: status.running,
+      hosted: status.hosted,
+      ...(status.brokerVersion && { brokerVersion: status.brokerVersion }),
+      hostVersion: status.hostVersion ?? context.serverVersion,
+      pendingUpgrade: status.pendingUpgrade,
+      reloadRecommended: status.reloadRecommended,
+      activeSessions: status.activeSessions,
+      activeOperations: status.activeOperations,
+      blockingSessionCount: status.blockingSessions.length,
+      ...(status.blockingRuntimes.length > 0 && {
+        blockingRuntimes: status.blockingRuntimes.map((item) => `${item.agent}(${item.reason})`),
+      }),
+    };
+  } catch (error) {
+    return {
+      running: false,
+      hosted: true,
+      hostVersion: context.serverVersion,
+      pendingUpgrade: false,
+      reloadRecommended: false,
+      activeSessions: 0,
+      activeOperations: 0,
+      blockingSessionCount: 0,
+      error: error instanceof Error ? error.message : 'runtime_broker_status_failed',
+    };
+  }
+}
+
 export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: ServerContext) {
   api.post(
     '/system/diagnostics/bundle',
@@ -183,13 +231,15 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
       let onlineDeviceCount: number | undefined;
       let plugins: DiagnosticPluginInfo[] | undefined;
       let runtimes: DiagnosticRuntimeInfo[] | undefined;
+      let runtimeBroker: DiagnosticRuntimeBrokerInfo | undefined;
       let upgradeState: UpgradeState | undefined;
 
       if (isAdmin) {
-        const [devices, adminPlugins, adminRuntimes] = await Promise.all([
+        const [devices, adminPlugins, adminRuntimes, brokerInfo] = await Promise.all([
           context.hub ? context.hub.store.list().catch(() => []) : Promise.resolve([]),
           collectAdminPlugins(context),
           collectAdminRuntimes(context),
+          collectAdminRuntimeBroker(context),
         ]);
         if (context.hub) {
           deviceCount = devices.length;
@@ -197,6 +247,7 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
         }
         plugins = adminPlugins;
         runtimes = adminRuntimes;
+        runtimeBroker = brokerInfo;
         upgradeState = safeReadUpgrade(context.journal.directory);
       }
 
@@ -220,12 +271,14 @@ export function registerDiagnosticBundleRoutes(api: FastifyInstance, context: Se
         sessionLookupError,
         plugins,
         runtimes,
+        runtimeBroker,
         upgradeState,
       });
 
+      const promptPrefix = readDiagnosticPromptPrefix(context.journal.directory);
       return {
         bundle,
-        markdown: formatDiagnosticMarkdown(bundle),
+        markdown: formatDiagnosticMarkdown(bundle, { promptPrefix }),
         generatedAt: bundle.generatedAt,
         redacted: true,
       };

@@ -147,7 +147,11 @@ export function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail 
   if (grant.mode === 'read-only') {
     return {
       ...baseDetail,
-      access: { mode: 'read-only', reason: '当前为只读分享会话，仅可查看内容。' },
+      access: {
+        mode: 'read-only',
+        reasonCode: 'share_read_only',
+        reason: '当前为只读分享会话，仅可查看内容。',
+      },
       canConfigureReply: false,
       acceptsImages: false,
       interruptibleTurnId: undefined,

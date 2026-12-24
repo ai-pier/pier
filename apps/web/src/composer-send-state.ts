@@ -3,8 +3,9 @@
  *
  * `connectionDisconnected` gates sending up front: a send attempted while the
  * Hub/SSE link is down would only fail with `delivery_unknown` and enter the
- * recovery flow. Draft editing stays enabled (the editor `disabled` flag is
- * driven by `locked`, not by this predicate).
+ * recovery flow. Projection hints such as `occupied` or read-only notices never
+ * block the user from editing or attempting to send; the runtime decides the
+ * real outcome instead of fragile frontend pre-blocking.
  */
 export interface ComposerSendStateInput {
   voiceActive: boolean;
@@ -12,7 +13,7 @@ export interface ComposerSendStateInput {
   stale: boolean;
   busy: boolean;
   locked: boolean;
-  occupied: boolean;
+  occupied?: boolean;
   choosing: boolean;
   connectionDisconnected: boolean;
   imagesNotAccepted: boolean;
@@ -25,7 +26,6 @@ export function deriveComposerSendDisabled(input: ComposerSendStateInput): boole
     input.stale ||
     input.busy ||
     input.locked ||
-    input.occupied ||
     input.choosing ||
     input.connectionDisconnected ||
     input.imagesNotAccepted
@@ -42,6 +42,7 @@ export interface ComposerStatusTextInput {
   livePermissionPending: boolean;
   occupied: boolean;
   forkContinueOnError?: boolean;
+  readOnlyHint?: string;
   settingsPending: boolean;
   conflictBlocked: boolean;
   conflictHoldsSettings: boolean;
@@ -59,15 +60,18 @@ export function deriveComposerStatusText(input: ComposerStatusTextInput): string
   if (input.livePermissionPending) {
     return input.isEn ? 'Switching permission…' : '正在切换权限…';
   }
-  if (input.occupied && !input.conflictBlocked) {
-    return input.isEn
-      ? 'Session in use. You can edit your draft and settings, then send manually when available.'
-      : '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送';
-  }
   if (input.forkContinueOnError) {
     return input.isEn
       ? 'Session errored · Sending forks a new session with context'
       : '原会话报错，发送将自动 Fork 新会话继续（保留上下文）';
+  }
+  if (input.occupied && !input.conflictBlocked) {
+    return input.isEn
+      ? 'Session in use · You can still draft or send'
+      : '会话正在使用中，仍可继续输入或尝试发送';
+  }
+  if (input.readOnlyHint && !input.conflictBlocked) {
+    return input.readOnlyHint;
   }
   if (input.settingsPending && !input.conflictHoldsSettings && !input.conflictBlocked) {
     return input.isEn ? 'Settings apply next turn' : '设置将在下一轮生效';
@@ -91,15 +95,15 @@ export interface ComposerPlaceholderInput {
 export function deriveComposerPlaceholder(input: ComposerPlaceholderInput): string {
   if (input.voiceActive || input.awaitingDelivery) return '';
   if (input.busy) return input.isEn ? 'Draft your next message…' : '可以先写下一条消息…';
-  if (input.occupied) {
-    return input.isEn
-      ? 'Session is active elsewhere; you can still draft a message…'
-      : '会话正在使用中，可以先输入草稿…';
-  }
   if (input.forkContinueOnError) {
     return input.isEn
       ? 'Type to retry in a forked session, or switch model/channel first…'
       : '输入消息以 Fork 新会话重试或继续，也可先切换模型/通道…';
+  }
+  if (input.occupied) {
+    return input.isEn
+      ? 'Session is active; you can still type or send…'
+      : '会话运行中，仍可直接输入或发送…';
   }
   if (input.queue) return input.isEn ? 'Queue a message for the next turn…' : '给下一轮发送消息…';
   if (input.canSteer || input.running) {

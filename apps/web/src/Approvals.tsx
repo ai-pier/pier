@@ -5,7 +5,6 @@ import type { PierClient } from '@ai-pier/sdk';
 import { usePierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
-import { SessionEscapeActions } from './SessionEscapeStrip.tsx';
 import { useLocale } from './i18n.tsx';
 
 const decisionNamesZh: Record<Decision, string> = {
@@ -24,8 +23,6 @@ export function Approvals({
   client,
   disabled = false,
   cards: projectedCards,
-  canFork = false,
-  onFork,
 }: {
   session: Session;
   client: PierClient;
@@ -76,8 +73,11 @@ export function Approvals({
     },
     onSuccess: (list) => {
       setInspectedCards(list);
-      if (list.length === 0)
+      if (list.length === 0) {
         setNotice(isEn ? 'No pending approval requests.' : '当前没有待确认操作。');
+        void cache.invalidateQueries({ queryKey: keys.session(session.id) });
+        void cache.invalidateQueries({ queryKey: keys.catalog });
+      }
     },
     onError,
   });
@@ -126,16 +126,6 @@ export function Approvals({
           <span role="status" className="review-note">
             {busy ? (isEn ? 'Contacting session…' : '正在联系原会话…') : notice}
           </span>
-          <SessionEscapeActions
-            client={client}
-            sessionId={session.id}
-            canFork={canFork}
-            disabled={busy || disabled}
-            isEn={isEn}
-            reasonText={failure || undefined}
-            onFork={onFork}
-            testIdPrefix="approvals-bar"
-          />
         </div>
         {failure && (
           <div
@@ -149,7 +139,7 @@ export function Approvals({
               sessionId={session.id}
               errorMessage={failure}
               variant="inline"
-              showDownload
+              showDownload={false}
               testId="approvals-diagnostic-copy"
             />
           </div>
