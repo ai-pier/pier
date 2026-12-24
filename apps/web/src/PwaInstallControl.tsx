@@ -62,7 +62,7 @@ export function PwaInstallControl({
   });
   const lanExposure = devicesQuery.data?.lanExposure;
   const [target, setTarget] = useState(initialTarget);
-  const [phoneVisited, setPhoneVisited] = useState(initialTarget === 'phone');
+  const [qrScope, setQrScope] = useState<string | null>(null);
   const mobile = pwa.clientPlatform === 'android' || pwa.clientPlatform === 'ios';
   const untrusted = pwa.status === 'cert-untrusted';
   const embedded = pwa.mobileBrowser === 'in-app';
@@ -75,7 +75,14 @@ export function PwaInstallControl({
   });
   const managed = guideStatus === 'managed';
   const canScan = !mobile && managed && lanExposure?.active && lanExposure.caDownloadAvailable;
-  const scanning = canScan && target === 'phone';
+  const activeQrScope = canScan ? `${lanExposure.origin}:${lanExposure.caFingerprint}` : null;
+  const scanning = activeQrScope !== null && target === 'phone';
+
+  // A failed refetch cannot invalidate a link already open on the phone.
+  if (devicesQuery.isSuccess && activeQrScope !== qrScope) {
+    if (scanning) setQrScope(activeQrScope);
+    else if (qrScope) setQrScope(null);
+  }
 
   if (pwa.status === 'unavailable') return null;
   return (
@@ -93,25 +100,14 @@ export function PwaInstallControl({
           <button type="button" aria-pressed={!scanning} onClick={() => setTarget('local')}>
             {pick('装到这台电脑', 'This computer')}
           </button>
-          <button
-            type="button"
-            aria-pressed={scanning}
-            onClick={() => {
-              setPhoneVisited(true);
-              setTarget('phone');
-            }}
-          >
+          <button type="button" aria-pressed={scanning} onClick={() => setTarget('phone')}>
             {pick('装到手机', 'Phone')}
           </button>
         </div>
       )}
-      {/* Issuing a new code invalidates the link already open on the phone. */}
-      {canScan && phoneVisited && (
+      {qrScope && (
         <div hidden={!scanning}>
-          <MobileCaQrCard
-            key={lanExposure.origin + ':' + lanExposure.caFingerprint}
-            client={client}
-          />
+          <MobileCaQrCard key={qrScope} active={scanning} client={client} />
         </div>
       )}
       <div className="pwa-local" hidden={scanning}>

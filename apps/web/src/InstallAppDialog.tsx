@@ -17,10 +17,27 @@ export function InstallAppDialog({
   const { pick } = useLocale();
   const pwa = usePwaInstall();
   const ref = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef(close);
+  useLayoutEffect(() => {
+    closeRef.current = close;
+  }, [close]);
   useLayoutEffect(() => {
     const dialog = ref.current!;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      if (document.querySelector('[data-confirm-dialog-layer]')) return;
+      const targetDialog = event.target instanceof Element && event.target.closest('dialog[open]');
+      if (targetDialog && targetDialog !== dialog) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeRef.current();
+    }
     dialog.showModal();
-    return () => dialog.close();
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      dialog.close();
+    };
   }, []);
 
   return (
@@ -32,7 +49,10 @@ export function InstallAppDialog({
       className="install-app-dialog"
       data-testid="install-app-dialog"
       data-status={pwa.status}
-      onCancel={close}
+      onCancel={(event) => {
+        event.preventDefault();
+        close();
+      }}
       onClick={(event) => {
         if (event.target === event.currentTarget) close();
       }}

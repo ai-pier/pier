@@ -1551,6 +1551,7 @@ test(
     // This window caches /devices before LAN is enabled in the other window.
     const otherPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     otherPage.setDefaultTimeout(8000);
+    await otherPage.clock.install();
     await otherPage.goto(hubUrl + '/#token=' + journal.token);
     await otherPage.getByTestId('command-palette-trigger').waitFor();
 
@@ -1805,6 +1806,38 @@ test(
     await guideQr.locator('svg').waitFor();
     assert.notEqual(await guideQr.locator('details code').textContent(), refreshedUrl);
     assert.equal(generated, 3);
+
+    await t.test(
+      'a failed devices refetch and recovery preserve the hidden phone QR link',
+      async () => {
+        const originalUrl = await guideQr.locator('details code').textContent();
+        assert.ok(originalUrl);
+        const issuedBefore = generated;
+        await desktopTarget.click();
+        const devicesUrl = hubUrl + '/api/devices';
+        const refetchDevices = async () => {
+          // Revisit the tab after the workspace query's 1.5s freshness window.
+          await otherPage.clock.fastForward(2000);
+          const response = otherPage.waitForResponse(devicesUrl);
+          await otherPage.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+          return (await response).status();
+        };
+        await otherPage.route(devicesUrl, (route) => route.fulfill({ status: 500 }), { times: 1 });
+        assert.equal(await refetchDevices(), 500);
+        await phoneTarget.waitFor({ state: 'detached' });
+        assert.equal(await guideQr.count(), 1);
+        assert.equal(await refetchDevices(), 200);
+        await phoneTarget.waitFor();
+        await guideQr.locator('svg').waitFor({ state: 'attached' });
+        assert.equal(generated, issuedBefore);
+        assert.equal((await otherPage.request.get(originalUrl)).status(), 200);
+        await phoneTarget.click();
+        await guideQr.locator('svg').waitFor();
+        assert.equal(await guideQr.locator('details code').textContent(), originalUrl);
+        assert.equal(generated, issuedBefore);
+      },
+    );
+
     await otherPage.close();
 
     const member = await browser.newPage({ viewport: { width: 390, height: 844 } });

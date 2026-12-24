@@ -463,6 +463,34 @@ async function desktopFixture(t: TestContext) {
   return { browser, base, thread, id, token: journal.token };
 }
 
+test('Escape isolates the install dialog from provider drafts below and the command palette above', async (t) => {
+  const { browser, thread } = await desktopFixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.goto(thread);
+  await page.getByTestId('nav-providers-btn').click();
+  const providers = page.getByTestId('providers-dialog');
+  const label = providers.getByTestId('provider-label-input');
+  await label.fill('未保存的通道');
+  await page.keyboard.press('Control+k');
+  await page.locator('[data-command-id="install-guide"]').click();
+  const install = page.getByTestId('install-app-dialog');
+  await install.waitFor();
+  await page.keyboard.press('Escape');
+  await install.waitFor({ state: 'detached' });
+  assert.ok(await providers.isVisible());
+  assert.equal(await label.inputValue(), '未保存的通道');
+
+  await providers.getByRole('button', { name: '关闭', exact: true }).click();
+  await page.getByTestId('nav-install-guide-btn').click();
+  await install.waitFor();
+  await page.keyboard.press('Control+k');
+  const palette = page.getByTestId('command-palette-dialog');
+  await palette.waitFor();
+  await page.keyboard.press('Escape');
+  await palette.waitFor({ state: 'hidden' });
+  assert.ok(await install.isVisible());
+});
+
 test('desktop workbench auto-registers sw.js, exposes in-app PWA install entries, and handles launchQueue shortcuts in-place', async (t) => {
   const { browser, base, thread, id } = await desktopFixture(t);
 

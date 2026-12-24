@@ -1,20 +1,29 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import { QRCodeSVG } from 'qrcode.react';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 
-export function MobileCaQrCard({ client }: { client: PierClient }) {
+export function MobileCaQrCard({
+  client,
+  active = true,
+}: {
+  client: PierClient;
+  active?: boolean;
+}) {
   const { locale, pick } = useLocale();
+  const autoIssued = useRef(false);
   const { data, error, isPending, mutate, reset } = useMutation({
     mutationFn: () => client.createLanCaDownload(),
     gcTime: 0,
     retry: false,
   });
   useEffect(() => {
+    if (!active || autoIssued.current) return;
+    autoIssued.current = true;
     mutate();
-  }, [mutate]);
+  }, [active, mutate]);
   useEffect(() => {
     if (!data) return;
     const timer = window.setTimeout(reset, data.expiresIn * 1000);
