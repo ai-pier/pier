@@ -25,7 +25,6 @@ const officialIds = [
   'cron',
   'notify',
   'sync',
-  'briefing',
 ] as const;
 
 async function fixture(t: TestContext) {
@@ -276,4 +275,35 @@ test('embedded servers never edit the host plugin configuration', async (t) => {
   const request = await start(true);
   assert.equal((await request('/matters/install')).statusCode, 404);
   await assert.rejects(readFile(file), { code: 'ENOENT' });
+});
+
+test('legacy briefing entry in plugins.json loads cleanly without exposing briefing in the official catalog', async (t) => {
+  const { state, env, start } = await fixture(t);
+  const freshRequest = await start();
+  const freshBody = (await freshRequest()).json();
+  assert.equal(
+    freshBody.plugins.some((p: { id: string }) => p.id === 'briefing'),
+    false,
+    'fresh users must not see briefing in the official plugin catalog',
+  );
+
+  // Simulate an existing user who previously installed plugins/briefing
+  await addPluginEntries(state, [resolve('plugins/briefing')], { env });
+  const legacyRequest = await start();
+  const legacyRes = await legacyRequest();
+  assert.equal(legacyRes.statusCode, 200, legacyRes.body);
+  const legacyBody = legacyRes.json();
+  assert.equal(legacyBody.issues, undefined);
+
+  const briefing = legacyBody.plugins.find((p: { id: string }) => p.id === 'briefing');
+  assert.ok(briefing, 'previously installed briefing plugin should remain visible for management');
+  assert.equal(briefing.installed, true);
+  assert.equal(briefing.active, true);
+  assert.equal(briefing.official, false);
+  assert.equal(briefing.managed, true);
+  assert.equal(briefing.issue, undefined);
+
+  // User can still cleanly remove it by id
+  const removed = await removePluginEntry(state, 'briefing', env);
+  assert.equal(removed.id, 'briefing');
 });

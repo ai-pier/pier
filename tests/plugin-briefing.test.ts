@@ -678,7 +678,8 @@ test('Deterministic overdue-backlog hint enforces >=2 independent tracks & >=30m
   assert.equal(status.onboardingHint.shouldShow, false);
   assert.equal(status.onboardingHint.waitingCount, 1);
 
-  // 4. 2 independent tracks with oldest >= 30m -> triggers!
+  // 4. 2 independent tracks with oldest >= 30m -> records backlog telemetry,
+  //    but proactive onboarding banner remains suppressed (shouldShow === false).
   attentionItems = [
     {
       id: 'session:s1',
@@ -700,29 +701,29 @@ test('Deterministic overdue-backlog hint enforces >=2 independent tracks & >=30m
     },
   ];
   status = await svc.getStatus({});
-  assert.equal(status.onboardingHint.shouldShow, true);
+  assert.equal(status.onboardingHint.shouldShow, false);
   assert.equal(status.onboardingHint.reason, 'attention_backlog_overdue');
   assert.equal(status.onboardingHint.waitingCount, 2);
   assert.equal(status.onboardingHint.oldestWaitingMs, 30 * 60_000);
 
-  // 5. Dismiss persists; reset restores
+  // 5. Dismiss & reset persist flags, while proactive shouldShow stays false
   const dismissed = await svc.dismissOnboardingHint({});
   assert.equal(dismissed.onboardingHint.shouldShow, false);
   assert.equal(dismissed.onboardingHint.dismissed, true);
   const reset = await svc.resetOnboardingHint({});
-  assert.equal(reset.onboardingHint.shouldShow, true);
+  assert.equal(reset.onboardingHint.shouldShow, false);
   assert.equal(reset.onboardingHint.dismissed, false);
 
-  // 6. Activate Overview sets overviewEnabled=true without creating any coordinator, and hides hint
+  // 6. Activate Overview sets overviewEnabled=true without creating any coordinator, and keeps hint hidden
   const activated = await svc.activateOverview({});
   assert.equal(activated.overviewEnabled, true);
   assert.equal(activated.coordinators.length, 0);
   assert.equal(activated.onboardingHint.shouldShow, false);
 
-  // 7. Visibility toggle hides again without restart
+  // 7. Visibility toggle hides again without restart and never re-shows proactive hint
   const hidden = await svc.setOverviewVisibility({}, false);
   assert.equal(hidden.overviewEnabled, false);
-  assert.equal(hidden.onboardingHint.shouldShow, true);
+  assert.equal(hidden.onboardingHint.shouldShow, false);
 });
 
 test('Default 0-coordinator has zero timers & zero soft-event reads, while multi-instance scope routing (with ancestorGroupIds) and A/B anti-recursion work cleanly', async (t) => {
@@ -1723,7 +1724,8 @@ test('Cold-start activateOverview immediately reconciles live /api/attention bac
   });
   assert.equal(escRes.statusCode, 200, escRes.body);
 
-  // 1. Before activation: sidebar hint detects backlog, and steady-state status stays read-only (overviewEnabled=false)
+  // 1. Before activation: backlog is counted, proactive hint stays silent (shouldShow=false),
+  //    and steady-state status stays read-only (overviewEnabled=false)
   const preStatus = (
     await server.inject({ method: 'GET', url: '/api/plugins/briefing/status', headers })
   ).json<{
@@ -1732,7 +1734,7 @@ test('Cold-start activateOverview immediately reconciles live /api/attention bac
     onboardingHint: { shouldShow: boolean; waitingCount: number };
   }>();
   assert.equal(preStatus.overviewEnabled, false);
-  assert.equal(preStatus.onboardingHint.shouldShow, true);
+  assert.equal(preStatus.onboardingHint.shouldShow, false);
   assert.ok(preStatus.onboardingHint.waitingCount >= 3);
   assert.equal(
     preStatus.counts.actionable,

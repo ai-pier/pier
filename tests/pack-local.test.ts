@@ -21,7 +21,6 @@ const officialPluginIds = [
   'cron',
   'notify',
   'sync',
-  'briefing',
 ];
 
 function cleanCiEnv(extra: Record<string, string | undefined> = {}) {
@@ -52,7 +51,7 @@ test('build-distributions --local fails closed under CI=true or GITHUB_ACTIONS=t
 });
 
 test(
-  'build-distributions --local packs only cli + 11 official plugins into dist/local-packages and clears stale tarballs',
+  'build-distributions --local packs only cli + 10 official plugins into dist/local-packages and clears stale tarballs',
   { timeout: 120_000 },
   async (t) => {
     const version = '0.0.0-local-test.1';

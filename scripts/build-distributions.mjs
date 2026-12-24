@@ -578,12 +578,6 @@ const syncPluginPkg = await buildOfficialPlugin({
   mainFields: ['module', 'main'],
 });
 
-const briefingPluginPkg = await buildOfficialPlugin({
-  dir: 'plugins/briefing',
-  stagingName: 'plugin-briefing',
-  importedLibraries: ['node:sqlite'],
-});
-
 const usageRoot = join(root, 'plugins/usage');
 const usagePkg = join(staging, 'plugin-usage');
 const usageEntry = join(usageRoot, 'src/index.ts');
@@ -901,7 +895,6 @@ try {
         cronPluginPkg,
         notifyPluginPkg,
         syncPluginPkg,
-        briefingPluginPkg,
         cli,
       ]
     : [
@@ -915,7 +908,6 @@ try {
         cronPluginPkg,
         notifyPluginPkg,
         syncPluginPkg,
-        briefingPluginPkg,
         core,
         sdk,
         hubPkg,
@@ -939,7 +931,6 @@ try {
         cron: cronPluginPkg,
         notify: notifyPluginPkg,
         sync: syncPluginPkg,
-        briefing: briefingPluginPkg,
       })) {
         await cp(dir, join(cli, 'plugins', id), { recursive: true });
       }

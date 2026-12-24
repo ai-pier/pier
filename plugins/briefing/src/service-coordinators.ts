@@ -136,7 +136,9 @@ export function computeOnboardingHint(input: {
   const hitOverdueBacklog =
     waitingCount >= briefingLimits.onboardingMinWaitingCount &&
     oldestWaitingMs >= input.thresholdMs;
-  const shouldShow = !input.prefs.overviewEnabled && !dismissed && hitOverdueBacklog;
+  // Proactive Overview onboarding banners are intentionally disabled to avoid
+  // interrupting users; Overview remains opt-in via Settings or CLI.
+  const shouldShow = false;
 
   return {
     shouldShow,

@@ -139,14 +139,14 @@ export const journeyCards: readonly JourneyCard[] = [
   {
     num: '02',
     slug: 'plugins',
-    tag: { zh: '11 大官方插件', en: '11 Official Plugins' },
+    tag: { zh: '10 大官方插件', en: '10 Official Plugins' },
     title: {
-      zh: '11 大官方跨设备插件与「工具 ⌄」统一工作台',
-      en: '11 Official Cross-Device Plugins & Unified Workbench',
+      zh: '10 大官方跨设备插件与「工具 ⌄」统一工作台',
+      en: '10 Official Cross-Device Plugins & Unified Workbench',
     },
     desc: {
-      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage、notify、sync、briefing，同屏搞定跨设备事项、终端、预览、文件、Diff、远控、定时任务、用量、通知、同步与总览。',
-      en: 'Install matters, terminal, preview, files, git, screen, cron, usage, notify, sync & briefing in one line — unified cross-device matters, terminal, preview, files, Git diff, VNC, Cron, usage, notifications, sync & Overview.',
+      zh: '一行装齐 matters、terminal、preview、files、git、screen、cron、usage、notify、sync，同屏搞定跨设备事项、终端、预览、文件、Diff、远控、定时任务、用量、通知与同步。',
+      en: 'Install matters, terminal, preview, files, git, screen, cron, usage, notify & sync in one line — unified cross-device matters, terminal, preview, files, Git diff, VNC, Cron, usage, notifications & sync.',
     },
     bullets: {
       zh: [
@@ -389,14 +389,6 @@ export const packageMatrix: Array<{
     role: {
       zh: '跨设备双向同步记忆、技能、规则与 MCP 配置，零污染局部写入并支持一键回滚',
       en: 'Bidirectional cross-device sync for memories, skills, rules & MCP configs with lossless rollback',
-    },
-    slug: 'plugins',
-  },
-  {
-    pkg: '@ai-pier/plugin-briefing',
-    role: {
-      zh: '总览：多个事项同时有待拍板时才按需浮现，在一处一键或一句话拍板并同步回各自主控（默认零存在感）',
-      en: 'Overview: appears only when several Matters have pending decisions; decide them in one place with a tap or one line, synced back to each lead (invisible by default)',
     },
     slug: 'plugins',
   },

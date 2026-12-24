@@ -6,28 +6,17 @@ import type {
 } from '@ai-pier/core/plugin';
 import type { BriefingOnboardingHint, BriefingStatusSnapshot } from './types.ts';
 import { BriefingView } from './BriefingView.tsx';
-import { OnboardingHintBanner } from './OnboardingHintBanner.tsx';
 import { OverviewSettingsPanel } from './OverviewSettingsPanel.tsx';
-
-const BACKLOG_POLL_INTERVAL_MS = 60_000;
 
 export function register(host: PierWebPluginHost) {
   let actionableCount = 0;
   let overviewEnabled = false;
   let onboardingHint: BriefingOnboardingHint | null = null;
   let lastCatalogRevision: number | undefined;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
   const stateListeners = new Set<() => void>();
 
   const notifyListeners = () => {
     for (const fn of stateListeners) fn();
-  };
-
-  const stopPollTimer = () => {
-    if (pollTimer !== null) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
   };
 
   const updateBadge = (next: number) => {
@@ -35,20 +24,6 @@ export function register(host: PierWebPluginHost) {
     if (safe !== actionableCount) {
       actionableCount = safe;
       host.invalidate();
-    }
-  };
-
-  const syncPollTimer = () => {
-    const shouldPoll = !overviewEnabled && !onboardingHint?.dismissed;
-    if (!shouldPoll) {
-      stopPollTimer();
-      return;
-    }
-    if (pollTimer === null) {
-      pollTimer = setInterval(() => {
-        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-        pollStatus();
-      }, BACKLOG_POLL_INTERVAL_MS);
     }
   };
 
@@ -68,7 +43,6 @@ export function register(host: PierWebPluginHost) {
       changed = true;
     }
     onboardingHint = snap.onboardingHint;
-    syncPollTimer();
     if (changed) host.invalidate();
     notifyListeners();
   };
@@ -105,95 +79,14 @@ export function register(host: PierWebPluginHost) {
     applyStatus(snap);
   };
 
-  const dismissHint = async () => {
-    const res = await host.request<{ onboardingHint: BriefingOnboardingHint }>(
-      '/api/plugins/briefing/onboarding/dismiss',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
-      },
-    );
-    onboardingHint = res.onboardingHint;
-    syncPollTimer();
-    notifyListeners();
-  };
-
-  const resetHint = async () => {
-    const res = await host.request<{ onboardingHint: BriefingOnboardingHint }>(
-      '/api/plugins/briefing/onboarding/reset-hint',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
-      },
-    );
-    onboardingHint = res.onboardingHint;
-    syncPollTimer();
-    notifyListeners();
-  };
-
   pollStatus();
-  syncPollTimer();
   const unsubStatus = host.subscribe(() => {
+    if (!overviewEnabled) return;
     const rev = host.getState().catalogRevision;
     if (rev !== lastCatalogRevision) {
       lastCatalogRevision = rev;
       pollStatus();
     }
-  });
-
-  const unregisterSidebarBanner = host.registerSlot('sidebar.banner', (container, initialCtx) => {
-    const root = createRoot(container, {
-      onUncaughtError: () => console.error('Pier overview sidebar hint render failed'),
-    });
-    let currentCtx = initialCtx;
-    let busy = false;
-    let disposed = false;
-
-    const render = () => {
-      if (disposed) return;
-      root.render(
-        <OnboardingHintBanner
-          hint={onboardingHint}
-          hidden={overviewEnabled || currentCtx.hasActiveFilter}
-          isEn={currentCtx.isEn}
-          busy={busy}
-          onActivateOverview={() => {
-            if (busy) return;
-            busy = true;
-            render();
-            void activateOverview(true).finally(() => {
-              busy = false;
-              render();
-            });
-          }}
-          onDismiss={() => {
-            if (busy) return;
-            busy = true;
-            render();
-            void dismissHint().finally(() => {
-              busy = false;
-              render();
-            });
-          }}
-        />,
-      );
-    };
-
-    stateListeners.add(render);
-    render();
-    return {
-      update(nextCtx) {
-        currentCtx = nextCtx;
-        render();
-      },
-      dispose() {
-        disposed = true;
-        stateListeners.delete(render);
-        queueMicrotask(() => root.unmount());
-      },
-    };
   });
 
   const unregisterSettings = host.registerSlot('settings.plugin', (container, initialCtx) => {
@@ -232,7 +125,6 @@ export function register(host: PierWebPluginHost) {
           onActivate={() => runAction(() => activateOverview(true))}
           onHide={() => runAction(() => setOverviewVisibility(false))}
           onOpenOverview={() => host.openWorkspaceView('briefing')}
-          onResetHint={() => runAction(() => resetHint())}
         />,
       );
     };
@@ -325,9 +217,7 @@ export function register(host: PierWebPluginHost) {
   });
 
   return () => {
-    stopPollTimer();
     unsubStatus();
-    unregisterSidebarBanner();
     unregisterSettings();
     unregisterCommand();
     unregisterView();
