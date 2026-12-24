@@ -451,6 +451,7 @@ export async function loadDocsOverlay(overlayInput) {
         kind = tab.kind;
       }
       const position = parsePosition(tab.position, `${prefix}.position`);
+      const externalLink = parseOptionalExternalLink(tab.externalLink, `${prefix}.externalLink`);
       extraQuickStartTabs.push({
         id: tab.id,
         label,
@@ -458,6 +459,7 @@ export async function loadDocsOverlay(overlayInput) {
         ...(note ? { note } : {}),
         ...(kind ? { kind } : {}),
         ...(docSlug ? { docSlug } : {}),
+        ...(externalLink ? { externalLink } : {}),
         position,
       });
     }
@@ -498,6 +500,7 @@ export async function loadDocsOverlay(overlayInput) {
     }
   }
 
+  const headerLinks = parseHeaderLinks(raw.headerLinks);
   const liveWorkbenchOverlay = parseLiveWorkbenchOverlay(raw.liveWorkbenchOverlay);
   const demoChannelTab = parseDemoChannelTab(raw.demoChannelTab, parseLocalizedText);
   const trustCardNotes = parseTrustCardNotes(raw.trustCardNotes);
@@ -530,6 +533,7 @@ export async function loadDocsOverlay(overlayInput) {
     manifest: {
       ...(siteBadge ? { siteBadge } : {}),
       ...(imagesBaseUrl ? { imagesBaseUrl } : {}),
+      ...(headerLinks ? { headerLinks } : {}),
       extraGroups,
       extraDocs,
       extraQuickStartTabs,
@@ -542,4 +546,29 @@ export async function loadDocsOverlay(overlayInput) {
     extraBundle,
     imagesDir,
   };
+}
+
+function parseOptionalExternalLink(raw, fieldName) {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error(`Overlay field "${fieldName}" must be an object with label and url.`);
+  }
+  const label = parseLocalizedText(raw.label, `${fieldName}.label`);
+  const url = parseOptionalLocalizedUrl(raw.url, `${fieldName}.url`);
+  if (!url) {
+    throw new Error(`Overlay field "${fieldName}.url" must be a valid http(s) URL.`);
+  }
+  return { label, url };
+}
+
+function parseHeaderLinks(raw) {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('Overlay field "headerLinks" must be an array.');
+  }
+  if (raw.length > 2) {
+    throw new Error('Overlay field "headerLinks" supports at most 2 links.');
+  }
+  const links = raw.map((item, idx) => parseOptionalExternalLink(item, `headerLinks[${idx}]`));
+  return links.length > 0 ? links : undefined;
 }

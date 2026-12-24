@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -226,4 +226,55 @@ test('DocsApp and DocsLanding render zero links for empty overlay and safe targe
   assert.match(landingHtml, /target="_blank"/);
   assert.match(landingHtml, /rel="noopener noreferrer"/);
   assert.match(landingHtml, /查看实战手册 ↗/);
+});
+
+test('build-overlay loadDocsOverlay preserves valid headerLinks and externalLink while rejecting unsafe URLs', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ai-pier-build-overlay-links-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const buildOverlayUrl = new URL('../apps/web/build-overlay.mjs', import.meta.url).href;
+  const { loadDocsOverlay } = (await import(buildOverlayUrl)) as {
+    loadDocsOverlay: (path: string) => Promise<{ manifest: DocsOverlayManifest }>;
+  };
+
+  const validFile = join(dir, 'overlay-valid.json');
+  await writeFile(
+    validFile,
+    JSON.stringify({
+      headerLinks: [
+        {
+          label: { zh: '实战手册 ↗', en: 'Handbook ↗' },
+          url: { zh: 'https://docs.example.org/h', en: 'https://docs.example.org/h' },
+        },
+      ],
+      extraQuickStartTabs: [
+        {
+          id: 'org-qs',
+          label: { zh: '开箱', en: 'Start' },
+          note: { zh: '说明', en: 'Note' },
+          code: { zh: 'echo ok', en: 'echo ok' },
+          externalLink: {
+            label: { zh: '实战手册 ↗', en: 'Handbook ↗' },
+            url: { zh: 'https://docs.example.org/h', en: 'https://docs.example.org/h' },
+          },
+        },
+      ],
+    }),
+  );
+  const loaded = await loadDocsOverlay(validFile);
+  assert.equal(loaded.manifest.headerLinks?.length, 1);
+  assert.equal(loaded.manifest.headerLinks?.[0]?.url.zh, 'https://docs.example.org/h');
+  assert.equal(
+    loaded.manifest.extraQuickStartTabs?.[0]?.externalLink?.url.zh,
+    'https://docs.example.org/h',
+  );
+
+  const badFile = join(dir, 'overlay-xss.json');
+  await writeFile(
+    badFile,
+    JSON.stringify({
+      headerLinks: [{ label: { zh: 'Bad', en: 'Bad' }, url: 'javascript:alert(1)' }],
+    }),
+  );
+  await assert.rejects(loadDocsOverlay(badFile), /http:\/\/ or https:\/\//);
 });
