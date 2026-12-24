@@ -1584,16 +1584,22 @@ test(
       page.waitForEvent('download'),
       caGuide.getByTestId('download-lan-ca-btn').click(),
     ]);
-    assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.crt');
     const downloadedPath = await download.path();
     assert.ok(downloadedPath);
     const downloadedCert = new X509Certificate(await readFile(downloadedPath, 'utf8'));
     assert.equal(downloadedCert.ca, true);
     assert.equal(downloadedCert.fingerprint256, lanTls.caCertificate()?.fingerprint);
+    const tag = downloadedCert.fingerprint256.replaceAll(':', '').slice(0, 8).toLowerCase();
+    const desktopFilename = `ai-pier-root-ca-${tag}.crt`;
+    assert.equal(download.suggestedFilename(), desktopFilename);
     await caGuide.getByTestId('lan-ca-download-ok').waitFor();
+    assert.ok((await caGuide.getByTestId('lan-ca-cmd-code').innerText()).includes(desktopFilename));
     const noCertificateDetails =
       /SHA-256|指纹|短标识|Local Root CA|pier expose lan ca|(?:[0-9a-f]{2}:){31}[0-9a-f]{2}|\b[0-9a-f]{8}\b/i;
-    assert.doesNotMatch((await caGuide.textContent())!, noCertificateDetails);
+    assert.doesNotMatch(
+      (await caGuide.textContent())!.replaceAll(desktopFilename, ''),
+      noCertificateDetails,
+    );
     await caGuide.getByTestId('lan-ca-picker').click();
     await caGuide.getByTestId('lan-ca-tab-windows').click();
     await caGuide.getByTestId('lan-ca-steps-windows').waitFor();
@@ -1636,6 +1642,7 @@ test(
       phone.waitForEvent('download'),
       phone.locator('#android a[href$=".cer"]').click(),
     ]);
+    assert.equal(alternate.suggestedFilename(), 'ai-pier-root-ca.cer');
     assert.deepEqual(await readFile(await alternate.path()), downloadedCert.raw);
     assert.equal(await phone.locator('nav button').count(), 7);
     for (const colorScheme of ['light', 'dark'] as const) {
@@ -1731,7 +1738,10 @@ test(
     assert.equal(await control.getByTestId('download-lan-ca-btn').isVisible(), false);
     assert.equal(await guideQr.locator('details code').isVisible(), false);
     assert.match(await guideQr.innerText(), /180 秒有效/);
-    assert.doesNotMatch((await control.textContent())!, noCertificateDetails);
+    assert.doesNotMatch(
+      (await control.textContent())!.replaceAll(desktopFilename, ''),
+      noCertificateDetails,
+    );
     const firstUrl = await guideQr.locator('details code').textContent();
     assert.ok(firstUrl);
     await desktopTarget.click();

@@ -8,6 +8,7 @@ import { copyPromptText as copyText } from './restart-banner-utils.ts';
 import {
   ANDROID_BRAND_GUIDES,
   getAndroidBrandGuide,
+  getLanCaDesktopFilename,
   getLanCaTrustCommand,
   type AndroidBrand,
   resolveLanCaStatus,
@@ -71,7 +72,13 @@ export function LanCaTrustGuide({
     brand === 'huawei'
       ? pick('从存储设备安装', 'Install from storage')
       : pick('CA 证书', 'CA certificate');
-  const command = getLanCaTrustCommand(platform, downloadedFile);
+  const command = mobile
+    ? null
+    : getLanCaTrustCommand(
+        platform,
+        downloadedFile ?? getLanCaDesktopFilename(lanExposure?.caFingerprint),
+        locale,
+      );
   const system = DESKTOP_SYSTEMS.find((item) => item.id === platform);
   const options = mobile
     ? [{ id: 'ios', label: 'iPhone / iPad' } as const, ...ANDROID_BRAND_GUIDES]
@@ -106,9 +113,12 @@ export function LanCaTrustGuide({
         triggerCertDownload(await client.downloadLanCaCer(), 'ai-pier-root-ca.cer');
       } else {
         const ca = await client.downloadLanCaCertificate();
-        triggerCertDownload(ca.pem, ca.filename);
-        setDownloadedFile(ca.filename);
-        const nextCommand = getLanCaTrustCommand(platform, ca.filename);
+        const filename = mobile
+          ? ca.filename
+          : getLanCaDesktopFilename(ca.fingerprint || lanExposure?.caFingerprint, ca.filename);
+        triggerCertDownload(ca.pem, filename);
+        setDownloadedFile(filename);
+        const nextCommand = getLanCaTrustCommand(platform, filename, locale);
         if (nextCommand) setDone(await copy(nextCommand));
       }
       setExpanded(true);
@@ -525,8 +535,8 @@ function DesktopSteps({
         <summary>{pick('常见问题 ▾', 'Common questions ▾')}</summary>
         <div>
           {pick(
-            '重复下载出现 ai-pier-root-ca (1).crt 时，请移走旧文件，把新文件改名为 ai-pier-root-ca.crt 再执行命令。',
-            'If you see ai-pier-root-ca (1).crt, move the old file and rename the new one to ai-pier-root-ca.crt before running the command.',
+            '如果浏览器修改了默认下载目录，将命令中的下载路径替换为实际保存位置即可。',
+            'If your browser uses a different download folder, replace the path in the command with the actual file location.',
           )}
         </div>
         <div>

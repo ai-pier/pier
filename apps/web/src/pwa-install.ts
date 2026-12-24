@@ -209,6 +209,16 @@ export type LanCaGuideStatus = 'loading' | 'managed' | 'external' | 'unknown';
 const DEFAULT_CA_FILENAME = 'ai-pier-root-ca.crt';
 const SAFE_CA_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 
+export function getLanCaDesktopFilename(
+  caFingerprint?: string,
+  baseFilename = DEFAULT_CA_FILENAME,
+): string {
+  const safeBase = SAFE_CA_FILENAME_RE.test(baseFilename) ? baseFilename : DEFAULT_CA_FILENAME;
+  const tag = caFingerprint?.replace(/[^0-9a-f]/gi, '').slice(0, 8).toLowerCase();
+  if (tag?.length !== 8) return safeBase;
+  return safeBase.endsWith('.crt') ? `${safeBase.slice(0, -4)}-${tag}.crt` : `${safeBase}-${tag}`;
+}
+
 /**
  * Return a single copy-and-run command that imports and trusts the downloaded
  * Local Root CA for desktop OSes (macOS, Windows PowerShell, Linux), or `null`
@@ -217,16 +227,29 @@ const SAFE_CA_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
 export function getLanCaTrustCommand(
   platform: PwaClientPlatform,
   filename = DEFAULT_CA_FILENAME,
+  locale: 'zh' | 'en' = 'zh',
 ): string | null {
   const safeName = SAFE_CA_FILENAME_RE.test(filename) ? filename : DEFAULT_CA_FILENAME;
   if (platform === 'macos') {
-    return `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/${safeName}`;
+    const ok =
+      locale === 'zh'
+        ? '✓ 证书已安装成功，请按 ⌘Q 彻底退出并重开浏览器'
+        : '✓ Certificate trusted. Quit (Cmd+Q) and reopen your browser.';
+    return `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/${safeName} && echo '${ok}'`;
   }
   if (platform === 'windows') {
-    return `Import-Certificate -FilePath "$HOME\\Downloads\\${safeName}" -CertStoreLocation Cert:\\LocalMachine\\Root`;
+    const ok =
+      locale === 'zh'
+        ? '✓ 证书已安装成功，请彻底退出并重开浏览器'
+        : '✓ Certificate trusted. Quit and reopen your browser.';
+    return `Import-Certificate -FilePath "$HOME\\Downloads\\${safeName}" -CertStoreLocation Cert:\\LocalMachine\\Root; if ($?) { Write-Host '${ok}' }`;
   }
   if (platform === 'linux') {
-    return `sudo install -m 0644 ~/Downloads/${safeName} /usr/local/share/ca-certificates/${safeName} && sudo update-ca-certificates`;
+    const ok =
+      locale === 'zh'
+        ? '✓ 证书已安装成功，请彻底重启浏览器'
+        : '✓ Certificate trusted. Restart your browser.';
+    return `sudo install -m 0644 ~/Downloads/${safeName} /usr/local/share/ca-certificates/${safeName} && sudo update-ca-certificates && echo '${ok}'`;
   }
   return null;
 }

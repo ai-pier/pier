@@ -20,6 +20,7 @@ import {
   detectMobileBrowser,
   detectBrowserInstallHint,
   detectClientPlatform,
+  getLanCaDesktopFilename,
   getLanCaTrustCommand,
   isTlsCertificateSwError,
   resolveLaunchNavigation,
@@ -253,25 +254,6 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
   assert.equal(detectMobileBrowser('Android Chrome/131 MiuiBrowser/18'), 'other');
   assert.equal(detectMobileBrowser('Android Chrome/131'), 'chrome');
 
-  // 4b. One-click OS trust command generation and filename sanitization
-  assert.equal(
-    getLanCaTrustCommand('macos'),
-    'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt',
-  );
-  assert.equal(
-    getLanCaTrustCommand('windows'),
-    'Import-Certificate -FilePath "$HOME\\Downloads\\ai-pier-root-ca.crt" -CertStoreLocation Cert:\\LocalMachine\\Root',
-  );
-  assert.equal(
-    getLanCaTrustCommand('linux'),
-    'sudo install -m 0644 ~/Downloads/ai-pier-root-ca.crt /usr/local/share/ca-certificates/ai-pier-root-ca.crt && sudo update-ca-certificates',
-  );
-  assert.equal(getLanCaTrustCommand('ios'), null);
-  assert.equal(getLanCaTrustCommand('android'), null);
-  assert.equal(
-    getLanCaTrustCommand('macos', 'bad; rm -rf /.crt'),
-    'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt',
-  );
   assert.equal(
     isTlsCertificateSwError(
       new DOMException(
@@ -413,6 +395,50 @@ test('PWA helpers resolve root/subpath SW targets, launchQueue navigation, brows
     'prompt-ready',
   );
   assert.equal(derivePwaInstallState(baseInput).status, 'manual');
+});
+
+test('desktop CA filenames use the first eight hex digits and fall back to a safe base', () => {
+  const fingerprint = 'E1:95:38:7F:AB:CD';
+  assert.equal(getLanCaDesktopFilename(fingerprint), 'ai-pier-root-ca-e195387f.crt');
+  assert.equal(getLanCaDesktopFilename('AB-CD-12-34', 'local.crt'), 'local-abcd1234.crt');
+  assert.equal(getLanCaDesktopFilename('ABCD1234', 'local'), 'local-abcd1234');
+  assert.equal(getLanCaDesktopFilename(fingerprint, '../ca.crt'), 'ai-pier-root-ca-e195387f.crt');
+  assert.equal(getLanCaDesktopFilename('AB:CD:12:3Z', 'local.crt'), 'local.crt');
+  assert.equal(getLanCaDesktopFilename('invalid', '../ca.crt'), 'ai-pier-root-ca.crt');
+  assert.equal(getLanCaDesktopFilename(), 'ai-pier-root-ca.crt');
+});
+
+test('desktop CA commands report success only after installation in the selected language', () => {
+  const mac =
+    'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Downloads/ai-pier-root-ca.crt && echo';
+  const windows =
+    'Import-Certificate -FilePath "$HOME\\Downloads\\ai-pier-root-ca.crt" -CertStoreLocation Cert:\\LocalMachine\\Root; if ($?) { Write-Host';
+  const linux =
+    'sudo install -m 0644 ~/Downloads/ai-pier-root-ca.crt /usr/local/share/ca-certificates/ai-pier-root-ca.crt && sudo update-ca-certificates && echo';
+  assert.equal(
+    getLanCaTrustCommand('macos'),
+    `${mac} '✓ 证书已安装成功，请按 ⌘Q 彻底退出并重开浏览器'`,
+  );
+  assert.equal(
+    getLanCaTrustCommand('macos', undefined, 'en'),
+    `${mac} '✓ Certificate trusted. Quit (Cmd+Q) and reopen your browser.'`,
+  );
+  assert.equal(
+    getLanCaTrustCommand('windows'),
+    `${windows} '✓ 证书已安装成功，请彻底退出并重开浏览器' }`,
+  );
+  assert.equal(
+    getLanCaTrustCommand('windows', undefined, 'en'),
+    `${windows} '✓ Certificate trusted. Quit and reopen your browser.' }`,
+  );
+  assert.equal(getLanCaTrustCommand('linux'), `${linux} '✓ 证书已安装成功，请彻底重启浏览器'`);
+  assert.equal(
+    getLanCaTrustCommand('linux', undefined, 'en'),
+    `${linux} '✓ Certificate trusted. Restart your browser.'`,
+  );
+  assert.equal(getLanCaTrustCommand('ios'), null);
+  assert.equal(getLanCaTrustCommand('android'), null);
+  assert.equal(getLanCaTrustCommand('macos', 'bad; rm -rf /.crt'), getLanCaTrustCommand('macos'));
 });
 
 async function desktopFixture(t: TestContext) {
@@ -926,9 +952,15 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   const guide = status.getByTestId('install-lan-ca-guide');
   await guide.getByTestId('lan-ca-guide-body').waitFor();
   assert.equal(await guide.getAttribute('data-guide-status'), 'managed');
+  assert.ok(exposed.caFingerprint);
+  const tag = exposed.caFingerprint.replaceAll(':', '').slice(0, 8).toLowerCase();
+  const desktopFilename = `ai-pier-root-ca-${tag}.crt`;
   const noCertificateDetails =
     /SHA-256|指纹|短标识|Local Root CA|pier expose lan ca|(?:[0-9a-f]{2}:){31}[0-9a-f]{2}|\b[0-9a-f]{8}\b/i;
-  assert.doesNotMatch((await status.textContent())!, noCertificateDetails);
+  assert.doesNotMatch(
+    (await status.textContent())!.replaceAll(desktopFilename, ''),
+    noCertificateDetails,
+  );
   assert.equal(await status.getByRole('heading').innerText(), '安装 AI Pier');
   assert.match(await guide.innerText(), /还差 1 步/);
   assert.equal(
@@ -954,13 +986,16 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   assert.equal(await guide.locator('.lan-ca-step.is-primary .lan-ca-number').innerText(), '1');
   assert.equal(await guide.locator('details').getAttribute('open'), null);
   await guide.locator('summary').click();
-  assert.match(await guide.innerText(), /\(1\)\.crt/);
+  assert.match(await guide.innerText(), /将命令中的下载路径替换为实际保存位置/);
+  assert.doesNotMatch(await guide.innerText(), /\(1\)\.crt/);
+  const command = guide.getByTestId('lan-ca-cmd-code');
+  assert.equal(await command.textContent(), getLanCaTrustCommand('macos', desktopFilename));
 
   const [download] = await Promise.all([
     page.waitForEvent('download'),
     guide.getByTestId('download-lan-ca-btn').click(),
   ]);
-  assert.equal(download.suggestedFilename(), 'ai-pier-root-ca.crt');
+  assert.equal(download.suggestedFilename(), desktopFilename);
   const dlPath = await download.path();
   assert.ok(dlPath);
   const cert = new X509Certificate(await readFile(dlPath, 'utf8'));
@@ -970,7 +1005,11 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   const copiedAfterMacDownload = await page.evaluate(
     () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [],
   );
-  assert.equal(copiedAfterMacDownload.at(-1), getLanCaTrustCommand('macos'));
+  assert.equal(
+    copiedAfterMacDownload.at(-1),
+    getLanCaTrustCommand('macos', download.suggestedFilename()),
+  );
+  assert.equal(await command.textContent(), copiedAfterMacDownload.at(-1));
 
   assert.equal(await guide.locator('.is-done .lan-ca-number').innerText(), '✓');
   assert.match(await guide.getByTestId('download-lan-ca-btn').innerText(), /已下载并复制/);
@@ -981,36 +1020,30 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
   await guide.getByTestId('lan-ca-tab-windows').click();
   assert.equal(await guide.getByTestId('lan-ca-download-ok').count(), 0);
   assert.match(await guide.innerText(), /终端（管理员）/);
-  assert.equal(
-    (await guide.getByTestId('lan-ca-cmd-code').textContent())?.trim(),
-    getLanCaTrustCommand('windows'),
-  );
+  assert.equal(await command.textContent(), getLanCaTrustCommand('windows', desktopFilename));
   await guide.getByTestId('copy-lan-ca-cmd-btn').click();
   assert.equal(
     await page.evaluate(() =>
       (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1),
     ),
-    getLanCaTrustCommand('windows'),
+    getLanCaTrustCommand('windows', desktopFilename),
   );
 
   await picker.click();
   await guide.getByTestId('lan-ca-tab-linux').click();
-  assert.equal(
-    (await guide.getByTestId('lan-ca-cmd-code').textContent())?.trim(),
-    getLanCaTrustCommand('linux'),
-  );
+  assert.equal(await command.textContent(), getLanCaTrustCommand('linux', desktopFilename));
   await guide.getByTestId('copy-lan-ca-cmd-btn').click();
   assert.equal(
     await page.evaluate(() =>
       (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1),
     ),
-    getLanCaTrustCommand('linux'),
+    getLanCaTrustCommand('linux', desktopFilename),
   );
 
   assert.equal(
-    await guide
-      .getByTestId('lan-ca-cmd-code')
-      .evaluate((el) => el.scrollHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1),
+    await command.evaluate(
+      (el) => el.scrollHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1,
+    ),
     true,
   );
   assert.equal(
@@ -1189,6 +1222,7 @@ test('Install dialog detects untrusted HTTPS certificate and guides one-click Lo
     phone.waitForEvent('download'),
     banner.getByTestId('download-lan-ca-btn').click(),
   ]);
+  assert.equal(mobileCa.suggestedFilename(), 'ai-pier-root-ca.crt');
   assert.equal(
     new X509Certificate(await readFile(await mobileCa.path())).fingerprint256,
     exposed.caFingerprint,
