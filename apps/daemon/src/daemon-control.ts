@@ -20,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
 import { buildDaemonLaunchEnv } from './daemon-env.ts';
 import {
+  DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS,
   daemonPaths,
   isLocalDaemonReachable,
   isProcessAlive,
@@ -30,7 +31,10 @@ import {
 } from './daemon-probe.ts';
 import { DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, rotateLogFiles } from './rotating-log.ts';
 
+export const DEFAULT_DAEMON_READY_TIMEOUT_MS = 45_000;
+
 export {
+  DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS,
   daemonPaths,
   isLocalDaemonReachable,
   isProcessAlive,
@@ -186,7 +190,7 @@ async function waitForReady(child: ChildProcess, options: DaemonOptions, logFile
   const controller = new AbortController();
   const signal = AbortSignal.any([
     controller.signal,
-    AbortSignal.timeout(options.timeoutMs ?? 15_000),
+    AbortSignal.timeout(options.timeoutMs ?? DEFAULT_DAEMON_READY_TIMEOUT_MS),
   ]);
   try {
     const [ready]: unknown[] = await Promise.race([

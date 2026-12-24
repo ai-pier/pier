@@ -120,6 +120,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/runtime-broker-non-blocking-create.test.ts': 8,
     'tests/bound-cwd.test.ts': 4,
     'tests/bound-cwd-web.test.ts': 14,
+    'tests/restart-probe-and-maintenance.test.ts': 6,
     'tests/journal-normalize-failure.test.ts': 1,
     'tests/terminal-device-acl.test.ts': 3,
     'tests/postgres-marks-maintenance.test.ts': 3,

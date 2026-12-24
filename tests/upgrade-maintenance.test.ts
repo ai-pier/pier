@@ -159,3 +159,74 @@ test(
     }
   },
 );
+
+test(
+  'restart maintenance banner and failed state show restart copy (never upgrade failed) in light and dark at 390px',
+  { timeout: 35000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-restart-maint-ui-'));
+    const hub = await createPierHub({ stateDir: dir, webRoot: resolve('apps/web/dist') });
+    const origin = await hub.listen();
+    const browser = await chromium.launch({ headless: true });
+    t.after(async () => {
+      await browser.close();
+      await hub.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const restartBase: UpgradeState = {
+      ...state(),
+      kind: 'restart',
+      fromVersion: '0.16.23',
+      targetVersion: '0.16.23',
+    };
+    const pages = [];
+    for (const theme of ['light', 'dark'] as const) {
+      const page = await browser.newPage({
+        viewport: { width: 390, height: 844 },
+        colorScheme: theme,
+      });
+      pages.push(page);
+      page.setDefaultTimeout(7000);
+      await page.addInitScript((value) => localStorage.setItem('ai-pier.theme', value), theme);
+      saveUpgrade(dir, { ...restartBase, phase: 'failed' });
+      const stream = page.waitForResponse(
+        (res) => res.url().includes('/api/events') && res.status() === 200,
+      );
+      await page.goto(origin + '/#token=' + encodeURIComponent(hub.masterToken));
+      await stream;
+      await page.locator('.app-frame').waitFor();
+      await page.locator('.maintenance-note').waitFor();
+      const failedText = (await page.locator('.maintenance-note').innerText()).trim();
+      assert.match(failedText, /重启失败/);
+      assert.doesNotMatch(failedText, /升级失败/);
+      assert.ok(
+        await page
+          .locator('.maintenance-note')
+          .evaluate(
+            (el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= 390,
+          ),
+      );
+    }
+
+    saveUpgrade(dir, { ...restartBase, phase: 'restarting' });
+    const response = await fetch(origin + '/api/devices/maintenance', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + hub.masterToken },
+    });
+    assert.equal(response.status, 200);
+    await hub.close();
+    for (const page of pages) {
+      await page.getByText('正在重启服务，自动重连中…').waitFor();
+      const restartingText = (await page.locator('.maintenance-note').innerText()).trim();
+      assert.doesNotMatch(restartingText, /正在升级重启/);
+      assert.ok(
+        await page
+          .locator('.maintenance-note')
+          .evaluate(
+            (el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= 390,
+          ),
+      );
+    }
+  },
+);

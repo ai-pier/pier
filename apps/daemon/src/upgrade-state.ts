@@ -12,6 +12,7 @@ const versions = {
 export const maintenanceSchema = z.strictObject({
   ...versions,
   state: z.enum(['upgrading', 'restarting', 'rolled_back', 'failed']),
+  kind: z.enum(['upgrade', 'restart']).optional(),
   at: z.iso.datetime(),
   message: z.string().max(256).optional(),
 }) satisfies z.ZodType<DeviceMaintenance>;
@@ -71,16 +72,17 @@ export function localNotice(stateDir: string, reconnect = false): DeviceMaintena
   if (!value || value.phase === 'completed') return;
   if (reconnect && !['preparing', 'installing', 'rolled_back', 'failed'].includes(value.phase))
     return;
-  const { fromVersion, targetVersion, expectedReturnSec, phase, updatedAt: at } = value;
+  const { fromVersion, targetVersion, expectedReturnSec, phase, kind, updatedAt: at } = value;
   const notice: DeviceMaintenance = {
     fromVersion,
     targetVersion,
     expectedReturnSec,
     at,
+    kind,
     state:
       phase === 'rolled_back' || phase === 'failed'
         ? phase
-        : value.kind === 'restart'
+        : kind === 'restart'
           ? 'restarting'
           : 'upgrading',
   };

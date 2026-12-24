@@ -5,6 +5,7 @@ import { pierDatabase } from '@ai-pier/core/local';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { z } from 'zod';
 import {
+  DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS,
   isLocalDaemonReachable,
   managedDaemon,
   readLiveDaemonPid,
@@ -67,23 +68,83 @@ function diagnosis(stage: UpgradeState['phase'], error: unknown) {
   );
 }
 
-async function verify(options: DaemonOptions, pid: number, checkPlugins: boolean) {
+export const VERIFY_PROBE_MAX_ATTEMPTS = 3;
+export const VERIFY_PROBE_WINDOW_MS = 10_000;
+export const VERIFY_PROBE_RETRY_DELAY_MS = 500;
+export const VERIFY_PLUGINS_DIAGNOSTICS_TIMEOUT_MS = 10_000;
+export const VERIFY_SETTLE_DELAY_MS = 2_000;
+
+export interface VerifyDaemonDeps {
+  readPid?: (stateDir: string) => number | undefined;
+  isReachable?: (port: number, timeoutMs?: number) => Promise<boolean>;
+  fetchPluginDiagnostics?: (signal: AbortSignal) => Promise<unknown>;
+  hasDatabase?: (stateDir: string) => boolean;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  maxAttempts?: number;
+  probeWindowMs?: number;
+  probeTimeoutMs?: number;
+  retryDelayMs?: number;
+  settleDelayMs?: number;
+  diagnosticsTimeoutMs?: number;
+}
+
+export async function verifyStartedDaemon(
+  options: DaemonOptions,
+  pid: number,
+  checkPlugins: boolean,
+  deps: VerifyDaemonDeps = {},
+) {
+  const readPid = deps.readPid ?? readLiveDaemonPid;
+  const isReachable = deps.isReachable ?? isLocalDaemonReachable;
+  const hasDatabase = deps.hasDatabase ?? ((dir: string) => existsSync(join(dir, pierDatabase)));
+  const sleep = deps.sleep ?? ((ms: number) => delay(ms));
+  const now = deps.now ?? Date.now;
+  const maxAttempts = deps.maxAttempts ?? VERIFY_PROBE_MAX_ATTEMPTS;
+  const probeWindowMs = deps.probeWindowMs ?? VERIFY_PROBE_WINDOW_MS;
+  const probeTimeoutMs = deps.probeTimeoutMs ?? DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS;
+  const retryDelayMs = deps.retryDelayMs ?? VERIFY_PROBE_RETRY_DELAY_MS;
+  const settleDelayMs = deps.settleDelayMs ?? VERIFY_SETTLE_DELAY_MS;
+  const diagnosticsTimeoutMs = deps.diagnosticsTimeoutMs ?? VERIFY_PLUGINS_DIAGNOSTICS_TIMEOUT_MS;
+  const fetchPluginDiagnostics =
+    deps.fetchPluginDiagnostics ??
+    ((signal: AbortSignal) =>
+      client(options).requestJson<unknown>('/api/plugins/diagnostics', { signal }));
+
   const check = async () => {
-    if (readLiveDaemonPid(options.stateDir) !== pid)
-      throw new UpgradeFailure('daemon exited during verification');
-    if (!(await isLocalDaemonReachable(options.port)))
-      throw new UpgradeFailure('health probe /api/access/password/status failed');
+    const windowStart = now();
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (readPid(options.stateDir) !== pid) {
+        throw new UpgradeFailure('daemon exited during verification');
+      }
+      const remainingMs = probeWindowMs - (now() - windowStart);
+      if (remainingMs <= 0) break;
+      const ok = await isReachable(options.port, Math.min(probeTimeoutMs, remainingMs));
+      if (ok) return;
+      if (readPid(options.stateDir) !== pid) {
+        throw new UpgradeFailure('daemon exited during verification');
+      }
+      if (attempt < maxAttempts) {
+        const afterProbeRemaining = probeWindowMs - (now() - windowStart);
+        if (afterProbeRemaining <= 0) break;
+        await sleep(Math.min(retryDelayMs, afterProbeRemaining));
+      }
+    }
+    throw new UpgradeFailure('health probe /api/access/password/status failed');
   };
+
   await check();
-  if (checkPlugins && existsSync(join(options.stateDir, pierDatabase))) {
-    const result = await client(options).requestJson<unknown>('/api/plugins/diagnostics', {
-      signal: AbortSignal.timeout(3000),
-    });
+  if (checkPlugins && hasDatabase(options.stateDir)) {
+    const result = await fetchPluginDiagnostics(AbortSignal.timeout(diagnosticsTimeoutMs));
     if (z.object({ failures: z.array(z.unknown()) }).parse(result).failures.length)
       throw new UpgradeFailure('plugin diagnostics failed');
   }
-  await delay(2000);
+  await sleep(settleDelayMs);
   await check();
+}
+
+async function verify(options: DaemonOptions, pid: number, checkPlugins: boolean) {
+  return verifyStartedDaemon(options, pid, checkPlugins);
 }
 
 // Invoked in the detached executor. A single kernel lock spans every phase,
@@ -178,6 +239,7 @@ export function runGuardedUpgrade(options: UpgradePlan) {
     } catch (error) {
       const lastError = diagnosis(state.phase, error);
       const live = readLiveDaemonPid(stateDir);
+      const isRestart = state.kind === 'restart';
       if (!snapshot && (!stopped || !previousPid || !entry)) {
         if (candidatePid && live === candidatePid) await stopManagedProcess(stateDir);
         record('failed', { lastError, activePid: readLiveDaemonPid(stateDir) ?? null });
@@ -202,12 +264,16 @@ export function runGuardedUpgrade(options: UpgradePlan) {
         record('rolled_back', { rollbackVersion: restored.version, activePid: pid ?? null });
         if (!skipStart) await announce(options);
       } catch (rollbackError) {
-        const reason = lastError + '; rollback: ' + diagnosis('rolling_back', rollbackError);
+        const stepLabel = isRestart ? 'recovery' : 'rollback';
+        const reason = lastError + `; ${stepLabel}: ` + diagnosis('rolling_back', rollbackError);
         record('failed', { lastError: reason, activePid: readLiveDaemonPid(stateDir) ?? null });
         if (state.activePid && !skipStart) await announce(options);
         throw new Error(reason, { cause: rollbackError });
       }
-      throw new Error(lastError + '，已自动回退至 ' + state.rollbackVersion, { cause: error });
+      const summary = isRestart
+        ? lastError + '，已重新拉起服务 ' + state.rollbackVersion
+        : lastError + '，已自动回退至 ' + state.rollbackVersion;
+      throw new Error(summary, { cause: error });
     }
   });
 }
