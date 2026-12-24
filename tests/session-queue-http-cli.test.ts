@@ -39,6 +39,7 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
   const dir = await mkdtemp(join(tmpdir(), 'pier-queue-http-'));
   const targetNative = 'claude-target';
   const sourceNative = 'codex-lead';
+  const readonlyNative = 'claude-readonly';
   let targetActivity: Activity = { state: 'running', since: '2026-12-24T12:00:00.000Z' };
   let targetApprovals: Approval[] = [];
   let targetQuestions: PendingQuestion[] = [];
@@ -158,13 +159,50 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
     },
   };
 
+  let allowReadonlyTarget = true;
+  const readonlyAdapter: Adapter = {
+    agent: 'claude',
+    async list(): Promise<NativeSession[]> {
+      return [
+        {
+          nativeId: readonlyNative,
+          title: '受限会话（权限收回后不可写）',
+          cwd: join(dir, 'restricted'),
+          updatedAt: '2026-12-24T12:00:00.000Z',
+          activity: { state: 'running' },
+        },
+      ];
+    },
+    async lookup(id: string): Promise<NativeSession> {
+      if (id !== readonlyNative) throw new PierError('session_not_found', '会话不存在', 404);
+      return {
+        nativeId: readonlyNative,
+        title: '受限会话（权限收回后不可写）',
+        cwd: join(dir, 'restricted'),
+        updatedAt: '2026-12-24T12:00:00.000Z',
+        activity: { state: 'running' },
+      };
+    },
+    async read(id: string) {
+      return {
+        session: await this.lookup(id),
+        messages: [],
+        access: { mode: 'read-only' as const, reason: '只读来源' },
+      };
+    },
+    async send() {
+      throw new PierError('read_only', '只读来源禁止发送', 403);
+    },
+  };
+
   const journal = new SendJournal(join(dir, 'state'));
   const service = new PierService(
     [
       { adapter: claudeAdapter, source: 'claude-src' },
       { adapter: codexAdapter, source: 'codex-src' },
+      { adapter: readonlyAdapter, source: 'readonly-src' },
     ],
-    () => true,
+    (session) => session.cwd === dir || allowReadonlyTarget,
   );
   let pluginHost: PierPluginServerHost | undefined;
   const probePlugin: PierPlugin = {
@@ -191,6 +229,7 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
   const listed = (await adminClient.list()).sessions;
   const targetId = listed.find((s) => s.nativeId === targetNative)!.id;
   const sourceId = listed.find((s) => s.nativeId === sourceNative)!.id;
+  const readonlyId = listed.find((s) => s.nativeId === readonlyNative)!.id;
 
   // 1. Cross-session send to running Claude session auto-queues (HTTP 200, zero 409) with authoritative sender!
   const peerReqId = randomUUID();
@@ -387,6 +426,52 @@ test('HTTP queue auth, authoritative sender, auto-queueing without 409, approval
 
   // Plugin host.sendSystemMessage({ queueIfBusy: true, sender }) also queues cleanly while busy!
   assert.ok(pluginHost);
+
+  // [P1] Runtime sender.kind whitelist guard: forged 'user' / 'agent' / unknown values MUST fail 400
+  for (const invalidKind of ['user', 'agent', 'admin', ''] as const) {
+    await assert.rejects(
+      pluginHost!.sendSystemMessage(targetId, '伪造身份系统消息', randomUUID(), {
+        queueIfBusy: true,
+        sender: { kind: invalidKind as unknown as 'plugin', label: 'Fake' },
+      }),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 400 && err.code === 'invalid_request',
+      `sendSystemMessage must reject forged sender.kind=${JSON.stringify(invalidKind)}`,
+    );
+  }
+
+  // [P2] Fail-closed prepareSend precheck before enqueueSystem: unauthorized / invalid sessions MUST
+  //      reject immediately instead of returning `queued: true` and failing asynchronously in drainer!
+  allowReadonlyTarget = false;
+  await assert.rejects(
+    pluginHost!.sendSystemMessage(readonlyId, '发往受限会话的排队消息', randomUUID(), {
+      queueIfBusy: true,
+      sender: { kind: 'plugin', label: '系统巡检' },
+    }),
+    (err: unknown) => err instanceof PierError && err.status === 404,
+    'unauthorized/restricted target must fail closed before queueing',
+  );
+  assert.equal(
+    (await journal.sessionQueue.listActive(readonlyId)).length,
+    0,
+    'restricted target failure must leave zero rows in session_message_queue',
+  );
+
+  const missingSessionId = 'claude.000000000000000000000000.nonexistent';
+  await assert.rejects(
+    pluginHost!.sendSystemMessage(missingSessionId, '发往无效会话的排队消息', randomUUID(), {
+      queueIfBusy: true,
+      sender: { kind: 'system' },
+    }),
+    (err: unknown) => err instanceof PierError && err.status === 404,
+    'invalid session target must fail closed with 404 before queueing',
+  );
+  assert.equal(
+    (await journal.sessionQueue.listActive(missingSessionId)).length,
+    0,
+    'invalid session failure must leave zero rows in session_message_queue',
+  );
+
   const sysReqId = randomUUID();
   const sysReceipt = await pluginHost!.sendSystemMessage(
     targetId,

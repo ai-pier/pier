@@ -25,6 +25,9 @@ import {
 } from '../session-queue-manager.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
+
+const SYSTEM_MESSAGE_SENDER_KINDS = new Set<string>(['cron', 'plugin', 'system']);
+
 export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
   /**
    * Resolve the durable permission policy for a session.
@@ -265,6 +268,18 @@ export function createSessionState({ service, hub, journal, events, directory }:
     if (images && images.length > replyImageLimits.count) {
       throw new PierError('invalid_image', `一次最多发送 ${replyImageLimits.count} 张图片。`, 400);
     }
+    const rawSenderKind: unknown = options?.sender?.kind;
+    let senderKind: 'cron' | 'plugin' | 'system' = 'plugin';
+    if (rawSenderKind !== undefined) {
+      if (typeof rawSenderKind !== 'string' || !SYSTEM_MESSAGE_SENDER_KINDS.has(rawSenderKind)) {
+        throw new PierError(
+          'invalid_request',
+          '系统消息发送方类型仅支持 cron、plugin 或 system。',
+          400,
+        );
+      }
+      senderKind = rawSenderKind as 'cron' | 'plugin' | 'system';
+    }
     const policy = await resolvePermissionPolicy(sessionId, undefined);
     const effectiveSettings = policy.settings;
     await options?.beforeSend?.(effectiveSettings);
@@ -277,9 +292,28 @@ export function createSessionState({ service, hub, journal, events, directory }:
       if (!queue) {
         throw new PierError('send_in_progress', '目标会话当前正在发送消息，请稍后再试。', 409);
       }
+      if (isRemote) {
+        if (text.length > 64_000) {
+          throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
+        }
+        await verifyShareableSession(sessionId);
+      } else {
+        if (await hub?.store.operationRoute(requestId)) {
+          throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+        }
+        // Fail-closed precheck aligned with messages.ts: validate target session authorization
+        // and writability before queueing so read-only/invalid targets never receive `queued: true`.
+        await service.prepareSend(
+          sessionId,
+          text,
+          preparedImages?.images,
+          effectiveSettings,
+          requestId,
+        );
+      }
       const label = normalizeQueuedSenderLabel(options?.sender?.label);
       const sender: QueuedMessageSender = {
-        kind: options?.sender?.kind ?? 'plugin',
+        kind: senderKind,
         ...(label && { label }),
       };
       const digest = computeQueueRequestDigest({
