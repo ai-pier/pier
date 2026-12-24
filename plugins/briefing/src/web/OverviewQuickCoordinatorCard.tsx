@@ -4,7 +4,7 @@ import {
   PierSelect,
   type PierSelectOption,
 } from '../../../../packages/react/src/primitives/PierSelect.tsx';
-import { pick, resolveQuickCreateTarget, type BriefingDeviceInfo } from './types.ts';
+import { pick, type QuickCreateTarget } from './types.ts';
 
 export interface OverviewQuickCoordinatorCardProps {
   isEn: boolean;
@@ -12,8 +12,7 @@ export interface OverviewQuickCoordinatorCardProps {
   compact: boolean;
   runtimes: readonly RuntimeSource[];
   sessions: readonly Session[];
-  devices?: readonly BriefingDeviceInfo[];
-  principalRole?: 'admin' | 'user';
+  createTarget: QuickCreateTarget;
   onQuickCreateWithRuntime(input: {
     agent: string;
     cwd?: string;
@@ -29,18 +28,13 @@ export function OverviewQuickCoordinatorCard({
   compact,
   runtimes,
   sessions,
-  devices,
-  principalRole,
+  createTarget,
   onQuickCreateWithRuntime,
   onQuickBindSession,
   onOpenCustomModal,
 }: OverviewQuickCoordinatorCardProps) {
   const creatableRuntimes = useMemo(() => runtimes.filter((r) => r.canCreate), [runtimes]);
   const bindableSessions = useMemo(() => sessions.filter((s) => !s.archived), [sessions]);
-  const createTarget = useMemo(
-    () => resolveQuickCreateTarget({ sessions, devices, principalRole, isEn }),
-    [sessions, devices, principalRole, isEn],
-  );
   const canQuickCreateRuntime = creatableRuntimes.length > 0 && createTarget.canCreate;
 
   const [selectedAgent, setSelectedAgent] = useState<string>(() => creatableRuntimes[0]?.id ?? '');
@@ -53,8 +47,8 @@ export function OverviewQuickCoordinatorCard({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!selectedAgent && creatableRuntimes[0]) {
-      setSelectedAgent(creatableRuntimes[0].id);
+    if (!creatableRuntimes.some((r) => r.id === selectedAgent)) {
+      setSelectedAgent(creatableRuntimes[0]?.id ?? '');
     }
   }, [selectedAgent, creatableRuntimes]);
 

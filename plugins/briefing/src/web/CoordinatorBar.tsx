@@ -1,22 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { RuntimeSource, Session } from '@ai-pier/core';
+import type { RuntimeSource } from '@ai-pier/core';
 import {
   formatCoordinatorScopeLabel,
   formatShortTime,
   pick,
-  resolveQuickCreateTarget,
   type BriefingAvailableGroup,
   type BriefingCoordinatorSummary,
-  type BriefingDeviceInfo,
+  type QuickCreateTarget,
 } from './types.ts';
 
 export interface CoordinatorBarProps {
   coordinator: BriefingCoordinatorSummary;
   availableGroups: readonly BriefingAvailableGroup[];
   runtimes: readonly RuntimeSource[];
-  sessions: readonly Session[];
-  devices?: readonly BriefingDeviceInfo[];
-  principalRole?: 'admin' | 'user';
+  createTarget: QuickCreateTarget;
   isEn: boolean;
   digesting: boolean;
   sendingChat: boolean;
@@ -56,9 +53,7 @@ export function CoordinatorBar({
   coordinator,
   availableGroups,
   runtimes,
-  sessions,
-  devices,
-  principalRole,
+  createTarget,
   isEn,
   digesting,
   sendingChat,
@@ -83,15 +78,13 @@ export function CoordinatorBar({
   const moreRef = useRef<HTMLDivElement | null>(null);
 
   const creatableRuntimes = useMemo(() => runtimes.filter((r) => r.canCreate), [runtimes]);
-  const createTarget = useMemo(
-    () => resolveQuickCreateTarget({ sessions, devices, principalRole, isEn }),
-    [sessions, devices, principalRole, isEn],
-  );
   const canInlineCreate = creatableRuntimes.length > 0 && createTarget.canCreate;
   const [selectedAgent, setSelectedAgent] = useState(() => creatableRuntimes[0]?.id ?? '');
 
   useEffect(() => {
-    if (!selectedAgent && creatableRuntimes[0]) setSelectedAgent(creatableRuntimes[0].id);
+    if (!creatableRuntimes.some((r) => r.id === selectedAgent)) {
+      setSelectedAgent(creatableRuntimes[0]?.id ?? '');
+    }
   }, [selectedAgent, creatableRuntimes]);
 
   useEffect(() => {

@@ -10,6 +10,7 @@ import { OverviewQuickCoordinatorCard } from './OverviewQuickCoordinatorCard.tsx
 import {
   makeRequestId,
   pick,
+  resolveQuickCreateTarget,
   type BriefingAuditRecord,
   type BriefingCoordinator,
   type BriefingCoordinatorCreateInput,
@@ -94,6 +95,47 @@ export function BriefingView({
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [mobileReplyItem, setMobileReplyItem] = useState<BriefingItem | null>(null);
   const [mobileReplyText, setMobileReplyText] = useState('');
+  const [remoteRuntimesState, setRemoteRuntimesState] = useState<{
+    deviceId: string;
+    runtimes: readonly RuntimeSource[];
+  } | null>(null);
+
+  const createTarget = useMemo(
+    () => resolveQuickCreateTarget({ sessions, devices, principalRole, isEn }),
+    [sessions, devices, principalRole, isEn],
+  );
+  const targetDeviceId = createTarget.canCreate ? createTarget.deviceId : undefined;
+
+  useEffect(() => {
+    if (!targetDeviceId) {
+      setRemoteRuntimesState(null);
+      return;
+    }
+    let cancelled = false;
+    void client
+      .request<RuntimeSource[]>(`/api/runtimes?deviceId=${encodeURIComponent(targetDeviceId)}`)
+      .then((list) => {
+        if (!cancelled) {
+          setRemoteRuntimesState({
+            deviceId: targetDeviceId,
+            runtimes: Array.isArray(list) ? list : [],
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRemoteRuntimesState({ deviceId: targetDeviceId, runtimes: [] });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, targetDeviceId, catalogRevision]);
+
+  const targetRuntimes = useMemo<readonly RuntimeSource[]>(() => {
+    if (!targetDeviceId) return runtimes;
+    return remoteRuntimesState?.deviceId === targetDeviceId ? remoteRuntimesState.runtimes : [];
+  }, [targetDeviceId, runtimes, remoteRuntimesState]);
 
   const refresh = useCallback(
     async (explicitCoordId?: string | null) => {
@@ -370,10 +412,8 @@ export function BriefingView({
           <CoordinatorBar
             coordinator={activeCoordinator}
             availableGroups={status?.availableGroups ?? []}
-            runtimes={runtimes}
-            sessions={sessions}
-            devices={devices}
-            principalRole={principalRole}
+            runtimes={targetRuntimes}
+            createTarget={createTarget}
             isEn={isEn}
             digesting={digesting}
             sendingChat={sendingChat}
@@ -439,10 +479,9 @@ export function BriefingView({
             isEn={isEn}
             theme={theme}
             compact={allActionable > 0}
-            runtimes={runtimes}
+            runtimes={targetRuntimes}
             sessions={sessions}
-            devices={devices}
-            principalRole={principalRole}
+            createTarget={createTarget}
             onQuickCreateWithRuntime={(input) => handleCreateSession(input)}
             onQuickBindSession={handleQuickBindSession}
             onOpenCustomModal={() => setEditorMode('create')}
