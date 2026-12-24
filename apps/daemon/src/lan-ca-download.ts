@@ -1,18 +1,19 @@
-import { randomBytes, X509Certificate } from 'node:crypto';
+import { createHash, randomBytes, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   buildLanCaMobileConfig,
   LAN_CA_CER_FILENAME,
+  LAN_CA_MOBILE_GUIDE_SCRIPT,
   LAN_CA_MOBILECONFIG_FILENAME,
   renderLanCaMobileGuideHtml,
 } from './lan-ca-mobile-guide.ts';
 import { isRfc1918Ipv4, LAN_CA_DOWNLOAD_FILENAME, type LanCaInfo } from './lan-tls-cert.ts';
 
 const EXPIRES_IN_SECONDS = 180;
-const GUIDE_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const SCRIPT_HASH = createHash('sha256').update(LAN_CA_MOBILE_GUIDE_SCRIPT).digest('base64');
+const GUIDE_CSP = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${SCRIPT_HASH}'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 
 export function lanCaFile(ca: LanCaInfo, filename: string) {
   switch (filename) {

@@ -56,8 +56,8 @@ export function MobileCaQrCard({ client, subject }: { client: PierClient; subjec
             </strong>
             <span>
               {pick(
-                '通过临时 HTTP 地址下载。安装前请逐位核对完整证书指纹。无法核对或指纹不同，请勿安装，改用可信方式传送电脑下载的文件。',
-                'This temporary link uses HTTP. Verify the full certificate fingerprint before installation. If it differs or you cannot check it, transfer the file from this computer through a trusted channel instead.',
+                '临时链接使用 HTTP。安装前请将系统证书详情中的完整 SHA-256 证书指纹与下方值逐位核对。无法核对或不一致时请勿安装，改用可信渠道传送电脑下载的证书。',
+                'This temporary link uses HTTP. Compare the full SHA-256 fingerprint in the system certificate details with the value below. If you cannot verify a match, stop and transfer the certificate from this computer over a trusted channel.',
               )}
             </span>
             {subject && <code>{subject}</code>}
@@ -67,8 +67,8 @@ export function MobileCaQrCard({ client, subject }: { client: PierClient; subjec
             </code>
             <span>
               {pick(
-                'Android 在系统设置中安装 CA 证书后彻底退出并重开浏览器。iOS 用 Safari 下载并安装描述文件，再到「关于本机 → 证书信任设置」启用完全信任。',
-                'On Android, install the CA in Settings and fully restart the browser. On iOS, download in Safari, install the profile, then enable full trust in About → Certificate Trust Settings.',
+                'Android 在系统设置中安装 CA 证书后彻底退出并重开浏览器。iOS 用 Safari 下载描述文件，点「更多详情」，确认仅包含这 1 个 AI Pier 根证书且指纹与上方一致，再点「安装」。然后在「关于本机 → 证书信任设置」启用完全信任。',
+                'On Android, install the CA in Settings and fully restart the browser. On iOS, download in Safari and tap More Details. Tap Install only if the profile contains just this one AI Pier root certificate and its fingerprint matches the value above. Then enable full trust in About → Certificate Trust Settings.',
               )}
             </span>
             <details>

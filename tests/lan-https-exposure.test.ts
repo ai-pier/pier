@@ -646,6 +646,8 @@ test('only an admin on a hub can issue a LAN CA QR download, while authenticated
         assert.equal((await fetch(url)).status, 401);
         const direct = await fetch(url, { headers: { authorization: 'Bearer member' } });
         assert.equal(direct.status, 200);
+        assert.equal(direct.headers.get('cache-control'), 'no-store');
+        assert.equal(direct.headers.get('x-content-type-options'), 'nosniff');
         if (ext === 'mobileconfig') assert.equal(await direct.text(), profile);
       }
       assert.deepEqual(Buffer.from(await member.downloadLanCaCer()), cert.raw);
@@ -733,19 +735,24 @@ test('only an admin on a hub can issue a LAN CA QR download, while authenticated
 
       const guide = await fetch(url);
       assert.equal(guide.headers.get('content-type'), 'text/html; charset=utf-8');
+      const html = await guide.text();
+      const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+      assert.ok(script);
+      const hash = createHash('sha256').update(script).digest('base64');
       assert.equal(
         guide.headers.get('content-security-policy'),
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${hash}'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       );
       assert.equal(guide.headers.get('referrer-policy'), 'no-referrer');
       assert.equal(guide.headers.get('x-frame-options'), 'DENY');
       assert.equal(guide.headers.get('cache-control'), 'no-store');
       assert.equal(guide.headers.get('x-content-type-options'), 'nosniff');
-      const html = await guide.text();
       for (const text of [
         status.origin!,
         ca.subject,
         ca.fingerprint,
+        '系统证书详情中的完整 SHA-256 证书指纹',
+        '更多详情',
         '证书信任设置',
         '从存储设备安装',
         '仍然安装',
@@ -1199,8 +1206,11 @@ test(
     await until(() => hub.online(nodeStore.id), 'node connected over LAN HTTPS WSS');
     assert.equal(hub.online(nodeStore.id), true);
 
-    // Hot-disable LAN HTTPS
+    // Hot-disable LAN HTTPS and revoke previously issued browser tickets.
+    const ticket = await client.createLanCaBrowserTicket();
+    assert.equal((await fetch(hubUrl + ticket.crtUrl)).status, 200);
     const disabled = await client.disableLanExposure();
+    assert.equal((await fetch(hubUrl + ticket.crtUrl)).status, 404);
     assert.equal(disabled.enabled, false);
     assert.equal(disabled.active, false);
     assert.equal(hub.publicPinForOrigin(enabled.origin!), undefined);
@@ -1485,7 +1495,19 @@ test(
     const store = new DevicesStore(stateDir, 'web-lan-hub');
     const hub = new DeviceHub(store, createHubPublicPinResolver({ lanTls }));
     const service = new FederatedService([], () => true, hub, journal);
-    const app = buildServer({ service, journal, hub, lanTls, webRoot });
+    const app = buildServer({
+      service,
+      journal,
+      hub,
+      lanTls,
+      webRoot,
+      policy: {
+        resolvePrincipal: (req) =>
+          req.headers.authorization === 'Bearer member'
+            ? { role: 'user', id: 'member' }
+            : undefined,
+      },
+    });
     const hubUrl = await app.listen({ host: '127.0.0.1', port: 0 });
     const addr = app.server.address();
     assert.ok(addr && typeof addr === 'object');
@@ -1650,6 +1672,13 @@ test(
     await settings.evaluate(() => window.dispatchEvent(new Event('appinstalled')));
     await settings.locator('[data-status="installed"] [data-testid="create-lan-ca-qr"]').waitFor();
     await settings.close();
+
+    const member = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await member.goto(hubUrl + '/#token=member');
+    await member.getByTestId('mobile-tab-more').click();
+    const guideEntry = member.getByTestId('mobile-install-guide-btn');
+    assert.equal(await guideEntry.innerText(), '添加到主屏幕');
+    await member.close();
 
     const suggestedHint = dialog.getByTestId('devices-suggested-origin');
     await suggestedHint.waitFor();

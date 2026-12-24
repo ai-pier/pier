@@ -144,7 +144,9 @@ export function MobileMorePage({
               title={
                 pwa.status === 'cert-untrusted'
                   ? pick('安装到主屏幕 · 需先信任证书', 'Install · Trust certificate first')
-                  : pick('添加到主屏幕 / 证书指引', 'Add to Home Screen / Certificates')
+                  : access.isAdmin
+                    ? pick('添加到主屏幕 / 证书指引', 'Add to Home Screen / Certificates')
+                    : pick('添加到主屏幕', 'Add to Home Screen')
               }
               testId="mobile-install-guide-btn"
               onClick={onOpenInstallGuide ?? onOpenSettings}

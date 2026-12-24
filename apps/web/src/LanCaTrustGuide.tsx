@@ -306,8 +306,8 @@ export function LanCaTrustGuide({
             <>
               <p className="lan-ca-summary">
                 {pick(
-                  '安装前请在可信电脑上核对完整 SHA-256 指纹。新证书名称末尾的 8 位公钥标识仅用于区分。若同名旧证书的指纹不同，请确认它已停用，再移除旧证书并安装新证书。',
-                  'Verify the full SHA-256 fingerprint on a trusted computer before installing. The eight-character public key ID on new names is for identification only. If an older CA has the same name but a different fingerprint, confirm it is retired before replacing it.',
+                  '安装前请将系统证书详情中的完整 SHA-256 证书指纹与可信电脑上显示的值核对。新证书名称末尾的 8 位公钥标识仅用于区分。若同名旧证书的指纹不同，请确认它已停用，再移除旧证书并安装新证书。',
+                  'Before installing, compare the full SHA-256 fingerprint in the system certificate details with the value on a trusted computer. The eight-character public key ID on new names is for identification only. If an older CA has the same name but a different fingerprint, confirm it is retired before replacing it.',
                 )}
               </p>
               {mode !== 'banner' && trustCmd && (
@@ -431,8 +431,8 @@ export function LanCaTrustGuide({
                   </li>
                   <li>
                     {pick(
-                      '打开「设置」，点顶部「已下载描述文件」（或「通用 → VPN 与设备管理」），选择对应描述文件，点「安装」。',
-                      'Open Settings → Profile Downloaded (or General → VPN & Device Management), select the profile and tap Install.',
+                      '打开「设置」，点顶部「已下载描述文件」（或「通用 → VPN 与设备管理」），点「更多详情」。确认仅包含这 1 个 AI Pier 根证书，且指纹与可信电脑一致，再点「安装」。无法核对或不一致时请勿安装，改用可信渠道传送电脑下载的证书。',
+                      'Open Settings → Profile Downloaded (or General → VPN & Device Management), then tap More Details. Tap Install only if the profile contains just this one AI Pier root certificate and its fingerprint matches the trusted computer. Otherwise, stop and transfer the certificate over a trusted channel.',
                     )}
                   </li>
                   <li>

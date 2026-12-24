@@ -120,14 +120,14 @@ small,code{color:var(--sub);font-size:13px}code{display:block;word-break:break-a
 <aside id="embedded" hidden>请点右上角「⋯」选择在 Safari / 系统浏览器中打开。内置浏览器可能拦截下载。
 <button id="copy-link">复制当前引导链接</button></aside>
 <h1>AI Pier · 手机安装指引</h1>
-<small>安装前请用可信电脑核对完整指纹。机型不符时可手动切换。</small>
+<small>安装前请用可信电脑核对完整的 SHA-256 证书指纹。机型不符时可手动切换。</small>
 <nav aria-label="手机系统和品牌"><button data-id="ios">iPhone / iPad</button>${brands}</nav>
 <section id="ios">
 <a class="primary" href="${base}/${LAN_CA_MOBILECONFIG_FILENAME}">下载配置描述文件 (.mobileconfig)</a>
 <a href="${base}/${LAN_CA_DOWNLOAD_FILENAME}">下载本地根证书 (.crt)</a>
 <ol>
 <li>请在 Safari 中下载，弹出「允许下载配置描述文件」时点「允许」。</li>
-<li>打开系统「设置」，点顶部「已下载描述文件」（或「通用 → VPN 与设备管理」），选择对应描述文件，点「安装」。</li>
+<li>打开系统「设置」，点顶部「已下载描述文件」（或「通用 → VPN 与设备管理」），点「更多详情」。确认仅包含这 1 个 AI Pier 根证书，且完整 SHA-256 证书指纹与可信电脑一致，再点「安装」。</li>
 <li><strong>最容易漏</strong> · 打开「设置 → 通用 → 关于本机 → 证书信任设置」，打开对应根证书的完全信任开关。</li>
 <li>回到 Safari 打开工作区，点底部「分享 ↑ → 添加到主屏幕」。</li>
 </ol>
@@ -146,10 +146,14 @@ small,code{color:var(--sub);font-size:13px}code{display:block;word-break:break-a
 </ol>
 </section>
 <section><b>${escapeXml(ca.subject)}</b><br>短标识 · ${escapeXml(shortId)}
-<p>本页通过临时 HTTP 提供。请将下载文件的完整 SHA-256 指纹与可信电脑上显示的值核对。<strong>无法核对或不一致时请勿安装。</strong></p>
+<p>本页通过临时 HTTP 提供。请将系统证书详情中的完整 SHA-256 证书指纹与可信电脑上显示的值核对。<strong>无法核对或不一致时请勿安装。</strong>请改用可信渠道传送电脑下载的证书。</p>
 <code>${escapeXml(ca.fingerprint)}</code></section>
 ${workspace ? `<a id="workspace" class="primary" href="${escapeXml(workspace)}">装好证书并重开浏览器后，点此打开 AI Pier 工作区</a>` : ''}
-<script>
+<script>${LAN_CA_MOBILE_GUIDE_SCRIPT}</script>
+</body></html>`;
+}
+
+export const LAN_CA_MOBILE_GUIDE_SCRIPT = `
 const byId = id => document.getElementById(id);
 const ua = navigator.userAgent;
 const tabs = Array.from(document.querySelectorAll('nav button'));
@@ -183,6 +187,4 @@ function copy(button, value) {
 }
 byId('copy-link').onclick = e => copy(e.currentTarget, location.href);
 byId('copy-term').onclick = e => copy(e.currentTarget, byId('term').textContent);
-</script>
-</body></html>`;
-}
+`;

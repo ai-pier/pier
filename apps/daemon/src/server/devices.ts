@@ -231,6 +231,8 @@ export function registerDeviceRoutes(
       if (!file) return reply.code(404).send();
       return reply
         .type(file.type)
+        .header('Cache-Control', 'no-store')
+        .header('X-Content-Type-Options', 'nosniff')
         .header('Content-Disposition', `attachment; filename="${filename}"`)
         .header('X-Pier-CA-Fingerprint', ca.fingerprint)
         .header('X-Pier-CA-Expires-At', ca.expiresAt)
@@ -333,7 +335,9 @@ export function registerDeviceRoutes(
           501,
         );
       }
-      return lanTls.disable();
+      const status = await lanTls.disable();
+      tickets.clear();
+      return status;
     });
     api.post<{ Body?: { origin?: string; consoleUrl?: string } }>(
       '/devices/pair-code',
