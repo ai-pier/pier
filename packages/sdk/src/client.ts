@@ -386,7 +386,7 @@ export class PierClient extends WorkspaceClient {
         pluginData,
       }),
     }).catch((err: unknown) =>
-      wrapWriteTransportError(err, requestId, '未收到建会话回执，请按操作标识核对会话与操作状态。'),
+      this.wrapWriteError(err, requestId, '未收到建会话回执，请按操作标识核对会话与操作状态。'),
     );
   }
   fork(id: string, requestId: string, options: ForkSessionOptions = {}) {
@@ -412,7 +412,7 @@ export class PierClient extends WorkspaceClient {
         }),
       }),
     }).catch((err: unknown) =>
-      wrapWriteTransportError(
+      this.wrapWriteError(
         err,
         requestId,
         '未收到 Fork 回执，请核对原会话与会话列表。',
@@ -555,6 +555,9 @@ export class PierClient extends WorkspaceClient {
   operation(requestId: string, options: { signal?: AbortSignal } = {}) {
     return this.request<Operation>('/api/operations/' + encodeURIComponent(requestId), options);
   }
+  private wrapWriteError(err: unknown, rid: string, msg: string, signal?: AbortSignal): never {
+    return wrapWriteTransportError(err, rid, msg, signal, this.base);
+  }
   send(
     id: string,
     text: string,
@@ -587,7 +590,7 @@ export class PierClient extends WorkspaceClient {
         ...(options.delivery && { delivery: options.delivery }),
       }),
     }).catch((err: unknown) =>
-      wrapWriteTransportError(err, requestId, '未收到投递回执，等待确认送达状态。', options.signal),
+      this.wrapWriteError(err, requestId, '未收到投递回执，等待确认送达状态。', options.signal),
     );
   }
 }

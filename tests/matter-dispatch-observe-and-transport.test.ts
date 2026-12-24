@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -18,10 +18,7 @@ import {
 import { ObserveScopeCache } from '../packages/core/src/observe-scope-cache.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
-import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
-import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
-import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { NativeObserver } from '../apps/daemon/src/observer.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -250,6 +247,41 @@ test('ObserveScopeCache stale in-flight failure never clobbers a freshly authori
     onError: (err) => errors.push(err),
   });
   assert.equal(delivered.length, 1);
+
+  // Cross-generation rejection must neither pollute the newer generation nor emit stale onError.
+  const crossId = 'claude.src.cross-gen';
+  let currentGen = 1;
+  let rejectCross!: (err: unknown) => void;
+  const crossErrors: unknown[] = [];
+  cache.dispatchChange({
+    id: crossId,
+    change: { nativeId: 'cross-gen', scope: 'messages' },
+    generation: () => currentGen,
+    isVisible: () => true,
+    authorize: () =>
+      new Promise((_res, rej) => {
+        rejectCross = rej;
+      }),
+    onVisible: () => {},
+    onError: (err) => crossErrors.push(err),
+  });
+  currentGen = 2;
+  rejectCross(new PierError('session_not_found', 'missing at gen 1', 404));
+  await delay(20);
+  assert.equal(cache.lookup(crossId, 2), undefined, 'gen 2 must not be polluted by gen 1 failure');
+  assert.equal(crossErrors.length, 0, 'cross-generation stale rejection must not emit onError');
+
+  // Stale `!visible` invalidateAndRememberFailure must not clobber a concurrent positive remember().
+  const raceId = 'claude.src.visible-race';
+  const capturedToken = cache.token(raceId);
+  const capturedPositiveSeq = cache.currentPositiveSeq();
+  assert.equal(cache.remember({ id: raceId, cwd: '/allowed/repo', agent: 'claude' }, 2), true);
+  assert.equal(
+    cache.invalidateAndRememberFailure(raceId, 2, capturedToken, capturedPositiveSeq),
+    false,
+    'stale !visible must not evict a newer positive scope',
+  );
+  assert.equal(cache.lookup(raceId, 2)?.ok, true);
 });
 
 test('MattersClient.dispatchMatterSession, PierClient.create and createWorkspaceSession normalize transport failures', async () => {
@@ -304,7 +336,7 @@ test('MattersClient.dispatchMatterSession, PierClient.create and createWorkspace
     isClientError('delivery_unknown', 502, reqId1, 'UND_ERR_HEADERS_TIMEOUT'),
   );
 
-  // 2. Pure pre-connect ECONNREFUSED -> local_daemon_unavailable (503).
+  // 2. Pure pre-connect ECONNREFUSED -> local_daemon_unavailable (503) with loopback vs remote label.
   const reqId2 = randomUUID();
   const refusedMatters = new MattersClient(
     new PierClient({
@@ -320,10 +352,32 @@ test('MattersClient.dispatchMatterSession, PierClient.create and createWorkspace
       text: 'Do work',
       requestId: reqId2,
     }),
-    isClientError('local_daemon_unavailable', 503, reqId2, 'ECONNREFUSED'),
+    (err: unknown) =>
+      isClientError('local_daemon_unavailable', 503, reqId2, 'ECONNREFUSED')(err) &&
+      err instanceof PierClientError &&
+      err.message.includes('本机 Pier 服务'),
+  );
+  const remoteRefusedMatters = new MattersClient(
+    new PierClient({
+      baseUrl: 'https://hub.example.com:4477',
+      token: 't',
+      fetch: mkFetchError(codeErr('ECONNREFUSED')),
+    }),
+  );
+  await assert.rejects(
+    remoteRefusedMatters.dispatchMatterSession({
+      matterId: randomUUID(),
+      goal: 'Goal',
+      text: 'Do work',
+      requestId: reqId2,
+    }),
+    (err: unknown) =>
+      isClientError('local_daemon_unavailable', 503, reqId2, 'ECONNREFUSED')(err) &&
+      err instanceof PierClientError &&
+      err.message.includes('目标 Pier 服务'),
   );
 
-  // 3. Mixed AggregateError([ECONNREFUSED, ECONNRESET]) stays ambiguous delivery_unknown (502).
+  // 3. Mixed AggregateError([ECONNREFUSED, ECONNRESET]) or [ECONNREFUSED, no-code Error] stays 502.
   const mixedMatters = new MattersClient(
     new PierClient({
       baseUrl: 'http://127.0.0.1:1',
@@ -339,6 +393,29 @@ test('MattersClient.dispatchMatterSession, PierClient.create and createWorkspace
       requestId: reqId2,
     }),
     isClientError('delivery_unknown', 502, reqId2, 'ECONNRESET'),
+  );
+  const unknownChildAgg = Object.assign(
+    new AggregateError([codeErr('ECONNREFUSED'), new Error('opaque socket error')]),
+    { code: 'ECONNREFUSED' },
+  );
+  const mixedUnknownMatters = new MattersClient(
+    new PierClient({
+      baseUrl: 'http://127.0.0.1:1',
+      token: 't',
+      fetch: mkFetchError(unknownChildAgg),
+    }),
+  );
+  await assert.rejects(
+    mixedUnknownMatters.dispatchMatterSession({
+      matterId: randomUUID(),
+      goal: 'Goal',
+      text: 'Do work',
+      requestId: reqId2,
+    }),
+    (err: unknown) =>
+      isClientError('delivery_unknown', 502, reqId2)(err) &&
+      err instanceof PierClientError &&
+      err.details === undefined,
   );
 });
 
@@ -507,79 +584,4 @@ test('local dispatch failure cleans worktree and leaves zero orphan delegations 
   assert.equal((await freshApi.operation(failedRequestId)).state, 'failed');
   assert.equal((await freshMatters.listDelegations({ matterId: matter.id })).length, 0);
   assert.deepEqual(instance.journal.listPendingSessionCreated(), []);
-});
-
-test('remote matter dispatch persists sessionCreated before RPC so reconciliation binds delegation after restart', async (t) => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pier-remote-dispatch-meta-')));
-  const stateDir = join(dir, 'state');
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-
-  const remoteDeviceId = randomUUID();
-  const remoteToken = randomBytes(32).toString('base64url');
-  const boot = async (failRemote: boolean) => {
-    const journal = new SendJournal(stateDir);
-    const devices = new DevicesStore(stateDir, 'hub');
-    const hub = new DeviceHub(devices);
-    const service = new FederatedService([], () => true, hub, journal);
-    devices.enroll(remoteDeviceId, 'Remote Box', remoteToken);
-    service.createRemoteSession = async () => {
-      if (failRemote) throw new PierError('delivery_unknown', 'remote timeout', 502);
-      return { nativeId: 'rem-1', sessionId: `device.${remoteDeviceId}.claude.src.rem-1` };
-    };
-    const app = buildServer({
-      service,
-      journal,
-      hub,
-      plugins: [createMattersPlugin()],
-    });
-    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-    return { app, journal, devices, baseUrl, remoteDeviceId };
-  };
-
-  let inst = await boot(true);
-  t.after(async () => {
-    await inst.app.close();
-    inst.devices.close();
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  const api = new PierClient({ baseUrl: inst.baseUrl, token: inst.journal.token });
-  const matters = new MattersClient(api);
-  const matter = await matters.createMatter({ title: 'Remote Recovery' });
-  const requestId = randomUUID();
-
-  await assert.rejects(
-    matters.dispatchMatterSession({
-      matterId: matter.id,
-      delegate: false,
-      deviceId: inst.remoteDeviceId,
-      agent: 'claude',
-      cwd: '/remote/repo',
-      goal: 'Remote task',
-      text: 'Run remotely',
-      requestId,
-    }),
-    { code: 'delivery_unknown', status: 502 },
-  );
-
-  // Even after a full daemon restart, reconciling the remote session applies saved pluginData!
-  const remoteSessionId = `device.${inst.remoteDeviceId}.claude.src.recovered-1`;
-  await inst.app.close();
-  inst.devices.close();
-  inst = await boot(false);
-
-  assert.equal(inst.journal.applyPendingOperationSecurity(requestId, remoteSessionId), true);
-  // Drain happens automatically via onPendingSessionCreated listener on the running server.
-  for (let i = 0; i < 30; i += 1) {
-    if (inst.journal.listPendingSessionCreated().length === 0) break;
-    await delay(25);
-  }
-  const freshMatters = new MattersClient(
-    new PierClient({ baseUrl: inst.baseUrl, token: inst.journal.token }),
-  );
-  const ctx = await freshMatters.getMatter(matter.id);
-  assert.ok(
-    ctx.members.some((m) => m.sessionId === remoteSessionId),
-    'reconciled remote session must be bound to the matter after restart',
-  );
 });

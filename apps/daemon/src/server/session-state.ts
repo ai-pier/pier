@@ -143,9 +143,11 @@ export function createSessionState({ service, hub, journal, events, directory }:
       const remote = await service.remoteOperation(requestId);
       if (remote) {
         // Remote operations have no Hub-local sends row; bind durable security meta
-        // to the real created/forked session once the node confirms completion.
+        // to the real created/forked session once the node confirms completion, or
+        // clear stale op-meta once the node confirms a terminal failure.
         if (remote.state === 'completed' && remote.receipt?.sessionId)
           await journal.applyPendingOperationSecurity(requestId, remote.receipt.sessionId);
+        else if (remote.state === 'failed') await journal.clearPendingOperationSecurity(requestId);
         return remote;
       }
     }

@@ -8,8 +8,11 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { PierError } from '@ai-pier/core';
 import {
+  buildWorktreeGitFailure,
   cleanupWorktree,
+  parseWorktreeListPorcelain,
   prepareWorktree,
+  sanitizeGitStderr,
   type WorktreeGitFailureDetails,
 } from '../src/worktree.ts';
 
@@ -154,5 +157,109 @@ test('worktree_git_failed surfaces sanitized diagnostic details instead of swall
   assert.equal(missingBranchErr.status, 409);
   const missingDetails = missingBranchErr.details as WorktreeGitFailureDetails | undefined;
   assert.equal(missingDetails?.command, 'rev-parse');
+  assert.equal(missingDetails?.subcommand, undefined, 'flags like --verify are not subcommands');
   assert.ok(missingDetails?.stderr && missingDetails.stderr.length > 0);
+});
+
+test('sanitizeGitStderr redacts all credential forms, preserves UTF-16 surrogates, and buildWorktreeGitFailure ignores flag subcommands', () => {
+  const headerSample = [
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret-jwt.sig',
+    'Authorization: Basic dXNlcjpzZWNyZXRwYXNz',
+    'authorization=Digest opaque-digest-secret',
+    'header Bearer raw-bearer-token_123',
+    'proxy Basic cHJveHk6cGFzcw==',
+  ].join('\n');
+  const urlSample = [
+    'fatal: https://alice:p@ssw0rd@git.example.com/org/repo.git failed',
+    'ssh://deploy:my@pass@host.example.org:2222/team/app.git',
+    'git+https://bot:tok_secret@code.example.net/x.git',
+  ].join('\n');
+
+  const redactedHeaders = sanitizeGitStderr(headerSample);
+  const redactedUrls = sanitizeGitStderr(urlSample);
+  assert.ok(redactedHeaders && redactedUrls);
+  const combined = `${redactedHeaders} | ${redactedUrls}`;
+  for (const leaked of [
+    'eyJhbGciOiJIUzI1NiJ9',
+    'secret-jwt',
+    'dXNlcjpzZWNyZXRwYXNz',
+    'opaque-digest-secret',
+    'raw-bearer-token_123',
+    'cHJveHk6cGFzcw==',
+    'p@ssw0rd',
+    'my@pass',
+    'tok_secret',
+  ]) {
+    assert.equal(combined.includes(leaked), false, `must redact ${leaked}: ${combined}`);
+  }
+  assert.match(redactedHeaders, /Authorization: Bearer <redacted>/);
+  assert.match(redactedHeaders, /Authorization: Basic <redacted>/);
+  assert.match(redactedHeaders, /authorization=Digest <redacted>/);
+  assert.match(redactedHeaders, /header Bearer <redacted>/);
+  assert.match(redactedHeaders, /proxy Basic <redacted>/);
+  assert.match(redactedUrls, /https:\/\/<redacted>@git\.example\.com/);
+  assert.match(redactedUrls, /ssh:\/\/<redacted>@host\.example\.org/);
+  assert.match(redactedUrls, /git\+https:\/\/<redacted>@code\.example\.net/);
+
+  // Long string with an emoji (surrogate pair) straddling the 240-char truncation cut.
+  const withSurrogateAtCut = 'a'.repeat(238) + '🚀' + 'z'.repeat(20);
+  const truncated = sanitizeGitStderr(withSurrogateAtCut);
+  assert.ok(truncated && truncated.endsWith('…'));
+  assert.ok(truncated.length <= 240);
+  const beforeEllipsis = truncated.charCodeAt(truncated.length - 2);
+  assert.equal(
+    beforeEllipsis >= 0xd800 && beforeEllipsis <= 0xdbff,
+    false,
+    'truncation must never leave a dangling UTF-16 high surrogate',
+  );
+
+  // Flags like --verify or -d must not be misclassified as subcommands.
+  const flagFailure = buildWorktreeGitFailure(['rev-parse', '--verify', 'refs/heads/x'], {
+    code: 128,
+    stderr: 'fatal: Needed a single revision',
+  });
+  assert.equal(flagFailure.details.command, 'rev-parse');
+  assert.equal(flagFailure.details.subcommand, undefined);
+  const shortFlagFailure = buildWorktreeGitFailure(['branch', '-d', 'pier/demo'], {
+    code: 1,
+    stderr: 'error: branch not fully merged',
+  });
+  assert.equal(shortFlagFailure.details.subcommand, undefined);
+});
+
+test('parseWorktreeListPorcelain parses bare, detached, locked, prunable and CRLF blocks', () => {
+  const porcelain = [
+    'worktree /repos/bare.git',
+    'HEAD 1111111111111111111111111111111111111111',
+    'bare',
+    '',
+    'worktree /repos/wt detached',
+    'HEAD 2222222222222222222222222222222222222222',
+    'detached',
+    'locked reason with spaces',
+    '',
+    'worktree /repos/wt-prunable',
+    'HEAD 3333333333333333333333333333333333333333',
+    'branch refs/heads/pier/abc123456789',
+    'prunable gitdir file points to non-existent location',
+    '',
+  ].join('\r\n');
+
+  assert.deepEqual(parseWorktreeListPorcelain(porcelain), [
+    {
+      path: '/repos/bare.git',
+      branch: undefined,
+      head: '1111111111111111111111111111111111111111',
+    },
+    {
+      path: '/repos/wt detached',
+      branch: undefined,
+      head: '2222222222222222222222222222222222222222',
+    },
+    {
+      path: '/repos/wt-prunable',
+      branch: 'refs/heads/pier/abc123456789',
+      head: '3333333333333333333333333333333333333333',
+    },
+  ]);
 });

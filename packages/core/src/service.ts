@@ -402,8 +402,13 @@ export class PierService {
     });
   }
 
-  async authorize(id: string, write = false) {
+  async authorize(
+    id: string,
+    write = false,
+    onOwnershipEvaluated?: (generation: number | undefined) => void,
+  ) {
     const scopeToken = this.observeScopes.token(id);
+    const positiveSeq = this.observeScopes.currentPositiveSeq();
     const target = this.target(id);
     const { adapter, nativeId } = target;
     const session = adapter.locate
@@ -412,12 +417,22 @@ export class PierService {
     if (session.nativeId !== target.nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(session)) {
-      this.observeScopes.forget(id);
-      this.observeScopes.rememberFailure(id, this.ownership.generation);
+      this.observeScopes.invalidateAndRememberFailure(
+        id,
+        this.ownership.generation,
+        scopeToken,
+        positiveSeq,
+      );
       this.visibilityExcluded.add(id);
       return notFound();
     }
-    await this.ownership.authorize(id, adapter, session, write);
+    try {
+      await this.ownership.authorize(id, adapter, session, write);
+    } catch (error) {
+      onOwnershipEvaluated?.(this.ownership.generation);
+      throw error;
+    }
+    onOwnershipEvaluated?.(this.ownership.generation);
     this.visibilityExcluded.delete(id);
     this.observeScopes.remember(
       { id, cwd: session.cwd, agent: adapter.agent },
@@ -479,8 +494,8 @@ export class PierService {
               change,
               generation: () => this.ownership.generation,
               isVisible: (scope) => this.visibleRecord(scope.id, scope.cwd),
-              authorize: async () => {
-                const { session } = await this.authorize(id);
+              authorize: async (markGeneration) => {
+                const { session } = await this.authorize(id, false, markGeneration);
                 return { id, cwd: session.cwd, agent: adapter.agent };
               },
               onVisible: onChange,

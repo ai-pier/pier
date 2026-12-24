@@ -459,11 +459,18 @@ export function registerWorkspaceRoutes(
         })();
     if (receipt.sessionId) {
       if (isTargetRemote) {
-        if (effectiveMaxMode)
-          await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
-        if (permissionMode)
-          await journal.rememberSessionPermissionMode(receipt.sessionId, permissionMode);
-        if (isolation) await journal.setSessionIsolation(receipt.sessionId, isolation);
+        const consumed = await journal.applyPendingOperationSecurity(
+          effectiveCreation.requestId,
+          receipt.sessionId,
+          { queueSessionCreated: false },
+        );
+        if (!consumed) {
+          if (effectiveMaxMode)
+            await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
+          if (permissionMode)
+            await journal.rememberSessionPermissionMode(receipt.sessionId, permissionMode);
+          if (isolation) await journal.setSessionIsolation(receipt.sessionId, isolation);
+        }
       }
       await notifySessionCreated({
         sessionId: receipt.sessionId,

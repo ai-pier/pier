@@ -47,6 +47,7 @@ import type {
 import type { MatterStarterTemplate } from './starter-templates.ts';
 import type { AtomicUndoDeleteGuard } from './store-undo-delete.ts';
 interface JsonClient {
+  readonly baseUrl?: string;
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
 }
 export class MattersClient {
@@ -414,6 +415,7 @@ export class MattersClient {
         input.requestId,
         '未收到派发回执，请按操作标识核对会话与操作状态。',
         options.signal,
+        this.api.baseUrl,
       ),
     );
   }

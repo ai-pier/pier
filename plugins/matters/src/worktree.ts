@@ -42,7 +42,7 @@ export interface WorktreeGitFailureDetails {
 
 const MAX_GIT_STDERR_CHARS = 240;
 
-function sanitizeGitStderr(raw: unknown): string | undefined {
+export function sanitizeGitStderr(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   let text = raw
     .replace(/\r?\n+/g, ' | ')
@@ -59,18 +59,20 @@ function sanitizeGitStderr(raw: unknown): string | undefined {
     .replace(/\/data\d+\/home\/[^/\s'"`\\,;:)}\]]+/g, '~')
     .replace(/\/home\/[^/\s'"`\\,;:)}\]]+/g, '~')
     .replace(/\/Users\/[^/\s'"`\\,;:)}\]]+/g, '~')
-    .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1<redacted>@')
-    .replace(
-      /((?:authorization|bearer|token|password|passwd|secret|api[_-]?key)\s*[:=]\s*)\S+/gi,
-      '$1<redacted>',
-    );
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/]+@/gi, '$1<redacted>@')
+    .replace(/(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest)\s+)?)\S+/gi, '$1<redacted>')
+    .replace(/(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>')
+    .replace(/((?:token|password|passwd|secret|api[_-]?key)\s*[:=]\s*)\S+/gi, '$1<redacted>');
   if (text.length > MAX_GIT_STDERR_CHARS) {
-    text = text.slice(0, MAX_GIT_STDERR_CHARS - 1) + '…';
+    let cut = MAX_GIT_STDERR_CHARS - 1;
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+    text = text.slice(0, cut) + '…';
   }
   return text;
 }
 
-function buildWorktreeGitFailure(
+export function buildWorktreeGitFailure(
   args: readonly string[],
   error: unknown,
 ): { message: string; details: WorktreeGitFailureDetails } {
@@ -81,7 +83,7 @@ function buildWorktreeGitFailure(
   };
   const command = args[0] ?? 'git';
   const rawSub = args[1];
-  const subcommand = rawSub && /^[a-z0-9-]+$/i.test(rawSub) ? rawSub : undefined;
+  const subcommand = rawSub && /^[a-z][a-z0-9-]*$/i.test(rawSub) ? rawSub : undefined;
   const exitCode = typeof rec.code === 'number' ? rec.code : undefined;
   const errno = typeof rec.code === 'string' ? rec.code : undefined;
   const signal = typeof rec.signal === 'string' ? rec.signal : undefined;
@@ -193,20 +195,25 @@ export async function collectDiffFromCommit(
   }
 }
 
-async function worktrees(root: string) {
-  // Standard `--porcelain` (Git >= 2.7) paired with `core.quotePath=false` works across
-  // Git 2.20+ (whereas `worktree list -z` requires Git >= 2.36).
-  const list = await git(root, 'worktree', 'list', '--porcelain');
+export function parseWorktreeListPorcelain(
+  list: string,
+): Array<{ path: string; branch?: string; head?: string }> {
   return list
-    .split(/\r?\n\r?\n/)
+    .split(/(?:\r?\n){2,}/)
     .filter(Boolean)
-    .map((entry) => {
+    .flatMap((entry) => {
       const lines = entry.split(/\r?\n/).filter(Boolean);
       const value = (prefix: string) =>
         lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
-      return { path: value('worktree '), branch: value('branch '), head: value('HEAD ') };
-    })
-    .filter((entry) => Boolean(entry.path));
+      const path = value('worktree ');
+      return path ? [{ path, branch: value('branch '), head: value('HEAD ') }] : [];
+    });
+}
+
+async function worktrees(root: string) {
+  // Standard `--porcelain` (Git >= 2.7) paired with `core.quotePath=false` works across
+  // Git 2.20+ (whereas `worktree list -z` requires Git >= 2.36).
+  return parseWorktreeListPorcelain(await git(root, 'worktree', 'list', '--porcelain'));
 }
 
 async function resolveBranch(root: string, name: string) {

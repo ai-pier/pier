@@ -19,6 +19,7 @@ import { FederatedService } from '../federated-service.ts';
 import { type HubPrincipal } from '../hub-policy.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
+import { createRemotePluginSession } from './remote-session-create.ts';
 import type { ActivePluginWsEntry, ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
 import type { HostContext } from '../server.ts';
 export function createPluginBindings({
@@ -165,56 +166,38 @@ export function createPluginBindings({
         ...(restricted && { restrictedPluginId: pluginId }),
         ...(resolvedSettings && { settings: resolvedSettings }),
       };
-      const receipt = isTargetRemote
-        ? await (async () => {
-            if (!(service instanceof FederatedService)) {
-              throw new PierError('device_not_found', '设备不存在。', 404);
-            }
-            const permissionMode = resolvedSettings?.permissionMode;
-            const remotePierMcp = input.pierMcp ?? 'read-write';
-            const sessionCreated = input.pluginData
-              ? {
-                  agent: input.agent,
-                  cwd: input.cwd,
-                  deviceId: input.deviceId!,
-                  requestId: input.requestId,
-                  pierMcp: remotePierMcp,
-                  pluginData: input.pluginData,
-                }
-              : undefined;
-            if (permissionMode || sessionCreated)
-              await journal.savePendingOperationSecurity(input.requestId, {
-                ...(permissionMode && { permissionMode }),
-                ...(sessionCreated && { sessionCreated }),
-              });
-            return service.createRemoteSession(input.deviceId!, {
-              ...creationPayload,
-              pierMcp: remotePierMcp,
-            });
-          })()
-        : await createNativeSession(
-            service,
-            journal,
-            events,
-            {
-              ...creationPayload,
-              ...(input.pluginData && { pluginData: input.pluginData }),
-            },
-            undefined,
-            providerStore,
-          );
+      if (isTargetRemote) {
+        return createRemotePluginSession(
+          { service, journal, notifySessionCreated },
+          {
+            deviceId: input.deviceId!,
+            agent: input.agent,
+            cwd: input.cwd,
+            text,
+            requestId: input.requestId,
+            ...(restrictedAccess && { pierMcp: restrictedAccess }),
+            ...(restricted && { restrictedPluginId: pluginId }),
+            ...(resolvedSettings && { settings: resolvedSettings }),
+            ...(input.pluginData && { pluginData: input.pluginData }),
+          },
+        );
+      }
+      const receipt = await createNativeSession(
+        service,
+        journal,
+        events,
+        {
+          ...creationPayload,
+          ...(input.pluginData && { pluginData: input.pluginData }),
+        },
+        undefined,
+        providerStore,
+      );
       if (receipt.sessionId) {
-        if (isTargetRemote && resolvedSettings?.permissionMode) {
-          await journal.rememberSessionPermissionMode(
-            receipt.sessionId,
-            resolvedSettings.permissionMode,
-          );
-        }
         await notifySessionCreated({
           sessionId: receipt.sessionId,
           agent: input.agent,
           cwd: input.cwd,
-          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
           requestId: input.requestId,
           pierMcp: creationPayload.pierMcp,
           pluginData: input.pluginData,

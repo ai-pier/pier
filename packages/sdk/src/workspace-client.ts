@@ -413,6 +413,8 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
         error,
         input.requestId,
         '未收到跨设备建会话回执，请按操作标识核对操作状态。',
+        undefined,
+        this.base,
       ),
     );
   }

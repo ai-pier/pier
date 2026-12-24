@@ -22,18 +22,36 @@ export class PierClientError extends Error {
 function extractTransportCauseCode(error: unknown, depth = 0): string | undefined {
   if (depth > 4 || !error || typeof error !== 'object') return undefined;
   const rec = error as { code?: unknown; cause?: unknown; errors?: unknown };
-  if (typeof rec.code === 'string' && rec.code) return rec.code;
-  if (Array.isArray(rec.errors) && rec.errors.length > 0) {
-    const codes = rec.errors
-      .map((item) => extractTransportCauseCode(item, depth + 1))
-      .filter((code): code is string => Boolean(code));
-    if (codes.length > 0) {
-      return codes.every((code) => code === 'ECONNREFUSED')
-        ? 'ECONNREFUSED'
-        : (codes.find((code) => code !== 'ECONNREFUSED') ?? codes[0]);
+  if (Array.isArray(rec.errors)) {
+    if (rec.errors.length === 0) return undefined;
+    const itemCodes = rec.errors.map((item) => extractTransportCauseCode(item, depth + 1));
+    const codes = itemCodes.filter((code): code is string => Boolean(code));
+    if (codes.length === rec.errors.length && codes.every((code) => code === 'ECONNREFUSED')) {
+      return 'ECONNREFUSED';
     }
+    const nonRefused = codes.find((code) => code !== 'ECONNREFUSED');
+    if (nonRefused) return nonRefused;
+    return typeof rec.code === 'string' && rec.code && rec.code !== 'ECONNREFUSED'
+      ? rec.code
+      : undefined;
   }
+  if (typeof rec.code === 'string' && rec.code) return rec.code;
   return rec.cause !== undefined ? extractTransportCauseCode(rec.cause, depth + 1) : undefined;
+}
+
+function isLoopbackBaseUrl(baseUrl?: string): boolean {
+  if (!baseUrl) return true;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      /^127(?:\.\d{1,3}){3}$/.test(host)
+    );
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -45,13 +63,15 @@ export function wrapWriteTransportError(
   requestId: string | undefined,
   unknownMessage: string,
   signal?: AbortSignal,
+  baseUrl?: string,
 ): never {
   if (error instanceof PierClientError || signal?.aborted) throw error;
   const causeCode = extractTransportCauseCode(error);
   if (causeCode === 'ECONNREFUSED') {
+    const targetLabel = isLoopbackBaseUrl(baseUrl) ? '本机 Pier 服务' : '目标 Pier 服务';
     throw new PierClientError(
       'local_daemon_unavailable',
-      '无法连接本机 Pier 服务，请确认服务正在运行。',
+      `无法连接${targetLabel}，请确认服务正在运行。`,
       503,
       requestId,
       { causeCode },

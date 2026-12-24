@@ -475,6 +475,7 @@ export class FederatedService extends PierService {
   async createRemoteSession(
     device: string,
     input: CollaborativeCreation & RemoteCreationSecurity,
+    options?: { beforeDispatch?: () => void | Promise<void> },
   ): Promise<Receipt> {
     if (!(await this.hub.store.get(device)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
@@ -506,8 +507,14 @@ export class FederatedService extends PierService {
     if (await this.journal.hasOperation(requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
     const session = binding.source + '.' + requestId;
-    const receipt = await this.hub.call<Receipt>(device, 'create', { ...payload, session }, () =>
-      this.hub.store.registerOperation(requestId, device, session, 'create', payload),
+    const receipt = await this.hub.call<Receipt>(
+      device,
+      'create',
+      { ...payload, session },
+      async () => {
+        await this.hub.store.registerOperation(requestId, device, session, 'create', payload);
+        await options?.beforeDispatch?.();
+      },
     );
     const id = receipt.sessionId;
     if (id !== binding.source + '.' + receipt.nativeId || !localSessionId.safeParse(id).success)
