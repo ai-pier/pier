@@ -25,6 +25,7 @@ import { asDevicesStorage, asEventStorage } from './storage/sqlite.ts';
 import type { DeviceCatalogSync, EventStorage, EventStoreInput } from './storage/event-types.ts';
 import type { DevicesStorage, DevicesStoreInput } from './storage/types.ts';
 import {
+  maintenanceKindSchema,
   maintenanceSchema,
   catalogUpdateSchema,
   connection,
@@ -75,6 +76,7 @@ interface Link {
   creationControls?: boolean;
   sendPermissionPolicy?: boolean;
   autoUpdateRpc?: boolean;
+  runtimeBoundCwdsRpc?: boolean;
   artifacts?: boolean;
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
@@ -304,6 +306,13 @@ export class DeviceHub {
   runtimeBoundCwds(id: string) {
     return this.links.get(id)?.runtimeBoundCwds;
   }
+  supportsRuntimeBoundCwdsRpc(id: string) {
+    return this.links.get(id)?.runtimeBoundCwdsRpc === true;
+  }
+  updateRuntimeBoundCwds(id: string, boundCwds: Record<string, string>) {
+    const link = this.links.get(id);
+    if (link) link.runtimeBoundCwds = { ...boundCwds };
+  }
   pierCreationSources(id: string) {
     return this.links.get(id)?.creationSources ?? [];
   }
@@ -456,6 +465,7 @@ export class DeviceHub {
           hubId: z.string().uuid(),
           version: z.literal(1),
           maintenance: maintenanceSchema.optional(),
+          maintenanceKind: maintenanceKindSchema.optional(),
           platform: z.string().min(1).max(64).optional(),
           nodeVersion: z.string().min(1).max(32).optional(),
           historyWindows: z.boolean().optional(),
@@ -480,6 +490,7 @@ export class DeviceHub {
       // only with advertising nodes, before even the initial list response.
       link.sendPermissionPolicy = hello.capabilities?.sendPermissionPolicy === true;
       link.autoUpdateRpc = hello.capabilities?.autoUpdateRpc === true;
+      link.runtimeBoundCwdsRpc = hello.capabilities?.runtimeBoundCwdsRpc === true;
       if (
         hello.capabilities?.chunkedRpc ||
         link.sendPermissionPolicy ||
@@ -527,12 +538,19 @@ export class DeviceHub {
         const label = hello.runtimeLabels?.[source.agent];
         return { ...source, ...(label && { label }) };
       });
+      const mergedMaintenance = hello.maintenance
+        ? {
+            ...hello.maintenance,
+            ...(hello.maintenanceKind &&
+              !hello.maintenance.kind && { kind: hello.maintenanceKind }),
+          }
+        : undefined;
       await this.store.setMaintenance(
         id,
-        hello.maintenance &&
+        mergedMaintenance &&
           freshNotice({
-            ...hello.maintenance,
-            at: new Date(Math.min(Date.now(), Date.parse(hello.maintenance.at))).toISOString(),
+            ...mergedMaintenance,
+            at: new Date(Math.min(Date.now(), Date.parse(mergedMaintenance.at))).toISOString(),
           }),
       );
       if (this.links.get(id) !== link) return;
@@ -544,6 +562,7 @@ export class DeviceHub {
       await rpc.sendNotification('ready', {
         hubId: this.store.id,
         maintenance: true,
+        maintenanceKind: true,
         agentTools: !!executeAgentTool,
         workspaceDiscovery: !!executeAgentTool,
         workspaceSessionCreation: !!executeAgentTool,

@@ -447,7 +447,12 @@ export type BrokerRequest =
 export type BrokerNotification =
   | { method: 'broker.event'; event: BrokerEventEnvelope }
   | { method: 'broker.binding'; mutation: BrokerBindingMutation }
-  | { method: 'broker.operation'; operation: BrokerOperationRecord };
+  | { method: 'broker.operation'; operation: BrokerOperationRecord }
+  | {
+      method: 'broker.capabilities';
+      agent: string;
+      capabilities: Pick<BrokerBinding, 'adapter' | 'methods'>;
+    };
 export type BrokerHostRequest =
   | { method: 'host.providers.resolve'; providerId?: string; wireApis?: readonly ProviderWireApi[] }
   | {

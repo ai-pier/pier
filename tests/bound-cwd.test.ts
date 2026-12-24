@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   PierError,
@@ -14,12 +15,8 @@ import {
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { isProcessAlive } from '../apps/daemon/src/daemon-control.ts';
-import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
-import { deviceNodeIdentity } from '../apps/daemon/src/device-node-identity.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
-import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
-import { asEventStorage, asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import {
   RuntimeBrokerClient,
@@ -27,36 +24,64 @@ import {
 } from '../apps/daemon/src/runtime-broker-client.ts';
 import { openOrLaunchBrokerSocket } from '../apps/daemon/src/runtime-broker-process.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { asEventStorage, asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import {
   extractBoundCwdFromError,
   INVALID_DIRECTORY_CODE,
+  isFailedSendForTarget,
   isPathWithinBoundCwd,
   normalizeComparablePath,
 } from '../apps/web/src/bound-cwd.ts';
 import { buildFailedSendRecord } from '../apps/web/src/composer-failed-send.ts';
 import { parseFailedSend } from '../apps/web/src/draft-schema.ts';
+import { startFederatedDevice } from './fixtures/federated-device.ts';
 
 const entry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 const unix = { skip: process.platform === 'win32', timeout: 60_000 };
 
-test('normalizeComparablePath and isPathWithinBoundCwd handle POSIX, Windows, trailing slashes, prefix collisions, and unexpanded tilde safely', () => {
-  assert.equal(normalizeComparablePath('/data00/home/xubaifu///'), '/data00/home/xubaifu');
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
+  timeout = 10_000,
+) {
+  const deadline = Date.now() + timeout;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) assert.fail('Timed out waiting for ' + label);
+    await delay(25);
+  }
+}
+
+test('normalizeComparablePath and isPathWithinBoundCwd handle lexical .., ., POSIX/Windows separators, prefix collisions, and tilde safely', () => {
+  assert.equal(normalizeComparablePath('/workspace/project///'), '/workspace/project');
+  assert.equal(normalizeComparablePath('/ws/proj/../secret'), '/ws/secret');
+  assert.equal(normalizeComparablePath('/ws/proj/a/./b/..'), '/ws/proj/a');
+  assert.equal(normalizeComparablePath('/../../etc'), '/etc');
+  assert.equal(normalizeComparablePath('~/repo/../other'), '~/other');
   assert.equal(normalizeComparablePath('c:\\Users\\Alice\\repo\\'), 'C:/Users/Alice/repo');
   assert.equal(normalizeComparablePath('/'), '/');
   assert.equal(normalizeComparablePath('c:\\'), 'C:/');
 
   // Exact match and subdirectories
-  assert.equal(isPathWithinBoundCwd('/data00/home/xubaifu', '/data00/home/xubaifu'), true);
-  assert.equal(isPathWithinBoundCwd('/data00/home/xubaifu/', '/data00/home/xubaifu'), true);
-  assert.equal(isPathWithinBoundCwd('/data00/home/xubaifu/sub/app', '/data00/home/xubaifu'), true);
+  assert.equal(isPathWithinBoundCwd('/workspace/project', '/workspace/project'), true);
+  assert.equal(isPathWithinBoundCwd('/workspace/project/', '/workspace/project'), true);
+  assert.equal(isPathWithinBoundCwd('/workspace/project/sub/app', '/workspace/project'), true);
+  assert.equal(isPathWithinBoundCwd('/ws/proj/a/./b/..', '/ws/proj'), true);
+
+  // Lexical traversal escaping boundCwd MUST be rejected
+  assert.equal(isPathWithinBoundCwd('/ws/proj/../secret', '/ws/proj'), false);
+  assert.equal(isPathWithinBoundCwd('~/repo/../other', '~/repo'), false);
+  assert.equal(
+    isPathWithinBoundCwd('C:\\Users\\Alice\\repo\\..\\secret', 'C:\\Users\\Alice\\repo'),
+    false,
+  );
 
   // Prefix collision must NOT match
-  assert.equal(isPathWithinBoundCwd('/data00/home/xubaifu-other', '/data00/home/xubaifu'), false);
-  assert.equal(isPathWithinBoundCwd('/data00/home', '/data00/home/xubaifu'), false);
+  assert.equal(isPathWithinBoundCwd('/workspace/project-other', '/workspace/project'), false);
+  assert.equal(isPathWithinBoundCwd('/workspace', '/workspace/project'), false);
 
   // Tilde must never falsely match an absolute path (or vice versa)
-  assert.equal(isPathWithinBoundCwd('~/ai-pier-promo', '/data00/home/xubaifu'), false);
-  assert.equal(isPathWithinBoundCwd('/data00/home/xubaifu', '~/ai-pier-promo'), false);
+  assert.equal(isPathWithinBoundCwd('~/other-repo', '/workspace/project'), false);
+  assert.equal(isPathWithinBoundCwd('/workspace/project', '~/other-repo'), false);
   assert.equal(isPathWithinBoundCwd('~/repo/sub', '~/repo'), true);
   assert.equal(isPathWithinBoundCwd('~/repo2', '~/repo'), false);
 
@@ -66,38 +91,59 @@ test('normalizeComparablePath and isPathWithinBoundCwd handle POSIX, Windows, tr
   assert.equal(isPathWithinBoundCwd('C:\\anything', 'c:\\'), true);
 
   // Empty inputs
-  assert.equal(isPathWithinBoundCwd('', '/data00/home/xubaifu'), false);
-  assert.equal(isPathWithinBoundCwd('/data00/home/xubaifu', ''), false);
+  assert.equal(isPathWithinBoundCwd('', '/workspace/project'), false);
+  assert.equal(isPathWithinBoundCwd('/workspace/project', ''), false);
 });
 
-test('extractBoundCwdFromError prefers structured details.boundCwd and parses legacy Chinese/English error messages', () => {
+test('extractBoundCwdFromError prefers structured details.boundCwd and parses legacy Chinese/English error messages including trailing periods', () => {
   assert.equal(
     extractBoundCwdFromError(
-      { boundCwd: '  /data00/home/xubaifu  ' },
+      { boundCwd: '  /workspace/project  ' },
       '当前绑定项目目录为 /other/path，请在该目录下新建会话。',
     ),
-    '/data00/home/xubaifu',
+    '/workspace/project',
   );
 
-  // Legacy runtime-agy-app message format
+  // Legacy Chinese sidecar message format
   assert.equal(
     extractBoundCwdFromError(
       undefined,
-      'Antigravity App Sidecar 当前绑定项目目录为 /data00/home/xubaifu，请在该目录下新建会话。',
+      'Legacy IDE Sidecar 当前绑定项目目录为 /workspace/project，请在该目录下新建会话。',
     ),
-    '/data00/home/xubaifu',
+    '/workspace/project',
   );
 
   // Path with spaces
   assert.equal(
     extractBoundCwdFromError(
       undefined,
-      'Antigravity App Sidecar 当前绑定项目目录为 /Users/alice/My Project，请在该目录下新建会话。',
+      'Legacy IDE Sidecar 当前绑定项目目录为 /Users/alice/My Project，请在该目录下新建会话。',
     ),
     '/Users/alice/My Project',
   );
 
-  // English / Windows message
+  // English sentence terminated by period + space (including dotted path segments)
+  assert.equal(
+    extractBoundCwdFromError(
+      undefined,
+      'Bound workspace directory is /Users/alice/app. Please switch.',
+    ),
+    '/Users/alice/app',
+  );
+  assert.equal(
+    extractBoundCwdFromError(
+      undefined,
+      'Bound workspace directory is /Users/alice/v1.2/my.app. Please switch.',
+    ),
+    '/Users/alice/v1.2/my.app',
+  );
+  assert.equal(
+    extractBoundCwdFromError(
+      undefined,
+      'Bound project directory: "/workspace/My App". Please switch.',
+    ),
+    '/workspace/My App',
+  );
   assert.equal(
     extractBoundCwdFromError(
       undefined,
@@ -110,7 +156,7 @@ test('extractBoundCwdFromError prefers structured details.boundCwd and parses le
   assert.equal(extractBoundCwdFromError(undefined, '工作目录不存在或不可访问。'), undefined);
 });
 
-test('buildFailedSendRecord and parseFailedSend preserve extracted boundCwd for invalid_directory failures', () => {
+test('buildFailedSendRecord, parseFailedSend, and isFailedSendForTarget enforce (deviceId, agent) ownership with legacy compatibility', () => {
   const structuredErr = new PierClientError(
     INVALID_DIRECTORY_CODE,
     'Directory mismatch',
@@ -118,23 +164,39 @@ test('buildFailedSendRecord and parseFailedSend preserve extracted boundCwd for 
     undefined,
     { boundCwd: '/workspace/ide-root' },
   );
-  const record1 = buildFailedSendRecord(structuredErr, 'zh', 'req-1');
+  const record1 = buildFailedSendRecord(structuredErr, 'zh', 'req-1', {
+    agent: 'ide-sidecar',
+    deviceId: '',
+  });
   assert.equal(record1.code, INVALID_DIRECTORY_CODE);
   assert.equal(record1.boundCwd, '/workspace/ide-root');
-  assert.equal(parseFailedSend(record1)?.boundCwd, '/workspace/ide-root');
+  assert.equal(record1.agent, 'ide-sidecar');
+  assert.equal(record1.deviceId, '');
+  const parsed1 = parseFailedSend(record1);
+  assert.equal(parsed1?.boundCwd, '/workspace/ide-root');
+  assert.equal(parsed1?.agent, 'ide-sidecar');
+  assert.equal(parsed1?.deviceId, '');
 
+  assert.equal(isFailedSendForTarget(parsed1, { agent: 'ide-sidecar', deviceId: '' }), true);
+  assert.equal(isFailedSendForTarget(parsed1, { agent: 'codex', deviceId: '' }), false);
+  assert.equal(
+    isFailedSendForTarget(parsed1, { agent: 'ide-sidecar', deviceId: 'remote-dev-1' }),
+    false,
+  );
+
+  // Legacy failedSend without agent/deviceId stays compatible.
   const legacyErr = new PierClientError(
     INVALID_DIRECTORY_CODE,
-    'Antigravity App Sidecar 当前绑定项目目录为 /data00/home/xubaifu，请在该目录下新建会话。',
+    'Legacy IDE Sidecar 当前绑定项目目录为 /workspace/project，请在该目录下新建会话。',
     409,
   );
   const record2 = buildFailedSendRecord(legacyErr, 'zh', 'req-2');
-  assert.equal(record2.code, INVALID_DIRECTORY_CODE);
-  assert.equal(record2.boundCwd, '/data00/home/xubaifu');
-  assert.equal(parseFailedSend(record2)?.boundCwd, '/data00/home/xubaifu');
+  assert.equal(record2.boundCwd, '/workspace/project');
+  assert.equal(parseFailedSend(record2)?.boundCwd, '/workspace/project');
+  assert.equal(isFailedSendForTarget(record2, { agent: 'any-agent', deviceId: '' }), true);
 });
 
-test('PierService, HTTP /api/runtimes, and /api/create/catalog expose static and dynamic Adapter.boundCwd', async (t) => {
+test('resolveAdapterBoundCwd isolates throwing third-party getters and PierService/HTTP expose static & dynamic boundCwd', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-bound-cwd-http-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -159,17 +221,22 @@ test('PierService, HTTP /api/runtimes, and /api/create/catalog expose static and
 
   const staticAdapter = makeAdapter('static-ide', join(dir, 'static-ws'));
   const dynamicAdapter = makeAdapter('dynamic-ide', () => dynamicBound);
+  const throwingAdapter = makeAdapter('broken-ide', () => {
+    throw new Error('sidecar getter exploded');
+  });
   const openAdapter = makeAdapter('open-cli');
 
   assert.equal(resolveAdapterBoundCwd(staticAdapter), join(dir, 'static-ws'));
   assert.equal(resolveAdapterBoundCwd(dynamicAdapter), join(dir, 'ide-workspace-a'));
+  assert.equal(resolveAdapterBoundCwd(throwingAdapter), undefined);
   assert.equal(resolveAdapterBoundCwd(openAdapter), undefined);
 
   const service = new PierService(
     [
       { adapter: staticAdapter, source: join(dir, 's1') },
       { adapter: dynamicAdapter, source: join(dir, 's2') },
-      { adapter: openAdapter, source: join(dir, 's3') },
+      { adapter: throwingAdapter, source: join(dir, 's3') },
+      { adapter: openAdapter, source: join(dir, 's4') },
     ],
     () => true,
   );
@@ -183,13 +250,13 @@ test('PierService, HTTP /api/runtimes, and /api/create/catalog expose static and
   });
 
   const client = new PierClient({ baseUrl, token: journal.token });
-
   const runtimes = await client.runtimes();
   assert.equal(runtimes.find((r) => r.id === 'static-ide')?.boundCwd, join(dir, 'static-ws'));
   assert.equal(
     runtimes.find((r) => r.id === 'dynamic-ide')?.boundCwd,
     join(dir, 'ide-workspace-a'),
   );
+  assert.equal(runtimes.find((r) => r.id === 'broken-ide')?.boundCwd, undefined);
   assert.equal(runtimes.find((r) => r.id === 'open-cli')?.boundCwd, undefined);
 
   // Catalog snapshot also exposes boundCwd.
@@ -207,99 +274,92 @@ test('PierService, HTTP /api/runtimes, and /api/create/catalog expose static and
 
   // Dynamic boundCwd updates reflect immediately on next read.
   dynamicBound = join(dir, 'ide-workspace-b');
-  const updated = await client.runtimes();
-  assert.equal(updated.find((r) => r.id === 'dynamic-ide')?.boundCwd, join(dir, 'ide-workspace-b'));
-
+  assert.equal(
+    (await client.runtimes()).find((r) => r.id === 'dynamic-ide')?.boundCwd,
+    join(dir, 'ide-workspace-b'),
+  );
   dynamicBound = undefined;
-  const cleared = await client.runtimes();
-  assert.equal(cleared.find((r) => r.id === 'dynamic-ide')?.boundCwd, undefined);
+  assert.equal((await client.runtimes()).find((r) => r.id === 'dynamic-ide')?.boundCwd, undefined);
 });
 
-test('Federation deviceNodeIdentity -> DeviceHub -> FederatedService.remoteRuntimes propagates boundCwd', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'pier-bound-cwd-fed-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+test('real DeviceNode <-> DeviceHub WebSocket link refreshes dynamic boundCwd updates and clears without reconnecting', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-bound-cwd-ws-'));
+  const hubDir = join(root, 'hub');
+  const nodeDir = join(root, 'node');
+  await mkdir(hubDir, { recursive: true, mode: 0o700 });
+  await mkdir(nodeDir, { recursive: true, mode: 0o700 });
 
+  let remoteBound: string | undefined = '/remote/workspace/alpha';
   const stubSession: NativeSession = {
     nativeId: 's1',
-    cwd: dir,
-    title: 'Remote',
+    cwd: nodeDir,
+    title: 'Remote Session',
     updatedAt: '2026-12-24T00:00:00.000Z',
     activity: { state: 'idle' },
   };
-  const ideAdapter: Adapter = {
-    agent: 'ide-sidecar',
-    supportsPierMcp: true,
-    boundCwd: '/remote/workspace/project',
-    list: async () => [stubSession],
-    lookup: async () => stubSession,
-    read: async () => ({ session: stubSession, access: { mode: 'reply' }, messages: [] }),
-    send: async (nativeId) => ({ nativeId }),
-    create: async () => ({ nativeId: 'r-1' }),
-  };
-  const cliAdapter: Adapter = {
+  const hubAdapter: Adapter = {
     agent: 'codex',
     supportsPierMcp: true,
     list: async () => [],
     lookup: async () => stubSession,
     read: async () => ({ session: stubSession, access: { mode: 'reply' }, messages: [] }),
     send: async (nativeId) => ({ nativeId }),
-    create: async () => ({ nativeId: 'r-2' }),
+    create: async () => ({ nativeId: 'h1' }),
   };
-  const nodeService = new PierService(
-    [
-      { adapter: ideAdapter, source: join(dir, 'ide'), label: 'IDE Sidecar' },
-      { adapter: cliAdapter, source: join(dir, 'cli'), label: 'Codex' },
-    ],
-    () => true,
-  );
+  const nodeAdapter: Adapter = {
+    agent: 'ide-sidecar',
+    supportsPierMcp: true,
+    boundCwd: () => remoteBound,
+    list: async () => [stubSession],
+    lookup: async () => stubSession,
+    read: async () => ({ session: stubSession, access: { mode: 'reply' }, messages: [] }),
+    send: async (nativeId) => ({ nativeId }),
+    create: async () => ({ nativeId: 'n1' }),
+  };
 
-  const identity = deviceNodeIdentity(
-    '11111111-1111-4111-8111-111111111111',
-    '22222222-2222-4222-8222-222222222222',
-    nodeService,
-    [],
-    false,
-  );
-  assert.deepEqual(identity.runtimeBoundCwds, {
-    'ide-sidecar': '/remote/workspace/project',
+  const hubDev = await startFederatedDevice(hubAdapter, hubDir, 'Hub', join(hubDir, 'src'));
+  const nodeDev = await startFederatedDevice(nodeAdapter, nodeDir, 'Node', join(nodeDir, 'src'));
+  t.after(async () => {
+    await nodeDev.node.close();
+    await hubDev.node.close();
+    await nodeDev.server.close();
+    await hubDev.server.close();
+    nodeDev.journal.close();
+    hubDev.journal.close();
+    nodeDev.store.close();
+    hubDev.store.close();
+    await rm(root, { recursive: true, force: true });
   });
 
-  // Verify FederatedService.remoteRuntimes surfaces boundCwd from hub link state.
-  const deviceId = '11111111-1111-4111-8111-111111111111';
-  const fakeHub = {
-    store: {
-      get: async (id: string) =>
-        id === deviceId ? { id: deviceId, name: 'Remote Box', sessions: [] } : undefined,
-    },
-    pierCreationSources: () =>
-      identity.creationSources.map((s) => ({
-        ...s,
-        label: identity.runtimeLabels[s.agent],
-      })),
-    runtimeWireApis: () => identity.runtimeWireApis,
-    runtimeBoundCwds: () => identity.runtimeBoundCwds,
-    supportsCreationControls: () => true,
-  } as unknown as DeviceHub;
+  const { link } = await hubDev.client.deviceInvitation(hubDev.url);
+  await nodeDev.client.joinDevice(link);
+  const remoteId = nodeDev.store.id;
+  await waitFor(() => hubDev.hub.online(remoteId), 'remote node online');
 
-  const fedJournal = new SendJournal(dir);
-  t.after(() => fedJournal.close());
-  const fed = new FederatedService([], () => true, fakeHub, fedJournal);
-  const remoteRuntimes = await fed.remoteRuntimes(deviceId);
-  assert.equal(
-    remoteRuntimes.find((r) => r.id === 'ide-sidecar')?.boundCwd,
-    '/remote/workspace/project',
-  );
-  assert.equal(remoteRuntimes.find((r) => r.id === 'codex')?.boundCwd, undefined);
+  // 1. Handshake snapshot + live RPC reports initial boundCwd.
+  const initial = await hubDev.client.runtimes({ deviceId: remoteId });
+  assert.equal(initial.find((r) => r.id === 'ide-sidecar')?.boundCwd, '/remote/workspace/alpha');
+
+  // 2. Remote IDE switches workspace while WebSocket stays connected -> Hub observes new boundCwd!
+  remoteBound = '/remote/workspace/beta';
+  const switched = await hubDev.client.runtimes({ deviceId: remoteId });
+  assert.equal(switched.find((r) => r.id === 'ide-sidecar')?.boundCwd, '/remote/workspace/beta');
+
+  // 3. Remote IDE sidecar closes / clears boundCwd -> Hub clears stale boundCwd!
+  remoteBound = undefined;
+  const cleared = await hubDev.client.runtimes({ deviceId: remoteId });
+  assert.equal(cleared.find((r) => r.id === 'ide-sidecar')?.boundCwd, undefined);
 });
 
 test(
-  'RuntimeBrokerServer projects and dynamically syncs Adapter.boundCwd across broker proxy',
+  'RuntimeBrokerServer projects and dynamically syncs Adapter.boundCwd across both success and error broker calls',
   unix,
   async (t) => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-bound-cwd-broker-')));
     const state = join(root, 'state');
     await mkdir(state, { mode: 0o700 });
     const boundFile = join(root, 'bound.txt');
+    const failListFile = join(root, 'fail-list.flag');
     await writeFile(boundFile, join(root, 'ws-initial'));
 
     const modPath = join(root, 'bound-broker-rt.mjs');
@@ -308,6 +368,7 @@ test(
       `import { existsSync, readFileSync } from 'node:fs';
 const root = ${JSON.stringify(root)};
 const boundFile = ${JSON.stringify(boundFile)};
+const failListFile = ${JSON.stringify(failListFile)};
 export default {
   protocolVersion: 1,
   hosting: 'broker',
@@ -323,7 +384,12 @@ export default {
           const v = readFileSync(boundFile, 'utf8').trim();
           return v || undefined;
         },
-        async list() { return []; },
+        async list() {
+          if (existsSync(failListFile)) {
+            throw new Error('sidecar temporarily offline');
+          }
+          return [];
+        },
         async lookup() { throw new Error('missing'); },
         async read() { throw new Error('missing'); },
         async send(id) { return { nativeId: id }; },
@@ -371,7 +437,7 @@ export default {
       join(root, 'ws-initial'),
     );
 
-    // Change bound directory on disk; next broker call refreshes capabilities automatically.
+    // 1. Success path refreshes boundCwd.
     await writeFile(boundFile, join(root, 'ws-switched'));
     await service.list();
     assert.equal(
@@ -379,9 +445,15 @@ export default {
       join(root, 'ws-switched'),
     );
 
-    // Clear bound directory; proxy must remove stale boundCwd rather than keeping old value.
+    // 2. Error path (adapter throws when sidecar stops and clears boundCwd) MUST still sync and clear proxy!
     await rm(boundFile, { force: true });
-    await service.list();
-    assert.equal(service.runtimeSources().find((r) => r.id === 'bound-rt')?.boundCwd, undefined);
+    await writeFile(failListFile, '1');
+    const erroredList = await service.list();
+    assert.ok(erroredList.issues.length > 0, 'list() should surface adapter error as issue');
+    assert.equal(
+      service.runtimeSources().find((r) => r.id === 'bound-rt')?.boundCwd,
+      undefined,
+      'broker error path must still clear stale boundCwd on proxy',
+    );
   },
 );

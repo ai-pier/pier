@@ -1,7 +1,7 @@
 import { readFederatedQuotaAttribution } from './federated-quota.ts';
+import { loadRemoteRuntimes } from './federated-runtimes.ts';
 import type { LocalQuotaService } from '@ai-pier/core';
 import {
-  agentName,
   PierError,
   nativeProviderId,
   normalizeReplySettings,
@@ -274,36 +274,7 @@ export class FederatedService extends PierService {
     });
   }
   async remoteRuntimes(deviceId: string): Promise<RuntimeSource[]> {
-    if (!(await this.hub.store.get(deviceId)))
-      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
-    const sources = this.hub.pierCreationSources(deviceId);
-    const reportedWires = this.hub.runtimeWireApis(deviceId);
-    const reportedBoundCwds = this.hub.runtimeBoundCwds(deviceId);
-    const supportsControls = this.hub.supportsCreationControls(deviceId);
-    const defaultWireFor = (agent: Agent): readonly ProviderWireApi[] | undefined =>
-      reportedWires?.[agent]?.length
-        ? reportedWires[agent]
-        : agent === 'codex'
-          ? ['openai-responses']
-          : agent === 'claude'
-            ? ['anthropic-messages']
-            : undefined;
-    const agentCounts = new Map<string, number>();
-    for (const source of sources)
-      agentCounts.set(source.agent, (agentCounts.get(source.agent) ?? 0) + 1);
-    return sources.map((source) => {
-      const supportedWireApis = defaultWireFor(source.agent);
-      return {
-        id: source.agent,
-        label: agentName(source.agent, source.label),
-        canCreate: true,
-        ...(agentCounts.get(source.agent) === 1 && { sourceBindingId: source.source }),
-        ...(supportsControls && { canListModels: true }),
-        ...(supportsControls && supportedWireApis?.length && { canFork: true }),
-        ...(supportedWireApis?.length && { supportedWireApis }),
-        ...(reportedBoundCwds?.[source.agent] && { boundCwd: reportedBoundCwds[source.agent] }),
-      };
-    });
+    return loadRemoteRuntimes(this.hub, deviceId);
   }
   async remoteCreateModels(
     deviceId: string,

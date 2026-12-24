@@ -99,7 +99,7 @@ async function setupBoundCwdApp(t: TestContext) {
       if (cwd !== workspaceDir && !cwd.startsWith(workspaceDir + '/')) {
         throw new PierError(
           'invalid_directory',
-          `Antigravity App Sidecar 当前绑定项目目录为 ${workspaceDir}，请在该目录下新建会话。`,
+          `Legacy IDE Sidecar 当前绑定项目目录为 ${workspaceDir}，请在该目录下新建会话。`,
           409,
         );
       }
@@ -440,4 +440,57 @@ test('boundCwd hint and invalid_directory recovery banner render cleanly in ligh
       await context.close();
     }
   }
+});
+
+test('Web NewSession hides mismatched-target failedSend banner and prevents double-click duplicate create submissions', async (t) => {
+  const ctx = await setupBoundCwdApp(t);
+  const context = await ctx.browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const page = await context.newPage();
+  t.after(() => context.close());
+
+  // 1. Seed a failedSend belonging to another device/runtime -> must NOT surface on local codex.
+  await page.addInitScript(
+    ({ promoDir, workspaceDir }) => {
+      localStorage.setItem('ai-pier.theme', 'light');
+      localStorage.setItem('ai-pier.showcase-lang', 'zh');
+      localStorage.setItem('ai-pier.last-agent', 'codex');
+      localStorage.setItem('ai-pier.last-cwd', promoDir);
+      localStorage.setItem(
+        'ai-pier.draft.home-composer',
+        JSON.stringify({
+          text: 'Draft text',
+          draftVersion: 'v1',
+          failedSend: {
+            message: `Legacy IDE Sidecar 当前绑定项目目录为 ${workspaceDir}，请在该目录下新建会话。`,
+            code: 'invalid_directory',
+            at: Date.now(),
+            boundCwd: workspaceDir,
+            agent: 'legacy-sidecar',
+            deviceId: 'remote-device-999',
+          },
+        }),
+      );
+    },
+    { promoDir: ctx.promoDir, workspaceDir: ctx.workspaceDir },
+  );
+  await page.goto(`${ctx.baseUrl}/?lang=zh#token=${encodeURIComponent(ctx.token)}`);
+  await page.getByTestId('home-composer').waitFor();
+  assert.equal(
+    await page.getByTestId('failed-send-banner').count(),
+    0,
+    'mismatched-target failedSend must not be rendered on another runtime/device',
+  );
+
+  // 2. Trigger invalid_directory on legacy-sidecar, switch to codex -> banner disappears & never sends to wrong target.
+  await selectRuntimeInPanel(page, 'legacy-sidecar');
+  await page.getByTestId('home-send').click();
+  await page.getByTestId('failed-send-retry').waitFor({ state: 'visible' });
+  await selectRuntimeInPanel(page, 'codex');
+  assert.equal(await page.getByTestId('failed-send-banner').count(), 0);
+
+  // 3. Rapid double-click on send button must submit at most once (synchronous submittingRef guard).
+  const beforeCount = ctx.createCalls.length;
+  await page.getByTestId('home-send').dblclick();
+  await page.waitForURL(/#session=/);
+  assert.equal(ctx.createCalls.length - beforeCount, 1);
 });

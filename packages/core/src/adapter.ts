@@ -280,8 +280,19 @@ export interface Adapter {
   close?(): Promise<void>;
 }
 
-export function resolveAdapterBoundCwd(adapter: Pick<Adapter, 'boundCwd'>): string | undefined {
-  const raw = typeof adapter.boundCwd === 'function' ? adapter.boundCwd() : adapter.boundCwd;
+export function resolveAdapterBoundCwd(
+  adapter: Pick<Adapter, 'boundCwd'> & { agent?: string },
+): string | undefined {
+  let raw: unknown;
+  try {
+    raw = typeof adapter.boundCwd === 'function' ? adapter.boundCwd() : adapter.boundCwd;
+  } catch (error) {
+    console.warn(
+      `[ai-pier] adapter boundCwd() failed${adapter.agent ? ` (${adapter.agent})` : ''}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return undefined;
+  }
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   return trimmed || undefined;

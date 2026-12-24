@@ -352,10 +352,10 @@ export function buildReloadRequiredError(status: BrokerStatus): PierError {
   let message: string;
   if (status.activeSessions > 0) {
     const scope = agents ? `（${agents}）` : '';
-    message = `该运行时的环境或配置已变更，当前有 ${status.activeSessions} 个托管中的活跃会话${scope}尚未结束。请运行 \`pier runtime status\` 查看阻塞会话，待其结束后运行 \`pier runtime reload\`（确认安全后可加 \`pier runtime reload --force\`）再新建或派生会话。`;
+    message = `该运行时已从当前配置移除，托管进程待重载，但当前仍有 ${status.activeSessions} 个活跃会话${scope}尚未结束。请运行 \`pier runtime status\` 查看阻塞会话，待其结束后运行 \`pier runtime reload\`（确认安全后可加 \`pier runtime reload --force\`）。`;
   } else if (status.unknownRuntimes > 0) {
     const scope = agents ? `（${agents}）` : '';
-    message = `该运行时的环境或配置已变更，部分运行时${scope}状态暂不可确认。请运行 \`pier runtime status\` 检查状态，稍后重试或运行 \`pier runtime reload\`（必要时 \`pier runtime reload --force\`）后再新建或派生会话。`;
+    message = `该运行时已从当前配置移除，托管进程待重载，部分运行时${scope}状态暂不可确认。请运行 \`pier runtime status\` 检查状态，稍后重试或运行 \`pier runtime reload\`（必要时 \`pier runtime reload --force\`）。`;
   } else if (
     status.activeOperations > 0 ||
     status.unsettledReceipts > 0 ||
@@ -363,10 +363,10 @@ export function buildReloadRequiredError(status: BrokerStatus): PierError {
     (status.pendingBindings ?? 0) > 0
   ) {
     message =
-      '该运行时的环境或配置已变更，仍有未完成操作或待确认事件。请运行 `pier runtime status` 查看进度，待收尾后运行 `pier runtime reload`（必要时 `pier runtime reload --force`）再新建或派生会话。';
+      '该运行时已从当前配置移除，托管进程待重载，仍有未完成操作或待确认事件。请运行 `pier runtime status` 查看进度，待收尾后运行 `pier runtime reload`（必要时 `pier runtime reload --force`）。';
   } else {
     message =
-      '该运行时的环境或配置已变更，运行时托管进程待重载。请运行 `pier runtime status` 确认状态并执行 `pier runtime reload`（必要时 `pier runtime reload --force`），重载完成后即可新建或派生会话。';
+      '该运行时已从当前配置移除，运行时托管进程待重载。请运行 `pier runtime status` 确认状态并执行 `pier runtime reload`（必要时 `pier runtime reload --force`）完成清理。';
   }
   return new PierError('runtime_reload_required', message, 409, undefined, details);
 }

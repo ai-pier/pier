@@ -113,6 +113,7 @@ export function buildFailedSendRecord(
   error: unknown,
   locale: 'zh' | 'en',
   requestId?: string,
+  target?: { agent?: string; deviceId?: string },
 ): FailedSendRecord {
   const unknownOutcome = isDeliveryUnknownError(error);
   const code = unknownOutcome
@@ -139,6 +140,8 @@ export function buildFailedSendRecord(
           rawMessage,
         )
       : undefined;
+  const agent = target?.agent?.trim() || undefined;
+  const deviceId = target?.deviceId;
   return {
     message: rawMessage || fallbackMessage,
     ...(code ? { code } : {}),
@@ -146,6 +149,8 @@ export function buildFailedSendRecord(
     ...(requestId ? { requestId } : {}),
     ...(details ? { details } : {}),
     ...(boundCwd ? { boundCwd } : {}),
+    ...(agent ? { agent } : {}),
+    ...(deviceId !== undefined ? { deviceId } : {}),
   };
 }
 

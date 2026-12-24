@@ -31,7 +31,7 @@ import { z } from 'zod';
 
 export { maxDeviceFrame } from './device-chunking.ts';
 export { connection, fromRpc, rpcError, rpcFailure } from './device-rpc.ts';
-export { maintenanceSchema } from './upgrade-state.ts';
+export { maintenanceKindSchema, maintenanceSchema, stripMaintenanceKind } from './upgrade-state.ts';
 export const uuid = z.string().uuid();
 export const localSessionId = z.string().regex(localSessionIdPattern).max(146);
 export const requestId = uuid;
@@ -78,6 +78,7 @@ export const deviceCapabilitiesSchema = z
     deviceStream: z.boolean().optional(),
     autoUpdateRpc: z.boolean().optional(),
     sessionUpsert: z.boolean().optional(),
+    runtimeBoundCwdsRpc: z.boolean().optional(),
   })
   .passthrough();
 export const pluginCallSchema = z

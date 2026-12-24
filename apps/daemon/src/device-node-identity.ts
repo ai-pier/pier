@@ -1,6 +1,7 @@
 import type { PierDevicePluginDescriptor } from '@ai-pier/core/plugin';
 import type { PierService } from '@ai-pier/core/service';
 import type { DeviceMaintenance } from '@ai-pier/core';
+import { stripMaintenanceKind } from './upgrade-state.ts';
 
 export function deviceNodeIdentity(
   deviceId: string,
@@ -15,7 +16,8 @@ export function deviceNodeIdentity(
   const runtimes = service.runtimeSources();
   const advertisedPlugins = allowPlugins ? plugins : [];
   return {
-    ...(notice && { maintenance: notice }),
+    ...(notice && { maintenance: stripMaintenanceKind(notice) }),
+    ...(notice?.kind && { maintenanceKind: notice.kind }),
     deviceId,
     hubId,
     version: 1,
@@ -40,6 +42,7 @@ export function deviceNodeIdentity(
       chunkedRpc: true,
       sendPermissionPolicy: true,
       sessionUpsert: true,
+      runtimeBoundCwdsRpc: true,
       pluginCall: allowPlugins,
       deviceStream: allowPlugins,
       modelCatalogRefresh,

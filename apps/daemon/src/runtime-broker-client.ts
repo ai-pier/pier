@@ -257,6 +257,7 @@ export class RuntimeBrokerClient {
       case 'broker.event':
       case 'broker.binding':
       case 'broker.operation':
+      case 'broker.capabilities':
         if (this.attaching) this.attaching.push(message);
         else return this.enqueue(message);
         break;
@@ -280,11 +281,7 @@ export class RuntimeBrokerClient {
     await this.request({ method: 'broker.syncHost', host: await this.snapshot() });
   }
 
-  /**
-   * Await any active handoff (planned replacement or unexpected-disconnect recovery).
-   * When `allowReconnect` is true and the link is disconnected, kicks off (or joins)
-   * one single-flight reconnect attempt before awaiting the barrier.
-   */
+  /** Await any active handoff; starts/joins single-flight reconnect when disconnected. */
   private async waitForReady(allowReconnect = true): Promise<void> {
     if (this.detaching) throw new BrokerDetachedError();
     if (allowReconnect && this.reconnect.isDisconnected) {
@@ -385,6 +382,9 @@ export class RuntimeBrokerClient {
             if (this.local.has(message.operation.requestId)) break;
             await this.reconcile(message.operation);
             this.acknowledge(message.operation.requestId);
+            break;
+          case 'broker.capabilities':
+            this.proxiesByAgent.get(message.agent)?.syncCapabilities(message.capabilities);
             break;
         }
       } catch (error) {

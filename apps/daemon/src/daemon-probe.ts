@@ -100,7 +100,9 @@ export function isLocalDaemonReachable(
   port: number,
   timeoutMs = DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS,
 ): Promise<boolean> {
-  const effectiveTimeoutMs = Math.max(1, Math.trunc(timeoutMs));
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs)
+    ? Math.max(1, Math.trunc(timeoutMs))
+    : DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS;
   return new Promise((resolve) => {
     let settled = false;
     const finish = (ok: boolean) => {

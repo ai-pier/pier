@@ -265,6 +265,7 @@ export function useNewSession({
     pending.current?.draftVersion ?? savedHomeDraft.current?.draftVersion ?? crypto.randomUUID(),
   );
   const pendingFiles = useRef(false);
+  const submittingRef = useRef(false);
   const promptRef = useRef<EditorHandle>(null);
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const voice = useDictation(
@@ -393,6 +394,7 @@ export function useNewSession({
       if (initialAgent !== undefined) setAgent(initialAgent);
       else if (preferredAgent) setAgent('');
       if (initialCwd !== undefined) {
+        clearAutoBoundCwd();
         setCwd(initialCwd);
         setCwdTouched(Boolean(initialCwd));
       }
@@ -421,6 +423,7 @@ export function useNewSession({
     initialText,
     preserveForm,
     changed,
+    clearAutoBoundCwd,
   ]);
 
   function selectRuntime(nextAgent: Agent) {
@@ -462,6 +465,7 @@ export function useNewSession({
   async function submit(options?: { cwd?: string }) {
     const submitCwd = (options?.cwd ?? cwd).trim();
     if (
+      submittingRef.current ||
       voice.active ||
       busy ||
       presets.applying ||
@@ -472,6 +476,7 @@ export function useNewSession({
     )
       return;
     if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
+    submittingRef.current = true;
     const effectivePierMcp = !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp);
     const submitNamespace = getDraftStorageNamespace();
     const submitRequestId = request.current;
@@ -592,7 +597,7 @@ export function useNewSession({
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
     } catch (cause) {
       if (getDraftStorageNamespace() !== submitNamespace) return;
-      const failed = buildFailedSendRecord(cause, locale, submitRequestId);
+      const failed = buildFailedSendRecord(cause, locale, submitRequestId, { agent, deviceId });
       if (!shouldKeepRequestIdOnFailure(cause)) {
         request.current = crypto.randomUUID();
       }
@@ -608,6 +613,7 @@ export function useNewSession({
       }
       setFailedSend(failed);
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   }

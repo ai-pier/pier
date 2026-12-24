@@ -3,9 +3,27 @@ export const INVALID_DIRECTORY_CODE = 'invalid_directory';
 const WINDOWS_DRIVE_ROOT_PATTERN = /^[A-Za-z]:\/$/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:(?:\/|$)/;
 
+function resolveSegments(rest: string, clampedToRoot: boolean): string[] {
+  const stack: string[] = [];
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!clampedToRoot) {
+        stack.push('..');
+      }
+      continue;
+    }
+    stack.push(part);
+  }
+  return stack;
+}
+
 /**
- * Normalize a workspace path for prefix comparison across POSIX and Windows
- * separators without ever guessing what a leading `~` expands to.
+ * Normalize a workspace path for lexical prefix comparison across POSIX and
+ * Windows separators, resolving `.` and `..` segments without crossing root or
+ * `~` boundaries and without ever guessing what a leading `~` expands to.
  */
 export function normalizeComparablePath(input: string): string {
   const trimmed = input.trim();
@@ -14,21 +32,27 @@ export function normalizeComparablePath(input: string): string {
   const isUnc = normalized.startsWith('//');
   if (isUnc) {
     normalized = '//' + normalized.slice(2).replace(/\/+/g, '/');
-  } else {
-    normalized = normalized.replace(/\/+/g, '/');
+    const stack = resolveSegments(normalized.slice(2), true);
+    return stack.length ? '//' + stack.join('/') : '//';
   }
+  normalized = normalized.replace(/\/+/g, '/');
   if (WINDOWS_DRIVE_PREFIX_PATTERN.test(normalized)) {
-    normalized = normalized[0]!.toUpperCase() + normalized.slice(1);
-    if (normalized.length === 2) normalized += '/';
+    const drive = normalized[0]!.toUpperCase() + ':/';
+    const rest = normalized.length > 2 ? normalized.slice(3) : '';
+    const stack = resolveSegments(rest, true);
+    return drive + stack.join('/');
   }
-  if (
-    normalized.length > 1 &&
-    normalized !== '//' &&
-    !WINDOWS_DRIVE_ROOT_PATTERN.test(normalized)
-  ) {
-    normalized = normalized.replace(/\/+$/, '');
+  if (normalized.startsWith('/')) {
+    const stack = resolveSegments(normalized.slice(1), true);
+    return '/' + stack.join('/');
   }
-  return normalized;
+  if (normalized === '~' || normalized.startsWith('~/')) {
+    const rest = normalized === '~' ? '' : normalized.slice(2);
+    const stack = resolveSegments(rest, true);
+    return stack.length ? '~/' + stack.join('/') : '~';
+  }
+  const stack = resolveSegments(normalized, false);
+  return stack.join('/') || '.';
 }
 
 function isTildePath(normalized: string): boolean {
@@ -58,7 +82,7 @@ export function isPathWithinBoundCwd(cwd: string, boundCwd: string): boolean {
 
 const BOUND_CWD_MESSAGE_PATTERNS: readonly RegExp[] = [
   /(?:绑定(?:项目|工作区)?目录(?:为|是)?)\s*[:：]?\s*["'`]?((?:\/|[A-Za-z]:[\\/]|~(?:\/|\\|$))[^，。；;\r\n"'`]+?)["'`]?(?=[，。；;]|$)/u,
-  /(?:bound(?:\s+(?:workspace|project))?\s+(?:directory|cwd)(?:\s+is)?)\s*[:：]?\s*["'`]?((?:\/|[A-Za-z]:[\\/]|~(?:\/|\\|$))[^，。；;\r\n"'`]+?)["'`]?(?=[，。；;]|,\s*(?:please|create|use)|$)/iu,
+  /(?:bound(?:\s+(?:workspace|project))?\s+(?:directory|cwd)(?:\s+is)?)\s*[:：]?\s*["'`]?((?:\/|[A-Za-z]:[\\/]|~(?:\/|\\|$))[^，。；;\r\n"'`]+?)["'`]?(?=\.(?:\s|$)|[，。；;]|,\s*(?:please|create|use|switch)|$)/iu,
 ];
 
 /**
@@ -83,4 +107,19 @@ export function extractBoundCwdFromError(
     if (extracted) return extracted;
   }
   return undefined;
+}
+
+/**
+ * Guard against replaying or surfacing a failed-send recovery action on a
+ * different `(deviceId, agent)` target than the one that originally failed.
+ * Legacy drafts without recorded target fields stay compatible.
+ */
+export function isFailedSendForTarget(
+  failedSend: { agent?: string; deviceId?: string } | undefined,
+  target: { agent: string; deviceId: string },
+): boolean {
+  if (!failedSend) return false;
+  if (failedSend.agent !== undefined && failedSend.agent !== target.agent) return false;
+  if (failedSend.deviceId !== undefined && failedSend.deviceId !== target.deviceId) return false;
+  return true;
 }

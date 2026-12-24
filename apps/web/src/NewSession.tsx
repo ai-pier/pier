@@ -7,7 +7,11 @@ import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
 import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
-import { extractBoundCwdFromError, INVALID_DIRECTORY_CODE } from './bound-cwd.ts';
+import {
+  extractBoundCwdFromError,
+  INVALID_DIRECTORY_CODE,
+  isFailedSendForTarget,
+} from './bound-cwd.ts';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import {
   aggregateRecentDirs,
@@ -107,10 +111,12 @@ export function NewSession(props: NewSessionProps) {
     (!text.trim() && !photos.length) ||
     (Boolean(deviceId) && !remoteAgents?.includes(agent));
   const submitDisabled = payloadSubmitDisabled || !cwd.trim();
+  const visibleFailedSend =
+    failedSend && isFailedSendForTarget(failedSend, { agent, deviceId }) ? failedSend : undefined;
   const recoveryBoundCwd =
-    failedSend?.code === INVALID_DIRECTORY_CODE
-      ? (failedSend.boundCwd ??
-        extractBoundCwdFromError(failedSend.details, failedSend.message) ??
+    visibleFailedSend?.code === INVALID_DIRECTORY_CODE
+      ? (visibleFailedSend.boundCwd ??
+        extractBoundCwdFromError(visibleFailedSend.details, visibleFailedSend.message) ??
         selectedRuntime?.boundCwd)
       : undefined;
 
@@ -166,10 +172,10 @@ export function NewSession(props: NewSessionProps) {
             }
           }}
         >
-          {failedSend && (
+          {visibleFailedSend && (
             <FailedSendBanner
               className="home-failed-send"
-              message={failedSend.message}
+              message={visibleFailedSend.message}
               retryLabel={
                 recoveryBoundCwd
                   ? isEn
@@ -180,10 +186,10 @@ export function NewSession(props: NewSessionProps) {
               retryDisabled={recoveryBoundCwd ? payloadSubmitDisabled : submitDisabled}
               isEn={isEn}
               footer={
-                failedSend.code === RUNTIME_RELOAD_REQUIRED_CODE && !deviceId ? (
+                visibleFailedSend.code === RUNTIME_RELOAD_REQUIRED_CODE && !deviceId ? (
                   <RuntimeReloadAction
                     client={client}
-                    details={failedSend.details}
+                    details={visibleFailedSend.details}
                     isEn={isEn}
                     variant="banner"
                     onReloaded={dismissFailedSend}
@@ -191,6 +197,7 @@ export function NewSession(props: NewSessionProps) {
                 ) : undefined
               }
               onRetry={() => {
+                if (!isFailedSendForTarget(visibleFailedSend, { agent, deviceId })) return;
                 if (recoveryBoundCwd) {
                   clearAutoBoundCwd();
                   setCwdTouched(true);

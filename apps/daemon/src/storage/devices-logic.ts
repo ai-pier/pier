@@ -1,4 +1,4 @@
-import { freshNotice, maintenanceSchema } from '../upgrade-state.ts';
+import { parseStoredMaintenance } from '../upgrade-state.ts';
 import { duringMaintenance } from '@ai-pier/core';
 import { messageIdentity } from './message-identity.ts';
 import { createHash, randomBytes } from 'node:crypto';
@@ -216,9 +216,7 @@ export interface RawDeviceRow {
 }
 
 export function mapDeviceRow(row: RawDeviceRow): PairedDevice {
-  const maintenance = row.maintenance
-    ? freshNotice(maintenanceSchema.parse(JSON.parse(String(row.maintenance))))
-    : undefined;
+  const maintenance = row.maintenance ? parseStoredMaintenance(String(row.maintenance)) : undefined;
   return {
     ...(maintenance && { maintenance }),
     id: String(row.id),

@@ -9,13 +9,43 @@ const versions = {
   targetVersion: versionSchema,
   expectedReturnSec: z.number().int().min(1).max(600),
 };
+export const maintenanceKindSchema = z.enum(['upgrade', 'restart']);
 export const maintenanceSchema = z.strictObject({
   ...versions,
   state: z.enum(['upgrading', 'restarting', 'rolled_back', 'failed']),
-  kind: z.enum(['upgrade', 'restart']).optional(),
+  kind: maintenanceKindSchema.optional(),
   at: z.iso.datetime(),
   message: z.string().max(256).optional(),
 }) satisfies z.ZodType<DeviceMaintenance>;
+
+/** Produce a legacy wire-safe maintenance payload accepted by older Hubs whose schema rejects `kind`. */
+export function stripMaintenanceKind(notice: DeviceMaintenance): Omit<DeviceMaintenance, 'kind'> {
+  const { kind: _kind, ...legacy } = notice;
+  return legacy;
+}
+
+/** Tolerant storage reader so forward/legacy maintenance rows never break device listing. */
+export function parseStoredMaintenance(raw: string): DeviceMaintenance | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    const strict = maintenanceSchema.safeParse(parsed);
+    if (strict.success) return freshNotice(strict.data);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const record = parsed as Record<string, unknown>;
+    const projected = maintenanceSchema.safeParse({
+      fromVersion: record.fromVersion,
+      targetVersion: record.targetVersion,
+      expectedReturnSec: record.expectedReturnSec,
+      state: record.state,
+      ...(maintenanceKindSchema.safeParse(record.kind).success ? { kind: record.kind } : {}),
+      at: record.at,
+      ...(record.message !== undefined ? { message: record.message } : {}),
+    });
+    return projected.success ? freshNotice(projected.data) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export const upgradeSchema = z.strictObject({
   ...versions,

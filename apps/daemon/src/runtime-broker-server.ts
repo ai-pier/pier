@@ -553,11 +553,23 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
           changed = true;
         }
       }
-      for (const id of hosted.keys()) {
-        if (!expectedRuntimes.some((expected) => expected.id === id)) changed = true;
+      for (const [id, loaded] of hosted) {
+        if (!expectedRuntimes.some((expected) => expected.id === id)) {
+          changed = true;
+          loaded.createBlocked = true;
+        }
       }
     }
     return descriptors;
+  }
+
+  function syncDescriptor(runtime: Hosted): Pick<BrokerBinding, 'adapter' | 'methods'> | undefined {
+    const latest = describe(runtime.binding, runtime.descriptor.mcpSources);
+    runtime.descriptor = latest;
+    const latestKey = capabilitiesKey(latest);
+    if (latestKey === runtime.syncedCapabilities) return undefined;
+    runtime.syncedCapabilities = latestKey;
+    return { adapter: latest.adapter, methods: latest.methods };
   }
 
   async function invoke(runtime: Hosted, call: BrokerCall): Promise<BrokerCallResult> {
@@ -590,26 +602,33 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
             : onStream,
       };
     }
-    const value = await Reflect.apply(adapter[method]!, adapter, args);
+    let value: unknown;
+    try {
+      value = await Reflect.apply(adapter[method]!, adapter, args);
+    } catch (error) {
+      const capabilities = syncDescriptor(runtime);
+      if (capabilities) client?.send({ method: 'broker.capabilities', agent, capabilities });
+      throw error;
+    }
     const result: BrokerCallResult = {
-      value: method === 'readImage' ? encodeBrokerImage(value) : value,
+      value: method === 'readImage' ? encodeBrokerImage(value as Uint8Array) : value,
     };
     if (issues.length) result.issues = issues;
 
     // Synchronous v1 accessors may use the runtime's own store or a different profile name.
     const sessions: NativeSession[] =
       method === 'list'
-        ? value
+        ? (value as NativeSession[])
         : method === 'lookup' || method === 'locate'
-          ? [value]
+          ? [value as NativeSession]
           : method === 'resolveNativeSession'
             ? value
-              ? [value]
+              ? [value as NativeSession]
               : []
             : method === 'read'
-              ? [value.session]
+              ? [(value as { session: NativeSession }).session]
               : method === 'readObserved'
-                ? [value.detail.session]
+                ? [(value as { detail: { session: NativeSession } }).detail.session]
                 : [];
     const legacy = adapter as Adapter & { dialogueMcpAccess?: Adapter['pierMcpAccess'] };
     if (
@@ -622,13 +641,8 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         provider: adapter.sessionProvider?.(nativeId),
       }));
     }
-    const latest = describe(runtime.binding, runtime.descriptor.mcpSources);
-    runtime.descriptor = latest;
-    const latestKey = capabilitiesKey(latest);
-    if (latestKey !== runtime.syncedCapabilities) {
-      runtime.syncedCapabilities = latestKey;
-      result.capabilities = { adapter: latest.adapter, methods: latest.methods };
-    }
+    const capabilities = syncDescriptor(runtime);
+    if (capabilities) result.capabilities = capabilities;
     return result;
   }
 
