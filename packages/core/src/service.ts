@@ -417,13 +417,16 @@ export class PierService {
     if (session.nativeId !== target.nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(session)) {
-      this.observeScopes.invalidateAndRememberFailure(
-        id,
-        this.ownership.generation,
-        scopeToken,
-        positiveSeq,
-      );
-      this.visibilityExcluded.add(id);
+      if (
+        this.observeScopes.invalidateAndRememberFailure(
+          id,
+          this.ownership.generation,
+          scopeToken,
+          positiveSeq,
+        )
+      ) {
+        this.visibilityExcluded.add(id);
+      }
       return notFound();
     }
     try {

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { PGlite } from '@electric-sql/pglite';
 import {
   PierError,
   type Adapter,
@@ -18,6 +19,7 @@ import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { createPostgresHubStorage } from '../apps/daemon/src/storage/postgres.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 
 const REMOTE_SOURCE = 'claude.' + 'a'.repeat(24);
@@ -345,4 +347,178 @@ test('remote dispatch consumes op-meta on sync success, blocks conflicting reque
   assert.equal(delegations.length, 1);
   assert.equal(delegations[0]!.goal, 'Original remote goal');
   assert.equal(delegations[0]!.supervisorSessionId, lead.sessionId);
+});
+
+test('POST /api/workspace/sessions shares remote op-meta lifecycle: 409 does not clobber, definite failure clears, lineage carries deviceId', async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pier-ws-remote-opmeta-')));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const remoteDeviceId = randomUUID();
+  const remoteToken = randomBytes(32).toString('base64url');
+  const localSessions = new Map<string, NativeDetail>();
+
+  const behavior: RemoteCallBehavior = { online: true };
+  const inst = await bootRemoteHarness(
+    stateDir,
+    remoteDeviceId,
+    remoteToken,
+    localSessions,
+    behavior,
+  );
+  t.after(async () => {
+    await inst.app.close();
+    inst.devices.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const api = new PierClient({ baseUrl: inst.baseUrl, token: inst.journal.token });
+  const sourceSession = await api.create('claude', dir, 'Source', randomUUID());
+
+  // 1. Timeout persists compact op-meta with ceiling, isolation, and lineage deviceId.
+  const timeoutReqId = randomUUID();
+  behavior.onCreate = async () => {
+    throw new PierError('delivery_unknown', 'remote timeout', 502);
+  };
+  const timeoutRes = await inst.app.inject({
+    method: 'POST',
+    url: '/api/workspace/sessions',
+    headers: { authorization: `Bearer ${inst.journal.token}`, 'content-type': 'application/json' },
+    payload: {
+      deviceId: remoteDeviceId,
+      agent: 'claude',
+      cwd: '/remote/ws-a',
+      text: 'continue remotely',
+      requestId: timeoutReqId,
+      pierMcp: 'read-write',
+      sourceSessionId: sourceSession.sessionId,
+      maxPermissionMode: 'plan',
+      visibility: 'hidden',
+      ephemeral: true,
+    },
+  });
+  assert.equal(timeoutRes.statusCode, 502);
+  const savedRaw = inst.journal.readSetting('op-meta:' + timeoutReqId);
+  assert.ok(savedRaw);
+  const savedMeta = JSON.parse(savedRaw) as {
+    maxPermissionMode?: string;
+    isolation?: { visibility?: string; ephemeral?: boolean };
+    sessionCreated?: { deviceId?: string; sourceSessionId?: string };
+  };
+  assert.equal(savedMeta.maxPermissionMode, 'plan');
+  assert.equal(savedMeta.isolation?.visibility, 'hidden');
+  assert.equal(savedMeta.sessionCreated?.deviceId, remoteDeviceId);
+  assert.equal(savedMeta.sessionCreated?.sourceSessionId, sourceSession.sessionId);
+
+  // 2. Conflicting replay with omitted maxPermissionMode/isolation gets 409 and never clobbers op-meta.
+  const conflictRes = await inst.app.inject({
+    method: 'POST',
+    url: '/api/workspace/sessions',
+    headers: { authorization: `Bearer ${inst.journal.token}`, 'content-type': 'application/json' },
+    payload: {
+      deviceId: remoteDeviceId,
+      agent: 'claude',
+      cwd: '/remote/ws-conflict',
+      text: 'hijack',
+      requestId: timeoutReqId,
+      pierMcp: 'read-write',
+      settings: { permissionMode: 'bypassPermissions' },
+    },
+  });
+  assert.equal(conflictRes.statusCode, 409);
+  assert.equal(inst.journal.readSetting('op-meta:' + timeoutReqId), savedRaw);
+
+  // 3. Definite remote rejection clears op-meta:<requestId> cleanly.
+  const failReqId = randomUUID();
+  behavior.onCreate = async () => {
+    throw new PierError('create_failed', 'remote failed', 500);
+  };
+  const failRes = await inst.app.inject({
+    method: 'POST',
+    url: '/api/workspace/sessions',
+    headers: { authorization: `Bearer ${inst.journal.token}`, 'content-type': 'application/json' },
+    payload: {
+      deviceId: remoteDeviceId,
+      agent: 'claude',
+      cwd: '/remote/ws-a',
+      text: 'will fail',
+      requestId: failReqId,
+      pierMcp: 'read-write',
+      maxPermissionMode: 'plan',
+    },
+  });
+  assert.equal(failRes.statusCode, 500);
+  assert.equal(inst.journal.readSetting('op-meta:' + failReqId), undefined);
+
+  // 4. Synchronous success applies lock/permission and consumes op-meta:<requestId>.
+  const okReqId = randomUUID();
+  const okNativeId = 'ws-ok-1';
+  const okLocalId = `${REMOTE_SOURCE}.${okNativeId}`;
+  const okRemoteId = `device.${remoteDeviceId}.${okLocalId}`;
+  behavior.onCreate = async () => ({ nativeId: okNativeId, sessionId: okLocalId });
+  const okRes = await inst.app.inject({
+    method: 'POST',
+    url: '/api/workspace/sessions',
+    headers: { authorization: `Bearer ${inst.journal.token}`, 'content-type': 'application/json' },
+    payload: {
+      deviceId: remoteDeviceId,
+      agent: 'claude',
+      cwd: '/remote/ws-a',
+      text: 'succeeds',
+      requestId: okReqId,
+      pierMcp: 'read-write',
+      maxPermissionMode: 'plan',
+      visibility: 'hidden',
+    },
+  });
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(inst.journal.readSetting('op-meta:' + okReqId), undefined);
+  assert.equal(inst.journal.sessionPermissionLock(okRemoteId)?.maxPermissionMode, 'plan');
+  assert.equal(inst.journal.sessionIsolation(okRemoteId)?.visibility, 'hidden');
+});
+
+test('PostgresJournal supports applyPendingOperationSecurity({ queueSessionCreated: false }) and clearPendingOperationSecurity', async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pier-pg-opmeta-')));
+  const db = new PGlite();
+  await db.waitReady;
+  const storage = createPostgresHubStorage({ stateDir: dir, executor: db });
+  await storage.init();
+  t.after(async () => {
+    await storage.close();
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const reqSync = randomUUID();
+  const sessionId = `device.${randomUUID()}.${REMOTE_SOURCE}.pg-1`;
+  await storage.journal.savePendingOperationSecurity(reqSync, {
+    permissionMode: 'plan',
+    maxPermissionMode: 'plan',
+    isolation: { visibility: 'hidden', ephemeral: true },
+    sessionCreated: {
+      agent: 'claude',
+      cwd: '/remote/pg',
+      deviceId: randomUUID(),
+      requestId: reqSync,
+      pierMcp: 'read-write',
+      pluginData: { matters: { matterId: randomUUID() } },
+    },
+  });
+
+  assert.equal(
+    await storage.journal.applyPendingOperationSecurity(reqSync, sessionId, {
+      queueSessionCreated: false,
+    }),
+    true,
+  );
+  assert.equal(await storage.journal.applyPendingOperationSecurity(reqSync, sessionId), false);
+  assert.equal((await storage.journal.sessionPermissionLock(sessionId))?.maxPermissionMode, 'plan');
+  assert.equal(await storage.journal.sessionPermissionMode(sessionId), 'plan');
+  assert.equal((await storage.journal.sessionIsolation(sessionId))?.visibility, 'hidden');
+  assert.deepEqual(await storage.journal.listPendingSessionCreated?.(), []);
+
+  const reqClear = randomUUID();
+  await storage.journal.savePendingOperationSecurity(reqClear, { permissionMode: 'plan' });
+  assert.equal(await storage.journal.clearPendingOperationSecurity(reqClear), true);
+  assert.equal(await storage.journal.clearPendingOperationSecurity(reqClear), false);
+  assert.equal(await storage.journal.applyPendingOperationSecurity(reqClear, sessionId), false);
 });

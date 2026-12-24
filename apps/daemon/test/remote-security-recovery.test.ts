@@ -193,8 +193,13 @@ test('B05: remote workspace create passes the ceiling to the node and reconciles
   let capturedPayload: Record<string, unknown> | undefined;
   Object.defineProperty(env.service, 'createRemoteSession', {
     configurable: true,
-    value: async (_device: string, input: Record<string, unknown>) => {
+    value: async (
+      _device: string,
+      input: Record<string, unknown>,
+      options?: { beforeDispatch?: () => void | Promise<void> },
+    ) => {
       capturedPayload = input;
+      await options?.beforeDispatch?.();
       throw new PierError('delivery_unknown', '远程节点响应超时', 502);
     },
   });

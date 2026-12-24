@@ -41,10 +41,13 @@ export interface WorktreeGitFailureDetails {
 }
 
 const MAX_GIT_STDERR_CHARS = 240;
+const MAX_GIT_STDERR_SCAN_CHARS = 8_192;
 
 export function sanitizeGitStderr(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  let text = raw
+  const bounded =
+    raw.length > MAX_GIT_STDERR_SCAN_CHARS ? raw.slice(0, MAX_GIT_STDERR_SCAN_CHARS) : raw;
+  let text = bounded
     .replace(/\r?\n+/g, ' | ')
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -59,7 +62,8 @@ export function sanitizeGitStderr(raw: unknown): string | undefined {
     .replace(/\/data\d+\/home\/[^/\s'"`\\,;:)}\]]+/g, '~')
     .replace(/\/home\/[^/\s'"`\\,;:)}\]]+/g, '~')
     .replace(/\/Users\/[^/\s'"`\\,;:)}\]]+/g, '~')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/]+@/gi, '$1<redacted>@')
+    .replace(/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/]+@/gi, '$1<redacted>@')
+    .replace(/(authorization\s*[:=]\s*digest\s+)[^|]+?(?=\s*(?:\||$))/gi, '$1<redacted>')
     .replace(/(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest)\s+)?)\S+/gi, '$1<redacted>')
     .replace(/(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>')
     .replace(/((?:token|password|passwd|secret|api[_-]?key)\s*[:=]\s*)\S+/gi, '$1<redacted>');

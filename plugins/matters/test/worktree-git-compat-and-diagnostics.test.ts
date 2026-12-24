@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { PierError } from '@ai-pier/core';
@@ -200,6 +201,23 @@ test('sanitizeGitStderr redacts all credential forms, preserves UTF-16 surrogate
   assert.match(redactedUrls, /https:\/\/<redacted>@git\.example\.com/);
   assert.match(redactedUrls, /ssh:\/\/<redacted>@host\.example\.org/);
   assert.match(redactedUrls, /git\+https:\/\/<redacted>@code\.example\.net/);
+
+  const digestSample =
+    'Authorization: Digest username="alice", realm="git", nonce="secret-nonce", response="deadbeef1234"\nfatal: auth failed';
+  const redactedDigest = sanitizeGitStderr(digestSample);
+  assert.ok(redactedDigest);
+  assert.equal(redactedDigest.includes('secret-nonce'), false);
+  assert.equal(redactedDigest.includes('deadbeef1234'), false);
+  assert.match(redactedDigest, /Authorization: Digest <redacted> \| fatal: auth failed/);
+
+  // ReDoS guard: 100k-char adversarial inputs must sanitize in linear time (well under 200ms).
+  const startMs = performance.now();
+  const hugeNoScheme = sanitizeGitStderr('a'.repeat(100_000) + '://user:pass@host/repo');
+  const hugeNoAt = sanitizeGitStderr('https://' + 'a'.repeat(100_000));
+  const elapsedMs = performance.now() - startMs;
+  assert.ok(hugeNoScheme && hugeNoScheme.length <= 240);
+  assert.ok(hugeNoAt && hugeNoAt.length <= 240);
+  assert.ok(elapsedMs < 200, `sanitizeGitStderr took ${elapsedMs.toFixed(1)}ms on 100k input`);
 
   // Long string with an emoji (surrogate pair) straddling the 240-char truncation cut.
   const withSurrogateAtCut = 'a'.repeat(238) + '🚀' + 'z'.repeat(20);

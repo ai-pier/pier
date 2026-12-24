@@ -7,6 +7,7 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { SessionCreatedInfo } from '@ai-pier/core/plugin';
+import type { CollaborativeCreation, RemoteCreationSecurity } from '../create-session.ts';
 import { FederatedService } from '../federated-service.ts';
 import type { JournalStorage, PendingOperationSecurity } from '../storage/types.ts';
 
@@ -25,9 +26,86 @@ function isDefiniteRemoteCreateFailure(error: unknown): boolean {
   return error.status !== 502 && error.status !== 503 && error.status !== 504;
 }
 
-export interface RemotePluginSessionDeps {
+function compactPendingSecurity(
+  meta?: PendingOperationSecurity,
+): PendingOperationSecurity | undefined {
+  if (!meta) return undefined;
+  const cleaned: PendingOperationSecurity = {
+    ...(meta.permissionMode !== undefined && { permissionMode: meta.permissionMode }),
+    ...(meta.permissionRevision !== undefined && { permissionRevision: meta.permissionRevision }),
+    ...(meta.maxPermissionMode !== undefined && { maxPermissionMode: meta.maxPermissionMode }),
+    ...(meta.isolation !== undefined && { isolation: meta.isolation }),
+    ...(meta.sessionCreated !== undefined && { sessionCreated: meta.sessionCreated }),
+    ...(meta.humanSend !== undefined && { humanSend: meta.humanSend }),
+  };
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+export interface RemoteSessionCreateDeps {
   service: PierService;
   journal: JournalStorage;
+}
+
+/**
+ * Single lifecycle state machine for remote session creation `op-meta:<requestId>`,
+ * shared by plugin host creation and `/api/workspace/sessions`:
+ * - Filter out `undefined` keys and persist `op-meta:<requestId>` ONLY inside
+ *   `beforeDispatch`, after device/capability checks and `registerOperation`
+ *   conflict validation succeed.
+ * - Clear `op-meta:<requestId>` on definite remote rejections (never on
+ *   `delivery_unknown` / 502 / 503 / 504 or in-progress conflicts).
+ * - Atomically consume `op-meta:<requestId>` via `applyPendingOperationSecurity`
+ *   on synchronous settlement so `settings` never leaks and later polls cannot replay it.
+ */
+export async function createRemoteSessionWithPendingSecurity(
+  deps: RemoteSessionCreateDeps,
+  input: {
+    deviceId: string;
+    creation: CollaborativeCreation & RemoteCreationSecurity;
+    pendingSecurity?: PendingOperationSecurity;
+  },
+): Promise<{ receipt: Receipt; consumedPending: boolean }> {
+  if (!(deps.service instanceof FederatedService)) {
+    throw new PierError('device_not_found', '设备不存在。', 404);
+  }
+  const pendingMeta = compactPendingSecurity(input.pendingSecurity);
+  let savedPending = false;
+  let receipt: Receipt;
+  try {
+    receipt = await deps.service.createRemoteSession(
+      input.deviceId,
+      input.creation,
+      pendingMeta
+        ? {
+            beforeDispatch: async () => {
+              await deps.journal.savePendingOperationSecurity(
+                input.creation.requestId,
+                pendingMeta,
+              );
+              savedPending = true;
+            },
+          }
+        : undefined,
+    );
+  } catch (error) {
+    if (savedPending && isDefiniteRemoteCreateFailure(error)) {
+      await deps.journal.clearPendingOperationSecurity(input.creation.requestId);
+    }
+    throw error;
+  }
+
+  const consumedPending =
+    receipt.sessionId && pendingMeta
+      ? await deps.journal.applyPendingOperationSecurity(
+          input.creation.requestId,
+          receipt.sessionId,
+          { queueSessionCreated: false },
+        )
+      : false;
+  return { receipt, consumedPending };
+}
+
+export interface RemotePluginSessionDeps extends RemoteSessionCreateDeps {
   notifySessionCreated: (event: SessionCreatedInfo) => Promise<void>;
 }
 
@@ -43,22 +121,10 @@ export interface RemotePluginSessionInput {
   pluginData?: Record<string, unknown>;
 }
 
-/**
- * Create a remote session for a plugin host call with a single lifecycle state machine
- * for `op-meta:<requestId>`:
- * - Persist pending security & `sessionCreated` ONLY inside `beforeDispatch`, after
- *   device/capability checks and `registerOperation` conflict validation succeed.
- * - Clear `op-meta:<requestId>` on definite remote rejections (never on `delivery_unknown`).
- * - Atomically consume `op-meta:<requestId>` via `applyPendingOperationSecurity` on
- *   synchronous settlement so `settings` never leaks and later operation polls cannot replay it.
- */
 export async function createRemotePluginSession(
   deps: RemotePluginSessionDeps,
   input: RemotePluginSessionInput,
 ): Promise<Receipt> {
-  if (!(deps.service instanceof FederatedService)) {
-    throw new PierError('device_not_found', '设备不存在。', 404);
-  }
   const permissionMode = input.settings?.permissionMode;
   const remotePierMcp: PierMcpAccess = input.pierMcp ?? 'read-write';
   const sessionCreated = input.pluginData
@@ -71,51 +137,25 @@ export async function createRemotePluginSession(
         pluginData: input.pluginData,
       }
     : undefined;
-  const pendingMeta: PendingOperationSecurity | undefined =
-    permissionMode || sessionCreated
-      ? {
-          ...(permissionMode && { permissionMode }),
-          ...(sessionCreated && { sessionCreated }),
-        }
-      : undefined;
-
-  let savedPending = false;
-  let receipt: Receipt;
-  try {
-    receipt = await deps.service.createRemoteSession(
-      input.deviceId,
-      {
-        agent: input.agent,
-        cwd: input.cwd,
-        text: input.text,
-        requestId: input.requestId,
-        pierMcp: remotePierMcp,
-        ...(input.restrictedPluginId && { restrictedPluginId: input.restrictedPluginId }),
-        ...(input.settings && { settings: input.settings }),
-      },
-      pendingMeta
-        ? {
-            beforeDispatch: async () => {
-              await deps.journal.savePendingOperationSecurity(input.requestId, pendingMeta);
-              savedPending = true;
-            },
-          }
-        : undefined,
-    );
-  } catch (error) {
-    if (savedPending && isDefiniteRemoteCreateFailure(error)) {
-      await deps.journal.clearPendingOperationSecurity(input.requestId);
-    }
-    throw error;
-  }
+  const { receipt, consumedPending } = await createRemoteSessionWithPendingSecurity(deps, {
+    deviceId: input.deviceId,
+    creation: {
+      agent: input.agent,
+      cwd: input.cwd,
+      text: input.text,
+      requestId: input.requestId,
+      pierMcp: remotePierMcp,
+      ...(input.restrictedPluginId && { restrictedPluginId: input.restrictedPluginId }),
+      ...(input.settings && { settings: input.settings }),
+    },
+    pendingSecurity: {
+      ...(permissionMode && { permissionMode }),
+      ...(sessionCreated && { sessionCreated }),
+    },
+  });
 
   if (receipt.sessionId) {
-    const consumed = pendingMeta
-      ? await deps.journal.applyPendingOperationSecurity(input.requestId, receipt.sessionId, {
-          queueSessionCreated: false,
-        })
-      : false;
-    if (!consumed && permissionMode) {
+    if (!consumedPending && permissionMode) {
       await deps.journal.rememberSessionPermissionMode(receipt.sessionId, permissionMode);
     }
     await deps.notifySessionCreated({

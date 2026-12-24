@@ -235,7 +235,7 @@ export class ObserveScopeCache {
           }
           return;
         }
-        this.remember(scope, generation(), capturedToken);
+        this.remember(scope, effectiveGeneration, capturedToken);
         if (!isVisible(scope)) return;
         for (const item of record.queue) onVisible(id, item);
       },
