@@ -1,6 +1,15 @@
 @import './fonts/faces.css';
 @import '@ai-pier/vue/styles.css';
 
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+}
+
 body {
   margin: 0;
   background: var(--pier-preset-canvas, light-dark(#ffffff, #14171e));

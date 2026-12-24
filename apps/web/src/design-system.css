@@ -74,6 +74,7 @@
   --pier-mono: var(--font-mono);
   --pier-surface: var(--bg-canvas);
   --pier-surface-elevated: var(--bg-elevated);
+  --pier-sidebar-surface: var(--bg-rail);
   --pier-text: var(--ink-primary);
   --pier-muted: var(--ink-muted);
   --pier-work-ink: var(--ink-secondary);
@@ -164,6 +165,7 @@
 
   --pier-surface: var(--bg-canvas);
   --pier-surface-elevated: var(--bg-elevated);
+  --pier-sidebar-surface: var(--bg-rail);
   --pier-text: var(--ink-primary);
   --pier-muted: var(--ink-muted);
   --pier-work-ink: var(--ink-secondary);

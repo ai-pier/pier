@@ -347,6 +347,10 @@ test(
     <button type="button" class="auto-update-banner-btn is-primary" data-testid="auto-update-primary">立即更新</button>
   </div>
 
+  <div style="position: relative; width: 40px; height: 40px;">
+    <span class="rail-btn-badge" data-testid="rail-badge">3</span>
+  </div>
+
   <div class="matter-delegation-compact" data-testid="compact-bar">
     <button type="button" class="matter-delegation-compact-head" data-testid="compact-head">
       <span class="matter-delegation-compact-summary"><strong>托管执行中</strong><code>fix/dark</code><span>· 排查暗色白条</span></span>
@@ -362,6 +366,9 @@ test(
   <div class="matter-intake-undo-bar" data-testid="undo-bar">已归入事项</div>
 
   <div class="matter-settings-card" data-testid="settings-card">
+    <button type="button" class="matter-settings-switch" role="switch" aria-checked="false" data-testid="settings-switch-off">
+      <span class="matter-settings-switch-thumb" data-testid="settings-switch-thumb-off"></span>
+    </button>
     <div class="matter-settings-prompt-field">
       <textarea data-testid="settings-textarea">Prompt text</textarea>
     </div>
@@ -421,6 +428,7 @@ test(
       'intake-primary',
       'handover-primary',
       'import-primary',
+      'rail-badge',
     ];
 
     for (const theme of ['dark', 'light'] as const) {
@@ -457,6 +465,104 @@ test(
           assert.ok(
             ratio >= 4.5,
             `${label} [${id}]: primary button contrast ${ratio.toFixed(2)} < 4.5 (${colors.rawFg} on ${colors.rawBg})`,
+          );
+        }
+
+        const switchTrack = await readEffectiveColors(page, '[data-testid="settings-switch-off"]');
+        const switchThumb = await readEffectiveColors(
+          page,
+          '[data-testid="settings-switch-thumb-off"]',
+        );
+        const thumbDelta = Math.abs(
+          relativeLuminance(switchThumb.bg) - relativeLuminance(switchTrack.bg),
+        );
+        if (theme === 'dark') {
+          assert.ok(
+            thumbDelta >= 0.5,
+            `${label}: unchecked switch thumb must stand out clearly on dark track (delta=${thumbDelta.toFixed(3)})`,
+          );
+        }
+
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        assert.ok(overflow <= 1, `${label}: horizontal overflow ${overflow}px`);
+        await page.close();
+      }
+    }
+  },
+);
+
+test(
+  'standalone /vue/ preview stylesheet renders dark/light canvas and controls with WCAG >= 4.5 contrast without design-system.css (1440x900 & 390x844)',
+  { timeout: 90_000 },
+  async (t) => {
+    const vuePreviewCss = await bundleCss('apps/web/src/vue-preview.css');
+    const browser: Browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox'],
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const html = (theme: 'dark' | 'light') => `<!doctype html>
+<html lang="zh-CN" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <style>${vuePreviewCss}</style>
+</head>
+<body>
+  <main class="vue-preview" data-testid="vue-root">
+    <header class="vue-preview-header" data-testid="vue-header">
+      <h1 data-testid="vue-title">Vue 独立预览页</h1>
+      <p class="vue-preview-notice" data-testid="vue-notice">不加载 design-system.css 也能正常适配亮暗色</p>
+      <a href="#preview" data-testid="vue-link">查看源码</a>
+    </header>
+    <div class="vue-preview-history-bar">
+      <div class="vue-preview-history-error" data-testid="vue-history-error">
+        <span>加载历史失败</span>
+        <button type="button" class="vue-preview-history-retry" data-testid="vue-history-retry">重试</button>
+      </div>
+      <button type="button" class="vue-preview-history is-fallback" data-testid="vue-history-fallback">加载更早消息</button>
+    </div>
+  </main>
+</body>
+</html>`;
+
+    for (const theme of ['dark', 'light'] as const) {
+      for (const viewport of [DESKTOP, MOBILE]) {
+        const label = `vue-preview ${theme} ${viewport.width}x${viewport.height}`;
+        const page = await browser.newPage({ viewport });
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setContent(html(theme), { waitUntil: 'load' });
+
+        const bodyColors = await readEffectiveColors(page, 'body');
+        const bodyLum = relativeLuminance(bodyColors.bg);
+        if (theme === 'dark') {
+          assert.ok(
+            bodyLum < 0.15,
+            `${label}: dark body canvas must be dark (lum < 0.15), got ${bodyColors.rawBg} (lum=${bodyLum.toFixed(3)})`,
+          );
+        } else {
+          assert.ok(
+            bodyLum > 0.7,
+            `${label}: light body canvas must be light (lum > 0.7), got ${bodyColors.rawBg} (lum=${bodyLum.toFixed(3)})`,
+          );
+        }
+
+        for (const selector of [
+          '[data-testid="vue-title"]',
+          '[data-testid="vue-notice"]',
+          '[data-testid="vue-link"]',
+          '[data-testid="vue-history-error"]',
+          '[data-testid="vue-history-retry"]',
+          '[data-testid="vue-history-fallback"]',
+        ]) {
+          const colors = await readEffectiveColors(page, selector);
+          const ratio = contrastRatio(colors.bg, colors.fg);
+          assert.ok(
+            ratio >= 4.5,
+            `${label} ${selector}: contrast ${ratio.toFixed(2)} < 4.5 (${colors.rawFg} on ${colors.rawBg})`,
           );
         }
 

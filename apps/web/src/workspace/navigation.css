@@ -266,8 +266,8 @@
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-pill);
-  background: var(--dot-danger);
-  color: #ffffff;
+  background: var(--tone-danger);
+  color: var(--ink-inverse);
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
