@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginResourceAction } from '@ai-pier/core/plugin';
 import { CronEngine } from './engine.ts';
+import { registerCronHandoverRebind } from './handover-rebind.ts';
 import {
   cronKinds,
   cronLimits,
@@ -129,6 +130,15 @@ export async function registerCronServer(
     store = new CronStore(host.stateDir, { dataDir: options.dataDir });
   }
   const engine = new CronEngine(store, host, options);
+  const handoverRebind = registerCronHandoverRebind({
+    store,
+    host,
+    now: options.now,
+    async onRebound() {
+      await engine.armTimer();
+      host.notifyWorkspaceChange();
+    },
+  });
 
   async function requireAuthenticatedPrincipal(req: FastifyRequest) {
     const principal = host.getRequestPrincipal(req);
@@ -338,6 +348,7 @@ export async function registerCronServer(
     store,
     engine,
     async close() {
+      await handoverRebind.close();
       await engine.close();
     },
   };

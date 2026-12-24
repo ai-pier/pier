@@ -25,6 +25,8 @@ import {
   type UsageSummaryQuery,
   type UsageTimeseriesQuery,
 } from './model.ts';
+import { withDiskSnapshot } from './session-health.ts';
+import { probeSessionDiskAsync } from './session-health-disk.ts';
 import { UsageStore } from './store.ts';
 import { PostgresUsageStore } from './store-postgres.ts';
 import type { UsageStoreLike } from './store-types.ts';
@@ -502,7 +504,7 @@ export async function registerUsageServer(
             visibleSessionIds: principal.role === 'admin' ? undefined : [req.params.sessionId],
             localDeviceId: localDevice.id,
           });
-          return await store.querySession(req.params.sessionId, {
+          const sessionResp = await store.querySession(req.params.sessionId, {
             includeSubagents: parseBool(req.query.includeSubagents, true),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
             ...(normalizedDevice && { device: normalizedDevice }),
@@ -511,6 +513,22 @@ export async function registerUsageServer(
             devicesById: deviceSnap.devicesById,
             devices: deviceSnap.devices,
           });
+          if (sessionResp.health && store.getSessionSourceInfo) {
+            try {
+              const sourceInfo = await store.getSessionSourceInfo(req.params.sessionId, {
+                ...(normalizedDevice && { device: normalizedDevice }),
+              });
+              if (sourceInfo?.sourceFile) {
+                const liveDisk = await probeSessionDiskAsync(sourceInfo);
+                if (liveDisk.bytes > 0 || liveDisk.storageKind !== 'unknown') {
+                  sessionResp.health = withDiskSnapshot(sessionResp.health, liveDisk);
+                }
+              }
+            } catch {
+              /* fail-safe: keep watermark-derived health without blocking session endpoint */
+            }
+          }
+          return sessionResp;
         },
       );
 

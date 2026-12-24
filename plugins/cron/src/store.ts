@@ -14,6 +14,7 @@ import {
   type CronRunTrigger,
   type CronTargetMode,
 } from './model.ts';
+import type { RebindSessionJobsInput, ReboundCronJob } from './store-types.ts';
 
 export const cronDatabaseFile = 'cron.sqlite';
 
@@ -510,6 +511,57 @@ export class CronStore {
     params.push(id);
     this.db.prepare(`UPDATE cron_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
     return this.getJob(id);
+  }
+
+  rebindEnabledJobsForSessions(input: RebindSessionJobsInput): ReboundCronJob[] {
+    this.ensureOpen();
+    const fromIds = [
+      ...new Set(input.fromSessionIds.filter((id) => id && id !== input.toSessionId)),
+    ];
+    if (fromIds.length === 0) return [];
+
+    const placeholders = fromIds.map(() => '?').join(', ');
+    const ownerClause = input.ownerId !== null ? 'owner_id = ?' : 'owner_id IS NULL';
+    const baseParams: SQLInputValue[] =
+      input.ownerId !== null ? [...fromIds, input.ownerId] : [...fromIds];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const matched = this.db
+        .prepare(
+          `SELECT id, session_id
+           FROM cron_jobs
+           WHERE enabled = 1
+             AND target_mode = 'existing-session'
+             AND session_id IN (${placeholders})
+             AND ${ownerClause}
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(...baseParams) as Array<{ id: string; session_id: string }>;
+
+      if (matched.length === 0) {
+        this.db.exec('COMMIT');
+        return [];
+      }
+
+      const updateStmt = this.db.prepare(
+        `UPDATE cron_jobs
+         SET session_id = ?, updated_at = ?
+         WHERE id = ?`,
+      );
+      for (const row of matched) {
+        updateStmt.run(input.toSessionId, input.nowIso, row.id);
+      }
+      this.db.exec('COMMIT');
+      return matched.map((row) => ({
+        jobId: row.id,
+        fromSessionId: row.session_id,
+        toSessionId: input.toSessionId,
+      }));
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   deleteJob(id: string): boolean {

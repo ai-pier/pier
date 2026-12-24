@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { UsageSessionResponse, UsageSummaryResponse } from '../model.ts';
+import { SessionHealthCard } from './SessionHealthCard.tsx';
 import {
   detectBrowserTimezone,
   formatExactNumber,
@@ -117,6 +118,8 @@ export function PierUsageSessionPane({
 
       {sessionId && t && t.callCount > 0 ? (
         <>
+          {sessionData.health && <SessionHealthCard health={sessionData.health} locale={locale} />}
+
           <div className="pier-usage-sp-grid">
             <div className="pier-usage-sp-stat">
               <span className="pier-usage-sp-stat-label">{isEn ? 'Total' : '总计'}</span>

@@ -9,8 +9,10 @@ export { QuotaClient } from '../quota-client.ts';
 export { PierUsageDashboard, type PierUsageDashboardProps } from './PierUsageDashboard.tsx';
 export { PierUsageBadge, type PierUsageBadgeProps } from './PierUsageBadge.tsx';
 export { PierUsageSessionPane, type PierUsageSessionPaneProps } from './PierUsageSessionPane.tsx';
+export { SessionHealthCard, type SessionHealthCardProps } from './SessionHealthCard.tsx';
 export {
   resolveUsageClient,
+  formatBytes,
   formatTokens,
   formatPercent,
   formatDeviceSyncStatus,
@@ -21,6 +23,15 @@ export {
 } from './format.ts';
 export { UsageClient, type UsageJsonClient } from '../client.ts';
 export type {
+  SessionHealthActiveContextDimension,
+  SessionHealthCompactionDimension,
+  SessionHealthDimensionKey,
+  SessionHealthDiskDimension,
+  SessionHealthLevel,
+  SessionHealthLifecycleDimension,
+  SessionHealthReason,
+  SessionHealthStorageKind,
+  SessionHealthSummary,
   UsageAccuracy,
   UsageBreakdownResponse,
   UsageChannelInfo,

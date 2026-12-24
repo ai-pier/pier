@@ -41,6 +41,22 @@
   opacity: 0.45;
 }
 
+.pier-usage-badge-health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.pier-usage-badge-health-dot.is-warn {
+  background: var(--dot-attention, var(--pier-warning));
+}
+
+.pier-usage-badge-health-dot.is-retire {
+  background: var(--dot-danger, var(--pier-danger));
+}
+
 /* Inside a session header the badge follows the shared header control height
    so it lines up with the neighbouring triggers; standalone badges keep the
    compact size above. */
@@ -170,4 +186,192 @@
 .pier-usage-sp-call-meta {
   font-size: 10.5px;
   color: var(--pu-muted);
+}
+
+/* Session Health Card (Restrained, Quiet Telemetry) */
+.pier-usage-health-card {
+  gap: 10px;
+  background: var(--pier-surface-elevated, var(--pu-surface));
+  border-color: var(--pier-border, var(--pu-border));
+}
+
+.pier-usage-health-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pier-usage-health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 20px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill, 999px);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.pier-usage-health-pill.is-healthy {
+  background: var(--pier-success-bg, var(--pu-good-bg));
+  color: var(--pier-success, var(--pu-good-ink));
+}
+
+.pier-usage-health-pill.is-warn {
+  background: var(--pier-warning-bg, var(--pu-warn-bg));
+  color: var(--pier-warning, var(--pu-warn-ink));
+}
+
+.pier-usage-health-pill.is-retire {
+  background: var(--pier-danger-bg, var(--pu-err-bg));
+  color: var(--pier-danger, var(--pu-err-ink));
+}
+
+.pier-usage-health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.pier-usage-health-dot.is-healthy {
+  background: var(--dot-running, var(--pu-dot-good));
+}
+
+.pier-usage-health-dot.is-warn {
+  background: var(--dot-attention, var(--pu-dot-warn));
+}
+
+.pier-usage-health-dot.is-retire {
+  background: var(--dot-danger, var(--pu-dot-err));
+}
+
+.pier-usage-health-advice {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary, var(--pu-ink-2));
+  overflow-wrap: anywhere;
+}
+
+.pier-usage-health-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pier-usage-health-dim {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--border-subtle, var(--pu-border));
+  background: var(--pier-subtle-fill, var(--pu-subtle));
+}
+
+.pier-usage-health-dim-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pier-usage-health-dim-label {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--pier-muted, var(--pu-muted));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-usage-health-dim-val {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--pier-text, var(--pu-ink));
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.pier-usage-health-dim-ratio {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--pier-muted, var(--pu-muted));
+}
+
+.pier-usage-health-dim-sub {
+  font-size: 10.5px;
+  color: var(--pier-muted, var(--pu-muted));
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-usage-health-meter {
+  width: 100%;
+  height: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--border-default, var(--pu-border));
+  overflow: hidden;
+}
+
+.pier-usage-health-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-pill, 999px);
+}
+
+.pier-usage-health-meter-fill.is-healthy {
+  background: var(--dot-running, var(--pu-dot-good));
+}
+
+.pier-usage-health-meter-fill.is-warn {
+  background: var(--dot-attention, var(--pu-dot-warn));
+}
+
+.pier-usage-health-meter-fill.is-retire {
+  background: var(--dot-danger, var(--pu-dot-err));
+}
+
+.pier-usage-health-reasons {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border-subtle, var(--pu-border));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pier-usage-health-reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary, var(--pu-ink-2));
+  overflow-wrap: anywhere;
+}
+
+.pier-usage-health-reason .pier-usage-health-dot {
+  margin-top: 5px;
+}
+
+@media (max-width: 340px) {
+  .pier-usage-health-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

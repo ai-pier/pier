@@ -169,6 +169,19 @@ export interface CronRunFinishPatch {
   error: string | null;
 }
 
+export interface RebindSessionJobsInput {
+  fromSessionIds: readonly string[];
+  toSessionId: string;
+  ownerId: string | null;
+  nowIso: string;
+}
+
+export interface ReboundCronJob {
+  jobId: string;
+  fromSessionId: string;
+  toSessionId: string;
+}
+
 /** Sync-or-async persistence contract implemented by SQLite `CronStore` and `PostgresCronStore`. */
 export interface CronStoreLike {
   init?(): MaybePromise<void>;
@@ -182,6 +195,7 @@ export interface CronStoreLike {
   insertJob(input: InsertJobRecord): MaybePromise<CronJob>;
   updateJob(id: string, input: UpdateJobRecord): MaybePromise<CronJob>;
   updateJobRuntimeState(id: string, patch: CronJobRuntimePatch): MaybePromise<CronJob | undefined>;
+  rebindEnabledJobsForSessions(input: RebindSessionJobsInput): MaybePromise<ReboundCronJob[]>;
   deleteJob(id: string): MaybePromise<boolean>;
   insertRun(input: InsertRunRecord): MaybePromise<CronRun>;
   finishRun(runId: string, patch: CronRunFinishPatch): MaybePromise<CronRun | undefined>;

@@ -14,8 +14,19 @@ export * from './schedule.ts';
 export * from './client.ts';
 export { CronStore, cronDatabaseFile, resolveCronDataDir } from './store.ts';
 export { PostgresCronStore } from './store-postgres.ts';
-export type { CronStoreLike } from './store-types.ts';
+export type { CronStoreLike, RebindSessionJobsInput, ReboundCronJob } from './store-types.ts';
 export { CronEngine, type CronEngineDiagnostics } from './engine.ts';
+export {
+  MATTERS_HANDOVER_EVENT_TYPE,
+  MATTERS_HANDOVER_PLUGIN_ID,
+  coordinatorHandoverPayloadSchema,
+  parseCoordinatorHandoverEvent,
+  registerCronHandoverRebind,
+  type CoordinatorHandoverPayload,
+  type CronHandoverRebindHandle,
+  type HandoverEventParseResult,
+  type ParsedHandoverEvent,
+} from './handover-rebind.ts';
 export { registerCronServer } from './server.ts';
 export { cronTools } from './tools.ts';
 export { registerCli } from './cli.ts';

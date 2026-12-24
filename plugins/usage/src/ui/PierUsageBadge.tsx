@@ -64,8 +64,22 @@ export function PierUsageBadge({
   const total = data?.totals.totalTokens ?? 0;
   if (!data) return null;
 
+  const health = data.health;
+  const showHealthDot =
+    health !== undefined && (health.level === 'warn' || health.level === 'retire');
+  const healthHint =
+    health?.level === 'retire'
+      ? isEn
+        ? 'Heavy session — consider starting a fresh session to save cold-start cost and prevent drift'
+        : '会话较重，建议新开会话或换新主控接棒以节省冷启成本并防退化'
+      : health?.level === 'warn'
+        ? isEn
+          ? 'Context is getting heavy — consider continuing in a fresh session after wrapping up'
+          : '上下文较重，收口后建议换新会话接力'
+        : '';
+
   const hitLabel = isEn ? 'cache' : '缓存';
-  const tooltip =
+  const baseTooltip =
     total > 0
       ? isEn
         ? `Total ${formatExactNumber(total)} tokens · Cache hit ${formatPercent(data.totals.cacheHitRate)} · ${data.totals.callCount} calls`
@@ -73,6 +87,7 @@ export function PierUsageBadge({
       : isEn
         ? 'Open session token usage'
         : '查看会话 Token 用量';
+  const tooltip = healthHint ? `${baseTooltip} · ${healthHint}` : baseTooltip;
 
   return (
     <button
@@ -80,11 +95,19 @@ export function PierUsageBadge({
       className={`pier-usage-badge${className ? ` ${className}` : ''}`}
       data-pier-ui={theme || dataTheme ? '' : undefined}
       data-pier-theme={theme ?? dataTheme}
+      data-health-level={health?.level}
       data-testid="pier-usage-badge"
       title={tooltip}
       aria-label={tooltip}
       onClick={onClick}
     >
+      {showHealthDot && (
+        <span
+          className={`pier-usage-badge-health-dot is-${health.level}`}
+          data-testid="pier-usage-badge-health-dot"
+          aria-hidden="true"
+        />
+      )}
       {total > 0 ? (
         <>
           <span>{formatTokens(total)}</span>

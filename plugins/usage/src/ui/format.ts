@@ -111,6 +111,17 @@ export function formatTokens(n: number): string {
   return String(Math.round(n));
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  if (bytes >= gb) return `${(bytes / gb).toFixed(2)} GB`;
+  if (bytes >= mb) return `${(bytes / mb).toFixed(1)} MB`;
+  if (bytes >= kb) return `${Math.round(bytes / kb)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
 export function formatExactNumber(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }

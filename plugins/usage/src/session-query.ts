@@ -1,6 +1,13 @@
 import { LRUCache } from 'lru-cache';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { buildMetrics, type UsageSessionCallItem, type UsageTokenMetrics } from './model.ts';
+import {
+  buildMetrics,
+  nonNegativeInt,
+  type UsageSessionCallItem,
+  type UsageTokenMetrics,
+} from './model.ts';
+import { evaluateSessionHealthFromCalls, type SessionHealthSummary } from './session-health.ts';
+import { inferStorageKindFromSource, type SessionHealthSourceInfo } from './session-health-disk.ts';
 
 export const SESSION_CACHE_TTL_MS = 5_000;
 export const SESSION_CACHE_MAX_ENTRIES = 128;
@@ -94,6 +101,19 @@ export interface SessionModelSkeleton {
   newestTs: number;
 }
 
+interface SessionHealthRow {
+  call_key: string;
+  ts_ms: number;
+  runtime: string;
+  raw_model: string;
+  canonical_model: string;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  source_file: string | null;
+  source_kind: string;
+}
+
 export interface SessionSkeleton {
   totals: UsageTokenMetrics;
   subagentTotals: UsageTokenMetrics;
@@ -101,6 +121,7 @@ export interface SessionSkeleton {
   byChannel: SessionChannelSkeleton[];
   byModel: SessionModelSkeleton[];
   calls: UsageSessionCallItem[];
+  health?: SessionHealthSummary;
   primaryDeviceId: string | null;
 }
 
@@ -302,6 +323,54 @@ export function querySessionSkeleton(
     )
     .all(...where.params, opts.limit) as unknown as SessionCallRow[];
 
+  const mainWhere = buildSessionWhere(sessionId, false, opts.device);
+  const mainHealthRows = db
+    .prepare(
+      `SELECT call_key, ts_ms, runtime, raw_model, canonical_model,
+              input_tokens, cache_read_tokens, cache_write_tokens,
+              source_file, source_kind
+       FROM usage_calls WHERE ${mainWhere.sql}
+       ORDER BY ts_ms ASC, call_key ASC`,
+    )
+    .all(...mainWhere.params) as unknown as SessionHealthRow[];
+
+  let latestSourceFile: string | null = null;
+  let latestSourceKind: string | null = null;
+  for (let i = mainHealthRows.length - 1; i >= 0; i -= 1) {
+    const row = mainHealthRows[i]!;
+    if (!latestSourceKind && row.source_kind) latestSourceKind = row.source_kind;
+    if (row.source_file) {
+      latestSourceFile = row.source_file;
+      latestSourceKind = row.source_kind || latestSourceKind;
+      break;
+    }
+  }
+  const watermarkRow = latestSourceFile
+    ? (db
+        .prepare('SELECT file_size FROM scan_watermarks WHERE file_path = ?')
+        .get(latestSourceFile) as { file_size: number } | undefined)
+    : undefined;
+  const watermarkBytes = nonNegativeInt(watermarkRow?.file_size ?? 0);
+  const health = evaluateSessionHealthFromCalls({
+    callsAscending: mainHealthRows.map((r) => ({
+      callKey: r.call_key,
+      tsMs: r.ts_ms,
+      runtime: r.runtime,
+      rawModel: r.raw_model,
+      canonicalModel: r.canonical_model,
+      inputTokens: r.input_tokens,
+      cacheReadTokens: r.cache_read_tokens,
+      cacheWriteTokens: r.cache_write_tokens,
+    })),
+    disk:
+      watermarkBytes > 0
+        ? {
+            bytes: watermarkBytes,
+            storageKind: inferStorageKindFromSource(latestSourceFile, latestSourceKind),
+          }
+        : undefined,
+  });
+
   return {
     totals,
     subagentTotals,
@@ -309,7 +378,42 @@ export function querySessionSkeleton(
     byChannel,
     byModel,
     calls: callRows.map(mapCallItem),
+    ...(health && { health }),
     primaryDeviceId: callRows[0]?.device_id ?? null,
+  };
+}
+
+export function querySessionSourceInfo(
+  db: DatabaseSync,
+  sessionId: string,
+  device: string | undefined,
+): SessionHealthSourceInfo | undefined {
+  const clauses = ['session_id = ?'];
+  const params: SQLInputValue[] = [sessionId];
+  if (device) {
+    clauses.push('device_id = ?');
+    params.push(device);
+  }
+  const withFile = db
+    .prepare(
+      `SELECT source_file, source_kind
+       FROM usage_calls
+       WHERE ${clauses.join(' AND ')} AND source_file IS NOT NULL
+       ORDER BY ts_ms DESC, call_key ASC
+       LIMIT 1`,
+    )
+    .get(...params) as { source_file: string | null; source_kind: string } | undefined;
+
+  if (!withFile) return undefined;
+  const watermarkRow = withFile.source_file
+    ? (db
+        .prepare('SELECT file_size FROM scan_watermarks WHERE file_path = ?')
+        .get(withFile.source_file) as { file_size: number } | undefined)
+    : undefined;
+  return {
+    sourceFile: withFile.source_file,
+    sourceKind: withFile.source_kind,
+    watermarkFileSize: nonNegativeInt(watermarkRow?.file_size ?? 0),
   };
 }
 

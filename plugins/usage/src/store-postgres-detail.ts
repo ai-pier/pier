@@ -31,6 +31,8 @@ import {
 import type { PgUsageReadContext } from './store-postgres-summary.ts';
 import { buildPgCallsWhere, type ExistingCallPgRow } from './store-postgres-schema.ts';
 import type { QueryScopeOptions } from './store-types.ts';
+import { evaluateSessionHealthFromCalls } from './session-health.ts';
+import { inferStorageKindFromSource, type SessionHealthSourceInfo } from './session-health-disk.ts';
 
 function sumPgCallRows(list: readonly ExistingCallPgRow[]): UsageTokenMetrics {
   let input = 0;
@@ -166,6 +168,46 @@ export async function queryPgSession(
     }))
     .sort((a, b) => b.metrics.totalTokens - a.metrics.totalTokens);
 
+  const mainRowsAsc = rows.filter((r) => r.session_id === sessionId).reverse();
+  let latestSourceFile: string | null = null;
+  let latestSourceKind: string | null = null;
+  for (let i = mainRowsAsc.length - 1; i >= 0; i -= 1) {
+    const r = mainRowsAsc[i]!;
+    if (!latestSourceKind && r.source_kind) latestSourceKind = r.source_kind;
+    if (r.source_file) {
+      latestSourceFile = r.source_file;
+      latestSourceKind = r.source_kind || latestSourceKind;
+      break;
+    }
+  }
+  let watermarkBytes = 0;
+  if (latestSourceFile) {
+    const wmRes = await ctx.db.query<{ file_size: NumericLike }>(
+      `SELECT file_size FROM ${ctx.tables.watermarks} WHERE file_path = $1`,
+      [latestSourceFile],
+    );
+    watermarkBytes = nonNegativeInt(parseIntNum(wmRes.rows[0]?.file_size));
+  }
+  const health = evaluateSessionHealthFromCalls({
+    callsAscending: mainRowsAsc.map((r) => ({
+      callKey: r.call_key,
+      tsMs: parseIntNum(r.ts_ms),
+      runtime: r.runtime,
+      rawModel: r.raw_model,
+      canonicalModel: r.canonical_model,
+      inputTokens: parseIntNum(r.input_tokens),
+      cacheReadTokens: parseIntNum(r.cache_read_tokens),
+      cacheWriteTokens: parseIntNum(r.cache_write_tokens),
+    })),
+    disk:
+      watermarkBytes > 0
+        ? {
+            bytes: watermarkBytes,
+            storageKind: inferStorageKindFromSource(latestSourceFile, latestSourceKind),
+          }
+        : undefined,
+  });
+
   const primaryDeviceId = rows[0]?.device_id ?? opts.device;
   const primaryDeviceName = primaryDeviceId
     ? (opts.devicesById?.get(primaryDeviceId)?.name ??
@@ -182,7 +224,44 @@ export async function queryPgSession(
     byChannel,
     byModel,
     calls: rows.slice(0, limit).map(mapCallItem),
+    ...(health && { health }),
     ...(opts.devices && { devices: opts.devices }),
+  };
+}
+
+export async function queryPgSessionSourceInfo(
+  ctx: PgUsageReadContext,
+  sessionId: string,
+  opts: { device?: string } = {},
+): Promise<SessionHealthSourceInfo | undefined> {
+  const params: unknown[] = [sessionId];
+  const clauses = ['session_id = $1', 'source_file IS NOT NULL'];
+  if (opts.device) {
+    params.push(opts.device);
+    clauses.push(`device_id = $${params.length}`);
+  }
+  const res = await ctx.db.query<{ source_file: string | null; source_kind: string }>(
+    `SELECT source_file, source_kind
+     FROM ${ctx.tables.calls}
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY ts_ms DESC, call_key ASC
+     LIMIT 1`,
+    params,
+  );
+  const row = res.rows[0];
+  if (!row) return undefined;
+  let watermarkBytes = 0;
+  if (row.source_file) {
+    const wmRes = await ctx.db.query<{ file_size: NumericLike }>(
+      `SELECT file_size FROM ${ctx.tables.watermarks} WHERE file_path = $1`,
+      [row.source_file],
+    );
+    watermarkBytes = nonNegativeInt(parseIntNum(wmRes.rows[0]?.file_size));
+  }
+  return {
+    sourceFile: row.source_file,
+    sourceKind: row.source_kind,
+    watermarkFileSize: watermarkBytes,
   };
 }
 
