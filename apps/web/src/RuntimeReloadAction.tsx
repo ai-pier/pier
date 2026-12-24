@@ -47,7 +47,15 @@ export function RuntimeReloadAction({
     try {
       await client.reloadRuntimeBroker({ force });
       setConfirmForce(false);
-      void cache.invalidateQueries({ queryKey: pierKeys.catalog });
+      void Promise.all([
+        cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+        cache.invalidateQueries({ queryKey: ['runtimes'] }),
+        cache.invalidateQueries({ queryKey: ['providers'] }),
+        cache.invalidateQueries({ queryKey: ['create-catalog'] }),
+        cache.invalidateQueries({ queryKey: ['creation-capabilities'] }),
+        cache.invalidateQueries({ queryKey: ['permission-modes'] }),
+        cache.invalidateQueries({ queryKey: ['new-session-devices'] }),
+      ]);
       onReloaded();
     } catch (error) {
       if (!force && error instanceof PierClientError && error.code === RUNTIME_BUSY_CODE) {

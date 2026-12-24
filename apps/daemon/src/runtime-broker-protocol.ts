@@ -1,10 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import {
   type BrokerBlockingRuntime,
   type BrokerBlockingSession,
@@ -28,6 +26,10 @@ export const runtimeBrokerCommand = '__runtime-broker';
 export const runtimeBrokerProtocolVersion = 1;
 export const DEFAULT_STATUS_PROBE_TIMEOUT_MS = 5_000;
 export const GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS = 5_000;
+export const BROKER_CONNECT_TIMEOUT_MS = 5_000;
+export const BROKER_LAUNCH_TIMEOUT_MS = 15_000;
+export const BROKER_CONTROL_TIMEOUT_MS = 10_000;
+export const BROKER_ATTACH_TIMEOUT_MS = 20_000;
 
 /**
  * Version of the daemon package running this code. The detached broker is a
@@ -199,7 +201,7 @@ export function runtimeBrokerPaths(stateDir: string) {
 export interface BrokerDispatchContext {
   requestId: string;
   cwd: string;
-  onSettled?: () => void;
+  onSettled?: (persisted?: boolean) => void;
 }
 export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
 
@@ -387,6 +389,16 @@ export interface BrokerCallResult {
   capabilities?: Pick<BrokerBinding, 'adapter' | 'methods'>;
 }
 
+export interface BrokerRuntimeFailure {
+  module: string;
+  id?: string;
+  label?: string;
+  stage: 'import' | 'identity' | 'create' | 'validate';
+  code?: string;
+  error: string;
+  hint: string;
+}
+
 export interface BrokerStatus {
   running: true;
   pid: number;
@@ -397,6 +409,8 @@ export interface BrokerStatus {
   brokerVersion: string;
   /** On-disk module fingerprints the broker last loaded per runtime. */
   runtimeFingerprints: BrokerExpectedRuntime[];
+  /** Sanitized per-runtime load failures isolated by the broker. */
+  runtimeFailures?: BrokerRuntimeFailure[];
   agents: string[];
   activeOperations: number;
   unsettledReceipts: number;
@@ -417,6 +431,8 @@ export interface BrokerAttachment {
   /** Daemon package version the broker process is running. */
   brokerVersion: string;
   bindings: BrokerBinding[];
+  /** Sanitized per-runtime load failures isolated by the broker. */
+  runtimeFailures?: BrokerRuntimeFailure[];
   bindingMutations: BrokerBindingMutation[];
   activeOperations: BrokerOperationRecord[];
   settledOperations: BrokerOperationRecord[];
@@ -464,120 +480,4 @@ export type BrokerHostRequest =
 
 // Requests in either direction have local IDs. Notifications never wait for a reply.
 export type BrokerMessage = BrokerRequest | BrokerNotification | BrokerHostRequest;
-type Frame =
-  | (BrokerMessage & { id?: number })
-  | { id: number; result?: unknown; error?: WireError };
-export class BrokerPeer {
-  private nextId = 0;
-  private readonly pending = new Map<
-    number,
-    { resolve(value: unknown): void; reject(error: unknown): void }
-  >();
-  private closed?: Error;
-  readonly socket: Socket;
-
-  get isClosed(): boolean {
-    return this.closed !== undefined;
-  }
-
-  constructor(socket: Socket, receive: (message: BrokerMessage) => Promise<unknown>) {
-    this.socket = socket;
-    const decoder = new StringDecoder('utf8');
-    let parts: string[] = [];
-    const handleLine = (line: string) => {
-      if (!line) return;
-      let frame: Frame;
-      try {
-        frame = JSON.parse(line);
-        if (!frame || typeof frame !== 'object') throw new Error('Invalid frame');
-      } catch {
-        socket.destroy();
-        return;
-      }
-      if ('method' in frame) {
-        const { id } = frame;
-        void receive(frame).then(
-          (result) => {
-            if (id !== undefined) this.send({ id, result });
-          },
-          (error) => {
-            if (id === undefined) socket.destroy();
-            else this.send({ id, error: serializePierError(error) });
-          },
-        );
-      } else {
-        const waiter = this.pending.get(frame.id);
-        this.pending.delete(frame.id);
-        if (frame.error) waiter?.reject(deserializePierError(frame.error));
-        else waiter?.resolve(frame.result);
-      }
-    };
-    const emitLine = (raw: string) => {
-      handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
-    };
-    // Scan only each newly decoded chunk in O(N) so multi-megabyte JSON lines never flatten O(N^2).
-    const pushText = (text: string) => {
-      if (!text) return;
-      let start = 0;
-      for (;;) {
-        const nl = text.indexOf('\n', start);
-        if (nl < 0) {
-          if (start < text.length) parts.push(start === 0 ? text : text.slice(start));
-          return;
-        }
-        const tail = text.slice(start, nl);
-        if (parts.length > 0) {
-          parts.push(tail);
-          const raw = parts.join('');
-          parts = [];
-          emitLine(raw);
-        } else {
-          emitLine(tail);
-        }
-        start = nl + 1;
-      }
-    };
-    socket.on('error', () => socket.destroy());
-    socket.on('close', () => this.disconnect());
-    // Frame strictly on LF (ignoring optional CR) so legal Unicode U+2028/U+2029 never split frames.
-    socket.on('data', (chunk: Buffer) => {
-      pushText(decoder.write(chunk));
-    });
-    socket.on('end', () => {
-      pushText(decoder.end());
-      if (parts.length > 0) {
-        const raw = parts.join('');
-        parts = [];
-        emitLine(raw);
-      }
-    });
-  }
-
-  send(frame: Frame) {
-    if (!this.closed && this.socket.writable) {
-      const encoded = JSON.stringify(frame)
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
-      this.socket.write(encoded + '\n');
-    }
-  }
-
-  request<T>(request: BrokerRequest | BrokerHostRequest): Promise<T> {
-    if (this.closed) return Promise.reject(this.closed);
-    const id = ++this.nextId;
-    return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
-      this.send({ ...request, id });
-    });
-  }
-
-  disconnect(
-    error: Error = new PierError('delivery_unknown', '运行时托管连接已中断，请核对原会话。', 502),
-  ) {
-    if (this.closed) return;
-    this.closed = error;
-    for (const waiter of this.pending.values()) waiter.reject(error);
-    this.pending.clear();
-    this.socket.destroySoon();
-  }
-}
+export { BrokerPeer } from './runtime-broker-peer.ts';

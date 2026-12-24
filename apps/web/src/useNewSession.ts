@@ -18,20 +18,18 @@ import { focusInputIfDesktop } from '@ai-pier/react';
 import {
   getDraftStorageNamespace,
   loadDraft,
-  navigate,
   problem,
   saveDraft,
   type FailedSendRecord,
 } from './environment.ts';
-import { buildFailedSendRecord, shouldKeepRequestIdOnFailure } from './composer-failed-send.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
-import { pierKeys } from './pier-cache.ts';
 import { readModelCatalog } from './model-catalog-cache.ts';
 import { updatePluginDataRecord } from './new-session-submission.ts';
+import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
 import {
   draftKey,
   type NewSessionProps,
@@ -45,12 +43,6 @@ import {
   resolveRememberedModelSettings,
   savePendingCreationIfOwned,
   clearPendingCreationIfOwned,
-  dispatchNewSessionCreation,
-  finalizeHomeCreationSuccess,
-  stageHomeCreationSubmission,
-  persistHomeCreationFailure,
-  resolveCreationExecutionOptions,
-  rememberCreatedSessionDefaults,
   aggregateRecentDirs,
 } from './new-session-draft.ts';
 
@@ -260,6 +252,7 @@ export function useNewSession({
       ? (pending.current?.failedSend ?? savedHomeDraft.current?.failedSend)
       : undefined,
   );
+  const [unknownCreationVerified, setUnknownCreationVerified] = useState(false);
   const request = useRef(pending.current?.requestId ?? crypto.randomUUID());
   const draftVersion = useRef(
     pending.current?.draftVersion ?? savedHomeDraft.current?.draftVersion ?? crypto.randomUUID(),
@@ -320,10 +313,12 @@ export function useNewSession({
       });
     }
     setFailedSend(undefined);
+    setUnknownCreationVerified(false);
   }, [key]);
 
   const dismissFailedSend = useCallback(() => {
     setFailedSend(undefined);
+    setUnknownCreationVerified(false);
     if (pending.current) {
       const owned = pending.current;
       pending.current = { ...owned, failedSend: undefined };
@@ -462,6 +457,33 @@ export function useNewSession({
     }
   }
 
+  const completionState = {
+    demo,
+    agent,
+    agentLabel:
+      selectedRuntime?.label ?? (deviceId ? remote?.creationAgentLabels?.[agent] : undefined),
+    deviceId,
+    activeProviderId,
+    effectivePermissionMode,
+    permissionTouched,
+    modelTouched,
+    usingProxy,
+    pendingRef: pending,
+    requestRef: request,
+    draftVersionRef: draftVersion,
+    skipInitialDraftSyncRef: skipInitialDraftSync,
+    setFailedSend,
+    setUnknownCreationVerified,
+    setText,
+    setPhotos,
+    setMentions,
+    closePicker: picker.close,
+    setPierMcp,
+    onCreated,
+    close,
+    cache,
+  };
+
   async function submit(options?: { cwd?: string }) {
     const submitCwd = (options?.cwd ?? cwd).trim();
     if (
@@ -476,146 +498,52 @@ export function useNewSession({
     )
       return;
     if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
-    submittingRef.current = true;
-    const effectivePierMcp = !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp);
-    const submitNamespace = getDraftStorageNamespace();
-    const submitRequestId = request.current;
-    const submitDraftVersion = draftVersion.current;
-    const submitDraftUpdatedAt = Date.now();
-    const submitOwnership = {
-      requestId: submitRequestId,
-      draftVersion: submitDraftVersion,
-      storageNamespace: submitNamespace,
-    };
-    const submitText = text;
-    const submitMentions = mentions.length ? mentions.slice() : undefined;
-    setBusy(true);
-    setError('');
-    setFailedSend(undefined);
-    const creationSnapshot: PendingCreation = {
-      deviceId,
-      agent,
-      cwd: submitCwd,
-      text: submitText,
-      images: photos,
-      requestId: submitRequestId,
-      draftVersion: submitDraftVersion,
-      draftUpdatedAt: submitDraftUpdatedAt,
-      updatedAt: submitDraftUpdatedAt,
-      permissionMode: effectivePermissionMode,
-      modelSettings: effectiveModelSettings,
-      providerId: activeProviderId,
-      proxyModel: effectiveProxyModel,
-      pierMcp: effectivePierMcp,
+    await executeNewSessionSubmit({
+      client,
+      locale,
+      pendingKey: key,
+      homeDraftId,
+      submitCwd,
+      text,
+      photos,
       mentions,
       pluginData,
-    };
-    try {
-      pending.current = creationSnapshot;
-      stageHomeCreationSubmission(key, homeDraftId, creationSnapshot);
-      const cachedCatalog = readModelCatalog({
-        client,
-        deviceId: deviceId || undefined,
-        agent,
-        providerId: activeProviderId,
-      });
-      const { effectiveSettings, localMcpAccess, remoteMcpAccess } =
-        resolveCreationExecutionOptions({
-          usingProxy,
-          defaultCompatibleProvider: Boolean(defaultCompatibleProvider),
-          activeProviderId,
-          proxyModel: effectiveProxyModel,
-          providerDefaultModel: runtime.activeProvider?.defaultModel,
-          catalog: cachedCatalog,
-          modelSettings: effectiveModelSettings,
-          effectivePermissionMode,
-          effectivePierMcp,
-        });
-      const receipt = await dispatchNewSessionCreation({
-        client,
-        deviceId,
-        agent,
-        cwd: submitCwd,
-        text: submitText,
-        requestId: submitRequestId,
-        photos,
-        mentions: submitMentions,
-        pluginData,
-        effectiveSettings,
-        localMcpAccess,
-        remoteMcpAccess,
-        sourceSessionId,
-        lineageKind,
-      });
-      if (getDraftStorageNamespace() !== submitNamespace) return;
-      if (!demo) {
-        presets.state.record({ ...presets.current, requestId: submitRequestId });
-      }
-      const { clearedHome } = await finalizeHomeCreationSuccess(
-        key,
-        homeDraftId,
-        submitOwnership,
-        photos,
-      );
-      if (getDraftStorageNamespace() !== submitNamespace) return;
-      pending.current = undefined;
-      setFailedSend(undefined);
-      if (!clearedHome) skipInitialDraftSync.current = true;
-      draftVersion.current = crypto.randomUUID();
-      setText('');
-      setPhotos([]);
-      setMentions([]);
-      picker.close();
-      setPierMcp(false);
-      rememberCreatedSessionDefaults({
-        demo,
-        agent,
-        deviceId,
-        cwd: submitCwd,
-        providerId: activeProviderId,
-        effectivePermissionMode,
-        permissionTouched,
-        modelTouched,
-        sessionId: receipt.sessionId,
-        effectiveSettings,
-        usingProxy,
-      });
-      onCreated?.({
-        sessionId: receipt.sessionId,
-        nativeId: receipt.nativeId,
-        requestId: submitRequestId,
-        text: submitText,
-        at: new Date().toISOString(),
-        agent,
-        agentLabel:
-          selectedRuntime?.label ?? (deviceId ? remote?.creationAgentLabels?.[agent] : undefined),
-        cwd: submitCwd,
-        mentions: submitMentions,
-      });
-      navigate(receipt.sessionId);
-      close?.();
-      void cache.invalidateQueries({ queryKey: pierKeys.catalog });
-    } catch (cause) {
-      if (getDraftStorageNamespace() !== submitNamespace) return;
-      const failed = buildFailedSendRecord(cause, locale, submitRequestId, { agent, deviceId });
-      if (!shouldKeepRequestIdOnFailure(cause)) {
-        request.current = crypto.randomUUID();
-      }
-      const persistedFailure: PendingCreation = {
-        ...creationSnapshot,
-        requestId: request.current,
-        failedSend: failed,
-        failedAt: failed.at,
-      };
-      pending.current = persistedFailure;
-      if (!persistHomeCreationFailure(key, homeDraftId, persistedFailure, submitOwnership)) {
-        skipInitialDraftSync.current = true;
-      }
-      setFailedSend(failed);
-    } finally {
-      submittingRef.current = false;
-      setBusy(false);
-    }
+      effectivePierMcp: !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp),
+      defaultCompatibleProvider: Boolean(defaultCompatibleProvider),
+      proxyModel: effectiveProxyModel,
+      providerDefaultModel: runtime.activeProvider?.defaultModel,
+      modelSettings: effectiveModelSettings,
+      sourceSessionId,
+      lineageKind,
+      recordPreset: demo
+        ? undefined
+        : (reqId) => presets.state.record({ ...presets.current, requestId: reqId }),
+      submittingRef,
+      setBusy,
+      setError,
+      completion: completionState,
+    });
+  }
+
+  function retryFailedSubmit(options?: { cwd?: string }) {
+    return runNewSessionFailedRetry({
+      client,
+      pendingKey: key,
+      homeDraftId,
+      isEn,
+      failedSend,
+      unknownCreationVerified,
+      busy,
+      submittingRef,
+      setBusy,
+      cwd,
+      text,
+      photos,
+      mentions,
+      completion: completionState,
+      submit,
+      options,
+    });
   }
 
   return {
@@ -651,6 +579,7 @@ export function useNewSession({
     busy,
     error,
     failedSend,
+    unknownCreationVerified,
     dismissFailedSend,
     promptRef,
     composerBoxRef,
@@ -664,5 +593,6 @@ export function useNewSession({
     clearAutoBoundCwd,
     add,
     submit,
+    retryFailedSubmit,
   };
 }

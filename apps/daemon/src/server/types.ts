@@ -56,6 +56,8 @@ export interface ServerDependencies {
   pluginFailures?: readonly PluginLoadFailure[];
   /** Non-fatal runtime extension load failures captured before server startup (exposed via /api/doctor). */
   runtimeFailures?: readonly RuntimeLoadFailure[];
+  /** Optional dynamic runtime load failures provider (e.g. merged with live detached broker failures). */
+  getRuntimeFailures?: () => readonly RuntimeLoadFailure[];
   /** Only a standalone CLI host owns the persistent plugin configuration. */
   pluginManagement?: PluginManagement;
   /** Optional runtime inventory/mutation manager owned by the standalone CLI host. */

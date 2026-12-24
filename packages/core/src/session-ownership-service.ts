@@ -42,6 +42,12 @@ export class ServiceOwnership {
     return this.registry.refreshLedger();
   }
 
+  syncBindings(): void {
+    this.registry.syncBindings(
+      [...this.bindings].map(([source, adapter]) => ({ source, adapter })),
+    );
+  }
+
   private target(id: string): SessionOwnerTarget {
     const split = id.lastIndexOf('.');
     return { source: id.slice(0, split), nativeId: id.slice(split + 1) };

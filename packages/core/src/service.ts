@@ -58,6 +58,7 @@ import { ServiceOwnership } from './session-ownership-service.ts';
 import { ObserveScopeCache, type ObservedScope } from './observe-scope-cache.ts';
 import { collectLocalSessionCatalog } from './session-catalog.ts';
 import type { SessionOwnershipStore } from './session-ownership.ts';
+import { validateServiceBindings, type ServiceBindingRoot } from './service-bindings.ts';
 import {
   resolveNativeSessionFromBindings,
   type ResolveNativeSessionParams,
@@ -134,20 +135,24 @@ export function runtimeSourcePrefix(identityNamespace: Agent, source: string) {
 // The ID encodes the configured data source, not a row position in a prior list.
 export class PierService {
   private readonly bindings = new Map<string, Adapter>();
-  private readonly roots = new Map<
-    string,
-    { agent: Agent; label: string; sourcePrefix: string; rootDir: string; identityNamespace: Agent }
-  >();
+  private readonly roots = new Map<string, ServiceBindingRoot>();
   private readonly labels = new Map<Agent, string>();
   private readonly visible: Scope;
   private readonly ownership: ServiceOwnership;
   private readonly observeScopes = new ObserveScopeCache();
   private readonly visibilityExcluded = new Set<string>();
+  private readonly activeObservers = new Set<{
+    onChange: (id: string, change: NativeChange) => void;
+    onError: (agent: Agent, error: unknown, sessionId?: string) => void;
+    stops: Map<string, () => void>;
+    closed: boolean;
+  }>();
+  private bindingGeneration = 0;
   private ownershipInitialization?: Promise<void>;
   readonly ownershipEnabled: boolean;
   // Facts that failed before any adapter binding existed (e.g. a broken
   // runtime extension). They stay observable in every catalog response.
-  private readonly startupIssues: readonly SourceIssue[];
+  private startupIssues: SourceIssue[];
   // Most recent local catalog issues, so management surfaces can associate
   // live source warnings (e.g. CLI missing) without triggering a new scan.
   private catalogIssueCache: SourceIssue[] = [];
@@ -165,34 +170,127 @@ export class PierService {
     });
     this.discoveryRoots = options.roots ? [...options.roots] : [];
     this.catalogSourceTimeoutMs = options.catalogSourceTimeoutMs;
-    for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
-      if (!source) throw new Error('a stable source identity is required');
-      if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
-        throw new Error('invalid runtime identity');
-      if (label) {
-        const previous = this.labels.get(adapter.agent);
-        if (previous && previous !== label)
-          throw new Error('conflicting runtime labels: ' + adapter.agent);
-        this.labels.set(adapter.agent, label);
-      }
-      const key = runtimeSourcePrefix(identityNamespace, source);
-      const existing = this.bindings.get(key);
-      if (existing) {
-        throw new Error(
-          `duplicate source: ${key} (runtime "${adapter.agent}" conflicts with "${existing.agent}" on "${source}"; check runtimes.json or inherited environment variables such as CLAUDE_CONFIG_DIR)`,
-        );
-      }
-      this.bindings.set(key, adapter);
-      this.roots.set(key, {
-        agent: adapter.agent,
-        label: agentName(adapter.agent, this.labels.get(adapter.agent)),
-        sourcePrefix: key,
-        rootDir: source,
-        identityNamespace,
-      });
-    }
+    const initial = validateServiceBindings(bindings, runtimeSourcePrefix);
+    for (const [key, adapter] of initial.nextBindings) this.bindings.set(key, adapter);
+    for (const [key, root] of initial.nextRoots) this.roots.set(key, root);
+    for (const [agent, label] of initial.nextLabels) this.labels.set(agent, label);
     this.ownershipEnabled = !!options.ownership;
     this.ownership = new ServiceOwnership(this.bindings, options.ownership);
+  }
+
+  /** Update observable runtime-load issues (e.g. after detached broker reload isolates or recovers a broken extension). */
+  setStartupIssues(issues: readonly SourceIssue[]): void {
+    this.startupIssues = issues.map((issue) => {
+      const severity =
+        issue.severity ??
+        (normalizeSourceIssueSeverity(issue.code) === 'warning' ? 'warning' : undefined);
+      return severity ? { ...issue, severity } : { ...issue };
+    });
+  }
+
+  /**
+   * Synchronize live adapter bindings (e.g. after a detached runtime-broker
+   * reload adds, updates, or removes hosted runtimes) without restarting the
+   * daemon or recreating PierService.
+   */
+  syncBindings(bindings: readonly Binding[]): void {
+    const { nextBindings, nextRoots, nextLabels } = validateServiceBindings(
+      bindings,
+      runtimeSourcePrefix,
+    );
+    const removedKeys: string[] = [];
+    for (const key of this.bindings.keys()) {
+      if (!nextBindings.has(key)) removedKeys.push(key);
+    }
+    const addedEntries: Array<[string, Adapter]> = [];
+    for (const [key, adapter] of nextBindings) {
+      if (this.bindings.get(key) !== adapter) addedEntries.push([key, adapter]);
+    }
+    this.bindingGeneration += 1;
+    this.bindings.clear();
+    for (const [key, adapter] of nextBindings) this.bindings.set(key, adapter);
+    this.roots.clear();
+    for (const [key, root] of nextRoots) this.roots.set(key, root);
+    this.labels.clear();
+    for (const [agent, label] of nextLabels) this.labels.set(agent, label);
+    this.ownership.syncBindings();
+    this.observeScopes.clear();
+    this.visibilityExcluded.clear();
+    if (
+      addedEntries.some(
+        ([, adapter]) =>
+          typeof adapter.externalSessionOwnership === 'function' ||
+          typeof adapter.nativeSessionRef === 'function',
+      )
+    ) {
+      this.ownershipInitialization = undefined;
+    }
+    for (const observer of this.activeObservers) {
+      if (observer.closed) continue;
+      for (const key of removedKeys) {
+        observer.stops.get(key)?.();
+        observer.stops.delete(key);
+      }
+      for (const [key, adapter] of addedEntries) {
+        observer.stops.get(key)?.();
+        observer.stops.delete(key);
+        void this.subscribeObserverAdapter(observer, key, adapter);
+      }
+    }
+  }
+
+  private async subscribeObserverAdapter(
+    observer: {
+      onChange: (id: string, change: NativeChange) => void;
+      onError: (agent: Agent, error: unknown, sessionId?: string) => void;
+      stops: Map<string, () => void>;
+      closed: boolean;
+    },
+    source: string,
+    adapter: Adapter,
+  ): Promise<void> {
+    const generation = this.bindingGeneration;
+    try {
+      const stop = await adapter.observe?.((change) => {
+        if (
+          observer.closed ||
+          this.bindings.get(source) !== adapter ||
+          !nativeIdPattern.test(change.nativeId)
+        ) {
+          return;
+        }
+        const id = source + '.' + change.nativeId;
+        if (!this.ownershipEnabled || typeof adapter.nativeSessionRef !== 'function') {
+          observer.onChange(id, change);
+          return;
+        }
+        this.observeScopes.dispatchChange({
+          id,
+          change,
+          generation: () => this.ownership.generation,
+          isVisible: (scope) => this.visibleRecord(scope.id, scope.cwd),
+          authorize: async (markGeneration) => {
+            const { session } = await this.authorize(id, false, markGeneration);
+            return { id, cwd: session.cwd, agent: adapter.agent };
+          },
+          onVisible: observer.onChange,
+          onError: (error) => observer.onError(adapter.agent, error, id),
+        });
+      });
+      if (
+        observer.closed ||
+        this.bindings.get(source) !== adapter ||
+        this.bindingGeneration !== generation
+      ) {
+        stop?.();
+      } else if (stop) {
+        observer.stops.set(source, stop);
+      }
+    } catch (error) {
+      if (!observer.closed && this.bindings.get(source) === adapter) {
+        observer.onError(adapter.agent, error);
+      }
+    }
   }
 
   /** Load persisted ownership facts without blocking daemon startup on external runtime scans. */
@@ -483,37 +581,23 @@ export class PierService {
     onChange: (id: string, change: NativeChange) => void,
     onError: (agent: Agent, error: unknown, sessionId?: string) => void,
   ) {
-    const stops = await Promise.all(
-      [...this.bindings].map(async ([source, adapter]) => {
-        try {
-          return await adapter.observe?.((change) => {
-            if (!nativeIdPattern.test(change.nativeId)) return;
-            const id = source + '.' + change.nativeId;
-            // Only adapters exposing nativeSessionRef can have external ownership aliases.
-            if (!this.ownershipEnabled || typeof adapter.nativeSessionRef !== 'function') {
-              onChange(id, change);
-              return;
-            }
-            this.observeScopes.dispatchChange({
-              id,
-              change,
-              generation: () => this.ownership.generation,
-              isVisible: (scope) => this.visibleRecord(scope.id, scope.cwd),
-              authorize: async (markGeneration) => {
-                const { session } = await this.authorize(id, false, markGeneration);
-                return { id, cwd: session.cwd, agent: adapter.agent };
-              },
-              onVisible: onChange,
-              onError: (error) => onError(adapter.agent, error, id),
-            });
-          });
-        } catch (error) {
-          onError(adapter.agent, error);
-        }
-      }),
+    const observer = {
+      onChange,
+      onError,
+      stops: new Map<string, () => void>(),
+      closed: false,
+    };
+    this.activeObservers.add(observer);
+    await Promise.all(
+      [...this.bindings].map(([source, adapter]) =>
+        this.subscribeObserverAdapter(observer, source, adapter),
+      ),
     );
     return () => {
-      for (const stop of stops) stop?.();
+      observer.closed = true;
+      this.activeObservers.delete(observer);
+      for (const stop of observer.stops.values()) stop();
+      observer.stops.clear();
     };
   }
 

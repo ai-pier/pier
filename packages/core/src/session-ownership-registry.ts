@@ -46,17 +46,44 @@ export class SessionOwnershipRegistry {
   private readonly failedSources = new Set<string>();
   private loaded?: Promise<void>;
   private queue: Promise<void> = Promise.resolve();
-  private readonly bindings: readonly OwnershipBinding[];
+  private bindings: readonly OwnershipBinding[];
   private readonly store?: SessionOwnershipStore;
   private generation?: number;
 
   constructor(bindings: readonly OwnershipBinding[], store?: SessionOwnershipStore) {
-    this.bindings = bindings;
+    this.bindings = [...bindings];
     this.store = store;
     if (bindings.some(({ adapter }) => adapter.externalSessionOwnership) && !store)
       throw new Error('Claimant adapters require an explicit durable SessionOwnershipStore.');
     if (bindings.some(({ adapter }) => adapter.externalSessionOwnership) && !store?.loadSnapshot)
       throw new Error('Claimant adapters require an atomic ownership snapshot store.');
+  }
+
+  /** Synchronize claimant bindings when hosted runtimes are added, updated, or removed. */
+  syncBindings(bindings: readonly OwnershipBinding[]): void {
+    if (bindings.some(({ adapter }) => adapter.externalSessionOwnership) && !this.store)
+      throw new Error('Claimant adapters require an explicit durable SessionOwnershipStore.');
+    if (
+      bindings.some(({ adapter }) => adapter.externalSessionOwnership) &&
+      !this.store?.loadSnapshot
+    )
+      throw new Error('Claimant adapters require an atomic ownership snapshot store.');
+    this.bindings = [...bindings];
+    const activeSources = new Set(bindings.map((b) => b.source));
+    for (const source of [...this.failedSources]) {
+      if (!activeSources.has(source)) this.failedSources.delete(source);
+    }
+    for (const key of [...this.candidates.keys()]) {
+      const source = key.slice(0, key.indexOf('\0'));
+      if (!activeSources.has(source)) this.candidates.delete(key);
+    }
+    this.coverage = this.coverage.map((entry) =>
+      this.bindings.some(
+        (binding) => binding.source === entry.source && binding.adapter.externalSessionOwnership,
+      )
+        ? entry
+        : { ...entry, state: 'incomplete' as const, reasonCode: 'ownership_unavailable' },
+    );
   }
 
   initialize(): Promise<void> {

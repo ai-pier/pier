@@ -12,6 +12,7 @@ import {
   DEFAULT_STATUS_PROBE_TIMEOUT_MS,
   type BrokerMethod,
   type BrokerOperationRecord,
+  type BrokerRuntimeFailure,
   type BrokerStatus,
   type RuntimeFingerprint,
 } from './runtime-broker-protocol.ts';
@@ -51,6 +52,7 @@ export interface ProbeBrokerStatusInput {
   unackedDurableEvents: number;
   pendingBindings: number;
   changed: boolean;
+  runtimeFailures?: BrokerRuntimeFailure[];
   perRuntimeTimeoutMs?: number;
   log: (event: string, extra?: Record<string, unknown>) => void;
 }
@@ -122,6 +124,7 @@ export async function probeBrokerStatus({
   unackedDurableEvents,
   pendingBindings,
   changed,
+  runtimeFailures,
   perRuntimeTimeoutMs = DEFAULT_STATUS_PROBE_TIMEOUT_MS,
   log,
 }: ProbeBrokerStatusInput): Promise<BrokerStatus> {
@@ -306,6 +309,7 @@ export async function probeBrokerStatus({
     ...meta,
     running: true,
     runtimeFingerprints,
+    ...(runtimeFailures?.length ? { runtimeFailures } : {}),
     agents: [...hosted.keys()],
     activeOperations,
     unsettledReceipts,

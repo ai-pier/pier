@@ -241,10 +241,13 @@ export async function executeBrokerReload(
     if (!host.isPeerClosed()) {
       if (force) {
         try {
-          const stopped = await host.requestShutdown({ force: true });
+          const stopped = await host.requestShutdown({
+            force: true,
+            timeoutMs: GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS,
+          });
           if (typeof stopped?.pid === 'number') previousPid = stopped.pid;
         } catch (error) {
-          // Broker may close the UDS right after shutting down; proceed to relaunch.
+          // Broker may close the UDS right after shutting down or be hung; ensure it is stopped before relaunch.
           if (error instanceof BrokerDetachedError) throw error;
           if (!(error instanceof PierError && error.code === 'delivery_unknown')) {
             await stopRuntimeBroker(host.stateDir, { force: true }).catch(() => undefined);
