@@ -228,8 +228,9 @@
         :focus-within,
         .is-menu-open
       )
-      .row-time,
-    .session-item.is-attention-mode:is(.has-dismiss, .has-quick-action, .has-row-menu) .row-time {
+      :is(.row-time, .row-pin-icon),
+    .session-item.is-attention-mode:is(.has-dismiss, .has-quick-action, .has-row-menu)
+      :is(.row-time, .row-pin-icon) {
       display: none;
     }
     .session-item:is(.has-dismiss, .has-quick-action, .has-row-menu):is(
@@ -341,6 +342,26 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .row-pin-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-muted);
+    flex-shrink: 0;
+  }
+
+  .session-row[aria-current='true'] .row-pin-icon {
+    color: var(--ink-secondary);
+  }
+
+  .session-item.is-pinned-session:not(.is-nested-session):has(
+      + .session-item:not(.is-pinned-session):not(.is-nested-session)
+    ) {
+    margin-bottom: 4px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .row-time {

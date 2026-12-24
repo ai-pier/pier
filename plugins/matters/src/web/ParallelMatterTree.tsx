@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { Session } from '@ai-pier/core';
+import { sessionRecencyAt, type Session } from '@ai-pier/core';
 import {
   compareMatterTimestamps,
   type Matter,
@@ -24,12 +24,16 @@ import {
   TREE_CHILDREN_EXPANDED_STORAGE_KEY,
   TREE_COLD_EXPANDED_STORAGE_KEY,
   TREE_EXPANDED_STORAGE_KEY,
+  TREE_STANDALONE_HOT_EXPANDED_STORAGE_KEY,
   readStorageMap,
+  readStorageString,
   readStorageStringList,
   subscribeStorageKey,
   writeStorageMap,
+  writeStorageString,
   writeStorageStringList,
 } from './sidebar-storage.ts';
+import { selectHotStandaloneSessions } from './standalone-hot.ts';
 import type { createSessionRows } from './SidebarSessions.tsx';
 
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
@@ -42,6 +46,8 @@ export interface ParallelMatterTreeProps {
   rootMatters: readonly Matter[];
   allById: ReadonlyMap<string, Session>;
   filteredById: ReadonlyMap<string, Session>;
+  standaloneSessions: readonly Session[];
+  pinnedSessionIds?: readonly string[];
   selectedSessionId?: string;
   dismissals?: Readonly<Record<string, string>>;
   coordReadAt: Readonly<Record<string, string>>;
@@ -52,6 +58,7 @@ export interface ParallelMatterTreeProps {
   createSession(matterId: string, role: MatterSessionRole): void;
   archiveMatter(matterId: string): Promise<boolean>;
   markCoordinatorRead(sessionId: string): void;
+  onOpenStandalone(): void;
   renderSessionItem: ReturnType<typeof createSessionRows>['renderSessionItem'];
 }
 
@@ -59,7 +66,7 @@ interface MatterTreeMeta {
   stats: SubtreeStats;
   hasUnread: boolean;
   containsSelected: boolean;
-  latestTs: string;
+  recencyTs: string;
   directHot: boolean;
   subtreeHot: boolean;
 }
@@ -82,6 +89,8 @@ export function ParallelMatterTree({
   rootMatters,
   allById,
   filteredById,
+  standaloneSessions,
+  pinnedSessionIds,
   selectedSessionId,
   dismissals,
   coordReadAt,
@@ -92,6 +101,7 @@ export function ParallelMatterTree({
   createSession,
   archiveMatter,
   markCoordinatorRead,
+  onOpenStandalone,
   renderSessionItem,
 }: ParallelMatterTreeProps) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -108,20 +118,28 @@ export function ParallelMatterTree({
     readStorageMap(TREE_COLD_EXPANDED_STORAGE_KEY),
   );
   const [coldRootsExpanded, setColdRootsExpanded] = useState(false);
+  const [standaloneHotExpanded, setStandaloneHotExpanded] = useState(
+    () => readStorageString(TREE_STANDALONE_HOT_EXPANDED_STORAGE_KEY) !== '0',
+  );
   const [historyExpanded, setHistoryExpanded] = useState<Record<string, boolean>>(() =>
     readStorageMap(HISTORY_EXPANDED_STORAGE_KEY),
   );
   const [actionSheetMatterId, setActionSheetMatterId] = useState<string | null>(null);
   const [archivingMatterId, setArchivingMatterId] = useState('');
 
-  // Keep pinned order synchronized across browser tabs.
-  useEffect(
-    () =>
-      subscribeStorageKey(PINNED_MATTERS_STORAGE_KEY, () =>
-        setPinnedIds(readStorageStringList(PINNED_MATTERS_STORAGE_KEY)),
-      ),
-    [],
-  );
+  // Keep pinned order & standalone hot disclosure synchronized across browser tabs.
+  useEffect(() => {
+    const offPinned = subscribeStorageKey(PINNED_MATTERS_STORAGE_KEY, () =>
+      setPinnedIds(readStorageStringList(PINNED_MATTERS_STORAGE_KEY)),
+    );
+    const offStandalone = subscribeStorageKey(TREE_STANDALONE_HOT_EXPANDED_STORAGE_KEY, () =>
+      setStandaloneHotExpanded(readStorageString(TREE_STANDALONE_HOT_EXPANDED_STORAGE_KEY) !== '0'),
+    );
+    return () => {
+      offPinned();
+      offStandalone();
+    };
+  }, []);
 
   // Drop archived/deleted matter IDs from pinned state when workspace updates.
   useEffect(() => {
@@ -142,6 +160,38 @@ export function ParallelMatterTree({
 
   const nowMs = Date.now();
 
+  const standaloneHot = useMemo(
+    () =>
+      selectHotStandaloneSessions({
+        standaloneSessions,
+        pinnedIds: pinnedSessionIds,
+        needsHumanSessionIds: matterModel.needsHumanSessionIds,
+        dismissals,
+        selectedSessionId,
+        nowMs,
+      }),
+    [
+      standaloneSessions,
+      pinnedSessionIds,
+      matterModel.needsHumanSessionIds,
+      dismissals,
+      selectedSessionId,
+    ],
+  );
+
+  function toggleStandaloneHot() {
+    setStandaloneHotExpanded((prev) => {
+      const next = !prev;
+      writeStorageString(TREE_STANDALONE_HOT_EXPANDED_STORAGE_KEY, next ? '' : '0');
+      return next;
+    });
+  }
+
+  function handleOpenAllStandalone() {
+    rootRef.current?.closest('.side-scroll')?.scrollTo({ top: 0 });
+    onOpenStandalone();
+  }
+
   // Single post-order O(N) pass computing subtree stats, telemetry, recency, and hot/cold flags.
   const metaById = useMemo(() => {
     const map = new Map<string, MatterTreeMeta>();
@@ -160,7 +210,7 @@ export function ParallelMatterTree({
           },
           hasUnread: false,
           containsSelected: false,
-          latestTs: '',
+          recencyTs: '',
           directHot: false,
           subtreeHot: false,
         };
@@ -176,7 +226,7 @@ export function ParallelMatterTree({
       let activeDelegations = 0;
       let directUnread = false;
       let directSelected = false;
-      let directSessionTs = '';
+      let directSessionRecencyTs = '';
       let directLive = false;
 
       for (const b of directBindings) {
@@ -196,20 +246,20 @@ export function ParallelMatterTree({
         if (s.id === selectedSessionId) directSelected = true;
         if (b.role === 'coordinator' && b.workState !== 'archived') {
           if (isCoordinatorUnread(b, coordReadAt)) directUnread = true;
-          directSessionTs = maxTimestamp(directSessionTs, b.lastReplyAt);
         }
-        directSessionTs = maxTimestamp(directSessionTs, s.updatedAt);
+        directSessionRecencyTs = maxTimestamp(directSessionRecencyTs, sessionRecencyAt(s));
         if (sRunning || sAttention || sLiveDel) {
           directLive = true;
         }
       }
 
-      // Prefer actual session/reply activity when sessions exist; fall back to matter.updatedAt for newly created empty matters.
-      const directLatestTs = directSessionTs || (matter?.updatedAt ?? '');
+      // Anchor order on stable turn-start recency (`recencyAt`, falling back to `updatedAt`),
+      // and fall back to immutable `matter.createdAt` for newly created empty matters.
+      const directRecencyTs = directSessionRecencyTs || (matter?.createdAt ?? '');
 
       let hasUnread = directUnread;
       let containsSelected = directSelected;
-      let latestTs = directLatestTs;
+      let recencyTs = directRecencyTs;
       let childHot = false;
       for (const child of matterModel.childrenByParent.get(matterId) ?? []) {
         const cm = visit(child.id, stack);
@@ -220,16 +270,17 @@ export function ParallelMatterTree({
         activeDelegations += cm.stats.activeDelegations;
         if (cm.hasUnread) hasUnread = true;
         if (cm.containsSelected) containsSelected = true;
-        latestTs = maxTimestamp(latestTs, cm.latestTs);
+        recencyTs = maxTimestamp(recencyTs, cm.recencyTs);
         if (cm.subtreeHot) childHot = true;
       }
 
+      // Omit `directSelected` so opening a cold matter inside a collapsed fold highlights it in-place
+      // instead of teleporting the card in and out of the main list.
       const directHot =
         pinnedOrder.has(matterId) ||
         directLive ||
         directUnread ||
-        directSelected ||
-        isRecentTimestamp(directLatestTs, nowMs);
+        isRecentTimestamp(directRecencyTs, nowMs);
       const meta: MatterTreeMeta = {
         stats: {
           sessions,
@@ -241,7 +292,7 @@ export function ParallelMatterTree({
         },
         hasUnread,
         containsSelected,
-        latestTs,
+        recencyTs,
         directHot,
         subtreeHot: directHot || childHot || needsHuman > 0 || running > 0,
       };
@@ -254,6 +305,8 @@ export function ParallelMatterTree({
     return map;
   }, [matterModel, rootMatters, allById, dismissals, selectedSessionId, coordReadAt, pinnedOrder]);
 
+  // Stable navigation order: pinned first (explicit order), then latest turn-start recency DESC.
+  // Live state (attention/unread/running) is surfaced via badges and triage tabs, never by jumping cards.
   const compareMatters = (a: Matter, b: Matter): number => {
     const aPin = pinnedOrder.get(a.id);
     const bPin = pinnedOrder.get(b.id);
@@ -264,12 +317,9 @@ export function ParallelMatterTree({
     }
     const ma = metaById.get(a.id);
     const mb = metaById.get(b.id);
-    const tier = (m?: MatterTreeMeta) =>
-      (m?.stats.needsHuman ?? 0) > 0 ? 0 : m?.hasUnread ? 1 : (m?.stats.running ?? 0) > 0 ? 2 : 3;
-    const tierDiff = tier(ma) - tier(mb);
-    if (tierDiff !== 0) return tierDiff;
     return (
-      compareMatterTimestamps(mb?.latestTs ?? b.updatedAt, ma?.latestTs ?? a.updatedAt) ||
+      compareMatterTimestamps(mb?.recencyTs ?? b.createdAt, ma?.recencyTs ?? a.createdAt) ||
+      compareMatterTimestamps(b.createdAt, a.createdAt) ||
       a.title.localeCompare(b.title)
     );
   };
@@ -533,7 +583,10 @@ export function ParallelMatterTree({
         if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1;
         const sa = filteredById.get(a.sessionId);
         const sb = filteredById.get(b.sessionId);
-        return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+        return (
+          compareMatterTimestamps(sb ? sessionRecencyAt(sb) : '', sa ? sessionRecencyAt(sa) : '') ||
+          a.sessionId.localeCompare(b.sessionId)
+        );
       });
 
     const renderedIds = new Set<string>();
@@ -581,7 +634,10 @@ export function ParallelMatterTree({
       .sort((a, b) => {
         const sa = filteredById.get(a.sessionId);
         const sb = filteredById.get(b.sessionId);
-        return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+        return (
+          compareMatterTimestamps(sb ? sessionRecencyAt(sb) : '', sa ? sessionRecencyAt(sa) : '') ||
+          a.sessionId.localeCompare(b.sessionId)
+        );
       });
 
     const histOpen = !!historyExpanded[matterId];
@@ -977,6 +1033,92 @@ export function ParallelMatterTree({
       <div className="matter-pt-list">
         {hotRoots.map((r) => renderRootMatterCard(r, defaultExpandedRootIds.has(r.id)))}
       </div>
+
+      {standaloneHot.hotSessions.length > 0 ? (
+        <section
+          className={
+            'matter-pt-card matter-pt-standalone-card' +
+            (standaloneHotExpanded ? ' is-expanded' : '')
+          }
+          data-testid="matter-pt-standalone-hot"
+          aria-label={isEn ? 'Standalone sessions' : '独立会话'}
+        >
+          <div className="matter-pt-root-head matter-pt-standalone-head">
+            <button
+              type="button"
+              className="matter-pt-chevron"
+              data-testid="matter-pt-standalone-toggle"
+              aria-expanded={standaloneHotExpanded}
+              aria-label={
+                standaloneHotExpanded ? (isEn ? 'Collapse' : '收起') : isEn ? 'Expand' : '展开'
+              }
+              onClick={toggleStandaloneHot}
+            >
+              <Icon name={standaloneHotExpanded ? 'chevronDown' : 'chevronRight'} size={12} />
+            </button>
+            <button type="button" className="matter-pt-title-btn" onClick={toggleStandaloneHot}>
+              <span className="matter-pt-folder-icon" aria-hidden="true">
+                <Icon name="messageSquare" size={13} />
+              </span>
+              <span className="matter-pt-title-text">{isEn ? 'Standalone' : '独立会话'}</span>
+            </button>
+            <span className="matter-pt-signals">
+              {!standaloneHotExpanded && standaloneHot.containsSelected && renderActiveClue()}
+              {standaloneHot.attentionCount > 0 && (
+                <span className="matter-alert-pill">
+                  {isEn
+                    ? `Alert ${standaloneHot.attentionCount}`
+                    : `待介入 ${standaloneHot.attentionCount}`}
+                </span>
+              )}
+              {standaloneHot.runningCount > 0 && (
+                <span className="matter-signal is-live" aria-label={isEn ? 'Running' : '运行中'}>
+                  <i aria-hidden="true" />
+                  {standaloneHot.runningCount}
+                </span>
+              )}
+              <span className="matter-pt-standalone-count">{standaloneHot.totalActiveCount}</span>
+            </span>
+          </div>
+
+          {standaloneHotExpanded && (
+            <div className="matter-pt-standalone-body">
+              <ul className="session-list">
+                {standaloneHot.hotSessions.map((s) => renderSessionItem(s))}
+              </ul>
+              {standaloneHot.totalActiveCount > standaloneHot.hotSessions.length && (
+                <button
+                  type="button"
+                  className="matter-pt-standalone-more"
+                  data-testid="matter-pt-standalone-view-all"
+                  onClick={handleOpenAllStandalone}
+                >
+                  <span>
+                    {isEn
+                      ? `View all ${standaloneHot.totalActiveCount} standalone`
+                      : `查看全部 ${standaloneHot.totalActiveCount} 条独立会话`}
+                  </span>
+                  <Icon name="arrowRight" size={12} />
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      ) : (
+        standaloneHot.totalActiveCount > 0 && (
+          <button
+            type="button"
+            className="matter-pt-section-toggle matter-pt-standalone-quiet"
+            data-testid="matter-pt-standalone-view-all"
+            onClick={handleOpenAllStandalone}
+          >
+            <Icon name="messageSquare" size={12} />
+            <span>{isEn ? 'Standalone sessions' : '独立会话'}</span>
+            <span className="matter-node-count">{standaloneHot.totalActiveCount}</span>
+            <Icon name="chevronRight" size={12} />
+          </button>
+        )
+      )}
 
       {coldRoots.length > 0 && (
         <div className="matter-pt-cold-roots">

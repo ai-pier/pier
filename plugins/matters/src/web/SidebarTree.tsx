@@ -565,9 +565,7 @@ export function SidebarTree(props: SidebarProps) {
                 : '未归属任何事项的独立会话'
           }
           onClick={() =>
-            hasActiveFilter
-              ? toggleFilterScope(STANDALONE_SCOPE)
-              : setScope(STANDALONE_SCOPE, '', { autoSelect: true })
+            hasActiveFilter ? toggleFilterScope(STANDALONE_SCOPE) : setScope(STANDALONE_SCOPE, '')
           }
         >
           <span>{isEn ? 'Standalone' : '独立'}</span>
@@ -775,6 +773,8 @@ export function SidebarTree(props: SidebarProps) {
           rootMatters={rootMatters}
           allById={allById}
           filteredById={filteredById}
+          standaloneSessions={standaloneAll}
+          pinnedSessionIds={props.pinnedSessionIds}
           selectedSessionId={selectedSessionId}
           dismissals={dismissals}
           coordReadAt={coordReadAt}
@@ -785,13 +785,14 @@ export function SidebarTree(props: SidebarProps) {
           createSession={props.createSession}
           archiveMatter={actions.archiveMatter}
           markCoordinatorRead={markCoordinatorRead}
+          onOpenStandalone={() => setScope(STANDALONE_SCOPE, '')}
           renderSessionItem={renderSessionItem}
         />
       ) : activeMatterTarget ? (
         renderFocusedMatter(activeMatterTarget)
       ) : null}
 
-      {archivedFold}
+      {effectiveScope !== STANDALONE_SCOPE && archivedFold}
 
       {renderPickerOverlay()}
     </div>

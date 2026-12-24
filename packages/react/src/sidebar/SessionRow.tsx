@@ -59,6 +59,8 @@ export interface RowContext {
   onDismissAttention?: PierSessionSidebarProps['onDismissAttention'];
   onRenameSession?: (session: Session) => void;
   onArchiveSession?: (session: Session, archived: boolean) => void;
+  pinnedSessionIds?: ReadonlySet<string>;
+  onTogglePinSession?: (session: Session) => void;
   archivingIds?: ReadonlySet<string>;
   menu: RowMenuApi;
 }
@@ -89,6 +91,8 @@ function SessionRowImpl({
     onDismissAttention,
     onRenameSession,
     onArchiveSession,
+    pinnedSessionIds,
+    onTogglePinSession,
     archivingIds,
     menu,
     props,
@@ -151,6 +155,10 @@ function SessionRowImpl({
   const isHostRow = !container;
   const isArchived = s.archived === true;
   const isArchiving = Boolean(archivingIds?.has(s.id));
+  const isPinnable = Boolean(
+    onTogglePinSession && !isArchived && (rowOptions.pinnable ?? isHostRow),
+  );
+  const isPinned = Boolean(isPinnable && pinnedSessionIds?.has(s.id));
 
   let cachedPluginItems: readonly SidebarSessionMenuItem[] | undefined;
   function getPluginItems(): readonly SidebarSessionMenuItem[] {
@@ -168,13 +176,13 @@ function SessionRowImpl({
   function buildMenuItems(): readonly SidebarSessionMenuItem[] {
     const pluginItems = getPluginItems();
     const pluginHasArchive = pluginItems.some((item) => ARCHIVE_MENU_ITEM_IDS.has(item.id));
-    const canHostArchive = !!onArchiveSession && (isArchived || (isHostRow && !pluginHasArchive));
+    const canHostArchive = !!onArchiveSession && (isArchived || !pluginHasArchive);
     let archiveMenuItem: SidebarSessionMenuItem | undefined;
     if (canHostArchive) {
       if (isArchived) {
         archiveMenuItem = {
           id: 'session-restore',
-          label: isHostRow
+          label: !pluginHasArchive
             ? isEn
               ? 'Restore session'
               : '还原会话'
@@ -219,6 +227,14 @@ function SessionRowImpl({
         onSelect: () => onRenameSession(s),
       });
     }
+    if (isPinnable && onTogglePinSession) {
+      hostItems.push({
+        id: 'session-pin',
+        label: isPinned ? (isEn ? 'Unpin' : '取消置顶') : isEn ? 'Pin to top' : '置顶会话',
+        icon: 'pin',
+        onSelect: () => onTogglePinSession(s),
+      });
+    }
     if (archiveMenuItem) hostItems.push(archiveMenuItem);
     if (!hostItems.length) return pluginItems;
     if (!pluginItems.length) return hostItems;
@@ -233,7 +249,12 @@ function SessionRowImpl({
   const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
 
   let hostQuickAction: SidebarSessionAction | undefined;
-  if (!hasPrimaryDismiss && !rowOptions?.quickAction && isHostRow && onArchiveSession) {
+  if (
+    !hasPrimaryDismiss &&
+    !rowOptions?.quickAction &&
+    onArchiveSession &&
+    !pluginProvidesArchive()
+  ) {
     if (isArchived) {
       hostQuickAction = {
         label: isEn ? 'Restore session' : '还原会话',
@@ -244,7 +265,7 @@ function SessionRowImpl({
           if (!isArchiving) onArchiveSession(s, false);
         },
       };
-    } else if (canArchiveSession(s) && !pluginProvidesArchive()) {
+    } else if (canArchiveSession(s)) {
       hostQuickAction = {
         label: isEn ? 'Archive session' : '归档会话',
         title: isEn ? 'Archive stopped session' : '归档已停止会话',
@@ -260,7 +281,8 @@ function SessionRowImpl({
   const showQuickAction = Boolean(!hasPrimaryDismiss && quickAction);
   const hasMenu =
     Boolean(onRenameSession) ||
-    Boolean(onArchiveSession && (isArchived || isHostRow)) ||
+    isPinnable ||
+    Boolean(onArchiveSession && (isArchived || !pluginProvidesArchive())) ||
     (rowOptions?.menuItems !== undefined && rowOptions.menuItems.length > 0) ||
     getPluginItems().length > 0;
   const isMenuOpenHere = menuOpen;
@@ -306,7 +328,8 @@ function SessionRowImpl({
     (isMenuOpenHere ? ' is-menu-open' : '') +
     (attentionMode ? ' is-attention-mode' : '') +
     (indent ? ' is-nested-session' : '') +
-    (rowOptions.muted ? ' is-muted-session' : '');
+    (rowOptions.muted ? ' is-muted-session' : '') +
+    (isPinned ? ' is-pinned-session' : '');
   useLayoutEffect(() => {
     if (!container) return;
     container.className = className;
@@ -321,6 +344,7 @@ function SessionRowImpl({
         title={rowTooltip}
         data-testid="session-row"
         data-session-id={s.id}
+        data-pinned={isPinned ? 'true' : undefined}
         onClick={(event) => {
           if (!lpFired.current) return onPick(s.id);
           lpFired.current = false;
@@ -345,6 +369,16 @@ function SessionRowImpl({
           <span className="row-title">
             <strong>{s.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
           </span>
+          {isPinned && (
+            <span
+              className="row-pin-icon"
+              data-testid="session-pin-indicator"
+              title={isEn ? 'Pinned' : '已置顶'}
+              aria-label={isEn ? 'Pinned' : '已置顶'}
+            >
+              <Icon name="pin" size={11} />
+            </span>
+          )}
           <time className="row-time" dateTime={s.updatedAt}>
             {displayTime(s.updatedAt, locale)}
           </time>
