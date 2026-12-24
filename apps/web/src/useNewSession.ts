@@ -14,6 +14,7 @@ import {
   type Session,
   type SessionMention,
 } from '@ai-pier/core';
+import { PierClientError } from '@ai-pier/sdk';
 import { focusInputIfDesktop } from '@ai-pier/react';
 import {
   getDraftStorageNamespace,
@@ -23,7 +24,7 @@ import {
   saveDraft,
   type FailedSendRecord,
 } from './environment.ts';
-import { buildFailedSendRecord, shouldKeepRequestIdOnFailure } from './composer-failed-send.ts';
+import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
@@ -31,7 +32,11 @@ import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.
 import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
 import { pierKeys } from './pier-cache.ts';
 import { readModelCatalog } from './model-catalog-cache.ts';
-import { updatePluginDataRecord } from './new-session-submission.ts';
+import {
+  resolveUnknownNewSessionRetry,
+  shouldKeepNewSessionRequestId,
+  updatePluginDataRecord,
+} from './new-session-submission.ts';
 import {
   draftKey,
   type NewSessionProps,
@@ -260,6 +265,7 @@ export function useNewSession({
       ? (pending.current?.failedSend ?? savedHomeDraft.current?.failedSend)
       : undefined,
   );
+  const [unknownCreationVerified, setUnknownCreationVerified] = useState(false);
   const request = useRef(pending.current?.requestId ?? crypto.randomUUID());
   const draftVersion = useRef(
     pending.current?.draftVersion ?? savedHomeDraft.current?.draftVersion ?? crypto.randomUUID(),
@@ -320,10 +326,12 @@ export function useNewSession({
       });
     }
     setFailedSend(undefined);
+    setUnknownCreationVerified(false);
   }, [key]);
 
   const dismissFailedSend = useCallback(() => {
     setFailedSend(undefined);
+    setUnknownCreationVerified(false);
     if (pending.current) {
       const owned = pending.current;
       pending.current = { ...owned, failedSend: undefined };
@@ -492,6 +500,7 @@ export function useNewSession({
     setBusy(true);
     setError('');
     setFailedSend(undefined);
+    setUnknownCreationVerified(false);
     const creationSnapshot: PendingCreation = {
       deviceId,
       agent,
@@ -560,7 +569,9 @@ export function useNewSession({
       if (getDraftStorageNamespace() !== submitNamespace) return;
       pending.current = undefined;
       setFailedSend(undefined);
+      setUnknownCreationVerified(false);
       if (!clearedHome) skipInitialDraftSync.current = true;
+      request.current = crypto.randomUUID();
       draftVersion.current = crypto.randomUUID();
       setText('');
       setPhotos([]);
@@ -597,8 +608,20 @@ export function useNewSession({
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
     } catch (cause) {
       if (getDraftStorageNamespace() !== submitNamespace) return;
+      if (
+        cause instanceof PierClientError &&
+        [
+          'invalid_directory',
+          'permission_mode_unavailable',
+          'create_unavailable',
+          'runtime_unavailable',
+        ].includes(cause.code)
+      ) {
+        void cache.invalidateQueries({ queryKey: ['runtimes', deviceId] });
+        void cache.invalidateQueries({ queryKey: ['permission-modes', deviceId, agent] });
+      }
       const failed = buildFailedSendRecord(cause, locale, submitRequestId, { agent, deviceId });
-      if (!shouldKeepRequestIdOnFailure(cause)) {
+      if (!shouldKeepNewSessionRequestId(cause)) {
         request.current = crypto.randomUUID();
       }
       const persistedFailure: PendingCreation = {
@@ -616,6 +639,64 @@ export function useNewSession({
       submittingRef.current = false;
       setBusy(false);
     }
+  }
+
+  async function retryFailedSubmit(options?: { cwd?: string }) {
+    if (failedSend?.code !== DELIVERY_UNKNOWN_CODE) {
+      await submit(options);
+      return;
+    }
+    if (unknownCreationVerified) {
+      request.current = crypto.randomUUID();
+      setUnknownCreationVerified(false);
+      await submit(options);
+      return;
+    }
+    if (submittingRef.current || busy) return;
+    submittingRef.current = true;
+    setBusy(true);
+    let shouldSubmitFresh = false;
+    try {
+      const resolution = await resolveUnknownNewSessionRetry({
+        client,
+        requestId: request.current,
+        pendingKey: key,
+        homeDraftId,
+        ownership: {
+          requestId: request.current,
+          draftVersion: draftVersion.current,
+          storageNamespace: getDraftStorageNamespace(),
+        },
+        photos,
+        isEn,
+      });
+      if (resolution.action === 'navigate') {
+        pending.current = undefined;
+        setFailedSend(undefined);
+        setUnknownCreationVerified(false);
+        if (!resolution.clearedHome) skipInitialDraftSync.current = true;
+        request.current = crypto.randomUUID();
+        draftVersion.current = crypto.randomUUID();
+        setText('');
+        setPhotos([]);
+        setMentions([]);
+        picker.close();
+        setPierMcp(false);
+        navigate(resolution.sessionId);
+        close?.();
+        void cache.invalidateQueries({ queryKey: pierKeys.catalog });
+      } else if (resolution.action === 'retry-fresh') {
+        request.current = crypto.randomUUID();
+        shouldSubmitFresh = true;
+      } else if (resolution.action === 'update-message') {
+        setUnknownCreationVerified(resolution.verifiedUnknown);
+        setFailedSend({ ...failedSend, message: resolution.message });
+      }
+    } finally {
+      submittingRef.current = false;
+      setBusy(false);
+    }
+    if (shouldSubmitFresh) await submit(options);
   }
 
   return {
@@ -651,6 +732,7 @@ export function useNewSession({
     busy,
     error,
     failedSend,
+    unknownCreationVerified,
     dismissFailedSend,
     promptRef,
     composerBoxRef,
@@ -664,5 +746,6 @@ export function useNewSession({
     clearAutoBoundCwd,
     add,
     submit,
+    retryFailedSubmit,
   };
 }

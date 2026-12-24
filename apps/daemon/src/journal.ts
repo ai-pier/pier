@@ -97,6 +97,7 @@ export async function deliverClaimedOperation(
   const context: BrokerDispatchContext = { requestId: id, cwd: scope.cwd };
   const deliver = () => brokerOperationScope.run(context, send);
   let receipt: Receipt;
+  let detached = false;
   try {
     if (!scope.creation && scope.settings?.permissionMode)
       await journal.savePendingOperationSecurity(id, {
@@ -108,8 +109,13 @@ export async function deliverClaimedOperation(
     receipt = scope.creation
       ? await journal.sessionCredentials.create(id, scope, deliver)
       : await deliver();
+    await journal.reconcileOperation(id, { state: 'completed', receipt });
+    return receipt;
   } catch (cause) {
-    if (cause instanceof BrokerDetachedError) throw cause;
+    if (cause instanceof BrokerDetachedError) {
+      detached = true;
+      throw cause;
+    }
     // Preserve the earliest bare-error facts (name/errno/stack) in daemon
     // diagnostics before normalization discards them. Typed PierErrors already
     // carry their stable code/message and need no raw-fact extraction.
@@ -124,12 +130,10 @@ export async function deliverClaimedOperation(
         ...(error.details !== undefined ? { details: error.details } : {}),
       },
     });
-    context.onSettled?.();
     throw error;
+  } finally {
+    if (!detached) context.onSettled?.();
   }
-  await journal.reconcileOperation(id, { state: 'completed', receipt });
-  context.onSettled?.();
-  return receipt;
 }
 
 export class SendJournal extends SqliteJournalAccess {

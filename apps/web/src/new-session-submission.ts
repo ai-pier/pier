@@ -1,5 +1,6 @@
-import type { Agent, PierMcpAccess, ReplySettings, SessionMention } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import type { Agent, PierMcpAccess, Receipt, ReplySettings, SessionMention } from '@ai-pier/core';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { isDeliveryUnknownError } from './composer-failed-send.ts';
 import { discardImages, encodeImages, type DraftImage } from './draft-images.ts';
 import { getDraftStorageNamespace, saveDraft } from './draft-persistence.ts';
 import {
@@ -128,6 +129,101 @@ export function updatePluginDataRecord(
     return { next: prev, updated: false };
   }
   return { next: { ...prev, [id]: value }, updated: true };
+}
+
+/**
+ * On NewSession, only uncertain delivery outcomes keep the original `requestId`
+ * locked for operation reconciliation. Settings conflicts (`reply_settings_unavailable`)
+ * reject deterministically before native creation and have no dedicated conflict
+ * card on Home, so they must rotate to a fresh `requestId` for 1-click retry.
+ */
+export function shouldKeepNewSessionRequestId(error: unknown): boolean {
+  return isDeliveryUnknownError(error);
+}
+
+export type UnknownCreationProbeResult =
+  | { status: 'completed'; receipt: Receipt & { sessionId: string } }
+  | { status: 'submitted' }
+  | { status: 'failed' }
+  | { status: 'unknown' };
+
+/**
+ * Inspect the daemon's authoritative operation journal before retrying a
+ * `delivery_unknown` creation so retries never double-create completed sessions
+ * and never spin indefinitely on a dead `unknown` requestId.
+ */
+export async function probeUnknownNewSessionCreation(
+  client: PierClient,
+  requestId: string,
+): Promise<UnknownCreationProbeResult> {
+  try {
+    const op = await client.operation(requestId);
+    if (op.state === 'completed' && op.receipt?.sessionId) {
+      return { status: 'completed', receipt: { ...op.receipt, sessionId: op.receipt.sessionId } };
+    }
+    if (op.state === 'submitted') return { status: 'submitted' };
+    if (op.state === 'failed') return { status: 'failed' };
+    return { status: 'unknown' };
+  } catch (error) {
+    if (
+      error instanceof PierClientError &&
+      (error.code === 'operation_not_found' || error.status === 404)
+    ) {
+      return { status: 'failed' };
+    }
+    return { status: 'unknown' };
+  }
+}
+
+export type UnknownCreationResolution =
+  | { action: 'navigate'; sessionId: string; clearedHome: boolean }
+  | { action: 'retry-fresh' }
+  | { action: 'update-message'; message: string; verifiedUnknown: boolean }
+  | { action: 'abort' };
+
+/**
+ * Resolve a user-initiated retry on a `delivery_unknown` creation by consulting
+ * the daemon's operation journal before ever creating a fresh requestId.
+ */
+export async function resolveUnknownNewSessionRetry(input: {
+  client: PierClient;
+  requestId: string;
+  pendingKey: string;
+  homeDraftId: string;
+  ownership: CreationDraftOwnership;
+  photos: readonly DraftImage[];
+  isEn: boolean;
+}): Promise<UnknownCreationResolution> {
+  const { client, requestId, pendingKey, homeDraftId, ownership, photos, isEn } = input;
+  const outcome = await probeUnknownNewSessionCreation(client, requestId);
+  if (!matchesOwnershipScope(ownership)) return { action: 'abort' };
+  if (outcome.status === 'completed') {
+    const { clearedHome } = await finalizeHomeCreationSuccess(
+      pendingKey,
+      homeDraftId,
+      ownership,
+      photos,
+    );
+    if (!matchesOwnershipScope(ownership)) return { action: 'abort' };
+    return { action: 'navigate', sessionId: outcome.receipt.sessionId, clearedHome };
+  }
+  if (outcome.status === 'submitted') {
+    return {
+      action: 'update-message',
+      verifiedUnknown: false,
+      message: isEn
+        ? 'Previous creation is still running on the daemon. Please wait a moment and check again.'
+        : '上次创建仍在后台执行中，请稍候再核对状态，避免重复创建。',
+    };
+  }
+  if (outcome.status === 'failed') return { action: 'retry-fresh' };
+  return {
+    action: 'update-message',
+    verifiedUnknown: true,
+    message: isEn
+      ? 'Server has no confirmed session for this request. Confirm no duplicate chat appeared, then click again to send as a new request.'
+      : '服务端未能确认上次创建结果。请确认会话列表中未出现新对话，再次点击将以新请求重新发起。',
+  };
 }
 
 export function persistHomeCreationFailure(

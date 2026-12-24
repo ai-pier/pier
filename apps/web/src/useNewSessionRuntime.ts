@@ -7,7 +7,7 @@ import {
   type Agent,
   type Session,
 } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { agentName } from './environment.ts';
 import type { RuntimeChoice } from './ExecutionPanel.tsx';
 import {
@@ -15,6 +15,19 @@ import {
   readLastUsedPermission,
   aggregateRecentDirs,
 } from './new-session-draft.ts';
+
+const NON_RETRYABLE_RUNTIME_QUERY_STATUSES = new Set([400, 401, 403, 404]);
+
+/** Retry transient transport/5xx failures during broker handoffs without hammering auth/4xx errors. */
+export function shouldRetryRuntimeQuery(failureCount: number, error: unknown): boolean {
+  if (failureCount >= 2) return false;
+  if (error instanceof PierClientError && NON_RETRYABLE_RUNTIME_QUERY_STATUSES.has(error.status)) {
+    return false;
+  }
+  return true;
+}
+
+const runtimeQueryRetryDelay = (attempt: number) => Math.min(800 * 2 ** attempt, 3_200);
 
 export function useNewSessionRuntime({
   client,
@@ -61,13 +74,15 @@ export function useNewSessionRuntime({
     queryKey: ['runtimes', deviceId],
     queryFn: ({ signal }) => client.runtimes({ deviceId: deviceId || undefined, signal }),
     enabled: !deviceId || !!remote,
-    retry: false,
+    retry: shouldRetryRuntimeQuery,
+    retryDelay: runtimeQueryRetryDelay,
   });
   const providersQuery = useQuery({
     queryKey: ['providers', deviceId],
     queryFn: ({ signal }) => client.providers({ deviceId: deviceId || undefined, signal }),
     enabled: !deviceId || !!remote,
-    retry: false,
+    retry: shouldRetryRuntimeQuery,
+    retryDelay: runtimeQueryRetryDelay,
   });
   const activeRuntimes = runtimesQuery.data?.filter((runtime) => runtime.canCreate) ?? [];
   const remoteAgents = remote?.creationAgents;
@@ -142,7 +157,8 @@ export function useNewSessionRuntime({
       client.permissionModes(agent, { deviceId: deviceId || undefined, signal }),
     enabled: canCreate && !!agent,
     staleTime: 60_000,
-    retry: false,
+    retry: shouldRetryRuntimeQuery,
+    retryDelay: runtimeQueryRetryDelay,
   });
 
   const autoPermissionMode = useMemo(() => {
@@ -177,5 +193,12 @@ export function useNewSessionRuntime({
     capabilities,
     effectivePermissionMode,
     defaultCompatibleProvider,
+    runtimesError: runtimesQuery.error,
+    runtimesFetching: runtimesQuery.isFetching,
+    retryRuntimes: () => {
+      void runtimesQuery.refetch();
+      void providersQuery.refetch();
+      void permissionModesQuery.refetch();
+    },
   };
 }

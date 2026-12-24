@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import type { SessionMcpProvider } from '@ai-pier/core';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { pierMcpServers } from '@ai-pier/sdk';
@@ -23,6 +23,7 @@ import { ProviderStore } from './provider-store.ts';
 import { DeviceQuotaService, type QuotaDiagnosticFields } from './quota-service.ts';
 import { QuotaStore } from './quota-store.ts';
 import { connectRuntimeBroker, type RuntimeBrokerClient } from './runtime-broker-client.ts';
+import { resolveCurrentBrokerExpectedRuntimes } from './runtime-broker-proxy.ts';
 import {
   loadRuntimeBindingsResilient,
   resolveRuntimeEntriesResilient,
@@ -107,17 +108,9 @@ export async function runServeCommand({
     const quotaStore = new QuotaStore(config.state);
     const resolvedRuntimes = await resolveRuntimeEntriesResilient(config.state, process.env);
     const { broker, inProcess } = splitRuntimeEntries(resolvedRuntimes.entries);
+    let service: FederatedService | undefined;
+    let inProcessBindings: readonly import('@ai-pier/core/service').Binding[] = [];
     if (broker.length) {
-      const expectedRuntimes = broker.map((entry) => {
-        const info = statSync(entry.module);
-        return {
-          id: entry.identity.id,
-          module: entry.module,
-          mtimeMs: info.mtimeMs,
-          size: info.size,
-          optionsJson: JSON.stringify(entry.options ?? {}),
-        };
-      });
       brokerClient = await connectRuntimeBroker(entryScript, {
         stateDir: config.state,
         env: process.env,
@@ -125,7 +118,19 @@ export async function runServeCommand({
         events: storage.events,
         providers,
         servers,
-        expectedRuntimes,
+        resolveExpectedRuntimes: () =>
+          resolveCurrentBrokerExpectedRuntimes(config.state, process.env),
+        onBindingsChanged: (brokerBindings) => {
+          if (!service) return;
+          try {
+            service.syncBindings([...inProcessBindings, ...brokerBindings]);
+          } catch (error) {
+            console.error(
+              '[pier] 同步运行时绑定失败：',
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        },
       });
     }
     const loadedInProcess = await loadRuntimeBindingsResilient(
@@ -137,6 +142,7 @@ export async function runServeCommand({
       (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
       (identity, accountIdentity) => quotaStore.peekVerifiedScope(identity, accountIdentity),
     );
+    inProcessBindings = loadedInProcess.bindings;
     const runtimeBindings = [...loadedInProcess.bindings];
     if (brokerClient) {
       runtimeBindings.push(...brokerClient.bindings);
@@ -163,13 +169,11 @@ export async function runServeCommand({
       throw new Error('Session ownership requires the SQLite EventStore storage driver.');
     ownership =
       storage.driver === 'sqlite' ? new SqliteSessionOwnershipStore(config.state) : undefined;
-    const service = new FederatedService(
-      runtimeBindings,
-      projectPolicy(config.roots),
-      hub,
-      journal,
-      { ownership, startupIssues: runtimeIssues, roots: config.roots },
-    );
+    service = new FederatedService(runtimeBindings, projectPolicy(config.roots), hub, journal, {
+      ownership,
+      startupIssues: runtimeIssues,
+      roots: config.roots,
+    });
     let quotaDiagnosticLog: ((fields: QuotaDiagnosticFields) => void) | undefined;
     const quota = new DeviceQuotaService({
       deviceId: devices.id,

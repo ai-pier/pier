@@ -3,6 +3,8 @@ import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
+import { DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
+import { problem } from './environment.ts';
 import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
 import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
@@ -71,6 +73,7 @@ export function NewSession(props: NewSessionProps) {
     busy,
     error,
     failedSend,
+    unknownCreationVerified,
     dismissFailedSend,
     promptRef,
     composerBoxRef,
@@ -84,6 +87,7 @@ export function NewSession(props: NewSessionProps) {
     clearAutoBoundCwd,
     add,
     submit,
+    retryFailedSubmit,
   } = useNewSession(props);
   const {
     remoteDevices,
@@ -102,6 +106,9 @@ export function NewSession(props: NewSessionProps) {
     recentDirs,
     capabilities,
     effectivePermissionMode,
+    runtimesError,
+    runtimesFetching,
+    retryRuntimes,
   } = runtime;
   const payloadSubmitDisabled =
     voice.active ||
@@ -181,7 +188,15 @@ export function NewSession(props: NewSessionProps) {
                   ? isEn
                     ? 'Switch to bound directory & send'
                     : '切到绑定目录并立即发送'
-                  : undefined
+                  : visibleFailedSend.code === DELIVERY_UNKNOWN_CODE
+                    ? unknownCreationVerified
+                      ? isEn
+                        ? 'Not created — send as new'
+                        : '确认未创建，重新发起'
+                      : isEn
+                        ? 'Check & retry'
+                        : '核对状态并重试'
+                    : undefined
               }
               retryDisabled={recoveryBoundCwd ? payloadSubmitDisabled : submitDisabled}
               isEn={isEn}
@@ -202,10 +217,10 @@ export function NewSession(props: NewSessionProps) {
                   clearAutoBoundCwd();
                   setCwdTouched(true);
                   setCwd(recoveryBoundCwd);
-                  void submit({ cwd: recoveryBoundCwd });
+                  void retryFailedSubmit({ cwd: recoveryBoundCwd });
                   return;
                 }
-                void submit();
+                void retryFailedSubmit();
               }}
               onDismiss={dismissFailedSend}
             />
@@ -455,6 +470,24 @@ export function NewSession(props: NewSessionProps) {
             disableMcp={disableMcp}
             setPluginData={setScopedPluginData}
           />
+
+          {!choices.length && !runtimesFetching && Boolean(runtimesError) && (
+            <div className="problem home-error" role="alert" data-testid="runtimes-load-error">
+              <span>
+                {isEn
+                  ? `Failed to load runtimes: ${problem(runtimesError, 'en')}`
+                  : `加载可用运行时失败：${problem(runtimesError, 'zh')}`}
+              </span>{' '}
+              <button
+                type="button"
+                className="failed-send-retry"
+                data-testid="runtimes-load-retry"
+                onClick={retryRuntimes}
+              >
+                {isEn ? 'Retry' : '重试加载'}
+              </button>
+            </div>
+          )}
 
           {error && (
             <p className="problem home-error" role="alert">

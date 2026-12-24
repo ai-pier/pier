@@ -33,11 +33,15 @@ import { prepareDaemonDirectory } from './daemon-control.ts';
 import { QuotaStore } from './quota-store.ts';
 import { subscribeRuntimeBrokerDiagnostics } from './runtime-broker-diagnostics.ts';
 import {
-  loadRuntimeBindings,
   resolveRuntimeEntriesResilient,
   splitRuntimeEntries,
   type ResolvedRuntimeEntry,
 } from './runtimes.ts';
+import {
+  closeHostedAdaptersBounded,
+  loadBrokerRuntimeEntryResilient,
+  writeFileAtomic,
+} from './runtime-broker-server-helpers.ts';
 import { normalizeSendFailure } from './storage/journal-logic.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import { explicitSessionProvider } from './storage/session-provider-provenance.ts';
@@ -490,9 +494,17 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     }
     for (const entry of broker) {
       const agent = entry.identity.id;
-      const current = fingerprint(entry, currentRuntimeEnv, targetEnvDigest);
       const loaded = hosted.get(agent);
       if (loaded) {
+        let current: RuntimeFingerprint;
+        try {
+          current = fingerprint(entry, currentRuntimeEnv, targetEnvDigest);
+        } catch {
+          changed = true;
+          loaded.createBlocked = true;
+          log('runtime_load_failed', { agent, stage: 'stat' });
+          continue;
+        }
         const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
         if (!same || hostEnvDrifted) changed = true;
         // Healthy registered runtimes never block create/fork while a pending
@@ -505,24 +517,45 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         continue;
       }
       const sources = new Set<string>();
-      const [binding] = await loadRuntimeBindings(
-        [entry],
+      const outcome = await loadBrokerRuntimeEntryResilient({
+        entry,
         stateDir,
         loadEnv,
-        (source) => {
+        sessionMcp: (source) => {
           sources.add(source);
           return mcp(source);
         },
-        providers,
-        (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
-        (identity, accountIdentity) => quotaStore.peekVerifiedScope(identity, accountIdentity),
-      );
+        sessionProviders: providers,
+        quotaScope: (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
+        peekQuotaScope: (identity, accountIdentity) =>
+          quotaStore.peekVerifiedScope(identity, accountIdentity),
+      });
+      if (!outcome.ok) {
+        log('runtime_load_failed', {
+          agent,
+          stage: outcome.failure.stage,
+          ...(outcome.failure.code ? { code: outcome.failure.code } : {}),
+        });
+        continue;
+      }
+      const { binding, mtimeMs, size } = outcome;
       const descriptor = describe(binding, [...sources]);
       const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
+      const current: RuntimeFingerprint = {
+        module: entry.module,
+        mtimeMs,
+        size,
+        optionsJson: JSON.stringify(entry.options ?? {}),
+        runtimeEnvJson: JSON.stringify(currentRuntimeEnv),
+        runtimeEnvDigest: targetEnvDigest,
+      };
       // Record the broker process's own immutable env digest as the loaded fact
       // so a runtime newly loaded into an already-drifted broker never masks
       // stale PATH/env on subsequent attaches.
-      const actualFingerprint = fingerprint(entry, currentRuntimeEnv, brokerProcessEnvDigest);
+      const actualFingerprint: RuntimeFingerprint = {
+        ...current,
+        runtimeEnvDigest: brokerProcessEnvDigest,
+      };
       const drifted = runtimeFingerprintDrifted(actualFingerprint, current) || hostEnvDrifted;
       if (drifted) changed = true;
       const runtime: Hosted = {
@@ -799,6 +832,12 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         case 'broker.attach': {
           if (request.version !== runtimeBrokerProtocolVersion)
             throw new PierError('broker_version', '运行时托管协议版本不兼容。', 409);
+          if (client && (client.isClosed || client.socket.destroyed || !client.socket.writable)) {
+            client = undefined;
+          }
+          if (attaching && (attaching.isClosed || attaching.socket.destroyed)) {
+            attaching = undefined;
+          }
           if (client || attaching)
             throw new PierError('broker_busy', '运行时已由其他 Pier 服务连接。', 409);
           attaching = peer;
@@ -880,19 +919,24 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       waiter.reject(new PierError('provider_unavailable', '运行时托管进程正在退出。', 503));
     server.close();
     for (const peer of peers) if (peer !== caller) peer.disconnect();
-    const closed = await Promise.allSettled(
-      [...hosted.values()].map(async ({ binding, unobserve }) => {
-        unobserve?.();
-        await binding.adapter.close?.();
-      }),
-    );
-    log(closed.some((result) => result.status === 'rejected') ? 'close_failed' : 'stopped');
-    unsubscribeDiagnostics();
-    for (const path of [paths.pidFile, paths.metaFile, paths.socketPath])
-      rmSync(path, { force: true });
-    quotaStore.close();
-    control.close();
-    if (caller) setImmediate(() => caller.disconnect());
+    let closeOutcome = { hadFailure: false, timedOut: false };
+    try {
+      closeOutcome = await closeHostedAdaptersBounded(hosted.values());
+    } finally {
+      log(
+        closeOutcome.timedOut
+          ? 'close_timeout'
+          : closeOutcome.hadFailure
+            ? 'close_failed'
+            : 'stopped',
+      );
+      unsubscribeDiagnostics();
+      for (const path of [paths.pidFile, paths.metaFile, paths.socketPath])
+        rmSync(path, { force: true });
+      quotaStore.close();
+      control.close();
+      if (caller) setImmediate(() => caller.disconnect());
+    }
   }
 
   try {
@@ -900,8 +944,8 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     server.listen(paths.socketPath);
     await once(server, 'listening');
     chmodSync(paths.socketPath, 0o600);
-    writeFileSync(paths.pidFile, String(process.pid) + '\n', { mode: 0o600 });
-    writeFileSync(paths.metaFile, JSON.stringify(meta), { mode: 0o600 });
+    writeFileAtomic(paths.pidFile, String(process.pid) + '\n', 0o600);
+    writeFileAtomic(paths.metaFile, JSON.stringify(meta), 0o600);
     log('started');
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => void close());
     void scheduleIdle();

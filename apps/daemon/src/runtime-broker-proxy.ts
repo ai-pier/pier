@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import {
   providerWireApis,
   type Adapter,
@@ -10,6 +11,7 @@ import {
 } from '@ai-pier/core';
 import { currentSessionMcpScope, runtimeSourcePrefix, type Binding } from '@ai-pier/core/service';
 import type { ProviderStore } from './provider-store.ts';
+import { resolveRuntimeEntriesResilient, splitRuntimeEntries } from './runtimes.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
   adapterMethods,
@@ -26,6 +28,68 @@ import {
   type BrokerHostRequest,
   type BrokerMethod,
 } from './runtime-broker-protocol.ts';
+
+import type { Socket } from 'node:net';
+import type { EventStorage } from './storage/event-types.ts';
+
+export interface RuntimeBrokerClientOptions {
+  stateDir: string;
+  env?: NodeJS.ProcessEnv;
+  journal: JournalStorage;
+  events: EventStorage;
+  providers: ProviderStore;
+  servers: SessionMcpProvider['servers'];
+  expectedRuntimes?: BrokerExpectedRuntime[];
+  /** Dynamically resolve current on-disk runtime fingerprints on every attach/sync. */
+  resolveExpectedRuntimes?: () => Promise<BrokerExpectedRuntime[] | undefined>;
+  /** Notified whenever broker reload/reconnect adds, updates, or removes bindings. */
+  onBindingsChanged?: (bindings: readonly Binding[]) => void;
+  /** Connecting daemon build; defaults to this package's version. */
+  hostVersion?: string;
+  /** Launch/open a fresh broker socket after a stale broker was shut down. */
+  relaunch?: () => Promise<Socket>;
+  /** Retry delay after a broker-side runtime_busy (tests use a small value). */
+  replaceRetryDelayMs?: number;
+  /** Exponential backoff bounds for unexpected broker disconnect recovery. */
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+}
+
+/** Reference-counted async barrier shared across broker replacement, reload, and reconnect. */
+export class BrokerHandoffBarrier {
+  private count = 0;
+  private gate: Promise<void> = Promise.resolve();
+  private releaseCurrent?: () => void;
+
+  acquire(): () => void {
+    if (this.count === 0) {
+      this.gate = new Promise<void>((resolve) => {
+        this.releaseCurrent = resolve;
+      });
+    }
+    this.count += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.count = Math.max(0, this.count - 1);
+      if (this.count === 0) {
+        this.releaseCurrent?.();
+        this.releaseCurrent = undefined;
+      }
+    };
+  }
+
+  async wait(isDetaching: () => boolean, onDetached: () => Error): Promise<void> {
+    for (;;) {
+      if (isDetaching()) throw onDetached();
+      const current = this.gate;
+      await current;
+      if (isDetaching()) throw onDetached();
+      if (current === this.gate) return;
+    }
+  }
+}
 
 export interface BrokerProxyEntry {
   descriptor: BrokerBinding;
@@ -106,6 +170,38 @@ export function createBrokerProxy(
   };
 }
 
+export function refreshBrokerBindings(params: {
+  fresh: readonly BrokerBinding[];
+  bindings: Binding[];
+  proxiesByAgent: Map<string, BrokerProxyEntry>;
+  createProxy: (descriptor: BrokerBinding) => Binding;
+}): void {
+  const { fresh, bindings, proxiesByAgent, createProxy } = params;
+  const activeAgents = new Set(fresh.map((descriptor) => descriptor.adapter.agent));
+  for (let i = bindings.length - 1; i >= 0; i -= 1) {
+    const agent = bindings[i]!.adapter.agent;
+    if (!activeAgents.has(agent)) {
+      bindings.splice(i, 1);
+      proxiesByAgent.delete(agent);
+    }
+  }
+  for (const descriptor of fresh) {
+    const entry = proxiesByAgent.get(descriptor.adapter.agent);
+    if (!entry) {
+      bindings.push(createProxy(descriptor));
+      continue;
+    }
+    entry.syncCapabilities({ adapter: descriptor.adapter, methods: descriptor.methods });
+    Object.assign(entry.descriptor, descriptor);
+    const existing = bindings.find((b) => b.adapter.agent === descriptor.adapter.agent);
+    if (existing) {
+      existing.source = descriptor.source;
+      existing.label = descriptor.label;
+      existing.identityNamespace = descriptor.identityNamespace;
+    }
+  }
+}
+
 export function buildBrokerCall(params: {
   binding: BrokerBinding;
   method: BrokerMethod;
@@ -173,13 +269,46 @@ export function buildBrokerCall(params: {
   return { call, operationId };
 }
 
+/**
+ * Re-read current on-disk broker runtime fingerprints so broker reloads and
+ * reconnects compare against live `runtimes.json` + package bytes rather than a
+ * frozen daemon-startup snapshot.
+ */
+export async function resolveCurrentBrokerExpectedRuntimes(
+  stateDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<BrokerExpectedRuntime[]> {
+  const resolved = await resolveRuntimeEntriesResilient(stateDir, env, { bypassModuleCache: true });
+  const { broker } = splitRuntimeEntries(resolved.entries);
+  const expected: BrokerExpectedRuntime[] = [];
+  for (const entry of broker) {
+    try {
+      const info = statSync(entry.module);
+      expected.push({
+        id: entry.identity.id,
+        module: entry.module,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        optionsJson: JSON.stringify(entry.options ?? {}),
+      });
+    } catch {
+      /* Broken entry was already surfaced by runtime management; skip without wedging attach. */
+    }
+  }
+  return expected;
+}
+
 export async function buildBrokerHostSnapshot(params: {
   journal: JournalStorage;
   providers: ProviderStore;
   env?: NodeJS.ProcessEnv;
   expectedRuntimes?: BrokerExpectedRuntime[];
+  resolveExpectedRuntimes?: () => Promise<BrokerExpectedRuntime[] | undefined>;
 }): Promise<{ host: BrokerHost; profilesJson: string }> {
-  const { journal, providers, env, expectedRuntimes } = params;
+  const { journal, providers, env, expectedRuntimes, resolveExpectedRuntimes } = params;
+  const resolvedExpectedRuntimes = resolveExpectedRuntimes
+    ? await resolveExpectedRuntimes()
+    : expectedRuntimes;
   const providerProfiles = await providers.listAsync();
   const profilesJson = JSON.stringify(providerProfiles);
   const compatibleProviders = Object.fromEntries(
@@ -204,7 +333,7 @@ export async function buildBrokerHostSnapshot(params: {
       compatibleProviders,
       runtimeEnv: brokerRuntimeEnv(hostEnv),
       runtimeEnvDigest: brokerRuntimeEnvDigest(hostEnv),
-      ...(expectedRuntimes && { expectedRuntimes }),
+      ...(resolvedExpectedRuntimes && { expectedRuntimes: resolvedExpectedRuntimes }),
     },
   };
 }
