@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  PierError,
+  type Adapter,
+  type NativeSession,
+  type PierEvent,
+} from '../../../packages/core/src/index.ts';
+import type { PierPluginServerHost } from '../../../packages/core/src/plugin.ts';
+import { PierService } from '../../../packages/core/src/service.ts';
+import { PierClient } from '../../../packages/sdk/src/index.ts';
+import { SendJournal } from '../../../apps/daemon/src/journal.ts';
+import { buildServer } from '../../../apps/daemon/src/server.ts';
+import {
+  WORLD_MAX_BUILDINGS,
+  WORLD_MAX_FEED_EVENTS,
+  WORLD_MAX_TOTAL_WORKERS,
+  WorldClient,
+  WorldEngine,
+  WorldStore,
+  computeLevelInfo,
+  createWorldPlugin,
+} from '../src/index.ts';
+
+function makeMockAdapter(initial: NativeSession[]) {
+  const sessions = new Map<string, NativeSession>(initial.map((s) => [s.nativeId, s]));
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async list() {
+      return [...sessions.values()];
+    },
+    async lookup(nativeId) {
+      const found = sessions.get(nativeId);
+      if (!found) throw new PierError('session_not_found', 'Session not found', 404);
+      return found;
+    },
+    async read(nativeId) {
+      const s = await this.lookup(nativeId);
+      return {
+        session: s,
+        messages: [{ id: 'm1', turnId: 't1', role: 'user', text: s.title, at: s.updatedAt }],
+        turns: [{ id: 't1', status: 'completed' }],
+        access: { mode: 'reply' },
+      };
+    },
+    async send(nativeId) {
+      await this.lookup(nativeId);
+      return { nativeId, turnId: 'turn-1' };
+    },
+  };
+  return { adapter, sessions };
+}
+
+test('WorldStore persists preferences, custom layouts, XP/levels, bounded feed, and per-owner isolation across restarts', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-store-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store1 = new WorldStore(dir);
+  const initial = store1.getProfile('alice');
+  assert.equal(initial.skin, 'cyber');
+  assert.equal(initial.xp, 0);
+
+  store1.updatePreferences('alice', { skin: 'farm', powerSave: true });
+  store1.setLayout('alice', 'cwd:/repo/alpha', 7, 3);
+  store1.recordProgress({
+    ownerId: 'alice',
+    xpDelta: 320,
+    creditsDelta: 180,
+    completedTurnsDelta: 5,
+    resolvedApprovalsDelta: 2,
+    peakWorkers: 4,
+  });
+  assert.equal(store1.unlockAchievement('alice', 'first-spark'), true);
+  assert.equal(store1.unlockAchievement('alice', 'first-spark'), false);
+
+  for (let i = 0; i < WORLD_MAX_FEED_EVENTS + 15; i += 1) {
+    store1.appendFeed({
+      ownerId: 'alice',
+      kind: 'turn_completed',
+      xpDelta: 25,
+      creditsDelta: 15,
+      labelCyberZh: `event-${i}`,
+      labelCyberEn: `event-${i}`,
+      labelFarmZh: `event-${i}`,
+      labelFarmEn: `event-${i}`,
+    });
+  }
+
+  assert.equal(store1.getProfile('bob').skin, 'cyber');
+  assert.equal(store1.getProfile('bob').xp, 0);
+  assert.equal(store1.listLayouts('bob').length, 0);
+  store1.close();
+
+  const store2 = new WorldStore(dir);
+  t.after(() => store2.close());
+
+  const restored = store2.getProfile('alice');
+  assert.equal(restored.skin, 'farm');
+  assert.equal(restored.powerSave, true);
+  assert.equal(restored.xp, 320);
+  assert.equal(restored.credits, 180);
+  assert.equal(restored.completedTurns, 5);
+  assert.equal(restored.streakDays, 1);
+
+  const level = computeLevelInfo(restored.xp);
+  assert.ok(level.level >= 2, `expected level >= 2 for 320 XP, got ${level.level}`);
+
+  const layouts = store2.listLayouts('alice');
+  assert.equal(layouts.length, 1);
+  assert.equal(layouts[0]?.gridX, 7);
+  assert.equal(layouts[0]?.gridY, 3);
+
+  const feed = store2.listFeed('alice', 100);
+  assert.equal(feed.length, WORLD_MAX_FEED_EVENTS);
+  assert.equal(feed[0]?.labelCyberZh, `event-${WORLD_MAX_FEED_EVENTS + 14}`);
+
+  const achievements = store2.listAchievements('alice');
+  assert.equal(achievements.find((a) => a.id === 'first-spark')?.unlocked, true);
+  assert.equal(store2.getDailyStats('alice').peakWorkers, 4);
+});
+
+test('WorldEngine awards XP, credits, queue badges, cooldown achievements, and level-up events cleanly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-engine-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store = new WorldStore(dir);
+  t.after(() => store.close());
+
+  const fakeHost = {
+    stateDir: dir,
+    options: {},
+    listSessions: async () => ({ sessions: [], issues: [] }),
+    listSessionsForRequest: async () => ({ sessions: [], issues: [] }),
+    listDevices: async () => [],
+    getRequestPrincipal: () => undefined,
+  } as unknown as PierPluginServerHost;
+
+  const engine = new WorldEngine(store, fakeHost);
+  const nowIso = new Date().toISOString();
+
+  engine.handleSessionCreated({
+    sessionId: 'codex.abc.s1',
+    agent: 'codex',
+    cwd: dir,
+    requestId: 'req-1',
+  });
+  engine.handleHumanSendLifecycle({
+    sessionId: 'codex.abc.s1',
+    requestId: 'req-2',
+    phase: 'delivered',
+    delivery: 'queue',
+    receipt: { nativeId: 's1', sessionId: 'codex.abc.s1', turnId: 't1', queued: true },
+  });
+
+  const evTurn: PierEvent = {
+    cursor: 1,
+    type: 'turn.completed',
+    sessionId: 'codex.abc.s1',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+  };
+  engine.handleEvent(evTurn);
+
+  const evApproval: PierEvent = {
+    cursor: 2,
+    type: 'approval.resolved',
+    sessionId: 'codex.abc.s1',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+  };
+  engine.handleEvent(evApproval);
+
+  const evCooldown: PierEvent = {
+    cursor: 3,
+    type: 'session.failed',
+    sessionId: 'codex.abc.s1',
+    agent: 'codex',
+    source: 'native',
+    observedAt: nowIso,
+    lastFailure: {
+      kind: 'quota_exhausted',
+      detail: 'usage limit reached',
+      retryable: false,
+      resetsAt: new Date(Date.now() + 600_000).toISOString(),
+    },
+  };
+  engine.handleEvent(evCooldown);
+
+  const profile = store.getProfile('default');
+  assert.ok(profile.xp >= 150, `expected accumulated XP >= 150, got ${profile.xp}`);
+  assert.equal(profile.completedTurns, 1);
+  assert.equal(profile.resolvedApprovals, 1);
+  assert.equal(profile.sessionsCreated, 1);
+
+  const achievements = store.listAchievements('default');
+  assert.equal(achievements.find((a) => a.id === 'first-spark')?.unlocked, true);
+  assert.equal(achievements.find((a) => a.id === 'reactor-calm')?.unlocked, true);
+
+  const feed = store.listFeed('default', 20);
+  assert.ok(feed.some((f) => f.kind === 'turn_completed'));
+  assert.ok(feed.some((f) => f.kind === 'approval_resolved'));
+  assert.ok(feed.some((f) => f.kind === 'quota_cooldown'));
+  assert.ok(feed.some((f) => f.kind === 'message_queued'));
+});
+
+test('Plugin World HTTP API caps 120-session workspaces safely and persists skin/layout across server restart', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-server-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const nowIso = new Date().toISOString();
+  const mockSessions: NativeSession[] = [];
+  for (let i = 0; i < 120; i += 1) {
+    const projectIdx = i % 32;
+    mockSessions.push({
+      nativeId: `s-${i}`,
+      title: `Worker ${i}`,
+      cwd: join(dir, `proj-${projectIdx}`),
+      updatedAt: nowIso,
+      activity:
+        i === 0
+          ? { state: 'waiting-approval' }
+          : i % 3 === 0
+            ? { state: 'running', focus: { text: 'Running unit tests' } }
+            : { state: 'idle' },
+    });
+  }
+
+  const mock = makeMockAdapter(mockSessions);
+  const service1 = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+  const journal1 = new SendJournal(dir);
+  const app1 = buildServer({
+    service: service1,
+    journal: journal1,
+    plugins: [createWorldPlugin({ snapshotCacheMs: 200 })],
+  });
+  let app1Closed = false;
+  t.after(async () => {
+    if (!app1Closed) {
+      await app1.close();
+      journal1.close();
+    }
+  });
+
+  const baseUrl1 = await app1.listen({ host: '127.0.0.1', port: 0 });
+  const api1 = new PierClient({ baseUrl: baseUrl1, token: journal1.token });
+  const world1 = new WorldClient({
+    request: <T>(path: string, init?: RequestInit) => api1.requestJson<T>(path, init),
+  });
+
+  const snap1 = await world1.getSnapshot();
+  assert.equal(snap1.totals.totalSessions, 120);
+  assert.equal(snap1.totals.totalBuildings, 32);
+  assert.equal(snap1.buildings.length, WORLD_MAX_BUILDINGS);
+  assert.ok(
+    snap1.totals.renderedWorkers <= WORLD_MAX_TOTAL_WORKERS,
+    `renderedWorkers ${snap1.totals.renderedWorkers} exceeded cap ${WORLD_MAX_TOTAL_WORKERS}`,
+  );
+  assert.ok(
+    snap1.buildings.some((b) => b.kind === 'overflow'),
+    'expected overflow logistics hub building when > 24 projects exist',
+  );
+  assert.ok(snap1.totals.attentionCount >= 1, 'expected waiting-approval to surface as attention');
+
+  const targetBuilding = snap1.buildings[0]!;
+  await world1.updatePreferences({ skin: 'farm', powerSave: true });
+  await world1.saveLayout({ groupKey: targetBuilding.groupKey, gridX: 8, gridY: 1 });
+
+  const afterPrefs = await world1.getSnapshot();
+  assert.equal(afterPrefs.profile.skin, 'farm');
+  assert.equal(afterPrefs.profile.powerSave, true);
+  assert.ok(afterPrefs.profile.xp >= 150, 'expected XP from dual-theme and builder-5 achievements');
+  assert.equal(afterPrefs.achievements.find((a) => a.id === 'dual-theme')?.unlocked, true);
+  assert.equal(afterPrefs.achievements.find((a) => a.id === 'builder-5')?.unlocked, true);
+
+  await app1.close();
+  journal1.close();
+  app1Closed = true;
+
+  // Boot a completely fresh server instance and verify SQLite persistence
+  const service2 = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+  const journal2 = new SendJournal(dir);
+  const app2 = buildServer({
+    service: service2,
+    journal: journal2,
+    plugins: [createWorldPlugin()],
+  });
+  const baseUrl2 = await app2.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    await app2.close();
+    journal2.close();
+  });
+
+  const api2 = new PierClient({ baseUrl: baseUrl2, token: journal2.token });
+  const world2 = new WorldClient({
+    request: <T>(path: string, init?: RequestInit) => api2.requestJson<T>(path, init),
+  });
+  const snap2 = await world2.getSnapshot();
+  assert.equal(snap2.profile.skin, 'farm');
+  assert.equal(snap2.profile.powerSave, true);
+  const moved = snap2.buildings.find((b) => b.groupKey === targetBuilding.groupKey);
+  assert.ok(moved);
+  assert.equal(moved.gridX, 8);
+  assert.equal(moved.gridY, 1);
+  assert.equal(moved.customPlaced, true);
+
+  await world2.resetLayouts();
+  const snapReset = await world2.getSnapshot();
+  const afterReset = snapReset.buildings.find((b) => b.groupKey === targetBuilding.groupKey);
+  assert.equal(afterReset?.customPlaced, false);
+});

@@ -1,0 +1,369 @@
+import type { AttentionItem, PierEvent } from '@ai-pier/core';
+import type {
+  HumanSendLifecycleEvent,
+  PierPluginServerHost,
+  PluginPrincipal,
+  SessionCreatedInfo,
+  SessionTopologyInfo,
+} from '@ai-pier/core/plugin';
+import {
+  WORLD_ACHIEVEMENTS,
+  WORLD_MAX_TRACKED_QUEUES,
+  computeLevelInfo,
+  type WorldAttentionPin,
+  type WorldDeviceBeacon,
+  type WorldLayoutPut,
+  type WorldPluginOptions,
+  type WorldPreferencesPatch,
+  type WorldSnapshot,
+} from './model.ts';
+import type { WorldStore } from './store-sqlite.ts';
+import { buildWorldBuildings } from './world-builder.ts';
+
+interface CachedSnapshot {
+  revision: number;
+  expiresAt: number;
+  snapshot: WorldSnapshot;
+}
+
+const DEFAULT_CACHE_MS = 1200;
+
+function ownerFromPrincipal(principal?: PluginPrincipal): string {
+  if (!principal || principal.role === 'admin') return 'default';
+  return principal.id;
+}
+
+function ownerFromEvent(event: PierEvent): string {
+  const clean = event.ownerId?.trim();
+  return clean && clean.length > 0 ? clean : 'default';
+}
+
+export class WorldEngine {
+  private readonly store: WorldStore;
+  private readonly host: PierPluginServerHost;
+  private readonly cacheTtlMs: number;
+  private readonly queueCounts = new Map<string, number>();
+  private readonly snapshotCache = new Map<string, CachedSnapshot>();
+  private revision = 1;
+
+  constructor(store: WorldStore, host: PierPluginServerHost, options: WorldPluginOptions = {}) {
+    this.store = store;
+    this.host = host;
+    this.cacheTtlMs = Math.max(200, Math.min(10_000, options.snapshotCacheMs ?? DEFAULT_CACHE_MS));
+  }
+
+  private bumpRevision(ownerId?: string): void {
+    this.revision += 1;
+    if (ownerId) this.snapshotCache.delete(ownerId);
+    else this.snapshotCache.clear();
+  }
+
+  private setQueuedCount(sessionId: string, nextCount: number): void {
+    if (nextCount <= 0) {
+      this.queueCounts.delete(sessionId);
+      return;
+    }
+    if (!this.queueCounts.has(sessionId) && this.queueCounts.size >= WORLD_MAX_TRACKED_QUEUES) {
+      const oldestKey = this.queueCounts.keys().next().value;
+      if (oldestKey) this.queueCounts.delete(oldestKey);
+    }
+    this.queueCounts.set(sessionId, Math.min(20, nextCount));
+  }
+
+  private maybeUnlockAchievement(ownerId: string, achievementId: string): void {
+    const unlocked = this.store.unlockAchievement(ownerId, achievementId);
+    if (!unlocked) return;
+    const def = WORLD_ACHIEVEMENTS.find((a) => a.id === achievementId);
+    if (!def) return;
+    this.store.recordProgress({
+      ownerId,
+      xpDelta: def.xpReward,
+      creditsDelta: Math.round(def.xpReward / 2),
+    });
+    this.store.appendFeed({
+      ownerId,
+      kind: 'achievement_unlocked',
+      xpDelta: def.xpReward,
+      creditsDelta: Math.round(def.xpReward / 2),
+      labelCyberZh: `解锁成就 · ${def.cyberTitleZh}`,
+      labelCyberEn: `Achievement · ${def.cyberTitleEn}`,
+      labelFarmZh: `解锁徽章 · ${def.farmTitleZh}`,
+      labelFarmEn: `Badge · ${def.farmTitleEn}`,
+    });
+  }
+
+  private evaluateMilestoneAchievements(ownerId: string, activeWorkers = 0): void {
+    const profile = this.store.getProfile(ownerId);
+    if (profile.completedTurns >= 1) this.maybeUnlockAchievement(ownerId, 'first-spark');
+    if (profile.completedTurns >= 10) this.maybeUnlockAchievement(ownerId, 'ten-deliveries');
+    if (profile.resolvedApprovals >= 3) this.maybeUnlockAchievement(ownerId, 'approval-hero');
+    if (profile.sessionsCreated >= 5) this.maybeUnlockAchievement(ownerId, 'builder-5');
+    if (activeWorkers >= 3) this.maybeUnlockAchievement(ownerId, 'multi-crew');
+    const level = computeLevelInfo(this.store.getProfile(ownerId).xp);
+    if (level.level >= 5) this.maybeUnlockAchievement(ownerId, 'level-5');
+  }
+
+  handleEvent(event: PierEvent): void {
+    const ownerId = ownerFromEvent(event);
+    const beforeLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
+
+    if (event.type === 'turn.completed') {
+      const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
+      if (currentQ > 0) this.setQueuedCount(event.sessionId, currentQ - 1);
+      this.store.recordProgress({
+        ownerId,
+        xpDelta: 25,
+        creditsDelta: 15,
+        completedTurnsDelta: 1,
+      });
+      this.store.appendFeed({
+        ownerId,
+        kind: 'turn_completed',
+        sessionId: event.sessionId,
+        xpDelta: 25,
+        creditsDelta: 15,
+        labelCyberZh: '+25 XP · 模块交付',
+        labelCyberEn: '+25 XP · Build Shipped',
+        labelFarmZh: '+15 金币 · 精品出杯',
+        labelFarmEn: '+15 Coins · Fresh Brew',
+      });
+      this.evaluateMilestoneAchievements(ownerId);
+    } else if (event.type === 'approval.resolved') {
+      this.store.recordProgress({
+        ownerId,
+        xpDelta: 40,
+        creditsDelta: 30,
+        resolvedApprovalsDelta: 1,
+      });
+      this.store.appendFeed({
+        ownerId,
+        kind: 'approval_resolved',
+        sessionId: event.sessionId,
+        xpDelta: 40,
+        creditsDelta: 30,
+        labelCyberZh: '+40 XP · 指挥放行',
+        labelCyberEn: '+40 XP · Approval Cleared',
+        labelFarmZh: '+30 金币 · VIP 菜单完成',
+        labelFarmEn: '+30 Coins · VIP Order Served',
+      });
+      this.evaluateMilestoneAchievements(ownerId);
+    } else if (
+      (event.type === 'session.failed' || event.type === 'turn.failed') &&
+      (event.lastFailure?.kind === 'quota_exhausted' || event.lastFailure?.kind === 'rate_limited')
+    ) {
+      this.maybeUnlockAchievement(ownerId, 'reactor-calm');
+      this.store.appendFeed({
+        ownerId,
+        kind: 'quota_cooldown',
+        sessionId: event.sessionId,
+        xpDelta: 0,
+        creditsDelta: 0,
+        labelCyberZh: '反应堆进入 CD 冷却',
+        labelCyberEn: 'Reactor Entering Cooldown',
+        labelFarmZh: '咖啡机预热冷却中',
+        labelFarmEn: 'Espresso Machine Cooling',
+      });
+    } else if (event.type === 'session.activity' && event.activity?.state === 'idle') {
+      this.setQueuedCount(event.sessionId, 0);
+    } else if (
+      event.type !== 'session.activity' &&
+      event.type !== 'approval.requested' &&
+      event.type !== 'session.updated' &&
+      event.type !== 'session.discovered' &&
+      event.type !== 'session.removed'
+    ) {
+      return;
+    }
+
+    const afterLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
+    if (afterLevel > beforeLevel) {
+      this.store.appendFeed({
+        ownerId,
+        kind: 'level_up',
+        xpDelta: 0,
+        creditsDelta: 50,
+        labelCyberZh: `基地晋升 Lv.${afterLevel}!`,
+        labelCyberEn: `Base Upgraded Lv.${afterLevel}!`,
+        labelFarmZh: `庄园升级 Lv.${afterLevel}!`,
+        labelFarmEn: `Estate Upgraded Lv.${afterLevel}!`,
+      });
+      this.store.recordProgress({ ownerId, creditsDelta: 50 });
+      this.evaluateMilestoneAchievements(ownerId);
+    }
+
+    this.bumpRevision();
+  }
+
+  handleHumanSendLifecycle(event: HumanSendLifecycleEvent): void {
+    if (event.phase === 'delivered' && event.delivery === 'queue') {
+      const next = (this.queueCounts.get(event.sessionId) ?? 0) + 1;
+      this.setQueuedCount(event.sessionId, next);
+      this.store.appendFeed({
+        ownerId: 'default',
+        kind: 'message_queued',
+        sessionId: event.sessionId,
+        xpDelta: 5,
+        creditsDelta: 5,
+        labelCyberZh: '传令兵入队待命',
+        labelCyberEn: 'Courier Queued at Gate',
+        labelFarmZh: '新顾客门口排号',
+        labelFarmEn: 'Guest Waiting in Line',
+      });
+      this.bumpRevision();
+    } else if (event.phase === 'delivered' && event.delivery === 'start') {
+      this.setQueuedCount(event.sessionId, 0);
+      this.bumpRevision();
+    }
+  }
+
+  handleSessionCreated(info: SessionCreatedInfo): void {
+    const ownerId = 'default';
+    this.store.recordProgress({
+      ownerId,
+      xpDelta: 35,
+      creditsDelta: 20,
+      sessionsCreatedDelta: 1,
+    });
+    this.store.appendFeed({
+      ownerId,
+      kind: 'session_created',
+      sessionId: info.sessionId,
+      xpDelta: 35,
+      creditsDelta: 20,
+      labelCyberZh: '+35 XP · 新工位上线',
+      labelCyberEn: '+35 XP · New Unit Online',
+      labelFarmZh: '+20 金币 · 新伙伴报到',
+      labelFarmEn: '+20 Coins · New Helper Joined',
+    });
+    this.evaluateMilestoneAchievements(ownerId);
+    this.bumpRevision();
+  }
+
+  updatePreferences(principal: PluginPrincipal | undefined, patch: WorldPreferencesPatch) {
+    const ownerId = ownerFromPrincipal(principal);
+    const before = this.store.getProfile(ownerId);
+    this.store.updatePreferences(ownerId, patch);
+    if (patch.skin && patch.skin !== before.skin) {
+      this.maybeUnlockAchievement(ownerId, 'dual-theme');
+    }
+    this.bumpRevision(ownerId);
+    return this.store.getProfile(ownerId);
+  }
+
+  saveBuildingLayout(principal: PluginPrincipal | undefined, input: WorldLayoutPut) {
+    const ownerId = ownerFromPrincipal(principal);
+    const saved = this.store.setLayout(ownerId, input.groupKey, input.gridX, input.gridY);
+    this.maybeUnlockAchievement(ownerId, 'builder-5');
+    this.bumpRevision(ownerId);
+    return saved;
+  }
+
+  resetBuildingLayouts(principal: PluginPrincipal | undefined): void {
+    const ownerId = ownerFromPrincipal(principal);
+    this.store.resetLayouts(ownerId);
+    this.bumpRevision(ownerId);
+  }
+
+  async buildSnapshot(request?: unknown): Promise<WorldSnapshot> {
+    const principal = request ? this.host.getRequestPrincipal(request) : undefined;
+    const ownerId = ownerFromPrincipal(principal);
+    const nowMs = Date.now();
+    const cached = this.snapshotCache.get(ownerId);
+    if (cached && cached.revision === this.revision && cached.expiresAt > nowMs) {
+      return cached.snapshot;
+    }
+
+    const sessionList = request
+      ? await this.host.listSessionsForRequest(request)
+      : await this.host.listSessions();
+    const visibleSessions = sessionList.sessions.filter((s) => !s.archived);
+    const sessionIds = visibleSessions.map((s) => s.id);
+
+    const [topology, attentionItems, rawDevices] = await Promise.all([
+      this.host.readSessionTopology
+        ? this.host.readSessionTopology()
+        : Promise.resolve(new Map<string, SessionTopologyInfo>()),
+      this.host.listAttention
+        ? this.host.listAttention({ principal, request, sessionIds })
+        : Promise.resolve([] as readonly AttentionItem[]),
+      this.host.listDevices({ request }).catch(() => []),
+    ]);
+
+    const built = buildWorldBuildings({
+      sessions: visibleSessions,
+      topology,
+      attentionItems,
+      savedLayouts: this.store.listLayouts(ownerId),
+      queueCounts: this.queueCounts,
+      nowMs,
+    });
+
+    const buildingBySession = new Map<string, string>();
+    for (const building of built.buildings) {
+      for (const worker of building.workers) {
+        buildingBySession.set(worker.sessionId, building.id);
+      }
+    }
+
+    const attentionPins: WorldAttentionPin[] = attentionItems.slice(0, 24).map((item) => ({
+      id: item.id,
+      ...(item.sessionId && { sessionId: item.sessionId }),
+      ...(item.sessionId && buildingBySession.has(item.sessionId)
+        ? { buildingId: buildingBySession.get(item.sessionId) }
+        : {}),
+      title: item.title,
+      summary: item.summary ?? '',
+      severity: item.severity,
+      ...(item.at && { at: item.at }),
+    }));
+
+    const devices: WorldDeviceBeacon[] = rawDevices.slice(0, 12).map((device) => ({
+      id: device.id,
+      name: device.name,
+      online: device.online,
+    }));
+
+    if (built.activeWorkersTotal > 0) {
+      this.store.recordProgress({ ownerId, peakWorkers: built.activeWorkersTotal });
+      if (built.activeWorkersTotal >= 3) this.maybeUnlockAchievement(ownerId, 'multi-crew');
+    }
+
+    const profile = this.store.getProfile(ownerId);
+    const level = computeLevelInfo(profile.xp);
+    const today = this.store.getDailyStats(ownerId);
+    const achievements = this.store.listAchievements(ownerId);
+    const recentEvents = this.store.listFeed(ownerId, 16);
+
+    const snapshot: WorldSnapshot = {
+      generatedAt: new Date(nowMs).toISOString(),
+      revision: this.revision,
+      profile,
+      level,
+      today,
+      buildings: built.buildings,
+      attentionPins,
+      devices,
+      achievements,
+      recentEvents,
+      totals: {
+        totalSessions: visibleSessions.length,
+        renderedWorkers: built.buildings.reduce((sum, b) => sum + b.workers.length, 0),
+        totalBuildings: built.totalBuildings,
+        renderedBuildings: built.buildings.length,
+        activeWorkers: built.activeWorkersTotal,
+        attentionCount: built.attentionTotal,
+        queuedMessages: built.queuedTotal,
+        cooldownReactors: built.cooldownTotal,
+        onlineDevices: devices.filter((d) => d.online).length,
+      },
+    };
+
+    this.snapshotCache.set(ownerId, {
+      revision: this.revision,
+      expiresAt: nowMs + this.cacheTtlMs,
+      snapshot,
+    });
+
+    return snapshot;
+  }
+}

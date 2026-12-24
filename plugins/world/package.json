@@ -1,0 +1,33 @@
+{
+  "name": "@ai-pier/plugin-world",
+  "version": "0.1.0",
+  "description": "Official experimental PierPlugin v1 gamified 2.5D pixel simulation plugin for AI Pier (switchable Cyber Foundry & Sunny Cafe/Farm skins, Canvas 2D zero-idle isometric engine, SQLite persistence for layouts/XP/achievements, and shareable daily report posters)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/world"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "zod": "4.6.7",
+    "commander": "14.0.2"
+  },
+  "devDependencies": {
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "esbuild": "0.27.2"
+  },
+  "pierWeb": "../dist/web/"
+}
