@@ -1,14 +1,23 @@
+@import './artifact-directory.css';
+
 /* ==========================================================================
    PierArtifactPreview (HTML Sandbox / Markdown / Code Lines / Image / Errors)
    ========================================================================== */
 :where([data-pier-ui]).pier-artifact-preview {
   --art-bg: var(--bg-canvas, var(--pier-surface, #ffffff));
   --art-subtle: var(--bg-subtle, var(--pier-subtle-fill, #f3f4f6));
+  --art-hover: var(--bg-hover, var(--pier-tool-hover, #eceef1));
+  --art-active: var(--bg-active, var(--pier-tool-control-hover, #e9ecf0));
   --art-code-bg: var(--bg-code, var(--pier-code-fill, #f6f7f9));
   --art-border: var(--border-default, var(--pier-border, rgba(17, 24, 39, 0.1)));
   --art-border-subtle: var(--border-subtle, var(--pier-border, rgba(17, 24, 39, 0.07)));
   --art-ink: var(--ink-primary, var(--pier-text, #111827));
   --art-muted: var(--ink-muted, var(--pier-muted, #6b7280));
+  --art-link: var(--link-color, var(--pier-link, #2563eb));
+  --art-folder: var(--tone-attention, #b45309);
+  --art-image: var(--tone-running, var(--pier-success, #047857));
+  --art-notice-bg: var(--tone-attention-bg, #fffbeb);
+  --art-notice-border: var(--tone-attention-border, rgba(217, 119, 6, 0.25));
   --art-danger: var(--tone-danger, var(--pier-error, #dc2626));
   --art-danger-bg: var(--tone-danger-bg, #fef2f2);
   --art-danger-border: var(--tone-danger-border, rgba(220, 38, 38, 0.22));
@@ -28,11 +37,18 @@
 :where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']).pier-artifact-preview {
   --art-bg: var(--bg-canvas, #14171e);
   --art-subtle: var(--bg-subtle, #1d222c);
+  --art-hover: var(--bg-hover, #232936);
+  --art-active: var(--bg-active, #272e3d);
   --art-code-bg: var(--bg-code, #0e1117);
   --art-border: var(--border-default, rgba(255, 255, 255, 0.11));
   --art-border-subtle: var(--border-subtle, rgba(255, 255, 255, 0.07));
   --art-ink: var(--ink-primary, #f3f4f6);
   --art-muted: var(--ink-muted, #9ca3af);
+  --art-link: var(--link-color, #60a5fa);
+  --art-folder: var(--tone-attention, #fbbf24);
+  --art-image: var(--tone-running, var(--pier-success, #34d399));
+  --art-notice-bg: var(--tone-attention-bg, rgba(245, 158, 11, 0.12));
+  --art-notice-border: var(--tone-attention-border, rgba(251, 191, 36, 0.24));
   --art-danger: var(--tone-danger, #f87171);
   --art-danger-bg: var(--tone-danger-bg, rgba(239, 68, 68, 0.12));
   --art-danger-border: var(--tone-danger-border, rgba(248, 113, 113, 0.26));

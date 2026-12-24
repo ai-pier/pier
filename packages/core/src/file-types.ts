@@ -2,14 +2,26 @@ export const artifactLimits = {
   textBytes: 2 * 1024 * 1024,
   imageBytes: 5 * 1024 * 1024,
   pdfBytes: 20 * 1024 * 1024,
+  directoryEntries: 200,
+  directoryScanLimit: 2000,
+  directorySymlinkResolveLimit: 200,
 } as const;
 
-export type SessionArtifactKind = 'html' | 'markdown' | 'code' | 'image' | 'pdf' | 'text';
+export type SessionFileArtifactKind = 'html' | 'markdown' | 'code' | 'image' | 'pdf' | 'text';
+export type SessionArtifactKind = SessionFileArtifactKind | 'directory';
 
-export interface SessionArtifact {
+export interface SessionArtifactDirectoryEntry {
+  name: string;
+  path: string;
+  kind: 'directory' | 'file';
+  size?: number;
+  updatedAt?: string;
+}
+
+export interface SessionFileArtifact {
   path: string;
   name: string;
-  kind: SessionArtifactKind;
+  kind: SessionFileArtifactKind;
   mimeType: string;
   language?: string;
   size: number;
@@ -18,10 +30,29 @@ export interface SessionArtifact {
   dataBase64?: string;
 }
 
-export type FileLinkIconKind = 'html' | 'code' | 'markdown' | 'image' | 'pdf' | 'file';
+export interface SessionDirectoryArtifact {
+  path: string;
+  name: string;
+  kind: 'directory';
+  entries: SessionArtifactDirectoryEntry[];
+  totalCount: number;
+  truncated: boolean;
+  parentPath?: string;
+}
+
+export type SessionArtifact = SessionFileArtifact | SessionDirectoryArtifact;
+
+export type FileLinkIconKind =
+  | 'html'
+  | 'code'
+  | 'markdown'
+  | 'image'
+  | 'pdf'
+  | 'directory'
+  | 'file';
 
 export interface ArtifactClassification {
-  kind: SessionArtifactKind;
+  kind: SessionFileArtifactKind;
   mimeType: string;
   language?: string;
   maxBytes: number;
@@ -158,8 +189,10 @@ export function classifyArtifactMetadata(nameOrPath: string): ArtifactClassifica
 
 /** Single source of truth for inline file chip & side-pane icon classification. */
 export function classifyFileLinkIcon(name: string): FileLinkIconKind {
-  const { ext } = extractFileNameAndExt(name);
-  const spec = classifyArtifactMetadata(name);
+  const trimmed = name.trim();
+  if (trimmed.endsWith('/') || trimmed.endsWith('\\')) return 'directory';
+  const { ext } = extractFileNameAndExt(trimmed);
+  const spec = classifyArtifactMetadata(trimmed);
   if (spec.kind === 'html') return 'html';
   if (spec.kind === 'pdf') return 'pdf';
   if (spec.kind === 'image') return 'image';

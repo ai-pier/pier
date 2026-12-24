@@ -1,0 +1,347 @@
+/* ==========================================================================
+   ArtifactDirectoryView (Lightweight Side-Pane File & Directory Browser)
+   Uses theme variables from design-system.css / embed.css only.
+   ========================================================================== */
+:where([data-pier-ui]) .pier-artifact-dir {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--art-bg);
+  color: var(--art-ink);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+:where([data-pier-ui]) .pier-dir-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--art-border-subtle);
+  background: var(--art-bg);
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+:where([data-pier-ui]) .pier-dir-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .pier-dir-up-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--art-border);
+  background: var(--art-subtle);
+  color: var(--art-ink);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+:where([data-pier-ui]) .pier-dir-up-btn:hover {
+  background: var(--art-hover);
+}
+
+:where([data-pier-ui]) .pier-dir-up-btn:focus-visible {
+  outline: 2px solid var(--art-link);
+  outline-offset: 1px;
+}
+
+:where([data-pier-ui]) .pier-dir-breadcrumbs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  gap: 2px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+:where([data-pier-ui]) .pier-dir-breadcrumbs::-webkit-scrollbar {
+  display: none;
+}
+
+:where([data-pier-ui]) .pier-dir-crumb-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+:where([data-pier-ui]) .pier-dir-crumb-sep {
+  color: var(--art-muted);
+  opacity: 0.65;
+  padding: 0 2px;
+  user-select: none;
+}
+
+:where([data-pier-ui]) .pier-dir-crumb {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 12.5px;
+}
+
+:where([data-pier-ui]) .pier-dir-crumb.is-current {
+  font-weight: 600;
+  color: var(--art-ink);
+}
+
+:where([data-pier-ui]) .pier-dir-crumb.is-link {
+  border: 0;
+  background: transparent;
+  color: var(--art-muted);
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+:where([data-pier-ui]) .pier-dir-crumb.is-link:hover {
+  background: var(--art-hover);
+  color: var(--art-ink);
+}
+
+:where([data-pier-ui]) .pier-dir-count {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--art-subtle);
+  color: var(--art-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+:where([data-pier-ui]) .pier-dir-filter-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .pier-dir-filter-box {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+:where([data-pier-ui]) .pier-dir-filter-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--art-muted);
+  pointer-events: none;
+}
+
+:where([data-pier-ui]) .pier-dir-filter-input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 28px 0 28px;
+  border-radius: 7px;
+  border: 1px solid var(--art-border);
+  background: var(--art-subtle);
+  color: var(--art-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  box-sizing: border-box;
+  outline: none;
+  transition: border-color 0.12s ease;
+}
+
+:where([data-pier-ui]) .pier-dir-filter-input::placeholder {
+  color: var(--art-muted);
+}
+
+:where([data-pier-ui]) .pier-dir-filter-input:focus {
+  border-color: var(--art-link);
+  background: var(--art-bg);
+}
+
+:where([data-pier-ui]) .pier-dir-filter-clear {
+  position: absolute;
+  right: 5px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--art-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+:where([data-pier-ui]) .pier-dir-filter-clear:hover {
+  background: var(--art-hover);
+  color: var(--art-ink);
+}
+
+:where([data-pier-ui]) .pier-dir-truncated {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--art-notice-border);
+  background: var(--art-notice-bg);
+  color: var(--art-folder);
+  font-size: 11.5px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+:where([data-pier-ui]) .pier-dir-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--art-bg);
+}
+
+:where([data-pier-ui]) .pier-dir-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-dir-item {
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-dir-entry {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--art-ink);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 0.1s ease;
+}
+
+:where([data-pier-ui]) .pier-dir-entry:hover {
+  background: var(--art-hover);
+}
+
+:where([data-pier-ui]) .pier-dir-entry:active {
+  background: var(--art-active);
+}
+
+:where([data-pier-ui]) .pier-dir-entry:focus-visible {
+  outline: 2px solid var(--art-link);
+  outline-offset: -2px;
+}
+
+:where([data-pier-ui]) .pier-dir-entry-icon {
+  flex-shrink: 0;
+  color: var(--art-muted);
+}
+
+:where([data-pier-ui]) .pier-dir-entry-icon.is-directory {
+  color: var(--art-folder);
+}
+
+:where([data-pier-ui]) .pier-dir-entry-icon.is-code,
+:where([data-pier-ui]) .pier-dir-entry-icon.is-markdown {
+  color: var(--art-link);
+}
+
+:where([data-pier-ui]) .pier-dir-entry-icon.is-html {
+  color: var(--art-folder);
+}
+
+:where([data-pier-ui]) .pier-dir-entry-icon.is-image {
+  color: var(--art-image);
+}
+
+:where([data-pier-ui]) .pier-dir-entry-icon.is-pdf {
+  color: var(--art-danger);
+}
+
+:where([data-pier-ui]) .pier-dir-entry-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:where([data-pier-ui]) .pier-dir-entry.is-directory .pier-dir-entry-name {
+  font-weight: 500;
+}
+
+:where([data-pier-ui]) .pier-dir-entry-size {
+  flex-shrink: 0;
+  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
+  font-size: 11px;
+  color: var(--art-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+:where([data-pier-ui]) .pier-dir-entry-chevron {
+  flex-shrink: 0;
+  color: var(--art-muted);
+  opacity: 0.7;
+}
+
+:where([data-pier-ui]) .pier-dir-empty {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 20px;
+  color: var(--art-muted);
+  text-align: center;
+  font-size: 13px;
+}
+
+:where([data-pier-ui]) .pier-dir-empty p {
+  margin: 0;
+  max-width: 300px;
+  line-height: 1.5;
+}

@@ -19,6 +19,7 @@ export type PierSidePaneTabIcon =
   | 'code'
   | 'image'
   | 'pdf'
+  | 'directory'
   | 'file'
   | 'session'
   | 'terminal'

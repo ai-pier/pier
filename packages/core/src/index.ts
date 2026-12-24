@@ -26,6 +26,7 @@ export * from './quota.ts';
 export * from './quota-attribution.ts';
 export * from './quota-binding.ts';
 export * from './file-types.ts';
+export * from './artifact-policy.ts';
 export * from './file-link.ts';
 export * from './native-groups.ts';
 export * from './turn-failure.ts';

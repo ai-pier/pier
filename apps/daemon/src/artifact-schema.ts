@@ -1,4 +1,10 @@
-import { artifactLimits, imageMimeByExt } from '@ai-pier/core';
+import {
+  artifactLimits,
+  imageMimeByExt,
+  isStrictAncestorArtifactPath,
+  isValidArtifactEntryName,
+  isValidArtifactSchemaPath,
+} from '@ai-pier/core';
 import { z } from 'zod';
 
 const maxImageBase64Length = Math.ceil(artifactLimits.imageBytes / 3) * 4;
@@ -31,6 +37,34 @@ const textArtifactFields = {
   content: z.string().max(artifactLimits.textBytes),
 };
 
+const safeDirectoryPathSchema = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine(
+    isValidArtifactSchemaPath,
+    'path must be a non-root, non-sensitive, traversal-free absolute path',
+  );
+
+const safeEntryNameSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine(
+    isValidArtifactEntryName,
+    'name must be a single path segment without slashes or control characters',
+  );
+
+const directoryEntrySchema = z
+  .object({
+    name: safeEntryNameSchema,
+    path: safeDirectoryPathSchema,
+    kind: z.enum(['directory', 'file']),
+    size: z.number().int().nonnegative().optional(),
+    updatedAt: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
 export const sessionArtifactSchema = z
   .discriminatedUnion('kind', [
     z.object({ ...textArtifactFields, kind: z.literal('text') }).strict(),
@@ -57,8 +91,47 @@ export const sessionArtifactSchema = z
         dataBase64: z.string().min(1).max(maxPdfBase64Length),
       })
       .strict(),
+    z
+      .object({
+        path: safeDirectoryPathSchema,
+        name: safeEntryNameSchema,
+        kind: z.literal('directory'),
+        entries: z.array(directoryEntrySchema).max(artifactLimits.directoryEntries),
+        totalCount: z.number().int().nonnegative(),
+        truncated: z.boolean(),
+        parentPath: safeDirectoryPathSchema.optional(),
+      })
+      .strict(),
   ])
   .superRefine((value, ctx) => {
+    if (value.kind === 'directory') {
+      if (
+        value.parentPath !== undefined &&
+        !isStrictAncestorArtifactPath(value.parentPath, value.path)
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['parentPath'],
+          message: 'parentPath must be a strict ancestor directory of path',
+        });
+      }
+      if (value.totalCount < value.entries.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['totalCount'],
+          message: `totalCount (${value.totalCount}) cannot be smaller than entries.length (${value.entries.length})`,
+        });
+      }
+      if (value.truncated !== value.totalCount > value.entries.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['truncated'],
+          message: 'truncated must match whether totalCount exceeds entries.length',
+        });
+      }
+      return;
+    }
+
     if (value.kind === 'image' || value.kind === 'pdf') {
       const limit = value.kind === 'pdf' ? artifactLimits.pdfBytes : artifactLimits.imageBytes;
       const decodedBytes = exactBase64ByteLength(value.dataBase64);

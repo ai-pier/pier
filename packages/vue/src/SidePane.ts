@@ -156,6 +156,8 @@ export const PierArtifactPreview = defineComponent({
     showToolbar: { type: Boolean, default: true },
     htmlSandboxUrl: String,
     onOpenFile: Function as PropType<(ref: FileLinkRef) => void>,
+    onNavigatePath: Function as PropType<PierArtifactPreviewProps['onNavigatePath']>,
+    knownRoots: Array as PropType<PierArtifactPreviewProps['knownRoots']>,
     className: String,
   },
   setup(props) {
@@ -176,6 +178,8 @@ export const PierArtifactPreview = defineComponent({
         showToolbar: props.showToolbar,
         htmlSandboxUrl: props.htmlSandboxUrl,
         onOpenFile: props.onOpenFile,
+        onNavigatePath: props.onNavigatePath,
+        knownRoots: props.knownRoots,
         className: props.className,
       } satisfies ReactPierArtifactPreviewProps);
   },

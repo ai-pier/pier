@@ -203,6 +203,284 @@ test('Federated sessionArtifactSchema enforces per-kind bounds, UTF-8/Base64 exa
     }).success,
     false,
   );
+
+  // Directory artifact schema: valid root & child payloads
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [
+        {
+          name: 'src',
+          path: '/tmp/repo/src',
+          kind: 'directory',
+          updatedAt: '2026-12-25T00:00:00.000Z',
+        },
+        {
+          name: 'README.md',
+          path: '/tmp/repo/README.md',
+          kind: 'file',
+          size: 42,
+          updatedAt: '2026-12-25T00:00:00.000Z',
+        },
+      ],
+      totalCount: 2,
+      truncated: false,
+    }).success,
+    true,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo/src',
+      name: 'src',
+      kind: 'directory',
+      entries: [{ name: 'index.ts', path: '/tmp/repo/src/index.ts', kind: 'file', size: 12 }],
+      totalCount: 250,
+      truncated: true,
+      parentPath: '/tmp/repo',
+    }).success,
+    true,
+  );
+
+  // Directory artifact schema rejections: count/truncated mismatch, >200 cap, extra fields
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a.txt', path: '/tmp/repo/a.txt', kind: 'file', size: 1 }],
+      totalCount: 0,
+      truncated: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a.txt', path: '/tmp/repo/a.txt', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: true,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a.txt', path: '/tmp/repo/a.txt', kind: 'file', size: 1 }],
+      totalCount: 2,
+      truncated: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: Array.from({ length: artifactLimits.directoryEntries + 1 }, (_, i) => ({
+        name: `f${i}.txt`,
+        path: `/tmp/repo/f${i}.txt`,
+        kind: 'file' as const,
+        size: 1,
+      })),
+      totalCount: artifactLimits.directoryEntries + 1,
+      truncated: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    sessionArtifactSchema.safeParse({
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+      content: 'unexpected',
+    }).success,
+    false,
+  );
+
+  // P1-2: Federated directory schema strictly rejects unsafe paths, names, sensitive paths & invalid parentPath
+  const invalidDirectoryPayloads = [
+    // Root path
+    { path: '/', name: 'root', kind: 'directory', entries: [], totalCount: 0, truncated: false },
+    { path: 'C:/', name: 'C', kind: 'directory', entries: [], totalCount: 0, truncated: false },
+    // Relative / traversal / control char paths
+    {
+      path: 'relative/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo/../other',
+      name: 'other',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo\0bad',
+      name: 'repo',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+    },
+    // Sensitive directory path
+    { path: '/etc', name: 'etc', kind: 'directory', entries: [], totalCount: 0, truncated: false },
+    {
+      path: '/etc/sudoers.d',
+      name: 'sudoers.d',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo/.ssh',
+      name: '.ssh',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+    },
+    // Invalid parentPath (equal to path, non-ancestor, prefix collision, sensitive, traversal)
+    {
+      path: '/tmp/repo/sub',
+      name: 'sub',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+      parentPath: '/tmp/repo/sub',
+    },
+    {
+      path: '/tmp/repo/sub',
+      name: 'sub',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+      parentPath: '/tmp/other',
+    },
+    {
+      path: '/tmp/repo-extra/sub',
+      name: 'sub',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+      parentPath: '/tmp/repo',
+    },
+    {
+      path: '/tmp/repo/sub',
+      name: 'sub',
+      kind: 'directory',
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+      parentPath: '/etc',
+    },
+    // Invalid entry.name (multi-segment, dot/dotdot, backslash, control char)
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a/b', path: '/tmp/repo/a/b', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: '..', path: '/tmp/repo/a', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: '.', path: '/tmp/repo/a', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'a\\b', path: '/tmp/repo/a', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'bad\nname', path: '/tmp/repo/a', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    // Invalid entry.path (sensitive, traversal, relative)
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'env', path: '/tmp/repo/.env', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'cfg', path: '/tmp/repo/.git/config', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'passwd', path: '/etc/passwd', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'x', path: '/tmp/repo/../x', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+    {
+      path: '/tmp/repo',
+      name: 'repo',
+      kind: 'directory',
+      entries: [{ name: 'x', path: 'relative/x', kind: 'file', size: 1 }],
+      totalCount: 1,
+      truncated: false,
+    },
+  ];
+  for (const bad of invalidDirectoryPayloads) {
+    assert.equal(
+      sessionArtifactSchema.safeParse(bad).success,
+      false,
+      `expected federated directory schema rejection: ${JSON.stringify(bad)}`,
+    );
+  }
 });
 
 test('normalizeMath preserves multiline and escaped-paren CommonMark link destinations identically to backend AST extraction', () => {

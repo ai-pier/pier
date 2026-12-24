@@ -53,7 +53,7 @@ export function SidePaneIcon({ icon, tool }: { icon?: string; tool?: boolean }) 
         </>
       ) : tool && kind === 'activity' ? (
         <path d="M22 12h-4l-3 7-6-14-3 7H2" />
-      ) : tool && kind === 'file' ? (
+      ) : kind === 'directory' || (tool && kind === 'file') ? (
         <>
           <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
         </>

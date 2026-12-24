@@ -1,21 +1,37 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { FileLinkRef } from '@ai-pier/react';
 import type { Session } from '@ai-pier/core';
 import type { SidePaneEntry } from './SidePaneHost.tsx';
 
 export function useSidePaneTabs(sessions: readonly Session[]) {
   const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
+  const entriesRef = useRef<SidePaneEntry[]>(sidePaneEntries);
+  entriesRef.current = sidePaneEntries;
   const [activeSideTabId, setActiveSideTabId] = useState<string>('');
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
 
   const openArtifactTab = useCallback((sourceSessionId: string, ref: FileLinkRef) => {
-    const id = `artifact:${sourceSessionId}:${ref.path}`;
+    const matchesRef = (item: SidePaneEntry) =>
+      item.kind === 'artifact' &&
+      item.sessionId === sourceSessionId &&
+      (item.path === ref.path || item.resolvedPath === ref.path);
+    const existingByPath = entriesRef.current.find(matchesRef);
+    const id = existingByPath?.id ?? `artifact:${sourceSessionId}:${ref.path}`;
     setSidePaneEntries((prev) => {
-      const existing = prev.find((item) => item.id === id);
-      if (existing && existing.kind === 'artifact') {
+      const match =
+        prev.find(matchesRef) ?? prev.find((item) => item.id === id && item.kind === 'artifact');
+      if (match && match.kind === 'artifact') {
+        const sameTarget = match.path === ref.path || match.resolvedPath === ref.path;
         return prev.map((item) =>
-          item.id === id && item.kind === 'artifact'
-            ? { ...item, name: ref.name, startLine: ref.startLine, endLine: ref.endLine }
+          item.id === match.id && item.kind === 'artifact'
+            ? {
+                ...item,
+                ...(sameTarget ? {} : { path: ref.path, resolvedPath: undefined }),
+                name: ref.name,
+                startLine: ref.startLine,
+                endLine: ref.endLine,
+                ...(sameTarget ? {} : { artifactKind: undefined, viewMode: 'preview' }),
+              }
             : item,
         );
       }
@@ -91,7 +107,15 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
       patch: Partial<
         Pick<
           Extract<SidePaneEntry, { kind: 'artifact' }>,
-          'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
+          | 'path'
+          | 'resolvedPath'
+          | 'knownRoots'
+          | 'startLine'
+          | 'endLine'
+          | 'viewMode'
+          | 'refreshKey'
+          | 'artifactKind'
+          | 'name'
         >
       >,
     ) => {
