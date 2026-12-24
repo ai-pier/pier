@@ -89,21 +89,26 @@ export class QuotaStore {
     chmodSync(file, 0o600);
     this.db.exec(`PRAGMA busy_timeout=5000;
       PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT, identity_state TEXT NOT NULL DEFAULT 'legacy');
+      CREATE TABLE IF NOT EXISTS quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT, identity_state TEXT NOT NULL DEFAULT 'legacy', detach_probe_seq INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS quota_scopes_identity ON quota_scopes(identity_digest);
       CREATE TABLE IF NOT EXISTS quota_views (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_attempts (key TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, allowed_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_provenance (session_id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_active_outcomes (scope_key TEXT PRIMARY KEY, failed INTEGER NOT NULL CHECK(failed IN (0,1)));`);
-    this.ensureIdentityStateColumn();
+    this.ensureScopeColumns();
   }
-  private ensureIdentityStateColumn(): void {
+  private ensureScopeColumns(): void {
     const columns = this.db.prepare('PRAGMA table_info(quota_scopes)').all() as Array<{
       name?: string;
     }>;
     if (!columns.some((col) => col.name === 'identity_state')) {
       this.db.exec(
         "ALTER TABLE quota_scopes ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
+      );
+    }
+    if (!columns.some((col) => col.name === 'detach_probe_seq')) {
+      this.db.exec(
+        'ALTER TABLE quota_scopes ADD COLUMN detach_probe_seq INTEGER NOT NULL DEFAULT 0',
       );
     }
     this.db.exec(
@@ -242,7 +247,9 @@ export class QuotaStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db
-        .prepare('SELECT scope,identity_digest,identity_state FROM quota_scopes WHERE source=?')
+        .prepare(
+          'SELECT scope,identity_digest,identity_state,detach_probe_seq FROM quota_scopes WHERE source=?',
+        )
         .get(source);
       const previous = row ? quotaScopeSchema.parse(JSON.parse(String(row.scope))) : undefined;
       const previousDigest =
@@ -319,11 +326,16 @@ export class QuotaStore {
           scope = { quotaScopeId: reuseScopeId, accountGeneration: randomUUID() };
         }
       }
+      const nextDetachProbeSeq =
+        nextState === 'detached' ? Number(row?.detach_probe_seq ?? 0) + 1 : 0;
       this.db
         .prepare(
-          'INSERT INTO quota_scopes(source,scope,identity_digest,identity_state) VALUES(?,?,?,?) ON CONFLICT(source) DO UPDATE SET scope=excluded.scope,identity_digest=excluded.identity_digest,identity_state=excluded.identity_state',
+          `INSERT INTO quota_scopes(source,scope,identity_digest,identity_state,detach_probe_seq)
+           VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
+           scope=excluded.scope,identity_digest=excluded.identity_digest,
+           identity_state=excluded.identity_state,detach_probe_seq=excluded.detach_probe_seq`,
         )
-        .run(source, JSON.stringify(scope), nextDigest, nextState);
+        .run(source, JSON.stringify(scope), nextDigest, nextState, nextDetachProbeSeq);
       this.db.exec('COMMIT');
       return scope;
     } catch (error) {
@@ -356,18 +368,22 @@ export class QuotaStore {
   }
   /** Whether a runtime `sourceBindingId` currently maps to a durably detached scope row. */
   isBindingDetached(sourceBindingId: string, owner: QuotaOwner): boolean {
-    if (owner.kind !== 'runtime') return false;
+    return this.detachedProbeSeq(sourceBindingId, owner) !== undefined;
+  }
+  /** Counts explicit logout probes since detachment, including probes by another process. */
+  detachedProbeSeq(sourceBindingId: string, owner: QuotaOwner): number | undefined {
+    if (owner.kind !== 'runtime') return undefined;
     const prefix = owner.agent + ':';
     const rows = this.db
-      .prepare("SELECT source FROM quota_scopes WHERE identity_state='detached'")
-      .all() as Array<{ source?: string }>;
+      .prepare("SELECT source,detach_probe_seq FROM quota_scopes WHERE identity_state='detached'")
+      .iterate();
     for (const row of rows) {
-      const source = String(row.source ?? '');
+      const source = String(row.source);
       if (source.startsWith(prefix) && derivedRuntimeBindingId(source) === sourceBindingId) {
-        return true;
+        return Number(row.detach_probe_seq);
       }
     }
-    return false;
+    return undefined;
   }
   /** Read-only lookup; never creates a placeholder while classifying a target. */
   peekScope(source: string): LocalQuotaScope | undefined {

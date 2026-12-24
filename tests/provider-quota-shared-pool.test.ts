@@ -12,7 +12,7 @@ import type {
   QuotaWindow,
 } from '../packages/core/src/index.ts';
 import type { PierPluginDeviceInfo, PierPluginServerHost } from '../packages/core/src/plugin.ts';
-import { PierService } from '../packages/core/src/service.ts';
+import { type Binding, PierService } from '../packages/core/src/service.ts';
 import { DeviceQuotaService } from '../apps/daemon/src/quota-service.ts';
 import { QuotaStore, quotaRecordKey } from '../apps/daemon/src/quota-store.ts';
 import { createProviderQuotaReader } from '../apps/daemon/src/provider-quota.ts';
@@ -1141,6 +1141,189 @@ test('P0-1 restart: durable detached state survives fresh QuotaStore + DeviceQuo
     assert.deepEqual(bobCached.current, { kind: 'unavailable', reason: 'not-observed' });
     assert.equal(bobCached.lastSnapshot, undefined);
   } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const codexSource = 'codex:/isolated/codex';
+const codexOwner = { kind: 'runtime' as const, agent: 'codex' };
+
+function quotaDevice(store: QuotaStore, bindings: Binding[], clock = () => t1) {
+  const service = new PierService(bindings, () => true);
+  const quota = new DeviceQuotaService({
+    deviceId: 'dev-1',
+    service,
+    store,
+    providers: emptyProviders,
+    clock,
+  });
+  return { quota, sources: service.quotaBindings().map((binding) => binding.sourceBindingId) };
+}
+
+function codexRuntime(broker: QuotaStore, readAccount: () => string | undefined): Binding {
+  let accountId: string | undefined;
+  const adapter = makeAdapter({
+    agent: 'codex',
+    label: 'Codex',
+    scope: () => (accountId ? broker.scope(codexSource, accountId) : undefined),
+    read: async () => {
+      accountId = readAccount();
+      if (!accountId) return { kind: 'unavailable', reason: 'auth-required' };
+      return {
+        kind: 'available',
+        snapshot: {
+          version: 1,
+          scope: broker.scope(codexSource, accountId),
+          label: 'Codex',
+          observedAt: iso(t1),
+          completeness: 'complete',
+          windows: [percentWindow(75, t1)],
+        },
+      };
+    },
+  });
+  return {
+    source: '/isolated/codex',
+    label: 'Codex',
+    adapter: { ...adapter, quotaCapabilities: { passive: true, active: 'supported' } },
+  };
+}
+
+test('detached Codex row from a pre-probe database recovers only on active refresh', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-detached-migration-'));
+  const db = new DatabaseSync(join(dir, 'provider-quota.sqlite'));
+  db.exec(`CREATE TABLE quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL,
+    identity_digest TEXT, identity_state TEXT NOT NULL DEFAULT 'legacy')`);
+  const oldScope = { quotaScopeId: 'detached-id', accountGeneration: 'detached-gen' };
+  db.prepare("INSERT INTO quota_scopes(source,scope,identity_state) VALUES(?,?,'detached')").run(
+    codexSource,
+    JSON.stringify(oldScope),
+  );
+  const store = new QuotaStore(dir);
+  try {
+    let calls = 0;
+    const runtime = codexRuntime(store, () => {
+      calls++;
+      return 'account-A';
+    });
+    const {
+      quota,
+      sources: [sourceBindingId],
+    } = quotaDevice(store, [runtime]);
+    const cached = await quota.read(sourceBindingId, codexOwner, { mode: 'cached' });
+    assert.deepEqual(cached.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(cached.lastSnapshot, undefined);
+    assert.equal(calls, 0);
+    assert.equal(store.isBindingDetached(sourceBindingId, codexOwner), true);
+    assert.equal(store.detachedProbeSeq(sourceBindingId, codexOwner), 0);
+
+    const { quotaScopeId, accountGeneration } = cached.target;
+    const refreshed = await quota.read(sourceBindingId, codexOwner, {
+      mode: 'refresh',
+      expectedScope: { quotaScopeId, accountGeneration },
+    });
+    assert.equal(calls, 1);
+    assert.equal(refreshed.current.kind, 'available');
+    assert.notEqual(refreshed.target.accountGeneration, oldScope.accountGeneration);
+    assert.deepEqual(store.read(quotaRecordKey(sourceBindingId, codexOwner)), refreshed);
+    const row = db
+      .prepare('SELECT identity_state, detach_probe_seq FROM quota_scopes WHERE source=?')
+      .get(codexSource);
+    assert.equal(row?.identity_state, 'verified');
+    assert.equal(row.detach_probe_seq, 0);
+  } finally {
+    store.close();
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('detached Codex auth-required refresh is fenced without a view and respects the 60s cooldown', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-detached-logout-'));
+  const store = new QuotaStore(dir);
+  try {
+    store.scope(codexSource, 'account-A');
+    store.scope(codexSource, undefined);
+    let now = t1;
+    let calls = 0;
+    const runtime = codexRuntime(store, () => {
+      calls++;
+      return undefined;
+    });
+    const {
+      quota,
+      sources: [sourceBindingId],
+    } = quotaDevice(store, [runtime], () => now);
+    const refresh = () => quota.read(sourceBindingId, codexOwner, { mode: 'refresh' });
+    const blocked = await refresh();
+    assert.equal(calls, 1);
+    assert.deepEqual(blocked.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(blocked.lastSnapshot, undefined);
+    assert.equal(store.isDetached(codexSource), true);
+    assert.equal(store.read(quotaRecordKey(sourceBindingId, codexOwner)), undefined);
+    now += 59_999;
+    const cooling = await refresh();
+    assert.equal(calls, 1);
+    assert.deepEqual(cooling.current, blocked.current);
+    assert.equal(cooling.nextRefreshAt, iso(t1 + 60_000));
+    now++;
+    assert.deepEqual((await refresh()).current, blocked.current);
+    assert.equal(calls, 2);
+    assert.equal(store.read(quotaRecordKey(sourceBindingId, codexOwner)), undefined);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('separate SQLite connections distinguish a fresh Agy logout probe from detached Codex recovery', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-broker-detached-'));
+  const store = new QuotaStore(dir);
+  const broker = new QuotaStore(dir);
+  try {
+    const agySource = 'agy:/isolated/cli';
+    const agyOwner = { kind: 'runtime' as const, agent: 'agy' };
+    for (const source of [agySource, codexSource]) {
+      broker.scope(source, 'account-A');
+      broker.scope(source, undefined);
+    }
+    let cliCalls = 0;
+    const agy = makeAdapter({
+      agent: 'agy',
+      label: 'Agy CLI',
+      scope: () => {
+        broker.scope(agySource, undefined);
+        return undefined;
+      },
+      read: async () => {
+        cliCalls++;
+        return { kind: 'unavailable', reason: 'auth-required' };
+      },
+    });
+    const {
+      quota,
+      sources: [agyId, codexId],
+    } = quotaDevice(store, [
+      { source: '/isolated/cli', label: 'Agy CLI', adapter: agy },
+      codexRuntime(broker, () => 'account-B'),
+    ]);
+    assert.equal(store.detachedProbeSeq(agyId, agyOwner), 1);
+    const blocked = await quota.read(agyId, agyOwner, { mode: 'refresh' });
+    assert.deepEqual(blocked.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.ok((store.detachedProbeSeq(agyId, agyOwner) ?? 0) > 1);
+    assert.equal(cliCalls, 0);
+    assert.equal(store.nextAllowed(quotaFlightKey(blocked.target)), undefined);
+
+    assert.equal(store.detachedProbeSeq(codexId, codexOwner), 1);
+    const recovered = await quota.read(codexId, codexOwner, { mode: 'refresh' });
+    assert.equal(recovered.current.kind, 'available');
+    assert.equal(store.detachedProbeSeq(codexId, codexOwner), undefined);
+    assert.deepEqual(broker.read(quotaRecordKey(codexId, codexOwner)), recovered);
+    broker.scope(codexSource, undefined);
+    assert.equal(store.detachedProbeSeq(codexId, codexOwner), 1, 'verification resets the counter');
+  } finally {
+    broker.close();
     store.close();
     await rm(dir, { recursive: true, force: true });
   }

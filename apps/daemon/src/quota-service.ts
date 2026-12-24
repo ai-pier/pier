@@ -408,9 +408,15 @@ export class DeviceQuotaService implements LocalQuotaService {
     const key = quotaRecordKey(target.sourceBindingId, target.owner);
     const flightKey = quotaFlightKey(target);
     const binding = this.binding(target.sourceBindingId, target.owner);
-    // Block unauthenticated refreshes on durably detached sources before touching external CLIs.
+    // Only a fresh logout probe can block the read. Some runtimes prove identity during refresh.
+    const detachBefore = this.options.store.detachedProbeSeq(target.sourceBindingId, target.owner);
     const preLive = await this.liveScopeOf(target.sourceBindingId, target.owner);
-    if (!preLive && this.options.store.isBindingDetached(target.sourceBindingId, target.owner)) {
+    const detachAfter = this.options.store.detachedProbeSeq(target.sourceBindingId, target.owner);
+    if (
+      !preLive &&
+      detachAfter !== undefined &&
+      (detachBefore === undefined || detachAfter !== detachBefore)
+    ) {
       return {
         target,
         capabilities: this.capabilities(target),
