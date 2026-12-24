@@ -1,8 +1,11 @@
 .pier-quota-root {
-  --pq-bg: var(--pier-surface, light-dark(#fff, #18181b));
-  --pq-text: var(--pier-text, light-dark(#18181b, #f4f4f5));
-  --pq-muted: var(--pier-muted, light-dark(#52525b, #a1a1aa));
-  --pq-border: var(--pier-border, light-dark(#d4d4d8, #3f3f46));
+  --pq-bg: var(--bg-canvas, var(--pier-surface, light-dark(#fff, #18181b)));
+  --pq-card-bg: var(--bg-elevated, var(--pier-surface-elevated, light-dark(#ffffff, #1d1d22)));
+  --pq-text: var(--ink-primary, var(--pier-text, light-dark(#18181b, #f4f4f5)));
+  --pq-muted: var(--ink-muted, var(--pier-muted, light-dark(#52525b, #a1a1aa)));
+  --pq-border: var(--border-default, var(--pier-border, light-dark(#d4d4d8, #3f3f46)));
+  --pq-border-strong: var(--border-strong, var(--pier-border-strong, var(--pq-border)));
+  --pq-mono: var(--font-mono, var(--pier-mono, ui-monospace, SFMono-Regular, Menlo, monospace));
   color: var(--pq-text);
   font-family: var(--pier-font, system-ui, sans-serif);
   font-size: 14px;

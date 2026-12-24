@@ -24,14 +24,14 @@
   min-width: 280px;
   max-width: min(400px, calc(100vw - 40px));
   padding: 11px 10px 11px 12px;
-  border-radius: var(--pier-radius-md, var(--radius-md, 10px));
-  border: 1px solid var(--pier-danger-border, var(--tone-danger-border, rgba(220, 38, 38, 0.24)));
-  background: var(--pier-surface-elevated, var(--bg-elevated, #ffffff));
-  color: var(--pier-text, var(--ink-primary, #111827));
-  box-shadow: var(--pier-shadow-md, var(--shadow-lg, 0 14px 36px rgba(17, 24, 39, 0.14)));
+  border-radius: var(--radius-md, var(--pier-radius-md, 10px));
+  border: 1px solid var(--tone-danger-border, var(--pier-danger-border));
+  background: var(--bg-elevated, var(--pier-surface-elevated));
+  color: var(--ink-primary, var(--pier-text));
+  box-shadow: var(--shadow-lg, var(--pier-shadow-md));
   font-family: var(
-    --pier-font,
-    var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif)
+    --font-sans,
+    var(--pier-font, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif)
   );
   animation: matter-error-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
   transition:
@@ -57,9 +57,9 @@
   width: 24px;
   height: 24px;
   margin-top: 1px;
-  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
-  background: var(--pier-danger-bg, var(--tone-danger-bg, #fef2f2));
-  color: var(--pier-danger, var(--pier-error, var(--tone-danger, #dc2626)));
+  border-radius: var(--radius-sm, var(--pier-radius-sm, 7px));
+  background: var(--tone-danger-bg, var(--pier-danger-bg));
+  color: var(--tone-danger, var(--pier-danger));
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -79,7 +79,7 @@
   font-size: 13px;
   font-weight: 600;
   line-height: 1.38;
-  color: var(--pier-text, var(--ink-primary, #111827));
+  color: var(--ink-primary, var(--pier-text));
 }
 
 .matter-error-toast-detail {
@@ -87,7 +87,7 @@
   font-size: 12px;
   font-weight: 450;
   line-height: 1.42;
-  color: var(--pier-muted, var(--ink-secondary, #4b5563));
+  color: var(--ink-secondary, var(--pier-muted));
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -101,9 +101,9 @@
   padding: 0;
   margin: -1px -2px 0 0;
   border: 1px solid transparent;
-  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  border-radius: var(--radius-sm, var(--pier-radius-sm, 7px));
   background: transparent;
-  color: var(--pier-muted, var(--ink-muted, #6b7280));
+  color: var(--ink-muted, var(--pier-muted));
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -116,19 +116,19 @@
 
 @media (hover: hover) {
   .matter-error-toast-close:hover {
-    background: var(--pier-hover-fill, var(--bg-hover, #eceef1));
-    border-color: var(--pier-border, var(--border-subtle, rgba(17, 24, 39, 0.08)));
-    color: var(--pier-text, var(--ink-primary, #111827));
+    background: var(--bg-hover, var(--pier-hover-fill));
+    border-color: var(--border-subtle, var(--pier-border));
+    color: var(--ink-primary, var(--pier-text));
   }
 }
 
 .matter-error-toast-close:active {
-  background: var(--pier-subtle-fill, var(--bg-active, #e9ecf0));
-  color: var(--pier-text, var(--ink-primary, #111827));
+  background: var(--bg-active, var(--pier-subtle-fill));
+  color: var(--ink-primary, var(--pier-text));
 }
 
 .matter-error-toast-close:focus-visible {
-  outline: 2px solid var(--pier-focus, var(--link-color, #2563eb));
+  outline: 2px solid var(--link-color, var(--pier-focus));
   outline-offset: 1px;
 }
 

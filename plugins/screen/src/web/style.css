@@ -3,33 +3,33 @@
    Strictly aligned with AI Pier --pier-* Light & Dark Semantic Design Tokens
    ========================================================================== */
 .pier-screen {
-  --screen-bg: var(--pier-bg, var(--bg-canvas, var(--pier-preset-canvas, #ffffff)));
-  --screen-stage-bg: var(--pier-code-fill, var(--bg-code, #f4f5f7));
-  --screen-subtle: var(--pier-subtle-fill, var(--bg-subtle, #f3f4f6));
-  --screen-hover: var(--pier-hover-fill, var(--bg-hover, #eceef1));
-  --screen-border: var(--pier-border, var(--border-default, rgba(17, 24, 39, 0.11)));
-  --screen-border-subtle: var(--pier-border-subtle, var(--border-subtle, rgba(17, 24, 39, 0.07)));
-  --screen-fg: var(--pier-text, var(--ink-primary, #111827));
-  --screen-secondary: var(--pier-text-secondary, var(--ink-secondary, #4b5563));
-  --screen-muted: var(--pier-muted, var(--ink-muted, #6b7280));
-  --screen-accent: var(--pier-focus, var(--accent, #18181b));
-  --screen-accent-fg: var(--pier-inverse-text, var(--ink-inverse, #ffffff));
+  --screen-bg: var(--bg-canvas, var(--pier-surface, #ffffff));
+  --screen-stage-bg: var(--bg-code, var(--pier-code-fill, #f4f5f7));
+  --screen-subtle: var(--bg-subtle, var(--pier-subtle-fill, #f3f4f6));
+  --screen-hover: var(--bg-hover, var(--pier-hover-fill, #eceef1));
+  --screen-border: var(--border-default, var(--pier-border, rgba(17, 24, 39, 0.11)));
+  --screen-border-subtle: var(--border-subtle, var(--pier-border, rgba(17, 24, 39, 0.07)));
+  --screen-fg: var(--ink-primary, var(--pier-text, #111827));
+  --screen-secondary: var(--ink-secondary, var(--pier-muted, #4b5563));
+  --screen-muted: var(--ink-muted, var(--pier-muted, #6b7280));
+  --screen-accent: var(--accent, var(--pier-accent, #18181b));
+  --screen-accent-fg: var(--ink-inverse, var(--pier-accent-fg, #ffffff));
   --screen-card-shadow: 0 4px 18px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
-  --screen-ok: var(--pier-success, var(--tone-running, #047857));
-  --screen-ok-dot: var(--pier-success-dot, var(--dot-running, #10b981));
-  --screen-ok-bg: var(--pier-success-bg, var(--tone-running-bg, #ecfdf5));
-  --screen-warn: var(--pier-warning, var(--tone-attention, #b45309));
-  --screen-warn-dot: var(--pier-warning-dot, var(--dot-attention, #f59e0b));
-  --screen-warn-bg: var(--pier-warning-bg, var(--tone-attention-bg, #fffbeb));
+  --screen-ok: var(--tone-running, var(--pier-success, #047857));
+  --screen-ok-dot: var(--dot-running, var(--pier-success, #10b981));
+  --screen-ok-bg: var(--tone-running-bg, var(--pier-success-bg, #ecfdf5));
+  --screen-warn: var(--tone-attention, var(--pier-warning, #b45309));
+  --screen-warn-dot: var(--dot-attention, var(--pier-warning, #f59e0b));
+  --screen-warn-bg: var(--tone-attention-bg, var(--pier-warning-bg, #fffbeb));
   --screen-warn-border: var(
-    --pier-warning-border,
-    var(--tone-attention-border, rgba(217, 119, 6, 0.25))
+    --tone-attention-border,
+    var(--pier-warning-border, rgba(217, 119, 6, 0.25))
   );
-  --screen-danger: var(--pier-error, var(--tone-danger, #dc2626));
-  --screen-danger-bg: var(--pier-error-bg, var(--tone-danger-bg, #fef2f2));
+  --screen-danger: var(--tone-danger, var(--pier-danger, #dc2626));
+  --screen-danger-bg: var(--tone-danger-bg, var(--pier-danger-bg, #fef2f2));
   --screen-danger-border: var(
-    --pier-error-border,
-    var(--tone-danger-border, rgba(220, 38, 38, 0.24))
+    --tone-danger-border,
+    var(--pier-danger-border, rgba(220, 38, 38, 0.24))
   );
   --screen-danger-subtle: rgba(220, 38, 38, 0.09);
   --screen-mono: var(
@@ -63,36 +63,33 @@
 
 [data-theme='dark'] .pier-screen,
 .pier-screen[data-pier-theme='dark'] {
-  --screen-bg: var(--pier-bg, var(--bg-canvas, #14171e));
-  --screen-stage-bg: var(--pier-code-fill, var(--bg-code, #0d1117));
-  --screen-subtle: var(--pier-subtle-fill, var(--bg-subtle, #1d222c));
-  --screen-hover: var(--pier-hover-fill, var(--bg-hover, #232936));
-  --screen-border: var(--pier-border, var(--border-default, rgba(255, 255, 255, 0.12)));
-  --screen-border-subtle: var(
-    --pier-border-subtle,
-    var(--border-subtle, rgba(255, 255, 255, 0.07))
-  );
-  --screen-fg: var(--pier-text, var(--ink-primary, #e6edf3));
-  --screen-secondary: var(--pier-text-secondary, var(--ink-secondary, #d1d5db));
-  --screen-muted: var(--pier-muted, var(--ink-muted, #9ca3af));
-  --screen-accent: var(--pier-focus, var(--accent, #f3f4f6));
-  --screen-accent-fg: var(--pier-inverse-text, var(--ink-inverse, #0c0e12));
+  --screen-bg: var(--bg-canvas, var(--pier-surface, #14171e));
+  --screen-stage-bg: var(--bg-code, var(--pier-code-fill, #0d1117));
+  --screen-subtle: var(--bg-subtle, var(--pier-subtle-fill, #1d222c));
+  --screen-hover: var(--bg-hover, var(--pier-hover-fill, #232936));
+  --screen-border: var(--border-default, var(--pier-border, rgba(255, 255, 255, 0.12)));
+  --screen-border-subtle: var(--border-subtle, var(--pier-border, rgba(255, 255, 255, 0.07)));
+  --screen-fg: var(--ink-primary, var(--pier-text, #e6edf3));
+  --screen-secondary: var(--ink-secondary, var(--pier-muted, #d1d5db));
+  --screen-muted: var(--ink-muted, var(--pier-muted, #9ca3af));
+  --screen-accent: var(--accent, var(--pier-accent, #f3f4f6));
+  --screen-accent-fg: var(--ink-inverse, var(--pier-accent-fg, #0c0e12));
   --screen-card-shadow: 0 8px 24px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.24);
-  --screen-ok: var(--pier-success, var(--tone-running, #34d399));
-  --screen-ok-dot: var(--pier-success-dot, var(--dot-running, #34d399));
-  --screen-ok-bg: var(--pier-success-bg, var(--tone-running-bg, rgba(16, 185, 129, 0.14)));
-  --screen-warn: var(--pier-warning, var(--tone-attention, #fbbf24));
-  --screen-warn-dot: var(--pier-warning-dot, var(--dot-attention, #fbbf24));
-  --screen-warn-bg: var(--pier-warning-bg, var(--tone-attention-bg, rgba(245, 158, 11, 0.13)));
+  --screen-ok: var(--tone-running, var(--pier-success, #34d399));
+  --screen-ok-dot: var(--dot-running, var(--pier-success, #34d399));
+  --screen-ok-bg: var(--tone-running-bg, var(--pier-success-bg, rgba(16, 185, 129, 0.14)));
+  --screen-warn: var(--tone-attention, var(--pier-warning, #fbbf24));
+  --screen-warn-dot: var(--dot-attention, var(--pier-warning, #fbbf24));
+  --screen-warn-bg: var(--tone-attention-bg, var(--pier-warning-bg, rgba(245, 158, 11, 0.13)));
   --screen-warn-border: var(
-    --pier-warning-border,
-    var(--tone-attention-border, rgba(251, 191, 36, 0.25))
+    --tone-attention-border,
+    var(--pier-warning-border, rgba(251, 191, 36, 0.25))
   );
-  --screen-danger: var(--pier-error, var(--tone-danger, #f87171));
-  --screen-danger-bg: var(--pier-error-bg, var(--tone-danger-bg, rgba(239, 68, 68, 0.13)));
+  --screen-danger: var(--tone-danger, var(--pier-danger, #f87171));
+  --screen-danger-bg: var(--tone-danger-bg, var(--pier-danger-bg, rgba(239, 68, 68, 0.13)));
   --screen-danger-border: var(
-    --pier-error-border,
-    var(--tone-danger-border, rgba(248, 113, 113, 0.28))
+    --tone-danger-border,
+    var(--pier-danger-border, rgba(248, 113, 113, 0.28))
   );
   --screen-danger-subtle: rgba(248, 113, 113, 0.16);
 }

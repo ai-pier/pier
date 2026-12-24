@@ -79,7 +79,7 @@
 }
 
 .matter-memory-budget-badge.is-ok {
-  background: var(--bg-elevated, var(--bg-surface));
+  background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--ink-muted);
 }
@@ -120,7 +120,7 @@
   padding: 6px 11px;
   border-radius: var(--radius-sm, 8px);
   border: 1px solid var(--border-default);
-  background: var(--bg-elevated, var(--bg-surface));
+  background: var(--bg-elevated);
   color: var(--ink-primary);
   font-size: 12px;
   font-weight: 550;
@@ -148,12 +148,12 @@
 
 .matter-memory-budget-btn.is-warn {
   border-color: color-mix(in srgb, var(--dot-attention) 48%, var(--border-default));
-  background: color-mix(in srgb, var(--dot-attention) 12%, var(--bg-elevated, var(--bg-surface)));
+  background: color-mix(in srgb, var(--dot-attention) 12%, var(--bg-elevated));
   color: var(--ink-primary);
 }
 
 .matter-memory-budget-btn.is-warn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--dot-attention) 18%, var(--bg-elevated, var(--bg-surface)));
+  background: color-mix(in srgb, var(--dot-attention) 18%, var(--bg-elevated));
 }
 
 .matter-memory-budget-btn.is-primary {
@@ -207,7 +207,7 @@
   padding: 9px 10px;
   border-radius: var(--radius-sm, 8px);
   border: 1px solid var(--border-default);
-  background: var(--bg-elevated, var(--bg-surface));
+  background: var(--bg-elevated);
   min-width: 0;
 }
 

@@ -14,7 +14,7 @@
   max-height: min(84dvh, 720px);
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface, var(--bg-elevated));
+  background: var(--bg-elevated);
   color: var(--ink-primary);
   border: 1px solid var(--border-default, var(--border-subtle));
   border-radius: var(--radius-lg, 14px);
@@ -148,9 +148,9 @@
   margin: 0;
   padding: 9px 11px;
   border-radius: var(--radius-sm, 8px);
-  border: 1px solid var(--status-danger-border, rgba(220, 38, 38, 0.35));
-  background: var(--status-danger-bg, rgba(220, 38, 38, 0.08));
-  color: var(--status-danger-ink, #dc2626);
+  border: 1px solid var(--tone-danger-border);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
   font-size: 12px;
   display: flex;
   align-items: flex-start;
@@ -161,8 +161,8 @@
 .matter-import-summary {
   padding: 10px 12px;
   border-radius: var(--radius-sm, 8px);
-  border: 1px solid var(--status-ok-border, rgba(22, 163, 74, 0.35));
-  background: var(--status-ok-bg, rgba(22, 163, 74, 0.09));
+  border: 1px solid color-mix(in srgb, var(--dot-running) 35%, var(--border-default));
+  background: var(--tone-running-bg);
   color: var(--ink-primary);
   font-size: 12.5px;
   display: flex;
@@ -171,15 +171,15 @@
 }
 
 .matter-import-summary.is-partial {
-  border-color: var(--status-warn-border, rgba(217, 119, 6, 0.42));
-  background: var(--status-warn-bg, rgba(217, 119, 6, 0.1));
+  border-color: var(--tone-attention-border);
+  background: var(--tone-attention-bg);
 }
 
 .matter-import-habit-errors {
   margin: 4px 0 0;
   padding: 0 0 0 14px;
   font-size: 11.5px;
-  color: var(--status-danger-ink, #dc2626);
+  color: var(--tone-danger);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -190,8 +190,8 @@
   margin: 0;
   padding: 8px 10px;
   border-radius: var(--radius-sm, 8px);
-  border: 1px solid var(--status-warn-border, rgba(217, 119, 6, 0.35));
-  background: var(--status-warn-bg, rgba(217, 119, 6, 0.08));
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
   color: var(--ink-primary);
   font-size: 12px;
   display: flex;
@@ -322,9 +322,9 @@
 }
 
 .matter-import-badge.is-imported {
-  color: var(--status-ok-ink, #15803d);
-  border-color: var(--status-ok-border, rgba(22, 163, 74, 0.35));
-  background: var(--status-ok-bg, rgba(22, 163, 74, 0.09));
+  color: var(--tone-running);
+  border-color: color-mix(in srgb, var(--dot-running) 35%, var(--border-default));
+  background: var(--tone-running-bg);
 }
 
 .matter-import-card-cwd {
@@ -445,7 +445,7 @@
 .matter-import-btn-primary {
   border: 1px solid transparent;
   background: var(--accent, var(--ink-primary));
-  color: var(--accent-ink, var(--bg-surface, #fff));
+  color: var(--ink-inverse);
 }
 
 .matter-import-btn-primary:disabled,

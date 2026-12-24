@@ -37,7 +37,7 @@
   min-height: 28px;
   padding: 0 8px;
   border: 0;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 6px));
+  border-radius: var(--radius-xs, 6px);
   background: transparent;
   color: var(--pier-muted, var(--ink-muted));
   font-family: var(--pier-font, var(--font-sans));
@@ -98,7 +98,7 @@
 
 .matter-starter-card.is-selected {
   border-color: var(--pier-focus, var(--accent));
-  background: var(--pier-preset-canvas, var(--bg-canvas, var(--bg-surface)));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--pier-focus, var(--accent)) 45%, transparent);
 }
 
@@ -130,7 +130,7 @@
   height: 18px;
   border-radius: 999px;
   background: var(--pier-focus, var(--accent));
-  color: var(--ink-inverse, var(--accent-ink, #ffffff));
+  color: var(--ink-inverse);
   flex-shrink: 0;
 }
 
@@ -199,7 +199,7 @@
 }
 
 .matter-starter-plugin-badge.is-unknown {
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--pier-muted, var(--ink-muted));
 }
@@ -237,8 +237,8 @@
   min-height: 28px;
   padding: 0 9px;
   border: 1px solid var(--pier-border, var(--border-default));
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 6px));
-  background: var(--pier-preset-canvas, var(--bg-canvas, var(--bg-surface)));
+  border-radius: var(--radius-xs, 6px);
+  background: var(--pier-preset-canvas, var(--bg-canvas));
   color: var(--pier-text, var(--ink-primary));
   font-family: var(--pier-font, var(--font-sans));
   font-size: 11.5px;
@@ -276,7 +276,7 @@
   min-height: 40px;
   padding: 6px;
   border: 0;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 6px));
+  border-radius: var(--radius-xs, 6px);
   background: transparent;
   color: var(--pier-text, var(--ink-primary));
   font-family: var(--pier-font, var(--font-sans));
@@ -316,7 +316,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 10px 11px 12px;
-  border-top: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border-top: 1px solid var(--border-subtle);
   min-width: 0;
 }
 
@@ -333,8 +333,8 @@
   gap: 6px;
   padding: 9px 10px;
   border-radius: var(--pier-radius-sm, var(--radius-sm, 8px));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle));
-  background: var(--pier-preset-canvas, var(--bg-canvas, var(--bg-surface)));
+  border: 1px solid var(--border-subtle);
+  background: var(--pier-preset-canvas, var(--bg-canvas));
   min-width: 0;
 }
 
@@ -364,7 +364,7 @@
   min-height: 28px;
   padding: 0 7px;
   border: 0;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 6px));
+  border-radius: var(--radius-xs, 6px);
   background: transparent;
   color: var(--pier-muted, var(--ink-muted));
   font-family: var(--pier-font, var(--font-sans));
@@ -383,9 +383,9 @@
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 6px));
+  border-radius: var(--radius-xs, 6px);
   border: 1px solid var(--pier-border, var(--border-default));
-  background: var(--pier-preset-canvas, var(--bg-canvas, var(--bg-surface)));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
   color: var(--pier-text, var(--ink-primary));
   font-family: var(--pier-font, var(--font-sans));
   font-size: 12.5px;
@@ -424,7 +424,7 @@
   min-height: 26px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle));
+  border: 1px solid var(--border-subtle);
   background: var(--pier-subtle-fill, var(--bg-subtle));
   color: var(--pier-muted, var(--ink-muted));
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);

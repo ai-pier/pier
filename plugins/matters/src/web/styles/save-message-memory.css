@@ -149,8 +149,8 @@
   gap: 8px;
   padding: 9px 11px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--tone-warning-border, rgba(217, 119, 6, 0.35));
-  background: var(--tone-warning-bg, rgba(245, 158, 11, 0.1));
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
   color: var(--ink-primary);
   font-size: 12.5px;
   line-height: 1.45;

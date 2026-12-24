@@ -921,7 +921,7 @@ export function MatterDrawer({
                               data-testid="matter-roots-section"
                             >
                               <strong>{isEn ? 'Bound project directories' : '关联仓库目录'}</strong>
-                              <small style={{ color: 'var(--muted, #6b7280)', fontSize: 12 }}>
+                              <small style={{ color: 'var(--ink-muted)', fontSize: 12 }}>
                                 {isEn
                                   ? 'Manually binding a repo makes this matter a parent project for auto-grouped requirements in that directory.'
                                   : '手动绑定仓库目录后，该目录下自动归组的新需求将自动挂为本事项的子事项并继承共享记忆。'}

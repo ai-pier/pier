@@ -237,12 +237,12 @@
 }
 
 .provider-verify-badge.is-ok {
-  color: var(--status-ok, var(--ink-primary));
+  color: var(--tone-running);
   border-color: var(--border-default);
 }
 
 .provider-verify-badge.is-err {
-  color: var(--status-alert, var(--ink-primary));
+  color: var(--tone-danger);
 }
 
 .provider-default-model label {
@@ -424,11 +424,11 @@
 }
 
 .provider-probe-note.is-ok {
-  color: var(--status-ok, var(--ink-primary));
+  color: var(--tone-running);
 }
 
 .provider-probe-note.is-err {
-  color: var(--status-alert, var(--ink-primary));
+  color: var(--tone-danger);
 }
 
 .provider-security-note {
