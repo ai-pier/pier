@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { isDismissibleAttention, type Activity, type Session } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AdaptiveSurface } from './AdaptiveSurface.tsx';
 import { Icon } from './Icon.tsx';
@@ -15,6 +16,7 @@ import { useHeaderDensity } from './thread-header/useHeaderDensity.ts';
 
 type HeaderProps = OutlineProps &
   Omit<SessionInfoProps, 'session'> & {
+    client?: PierClient;
     session?: Session;
     attentionDismissed: boolean;
     attentionCount: number;
@@ -33,6 +35,7 @@ type HeaderProps = OutlineProps &
 type Surface = { anchor: HTMLElement; view: 'session' | 'outline' };
 
 export function ThreadHeader({
+  client,
   session,
   detail,
   providerLabels,
@@ -170,6 +173,7 @@ export function ThreadHeader({
               />
             ) : (
               <SessionMenu
+                client={client}
                 session={session}
                 title={title}
                 detail={detail}

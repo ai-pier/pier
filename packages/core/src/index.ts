@@ -80,6 +80,7 @@ export type Access =
       reason: string;
       reasonCode?:
         | 'session_in_use'
+        | 'share_read_only'
         | 'native_context_unavailable'
         | 'ownership_unavailable'
         | 'ownership_conflict'

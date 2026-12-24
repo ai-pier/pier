@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
+import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from '../AgentLogo.tsx';
 import { centerDeviceLabel } from '../DeviceBadge.tsx';
+import { DiagnosticCopyButton } from '../DiagnosticCopyButton.tsx';
 import { agentName } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
 import { useLocale } from '../i18n.tsx';
@@ -9,6 +11,7 @@ import { HeaderPlugins } from './HeaderPlugins.tsx';
 import { SessionInfoList, type SessionInfoProps } from './SessionInfoList.tsx';
 
 interface SessionMenuProps extends SessionInfoProps {
+  client?: PierClient;
   title: string;
   turnCount: number;
   context?: 'menu' | 'sheet';
@@ -24,6 +27,7 @@ interface SessionMenuProps extends SessionInfoProps {
 }
 
 export function SessionMenu({
+  client,
   title,
   turnCount,
   context,
@@ -125,6 +129,18 @@ export function SessionMenu({
           onManageProviders={onManageProviders && (() => run(onManageProviders))}
         />
       </section>
+      {client && (
+        <section>
+          <h3>{isEn ? 'Diagnostics' : '诊断排查'}</h3>
+          <DiagnosticCopyButton
+            client={client}
+            sessionId={session.id}
+            variant="inline"
+            showDownload
+            testId="session-menu-diagnostic-copy"
+          />
+        </section>
+      )}
       {onDismiss && (
         <button
           type="button"

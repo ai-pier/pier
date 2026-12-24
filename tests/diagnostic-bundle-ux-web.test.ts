@@ -181,30 +181,33 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
     waitUntil: 'domcontentloaded',
   });
   try {
-    await page.waitForSelector('[data-testid="read-only"]', { timeout: 15_000 });
+    await page.waitForSelector('[data-testid="reply-input"]', { timeout: 15_000 });
   } catch (err) {
     const debug = await page.evaluate(() => ({
       url: location.href,
       text: document.body.innerText.slice(0, 600),
     }));
     throw new Error(
-      `read-only missing: ${JSON.stringify(debug)} pageErrors=${JSON.stringify(pageErrors)}`,
+      `reply-input missing: ${JSON.stringify(debug)} pageErrors=${JSON.stringify(pageErrors)}`,
       { cause: err },
     );
   }
 
-  // 1. Prominent Fork escape button & diagnostic buttons in ReadOnlyComposer (waiting-approval + canFork)
-  const forkEscapeBtn = page.locator('[data-testid="readonly-fork-escape"]');
-  await forkEscapeBtn.waitFor({ state: 'visible' });
-  assert.equal(await forkEscapeBtn.isDisabled(), false);
+  // 1. Always-on composer + minimal Continue-in-New-Chat escape on waiting-approval, with ZERO diagnostic noise before any error.
+  assert.equal(await page.locator('[data-testid="read-only"]').count(), 0);
+  const continueEscapeBtn = page.locator('[data-testid="composer-escape-continue-new-chat"]');
+  await continueEscapeBtn.waitFor({ state: 'visible' });
+  assert.equal(await continueEscapeBtn.isDisabled(), false);
+  assert.equal(await page.locator('[data-testid="composer-escape-fork-escape"]').count(), 0);
+  assert.equal(await page.locator('[data-testid="approvals-bar-fork-escape"]').count(), 0);
 
-  const diagCopyBtn = page.locator('[data-testid="readonly-diagnostic-copy"]');
-  await diagCopyBtn.waitFor({ state: 'visible' });
-  const diagDownloadBtn = page.locator('[data-testid="readonly-diagnostic-download"]');
-  await diagDownloadBtn.waitFor({ state: 'visible' });
-
-  // Zero native <select> in diagnostic UI
-  assert.equal(await page.locator('.diagnostic-actions select').count(), 0);
+  assert.equal(await page.locator('[data-testid="composer-escape-diagnostic-copy"]').count(), 0);
+  assert.equal(
+    await page.locator('[data-testid="composer-escape-diagnostic-download"]').count(),
+    0,
+  );
+  assert.equal(await page.locator('[data-testid="approvals-bar-diagnostic-copy"]').count(), 0);
+  assert.equal(await page.locator('[data-testid="approvals-bar-diagnostic-download"]').count(), 0);
 
   // Light theme 390px overflow check
   const lightThreadOverflow = await page.evaluate(
@@ -212,11 +215,18 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
   );
   assert.ok(lightThreadOverflow <= 1, `390px light thread overflow: ${lightThreadOverflow}px`);
 
-  // Click copy diagnostic info -> verifies API call + redacted clipboard output (zero message body/secrets)
+  // 1b. Regular diagnostics live cleanly in the top-bar "···" menu (copy + download .json).
+  await page.locator('[data-testid="session-more-menu"]').click();
+  const menuDiagCopyBtn = page.locator('[data-testid="session-menu-diagnostic-copy"]');
+  const menuDiagDownloadBtn = page.locator('[data-testid="session-menu-diagnostic-download"]');
+  await menuDiagCopyBtn.waitFor({ state: 'visible' });
+  await menuDiagDownloadBtn.waitFor({ state: 'visible' });
+  assert.equal(await page.locator('.diagnostic-actions select').count(), 0);
+
   const bundleReqPromise = page.waitForRequest(
     (req) => req.method() === 'POST' && req.url().includes('/api/system/diagnostics/bundle'),
   );
-  await diagCopyBtn.click();
+  await menuDiagCopyBtn.click();
   const bundleReq = await bundleReqPromise;
   assert.equal(bundleReq.postDataJSON()?.sessionId, stuckSessionId);
   await page.waitForFunction(
@@ -225,21 +235,16 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
   const copiedText = await page.evaluate(
     () => (window as unknown as Record<string, string[]>).__clipboardWrites[0],
   );
+  assert.ok(copiedText.startsWith('请根据以下 AI Pier 自动采集的脱敏诊断线索'));
   assert.ok(copiedText.includes('AI Pier 诊断线索'));
   assert.ok(copiedText.includes(stuckSessionId));
   assert.ok(copiedText.includes('waiting-approval'));
   assert.ok(!copiedText.includes('PRIVATE_WEB_MESSAGE_NEVER_LEAK'));
   assert.ok(!copiedText.includes('CONFIDENTIAL_WEB_TITLE'));
   assert.ok(!copiedText.includes('secret-web-token-9999'));
+  await page.keyboard.press('Escape');
 
-  // 1b. Approvals bar exposes Fork escape + copy + download .json even BEFORE any failure
-  await page.locator('[data-testid="approvals-bar-fork-escape"]').waitFor({ state: 'visible' });
-  await page.locator('[data-testid="approvals-bar-diagnostic-copy"]').waitFor({ state: 'visible' });
-  await page
-    .locator('[data-testid="approvals-bar-diagnostic-download"]')
-    .waitFor({ state: 'visible' });
-
-  // 2. Error banner auto-extracts requestId AND always provides Download .json (P1-03)
+  // 2. Real error banner auto-extracts requestId and shows 1 concise Copy button (no Download JSON clutter until clipboard fails).
   await page.locator('[data-testid="inspect-approvals"]').click();
   const approvalsError = page.locator('[data-testid="approvals-error"]');
   await approvalsError.waitFor({ state: 'visible' });
@@ -248,7 +253,7 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
 
   const approvalsDiagBtn = page.locator('[data-testid="approvals-diagnostic-copy"]');
   await approvalsDiagBtn.waitFor({ state: 'visible' });
-  await page.locator('[data-testid="approvals-diagnostic-download"]').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('[data-testid="approvals-diagnostic-download"]').count(), 0);
   const errBundleReqPromise = page.waitForRequest(
     (req) => req.method() === 'POST' && req.url().includes('/api/system/diagnostics/bundle'),
   );
@@ -261,7 +266,7 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
     `expected auto-extracted requestId, got: ${JSON.stringify(errBody)}`,
   );
 
-  // 3. Clipboard failure handled gracefully AND immediate Download reuses cached report without re-fetching (P2-02)
+  // 3. Clipboard failure reveals Download .json fallback AND reuses cached bundle without re-fetching.
   let bundlePostCount = 0;
   const countListener = (req: import('playwright').Request) => {
     if (req.method() === 'POST' && req.url().includes('/api/system/diagnostics/bundle')) {
@@ -272,12 +277,14 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
   await page.evaluate(() =>
     (window as unknown as { __setClipboardFail(v: boolean): void }).__setClipboardFail(true),
   );
-  await diagCopyBtn.click();
+  await approvalsDiagBtn.click();
   await page.locator('.diagnostic-feedback.is-error').first().waitFor({ state: 'visible' });
   assert.equal(bundlePostCount, 1);
 
+  const fallbackDownloadBtn = page.locator('[data-testid="approvals-diagnostic-download"]');
+  await fallbackDownloadBtn.waitFor({ state: 'visible' });
   const cachedDownloadPromise = page.waitForEvent('download');
-  await diagDownloadBtn.click();
+  await fallbackDownloadBtn.click();
   const cachedDownload = await cachedDownloadPromise;
   assert.match(cachedDownload.suggestedFilename(), /^ai-pier-diagnostics-.*\.json$/);
   assert.equal(bundlePostCount, 1, 'download after failed copy must reuse cached bundle');
@@ -286,23 +293,17 @@ test('ReadOnlyComposer waiting-approval Fork escape, error banner requestId extr
     (window as unknown as { __setClipboardFail(v: boolean): void }).__setClipboardFail(false),
   );
 
-  // 4. Dark theme 390px overflow check on ReadOnlyComposer
+  // 4. Dark theme 390px overflow check on always-on Composer
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
   const darkThreadOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   assert.ok(darkThreadOverflow <= 1, `390px dark thread overflow: ${darkThreadOverflow}px`);
 
-  // 5. Clicking Fork escape button opens ForkProviderDialog and forks cleanly
-  await forkEscapeBtn.click();
-  const forkDialog = page.locator('[data-testid="fork-provider-dialog"]');
-  await forkDialog.waitFor({ state: 'visible' });
-  const forkReqPromise = page.waitForRequest(
-    (req) => req.method() === 'POST' && req.url().includes('/fork'),
-  );
-  await page.locator('[data-testid="fork-confirm-btn"]').click();
-  await forkReqPromise;
-  assert.equal(forkCalls, 1);
+  // 5. Clicking Continue-in-New-Chat opens ContinueInNewSessionDialog cleanly
+  await continueEscapeBtn.click();
+  await page.locator('[data-testid="continue-session-dialog"]').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="continue-session-dialog"] header button').click();
 
   // 6. Settings permanent diagnostic copy & download entry (Light + Dark at 390px and 1280px)
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
@@ -456,14 +457,15 @@ test('occupied + waiting-approval + pendingQuestions expanded state exposes Fork
     waitUntil: 'domcontentloaded',
   });
   await page.waitForSelector('[data-testid="composer-escape-strip"]', { timeout: 15_000 });
-  const escapeForkBtn = page.locator('[data-testid="composer-escape-fork-escape"]');
-  await escapeForkBtn.waitFor({ state: 'visible' });
-  await page
-    .locator('[data-testid="composer-escape-diagnostic-copy"]')
-    .waitFor({ state: 'visible' });
-  await page
-    .locator('[data-testid="composer-escape-diagnostic-download"]')
-    .waitFor({ state: 'visible' });
+  const escapeContinueBtn = page.locator('[data-testid="composer-escape-continue-new-chat"]');
+  await escapeContinueBtn.waitFor({ state: 'visible' });
+  assert.equal(await page.locator('[data-testid="composer-escape-fork-escape"]').count(), 0);
+  // Non-error waiting-approval state renders ZERO diagnostic copy/download buttons near the input.
+  assert.equal(await page.locator('[data-testid="composer-escape-diagnostic-copy"]').count(), 0);
+  assert.equal(
+    await page.locator('[data-testid="composer-escape-diagnostic-download"]').count(),
+    0,
+  );
 
   for (const theme of ['light', 'dark'] as const) {
     await page.evaluate((mode) => document.documentElement.setAttribute('data-theme', mode), theme);
@@ -473,7 +475,7 @@ test('occupied + waiting-approval + pendingQuestions expanded state exposes Fork
     assert.ok(overflow <= 1, `390px ${theme} occupied+question overflow: ${overflow}px`);
   }
 
-  await escapeForkBtn.click();
-  await page.locator('[data-testid="fork-provider-dialog"]').waitFor({ state: 'visible' });
+  await escapeContinueBtn.click();
+  await page.locator('[data-testid="continue-session-dialog"]').waitFor({ state: 'visible' });
   assert.deepEqual(pageErrors, []);
 });

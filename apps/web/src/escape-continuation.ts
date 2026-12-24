@@ -1,8 +1,8 @@
 import {
-  nativeProviderId,
+  isAbnormalReadOnlyAccess,
   type ChannelQuotaExhaustion,
   type CreateCatalogChannel,
-  type ProviderProfile,
+  type Detail,
   type SessionTurnFailure,
 } from '@ai-pier/core';
 
@@ -88,38 +88,6 @@ export function isChannelExhaustedNow(
   return true;
 }
 
-export function pickHealthyBackupProvider(params: {
-  agent: string;
-  currentProviderId: string;
-  compatibleProviders: readonly ProviderProfile[];
-  exhaustions: readonly ChannelQuotaExhaustion[];
-  defaultGatewayId?: string;
-  nowMs?: number;
-}): ProviderProfile | undefined {
-  const {
-    agent,
-    currentProviderId,
-    compatibleProviders,
-    exhaustions,
-    defaultGatewayId,
-    nowMs = Date.now(),
-  } = params;
-  const activeExhausted = new Set(
-    exhaustions
-      .filter((item) => item.agent === agent && isChannelExhaustedNow(item, nowMs))
-      .map((item) => item.providerId || nativeProviderId),
-  );
-  const candidates = compatibleProviders.filter(
-    (profile) => profile.id !== currentProviderId && !activeExhausted.has(profile.id),
-  );
-  if (candidates.length === 0) return undefined;
-  if (defaultGatewayId) {
-    const preferred = candidates.find((profile) => profile.id === defaultGatewayId);
-    if (preferred) return preferred;
-  }
-  return candidates[0];
-}
-
 export function pickDefaultContinueChannel(
   channels: readonly CreateCatalogChannel[],
   current: { agent: string; providerId: string },
@@ -163,4 +131,53 @@ export function buildContinuePromptText(params: {
   return params.isEn
     ? `${lead}\n\nUnfinished request to continue:\n${instruction}`
     : `${lead}\n\n需要继续完成的指令：\n${instruction}`;
+}
+
+export function shouldShowComposerEscapeStrip({
+  detail,
+  readOnly,
+  questionsExpanded,
+}: {
+  detail: Detail;
+  readOnly: boolean;
+  questionsExpanded: boolean;
+}): boolean {
+  if (readOnly && !questionsExpanded) return false;
+  const state = detail.session.activity.state;
+  return (
+    questionsExpanded ||
+    state === 'waiting-approval' ||
+    state === 'waiting-input' ||
+    state === 'failed' ||
+    state === 'unknown' ||
+    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
+    Boolean(detail.approvals?.length) ||
+    Boolean(detail.staleApproval) ||
+    isAbnormalReadOnlyAccess(detail.access)
+  );
+}
+
+export function shouldShowReadOnlyEscapeActions({
+  detail,
+  canEscapeFork,
+  explained,
+}: {
+  detail: Detail;
+  canEscapeFork: boolean;
+  explained: boolean;
+}): boolean {
+  const state = detail.session.activity.state;
+  const stalledOrBroken =
+    state === 'waiting-approval' ||
+    state === 'waiting-input' ||
+    state === 'failed' ||
+    state === 'unknown' ||
+    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
+    Boolean(detail.approvals?.length) ||
+    Boolean(detail.staleApproval);
+  if (stalledOrBroken) return true;
+  if (!isAbnormalReadOnlyAccess(detail.access)) return false;
+  if (canEscapeFork) return true;
+  if (explained) return false;
+  return true;
 }

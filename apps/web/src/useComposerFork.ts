@@ -29,14 +29,14 @@ export interface ComposerForkPlan {
   permissionMode?: string;
 }
 
-function forkAttemptSignature(
-  sessionId: string,
-  plan: ComposerForkPlan & {
-    text: string;
-    images?: DraftImage[];
-    mentions?: SessionMention[];
-  },
-): string {
+export type ComposerForkPayload = ComposerForkPlan & {
+  text: string;
+  images?: DraftImage[];
+  mentions?: SessionMention[];
+  requestId: string;
+};
+
+function forkAttemptSignature(sessionId: string, plan: ComposerForkPayload): string {
   return JSON.stringify([
     sessionId,
     plan.agent ?? '',
@@ -67,23 +67,27 @@ export function useComposerFork({
   onError(error: string): void;
 }) {
   const cache = useQueryClient();
+  const inFlightRef = useRef(false);
   const { id, agent, agentLabel } = detail.session;
   // Own a fork-scoped requestId so an armed composer fork never collides with
   // a prior failed message's `draft.requestId` (which is bound to kind='message'
   // in the daemon journal and would deterministically 409 request_conflict).
   const activeAttemptRef = useRef<{ signature: string; requestId: string } | null>(null);
-  return useMutation({
-    mutationFn: async (
-      plan: ComposerForkPlan & {
-        text: string;
-        images?: DraftImage[];
-        mentions?: SessionMention[];
-        requestId: string;
-      },
-    ) => {
+  const mutation = useMutation({
+    mutationFn: async (plan: ComposerForkPayload) => {
       const signature = forkAttemptSignature(id, plan);
-      if (!activeAttemptRef.current || activeAttemptRef.current.signature !== signature) {
-        activeAttemptRef.current = { signature, requestId: newForkRequestId() };
+      if (!activeAttemptRef.current) {
+        activeAttemptRef.current = {
+          signature,
+          requestId: plan.requestId || newForkRequestId(),
+        };
+      } else if (activeAttemptRef.current.signature !== signature) {
+        const nextId = newForkRequestId();
+        activeAttemptRef.current = { signature, requestId: nextId };
+        const current = loadDraft(id);
+        if (current.forkRequestId !== nextId) {
+          writeComposerDraft(id, { ...current, forkRequestId: nextId });
+        }
       }
       const forkRequestId = activeAttemptRef.current.requestId;
       const targetAgent = plan.agent ?? agent;
@@ -147,11 +151,31 @@ export function useComposerFork({
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
       if (receipt.sessionId) navigate(receipt.sessionId);
     },
-    onError: (cause) => {
+    onError: (cause, plan) => {
       if (shouldRotateForkRequestId(cause)) {
+        const activeId = activeAttemptRef.current?.requestId ?? plan.requestId;
         activeAttemptRef.current = null;
+        const current = loadDraft(id);
+        if (current.forkRequestId === plan.requestId || current.forkRequestId === activeId) {
+          writeComposerDraft(id, { ...current, forkRequestId: undefined });
+        }
       }
       onError(problem(cause));
     },
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
+
+  function submitFork(plan: ComposerForkPayload) {
+    if (inFlightRef.current || mutation.isPending) return;
+    inFlightRef.current = true;
+    mutation.mutate(plan);
+  }
+
+  return {
+    isPending: mutation.isPending,
+    error: mutation.error,
+    submitFork,
+  };
 }

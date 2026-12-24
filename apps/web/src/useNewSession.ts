@@ -1,6 +1,11 @@
 import { useCreationExecutionPresets } from './useCreationExecutionPresets.ts';
 import { presetModelSettings } from './execution-preset-selection.ts';
-import { useNewSessionRuntime } from './useNewSessionRuntime.ts';
+import {
+  resolveInitialCreationCwd,
+  useCreationSeedSync,
+  useNewSessionRuntime,
+  useRememberedCreationModel,
+} from './useNewSessionRuntime.ts';
 import { useBoundCwdSync } from './useBoundCwdSync.ts';
 import { useMentionPicker } from './useMentionPicker.ts';
 import type { ActiveMentionRange } from './mention-candidates.ts';
@@ -26,21 +31,17 @@ import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
-import { discardImages, storeImages, validateImages, type DraftImage } from './draft-images.ts';
+import { discardImages, type DraftImage } from './draft-images.ts';
 import { readModelCatalog } from './model-catalog-cache.ts';
-import { updatePluginDataRecord } from './new-session-submission.ts';
+import { attachHomeDraftImages, updatePluginDataRecord } from './new-session-submission.ts';
 import { executeNewSessionSubmit, runNewSessionFailedRetry } from './useNewSessionRetry.ts';
 import {
   draftKey,
   type NewSessionProps,
-  readLastUsedCwd,
-  readLastUsedModel,
   saveLastUsedAgent,
-  saveLastUsedModel,
   type PendingCreation,
   pendingCreation,
   resolveInitialHomeCreationState,
-  resolveRememberedModelSettings,
   savePendingCreationIfOwned,
   clearPendingCreationIfOwned,
   aggregateRecentDirs,
@@ -87,16 +88,15 @@ export function useNewSession({
     [sessions, deviceId],
   );
   const [cwdTouched, setCwdTouched] = useState(Boolean(initialCwd || pending.current?.cwd));
-  const [cwd, setCwd] = useState(() => {
-    const seededDevice = initialDeviceId ?? pending.current?.deviceId ?? '';
-    return (
-      initialCwd ??
-      pending.current?.cwd ??
-      (!demo ? readLastUsedCwd(seededDevice) : undefined) ??
-      aggregateRecentDirs(sessions, seededDevice)[0]?.path ??
-      ''
-    );
-  });
+  const [cwd, setCwd] = useState(() =>
+    resolveInitialCreationCwd({
+      initialCwd,
+      pendingCwd: pending.current?.cwd,
+      seededDevice: initialDeviceId ?? pending.current?.deviceId ?? '',
+      demo,
+      sessions,
+    }),
+  );
   useEffect(() => {
     if (!cwdTouched && !cwd && fallbackSessionCwd) setCwd(fallbackSessionCwd);
   }, [cwdTouched, cwd, fallbackSessionCwd]);
@@ -155,49 +155,18 @@ export function useNewSession({
     cwd,
     setCwd,
   });
-  const rememberedModelState = useMemo(() => {
-    if (demo || !agent) return { stored: undefined, resolved: undefined };
-    const stored = readLastUsedModel(agent, activeProviderId);
-    if (!stored) return { stored: undefined, resolved: undefined };
-    const cachedCatalog = readModelCatalog({
-      client,
-      deviceId: deviceId || undefined,
-      agent,
-      providerId: activeProviderId,
-    });
-    const resolved = resolveRememberedModelSettings({
-      remembered: stored,
-      catalog: cachedCatalog,
-      isProxy: usingProxy,
-      providerDefaultModel: runtime.activeProvider?.defaultModel,
-    });
-    return { stored, resolved };
-  }, [
+  const { effectiveModelSettings, effectiveProxyModel } = useRememberedCreationModel({
+    client,
+    deviceId,
     demo,
     agent,
     activeProviderId,
-    client,
-    deviceId,
     usingProxy,
-    runtime.activeProvider?.defaultModel,
-  ]);
-  const rememberedModel = rememberedModelState.resolved;
-  useEffect(() => {
-    if (demo || !agent || modelTouched) return;
-    const { stored, resolved } = rememberedModelState;
-    if (!stored) return;
-    if (stored.model !== resolved?.model || stored.effort !== resolved?.effort) {
-      saveLastUsedModel(agent, resolved, activeProviderId);
-    }
-  }, [demo, agent, activeProviderId, modelTouched, rememberedModelState]);
-  const effectiveModelSettings = modelTouched
-    ? modelSettings
-    : usingProxy
-      ? rememberedModel?.effort
-        ? { effort: rememberedModel.effort }
-        : undefined
-      : rememberedModel;
-  const effectiveProxyModel = modelTouched ? proxyModel : (rememberedModel?.model ?? '');
+    providerDefaultModel: runtime.activeProvider?.defaultModel,
+    modelTouched,
+    modelSettings,
+    proxyModel,
+  });
   const [photos, setPhotos] = useState<DraftImage[]>(
     pending.current?.images ?? savedHomeDraft.current?.images ?? [],
   );
@@ -365,48 +334,7 @@ export function useNewSession({
   const enableMcp = useCallback(() => setPierMcp(true), []);
   const disableMcp = useCallback(() => setPierMcp(false), []);
 
-  // Apply subsequent openNewSession / runtime-switch seeds in place without unmounting
-  // so uncommitted draft text, photos, and @mentions survive plugin context attachment from Home.
-  const appliedSeedRef = useRef(seedNonce);
-  useEffect(() => {
-    if (appliedSeedRef.current === seedNonce) return;
-    appliedSeedRef.current = seedNonce;
-    if (initialPluginData !== undefined) {
-      setData(initialPluginData);
-      setPierMcp(initialPreset !== 'standard');
-    } else if (
-      initialText === undefined &&
-      initialAgent === undefined &&
-      initialDeviceId === undefined
-    ) {
-      setData({});
-      setPierMcp(initialPreset !== 'standard');
-    } else if (initialPreset !== 'standard') {
-      setPierMcp(true);
-    }
-    if (!preserveForm) {
-      if (initialDeviceId !== undefined) setDeviceId(initialDeviceId);
-      if (initialAgent !== undefined) setAgent(initialAgent);
-      else if (preferredAgent) setAgent('');
-      if (initialCwd !== undefined) {
-        clearAutoBoundCwd();
-        setCwd(initialCwd);
-        setCwdTouched(Boolean(initialCwd));
-      }
-      if (preferredPermissionMode !== undefined || initialAgent !== undefined) {
-        setPermissionMode(undefined);
-        setPermissionTouched(false);
-      }
-      if (initialAgent !== undefined || initialDeviceId !== undefined) {
-        setModelSettings(undefined);
-        setProxyModel('');
-        setModelTouched(false);
-      }
-    }
-    if (initialText !== undefined) setText(initialText);
-    changed();
-    focusInputIfDesktop(promptRef.current);
-  }, [
+  useCreationSeedSync({
     seedNonce,
     initialPluginData,
     initialPreset,
@@ -417,9 +345,22 @@ export function useNewSession({
     initialCwd,
     initialText,
     preserveForm,
+    promptRef,
     changed,
     clearAutoBoundCwd,
-  ]);
+    setData,
+    setPierMcp,
+    setDeviceId,
+    setAgent,
+    setCwd,
+    setCwdTouched,
+    setPermissionMode,
+    setPermissionTouched,
+    setModelSettings,
+    setProxyModel,
+    setModelTouched,
+    setText,
+  });
 
   function selectRuntime(nextAgent: Agent) {
     if (nextAgent === agent) return;
@@ -438,16 +379,11 @@ export function useNewSession({
 
   async function add(files: File[]) {
     if (deviceId || !files.length || pendingFiles.current || busy) return;
-    const attachNamespace = getDraftStorageNamespace();
     pendingFiles.current = true;
     try {
-      validateImages(photos, files);
-      const added = await storeImages(files);
-      if (getDraftStorageNamespace() !== attachNamespace) {
-        await discardImages(added);
-        return;
-      }
-      setPhotos([...photos, ...added]);
+      const next = await attachHomeDraftImages(photos, files);
+      if (!next) return;
+      setPhotos(next);
       setError('');
       changed();
     } catch (cause) {

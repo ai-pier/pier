@@ -351,7 +351,10 @@ export async function runNewSessionFailedRetry(input: {
     submit,
     options,
   } = input;
-  if (failedSend?.code !== DELIVERY_UNKNOWN_CODE) return submit(options);
+  const retainedRequestId =
+    failedSend?.code === DELIVERY_UNKNOWN_CODE ||
+    (Boolean(failedSend?.requestId) && failedSend?.requestId === completion.requestRef.current);
+  if (!retainedRequestId) return submit(options);
   if (unknownCreationVerified) {
     completion.requestRef.current = crypto.randomUUID();
     completion.setUnknownCreationVerified(false);

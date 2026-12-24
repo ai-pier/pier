@@ -324,9 +324,11 @@ test(
       const summaryText = await summary.textContent();
       assert.match(summaryText ?? '', /额度已耗尽.*12\/27 11:47/);
 
-      const quickForkBtn = page.getByTestId('composer-escape-quick-fork-backup');
-      await quickForkBtn.waitFor();
-      assert.match((await quickForkBtn.textContent()) ?? '', /切到 Backup Proxy 并续发/);
+      // Minimal 2-button error bar: Continue in New Chat + Copy diagnostic info (zero fork/quick-fork/download clutter).
+      assert.equal(await page.getByTestId('composer-escape-quick-fork-backup').count(), 0);
+      assert.equal(await page.getByTestId('composer-escape-fork-escape').count(), 0);
+      await page.getByTestId('composer-escape-diagnostic-copy').waitFor();
+      assert.equal(await page.getByTestId('composer-escape-diagnostic-download').count(), 0);
 
       const continueBtn = page.getByTestId('composer-escape-continue-new-chat');
       await continueBtn.click();
@@ -371,29 +373,7 @@ test(
       await page.close();
     }
 
-    // 2) Verify 1-click same-runtime backup provider fork & continue.
-    {
-      const { page, errors } = await openSessionPage(env, {
-        width: DESKTOP.width,
-        height: DESKTOP.height,
-        theme: 'light',
-      });
-      const quickForkBtn = page.getByTestId('composer-escape-quick-fork-backup');
-      await quickForkBtn.waitFor();
-      await quickForkBtn.click();
-      await page.waitForFunction(
-        (oldId) =>
-          window.location.hash.includes('session=') && !window.location.hash.includes(oldId),
-        env.failedSessionId,
-      );
-      assert.equal(env.forkCalls.length, 1);
-      assert.equal(env.forkCalls[0]!.settings?.provider, 'backup-proxy');
-      assert.equal(env.forkCalls[0]!.text, '请补齐失败恢复模块的集成测试');
-      assert.deepEqual(errors, []);
-      await page.close();
-    }
-
-    // 3) Verify cross-runtime Continue in New Chat creates switch-runtime session with @mention and navigates.
+    // 2) Verify cross-runtime Continue in New Chat creates switch-runtime session with @mention and navigates.
     {
       const { page, errors } = await openSessionPage(env, {
         width: PHONE.width,

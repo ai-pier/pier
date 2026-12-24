@@ -4,6 +4,8 @@ import {
   classifyTurnFailure,
   extractLastFailedUserText,
   extractLastTurnFailure,
+  isAbnormalReadOnlyAccess,
+  isShareReadOnlyAccess,
   parseResetTimestamp,
   sanitizeFailureDetail,
   type Detail,
@@ -244,4 +246,92 @@ test('extractLastTurnFailure derives failure only when latest turn is failed and
   // Plain Message[] extraction works directly too.
   const msgArray: Message[] = failedDetail.messages;
   assert.equal(extractLastTurnFailure(msgArray)?.kind, 'quota_exhausted');
+});
+
+test('isAbnormalReadOnlyAccess separates normal in-use/pending/capability restrictions from abnormal read-only blocks', () => {
+  assert.equal(isAbnormalReadOnlyAccess({ mode: 'reply' }), false);
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'session_in_use',
+      reason: '会话正在执行，请等待当前轮次结束。',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'identity_pending',
+      reason: 'Session identity verification is pending.',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reason: 'capability_insufficient',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'share_read_only',
+      reason: '当前为只读分享会话，仅可查看内容。',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reason: '当前为只读分享会话，仅可查看内容。',
+    }),
+    false,
+  );
+  assert.equal(
+    isShareReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'share_read_only',
+      reason: 'View only',
+    }),
+    true,
+  );
+  assert.equal(
+    isShareReadOnlyAccess({
+      mode: 'read-only',
+      reason: '当前为只读分享会话，仅可查看内容。',
+    }),
+    true,
+  );
+  assert.equal(
+    isShareReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'session_in_use',
+      reason: 'In use',
+    }),
+    false,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'ownership_conflict',
+      reason: 'Session ownership conflict.',
+    }),
+    true,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reasonCode: 'native_context_unavailable',
+      reason: 'Native context unavailable.',
+    }),
+    true,
+  );
+  assert.equal(
+    isAbnormalReadOnlyAccess({
+      mode: 'read-only',
+      reason: 'Codex 原生会话报告运行错误。',
+    }),
+    true,
+  );
 });

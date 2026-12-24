@@ -160,9 +160,7 @@ export function NewSession(props: NewSessionProps) {
           className="home-form"
           onSubmit={(event) => {
             event.preventDefault();
-            void (visibleFailedSend?.code === DELIVERY_UNKNOWN_CODE
-              ? retryFailedSubmit()
-              : submit());
+            void (visibleFailedSend ? retryFailedSubmit() : submit());
           }}
           onPaste={(event) => {
             const files = Array.from(event.clipboardData.files);
@@ -267,11 +265,7 @@ export function NewSession(props: NewSessionProps) {
                 picker.trackQuery(nextText, caret);
               }}
               onSelectionChange={picker.trackQuery}
-              onSubmit={() =>
-                void (visibleFailedSend?.code === DELIVERY_UNKNOWN_CODE
-                  ? retryFailedSubmit()
-                  : submit())
-              }
+              onSubmit={() => void (visibleFailedSend ? retryFailedSubmit() : submit())}
               onMentionKeyDown={picker.onMentionKeyDown}
             />
             {picker.supported && (

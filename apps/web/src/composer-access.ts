@@ -1,9 +1,18 @@
-import type { Access } from '@ai-pier/core';
+import {
+  isAbnormalReadOnlyAccess,
+  isShareReadOnlyAccess,
+  type Access,
+  type Detail,
+  type ProviderProfile,
+  type ReplySettings,
+} from '@ai-pier/core';
+import type { ComposerForkPlan } from './useComposerFork.ts';
 
 type ReadOnlyAccess = Extract<Access, { mode: 'read-only' }>;
 
 const reasons = {
   session_in_use: ['会话正在使用中，暂时无法发送。', 'This session is in use. Sending is paused.'],
+  share_read_only: ['当前为只读分享会话，仅可查看内容。', 'This shared session is view-only.'],
   native_context_unavailable: [
     '原会话上下文不可用，暂时无法发送。',
     'The original session context is unavailable. Sending is paused.',
@@ -30,4 +39,49 @@ export function readOnlyReason(access: ReadOnlyAccess, isEn: boolean): string | 
   const reason = access.reason.trim();
   if (!reason || /^(?:[A-Z0-9]+|[a-zA-Z0-9]+(?:[._:-][a-zA-Z0-9]+)+)$/.test(reason)) return;
   return reason;
+}
+
+/**
+ * Only external public read-only share visitors hide the composer. Personal
+ * workbench sessions ALWAYS render a live editable composer so stale or buggy
+ * read-only projections never lock the user out of typing or sending.
+ */
+export function isComposerHiddenReadOnly(access: Access): boolean {
+  return isShareReadOnlyAccess(access);
+}
+
+/**
+ * True when an errored/interrupted session cannot accept direct replies in place
+ * (`access.mode === 'read-only'` for an abnormal runtime reason such as Codex
+ * `systemError`), yet the runtime proves the session is forkable and reachable.
+ */
+export function canForkContinueOnError(detail: Detail, offline: boolean): boolean {
+  if (detail.access.mode !== 'read-only') return false;
+  if (!isAbnormalReadOnlyAccess(detail.access)) return false;
+  if (detail.canFork !== true) return false;
+  if (detail.session.device && offline) return false;
+  const state = detail.session.activity.state;
+  return (
+    state === 'failed' ||
+    state === 'interrupted' ||
+    Boolean(detail.lastFailure ?? detail.session.lastFailure)
+  );
+}
+
+/** Resolve the fork plan when either explicit Fork arming or error Fork-continue mode is active. */
+export function resolveActiveForkPlan(input: {
+  pendingFork: ComposerForkPlan | null;
+  forkContinueOnError: boolean;
+  currentProvider: ProviderProfile;
+  draftSettings?: ReplySettings;
+  replySelection?: ReplySettings;
+}): ComposerForkPlan | null {
+  if (input.pendingFork) return input.pendingFork;
+  if (!input.forkContinueOnError) return null;
+  return {
+    provider: input.currentProvider,
+    model: input.draftSettings?.model,
+    effort: input.draftSettings?.effort,
+    permissionMode: input.draftSettings?.permissionMode ?? input.replySelection?.permissionMode,
+  };
 }

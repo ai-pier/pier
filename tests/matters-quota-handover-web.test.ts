@@ -354,9 +354,11 @@ test(
       const handoverBtn = page.getByTestId('matter-coordinator-handover-escape-btn');
       await handoverBtn.waitFor();
       assert.match((await handoverBtn.textContent()) ?? '', /换新主控接棒/);
-      // Plain fallback remains available while duplicate default continuation button is suppressed.
-      await page.getByTestId('matter-coordinator-plain-continue-btn').waitFor();
+      // Minimal 2-button coordinator failure bar: ONLY "Hand Over to New Lead" + "Copy diagnostic info".
+      assert.equal(await page.getByTestId('matter-coordinator-plain-continue-btn').count(), 0);
       assert.equal(await page.getByTestId('composer-escape-continue-new-chat').count(), 0);
+      await page.getByTestId('composer-escape-diagnostic-copy').waitFor();
+      assert.equal(await page.getByTestId('composer-escape-diagnostic-download').count(), 0);
 
       await handoverBtn.click();
       const dialog = page.getByTestId('matter-handover-escape-dialog');

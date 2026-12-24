@@ -790,9 +790,8 @@ test(
       await page.locator('[data-testid="reply-input"]').waitFor();
       await waitForHarnessSetter(page, '__pierSetReadOnly');
       await setReadOnly(page, { reason: 'capability_insufficient' });
-      const readOnly = page.getByTestId('read-only');
-      await readOnly.waitFor();
-      assert.equal(await readOnly.innerText(), '仅可查看');
+      assert.equal(await page.getByTestId('read-only').count(), 0);
+      assert.equal(await page.getByTestId('reply-input').isEditable(), true);
       await setReadOnly(page, null);
       await page.getByTestId('send').waitFor();
       await page.locator('[data-testid="send"]').click();
@@ -809,9 +808,10 @@ test(
       // The authoritative projection flips to read-only with no steer/queue id
       // (e.g. a runtime with no active-turn delivery capability). The recovery
       // must then claim NO sendability: the action is omitted entirely (not a
-      // disabled button that could be mistaken for an available action).
+      // disabled button that could be mistaken for an available action), while
+      // the personal workbench composer remains live and editable.
       await setReadOnly(page, { reason: 'capability_insufficient' });
-      await page.getByTestId('read-only').waitFor({ state: 'attached' });
+      await page.getByTestId('settings-conflict-body').waitFor();
       await assertHeadline(page);
       await captureLayouts(page, SCREENSHOT_DIR, 'blocked-readonly', async () => {
         const visible = await assertConflictNotice(page, 'zh', false);
@@ -825,13 +825,9 @@ test(
           await page.getByTestId('settings-conflict-actions').locator('button').count(),
           0,
         );
-        assert.equal(await page.getByTestId('read-only').locator('button').count(), 0);
-        assert.equal(
-          await page.getByTestId('read-only').isVisible(),
-          false,
-          'no duplicate empty strip',
-        );
-        for (const id of ['send', 'send-as-interjection', 'send-as-queue', 'send-as-next-turn']) {
+        assert.equal(await page.getByTestId('read-only').count(), 0);
+        assert.equal(await page.getByTestId('composer-access-notice').count(), 0);
+        for (const id of ['send-as-interjection', 'send-as-queue', 'send-as-next-turn']) {
           assert.equal(await page.getByTestId(id).count(), 0);
         }
       });
@@ -855,13 +851,12 @@ test(
       const occupied = await assertConflictNotice(page, 'zh', false);
       assert.equal(occupied.match(/会话正在使用中/g)?.length, 1);
       assert.ok(await page.getByTestId('reply-input').isEditable());
-      assert.ok(await page.getByTestId('send').isDisabled());
       assert.equal(
         await page.getByTestId('settings-conflict-actions').locator('button').count(),
         0,
       );
       await setReadOnly(page, { reason: 'capability_insufficient' });
-      await page.getByTestId('read-only').waitFor({ state: 'attached' });
+      await page.getByTestId('settings-conflict-body').waitFor();
       // Even a programmatic click inside the empty action region must not deliver.
       await page.evaluate(() => {
         const actions = document.querySelector('[data-testid="settings-conflict-actions"]');
@@ -933,7 +928,7 @@ test(
       assert.ok(await queue.isEnabled());
       assert.equal(await interject.count(), 0);
       await setReadOnly(page, { reason: 'capability_insufficient' });
-      await page.getByTestId('read-only').waitFor({ state: 'attached' });
+      await page.getByTestId('settings-conflict-body').waitFor();
       const blocked = await assertConflictNotice(page, 'en', false);
       assert.equal(
         await page.getByTestId('settings-conflict-body').innerText(),

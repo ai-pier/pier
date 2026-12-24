@@ -97,20 +97,7 @@ export function CoordinatorHandoverEscape({
             }
           >
             <Icon name="swap" size={13} />
-            <span>
-              {isEn
-                ? 'Hand Over to New Lead (Continue in New Chat)'
-                : '换新主控接棒（在新会话中继续）'}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="matter-escape-secondary-btn"
-            data-testid="matter-coordinator-plain-continue-btn"
-            disabled={disabled}
-            onClick={() => context.openDefaultContinueModal()}
-          >
-            <span>{isEn ? 'Continue as Regular Chat' : '普通会话继续'}</span>
+            <span>{isEn ? 'Hand Over to New Lead' : '换新主控接棒'}</span>
           </button>
         </div>
       )}
