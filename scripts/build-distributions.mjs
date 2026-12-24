@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { generateDtsBundle } from 'dts-bundle-generator';
 import { runNpm } from '../apps/daemon/src/npm-command.ts';
+import { bundledPluginDisplay } from '../plugins/catalog.ts';
 import { buildHtmlRuntime } from '../packages/react/build-html-runtime.mjs';
 import { buildCorePackage } from './build-core.mjs';
 
@@ -578,6 +579,12 @@ const syncPluginPkg = await buildOfficialPlugin({
   mainFields: ['module', 'main'],
 });
 
+const successionPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/succession',
+  stagingName: 'plugin-succession',
+  importedLibraries: ['node:sqlite'],
+});
+
 const usageRoot = join(root, 'plugins/usage');
 const usagePkg = join(staging, 'plugin-usage');
 const usageEntry = join(usageRoot, 'src/index.ts');
@@ -883,55 +890,35 @@ try {
       if (entry.endsWith('.tgz')) await rm(join(output, entry), { force: true });
     }
   }
+  const embeddedOfficialPlugins = {
+    matters: pluginPkg,
+    terminal: terminalPluginPkg,
+    preview: previewPluginPkg,
+    usage: usagePkg,
+    files: filesPluginPkg,
+    git: gitPluginPkg,
+    screen: screenPluginPkg,
+    cron: cronPluginPkg,
+    notify: notifyPluginPkg,
+    sync: syncPluginPkg,
+    succession: successionPluginPkg,
+  };
+  const catalogPluginIds = Object.keys(bundledPluginDisplay).sort();
+  const packedPluginIds = Object.keys(embeddedOfficialPlugins).sort();
+  if (JSON.stringify(catalogPluginIds) !== JSON.stringify(packedPluginIds)) {
+    throw new Error(
+      `build-distributions official plugins mismatch: catalog=[${catalogPluginIds.join(',')}] packed=[${packedPluginIds.join(',')}]`,
+    );
+  }
+  const officialPluginDirs = Object.values(embeddedOfficialPlugins);
   const packageDirs = localOnly
-    ? [
-        pluginPkg,
-        terminalPluginPkg,
-        previewPluginPkg,
-        usagePkg,
-        filesPluginPkg,
-        gitPluginPkg,
-        screenPluginPkg,
-        cronPluginPkg,
-        notifyPluginPkg,
-        syncPluginPkg,
-        cli,
-      ]
-    : [
-        pluginPkg,
-        terminalPluginPkg,
-        previewPluginPkg,
-        usagePkg,
-        filesPluginPkg,
-        gitPluginPkg,
-        screenPluginPkg,
-        cronPluginPkg,
-        notifyPluginPkg,
-        syncPluginPkg,
-        core,
-        sdk,
-        hubPkg,
-        reactPkg,
-        vuePkg,
-        cli,
-        setupPkg,
-      ];
+    ? [...officialPluginDirs, cli]
+    : [...officialPluginDirs, core, sdk, hubPkg, reactPkg, vuePkg, cli, setupPkg];
   for (const packageDir of packageDirs) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
     if (packageDir === cli) {
       // Keep the web installer's allowlisted plugins on the exact CLI build, including offline.
-      for (const [id, dir] of Object.entries({
-        matters: pluginPkg,
-        terminal: terminalPluginPkg,
-        preview: previewPluginPkg,
-        usage: usagePkg,
-        files: filesPluginPkg,
-        git: gitPluginPkg,
-        screen: screenPluginPkg,
-        cron: cronPluginPkg,
-        notify: notifyPluginPkg,
-        sync: syncPluginPkg,
-      })) {
+      for (const [id, dir] of Object.entries(embeddedOfficialPlugins)) {
         await cp(dir, join(cli, 'plugins', id), { recursive: true });
       }
     }

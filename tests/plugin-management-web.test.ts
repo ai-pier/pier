@@ -8,22 +8,12 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { addPluginEntries, loadPluginHost } from '../apps/daemon/src/plugins.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { bundledPluginDisplay } from '../plugins/catalog.ts';
 
-const officialIds = [
-  'matters',
-  'terminal',
-  'preview',
-  'usage',
-  'files',
-  'git',
-  'screen',
-  'cron',
-  'notify',
-  'sync',
-] as const;
+const officialIds = Object.keys(bundledPluginDisplay);
 
 test(
-  'plugin page supports direct navigation, all 10 official plugins, and restart lifecycle',
+  'plugin page supports direct navigation, all official plugins, and restart lifecycle',
   { timeout: 35_000 },
   async (t) => {
     const state = await mkdtemp(join(tmpdir(), 'pier-plugin-web-'));

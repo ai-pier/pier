@@ -27,9 +27,7 @@ function mapClientError(err: unknown): never {
 }
 
 function makeClient(client: PierClient): SuccessionClient {
-  return new SuccessionClient({
-    request: <T>(path: string, init?: RequestInit) => client.requestJson<T>(path, init),
-  });
+  return new SuccessionClient(client);
 }
 
 export function registerCli(ctx: PierPluginCliContext): void {
