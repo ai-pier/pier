@@ -14,6 +14,7 @@ import {
   parseBrokerBlockingDetails,
   RUNTIME_RELOAD_REQUIRED_CODE,
 } from './runtime-reload-details.ts';
+import { extractBoundCwdFromError, INVALID_DIRECTORY_CODE } from './bound-cwd.ts';
 
 export const DELIVERY_UNKNOWN_CODE = 'delivery_unknown';
 
@@ -112,6 +113,7 @@ export function buildFailedSendRecord(
   error: unknown,
   locale: 'zh' | 'en',
   requestId?: string,
+  target?: { agent?: string; deviceId?: string },
 ): FailedSendRecord {
   const unknownOutcome = isDeliveryUnknownError(error);
   const code = unknownOutcome
@@ -131,12 +133,24 @@ export function buildFailedSendRecord(
     code === RUNTIME_RELOAD_REQUIRED_CODE && error instanceof PierClientError
       ? parseBrokerBlockingDetails(error.details)
       : undefined;
+  const boundCwd =
+    code === INVALID_DIRECTORY_CODE
+      ? extractBoundCwdFromError(
+          error instanceof PierClientError ? error.details : undefined,
+          rawMessage,
+        )
+      : undefined;
+  const agent = target?.agent?.trim() || undefined;
+  const deviceId = target?.deviceId;
   return {
     message: rawMessage || fallbackMessage,
     ...(code ? { code } : {}),
     at: Date.now(),
     ...(requestId ? { requestId } : {}),
     ...(details ? { details } : {}),
+    ...(boundCwd ? { boundCwd } : {}),
+    ...(agent ? { agent } : {}),
+    ...(deviceId !== undefined ? { deviceId } : {}),
   };
 }
 

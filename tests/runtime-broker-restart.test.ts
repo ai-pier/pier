@@ -506,7 +506,8 @@ test(
     await assert.rejects(cli('runtime', 'stop'), { code: 1 });
     await rm(failFlag, { force: true });
 
-    // 3. Changing CODEX_HOME on connect --restart blocks create while busy and reloads once idle.
+    // 3. Changing CODEX_HOME on connect --restart marks pendingUpgrade while busy without
+    //    blocking new session creation, and reloads once idle.
     const req2 = crypto.randomUUID();
     const activeTurn = client.send(id, 'Keep busy', req2);
     await until(
@@ -522,11 +523,25 @@ test(
         (await run(process.execPath, [entry, ...args], { env: envB, timeout: 25_000 })).stdout,
       );
     await cliB('connect', '--restart');
-    assert.equal((await cliB('runtime', 'status')).pid, broker);
-    await assert.rejects(
-      client.create('broker-test', root, 'Should not land in stale profile', crypto.randomUUID()),
-      { code: 'runtime_reload_required' },
+    const busyStatus = await cliB('runtime', 'status');
+    assert.equal(busyStatus.pid, broker);
+    assert.equal(busyStatus.pendingUpgrade, true);
+    const nonBlockingReq = crypto.randomUUID();
+    const nonBlockingCreate = client.create(
+      'broker-test',
+      root,
+      'Create succeeds despite pending env drift',
+      nonBlockingReq,
+      { pierMcp: 'read' },
     );
+    const writesFile = join(root, 'writes');
+    await until(
+      () => existsSync(writesFile) && readFileSync(writesFile, 'utf8').includes(nonBlockingReq),
+      'non-blocking create write',
+    );
+    process.kill(native, 'SIGUSR2');
+    const nonBlockingReceipt = await nonBlockingCreate;
+    assert.ok(nonBlockingReceipt.sessionId);
     const [approval2] = await client.approvals(id);
     await client.decide(id, approval2.key, 'accept');
     const [question2] = (await client.read(id)).pendingQuestions!;
@@ -1123,7 +1138,8 @@ export default {
       .filter((line) => Number(line) === pid1).length;
     assert.ok(oldPidScans <= 1, 'idle startup reload must scan old broker list() at most once');
 
-    // 3. Busy broker (driven by a real Pier write) stays alive on env drift and blocks BOTH create and fork.
+    // 3. Busy broker (driven by a real Pier write) stays alive on env drift with pendingUpgrade=true
+    //    and keeps BOTH create and fork unblocked for healthy registered runtimes.
     const client = openLocalPier(baseEnv);
     const guardSession = (await client.list()).sessions.find((s) => s.agent === 'guard-rt');
     assert.ok(guardSession);
@@ -1131,10 +1147,22 @@ export default {
     await client.send(guardSession.id, 'Keep guard runtime busy', crypto.randomUUID());
     await cli({ ANTHROPIC_BASE_URL: 'https://gw-2.example' }, 'connect', '--restart');
     assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
-    await assert.rejects(
-      client.fork(guardSession.id, crypto.randomUUID(), { text: 'Fork while drifted' }),
-      { code: 'runtime_reload_required' },
+    assert.equal(
+      (await cli({ ANTHROPIC_BASE_URL: 'https://gw-2.example' }, 'runtime', 'status'))
+        .pendingUpgrade,
+      true,
     );
+    const createdDuringDrift = await client.create(
+      'guard-rt',
+      root,
+      'Create while drifted',
+      crypto.randomUUID(),
+    );
+    assert.ok(createdDuringDrift.sessionId);
+    const forkedDuringDrift = await client.fork(guardSession.id, crypto.randomUUID(), {
+      text: 'Fork while drifted',
+    });
+    assert.ok(forkedDuringDrift.sessionId);
 
     // 4. Slow list() (>5s) on a touched runtime does NOT block startup reload indefinitely; bounded by probe timeout.
     await rm(busyFlag, { force: true });

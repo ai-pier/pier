@@ -245,6 +245,11 @@ export interface Adapter {
   readImage?(nativeId: string, key: string): Promise<Uint8Array>;
   interrupt?(nativeId: string, turnId: string): Promise<void>;
   readonly supportsImageInput?: boolean;
+  /**
+   * Optional workspace directory bound to this runtime (e.g. an IDE sidecar).
+   * When present, new sessions can only be created inside this directory or its subdirectories.
+   */
+  readonly boundCwd?: string | (() => string | undefined);
   readonly agent: Agent;
   /** Use reportIssue for an incomplete native catalog. Without it, incomplete discovery must fail explicitly. */
   list(reportIssue?: (error: PierError) => void, scan?: CatalogScan): Promise<NativeSession[]>;
@@ -273,4 +278,22 @@ export interface Adapter {
   decideApproval?(nativeId: string, key: string, decision: Decision): Promise<void>;
   answerQuestion?(nativeId: string, response: QuestionResponse, requestId: string): Promise<void>;
   close?(): Promise<void>;
+}
+
+export function resolveAdapterBoundCwd(
+  adapter: Pick<Adapter, 'boundCwd'> & { agent?: string },
+): string | undefined {
+  let raw: unknown;
+  try {
+    raw = typeof adapter.boundCwd === 'function' ? adapter.boundCwd() : adapter.boundCwd;
+  } catch (error) {
+    console.warn(
+      `[ai-pier] adapter boundCwd() failed${adapter.agent ? ` (${adapter.agent})` : ''}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return undefined;
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
 }

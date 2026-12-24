@@ -20,6 +20,7 @@ export interface NewSessionEnvironmentProps {
   remoteDevices: ReadonlyArray<{ id: string; name: string }>;
   remoteAgents?: readonly string[];
   cwd: string;
+  boundCwd?: string;
   recentDirs: readonly RecentDirectory[];
   agent: Agent;
   supportsPierMcp?: boolean;
@@ -46,6 +47,7 @@ export function NewSessionEnvironment({
   remoteDevices,
   remoteAgents,
   cwd,
+  boundCwd,
   recentDirs,
   agent,
   supportsPierMcp,
@@ -77,6 +79,7 @@ export function NewSessionEnvironment({
   const hasDeviceSelector = remoteDevices.length > 0 || Boolean(deviceId);
   const showMcpRow = !deviceId && Boolean(supportsPierMcp);
   const compactCwd = formatCompactCwd(cwd);
+  const compactBoundCwd = boundCwd ? formatCompactCwd(boundCwd) : '';
   const deviceLabel = !deviceId
     ? isEn
       ? 'Local'
@@ -170,6 +173,14 @@ export function NewSessionEnvironment({
           </span>
         </span>
       </button>
+
+      {boundCwd && (
+        <p className="home-env-bound-hint" data-testid="home-env-bound-cwd-hint" title={boundCwd}>
+          {isEn
+            ? `Bound to IDE workspace (${compactBoundCwd || boundCwd}); switch runtime to create in another directory.`
+            : `当前运行时绑定 IDE 工作区（${compactBoundCwd || boundCwd}）；想在其他目录新建请切换其他运行时`}
+        </p>
+      )}
 
       {mobile && open && (
         <div

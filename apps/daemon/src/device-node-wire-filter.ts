@@ -225,6 +225,7 @@ export const hubReadyPayloadSchema = z.object({
   workspaceDiscovery: z.boolean().optional(),
   workspaceSessionCreation: z.boolean().optional(),
   maintenance: z.boolean().optional(),
+  maintenanceKind: z.boolean().optional(),
   deviceStreams: z.boolean().optional(),
 });
 

@@ -70,6 +70,9 @@ export interface FailedSendRecord {
   at: number;
   requestId?: string;
   details?: BrokerBlockingDetails;
+  boundCwd?: string;
+  agent?: string;
+  deviceId?: string;
 }
 
 export interface Draft {
@@ -142,6 +145,15 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
     typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : undefined;
   if (at === undefined) return undefined;
   const details = parseBrokerBlockingDetails(candidate.details);
+  const boundCwd =
+    typeof candidate.boundCwd === 'string' && candidate.boundCwd.trim()
+      ? candidate.boundCwd.trim()
+      : undefined;
+  const agent =
+    typeof candidate.agent === 'string' && candidate.agent.trim()
+      ? candidate.agent.trim()
+      : undefined;
+  const deviceId = typeof candidate.deviceId === 'string' ? candidate.deviceId : undefined;
   return {
     message: candidate.message,
     ...(typeof candidate.code === 'string' && candidate.code.trim()
@@ -152,6 +164,9 @@ export function parseFailedSend(input: unknown): FailedSendRecord | undefined {
       ? { requestId: candidate.requestId }
       : {}),
     ...(details ? { details } : {}),
+    ...(boundCwd ? { boundCwd } : {}),
+    ...(agent ? { agent } : {}),
+    ...(deviceId !== undefined ? { deviceId } : {}),
   };
 }
 

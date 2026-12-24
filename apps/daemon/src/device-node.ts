@@ -52,7 +52,7 @@ import type {
   JournalStorage,
   JournalStoreInput,
 } from './storage/types.ts';
-import { localNotice } from './upgrade-state.ts';
+import { localNotice, stripMaintenanceKind } from './upgrade-state.ts';
 import type { UplinkPolicyGuard } from './uplink-policy.ts';
 import type { WorkspaceRestartManager } from './workspace-restart.ts';
 
@@ -111,6 +111,7 @@ export class DeviceNode {
   private catalogRevision = 0;
   private blockedRevision?: number;
   private maintenanceSupported = false;
+  private maintenanceKindSupported = false;
   private ready = false;
   private sessionUpsertSupported = false;
   private agentTools = false;
@@ -183,7 +184,12 @@ export class DeviceNode {
   async announceMaintenance(notice?: DeviceMaintenance) {
     if (!this.ready || !this.rpc) return 'disconnected';
     if (!this.maintenanceSupported) return 'unsupported';
-    await this.rpc.sendRequest('device.maintenance', { notice: notice ?? null });
+    const wireNotice = notice
+      ? this.maintenanceKindSupported
+        ? notice
+        : stripMaintenanceKind(notice)
+      : null;
+    await this.rpc.sendRequest('device.maintenance', { notice: wireNotice });
     return 'acknowledged';
   }
 
@@ -649,6 +655,7 @@ export class DeviceNode {
       }
       if (this.rpc === rpc) {
         this.maintenanceSupported = ready.data.maintenance === true;
+        this.maintenanceKindSupported = ready.data.maintenanceKind === true;
         this.ready = true;
         this.blockedRevision = undefined;
         this.agentTools = ready.data.agentTools === true;
@@ -660,7 +667,11 @@ export class DeviceNode {
         if (this.maintenanceSupported) {
           const publish = async () => {
             const current = localNotice(this.journal.directory, true);
-            if (current?.at !== handshakeNotice?.at || current?.state !== handshakeNotice?.state)
+            if (
+              current?.at !== handshakeNotice?.at ||
+              current?.state !== handshakeNotice?.state ||
+              current?.kind !== handshakeNotice?.kind
+            )
               await this.announceMaintenance(current);
           };
           void publish().catch((error) =>

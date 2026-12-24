@@ -79,6 +79,14 @@ export function registerDeviceCatalogMetaHandlers(
     node.guard?.assertSessionAccess('read');
     return node.providers ? node.providers.getDefaults() : {};
   });
+  serve('runtimeBoundCwds', z.object({}).strict(), async () => {
+    node.guard?.assertSessionAccess('read');
+    return Object.fromEntries(
+      node.service
+        .runtimeSources()
+        .flatMap(({ id, boundCwd }) => (boundCwd ? [[id, boundCwd]] : [])),
+    );
+  });
   serve(
     'setProviderDefault',
     z

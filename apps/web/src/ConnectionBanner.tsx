@@ -60,9 +60,14 @@ export function ConnectionBanner({
     message = isEn ? 'Disconnected from server · Reconnecting…' : '与服务断开连接，正在自动重连…';
     retryLabel = isEn ? 'Reconnect now' : '立即重连';
   } else if (maintenance && duringMaintenance(maintenance)) {
-    message = isEn
-      ? 'Upgrading and restarting, reconnecting automatically…'
-      : '正在升级重启，自动重连中…';
+    const isRestart = maintenance.state === 'restarting' || maintenance.kind === 'restart';
+    message = isRestart
+      ? isEn
+        ? 'Restarting service, reconnecting automatically…'
+        : '正在重启服务，自动重连中…'
+      : isEn
+        ? 'Upgrading and restarting, reconnecting automatically…'
+        : '正在升级重启，自动重连中…';
   } else {
     message =
       maintenanceLabel(maintenance, isEn) || (isEn ? 'Maintenance in progress' : '服务维护中');

@@ -94,7 +94,15 @@ export function readLiveDaemonPid(stateDir: string): number | undefined {
   return record && isProcessAlive(record.pid) ? record.pid : undefined;
 }
 
-export function isLocalDaemonReachable(port: number): Promise<boolean> {
+export const DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS = 5_000;
+
+export function isLocalDaemonReachable(
+  port: number,
+  timeoutMs = DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs)
+    ? Math.max(1, Math.trunc(timeoutMs))
+    : DEFAULT_LOCAL_DAEMON_PROBE_TIMEOUT_MS;
   return new Promise((resolve) => {
     let settled = false;
     const finish = (ok: boolean) => {
@@ -107,7 +115,7 @@ export function isLocalDaemonReachable(port: number): Promise<boolean> {
         host: '127.0.0.1',
         port,
         path: '/api/access/password/status',
-        timeout: 1500,
+        timeout: effectiveTimeoutMs,
       },
       (res) => {
         res.resume();

@@ -902,19 +902,26 @@ test(
     assert.equal(doctorOut.runtimeBroker?.pendingUpgrade, true);
     assert.match(String(doctorOut.runtimeBrokerHint ?? ''), /pier runtime stop --force/);
 
-    // Creating a new session on drifted broker-test returns 409 runtime_reload_required WITH structured details.
-    await assert.rejects(
-      client.create('broker-test', root, 'Blocked create', crypto.randomUUID()),
-      (error: unknown) => {
-        assert.ok(error instanceof PierClientError);
-        assert.equal(error.status, 409);
-        assert.equal(error.code, 'runtime_reload_required');
-        const details = parseBrokerBlockingDetails(error.details);
-        assert.equal(details?.activeSessions, 1);
-        assert.equal(details?.blockingSessions[0]?.agent, 'broker-test');
-        return true;
-      },
+    // Creating a new session on a healthy registered runtime MUST NOT be blocked by 409
+    // while pendingUpgrade waits for active sessions to finish.
+    const unblockedReqId = crypto.randomUUID();
+    const unblockedCreate = client.create(
+      'broker-test',
+      root,
+      'Non-blocking create while upgrade pending',
+      unblockedReqId,
+      { pierMcp: 'read' },
     );
+    await waitFor(() => {
+      const writesFile = join(root, 'writes');
+      if (!existsSync(writesFile)) return false;
+      return readFileSync(writesFile, 'utf8').includes(unblockedReqId);
+    }, 'non-blocking create write delivered');
+    process.kill(nativePid, 'SIGUSR2');
+    const unblockedReceipt = await unblockedCreate;
+    assert.ok(unblockedReceipt.sessionId, 'create must succeed while pendingUpgrade is true');
+    // Original active session stays intact and still waiting approval.
+    assert.equal((await client.approvals(brokerSession.id)).length, 1);
 
     // Non-force HTTP reload refuses with 409 runtime_busy and preserves the active turn.
     await assert.rejects(client.reloadRuntimeBroker({ force: false }), (error: unknown) => {

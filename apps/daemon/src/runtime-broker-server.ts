@@ -18,6 +18,7 @@ import { LRUCache } from 'lru-cache';
 import {
   nativeIdPattern,
   PierError,
+  resolveAdapterBoundCwd,
   type Adapter,
   type LocalQuotaScope,
   type NativeSession,
@@ -125,6 +126,7 @@ function describe(
     supportsImageInput,
   } = adapter;
   const legacy = adapter as Adapter & { supportsDialogueMcp?: boolean };
+  const boundCwd = resolveAdapterBoundCwd(adapter);
   return {
     source,
     label,
@@ -139,6 +141,7 @@ function describe(
       forkRequiresPrompt,
       supportsImageInput,
       supportsPierMcp: adapter.supportsPierMcp ?? legacy.supportsDialogueMcp,
+      ...(boundCwd && { boundCwd }),
     },
     methods: adapterMethods.filter((name) => typeof adapter[name] === 'function'),
   };
@@ -492,11 +495,9 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       if (loaded) {
         const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
         if (!same || hostEnvDrifted) changed = true;
-        // Any fingerprint drift (including mtime/size after an in-place module
-        // reinstall or broker-process PATH/env drift) blocks NEW create/fork on
-        // the stale process until the broker is replaced. Reads/lists stay live.
-        loaded.createBlocked =
-          runtimeFingerprintDrifted(loaded.fingerprint, current) || hostEnvDrifted;
+        // Healthy registered runtimes never block create/fork while a pending
+        // upgrade or env/config drift waits for active sessions to drain.
+        loaded.createBlocked = false;
         loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
         loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         startObserving(agent, loaded);
@@ -534,7 +535,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         writeTouched: false,
         managedSessions: new Set<string>(),
         reachable: false,
-        createBlocked: drifted,
+        createBlocked: false,
       };
       hosted.set(agent, runtime);
       startObserving(agent, runtime);
@@ -551,14 +552,25 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
           loaded.fingerprint.optionsJson !== expected.optionsJson
         ) {
           changed = true;
-          if (loaded) loaded.createBlocked = true;
         }
       }
-      for (const id of hosted.keys()) {
-        if (!expectedRuntimes.some((expected) => expected.id === id)) changed = true;
+      for (const [id, loaded] of hosted) {
+        if (!expectedRuntimes.some((expected) => expected.id === id)) {
+          changed = true;
+          loaded.createBlocked = true;
+        }
       }
     }
     return descriptors;
+  }
+
+  function syncDescriptor(runtime: Hosted): Pick<BrokerBinding, 'adapter' | 'methods'> | undefined {
+    const latest = describe(runtime.binding, runtime.descriptor.mcpSources);
+    runtime.descriptor = latest;
+    const latestKey = capabilitiesKey(latest);
+    if (latestKey === runtime.syncedCapabilities) return undefined;
+    runtime.syncedCapabilities = latestKey;
+    return { adapter: latest.adapter, methods: latest.methods };
   }
 
   async function invoke(runtime: Hosted, call: BrokerCall): Promise<BrokerCallResult> {
@@ -591,26 +603,33 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
             : onStream,
       };
     }
-    const value = await Reflect.apply(adapter[method]!, adapter, args);
+    let value: unknown;
+    try {
+      value = await Reflect.apply(adapter[method]!, adapter, args);
+    } catch (error) {
+      const capabilities = syncDescriptor(runtime);
+      if (capabilities) client?.send({ method: 'broker.capabilities', agent, capabilities });
+      throw error;
+    }
     const result: BrokerCallResult = {
-      value: method === 'readImage' ? encodeBrokerImage(value) : value,
+      value: method === 'readImage' ? encodeBrokerImage(value as Uint8Array) : value,
     };
     if (issues.length) result.issues = issues;
 
     // Synchronous v1 accessors may use the runtime's own store or a different profile name.
     const sessions: NativeSession[] =
       method === 'list'
-        ? value
+        ? (value as NativeSession[])
         : method === 'lookup' || method === 'locate'
-          ? [value]
+          ? [value as NativeSession]
           : method === 'resolveNativeSession'
             ? value
-              ? [value]
+              ? [value as NativeSession]
               : []
             : method === 'read'
-              ? [value.session]
+              ? [(value as { session: NativeSession }).session]
               : method === 'readObserved'
-                ? [value.detail.session]
+                ? [(value as { detail: { session: NativeSession } }).detail.session]
                 : [];
     const legacy = adapter as Adapter & { dialogueMcpAccess?: Adapter['pierMcpAccess'] };
     if (
@@ -623,13 +642,8 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         provider: adapter.sessionProvider?.(nativeId),
       }));
     }
-    const latest = describe(runtime.binding, runtime.descriptor.mcpSources);
-    runtime.descriptor = latest;
-    const latestKey = capabilitiesKey(latest);
-    if (latestKey !== runtime.syncedCapabilities) {
-      runtime.syncedCapabilities = latestKey;
-      result.capabilities = { adapter: latest.adapter, methods: latest.methods };
-    }
+    const capabilities = syncDescriptor(runtime);
+    if (capabilities) result.capabilities = capabilities;
     return result;
   }
 
