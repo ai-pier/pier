@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { chromium } from 'playwright';
 import {
   resolveDocImageUrl,
   sanitizeDocsOverlay,
@@ -173,13 +176,14 @@ test('DocsLanding and MarkdownView resolve showcase and markdown images via imag
         import { DocsLanding } from './src/docs-site/DocsLanding.tsx';
         import { MarkdownView } from './src/docs-site/MarkdownView.tsx';
 
-        export function renderLanding(locale, base, overlay) {
+        export function renderLanding(locale, base, overlay, imagesBasePending = false) {
           return renderToStaticMarkup(
             createElement(DocsLanding, {
               locale,
               isEn: locale === 'en',
               base,
               overlay,
+              imagesBasePending,
               mergedCatalog: docCatalog,
               mergedQuickStartTabs: quickStartTabs,
               demoHref: () => base + 'demo/',
@@ -216,6 +220,7 @@ test('DocsLanding and MarkdownView resolve showcase and markdown images via imag
       locale: 'zh' | 'en',
       base: string,
       overlay: DocsOverlayManifest | null,
+      imagesBasePending?: boolean,
     ) => string;
     renderMarkdown: (
       markdown: string,
@@ -247,6 +252,14 @@ test('DocsLanding and MarkdownView resolve showcase and markdown images via imag
         `Expected DocsLanding (${locale}) without overlay to keep default /pier/images/ path for ${name}${suffix}`,
       );
     }
+
+    const pendingHtml = harness.renderLanding(locale, '/pier/', null, true);
+    assert.equal(
+      pendingHtml.includes('/pier/images/showcase-'),
+      false,
+      `Expected DocsLanding (${locale}) with imagesBasePending=true to defer local /images/ showcase requests`,
+    );
+    assert.ok(pendingHtml.includes('gallery-shot-placeholder'));
   }
 
   const md = [
@@ -308,4 +321,160 @@ test('build-overlay loadDocsOverlay validates and emits normalized imagesBaseUrl
       `Expected loadDocsOverlay to reject ${tc.name}`,
     );
   }
+});
+
+const ONE_PIXEL_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+  'base64',
+);
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+};
+
+test('DocsLanding emits zero 404s and zero console errors when local images/ are removed and imagesBaseUrl loads asynchronously via docs-overlay.json', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ai-pier-docs-overlay-e2e-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const overlayInput = join(dir, 'overlay-input.json');
+  const outDir = join(dir, 'site');
+  await writeFile(
+    overlayInput,
+    JSON.stringify({
+      siteBadge: { zh: '测试覆盖', en: 'Test Overlay' },
+    }),
+  );
+
+  execFileSync(
+    process.execPath,
+    [
+      join(webDir, 'build.mjs'),
+      '--showcase',
+      '--no-sourcemaps',
+      '--docs-overlay',
+      overlayInput,
+      outDir,
+    ],
+    { cwd: webDir, stdio: 'pipe' },
+  );
+
+  // Simulate post-build TOS image offloading: remove local images/ completely and set imagesBaseUrl only in docs-overlay.json.
+  await rm(join(outDir, 'images'), { recursive: true, force: true });
+
+  const server = createServer(async (req, res) => {
+    const urlPath = (req.url ?? '/').split('?')[0]!;
+    if (urlPath.startsWith('/cdn-images/')) {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end(ONE_PIXEL_PNG);
+      return;
+    }
+    if (urlPath === '/docs-overlay.json') {
+      // Delay overlay fetch to reliably expose any first-frame local-image race.
+      await new Promise((r) => setTimeout(r, 120));
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          siteBadge: { zh: '测试覆盖', en: 'Test Overlay' },
+          imagesBaseUrl: `http://127.0.0.1:${port}/cdn-images`,
+        }),
+      );
+      return;
+    }
+    const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+    const filePath = join(outDir, rel);
+    try {
+      const content = await readFile(filePath);
+      res.writeHead(200, {
+        'content-type': MIME_BY_EXT[extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+      });
+      res.end(content);
+    } catch {
+      res.writeHead(404);
+      res.end('Not found');
+    }
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+
+  const badResponses: string[] = [];
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('response', (resp) => {
+    if (resp.status() >= 400) badResponses.push(`${resp.status()} ${resp.url()}`);
+  });
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(String(err)));
+
+  await page.goto(`${baseUrl}/?lang=zh`, { waitUntil: 'networkidle' });
+  await page.waitForFunction(
+    () => {
+      const imgs = [...document.querySelectorAll<HTMLImageElement>('.gallery-shot img')];
+      return imgs.length === 3 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+    },
+    { timeout: 10_000 },
+  );
+
+  const imgSrcs = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLImageElement>('.gallery-shot img')].map((img) => img.src),
+  );
+  assert.equal(imgSrcs.length, 3);
+  for (const src of imgSrcs) {
+    assert.ok(src.startsWith(`${baseUrl}/cdn-images/`), `Expected CDN image URL, got ${src}`);
+  }
+  assert.deepEqual(
+    badResponses,
+    [],
+    `Expected zero >=400 responses, got: ${badResponses.join(', ')}`,
+  );
+  assert.deepEqual(
+    consoleErrors,
+    [],
+    `Expected zero console errors, got: ${consoleErrors.join(', ')}`,
+  );
+  assert.deepEqual(pageErrors, [], `Expected zero page errors, got: ${pageErrors.join(', ')}`);
+
+  // Also verify build.mjs emits <meta name="pier-images-base"> when imagesBaseUrl is set at build time.
+  const metaOverlayInput = join(dir, 'overlay-meta.json');
+  const metaOutDir = join(dir, 'site-meta');
+  await writeFile(
+    metaOverlayInput,
+    JSON.stringify({ imagesBaseUrl: 'https://cdn.example.com/pier-assets/' }),
+  );
+  execFileSync(
+    process.execPath,
+    [
+      join(webDir, 'build.mjs'),
+      '--showcase',
+      '--no-sourcemaps',
+      '--docs-overlay',
+      metaOverlayInput,
+      metaOutDir,
+    ],
+    { cwd: webDir, stdio: 'pipe' },
+  );
+  const metaHtml = await readFile(join(metaOutDir, 'index.html'), 'utf8');
+  assert.ok(
+    metaHtml.includes(
+      '<meta name="pier-images-base" content="https://cdn.example.com/pier-assets" />',
+    ),
+    'Expected build.mjs to inject normalized pier-images-base meta tag',
+  );
 });

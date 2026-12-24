@@ -132,8 +132,22 @@ try {
       `<meta name="pier-base" content="${basePrefix}" />`,
       `<meta name="pier-mode" content="showcase" />`,
     ].join('\n    ');
+    const escapeMetaAttr = (value) =>
+      String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
     const portalMeta = docsOverlay
-      ? [baseMeta, `<meta name="pier-docs-overlay" content="1" />`].join('\n    ')
+      ? [
+          baseMeta,
+          `<meta name="pier-docs-overlay" content="1" />`,
+          ...(docsOverlay.manifest?.imagesBaseUrl
+            ? [
+                `<meta name="pier-images-base" content="${escapeMetaAttr(docsOverlay.manifest.imagesBaseUrl)}" />`,
+              ]
+            : []),
+        ].join('\n    ')
       : baseMeta;
     const portalHtml = page(
       'src/docs-site/main.tsx',

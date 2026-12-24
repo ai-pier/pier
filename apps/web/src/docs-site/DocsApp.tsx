@@ -14,6 +14,7 @@ import {
   mergeDocGroups,
   mergeQuickStartTabs,
   sanitizeDocsOverlay,
+  sanitizeImagesBaseUrl,
   type DocNavItem,
   type DocSlug,
   type DocsOverlayManifest,
@@ -34,6 +35,13 @@ function hasDocsOverlayMeta(): boolean {
   return (
     typeof document !== 'undefined' &&
     document.querySelector<HTMLMetaElement>('meta[name="pier-docs-overlay"]')?.content === '1'
+  );
+}
+
+function readImagesBaseMeta(): string | undefined {
+  if (typeof document === 'undefined') return undefined;
+  return sanitizeImagesBaseUrl(
+    document.querySelector<HTMLMetaElement>('meta[name="pier-images-base"]')?.content,
   );
 }
 
@@ -68,10 +76,20 @@ export function DocsApp() {
   const { locale, isEn, setLocale } = useLocale();
   const { theme, toggle: toggleTheme } = useTheme();
   const overlayEnabled = useMemo(() => hasDocsOverlayMeta(), []);
+  const metaImagesBaseUrl = useMemo(() => readImagesBaseMeta(), []);
   const [overlay, setOverlay] = useState<DocsOverlayManifest | null>(null);
   const [overlayStatus, setOverlayStatus] = useState<'none' | 'loading' | 'ready' | 'error'>(
     overlayEnabled ? 'loading' : 'none',
   );
+  const effectiveOverlay = useMemo<DocsOverlayManifest | null>(() => {
+    if (overlay) {
+      return overlay.imagesBaseUrl || !metaImagesBaseUrl
+        ? overlay
+        : { ...overlay, imagesBaseUrl: metaImagesBaseUrl };
+    }
+    return metaImagesBaseUrl ? { imagesBaseUrl: metaImagesBaseUrl } : null;
+  }, [overlay, metaImagesBaseUrl]);
+  const imagesBasePending = overlayStatus === 'loading' && !metaImagesBaseUrl;
   const [route, setRoute] = useState<RouteState>(() => parseHashRoute(docBySlug, overlayEnabled));
   const [bundle, setBundle] = useState<DocsBundle | null>(null);
   const [bundleError, setBundleError] = useState('');
@@ -385,7 +403,8 @@ export function DocsApp() {
           locale={locale}
           isEn={isEn}
           base={base}
-          overlay={overlay}
+          overlay={effectiveOverlay}
+          imagesBasePending={imagesBasePending}
           mergedCatalog={mergedCatalog}
           mergedQuickStartTabs={mergedQuickStartTabs}
           demoHref={demoHref}
@@ -486,7 +505,7 @@ export function DocsApp() {
                   ? `Failed to load documentation: ${bundleError}`
                   : `文档加载失败：${bundleError}`}
               </p>
-            ) : !bundle || !currentDoc ? (
+            ) : !bundle || !currentDoc || imagesBasePending ? (
               <p className="docs-loading">{isEn ? 'Loading documentation…' : '正在加载文档…'}</p>
             ) : (
               <MarkdownView
@@ -494,7 +513,7 @@ export function DocsApp() {
                 locale={locale}
                 theme={theme}
                 base={base}
-                overlay={overlay}
+                overlay={effectiveOverlay}
                 onNavigateDoc={navigateDoc}
               />
             )}

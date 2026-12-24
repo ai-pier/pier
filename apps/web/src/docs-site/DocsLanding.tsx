@@ -60,6 +60,7 @@ export function DocsLanding({
   isEn,
   base,
   overlay,
+  imagesBasePending = false,
   mergedCatalog,
   mergedQuickStartTabs,
   demoHref,
@@ -69,6 +70,7 @@ export function DocsLanding({
   isEn: boolean;
   base: string;
   overlay: DocsOverlayManifest | null;
+  imagesBasePending?: boolean;
   mergedCatalog: readonly DocNavItem[];
   mergedQuickStartTabs: readonly QuickStartTab[];
   demoHref: (view?: 'console' | 'mesh') => string;
@@ -77,6 +79,16 @@ export function DocsLanding({
   const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
   const imgSrc = (name: string) =>
     resolveDocImageUrl(`${name}${isEn ? '.en.png' : '.png'}`, base, overlay);
+  const renderShot = (name: string, alt: string) =>
+    imagesBasePending ? (
+      <span
+        className="gallery-shot-placeholder"
+        aria-hidden="true"
+        style={{ display: 'block', aspectRatio: '16 / 10', width: '100%' }}
+      />
+    ) : (
+      <img src={imgSrc(name)} alt={alt} loading="lazy" />
+    );
 
   const builtinQuickStartTabIds = useMemo(() => new Set(quickStartTabs.map((tab) => tab.id)), []);
   const hasHiddenBuiltinQuickTab = Boolean(
@@ -330,15 +342,12 @@ export function DocsLanding({
               </div>
             </div>
             <a href={demoHref('console')} className="gallery-shot">
-              <img
-                src={imgSrc('showcase-context-handoff')}
-                alt={
-                  isEn
-                    ? 'Cross-device @session context handoff showcase'
-                    : '跨设备 @session 上下文直供示例'
-                }
-                loading="lazy"
-              />
+              {renderShot(
+                'showcase-context-handoff',
+                isEn
+                  ? 'Cross-device @session context handoff showcase'
+                  : '跨设备 @session 上下文直供示例',
+              )}
             </a>
           </div>
 
@@ -367,11 +376,10 @@ export function DocsLanding({
               </div>
             </div>
             <a href={demoHref('mesh')} className="gallery-shot">
-              <img
-                src={imgSrc('showcase-mesh')}
-                alt={isEn ? 'All-to-All Mesh Collaboration Canvas' : '全会话网状协作画布'}
-                loading="lazy"
-              />
+              {renderShot(
+                'showcase-mesh',
+                isEn ? 'All-to-All Mesh Collaboration Canvas' : '全会话网状协作画布',
+              )}
             </a>
           </div>
 
@@ -400,13 +408,10 @@ export function DocsLanding({
               </div>
             </div>
             <a href={demoHref('console')} className="gallery-shot">
-              <img
-                src={imgSrc('showcase-console')}
-                alt={
-                  isEn ? '1,000+ Session Console & Native Rendering' : '千级会话工作台与原生渲染'
-                }
-                loading="lazy"
-              />
+              {renderShot(
+                'showcase-console',
+                isEn ? '1,000+ Session Console & Native Rendering' : '千级会话工作台与原生渲染',
+              )}
             </a>
           </div>
         </div>
