@@ -28,6 +28,8 @@ export interface RuntimeContext {
   sessionMcp(source: string): SessionMcpProvider;
   /** Persistent opaque profile identity. It does not itself verify an authenticated account. */
   quotaScope?(source: string, accountIdentity?: string): LocalQuotaScope;
+  /** Read an existing non-detached scope without changing it. A supplied account must match. */
+  peekQuotaScope?(source: string, accountIdentity?: string): LocalQuotaScope | undefined;
   /** Optional host provider registry & per-session provider binding store (additive in v1). */
   providers?(source: string): SessionProviderResolver;
 }

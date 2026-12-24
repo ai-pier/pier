@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1166,7 +1167,7 @@ function codexRuntime(broker: QuotaStore, readAccount: () => string | undefined)
   const adapter = makeAdapter({
     agent: 'codex',
     label: 'Codex',
-    scope: () => (accountId ? broker.scope(codexSource, accountId) : undefined),
+    scope: () => (accountId ? broker.peekVerifiedScope(codexSource, accountId) : undefined),
     read: async () => {
       accountId = readAccount();
       if (!accountId) return { kind: 'unavailable', reason: 'auth-required' };
@@ -1323,6 +1324,108 @@ test('separate SQLite connections distinguish a fresh Agy logout probe from deta
     broker.scope(codexSource, undefined);
     assert.equal(store.detachedProbeSeq(codexId, codexOwner), 1, 'verification resets the counter');
   } finally {
+    broker.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a legacy broker four-column UPSERT still blocks logged-out Agy before CLI and cooldown', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-legacy-broker-'));
+  const broker = new DatabaseSync(join(dir, 'provider-quota.sqlite'));
+  broker.exec(`PRAGMA recursive_triggers = ON;
+    CREATE TABLE quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL,
+      identity_digest TEXT, identity_state TEXT NOT NULL DEFAULT 'legacy')`);
+  const upsert =
+    broker.prepare(`INSERT INTO quota_scopes(source,scope,identity_digest,identity_state)
+    VALUES(?,?,?,?) ON CONFLICT(source) DO UPDATE SET scope=excluded.scope,
+    identity_digest=excluded.identity_digest,identity_state=excluded.identity_state`);
+  const source = 'agy:/isolated/cli';
+  const detached = JSON.stringify({ quotaScopeId: 'old', accountGeneration: 'logged-out' });
+  const probe = () => upsert.run(source, detached, null, 'detached');
+  probe();
+  const store = new QuotaStore(dir);
+  try {
+    let cliCalls = 0;
+    const adapter = makeAdapter({
+      agent: 'agy',
+      label: 'Agy CLI',
+      scope: () => {
+        probe();
+        return undefined;
+      },
+      read: async () => {
+        cliCalls++;
+        return { kind: 'unavailable', reason: 'auth-required' };
+      },
+    });
+    const {
+      quota,
+      sources: [id],
+    } = quotaDevice(store, [{ source: '/isolated/cli', adapter }]);
+    const owner = { kind: 'runtime' as const, agent: 'agy' };
+    assert.equal(store.detachedProbeSeq(id, owner), 0);
+    const blocked = await quota.read(id, owner, { mode: 'refresh' });
+    assert.equal(cliCalls, 0);
+    assert.deepEqual(blocked.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(store.nextAllowed(quotaFlightKey(blocked.target)), undefined);
+
+    const seq = store.detachedProbeSeq(id, owner);
+    assert.ok(seq && seq > 0);
+    probe();
+    assert.equal(store.detachedProbeSeq(id, owner), seq + 1);
+    probe();
+    assert.equal(store.detachedProbeSeq(id, owner), seq + 2);
+    const verified = JSON.stringify({ quotaScopeId: 'new', accountGeneration: 'logged-in' });
+    upsert.run(
+      source,
+      verified,
+      createHash('sha256').update('account-B').digest('hex'),
+      'verified',
+    );
+    const counter = broker.prepare('SELECT detach_probe_seq FROM quota_scopes WHERE source=?');
+    assert.equal(counter.get(source)?.detach_probe_seq, 0);
+    assert.equal(store.isBindingDetached(id, owner), false);
+    upsert.run('agy:/isolated/other', detached, null, 'detached');
+    assert.equal(counter.get('agy:/isolated/other')?.detach_probe_seq, 1);
+  } finally {
+    store.close();
+    broker.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('peekVerifiedScope never restores a stale identity even when a sibling retains its generation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-peek-'));
+  const store = new QuotaStore(dir);
+  const broker = new QuotaStore(dir);
+  const db = new DatabaseSync(join(dir, 'provider-quota.sqlite'), { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT * FROM quota_scopes ORDER BY source');
+    const check = (account: string | undefined, expected: LocalQuotaScope | undefined) => {
+      const before = rows.all();
+      assert.deepEqual(broker.peekVerifiedScope(codexSource, account), expected);
+      assert.deepEqual(rows.all(), before);
+    };
+    check('account-A', undefined);
+    const legacy = store.scope(codexSource);
+    check(undefined, legacy);
+    check('account-A', undefined);
+    const a = store.scope(codexSource, 'account-A');
+    check('account-A', a);
+    check('account-B', undefined);
+    const sibling = 'codex:/isolated/other';
+    assert.deepEqual(store.scope(sibling, 'account-A'), a);
+    store.scope(codexSource, undefined);
+    check('account-A', undefined);
+    check(undefined, undefined);
+    const b = store.scope(codexSource, 'account-B');
+    check('account-A', undefined);
+    check('account-B', b);
+    check(undefined, b);
+    assert.deepEqual(broker.peekVerifiedScope(sibling, 'account-A'), a);
+  } finally {
+    db.close();
     broker.close();
     store.close();
     await rm(dir, { recursive: true, force: true });

@@ -15,10 +15,13 @@ import {
   agentIdPattern,
   PierError,
   type SessionMcpProvider,
-  type LocalQuotaScope,
   type SessionProviderResolver,
 } from '@ai-pier/core';
-import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/runtime';
+import {
+  runtimeProtocolVersion,
+  type RuntimeContext,
+  type RuntimeExtension,
+} from '@ai-pier/core/runtime';
 import type { Binding } from '@ai-pier/core/service';
 import { z } from 'zod';
 import {
@@ -740,7 +743,8 @@ export async function loadRuntimeBindings(
   env: NodeJS.ProcessEnv,
   sessionMcp: (identity: string) => SessionMcpProvider,
   sessionProviders?: (identity: string) => SessionProviderResolver,
-  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+  quotaScope?: RuntimeContext['quotaScope'],
+  peekQuotaScope?: RuntimeContext['peekQuotaScope'],
 ): Promise<Binding[]> {
   const bindings: Binding[] = [];
   try {
@@ -756,6 +760,10 @@ export async function loadRuntimeBindings(
         ...(quotaScope && {
           quotaScope: (source: string, accountIdentity?: string) =>
             quotaScope(identity.id + ':' + source, accountIdentity),
+        }),
+        ...(peekQuotaScope && {
+          peekQuotaScope: (source: string, accountIdentity?: string) =>
+            peekQuotaScope(identity.id + ':' + source, accountIdentity),
         }),
         ...(sessionProviders && {
           providers: (source) => sessionProviders(identity.id + ':' + source),
@@ -798,8 +806,17 @@ export async function loadRuntimes(
   env: NodeJS.ProcessEnv,
   sessionMcp: (identity: string) => SessionMcpProvider,
   sessionProviders?: (identity: string) => SessionProviderResolver,
-  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+  quotaScope?: RuntimeContext['quotaScope'],
+  peekQuotaScope?: RuntimeContext['peekQuotaScope'],
 ): Promise<Binding[]> {
   const { inProcess } = splitRuntimeEntries(await resolveRuntimeEntries(state, env));
-  return loadRuntimeBindings(inProcess, state, env, sessionMcp, sessionProviders, quotaScope);
+  return loadRuntimeBindings(
+    inProcess,
+    state,
+    env,
+    sessionMcp,
+    sessionProviders,
+    quotaScope,
+    peekQuotaScope,
+  );
 }

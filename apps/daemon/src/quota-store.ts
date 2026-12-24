@@ -8,6 +8,12 @@ import { quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
 
 export type QuotaIdentityState = 'legacy' | 'verified' | 'detached';
 
+function accountDigest(accountIdentity?: string): string | undefined {
+  return accountIdentity === undefined
+    ? undefined
+    : createHash('sha256').update(accountIdentity).digest('hex');
+}
+
 function derivedRuntimeBindingId(source: string): string | undefined {
   const sep = source.indexOf(':');
   if (sep <= 0) return undefined;
@@ -98,22 +104,49 @@ export class QuotaStore {
     this.ensureScopeColumns();
   }
   private ensureScopeColumns(): void {
-    const columns = this.db.prepare('PRAGMA table_info(quota_scopes)').all() as Array<{
-      name?: string;
-    }>;
-    if (!columns.some((col) => col.name === 'identity_state')) {
-      this.db.exec(
-        "ALTER TABLE quota_scopes ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
-      );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const columns = this.db.prepare('PRAGMA table_info(quota_scopes)').all();
+      if (!columns.some((col) => col.name === 'identity_state')) {
+        this.db.exec(
+          "ALTER TABLE quota_scopes ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
+        );
+      }
+      if (!columns.some((col) => col.name === 'detach_probe_seq')) {
+        this.db.exec(
+          'ALTER TABLE quota_scopes ADD COLUMN detach_probe_seq INTEGER NOT NULL DEFAULT 0',
+        );
+      }
+      // An older broker can keep writing the original four columns after a daemon upgrade.
+      // Fire on each such probe, even if the values are unchanged. Counter-only writes never match.
+      this.db.exec(`
+        UPDATE quota_scopes SET identity_state='verified'
+          WHERE identity_digest IS NOT NULL AND identity_state='legacy';
+        CREATE TRIGGER IF NOT EXISTS quota_scopes_detach_insert
+        AFTER INSERT ON quota_scopes
+        WHEN NEW.identity_state = 'detached' AND NEW.detach_probe_seq = 0
+        BEGIN
+          UPDATE quota_scopes SET detach_probe_seq = 1 WHERE source = NEW.source;
+        END;
+        CREATE TRIGGER IF NOT EXISTS quota_scopes_detach_update
+        AFTER UPDATE OF scope, identity_digest, identity_state ON quota_scopes
+        WHEN NEW.identity_state = 'detached' OR OLD.detach_probe_seq != 0
+        BEGIN
+          UPDATE quota_scopes SET detach_probe_seq =
+            CASE WHEN NEW.identity_state = 'detached' THEN OLD.detach_probe_seq + 1 ELSE 0 END
+            WHERE source = NEW.source;
+        END;
+      `);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
-    if (!columns.some((col) => col.name === 'detach_probe_seq')) {
-      this.db.exec(
-        'ALTER TABLE quota_scopes ADD COLUMN detach_probe_seq INTEGER NOT NULL DEFAULT 0',
-      );
-    }
-    this.db.exec(
-      "UPDATE quota_scopes SET identity_state='verified' WHERE identity_digest IS NOT NULL AND identity_state='legacy'",
-    );
+  }
+  private scopeRow(source: string) {
+    return this.db
+      .prepare('SELECT scope, identity_digest, identity_state FROM quota_scopes WHERE source = ?')
+      .get(source);
   }
   private scopeIdUsedByOtherSource(quotaScopeId: string, excludeSource: string): boolean {
     const rows = this.db
@@ -240,17 +273,10 @@ export class QuotaStore {
     }
   }
   scope(source: string, accountIdentity?: string): LocalQuotaScope {
-    const digest =
-      accountIdentity === undefined
-        ? undefined
-        : createHash('sha256').update(accountIdentity).digest('hex');
+    const digest = accountDigest(accountIdentity);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const row = this.db
-        .prepare(
-          'SELECT scope,identity_digest,identity_state,detach_probe_seq FROM quota_scopes WHERE source=?',
-        )
-        .get(source);
+      const row = this.scopeRow(source);
       const previous = row ? quotaScopeSchema.parse(JSON.parse(String(row.scope))) : undefined;
       const previousDigest =
         row && row.identity_digest !== null && row.identity_digest !== undefined
@@ -326,16 +352,14 @@ export class QuotaStore {
           scope = { quotaScopeId: reuseScopeId, accountGeneration: randomUUID() };
         }
       }
-      const nextDetachProbeSeq =
-        nextState === 'detached' ? Number(row?.detach_probe_seq ?? 0) + 1 : 0;
       this.db
         .prepare(
-          `INSERT INTO quota_scopes(source,scope,identity_digest,identity_state,detach_probe_seq)
-           VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
+          `INSERT INTO quota_scopes(source,scope,identity_digest,identity_state)
+           VALUES(?,?,?,?) ON CONFLICT(source) DO UPDATE SET
            scope=excluded.scope,identity_digest=excluded.identity_digest,
-           identity_state=excluded.identity_state,detach_probe_seq=excluded.detach_probe_seq`,
+           identity_state=excluded.identity_state`,
         )
-        .run(source, JSON.stringify(scope), nextDigest, nextState, nextDetachProbeSeq);
+        .run(source, JSON.stringify(scope), nextDigest, nextState);
       this.db.exec('COMMIT');
       return scope;
     } catch (error) {
@@ -384,6 +408,18 @@ export class QuotaStore {
       }
     }
     return undefined;
+  }
+  /** Recheck a runtime's cached identity without reattaching a logged-out or switched account. */
+  peekVerifiedScope(source: string, accountIdentity?: string): LocalQuotaScope | undefined {
+    const row = this.scopeRow(source);
+    if (!row || row.identity_state === 'detached') return undefined;
+    if (
+      accountIdentity !== undefined &&
+      (row.identity_state !== 'verified' || row.identity_digest !== accountDigest(accountIdentity))
+    ) {
+      return undefined;
+    }
+    return quotaScopeSchema.parse(JSON.parse(String(row.scope)));
   }
   /** Read-only lookup; never creates a placeholder while classifying a target. */
   peekScope(source: string): LocalQuotaScope | undefined {

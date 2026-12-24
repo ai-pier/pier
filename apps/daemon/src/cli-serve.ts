@@ -135,6 +135,7 @@ export async function runServeCommand({
       (identity) => journal.sessionMcp(identity, servers),
       (identity) => providers.forSource(journal.sessionProviders(identity)),
       (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
+      (identity, accountIdentity) => quotaStore.peekVerifiedScope(identity, accountIdentity),
     );
     const runtimeBindings = [...loadedInProcess.bindings];
     if (brokerClient) {

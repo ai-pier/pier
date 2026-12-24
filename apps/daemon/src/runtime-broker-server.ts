@@ -514,6 +514,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
         },
         providers,
         (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
+        (identity, accountIdentity) => quotaStore.peekVerifiedScope(identity, accountIdentity),
       );
       const descriptor = describe(binding, [...sources]);
       const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);

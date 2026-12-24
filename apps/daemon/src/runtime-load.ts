@@ -9,11 +9,11 @@ import {
   agentIdPattern,
   normalizeSourceIssueSeverity,
   PierError,
-  type LocalQuotaScope,
   type SessionMcpProvider,
   type SessionProviderResolver,
   type SourceIssue,
 } from '@ai-pier/core';
+import type { RuntimeContext } from '@ai-pier/core/runtime';
 import type { Binding } from '@ai-pier/core/service';
 import {
   configSchema,
@@ -167,7 +167,8 @@ export async function loadRuntimeBindingsResilient(
   env: NodeJS.ProcessEnv,
   sessionMcp: (identity: string) => SessionMcpProvider,
   sessionProviders?: (identity: string) => SessionProviderResolver,
-  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+  quotaScope?: RuntimeContext['quotaScope'],
+  peekQuotaScope?: RuntimeContext['peekQuotaScope'],
 ): Promise<ResilientRuntimeLoad> {
   const bindings: Binding[] = [];
   const failures: RuntimeLoadFailure[] = [];
@@ -195,6 +196,10 @@ export async function loadRuntimeBindingsResilient(
         ...(quotaScope && {
           quotaScope: (source: string, accountIdentity?: string) =>
             quotaScope(identity.id + ':' + source, accountIdentity),
+        }),
+        ...(peekQuotaScope && {
+          peekQuotaScope: (source: string, accountIdentity?: string) =>
+            peekQuotaScope(identity.id + ':' + source, accountIdentity),
         }),
         ...(sessionProviders && {
           providers: (source) => sessionProviders(identity.id + ':' + source),
@@ -227,7 +232,8 @@ export async function loadRuntimesResilient(
   env: NodeJS.ProcessEnv,
   sessionMcp: (identity: string) => SessionMcpProvider,
   sessionProviders?: (identity: string) => SessionProviderResolver,
-  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+  quotaScope?: RuntimeContext['quotaScope'],
+  peekQuotaScope?: RuntimeContext['peekQuotaScope'],
 ): Promise<ResilientRuntimeLoad> {
   const resolved = await resolveRuntimeEntriesResilient(state, env);
   const loaded = await loadRuntimeBindingsResilient(
@@ -237,6 +243,7 @@ export async function loadRuntimesResilient(
     sessionMcp,
     sessionProviders,
     quotaScope,
+    peekQuotaScope,
   );
   return {
     bindings: loaded.bindings,

@@ -9,7 +9,9 @@ import test, { type TestContext } from 'node:test';
 import { agentIdPattern } from '../packages/core/src/index.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { QuotaStore } from '../apps/daemon/src/quota-store.ts';
 import { loadRuntimesResilient, runtimeFailuresToIssues } from '../apps/daemon/src/runtime-load.ts';
+import { loadRuntimes } from '../apps/daemon/src/runtimes.ts';
 import { PierService } from '../packages/core/src/service.ts';
 
 const execFileAsync = promisify(execFile);
@@ -21,13 +23,14 @@ export default {
   protocolVersion: 1,
   id: 'healthy-rt',
   label: 'Healthy Runtime',
-  create({ options }) {
+  create({ options, peekQuotaScope }) {
     const profile = String(options && options.profile ? options.profile : 'healthy-profile');
     const session = { nativeId: 'ses_ok-1', title: 'Healthy session', cwd: profile, updatedAt: '2026-01-01T00:00:00Z' };
     return {
       source: profile,
       adapter: {
         agent: 'healthy-rt',
+        async quotaScope() { return peekQuotaScope?.(profile, 'account-A'); },
         async list() { return [session]; },
         async lookup(id) { if (id !== session.nativeId) throw Object.assign(new Error('missing'), { code: 'session_not_found' }); return session; },
         async read() { return { session, access: { mode: 'reply' }, messages: [{ role: 'user', text: 'hello' }] }; },
@@ -133,6 +136,43 @@ async function waitForPort(port: number, timeoutMs = 25000): Promise<void> {
   }
   throw new Error('daemon did not listen on ' + port);
 }
+
+test('both runtime loaders scope peekQuotaScope to the runtime profile and forward the account', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-runtime-quota-'));
+  const store = new QuotaStore(root);
+  t.after(async () => {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const module = await writeFixture(root, 'healthy.mjs', healthyModule);
+  await writeFile(
+    join(root, 'runtimes.json'),
+    JSON.stringify([{ module, options: { profile: root } }]),
+  );
+  const args = [
+    root,
+    {},
+    () => {
+      throw new Error('unexpected session MCP access');
+    },
+    undefined,
+    store.scope.bind(store),
+    store.peekVerifiedScope.bind(store),
+  ] as const;
+  const strict = await loadRuntimes(...args);
+  const resilient = await loadRuntimesResilient(...args);
+  assert.deepEqual(resilient.failures, []);
+  const source = 'healthy-rt:' + root;
+  const a = store.scope(source, 'account-A');
+  for (const [binding] of [strict, resilient.bindings]) {
+    assert.deepEqual(await binding.adapter.quotaScope?.(), a);
+  }
+  const b = store.scope(source, 'account-B');
+  for (const [binding] of [strict, resilient.bindings]) {
+    assert.equal(await binding.adapter.quotaScope?.(), undefined);
+    assert.deepEqual(store.peekVerifiedScope(source, 'account-B'), b);
+  }
+});
 
 test('resilient loading isolates import, identity, create and validate failures from a healthy runtime', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-fault-load-'));
