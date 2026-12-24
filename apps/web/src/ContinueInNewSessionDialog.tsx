@@ -21,6 +21,7 @@ import {
   pickDefaultContinueChannel,
 } from './escape-continuation.ts';
 import { navigate, problem } from './environment.ts';
+import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
 import { useLocale } from './i18n.tsx';
 import { pierKeys } from './pier-cache.ts';
@@ -85,6 +86,25 @@ export function ContinueInNewSessionDialog({
     return recommended ?? channels[0];
   }, [channels, selectedKey, recommended]);
 
+  const selectedRuntime = useMemo(
+    () => catalogQuery.data?.runtimes.find((r) => r.id === selectedChannel?.agent),
+    [catalogQuery.data?.runtimes, selectedChannel?.agent],
+  );
+  const modelConfigurable = Boolean(
+    selectedChannel &&
+    (selectedChannel.mode === 'proxy' || selectedRuntime?.canListModels !== false),
+  );
+  const boundCwd = selectedRuntime?.boundCwd?.trim() || undefined;
+  const cwdAlignedToBound = Boolean(
+    boundCwd && !isPathWithinBoundCwd(detail.session.cwd, boundCwd),
+  );
+  const effectiveCwd = cwdAlignedToBound && boundCwd ? boundCwd : detail.session.cwd;
+  const canInheritPierMcp = Boolean(
+    detail.session.pierMcp &&
+    (selectedRuntime?.supportsPierMcp === true ||
+      (Boolean(deviceId) && selectedRuntime?.supportsPierMcp === undefined)),
+  );
+
   useEffect(() => {
     if (!selectedChannel) return;
     setModel(selectedChannel.mode === 'proxy' ? (selectedChannel.defaultModel ?? '') : '');
@@ -119,30 +139,31 @@ export function ContinueInNewSessionDialog({
           mode: 'summary',
         },
       ];
-      const trimmedModel = model.trim();
+      const trimmedModel = modelConfigurable ? model.trim() : '';
+      const effectiveEffort = modelConfigurable ? effort : undefined;
       const settings = {
         provider: selectedChannel.providerId,
         ...(trimmedModel && { model: trimmedModel }),
-        ...(effort && { effort }),
+        ...(effectiveEffort && { effort: effectiveEffort }),
       };
       if (deviceId) {
         return client.createWorkspaceSession({
           deviceId,
           agent: selectedChannel.agent,
-          cwd: detail.session.cwd,
+          cwd: effectiveCwd,
           text: promptText,
           requestId,
           settings,
           mentions,
-          ...(detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+          ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
           sourceSessionId: detail.session.id,
           lineageKind: 'switch-runtime',
         });
       }
-      return client.create(selectedChannel.agent, detail.session.cwd, promptText, requestId, {
+      return client.create(selectedChannel.agent, effectiveCwd, promptText, requestId, {
         settings,
         mentions,
-        ...(detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+        ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
         sourceSessionId: detail.session.id,
         lineageKind: 'switch-runtime',
       });
@@ -167,14 +188,6 @@ export function ContinueInNewSessionDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [close, createMutation.isPending]);
 
-  const selectedRuntime = useMemo(
-    () => catalogQuery.data?.runtimes.find((r) => r.id === selectedChannel?.agent),
-    [catalogQuery.data?.runtimes, selectedChannel?.agent],
-  );
-  const modelConfigurable = Boolean(
-    selectedChannel &&
-    (selectedChannel.mode === 'proxy' || selectedRuntime?.canListModels !== false),
-  );
   const sourceLabel = detail.session.title || detail.session.id;
   const canSubmit =
     Boolean(selectedChannel) && !createMutation.isPending && !catalogQuery.isLoading;
@@ -285,6 +298,7 @@ export function ContinueInNewSessionDialog({
                       disabled={createMutation.isPending}
                       onClick={() => {
                         setSelectedKey(key);
+                        createMutation.reset();
                         rotateRequestId();
                       }}
                     >
@@ -333,13 +347,13 @@ export function ContinueInNewSessionDialog({
               <div data-testid="continue-model-picker">
                 <ReplyModelPicker
                   agent={selectedChannel.agent}
-                  cwd={detail.session.cwd}
+                  cwd={effectiveCwd}
                   client={client}
                   deviceId={deviceId}
                   providerId={selectedChannel.providerId}
                   providerDefaultModel={selectedChannel.defaultModel}
                   hideAgentLogo
-                  allowManualModel
+                  allowManualModel={selectedChannel.mode === 'proxy'}
                   placement="bottom-start"
                   value={
                     model.trim() || effort
@@ -351,11 +365,20 @@ export function ContinueInNewSessionDialog({
                   onChange={(settings) => {
                     setModel(settings?.model ?? '');
                     setEffort(settings?.effort);
+                    createMutation.reset();
                     rotateRequestId();
                   }}
                 />
               </div>
             </div>
+          )}
+
+          {cwdAlignedToBound && boundCwd && (
+            <p className="share-panel-sub" data-testid="continue-bound-cwd-hint">
+              {isEn
+                ? `Target runtime is bound to ${boundCwd}; the new session will align to that directory.`
+                : `目标运行时当前绑定项目目录 ${boundCwd}，新会话将自动对齐该目录。`}
+            </p>
           )}
 
           <label className="continue-include-check">

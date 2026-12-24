@@ -23,6 +23,7 @@ export async function loadRemoteRuntimes(
   }
   const sources = hub.pierCreationSources(deviceId);
   const reportedWires = hub.runtimeWireApis(deviceId);
+  const reportedForkable = hub.runtimeForkable?.(deviceId);
   let reportedBoundCwds = hub.runtimeBoundCwds(deviceId);
   if (hub.online(deviceId) && hub.supportsRuntimeBoundCwdsRpc?.(deviceId)) {
     try {
@@ -49,13 +50,19 @@ export async function loadRemoteRuntimes(
   return sources.map((source) => {
     const supportedWireApis = defaultWireFor(source.agent);
     const boundCwd = reportedBoundCwds?.[source.agent];
+    const reportedCanFork = reportedForkable?.[source.agent];
+    const canFork =
+      reportedCanFork !== undefined
+        ? supportsControls && reportedCanFork
+        : Boolean(supportsControls && supportedWireApis?.length);
     return {
       id: source.agent,
       label: agentName(source.agent, source.label),
       canCreate: true,
+      supportsPierMcp: true,
       ...(agentCounts.get(source.agent) === 1 && { sourceBindingId: source.source }),
       ...(supportsControls && { canListModels: true }),
-      ...(supportsControls && supportedWireApis?.length && { canFork: true }),
+      ...(canFork && { canFork: true }),
       ...(supportedWireApis?.length && { supportedWireApis }),
       ...(boundCwd && { boundCwd }),
     };

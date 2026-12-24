@@ -74,8 +74,9 @@ export interface ForkSessionOptions {
   settings?: ReplySettings;
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
-  /** Target runtime/agent; when it differs from the source, the fork becomes a cross-runtime switch. */
+  /** Target runtime/agent (cross-runtime switch if different) and optional boundCwd override. */
   agent?: Agent;
+  cwd?: string;
   /** Optional immutable server-enforced permission mode ceiling for the forked session. */
   maxPermissionMode?: string;
   /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
@@ -400,6 +401,7 @@ export class PierClient extends WorkspaceClient {
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.pierMcp && { pierMcp: options.pierMcp }),
         ...(options.agent && { agent: options.agent }),
+        ...(options.cwd && { cwd: options.cwd }),
         ...(options.maxPermissionMode !== undefined && {
           maxPermissionMode: options.maxPermissionMode,
         }),

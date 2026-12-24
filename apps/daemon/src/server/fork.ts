@@ -1,5 +1,4 @@
 import { prepareReplyImages } from '../reply-images.ts';
-import { createNativeSession } from '../create-session.ts';
 import { newSessionStream } from '../stream-callback.ts';
 import {
   PierError,
@@ -8,7 +7,6 @@ import {
   nativeProviderId,
   normalizeReplySettings,
   replyImageLimits,
-  resolvePermissionModeForCeiling,
   type Detail,
   type PierMcpAccess,
   type ReplyImage,
@@ -16,6 +14,12 @@ import {
   type SessionMention,
   type SessionVisibility,
 } from '@ai-pier/core';
+import {
+  resolveCrossRuntimeForkCwd,
+  resolveForkPermissionSettings,
+  sanitizeForkModelAndEffort,
+} from './fork-settings.ts';
+import { executeCrossRuntimeFork } from './fork-switch.ts';
 import { stripEffortSetting } from '../provider-models.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
@@ -24,32 +28,6 @@ import { resolveSessionOwner } from '../hub-policy.ts';
 import { params, forkBodySchema } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
-
-const switchHandoffExcerptLimit = 1200;
-
-/**
- * Generic handoff prompt for a cross-runtime switch. It carries only source
- * identity, title and a bounded latest-progress excerpt so the successor runtime
- * can continue without replaying the whole transcript. No plugin concepts.
- */
-function buildSwitchHandoffText(source: Detail, userText: string | undefined): string {
-  const title = source.session.title?.trim();
-  const latestAssistant = [...source.messages]
-    .reverse()
-    .find((message) => message.role === 'assistant' && message.text.trim());
-  const excerpt = latestAssistant?.text
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, switchHandoffExcerptLimit);
-  const header = [
-    `【跨 Runtime 接续】请接续源会话 ${source.session.id}${title ? `《${title}》` : ''} 的工作，沿用既有目标、约束与约定，不要重复已完成的步骤。`,
-    excerpt ? `源会话最近进展：${excerpt}` : undefined,
-  ]
-    .filter((line): line is string => Boolean(line))
-    .join('\n');
-  const instruction = userText?.trim();
-  return instruction ? `${header}\n\n${instruction}` : header;
-}
 
 export function registerForkRoutes(
   api: FastifyInstance,
@@ -83,6 +61,7 @@ export function registerForkRoutes(
       delegatedOwnerId?: string;
       requestId: string;
       agent?: string;
+      cwd?: string;
     };
   }>(
     '/sessions/:id/fork',
@@ -103,6 +82,7 @@ export function registerForkRoutes(
         delegatedOwnerId,
         requestId,
         agent: targetAgentRaw,
+        cwd: requestedCwdRaw,
       } = req.body;
       const settings = normalizeReplySettings(rawSettings);
       assertMentionsAllowed(shareGrants.has(req), mentions);
@@ -195,11 +175,14 @@ export function registerForkRoutes(
       }
 
       const targetAgent = targetAgentRaw?.trim() || undefined;
+      const requestedCwd = requestedCwdRaw?.trim() || undefined;
       const remoteRef = parseRemote(sourceId);
       const isRemoteSource = service instanceof FederatedService && remoteRef !== undefined;
-      // Only an explicit target runtime needs a source read: same-runtime forks keep
-      // the native fork hot path untouched.
-      const sourceDetail = targetAgent ? await service.read(sourceId) : undefined;
+      // Only an explicit target runtime needs a source read upfront: same-runtime forks keep
+      // the native fork hot path untouched. Bounded turn window avoids full-history overhead.
+      const sourceDetail = targetAgent
+        ? await service.read(sourceId, { recentTurns: 3, toolBodies: 'on-demand' })
+        : undefined;
       const crossRuntime = Boolean(
         targetAgent && sourceDetail && sourceDetail.session.agent !== targetAgent,
       );
@@ -235,78 +218,114 @@ export function registerForkRoutes(
 
       let effectiveSettings = settings;
       let effectiveMaxPermissionMode: string | undefined;
-      if (targetCeiling) {
+      if (targetCeiling || requestedMode) {
         const availableModes =
           crossRuntime && targetAgent
             ? isRemoteSource && service instanceof FederatedService && remoteRef
               ? await service.remotePermissionModes(remoteRef.device, targetAgent).catch(() => [])
               : await service.permissionModes(targetAgent).catch(() => [])
             : await service.sessionPermissionModes(sourceId).catch(() => []);
-        const resolvedCeiling =
-          resolvePermissionModeForCeiling(targetCeiling, availableModes) ?? targetCeiling;
-        let resolvedPermissionMode = requestedMode;
-        if (!resolvedPermissionMode) {
-          resolvedPermissionMode = resolvedCeiling;
-        } else if (
-          availableModes.length > 0 &&
-          !availableModes.some((mode) => mode.id === resolvedPermissionMode) &&
-          isReadOnlyPermissionMode(resolvedPermissionMode)
-        ) {
-          resolvedPermissionMode =
-            resolvePermissionModeForCeiling(resolvedPermissionMode, availableModes) ??
-            resolvedPermissionMode;
-        }
-        effectiveMaxPermissionMode = resolvedCeiling;
-        effectiveSettings = { ...settings, permissionMode: resolvedPermissionMode };
+        const resolvedPermissions = resolveForkPermissionSettings({
+          settings: effectiveSettings,
+          requestedMode,
+          targetCeiling,
+          availableModes,
+          crossRuntime,
+          authorizedViaReadOnlyFork,
+        });
+        effectiveSettings = resolvedPermissions.settings;
+        effectiveMaxPermissionMode = resolvedPermissions.effectiveMaxPermissionMode;
       }
 
-      if (!isRemoteSource && effectiveSettings?.effort) {
-        const explicitProvider = effectiveSettings.provider;
-        const explicitModel = effectiveSettings.model;
-        if (explicitProvider && explicitProvider !== nativeProviderId && explicitModel) {
-          effectiveSettings = await providerStore.sanitizeProxySettings(
-            explicitProvider,
-            effectiveSettings,
-          );
-        } else if (explicitProvider !== nativeProviderId) {
-          try {
-            const forkSource =
-              sourceDetail ??
-              (await service.read(sourceId, { recentTurns: 1, toolBodies: 'on-demand' }));
-            const sourceProviderId =
-              forkSource.provider ?? forkSource.session.provider ?? nativeProviderId;
-            const targetRuntime =
-              crossRuntime && targetAgent
-                ? service.runtimeSources().find((rt) => rt.id === targetAgent && rt.canCreate)
-                : undefined;
-            const targetProviderId =
-              explicitProvider ??
-              (crossRuntime && targetAgent
-                ? (providerStore.defaultForWireApis(
-                    targetRuntime?.supportedWireApis,
-                    targetAgent,
-                  ) ?? nativeProviderId)
-                : sourceProviderId);
-            if (targetProviderId !== nativeProviderId) {
-              const sameProvider = !crossRuntime && targetProviderId === sourceProviderId;
-              effectiveSettings = await providerStore.sanitizeProxySettings(
-                targetProviderId,
-                effectiveSettings,
-                sameProvider ? forkSource.replySelection?.model : undefined,
-              );
-            }
-          } catch (error) {
-            req.log.warn(
-              {
-                sourceSession: sourceId,
-                operationId: requestId,
-                code: error instanceof PierError ? error.code : 'session_read_failed',
+      let resolvedSwitchCwd: { cwd: string; alignedToBoundCwd: boolean } | undefined;
+      let targetRemoteRuntime:
+        | Awaited<ReturnType<FederatedService['remoteRuntimes']>>[number]
+        | undefined;
+      if (crossRuntime && targetAgent && sourceDetail) {
+        if (isRemoteSource && service instanceof FederatedService && remoteRef) {
+          const remoteRuntimes = await service.remoteRuntimes(remoteRef.device).catch(() => []);
+          targetRemoteRuntime = remoteRuntimes.find((rt) => rt.id === targetAgent);
+          resolvedSwitchCwd = resolveCrossRuntimeForkCwd({
+            requestedCwd,
+            sourceCwd: sourceDetail.session.cwd,
+            boundCwd: targetRemoteRuntime?.boundCwd,
+          });
+        } else {
+          const localRuntime = service
+            .runtimeSources()
+            .find((rt) => rt.id === targetAgent && rt.canCreate);
+          resolvedSwitchCwd = resolveCrossRuntimeForkCwd({
+            requestedCwd,
+            sourceCwd: sourceDetail.session.cwd,
+            boundCwd: localRuntime?.boundCwd,
+            authorizeDirectory: (dir) => service.authorizeDirectory(dir),
+          });
+        }
+      }
+
+      let cachedForkSource: Detail | undefined = sourceDetail;
+      let switchedProvider = false;
+      const needsSourceContext = Boolean(
+        !isRemoteSource &&
+        (effectiveSettings?.model || effectiveSettings?.effort || effectiveSettings?.provider),
+      );
+      if (needsSourceContext) {
+        try {
+          cachedForkSource ??= await service.read(sourceId, {
+            recentTurns: 1,
+            toolBodies: 'on-demand',
+          });
+          const sourceProviderId =
+            cachedForkSource.provider ?? cachedForkSource.session.provider ?? nativeProviderId;
+          const resolvedTargetAgent =
+            crossRuntime && targetAgent ? targetAgent : cachedForkSource.session.agent;
+          const targetRuntime =
+            crossRuntime && targetAgent
+              ? service.runtimeSources().find((rt) => rt.id === targetAgent && rt.canCreate)
+              : undefined;
+          const explicitProvider = effectiveSettings?.provider;
+          const targetProviderId =
+            explicitProvider ??
+            (crossRuntime && targetAgent
+              ? (providerStore.defaultForWireApis(targetRuntime?.supportedWireApis, targetAgent) ??
+                nativeProviderId)
+              : sourceProviderId);
+          switchedProvider = !crossRuntime && targetProviderId !== sourceProviderId;
+          if (effectiveSettings?.model || effectiveSettings?.effort) {
+            effectiveSettings = await sanitizeForkModelAndEffort({
+              service,
+              providerStore,
+              sourceId,
+              sourceProviderId,
+              sourceModel: cachedForkSource.replySelection?.model,
+              targetAgent: resolvedTargetAgent,
+              targetProviderId,
+              targetCwd: resolvedSwitchCwd?.cwd ?? cachedForkSource.session.cwd,
+              crossRuntime,
+              settings: effectiveSettings,
+              onWarn: (code) => {
+                req.log.warn(
+                  { sourceSession: sourceId, operationId: requestId, code },
+                  'pier.fork.model_catalog_context_unavailable',
+                );
               },
-              'pier.fork.proxy_effort_context_unavailable',
-            );
-            effectiveSettings = explicitProvider
-              ? await providerStore.sanitizeProxySettings(explicitProvider, effectiveSettings)
-              : stripEffortSetting(effectiveSettings);
+            });
+          }
+        } catch (error) {
+          req.log.warn(
+            {
+              sourceSession: sourceId,
+              operationId: requestId,
+              code: error instanceof PierError ? error.code : 'session_read_failed',
+            },
+            'pier.fork.proxy_effort_context_unavailable',
+          );
+          const explicitProvider = effectiveSettings?.provider;
+          if (effectiveSettings?.effort) {
+            effectiveSettings =
+              explicitProvider && explicitProvider !== nativeProviderId
+                ? await providerStore.sanitizeProxySettings(explicitProvider, effectiveSettings)
+                : stripEffortSetting(effectiveSettings);
           }
         }
       }
@@ -316,7 +335,16 @@ export function registerForkRoutes(
           await routingService.assertDispatchRouteAllowed(req, {
             ...(remoteRef?.device && { deviceId: remoteRef.device }),
             agent: targetAgent,
-            cwd: sourceDetail?.session.cwd,
+            cwd: resolvedSwitchCwd?.cwd ?? sourceDetail?.session.cwd,
+            provider: effectiveSettings?.provider,
+            model: effectiveSettings?.model,
+            effort: effectiveSettings?.effort,
+          });
+        } else if (switchedProvider && cachedForkSource) {
+          await routingService.assertDispatchRouteAllowed(req, {
+            ...(remoteRef?.device && { deviceId: remoteRef.device }),
+            agent: cachedForkSource.session.agent,
+            cwd: cachedForkSource.session.cwd,
             provider: effectiveSettings?.provider,
             model: effectiveSettings?.model,
             effort: effectiveSettings?.effort,
@@ -388,101 +416,37 @@ export function registerForkRoutes(
         authorizedViaReadOnlyFork ||
         isReadOnlyPermissionMode(effectiveMaxPermissionMode) ||
         isReadOnlyPermissionMode(effectiveSettings?.permissionMode);
+      const targetSupportsPierMcp =
+        crossRuntime && targetAgent
+          ? isRemoteSource
+            ? targetRemoteRuntime?.supportsPierMcp !== false
+            : service.creationCapabilities(targetAgent).pierMcp
+          : true;
+      const derivedPierMcp: PierMcpAccess | undefined =
+        sourceDetail?.session.pierMcp ?? (switchReadOnly ? 'read' : undefined);
       const inheritedPierMcp: PierMcpAccess | undefined =
-        pierMcp ?? sourceDetail?.session.pierMcp ?? (switchReadOnly ? 'read' : undefined);
+        pierMcp ?? (targetSupportsPierMcp ? derivedPierMcp : undefined);
 
       if (crossRuntime && targetAgent && sourceDetail) {
-        const switchText = buildSwitchHandoffText(sourceDetail, text);
-        const lineageMeta = {
-          agent: targetAgent,
-          cwd: sourceDetail.session.cwd,
+        return executeCrossRuntimeFork({
+          ctx: { service, hub, journal, events, observer, notifySessionCreated, providerStore },
+          log: req.log,
+          sourceId,
+          sourceDetail,
+          targetAgent,
+          effectiveCwd: resolvedSwitchCwd?.cwd ?? sourceDetail.session.cwd,
+          alignedToBoundCwd: resolvedSwitchCwd?.alignedToBoundCwd === true,
+          text,
+          images,
+          effectiveSettings,
+          inheritedPierMcp,
+          permissionMode,
+          effectiveMaxPermissionMode,
+          isolation,
           requestId,
-          ...(inheritedPierMcp && { pierMcp: inheritedPierMcp }),
-          sourceSessionId: sourceId,
-          lineageKind: 'switch-runtime' as const,
-        };
-        const notifyLineage = {
-          agent: targetAgent,
-          cwd: sourceDetail.session.cwd,
-          requestId,
-          ...(inheritedPierMcp && { pierMcp: inheritedPierMcp }),
-          sourceSessionId: sourceId,
-          lineageKind: 'switch-runtime' as const,
-        };
-        if (isRemoteSource && service instanceof FederatedService && remoteRef) {
-          // Persist lineage + security before the RPC so a delivery_unknown
-          // reconciliation still drives idempotent inheritance on the center.
-          await journal.savePendingOperationSecurity(requestId, {
-            permissionMode,
-            maxPermissionMode: effectiveMaxPermissionMode,
-            isolation,
-            sessionCreated: lineageMeta,
-          });
-          const remoteReceipt = await service.createRemoteSession(remoteRef.device, {
-            agent: targetAgent,
-            cwd: sourceDetail.session.cwd,
-            text: switchText,
-            requestId,
-            ...(inheritedPierMcp && { pierMcp: inheritedPierMcp }),
-            ...(images?.length && { images }),
-            ...(effectiveSettings && { settings: effectiveSettings }),
-            ...(effectiveMaxPermissionMode && { maxPermissionMode: effectiveMaxPermissionMode }),
-            ...(isolation && { isolation }),
-            sourceSessionId: sourceId,
-            lineageKind: 'switch-runtime',
-          });
-          if (remoteReceipt.sessionId) {
-            if (effectiveMaxPermissionMode)
-              await journal.lockSessionPermissionMode(
-                remoteReceipt.sessionId,
-                effectiveMaxPermissionMode,
-              );
-            if (permissionMode)
-              await journal.rememberSessionPermissionMode(remoteReceipt.sessionId, permissionMode);
-            if (isolation) await journal.setSessionIsolation(remoteReceipt.sessionId, isolation);
-            await notifySessionCreated({
-              sessionId: remoteReceipt.sessionId,
-              deviceId: remoteRef.device,
-              ...notifyLineage,
-            });
-          }
-          return remoteReceipt;
-        }
-        if (await hub?.store.operationRoute(requestId))
-          throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-        const switchReceipt = await createNativeSession(
-          service,
-          journal,
-          events,
-          {
-            agent: targetAgent,
-            cwd: sourceDetail.session.cwd,
-            text: switchText,
-            requestId,
-            ...(images?.length && { images }),
-            settings: effectiveSettings,
-            ...(inheritedPierMcp && { pierMcp: inheritedPierMcp }),
-            maxPermissionMode: effectiveMaxPermissionMode,
-            isolation,
-            sourceSessionId: sourceId,
-            lineageKind: 'switch-runtime',
-          },
-          undefined,
-          providerStore,
-        );
-        if (switchReceipt.sessionId)
-          await notifySessionCreated({ sessionId: switchReceipt.sessionId, ...notifyLineage });
-        observer.wake();
-        req.log.info(
-          {
-            sourceSession: sourceId,
-            switchedSession: switchReceipt.sessionId,
-            targetAgent,
-            operationId: requestId,
-          },
-          'pier.fork.switch_runtime.acknowledged',
-        );
-        return switchReceipt;
+          isRemoteSource,
+          remoteDeviceId: remoteRef?.device,
+        });
       }
 
       if (service instanceof FederatedService && remoteRef) {

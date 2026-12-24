@@ -16,6 +16,9 @@ export interface RuntimeChoice {
   id: Agent;
   label: string;
   canCreate?: boolean;
+  canListModels?: boolean;
+  supportsPierMcp?: boolean;
+  boundCwd?: string;
   supportedWireApis?: readonly string[];
 }
 

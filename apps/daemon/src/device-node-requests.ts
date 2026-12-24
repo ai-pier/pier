@@ -2,10 +2,15 @@ import type { ModelCatalogCache } from './model-catalog-cache.ts';
 import {
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
+  nativeProviderId,
   pierMcpAccessModes,
   PierError,
   resolvePermissionModeForCeiling,
 } from '@ai-pier/core';
+import {
+  resolveForkPermissionSettings,
+  sanitizeForkModelAndEffort,
+} from './server/fork-settings.ts';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import { registerDeviceCatalogMetaHandlers } from './device-node-catalog-meta.ts';
@@ -278,19 +283,51 @@ export function registerDeviceSessionHandlers(
           403,
         );
       }
-      if (childCeiling) {
-        if (
-          effectiveSettings?.permissionMode &&
-          !isPermissionModeWithinCeiling(effectiveSettings.permissionMode, childCeiling)
-        ) {
-          throw new PierError(
-            'permission_locked',
-            '所选权限模式超出 Fork 会话的 maxPermissionMode 上限。',
-            403,
-          );
-        }
-        if (!effectiveSettings?.permissionMode) {
-          effectiveSettings = { ...effectiveSettings, permissionMode: childCeiling };
+      if (
+        childCeiling &&
+        effectiveSettings?.permissionMode &&
+        !isPermissionModeWithinCeiling(effectiveSettings.permissionMode, childCeiling)
+      ) {
+        throw new PierError(
+          'permission_locked',
+          '所选权限模式超出 Fork 会话的 maxPermissionMode 上限。',
+          403,
+        );
+      }
+      let effectiveMaxMode = childCeiling;
+      if (childCeiling || effectiveSettings?.permissionMode) {
+        const availableModes = await node.service.sessionPermissionModes(p.id).catch(() => []);
+        const resolvedPerms = resolveForkPermissionSettings({
+          settings: effectiveSettings,
+          requestedMode: effectiveSettings?.permissionMode,
+          targetCeiling: childCeiling,
+          availableModes,
+          crossRuntime: false,
+          authorizedViaReadOnlyFork: false,
+        });
+        effectiveSettings = resolvedPerms.settings;
+        effectiveMaxMode = resolvedPerms.effectiveMaxPermissionMode;
+      }
+      if (effectiveSettings?.model || effectiveSettings?.effort) {
+        const sourceDetail = await node.service
+          .read(p.id, { recentTurns: 1, toolBodies: 'on-demand' })
+          .catch(() => undefined);
+        if (sourceDetail) {
+          const sourceProviderId =
+            sourceDetail.provider ?? sourceDetail.session.provider ?? nativeProviderId;
+          const targetProviderId = effectiveSettings.provider ?? sourceProviderId;
+          effectiveSettings = await sanitizeForkModelAndEffort({
+            service: node.service,
+            providerStore: node.providers,
+            sourceId: p.id,
+            sourceProviderId,
+            sourceModel: sourceDetail.replySelection?.model,
+            targetAgent: sourceDetail.session.agent,
+            targetProviderId,
+            targetCwd: sourceDetail.session.cwd,
+            crossRuntime: false,
+            settings: effectiveSettings,
+          });
         }
       }
       const preparedImages = p.images?.length ? await prepareReplyImages(p.images) : undefined;
@@ -311,7 +348,7 @@ export function registerDeviceSessionHandlers(
         async () => {
           await node.journal.savePendingOperationSecurity(p.requestId, {
             permissionMode: effectiveSettings?.permissionMode,
-            maxPermissionMode: childCeiling,
+            maxPermissionMode: effectiveMaxMode,
             sessionCreated: {
               agent: prepared.agent,
               cwd: prepared.cwd,

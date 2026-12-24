@@ -1,5 +1,11 @@
+import { useRef } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import type { Detail, ProviderProfile, SessionMention } from '@ai-pier/core';
+import {
+  nativeProviderId,
+  type Detail,
+  type ProviderProfile,
+  type SessionMention,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { encodeImages, discardImages, type DraftImage } from './draft-images.ts';
 import { loadDraft, navigate, problem } from './environment.ts';
@@ -7,6 +13,9 @@ import { writeComposerDraft } from './composer-draft.ts';
 import { pierKeys } from './pier-cache.ts';
 import { presetSelection } from './execution-preset-selection.ts';
 import type { ExecutionPresetState } from './useExecutionPresets.ts';
+import { resolveValidatedForkSettings } from './execution-labels.ts';
+import { loadModelCatalog } from './model-catalog-cache.ts';
+import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
 
 export interface ComposerForkPlan {
   provider: ProviderProfile;
@@ -15,6 +24,27 @@ export interface ComposerForkPlan {
   model?: string;
   effort?: string;
   permissionMode?: string;
+}
+
+function forkAttemptSignature(
+  sessionId: string,
+  plan: ComposerForkPlan & {
+    text: string;
+    images?: DraftImage[];
+    mentions?: SessionMention[];
+  },
+): string {
+  return JSON.stringify([
+    sessionId,
+    plan.agent ?? '',
+    plan.provider.id,
+    plan.model ?? '',
+    plan.effort ?? '',
+    plan.permissionMode ?? '',
+    plan.text,
+    plan.images?.map((i) => i.key) ?? [],
+    plan.mentions?.map((m) => m.sessionId) ?? [],
+  ]);
 }
 
 export function useComposerFork({
@@ -34,6 +64,10 @@ export function useComposerFork({
 }) {
   const cache = useQueryClient();
   const { id, agent, agentLabel } = detail.session;
+  // Own a fork-scoped requestId so an armed composer fork never collides with
+  // a prior failed message's `draft.requestId` (which is bound to kind='message'
+  // in the daemon journal and would deterministically 409 request_conflict).
+  const activeAttemptRef = useRef<{ signature: string; requestId: string } | null>(null);
   return useMutation({
     mutationFn: async (
       plan: ComposerForkPlan & {
@@ -43,30 +77,55 @@ export function useComposerFork({
         requestId: string;
       },
     ) => {
+      const signature = forkAttemptSignature(id, plan);
+      if (!activeAttemptRef.current || activeAttemptRef.current.signature !== signature) {
+        activeAttemptRef.current = { signature, requestId: newForkRequestId() };
+      }
+      const forkRequestId = activeAttemptRef.current.requestId;
+      const targetAgent = plan.agent ?? agent;
+      const isProxy = plan.provider.id !== nativeProviderId;
+      const currentProviderId = detail.provider ?? detail.session.provider ?? nativeProviderId;
+      const validated = await resolveValidatedForkSettings({
+        model: plan.model,
+        effort: plan.effort,
+        provider: plan.provider,
+        allowModelFallback: targetAgent !== agent || plan.provider.id !== currentProviderId,
+        loadCatalog: () =>
+          loadModelCatalog(cache, {
+            client,
+            deviceId,
+            agent: targetAgent,
+            providerId: plan.provider.id,
+            cwd: detail.session.cwd,
+            proxy: isProxy,
+          }),
+      });
       const images = plan.images?.length ? await encodeImages(plan.images) : undefined;
-      return client.fork(id, plan.requestId, {
-        agent: plan.agent,
+      const receipt = await client.fork(id, forkRequestId, {
+        agent: targetAgent !== agent ? targetAgent : undefined,
         text: plan.text,
         images,
         mentions: plan.mentions,
         settings: {
           provider: plan.provider.id,
-          model: plan.model,
-          effort: plan.effort,
-          permissionMode: plan.permissionMode,
+          ...(validated.model && { model: validated.model }),
+          ...(validated.effort && { effort: validated.effort }),
+          ...(plan.permissionMode && { permissionMode: plan.permissionMode }),
         },
       });
+      return { receipt, forkRequestId, validated };
     },
-    onSuccess: (receipt, plan) => {
+    onSuccess: ({ receipt, forkRequestId, validated }, plan) => {
+      activeAttemptRef.current = null;
       record({
         ...presetSelection(
           client,
           deviceId,
           { agent: plan.agent ?? agent, agentLabel: plan.agentLabel ?? agentLabel },
           plan.provider,
-          plan,
+          { ...plan, model: validated.model, effort: validated.effort },
         ),
-        requestId: plan.requestId,
+        requestId: forkRequestId,
       });
       const current = loadDraft(id);
       writeComposerDraft(id, { text: '', settings: current.settings });
@@ -75,6 +134,11 @@ export function useComposerFork({
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
       if (receipt.sessionId) navigate(receipt.sessionId);
     },
-    onError: (cause) => onError(problem(cause)),
+    onError: (cause) => {
+      if (shouldRotateForkRequestId(cause)) {
+        activeAttemptRef.current = null;
+      }
+      onError(problem(cause));
+    },
   });
 }

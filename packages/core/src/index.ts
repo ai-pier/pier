@@ -52,6 +52,8 @@ export interface RuntimeSource {
   canCreate: boolean;
   canListModels?: boolean;
   canFork?: boolean;
+  /** True when the unambiguous creation binding supports Pier MCP injection. */
+  supportsPierMcp?: boolean;
   supportedWireApis?: readonly ProviderWireApi[];
   /** Unique source binding ID when this agent has an unambiguous creation binding on the device. */
   sourceBindingId?: string;

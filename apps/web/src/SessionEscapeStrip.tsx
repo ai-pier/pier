@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   extractLastFailedUserText,
@@ -11,7 +11,7 @@ import { ContinueInNewSessionDialog } from './ContinueInNewSessionDialog.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import { formatFailureSummary, pickHealthyBackupProvider } from './escape-continuation.ts';
 import { navigate, problem } from './environment.ts';
-import { newForkRequestId } from './fork-request-id.ts';
+import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
 import { Icon } from './Icon.tsx';
 import { pierKeys } from './pier-cache.ts';
 import { PluginSlot, useHasPluginSlot } from './plugin-host.ts';
@@ -104,10 +104,15 @@ export function SessionEscapeActions({
     catalogQuery.data?.exhaustions,
   ]);
 
+  const quickForkAttemptRef = useRef<{ key: string; requestId: string } | null>(null);
   const quickForkMutation = useMutation({
     mutationFn: async (target: ProviderProfile) => {
       const resumeText = (lastFailedUserText?.trim() || draftText?.trim() || '').trim();
-      return client.fork(sessionId, newForkRequestId(), {
+      const attemptKey = `${sessionId}::${target.id}::${resumeText}`;
+      if (!quickForkAttemptRef.current || quickForkAttemptRef.current.key !== attemptKey) {
+        quickForkAttemptRef.current = { key: attemptKey, requestId: newForkRequestId() };
+      }
+      return client.fork(sessionId, quickForkAttemptRef.current.requestId, {
         ...(resumeText ? { text: resumeText } : {}),
         settings: {
           provider: target.id,
@@ -116,8 +121,12 @@ export function SessionEscapeActions({
       });
     },
     onSuccess: (receipt) => {
+      quickForkAttemptRef.current = null;
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
       if (receipt.sessionId) navigate(receipt.sessionId);
+    },
+    onError: (cause) => {
+      if (shouldRotateForkRequestId(cause)) quickForkAttemptRef.current = null;
     },
   });
 
