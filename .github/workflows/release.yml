@@ -143,6 +143,7 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm exec playwright install --with-deps chromium
+      # Includes Release Confidence Playwright suites balanced across browser shards via scripts/test-shards.ts.
       - name: Test browser shard ${{ matrix.shard }}/10
         timeout-minutes: 15
         env:
