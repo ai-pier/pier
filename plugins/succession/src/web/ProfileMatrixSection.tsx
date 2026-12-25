@@ -7,6 +7,16 @@ export interface ProfileMatrixSectionProps {
   onChangeMode(profileId: string, mode: SuccessionProfileMode): void;
 }
 
+const MODE_OPTIONS: ReadonlyArray<{
+  value: SuccessionProfileMode;
+  en: string;
+  zh: string;
+}> = [
+  { value: 'auto', en: 'Auto-switch', zh: '自动换代' },
+  { value: 'remind_only', en: 'Remind only', zh: '仅提醒' },
+  { value: 'disabled', en: 'Disabled', zh: '关闭' },
+];
+
 export function ProfileMatrixSection({
   profiles,
   canEdit,
@@ -50,18 +60,33 @@ export function ProfileMatrixSection({
                 </div>
                 <div className="psuc-profile-meta">{matcher}</div>
               </div>
-              <select
-                className="psuc-select"
-                disabled={!canEdit}
-                value={profile.mode}
+              <div
+                className="psuc-mode-group"
+                role="radiogroup"
                 aria-label={profile.label}
                 data-testid={`succession-profile-mode-${profile.id}`}
-                onChange={(e) => onChangeMode(profile.id, e.target.value as SuccessionProfileMode)}
+                data-value={profile.mode}
               >
-                <option value="auto">{isEn ? 'Auto-switch' : '自动换代'}</option>
-                <option value="remind_only">{isEn ? 'Remind only' : '仅提醒'}</option>
-                <option value="disabled">{isEn ? 'Disabled' : '关闭'}</option>
-              </select>
+                {MODE_OPTIONS.map((option) => {
+                  const active = profile.mode === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={!canEdit}
+                      className={`psuc-mode-btn${active ? ' is-active' : ''}`}
+                      data-testid={`succession-profile-mode-${profile.id}-${option.value}`}
+                      onClick={() => {
+                        if (!active) onChangeMode(profile.id, option.value);
+                      }}
+                    >
+                      {isEn ? option.en : option.zh}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           );
         })}

@@ -272,7 +272,7 @@ export async function dispatchQueuedRow(
         sessionId,
         requestId,
         phase: 'delivered',
-        delivery: 'queue',
+        delivery: receipt.queued || receipt.queuedId ? 'queue' : 'start',
         receipt,
       });
     }
@@ -320,7 +320,7 @@ export async function dispatchQueuedRow(
     const code = error instanceof PierError ? error.code : 'delivery_unknown';
     const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
     await store.markFailed(row.id, code, message);
-    if (startedHumanLifecycle) {
+    if (startedHumanLifecycle || (payload.isHumanSend && deps.humanSendLifecycleListeners.size)) {
       deps.emitHumanSend({
         sessionId,
         requestId,

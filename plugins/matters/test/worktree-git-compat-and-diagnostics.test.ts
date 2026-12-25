@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,7 +62,9 @@ test('prepareWorktree create + --base-branch main + cleanup works across Git 2.2
   assert.equal(prepared.worktree.managed, true);
   assert.equal(prepared.worktree.repoRoot, repo);
   assert.equal(prepared.worktree.baseBranch, 'refs/heads/main');
-  assert.equal(prepared.worktree.branch, 'pier/' + requestId.slice(0, 12).toLowerCase());
+  const expectedBranch =
+    'pier/' + createHash('sha256').update(requestId.toLowerCase()).digest('hex').slice(0, 10);
+  assert.equal(prepared.worktree.branch, expectedBranch);
   assert.ok(prepared.worktree.path);
   assert.equal(prepared.cwd, prepared.worktree.path);
 
@@ -99,7 +101,8 @@ test('worktree_git_failed surfaces sanitized diagnostic details instead of swall
 
   // 1. Pre-create a conflicting branch name so `git worktree add -b pier/<slug>` fails deterministically.
   const requestId = randomUUID();
-  const conflictingBranch = 'pier/' + requestId.slice(0, 12).toLowerCase();
+  const conflictingBranch =
+    'pier/' + createHash('sha256').update(requestId.toLowerCase()).digest('hex').slice(0, 10);
   await git(repo, 'branch', conflictingBranch);
 
   let caught: unknown;

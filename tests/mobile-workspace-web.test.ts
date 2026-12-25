@@ -189,7 +189,7 @@ async function checkRail(page: Page, name: string, views = 4) {
     .locator('[role=tab]')
     .nth(views - 1)
     .waitFor();
-  assert.equal(await rail.locator('.nav-rail-utilities .rail-btn:visible').count(), 5);
+  assert.equal(await rail.locator('.nav-rail-utilities .rail-btn:visible').count(), 6);
   assert.equal(await rail.getByTestId('command-palette-trigger').count(), 0);
   await page.locator('.pier-session-sidebar').getByTestId('command-palette-trigger').waitFor();
 

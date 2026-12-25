@@ -8,6 +8,7 @@ import { PierError, type Adapter, type NativeSession } from '../packages/core/sr
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
 import { createBriefingPlugin } from '../plugins/briefing/src/index.ts';
 
 async function assertNoHorizontalOverflow(page: Page, label: string): Promise<void> {
@@ -348,6 +349,15 @@ test(
     await desktop.getByTestId(`briefing-reply-input-${alphaDetId}`).fill('批准执行');
     await desktop.getByTestId(`briefing-reply-send-${alphaDetId}`).click();
     await desktop.getByTestId(`briefing-card-${alphaDetId}`).waitFor({ state: 'hidden' });
+    // sess-alpha is in waiting-approval so the universal queue holds the reply until idle, then auto-drains it.
+    const apiClient = new PierClient({ baseUrl: base, token: journal.token });
+    sessions[0]!.activity = { state: 'idle' };
+    await apiClient.refreshCatalog();
+    const drainDeadline = Date.now() + 5_000;
+    while (!delivered.some((d) => d.nativeId === 'sess-alpha' && d.text === '批准执行')) {
+      if (Date.now() >= drainDeadline) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
     assert.ok(delivered.some((d) => d.nativeId === 'sess-alpha' && d.text === '批准执行'));
 
     // Toggle Dark Theme on desktop & verify zero horizontal overflow
@@ -389,6 +399,13 @@ test(
     await mobile.getByTestId('briefing-mobile-reply-input').fill('已确认继续');
     await mobile.getByTestId('briefing-mobile-reply-send').click();
     await mobile.getByTestId(`briefing-card-${betaDetId}`).waitFor({ state: 'hidden' });
+    sessions[1]!.activity = { state: 'idle' };
+    await apiClient.refreshCatalog();
+    const betaDeadline = Date.now() + 5_000;
+    while (!delivered.some((d) => d.nativeId === 'sess-beta' && d.text === '已确认继续')) {
+      if (Date.now() >= betaDeadline) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
     assert.ok(delivered.some((d) => d.nativeId === 'sess-beta' && d.text === '已确认继续'));
     await mobile.getByTestId('briefing-empty-state').waitFor();
 

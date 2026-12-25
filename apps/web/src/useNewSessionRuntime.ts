@@ -9,7 +9,9 @@ import {
   type Session,
 } from '@ai-pier/core';
 import { focusInputIfDesktop } from '@ai-pier/react';
-import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { type PierClient } from '@ai-pier/sdk';
+import { shouldRetryRuntimeQuery } from './new-session-submission.ts';
+export { shouldRetryRuntimeQuery };
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { agentName } from './environment.ts';
 import type { RuntimeChoice } from './ExecutionPanel.tsx';
@@ -23,20 +25,6 @@ import {
   saveLastUsedModel,
   aggregateRecentDirs,
 } from './new-session-draft.ts';
-
-/** Retry transient transport/5xx/408 failures during broker handoffs without hammering deterministic 4xx errors. */
-export function shouldRetryRuntimeQuery(failureCount: number, error: unknown): boolean {
-  if (failureCount >= 2) return false;
-  if (
-    error instanceof PierClientError &&
-    error.status >= 400 &&
-    error.status < 500 &&
-    error.status !== 408
-  ) {
-    return false;
-  }
-  return true;
-}
 
 const runtimeQueryRetryDelay = (attempt: number) => Math.min(800 * 2 ** attempt, 3_200);
 

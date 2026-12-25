@@ -1189,8 +1189,8 @@ test('Parallel tree and standalone hot card keep stable recencyAt order without 
       .locator('[data-testid="session-row"]')
       .evaluateAll((els) => els.map((el) => el.getAttribute('data-session-id')));
 
-  // 1. Initial order strictly follows recencyAt DESC: Later > Early for both matters and standalone hot card
-  assert.deepEqual(await readRootOrder(), [laterMatter.id, earlyMatter.id]);
+  // 1. Matters follow fixed stable creation order (Early -> Later) while standalone hot card follows recencyAt DESC
+  assert.deepEqual(await readRootOrder(), [earlyMatter.id, laterMatter.id]);
   assert.deepEqual(await readHotSoloOrder(), [idOf('solo-later'), idOf('solo-early')]);
 
   // 2. Early Matter & Solo Early tick updatedAt while running (same recencyAt): badges turn live, order DOES NOT jump!
@@ -1205,13 +1205,14 @@ test('Parallel tree and standalone hot card keep stable recencyAt order without 
         .locator(`[data-parallel-matter-id="${earlyMatter.id}"] .matter-signal.is-live`)
         .count()) === 1,
   );
-  assert.deepEqual(await readRootOrder(), [laterMatter.id, earlyMatter.id]);
+  assert.deepEqual(await readRootOrder(), [earlyMatter.id, laterMatter.id]);
   assert.deepEqual(await readHotSoloOrder(), [idOf('solo-later'), idOf('solo-early')]);
 
-  // 3. New user-initiated turn in Early Matter advances recencyAt -> cleanly rises above Later Matter once
-  nativeSessions[0].recencyAt = new Date(baseMs + 60_000).toISOString();
-  nativeSessions[0].updatedAt = new Date(baseMs + 60_000).toISOString();
+  // 3. New user-initiated turn in Solo Early advances recencyAt -> cleanly rises above Solo Later while root matters keep fixed order
+  nativeSessions[2].recencyAt = new Date(baseMs + 60_000).toISOString();
+  nativeSessions[2].updatedAt = new Date(baseMs + 60_000).toISOString();
   await client.refreshCatalog();
-  await waitFor(async () => (await readRootOrder())[0] === earlyMatter.id);
+  await waitFor(async () => (await readHotSoloOrder())[0] === idOf('solo-early'));
+  assert.deepEqual(await readHotSoloOrder(), [idOf('solo-early'), idOf('solo-later')]);
   assert.deepEqual(await readRootOrder(), [earlyMatter.id, laterMatter.id]);
 });

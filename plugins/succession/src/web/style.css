@@ -343,11 +343,40 @@
   color: var(--pier-muted);
 }
 
-.psuc-select {
-  padding: 5px 8px;
+.psuc-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
   border: 1px solid var(--pier-border);
   border-radius: var(--pier-radius-sm);
   background: var(--pier-surface-elevated);
+}
+
+.psuc-mode-btn {
+  appearance: none;
+  border: none;
+  border-radius: calc(var(--pier-radius-sm) - 2px);
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--pier-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.psuc-mode-btn:hover:not(:disabled) {
   color: var(--pier-text);
-  font-size: 12px;
+  background: var(--pier-hover-fill);
+}
+
+.psuc-mode-btn.is-active {
+  background: var(--pier-accent);
+  color: var(--pier-accent-fg);
+}
+
+.psuc-mode-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }

@@ -433,6 +433,7 @@ test(
       const configRequest = page.getByTestId('approval-card').filter({ hasText: '读取配置' });
       assert.equal(await configRequest.getByRole('button', { name: '允许这一次' }).count(), 0);
       pending = []; // The original client handled this request after the Web client inspected it.
+      codexSession.activity = { state: 'idle' };
       await configRequest.getByRole('button', { name: '拒绝' }).click();
       await page.getByRole('alert').filter({ hasText: '原会话已处理这项请求' }).waitFor();
       assert.equal(await page.getByTestId('approval-card').count(), 0);
@@ -466,7 +467,7 @@ test(
       await row('登录排查').click();
       const draft = page.getByTestId('reply-input');
       await draft.waitFor();
-      await page.getByText('会话正在使用中，仍可继续输入或尝试发送').waitFor();
+      await page.getByTestId('composer-delivery-pill').filter({ hasText: '加入排队' }).waitFor();
       assert.equal(await page.getByTestId('read-only').count(), 0);
       await draft.fill('等待之后继续');
       await page.getByTestId('composer-exec-trigger').click();

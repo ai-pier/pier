@@ -293,6 +293,19 @@ export function registerMessageRoutes(
             digest,
           },
         });
+        if (isHumanSend) {
+          for (const listener of [...humanSendListeners]) listener(targetSessionId);
+          if (humanSendLifecycleListeners.size) {
+            const target = { sessionId: targetSessionId, requestId };
+            emitHumanSend({
+              ...target,
+              phase: 'dispatching',
+              delivery: 'queue',
+              textPreview: rawText.slice(0, 240),
+            });
+            emitHumanSend({ ...target, phase: 'delivered', delivery: 'queue', receipt });
+          }
+        }
         req.log.info(
           {
             session: targetSessionId,

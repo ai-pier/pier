@@ -276,6 +276,10 @@ test('B05: node fork wire enforces the passed child ceiling and persists the eff
   journal.lockSessionPermissionMode(sourceLocalId, 'read-only');
   const { serve, handlers } = captureServe();
   const mockService = {
+    sessionPermissionModes: async () => [
+      { id: 'read-only', label: 'Read Only', description: 'Read-only access' },
+      { id: 'full-access', label: 'Full Access', description: 'Full access' },
+    ],
     prepareFork: async () => ({
       session: 'sample.placeholder',
       cwd: '/isolated/project',

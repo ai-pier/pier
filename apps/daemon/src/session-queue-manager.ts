@@ -260,8 +260,17 @@ export class SessionQueueManager {
 
   async cancel(sessionId: string, queuedId: string): Promise<CancelQueuedMessageOutcome> {
     if (!this.deps.store) return 'not_found';
+    const existing = await this.deps.store.findById(sessionId, queuedId);
     const outcome = await this.deps.store.cancel(sessionId, queuedId);
     if (outcome === 'cancelled') {
+      if (existing?.payload.isHumanSend && this.deps.humanSendLifecycleListeners.size) {
+        this.deps.emitHumanSend({
+          sessionId,
+          requestId: existing.requestId,
+          phase: 'failed',
+          code: 'queue_cancelled',
+        });
+      }
       if (!(await this.deps.store.hasActive(sessionId))) {
         this.activeQueuedSessions.delete(sessionId);
         this.syncBackstopTimer();

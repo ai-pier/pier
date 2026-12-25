@@ -412,7 +412,17 @@ export class RecursiveDelegationEngine {
           });
           continue;
         }
-        if (!previous || (previous.state !== 'dispatching' && previous.state !== 'unknown'))
+        const queuedDrainUpdate =
+          previous?.state === 'delivered' &&
+          Boolean(previous.queuedId) &&
+          !previous.turnId &&
+          (event.phase === 'failed' ||
+            (event.phase === 'delivered' &&
+              (Boolean(event.receipt.turnId) || !event.receipt.queuedId)));
+        if (
+          !previous ||
+          (previous.state !== 'dispatching' && previous.state !== 'unknown' && !queuedDrainUpdate)
+        )
           continue;
         const input: DelegationInput =
           event.phase === 'delivered'
@@ -422,7 +432,7 @@ export class RecursiveDelegationEngine {
                 delivery: event.delivery ?? previous.delivery,
                 turnId: event.receipt.turnId,
                 queuedId: event.receipt.queuedId,
-                clientMessageId: event.receipt.clientMessageId,
+                clientMessageId: event.receipt.clientMessageId ?? previous.clientMessageId,
               }
             : {
                 ...previous,
@@ -438,7 +448,7 @@ export class RecursiveDelegationEngine {
           child?.deferredReview !== undefined &&
           d.status === 'active' &&
           inputs.every((i) => i.requestId === requestId || i.state === 'failed');
-        const delivered = input.state === 'delivered';
+        const delivered = input.state === 'delivered' && !queuedDrainUpdate;
         const updated = await this.store.transitionDelegation(d.id, {
           expected: d,
           ...(terminalDelivery ? { consumedInputs: [requestId] } : { input }),
