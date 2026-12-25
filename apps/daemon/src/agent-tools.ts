@@ -16,8 +16,7 @@ import {
 } from '@ai-pier/core';
 import type { HubPrincipal } from './hub-policy.ts';
 import { collaborationFilters, conversationLimits } from '@ai-pier/core/agent-view';
-import { collaborativeCreationSchema } from './create-session.ts';
-import { imagesSchema, settingsSchema } from './device-wire.ts';
+import { collaborativeCreationSchema, imagesSchema, settingsSchema } from './reply-schemas.ts';
 import {
   buildRoutingToolRequest,
   isRoutingToolCall,

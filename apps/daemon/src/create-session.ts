@@ -1,7 +1,6 @@
-import { agentIdPattern, pierMcpAccessModes, PierError } from '@ai-pier/core';
+import { PierError } from '@ai-pier/core';
 import type { PierMcpAccess, ReplyImage, ReplySettings } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
-import { z } from 'zod';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 import { newSessionStream } from './stream-callback.ts';
@@ -9,28 +8,9 @@ import type { JournalStoreInput, SetSessionIsolationInput } from './storage/type
 import { normalizeSessionTitleInput } from './storage/journal-logic.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { prepareReplyImages } from './reply-images.ts';
-import { settingsSchema } from './device-wire.ts';
+import { collaborativeCreationSchema, type CollaborativeCreation } from './reply-schemas.ts';
 
-export const collaborativeCreationSchema = z.strictObject({
-  agent: z.string().regex(agentIdPattern),
-  cwd: z.string().min(1).max(4096),
-  text: z
-    .string()
-    .max(64_000)
-    .refine((text) => text.trim().length > 0),
-  requestId: z.uuid(),
-  title: z
-    .string()
-    .max(2000)
-    .optional()
-    .describe('可选短标题，最多 160 个字符；省略或留空时使用运行时生成的原始标题。'),
-  pierMcp: z.enum(pierMcpAccessModes).optional(),
-  settings: settingsSchema.optional(),
-  sourceSessionId: z.string().min(1).max(200).optional(),
-  lineageKind: z.enum(['fork', 'switch-runtime']).optional(),
-});
-
-export type CollaborativeCreation = z.infer<typeof collaborativeCreationSchema>;
+export { collaborativeCreationSchema, type CollaborativeCreation };
 
 /** Security intent carried on the hub-to-node create wire, validated at the node boundary. */
 export type RemoteCreationSecurity = {

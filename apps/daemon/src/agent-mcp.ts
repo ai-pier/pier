@@ -13,7 +13,7 @@ import { PierClientError, PierClient } from '@ai-pier/sdk';
 import { loadSessionSendImages } from './agent-mcp-images.ts';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { registerRoutingMcpTools } from './routing/agent-tools.ts';
-import { imagesSchema } from './device-wire.ts';
+import { imagesSchema } from './reply-schemas.ts';
 
 const readOnly = {
   readOnlyHint: true,
@@ -155,32 +155,27 @@ export async function serveAgentMcp(
           },
         });
   const server = new Server({ name: 'ai-pier', version: '0.1.0' }, { capabilities: { tools: {} } });
+  const transport = new StdioServerTransport();
   const shutdownController = new AbortController();
   const { signal } = shutdownController;
   const invokeTool = (call: () => Promise<object>, operationId?: string) =>
     invoke(call, operationId, signal);
+  const inFlightRequestIds = new Set<string>();
+  let stdinEnded = false;
+  let drainCheckScheduled = false;
   let closing = false;
+  let startupError: unknown;
   let resolveDone!: () => void;
   const done = new Promise<void>((resolve) => {
     resolveDone = resolve;
   });
-  const onStdinEnd = () => {
-    void shutdown();
-  };
-  const onStdoutError = (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') {
-      void shutdown();
-      return;
-    }
-    throw error;
-  };
+
   const shutdown = async () => {
     if (closing) return;
     closing = true;
     shutdownController.abort();
     process.stdin.off('end', onStdinEnd);
-    process.stdin.off('close', onStdinEnd);
-    process.stdout.off('error', onStdoutError);
+    process.stdin.off('close', onStdinClose);
     try {
       await server.close();
     } catch {
@@ -188,8 +183,37 @@ export async function serveAgentMcp(
     }
     resolveDone();
   };
+
+  const scheduleDrainCheck = () => {
+    if (closing || !stdinEnded || drainCheckScheduled) return;
+    drainCheckScheduled = true;
+    setImmediate(() => {
+      drainCheckScheduled = false;
+      if (!closing && stdinEnded && inFlightRequestIds.size === 0) {
+        void shutdown();
+      }
+    });
+  };
+
+  const onStdinEnd = () => {
+    stdinEnded = true;
+    scheduleDrainCheck();
+  };
+  const onStdinClose = () => {
+    stdinEnded = true;
+    scheduleDrainCheck();
+  };
+  const onStdoutError = (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') {
+      // Keep this handler attached through shutdown so concurrent trailing writes
+      // cannot surface a second EPIPE as an uncaughtException.
+      void shutdown();
+      return;
+    }
+    throw error;
+  };
   process.stdin.once('end', onStdinEnd);
-  process.stdin.once('close', onStdinEnd);
+  process.stdin.once('close', onStdinClose);
   process.stdout.on('error', onStdoutError);
   const tools: Tool[] = [];
   const calls = new Map<string, (input: Record<string, unknown>) => Promise<CallToolResult>>();
@@ -479,36 +503,44 @@ export async function serveAgentMcp(
     (tool, args) => client.callAgentTool(tool, args),
   );
 
-  let pluginTools;
-  try {
-    pluginTools = await callWithRestartBackoff(
+  const pluginToolsReady = (async () => {
+    const pluginTools = await callWithRestartBackoff(
       () => client.listPluginAgentTools(access),
       MCP_CONNECT_RETRY_DELAYS_MS,
       signal,
     );
-  } catch (error) {
-    await shutdown();
-    if (signal.aborted) return;
-    throw error;
-  }
-  for (const { access: required, ...descriptor } of pluginTools) {
-    const { name } = descriptor;
-    if (
-      Object.hasOwn(agentToolInputs, name) ||
-      calls.has(name) ||
-      (access === 'read' && required !== 'read')
-    )
-      throw new Error('Invalid plugin tool: ' + name);
-    tools.push(descriptor as Tool);
-    calls.set(name, (args) =>
-      invokeTool(
-        () => client.callPluginAgentTool(name, args, access, caller),
-        typeof args.requestId === 'string' ? args.requestId : undefined,
-      ),
-    );
-  }
-  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
+    for (const { access: required, ...descriptor } of pluginTools) {
+      const { name } = descriptor;
+      if (
+        Object.hasOwn(agentToolInputs, name) ||
+        calls.has(name) ||
+        (access === 'read' && required !== 'read')
+      )
+        throw new Error('Invalid plugin tool: ' + name);
+      tools.push(descriptor as Tool);
+      calls.set(name, (args) =>
+        invokeTool(
+          () => client.callPluginAgentTool(name, args, access, caller),
+          typeof args.requestId === 'string' ? args.requestId : undefined,
+        ),
+      );
+    }
+  })();
+  // Handle startup failure without creating an unhandledRejection while still
+  // surfacing genuine daemon/validation errors as non-zero exits.
+  pluginToolsReady.catch((error) => {
+    if (!signal.aborted) {
+      startupError = error;
+    }
+    void shutdown();
+  });
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    await pluginToolsReady;
+    return { tools };
+  });
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    await pluginToolsReady;
     const run = calls.get(params.name);
     if (!run) return result({ error: { code: 'unknown_tool' } }, true);
     return run(params.arguments ?? {});
@@ -516,9 +548,42 @@ export async function serveAgentMcp(
   server.onclose = () => {
     void shutdown();
   };
-  await server.connect(new StdioServerTransport());
+
+  // Wrap transport hooks before stdin enters flowing mode so even bytes pipelined
+  // before EOF are tracked as in-flight requests and drained cleanly.
+  const originalStart = transport.start.bind(transport);
+  transport.start = async () => {
+    const originalOnMessage = transport.onmessage;
+    transport.onmessage = (message) => {
+      if ('id' in message && message.id !== undefined && 'method' in message) {
+        inFlightRequestIds.add(String(message.id));
+      }
+      originalOnMessage?.(message);
+    };
+    await originalStart();
+  };
+  const originalSend = transport.send.bind(transport);
+  transport.send = (message) => {
+    const responseId =
+      'id' in message && message.id !== undefined && ('result' in message || 'error' in message)
+        ? String(message.id)
+        : undefined;
+    const sent = originalSend(message);
+    if (responseId === undefined) return sent;
+    return sent.finally(() => {
+      inFlightRequestIds.delete(responseId);
+      if (stdinEnded && inFlightRequestIds.size === 0) {
+        scheduleDrainCheck();
+      }
+    });
+  };
+  await server.connect(transport);
   if (process.stdin.readableEnded || process.stdin.destroyed) {
-    await shutdown();
+    stdinEnded = true;
+    scheduleDrainCheck();
   }
   await done;
+  if (startupError !== undefined) {
+    throw startupError;
+  }
 }

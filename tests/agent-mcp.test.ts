@@ -785,6 +785,88 @@ test(
     assert.equal(exited.signal, null);
     assert.equal(exited.code, 0, `expected exit code 0 on stdin EOF, stderr=${stderr}`);
     assert.equal(existsSync(markerPath), false);
+
+    // Half-closed stdin pipelining check: write initialize + tools/list + tools/call
+    // in one burst and immediately close stdin; all responses must drain before exit 0.
+    const pipelined = spawn(process.execPath, [cliEntry, 'mcp', '--access', 'read'], {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let pipeStdout = '';
+    let pipeStderr = '';
+    pipelined.stdout.setEncoding('utf8');
+    pipelined.stderr.setEncoding('utf8');
+    pipelined.stdout.on('data', (chunk: string) => {
+      pipeStdout += chunk;
+    });
+    pipelined.stderr.on('data', (chunk: string) => {
+      pipeStderr += chunk;
+    });
+    const pipeExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        pipelined.once('error', reject);
+        pipelined.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+    const payload =
+      [
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'half-close-check', version: '1.0.0' },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/list',
+          params: {},
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: {
+            name: 'echo_probe',
+            arguments: { value: 'pipelined-half-close' },
+          },
+        }),
+      ].join('\n') + '\n';
+    pipelined.stdin.end(payload);
+    const pipeResult = await pipeExit;
+    assert.equal(pipeResult.signal, null);
+    assert.equal(
+      pipeResult.code,
+      0,
+      `expected exit code 0 after pipelined half-close, stderr=${pipeStderr}`,
+    );
+    const responses = pipeStdout
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { id?: number; result?: Record<string, unknown> });
+    const byId = new Map(responses.map((item) => [item.id, item]));
+    assert.equal(responses.length, 3, `expected 3 JSON-RPC responses, got: ${pipeStdout}`);
+    assert.ok(byId.get(10)?.result?.protocolVersion, 'initialize response must be flushed');
+    const listedTools = (byId.get(11)?.result?.tools as Array<{ name: string }>) ?? [];
+    assert.ok(
+      listedTools.some((item) => item.name === 'echo_probe'),
+      'tools/list response must include daemon plugin tool even under half-close',
+    );
+    const callRes = byId.get(12)?.result as {
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+    };
+    assert.equal(callRes?.isError, undefined);
+    assert.deepEqual(callRes?.structuredContent, {
+      echoed: 'pipelined-half-close',
+      source: 'daemon-http',
+    });
+    assert.equal(existsSync(markerPath), false);
   },
 );
 
