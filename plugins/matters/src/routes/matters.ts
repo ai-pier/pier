@@ -17,6 +17,11 @@ import {
   contextPacksPatchJsonSchema,
 } from '../context-pack.ts';
 import { MAX_REORDER_MATTERS } from '../store-order.ts';
+import {
+  matchesIfNoneMatch,
+  WorkspaceSnapshotCache,
+  type SerializedWorkspaceResponse,
+} from '../workspace-snapshot-cache.ts';
 import type { MatterRouteContext } from './context.ts';
 import {
   uuidParam,
@@ -43,44 +48,72 @@ export function registerMatterRoutes(
     resolveCreationOwner,
   }: MatterRouteContext,
 ) {
+  const workspaceCache = new WorkspaceSnapshotCache(store, supportsServerEscalationResolve);
+
   api.get('/matters/templates', async (req) => {
     assertNoMatterGrant(req);
     return { templates: [...starterTemplates] };
   });
 
-  api.get('/matters/workspace', async (req) => {
-    assertNoMatterGrant(req);
-    const snapshot = {
-      ...(await store.workspaceSnapshot()),
-      capabilities: {
-        serverEscalationResolve: supportsServerEscalationResolve,
+  api.get<{ Querystring: { compact?: string } }>(
+    '/matters/workspace',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            compact: { type: 'string', enum: ['0', '1', 'true', 'false'] },
+          },
+        },
       },
-    };
-    const principal = host.getRequestPrincipal(req);
-    if (principal?.role === 'admin')
-      return {
-        ...snapshot,
-        experimental: await store.getExperimentalSettings(),
-        intakes: await store.listActiveIntakes(),
-      };
-    if (!principal) return snapshot;
-    const visibleMatters: Matter[] = [];
-    for (const matter of snapshot.matters) {
-      if (await canAccessMatter(req, 'read', matter)) visibleMatters.push(matter);
-    }
-    const visibleIds = new Set(visibleMatters.map((m) => m.id));
-    const memoryCounts: Record<string, number> = {};
-    for (const [id, count] of Object.entries(snapshot.memoryCounts)) {
-      if (visibleIds.has(id)) memoryCounts[id] = count;
-    }
-    return {
-      ...snapshot,
-      matters: visibleMatters,
-      bindings: snapshot.bindings.filter((b) => visibleIds.has(b.matterId)),
-      delegations: snapshot.delegations.filter((d) => visibleIds.has(d.matterId)),
-      memoryCounts,
-    };
-  });
+    },
+    async (req, reply) => {
+      assertNoMatterGrant(req);
+      const compact = req.query.compact === '1' || req.query.compact === 'true';
+      const principal = host.getRequestPrincipal(req);
+      let serialized: SerializedWorkspaceResponse;
+
+      if (principal?.role === 'admin') {
+        serialized = await workspaceCache.getAdminResponse(compact);
+      } else if (!principal) {
+        serialized = await workspaceCache.getAnonymousResponse(compact);
+      } else {
+        const { revision, snapshot } = await workspaceCache.getBaseSnapshot(compact);
+        const visibleMatters: Matter[] = [];
+        for (const matter of snapshot.matters) {
+          if (await canAccessMatter(req, 'read', matter)) visibleMatters.push(matter);
+        }
+        const visibleIds = new Set(visibleMatters.map((m) => m.id));
+        const memoryCounts: Record<string, number> = {};
+        for (const [id, count] of Object.entries(snapshot.memoryCounts)) {
+          if (visibleIds.has(id)) memoryCounts[id] = count;
+        }
+        serialized = workspaceCache.serializeScopedUserResponse({
+          revision,
+          principalId: principal.id,
+          principalRole: principal.role,
+          compact,
+          payload: {
+            ...snapshot,
+            matters: visibleMatters,
+            bindings: snapshot.bindings.filter((b) => visibleIds.has(b.matterId)),
+            delegations: snapshot.delegations.filter((d) => visibleIds.has(d.matterId)),
+            memoryCounts,
+          },
+        });
+      }
+
+      const matched = matchesIfNoneMatch(req.headers['if-none-match'], serialized.etag);
+      reply.header('Cache-Control', 'private, no-cache');
+      if (matched) {
+        reply.header('ETag', matched === '*' ? serialized.etag : matched);
+        return reply.code(304).send();
+      }
+      reply.header('ETag', serialized.etag);
+      return reply.type('application/json; charset=utf-8').send(serialized.json);
+    },
+  );
 
   api.get<{ Querystring: { parentId?: string; includeArchived?: string } }>(
     '/matters',

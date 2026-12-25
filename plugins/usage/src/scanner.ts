@@ -18,9 +18,18 @@ export interface LocalServerBridgeContext {
   listRuntimeRoots(): PluginRuntimeRoot[];
   listProviders(): ProviderProfile[];
   listSessionProviders(): Promise<Map<string, string>>;
+  /** Shared in-process Hub store so local Node RPCs reuse a single SQLite/PG store. */
+  store?: UsageStoreLike;
+  /** Reuse the Hub collector's scan pipeline instead of running a duplicate full-disk scan. */
+  scan?: (opts?: { full?: boolean }) => Promise<UsageRescanResult>;
+  /** Resolve the Hub's local device ID. */
+  getLocalDeviceId?: () => string;
 }
 
+type LocalServerBridgeListener = (ctx: LocalServerBridgeContext | undefined) => void;
+
 const serverBridgeByStateDir = new Map<string, LocalServerBridgeContext>();
+const serverBridgeListenersByStateDir = new Map<string, Set<LocalServerBridgeListener>>();
 
 function canonicalStateKey(stateDir: string): string {
   try {
@@ -30,21 +39,56 @@ function canonicalStateKey(stateDir: string): string {
   }
 }
 
+function notifyBridgeListeners(key: string, ctx: LocalServerBridgeContext | undefined): void {
+  const listeners = serverBridgeListenersByStateDir.get(key);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener(ctx);
+    } catch {
+      /* isolate bridge listener errors so server registration never fails */
+    }
+  }
+}
+
 export function registerLocalServerBridge(
   stateDir: string,
   ctx: LocalServerBridgeContext,
 ): () => void {
   const key = canonicalStateKey(stateDir);
   serverBridgeByStateDir.set(key, ctx);
+  notifyBridgeListeners(key, ctx);
   return () => {
     if (serverBridgeByStateDir.get(key) === ctx) {
       serverBridgeByStateDir.delete(key);
+      notifyBridgeListeners(key, undefined);
     }
   };
 }
 
 export function getLocalServerBridge(stateDir: string): LocalServerBridgeContext | undefined {
   return serverBridgeByStateDir.get(canonicalStateKey(stateDir));
+}
+
+export function subscribeLocalServerBridge(
+  stateDir: string,
+  listener: LocalServerBridgeListener,
+): () => void {
+  const key = canonicalStateKey(stateDir);
+  let set = serverBridgeListenersByStateDir.get(key);
+  if (!set) {
+    set = new Set();
+    serverBridgeListenersByStateDir.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = serverBridgeListenersByStateDir.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      serverBridgeListenersByStateDir.delete(key);
+    }
+  };
 }
 
 export function computeDeterministicSourcePrefix(

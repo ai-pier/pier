@@ -20,8 +20,11 @@ import {
   normalizeRuntimeRoot,
   parseConfiguredRuntimeRoots,
   scanRuntimeRootsIntoStore,
+  subscribeLocalServerBridge,
+  type LocalServerBridgeContext,
 } from './scanner.ts';
 import { UsageStore } from './store.ts';
+import type { UsageStoreLike } from './store-types.ts';
 import { registerQuotaNode } from './quota-node.ts';
 
 const statusParamsSchema = z
@@ -95,56 +98,148 @@ function resolveNodeDataDir(host: PierNodePluginHost, options: UsagePluginOption
 }
 
 export class UsageNodeCollector {
-  readonly store: UsageStore;
   readonly dataDir: string;
   private readonly host: PierNodePluginHost;
   private readonly options: UsagePluginOptions;
   private readonly projectResolver = new ProjectKeyResolver();
   private readonly cooldownMs: number;
   private readonly pollIntervalMs: number;
+  private readonly canShareBridge: boolean;
+  private ownedStore?: UsageStore;
+  private sharedBridge?: LocalServerBridgeContext;
+  private unsubscribeBridge?: () => void;
   private pollTimer?: ReturnType<typeof setInterval>;
   private activeScan?: Promise<UsageRescanResult>;
   private lastScanCompletedMs = 0;
+  private started = false;
   private closed = false;
 
   constructor(host: PierNodePluginHost, options: UsagePluginOptions = {}) {
     this.host = host;
     this.options = options;
     this.dataDir = resolveNodeDataDir(host, options);
-    this.store = new UsageStore(this.dataDir);
+    const hasCustomDataDir =
+      typeof options.pluginDataDir === 'string' && options.pluginDataDir.trim().length > 0;
+    const hasCustomRoots = Boolean(options.runtimeRoots && options.runtimeRoots.length > 0);
+    this.canShareBridge = !hasCustomDataDir && !hasCustomRoots;
     this.cooldownMs = Math.max(
       0,
       options.nodeScanCooldownMs ?? usageLimits.defaultNodeScanCooldownMs,
     );
     this.pollIntervalMs = options.pollIntervalMs ?? usageLimits.defaultPollIntervalMs;
-  }
 
-  start() {
-    if (this.closed) return;
-    if (this.pollIntervalMs > 0) {
-      this.pollTimer = setInterval(() => {
-        if (!this.closed) {
-          void this.scan({ force: true }).catch((err) => {
-            this.host.log('warn', 'pier.usage.node_poll_scan_failed', {
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        }
-      }, this.pollIntervalMs);
-      this.pollTimer.unref?.();
+    if (this.canShareBridge) {
+      const bridge = getLocalServerBridge(host.stateDir);
+      if (bridge?.store) {
+        this.sharedBridge = bridge;
+      }
+      this.unsubscribeBridge = subscribeLocalServerBridge(host.stateDir, (nextBridge) => {
+        if (this.closed) return;
+        this.handleBridgeUpdate(nextBridge);
+      });
+    } else {
+      this.ownedStore = new UsageStore(this.dataDir);
     }
   }
 
-  async close() {
-    this.closed = true;
+  get store(): UsageStoreLike {
+    return this.getActiveStore();
+  }
+
+  get isSharingServerStore(): boolean {
+    return Boolean(this.sharedBridge?.store);
+  }
+
+  private getActiveStore(): UsageStoreLike {
+    if (this.sharedBridge?.store) {
+      return this.sharedBridge.store;
+    }
+    if (this.canShareBridge) {
+      const bridge = getLocalServerBridge(this.host.stateDir);
+      if (bridge?.store) {
+        this.sharedBridge = bridge;
+        this.stopPollTimer();
+        return bridge.store;
+      }
+    }
+    if (!this.ownedStore) {
+      this.ownedStore = new UsageStore(this.dataDir);
+    }
+    return this.ownedStore;
+  }
+
+  private handleBridgeUpdate(nextBridge: LocalServerBridgeContext | undefined): void {
+    if (nextBridge?.store) {
+      this.sharedBridge = nextBridge;
+      this.stopPollTimer();
+      const staleOwned = this.ownedStore;
+      if (staleOwned) {
+        this.ownedStore = undefined;
+        const closeOwned = () => {
+          try {
+            staleOwned.close();
+          } catch (err) {
+            this.host.log('warn', 'pier.usage.node_owned_store_close_failed', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        };
+        if (this.activeScan) {
+          void this.activeScan.finally(closeOwned);
+        } else {
+          closeOwned();
+        }
+      }
+      return;
+    }
+    this.sharedBridge = undefined;
+    if (this.started && !this.closed && this.pollIntervalMs > 0 && !this.pollTimer) {
+      this.startPollTimer();
+    }
+  }
+
+  private startPollTimer(): void {
+    if (this.pollTimer || this.pollIntervalMs <= 0 || this.closed) return;
+    this.pollTimer = setInterval(() => {
+      if (!this.closed && !this.isSharingServerStore) {
+        void this.scan({ force: true }).catch((err) => {
+          this.host.log('warn', 'pier.usage.node_poll_scan_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    }, this.pollIntervalMs);
+    this.pollTimer.unref?.();
+  }
+
+  private stopPollTimer(): void {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
+  }
+
+  start() {
+    if (this.closed) return;
+    this.started = true;
+    if (this.isSharingServerStore) return;
+    this.startPollTimer();
+  }
+
+  async close() {
+    this.closed = true;
+    this.started = false;
+    this.unsubscribeBridge?.();
+    this.unsubscribeBridge = undefined;
+    this.stopPollTimer();
     if (this.activeScan) {
       await this.activeScan.catch(() => {});
     }
-    this.store.close();
+    this.sharedBridge = undefined;
+    if (this.ownedStore) {
+      this.ownedStore.close();
+      this.ownedStore = undefined;
+    }
   }
 
   private resolveRoots(): PluginRuntimeRoot[] {
@@ -218,12 +313,24 @@ export class UsageNodeCollector {
       }
     }
 
+    if (this.canShareBridge) {
+      const bridge = this.sharedBridge ?? getLocalServerBridge(this.host.stateDir);
+      if (bridge?.store && bridge.scan) {
+        this.sharedBridge = bridge;
+        this.stopPollTimer();
+        const res = await bridge.scan({ full: opts.full });
+        this.lastScanCompletedMs = Date.now();
+        return res;
+      }
+    }
+
     const run = (async () => {
+      const store = this.getActiveStore();
       const roots = this.resolveRoots();
       const providersById = this.getProvidersMap();
       const sessionProviderById = await this.getSessionProviderMap();
       const res = await scanRuntimeRootsIntoStore({
-        store: this.store,
+        store,
         roots,
         deviceId: this.host.deviceId,
         providersById,
@@ -245,8 +352,8 @@ export class UsageNodeCollector {
     }
   }
 
-  getStatus(): UsageNodeStatusResponse {
-    const snap = this.store.getNodeStatusSnapshot();
+  async getStatus(): Promise<UsageNodeStatusResponse> {
+    const snap = await this.getActiveStore().getNodeStatusSnapshot();
     return {
       protocolVersion: 1,
       deviceId: this.host.deviceId,
@@ -283,13 +390,14 @@ export class UsageNodeCollector {
       scanMs = scanRes?.durationMs;
     }
 
-    const delta = this.store.queryDelta({
+    const store = this.getActiveStore();
+    const delta = await store.queryDelta({
       sinceCursor: params.sinceCursor,
       sinceTimestamp: params.sinceTimestamp,
       limit: params.limit,
       maxBytes: params.maxBytes,
     });
-    const status = this.store.getNodeStatusSnapshot();
+    const status = await store.getNodeStatusSnapshot();
     return {
       protocolVersion: 1,
       deviceId: this.host.deviceId,
@@ -314,7 +422,7 @@ export class UsageNodeCollector {
       await this.scan({ force: false, signal });
     }
     const providersById = this.getProvidersMap();
-    return this.store.querySummary(
+    return await this.getActiveStore().querySummary(
       {
         ...params,
         device: undefined,
