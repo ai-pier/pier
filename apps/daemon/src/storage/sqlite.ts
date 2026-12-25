@@ -469,6 +469,9 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     async lastCompletedTimestamps() {
       return store.lastCompletedTimestamps();
     },
+    async completedTurnsSince(sinceIso) {
+      return store.completedTurnsSince(sinceIso);
+    },
     withCollectorLock(fn) {
       return store.withCollectorLock(fn);
     },

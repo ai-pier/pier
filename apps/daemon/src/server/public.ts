@@ -88,7 +88,7 @@ export function registerPublicRoutes({
         .header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
         .header(
           'Access-Control-Allow-Headers',
-          'Authorization, Content-Type, If-None-Match, Last-Event-ID, X-Request-Id',
+          'Authorization, Content-Type, If-Match, If-None-Match, Last-Event-ID, X-Request-Id',
         )
         .header('Access-Control-Max-Age', '600');
       return reply.code(204).send();

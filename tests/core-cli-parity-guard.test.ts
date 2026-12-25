@@ -465,6 +465,8 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
     'Browser/SDK monotonic per-principal session read cursor marker for interactive Web HUDs',
   'GET /api/sessions/topology':
     'Browser/SDK read-only session topology projection with capability metadata for Web plugins',
+  'GET /api/sessions/activity-daily':
+    'Browser/SDK read-only daily completed-turn activity summary for Web dashboards and plugins',
 };
 
 type CliCommandNode = ReturnType<typeof createCoreCliProgram>;

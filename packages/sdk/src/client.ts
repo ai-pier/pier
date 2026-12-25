@@ -3,6 +3,7 @@ import {
   markSessionsReadRequest,
   readPluginStateRequest,
   readQuotaOverviewRequest,
+  readSessionDailyActivityRequest,
   readSessionReadCursorsRequest,
   readSessionTopologyRequest,
   writePluginStateRequest,
@@ -38,6 +39,7 @@ import type {
   PeerMessageReplyMode,
   PermissionMode,
   PierMcpAccess,
+  PluginStateWriteOptions,
   QuestionResponse,
   Receipt,
   RecordExecutionPreset,
@@ -47,6 +49,7 @@ import type {
   ResolveSessionInput,
   SessionArchiveResult,
   SessionArtifact,
+  SessionDailyActivityOptions,
   SessionGrantSummary,
   SessionMention,
   SessionRenameResult,
@@ -87,6 +90,10 @@ export class PierClient extends WorkspaceClient {
   readSessionTopology(options: { sessionIds?: readonly string[]; signal?: AbortSignal } = {}) {
     return readSessionTopologyRequest((path, init) => this.request(path, init), options);
   }
+  /** Read daily completed-turn statistics across visible sessions. */
+  readSessionDailyActivity(options: SessionDailyActivityOptions = {}) {
+    return readSessionDailyActivityRequest((path, init) => this.request(path, init), options);
+  }
   /** Read per-principal plugin KV state (`{ state: null, updatedAt: null }` when unset). */
   readPluginState<T extends Record<string, unknown> = Record<string, unknown>>(
     pluginId: string,
@@ -94,11 +101,11 @@ export class PierClient extends WorkspaceClient {
   ) {
     return readPluginStateRequest<T>((path, init) => this.request(path, init), pluginId, options);
   }
-  /** Persist per-principal plugin KV state (plain JSON object, <= 64 KiB UTF-8). */
+  /** Persist per-principal plugin KV state (plain JSON object, <= 64 KiB UTF-8, optional OCC `expectedRevision`). */
   writePluginState<T extends Record<string, unknown> = Record<string, unknown>>(
     pluginId: string,
     state: T,
-    options: { signal?: AbortSignal } = {},
+    options: PluginStateWriteOptions = {},
   ) {
     return writePluginStateRequest<T>(
       (path, init) => this.request(path, init),

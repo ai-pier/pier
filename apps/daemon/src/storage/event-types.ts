@@ -77,6 +77,11 @@ export interface EventReplayResult {
   rows: StoredEventRow[];
 }
 
+export interface CompletedTurnEvent {
+  session: string;
+  at: string;
+}
+
 export interface EventStorage {
   configureSessionPublicationPolicy?(
     visible: (id: string, cwd: string) => boolean,
@@ -145,6 +150,8 @@ export interface EventStorage {
   page(after: number, sessionId?: string): Promise<StoredEventRow[]>;
   /** Recover the latest `turn.completed` timestamp per session from stored events. */
   lastCompletedTimestamps?(): Promise<Map<string, string>>;
+  /** Query persisted `turn.completed` events recorded at or after `sinceIso`. */
+  completedTurnsSince?(sinceIso: string): Promise<CompletedTurnEvent[]>;
   withCollectorLock<T>(
     fn: () => Promise<T>,
   ): Promise<{ acquired: true; value: T } | { acquired: false }>;
@@ -229,6 +236,7 @@ export type EventStoreInput =
       bounds(): MaybePromise<EventBounds>;
       replay(after: number, sessionId?: string): MaybePromise<EventReplayResult>;
       page(after: number, sessionId?: string): MaybePromise<StoredEventRow[]>;
+      completedTurnsSince?(sinceIso: string): MaybePromise<CompletedTurnEvent[]>;
       withCollectorLock<T>(
         fn: () => Promise<T>,
       ): Promise<{ acquired: true; value: T } | { acquired: false }>;

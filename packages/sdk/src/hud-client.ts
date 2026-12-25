@@ -1,7 +1,10 @@
 import type {
   PierEvent,
   PluginStateRecord,
+  PluginStateWriteOptions,
   QuotaOverviewResponse,
+  SessionDailyActivityOptions,
+  SessionDailyActivityResponse,
   SessionList,
   SessionTopologyInfo,
   SessionTopologyResponse,
@@ -353,7 +356,7 @@ export async function writePluginStateRequest<
   request: RequestFn,
   pluginId: string,
   state: T,
-  options: { signal?: AbortSignal } = {},
+  options: PluginStateWriteOptions = {},
 ): Promise<PluginStateRecord<T>> {
   const id = assertPluginId(pluginId);
   assertSafeJsonObject(state, 0);
@@ -365,10 +368,44 @@ export async function writePluginStateRequest<
   if (bytes > PLUGIN_STATE_MAX_BYTES) {
     throw new Error(`Plugin state exceeds ${PLUGIN_STATE_MAX_BYTES} UTF-8 bytes`);
   }
-  return request<PluginStateRecord<T>>(`/api/plugins/${encodeURIComponent(id)}/state`, {
+  let path = `/api/plugins/${encodeURIComponent(id)}/state`;
+  if (options.expectedRevision !== undefined) {
+    if (!Number.isSafeInteger(options.expectedRevision) || options.expectedRevision < 0) {
+      throw new Error('expectedRevision must be a non-negative safe integer');
+    }
+    path += `?expectedRevision=${options.expectedRevision}`;
+  }
+  return request<PluginStateRecord<T>>(path, {
     signal: options.signal,
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: serialized,
   });
+}
+
+export function readSessionDailyActivityRequest(
+  request: RequestFn,
+  options: SessionDailyActivityOptions = {},
+): Promise<SessionDailyActivityResponse> {
+  const query = new URLSearchParams();
+  if (options.days !== undefined) {
+    if (!Number.isInteger(options.days) || options.days < 1 || options.days > 90) {
+      throw new Error('days must be an integer between 1 and 90');
+    }
+    query.set('days', String(options.days));
+  }
+  if (options.tzOffsetMinutes !== undefined) {
+    if (
+      !Number.isInteger(options.tzOffsetMinutes) ||
+      options.tzOffsetMinutes < -840 ||
+      options.tzOffsetMinutes > 840
+    ) {
+      throw new Error('tzOffsetMinutes must be an integer between -840 and 840');
+    }
+    query.set('tzOffsetMinutes', String(options.tzOffsetMinutes));
+  }
+  const path = query.size
+    ? `/api/sessions/activity-daily?${query}`
+    : '/api/sessions/activity-daily';
+  return request<SessionDailyActivityResponse>(path, { signal: options.signal });
 }

@@ -240,6 +240,7 @@ export function PierSessionOverlay({
             theme={theme}
             locale={locale}
             showHeader={embedProps?.showHeader ?? false}
+            enableQuestions={embedProps?.enableQuestions ?? true}
           />
         </div>
       </div>

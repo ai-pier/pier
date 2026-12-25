@@ -261,17 +261,18 @@ const workspace = await new MattersClient(client).mattersWorkspace();
 
 ### 1. 通用底座契约一览
 
-| 层次                | 能力 / API                                            | 说明                                                                                                                                                                                                               |
-| ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 宿主上下文          | `ctx.createSdkClient()`                               | 直接返回满足 `PierWebSdkClient` 的鉴权客户端，零桥接、零类型断言直传 `usePierSessionHudState` / `usePierLeadRoster` / `usePierQuotaOverview` / `<PierLeadQuickDock>` / `<PierQuotaPanel>` / `<PierSessionOverlay>` |
-| 浮层返回栈          | `ctx.pushOverlayLayer(onDismiss)`                     | 接入桌面端 LIFO `Escape` 键栈与移动端返回手势，返回清理函数                                                                                                                                                        |
-| 实时事件流          | `ctx.onEvent(fn)` / `ctx.onPluginEvent(key, fn)`      | 复用宿主主 SSE 流，增量接收 `session.activity`、`turn.completed`、`session.read_cursors.updated` 与插件事件                                                                                                        |
-| 会话已读游标        | `GET/POST /api/sessions/read-cursors`                 | 每主体持久单调游标，`client.readSessionReadCursors()` / `client.markSessionsRead()`                                                                                                                                |
-| 会话拓扑只读投影    | `GET /api/sessions/topology`                          | 返回 `{ available, hasProvider, providerCount, reason?, items }`，按当前主体可见会话过滤并防原型污染                                                                                                               |
-| 额度概览能力探测    | `GET /api/quota/overview`                             | 返回 `{ items, available, hasProvider, supportedChannelCount, emptyReason? }`，精确区分 `no_provider` / `no_supported_channel` / `empty`                                                                           |
-| 活动工具与工作阶段  | `Session.activity.activeTool` + `classifyWorkPhase()` | 仅暴露 ≤64 字符脱敏工具名（零路径/参数/密钥）；`@ai-pier/sdk` 导出纯函数 `classifyWorkPhase(activeTool, focusText)` 返回 `'research' \| 'build' \| 'verify'`                                                       |
-| 每主体插件状态 KV   | `GET/PUT /api/plugins/:id/state`                      | SQLite/PostgreSQL 双对称持久化，按 `(principal_id, plugin_id)` 隔离，仅限已启用插件 ID，纯 JSON 对象且 UTF-8 ≤ 64 KB（超限 413，Share 访客 403）                                                                   |
-| HUD 原语与折叠 Dock | `@ai-pier/react` / `@ai-pier/vue`                     | `usePierSessionHudState` / `usePierLeadRoster` / `usePierQuotaOverview`（Vue 3 composables 零 React 依赖）、`<PierHudStrip>`、`<PierLeadQuickDock collapsible />`、`<PierQuotaPanel>`、`<PierSessionOverlay>`      |
+| 层次                | 能力 / API                                            | 说明                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 宿主上下文          | `ctx.createSdkClient()`                               | 直接返回满足 `PierWebSdkClient` 的鉴权客户端，零桥接、零类型断言直传 `usePierSessionHudState` / `usePierLeadRoster` / `usePierQuotaOverview` / `<PierLeadQuickDock>` / `<PierQuotaPanel>` / `<PierSessionOverlay>`                                                                                                                                                     |
+| 浮层返回栈          | `ctx.pushOverlayLayer(onDismiss)`                     | 接入桌面端 LIFO `Escape` 键栈与移动端返回手势，返回清理函数                                                                                                                                                                                                                                                                                                            |
+| 实时事件流          | `ctx.onEvent(fn)` / `ctx.onPluginEvent(key, fn)`      | 复用宿主主 SSE 流，增量接收 `session.activity`、`turn.completed`、`session.read_cursors.updated` 与插件事件                                                                                                                                                                                                                                                            |
+| 会话已读游标        | `GET/POST /api/sessions/read-cursors`                 | 每主体持久单调游标，`client.readSessionReadCursors()` / `client.markSessionsRead()`                                                                                                                                                                                                                                                                                    |
+| 按日完成统计        | `GET /api/sessions/activity-daily`                    | 只读查询 `days`（1..90，默认 14）与 `tzOffsetMinutes`（-840..840，相对 UTC 偏移分钟数，如东八区 `+480`，即 `-new Date().getTimezoneOffset()`），按当前主体可见会话过滤并补齐连续日期零值，Share 访客 403；`client.readSessionDailyActivity()`                                                                                                                          |
+| 会话拓扑只读投影    | `GET /api/sessions/topology`                          | 返回 `{ available, hasProvider, providerCount, reason?, items }`，按当前主体可见会话过滤并防原型污染                                                                                                                                                                                                                                                                   |
+| 额度概览能力探测    | `GET /api/quota/overview`                             | 返回 `{ items, available, hasProvider, supportedChannelCount, emptyReason? }`，精确区分 `no_provider` / `no_supported_channel` / `empty`                                                                                                                                                                                                                               |
+| 活动工具与工作阶段  | `Session.activity.activeTool` + `classifyWorkPhase()` | 仅暴露 ≤64 字符脱敏工具名（零路径/参数/密钥）；`@ai-pier/sdk` 导出纯函数 `classifyWorkPhase(activeTool, focusText)` 返回 `'research' \| 'build' \| 'verify'`                                                                                                                                                                                                           |
+| 每主体插件状态 KV   | `GET/PUT /api/plugins/:id/state`                      | SQLite/PostgreSQL 双对称持久化，按 `(principal_id, plugin_id)` 隔离，仅限已启用插件 ID，纯 JSON 对象且 UTF-8 ≤ 64 KB（超限 413，Share 访客 403）；支持 `?expectedRevision` / `If-Match` 乐观并发控制（版本不匹配返回 `409 plugin_state_conflict` 及最新 `currentRevision`/`currentState`，配合 `readPluginStateConflict` / `isPluginStateConflictError` 自动合并重试） |
+| HUD 原语与折叠 Dock | `@ai-pier/react` / `@ai-pier/vue`                     | `usePierSessionHudState` / `usePierLeadRoster` / `usePierQuotaOverview`（Vue 3 composables 零 React 依赖）、`<PierHudStrip>`、`<PierLeadQuickDock collapsible />`、`<PierQuotaPanel>`、`<PierSessionOverlay>`（默认开启原生提问卡 `enableQuestions: true`，可传 `embedProps={{ enableQuestions: false }}` 关闭）                                                       |
 
 ### 2. 可选插件能力感知、优雅降级与清晰告知
 
@@ -301,33 +302,104 @@ const workspace = await new MattersClient(client).mattersWorkspace();
 | `--pier-hud-radius-sm` / `-md` / `-lg`           | `var(--pier-radius-*)`                             | 圆角层级                         |
 | `--pier-hud-shadow` / `-lg`                      | `var(--pier-shadow-md)` / `-lg`                    | 阴影层级                         |
 
-### 4. 纯前端自定义 WorkspaceView Starter 模板（约 150 行）
+### 4. 纯前端自定义 WorkspaceView 完整可构建 Starter 模板（5 文件）
 
-目录结构仅需 `package.json` + `src/web.tsx`（纯前端 0 后端代码）：
+无需编写任何后端代码，仅需以下 5 个文件即可直接 `npm install && npm run build` 并在本地安装运行：
+
+- `package.json`：标准 ESM 入口 `"exports": "./index.js"`、完整依赖与 `esbuild` 打包脚本（含 `--jsx=automatic` 与独立 CSS 打包）
+- `tsconfig.json`：独立 JSX 与 NodeNext 类型检查配置
+- `index.js`：真实 `PierPlugin v1` 清单入口，使用 `fileURLToPath(new URL(..., import.meta.url))` 导出绝对路径 `entryFile` / `cssFile`
+- `src/style.css`：首行 `@import '@ai-pier/react/primitives.css';` 保证独立插件样式完整自包含
+- `src/web.tsx`：完整交互示例（点击卡片/Dock 统一自动标已读 + `<PierSessionOverlay>` 默认原生提问卡 + `expectedRevision` 409 冲突合并重试 + `readSessionDailyActivity` 按日完成统计）
 
 ```json
+// package.json
 {
   "name": "pier-plugin-studio-board",
   "version": "0.1.0",
   "type": "module",
-  "pierPlugin": {
-    "id": "studio-board",
-    "name": "Studio Board",
-    "version": "0.1.0",
-    "web": { "entryFile": "./dist/web.js", "cssFile": "./dist/web.css" }
+  "exports": "./index.js",
+  "dependencies": {
+    "@ai-pier/core": "latest",
+    "@ai-pier/react": "latest",
+    "@ai-pier/sdk": "latest",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
   },
   "scripts": {
-    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --outfile=dist/web.js"
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --outfile=dist/web.js && esbuild src/style.css --bundle --outfile=dist/style.css"
   }
+}
+```
+
+```json
+// tsconfig.json
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}
+```
+
+```js
+// index.js — 真实 PierPlugin v1 ESM 入口（web.entryFile / cssFile 必须为绝对路径）
+import { fileURLToPath } from 'node:url';
+
+export default {
+  protocolVersion: 1,
+  id: 'studio-board',
+  name: 'Studio Board',
+  version: '0.1.0',
+  web: {
+    entryFile: fileURLToPath(new URL('./dist/web.js', import.meta.url)),
+    cssFile: fileURLToPath(new URL('./dist/style.css', import.meta.url)),
+  },
+};
+```
+
+```css
+/* src/style.css — 首行引入通用原语样式，确保独立插件样式自包含 */
+@import '@ai-pier/react/primitives.css';
+
+.studio-board-root {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  --pier-hud-radius-md: 14px;
+}
+
+.studio-board-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
 }
 ```
 
 ```tsx
 // src/web.tsx — 纯前端自定义风格 WorkspaceView 插件完整 Starter
 import { createRoot } from 'react-dom/client';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PierWebPluginHost, PierWorkspaceViewContext } from '@ai-pier/core/plugin';
-import { classifyWorkPhase } from '@ai-pier/sdk';
+import {
+  classifyWorkPhase,
+  isPluginStateConflictError,
+  readPluginStateConflict,
+  type SessionDailyActivityResponse,
+} from '@ai-pier/sdk';
 import {
   PierLeadQuickDock,
   PierQuotaPanel,
@@ -335,11 +407,9 @@ import {
   usePierLeadRoster,
   usePierQuotaOverview,
 } from '@ai-pier/react';
-import '@ai-pier/react/primitives.css';
 
 type BoardPrefs = {
   dockCollapsed?: boolean;
-  compactQuota?: boolean;
 };
 
 const PLUGIN_ID = 'studio-board';
@@ -348,6 +418,8 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
   const [client] = useState(() => ctx.createSdkClient!());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const revisionRef = useRef<number>(0);
+  const [daily, setDaily] = useState<SessionDailyActivityResponse | null>(null);
   const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
 
   // 1) visibilitychange 零空转守卫：标签页隐藏时停止自定义动画/副定时器
@@ -357,13 +429,15 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // 2) 零后端持久化：按当前登录主体读写 <= 64 KB JSON 偏好
+  // 2) 零后端持久化：读取当前状态与版本号 revision（用于乐观并发写保护）
   useEffect(() => {
     let alive = true;
     void client
       .readPluginState<BoardPrefs>(PLUGIN_ID)
       .then((res) => {
-        if (alive && res.state?.dockCollapsed !== undefined) {
+        if (!alive) return;
+        revisionRef.current = res.revision ?? 0;
+        if (res.state?.dockCollapsed !== undefined) {
           setCollapsed(Boolean(res.state.dockCollapsed));
         }
       })
@@ -373,12 +447,50 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
     };
   }, [client]);
 
+  // 3) 乐观并发写（OCC）：携带 expectedRevision，遇 409 冲突时自动合并最新状态并重试一次
+  const savePrefs = useCallback(
+    async (patch: Partial<BoardPrefs>) => {
+      const next: BoardPrefs = { dockCollapsed: collapsed, ...patch };
+      try {
+        const saved = await client.writePluginState<BoardPrefs>(PLUGIN_ID, next, {
+          expectedRevision: revisionRef.current,
+        });
+        revisionRef.current = saved.revision ?? revisionRef.current + 1;
+      } catch (error) {
+        if (!isPluginStateConflictError(error)) return;
+        const conflict = readPluginStateConflict<BoardPrefs>(error);
+        if (!conflict) return;
+        const merged: BoardPrefs = { ...(conflict.currentState ?? {}), ...patch };
+        const retried = await client.writePluginState<BoardPrefs>(PLUGIN_ID, merged, {
+          expectedRevision: conflict.currentRevision,
+        });
+        revisionRef.current = retried.revision ?? conflict.currentRevision + 1;
+      }
+    },
+    [client, collapsed],
+  );
+
   const handleCollapsedChange = (next: boolean) => {
     setCollapsed(next);
-    void client.writePluginState<BoardPrefs>(PLUGIN_ID, { dockCollapsed: next }).catch(() => {});
+    void savePrefs({ dockCollapsed: next });
   };
 
-  // 3) 零桥接直传 ctx.createSdkClient()，自动消费已读游标、拓扑与能力状态
+  // 4) 按日完成统计：使用 -new Date().getTimezoneOffset() 传入相对 UTC 偏移分钟数（如东八区 +480）
+  useEffect(() => {
+    if (!visible) return;
+    const ac = new AbortController();
+    void client
+      .readSessionDailyActivity({
+        days: 14,
+        tzOffsetMinutes: -new Date().getTimezoneOffset(),
+        signal: ac.signal,
+      })
+      .then((res) => setDaily(res))
+      .catch(() => {});
+    return () => ac.abort();
+  }, [client, visible]);
+
+  // 5) 零桥接直传 ctx.createSdkClient()，自动消费已读游标、拓扑与能力状态
   const quota = usePierQuotaOverview({ client, locale: ctx.locale, enabled: visible });
   const roster = usePierLeadRoster({
     client,
@@ -387,18 +499,18 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
     enabled: visible,
   });
 
+  // 6) 统一会话打开入口：无论点击自绘卡片还是 Dock，均同步标已读（消除跨端红点）并打开浮层
+  const openSession = useCallback(
+    (id: string) => {
+      setActiveId(id);
+      void roster.markRead(id);
+    },
+    [roster],
+  );
+
   return (
-    <div
-      data-pier-hud=""
-      data-pier-theme={ctx.theme}
-      style={{
-        display: 'grid',
-        gap: 12,
-        padding: 16,
-        ['--pier-hud-radius-md' as string]: '14px',
-      }}
-    >
-      {/* 4) 移动端一键折叠 Dock + 拓扑能力感知降级 */}
+    <div data-pier-hud="" data-pier-theme={ctx.theme} className="studio-board-root">
+      {/* 7) 移动端一键折叠 Dock + 拓扑能力感知降级 */}
       <PierLeadQuickDock
         entries={roster.entries}
         counts={roster.counts}
@@ -408,21 +520,22 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
         collapsible
         collapsed={collapsed}
         onCollapsedChange={handleCollapsedChange}
-        onSelectSession={(id) => setActiveId(id)}
+        onSelectSession={openSession}
         onMarkRead={(id) => roster.markRead(id)}
         onMarkAllRead={(ids) => roster.markAllRead(ids)}
         locale={ctx.locale}
         theme={ctx.theme}
       />
 
-      {/* 5) 业务卡片区：利用 activeTool + classifyWorkPhase 渲染零 Token 阶段标签 */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
-          gap: 10,
-        }}
-      >
+      {/* 8) 近 14 天完成统计摘要 */}
+      {daily ? (
+        <div className="pier-hud-capability-hint">
+          近 {daily.days} 天累计完成 {daily.totalCompletedTurns} 轮（活跃 {daily.activeDays} 天）
+        </div>
+      ) : null}
+
+      {/* 9) 业务卡片区：利用 activeTool + classifyWorkPhase 渲染零 Token 阶段标签 */}
+      <div className="studio-board-cards">
         {roster.entries.map((entry) => {
           const phase = classifyWorkPhase(
             entry.session.activity.activeTool,
@@ -432,7 +545,7 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
             <button
               key={entry.id}
               type="button"
-              onClick={() => setActiveId(entry.id)}
+              onClick={() => openSession(entry.id)}
               style={{ textAlign: 'left', padding: 12, borderRadius: 10 }}
             >
               <strong>{entry.session.customTitle || entry.session.title}</strong>
@@ -445,11 +558,11 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
         })}
       </div>
 
-      {/* 6) 额度面板：无额度提供方或无支持通道时平滑降级为空态引导，绝不显示假 0% */}
+      {/* 10) 额度面板：无额度提供方或无支持通道时平滑降级为空态引导，绝不显示假 0% */}
       <PierQuotaPanel
         snapshot={quota}
         sessions={roster.entries}
-        onSelectSession={(id) => setActiveId(id)}
+        onSelectSession={openSession}
         onRefresh={() => quota.refresh()}
         locale={ctx.locale}
         theme={ctx.theme}
@@ -462,7 +575,7 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
         )}
       />
 
-      {/* 7) 最佳实践：将 <PierSessionOverlay> 挂在稳定顶层，绝不挂在会被快照重排卸载的子卡片树内 */}
+      {/* 11) 最佳实践：将 <PierSessionOverlay> 挂在稳定顶层；原生提问卡已默认开启（enableQuestions: true） */}
       <PierSessionOverlay
         open={activeId !== null}
         sessionId={activeId ?? ''}
@@ -497,12 +610,12 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-本地打包与安装调试命令：
+本地构建与安装调试命令：
 
 ```bash
-pnpm run build
-pier plugin install ./
-pier daemon restart
+npm install && npm run build
+pier plugin add ./ --local
+pier connect --restart
 ```
 
 > **关键防坑提示**：务必将 `<PierSessionOverlay />` 挂载在视图根组件（如上例 `StudioBoardApp` 顶层），**不要**挂在会随 `roster.entries` 快照排序重排或筛选切换而被卸载的子卡片组件内部；否则会话状态变化触发卡片重排时，浮层会意外销毁并丢失草稿输入与返回栈状态。

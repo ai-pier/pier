@@ -10,6 +10,7 @@ import type {
   PermissionMode,
   PierEvent,
   PluginStateRecord,
+  PluginStateWriteOptions,
   ProviderProfile,
   QuestionResponse,
   QuotaOverviewResponse,
@@ -19,6 +20,8 @@ import type {
   ReplySettings,
   RuntimeSource,
   SessionArtifact,
+  SessionDailyActivityOptions,
+  SessionDailyActivityResponse,
   SessionList,
   SessionMention,
   SessionTopologyResponse,
@@ -106,6 +109,9 @@ export interface PierWebSdkClient {
     sessionIds?: readonly string[];
     signal?: AbortSignal;
   }): Promise<SessionTopologyResponse>;
+  readSessionDailyActivity(
+    options?: SessionDailyActivityOptions,
+  ): Promise<SessionDailyActivityResponse>;
   readPluginState<T extends Record<string, unknown> = Record<string, unknown>>(
     pluginId: string,
     options?: { signal?: AbortSignal },
@@ -113,7 +119,7 @@ export interface PierWebSdkClient {
   writePluginState<T extends Record<string, unknown> = Record<string, unknown>>(
     pluginId: string,
     state: T,
-    options?: { signal?: AbortSignal },
+    options?: PluginStateWriteOptions,
   ): Promise<PluginStateRecord<T>>;
   subscribe(
     onEvent: (event: PierEvent) => void,

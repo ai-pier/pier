@@ -5,6 +5,7 @@ import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
 import { registerQuotaOverviewRoutes } from './server/quota-overview.ts';
 import { registerReadCursorRoutes } from './server/read-cursors.ts';
 import { registerSessionTopologyRoutes } from './server/session-topology.ts';
+import { registerSessionActivityDailyRoutes } from './server/session-activity-daily.ts';
 import { registerPluginStateRoutes } from './server/plugin-state.ts';
 import { createSessionSummaryProjector } from './server/session-summary-projector.ts';
 import { randomUUID } from 'node:crypto';
@@ -585,6 +586,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerCatalogRoutes(api, context);
       registerReadCursorRoutes(api, context);
       registerSessionTopologyRoutes(api, context);
+      registerSessionActivityDailyRoutes(api, context);
       registerPluginStateRoutes(api, context);
       registerSessionResolveRoutes(api, context);
       registerQuotaAttributionRoutes(api, context);

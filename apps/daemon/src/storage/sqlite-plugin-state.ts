@@ -1,10 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { PluginStateRecord } from '@ai-pier/core';
 import {
+  createPluginStateConflictError,
+  normalizeExpectedRevision,
   normalizePluginStateId,
   normalizePluginStatePrincipal,
   parseStoredPluginState,
   validateAndSerializePluginState,
+  type PluginStateSetOptions,
   type PluginStateStore,
 } from './plugin-state-store.ts';
 
@@ -53,18 +56,37 @@ export class SqlitePluginStateStore implements PluginStateStore {
     principalId: string,
     pluginId: string,
     state: Record<string, unknown>,
+    options?: PluginStateSetOptions,
   ): Promise<PluginStateRecord> {
     const principal = normalizePluginStatePrincipal(principalId);
     const id = normalizePluginStateId(pluginId);
+    const expectedRevision = normalizeExpectedRevision(options?.expectedRevision);
     const { json, sanitized } = validateAndSerializePluginState(state);
     const now = new Date().toISOString();
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db
-        .prepare(`SELECT revision FROM plugin_state_kv WHERE principal_id = ? AND plugin_id = ?`)
-        .get(principal, id) as { revision?: number } | undefined;
-      const nextRevision = (existing?.revision ? Number(existing.revision) : 0) + 1;
+        .prepare(
+          `SELECT state_json, updated_at, revision
+           FROM plugin_state_kv
+           WHERE principal_id = ? AND plugin_id = ?`,
+        )
+        .get(principal, id) as
+        | { state_json: string; updated_at: string; revision: number }
+        | undefined;
+      const currentRevision = existing ? Number(existing.revision) : 0;
+      if (expectedRevision !== undefined && currentRevision !== expectedRevision) {
+        const currentRecord: PluginStateRecord = existing
+          ? {
+              state: parseStoredPluginState(existing.state_json),
+              updatedAt: existing.updated_at,
+              revision: currentRevision,
+            }
+          : { state: null, updatedAt: null, revision: 0 };
+        throw createPluginStateConflictError(currentRecord);
+      }
+      const nextRevision = currentRevision + 1;
       this.db
         .prepare(
           `INSERT INTO plugin_state_kv (principal_id, plugin_id, state_json, updated_at, revision)

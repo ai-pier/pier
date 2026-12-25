@@ -8,6 +8,53 @@ import {
 } from '../storage/plugin-state-store.ts';
 import type { ServerContext } from '../server.ts';
 
+const NON_NEGATIVE_INT_RE = /^(?:0|[1-9]\d*)$/;
+
+function parseNonNegativeRevisionString(raw: string, sourceLabel: string): number {
+  const trimmed = raw.trim();
+  if (!NON_NEGATIVE_INT_RE.test(trimmed)) {
+    throw new PierError('invalid_request', `${sourceLabel} 必须为非负整数。`, 400);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new PierError('invalid_request', `${sourceLabel} 必须为安全非负整数。`, 400);
+  }
+  return value;
+}
+
+function parseIfMatchRevision(headerValue: string | string[] | undefined): number | undefined {
+  if (headerValue === undefined) return undefined;
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new PierError('invalid_request', 'If-Match 请求头不能为空。', 400);
+  }
+  const withoutWeak = trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+  const unwrapped =
+    withoutWeak.length >= 2 && withoutWeak.startsWith('"') && withoutWeak.endsWith('"')
+      ? withoutWeak.slice(1, -1).trim()
+      : withoutWeak;
+  return parseNonNegativeRevisionString(unwrapped, 'If-Match');
+}
+
+function resolveExpectedRevision(
+  queryValue: unknown,
+  ifMatchHeader: string | string[] | undefined,
+): number | undefined {
+  let fromQuery: number | undefined;
+  if (queryValue !== undefined) {
+    if (typeof queryValue !== 'string') {
+      throw new PierError('invalid_request', 'expectedRevision 必须为非负整数。', 400);
+    }
+    fromQuery = parseNonNegativeRevisionString(queryValue, 'expectedRevision');
+  }
+  const fromHeader = parseIfMatchRevision(ifMatchHeader);
+  if (fromQuery !== undefined && fromHeader !== undefined && fromQuery !== fromHeader) {
+    throw new PierError('invalid_request', 'expectedRevision 与 If-Match 版本号不一致。', 400);
+  }
+  return fromQuery ?? fromHeader;
+}
+
 export function registerPluginStateRoutes(
   api: FastifyInstance,
   { journal, shareGrants, principals, registry }: ServerContext,
@@ -64,7 +111,7 @@ export function registerPluginStateRoutes(
       },
     );
 
-    scoped.put<{ Params: { id: string } }>(
+    scoped.put<{ Params: { id: string }; Querystring: { expectedRevision?: string } }>(
       '/plugins/:id/state',
       {
         bodyLimit: PLUGIN_STATE_MAX_BYTES * 2,
@@ -81,10 +128,19 @@ export function registerPluginStateRoutes(
             503,
           );
         }
+        const expectedRevision = resolveExpectedRevision(
+          req.query?.expectedRevision,
+          req.headers['if-match'],
+        );
         const { sanitized } = validateAndSerializePluginState(req.body);
         const principal = principals.get(req);
         const principalId = normalizePluginStatePrincipal(principal?.id);
-        return journal.pluginState.set(principalId, pluginId, sanitized);
+        return journal.pluginState.set(
+          principalId,
+          pluginId,
+          sanitized,
+          expectedRevision !== undefined ? { expectedRevision } : undefined,
+        );
       },
     );
   });

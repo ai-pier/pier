@@ -261,17 +261,18 @@ If you are building a custom dashboard, workspace view, triage board, or themed 
 
 ### 1. Generic Host & SDK Contract Overview
 
-| Layer                             | Capability / API                                      | Description                                                                                                                                                                                                                                      |
-| --------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Host context                      | `ctx.createSdkClient()`                               | Returns an authenticated `PierWebSdkClient` ready to pass directly (zero casts, zero adapters) into `usePierSessionHudState`, `usePierLeadRoster`, `usePierQuotaOverview`, `<PierLeadQuickDock>`, `<PierQuotaPanel>`, and `<PierSessionOverlay>` |
-| Overlay stack                     | `ctx.pushOverlayLayer(onDismiss)`                     | Integrates overlays/drawers with desktop LIFO `Escape` handling and mobile back navigation                                                                                                                                                       |
-| Live SSE stream                   | `ctx.onEvent(fn)` / `ctx.onPluginEvent(key, fn)`      | Reuses the host's main SSE connection for incremental `session.activity`, `turn.completed`, `session.read_cursors.updated`, and plugin events                                                                                                    |
-| Read cursors                      | `GET/POST /api/sessions/read-cursors`                 | Durable per-principal monotonic read watermarks (`client.readSessionReadCursors()` / `client.markSessionsRead()`)                                                                                                                                |
-| Read-only topology                | `GET /api/sessions/topology`                          | Returns `{ available, hasProvider, providerCount, reason?, items }`, filtered to the caller's visible sessions with prototype-pollution protection                                                                                               |
-| Quota capability meta             | `GET /api/quota/overview`                             | Returns `{ items, available, hasProvider, supportedChannelCount, emptyReason? }`, cleanly distinguishing `no_provider`, `no_supported_channel`, and `empty`                                                                                      |
-| Active tool & work phase          | `Session.activity.activeTool` + `classifyWorkPhase()` | Exposes only a sanitized tool name (<= 64 chars, never paths/args/secrets); `@ai-pier/sdk` exports pure zero-token `classifyWorkPhase(activeTool, focusText)` returning `'research' \| 'build' \| 'verify'`                                      |
-| Per-principal plugin KV           | `GET/PUT /api/plugins/:id/state`                      | Symmetric SQLite + PostgreSQL persistence keyed by `(principal_id, plugin_id)`, enabled-plugin validation, plain JSON object <= 64 KiB UTF-8 (`413` on overflow, `403` for share guests)                                                         |
-| HUD primitives & collapsible dock | `@ai-pier/react` / `@ai-pier/vue`                     | `usePierSessionHudState`, `usePierLeadRoster`, `usePierQuotaOverview` (Vue 3 composables have zero React dependency), `<PierHudStrip>`, `<PierLeadQuickDock collapsible />`, `<PierQuotaPanel>`, `<PierSessionOverlay>`                          |
+| Layer                             | Capability / API                                      | Description                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Host context                      | `ctx.createSdkClient()`                               | Returns an authenticated `PierWebSdkClient` ready to pass directly (zero casts, zero adapters) into `usePierSessionHudState`, `usePierLeadRoster`, `usePierQuotaOverview`, `<PierLeadQuickDock>`, `<PierQuotaPanel>`, and `<PierSessionOverlay>`                                                                                                                                                              |
+| Overlay stack                     | `ctx.pushOverlayLayer(onDismiss)`                     | Integrates overlays/drawers with desktop LIFO `Escape` handling and mobile back navigation                                                                                                                                                                                                                                                                                                                    |
+| Live SSE stream                   | `ctx.onEvent(fn)` / `ctx.onPluginEvent(key, fn)`      | Reuses the host's main SSE connection for incremental `session.activity`, `turn.completed`, `session.read_cursors.updated`, and plugin events                                                                                                                                                                                                                                                                 |
+| Read cursors                      | `GET/POST /api/sessions/read-cursors`                 | Durable per-principal monotonic read watermarks (`client.readSessionReadCursors()` / `client.markSessionsRead()`)                                                                                                                                                                                                                                                                                             |
+| Daily completed activity          | `GET /api/sessions/activity-daily`                    | Read-only trailing daily summary (`days` 1..90 default 14, `tzOffsetMinutes` -840..840 signed offset from UTC such as `+480` for UTC+8 / `-new Date().getTimezoneOffset()`), filtered to caller-visible sessions, zero-filled, `403` for share guests (`client.readSessionDailyActivity()`)                                                                                                                   |
+| Read-only topology                | `GET /api/sessions/topology`                          | Returns `{ available, hasProvider, providerCount, reason?, items }`, filtered to the caller's visible sessions with prototype-pollution protection                                                                                                                                                                                                                                                            |
+| Quota capability meta             | `GET /api/quota/overview`                             | Returns `{ items, available, hasProvider, supportedChannelCount, emptyReason? }`, cleanly distinguishing `no_provider`, `no_supported_channel`, and `empty`                                                                                                                                                                                                                                                   |
+| Active tool & work phase          | `Session.activity.activeTool` + `classifyWorkPhase()` | Exposes only a sanitized tool name (<= 64 chars, never paths/args/secrets); `@ai-pier/sdk` exports pure zero-token `classifyWorkPhase(activeTool, focusText)` returning `'research' \| 'build' \| 'verify'`                                                                                                                                                                                                   |
+| Per-principal plugin KV           | `GET/PUT /api/plugins/:id/state`                      | Symmetric SQLite + PostgreSQL persistence keyed by `(principal_id, plugin_id)`, enabled-plugin validation, plain JSON object <= 64 KiB UTF-8 (`413` on overflow, `403` for share guests); supports `?expectedRevision` / `If-Match` optimistic concurrency control (`409 plugin_state_conflict` with `currentRevision`/`currentState`, plus `readPluginStateConflict` / `isPluginStateConflictError` helpers) |
+| HUD primitives & collapsible dock | `@ai-pier/react` / `@ai-pier/vue`                     | `usePierSessionHudState`, `usePierLeadRoster`, `usePierQuotaOverview` (Vue 3 composables have zero React dependency), `<PierHudStrip>`, `<PierLeadQuickDock collapsible />`, `<PierQuotaPanel>`, `<PierSessionOverlay>` (native question cards enabled by default via `enableQuestions: true`; opt out with `embedProps={{ enableQuestions: false }}`)                                                        |
 
 ### 2. Optional Plugin Capability Awareness, Graceful Degradation & Clear Guidance
 
@@ -301,33 +302,104 @@ Override any of these variables on your `[data-pier-hud]` container to theme eve
 | `--pier-hud-radius-sm` / `-md` / `-lg`           | `var(--pier-radius-*)`                             | Border radius scale                                      |
 | `--pier-hud-shadow` / `-lg`                      | `var(--pier-shadow-md)` / `-lg`                    | Elevation shadow scale                                   |
 
-### 4. Pure-Frontend Custom WorkspaceView Starter Template (~150 Lines)
+### 4. Complete Buildable Pure-Frontend WorkspaceView Starter (5 Files)
 
-All you need is `package.json` + `src/web.tsx` (zero backend code):
+No backend code is required. The 5 files below build directly with `npm install && npm run build` and install locally into your Pier daemon:
+
+- `package.json`: standard ESM `"exports": "./index.js"`, full dependencies, and `esbuild` build script (with `--jsx=automatic` and CSS bundling)
+- `tsconfig.json`: standalone JSX (`"react-jsx"`) and `NodeNext` type-checking config
+- `index.js`: real `PierPlugin v1` ESM entry exporting absolute `web.entryFile` and `web.cssFile` paths via `fileURLToPath(new URL(..., import.meta.url))`
+- `src/style.css`: starts with `@import '@ai-pier/react/primitives.css';` so standalone plugin styles are self-contained
+- `src/web.tsx`: complete interactive example (unified `openSession` marking read on custom card & dock clicks + `<PierSessionOverlay>` with native question cards enabled by default + `expectedRevision` 409 OCC merge-and-retry + `readSessionDailyActivity`)
 
 ```json
+// package.json
 {
   "name": "pier-plugin-studio-board",
   "version": "0.1.0",
   "type": "module",
-  "pierPlugin": {
-    "id": "studio-board",
-    "name": "Studio Board",
-    "version": "0.1.0",
-    "web": { "entryFile": "./dist/web.js", "cssFile": "./dist/web.css" }
+  "exports": "./index.js",
+  "dependencies": {
+    "@ai-pier/core": "latest",
+    "@ai-pier/react": "latest",
+    "@ai-pier/sdk": "latest",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
   },
   "scripts": {
-    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --outfile=dist/web.js"
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --jsx=automatic --outfile=dist/web.js && esbuild src/style.css --bundle --outfile=dist/style.css"
   }
+}
+```
+
+```json
+// tsconfig.json
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}
+```
+
+```js
+// index.js — Real PierPlugin v1 ESM entry (web.entryFile / cssFile must be absolute paths)
+import { fileURLToPath } from 'node:url';
+
+export default {
+  protocolVersion: 1,
+  id: 'studio-board',
+  name: 'Studio Board',
+  version: '0.1.0',
+  web: {
+    entryFile: fileURLToPath(new URL('./dist/web.js', import.meta.url)),
+    cssFile: fileURLToPath(new URL('./dist/style.css', import.meta.url)),
+  },
+};
+```
+
+```css
+/* src/style.css — Import shared primitive styles first so standalone bundles are self-contained */
+@import '@ai-pier/react/primitives.css';
+
+.studio-board-root {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  --pier-hud-radius-md: 14px;
+}
+
+.studio-board-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
 }
 ```
 
 ```tsx
 // src/web.tsx — Pure-frontend custom WorkspaceView plugin starter
 import { createRoot } from 'react-dom/client';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PierWebPluginHost, PierWorkspaceViewContext } from '@ai-pier/core/plugin';
-import { classifyWorkPhase } from '@ai-pier/sdk';
+import {
+  classifyWorkPhase,
+  isPluginStateConflictError,
+  readPluginStateConflict,
+  type SessionDailyActivityResponse,
+} from '@ai-pier/sdk';
 import {
   PierLeadQuickDock,
   PierQuotaPanel,
@@ -335,11 +407,9 @@ import {
   usePierLeadRoster,
   usePierQuotaOverview,
 } from '@ai-pier/react';
-import '@ai-pier/react/primitives.css';
 
 type BoardPrefs = {
   dockCollapsed?: boolean;
-  compactQuota?: boolean;
 };
 
 const PLUGIN_ID = 'studio-board';
@@ -348,6 +418,8 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
   const [client] = useState(() => ctx.createSdkClient!());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const revisionRef = useRef<number>(0);
+  const [daily, setDaily] = useState<SessionDailyActivityResponse | null>(null);
   const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
 
   // 1) Zero-idle guard: park animations and background work when tab is hidden
@@ -357,13 +429,15 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // 2) Zero-backend persistence: per-principal <= 64 KiB JSON preferences
+  // 2) Zero-backend persistence: load saved state & revision for optimistic concurrency control
   useEffect(() => {
     let alive = true;
     void client
       .readPluginState<BoardPrefs>(PLUGIN_ID)
       .then((res) => {
-        if (alive && res.state?.dockCollapsed !== undefined) {
+        if (!alive) return;
+        revisionRef.current = res.revision ?? 0;
+        if (res.state?.dockCollapsed !== undefined) {
           setCollapsed(Boolean(res.state.dockCollapsed));
         }
       })
@@ -373,12 +447,50 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
     };
   }, [client]);
 
+  // 3) Optimistic concurrency write (OCC): send expectedRevision; on 409 conflict, merge & retry once
+  const savePrefs = useCallback(
+    async (patch: Partial<BoardPrefs>) => {
+      const next: BoardPrefs = { dockCollapsed: collapsed, ...patch };
+      try {
+        const saved = await client.writePluginState<BoardPrefs>(PLUGIN_ID, next, {
+          expectedRevision: revisionRef.current,
+        });
+        revisionRef.current = saved.revision ?? revisionRef.current + 1;
+      } catch (error) {
+        if (!isPluginStateConflictError(error)) return;
+        const conflict = readPluginStateConflict<BoardPrefs>(error);
+        if (!conflict) return;
+        const merged: BoardPrefs = { ...(conflict.currentState ?? {}), ...patch };
+        const retried = await client.writePluginState<BoardPrefs>(PLUGIN_ID, merged, {
+          expectedRevision: conflict.currentRevision,
+        });
+        revisionRef.current = retried.revision ?? conflict.currentRevision + 1;
+      }
+    },
+    [client, collapsed],
+  );
+
   const handleCollapsedChange = (next: boolean) => {
     setCollapsed(next);
-    void client.writePluginState<BoardPrefs>(PLUGIN_ID, { dockCollapsed: next }).catch(() => {});
+    void savePrefs({ dockCollapsed: next });
   };
 
-  // 3) Pass ctx.createSdkClient() directly with zero casts or adapter glue
+  // 4) Daily completed activity: pass signed UTC offset minutes via -new Date().getTimezoneOffset()
+  useEffect(() => {
+    if (!visible) return;
+    const ac = new AbortController();
+    void client
+      .readSessionDailyActivity({
+        days: 14,
+        tzOffsetMinutes: -new Date().getTimezoneOffset(),
+        signal: ac.signal,
+      })
+      .then((res) => setDaily(res))
+      .catch(() => {});
+    return () => ac.abort();
+  }, [client, visible]);
+
+  // 5) Pass ctx.createSdkClient() directly with zero casts or adapter glue
   const quota = usePierQuotaOverview({ client, locale: ctx.locale, enabled: visible });
   const roster = usePierLeadRoster({
     client,
@@ -387,18 +499,18 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
     enabled: visible,
   });
 
+  // 6) Unified open handler: both custom cards and Dock mark the session read before opening the overlay
+  const openSession = useCallback(
+    (id: string) => {
+      setActiveId(id);
+      void roster.markRead(id);
+    },
+    [roster],
+  );
+
   return (
-    <div
-      data-pier-hud=""
-      data-pier-theme={ctx.theme}
-      style={{
-        display: 'grid',
-        gap: 12,
-        padding: 16,
-        ['--pier-hud-radius-md' as string]: '14px',
-      }}
-    >
-      {/* 4) Mobile collapsible dock + topology-aware graceful degradation */}
+    <div data-pier-hud="" data-pier-theme={ctx.theme} className="studio-board-root">
+      {/* 7) Mobile collapsible dock + topology-aware graceful degradation */}
       <PierLeadQuickDock
         entries={roster.entries}
         counts={roster.counts}
@@ -408,21 +520,23 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
         collapsible
         collapsed={collapsed}
         onCollapsedChange={handleCollapsedChange}
-        onSelectSession={(id) => setActiveId(id)}
+        onSelectSession={openSession}
         onMarkRead={(id) => roster.markRead(id)}
         onMarkAllRead={(ids) => roster.markAllRead(ids)}
         locale={ctx.locale}
         theme={ctx.theme}
       />
 
-      {/* 5) Custom cards using activeTool + zero-token classifyWorkPhase */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
-          gap: 10,
-        }}
-      >
+      {/* 8) Trailing 14-day completed activity summary */}
+      {daily ? (
+        <div className="pier-hud-capability-hint">
+          {daily.totalCompletedTurns} completed turns across {daily.activeDays} active days (last{' '}
+          {daily.days} days)
+        </div>
+      ) : null}
+
+      {/* 9) Custom cards using activeTool + zero-token classifyWorkPhase */}
+      <div className="studio-board-cards">
         {roster.entries.map((entry) => {
           const phase = classifyWorkPhase(
             entry.session.activity.activeTool,
@@ -432,7 +546,7 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
             <button
               key={entry.id}
               type="button"
-              onClick={() => setActiveId(entry.id)}
+              onClick={() => openSession(entry.id)}
               style={{ textAlign: 'left', padding: 12, borderRadius: 10 }}
             >
               <strong>{entry.session.customTitle || entry.session.title}</strong>
@@ -445,11 +559,11 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
         })}
       </div>
 
-      {/* 6) Quota panel: degrades cleanly to human-friendly guidance, never a fake 0% bar */}
+      {/* 10) Quota panel: degrades cleanly to human-friendly guidance, never a fake 0% bar */}
       <PierQuotaPanel
         snapshot={quota}
         sessions={roster.entries}
-        onSelectSession={(id) => setActiveId(id)}
+        onSelectSession={openSession}
         onRefresh={() => quota.refresh()}
         locale={ctx.locale}
         theme={ctx.theme}
@@ -462,7 +576,7 @@ function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
         )}
       />
 
-      {/* 7) Best practice: mount <PierSessionOverlay> at a stable top level, never inside a re-orderable card */}
+      {/* 11) Best practice: mount <PierSessionOverlay> at a stable top level; native question cards are enabled by default */}
       <PierSessionOverlay
         open={activeId !== null}
         sessionId={activeId ?? ''}
@@ -497,12 +611,12 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-Local bundle and install commands:
+Local build and install commands:
 
 ```bash
-pnpm run build
-pier plugin install ./
-pier daemon restart
+npm install && npm run build
+pier plugin add ./ --local
+pier connect --restart
 ```
 
 > **Important best practice**: Always mount `<PierSessionOverlay />` at a stable top-level container (like `StudioBoardApp` above) — **never** inside a session card subtree that can unmount or reorder when HUD snapshots update, or the overlay will lose draft input and overlay-stack state during live refreshes.

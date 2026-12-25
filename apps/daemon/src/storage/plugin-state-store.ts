@@ -1,4 +1,4 @@
-import { PierError, type PluginStateRecord } from '@ai-pier/core';
+import { PierError, type PluginStateConflictDetails, type PluginStateRecord } from '@ai-pier/core';
 import { pluginIdPattern } from '@ai-pier/core/plugin';
 import { normalizeReadCursorPrincipal } from './read-cursors.ts';
 
@@ -7,13 +7,42 @@ export const PLUGIN_STATE_MAX_BYTES = 65_536;
 const MAX_NESTING_DEPTH = 32;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+export interface PluginStateSetOptions {
+  expectedRevision?: number;
+}
+
 export interface PluginStateStore {
   get(principalId: string, pluginId: string): Promise<PluginStateRecord>;
   set(
     principalId: string,
     pluginId: string,
     state: Record<string, unknown>,
+    options?: PluginStateSetOptions,
   ): Promise<PluginStateRecord>;
+}
+
+export function normalizeExpectedRevision(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new PierError('invalid_request', 'expectedRevision 必须为非负整数。', 400);
+  }
+  return value;
+}
+
+export function createPluginStateConflictError(current: PluginStateRecord): PierError {
+  const currentRevision = current.revision ?? 0;
+  const details: PluginStateConflictDetails = {
+    currentRevision,
+    currentState: current.state,
+    currentUpdatedAt: current.updatedAt,
+  };
+  return new PierError(
+    'plugin_state_conflict',
+    `插件状态版本冲突，当前版本为 ${currentRevision}，请合并最新状态后重试。`,
+    409,
+    undefined,
+    details,
+  );
 }
 
 export function normalizePluginStatePrincipal(principalId?: string): string {
