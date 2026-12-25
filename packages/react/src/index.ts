@@ -97,6 +97,7 @@ export {
   type PierArtifactPreviewProps,
 } from './PierArtifactPreview.tsx';
 export { Notice, PlanStep, Reasoning, ToolStep, type PlanStepProps } from './flow/Steps.tsx';
+export { QuestionAnswerCard, type QuestionAnswerCardProps } from './flow/QuestionAnswerCard.tsx';
 export {
   runningBarPresentation,
   runningSparklePaths,

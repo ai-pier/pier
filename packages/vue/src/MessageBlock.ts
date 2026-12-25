@@ -7,6 +7,7 @@ import {
   Reasoning,
   Notice,
   PlanStep,
+  QuestionAnswerCard,
   HtmlRuntimeAssets,
   type FileLinkRef,
   type PierToolBodyLoader,
@@ -35,6 +36,7 @@ const ToolView = wrapReactComponent(ToolStep);
 const ReasoningView = wrapReactComponent(Reasoning);
 const NoticeView = wrapReactComponent(Notice);
 const PlanView = wrapReactComponent(PlanStep);
+const QuestionAnswerView = wrapReactComponent(QuestionAnswerCard);
 
 /** Render a normalized message inside an existing transcript or its own surface. */
 export const MessageBlock = defineComponent({
@@ -44,6 +46,7 @@ export const MessageBlock = defineComponent({
     sessionId: String,
     active: Boolean,
     compact: Boolean,
+    isEn: Boolean,
     htmlRuntimeAssets: String,
     extensions: Object as PropType<PierCards>,
     toolBodyLoader: Object as PropType<PierToolBodyLoader>,
@@ -76,6 +79,8 @@ export const MessageBlock = defineComponent({
           return presentation.redacted || !text.trim() ? null : h(ReasoningView, { text });
         case 'plan':
           return h(PlanView, { plan: presentation, text, active, compact: props.compact });
+        case 'questions':
+          return h(QuestionAnswerView, { presentation, isEn: props.isEn });
         case 'notice':
           return h(NoticeView, { notice: presentation, text });
         case 'attachment':

@@ -355,3 +355,29 @@ test('notice compact text independently carries the terminal phrase while status
   assert.equal(interrupted.text, '本轮已中断');
   assert.equal(interrupted.status, 'interrupted');
 });
+
+test('selectConversation summarizes answered and skipped question cards with full Q&A text', () => {
+  const d = detail([
+    message('u', 'user', 'Design the icon'),
+    message('qa-1', 'tool', 'ask_question', {
+      presentation: {
+        kind: 'questions',
+        status: 'answered',
+        items: [
+          { question: 'Which style?', answers: ['Minimal Q-style'] },
+          { question: 'Which eyes?', answers: ['Try all three'], writeIn: true },
+          { question: 'Extra notes?', answers: [], skipped: true },
+        ],
+      },
+    }),
+    message('a', 'assistant', 'Got it, moving ahead.', { phase: 'final_answer' }),
+  ]);
+  const [exchange] = selectConversation(d).exchanges;
+  const qa = exchange.messages.find((m) => m.id === 'qa-1');
+  assert.ok(qa);
+  assert.equal(qa.kind, 'questions');
+  assert.equal(
+    qa.text,
+    'Which style?\n答：Minimal Q-style\n\nWhich eyes?\n答：Try all three（自填）\n\nExtra notes?\n答：已跳过',
+  );
+});

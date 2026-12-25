@@ -156,6 +156,14 @@ export interface NativeToolBody {
   source: Pick<NativeSession, 'nativeId' | 'cwd'>;
   body: ToolBody;
 }
+export interface QuestionAnswerItem {
+  question: string;
+  answers: string[];
+  /** True when the user entered a free-form answer rather than selecting a predefined option. */
+  writeIn?: boolean;
+  /** True when this specific question was skipped or left unanswered. */
+  skipped?: boolean;
+}
 export type Presentation =
   | { kind: 'card'; card: PierCardData }
   | { kind: 'reasoning'; redacted?: boolean }
@@ -171,6 +179,11 @@ export type Presentation =
       bodyRef?: ToolBodyRef;
     })
   | { kind: 'plan'; steps?: { text: string; status: string }[] }
+  | {
+      kind: 'questions';
+      items: QuestionAnswerItem[];
+      status?: 'answered' | 'skipped';
+    }
   | {
       kind: 'attachment';
       mediaType?: string;

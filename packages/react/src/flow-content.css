@@ -509,6 +509,117 @@
   display: block;
   color: var(--pier-muted, #696a73);
 }
+:where([data-pier-ui]) .flow-qa-card {
+  min-width: 0;
+  max-width: 100%;
+  margin: 2px 0;
+  border: 1px solid var(--pier-border, #e2e4e9);
+  border-radius: 10px;
+  background: var(
+    --pier-qa-bg,
+    color-mix(
+      in srgb,
+      var(--pier-subtle-fill, #f7f7f9) 62%,
+      var(--pier-surface, var(--pier-preset-canvas, #ffffff))
+    )
+  );
+  overflow: hidden;
+}
+:where([data-pier-ui]) .flow-qa-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--pier-border, #e2e4e9);
+  color: var(--pier-muted, #696a73);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+:where([data-pier-ui]) .flow-qa-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  opacity: 0.9;
+}
+:where([data-pier-ui]) .flow-qa-heading {
+  font-weight: 500;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-qa-status {
+  margin-inline-start: auto;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--pier-border, #e2e4e9);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-qa-list {
+  list-style: none;
+  margin: 0;
+  padding: 11px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+:where([data-pier-ui]) .flow-qa-item {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+:where([data-pier-ui]) .flow-qa-item + .flow-qa-item {
+  padding-top: 10px;
+  border-top: 1px solid var(--pier-border, #e2e4e9);
+}
+:where([data-pier-ui]) .flow-qa-question {
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--pier-text, #17171b);
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-qa-answer {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--pier-work-ink, #4b5563);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-qa-answer.is-skipped {
+  color: var(--pier-muted, #696a73);
+  font-style: italic;
+}
+:where([data-pier-ui]) .flow-qa-answers-multi {
+  list-style: disc;
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--pier-work-ink, #4b5563);
+}
+:where([data-pier-ui]) .flow-qa-answers-multi li {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-qa-writein {
+  color: var(--pier-muted, #696a73);
+  font-size: 12.5px;
+}
+@media (max-width: 600px) {
+  :where([data-pier-ui]) .flow-qa-head {
+    padding: 7px 12px;
+  }
+  :where([data-pier-ui]) .flow-qa-list {
+    padding: 10px 12px 11px;
+  }
+}
 :where([data-pier-ui]) .flow-attachment a {
   color: var(--pier-link, #345f9c);
 }

@@ -24,6 +24,7 @@ import { HtmlRuntimeAssets } from './flow/HtmlPreview.tsx';
 import { FileLinkHandler, RichText } from './flow/RichText.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
 import { FlowAttachments } from './flow/FlowAttachments.tsx';
+import { QuestionAnswerCard } from './flow/QuestionAnswerCard.tsx';
 import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 import { UserBubble } from './flow/UserBubble.tsx';
 import { UnlinkedOutputs } from './flow/UnlinkedOutputs.tsx';
@@ -59,6 +60,7 @@ export interface MessageRenderers {
   reasoning?: Renderer<Presented<'reasoning'>>;
   notice?: Renderer<Presented<'notice'>>;
   plan?: Renderer<Presented<'plan'>>;
+  questions?: Renderer<Presented<'questions'>>;
   visualization?: Renderer<Presented<'visualization'>>;
   attachment?: Renderer<{ messages: readonly Message[] }>;
   work?: Renderer<{ steps: readonly Message[] }>;
@@ -119,6 +121,22 @@ function Attachments({ items }: { items: readonly Message[] }) {
   );
 }
 
+function QuestionsBlock({
+  message,
+  presentation,
+}: {
+  message: Message;
+  presentation: Extract<Presentation, { kind: 'questions' }>;
+}) {
+  const scope = useScope();
+  return slot(
+    scope.renderers?.questions,
+    scope,
+    { message, presentation },
+    <QuestionAnswerCard presentation={presentation} isEn={scope.isEn} />,
+  );
+}
+
 function VisualizationBlock({
   message,
   presentation,
@@ -175,6 +193,9 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
         { message, presentation: p },
         <PlanStep plan={p} text={text} active={live} />,
       );
+      break;
+    case 'questions':
+      body = <QuestionsBlock message={message} presentation={p} />;
       break;
     case 'notice':
       body = slot(
@@ -323,6 +344,8 @@ function Exchange() {
                   { message: m, presentation: m.presentation },
                   <span>{m.presentation.card.summary}</span>,
                 )
+              ) : m.presentation?.kind === 'questions' ? (
+                <QuestionsBlock message={m} presentation={m.presentation} />
               ) : m.presentation?.kind === 'visualization' ? (
                 <VisualizationBlock message={m} presentation={m.presentation} />
               ) : m.presentation?.kind === 'notice' ? (

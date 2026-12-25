@@ -6,6 +6,7 @@ import {
   type Agent,
   type Detail,
   type Message,
+  type Presentation,
   type Session,
   type SessionList,
   type StepStatus,
@@ -202,11 +203,26 @@ export interface Conversation {
   hasEarlier: boolean;
 }
 
+function formatQuestionsSummary(p: Extract<Presentation, { kind: 'questions' }>): string {
+  if (!p.items.length) return p.status === 'skipped' ? '已跳过问题' : '已回答问题';
+  return p.items
+    .map((item) => {
+      const answer =
+        item.skipped || item.answers.length === 0
+          ? '已跳过'
+          : item.answers.join('；') + (item.writeIn ? '（自填）' : '');
+      return `${item.question}\n答：${answer}`;
+    })
+    .join('\n\n');
+}
+
 function compactText(m: Message) {
   const p = m.presentation;
   switch (p?.kind) {
     case 'card':
       return p.card.summary;
+    case 'questions':
+      return formatQuestionsSummary(p);
     case 'tool':
       return p.name;
     case 'notice':
@@ -238,10 +254,13 @@ function compactExchange(
   const answerSet = new Set(answer);
   const firstUser =
     candidates.find((m) => m.role === 'user' && !m.presentation) ??
-    candidates.find((m) => m.role === 'user');
+    candidates.find((m) => m.role === 'user' && m.presentation?.kind !== 'questions');
   const primaryAnswer =
     answer.findLast((m) => !m.presentation && m.phase === 'final_answer') ??
     answer.findLast((m) => !m.presentation) ??
+    answer.findLast(
+      (m) => m.presentation?.kind !== 'notice' && m.presentation?.kind !== 'questions',
+    ) ??
     answer.findLast((m) => m.presentation?.kind !== 'notice');
   const preferRecent = active && (!turn || turn.status === 'running' || turn.status === 'unknown');
   const latestProgress = preferRecent ? candidates.at(-1) : undefined;
@@ -273,7 +292,8 @@ function compactExchange(
     for (const m of bucket) {
       if (selected.size >= conversationLimits.messagesPerExchange || remaining === 0) break;
       const p = m.presentation;
-      const words = !p && (m.role === 'user' || m.role === 'assistant');
+      const words =
+        (!p && (m.role === 'user' || m.role === 'assistant')) || p?.kind === 'questions';
       const budget = Math.min(
         remaining,
         words ? conversationLimits.charactersPerMessage : conversationLimits.charactersPerStep,

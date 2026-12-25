@@ -152,3 +152,109 @@ test('mixed action headings account for every tool category, including more than
   ]);
   assert.equal(group.messages.length, 12);
 });
+
+test('answered question cards stay visible in chronological exchange order and never fold into work steps', () => {
+  const qa: Message = {
+    id: 'qa-1',
+    turnId: 'turn',
+    role: 'tool',
+    text: 'Choose a style?',
+    presentation: {
+      kind: 'questions',
+      status: 'answered',
+      items: [
+        {
+          question: 'Choose a style?',
+          answers: ['Minimal Q-style'],
+          writeIn: false,
+        },
+      ],
+    },
+  };
+  const asyncQa: Message = {
+    id: 'qa-2',
+    turnId: 'turn',
+    role: 'user',
+    text: 'Yes, proceed',
+    presentation: {
+      kind: 'questions',
+      status: 'answered',
+      items: [{ question: 'Proceed?', answers: ['Yes, proceed'] }],
+    },
+  };
+  const messages: Message[] = [
+    input,
+    tool('pre-read'),
+    word('First decide the style:', 'commentary'),
+    qa,
+    tool('post-read'),
+    word('Great, continuing.', 'commentary'),
+    asyncQa,
+    word('All done.', 'final_answer'),
+  ];
+  const exchanges = selectExchanges(messages);
+  assert.equal(exchanges.length, 1);
+  const [exchange] = exchanges;
+  assert.deepEqual(
+    exchange.prompt.map((m) => m.id),
+    ['input'],
+  );
+  assert.deepEqual(
+    exchange.answer.map((m) => m.id),
+    ['First decide the style:', 'qa-1', 'Great, continuing.', 'qa-2', 'All done.'],
+  );
+  assert.deepEqual(
+    exchange.steps.map((m) => m.id),
+    ['pre-read', 'post-read'],
+  );
+  assert.deepEqual(
+    exchange.content.map((entry) =>
+      entry.kind === 'answer'
+        ? `answer:${entry.message.id}`
+        : `work:${entry.steps.map((s) => s.id).join(',')}`,
+    ),
+    [
+      'work:pre-read',
+      'answer:First decide the style:',
+      'answer:qa-1',
+      'work:post-read',
+      'answer:Great, continuing.',
+      'answer:qa-2',
+      'answer:All done.',
+    ],
+  );
+});
+
+test('answered question card after a completed final_answer opens a fresh sub-exchange', () => {
+  const qa: Message = {
+    id: 'qa-late',
+    turnId: 'turn',
+    role: 'user',
+    text: 'Option B',
+    presentation: {
+      kind: 'questions',
+      status: 'answered',
+      items: [{ question: 'Late question?', answers: ['Option B'] }],
+    },
+  };
+  const messages: Message[] = [
+    input,
+    word('Initial answer.', 'final_answer'),
+    qa,
+    word('Follow-up answer.', 'final_answer'),
+  ];
+  const exchanges = selectExchanges(messages);
+  assert.equal(exchanges.length, 2);
+  assert.deepEqual(
+    exchanges[0].answer.map((m) => m.id),
+    ['Initial answer.'],
+  );
+  assert.deepEqual(
+    exchanges[1].answer.map((m) => m.id),
+    ['qa-late', 'Follow-up answer.'],
+  );
+  for (let i = 0; i < messages.length; i++) {
+    const start = exchangeStartAt(messages, i);
+    assert.equal(selectExchanges(messages, { start: i })[0].id, messages[start].id);
+  }
+});

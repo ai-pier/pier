@@ -106,7 +106,14 @@ function belongsToCurrentAnswer(m: Message, finalSourceIds: ReadonlySet<string>)
 
 function opensNewRound(m: Message, finalSourceIds: ReadonlySet<string>) {
   const kind = m.presentation?.kind;
-  if (kind === 'tool' || kind === 'plan' || kind === 'notice' || isVisibleReasoning(m)) return true;
+  if (
+    kind === 'tool' ||
+    kind === 'plan' ||
+    kind === 'notice' ||
+    kind === 'questions' ||
+    isVisibleReasoning(m)
+  )
+    return true;
   if (isDistinctFinalVisualization(m, finalSourceIds)) return true;
   if (m.role !== 'assistant' || kind !== undefined || !m.text.trim()) return false;
   if (m.sourceMessageId && finalSourceIds.has(m.sourceMessageId)) return false;
@@ -217,6 +224,7 @@ export function visibleAnswer(items: readonly Message[]) {
     (m) =>
       assistantWords(m) ||
       m.presentation?.kind === 'card' ||
+      m.presentation?.kind === 'questions' ||
       (m.presentation?.kind === 'notice' && m.presentation.status === 'failed'),
   );
 }

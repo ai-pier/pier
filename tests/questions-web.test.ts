@@ -522,3 +522,191 @@ test(
     }
   },
 );
+
+test(
+  'Web renders answered and skipped question cards inline in conversation flow across viewports and themes',
+  { timeout: 30_000 },
+  async () => {
+    const session: NativeSession = {
+      nativeId: 'qa-history',
+      cwd: '/tmp/pier-qa-history',
+      title: '设计风格确认',
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    };
+    const adapter: Adapter = {
+      agent: 'agy',
+      async list() {
+        return [session];
+      },
+      async lookup() {
+        return session;
+      },
+      async send() {
+        return { nativeId: session.nativeId };
+      },
+      async read() {
+        return {
+          session,
+          access: { mode: 'reply' },
+          messages: [
+            { id: 'u1', turnId: 't1', role: 'user', text: '帮我定一下头像画风' },
+            {
+              id: 'a1',
+              turnId: 't1',
+              role: 'assistant',
+              phase: 'commentary',
+              text: '我们先定最关键的比例和画风方向：',
+            },
+            {
+              id: 'qa1',
+              turnId: 't1',
+              role: 'tool',
+              text: '你觉得哪一种比例和画风最舒服？',
+              presentation: {
+                kind: 'questions',
+                status: 'answered',
+                items: [
+                  {
+                    question: '你觉得哪一种比例和画风最舒服？',
+                    answers: ['(Recommended) 软萌简约 Q 版（2.5 头身）'],
+                  },
+                ],
+              },
+            },
+            {
+              id: 'tool1',
+              turnId: 't1',
+              role: 'tool',
+              text: 'read_file',
+              presentation: { kind: 'tool', name: 'read_file', status: 'completed' },
+            },
+            {
+              id: 'a2',
+              turnId: 't1',
+              role: 'assistant',
+              phase: 'commentary',
+              text: '很好，第二个点是眼睛和表情：',
+            },
+            {
+              id: 'qa2',
+              turnId: 't1',
+              role: 'tool',
+              text: '哪种眼睛和表情最亲切？',
+              presentation: {
+                kind: 'questions',
+                status: 'answered',
+                items: [
+                  {
+                    question: '哪种眼睛和表情最亲切？',
+                    answers: ['1 2 3 我感觉都行，可以都做一版看看效果'],
+                    writeIn: true,
+                  },
+                  {
+                    question: '要保留哪些元素？',
+                    answers: ['柔和圆眼', '微笑嘴角'],
+                  },
+                  {
+                    question: '补充备注？',
+                    answers: [],
+                    skipped: true,
+                  },
+                ],
+              },
+            },
+            {
+              id: 'qa3',
+              turnId: 't1',
+              role: 'tool',
+              text: '是否继续？',
+              presentation: {
+                kind: 'questions',
+                status: 'skipped',
+                items: [{ question: '是否继续生成第二组？', answers: [], skipped: true }],
+              },
+            },
+            {
+              id: 'a3',
+              turnId: 't1',
+              role: 'assistant',
+              phase: 'final_answer',
+              text: '方向已确认，开始绘制。',
+            },
+          ],
+          turns: [{ id: 't1', status: 'completed' }],
+        };
+      },
+    };
+    const state = await mkdtemp(join(tmpdir(), 'pier-qa-history-'));
+    const journal = new SendJournal(state);
+    const server = buildServer({
+      journal,
+      service: new PierService([{ adapter, source: 'qa-history' }], () => true),
+      webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
+    });
+    let browser;
+    try {
+      const address = await server.listen({ host: '127.0.0.1', port: 0 });
+      browser = await chromium.launch({
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      });
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      page.setDefaultTimeout(6000);
+      await page.goto(address + '/?open=1#invite=' + journal.issueAccessLink());
+      await page.getByTestId('session-row').first().click();
+
+      const cards = page.getByTestId('question-answer-card');
+      await cards.first().waitFor({ state: 'visible' });
+      assert.equal(await cards.count(), 3);
+
+      // Card 1: single answered question
+      assert.match((await cards.nth(0).textContent()) ?? '', /1 个问题/);
+      assert.match((await cards.nth(0).textContent()) ?? '', /软萌简约 Q 版/);
+      assert.equal(await cards.nth(0).getAttribute('data-status'), 'answered');
+
+      // Card 2: multi-question with write-in, multi-select, and partial skip
+      const secondText = (await cards.nth(1).textContent()) ?? '';
+      assert.match(secondText, /3 个问题/);
+      assert.match(secondText, /（自填）/);
+      assert.match(secondText, /柔和圆眼/);
+      assert.match(secondText, /微笑嘴角/);
+      assert.match(secondText, /已跳过/);
+
+      // Card 3: fully skipped question card
+      assert.equal(await cards.nth(2).getAttribute('data-status'), 'skipped');
+      assert.match((await cards.nth(2).textContent()) ?? '', /已跳过/);
+
+      // Cards stay outside collapsed WorkDisclosure and preserve chronological order with text replies
+      const orderedIds = await page
+        .locator('[data-pier-transcript] > section > article[data-message-id]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute('data-message-id')));
+      assert.deepEqual(orderedIds, ['u1', 'a1', 'qa1', 'a2', 'qa2', 'qa3', 'a3']);
+      assert.equal(await page.locator('[data-message-id="tool1"]').count(), 0);
+
+      // Dark theme + narrow mobile viewport stay visible with readable colors and zero horizontal overflow
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+      await page.setViewportSize({ width: 390, height: 844 });
+      const darkStyle = await cards.first().evaluate((el) => {
+        const bg = getComputedStyle(el).backgroundColor;
+        const question = el.querySelector('.flow-qa-question');
+        const fg = question ? getComputedStyle(question).color : '';
+        return { bg, fg };
+      });
+      assert.notEqual(darkStyle.bg, 'rgb(255, 255, 255)');
+      assert.notEqual(darkStyle.bg, darkStyle.fg);
+      assert.notEqual(darkStyle.fg, 'rgb(17, 24, 39)');
+      const overflow = await cards.evaluateAll((els) =>
+        els.some((el) => el.scrollWidth > el.clientWidth + 1),
+      );
+      assert.equal(
+        overflow,
+        false,
+        'question-answer cards must not overflow horizontally at 390px',
+      );
+    } finally {
+      await browser?.close();
+      await server.close();
+      await rm(state, { force: true, recursive: true });
+    }
+  },
+);

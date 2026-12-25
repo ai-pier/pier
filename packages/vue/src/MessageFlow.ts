@@ -75,6 +75,7 @@ export const MessageFlow = defineComponent({
     start: Number,
     active: Boolean,
     hideClock: Boolean,
+    isEn: Boolean,
     htmlRuntimeAssets: String,
     turns: Array as PropType<MessageFlowProps['turns']>,
     pendingOutputs: Array as PropType<MessageFlowProps['pendingOutputs']>,
@@ -109,6 +110,7 @@ export const MessageFlow = defineComponent({
         tool: renderer<'tool'>(slots.tool),
         reasoning: renderer<'reasoning'>(slots.reasoning),
         plan: renderer<'plan'>(slots.plan),
+        questions: renderer<'questions'>(slots.questions),
         notice: renderer<'notice'>(slots.notice),
         attachment: renderer<'attachment'>(slots.attachment),
         visualization: renderer<'visualization'>(slots.visualization),
@@ -120,6 +122,7 @@ export const MessageFlow = defineComponent({
         start: props.start,
         active: props.active,
         hideClock: props.hideClock,
+        isEn: props.isEn,
         htmlRuntimeAssets: props.htmlRuntimeAssets,
         // A class-based SDK client can use JavaScript private fields, which a proxy cannot access.
         client: props.client && toRaw(props.client),

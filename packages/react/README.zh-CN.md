@@ -82,7 +82,7 @@ export function TeamThread({ detail, media }: { detail: Detail; media?: PierImag
 
 `client` 为可选的图片加载器。现有的 `PierClient` 可直接传入。也可实现 `PierImageLoader.image(sessionId, imageKey, { size, signal })` 返回带有 PNG、JPEG、WebP、GIF 或 AVIF MIME 类型的栅格图片 `Promise<Blob>`，复用宿主已有的鉴权与媒体服务。缩略图接近视窗时请求 `thumb`，点开后请求 `full`。仅有文件记录时展示附件名称。页面的图片 CSP 需要允许 `blob:`，Mermaid 预览使用 `data:`。可单独使用同包的 `TurnImages`、`TurnImagesProps` 与 `TurnImage` 类型。
 
-可替换 `user`、`answer`、`work`、`reasoning`、`tool`、`plan`、`notice`、`visualization`、`attachment`。每个回调获得类型化的本段数据、`sessionId`、`agent`、整轮的 `exchange` 和预设的 `preset`。返回元素可替换或包裹预设，返回 `undefined` 沿用预设，返回 `null` 隐藏该段。其中 `plan` 回调仅作用于执行过程中的纯 Markdown 计划文档；结构化步骤清单不在执行过程中重复展示，需要配合挂载 `<PlanDock />` 在运行中显示（可传入 `onOpenFile` 保留附注中 `file://` 链接的点击预览）。传入 `onOpenMention={(mention) => ...}` 后，消息中的 `<pier-mentions>` 信封会自动隐藏并把 `@标题` 渲染为可点击内联芯片（便于打开预览抽屉或跳转目标会话）。需要自行布局时，可从 `@ai-pier/core/timeline` 导入 `selectExchanges` 和 `groupWorkSteps`。
+可替换 `user`、`answer`、`work`、`reasoning`、`tool`、`plan`、`questions`、`notice`、`visualization`、`attachment`。每个回调获得类型化的本段数据、`sessionId`、`agent`、整轮的 `exchange` 和预设的 `preset`。返回元素可替换或包裹预设，返回 `undefined` 沿用预设，返回 `null` 隐藏该段。其中 `plan` 回调仅作用于执行过程中的纯 Markdown 计划文档；结构化步骤清单不在执行过程中重复展示，需要配合挂载 `<PlanDock />` 在运行中显示（可传入 `onOpenFile` 保留附注中 `file://` 链接的点击预览）。传入 `onOpenMention={(mention) => ...}` 后，消息中的 `<pier-mentions>` 信封会自动隐藏并把 `@标题` 渲染为可点击内联芯片（便于打开预览抽屉或跳转目标会话）。需要自行布局时，可从 `@ai-pier/core/timeline` 导入 `selectExchanges` 和 `groupWorkSteps`。
 
 样式限定在组件根节点内，宿主可在自己的类上覆盖主题。常用变量包括 `--pier-font`、`--pier-mono`、`--pier-text`、`--pier-muted`、`--pier-user-fill`、`--pier-surface`、`--pier-subtle-fill`、`--pier-code-fill`、`--pier-border`、`--pier-link` 和 `--pier-focus`。图片使用原生 `dialog` 模态层，支持键盘和宿主主题继承。
 
