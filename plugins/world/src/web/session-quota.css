@@ -1,0 +1,129 @@
+/* Official @ai-pier/react PierSessionOverlay & PierQuotaPanel Skin Integration */
+
+.pw-root [data-pier-hud] {
+  --pier-hud-surface: var(--bg-elevated);
+  --pier-hud-surface-elevated: var(--pw-glass);
+  --pier-hud-subtle-fill: var(--bg-subtle);
+  --pier-hud-hover-fill: var(--bg-hover);
+  --pier-hud-text: var(--ink-primary);
+  --pier-hud-muted: var(--ink-muted);
+  --pier-hud-border: var(--border-default);
+  --pier-hud-border-strong: var(--border-strong);
+  --pier-hud-accent: var(--pw-accent);
+  --pier-hud-accent-fg: var(--ink-inverse);
+  --pier-hud-focus: var(--pw-accent);
+  --pier-hud-waiting: var(--tone-attention);
+  --pier-hud-waiting-bg: var(--tone-attention-bg);
+  --pier-hud-unread: var(--pw-ok);
+  --pier-hud-unread-bg: var(--pw-ok-bg);
+  --pier-hud-working: var(--pw-accent-ink);
+  --pier-hud-working-bg: var(--pw-accent-soft);
+  --pier-hud-cooldown: var(--pw-cooldown);
+  --pier-hud-cooldown-bg: var(--pw-cooldown-bg);
+}
+
+.pw-session-overlay-host {
+  display: contents;
+}
+
+.pw-session-overlay {
+  backdrop-filter: blur(6px);
+}
+
+.pw-sp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.pw-sp-identity {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pw-sp-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pw-sp-title {
+  font-size: 13.5px;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pw-sp-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pw-sp-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.pw-native-embed {
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 10px 12px !important;
+  background: var(--bg-canvas) !important;
+  min-height: 0;
+  height: 100%;
+}
+
+.pw-sp-error {
+  padding: 6px 12px;
+  font-size: 12px;
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  border-bottom: 1px solid var(--tone-danger-border);
+}
+
+/* Official PierQuotaPanel embedded inside Pier World drawer */
+.pw-official-qpanel {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.pw-cooling-section {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pw-section-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+@media (max-width: 720px) {
+  .pw-session-overlay {
+    padding: 0;
+  }
+
+  .pw-session-overlay .pier-hud-overlay-shell {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    border: 0;
+  }
+}
