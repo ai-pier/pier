@@ -109,15 +109,10 @@ export class ProviderStore {
   setDaemonOriginProvider(provider?: () => string | undefined) {
     this.daemonOriginProvider = provider;
   }
-
   buildCallContext(principal?: PluginPrincipal): ProviderExtensionCallContext {
     const daemonOrigin = this.daemonOriginProvider?.();
-    return {
-      ...(principal && { principal }),
-      ...(daemonOrigin && { daemonOrigin }),
-    };
+    return { ...(principal && { principal }), ...(daemonOrigin && { daemonOrigin }) };
   }
-
   /** Register a protocol translator (reserved hook for cross-wire gateway adaptation). */
   registerTranslator(translator: ProviderTranslator) {
     this.translators.push(translator);
@@ -157,12 +152,17 @@ export class ProviderStore {
         translators: this.translators,
         hasStoredProvider: (id) => this.readAll().some((entry) => entry.id === id),
         invalidateModelCache: (id) => this.modelCache.invalidate(id),
+        evictModelCache: (id) => this.modelCache.evict(id),
         nextDynamicRevision: () => ++this.dynamicRevisionSeq,
         onAsyncCloseError,
       },
       ownerId,
       contribution,
     );
+  }
+
+  modelCacheStats(): { entries: number; generations: number } {
+    return { entries: this.modelCache.size, generations: this.modelCache.generationSize };
   }
 
   /** Invalidate cached provider models and bump dynamic revision for plugin-owned providers. */
@@ -340,6 +340,8 @@ export class ProviderStore {
     principal?: PluginPrincipal;
   }): ProviderProfile[] {
     const defaults = this.getDefaults();
+    if (this.extensionProviders.size === 0)
+      return [nativeProfile, ...this.customProfiles(defaults, filter)];
     const ctx = this.buildCallContext(filter?.principal);
     const extProfiles = [...this.extensionProviders.values()]
       .filter(({ normalized }) => this.matchesFilter(normalized, filter))
@@ -353,12 +355,13 @@ export class ProviderStore {
     principal?: PluginPrincipal;
   }): Promise<ProviderProfile[]> {
     const defaults = this.getDefaults();
+    if (this.extensionProviders.size === 0)
+      return [nativeProfile, ...this.customProfiles(defaults, filter)];
     const ctx = this.buildCallContext(filter?.principal);
-    const extMatches = [...this.extensionProviders.values()].filter(({ normalized }) =>
-      this.matchesFilter(normalized, filter),
-    );
     const extProfiles = await Promise.all(
-      extMatches.map((ext) => projectExtensionProfileAsync(ext, defaults, ctx)),
+      [...this.extensionProviders.values()]
+        .filter(({ normalized }) => this.matchesFilter(normalized, filter))
+        .map((ext) => projectExtensionProfileAsync(ext, defaults, ctx)),
     );
     return [nativeProfile, ...extProfiles, ...this.customProfiles(defaults, filter)];
   }
@@ -424,7 +427,7 @@ export class ProviderStore {
     if (next.length === entries.length) return false;
     writeStoredProviders(this.file, next);
     this.pruneDefaultsForProvider(id);
-    this.modelCache.invalidate(id);
+    this.modelCache.evict(id);
     return true;
   }
 

@@ -801,3 +801,221 @@ test('quota/overview and routing loadQuotaDevice merge multi-source same-device 
       err instanceof PierError && err.code === 'share_scope_denied' && err.status === 403,
   );
 });
+
+test('zero overhead when unregistered, full fault isolation for throwing callbacks, and bounded cache with zero leak on dispose', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-dyn-hardening-'));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+
+  const journal = new SendJournal(dir);
+  const events = new EventStore(dir);
+  const providerStore = new ProviderStore(dir, {});
+
+  // 1. Zero overhead & zero cache allocation when no dynamic providers are registered.
+  let originInvocations = 0;
+  providerStore.setDaemonOriginProvider(() => {
+    originInvocations += 1;
+    return 'http://127.0.0.1:12345';
+  });
+  assert.equal(providerStore.list().length, 1);
+  assert.equal((await providerStore.listAsync()).length, 1);
+  assert.equal(originInvocations, 0, 'fast path must not invoke daemonOrigin when 0 extensions');
+  assert.deepEqual(providerStore.modelCacheStats(), { entries: 0, generations: 0 });
+
+  const service = new PierService(
+    [{ source: 'codex-local', label: 'Codex', adapter: makeTestAdapter(providerStore, []) }],
+    () => true,
+  );
+
+  // 2. Fault isolation: a broken dynamic provider throwing in every callback must never
+  // crash /api/providers, /api/quota/overview, or healthy sibling providers.
+  let slowResolve: ((models: Array<{ id: string }>) => void) | undefined;
+  let unregisterBounded: (() => void) | undefined;
+
+  const faultPlugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'faulty-and-healthy-gw',
+    name: 'Fault Isolation Plugin',
+    server(host) {
+      host.registerProviderExtension?.({
+        id: 'broken',
+        providers: [
+          {
+            id: 'broken-gw',
+            label: 'Broken Dynamic Gateway',
+            wireApi: 'openai-responses',
+            resolveBaseUrl: () => {
+              throw new Error('resolveBaseUrl exploded');
+            },
+            resolveCredentials: () => {
+              throw new Error('resolveCredentials exploded');
+            },
+            listModels: async () => {
+              throw new Error('listModels exploded');
+            },
+            quotaCapabilities: { passive: true, active: 'supported' },
+            quotaScope: async () => {
+              throw new Error('quotaScope exploded');
+            },
+            readQuota: async () => {
+              throw new Error('readQuota exploded');
+            },
+          },
+          {
+            id: 'healthy-gw',
+            label: 'Healthy Dynamic Gateway',
+            wireApi: 'openai-responses',
+            baseUrl: 'https://healthy.example.invalid/v1',
+            resolveCredentials: () => ({ apiKey: 'healthy-key' }),
+            listModels: async () => [{ id: 'healthy-model-1', name: 'Healthy Model 1' }],
+            quotaCapabilities: { passive: true, active: 'supported' },
+            quotaScope: async () => ({ quotaScopeId: 'scope-healthy', accountGeneration: 'g1' }),
+            readQuota: async () => ({
+              kind: 'available',
+              snapshot: {
+                version: 1,
+                scope: { quotaScopeId: 'scope-healthy', accountGeneration: 'g1' },
+                label: 'Healthy Quota',
+                observedAt: new Date().toISOString(),
+                completeness: 'complete',
+                windows: [
+                  {
+                    id: 'w1',
+                    label: 'Healthy Quota',
+                    modelMatch: { kind: 'all' },
+                    metric: { kind: 'percent', usedPercent: 10, remainingPercent: 90 },
+                    observedAt: new Date().toISOString(),
+                    source: 'active',
+                  },
+                ],
+              },
+            }),
+          },
+        ],
+      });
+
+      unregisterBounded = host.registerProviderExtension?.({
+        id: 'bounded',
+        providers: [
+          {
+            id: 'bounded-tenant-gw',
+            label: 'Bounded Multi-Tenant Gateway',
+            wireApi: 'openai-responses',
+            baseUrl: 'https://bounded.example.invalid/v1',
+            principalScoped: true,
+            resolveCredentials: (ctx) =>
+              ctx?.principal?.id ? { apiKey: `k-${ctx.principal.id}` } : undefined,
+            listModels: async (_opts, ctx) => {
+              if (ctx?.principal?.id === 'in-flight-user') {
+                return new Promise((resolve) => {
+                  slowResolve = resolve;
+                });
+              }
+              return [{ id: `m-${ctx?.principal?.id ?? 'anon'}` }];
+            },
+          },
+        ],
+      });
+    },
+  };
+
+  const app = buildServer({
+    service,
+    journal,
+    events,
+    providers: providerStore,
+    plugins: [faultPlugin],
+  });
+  t.after(async () => app.close());
+  await app.ready();
+
+  const adminHeaders = { authorization: `Bearer ${journal.token}` };
+
+  // /api/providers succeeds and returns both broken-gw (fail-closed hasCredentials: false) and healthy-gw.
+  const listRes = await app.inject({ method: 'GET', url: '/api/providers', headers: adminHeaders });
+  assert.equal(listRes.statusCode, 200);
+  const profiles = listRes.json<Array<{ id: string; hasCredentials: boolean; baseUrl?: string }>>();
+  const brokenProfile = profiles.find((p) => p.id === 'broken-gw');
+  const healthyProfile = profiles.find((p) => p.id === 'healthy-gw');
+  assert.ok(brokenProfile);
+  assert.equal(brokenProfile.hasCredentials, false);
+  assert.equal(brokenProfile.baseUrl, undefined);
+  assert.ok(healthyProfile);
+  assert.equal(healthyProfile.hasCredentials, true);
+
+  // broken-gw /models fails cleanly on itself while healthy-gw /models succeeds.
+  const brokenModelsRes = await app.inject({
+    method: 'GET',
+    url: '/api/providers/broken-gw/models',
+    headers: adminHeaders,
+  });
+  assert.ok(brokenModelsRes.statusCode >= 500);
+  const healthyModelsRes = await app.inject({
+    method: 'GET',
+    url: '/api/providers/healthy-gw/models',
+    headers: adminHeaders,
+  });
+  assert.equal(healthyModelsRes.statusCode, 200);
+  assert.deepEqual(
+    healthyModelsRes.json<{ models: Array<{ id: string }> }>().models.map((m) => m.id),
+    ['healthy-model-1'],
+  );
+
+  // /api/quota/overview succeeds despite broken-gw throwing in quotaScope & readQuota,
+  // and still surfaces healthy-gw's quota view!
+  const quotaRes = await app.inject({
+    method: 'GET',
+    url: '/api/quota/overview',
+    headers: adminHeaders,
+  });
+  assert.equal(quotaRes.statusCode, 200);
+  const quotaBody = quotaRes.json<{ items: QuotaOverviewItem[] }>();
+  assert.equal(quotaBody.items.length, 1);
+  assert.ok(
+    quotaBody.items[0].views.some(
+      (v) =>
+        v.target.owner.kind === 'provider' &&
+        v.target.owner.providerId === 'healthy-gw' &&
+        v.current.kind === 'available',
+    ),
+  );
+
+  // 3. Bounded multi-tenant cache + zero leak on dispose (including fencing in-flight fetches).
+  for (let i = 0; i < 300; i += 1) {
+    await providerStore.replyModels('bounded-tenant-gw', {
+      principal: { id: `user-${i}`, role: 'user' },
+    });
+  }
+  const boundedStats = providerStore.modelCacheStats();
+  assert.ok(
+    boundedStats.entries <= 256,
+    `expected bounded cache entries <= 256, got ${boundedStats.entries}`,
+  );
+
+  // Start an in-flight fetch before unregistering, then dispose and resolve the slow fetch.
+  const inFlightPromise = providerStore.replyModels('bounded-tenant-gw', {
+    principal: { id: 'in-flight-user', role: 'user' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(slowResolve);
+  assert.ok(unregisterBounded);
+  unregisterBounded();
+
+  // Immediately after unregister, all bounded-tenant-gw entries & generations are evicted
+  // (only the still-registered broken-gw / healthy-gw generation fences remain).
+  const afterDisposeStats = providerStore.modelCacheStats();
+  assert.equal(
+    afterDisposeStats.entries,
+    0,
+    `expected zero cached entries after disposing bounded-tenant-gw, got ${JSON.stringify(afterDisposeStats)}`,
+  );
+  assert.ok(
+    afterDisposeStats.generations <= 3,
+    `expected all 300 bounded-tenant-gw generations evicted after dispose, got ${JSON.stringify(afterDisposeStats)}`,
+  );
+
+  // Resolving the pre-dispose in-flight fetch must NOT repopulate the evicted cache.
+  slowResolve([{ id: 'late-stale-model' }]);
+  await inFlightPromise;
+  const afterLateResolveStats = providerStore.modelCacheStats();
+  assert.equal(afterLateResolveStats.entries, afterDisposeStats.entries);
+});

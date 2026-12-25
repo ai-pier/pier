@@ -375,8 +375,8 @@ export async function resolveExtensionProviderCredentials(
   extension: RegisteredExtensionProvider;
 }> {
   const [resolvedBaseUrl, dynamic] = await Promise.all([
-    resolveExtensionBaseUrlAsync(ext, ctx),
-    ext.definition.resolveCredentials?.(ctx),
+    Promise.resolve().then(() => resolveExtensionBaseUrlAsync(ext, ctx)),
+    Promise.resolve().then(() => ext.definition.resolveCredentials?.(ctx)),
   ]);
   const extraHeaders = validateHeaders(dynamic?.publicHeaders);
   const mergedHeaders =

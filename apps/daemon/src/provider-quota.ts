@@ -28,8 +28,13 @@ export function createProviderQuotaReader(
 ): ProviderQuotaReader {
   return {
     list,
-    scope: async (id, sourceBindingId) =>
-      definition(id)?.quotaScope?.(sourceBindingId, getContext?.()),
+    scope: async (id, sourceBindingId) => {
+      try {
+        return await definition(id)?.quotaScope?.(sourceBindingId, getContext?.());
+      } catch {
+        return undefined;
+      }
+    },
     capabilities: (id) =>
       definition(id)?.quotaCapabilities ?? { passive: false, active: 'unsupported' },
     async read(id, sourceBindingId, options) {

@@ -15,6 +15,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { validateBaseUrl, validateHeaders, type StoredProvider } from './provider-config.ts';
 import {
+  DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS,
   extensionRequiresCredentials,
   hasResolvedExtensionCredentials,
   hasResolvedExtensionCredentialsAsync,
@@ -147,13 +148,38 @@ export function projectExtensionProfileSync(
   );
 }
 
+async function resolveExtensionBaseUrlBounded(
+  ext: RegisteredExtensionProvider,
+  ctx?: ProviderExtensionCallContext,
+  timeoutMs: number = DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS,
+): Promise<string> {
+  if (typeof ext.definition.resolveBaseUrl !== 'function') return ext.normalized.baseUrl;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = resolveExtensionBaseUrlAsync(ext, ctx);
+    pending.then(undefined, () => {});
+    const resolved = await Promise.race([
+      pending,
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve(ext.normalized.baseUrl), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    return resolved;
+  } catch {
+    return ext.normalized.baseUrl;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function projectExtensionProfileAsync(
   ext: RegisteredExtensionProvider,
   defaults: ProviderDefaults,
   ctx?: ProviderExtensionCallContext,
 ): Promise<ProviderProfile> {
   const [baseUrl, hasCredentials] = await Promise.all([
-    resolveExtensionBaseUrlAsync(ext, ctx).catch(() => ext.normalized.baseUrl),
+    resolveExtensionBaseUrlBounded(ext, ctx),
     hasResolvedExtensionCredentialsAsync(ext.definition, undefined, ctx),
   ]);
   const entry =
@@ -176,6 +202,7 @@ export interface DynamicProviderRegistrationTarget {
   readonly translators: ProviderTranslator[];
   hasStoredProvider(id: string): boolean;
   invalidateModelCache(providerId: string): void;
+  evictModelCache(providerId: string): void;
   nextDynamicRevision(): number;
   onAsyncCloseError?(ownerId: string, error: unknown): void;
 }
@@ -253,7 +280,7 @@ export function registerDynamicProviderExtension(
       const existing = target.extensionProviders.get(id);
       if (existing?.registrationToken === token) {
         target.extensionProviders.delete(id);
-        target.invalidateModelCache(id);
+        target.evictModelCache(id);
       }
     }
     for (const translator of addedTranslators) {
