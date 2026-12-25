@@ -362,20 +362,40 @@ export async function emitAllDistributionDts(root, targets) {
       ],
     },
     {
-      label: 'simple-plugins',
+      label: 'simple-plugins-a',
       preferredConfigPath: join(root, 'scripts/tsconfig.dts-bundle.json'),
-      specs: OFFICIAL_SIMPLE_PLUGINS.map((plugin) => ({
-        outPath: join(simplePluginDirs[plugin.id], 'dist/index.d.ts'),
-        entry: {
-          filePath: join(root, plugin.dir, 'src/index.ts'),
-          libraries: {
-            inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
-            importedLibraries: [...(plugin.importedLibraries ?? []), 'zod'],
-            allowedTypesLibraries: [],
+      specs: OFFICIAL_SIMPLE_PLUGINS.slice(0, Math.ceil(OFFICIAL_SIMPLE_PLUGINS.length / 2)).map(
+        (plugin) => ({
+          outPath: join(simplePluginDirs[plugin.id], 'dist/index.d.ts'),
+          entry: {
+            filePath: join(root, plugin.dir, 'src/index.ts'),
+            libraries: {
+              inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+              importedLibraries: [...(plugin.importedLibraries ?? []), 'zod'],
+              allowedTypesLibraries: [],
+            },
+            output: { exportReferencedTypes: false },
           },
-          output: { exportReferencedTypes: false },
-        },
-      })),
+        }),
+      ),
+    },
+    {
+      label: 'simple-plugins-b',
+      preferredConfigPath: join(root, 'scripts/tsconfig.dts-bundle.json'),
+      specs: OFFICIAL_SIMPLE_PLUGINS.slice(Math.ceil(OFFICIAL_SIMPLE_PLUGINS.length / 2)).map(
+        (plugin) => ({
+          outPath: join(simplePluginDirs[plugin.id], 'dist/index.d.ts'),
+          entry: {
+            filePath: join(root, plugin.dir, 'src/index.ts'),
+            libraries: {
+              inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+              importedLibraries: [...(plugin.importedLibraries ?? []), 'zod'],
+              allowedTypesLibraries: [],
+            },
+            output: { exportReferencedTypes: false },
+          },
+        }),
+      ),
     },
     {
       label: 'sdk',
@@ -436,9 +456,10 @@ export async function emitAllDistributionDts(root, targets) {
   ];
 
   // Cap DTS worker concurrency at 4 (overridable via PIER_DTS_WORKERS) to keep
-  // peak RSS bounded on both CI runners and high-core local machines alongside Vue's build.
+  // peak RSS bounded on both CI runners and high-core local machines while using
+  // all 4 vCPUs on ubuntu-24.04 runners.
   const envLimit = Number(process.env.PIER_DTS_WORKERS);
   const maxWorkers = Number.isInteger(envLimit) && envLimit >= 1 ? envLimit : 4;
-  const workerConcurrency = Math.max(1, Math.min(maxWorkers, availableParallelism() - 1));
+  const workerConcurrency = Math.max(1, Math.min(maxWorkers, availableParallelism()));
   await runBounded(jobs, workerConcurrency, runDtsWorker);
 }

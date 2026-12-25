@@ -378,7 +378,39 @@ try {
       );
   const vuePkg = join(vueRoot, 'dist/package');
 
-  const simplePluginDirs = {};
+  // Pre-populate deterministic staging directories and create DTS output dirs
+  // up front so `emitAllDistributionDts` runs in parallel with `buildTasks`
+  // and `vueBuildOutcome` rather than waiting for esbuild/web builds to finish.
+  const simplePluginDirs = Object.fromEntries(
+    OFFICIAL_SIMPLE_PLUGINS.map((plugin) => [plugin.id, join(staging, plugin.stagingName)]),
+  );
+  if (!localOnly) {
+    await Promise.all([
+      mkdir(sdk, { recursive: true }),
+      mkdir(hubPkg, { recursive: true }),
+      mkdir(reactPkg, { recursive: true }),
+      mkdir(join(pluginPkg, 'dist/ui'), { recursive: true }),
+      mkdir(join(usagePkg, 'dist/ui'), { recursive: true }),
+      mkdir(join(usagePkg, 'dist/vue'), { recursive: true }),
+      ...Object.values(simplePluginDirs).map((dir) =>
+        mkdir(join(dir, 'dist'), { recursive: true }),
+      ),
+    ]);
+  }
+  const dtsOutcome = localOnly
+    ? Promise.resolve(undefined)
+    : emitAllDistributionDts(root, {
+        sdk,
+        hubPkg,
+        pluginPkg,
+        usagePkg,
+        reactPkg,
+        simplePluginDirs,
+      }).then(
+        () => undefined,
+        (error) => error,
+      );
+
   const buildTasks = [
     buildCliPackage,
     () => buildMattersPlugin({ root, pluginPkg, version, exportEntry }),
@@ -406,20 +438,13 @@ try {
   await runBounded(buildTasks, BUILD_CONCURRENCY, (task) => task());
 
   if (!localOnly) {
-    await emitAllDistributionDts(root, {
-      sdk,
-      hubPkg,
-      pluginPkg,
-      usagePkg,
-      reactPkg,
-      simplePluginDirs,
-    });
-    const [, , vueError] = await Promise.all([
+    const [dtsError, vueError] = await Promise.all([dtsOutcome, vueBuildOutcome]);
+    if (dtsError) throw dtsError;
+    if (vueError) throw vueError;
+    await Promise.all([
       copyFile(join(sdk, 'vite.js'), join(reactPkg, 'vite.mjs')),
       copyFile(join(sdk, 'vite.d.ts'), join(reactPkg, 'vite.d.mts')),
-      vueBuildOutcome,
     ]);
-    if (vueError) throw vueError;
 
     // Fail before packing if either public entry loses the sidebar or its scoped styles.
     for (const [pkg, framework] of [
