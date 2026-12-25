@@ -1,4 +1,7 @@
-import type { ExtensionProviderDefinition } from '@ai-pier/core/runtime';
+import type {
+  ExtensionProviderDefinition,
+  ProviderExtensionCallContext,
+} from '@ai-pier/core/runtime';
 
 const controlCharPattern = /[\x00-\x1f\x7f]/;
 
@@ -41,10 +44,13 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
  * empty/invalid credentials, or returns an unresolved Promise (async callers should
  * use `hasResolvedExtensionCredentialsAsync`). Never logs or exposes credential values.
  */
-export function hasResolvedExtensionCredentials(definition: ExtensionProviderDefinition): boolean {
+export function hasResolvedExtensionCredentials(
+  definition: ExtensionProviderDefinition,
+  ctx?: ProviderExtensionCallContext,
+): boolean {
   if (typeof definition.resolveCredentials !== 'function') return false;
   try {
-    const resolved = definition.resolveCredentials();
+    const resolved = definition.resolveCredentials(ctx);
     if (isPromiseLike(resolved)) {
       resolved.then(undefined, () => {});
       return false;
@@ -65,16 +71,18 @@ export function hasResolvedExtensionCredentials(definition: ExtensionProviderDef
 export async function hasResolvedExtensionCredentialsAsync(
   definition: ExtensionProviderDefinition,
   timeoutMs: number = DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS,
+  ctx?: ProviderExtensionCallContext,
 ): Promise<boolean> {
   if (typeof definition.resolveCredentials !== 'function') return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const pending = Promise.resolve().then(() => definition.resolveCredentials!());
+    const pending = Promise.resolve().then(() => definition.resolveCredentials!(ctx));
     pending.then(undefined, () => {});
     const resolved = await Promise.race([
       pending,
       new Promise<undefined>((resolve) => {
         timer = setTimeout(() => resolve(undefined), timeoutMs);
+        timer.unref?.();
       }),
     ]);
     return Boolean(extractValidExtensionApiKey(resolved));

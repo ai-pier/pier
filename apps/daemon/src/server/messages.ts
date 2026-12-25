@@ -219,6 +219,7 @@ export function registerMessageRoutes(
               boundProvider,
               effectiveSettings,
               detail.replySelection?.model,
+              { principal: principals.get(req) },
             );
           }
         } catch (error) {

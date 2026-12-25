@@ -25,6 +25,7 @@ export interface ProviderCatalogExtensionScope {
   moduleMtimeNs?: string;
   extensionsFile?: string;
   optionsDigest?: string;
+  dynamicRevision?: number;
 }
 
 function classifyDiscoveredEffortKinds(
@@ -284,6 +285,7 @@ export function providerCatalogScope(
   file: string,
   extension?: string | ProviderCatalogExtensionScope,
   credentialDigest?: string,
+  principalId?: string,
 ) {
   const ext = typeof extension === 'string' ? { extensionId: extension } : extension;
   const revision = ext
@@ -295,6 +297,7 @@ export function providerCatalogScope(
         safeStatMtimeNs(ext.modulePath) || ext.moduleMtimeNs || '',
         safeStatMtimeNs(ext.extensionsFile),
         ext.optionsDigest ?? '',
+        ext.dynamicRevision ?? 0,
       ])
     : safeStatMtimeNs(file);
   const headerEntries = source.publicHeaders
@@ -304,6 +307,7 @@ export function providerCatalogScope(
     'v3',
     revision,
     credentialDigest ?? '',
+    principalId ?? '',
     source.wireApi,
     source.baseUrl,
     source.defaultModel ?? '',

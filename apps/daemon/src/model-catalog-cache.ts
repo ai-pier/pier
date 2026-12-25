@@ -99,8 +99,11 @@ export class ModelCatalogCache {
     return this.reader(['local', 'create', nativeProviderId], refresh);
   }
 
-  providerReader(id: string, refresh?: boolean) {
-    return this.reader(['local', 'provider', id], refresh);
+  providerReader(id: string, refresh?: boolean, principalId?: string) {
+    const prefix = principalId
+      ? ['local', 'provider', id, 'principal', principalId]
+      : ['local', 'provider', id];
+    return this.reader(prefix, refresh);
   }
 
   sessionReader(refresh?: boolean) {

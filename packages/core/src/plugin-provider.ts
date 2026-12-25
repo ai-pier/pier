@@ -1,0 +1,101 @@
+import type {
+  LocalQuotaReadResult,
+  LocalQuotaScope,
+  QuotaCapabilities,
+  QuotaReadOptions,
+} from './quota.ts';
+import type {
+  Agent,
+  ProviderProbeResult,
+  ProviderTranslator,
+  ProviderWireApi,
+  ReplyEffort,
+  ReplyModel,
+} from './index.ts';
+import type { PluginPrincipal } from './plugin-access.ts';
+
+/**
+ * Optional read-only call context passed to `ExtensionProviderDefinition` callbacks.
+ * Existing zero-argument / legacy callbacks remain 100% compatible.
+ */
+export interface ProviderExtensionCallContext {
+  /** Authenticated caller principal when invoked in a multi-tenant Hub request scope. */
+  readonly principal?: PluginPrincipal;
+  /** Actual loopback HTTP(S) origin of the local daemon once listening, if available. */
+  readonly daemonOrigin?: string;
+}
+
+export interface ProviderCatalogModel {
+  id: string;
+  name?: string;
+  efforts?: readonly ReplyEffort[];
+  defaultEffort?: string;
+  effortKinds?: ReplyModel['effortKinds'];
+  acceptsImages?: boolean;
+}
+
+export interface ExtensionProviderDefinition {
+  readonly quotaCapabilities?: QuotaCapabilities;
+  quotaScope?(
+    sourceBindingId: string,
+    ctx?: ProviderExtensionCallContext,
+  ): Promise<LocalQuotaScope | undefined>;
+  readQuota?(
+    options: QuotaReadOptions & { sourceBindingId: string },
+    ctx?: ProviderExtensionCallContext,
+  ): Promise<LocalQuotaReadResult>;
+  id: string;
+  label: string;
+  wireApi: ProviderWireApi;
+  /**
+   * Static upstream base URL. May be omitted when `resolveBaseUrl` is supplied
+   * (for example, when a plugin derives its loopback endpoint from `ctx.daemonOrigin`).
+   */
+  baseUrl?: string;
+  /**
+   * Optional dynamic base URL resolver invoked on demand.
+   * When returning a non-empty URL, it overrides static `baseUrl`.
+   */
+  resolveBaseUrl?(
+    ctx?: ProviderExtensionCallContext,
+  ): Promise<string | undefined> | string | undefined;
+  defaultModel?: string;
+  /** Optional fallback model list when upstream does not expose /models. */
+  models?: readonly string[];
+  publicHeaders?: Readonly<Record<string, string>>;
+  agents?: readonly Agent[];
+  /**
+   * Declares that credentials, model catalogs, or quota for this provider vary per principal.
+   * Caches are strictly partitioned by `principal.id` (and never shared when principal is absent).
+   */
+  readonly principalScoped?: boolean;
+  /** Optional launch-time dynamic credential / routing-header resolver (e.g. SSO, vault, env). */
+  resolveCredentials?(
+    ctx?: ProviderExtensionCallContext,
+  ):
+    | Promise<{ apiKey?: string; publicHeaders?: Readonly<Record<string, string>> } | undefined>
+    | { apiKey?: string; publicHeaders?: Readonly<Record<string, string>> }
+    | undefined;
+  /** Optional custom upstream model catalog discovery (defaults to standard GET /models). */
+  listModels?(
+    options?: { refresh?: boolean },
+    ctx?: ProviderExtensionCallContext,
+  ): Promise<readonly ProviderCatalogModel[]>;
+  /** Optional custom connectivity/auth probe. */
+  probe?(ctx?: ProviderExtensionCallContext): Promise<ProviderProbeResult>;
+}
+
+export interface ProviderExtensionContribution {
+  providers?: readonly ExtensionProviderDefinition[];
+  translators?: readonly ProviderTranslator[];
+  close?(): Promise<void> | void;
+}
+
+/**
+ * Dynamic provider extension contribution registered in-memory by a `PierPlugin`
+ * through `host.registerProviderExtension(contribution)`.
+ */
+export interface PluginProviderExtensionContribution extends ProviderExtensionContribution {
+  /** Optional sub-identifier distinguishing multiple registrations from the same plugin. */
+  readonly id?: string;
+}

@@ -15,7 +15,12 @@ import {
   type ReplyModels,
   type ResolvedProvider,
 } from '@ai-pier/core';
-import type { ExtensionProviderDefinition, ProviderCatalogModel } from '@ai-pier/core/runtime';
+import type {
+  ExtensionProviderDefinition,
+  ProviderCatalogModel,
+  ProviderExtensionCallContext,
+} from '@ai-pier/core/runtime';
+import { resolveExtensionBaseUrlAsync } from './plugin-provider-extensions.ts';
 import {
   envNamePattern,
   validateBaseUrl,
@@ -288,7 +293,7 @@ export function toPublicProviderProfile(
     source: meta.source,
     ...(meta.extensionId && { extensionId: meta.extensionId }),
     wireApi: entry.wireApi,
-    baseUrl: entry.baseUrl,
+    ...(entry.baseUrl && { baseUrl: entry.baseUrl }),
     ...(entry.defaultModel && { defaultModel: entry.defaultModel }),
     ...(entry.models?.length && { models: entry.models }),
     ...(entry.publicHeaders && { publicHeaders: entry.publicHeaders }),
@@ -348,6 +353,12 @@ export interface ExtensionRegistrationMetadata {
 
 export interface RegisteredExtensionProvider {
   extensionId: string;
+  /** Owning plugin ID for in-memory dynamic registrations (absent for static file extensions). */
+  ownerId?: string;
+  /** Unique token per dynamic registration handle so unregister only removes its own entries. */
+  registrationToken?: symbol;
+  /** Monotonic revision bumped when the plugin signals model/provider changes. */
+  dynamicRevision?: number;
   normalized: StoredProvider;
   definition: ExtensionProviderDefinition;
   metadata?: ExtensionRegistrationMetadata;
@@ -356,13 +367,17 @@ export interface RegisteredExtensionProvider {
 export async function resolveExtensionProviderCredentials(
   ext: RegisteredExtensionProvider,
   defaults: ProviderDefaults,
+  ctx?: ProviderExtensionCallContext,
 ): Promise<{
   entry: StoredProvider;
   profile: ProviderProfile;
   apiKey?: string;
   extension: RegisteredExtensionProvider;
 }> {
-  const dynamic = await ext.definition.resolveCredentials?.();
+  const [resolvedBaseUrl, dynamic] = await Promise.all([
+    Promise.resolve().then(() => resolveExtensionBaseUrlAsync(ext, ctx)),
+    Promise.resolve().then(() => ext.definition.resolveCredentials?.(ctx)),
+  ]);
   const extraHeaders = validateHeaders(dynamic?.publicHeaders);
   const mergedHeaders =
     ext.normalized.publicHeaders || extraHeaders
@@ -374,6 +389,7 @@ export async function resolveExtensionProviderCredentials(
     throw new PierError('invalid_provider', '扩展返回的 API Key 包含非法控制字符。', 502);
   const entry: StoredProvider = {
     ...ext.normalized,
+    baseUrl: resolvedBaseUrl,
     ...(mergedHeaders && { publicHeaders: mergedHeaders }),
   };
   return {
@@ -394,11 +410,16 @@ export async function resolveExtensionProviderCredentials(
   };
 }
 
-export function providerCacheFingerprint(entry: StoredProvider, apiKey?: string): string {
+export function providerCacheFingerprint(
+  entry: StoredProvider,
+  apiKey?: string,
+  principalId?: string,
+): string {
   return JSON.stringify([
     entry.wireApi,
     entry.baseUrl,
     providerCredentialDigest(apiKey, entry.publicHeaders),
+    principalId ?? '',
   ]);
 }
 
@@ -408,6 +429,7 @@ export async function discoverProviderReplyModels(input: {
   extension: RegisteredExtensionProvider | undefined;
   modelCache: FencedProviderModelCache<DiscoveredProviderModel>;
   ttlMs: number;
+  ctx?: ProviderExtensionCallContext;
   options: {
     refresh?: boolean;
     currentModel?: string;
@@ -415,32 +437,94 @@ export async function discoverProviderReplyModels(input: {
     hasCatalog?: boolean;
   };
 }): Promise<ReplyModels> {
-  const { found, apiKey, extension, modelCache, ttlMs, options } = input;
+  const { found, apiKey, extension, modelCache, ttlMs, ctx, options } = input;
   const id = found.id;
-  const refresh = Boolean(options.refresh || options.hasCatalog);
-  const fingerprint = providerCacheFingerprint(found, apiKey);
-  const fresh = !refresh ? modelCache.getFresh(id, fingerprint, ttlMs) : undefined;
+  const principalId = ctx?.principal?.id;
+  const bypassCache = Boolean(extension?.definition.principalScoped && !principalId);
+  const cacheKey = principalId ? `${id}\0principal:${principalId}` : id;
+  const refresh = Boolean(options.refresh || options.hasCatalog || bypassCache);
+  const fingerprint = providerCacheFingerprint(found, apiKey, principalId);
+  const fresh = !refresh ? modelCache.getFresh(cacheKey, fingerprint, ttlMs) : undefined;
   let upstream: readonly DiscoveredProviderModel[];
   if (fresh) {
     upstream = fresh;
   } else if (extension?.definition.listModels) {
-    const generation = modelCache.begin(id);
-    const customList = await extension.definition.listModels({ refresh });
+    const generation = bypassCache ? 0 : modelCache.begin(cacheKey);
+    const customList = await extension.definition.listModels({ refresh }, ctx);
     const parsed = normalizeExtensionCatalogModels(customList);
-    upstream = modelCache.commit(id, generation, fingerprint, parsed).models;
+    upstream = bypassCache
+      ? parsed
+      : modelCache.commit(cacheKey, generation, fingerprint, parsed).models;
   } else {
-    const generation = modelCache.begin(id);
-    const probed = await probeProviderTarget({
-      wireApi: found.wireApi,
-      baseUrl: found.baseUrl,
-      publicHeaders: found.publicHeaders,
-      apiKey,
-    });
-    if (!probed.ok && options.hasCatalog)
-      throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
-    upstream = probed.ok
-      ? modelCache.commit(id, generation, fingerprint, probed.discovered).models
-      : probed.discovered;
+    if (!found.baseUrl) {
+      if (options.hasCatalog) {
+        throw new PierError('model_catalog_unavailable', '代理通道尚未解析出有效地址。', 503);
+      }
+      upstream = [];
+    } else {
+      const generation = bypassCache ? 0 : modelCache.begin(cacheKey);
+      const probed = await probeProviderTarget({
+        wireApi: found.wireApi,
+        baseUrl: found.baseUrl,
+        publicHeaders: found.publicHeaders,
+        apiKey,
+      });
+      if (!probed.ok && options.hasCatalog)
+        throw new PierError('model_catalog_unavailable', '无法读取上游模型列表。', 502);
+      upstream =
+        probed.ok && !bypassCache
+          ? modelCache.commit(cacheKey, generation, fingerprint, probed.discovered).models
+          : probed.discovered;
+    }
   }
   return assembleProviderModels(found, upstream, options.currentModel, options.currentEffort);
+}
+
+export async function executeProviderProbe(input: {
+  id: string;
+  found: StoredProvider;
+  apiKey: string | undefined;
+  extension: RegisteredExtensionProvider | undefined;
+  modelCache: FencedProviderModelCache<DiscoveredProviderModel>;
+  ctx?: ProviderExtensionCallContext;
+}): Promise<ProviderProbeResult> {
+  const { id, found, apiKey, extension, modelCache, ctx } = input;
+  const principalId = ctx?.principal?.id;
+  const bypassCache = Boolean(extension?.definition.principalScoped && !principalId);
+  const cacheKey = principalId ? `${id}\0principal:${principalId}` : id;
+  if (extension?.definition.probe) {
+    const runExtProbe = () =>
+      runExtensionProbeWithColdRetry(() => extension.definition.probe!(ctx));
+    if (extension.definition.listModels || bypassCache) return runExtProbe();
+    const generation = modelCache.begin(cacheKey);
+    const result = await runExtProbe();
+    if (result.ok) {
+      modelCache.commit(
+        cacheKey,
+        generation,
+        providerCacheFingerprint(found, apiKey, principalId),
+        result.models.map((m) => ({ id: m, name: m })),
+      );
+    }
+    return result;
+  }
+  if (!found.baseUrl) {
+    return { ok: false, latencyMs: 0, models: [], error: '代理通道尚未解析出有效地址' };
+  }
+  const generation = bypassCache ? 0 : modelCache.begin(cacheKey);
+  const { discovered, ...result } = await probeProviderTarget({
+    wireApi: found.wireApi,
+    baseUrl: found.baseUrl,
+    publicHeaders: found.publicHeaders,
+    apiKey,
+  });
+  if (result.ok && !bypassCache) {
+    modelCache.commit(
+      cacheKey,
+      generation,
+      providerCacheFingerprint(found, apiKey, principalId),
+      discovered,
+    );
+  }
+  return result;
 }

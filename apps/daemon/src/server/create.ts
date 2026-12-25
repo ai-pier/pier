@@ -32,6 +32,7 @@ export function registerCreateRoutes(
     providerStore,
     events,
     directory,
+    principals,
     requireAdmin,
     localCreation,
     applyCreatePromptContributors,
@@ -228,6 +229,8 @@ export function registerCreateRoutes(
         effectiveSettings = await providerStore.sanitizeProxySettings(
           effectiveProvider,
           effectiveSettings,
+          undefined,
+          { principal: principals.get(req) },
         );
       }
       await routingService.assertDispatchRouteAllowed(req, {
@@ -251,6 +254,7 @@ export function registerCreateRoutes(
           maxPermissionMode: effectiveMaxMode,
           isolation,
           ...(pluginData && { pluginData }),
+          ...(principals.get(req) && { principal: principals.get(req) }),
         },
         undefined,
         providerStore,

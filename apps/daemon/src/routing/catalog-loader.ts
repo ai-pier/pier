@@ -24,6 +24,7 @@ import {
 } from '@ai-pier/core/routing';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
+import { QuotaOverviewAccumulator } from '../quota-overview-merge.ts';
 import type { ProviderStore } from '../provider-store.ts';
 import type { QuotaExhaustionStore } from '../quota-exhaustion.ts';
 
@@ -140,15 +141,15 @@ export async function loadRuntimeInventory(
     ]);
     return { runtimes, providers, defaults };
   }
+  const principal = deps.getPrincipal(request);
   if (!options?.internalForbidCheck) {
-    const principal = deps.getPrincipal(request);
     if (principal && principal.role !== 'admin') {
       throw new PierError('device_access_denied', '无权读取本机模型目录。', 403);
     }
   }
   return {
     runtimes: deps.service.runtimeSources(),
-    providers: await deps.providerStore.listAsync(),
+    providers: await deps.providerStore.listAsync({ ...(principal && { principal }) }),
     defaults: deps.providerStore.getDefaults(),
   };
 }
@@ -159,6 +160,7 @@ export async function readCreateCatalog(
   agent: string,
   providerId: string,
   cwd?: string,
+  principal?: PluginPrincipal,
 ): Promise<ReplyModels | undefined> {
   const isRemote = deps.isRemoteDevice(deviceId);
   try {
@@ -173,7 +175,10 @@ export async function readCreateCatalog(
       );
     }
     if (providerId !== nativeProviderId) {
-      return await deps.providerStore.replyModels(providerId, { refresh: false });
+      return await deps.providerStore.replyModels(providerId, {
+        refresh: false,
+        ...(principal && { principal }),
+      });
     }
     return await deps.service.createModels(agent, cwd, { refresh: false });
   } catch {
@@ -221,6 +226,7 @@ export async function resolveDispatchForbidCatalog(
       input.agent,
       effectiveProvider,
       input.cwd,
+      deps.getPrincipal(request),
     );
   } catch {
     effectiveProvider = normalizeRoutingProvider(effectiveProvider);
@@ -362,6 +368,7 @@ export async function loadAuthorizedChannels(
         runtime.id,
         providerId,
         input.target?.cwd,
+        deps.getPrincipal(request),
       );
       if (!catalog || catalog.models.length === 0) continue;
       const observedExhaustion = !deps.isRemoteDevice(deviceId)
@@ -389,33 +396,47 @@ export async function loadQuotaDevice(
   request: unknown,
   deviceId: string,
 ): Promise<RoutingQuotaDeviceSnapshot | undefined> {
-  if (deps.quotaOverviewProviders.length > 0) {
-    for (const { provider } of deps.quotaOverviewProviders) {
-      try {
-        const snapshots = await provider(request, deviceId);
-        const matched = snapshots.find((s) => s.deviceId === deviceId);
-        if (matched) return matched;
-      } catch (error) {
-        if (error instanceof PierError && error.code === 'quota_hidden') {
-          return { deviceId, status: 'hidden', views: [] };
+  const merged = new QuotaOverviewAccumulator();
+  let hadFailure = false;
+
+  for (const { provider } of deps.quotaOverviewProviders) {
+    try {
+      const snapshots = await provider(request, deviceId);
+      for (const snapshot of snapshots ?? []) {
+        if (snapshot?.deviceId === deviceId) {
+          merged.merge(snapshot);
         }
-        return { deviceId, status: 'failed', views: [] };
       }
+      if (merged.isHidden(deviceId)) {
+        return { deviceId, status: 'hidden', views: [] };
+      }
+    } catch (error) {
+      if (error instanceof PierError && error.code === 'quota_hidden') {
+        return { deviceId, status: 'hidden', views: [] };
+      }
+      hadFailure = true;
     }
   }
+
   const isRemote = deps.isRemoteDevice(deviceId);
   if (!isRemote && deps.quota) {
     const principal = deps.getPrincipal(request);
     if (principal && principal.role !== 'admin') {
-      return { deviceId, status: 'hidden', views: [] };
-    }
-    try {
-      // Strictly cached/passive read; never triggers active upstream refresh.
-      const views = await deps.quota.list();
-      return { deviceId, status: 'ready', views };
-    } catch {
-      return { deviceId, status: 'failed', views: [] };
+      if (!merged.has(deviceId)) {
+        return { deviceId, status: 'hidden', views: [] };
+      }
+    } else {
+      try {
+        // Strictly cached/passive read; never triggers active upstream refresh.
+        const views = await deps.quota.list();
+        merged.merge({ deviceId, status: 'ready', views });
+      } catch {
+        hadFailure = true;
+      }
     }
   }
-  return undefined;
+
+  return (
+    merged.get(deviceId) ?? (hadFailure ? { deviceId, status: 'failed', views: [] } : undefined)
+  );
 }

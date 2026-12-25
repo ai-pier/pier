@@ -1,20 +1,15 @@
-import type {
-  LocalQuotaReadResult,
-  LocalQuotaScope,
-  QuotaCapabilities,
-  QuotaReadOptions,
-} from './quota.ts';
-import type {
-  Agent,
-  ProviderProbeResult,
-  ProviderTranslator,
-  ProviderWireApi,
-  ReplyEffort,
-  ReplyModel,
-  SessionMcpProvider,
-  SessionProviderResolver,
-} from './index.ts';
+import type { LocalQuotaScope } from './quota.ts';
+import type { Agent, SessionMcpProvider, SessionProviderResolver } from './index.ts';
 import type { Binding } from './service.ts';
+import type { ProviderExtensionContribution } from './plugin-provider.ts';
+
+export type {
+  ExtensionProviderDefinition,
+  PluginProviderExtensionContribution,
+  ProviderCatalogModel,
+  ProviderExtensionCallContext,
+  ProviderExtensionContribution,
+} from './plugin-provider.ts';
 
 export const runtimeProtocolVersion = 1;
 export const providerExtensionVersion = 1;
@@ -50,47 +45,6 @@ export interface ProviderExtensionContext {
   env: Readonly<NodeJS.ProcessEnv>;
   stateDir: string;
   options: Readonly<Record<string, unknown>>;
-}
-
-export interface ProviderCatalogModel {
-  id: string;
-  name?: string;
-  efforts?: readonly ReplyEffort[];
-  defaultEffort?: string;
-  effortKinds?: ReplyModel['effortKinds'];
-  acceptsImages?: boolean;
-}
-
-export interface ExtensionProviderDefinition {
-  readonly quotaCapabilities?: QuotaCapabilities;
-  quotaScope?(sourceBindingId: string): Promise<LocalQuotaScope | undefined>;
-  readQuota?(
-    options: QuotaReadOptions & { sourceBindingId: string },
-  ): Promise<LocalQuotaReadResult>;
-  id: string;
-  label: string;
-  wireApi: ProviderWireApi;
-  baseUrl: string;
-  defaultModel?: string;
-  /** Optional fallback model list when upstream does not expose /models. */
-  models?: readonly string[];
-  publicHeaders?: Readonly<Record<string, string>>;
-  agents?: readonly Agent[];
-  /** Optional launch-time dynamic credential / routing-header resolver (e.g. SSO, vault, env). */
-  resolveCredentials?():
-    | Promise<{ apiKey?: string; publicHeaders?: Readonly<Record<string, string>> } | undefined>
-    | { apiKey?: string; publicHeaders?: Readonly<Record<string, string>> }
-    | undefined;
-  /** Optional custom upstream model catalog discovery (defaults to standard GET /models). */
-  listModels?(options?: { refresh?: boolean }): Promise<readonly ProviderCatalogModel[]>;
-  /** Optional custom connectivity/auth probe. */
-  probe?(): Promise<ProviderProbeResult>;
-}
-
-export interface ProviderExtensionContribution {
-  providers?: readonly ExtensionProviderDefinition[];
-  translators?: readonly ProviderTranslator[];
-  close?(): Promise<void> | void;
 }
 
 /** An explicitly installed gateway/provider extension module exports this contract as default. */

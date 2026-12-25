@@ -328,7 +328,12 @@ export function registerForkRoutes(
           if (!isRemoteSource && effectiveSettings?.effort) {
             effectiveSettings =
               explicitProvider && explicitProvider !== nativeProviderId
-                ? await providerStore.sanitizeProxySettings(explicitProvider, effectiveSettings)
+                ? await providerStore.sanitizeProxySettings(
+                    explicitProvider,
+                    effectiveSettings,
+                    undefined,
+                    { principal: principals.get(req) },
+                  )
                 : stripEffortSetting(effectiveSettings);
           }
         }
