@@ -10,6 +10,7 @@ export {
   getDraftAccountScope,
   getDraftStorageNamespace,
   hasUnsavedEphemeralDrafts,
+  invalidateCleanDraftCache,
   invalidateDraftCache,
   isEphemeralDraftAccountScope,
   isUnverifiedAccountScope,

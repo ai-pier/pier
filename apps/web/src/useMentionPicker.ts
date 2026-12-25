@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Session, SessionMention } from '@ai-pier/core';
+import { sessionMentionLimits, type Session, type SessionMention } from '@ai-pier/core';
 import { centerDeviceName } from './DeviceBadge.tsx';
 import { useLocale } from './i18n.tsx';
 import { useMentionPlugins } from './plugin-host.ts';
@@ -105,7 +105,12 @@ export function useMentionPicker({
 
   function trackQuery(text: string, caret: number) {
     if (!supported) return;
-    if (caret <= 0 || caret > text.length || text.lastIndexOf('@', caret - 1) < 0) {
+    if (caret <= 0 || caret > text.length) {
+      if (input?.range) close();
+      return;
+    }
+    const floor = Math.max(0, caret - sessionMentionLimits.titleChars - 1);
+    if (!text.slice(floor, caret).includes('@')) {
       if (input?.range) close();
       return;
     }

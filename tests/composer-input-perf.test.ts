@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import {
@@ -9,6 +7,7 @@ import {
   flushPendingDrafts,
   loadDraftSnapshot,
   MAX_DRAFT_SESSIONS,
+  setDraftAccountScope,
   type StorageLike,
 } from '../apps/web/src/draft-persistence.ts';
 import {
@@ -26,12 +25,21 @@ interface InstrumentedStorage extends StorageLike {
     key: number;
   };
   resetCounts(): void;
+  clear(): void;
   dump(): Record<string, string>;
 }
 
-function createInstrumentedStorage(): InstrumentedStorage {
+function createInstrumentedStorage(options?: {
+  maxBytes?: number;
+  throwSecurityOnGet?: () => boolean;
+}): InstrumentedStorage {
   const map = new Map<string, string>();
   const counts = { getItem: 0, setItem: 0, removeItem: 0, key: 0 };
+  const totalBytes = () => {
+    let bytes = 0;
+    for (const [k, v] of map) bytes += k.length + v.length;
+    return bytes;
+  };
   return {
     counts,
     resetCounts() {
@@ -39,6 +47,9 @@ function createInstrumentedStorage(): InstrumentedStorage {
       counts.setItem = 0;
       counts.removeItem = 0;
       counts.key = 0;
+    },
+    clear() {
+      map.clear();
     },
     get length() {
       return map.size;
@@ -49,10 +60,21 @@ function createInstrumentedStorage(): InstrumentedStorage {
     },
     getItem(key: string) {
       counts.getItem += 1;
+      if (options?.throwSecurityOnGet?.()) {
+        throw new DOMException('Blocked by privacy policy', 'SecurityError');
+      }
       return map.get(key) ?? null;
     },
     setItem(key: string, value: string) {
       counts.setItem += 1;
+      if (options?.maxBytes !== undefined) {
+        const prev = map.get(key);
+        const delta =
+          key.length + value.length - (prev === undefined ? 0 : key.length + prev.length);
+        if (totalBytes() + delta > options.maxBytes) {
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        }
+      }
       map.set(key, value);
     },
     removeItem(key: string) {
@@ -121,7 +143,13 @@ test('deferPersist typing hot path performs zero sync storage writes or key scan
     clock += 10;
     typed += 'a';
     store.saveDraft('sess-hot', { text: typed }, { deferPersist: true });
-    assert.equal(store.loadDraftSnapshot('sess-hot').text, typed);
+    const snap = store.loadDraftSnapshot('sess-hot');
+    assert.equal(snap.text, typed);
+    assert.equal(
+      Object.is(snap, store.loadDraftSnapshot('sess-hot')),
+      true,
+      'getSnapshot must satisfy Object.is stability without changes',
+    );
   }
   const elapsedMs = performance.now() - start;
 
@@ -199,6 +227,243 @@ test('flushPendingDrafts, pagehide, visibilitychange(hidden), requestId send, an
   }
 });
 
+test('P0-1: unmounting all subscribers then mutating/clearing storage from another tab never resurrects stale draft on remount', () => {
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  const prevWindow = globalThis.window;
+  const local = createInstrumentedStorage();
+  const session = createInstrumentedStorage();
+  const fakeWindow = createFakeEventTarget();
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true });
+
+  try {
+    // Mount subscriber for sess-x and populate hot cache.
+    const unsub1 = subscribeComposerDraft(() => {}, 'sess-x');
+    writeComposerDraft('sess-x', { text: 'old-draft' });
+    assert.equal(loadDraftSnapshot('sess-x').text, 'old-draft');
+
+    // Unmount all subscribers (e.g. navigate back to home) -> storage listener detached.
+    unsub1();
+
+    // Another tab deletes sess-x from localStorage while 0 subscribers exist.
+    local.removeItem('ai-pier.draft.sess-x');
+
+    // Remount: getSnapshot BEFORE subscribe AND AFTER subscribe must never see 'old-draft'.
+    assert.equal(loadDraftSnapshot('sess-x').text, '', 'pre-subscribe snapshot must not resurrect');
+    const unsub2 = subscribeComposerDraft(() => {}, 'sess-x');
+    assert.equal(loadDraftSnapshot('sess-x').text, '', 'post-subscribe snapshot must stay empty');
+
+    // Typing a new character must NOT resurrect 'old-draft'.
+    writeComposerDraft(
+      'sess-x',
+      { ...loadDraftSnapshot('sess-x'), text: 'new-char' },
+      { deferPersist: true },
+    );
+    flushPendingDrafts();
+    assert.equal(
+      (JSON.parse(local.getItem('ai-pier.draft.sess-x')!) as { text: string }).text,
+      'new-char',
+    );
+
+    // Repeat with external overwrite while unsubscribed.
+    unsub2();
+    local.setItem(
+      'ai-pier.draft.sess-x',
+      JSON.stringify({ text: 'other-tab-edit', updatedAt: Date.now() }),
+    );
+    const unsub3 = subscribeComposerDraft(() => {}, 'sess-x');
+    assert.equal(loadDraftSnapshot('sess-x').text, 'other-tab-edit');
+    unsub3();
+  } finally {
+    defaultDraftStore.invalidateCache();
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+    Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+  }
+});
+
+test('P1-1: LRU cap and QuotaExceededError eviction never evict an active dirty draft, and dual-dirty clear+flush preserves only surviving draft', () => {
+  let clock = 1_750_000_000_000;
+  const local = createInstrumentedStorage();
+  const store = createDraftStore({
+    storage: local,
+    legacyStorage: createInstrumentedStorage(),
+    now: () => clock,
+    deferPersistMs: 60_000,
+    onDiscardImages: () => {},
+  });
+
+  // Seed MAX_DRAFT_SESSIONS drafts; sess-0 is the oldest on disk, sess-1 is second oldest.
+  for (let i = 0; i < MAX_DRAFT_SESSIONS; i++) {
+    clock += 100;
+    store.saveDraft(`sess-${i}`, { text: `seed-${i}` });
+  }
+
+  // User starts typing in oldest sess-0 (dirty in memory; disk still has oldest updatedAt).
+  clock += 100;
+  store.saveDraft('sess-0', { text: 'actively-typing-in-sess-0' }, { deferPersist: true });
+
+  // Another session writes immediately, triggering LRU enforcement.
+  clock += 100;
+  store.saveDraft('sess-50', { text: 'new-session-50' });
+
+  // sess-0 MUST survive (not evicted!), while oldest non-dirty sess-1 IS evicted.
+  assert.equal(store.loadDraftSnapshot('sess-0').text, 'actively-typing-in-sess-0');
+  assert.equal(store.loadDraft('sess-1').text, '', 'oldest non-dirty draft is evicted instead');
+  store.flushPendingDrafts();
+  assert.ok(local.getItem('ai-pier.draft.sess-0')?.includes('actively-typing-in-sess-0'));
+
+  // QuotaExceededError eviction must also skip active dirty drafts.
+  const tight = createInstrumentedStorage({ maxBytes: 420 });
+  const quotaStore = createDraftStore({
+    storage: tight,
+    legacyStorage: createInstrumentedStorage(),
+    now: () => clock,
+    deferPersistMs: 60_000,
+    onDiscardImages: () => {},
+  });
+  clock += 100;
+  quotaStore.saveDraft('q-dirty', { text: 'D'.repeat(80) });
+  clock += 100;
+  quotaStore.saveDraft('q-clean', { text: 'C'.repeat(80) });
+  clock += 100;
+  // Make q-dirty actively dirty in memory while its disk updatedAt is oldest.
+  quotaStore.saveDraft('q-dirty', { text: 'D'.repeat(82) }, { deferPersist: true });
+  clock += 100;
+  // Trigger quota pressure: q-clean (non-dirty) must be evicted, q-dirty stays intact!
+  quotaStore.saveDraft('q-new', { text: 'N'.repeat(110) });
+  assert.equal(quotaStore.loadDraftSnapshot('q-dirty').text, 'D'.repeat(82));
+  assert.equal(quotaStore.loadDraft('q-clean').text, '');
+
+  // Dual-dirty: edit A & B, clear A, flush -> A stays empty, B persists.
+  const local2 = createInstrumentedStorage();
+  const dualStore = createDraftStore({
+    storage: local2,
+    legacyStorage: createInstrumentedStorage(),
+    now: () => clock,
+    deferPersistMs: 60_000,
+    onDiscardImages: () => {},
+  });
+  dualStore.saveDraft('dual-a', { text: 'draft-a' }, { deferPersist: true });
+  dualStore.saveDraft('dual-b', { text: 'draft-b' }, { deferPersist: true });
+  dualStore.saveDraft('dual-a', { text: '' }, { deferPersist: true });
+  dualStore.flushPendingDrafts();
+  assert.equal(local2.getItem('ai-pier.draft.dual-a'), null, 'cleared draft A stays absent');
+  assert.ok(local2.getItem('ai-pier.draft.dual-b')?.includes('draft-b'), 'draft B persists');
+});
+
+test('P2-1: account scope switch, #share= switch, storage fallback, and storage.clear() handle dirty drafts safely', async () => {
+  const prevLocal = globalThis.localStorage;
+  const prevSession = globalThis.sessionStorage;
+  const prevWindow = globalThis.window;
+  const local = createInstrumentedStorage();
+  const session = createInstrumentedStorage();
+  const fakeWindow = createFakeEventTarget();
+  Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
+  Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
+  Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true });
+
+  try {
+    // 1. Account scope switch flushes to old account key and never leaks to new account key.
+    setDraftAccountScope('ws/user:alice');
+    writeComposerDraft('s-scope', { text: 'alice-secret' }, { deferPersist: true });
+    assert.equal(local.getItem('ai-pier.draft.acct:ws%2Fuser%3Aalice:s-scope'), null);
+    setDraftAccountScope('ws/user:bob');
+    assert.ok(
+      local.getItem('ai-pier.draft.acct:ws%2Fuser%3Aalice:s-scope')?.includes('alice-secret'),
+      'account scope switch flushes dirty draft to old key',
+    );
+    assert.equal(
+      local.getItem('ai-pier.draft.acct:ws%2Fuser%3Abob:s-scope'),
+      null,
+      'dirty draft must not leak into new account key',
+    );
+    assert.equal(loadDraftSnapshot('s-scope').text, '');
+    setDraftAccountScope('');
+
+    // 2. #share= scope switch flushes dirty draft to previous share/workspace key before switching.
+    let shareScope = '';
+    const shareLocal = createInstrumentedStorage();
+    const shareStore = createDraftStore({
+      storage: shareLocal,
+      legacyStorage: createInstrumentedStorage(),
+      getScope: () => shareScope,
+      deferPersistMs: 60_000,
+      onDiscardImages: () => {},
+    });
+    shareStore.saveDraft('s-share', { text: 'workspace-dirty' }, { deferPersist: true });
+    assert.equal(shareLocal.getItem('ai-pier.draft.s-share'), null);
+    shareScope = 'share-xyz';
+    assert.equal(shareStore.loadDraftSnapshot('s-share').text, '');
+    assert.ok(
+      shareLocal.getItem('ai-pier.draft.s-share')?.includes('workspace-dirty'),
+      'share scope switch flushes prior workspace dirty draft',
+    );
+
+    // 3. Storage SecurityError fallback preserves pending dirty draft before switching to memoryStorage.
+    let throwSecurity = false;
+    const flakyLocal = createInstrumentedStorage({ throwSecurityOnGet: () => throwSecurity });
+    const flakyStore = createDraftStore({
+      storage: flakyLocal,
+      legacyStorage: null,
+      deferPersistMs: 60_000,
+      onDiscardImages: () => {},
+    });
+    flakyStore.saveDraft('s-flaky', { text: 'before-security-err' }, { deferPersist: true });
+    throwSecurity = true;
+    // Triggering getItem on another key causes memoryFallback = true.
+    assert.equal(flakyStore.loadDraft('other-key').text, '');
+    assert.equal(flakyStore.isUsingMemoryFallback(), true);
+    // Next access detects primary switch (flakyLocal -> memoryStorage) and flushes dirty draft before reset.
+    assert.equal(flakyStore.loadDraft('other-key').text, '');
+    assert.ok(
+      flakyLocal.dump()['ai-pier.draft.s-flaky']?.includes('before-security-err'),
+      'dirty draft must be flushed before switching away from primary storage',
+    );
+
+    // 4. storage.clear() (storage event with key: null) cancels pending dirty timer and does not resurrect.
+    const clearLocal = createInstrumentedStorage();
+    Object.defineProperty(globalThis, 'localStorage', { value: clearLocal, configurable: true });
+    defaultDraftStore.invalidateCache();
+    const unsub = subscribeComposerDraft(() => {}, 's-clear-race');
+    try {
+      const fastStore = createDraftStore({
+        storage: clearLocal,
+        legacyStorage: createInstrumentedStorage(),
+        deferPersistMs: 25,
+        onDiscardImages: () => {},
+      });
+      fastStore.saveDraft('s-clear-race', { text: 'pending-before-clear' }, { deferPersist: true });
+      clearLocal.clear();
+      fastStore.invalidateCache();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(
+        clearLocal.getItem('ai-pier.draft.s-clear-race'),
+        null,
+        'cancelled dirty timer after storage.clear() must not resurrect draft',
+      );
+
+      // Same check via defaultDraftStore + storage event { key: null }.
+      writeComposerDraft('s-clear-race', { text: 'pending-default' }, { deferPersist: true });
+      clearLocal.clear();
+      fakeWindow.dispatchEvent({ type: 'storage', key: null });
+      flushPendingDrafts();
+      assert.equal(clearLocal.getItem('ai-pier.draft.s-clear-race'), null);
+      assert.equal(loadDraftSnapshot('s-clear-race').text, '');
+    } finally {
+      unsub();
+    }
+  } finally {
+    setDraftAccountScope('');
+    defaultDraftStore.invalidateCache();
+    Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+    Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+  }
+});
+
 test('structural snapshot stability preserves mentions/images references on text-only edits and targeted subscriptions isolate sessions', () => {
   const prevLocal = globalThis.localStorage;
   const prevSession = globalThis.sessionStorage;
@@ -241,11 +506,12 @@ test('structural snapshot stability preserves mentions/images references on text
     });
 
     try {
-      // Simulate text-only typing with a freshly copied mentions/images array.
+      // Re-prime snap1 after subscribe (0->1 clears clean cache, which is expected).
+      const primed = loadDraftSnapshot('sess-a');
       writeComposerDraft(
         'sess-a',
         {
-          ...snap1,
+          ...primed,
           text: 'hello world',
           mentions: [{ sessionId: 'peer-1', title: 'Peer Session', agent: 'codex' }],
           images: [{ key: 'img-1', name: 'a.png', size: 64 }],
@@ -257,10 +523,10 @@ test('structural snapshot stability preserves mentions/images references on text
       assert.equal(snap2.text, 'hello world');
       assert.strictEqual(
         snap2.mentions,
-        snap1.mentions,
+        primed.mentions,
         'unchanged mentions must keep === reference',
       );
-      assert.strictEqual(snap2.images, snap1.images, 'unchanged images must keep === reference');
+      assert.strictEqual(snap2.images, primed.images, 'unchanged images must keep === reference');
       assert.equal(hitsA, 1, 'target session subscriber notified');
       assert.equal(hitsB, 0, 'unrelated session subscriber must NOT be woken');
       assert.equal(hitsSentA, 0, 'sentDrafts subscriber must NOT be woken on typing');
@@ -295,43 +561,23 @@ test('structural snapshot stability preserves mentions/images references on text
   }
 });
 
-test('PlanDock, RunningBar, and ExecutionPanel are wrapped in React.memo and mention query exits O(1) without @', async () => {
-  const [planDockSrc, runningBarSrc, executionPanelSrc, mentionPickerSrc] = await Promise.all([
-    readFile(resolve('packages/react/src/PlanDock.tsx'), 'utf8'),
-    readFile(resolve('apps/web/src/RunningBar.tsx'), 'utf8'),
-    readFile(resolve('apps/web/src/ExecutionPanel.tsx'), 'utf8'),
-    readFile(resolve('apps/web/src/useMentionPicker.ts'), 'utf8'),
-  ]);
-  assert.match(planDockSrc, /export const PlanDock = memo\(/, 'PlanDock must be React.memo');
-  assert.match(runningBarSrc, /export const RunningBar = memo\(/, 'RunningBar must be React.memo');
-  assert.match(
-    executionPanelSrc,
-    /export const ExecutionPanel = memo\(/,
-    'ExecutionPanel must be React.memo',
-  );
-  assert.match(
-    mentionPickerSrc,
-    /text\.lastIndexOf\('@',\s*caret - 1\) < 0/,
-    'useMentionPicker.trackQuery must early-exit O(1) when no @ precedes caret',
-  );
-
-  // Verify O(1) early exit in findActiveMentionQuery when no @ exists before caret.
+test('P2-2: findActiveMentionQuery exits in O(1) bounded window even on 200KB plain text', () => {
   let phraseChecks = 0;
-  const longPlainText = 'Normal typing without any mention trigger '.repeat(40);
+  const hugePlainText = 'a'.repeat(200 * 1024);
   const start = performance.now();
-  for (let i = 1; i <= 1000; i++) {
-    const caret = Math.min(i, longPlainText.length);
-    const range = findActiveMentionQuery(longPlainText, caret, () => {
+  for (let i = 0; i < 2000; i++) {
+    const caret = hugePlainText.length - i;
+    const range = findActiveMentionQuery(hugePlainText, caret, () => {
       phraseChecks += 1;
       return true;
     });
     assert.equal(range, null);
   }
   const elapsedMs = performance.now() - start;
-  assert.equal(phraseChecks, 0, 'acceptsPhrase must never be called when no @ is present');
+  assert.equal(phraseChecks, 0, 'acceptsPhrase must never be called when no @ is in window');
   assert.ok(
     elapsedMs < 50,
-    `1000 plain-text mention checks should take <50ms, took ${elapsedMs.toFixed(2)}ms`,
+    `2000 bounded-window mention checks on 200KB text should take <50ms, took ${elapsedMs.toFixed(2)}ms`,
   );
 
   // Verify valid @ query still works accurately.

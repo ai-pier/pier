@@ -21,6 +21,7 @@ export interface MaintenanceContext {
   safeRemoveItem: (store: StorageLike | null, key: string) => void;
   safeListDraftKeys: (store: StorageLike | null) => string[];
   onDiscardImages: (images: readonly DraftImage[]) => Promise<void> | void;
+  isProtectedKey: (key: string) => boolean;
   onEvictedKey: (key: string) => void;
   onMemoryFallback: () => void;
 }
@@ -68,7 +69,12 @@ export function pruneExpiredDrafts(
   const evictedImages: DraftImage[] = [];
   let removed = 0;
   for (const key of ctx.safeListDraftKeys(store)) {
-    if (key === protectedKey || !isKeyInDraftScope(key, activeScopePrefix)) continue;
+    if (
+      key === protectedKey ||
+      ctx.isProtectedKey(key) ||
+      !isKeyInDraftScope(key, activeScopePrefix)
+    )
+      continue;
     const raw = ctx.safeGetItem(store, key);
     if (!raw) continue;
     const meta = extractStoredMeta(raw);
@@ -80,7 +86,12 @@ export function pruneExpiredDrafts(
     }
   }
   for (const [key, raw] of ctx.volatileMemory) {
-    if (key === protectedKey || !isKeyInDraftScope(key, activeScopePrefix)) continue;
+    if (
+      key === protectedKey ||
+      ctx.isProtectedKey(key) ||
+      !isKeyInDraftScope(key, activeScopePrefix)
+    )
+      continue;
     const meta = extractStoredMeta(raw);
     if (isDraftExpired(meta.updatedAt, currentNow, ctx.maxAgeMs)) {
       ctx.volatileMemory.delete(key);
@@ -102,7 +113,12 @@ export function rankedEvictionCandidates(
 ): Array<{ key: string; raw: string; updatedAt: number; images: DraftImage[] }> {
   const entries: Array<{ key: string; raw: string; updatedAt: number; images: DraftImage[] }> = [];
   for (const key of ctx.safeListDraftKeys(store)) {
-    if (key === protectedKey || !isKeyInDraftScope(key, activeScopePrefix)) continue;
+    if (
+      key === protectedKey ||
+      ctx.isProtectedKey(key) ||
+      !isKeyInDraftScope(key, activeScopePrefix)
+    )
+      continue;
     if (isSentStorageKey(key) || isNewSessionStorageKey(key)) continue;
     const raw = ctx.safeGetItem(store, key);
     if (!raw) continue;
@@ -127,8 +143,21 @@ export function enforceDraftSessionLimit(
     activeScopePrefix,
     true,
   );
+  let protectedOrdinaryCount = 0;
+  for (const key of ctx.safeListDraftKeys(store)) {
+    if (
+      key !== protectedKey &&
+      ctx.isProtectedKey(key) &&
+      isKeyInDraftScope(key, activeScopePrefix) &&
+      !isSentStorageKey(key) &&
+      !isNewSessionStorageKey(key)
+    ) {
+      protectedOrdinaryCount += 1;
+    }
+  }
   const totalCount =
     sessionEntries.length +
+    protectedOrdinaryCount +
     (!isSentStorageKey(protectedKey) &&
     !isNewSessionStorageKey(protectedKey) &&
     ctx.safeGetItem(store, protectedKey) !== null

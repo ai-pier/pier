@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Activity } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
@@ -57,16 +57,23 @@ export function useLivePermissionSwitch({
     onError: (cause) => setError(problem(cause)),
   });
 
-  return {
-    canHotSwitch,
-    isPending: mutation.isPending,
-    error,
-    clearError: () => setError(''),
-    applyLive(mode: string): boolean {
-      if (!canHotSwitch || !mode || mode === currentMode || mutation.isPending) return false;
+  const { mutate, isPending } = mutation;
+  const clearError = useCallback(() => setError(''), []);
+  const applyLive = useCallback(
+    (mode: string): boolean => {
+      if (!canHotSwitch || !mode || mode === currentMode || isPending) return false;
       setError('');
-      mutation.mutate(mode);
+      mutate(mode);
       return true;
     },
+    [canHotSwitch, currentMode, isPending, mutate],
+  );
+
+  return {
+    canHotSwitch,
+    isPending,
+    error,
+    clearError,
+    applyLive,
   };
 }

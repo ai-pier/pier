@@ -191,6 +191,7 @@ export interface DraftHotCache {
   markMaintenanceRun(currentNow: number): void;
   deleteKey(key: string): void;
   invalidate(storageKey?: string): void;
+  invalidateClean(): void;
   resetAll(): void;
 }
 
@@ -216,6 +217,9 @@ export function createDraftHotCache(): DraftHotCache {
       flushTimer = null;
       flush();
     }, delayMs);
+    if (typeof flushTimer === 'object' && flushTimer !== null && 'unref' in flushTimer) {
+      (flushTimer as { unref?: () => void }).unref?.();
+    }
   }
 
   function ensurePageFlushListeners(flush: () => void): void {
@@ -266,6 +270,15 @@ export function createDraftHotCache(): DraftHotCache {
     cancelFlushTimer();
   }
 
+  function invalidateClean(): void {
+    for (const [key, entry] of entries) {
+      if (!entry.dirty) {
+        entries.delete(key);
+        knownPersisted.delete(key);
+      }
+    }
+  }
+
   function resetAll(): void {
     invalidate();
     lastMaintenanceAt = null;
@@ -282,6 +295,7 @@ export function createDraftHotCache(): DraftHotCache {
     markMaintenanceRun,
     deleteKey,
     invalidate,
+    invalidateClean,
     resetAll,
   };
 }

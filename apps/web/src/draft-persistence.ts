@@ -105,6 +105,8 @@ export interface DraftStore {
   saveDraft(id: string, draft: Draft, options?: SaveDraftOptions): void;
   flushPendingDrafts(): void;
   invalidateCache(storageKey?: string): void;
+  invalidateCleanCache(): void;
+  setStorageSyncActive(active: boolean): void;
   sentDrafts(id: string): string[];
   sentDraftId(id: string, requestId: string): string;
   storageKey(id: string): string;
@@ -132,20 +134,18 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   const ephemeralListeners = new Set<() => void>();
   const cache = createDraftHotCache();
   let memoryFallback = false;
+  let storageSyncActive = false;
   let lastPrimaryStorage: StorageLike | null = null;
+  let lastScopePrefix: string | null = null;
   const memoryStorage = createMapStorage(memory);
 
-  function notifyEphemeralChange(): void {
+  const notifyEphemeralChange = () => {
     for (const listener of ephemeralListeners) listener();
-  }
-
-  function isEphemeralScope(): boolean {
-    return isUnverifiedAccountScope(getScope(), getAccountScope());
-  }
+  };
+  const isEphemeralScope = () => isUnverifiedAccountScope(getScope(), getAccountScope());
 
   function primary(): StorageLike {
-    if (isEphemeralScope()) return memoryStorage;
-    if (memoryFallback) return memoryStorage;
+    if (isEphemeralScope() || memoryFallback) return memoryStorage;
     const candidate = resolveStorage(options.storage, browserLocalStorage);
     if (!candidate) {
       memoryFallback = true;
@@ -154,16 +154,8 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     return candidate;
   }
 
-  function syncPrimaryStorage(store: StorageLike): void {
-    if (lastPrimaryStorage !== null && lastPrimaryStorage !== store) {
-      cache.resetAll();
-    }
-    lastPrimaryStorage = store;
-  }
-
   function legacy(): StorageLike | null {
-    if (isEphemeralScope()) return null;
-    return resolveStorage(options.legacyStorage, browserSessionStorage);
+    return isEphemeralScope() ? null : resolveStorage(options.legacyStorage, browserSessionStorage);
   }
 
   function scopePrefix(): string {
@@ -174,9 +166,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     return DRAFT_PREFIX;
   }
 
-  function storageKey(id: string): string {
-    return scopePrefix() + id;
-  }
+  const storageKey = (id: string) => scopePrefix() + id;
 
   function safeGetItem(store: StorageLike | null, key: string): string | null {
     if (!store) return null;
@@ -189,8 +179,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   }
 
   function readPrimaryItem(store: StorageLike, key: string): string | null {
-    if (volatileMemory.has(key)) return volatileMemory.get(key) ?? null;
-    return safeGetItem(store, key);
+    return volatileMemory.has(key) ? (volatileMemory.get(key) ?? null) : safeGetItem(store, key);
   }
 
   function safeRemoveItem(store: StorageLike | null, key: string): void {
@@ -205,12 +194,10 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   function safeListDraftKeys(store: StorageLike | null): string[] {
     if (!store) return [];
     try {
-      return listStorageKeys(store).filter(
-        (key) => key.startsWith(DRAFT_PREFIX) && key !== PROBE_KEY,
-      );
+      return listStorageKeys(store).filter((k) => k.startsWith(DRAFT_PREFIX) && k !== PROBE_KEY);
     } catch {
       if (store !== memoryStorage) memoryFallback = true;
-      return [...memory.keys()].filter((key) => key.startsWith(DRAFT_PREFIX) && key !== PROBE_KEY);
+      return [...memory.keys()].filter((k) => k.startsWith(DRAFT_PREFIX) && k !== PROBE_KEY);
     }
   }
 
@@ -227,24 +214,25 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     safeRemoveItem,
     safeListDraftKeys,
     onDiscardImages,
-    onEvictedKey: (evictedKey) => cache.deleteKey(evictedKey),
+    isProtectedKey: (key) => cache.dirty.has(key),
+    onEvictedKey: (evictedKey) => {
+      if (!cache.dirty.has(evictedKey)) cache.deleteKey(evictedKey);
+    },
     onMemoryFallback: () => {
       memoryFallback = true;
     },
   };
 
-  function writeSerialized(
+  function persistSerializedTo(
+    store: StorageLike,
     key: string,
     serialized: string,
-    activeScopePrefix: string = scopePrefix(),
+    activeScopePrefix: string,
   ): void {
-    const store = primary();
-    syncPrimaryStorage(store);
     const legacyStore = legacy();
     const currentNow = now();
     const wasKnown = cache.knownPersisted.has(key);
     const shouldMaintain = cache.shouldRunMaintenance(key, currentNow, maintenanceIntervalMs);
-
     if (store === memoryStorage) {
       memory.set(key, serialized);
       cache.knownPersisted.add(key);
@@ -256,7 +244,6 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
       if (isEphemeralScope()) notifyEphemeralChange();
       return;
     }
-
     writeWithQuotaHandling(maintenanceCtx, store, legacyStore, key, serialized, activeScopePrefix, {
       wasKnown,
       shouldMaintain,
@@ -267,19 +254,45 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     });
   }
 
-  function flushPendingDrafts(): void {
+  function flushPendingDraftsTo(targetStore: StorageLike): void {
     cache.cancelFlushTimer();
     if (cache.dirty.size === 0) return;
     const pending = [...cache.dirty.entries()];
     cache.dirty.clear();
     for (const [key, entry] of pending) {
       const serialized = JSON.stringify(entry.draft);
-      writeSerialized(key, serialized, entry.scopePrefix);
+      persistSerializedTo(targetStore, key, serialized, entry.scopePrefix);
       const current = cache.entries.get(key);
       if (current && current.draft === entry.draft) {
         cache.entries.set(key, { draft: entry.draft, serialized, dirty: false });
       }
     }
+  }
+
+  function syncScopeAndStorage(store: StorageLike, currentPrefix: string): void {
+    if (lastPrimaryStorage !== null && lastPrimaryStorage !== store) {
+      if (cache.dirty.size > 0) flushPendingDraftsTo(lastPrimaryStorage);
+      cache.resetAll();
+    } else if (lastScopePrefix !== null && lastScopePrefix !== currentPrefix) {
+      if (cache.dirty.size > 0) flushPendingDraftsTo(store);
+    }
+    lastPrimaryStorage = store;
+    lastScopePrefix = currentPrefix;
+  }
+
+  function writeSerialized(
+    key: string,
+    serialized: string,
+    activeScopePrefix: string = scopePrefix(),
+  ): void {
+    const store = primary();
+    syncScopeAndStorage(store, activeScopePrefix);
+    persistSerializedTo(store, key, serialized, activeScopePrefix);
+  }
+
+  function flushPendingDrafts(): void {
+    const store = lastPrimaryStorage ?? primary();
+    flushPendingDraftsTo(store);
   }
 
   function migrateFromLegacy(key: string): string | null {
@@ -289,22 +302,20 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     if (raw === null) return null;
     const currentNow = now();
     const parsed = parseDraftRecord(raw);
-    if (parsed) {
-      if (isDraftExpired(parsed.updatedAt, currentNow, maxAgeMs)) {
-        safeRemoveItem(legacyStore, key);
-        if (parsed.images?.length) discardOrphanImages(maintenanceCtx, primary(), parsed.images);
-        return null;
-      }
-      const migrated = JSON.stringify({ ...parsed, updatedAt: parsed.updatedAt ?? currentNow });
-      try {
-        writeSerialized(key, migrated);
-        safeRemoveItem(legacyStore, key);
-        return migrated;
-      } catch {
-        return raw;
-      }
+    if (!parsed) return raw;
+    if (isDraftExpired(parsed.updatedAt, currentNow, maxAgeMs)) {
+      safeRemoveItem(legacyStore, key);
+      if (parsed.images?.length) discardOrphanImages(maintenanceCtx, primary(), parsed.images);
+      return null;
     }
-    return raw;
+    const migrated = JSON.stringify({ ...parsed, updatedAt: parsed.updatedAt ?? currentNow });
+    try {
+      writeSerialized(key, migrated);
+      safeRemoveItem(legacyStore, key);
+      return migrated;
+    } catch {
+      return raw;
+    }
   }
 
   function expireCachedEntry(key: string, store: StorageLike, draft: Draft): Draft {
@@ -341,47 +352,35 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     return stabilized;
   }
 
-  function loadDraftSnapshot(id: string): Draft {
-    const key = storageKey(id);
+  function loadInternal(id: string, trustCleanCache: boolean): Draft {
+    const prefix = scopePrefix();
+    const key = prefix + id;
     const store = primary();
-    syncPrimaryStorage(store);
+    syncScopeAndStorage(store, prefix);
     const cached = cache.entries.get(key);
     if (cached) {
-      if (isDraftExpired(cached.draft.updatedAt, now(), maxAgeMs)) {
-        return expireCachedEntry(key, store, cached.draft);
+      if (cached.dirty || (trustCleanCache && storageSyncActive)) {
+        return isDraftExpired(cached.draft.updatedAt, now(), maxAgeMs)
+          ? expireCachedEntry(key, store, cached.draft)
+          : cached.draft;
       }
-      return cached.draft;
+      if (readPrimaryItem(store, key) === cached.serialized) {
+        return isDraftExpired(cached.draft.updatedAt, now(), maxAgeMs)
+          ? expireCachedEntry(key, store, cached.draft)
+          : cached.draft;
+      }
     }
     return readAndCacheFromStorage(key, store);
   }
 
-  function loadDraft(id: string): Draft {
-    const key = storageKey(id);
-    const store = primary();
-    syncPrimaryStorage(store);
-    const cached = cache.entries.get(key);
-    if (cached?.dirty) {
-      if (isDraftExpired(cached.draft.updatedAt, now(), maxAgeMs)) {
-        return expireCachedEntry(key, store, cached.draft);
-      }
-      return cached.draft;
-    }
-    if (cached) {
-      const raw = readPrimaryItem(store, key);
-      if (raw === cached.serialized) {
-        if (isDraftExpired(cached.draft.updatedAt, now(), maxAgeMs)) {
-          return expireCachedEntry(key, store, cached.draft);
-        }
-        return cached.draft;
-      }
-    }
-    return readAndCacheFromStorage(key, store);
-  }
+  const loadDraftSnapshot = (id: string) => loadInternal(id, true);
+  const loadDraft = (id: string) => loadInternal(id, false);
 
   function saveDraft(id: string, draft: Draft, saveOptions?: SaveDraftOptions): void {
-    const key = storageKey(id);
+    const prefix = scopePrefix();
+    const key = prefix + id;
     const store = primary();
-    syncPrimaryStorage(store);
+    syncScopeAndStorage(store, prefix);
     const legacyStore = legacy();
     if (!hasDraftContent(draft)) {
       cache.deleteKey(key);
@@ -395,9 +394,8 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
       return;
     }
 
-    const currentNow = now();
     const prev = cache.entries.get(key)?.draft;
-    const stamped = stabilizeDraftSnapshot(prev, { ...draft, updatedAt: currentNow });
+    const stamped = stabilizeDraftSnapshot(prev, { ...draft, updatedAt: now() });
     const defer =
       saveOptions?.deferPersist === true &&
       store !== memoryStorage &&
@@ -405,7 +403,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
 
     if (defer) {
       cache.entries.set(key, { draft: stamped, serialized: null, dirty: true });
-      cache.dirty.set(key, { draft: stamped, scopePrefix: scopePrefix() });
+      cache.dirty.set(key, { draft: stamped, scopePrefix: prefix });
       cache.ensurePageFlushListeners(flushPendingDrafts);
       cache.scheduleFlush(flushPendingDrafts, deferPersistMs);
       return;
@@ -414,7 +412,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     cache.dirty.delete(key);
     if (cache.dirty.size === 0) cache.cancelFlushTimer();
     const serialized = JSON.stringify(stamped);
-    writeSerialized(key, serialized, scopePrefix());
+    persistSerializedTo(store, key, serialized, prefix);
     cache.entries.set(key, { draft: stamped, serialized, dirty: false });
   }
 
@@ -422,7 +420,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     const prefix = scopePrefix();
     const sentPrefix = prefix + SENT_PREFIX + encodeURIComponent(id) + ':';
     const store = primary();
-    syncPrimaryStorage(store);
+    syncScopeAndStorage(store, prefix);
     const legacyStore = legacy();
     const currentNow = now();
     const found = new Set<string>();
@@ -460,9 +458,10 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   }
 
   function readScopedRaw(logicalId: string): string | null {
-    const key = storageKey(logicalId);
+    const prefix = scopePrefix();
+    const key = prefix + logicalId;
     const store = primary();
-    syncPrimaryStorage(store);
+    syncScopeAndStorage(store, prefix);
     const currentNow = now();
     const existing = readPrimaryItem(store, key);
     if (existing !== null) {
@@ -491,7 +490,7 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
         ...parsed,
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : currentNow,
       });
-      writeSerialized(key, stamped);
+      writeSerialized(key, stamped, prefix);
       safeRemoveItem(legacyStore, key);
       return stamped;
     } catch {
@@ -500,9 +499,10 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   }
 
   function writeScopedRaw(logicalId: string, raw: string): void {
-    const key = storageKey(logicalId);
+    const prefix = scopePrefix();
+    const key = prefix + logicalId;
     cache.deleteKey(key);
-    writeSerialized(key, raw);
+    writeSerialized(key, raw, prefix);
   }
 
   function removeScopedRaw(logicalId: string): void {
@@ -520,15 +520,8 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     const scope = (targetAccountScope ?? getAccountScope()).trim();
     if (!scope) return false;
     const prefix = DRAFT_PREFIX + ACCOUNT_PREFIX + encodeURIComponent(scope) + ':';
-    for (const key of memory.keys()) {
-      if (key.startsWith(prefix)) return true;
-    }
-    for (const key of volatileMemory.keys()) {
-      if (key.startsWith(prefix)) return true;
-    }
-    for (const key of cache.dirty.keys()) {
-      if (key.startsWith(prefix)) return true;
-    }
+    for (const key of memory.keys()) if (key.startsWith(prefix)) return true;
+    for (const key of volatileMemory.keys()) if (key.startsWith(prefix)) return true;
     return isEphemeralDraftAccountScope(scope) && hasEphemeralImages(scope);
   }
 
@@ -547,6 +540,10 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
     saveDraft,
     flushPendingDrafts,
     invalidateCache: (key?: string) => cache.invalidate(key),
+    invalidateCleanCache: () => cache.invalidateClean(),
+    setStorageSyncActive: (active: boolean) => {
+      storageSyncActive = active;
+    },
     sentDrafts,
     sentDraftId,
     storageKey,
@@ -563,30 +560,16 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
 export const defaultDraftStore = createDraftStore();
 registerBeforeDraftScopeChange(() => defaultDraftStore.flushPendingDrafts());
 
-export function hasUnsavedEphemeralDrafts(accountScope?: string): boolean {
-  return defaultDraftStore.hasInMemoryDrafts(accountScope);
-}
-
-export function loadDraft(id: string): Draft {
-  return defaultDraftStore.loadDraft(id);
-}
-
-export function loadDraftSnapshot(id: string): Draft {
-  return defaultDraftStore.loadDraftSnapshot(id);
-}
-
-export function saveDraft(id: string, draft: Draft, options?: SaveDraftOptions): void {
+export const hasUnsavedEphemeralDrafts = (accountScope?: string) =>
+  defaultDraftStore.hasInMemoryDrafts(accountScope);
+export const loadDraft = (id: string) => defaultDraftStore.loadDraft(id);
+export const loadDraftSnapshot = (id: string) => defaultDraftStore.loadDraftSnapshot(id);
+export const saveDraft = (id: string, draft: Draft, options?: SaveDraftOptions) =>
   defaultDraftStore.saveDraft(id, draft, options);
-}
-
-export function flushPendingDrafts(): void {
-  defaultDraftStore.flushPendingDrafts();
-}
-
-export function invalidateDraftCache(storageKey?: string): void {
+export const flushPendingDrafts = () => defaultDraftStore.flushPendingDrafts();
+export const invalidateDraftCache = (storageKey?: string) =>
   defaultDraftStore.invalidateCache(storageKey);
-}
-
-export function sentDrafts(id: string): string[] {
-  return defaultDraftStore.sentDrafts(id);
-}
+export const invalidateCleanDraftCache = () => defaultDraftStore.invalidateCleanCache();
+export const setDraftStorageSyncActive = (active: boolean) =>
+  defaultDraftStore.setStorageSyncActive(active);
+export const sentDrafts = (id: string) => defaultDraftStore.sentDrafts(id);

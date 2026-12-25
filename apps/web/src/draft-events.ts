@@ -1,6 +1,8 @@
 import {
+  invalidateCleanDraftCache,
   invalidateDraftCache,
   saveDraft,
+  setDraftStorageSyncActive,
   type Draft,
   type SaveDraftOptions,
 } from './draft-persistence.ts';
@@ -103,7 +105,9 @@ function onWindowStorage(event: StorageEvent) {
 function attachStorageListener(): () => void {
   if (typeof window !== 'undefined') {
     if (storageListeners === 0) {
+      invalidateCleanDraftCache();
       window.addEventListener('storage', onWindowStorage);
+      setDraftStorageSyncActive(true);
     }
     storageListeners += 1;
   }
@@ -112,6 +116,8 @@ function attachStorageListener(): () => void {
       storageListeners = Math.max(0, storageListeners - 1);
       if (storageListeners === 0) {
         window.removeEventListener('storage', onWindowStorage);
+        setDraftStorageSyncActive(false);
+        invalidateCleanDraftCache();
       }
     }
   };
