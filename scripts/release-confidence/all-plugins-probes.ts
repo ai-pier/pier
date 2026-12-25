@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { PierClient } from '../../packages/sdk/src/index.ts';
 import {
   buildAllPluginsShare403Checks,
+  probeBriefing,
   probeCron,
   probeNotify,
   probeScreen,
@@ -32,6 +33,7 @@ export const ALL_OFFICIAL_PLUGIN_PROBE_IDS = [
   'sync',
   'succession',
   'world',
+  'briefing',
 ] as const;
 
 export type OfficialPluginId = (typeof ALL_OFFICIAL_PLUGIN_PROBE_IDS)[number];
@@ -466,6 +468,7 @@ export async function runAllPluginsFunctionalProbes(
   outcomes.push({ pluginId: 'sync', detail: await probeSync(ctx) });
   outcomes.push({ pluginId: 'succession', detail: await probeSuccession(ctx) });
   outcomes.push({ pluginId: 'world', detail: await probeWorld(ctx) });
+  outcomes.push({ pluginId: 'briefing', detail: await probeBriefing(ctx) });
 
   return {
     verifiedPluginIds: outcomes.map((o) => o.pluginId),

@@ -277,6 +277,101 @@ export async function probeWorld(ctx: AllPluginsProbeContext): Promise<string> {
   return `skins(cyber->farm->raft)=ok, layout(${targetGroupKey}@4,5)=ok, readCursor=ok`;
 }
 
+export async function probeBriefing(ctx: AllPluginsProbeContext): Promise<string> {
+  const initial = await fetchPluginJson<{ overviewEnabled: boolean; counts: { open: number } }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/briefing/status',
+  );
+  assert.equal(initial.status, 200);
+  assert.equal(typeof initial.data.overviewEnabled, 'boolean');
+
+  const activated = await fetchPluginJson<{ overviewEnabled: boolean }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/briefing/onboarding/activate',
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+  assert.equal(activated.status, 200);
+  assert.equal(activated.data.overviewEnabled, true, 'briefing overview must activate cleanly');
+
+  const upserted = await fetchPluginJson<{ item: { id: string; status: string } }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/briefing/items/upsert',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        dedupeKey: 'rc-all13-briefing-probe',
+        sessionId: ctx.leadSessionId,
+        priority: 'review',
+        reason: 'coordinator_digest',
+        title: 'Release Confidence Briefing Probe',
+        summary: 'Verify briefing item lifecycle and memory roundtrip.',
+      }),
+    },
+  );
+  assert.equal(upserted.status, 200, `briefing upsert failed: ${JSON.stringify(upserted.data)}`);
+  const itemId = upserted.data.item.id;
+
+  const listed = await fetchPluginJson<{ items: Array<{ id: string }> }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/briefing/items',
+  );
+  assert.equal(listed.status, 200);
+  assert.ok(
+    listed.data.items.some((i) => i.id === itemId),
+    'briefing items list must contain upserted item',
+  );
+
+  const resolved = await fetchPluginJson<{ item: { id: string; status: string } }>(
+    ctx.baseUrl,
+    ctx.token,
+    `/api/plugins/briefing/items/${encodeURIComponent(itemId)}/resolve`,
+    { method: 'POST', body: JSON.stringify({ note: 'Resolved by E2E probe' }) },
+  );
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.data.item.status, 'resolved');
+
+  const memKey = 'rc_briefing_probe_mem';
+  const memPut = await fetchPluginJson<{ memory: { key: string; content: string } }>(
+    ctx.baseUrl,
+    ctx.token,
+    `/api/plugins/briefing/memories/${encodeURIComponent(memKey)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        title: 'RC Briefing Memory',
+        content: 'PIER_BRIEFING_E2E_OK',
+      }),
+    },
+  );
+  assert.equal(memPut.status, 200);
+  assert.equal(memPut.data.memory.key, memKey);
+
+  const memList = await fetchPluginJson<{ memories: Array<{ key: string; content: string }> }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/briefing/memories',
+  );
+  assert.equal(memList.status, 200);
+  assert.ok(
+    memList.data.memories.some((m) => m.key === memKey && m.content === 'PIER_BRIEFING_E2E_OK'),
+    'briefing memory roundtrip must persist',
+  );
+
+  const memDel = await fetchPluginJson<Record<string, unknown>>(
+    ctx.baseUrl,
+    ctx.token,
+    `/api/plugins/briefing/memories/${encodeURIComponent(memKey)}`,
+    { method: 'DELETE' },
+  );
+  assert.equal(memDel.status, 200);
+
+  return `activated=true, item=${itemId}(upsert->list->resolve), memory=${memKey}(put->list->delete)`;
+}
+
 export interface Share403Check {
   readonly pluginId: OfficialPluginId;
   readonly method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -359,6 +454,11 @@ export function buildAllPluginsShare403Checks(leadSessionId: string): Share403Ch
       method: 'PATCH',
       path: '/api/plugins/world/preferences',
       body: { skin: 'cyber' },
+    },
+    {
+      pluginId: 'briefing',
+      method: 'GET',
+      path: '/api/plugins/briefing/status',
     },
   ];
 }

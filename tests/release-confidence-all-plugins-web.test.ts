@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { globSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -24,6 +25,7 @@ import {
 } from '../scripts/release-confidence/journey-fixture.ts';
 import {
   buildAllOfficialPluginManifest,
+  buildAllWorkspaceOfficialPluginManifest,
   isPidAlive,
   spawnIsolatedPierServe,
   waitForCondition,
@@ -35,9 +37,24 @@ function sortedUnique(ids: readonly string[]): string[] {
   return [...new Set(ids)].sort();
 }
 
-test('Release Confidence Layer 1b guard: 12 official plugin manifest & test matrix match plugins/catalog.ts 100%', () => {
+function discoverWorkspaceOfficialPluginIds(): string[] {
+  return sortedUnique(
+    globSync('plugins/*/package.json', { cwd: repoRoot }).map((rel) => {
+      const parts = rel.replaceAll('\\', '/').split('/');
+      return parts[1] ?? '';
+    }),
+  ).filter(Boolean);
+}
+
+test('Release Confidence Layer 1b guard: 12 bundled & 13 workspace official plugins match catalog and plugins/*/package.json 100%', () => {
   const catalogIds = sortedUnique(Object.keys(bundledPluginDisplay));
-  const manifestIds = sortedUnique(buildAllOfficialPluginManifest(repoRoot).map((p) => p.id));
+  const workspacePluginIds = discoverWorkspaceOfficialPluginIds();
+  const bundledManifestIds = sortedUnique(
+    buildAllOfficialPluginManifest(repoRoot).map((p) => p.id),
+  );
+  const workspaceManifestIds = sortedUnique(
+    buildAllWorkspaceOfficialPluginManifest(repoRoot).map((p) => p.id),
+  );
   const probeIds = sortedUnique(ALL_OFFICIAL_PLUGIN_PROBE_IDS);
   const uiIds = sortedUnique(ALL_OFFICIAL_PLUGIN_UI_IDS);
   const share403Ids = sortedUnique(
@@ -45,33 +62,49 @@ test('Release Confidence Layer 1b guard: 12 official plugin manifest & test matr
   );
 
   assert.equal(catalogIds.length, 12, 'expected 12 official bundled plugins in plugins/catalog.ts');
+  assert.equal(
+    workspacePluginIds.length,
+    13,
+    'expected 13 workspace official plugins matching plugins/*/package.json',
+  );
   assert.deepEqual(
-    manifestIds,
+    bundledManifestIds,
     catalogIds,
     'buildAllOfficialPluginManifest must match Object.keys(bundledPluginDisplay) exactly',
   );
   assert.deepEqual(
+    workspaceManifestIds,
+    workspacePluginIds,
+    'buildAllWorkspaceOfficialPluginManifest must match plugins/*/package.json exactly',
+  );
+  for (const id of catalogIds) {
+    assert.ok(
+      workspacePluginIds.includes(id),
+      `bundled plugin "${id}" must exist under plugins/*/package.json`,
+    );
+  }
+  assert.deepEqual(
     probeIds,
-    catalogIds,
-    'Dimension A functional probe matrix must cover every bundled official plugin',
+    workspacePluginIds,
+    'Dimension A functional probe matrix must cover every workspace official plugin (13/13)',
   );
   assert.deepEqual(
     uiIds,
-    catalogIds,
-    'Dimension B Web UI matrix must cover every bundled official plugin',
+    workspacePluginIds,
+    'Dimension B Web UI matrix must cover every workspace official plugin (13/13)',
   );
   assert.deepEqual(
     share403Ids,
-    catalogIds,
-    'Dimension C read-only Share 403 matrix must cover every bundled official plugin',
+    workspacePluginIds,
+    'Dimension C read-only Share 403 matrix must cover every workspace official plugin (13/13)',
   );
 });
 
 test(
-  'Release Confidence Layer 1b: all 12 official plugins real functional roundtrips + Web UI (light/dark/desktop/mobile) + Share 403 matrix',
+  'Release Confidence Layer 1b: all 13 official plugins real functional roundtrips + Web UI (light/dark/desktop/mobile) + Share 403 matrix',
   { timeout: 240_000 },
   async (t: TestContext) => {
-    const workDir = await mkdtemp(join(tmpdir(), 'pier-rc-all-12-plugins-'));
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-rc-all-13-plugins-'));
     t.after(() => rm(workDir, { recursive: true, force: true }));
 
     const stateDir = join(workDir, 'state');
@@ -83,7 +116,7 @@ test(
       initJourneyGitWorkspace(projectDir),
     ]);
 
-    const manifest = buildAllOfficialPluginManifest(repoRoot);
+    const manifest = buildAllWorkspaceOfficialPluginManifest(repoRoot);
     await writeFile(join(stateDir, 'plugins.json'), JSON.stringify(manifest, null, 2), 'utf8');
     const runtimeConfig = await writeJourneyRuntime(workDir, projectDir);
 
@@ -135,9 +168,9 @@ test(
       20_000,
     );
 
-    const catalogIds = sortedUnique(Object.keys(bundledPluginDisplay));
+    const workspacePluginIds = discoverWorkspaceOfficialPluginIds();
 
-    // Dimension A: Real functional roundtrips for all 12 official plugins
+    // Dimension A: Real functional roundtrips for all 13 workspace official plugins
     const functional = await runAllPluginsFunctionalProbes({
       baseUrl: daemon.baseUrl,
       token: daemon.token,
@@ -149,8 +182,8 @@ test(
     });
     assert.deepEqual(
       sortedUnique(functional.verifiedPluginIds),
-      catalogIds,
-      'Dimension A must verify all 12 official plugins',
+      workspacePluginIds,
+      'Dimension A must verify all 13 workspace official plugins',
     );
 
     // Dimension B: Playwright real Web UI across light/dark & desktop/mobile
@@ -167,18 +200,18 @@ test(
     });
     assert.deepEqual(
       sortedUnique(uiVerified),
-      catalogIds,
-      'Dimension B must verify all 12 official plugins in Playwright Web UI',
+      workspacePluginIds,
+      'Dimension B must verify all 13 workspace official plugins in Playwright Web UI',
     );
 
-    // Dimension C: Read-only Share Guest 403 security boundary across all 12 official plugins
+    // Dimension C: Read-only Share Guest 403 security boundary across all 13 workspace official plugins
     const share = await api.createSessionShare(leadSessionId, {
-      password: 'rc-all12-readonly-pass',
+      password: 'rc-all13-readonly-pass',
       mode: 'read-only',
       ttlHours: 12,
     });
     const anonClient = new PierClient({ baseUrl: daemon.baseUrl });
-    const guestAuth = await anonClient.loginShare(share.id, 'rc-all12-readonly-pass');
+    const guestAuth = await anonClient.loginShare(share.id, 'rc-all13-readonly-pass');
     assert.equal(guestAuth.mode, 'read-only');
 
     const share403Verified = await runAllPluginsShare403Matrix(
@@ -188,8 +221,8 @@ test(
     );
     assert.deepEqual(
       sortedUnique(share403Verified),
-      catalogIds,
-      'Dimension C must assert 403 for all 12 official plugins',
+      workspacePluginIds,
+      'Dimension C must assert 403 for all 13 workspace official plugins',
     );
 
     // Graceful shutdown check: zero lingering daemon process

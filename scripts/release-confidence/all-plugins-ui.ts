@@ -20,6 +20,7 @@ export const ALL_OFFICIAL_PLUGIN_UI_IDS: readonly OfficialPluginId[] = [
   'sync',
   'succession',
   'world',
+  'briefing',
 ] as const;
 
 export interface AllPluginsUiContext {
@@ -158,8 +159,9 @@ async function verifyAll12OnDesktop(
       await closeSidePane.click();
     }
 
-    // 7..9. Full-screen workspace views: world, cron (automations), usage (dashboard)
+    // 7..10. Full-screen workspace views: briefing (overview), world, cron (automations), usage (dashboard)
     const workspaceViews = [
+      { pluginId: 'briefing', viewTabId: 'briefing' },
       { pluginId: 'world', viewTabId: 'world' },
       { pluginId: 'cron', viewTabId: 'automations' },
       { pluginId: 'usage', viewTabId: 'dashboard' },
@@ -248,9 +250,10 @@ async function verifyMobileViewportSweep(
     );
     await assertNoHorizontalOverflow(page, `mobile-${theme}-matters`);
 
-    // 2. Mobile TabBar / More page -> World, Automations (cron), Usage (dashboard)
+    // 2. Mobile TabBar / More page -> Overview (briefing), World, Automations (cron), Usage (dashboard)
+    // Wait for briefing's async /status poll to activate its primary TabBar entry.
     await page
-      .locator('button[data-plugin="world"][data-workspace-view-tab="world"]')
+      .locator('button[data-plugin="briefing"][data-workspace-view-tab="briefing"]')
       .first()
       .waitFor({ state: 'visible', timeout: 15_000 });
 
@@ -271,6 +274,7 @@ async function verifyMobileViewportSweep(
     };
 
     for (const item of [
+      { pluginId: 'briefing', viewTabId: 'briefing' },
       { pluginId: 'world', viewTabId: 'world' },
       { pluginId: 'cron', viewTabId: 'automations' },
       { pluginId: 'usage', viewTabId: 'dashboard' },

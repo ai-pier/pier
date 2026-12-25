@@ -36,6 +36,13 @@ export function buildAllOfficialPluginManifest(repoRoot: string): OfficialPlugin
   ];
 }
 
+export function buildAllWorkspaceOfficialPluginManifest(repoRoot: string): OfficialPluginSpec[] {
+  return [
+    ...buildAllOfficialPluginManifest(repoRoot),
+    { id: 'briefing', module: resolve(repoRoot, 'plugins/briefing/src/index.ts') },
+  ];
+}
+
 export async function findFreePort(): Promise<number> {
   const server = createServer();
   server.listen(0, '127.0.0.1');
