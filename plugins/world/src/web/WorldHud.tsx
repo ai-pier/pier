@@ -15,6 +15,7 @@ interface WorldHudProps {
   menuOpen: boolean;
   editMode: boolean;
   powerSave: boolean;
+  soundEnabled: boolean;
   onToggleSkin(skin: WorldSkin): void;
   onJumpAttention(): void;
   onJumpUnreadLead(): void;
@@ -25,6 +26,7 @@ interface WorldHudProps {
   onOpenReport(): void;
   onToggleEdit(): void;
   onTogglePowerSave(): void;
+  onToggleSound(): void;
   onRefresh(): void;
 }
 
@@ -41,6 +43,7 @@ export function WorldHud({
   menuOpen,
   editMode,
   powerSave,
+  soundEnabled,
   onToggleSkin,
   onJumpAttention,
   onJumpUnreadLead,
@@ -51,6 +54,7 @@ export function WorldHud({
   onOpenReport,
   onToggleEdit,
   onTogglePowerSave,
+  onToggleSound,
   onRefresh,
 }: WorldHudProps) {
   return (
@@ -223,6 +227,20 @@ export function WorldHud({
                     : isEn
                       ? 'Arrange Buildings'
                       : '拖拽摆放建筑'}
+                </button>
+                <button
+                  type="button"
+                  className="pw-menu-item"
+                  data-testid="world-toggle-sound"
+                  onClick={onToggleSound}
+                >
+                  {soundEnabled
+                    ? isEn
+                      ? '✓ Pixel Sound FX (On)'
+                      : '✓ 像素轻音效（已开启）'
+                    : isEn
+                      ? 'Pixel Sound FX (Muted)'
+                      : '像素轻音效（默认静音）'}
                 </button>
                 <button
                   type="button"

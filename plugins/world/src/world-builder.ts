@@ -14,6 +14,7 @@ import {
   type WorldWorker,
   type WorldWorkerState,
 } from './model.ts';
+import { classifyWorkPhase } from './work-phase.ts';
 
 /**
  * Spacious 24x24 isometric city lots with >= 3-tile spacing between every building
@@ -187,6 +188,7 @@ export interface BuildWorldBuildingsInput {
   savedGrowth?: readonly WorldBuildingGrowthRecord[];
   sessionReads?: readonly WorldSessionReadRecord[];
   queueCounts: ReadonlyMap<string, number>;
+  activeTools?: ReadonlyMap<string, string>;
   modelHints?: ReadonlyMap<string, WorkerModelHint>;
   nowMs: number;
 }
@@ -266,6 +268,11 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
           }
         }
       }
+      const activeTool = state === 'working' ? input.activeTools?.get(session.id) : undefined;
+      const workPhase =
+        state === 'working'
+          ? classifyWorkPhase(activeTool, session.activity.focus?.text)
+          : undefined;
       return {
         sessionId: session.id,
         title: session.customTitle?.trim() || session.title || session.nativeId,
@@ -277,6 +284,8 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
         ...(effectiveProvider && { provider: effectiveProvider }),
         role,
         state,
+        ...(workPhase && { workPhase }),
+        ...(activeTool && { activeTool }),
         ...(unread && { unread: true }),
         ...(readRec?.lastCompletedAt && { lastCompletedAt: readRec.lastCompletedAt }),
         ...(session.activity.focus?.text && { focusText: session.activity.focus.text }),

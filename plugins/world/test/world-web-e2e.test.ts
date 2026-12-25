@@ -110,7 +110,10 @@ function createRealisticAdapters(cwdBase: string) {
           title: 'Release Coordinator · 主控',
           cwd: join(cwdBase, 'core-platform'),
           updatedAt: nowIso,
-          activity: { state: 'running', focus: { text: 'Coordinating 3 parallel streams' } },
+          activity: {
+            state: 'running',
+            focus: { text: 'Inspecting architecture specs & reading logs' },
+          },
         },
         model: 'gemini-2.5-pro',
         effort: 'high',
@@ -582,13 +585,20 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       }
       await page.locator('[data-testid="world-codex-modal"] .pw-icon-btn').click();
 
-      // 5) Open Daily Report Poster from tools menu
+      // 5) Open Daily Report Poster & Digest Tab + Sound toggle from tools menu
+      await page.locator('[data-testid="world-more-menu"]').click();
+      await page.locator('[data-testid="world-toggle-sound"]').click();
       await page.locator('[data-testid="world-more-menu"]').click();
       await page.locator('[data-testid="world-open-report"]').click();
       const posterImg = page.locator('[data-testid="world-poster-image"]');
       await posterImg.waitFor({ state: 'visible', timeout: 5_000 });
       const src = await posterImg.getAttribute('src');
       assert.ok(src?.startsWith('data:image/png;base64,'), 'expected valid PNG poster data URL');
+      await page.locator('[data-testid="world-report-tab-digest"]').click();
+      await page.locator('[data-testid="world-report-digest-body"]').waitFor({ state: 'visible' });
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-report-digest.png') });
+      }
       await page.locator('[data-testid="world-report-modal"] .pw-icon-btn').click();
     }
 

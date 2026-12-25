@@ -4,6 +4,7 @@ export const WORLD_SQLITE_SCHEMA = `
     skin TEXT NOT NULL DEFAULT 'cyber',
     power_save INTEGER NOT NULL DEFAULT 0,
     show_floating_text INTEGER NOT NULL DEFAULT 1,
+    sound_enabled INTEGER NOT NULL DEFAULT 0,
     xp INTEGER NOT NULL DEFAULT 0,
     credits INTEGER NOT NULL DEFAULT 0,
     completed_turns INTEGER NOT NULL DEFAULT 0,
@@ -81,4 +82,20 @@ export const WORLD_SQLITE_SCHEMA = `
     updated_at TEXT NOT NULL,
     PRIMARY KEY (owner_id, session_id)
   );
+
+  CREATE TABLE IF NOT EXISTS world_deliveries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    owner_id TEXT NOT NULL,
+    building_key TEXT NOT NULL,
+    building_title TEXT NOT NULL,
+    session_id TEXT,
+    worker_title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_world_deliveries_owner_seq
+    ON world_deliveries (owner_id, seq DESC);
 `;

@@ -168,20 +168,34 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
     ctx.fillText(kpi.value, colX + 18, ky + 34);
   });
 
-  // 5. Bottom XP bar & unlocked achievement chips
-  const footY = 602;
+  // 5. Recent real deliveries recap strip (makes the poster directly usable as a daily recap!)
+  const recapLines =
+    snapshot.recentDeliveries.length > 0
+      ? snapshot.recentDeliveries
+          .slice(0, 2)
+          .map((d) => `${d.buildingTitle}: ${d.workerTitle} · ${d.summary}`)
+      : snapshot.buildings
+          .filter((b) => b.kind !== 'overflow')
+          .slice(0, 2)
+          .map((b) =>
+            opts.isEn
+              ? `${b.title} (Lv.${b.level}) · ${b.activeCount} active / ${b.completedTurns} turns`
+              : `${b.title} (Lv.${b.level}) · ${b.activeCount} 活跃 / ${b.completedTurns} 次交付`,
+          );
+
+  const footY = 594;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.fillStyle = pal.badgeText;
-  ctx.font = '700 14px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = '700 13px ui-monospace, SFMono-Regular, Menlo, monospace';
   const xpSummary = `XP ${snapshot.level.currentLevelXp} / ${snapshot.level.nextLevelXp}  ·  ${
     opts.isEn ? 'STREAK' : '连续活跃'
   } ${snapshot.profile.streakDays}d`;
   ctx.fillText(xpSummary, mapX, footY);
 
-  const barY = footY + 26;
-  const barW = 460;
-  const barH = 16;
+  const barY = footY + 22;
+  const barW = 420;
+  const barH = 14;
   ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
   ctx.fillRect(mapX, barY, barW, barH);
   ctx.fillStyle = pal.roofTrim;
@@ -190,8 +204,16 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
   ctx.lineWidth = 1;
   ctx.strokeRect(mapX, barY, barW, barH);
 
+  // Recent real deliveries lines beneath XP bar
+  ctx.font = '600 12px "Inter", "PingFang SC", system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.88)';
+  recapLines.forEach((line, idx) => {
+    const clipped = line.length > 56 ? `${line.slice(0, 55)}…` : line;
+    ctx.fillText(`• ${clipped}`, mapX, barY + 22 + idx * 18);
+  });
+
   // Unlocked badges row
-  const unlocked = snapshot.achievements.filter((a) => a.unlocked).slice(0, 5);
+  const unlocked = snapshot.achievements.filter((a) => a.unlocked).slice(0, 4);
   let chipX = mapX + barW + 24;
   ctx.font = '700 12px "Inter", "PingFang SC", system-ui, sans-serif';
   ctx.textBaseline = 'middle';
@@ -215,7 +237,7 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
   ctx.textBaseline = 'bottom';
   ctx.fillStyle = 'rgba(226, 232, 240, 0.6)';
   ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText('AI PIER · TURN ANY WORKFLOW INTO A LIVING PIXEL WORLD', mapX, height - 46);
+  ctx.fillText('AI PIER · TURN ANY WORKFLOW INTO A LIVING PIXEL WORLD', mapX, height - 38);
 
   return canvas.toDataURL('image/png');
 }

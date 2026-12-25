@@ -10,6 +10,7 @@ import {
   type WorldBuildingGrowthRecord,
   type WorldBuildingLayout,
   type WorldDailyStats,
+  type WorldDeliveryDigestItem,
   type WorldEventKind,
   type WorldFeedEvent,
   type WorldPreferencesPatch,
@@ -17,6 +18,14 @@ import {
   type WorldSessionReadRecord,
   type WorldSkin,
 } from './model.ts';
+import {
+  appendDeliverySql,
+  listDeliveriesSql,
+  listSessionReadsSql,
+  markSessionCompletedSql,
+  markSessionsReadSql,
+  type AppendDeliveryInput,
+} from './store-activity.ts';
 import { WORLD_SQLITE_SCHEMA } from './store-schema.ts';
 
 interface ProfileRow {
@@ -24,6 +33,7 @@ interface ProfileRow {
   skin: string;
   power_save: number;
   show_floating_text: number;
+  sound_enabled?: number;
   xp: number;
   credits: number;
   completed_turns: number;
@@ -80,13 +90,6 @@ interface BuildingGrowthRow {
   updated_at: string;
 }
 
-interface SessionReadRow {
-  session_id: string;
-  last_completed_at: string | null;
-  last_read_at: string | null;
-  updated_at: string;
-}
-
 export function resolveWorldDataDir(stateDir: string): string {
   return join(stateDir, 'plugins', 'world');
 }
@@ -111,6 +114,7 @@ function mapProfileRow(row: ProfileRow): WorldProfile {
     skin: normalizeSkin(row.skin),
     powerSave: row.power_save !== 0,
     showFloatingText: row.show_floating_text !== 0,
+    soundEnabled: (row.sound_enabled ?? 0) !== 0,
     xp: row.xp,
     credits: row.credits,
     completedTurns: row.completed_turns,
@@ -157,6 +161,15 @@ export class WorldStore {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec(WORLD_SQLITE_SCHEMA);
+    // Safe forward migration for existing SQLite databases created before sound_enabled
+    const cols = this.db.prepare('PRAGMA table_info(world_profile)').all() as Array<{
+      name?: string;
+    }>;
+    if (!cols.some((c) => c.name === 'sound_enabled')) {
+      this.db.exec(
+        'ALTER TABLE world_profile ADD COLUMN sound_enabled INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
   }
 
   getProfile(ownerId?: string): WorldProfile {
@@ -169,10 +182,10 @@ export class WorldStore {
     this.db
       .prepare(
         `INSERT INTO world_profile (
-          owner_id, skin, power_save, show_floating_text, xp, credits,
+          owner_id, skin, power_save, show_floating_text, sound_enabled, xp, credits,
           completed_turns, resolved_approvals, sessions_created, streak_days,
           last_active_date, updated_at
-        ) VALUES (?, 'cyber', 0, 1, 0, 0, 0, 0, 0, 0, NULL, ?)`,
+        ) VALUES (?, 'cyber', 0, 1, 0, 0, 0, 0, 0, 0, 0, NULL, ?)`,
       )
       .run(owner, now);
     return {
@@ -180,6 +193,7 @@ export class WorldStore {
       skin: 'cyber',
       powerSave: false,
       showFloatingText: true,
+      soundEnabled: false,
       xp: 0,
       credits: 0,
       completedTurns: 0,
@@ -196,19 +210,28 @@ export class WorldStore {
     const nextSkin = patch.skin ?? current.skin;
     const nextPowerSave = patch.powerSave ?? current.powerSave;
     const nextFloating = patch.showFloatingText ?? current.showFloatingText;
+    const nextSound = patch.soundEnabled ?? current.soundEnabled;
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE world_profile
-         SET skin = ?, power_save = ?, show_floating_text = ?, updated_at = ?
+         SET skin = ?, power_save = ?, show_floating_text = ?, sound_enabled = ?, updated_at = ?
          WHERE owner_id = ?`,
       )
-      .run(nextSkin, nextPowerSave ? 1 : 0, nextFloating ? 1 : 0, now, current.ownerId);
+      .run(
+        nextSkin,
+        nextPowerSave ? 1 : 0,
+        nextFloating ? 1 : 0,
+        nextSound ? 1 : 0,
+        now,
+        current.ownerId,
+      );
     return {
       ...current,
       skin: nextSkin,
       powerSave: nextPowerSave,
       showFloatingText: nextFloating,
+      soundEnabled: nextSound,
       updatedAt: now,
     };
   }
@@ -527,34 +550,16 @@ export class WorldStore {
   }
 
   listSessionReads(ownerId?: string): WorldSessionReadRecord[] {
-    const owner = normalizeOwnerId(ownerId);
-    const rows = this.db
-      .prepare(
-        `SELECT session_id, last_completed_at, last_read_at, updated_at
-         FROM world_session_reads
-         WHERE owner_id = ?`,
-      )
-      .all(owner) as unknown as SessionReadRow[];
-    return rows.map((row) => ({
-      sessionId: row.session_id,
-      lastCompletedAt: row.last_completed_at,
-      lastReadAt: row.last_read_at,
-      updatedAt: row.updated_at,
-    }));
+    return listSessionReadsSql(this.db, normalizeOwnerId(ownerId));
   }
 
   markSessionCompleted(ownerId: string | undefined, sessionId: string, nowIso?: string): void {
-    const owner = normalizeOwnerId(ownerId);
-    const now = nowIso ?? new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO world_session_reads (owner_id, session_id, last_completed_at, last_read_at, updated_at)
-         VALUES (?, ?, ?, NULL, ?)
-         ON CONFLICT(owner_id, session_id) DO UPDATE SET
-           last_completed_at = excluded.last_completed_at,
-           updated_at = excluded.updated_at`,
-      )
-      .run(owner, sessionId, now, now);
+    markSessionCompletedSql(
+      this.db,
+      normalizeOwnerId(ownerId),
+      sessionId,
+      nowIso ?? new Date().toISOString(),
+    );
   }
 
   markSessionsRead(
@@ -562,18 +567,25 @@ export class WorldStore {
     sessionIds: readonly string[],
     nowIso?: string,
   ): void {
-    const owner = normalizeOwnerId(ownerId);
-    const now = nowIso ?? new Date().toISOString();
-    const stmt = this.db.prepare(
-      `INSERT INTO world_session_reads (owner_id, session_id, last_completed_at, last_read_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?)
-       ON CONFLICT(owner_id, session_id) DO UPDATE SET
-         last_read_at = excluded.last_read_at,
-         updated_at = excluded.updated_at`,
+    markSessionsReadSql(
+      this.db,
+      normalizeOwnerId(ownerId),
+      sessionIds,
+      nowIso ?? new Date().toISOString(),
     );
-    for (const sid of sessionIds) {
-      stmt.run(owner, sid, now, now);
-    }
+  }
+
+  appendDelivery(
+    input: Omit<AppendDeliveryInput, 'ownerId'> & { ownerId?: string },
+  ): WorldDeliveryDigestItem {
+    return appendDeliverySql(this.db, {
+      ...input,
+      ownerId: normalizeOwnerId(input.ownerId),
+    });
+  }
+
+  listDeliveries(ownerId?: string, limit = 16): WorldDeliveryDigestItem[] {
+    return listDeliveriesSql(this.db, normalizeOwnerId(ownerId), limit);
   }
 
   close(): void {

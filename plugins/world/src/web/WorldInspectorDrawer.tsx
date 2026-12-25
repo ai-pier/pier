@@ -4,15 +4,18 @@ import {
   getBuildingTierDef,
   getBuildingTierName,
   type WorldBuilding,
+  type WorldDeliveryDigestItem,
   type WorldSkin,
   type WorldWorker,
 } from '../model.ts';
+import { getWorkPhaseVisual } from '../work-phase.ts';
 import { formatCooldownRemaining } from './iso-math.ts';
 import { getSkinCopy } from './themes.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
 interface WorldInspectorDrawerProps {
   building: WorldBuilding;
+  deliveries: readonly WorldDeliveryDigestItem[];
   highlightedSessionId: string | null;
   skin: WorldSkin;
   isEn: boolean;
@@ -22,6 +25,7 @@ interface WorldInspectorDrawerProps {
 
 export function WorldInspectorDrawer({
   building,
+  deliveries,
   highlightedSessionId,
   skin,
   isEn,
@@ -37,12 +41,18 @@ export function WorldInspectorDrawer({
   const nextTierName = nextTierDef ? getBuildingTierName(nextTierDef, skin, isEn) : null;
 
   const stateLabel = (worker: WorldWorker): string => {
-    if (worker.state === 'working') return copy.statusWorking;
+    if (worker.state === 'working') {
+      const vis = getWorkPhaseVisual(worker.workPhase ?? 'build', skin);
+      return isEn ? vis.actionEn : vis.actionZh;
+    }
     if (worker.state === 'approval') return copy.statusApproval;
     if (worker.state === 'cooldown') return copy.statusCooldown;
     if (worker.state === 'failed') return copy.statusFailed;
     return copy.statusIdle;
   };
+  const buildingDeliveries = deliveries
+    .filter((d) => d.buildingKey === building.groupKey)
+    .slice(0, 3);
 
   return (
     <aside className="pw-drawer" data-testid="world-inspector-drawer" aria-label={building.title}>
@@ -88,6 +98,24 @@ export function WorldInspectorDrawer({
               : '已达成最高旗舰形态 ★'}
         </div>
       </div>
+
+      {buildingDeliveries.length > 0 ? (
+        <div className="pw-digest-strip" data-testid="world-building-digest">
+          <div className="pw-digest-title">
+            {isEn ? 'Recent Real Deliveries' : '近期真实交付摘要'}
+          </div>
+          <ul className="pw-digest-list">
+            {buildingDeliveries.map((item) => (
+              <li key={item.id} className="pw-digest-row">
+                <span className="pw-digest-dot" data-kind={item.kind} />
+                <span className="pw-digest-text">
+                  <strong>{item.workerTitle}</strong> · {item.summary}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       <div className="pw-drawer-metrics">
         <div className="pw-metric-pill">

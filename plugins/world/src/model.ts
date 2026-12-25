@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { WorldWorkPhase } from './work-phase.ts';
 
 export const WORLD_PLUGIN_ID = 'world';
 export const WORLD_GRID_SIZE = 24;
@@ -34,6 +35,7 @@ export interface WorldPreferences {
   skin: WorldSkin;
   powerSave: boolean;
   showFloatingText: boolean;
+  soundEnabled: boolean;
 }
 
 export interface WorldLevelInfo {
@@ -51,6 +53,7 @@ export interface WorldProfile {
   skin: WorldSkin;
   powerSave: boolean;
   showFloatingText: boolean;
+  soundEnabled: boolean;
   xp: number;
   credits: number;
   completedTurns: number;
@@ -108,6 +111,8 @@ export interface WorldWorker {
   provider?: string;
   role: 'lead' | 'child' | 'member';
   state: WorldWorkerState;
+  workPhase?: WorldWorkPhase;
+  activeTool?: string;
   unread?: boolean;
   lastCompletedAt?: string;
   focusText?: string;
@@ -299,6 +304,17 @@ export interface WorldFeedEvent {
   at: string;
 }
 
+export interface WorldDeliveryDigestItem {
+  id: string;
+  buildingKey: string;
+  buildingTitle: string;
+  sessionId?: string;
+  workerTitle: string;
+  kind: 'turn_completed' | 'approval_resolved';
+  summary: string;
+  at: string;
+}
+
 export interface WorldSnapshot {
   generatedAt: string;
   revision: number;
@@ -310,6 +326,7 @@ export interface WorldSnapshot {
   devices: WorldDeviceBeacon[];
   achievements: WorldAchievementState[];
   recentEvents: WorldFeedEvent[];
+  recentDeliveries: WorldDeliveryDigestItem[];
   totals: {
     totalSessions: number;
     renderedWorkers: number;
@@ -330,6 +347,7 @@ export const worldPreferencesPatchSchema = z.object({
   skin: z.enum(worldSkins).optional(),
   powerSave: z.boolean().optional(),
   showFloatingText: z.boolean().optional(),
+  soundEnabled: z.boolean().optional(),
 });
 
 export type WorldPreferencesPatch = z.infer<typeof worldPreferencesPatchSchema>;

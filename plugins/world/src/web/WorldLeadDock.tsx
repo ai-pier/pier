@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import { resolveLeadDutyProfile, type LeadDutyProfile } from '../lead-duty.ts';
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
+import { getWorkPhaseVisual } from '../work-phase.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
 export interface LeadEntry {
@@ -193,6 +194,10 @@ export function WorldLeadDock({
                     : worker.state === 'cooldown'
                       ? 'cooldown'
                       : 'idle';
+            const workVis =
+              worker.state === 'working'
+                ? getWorkPhaseVisual(worker.workPhase ?? 'build', skin)
+                : null;
             const statusText =
               statusTone === 'attention'
                 ? isEn
@@ -202,10 +207,10 @@ export function WorldLeadDock({
                   ? isEn
                     ? '✓ Ready'
                     : '✓ 好了未读'
-                  : statusTone === 'working'
+                  : statusTone === 'working' && workVis
                     ? isEn
-                      ? '⚡ Busy'
-                      : '⚡ 干活中'
+                      ? `⚡ ${workVis.shortTagEn}`
+                      : `⚡ ${workVis.shortTagZh}`
                     : statusTone === 'cooldown'
                       ? 'CD'
                       : isEn

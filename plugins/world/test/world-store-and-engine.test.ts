@@ -22,6 +22,7 @@ import {
   WorldEngine,
   WorldStore,
   classifyRuntimeArchetype,
+  classifyWorkPhase,
   computeLevelInfo,
   createWorldPlugin,
   resolveCharacterIdentity,
@@ -66,9 +67,10 @@ test('WorldStore persists preferences, custom layouts, XP/levels, bounded feed, 
   const store1 = new WorldStore(dir);
   const initial = store1.getProfile('alice');
   assert.equal(initial.skin, 'cyber');
+  assert.equal(initial.soundEnabled, false);
   assert.equal(initial.xp, 0);
 
-  store1.updatePreferences('alice', { skin: 'farm', powerSave: true });
+  store1.updatePreferences('alice', { skin: 'farm', powerSave: true, soundEnabled: true });
   store1.setLayout('alice', 'cwd:/repo/alpha', 7, 3);
   store1.recordBuildingGrowth({
     ownerId: 'alice',
@@ -112,6 +114,7 @@ test('WorldStore persists preferences, custom layouts, XP/levels, bounded feed, 
   const restored = store2.getProfile('alice');
   assert.equal(restored.skin, 'farm');
   assert.equal(restored.powerSave, true);
+  assert.equal(restored.soundEnabled, true);
   assert.equal(restored.xp, 320);
   assert.equal(restored.credits, 180);
   assert.equal(restored.completedTurns, 5);
@@ -515,7 +518,32 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   });
   const unreadSnap = await engine.buildSnapshot();
   assert.equal(unreadSnap.buildings[0]?.workers[0]?.unread, true);
+  assert.ok(
+    unreadSnap.recentDeliveries.length >= 1,
+    'expected real turn.completed to record a persisted delivery digest item',
+  );
   engine.markSessionsRead(undefined, [sampleSession.id]);
   const readSnap = await engine.buildSnapshot();
   assert.equal(readSnap.buildings[0]?.workers[0]?.unread, undefined);
+
+  // Zero-token tool micro-action phase classification
+  assert.equal(classifyWorkPhase('read_file', undefined), 'research');
+  assert.equal(classifyWorkPhase('edit_file', undefined), 'build');
+  assert.equal(classifyWorkPhase('run_command', 'Running unit tests'), 'verify');
+  assert.equal(classifyWorkPhase(undefined, '分析竞品调研方案'), 'research');
+  assert.equal(classifyWorkPhase(undefined, '跑 Playwright 验收测试'), 'verify');
+
+  currentSessions = [{ ...sampleSession, activity: { state: 'running' } }];
+  engine.handleEvent({
+    cursor: 10,
+    type: 'tool.started',
+    sessionId: sampleSession.id,
+    agent: 'agy',
+    source: 'native',
+    observedAt: new Date().toISOString(),
+    tool: { name: 'read_file', status: 'running' },
+  });
+  const toolSnap = await engine.buildSnapshot();
+  assert.equal(toolSnap.buildings[0]?.workers[0]?.workPhase, 'research');
+  assert.equal(toolSnap.buildings[0]?.workers[0]?.activeTool, 'read_file');
 });

@@ -45,7 +45,11 @@ export class WorldEngine {
   private readonly cacheTtlMs: number;
   private readonly queueCounts = new Map<string, number>();
   private readonly runningSessions = new Set<string>();
-  private readonly sessionToGroupKey = new Map<string, string>();
+  private readonly activeTools = new Map<string, string>();
+  private readonly sessionMeta = new Map<
+    string,
+    { groupKey: string; buildingTitle: string; workerTitle: string; focusText?: string }
+  >();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
   private readonly modelCache: WorldModelCache;
   private revision = 1;
@@ -112,19 +116,44 @@ export class WorldEngine {
     const ownerId = ownerFromEvent(event);
     const beforeLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
 
+    if (event.type === 'tool.started' || event.type === 'tool.updated') {
+      const toolName = event.tool?.name?.trim();
+      if (toolName) {
+        if (!this.activeTools.has(event.sessionId) && this.activeTools.size >= 500) {
+          const oldest = this.activeTools.keys().next().value;
+          if (oldest) this.activeTools.delete(oldest);
+        }
+        this.activeTools.set(event.sessionId, toolName);
+        this.bumpRevision();
+      }
+      return;
+    }
+
     if (event.type === 'turn.completed') {
       this.modelCache.invalidate(event.sessionId);
       this.runningSessions.delete(event.sessionId);
+      const lastTool = this.activeTools.get(event.sessionId);
+      this.activeTools.delete(event.sessionId);
       this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
       const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
       if (currentQ > 0) this.setQueuedCount(event.sessionId, currentQ - 1);
-      const groupKey = this.sessionToGroupKey.get(event.sessionId);
-      if (groupKey) {
+      const meta = this.sessionMeta.get(event.sessionId);
+      if (meta) {
         this.store.recordBuildingGrowth({
           ownerId,
-          groupKey,
+          groupKey: meta.groupKey,
           xpDelta: 25,
           completedTurnsDelta: 1,
+        });
+        this.store.appendDelivery({
+          ownerId,
+          buildingKey: meta.groupKey,
+          buildingTitle: meta.buildingTitle,
+          sessionId: event.sessionId,
+          workerTitle: meta.workerTitle,
+          kind: 'turn_completed',
+          summary: meta.focusText || (lastTool ? `Completed via ${lastTool}` : 'Turn delivered'),
+          at: event.observedAt,
         });
       }
       this.store.recordProgress({
@@ -146,13 +175,23 @@ export class WorldEngine {
       });
       this.evaluateMilestoneAchievements(ownerId);
     } else if (event.type === 'approval.resolved') {
-      const groupKey = this.sessionToGroupKey.get(event.sessionId);
-      if (groupKey) {
+      const meta = this.sessionMeta.get(event.sessionId);
+      if (meta) {
         this.store.recordBuildingGrowth({
           ownerId,
-          groupKey,
+          groupKey: meta.groupKey,
           xpDelta: 40,
           resolvedApprovalsDelta: 1,
+        });
+        this.store.appendDelivery({
+          ownerId,
+          buildingKey: meta.groupKey,
+          buildingTitle: meta.buildingTitle,
+          sessionId: event.sessionId,
+          workerTitle: meta.workerTitle,
+          kind: 'approval_resolved',
+          summary: meta.focusText || 'Approval cleared',
+          at: event.observedAt,
         });
       }
       this.store.recordProgress({
@@ -198,6 +237,7 @@ export class WorldEngine {
         }
       } else if (event.activity?.state === 'idle') {
         this.setQueuedCount(event.sessionId, 0);
+        this.activeTools.delete(event.sessionId);
         if (this.runningSessions.delete(event.sessionId)) {
           this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
         }
@@ -362,6 +402,7 @@ export class WorldEngine {
       savedGrowth,
       sessionReads,
       queueCounts: this.queueCounts,
+      activeTools: this.activeTools,
       modelHints: readModelHints(),
       nowMs,
     });
@@ -382,6 +423,7 @@ export class WorldEngine {
         savedGrowth,
         sessionReads,
         queueCounts: this.queueCounts,
+        activeTools: this.activeTools,
         modelHints: hydratedHints,
         nowMs,
       });
@@ -398,12 +440,26 @@ export class WorldEngine {
       }
       for (const worker of building.workers) {
         buildingBySession.set(worker.sessionId, building.id);
-        this.sessionToGroupKey.set(worker.sessionId, building.groupKey);
+        this.sessionMeta.set(worker.sessionId, {
+          groupKey: building.groupKey,
+          buildingTitle: building.title,
+          workerTitle: worker.title,
+          ...(worker.focusText && { focusText: worker.focusText }),
+        });
       }
     }
-    if (this.sessionToGroupKey.size > 4000) {
-      this.sessionToGroupKey.clear();
-      for (const [sid, bid] of buildingBySession) this.sessionToGroupKey.set(sid, bid);
+    if (this.sessionMeta.size > 4000) {
+      this.sessionMeta.clear();
+      for (const building of built.buildings) {
+        for (const worker of building.workers) {
+          this.sessionMeta.set(worker.sessionId, {
+            groupKey: building.groupKey,
+            buildingTitle: building.title,
+            workerTitle: worker.title,
+            ...(worker.focusText && { focusText: worker.focusText }),
+          });
+        }
+      }
     }
 
     const attentionPins: WorldAttentionPin[] = attentionItems.slice(0, 24).map((item) => ({
@@ -434,6 +490,7 @@ export class WorldEngine {
     const today = this.store.getDailyStats(ownerId);
     const achievements = this.store.listAchievements(ownerId);
     const recentEvents = this.store.listFeed(ownerId, 16);
+    const recentDeliveries = this.store.listDeliveries(ownerId, 16);
 
     const snapshot: WorldSnapshot = {
       generatedAt: new Date(nowMs).toISOString(),
@@ -446,6 +503,7 @@ export class WorldEngine {
       devices,
       achievements,
       recentEvents,
+      recentDeliveries,
       totals: {
         totalSessions: visibleSessions.length,
         renderedWorkers: built.buildings.reduce((sum, b) => sum + b.workers.length, 0),

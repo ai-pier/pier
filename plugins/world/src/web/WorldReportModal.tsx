@@ -21,8 +21,44 @@ export function WorldReportModal({
   onClose,
 }: WorldReportModalProps) {
   const [posterUrl, setPosterUrl] = useState<string>('');
-  const [tab, setTab] = useState<'poster' | 'achievements'>('poster');
+  const [tab, setTab] = useState<'poster' | 'digest' | 'achievements'>('poster');
+  const [copiedDigest, setCopiedDigest] = useState(false);
   const copy = getSkinCopy(skin, isEn);
+
+  const digestRows =
+    snapshot.recentDeliveries.length > 0
+      ? snapshot.recentDeliveries.slice(0, 8)
+      : snapshot.buildings
+          .filter((b) => b.kind !== 'overflow' && (b.completedTurns > 0 || b.activeCount > 0))
+          .slice(0, 6)
+          .map((b) => ({
+            id: `b-${b.id}`,
+            buildingKey: b.groupKey,
+            buildingTitle: b.title,
+            workerTitle: b.leadWorker?.title ?? b.title,
+            kind: 'turn_completed' as const,
+            summary: isEn
+              ? `Lv.${b.level} · ${b.completedTurns} deliveries · ${b.activeCount}/${b.totalSessions} active`
+              : `Lv.${b.level} · 累计 ${b.completedTurns} 次交付 · ${b.activeCount}/${b.totalSessions} 活跃`,
+            at: b.updatedAt,
+          }));
+
+  const handleCopyDigest = async () => {
+    const lines = [
+      `## ${copy.reportTitle} (${snapshot.today.dayKey})`,
+      isEn
+        ? `- Today: ${snapshot.today.completedTurns} turns · ${snapshot.today.resolvedApprovals} approvals · +${snapshot.today.xpEarned} XP · Peak ${snapshot.today.peakWorkers} workers`
+        : `- 今日汇总：完成 ${snapshot.today.completedTurns} 回合 · 拍板 ${snapshot.today.resolvedApprovals} 次 · +${snapshot.today.xpEarned} XP · 最高并发 ${snapshot.today.peakWorkers} 人`,
+      ...digestRows.map((row) => `- **${row.buildingTitle}** (${row.workerTitle}): ${row.summary}`),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedDigest(true);
+      window.setTimeout(() => setCopiedDigest(false), 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted HTTP origins
+    }
+  };
 
   useEffect(() => {
     const url = renderDailyReportPoster({
@@ -76,6 +112,15 @@ export function WorldReportModal({
             <button
               type="button"
               className="pw-seg-btn"
+              data-testid="world-report-tab-digest"
+              data-active={tab === 'digest' ? 'true' : undefined}
+              onClick={() => setTab('digest')}
+            >
+              {isEn ? 'Digest' : '交付简报'}
+            </button>
+            <button
+              type="button"
+              className="pw-seg-btn"
               data-active={tab === 'achievements' ? 'true' : undefined}
               onClick={() => setTab('achievements')}
             >
@@ -122,6 +167,57 @@ export function WorldReportModal({
                 {isEn ? 'Download PNG' : '下载战报图片'}
               </button>
             </div>
+          </div>
+        ) : tab === 'digest' ? (
+          <div className="pw-digest-modal-body" data-testid="world-report-digest-body">
+            <div className="pw-poster-actions">
+              <span className="pw-poster-hint">
+                {isEn
+                  ? 'Real per-matter deliveries aggregated with zero extra model tokens.'
+                  : '基于真实事项回合与审批回执自动汇总（0 额外 Token 消耗）。'}
+              </span>
+              <button
+                type="button"
+                className="pw-primary-btn"
+                data-testid="world-copy-digest"
+                onClick={() => void handleCopyDigest()}
+              >
+                {copiedDigest
+                  ? isEn
+                    ? '✓ Copied Markdown'
+                    : '✓ 已复制复盘简报'
+                  : isEn
+                    ? 'Copy Markdown Digest'
+                    : '复制复盘简报'}
+              </button>
+            </div>
+            {digestRows.length === 0 ? (
+              <div className="pw-empty-note">
+                {isEn
+                  ? 'No completed deliveries recorded yet today.'
+                  : '今日暂无已记录的真实交付条目。'}
+              </div>
+            ) : (
+              digestRows.map((row) => (
+                <div key={row.id} className="pw-digest-card">
+                  <div className="pw-digest-card-head">
+                    <strong>{row.buildingTitle}</strong>
+                    <span className="pw-digest-card-meta">
+                      {row.kind === 'approval_resolved'
+                        ? isEn
+                          ? 'Approval'
+                          : '拍板放行'
+                        : isEn
+                          ? 'Delivered'
+                          : '回合交付'}
+                    </span>
+                  </div>
+                  <div className="pw-digest-card-sub">
+                    {row.workerTitle} · {row.summary}
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         ) : (
           <div className="pw-achieve-grid">

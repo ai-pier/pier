@@ -1,11 +1,13 @@
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import type { LeadDutyProfile } from '../lead-duty.ts';
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
+import { getWorkPhaseVisual } from '../work-phase.ts';
 import {
   CHAR_SPRITE_LOGICAL_H,
   CHAR_SPRITE_LOGICAL_W,
   getCompositedCharacterSprite,
 } from './character-sprite-cache.ts';
+import { drawWorkerMicroAction } from './pixel-micro-actions.ts';
 import type { WorldPalette } from './themes.ts';
 
 function drawLeadStatusPill(
@@ -14,6 +16,7 @@ function drawLeadStatusPill(
   y: number,
   z: number,
   worker: WorldWorker,
+  skin: WorldSkin,
   duty: LeadDutyProfile | undefined,
   phase: number,
   isEn: boolean,
@@ -42,11 +45,12 @@ function drawLeadStatusPill(
     fg = '#ecfdf5';
     dotColor = '#6ee7b7';
   } else if (isWorking) {
-    text = isEn ? `${icon} BUSY` : `${icon} 干活中`;
+    const phaseVis = getWorkPhaseVisual(worker.workPhase ?? 'build', skin);
+    text = isEn ? `${icon} ${phaseVis.shortTagEn}` : `${icon} ${phaseVis.shortTagZh}`;
     bg = 'rgba(15, 23, 42, 0.94)';
-    border = '#22c55e';
-    fg = '#bbf7d0';
-    dotColor = '#4ade80';
+    border = phaseVis.accentColor;
+    fg = '#ecfdf5';
+    dotColor = phaseVis.accentColor;
   } else if (isCooldown) {
     text = `${icon} CD`;
     bg = 'rgba(88, 28, 135, 0.94)';
@@ -210,9 +214,14 @@ export function drawPixelCharacter(
     ctx.restore();
   }
 
+  // Tool-level micro-action animation beside active workers (Research / Build / Verify, 0 extra tokens)
+  if (working && z >= 0.56) {
+    drawWorkerMicroAction(ctx, x, y, z, worker.workPhase ?? 'build', skin, phase, isLead);
+  }
+
   // Prominent live status + duty speech bubble above Lead Coordinators
   if (isLead && z >= 0.52) {
-    drawLeadStatusPill(ctx, x, y - targetH - 3 * z, z, worker, duty, phase, isEn);
+    drawLeadStatusPill(ctx, x, y - targetH - 3 * z, z, worker, skin, duty, phase, isEn);
     return;
   }
 

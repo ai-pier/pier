@@ -26,6 +26,8 @@ import {
 } from './WorldQuotaPanel.tsx';
 import { WorldReportModal } from './WorldReportModal.tsx';
 import { WorldSessionOverlay } from './WorldSessionOverlay.tsx';
+import { WorldStageFooter } from './WorldStageFooter.tsx';
+import { worldSound } from './world-sound.ts';
 
 export interface WorldViewProps {
   client: PierSidePaneClient;
@@ -57,6 +59,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
   const [error, setError] = useState<string | null>(null);
   const [skinOverride, setSkinOverride] = useState<WorldSkin | null>(null);
   const [powerSaveOverride, setPowerSaveOverride] = useState<boolean | null>(null);
+  const [soundOverride, setSoundOverride] = useState<boolean | null>(null);
   const [scope, setScope] = useState<WorldScope>('active');
   const [leadsOnly, setLeadsOnly] = useState(false);
   const [editMode, setEditMode] = useState(false);
@@ -77,9 +80,14 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
   const controllerRef = useRef<WorldCanvasController | null>(null);
   const fetchTimerRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
+  const soundEventWatermarkRef = useRef<{ lastEventId: string | null; attentionCount: number }>({
+    lastEventId: null,
+    attentionCount: 0,
+  });
 
   const activeSkin: WorldSkin = skinOverride ?? snapshot?.profile.skin ?? 'cyber';
   const powerSave: boolean = powerSaveOverride ?? snapshot?.profile.powerSave ?? false;
+  const soundEnabled: boolean = soundOverride ?? snapshot?.profile.soundEnabled ?? false;
   const showFloatingText: boolean = snapshot?.profile.showFloatingText ?? true;
 
   const displaySnapshot = useMemo<WorldSnapshot | null>(() => {
@@ -120,6 +128,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
       setSnapshot(snap);
       setSkinOverride(null);
       setPowerSaveOverride(null);
+      setSoundOverride(null);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -284,12 +293,46 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
     }
   };
 
+  useEffect(() => {
+    if (!snapshot) return;
+    const prev = soundEventWatermarkRef.current;
+    const latest = snapshot.recentEvents[0];
+    if (prev.lastEventId !== null && soundEnabled && isActive) {
+      if (snapshot.totals.attentionCount > prev.attentionCount) {
+        worldSound.play('approval', activeSkin, soundEnabled, isActive);
+      } else if (latest && latest.id !== prev.lastEventId) {
+        if (latest.kind === 'level_up' || latest.kind === 'achievement_unlocked') {
+          worldSound.play('levelUp', activeSkin, soundEnabled, isActive);
+        } else if (latest.kind === 'turn_completed' || latest.kind === 'approval_resolved') {
+          worldSound.play('complete', activeSkin, soundEnabled, isActive);
+        }
+      }
+    }
+    soundEventWatermarkRef.current = {
+      lastEventId: latest?.id ?? prev.lastEventId ?? '',
+      attentionCount: snapshot.totals.attentionCount,
+    };
+  }, [snapshot, soundEnabled, activeSkin, isActive]);
+
   const handleTogglePowerSave = async () => {
     const next = !powerSave;
     setPowerSaveOverride(next);
     setMenuOpen(false);
     try {
       const profile = await api.updatePreferences({ powerSave: next });
+      setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleSound = async () => {
+    const next = !soundEnabled;
+    setSoundOverride(next);
+    setMenuOpen(false);
+    if (next) worldSound.play('harvest', activeSkin, true, isActive);
+    try {
+      const profile = await api.updatePreferences({ soundEnabled: next });
       setSnapshot((prev) => (prev ? { ...prev, profile } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -374,6 +417,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
         menuOpen={menuOpen}
         editMode={editMode}
         powerSave={powerSave}
+        soundEnabled={soundEnabled}
         onToggleSkin={(skin) => void handleToggleSkin(skin)}
         onJumpAttention={handleJumpAttention}
         onJumpUnreadLead={handleJumpUnreadLead}
@@ -398,6 +442,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
           setMenuOpen(false);
         }}
         onTogglePowerSave={() => void handleTogglePowerSave()}
+        onToggleSound={() => void handleToggleSound()}
         onRefresh={() => {
           setMenuOpen(false);
           void fetchSnapshot();
@@ -463,60 +508,15 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
           />
         ) : null}
 
-        <div className="pw-stage-footer">
-          <div className="pw-ticker" data-testid="world-live-ticker">
-            <span className="pw-ticker-dot" data-running={telemetry.rafActive ? 'true' : 'false'} />
-            <span className="pw-ticker-text">
-              {latestEventLabel ??
-                (isEn
-                  ? 'Drag to pan · Pinch or wheel to zoom · Tap character to chat'
-                  : '单指拖拽逛地图 · 双指捏合缩放 · 点角色就地对话')}
-            </span>
-          </div>
-
-          <div className="pw-stage-controls">
-            <span className="pw-perf-chip" data-testid="world-perf-chip">
-              {telemetry.rafActive ? `${telemetry.fps}fps` : isEn ? '0% CPU' : '静止'}
-            </span>
-            <button
-              type="button"
-              className="pw-zoom-btn"
-              onClick={() => controllerRef.current?.zoomBy(-0.18)}
-              aria-label={isEn ? 'Zoom out' : '缩小地图'}
-              title={isEn ? 'Zoom out' : '缩小'}
-            >
-              −
-            </button>
-            <button
-              type="button"
-              className="pw-zoom-btn"
-              onClick={() => controllerRef.current?.resetCamera()}
-              aria-label={isEn ? 'Center view' : '聚焦中心城区'}
-              title={isEn ? 'Center neighborhood' : '居中聚焦'}
-            >
-              ◎
-            </button>
-            <button
-              type="button"
-              className="pw-zoom-btn"
-              data-testid="world-fit-overview"
-              onClick={() => controllerRef.current?.fitOverview()}
-              aria-label={isEn ? 'Overview' : '全岛总览'}
-              title={isEn ? 'Island overview' : '全岛总览'}
-            >
-              ⊞
-            </button>
-            <button
-              type="button"
-              className="pw-zoom-btn"
-              onClick={() => controllerRef.current?.zoomBy(0.18)}
-              aria-label={isEn ? 'Zoom in' : '放大地图'}
-              title={isEn ? 'Zoom in' : '放大'}
-            >
-              +
-            </button>
-          </div>
-        </div>
+        <WorldStageFooter
+          latestEventLabel={latestEventLabel}
+          telemetry={telemetry}
+          isEn={isEn}
+          onZoomOut={() => controllerRef.current?.zoomBy(-0.18)}
+          onResetCamera={() => controllerRef.current?.resetCamera()}
+          onFitOverview={() => controllerRef.current?.fitOverview()}
+          onZoomIn={() => controllerRef.current?.zoomBy(0.18)}
+        />
 
         {quotaOpen && snapshot ? (
           <WorldQuotaPanel
@@ -546,6 +546,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
         ) : selectedBuilding ? (
           <WorldInspectorDrawer
             building={selectedBuilding}
+            deliveries={snapshot?.recentDeliveries ?? []}
             highlightedSessionId={null}
             skin={activeSkin}
             isEn={isEn}

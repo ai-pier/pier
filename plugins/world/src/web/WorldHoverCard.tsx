@@ -1,5 +1,6 @@
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import type { WorldSkin } from '../model.ts';
+import { getWorkPhaseVisual } from '../work-phase.ts';
 import type { HoveredWorkerInfo } from './world-canvas.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
@@ -20,6 +21,11 @@ export function WorldHoverCard({ hovered, skin, isEn }: WorldHoverCardProps) {
     isEn,
   });
 
+  const workVis =
+    hovered.worker.state === 'working'
+      ? getWorkPhaseVisual(hovered.worker.workPhase ?? 'build', skin)
+      : null;
+
   return (
     <div
       className="pw-hover-card"
@@ -33,7 +39,8 @@ export function WorldHoverCard({ hovered, skin, isEn }: WorldHoverCardProps) {
       <div className="pw-hover-info">
         <div className="pw-hover-title">{hovered.worker.title}</div>
         <div className="pw-hover-role">
-          {id.runtimeRoleTitle} · {hovered.building.title}
+          {id.runtimeRoleTitle} ·{' '}
+          {workVis ? (isEn ? workVis.actionEn : workVis.actionZh) : hovered.building.title}
         </div>
         <div className="pw-hover-badges">
           <span className="pw-runtime-pill" style={{ borderColor: id.runtimeColor }}>
