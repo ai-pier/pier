@@ -7,9 +7,13 @@ import {
   useCoordinatorAssistBridge,
   type CoordinatorAssistHandler,
 } from '../plugin-host.ts';
+import type { PwaInstallTarget } from '../pwa-install.ts';
 import { invalidateDeviceQueries } from './device-queries.ts';
 
 const Devices = lazy(() => import('../Devices.tsx').then((mod) => ({ default: mod.Devices })));
+const InstallAppDialog = lazy(() =>
+  import('../InstallAppDialog.tsx').then((mod) => ({ default: mod.InstallAppDialog })),
+);
 const ProvidersDialog = lazy(() =>
   import('../ProvidersDialog.tsx').then((mod) => ({ default: mod.ProvidersDialog })),
 );
@@ -30,6 +34,9 @@ export function WorkspaceDialogs({
   onCloseProtocol,
   showDevices,
   onCloseDevices,
+  installDialog,
+  onOpenInstallGuide,
+  onCloseInstall,
   showProviders,
   onCloseProviders,
   onAssist,
@@ -42,6 +49,9 @@ export function WorkspaceDialogs({
   onCloseProtocol(): void;
   showDevices: boolean;
   onCloseDevices(): void;
+  installDialog: PwaInstallTarget | null;
+  onOpenInstallGuide(target: PwaInstallTarget): void;
+  onCloseInstall(): void;
   showProviders: boolean;
   onCloseProviders(): void;
   onAssist?: CoordinatorAssistHandler;
@@ -59,11 +69,16 @@ export function WorkspaceDialogs({
         {showDevices && (
           <Devices
             client={api}
+            onOpenInstallGuide={onOpenInstallGuide}
             close={() => {
               onCloseDevices();
               invalidateDeviceQueries(cache);
             }}
           />
+        )}
+
+        {installDialog && (
+          <InstallAppDialog client={api} initialTarget={installDialog} close={onCloseInstall} />
         )}
 
         {showProviders && (

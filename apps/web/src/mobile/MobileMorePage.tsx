@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useWorkspaceAccess } from '@ai-pier/react/shell';
 import type { PierClient } from '@ai-pier/sdk';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
+import { BrandMark } from '../AgentLogo.tsx';
 import { useAutoUpdateStatus } from '../AutoUpdateSettings.tsx';
 import { useLocale } from '../i18n.tsx';
 import { hasIconName, Icon } from '../Icon.tsx';
@@ -23,6 +24,7 @@ export interface MobileMorePageProps {
   onOpenProviders(): void;
   onOpenPlugins(): void;
   onOpenSettings(): void;
+  onOpenInstallGuide(target: 'local'): void;
 }
 
 function MoreRow({
@@ -85,8 +87,9 @@ export function MobileMorePage({
   onOpenProviders,
   onOpenPlugins,
   onOpenSettings,
+  onOpenInstallGuide,
 }: MobileMorePageProps) {
-  const { isEn } = useLocale();
+  const { isEn, pick } = useLocale();
   const pwa = usePwaInstall({ disabled: demo });
   const access = useWorkspaceAccess(api);
   const devicesQuery = useQuery({
@@ -125,6 +128,37 @@ export function MobileMorePage({
       <header className="mobile-more-header">
         <h1>{isEn ? 'More' : '更多'}</h1>
       </header>
+
+      {pwa.status !== 'installed' && pwa.status !== 'unavailable' && (
+        <button
+          type="button"
+          className="mobile-more-group mobile-install"
+          data-testid="mobile-install-guide-btn"
+          disabled={pwa.prompting}
+          onClick={() => onOpenInstallGuide('local')}
+        >
+          <BrandMark size={36} />
+          <span>
+            <strong>
+              {pwa.status === 'manual' && !access.isAdmin
+                ? pick('添加到主屏幕', 'Add to Home Screen')
+                : pick('安装到手机桌面', 'Install on your phone')}
+            </strong>
+            <small>
+              {pwa.status === 'cert-untrusted'
+                ? pick(
+                    '需先完成 1 次安全授权 · 约 30 秒',
+                    'One-time security setup · About 30 seconds',
+                  )
+                : pick(
+                    '固定到手机主屏幕，像原生 App 一样打开',
+                    'Launch AI Pier from your Home Screen like any other app',
+                  )}
+            </small>
+          </span>
+          <b>{pick('安装 ›', 'Install ›')}</b>
+        </button>
+      )}
 
       {overflowViews.length > 0 && (
         <div className="mobile-more-group">
@@ -188,15 +222,6 @@ export function MobileMorePage({
             summary={hasPendingUpdate ? (isEn ? 'Update available' : '有可用更新') : undefined}
             onClick={onOpenSettings}
           />
-          {pwa.status === 'prompt-ready' && (
-            <MoreRow
-              icon="download"
-              title={isEn ? 'Install app' : '安装独立应用'}
-              summary={isEn ? 'Add to home screen / desktop' : '以独立窗口快速启动'}
-              testId="mobile-install-pwa-btn"
-              onClick={() => void pwa.install()}
-            />
-          )}
         </div>
       </div>
     </section>

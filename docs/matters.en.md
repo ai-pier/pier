@@ -315,7 +315,16 @@ pier matter memory "$ROOT_ID"
 Running 3–5 concurrent coding children on the same repository with near-zero merge friction comes down to isolating both the **physical working tree** and the **logical file write boundary** up front:
 
 ```sh
-# 1. Coordinator prepares isolated worktrees branched from latest `next`
+# 1. Use `--worktree create --branch <name>` to let Pier create managed worktrees automatically (creates `pier/<name>` with no hash suffix unless a name/ref collision occurs):
+pier matter dispatch "$RELEASE_ID" \
+  --supervisor "$LEAD_SESSION_ID" \
+  --worktree create \
+  --branch feat/api-cache \
+  --base-branch next \
+  --goal "Add server-side list caching and ETag validation" \
+  --acceptance "Edit packages/api/** only; tests green; local commit only"
+
+# Or prepare isolated worktrees manually branched from latest `next`
 cd ~/workspace/acme-app
 WT_BASE=~/.pier-worktrees/acme-app
 git worktree add -b feat/api-cache "$WT_BASE/api-cache" next

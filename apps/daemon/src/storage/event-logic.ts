@@ -1,15 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type {
-  Agent,
-  Detail,
-  EventKind,
-  HistoryObservation,
-  LiveMessage,
-  Message,
-  NativeLiveText,
-  PierEvent,
-  Session,
-  SessionTurnFailure,
+import {
+  compareIsoTimestamps,
+  type Agent,
+  type Detail,
+  type EventKind,
+  type HistoryObservation,
+  type LiveMessage,
+  type Message,
+  type NativeLiveText,
+  type PierEvent,
+  type Session,
+  type SessionTurnFailure,
 } from '@ai-pier/core';
 import { liveHistory } from '@ai-pier/core/live';
 import type { ObservationWork, PluginEventPublishInput, StoredEventRow } from './event-types.ts';
@@ -101,17 +102,107 @@ export function detailFailedTurnId(detail: Detail): string | undefined {
   return latest?.status === 'failed' ? latest.id : undefined;
 }
 
-export function extractStoredSessionFailure(payload: unknown): SessionTurnFailure | undefined {
+function parseStoredCatalogPayload(payload: unknown): Partial<Session> | undefined {
   if (typeof payload === 'string') {
     try {
-      return (JSON.parse(payload) as Partial<Session>).lastFailure;
+      const parsed: unknown = JSON.parse(payload);
+      return parsed && typeof parsed === 'object' ? (parsed as Partial<Session>) : undefined;
     } catch {
       return undefined;
     }
   }
-  return payload && typeof payload === 'object'
-    ? (payload as Partial<Session>).lastFailure
-    : undefined;
+  return payload && typeof payload === 'object' ? (payload as Partial<Session>) : undefined;
+}
+
+export function extractStoredSessionFailure(payload: unknown): SessionTurnFailure | undefined {
+  return parseStoredCatalogPayload(payload)?.lastFailure;
+}
+
+export function extractStoredSessionRecency(payload: unknown): string | undefined {
+  const value = parseStoredCatalogPayload(payload)?.recencyAt;
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+function validIsoTimestamp(value?: string): string | undefined {
+  if (!value || typeof value !== 'string') return undefined;
+  return Number.isNaN(Date.parse(value)) ? undefined : value;
+}
+
+function maxValidIsoTimestamp(...values: Array<string | undefined>): string | undefined {
+  let best: string | undefined;
+  for (const raw of values) {
+    const ts = validIsoTimestamp(raw);
+    if (!ts) continue;
+    if (!best || compareIsoTimestamps(ts, best) > 0) best = ts;
+  }
+  return best;
+}
+
+export function extractDetailTurnRecency(
+  detail: Pick<Detail, 'messages' | 'turns'>,
+): string | undefined {
+  let latestUserAt: string | undefined;
+  for (const m of detail.messages) {
+    if (m.role !== 'user') continue;
+    const at = validIsoTimestamp(m.at);
+    if (at && (!latestUserAt || compareIsoTimestamps(at, latestUserAt) > 0)) {
+      latestUserAt = at;
+    }
+  }
+  if (latestUserAt) return latestUserAt;
+  let latestTurnStart: string | undefined;
+  for (const t of detail.turns ?? []) {
+    const started = validIsoTimestamp(t.startedAt);
+    if (started && (!latestTurnStart || compareIsoTimestamps(started, latestTurnStart) > 0)) {
+      latestTurnStart = started;
+    }
+  }
+  return latestTurnStart;
+}
+
+/**
+ * Resolves the stable turn-start `recencyAt` timestamp for a session summary:
+ * - Preserves existing stored `recencyAt` across running tool ticks, replies, and completion
+ * - Accepts native adapter-provided `session.recencyAt` (e.g. Codex `recency_at`)
+ * - Advances from `detail` user messages / turn starts when observed
+ * - Locks `activity.since` (or `updatedAt`) only on a fresh transition into `running`
+ *   (not on `waiting-approval`/`waiting-input` -> `running` resumptions)
+ */
+export function resolveSessionRecencyAt(
+  session: Session,
+  priorPayload?: unknown,
+  priorState?: string,
+  detail?: Pick<Detail, 'messages' | 'turns'>,
+): string | undefined {
+  const prior = validIsoTimestamp(extractStoredSessionRecency(priorPayload));
+  const native = validIsoTimestamp(session.recencyAt);
+  const fromDetail = detail ? extractDetailTurnRecency(detail) : undefined;
+  const fromLiveStart =
+    session.activity.state === 'running' && (!prior || !isWorkingActivityState(priorState))
+      ? validIsoTimestamp(session.activity.since) || validIsoTimestamp(session.updatedAt)
+      : undefined;
+  return maxValidIsoTimestamp(prior, native, fromDetail, fromLiveStart);
+}
+
+export function withStoredSessionMetadata(
+  session: Session,
+  priorPayload?: unknown,
+  priorState?: string,
+  detail?: Pick<Detail, 'messages' | 'turns'>,
+): Session {
+  const preservedFailure =
+    session.activity.state === 'failed' && !session.lastFailure
+      ? extractStoredSessionFailure(priorPayload)
+      : undefined;
+  const recencyAt = resolveSessionRecencyAt(session, priorPayload, priorState, detail);
+  const needsFailure = Boolean(preservedFailure);
+  const needsRecency = recencyAt !== undefined && recencyAt !== session.recencyAt;
+  if (!needsFailure && !needsRecency) return session;
+  return {
+    ...session,
+    ...(preservedFailure && { lastFailure: preservedFailure }),
+    ...(recencyAt !== undefined && { recencyAt }),
+  };
 }
 
 export function sessionFailedEmission(
@@ -139,6 +230,7 @@ export function sessionSummaryHash(session: Session): string {
     session.device?.name,
     session.device?.online,
     session.device?.maintenance,
+    ...(session.recencyAt ? [['recencyAt', session.recencyAt]] : []),
     ...(session.pierMcp ? [session.pierMcp] : []),
     ...(session.nativeGroups?.length ? [['nativeGroups', session.nativeGroups]] : []),
     ...(session.lastFailure ? [['lastFailure', failureSignature(session.lastFailure)]] : []),

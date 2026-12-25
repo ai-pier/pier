@@ -1,5 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { PierError, normalizeSourceIssueSeverity } from '@ai-pier/core';
+import {
+  PierError,
+  compareIsoTimestamps,
+  normalizeSourceIssueSeverity,
+  sessionRecencyAt,
+} from '@ai-pier/core';
 import type { Session, SessionList, SourceIssue } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type {
@@ -26,7 +31,8 @@ export interface CachedCatalogSummary {
 export type LocalCatalog = PublishedCatalog & { stale?: boolean };
 
 function compareSessionsByRecency(a: Session, b: Session): number {
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
+  const diff = compareIsoTimestamps(sessionRecencyAt(b), sessionRecencyAt(a));
+  if (diff !== 0) return diff;
   return a.id.localeCompare(b.id);
 }
 

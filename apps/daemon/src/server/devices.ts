@@ -1,3 +1,7 @@
+import { randomBytes } from 'node:crypto';
+import { lanCaFile } from '../lan-ca-download.ts';
+import { LAN_CA_CER_FILENAME, LAN_CA_MOBILECONFIG_FILENAME } from '../lan-ca-mobile-guide.ts';
+import { LAN_CA_DOWNLOAD_FILENAME, type LanCaInfo } from '../lan-tls-cert.ts';
 import { localNotice, readUpgrade, type UpgradeState } from '../upgrade-state.ts';
 import {
   PierError,
@@ -13,7 +17,7 @@ import { hubOrigin, validateConsoleUrl } from '../hub-origin.ts';
 import { isLoopbackOriginUrl } from '../hub-origin-suggest.ts';
 import { enrollWithHub, invitationLink, joinHub, pairWithCode } from '../device-pairing.ts';
 import { nodeEnrollBodySchema, nodePairCodeRedeemSchema } from './schemas.ts';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { ServerContext } from '../server.ts';
 export function registerDeviceRoutes(
   api: FastifyInstance,
@@ -211,7 +215,7 @@ export function registerDeviceRoutes(
       requireAdmin(req);
       return (await requireLanCaHost()).createLanCaDownload();
     });
-    api.get('/devices/lan-exposure/ca.crt', async (_req, reply) => {
+    const requireLanCa = async () => {
       const ca = (await requireLanCaHost()).caCertificate();
       if (!ca) {
         throw new PierError(
@@ -220,15 +224,72 @@ export function registerDeviceRoutes(
           404,
         );
       }
+      return ca;
+    };
+    const sendCa = (reply: FastifyReply, ca: LanCaInfo, filename: string) => {
+      const file = lanCaFile(ca, filename);
+      if (!file) return reply.code(404).send();
       return reply
-        .header('Content-Type', 'application/x-x509-ca-cert')
-        .header('Content-Disposition', `attachment; filename="${ca.filename}"`)
+        .type(file.type)
         .header('Cache-Control', 'no-store')
         .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Disposition', `attachment; filename="${filename}"`)
         .header('X-Pier-CA-Fingerprint', ca.fingerprint)
         .header('X-Pier-CA-Expires-At', ca.expiresAt)
-        .send(ca.certPem);
+        .send(file.body);
+    };
+    api.get('/devices/lan-exposure/ca.crt', async (_req, reply) =>
+      sendCa(reply, await requireLanCa(), LAN_CA_DOWNLOAD_FILENAME),
+    );
+    api.get('/devices/lan-exposure/ca.cer', async (_req, reply) =>
+      sendCa(reply, await requireLanCa(), LAN_CA_CER_FILENAME),
+    );
+    api.get('/devices/lan-exposure/ca.mobileconfig', async (_req, reply) =>
+      sendCa(reply, await requireLanCa(), LAN_CA_MOBILECONFIG_FILENAME),
+    );
+
+    const tickets = new Map<string, { ca: LanCaInfo; expiresAt: number; remaining: number }>();
+    const ticketPrefix = '/api/devices/lan-exposure/ca-ticket/';
+    api.post('/devices/lan-exposure/ca-ticket', async () => {
+      const ca = await requireLanCa();
+      const now = Date.now();
+      for (const [key, ticket] of tickets) {
+        if (ticket.expiresAt <= now || !ticket.remaining) tickets.delete(key);
+      }
+      if (tickets.size >= 64) tickets.delete(tickets.keys().next().value!);
+      const token = randomBytes(24).toString('base64url');
+      const expiresIn = 60;
+      tickets.set(token, { ca, expiresAt: now + expiresIn * 1000, remaining: 3 });
+      const base = ticketPrefix + token + '/';
+      return {
+        token,
+        expiresIn,
+        mobileConfigUrl: base + LAN_CA_MOBILECONFIG_FILENAME,
+        crtUrl: base + LAN_CA_DOWNLOAD_FILENAME,
+        cerUrl: base + LAN_CA_CER_FILENAME,
+      };
     });
+    api.get<{ Params: { token: string; filename: string } }>(
+      '/devices/lan-exposure/ca-ticket/:token/:filename',
+      (req, reply) => {
+        const { token, filename } = req.params;
+        const ticket = tickets.get(token);
+        if (!ticket || req.method !== 'GET' || req.url !== ticketPrefix + token + '/' + filename)
+          return reply.code(404).send();
+        if (ticket.expiresAt <= Date.now() || !ticket.remaining) {
+          tickets.delete(token);
+          return reply.code(410).send();
+        }
+        if (
+          ![LAN_CA_DOWNLOAD_FILENAME, LAN_CA_CER_FILENAME, LAN_CA_MOBILECONFIG_FILENAME].includes(
+            filename,
+          )
+        )
+          return reply.code(404).send();
+        ticket.remaining--;
+        return sendCa(reply, ticket.ca, filename);
+      },
+    );
     api.post<{ Body?: EnableLanExposureInput }>(
       '/devices/lan-exposure',
       {
@@ -274,7 +335,9 @@ export function registerDeviceRoutes(
           501,
         );
       }
-      return lanTls.disable();
+      const status = await lanTls.disable();
+      tickets.clear();
+      return status;
     });
     api.post<{ Body?: { origin?: string; consoleUrl?: string } }>(
       '/devices/pair-code',

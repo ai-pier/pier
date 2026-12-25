@@ -1,5 +1,5 @@
 import { PluginProvider } from './plugin-host.ts';
-import { Activity, Suspense, useEffect, useMemo, useState } from 'react';
+import { Activity, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react/shell';
@@ -9,6 +9,12 @@ import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
 import type { ManagerTab } from './PluginManager.tsx';
+import {
+  consumeInstallUrlIntent,
+  dismissTrustedCert,
+  type PwaInstallTarget,
+  usePwaInstall,
+} from './pwa-install.ts';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
 import { Sidebar } from './Sidebar.tsx';
@@ -93,6 +99,7 @@ export function Workspace({
     authorizationFailed,
   } = usePierEvents(lifecycle, api);
   const catalog = useQuery(lifecycle.catalogOptions());
+  const unauthorized = catalog.error instanceof PierClientError && catalog.error.status === 401;
   const refreshCatalog = useMutation({
     mutationFn: () => api.refreshCatalog(),
     onSuccess: () => cache.invalidateQueries({ queryKey: lifecycle.keys.catalog }),
@@ -103,6 +110,7 @@ export function Workspace({
   useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision, catalogData?.sessions);
 
   const [showDevices, setShowDevices] = useState(false);
+  const [installDialog, setInstallDialog] = useState<PwaInstallTarget | null>(null);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
@@ -172,6 +180,31 @@ export function Workspace({
   useEffect(() => {
     if (showCompose && !composeMounted) setComposeMounted(true);
   }, [showCompose, composeMounted]);
+  const pwa = usePwaInstall({ disabled: Boolean(demo) });
+  const autoPromptedInstallRef = useRef(false);
+  const canPromptInstall =
+    !demo &&
+    catalog.isSuccess &&
+    !unauthorized &&
+    !installDialog &&
+    !showDevices &&
+    !showProviders &&
+    !showProtocol &&
+    !shareTarget;
+  useEffect(() => {
+    if (!canPromptInstall || autoPromptedInstallRef.current) return;
+    const fromUrl = consumeInstallUrlIntent();
+    if (pwa.status === 'installed' || pwa.status === 'unavailable') return;
+    if (fromUrl || (pwa.justTrustedCert && pwa.status !== 'cert-untrusted')) {
+      autoPromptedInstallRef.current = true;
+      setInstallDialog('local');
+    }
+  }, [canPromptInstall, pwa.status, pwa.justTrustedCert]);
+  const openInstallDialog = (target: PwaInstallTarget = 'local') => setInstallDialog(target);
+  const closeInstallDialog = () => {
+    if (pwa.justTrustedCert) dismissTrustedCert();
+    setInstallDialog(null);
+  };
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
@@ -180,6 +213,7 @@ export function Workspace({
   useMobileOverlay(Boolean(shareTarget), 'share', () => setShareTarget(null));
   useMobileOverlay(showProtocol, 'protocol', () => setShowProtocol(false));
   useMobileOverlay(showDevices, 'devices', () => setShowDevices(false));
+  useMobileOverlay(Boolean(installDialog), 'install', closeInstallDialog);
   useMobileOverlay(showProviders, 'providers', () => setShowProviders(false));
   const pullRefreshEnabled = isMobileViewport && view === 'console' && mobileLayer === 'list';
   const pullRefreshState = useWorkspacePullRefresh({
@@ -194,11 +228,11 @@ export function Workspace({
     onBumpPluginRefresh: () => setManualRefreshEpoch((n) => n + 1),
   });
   useEffect(() => {
-    if (catalog.error instanceof PierClientError && catalog.error.status === 401) {
+    if (unauthorized) {
       const token = readToken();
       if (token) forgetPasswordSession(token);
     }
-  }, [catalog.error]);
+  }, [unauthorized]);
 
   useEffect(() => {
     if (demo) return;
@@ -218,9 +252,6 @@ export function Workspace({
     }
     document.title = isEn ? 'AI Pier' : 'Pier · Agent 指挥作战工作台';
   }, [demo, isEn, selectedSession?.title, view]);
-
-  if (catalog.error instanceof PierClientError && catalog.error.status === 401)
-    return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
@@ -276,11 +307,14 @@ export function Workspace({
       setShowProtocol(false);
       setShowDevices(false);
       setShowProviders(false);
+      if (installDialog) closeInstallDialog();
       if (isMobileViewport) closeSidePane();
     },
     selectSession: openInConsole,
     openNewSession,
   });
+
+  if (unauthorized) return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
   const bannerKind = connectionBannerKind(status, maintenance);
   const { sidebarFailure, sidebarNotice } = catalogNotices({
@@ -402,6 +436,7 @@ export function Workspace({
               api={confirmedAdmin ? api : undefined}
               view={view}
               onChangeView={navigateView}
+              onOpenInstallGuide={openInstallDialog}
               onOpenSession={openInConsole}
               sessions={sessions}
               dismissals={dismissals}
@@ -463,7 +498,6 @@ export function Workspace({
                   workspacePermission={workspacePermission}
                   isAdmin={isAdmin}
                   showAutoUpdate={!demo}
-                  showDesktopApp={!demo}
                 />
               </Suspense>
             )}
@@ -602,6 +636,7 @@ export function Workspace({
             theme={theme}
             onToggleTheme={onToggleTheme}
             onViewTap={navigateView}
+            onOpenInstallGuide={openInstallDialog}
             onConsoleAttention={attentionTriage.jumpToAttention}
             onConsoleHome={openMobileConsole}
             onMoreTap={openMobileMore}
@@ -620,6 +655,9 @@ export function Workspace({
             onCloseProtocol={() => setShowProtocol(false)}
             showDevices={showDevices}
             onCloseDevices={() => setShowDevices(false)}
+            installDialog={installDialog}
+            onOpenInstallGuide={openInstallDialog}
+            onCloseInstall={closeInstallDialog}
             showProviders={showProviders}
             onCloseProviders={() => setShowProviders(false)}
           />

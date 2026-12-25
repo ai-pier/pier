@@ -2,9 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { waitingSignature, type Agent, type Session } from '@ai-pier/core';
 import type { MarkBaselineCache } from '../mark-baseline-cache.ts';
 import {
-  extractStoredSessionFailure,
   isWorkingActivityState as working,
   sessionSummaryHash as summaryHash,
+  withStoredSessionMetadata,
 } from './event-logic.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
 
@@ -95,19 +95,14 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
   context.transaction(() => {
     context.assertPublication(session.id);
     if (!context.visible(session.id, session.cwd)) return;
-    const preservedFailure =
-      session.activity.state === 'failed' && !session.lastFailure
-        ? extractStoredSessionFailure(
-            db.prepare('SELECT payload FROM local_catalog WHERE id=?').get(session.id)?.payload,
-          )
-        : undefined;
-    const summarySession: Session = preservedFailure
-      ? { ...session, lastFailure: preservedFailure }
-      : session;
+    const old = db.prepare('SELECT * FROM observed WHERE id=?').get(session.id) as unknown as
+      | StoredSqliteObservedSession
+      | undefined;
+    const priorPayload = db
+      .prepare('SELECT payload FROM local_catalog WHERE id=?')
+      .get(session.id)?.payload;
+    const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
     saveSummary(summarySession);
-    const old = db
-      .prepare('SELECT * FROM observed WHERE id=?')
-      .get(summarySession.id) as unknown as StoredSqliteObservedSession | undefined;
     const knownSource = Boolean(
       db.prepare('SELECT 1 FROM sources WHERE agent=?').get(summarySession.agent),
     );

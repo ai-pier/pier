@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { accessLinkPattern } from '../journal.ts';
+import { sanitizeDiagnosticErrorName } from '../diagnostic-allowlist.ts';
 import { type PendingDeviceStream } from '../device-hub.ts';
 import { isLocalBrowser, localBrowserApprovalRoutes } from '../local-browser-approval.ts';
 import {
@@ -119,7 +120,10 @@ export function registerPublicRoutes({
         status,
         route: req.routeOptions.url,
         ...(status === 500 && error instanceof Error
-          ? { location: error.stack?.split('\n').slice(1, 4).join('\n') }
+          ? {
+              errorName: sanitizeDiagnosticErrorName(error.name),
+              location: error.stack?.split('\n').slice(1, 4).join('\n'),
+            }
           : {}),
       },
       'pier.request.failed',

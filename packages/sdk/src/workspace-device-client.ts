@@ -49,10 +49,27 @@ export class WorkspaceDeviceClient extends PierTransport {
     });
   }
   createLanCaDownload(options: { signal?: AbortSignal } = {}) {
-    return this.request<{ url: string; expiresIn: number; fingerprint: string }>(
-      '/api/devices/lan-exposure/ca-download',
-      { ...options, method: 'POST' },
-    );
+    return this.request<{
+      url: string;
+      certUrl?: string;
+      cerUrl?: string;
+      mobileConfigUrl?: string;
+      expiresIn: number;
+      fingerprint: string;
+    }>('/api/devices/lan-exposure/ca-download', { ...options, method: 'POST' });
+  }
+  createLanCaBrowserTicket(options: { signal?: AbortSignal } = {}) {
+    return this.request<{
+      token: string;
+      expiresIn: number;
+      mobileConfigUrl: string;
+      crtUrl: string;
+      cerUrl: string;
+    }>('/api/devices/lan-exposure/ca-ticket', { ...options, method: 'POST' });
+  }
+  async downloadLanCaCer(options: { signal?: AbortSignal } = {}) {
+    const res = await this.response('/api/devices/lan-exposure/ca.cer', options);
+    return res.arrayBuffer();
   }
   async downloadLanCaCertificate(
     options: { signal?: AbortSignal } = {},

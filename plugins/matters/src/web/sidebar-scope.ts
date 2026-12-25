@@ -21,6 +21,7 @@ import {
   DRILL_STORAGE_KEY,
   COORD_READ_STORAGE_KEY,
   LAST_SESSION_BY_SCOPE_KEY,
+  readParallelTreeEnabled,
   readStorageString,
   writeStorageString,
   readStorageMap,
@@ -28,6 +29,7 @@ import {
   readStorageStringMap,
   writeStorageStringMap,
 } from './sidebar-storage.ts';
+import { isEffectivelyArchivedSession } from './standalone-hot.ts';
 import { createCoordinatorResolver } from './sidebar-coordinator-resolver.ts';
 
 export { readStorageMap, writeStorageMap };
@@ -492,10 +494,18 @@ export function createSidebarScope(
           setScope(rootId, '');
           return;
         }
-      } else if (state.sessions.some((s) => s.id === nextSelected)) {
-        if (focusedScope !== STANDALONE_SCOPE) {
-          setScope(STANDALONE_SCOPE, '');
-          return;
+      } else {
+        const selectedStandalone = state.sessions.find((s) => s.id === nextSelected);
+        if (selectedStandalone) {
+          const stayInParallelTree =
+            readParallelTreeEnabled() &&
+            focusedScope !== STANDALONE_SCOPE &&
+            focusedScope !== COORDINATORS_SCOPE &&
+            !isEffectivelyArchivedSession(selectedStandalone);
+          if (!stayInParallelTree && focusedScope !== STANDALONE_SCOPE) {
+            setScope(STANDALONE_SCOPE, '');
+            return;
+          }
         }
       }
       if (cursorChanged) host.invalidate();

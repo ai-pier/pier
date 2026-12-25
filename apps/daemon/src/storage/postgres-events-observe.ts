@@ -21,6 +21,7 @@ import {
   sessionSummaryHash,
   TOOL_STATUS_EVENTS,
   validateHistoryCoverage,
+  withStoredSessionMetadata,
   type StoredObservedSession,
 } from './event-logic.ts';
 import { digestMessage } from '../mark-baseline-cache.ts';
@@ -208,6 +209,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           WHERE LEFT(id, 7) <> 'device.'`,
       );
       const previous = new Map(prevRes.rows.map((r) => [r.id, mapObserved(r)]));
+      const priorCatRes = await tx.query<{ id: string; payload: unknown }>(
+        `SELECT id, payload FROM ${this.tables.localCatalog}`,
+      );
+      const priorCatalog = new Map(priorCatRes.rows.map((r) => [r.id, r.payload]));
       const sourcesRes = await tx.query<{ agent: string }>(
         `SELECT agent FROM ${this.tables.sources}`,
       );
@@ -236,18 +241,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           changed += await this.purgeInvisibleSessionInTx(tx, s.id);
           continue;
         }
-        let summarySession = s;
-        if (s.activity.state === 'failed' && !s.lastFailure) {
-          const priorCat = await tx.query<{ payload: unknown }>(
-            `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1`,
-            [s.id],
-          );
-          const preservedFailure = extractStoredSessionFailure(priorCat.rows[0]?.payload);
-          if (preservedFailure) summarySession = { ...s, lastFailure: preservedFailure };
-        }
-        changed += await this.saveSummaryInTx(tx, summarySession);
         const old = previous.get(s.id);
         previous.delete(s.id);
+        const summarySession = withStoredSessionMetadata(s, priorCatalog.get(s.id), old?.state);
+        changed += await this.saveSummaryInTx(tx, summarySession);
         const signature = sessionSummaryHash(summarySession);
         const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
@@ -409,16 +406,23 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1`,
         [session.id],
       );
-      const priorFailure = extractStoredSessionFailure(priorCat.rows[0]?.payload);
-      const activity = session.activity;
-      if (!session.device && (await this.saveSummaryInTx(tx, session))) {
+      const priorPayload = priorCat.rows[0]?.payload;
+      const priorFailure = extractStoredSessionFailure(priorPayload);
+      const summarySession = withStoredSessionMetadata(
+        session,
+        priorPayload,
+        observed.state,
+        detail,
+      );
+      const activity = summarySession.activity;
+      if (!summarySession.device && (await this.saveSummaryInTx(tx, summarySession))) {
         await this.bumpCatalogInTx(tx, batch);
       }
-      const signature = sessionSummaryHash(session);
+      const signature = sessionSummaryHash(summarySession);
       const waitSig = waitingSignature(activity.waiting);
-      await this.announceSummaryInTx(tx, batch, session, observed, signature, waitSig);
+      await this.announceSummaryInTx(tx, batch, summarySession, observed, signature, waitSig);
       const failedEvent = sessionFailedEmission(detail, priorFailure);
-      if (failedEvent) await this.emitInTx(tx, batch, session, failedEvent);
+      if (failedEvent) await this.emitInTx(tx, batch, summarySession, failedEvent);
 
       const caps = detailCapabilitiesHash(detail);
       const capRes = await tx.query<{ digest: string }>(

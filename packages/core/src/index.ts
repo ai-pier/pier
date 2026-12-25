@@ -179,7 +179,29 @@ export interface NativeSession {
   title: string;
   cwd: string;
   updatedAt: string;
+  /**
+   * Stable timestamp of the latest user-initiated turn (equivalent to Codex's `recency_at`).
+   * Advances only when a new turn begins — never while an agent runs tools, streams replies,
+   * or finishes a turn. Consumers fall back to `updatedAt` when absent.
+   */
+  recencyAt?: string;
   nativeGroups?: readonly SessionNativeGroup[];
+}
+
+export function sessionRecencyAt(session: Pick<NativeSession, 'recencyAt' | 'updatedAt'>): string {
+  return session.recencyAt || session.updatedAt || '';
+}
+
+export function compareIsoTimestamps(a?: string, b?: string): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  if (!Number.isNaN(pa) && !Number.isNaN(pb) && pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 export const sessionVisibilities = ['normal', 'hidden'] as const;
 export type SessionVisibility = (typeof sessionVisibilities)[number];

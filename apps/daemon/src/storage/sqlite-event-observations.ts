@@ -29,6 +29,7 @@ import {
   sessionSummaryHash as summaryHash,
   TOOL_STATUS_EVENTS as toolEvent,
   validateHistoryCoverage,
+  withStoredSessionMetadata,
 } from './event-logic.ts';
 import type { CatalogScanOptions, EventStoreListener, ObservationWork } from './event-types.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
@@ -220,9 +221,8 @@ export class SqliteEventObservations {
       } as SessionList,
     };
   }
-  private readStoredFailure(id: string): Session['lastFailure'] {
-    const row = this.db.prepare('SELECT payload FROM local_catalog WHERE id=?').get(id);
-    return extractStoredSessionFailure(row?.payload);
+  private readStoredPayload(id: string): unknown {
+    return this.db.prepare('SELECT payload FROM local_catalog WHERE id=?').get(id)?.payload;
   }
   private saveSummary(session: Session) {
     this.context.assertPublication(session.id);
@@ -278,6 +278,14 @@ export class SqliteEventObservations {
             .all() as unknown as StoredSession[]
         ).map((s) => [s.id, s]),
       );
+      const priorCatalog = new Map(
+        (
+          this.db.prepare('SELECT id, payload FROM local_catalog').all() as Array<{
+            id: string;
+            payload: string;
+          }>
+        ).map((r) => [String(r.id), r.payload]),
+      );
       const known = new Set(
         this.db
           .prepare('SELECT agent FROM sources')
@@ -307,16 +315,10 @@ export class SqliteEventObservations {
           changed += this.purgeInvisibleSession(s.id);
           continue;
         }
-        const preservedFailure =
-          s.activity.state === 'failed' && !s.lastFailure
-            ? this.readStoredFailure(s.id)
-            : undefined;
-        const summarySession: Session = preservedFailure
-          ? { ...s, lastFailure: preservedFailure }
-          : s;
-        changed += Number(this.saveSummary(summarySession));
         const old = previous.get(s.id);
         previous.delete(s.id);
+        const summarySession = withStoredSessionMetadata(s, priorCatalog.get(s.id), old?.state);
+        changed += Number(this.saveSummary(summarySession));
         const signature = summaryHash(summarySession);
         const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
@@ -466,14 +468,21 @@ export class SqliteEventObservations {
       // Rebuild silently and emit one coarse reload instead of replaying every
       // message as synthetic `message.added` events.
       const coarseResync = Number(observed.marks_resync ?? 0) === 1;
-      const priorFailure = this.readStoredFailure(session.id);
-      const activity = session.activity;
-      if (!session.device && this.saveSummary(session)) this.bumpCatalog();
-      const signature = summaryHash(session);
+      const priorPayload = this.readStoredPayload(session.id);
+      const priorFailure = extractStoredSessionFailure(priorPayload);
+      const summarySession = withStoredSessionMetadata(
+        session,
+        priorPayload,
+        observed.state,
+        detail,
+      );
+      const activity = summarySession.activity;
+      if (!summarySession.device && this.saveSummary(summarySession)) this.bumpCatalog();
+      const signature = summaryHash(summarySession);
       const waitSig = waitingSignature(activity.waiting);
-      this.announceSummary(session, observed, signature, waitSig);
+      this.announceSummary(summarySession, observed, signature, waitSig);
       const failedEvent = sessionFailedEmission(detail, priorFailure);
-      if (failedEvent) this.context.emit(session, failedEvent);
+      if (failedEvent) this.context.emit(summarySession, failedEvent);
       const caps = detailCapabilitiesHash(detail);
       const priorCaps = this.db
         .prepare('SELECT digest FROM capabilities WHERE session=?')

@@ -121,6 +121,7 @@ export function ConnectionBanner({
             client={helpClient}
             mode="banner"
             defaultPlatform={pwa.clientPlatform}
+            defaultAndroidBrand={pwa.androidBrand}
             defaultExpanded
             lanExposure={devices.isSuccess ? devices.data.lanExposure : undefined}
           />

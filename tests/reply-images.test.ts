@@ -15,6 +15,7 @@ import {
   replyImageMaxDimension,
   validateReplyImages,
 } from '../apps/daemon/src/reply-images.ts';
+import { exactCanonicalBase64ByteLength, isValidBase64 } from '../apps/daemon/src/base64.ts';
 import {
   registerDeviceSessionHandlers,
   type DeviceRequestHandler,
@@ -524,4 +525,137 @@ test('HTTP send, create, fork and node RPC deliver <= 2000px normalized images w
   ).metadata();
   assert.equal(nodeForkMeta.width, 2000);
   assert.equal(nodeForkMeta.height, 1333);
+});
+
+test('isValidBase64 & prepareReplyImages validate large and malformed Base64 linearly without RegExp', async () => {
+  for (const valid of [
+    'AAAA',
+    'AAA=',
+    'AA==',
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',
+  ]) {
+    assert.equal(isValidBase64(valid), true, `expected valid: ${valid}`);
+  }
+  for (const invalid of [
+    '',
+    'A',
+    'AA',
+    'AAA',
+    '====',
+    'A===',
+    'AA=A',
+    '=AAA',
+    'AAA\n',
+    'AAA ',
+    'AAA!',
+    'AAA-',
+    'AAA_',
+    'AAA\u4e2d',
+  ]) {
+    assert.equal(isValidBase64(invalid), false, `expected invalid: ${JSON.stringify(invalid)}`);
+    await assert.rejects(prepareReplyImages([{ mediaType: 'image/png', data: invalid }]), {
+      code: 'invalid_image',
+      status: 400,
+    });
+  }
+
+  // Max single-image Base64 payload (~5.59 MiB) with valid & trailing invalid chars never invokes RegExp.
+  const maxValidLen = 'A'.repeat(5_592_406) + '==';
+  const maxInvalidTail = 'A'.repeat(5_592_407) + '!';
+  assert.equal(isValidBase64(maxValidLen), true);
+  assert.equal(isValidBase64(maxInvalidTail), false);
+  await assert.rejects(prepareReplyImages([{ mediaType: 'image/png', data: maxInvalidTail }]), {
+    code: 'invalid_image',
+    status: 400,
+  });
+
+  // Canonical Base64 check handles 20 MiB PDF payloads without overflowing the V8 RegExp stack.
+  const pdf20MiB = 'A'.repeat(27_962_028);
+  assert.equal(exactCanonicalBase64ByteLength(pdf20MiB), 20_971_521);
+  assert.equal(exactCanonicalBase64ByteLength('AQ=='), 1);
+  assert.equal(exactCanonicalBase64ByteLength('YR=='), undefined);
+  assert.equal(exactCanonicalBase64ByteLength('AAA='), 2);
+  assert.equal(exactCanonicalBase64ByteLength('AAB='), undefined);
+});
+
+test('500 pier.request.failed logs include allowlisted errorName without leaking error message', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-error-log-'));
+  const session = {
+    nativeId: 'missing',
+    title: 'boom',
+    cwd: dir,
+    updatedAt: new Date().toISOString(),
+  };
+  let nextError: Error = new RangeError('secret conversation snippet');
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [session];
+    },
+    async lookup() {
+      return session;
+    },
+    async read() {
+      throw nextError;
+    },
+    async send() {
+      throw nextError;
+    },
+  };
+  const journal = new SendJournal(dir);
+  const app = buildServer({
+    journal,
+    service: new PierService([{ source: 'boom', adapter }], () => true),
+  });
+  const warnCalls: Array<{ payload: Record<string, unknown>; msg: unknown }> = [];
+  app.addHook('onRequest', (req, _reply, done) => {
+    const origWarn = req.log.warn.bind(req.log);
+    req.log.warn = ((payload: Record<string, unknown>, msg?: string) => {
+      warnCalls.push({ payload, msg });
+      return origWarn(payload, msg);
+    }) as typeof req.log.warn;
+    done();
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const listRes = await app.inject({
+    method: 'GET',
+    url: '/api/sessions',
+    headers: { authorization: `Bearer ${journal.token}` },
+  });
+  assert.equal(listRes.statusCode, 200);
+  const sessionId = (JSON.parse(listRes.body) as { sessions: Array<{ id: string }> }).sessions[0]!
+    .id;
+
+  // 1. Allowlisted Error class name is preserved; message is never logged.
+  const res1 = await app.inject({
+    method: 'GET',
+    url: `/api/sessions/${encodeURIComponent(sessionId)}`,
+    headers: { authorization: `Bearer ${journal.token}` },
+  });
+  assert.equal(res1.statusCode, 500);
+  const fail1 = warnCalls.find((c) => c.msg === 'pier.request.failed');
+  assert.ok(fail1);
+  assert.equal(fail1.payload.errorName, 'RangeError');
+  assert.equal(JSON.stringify(fail1.payload).includes('secret conversation snippet'), false);
+
+  // 2. Unrecognized custom error name is mapped strictly to 'unknown'.
+  warnCalls.length = 0;
+  const customErr = new Error('private token xyz');
+  customErr.name = 'CustomSecretLeakError';
+  nextError = customErr;
+  const res2 = await app.inject({
+    method: 'GET',
+    url: `/api/sessions/${encodeURIComponent(sessionId)}`,
+    headers: { authorization: `Bearer ${journal.token}` },
+  });
+  assert.equal(res2.statusCode, 500);
+  const fail2 = warnCalls.find((c) => c.msg === 'pier.request.failed');
+  assert.ok(fail2);
+  assert.equal(fail2.payload.errorName, 'unknown');
+  assert.equal(JSON.stringify(fail2.payload).includes('CustomSecretLeakError'), false);
+  assert.equal(JSON.stringify(fail2.payload).includes('private token xyz'), false);
 });

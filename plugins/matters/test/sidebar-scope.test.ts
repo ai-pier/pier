@@ -282,3 +282,53 @@ test('selecting a session during filter mode never hijacks normal focusedScope',
 
   scope.dispose();
 });
+
+test('selecting an active standalone session in parallel tree mode keeps matters scope instead of hijacking to standalone tab', () => {
+  const sessions = [makeSession('s-alpha-lead', 'running'), makeSession('s-standalone', 'running')];
+  const workspace = makeWorkspace();
+  const m = model(workspace);
+  const fake = createFakeHost({
+    sessions,
+    selectedSessionId: 's-alpha-lead',
+    devices: [],
+    runtimes: [],
+  });
+  const storage = new Map<string, string>([['pier.matters.sidebar.parallelTree.v1', '1']]);
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 1280,
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+        removeItem: (k: string) => storage.delete(k),
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  try {
+    const scope = createSidebarScope(
+      fake.host,
+      () => workspace,
+      () => {},
+    );
+    scope.setScope('m-alpha', '');
+    fake.setState({ selectedSessionId: 's-standalone' });
+    assert.equal(scope.resolveEffectiveScope(m, sessions, 's-standalone'), 'm-alpha');
+
+    // When parallel tree is OFF, selecting a standalone session still switches to standalone scope.
+    storage.delete('pier.matters.sidebar.parallelTree.v1');
+    fake.setState({ selectedSessionId: 's-alpha-lead' });
+    fake.setState({ selectedSessionId: 's-standalone' });
+    assert.equal(scope.resolveEffectiveScope(m, sessions, 's-standalone'), STANDALONE_SCOPE);
+    scope.dispose();
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+    }
+  }
+});

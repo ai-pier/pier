@@ -47,7 +47,8 @@ export type SidebarSessionActionIcon =
   | 'more'
   | 'star'
   | 'pencil'
-  | 'logout';
+  | 'logout'
+  | 'pin';
 export interface SidebarSessionAction {
   label: string;
   title?: string;
@@ -99,6 +100,7 @@ export type MessageActionProvider = (
 export interface SidebarSessionRowOptions {
   session: Session;
   selected?: boolean;
+  pinnable?: boolean;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;
@@ -311,6 +313,7 @@ export interface PierWebSlotContexts {
     dismissals?: Readonly<Record<string, string>>;
     dismissible: ReadonlySet<string>;
     dismiss(session: Session): void;
+    pinnedSessionIds?: readonly string[];
     mountSessionRow(
       container: PierWebContainer,
       options: SidebarSessionRowOptions,

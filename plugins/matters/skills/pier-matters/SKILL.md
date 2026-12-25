@@ -70,14 +70,14 @@ Whenever the user asks in **any** ordinary/standalone session to start a Matter,
 Use `matter_dispatch` with `mode: "work"` (default) for execution. Use `plan` for an independent proposal based on the original request. Use `review` with `targetDelegationId` to inspect an execution diff or a proposal from the same matter and supervisor. Both require a read-only runtime mode. Keep the review separate from acceptance of the original task.
 
 ```sh
-pier matter dispatch "$MATTER_ID" --goal "Implement the change" --worktree create --base-branch main
+pier matter dispatch "$MATTER_ID" --goal "Implement the change" --worktree create --branch feat/my-change --base-branch main
 pier matter dispatch "$MATTER_ID" --goal "Propose a rollout" --mode plan
 pier matter dispatch "$MATTER_ID" --goal "Check the delivered result" --mode review --target-delegation "$TASK_ID"
 pier matter cancel "$TASK_ID"
 pier matter cleanup "$TASK_ID" --target-branch main
 ```
 
-Check `collisionWarning` and `worktree.warning` before starting parallel edits. `worktree: "none"` reuses the directory. `auto` isolates writable local work in a Git main checkout, starting from committed code. `create` requires a local repository and a supervisor. Without delegation, `auto` reuses the directory and `create` is rejected. Repeat a dispatch with the same `requestId` to reuse its checkout. Cancellation removes only a clean, unused copy still at its starting commit. If `worktreePreserved` is true, report the path and branch. After completion or cancellation, manual cleanup requires a clean, unused copy merged into the base branch or the specified target.
+Check `collisionWarning` and `worktree.warning` before starting parallel edits. `worktree: "none"` reuses the directory. `auto` isolates writable local work in a Git main checkout, starting from committed code. `create` requires a local repository and a supervisor. Without delegation, `auto` reuses the directory and `create` is rejected. Pass a concise semantic `branch` / `--branch` (e.g. `feat/table-batch-import`, `fix/doorgod-500`) so Pier creates `pier/<branch>` (appending a short hash only on name/ref collisions; omitting `branch` falls back to `pier/<goal-slug>-<hash>` or `pier/<hash>`). Omit `requestId` on initial dispatch so the server generates a true random UUID; only reuse the same `requestId` when retrying an uncertain dispatch to reuse its checkout. Cancellation removes only a clean, unused copy still at its starting commit. If `worktreePreserved` is true, report the path and branch. After completion or cancellation, manual cleanup requires a clean, unused copy merged into the base branch or the specified target.
 
 Admins can inspect defaults with `pier matter settings`. Experiments and automatic worktrees start disabled. With experiments enabled, explicit selections override per-mode `dispatchProfiles` (agent, provider, model, effort), followed by compatible supervisor settings. Use `pier matter settings --role-prompts '{"plan":"Compare two options and cite evidence."}'` to replace role guidance for `coordinator`, `work`, `plan` or `review`. An empty string restores built-in guidance. The protocol and read-only rules always apply.
 
