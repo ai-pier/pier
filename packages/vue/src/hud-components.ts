@@ -41,6 +41,15 @@ const LeadQuickDockView = wrapReactComponent(ReactPierLeadQuickDock);
 const QuotaPanelView = wrapReactComponent(ReactPierQuotaPanel);
 const HudStripView = wrapReactComponent(ReactPierHudStrip);
 
+function hasListener(
+  vnodeProps: Record<string, unknown> | null | undefined,
+  camelName: string,
+  kebabName: string,
+): boolean {
+  if (!vnodeProps) return false;
+  return Boolean(vnodeProps[camelName] ?? vnodeProps[kebabName]);
+}
+
 export const PierSessionOverlay = defineComponent({
   name: 'PierSessionOverlay',
   props: {
@@ -71,7 +80,7 @@ export const PierSessionOverlay = defineComponent({
     const handleFullscreenChange = (next: boolean) => emit('fullscreenChange', next);
     const renderHeader = (ctx: PierSessionOverlayHeaderContext) =>
       slotNode(() => slots.header?.(ctx));
-    const headerActions = () => slotNode(() => slots.headerActions?.());
+    const headerActionsNode = slotNode(() => slots.headerActions?.());
 
     return () =>
       h(SessionOverlayView, {
@@ -85,7 +94,7 @@ export const PierSessionOverlay = defineComponent({
         closeOnBackdrop: props.closeOnBackdrop,
         title: props.title,
         subtitle: props.subtitle,
-        headerActions: slots.headerActions ? headerActions() : undefined,
+        headerActions: slots.headerActions ? headerActionsNode : undefined,
         renderHeader: slots.header ? renderHeader : undefined,
         embedProps: props.embedProps ? toRaw(props.embedProps) : undefined,
         client: props.client ? toRaw(props.client) : undefined,
@@ -129,6 +138,7 @@ export const PierLeadQuickDock = defineComponent({
     selectSession: (_sessionId: string, _entry: HudSessionEntry) => true,
     markRead: (_sessionId: string, _entry: HudSessionEntry) => true,
     markAllRead: (_unreadIds: readonly string[]) => true,
+    error: (_error: Error) => true,
   },
   setup(props, { emit, slots }) {
     const instance = getCurrentInstance();
@@ -138,8 +148,10 @@ export const PierLeadQuickDock = defineComponent({
     const handleMarkRead = (sessionId: string, entry: HudSessionEntry) =>
       emit('markRead', sessionId, entry);
     const handleMarkAllRead = (unreadIds: readonly string[]) => emit('markAllRead', unreadIds);
+    const handleError = (error: Error) => emit('error', error);
     const renderItem = (ctx: PierLeadQuickDockItemContext) => slotNode(() => slots.item?.(ctx));
-    const renderEmpty = () => slotNode(() => slots.empty?.());
+    const emptyNode = slotNode(() => slots.empty?.());
+    const renderEmpty = () => emptyNode;
 
     return () => {
       const vnodeProps = instance?.vnode.props;
@@ -162,8 +174,13 @@ export const PierLeadQuickDock = defineComponent({
         defaultOnlyLeads: props.defaultOnlyLeads,
         onOnlyLeadsChange: handleOnlyLeadsChange,
         onSelectSession: handleSelectSession,
-        onMarkRead: vnodeProps?.onMarkRead ? handleMarkRead : undefined,
-        onMarkAllRead: vnodeProps?.onMarkAllRead ? handleMarkAllRead : undefined,
+        onMarkRead: hasListener(vnodeProps, 'onMarkRead', 'onMark-read')
+          ? handleMarkRead
+          : undefined,
+        onMarkAllRead: hasListener(vnodeProps, 'onMarkAllRead', 'onMark-all-read')
+          ? handleMarkAllRead
+          : undefined,
+        onError: hasListener(vnodeProps, 'onError', 'onError') ? handleError : undefined,
         renderItem: slots.item ? renderItem : undefined,
         renderEmpty: slots.empty ? renderEmpty : undefined,
         theme: props.theme,
@@ -196,15 +213,18 @@ export const PierQuotaPanel = defineComponent({
   emits: {
     selectSession: (_sessionId: string, _entry: HudSessionEntry) => true,
     refresh: () => true,
+    error: (_error: Error) => true,
   },
   setup(props, { emit, slots }) {
     const instance = getCurrentInstance();
     const handleSelectSession = (sessionId: string, entry: HudSessionEntry) =>
       emit('selectSession', sessionId, entry);
     const handleRefresh = () => emit('refresh');
+    const handleError = (error: Error) => emit('error', error);
     const renderAccount = (ctx: PierQuotaPanelAccountContext) =>
       slotNode(() => slots.account?.(ctx));
-    const renderEmpty = () => slotNode(() => slots.empty?.());
+    const emptyNode = slotNode(() => slots.empty?.());
+    const renderEmpty = () => emptyNode;
 
     return () => {
       const vnodeProps = instance?.vnode.props;
@@ -220,7 +240,8 @@ export const PierQuotaPanel = defineComponent({
         localDeviceId: props.localDeviceId,
         compact: props.compact,
         onSelectSession: handleSelectSession,
-        onRefresh: vnodeProps?.onRefresh ? handleRefresh : undefined,
+        onRefresh: hasListener(vnodeProps, 'onRefresh', 'onRefresh') ? handleRefresh : undefined,
+        onError: hasListener(vnodeProps, 'onError', 'onError') ? handleError : undefined,
         renderAccount: slots.account ? renderAccount : undefined,
         renderEmpty: slots.empty ? renderEmpty : undefined,
         theme: props.theme,
@@ -257,6 +278,9 @@ export const PierHudStrip = defineComponent({
     const handleSelectNext = (sessionId: string, entry: HudSessionEntry) =>
       emit('selectNextAttention', sessionId, entry);
     const renderStatus = (ctx: PierHudStripStatusContext) => slotNode(() => slots.status?.(ctx));
+    const leftSlotNode = slotNode(() => slots.left?.());
+    const centerSlotNode = slotNode(() => slots.center?.());
+    const rightSlotNode = slotNode(() => slots.right?.());
 
     return () => {
       const vnodeProps = instance?.vnode.props;
@@ -264,12 +288,18 @@ export const PierHudStrip = defineComponent({
         counts: props.counts,
         entries: props.entries,
         quota: props.quota,
-        leftSlot: slots.left ? slotNode(() => slots.left?.()) : undefined,
-        centerSlot: slots.center ? slotNode(() => slots.center?.()) : undefined,
-        rightSlot: slots.right ? slotNode(() => slots.right?.()) : undefined,
+        leftSlot: slots.left ? leftSlotNode : undefined,
+        centerSlot: slots.center ? centerSlotNode : undefined,
+        rightSlot: slots.right ? rightSlotNode : undefined,
         activeFilter: props.activeFilter,
         onFilterChange: handleFilterChange,
-        onSelectNextAttention: vnodeProps?.onSelectNextAttention ? handleSelectNext : undefined,
+        onSelectNextAttention: hasListener(
+          vnodeProps,
+          'onSelectNextAttention',
+          'onSelect-next-attention',
+        )
+          ? handleSelectNext
+          : undefined,
         renderStatus: slots.status ? renderStatus : undefined,
         theme: props.theme,
         locale: props.locale,

@@ -12,7 +12,9 @@ import {
   type HudStatusCounts,
 } from './hud-classify.ts';
 import {
+  createSafeCursorMap,
   HUD_READ_CURSOR_MAX_BATCH,
+  isForbiddenCursorKey,
   type HudEventStreamSource,
   type HudOnEvent,
   type HudSessionClient,
@@ -70,7 +72,7 @@ function emptySnapshot(): SessionHudSnapshot {
     byId: new Map(),
     counts: { waiting: 0, unread: 0, working: 0, cooldown: 0, idle: 0, total: 0 },
     unreadIds: [],
-    readCursors: {},
+    readCursors: createSafeCursorMap(),
     paused: false,
     pendingReadIds: new Set(),
   };
@@ -86,9 +88,13 @@ function mergeMonotonicCursors(
   base: Readonly<Record<string, string>>,
   incoming: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  const next: Record<string, string> = { ...base };
+  const next = createSafeCursorMap();
+  for (const [id, ts] of Object.entries(base)) {
+    if (isForbiddenCursorKey(id) || typeof ts !== 'string' || !ts) continue;
+    next[id] = ts;
+  }
   for (const [id, ts] of Object.entries(incoming)) {
-    if (typeof ts !== 'string' || !ts) continue;
+    if (isForbiddenCursorKey(id) || typeof ts !== 'string' || !ts) continue;
     const prev = Object.hasOwn(next, id) ? next[id] : undefined;
     const merged = maxIso(prev, ts);
     if (merged !== undefined) next[id] = merged;
@@ -101,11 +107,14 @@ function readEventCursors(event: PierEvent): Record<string, string> | undefined 
   const payload = event.payload;
   const raw = payload && typeof payload === 'object' ? payload.cursors : undefined;
   if (!raw || typeof raw !== 'object') return undefined;
-  const out: Record<string, string> = {};
+  const out = createSafeCursorMap();
+  let count = 0;
   for (const [id, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof val === 'string' && val) out[id] = val;
+    if (isForbiddenCursorKey(id) || typeof val !== 'string' || !val) continue;
+    out[id] = val;
+    count += 1;
   }
-  return Object.keys(out).length ? out : undefined;
+  return count > 0 ? out : undefined;
 }
 
 /**
@@ -137,7 +146,7 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
   private lastFetchedAt = 0;
 
   private sessions: readonly Session[] = [];
-  private serverCursors: Record<string, string> = {};
+  private serverCursors: Record<string, string> = createSafeCursorMap();
   private pendingReads = new Map<string, { token: number; readAt: string }>();
   private writeSeq = 0;
 
@@ -198,9 +207,11 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
         this.publish('error', error);
         this.onError?.(error);
       } finally {
-        if (this.abort === abort) this.abort = undefined;
-        this.inflight = undefined;
-        if (this.isRunning && this.pageVisible) this.schedulePoll();
+        if (this.abort === abort) {
+          this.abort = undefined;
+          this.inflight = undefined;
+          if (this.isRunning && this.pageVisible) this.schedulePoll();
+        }
       }
     })();
     this.inflight = run;
@@ -219,6 +230,9 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
     const uniqueIds = [...new Set(rawList.map((id) => id.trim()).filter(Boolean))];
     if (!uniqueIds.length) {
       throw new Error('Expected at least one session ID');
+    }
+    for (const id of uniqueIds) {
+      if (isForbiddenCursorKey(id)) throw new Error('Invalid session ID');
     }
 
     const optimisticReadAt = options.readAt ?? new Date(this.scheduler.now()).toISOString();
@@ -402,8 +416,13 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
   }
 
   private buildEffectiveCursors(): Record<string, string> {
-    const out: Record<string, string> = { ...this.serverCursors };
+    const out = createSafeCursorMap();
+    for (const [id, ts] of Object.entries(this.serverCursors)) {
+      if (isForbiddenCursorKey(id)) continue;
+      out[id] = ts;
+    }
     for (const [id, pending] of this.pendingReads) {
+      if (isForbiddenCursorKey(id)) continue;
       const merged = maxIso(Object.hasOwn(out, id) ? out[id] : undefined, pending.readAt);
       if (merged !== undefined) out[id] = merged;
     }

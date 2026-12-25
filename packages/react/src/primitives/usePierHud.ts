@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   createQuotaOverviewController,
   createSessionHudController,
@@ -79,6 +79,8 @@ export function usePierSessionHudState(
   } = options;
 
   const client = usePierClient<HudSessionClient>(givenClient, hubOrigin, token, customFetch);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const ownedController = useMemo(() => {
     if (externalController) return undefined;
@@ -93,7 +95,7 @@ export function usePierSessionHudState(
       includeArchived,
       visibility,
       scheduler,
-      onError,
+      onError: (error) => onErrorRef.current?.(error),
     });
   }, [
     externalController,
@@ -107,7 +109,6 @@ export function usePierSessionHudState(
     includeArchived,
     visibility,
     scheduler,
-    onError,
   ]);
 
   const controller = externalController ?? ownedController!;
@@ -115,7 +116,8 @@ export function usePierSessionHudState(
   useEffect(() => {
     if (!ownedController) return;
     if (enabled) ownedController.start();
-    return () => ownedController.dispose();
+    else ownedController.stop();
+    return () => ownedController.stop();
   }, [ownedController, enabled]);
 
   const snapshot = useSyncExternalStore(
@@ -281,6 +283,8 @@ export function usePierQuotaOverview(
   } = options;
 
   const client = usePierClient<HudQuotaClient>(givenClient, hubOrigin, token, customFetch);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const ownedController = useMemo(() => {
     if (externalController) return undefined;
@@ -293,7 +297,7 @@ export function usePierQuotaOverview(
       locale,
       visibility,
       scheduler,
-      onError,
+      onError: (error) => onErrorRef.current?.(error),
     });
   }, [
     externalController,
@@ -304,7 +308,6 @@ export function usePierQuotaOverview(
     slowTickMs,
     visibility,
     scheduler,
-    onError,
   ]);
 
   const controller = externalController ?? ownedController!;
@@ -316,7 +319,8 @@ export function usePierQuotaOverview(
   useEffect(() => {
     if (!ownedController) return;
     if (enabled) ownedController.start();
-    return () => ownedController.dispose();
+    else ownedController.stop();
+    return () => ownedController.stop();
   }, [ownedController, enabled]);
 
   const snapshot = useSyncExternalStore(

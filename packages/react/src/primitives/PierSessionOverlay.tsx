@@ -14,6 +14,60 @@ import {
 import { acquireBodyScrollLock } from '../flow/scroll-lock.ts';
 import type { PierConnectionProps, PierLocale } from './shared.ts';
 
+interface StandaloneEscapeEntry {
+  readonly id: number;
+  readonly onDismiss: () => void;
+}
+
+const standaloneEscapeStack: StandaloneEscapeEntry[] = [];
+let nextStandaloneEscapeId = 1;
+let standaloneEscapeListening = false;
+
+function onStandaloneEscapeKeyDown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+  const top = standaloneEscapeStack[standaloneEscapeStack.length - 1];
+  if (!top) return;
+  event.preventDefault();
+  event.stopPropagation();
+  top.onDismiss();
+}
+
+function syncStandaloneEscapeListener() {
+  if (typeof window === 'undefined') return;
+  if (standaloneEscapeStack.length > 0 && !standaloneEscapeListening) {
+    standaloneEscapeListening = true;
+    window.addEventListener('keydown', onStandaloneEscapeKeyDown, true);
+  } else if (standaloneEscapeStack.length === 0 && standaloneEscapeListening) {
+    standaloneEscapeListening = false;
+    window.removeEventListener('keydown', onStandaloneEscapeKeyDown, true);
+  }
+}
+
+function pushStandaloneEscapeLayer(onDismiss: () => void): () => void {
+  let active = true;
+  const id = nextStandaloneEscapeId++;
+  const remove = () => {
+    const idx = standaloneEscapeStack.findIndex((entry) => entry.id === id);
+    if (idx >= 0) {
+      standaloneEscapeStack.splice(idx, 1);
+      syncStandaloneEscapeListener();
+    }
+  };
+  const dismissOnce = () => {
+    if (!active) return;
+    active = false;
+    remove();
+    onDismiss();
+  };
+  standaloneEscapeStack.push({ id, onDismiss: dismissOnce });
+  syncStandaloneEscapeListener();
+  return () => {
+    if (!active) return;
+    active = false;
+    remove();
+  };
+}
+
 export interface PierSessionOverlayHeaderContext {
   sessionId: string;
   fullscreen: boolean;
@@ -109,22 +163,11 @@ export function PierSessionOverlay({
   useEffect(() => {
     if (!open) return;
     const releaseLock = acquireBodyScrollLock();
-    if (pushOverlayLayer) {
-      const pop = pushOverlayLayer(() => onCloseRef.current());
-      return () => {
-        pop();
-        releaseLock();
-      };
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
+    const pop = pushOverlayLayer
+      ? pushOverlayLayer(() => onCloseRef.current())
+      : pushStandaloneEscapeLayer(() => onCloseRef.current());
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      pop();
       releaseLock();
     };
   }, [open, pushOverlayLayer]);

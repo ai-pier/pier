@@ -218,10 +218,14 @@ export {
 } from './hud-runtime.ts';
 export { HudStore, type HudStoreOptions } from './hud-store.ts';
 export {
+  createSafeCursorMap,
   HUD_READ_CURSOR_MAX_BATCH,
+  HUD_READ_CURSOR_QUERY_MAX_BYTES,
+  isForbiddenCursorKey,
   markSessionsReadRequest,
   readQuotaOverviewRequest,
   readSessionReadCursorsRequest,
+  sanitizeCursorMap,
   type HudEventStreamSource,
   type HudOnEvent,
   type HudQuotaClient,

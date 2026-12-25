@@ -7,6 +7,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./composables": "./src/hud-composables.ts",
+    "./hud-composables": "./src/hud-composables.ts",
     "./styles.css": "./styles.css",
     "./primitives.css": "./primitives.css",
     "./build-html-runtime": "./build-html-runtime.mjs",

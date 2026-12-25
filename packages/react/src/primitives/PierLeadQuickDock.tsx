@@ -42,6 +42,7 @@ export interface PierLeadQuickDockProps extends PierConnectionProps<HudSessionCl
   onSelectSession?: (sessionId: string, entry: HudSessionEntry) => void;
   onMarkRead?: (sessionId: string, entry: HudSessionEntry) => void | Promise<unknown>;
   onMarkAllRead?: (unreadIds: readonly string[]) => void | Promise<unknown>;
+  onError?: (error: Error) => void;
   renderItem?: (context: PierLeadQuickDockItemContext) => ReactNode;
   renderEmpty?: () => ReactNode;
   locale?: PierLocale;
@@ -95,6 +96,7 @@ export function PierLeadQuickDock({
   onSelectSession,
   onMarkRead,
   onMarkAllRead,
+  onError,
   renderItem,
   renderEmpty,
   theme,
@@ -120,6 +122,7 @@ export function PierLeadQuickDock({
     leadIds,
     onlyLeads: effectiveOnlyLeads,
     onOnlyLeadsChange,
+    onError,
     enabled: !hasExternalEntries,
   });
 

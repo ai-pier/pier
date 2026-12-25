@@ -27,6 +27,7 @@ export interface PierQuotaPanelProps extends PierConnectionProps<HudQuotaClient>
   localDeviceId?: string;
   onSelectSession?: (sessionId: string, entry: HudSessionEntry) => void;
   onRefresh?: () => void | Promise<unknown>;
+  onError?: (error: Error) => void;
   renderAccount?: (context: PierQuotaPanelAccountContext) => ReactNode;
   renderEmpty?: () => ReactNode;
   compact?: boolean;
@@ -76,6 +77,7 @@ export function PierQuotaPanel({
   localDeviceId,
   onSelectSession,
   onRefresh,
+  onError,
   renderAccount,
   renderEmpty,
   compact = false,
@@ -93,6 +95,7 @@ export function PierQuotaPanel({
     token,
     fetch: customFetch,
     locale,
+    onError,
     enabled: !hasExternal,
   });
 

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
+import { build } from 'esbuild';
 import { effectScope, nextTick, ref } from 'vue';
 import type { Session } from '@ai-pier/core';
 import type { HudSessionClient } from '@ai-pier/sdk';
@@ -23,9 +24,38 @@ function makeSession(overrides: Partial<Session> & { id: string }): Session {
   };
 }
 
-test('Vue HUD composables have zero React dependencies', () => {
+test('Vue HUD composables subpath has zero React/Veaury dependencies in source and bundled output', async () => {
+  const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8')) as {
+    exports: Record<string, string>;
+  };
+  assert.equal(pkg.exports['./composables'], './src/hud-composables.ts');
+  assert.equal(pkg.exports['./hud-composables'], './src/hud-composables.ts');
+
   const source = readFileSync(resolve(import.meta.dirname, '../src/hud-composables.ts'), 'utf8');
   assert.doesNotMatch(source, /from\s+['"]react['"]|@ai-pier\/react|veaury/);
+
+  const result = await build({
+    absWorkingDir: resolve(import.meta.dirname, '..'),
+    entryPoints: ['src/hud-composables.ts'],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'browser',
+    external: ['vue'],
+    metafile: true,
+  });
+  for (const inputPath of Object.keys(result.metafile.inputs)) {
+    assert.doesNotMatch(
+      inputPath,
+      /(?:^|[\\/])(?:react|react-dom|veaury)(?:[\\/]|$)|packages[\\/]react[\\/]/i,
+      `Unexpected React/Veaury dependency in composables bundle: ${inputPath}`,
+    );
+  }
+  const distBundle = resolve(import.meta.dirname, '../dist/package/hud-composables.js');
+  if (existsSync(distBundle)) {
+    const built = readFileSync(distBundle, 'utf8');
+    assert.doesNotMatch(built, /react-dom|veaury|applyReactInVue/);
+  }
 });
 
 test('usePierSessionHudState and usePierLeadRoster update reactively and dispose cleanly on scope stop', async () => {

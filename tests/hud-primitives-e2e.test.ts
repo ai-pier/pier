@@ -504,3 +504,221 @@ test(
     assert.deepEqual(errors, []);
   },
 );
+
+const reactLifecycleAndEscapeEntry = `
+import '@ai-pier/react/primitives.css';
+import React, { StrictMode, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import {
+  PierSessionOverlay,
+  usePierQuotaOverview,
+  usePierSessionHudState,
+} from '@ai-pier/react';
+
+let listCalls = 0;
+let subscribeCalls = 0;
+let quotaCalls = 0;
+const hudClient = {
+  list: async () => {
+    listCalls += 1;
+    return {
+      sessions: [
+        {
+          id: 'sm-1',
+          nativeId: 'sm-1',
+          title: 'StrictMode Session',
+          cwd: '/work/sm',
+          updatedAt: '2026-12-24T11:00:00.000Z',
+          agent: 'codex',
+          activity: { state: 'idle', since: '2026-12-24T11:00:00.000Z' },
+        },
+      ],
+      issues: [],
+    };
+  },
+  readSessionReadCursors: async () => ({}),
+  markSessionsRead: async () => ({ cursors: {}, updated: {} }),
+  subscribe: () => {
+    subscribeCalls += 1;
+    return () => {};
+  },
+};
+const quotaClient = {
+  readQuotaOverview: async () => {
+    quotaCalls += 1;
+    return { items: [] };
+  },
+};
+const mockEmbedClient = {
+  read: async () => ({
+    session: {
+      id: 'ov',
+      nativeId: 'ov',
+      title: 'Overlay',
+      cwd: '/w',
+      updatedAt: '2026-12-24T11:00:00.000Z',
+      agent: 'codex',
+      activity: { state: 'idle', since: '2026-12-24T11:00:00.000Z' },
+    },
+    messages: [],
+    access: { mode: 'read-only', reason: 'test' },
+  }),
+  readLive: async () => ({ messages: [], version: { cursor: 0 } }),
+  readToolBody: async () => ({ kind: 'text', text: '' }),
+  approvals: async () => [],
+  decide: async () => ({ ok: true }),
+  interrupt: async () => ({ requestId: 'r1' }),
+  send: async () => ({ requestId: 'r2' }),
+  subscribe: () => () => {},
+  image: () => '',
+  html: () => '',
+};
+
+window.__hudStats = () => ({ listCalls, subscribeCalls, quotaCalls });
+window.__controllerRefs = [];
+
+function LifecycleApp() {
+  const [enabled, setEnabled] = useState(true);
+  const [tick, setTick] = useState(0);
+  const [ov1, setOv1] = useState(false);
+  const [ov2, setOv2] = useState(false);
+
+  const hud = usePierSessionHudState({
+    client: hudClient,
+    enabled,
+    pollIntervalMs: 0,
+    onError: () => {},
+  });
+  const quota = usePierQuotaOverview({
+    client: quotaClient,
+    enabled,
+    pollIntervalMs: 0,
+    onError: () => {},
+  });
+
+  if (window.__controllerRefs[window.__controllerRefs.length - 1] !== hud.controller) {
+    window.__controllerRefs.push(hud.controller);
+  }
+
+  return (
+    <div>
+      <span data-testid="hud-phase">{hud.phase}</span>
+      <span data-testid="hud-count">{hud.entries.length}</span>
+      <span data-testid="quota-phase">{quota.phase}</span>
+      <span data-testid="tick">{tick}</span>
+      <button id="btn-rerender" onClick={() => setTick((n) => n + 1)}>rerender</button>
+      <button id="btn-toggle-enabled" onClick={() => setEnabled((v) => !v)}>toggle-enabled</button>
+      <button id="btn-open-both" onClick={() => { setOv1(true); setOv2(true); }}>open-both</button>
+      <PierSessionOverlay
+        open={ov1}
+        sessionId="ov-1"
+        title="Layer 1"
+        client={mockEmbedClient}
+        onClose={() => setOv1(false)}
+      />
+      <PierSessionOverlay
+        open={ov2}
+        sessionId="ov-2"
+        title="Layer 2"
+        client={mockEmbedClient}
+        onClose={() => setOv2(false)}
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('app')).render(
+  <StrictMode>
+    <LifecycleApp />
+  </StrictMode>,
+);
+`;
+
+test(
+  'React StrictMode double-mount, enabled toggle, inline onError stability, and standalone multi-layer Escape/IME stack',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-hud-strict-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const server = await serveBundle(
+      dir,
+      'tsx',
+      join(rootDir, 'apps/web/src'),
+      reactLifecycleAndEscapeEntry,
+    );
+    t.after(() => server.close());
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    page.setDefaultTimeout(8000);
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    await page.goto(server.origin);
+    // StrictMode double-mount must leave controller alive and ready
+    await page.getByTestId('hud-phase').filter({ hasText: 'ready' }).waitFor();
+    await page.getByTestId('quota-phase').filter({ hasText: 'ready' }).waitFor();
+    assert.equal(await page.getByTestId('hud-count').textContent(), '1');
+
+    // Parent re-renders with new inline onError must NOT recreate controller or re-subscribe SSE
+    const beforeStats = await page.evaluate(() =>
+      (
+        window as unknown as { __hudStats: () => { listCalls: number; subscribeCalls: number } }
+      ).__hudStats(),
+    );
+    const refsBefore = await page.evaluate(
+      () => (window as unknown as { __controllerRefs: unknown[] }).__controllerRefs.length,
+    );
+    await page.locator('#btn-rerender').click();
+    await page.locator('#btn-rerender').click();
+    await page.getByTestId('tick').filter({ hasText: '2' }).waitFor();
+    const afterRerenderStats = await page.evaluate(() =>
+      (
+        window as unknown as { __hudStats: () => { listCalls: number; subscribeCalls: number } }
+      ).__hudStats(),
+    );
+    const refsAfter = await page.evaluate(
+      () => (window as unknown as { __controllerRefs: unknown[] }).__controllerRefs.length,
+    );
+    assert.equal(afterRerenderStats.subscribeCalls, beforeStats.subscribeCalls);
+    assert.equal(refsAfter, refsBefore);
+
+    // Toggling enabled true -> false -> true cleanly restarts fetching & SSE
+    await page.locator('#btn-toggle-enabled').click();
+    await page.locator('#btn-toggle-enabled').click();
+    await page.waitForFunction(
+      (prevSubs) =>
+        (window as unknown as { __hudStats: () => { subscribeCalls: number } }).__hudStats()
+          .subscribeCalls > prevSubs,
+      afterRerenderStats.subscribeCalls,
+    );
+
+    // Standalone multi-layer overlay Escape LIFO & IME composition guard
+    await page.locator('#btn-open-both').click();
+    assert.equal(await page.getByRole('dialog').count(), 2);
+
+    // IME composing Escape must NOT close any layer
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true }),
+      );
+    });
+    assert.equal(await page.getByRole('dialog').count(), 2);
+
+    // First real Escape closes ONLY top layer (Layer 2)
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 1);
+    assert.equal(await page.getByRole('dialog', { name: 'Layer 1' }).count(), 1);
+    assert.equal(await page.getByRole('dialog', { name: 'Layer 2' }).count(), 0);
+
+    // Second real Escape closes Layer 1
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 0);
+
+    assert.deepEqual(errors, []);
+  },
+);

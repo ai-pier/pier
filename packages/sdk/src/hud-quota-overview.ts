@@ -119,9 +119,11 @@ export class QuotaOverviewController extends HudStore<QuotaOverviewSnapshot> {
         this.publish(this.getSnapshot().items, 'error', error);
         this.onError?.(error);
       } finally {
-        if (this.abort === abort) this.abort = undefined;
-        this.inflight = undefined;
-        if (this.isRunning && this.pageVisible) this.schedulePoll();
+        if (this.abort === abort) {
+          this.abort = undefined;
+          this.inflight = undefined;
+          if (this.isRunning && this.pageVisible) this.schedulePoll();
+        }
       }
     })();
     this.inflight = run;

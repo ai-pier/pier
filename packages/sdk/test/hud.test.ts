@@ -8,6 +8,7 @@ import {
   deriveHudEntries,
   deriveLeadRoster,
   formatHudCountdown,
+  readSessionReadCursorsRequest,
   type HudScheduler,
   type HudSessionClient,
   type HudTimerHandle,
@@ -414,4 +415,133 @@ test('deriveLeadRoster filters leads vs all sessions and preserves priority orde
     ['lead-c', 'lead-a'],
   );
   assert.deepEqual(rosterLeads.unreadIds, ['lead-c']);
+});
+
+test('SessionHudController and QuotaOverviewController guard inflight state across stop()->start() refresh race', async () => {
+  let resolveFirstList!: (val: { sessions: Session[]; issues: [] }) => void;
+  let resolveSecondList!: (val: { sessions: Session[]; issues: [] }) => void;
+  let listCalls = 0;
+
+  const sessionCtrl = createSessionHudController({
+    client: {
+      list() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstList = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveSecondList = resolve;
+        });
+      },
+      async readSessionReadCursors() {
+        return {};
+      },
+      async markSessionsRead() {
+        return { cursors: {}, updated: {} };
+      },
+    },
+    pollIntervalMs: 0,
+  });
+
+  sessionCtrl.start(); // launches list #1
+  assert.equal(listCalls, 1);
+  sessionCtrl.stop();
+  sessionCtrl.start(); // launches list #2
+  assert.equal(listCalls, 2);
+
+  // Settle stale request #1 while #2 is still in flight; #1's finally must NOT clear #2's inflight.
+  resolveFirstList({ sessions: [], issues: [] });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Calling refresh() now must join in-flight #2 rather than spawning #3.
+  const joined = sessionCtrl.refresh();
+  assert.equal(listCalls, 2);
+  resolveSecondList({ sessions: [makeSession({ id: 's-new' })], issues: [] });
+  await joined;
+  assert.equal(sessionCtrl.getSnapshot().entries.length, 1);
+  sessionCtrl.dispose();
+
+  // Same race check for QuotaOverviewController
+  let resolveQ1!: (val: { items: QuotaOverviewItem[] }) => void;
+  let resolveQ2!: (val: { items: QuotaOverviewItem[] }) => void;
+  let quotaCalls = 0;
+  const quotaCtrl = createQuotaOverviewController({
+    client: {
+      readQuotaOverview() {
+        quotaCalls += 1;
+        if (quotaCalls === 1) {
+          return new Promise((resolve) => {
+            resolveQ1 = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveQ2 = resolve;
+        });
+      },
+    },
+    pollIntervalMs: 0,
+  });
+
+  quotaCtrl.start();
+  assert.equal(quotaCalls, 1);
+  quotaCtrl.stop();
+  quotaCtrl.start();
+  assert.equal(quotaCalls, 2);
+
+  resolveQ1({ items: [] });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const joinedQ = quotaCtrl.refresh();
+  assert.equal(quotaCalls, 2);
+  resolveQ2({ items: [] });
+  await joinedQ;
+  assert.equal(quotaCtrl.getSnapshot().phase, 'ready');
+  quotaCtrl.dispose();
+});
+
+test('readSessionReadCursorsRequest chunks >16KB query strings and rejects/strips prototype-pollution keys', async () => {
+  const seenPaths: string[] = [];
+  const longIds = Array.from(
+    { length: 180 },
+    (_, i) => `session-long-identifier-${String(i).padStart(4, '0')}-${'x'.repeat(90)}`,
+  );
+
+  const cursors = await readSessionReadCursorsRequest(
+    async <T>(path: string): Promise<T> => {
+      seenPaths.push(path);
+      const url = new URL('http://localhost' + path);
+      const ids = (url.searchParams.get('sessionIds') ?? '').split(',').filter(Boolean);
+      const out: Record<string, string> = {};
+      for (const id of ids) out[id] = '2026-12-25T10:00:00.000Z';
+      // Inject a prototype-pollution key into server payload to verify sanitization
+      Object.defineProperty(out, '__proto__', {
+        value: '2026-12-25T10:00:00.000Z',
+        enumerable: true,
+      });
+      Object.defineProperty(out, 'constructor', {
+        value: '2026-12-25T10:00:00.000Z',
+        enumerable: true,
+      });
+      return { cursors: out } as T;
+    },
+    { sessionIds: longIds },
+  );
+
+  assert.ok(seenPaths.length >= 2, `Expected chunked requests, got ${seenPaths.length}`);
+  for (const path of seenPaths) {
+    assert.ok(path.length <= 16_384, `Query path exceeded 16KB: ${path.length}`);
+  }
+  assert.equal(Object.getPrototypeOf(cursors), null);
+  assert.equal(Object.keys(cursors).length, longIds.length);
+  assert.equal(Object.hasOwn(cursors, '__proto__'), false);
+  assert.equal(Object.hasOwn(cursors, 'constructor'), false);
+
+  await assert.rejects(
+    readSessionReadCursorsRequest(async <T>() => ({ cursors: {} }) as T, {
+      sessionIds: ['__proto__'],
+    }),
+    /Invalid session ID/,
+  );
 });
