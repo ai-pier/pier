@@ -1,7 +1,10 @@
 /**
  * Core commands that never require loading external plugins at CLI startup.
- * Deliberately excludes `serve`, `skill`, `mcp`, `help`/`-h`/`--help`, and any
- * unknown top-level command so plugin CLI registration, skills, and MCP stay intact.
+ * `mcp` is included because `pier mcp` discovers and invokes plugin MCP tools
+ * solely over HTTP against the running daemon (`listPluginAgentTools` /
+ * `callPluginAgentTool`) and never uses local plugin instances.
+ * Deliberately excludes `serve`, `skill`, `help`/`-h`/`--help`, and any
+ * unknown top-level command so plugin CLI registration and skills stay intact.
  */
 export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
   '-v',
@@ -25,7 +28,8 @@ export const CORE_SKIP_PLUGIN_INIT_COMMANDS: ReadonlySet<string> = new Set([
   'leave-device',
   'password',
   'open',
-  // Sessions, turns, approvals & sharing
+  // Sessions, turns, approvals, MCP & sharing
+  'mcp',
   'find',
   'workspace-devices',
   'read',

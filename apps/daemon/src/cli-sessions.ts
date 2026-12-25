@@ -20,6 +20,7 @@ import {
 } from '@ai-pier/core';
 
 import type { CliContext } from './cli.ts';
+import { registerMcpCommand } from './cli-mcp.ts';
 import { countOption } from './cli-options.ts';
 
 function normalizeDirPrefix(raw: string): string {
@@ -70,7 +71,7 @@ function matchesCwdFilter(sessionCwd: string | undefined, candidates: readonly s
 }
 
 export function registerSessionsCommands(cli: CliContext) {
-  const { program, base, client, output } = cli;
+  const { program, client, output } = cli;
   program
     .command('find [query]')
     .description('从授权目录中按标题、项目或完整会话 ID 查找，默认列出最近 10 条')
@@ -179,21 +180,7 @@ export function registerSessionsCommands(cli: CliContext) {
         );
       },
     );
-  program
-    .command('mcp')
-    .description('通过标准输入与输出为 Agent 提供工作区会话工具')
-    .addOption(
-      new Option('--access <mode>', '会话工具的访问模式')
-        .choices([...pierMcpAccessModes])
-        .default('read-write'),
-    )
-    .addOption(new Option('--restricted').hideHelp())
-    .action(async ({ access, restricted }: { access: PierMcpAccess; restricted?: boolean }) => {
-      if (restricted && !process.env.PIER_MCP_SESSION_CREDENTIAL)
-        throw new Error('Missing restricted MCP session credential');
-      const { serveAgentMcp } = await import('./agent-mcp.ts');
-      await serveAgentMcp(base, client, access);
-    });
+  registerMcpCommand(cli);
   function parseHintOption(value: string, prev: Record<string, string>): Record<string, string> {
     const eq = value.indexOf('=');
     if (eq <= 0) {

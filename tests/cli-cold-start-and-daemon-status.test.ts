@@ -190,6 +190,7 @@ test('Task 2: split CLI bundle avoids heavy static imports and CORE_SKIP_PLUGIN_
     '-v',
     '--version',
     'status',
+    'mcp',
     'list',
     'read',
     'send',
@@ -212,7 +213,7 @@ test('Task 2: split CLI bundle avoids heavy static imports and CORE_SKIP_PLUGIN_
       `Expected "${fastCmd}" to be in CORE_SKIP_PLUGIN_INIT_COMMANDS`,
     );
   }
-  for (const pluginAwareCmd of ['serve', 'skill', 'mcp', 'help', '-h', '--help']) {
+  for (const pluginAwareCmd of ['serve', 'skill', 'help', '-h', '--help']) {
     assert.equal(
       CORE_SKIP_PLUGIN_INIT_COMMANDS.has(pluginAwareCmd),
       false,

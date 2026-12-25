@@ -1,5 +1,3 @@
-import { open, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
@@ -10,12 +8,12 @@ import {
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { PierError, replyImageLimits, type PierMcpAccess, type ReplyImage } from '@ai-pier/core';
+import { PierError, replyImageLimits, type PierMcpAccess } from '@ai-pier/core';
 import { PierClientError, PierClient } from '@ai-pier/sdk';
+import { loadSessionSendImages } from './agent-mcp-images.ts';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { registerRoutingMcpTools } from './routing/agent-tools.ts';
 import { imagesSchema } from './device-wire.ts';
-import { rasterType } from './raster.ts';
 
 const readOnly = {
   readOnlyHint: true,
@@ -59,100 +57,6 @@ const mcpForkInput = z.strictObject({
   pierMcp: agentToolInputs.session_fork.shape.pierMcp,
 });
 
-function supportedReplyMediaType(
-  mediaType: ReturnType<typeof rasterType>,
-): mediaType is ReplyImage['mediaType'] {
-  return (
-    mediaType === 'image/png' ||
-    mediaType === 'image/jpeg' ||
-    mediaType === 'image/webp' ||
-    mediaType === 'image/gif'
-  );
-}
-
-async function readLocalImageFile(filePath: string): Promise<{ image: ReplyImage; bytes: number }> {
-  if (!isAbsolute(filePath)) {
-    throw new PierError('invalid_request', '图片路径必须是绝对路径。', 400);
-  }
-  let preInfo;
-  try {
-    preInfo = await stat(filePath);
-  } catch {
-    throw new PierError('invalid_image', '图片文件不存在或不可访问。', 400);
-  }
-  if (!preInfo.isFile()) {
-    throw new PierError('invalid_image', '图片路径必须指向普通文件。', 400);
-  }
-  if (preInfo.size === 0) {
-    throw new PierError('invalid_image', '图片文件为空。', 400);
-  }
-  if (preInfo.size > replyImageLimits.bytesPerImage) {
-    throw new PierError('image_too_large', '图片超过大小限制。', 413);
-  }
-  const handle = await open(filePath, 'r');
-  let bytes: Buffer;
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) {
-      throw new PierError('invalid_image', '图片路径必须指向普通文件。', 400);
-    }
-    if (info.size > replyImageLimits.bytesPerImage) {
-      throw new PierError('image_too_large', '图片超过大小限制。', 413);
-    }
-    bytes = await handle.readFile();
-  } finally {
-    await handle.close();
-  }
-  if (!bytes.length) {
-    throw new PierError('invalid_image', '图片文件为空。', 400);
-  }
-  if (bytes.length > replyImageLimits.bytesPerImage) {
-    throw new PierError('image_too_large', '图片超过大小限制。', 413);
-  }
-  const mediaType = rasterType(bytes);
-  if (!supportedReplyMediaType(mediaType)) {
-    throw new PierError('invalid_image', '仅支持 PNG、JPEG、WebP 或 GIF 图片文件。', 400);
-  }
-  return {
-    image: { mediaType, data: bytes.toString('base64') },
-    bytes: bytes.length,
-  };
-}
-
-async function loadSessionSendImages(
-  imagePaths?: readonly string[],
-  inlineImages?: readonly ReplyImage[],
-): Promise<ReplyImage[] | undefined> {
-  const pathCount = imagePaths?.length ?? 0;
-  const inlineCount = inlineImages?.length ?? 0;
-  if (!pathCount && !inlineCount) return undefined;
-  if (pathCount + inlineCount > replyImageLimits.count) {
-    throw new PierError('invalid_request', `单次最多附带 ${replyImageLimits.count} 张图片。`, 400);
-  }
-  const resolved: ReplyImage[] = [];
-  let totalBytes = 0;
-  for (const filePath of imagePaths ?? []) {
-    const { image, bytes } = await readLocalImageFile(filePath);
-    totalBytes += bytes;
-    if (totalBytes > replyImageLimits.totalBytes) {
-      throw new PierError('image_too_large', '图片总大小超过限制。', 413);
-    }
-    resolved.push(image);
-  }
-  for (const image of inlineImages ?? []) {
-    const approxBytes = Math.ceil((image.data.length * 3) / 4);
-    if (approxBytes > replyImageLimits.bytesPerImage + 4) {
-      throw new PierError('image_too_large', '图片超过大小限制。', 413);
-    }
-    totalBytes += approxBytes;
-    if (totalBytes > replyImageLimits.totalBytes + 16) {
-      throw new PierError('image_too_large', '图片总大小超过限制。', 413);
-    }
-    resolved.push(image);
-  }
-  return resolved;
-}
-
 function result(data: object, isError = false): CallToolResult {
   return {
     content: [{ type: 'text', text: JSON.stringify(data) }],
@@ -184,22 +88,27 @@ export function isLocalConnectionRefused(error: unknown, depth = 0): boolean {
 export async function callWithRestartBackoff<T>(
   call: () => Promise<T>,
   delaysMs: readonly number[] = MCP_CONNECT_RETRY_DELAYS_MS,
+  signal?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await call();
     } catch (cause) {
-      if (attempt >= delaysMs.length || !isLocalConnectionRefused(cause)) {
+      if (signal?.aborted || attempt >= delaysMs.length || !isLocalConnectionRefused(cause)) {
         throw cause;
       }
-      await delay(delaysMs[attempt]);
+      await delay(delaysMs[attempt], undefined, { signal });
     }
   }
 }
 
-async function invoke(call: () => Promise<object>, operationId?: string): Promise<CallToolResult> {
+async function invoke(
+  call: () => Promise<object>,
+  operationId?: string,
+  signal?: AbortSignal,
+): Promise<CallToolResult> {
   try {
-    return result(await callWithRestartBackoff(call));
+    return result(await callWithRestartBackoff(call, MCP_CONNECT_RETRY_DELAYS_MS, signal));
   } catch (cause) {
     const error =
       cause instanceof PierClientError
@@ -246,6 +155,42 @@ export async function serveAgentMcp(
           },
         });
   const server = new Server({ name: 'ai-pier', version: '0.1.0' }, { capabilities: { tools: {} } });
+  const shutdownController = new AbortController();
+  const { signal } = shutdownController;
+  const invokeTool = (call: () => Promise<object>, operationId?: string) =>
+    invoke(call, operationId, signal);
+  let closing = false;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+  const onStdinEnd = () => {
+    void shutdown();
+  };
+  const onStdoutError = (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') {
+      void shutdown();
+      return;
+    }
+    throw error;
+  };
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    shutdownController.abort();
+    process.stdin.off('end', onStdinEnd);
+    process.stdin.off('close', onStdinEnd);
+    process.stdout.off('error', onStdoutError);
+    try {
+      await server.close();
+    } catch {
+      /* transport already closed */
+    }
+    resolveDone();
+  };
+  process.stdin.once('end', onStdinEnd);
+  process.stdin.once('close', onStdinEnd);
+  process.stdout.on('error', onStdoutError);
   const tools: Tool[] = [];
   const calls = new Map<string, (input: Record<string, unknown>) => Promise<CallToolResult>>();
   function registerTool<S extends z.ZodObject>(
@@ -286,7 +231,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.workspace_devices,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('workspace_devices', args)),
+    (args) => invokeTool(() => client.callAgentTool('workspace_devices', args)),
   );
   registerTool(
     'sessions_find',
@@ -297,7 +242,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.sessions_find,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('sessions_find', args)),
+    (args) => invokeTool(() => client.callAgentTool('sessions_find', args)),
   );
 
   registerTool(
@@ -309,7 +254,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.session_read,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('session_read', args)),
+    (args) => invokeTool(() => client.callAgentTool('session_read', args)),
   );
 
   registerTool(
@@ -321,7 +266,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.session_wait,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('session_wait', args)),
+    (args) => invokeTool(() => client.callAgentTool('session_wait', args)),
   );
 
   registerTool(
@@ -333,7 +278,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.providers_list,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('providers_list', args)),
+    (args) => invokeTool(() => client.callAgentTool('providers_list', args)),
   );
 
   registerTool(
@@ -345,7 +290,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.provider_models,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('provider_models', args)),
+    (args) => invokeTool(() => client.callAgentTool('provider_models', args)),
   );
 
   registerTool(
@@ -356,7 +301,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.session_shares_list,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('session_shares_list', args)),
+    (args) => invokeTool(() => client.callAgentTool('session_shares_list', args)),
   );
 
   registerTool(
@@ -374,7 +319,7 @@ export async function serveAgentMcp(
       },
     },
     (args) =>
-      invoke(async () => {
+      invokeTool(async () => {
         const images = await loadSessionSendImages(args.imagePaths, args.images);
         if (!args.text.trim() && !images?.length) {
           throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
@@ -403,7 +348,7 @@ export async function serveAgentMcp(
       },
     },
     (args) =>
-      invoke(async () => {
+      invokeTool(async () => {
         const images = await loadSessionSendImages(args.imagePaths, args.images);
         return client.callAgentTool('session_fork', {
           sessionId: args.sessionId,
@@ -430,7 +375,8 @@ export async function serveAgentMcp(
         openWorldHint: true,
       },
     },
-    (args) => invoke(() => client.callAgentTool('workspace_session_create', args), args.requestId),
+    (args) =>
+      invokeTool(() => client.callAgentTool('workspace_session_create', args), args.requestId),
   );
 
   registerTool(
@@ -442,7 +388,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.provider_probe,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('provider_probe', args)),
+    (args) => invokeTool(() => client.callAgentTool('provider_probe', args)),
   );
 
   registerTool(
@@ -459,7 +405,7 @@ export async function serveAgentMcp(
         openWorldHint: true,
       },
     },
-    (args) => invoke(() => client.callAgentTool('provider_upsert', args)),
+    (args) => invokeTool(() => client.callAgentTool('provider_upsert', args)),
   );
 
   registerTool(
@@ -475,7 +421,7 @@ export async function serveAgentMcp(
         openWorldHint: false,
       },
     },
-    (args) => invoke(() => client.callAgentTool('provider_remove', args)),
+    (args) => invokeTool(() => client.callAgentTool('provider_remove', args)),
   );
 
   registerTool(
@@ -492,7 +438,7 @@ export async function serveAgentMcp(
         openWorldHint: false,
       },
     },
-    (args) => invoke(() => client.callAgentTool('session_share_create', args)),
+    (args) => invokeTool(() => client.callAgentTool('session_share_create', args)),
   );
 
   registerTool(
@@ -508,7 +454,7 @@ export async function serveAgentMcp(
         openWorldHint: false,
       },
     },
-    (args) => invoke(() => client.callAgentTool('session_share_revoke', args)),
+    (args) => invokeTool(() => client.callAgentTool('session_share_revoke', args)),
   );
 
   registerTool(
@@ -519,7 +465,7 @@ export async function serveAgentMcp(
       inputSchema: agentToolInputs.operation_get,
       annotations: readOnly,
     },
-    (args) => invoke(() => client.callAgentTool('operation_get', args), args.requestId),
+    (args) => invokeTool(() => client.callAgentTool('operation_get', args), args.requestId),
   );
 
   registerRoutingMcpTools(
@@ -529,13 +475,23 @@ export async function serveAgentMcp(
         config as Parameters<typeof registerTool>[1],
         handler as Parameters<typeof registerTool>[2],
       ),
-    (fn) => invoke(fn as () => Promise<object>),
+    (fn) => invokeTool(fn as () => Promise<object>),
     (tool, args) => client.callAgentTool(tool, args),
   );
 
-  for (const { access: required, ...descriptor } of await callWithRestartBackoff(() =>
-    client.listPluginAgentTools(access),
-  )) {
+  let pluginTools;
+  try {
+    pluginTools = await callWithRestartBackoff(
+      () => client.listPluginAgentTools(access),
+      MCP_CONNECT_RETRY_DELAYS_MS,
+      signal,
+    );
+  } catch (error) {
+    await shutdown();
+    if (signal.aborted) return;
+    throw error;
+  }
+  for (const { access: required, ...descriptor } of pluginTools) {
     const { name } = descriptor;
     if (
       Object.hasOwn(agentToolInputs, name) ||
@@ -545,7 +501,7 @@ export async function serveAgentMcp(
       throw new Error('Invalid plugin tool: ' + name);
     tools.push(descriptor as Tool);
     calls.set(name, (args) =>
-      invoke(
+      invokeTool(
         () => client.callPluginAgentTool(name, args, access, caller),
         typeof args.requestId === 'string' ? args.requestId : undefined,
       ),
@@ -557,5 +513,12 @@ export async function serveAgentMcp(
     if (!run) return result({ error: { code: 'unknown_tool' } }, true);
     return run(params.arguments ?? {});
   });
+  server.onclose = () => {
+    void shutdown();
+  };
   await server.connect(new StdioServerTransport());
+  if (process.stdin.readableEnded || process.stdin.destroyed) {
+    await shutdown();
+  }
+  await done;
 }

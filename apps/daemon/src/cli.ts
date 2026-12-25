@@ -107,6 +107,19 @@ try {
       output,
       cliVersion,
     });
+  } else if (firstArg === 'mcp') {
+    const localConfig = localPierConfig(process.env);
+    const base = 'http://127.0.0.1:' + localConfig.port;
+    const [{ openLocalPier }, { registerMcpCommand }] = await Promise.all([
+      import('@ai-pier/sdk/local'),
+      import('./cli-mcp.ts'),
+    ]);
+    openLocalPierFn = () => openLocalPier();
+    registerMcpCommand({
+      program,
+      base,
+      client,
+    });
   } else {
     const { configuration } = await import('./config.ts');
     const config = configuration();
@@ -173,8 +186,7 @@ try {
     const skipPluginInit =
       firstArg === restartCommand ||
       firstArg === runtimeBrokerCommand ||
-      (firstArg !== undefined && CORE_SKIP_PLUGIN_INIT_COMMANDS.has(firstArg)) ||
-      (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined);
+      (firstArg !== undefined && CORE_SKIP_PLUGIN_INIT_COMMANDS.has(firstArg));
 
     if (!skipPluginInit) {
       const [{ ensurePluginDataDir, loadPluginHost, loadPluginsIsolated }, { warnPluginFailures }] =
@@ -198,7 +210,7 @@ try {
         pluginLoadFailures = host.pluginFailures;
         pluginManagement = host.pluginManagement;
         warnPluginFailures(pluginLoadFailures);
-      } else if (firstArg === 'skill' || firstArg === 'mcp') {
+      } else if (firstArg === 'skill') {
         const loaded = await loadPluginsIsolated(config.state, process.env);
         plugins = loaded.plugins;
         warnPluginFailures(loaded.failures);
