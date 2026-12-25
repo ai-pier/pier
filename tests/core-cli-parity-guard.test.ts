@@ -455,6 +455,16 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
     'Web admin plugin disable HTTP mirror (CLI toggles local plugins directly via `pier plugin disable`)',
   'POST /api/plugin-management/:id/remove':
     'Web admin plugin remove HTTP mirror (CLI removes local plugins directly via `pier plugin remove`)',
+  'GET /api/plugins/:id/state':
+    'Browser/SDK per-principal plugin JSON KV state reader for zero-backend Web plugins',
+  'GET /api/quota/overview':
+    'Browser/SDK unified quota overview projection with capability metadata (CLI inspects quota via `pier provider quota`)',
+  'GET /api/sessions/read-cursors':
+    'Browser/SDK per-principal session read cursor map for cross-device unread HUD badges',
+  'POST /api/sessions/read-cursors':
+    'Browser/SDK monotonic per-principal session read cursor marker for interactive Web HUDs',
+  'GET /api/sessions/topology':
+    'Browser/SDK read-only session topology projection with capability metadata for Web plugins',
 };
 
 type CliCommandNode = ReturnType<typeof createCoreCliProgram>;

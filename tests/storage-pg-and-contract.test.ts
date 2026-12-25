@@ -891,6 +891,7 @@ test(
         { version: 12, name: '012_hub_uplinks' },
         { version: 13, name: '013_session_message_queue' },
         { version: 14, name: '014_session_read_cursors' },
+        { version: 15, name: '015_plugin_state_kv' },
       ],
     );
 

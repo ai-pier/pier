@@ -515,13 +515,10 @@
   margin: 2px 0;
   border: 1px solid var(--pier-border, #e2e4e9);
   border-radius: 10px;
-  background: var(
-    --pier-qa-bg,
-    color-mix(
-      in srgb,
-      var(--pier-subtle-fill, #f7f7f9) 62%,
-      var(--pier-surface, var(--pier-preset-canvas, #ffffff))
-    )
+  background: color-mix(
+    in srgb,
+    var(--pier-subtle-fill, #f7f7f9) 62%,
+    var(--pier-surface, var(--pier-preset-canvas, #ffffff))
   );
   overflow: hidden;
 }
