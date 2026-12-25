@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  assertDistDependentFilesExist,
+  DIST_DEPENDENT_TEST_FILES,
+  filterFilesByGroup,
   parseShardSpec,
+  parseTestGroup,
   partitionFiles,
   resolveTestFileWeights,
   shardFiles,
@@ -155,4 +159,41 @@ test('every Wave-2 browser suite carries a weight above the unit baseline', () =
   for (const key of TEST_FILE_WEIGHTS.keys()) {
     assert.ok(validTestKeyPattern.test(key), `unexpected weight key: ${key}`);
   }
+});
+
+test('parseTestGroup accepts valid groups and fails closed on invalid values', () => {
+  assert.equal(parseTestGroup(undefined), 'all');
+  assert.equal(parseTestGroup(''), 'all');
+  assert.equal(parseTestGroup('  unit  '), 'unit');
+  assert.equal(parseTestGroup('dist'), 'dist');
+  assert.equal(parseTestGroup('all'), 'all');
+  for (const bad of ['e2e', 'units', 'DIST', '1']) {
+    assert.throws(() => parseTestGroup(bad), /Invalid --group/);
+  }
+});
+
+test('filterFilesByGroup cleanly splits unit and dist into disjoint sets', () => {
+  const sample = [...files, ...DIST_DEPENDENT_TEST_FILES];
+  const unit = filterFilesByGroup(sample, 'unit');
+  const dist = filterFilesByGroup(sample, 'dist');
+  const all = filterFilesByGroup(sample, 'all');
+
+  assert.deepEqual(dist, [...DIST_DEPENDENT_TEST_FILES]);
+  assert.deepEqual(unit, files);
+  assert.deepEqual(all, sample);
+
+  const unitShards = partitionFiles(unit, 8);
+  const combined = [...unitShards.flat(), ...dist].sort();
+  assert.equal(new Set(combined).size, combined.length);
+  assert.deepEqual(combined, [...sample].sort());
+});
+
+test('assertDistDependentFilesExist fails closed when any dist file is missing', () => {
+  assert.doesNotThrow(() =>
+    assertDistDependentFilesExist([...files, ...DIST_DEPENDENT_TEST_FILES]),
+  );
+  assert.throws(
+    () => assertDistDependentFilesExist(files),
+    /DIST_DEPENDENT_TEST_FILES contains missing test file/,
+  );
 });

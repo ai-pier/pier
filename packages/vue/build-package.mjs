@@ -13,9 +13,43 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { build } from 'esbuild';
 import { generateDtsBundle } from 'dts-bundle-generator';
 import { buildHtmlRuntime } from '@ai-pier/react/build-html-runtime';
+
+if (!isMainThread) {
+  const { entry, preferredConfigPath } = workerData;
+  const [bundle] = generateDtsBundle([entry], { preferredConfigPath });
+  parentPort?.postMessage(bundle);
+  process.exit(0);
+}
+
+function generateDtsInWorker(entry, preferredConfigPath) {
+  return new Promise((resolvePromise, reject) => {
+    const worker = new Worker(fileURLToPath(import.meta.url), {
+      execArgv: [],
+      workerData: { entry, preferredConfigPath },
+    });
+    let settled = false;
+    worker.once('message', (bundle) => {
+      settled = true;
+      resolvePromise(bundle);
+    });
+    worker.once('error', (error) => {
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    });
+    worker.once('exit', (code) => {
+      if (!settled && code !== 0) {
+        settled = true;
+        reject(new Error(`vue dts worker exited with code ${code}`));
+      }
+    });
+  });
+}
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dist = join(root, 'dist');
@@ -59,31 +93,71 @@ async function includeNotices(inputs) {
 try {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const coreManifest = JSON.parse(await readFile(join(root, '../core/package.json'), 'utf8'));
-  const { metafile } = await build({
-    absWorkingDir: root,
-    entryPoints: { index: 'src/index.ts', styles: 'styles.css', primitives: 'primitives.css' },
-    outdir: staging,
-    bundle: true,
-    format: 'esm',
-    splitting: true,
-    chunkNames: 'chunks/[name]-[hash]',
-    platform: 'browser',
-    target: 'es2020',
-    jsx: 'automatic',
-    external: ['vue'],
-    minify: true,
-    legalComments: 'linked',
-    metafile: true,
-    define: { 'process.env.NODE_ENV': '"production"' },
-  });
+  const [{ metafile }, { metafile: composablesMetafile }] = await Promise.all([
+    build({
+      absWorkingDir: root,
+      entryPoints: { index: 'src/index.ts', styles: 'styles.css', primitives: 'primitives.css' },
+      outdir: staging,
+      bundle: true,
+      format: 'esm',
+      splitting: true,
+      chunkNames: 'chunks/[name]-[hash]',
+      platform: 'browser',
+      target: 'es2020',
+      jsx: 'automatic',
+      external: ['vue'],
+      minify: true,
+      legalComments: 'linked',
+      metafile: true,
+      define: { 'process.env.NODE_ENV': '"production"' },
+    }),
+    build({
+      absWorkingDir: root,
+      entryPoints: ['src/hud-composables.ts'],
+      outfile: join(staging, 'hud-composables.js'),
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      target: 'es2020',
+      external: ['vue'],
+      minify: true,
+      legalComments: 'linked',
+      metafile: true,
+      define: { 'process.env.NODE_ENV': '"production"' },
+    }),
+    build({
+      absWorkingDir: root,
+      entryPoints: [join(root, '../sdk/src/vite.ts')],
+      outfile: join(staging, 'vite.mjs'),
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node24',
+      external: ['node:*'],
+    }),
+  ]);
   // Keep framework identity in the host. Every other runtime comes from this tarball.
   for (const out of Object.values(metafile.outputs)) {
     for (const dep of out.imports)
       if (dep.external && dep.path !== 'vue')
         throw new Error('Unbundled runtime dependency: ' + dep.path);
   }
-  const [declaration] = generateDtsBundle(
-    [
+  for (const inputPath of Object.keys(composablesMetafile.inputs)) {
+    if (
+      /(?:^|[\\/])(?:react|react-dom|veaury)(?:[\\/]|$)|packages[\\/]react[\\/]/i.test(inputPath)
+    ) {
+      throw new Error('Zero-React violation in hud-composables bundle: ' + inputPath);
+    }
+  }
+  for (const out of Object.values(composablesMetafile.outputs)) {
+    for (const dep of out.imports)
+      if (dep.external && dep.path !== 'vue')
+        throw new Error('Unbundled runtime dependency in hud-composables: ' + dep.path);
+  }
+  // Run the three isolated Vue declaration graphs in parallel worker threads so
+  // `index.ts` (which inlines csstype/@types/react) does not bloat the other two.
+  const [declaration, composablesDeclaration, viteDeclaration] = await Promise.all([
+    generateDtsInWorker(
       {
         filePath: join(root, 'src/index.ts'),
         libraries: {
@@ -98,37 +172,9 @@ try {
         },
         output: { exportReferencedTypes: false },
       },
-    ],
-    { preferredConfigPath: join(root, 'tsconfig.package.json') },
-  );
-  const { metafile: composablesMetafile } = await build({
-    absWorkingDir: root,
-    entryPoints: ['src/hud-composables.ts'],
-    outfile: join(staging, 'hud-composables.js'),
-    bundle: true,
-    format: 'esm',
-    platform: 'browser',
-    target: 'es2020',
-    external: ['vue'],
-    minify: true,
-    legalComments: 'linked',
-    metafile: true,
-    define: { 'process.env.NODE_ENV': '"production"' },
-  });
-  for (const inputPath of Object.keys(composablesMetafile.inputs)) {
-    if (
-      /(?:^|[\\/])(?:react|react-dom|veaury)(?:[\\/]|$)|packages[\\/]react[\\/]/i.test(inputPath)
-    ) {
-      throw new Error('Zero-React violation in hud-composables bundle: ' + inputPath);
-    }
-  }
-  for (const out of Object.values(composablesMetafile.outputs)) {
-    for (const dep of out.imports)
-      if (dep.external && dep.path !== 'vue')
-        throw new Error('Unbundled runtime dependency in hud-composables: ' + dep.path);
-  }
-  const [composablesDeclaration] = generateDtsBundle(
-    [
+      join(root, 'tsconfig.package.json'),
+    ),
+    generateDtsInWorker(
       {
         filePath: join(root, 'src/hud-composables.ts'),
         libraries: {
@@ -137,29 +183,9 @@ try {
         },
         output: { exportReferencedTypes: false },
       },
-    ],
-    { preferredConfigPath: join(root, 'tsconfig.package.json') },
-  );
-  await writeFile(join(staging, 'hud-composables.d.ts'), composablesDeclaration);
-  await writeFile(join(staging, 'index.d.ts'), declaration);
-  await buildHtmlRuntime(staging);
-  await copyFile(join(root, 'copy-html-runtime.mjs'), join(staging, 'build-html-runtime.mjs'));
-  await writeFile(
-    join(staging, 'build-html-runtime.d.mts'),
-    'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
-  );
-  await build({
-    absWorkingDir: root,
-    entryPoints: [join(root, '../sdk/src/vite.ts')],
-    outfile: join(staging, 'vite.mjs'),
-    bundle: true,
-    format: 'esm',
-    platform: 'node',
-    target: 'node24',
-    external: ['node:*'],
-  });
-  const [viteDeclaration] = generateDtsBundle(
-    [
+      join(root, 'tsconfig.package.json'),
+    ),
+    generateDtsInWorker(
       {
         filePath: join(root, '../sdk/src/vite.ts'),
         libraries: {
@@ -168,10 +194,20 @@ try {
           allowedTypesLibraries: [],
         },
       },
-    ],
-    { preferredConfigPath: join(root, '../sdk/tsconfig.package.json') },
-  );
-  await writeFile(join(staging, 'vite.d.mts'), viteDeclaration);
+      join(root, '../sdk/tsconfig.package.json'),
+    ),
+  ]);
+  await Promise.all([
+    writeFile(join(staging, 'hud-composables.d.ts'), composablesDeclaration),
+    writeFile(join(staging, 'index.d.ts'), declaration),
+    writeFile(join(staging, 'vite.d.mts'), viteDeclaration),
+    buildHtmlRuntime(staging),
+    copyFile(join(root, 'copy-html-runtime.mjs'), join(staging, 'build-html-runtime.mjs')),
+    writeFile(
+      join(staging, 'build-html-runtime.d.mts'),
+      'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
+    ),
+  ]);
   await cp(join(root, '../react/licenses'), join(staging, 'licenses'), { recursive: true });
   await includeNotices([
     ...Object.keys(metafile.inputs),

@@ -3,7 +3,14 @@
 import { existsSync, globSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseShardSpec, shardFiles, resolveTestFileWeights } from './test-shards.ts';
+import {
+  assertDistDependentFilesExist,
+  filterFilesByGroup,
+  parseShardSpec,
+  parseTestGroup,
+  resolveTestFileWeights,
+  shardFiles,
+} from './test-shards.ts';
 
 const patterns = [
   'tests/*.test.{ts,mjs}',
@@ -16,6 +23,7 @@ const available = globSync(patterns).sort();
 const rawArgs = process.argv.slice(2).filter((arg) => arg !== '--');
 let listFiles = false;
 let shardValue;
+let groupValue;
 const options = [];
 const requested = [];
 for (const arg of rawArgs) {
@@ -23,6 +31,8 @@ for (const arg of rawArgs) {
     listFiles = true;
   } else if (arg.startsWith('--shard=')) {
     shardValue = arg.slice('--shard='.length);
+  } else if (arg.startsWith('--group=')) {
+    groupValue = arg.slice('--group='.length);
   } else if (arg.startsWith('--test-name-pattern=') || arg.startsWith('--test-skip-pattern=')) {
     options.push(arg);
   } else {
@@ -32,8 +42,15 @@ for (const arg of rawArgs) {
 if (shardValue === undefined && process.env.SHARD_INDEX && process.env.SHARD_TOTAL) {
   shardValue = `${process.env.SHARD_INDEX}/${process.env.SHARD_TOTAL}`;
 }
-// Fail closed on a malformed shard spec before touching the file list.
+if (groupValue === undefined && process.env.TEST_GROUP) {
+  groupValue = process.env.TEST_GROUP;
+}
+// Fail closed on malformed group/shard specs before touching the file list.
+const group = parseTestGroup(groupValue);
 const shard = parseShardSpec(shardValue);
+if (group !== 'all') {
+  assertDistDependentFilesExist(available);
+}
 
 const selected = requested.length ? requested : available;
 for (const file of selected) {
@@ -46,7 +63,8 @@ for (const file of selected) {
 }
 if (!selected.length) throw new Error('No test files selected');
 
-const files = shard ? shardFiles(selected, shard, resolveTestFileWeights(selected)) : selected;
+const grouped = filterFilesByGroup(selected, group);
+const files = shard ? shardFiles(grouped, shard, resolveTestFileWeights(grouped)) : grouped;
 
 // Print the resolved, shard-filtered list for CI completeness checks and exit
 // without spawning a runner. Paths are absolute so different callers compare

@@ -9,7 +9,62 @@ export interface ShardSpec {
   total: number;
 }
 
+export type TestGroup = 'all' | 'unit' | 'dist';
+
+/**
+ * Single source of truth for test files that read packed `dist/packages/*.tgz`
+ * artifacts (directly or via `tests/helpers/packed-plugin.ts`) or invoke
+ * `scripts/build-distributions.mjs` (`pack-local.test.ts`). All other test
+ * files belong to the `unit` group and can run in parallel with `build-pack`.
+ */
+export const DIST_DEPENDENT_TEST_FILES: readonly string[] = [
+  'tests/distributions.test.ts',
+  'tests/pack-local.test.ts',
+  'tests/plugin-preview.test.ts',
+  'tests/plugin-terminal.test.ts',
+  'tests/plugin-usage.test.ts',
+  'tests/plugins.test.ts',
+  'tests/setup.test.ts',
+];
+
+const DIST_DEPENDENT_SET = new Set<string>(DIST_DEPENDENT_TEST_FILES);
+
 const shardPattern = /^(\d+)\/(\d+)$/;
+
+/**
+ * Parse `--group=<all|unit|dist>`. Defaults to `'all'` when omitted.
+ * Throws fail-closed on any unrecognized value.
+ */
+export function parseTestGroup(value: string | undefined | null): TestGroup {
+  if (value === undefined || value === null || value.trim() === '') return 'all';
+  const normalized = value.trim();
+  if (normalized === 'all' || normalized === 'unit' || normalized === 'dist') {
+    return normalized;
+  }
+  throw new Error(`Invalid --group value "${value}": expected one of all, unit, dist.`);
+}
+
+/**
+ * Verify that every file registered in `DIST_DEPENDENT_TEST_FILES` exists in
+ * the discovered repository test list. Fail closed if a file was renamed or
+ * deleted without updating the manifest.
+ */
+export function assertDistDependentFilesExist(availableFiles: readonly string[]): void {
+  const availableSet = new Set(availableFiles);
+  const missing = DIST_DEPENDENT_TEST_FILES.filter((file) => !availableSet.has(file));
+  if (missing.length > 0) {
+    throw new Error(
+      `DIST_DEPENDENT_TEST_FILES contains missing test file(s): ${missing.join(', ')}`,
+    );
+  }
+}
+
+/** Filter a repo-relative test file list by group (`all`, `unit`, or `dist`). */
+export function filterFilesByGroup(files: readonly string[], group: TestGroup): string[] {
+  if (group === 'all') return [...files];
+  if (group === 'dist') return files.filter((file) => DIST_DEPENDENT_SET.has(file));
+  return files.filter((file) => !DIST_DEPENDENT_SET.has(file));
+}
 
 /**
  * Parse `--shard=<index>/<total>` (1-based). Returns undefined for an empty

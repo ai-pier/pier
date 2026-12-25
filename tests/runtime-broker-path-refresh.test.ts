@@ -11,9 +11,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { isProcessAlive, readLiveDaemonPid } from '../apps/daemon/src/daemon-control.ts';
+import { inspectRuntimeBroker } from '../apps/daemon/src/runtime-broker-process.ts';
 import {
   brokerRuntimeEnvDigest,
   normalizeBrokerPathEnv,
+  runtimeBrokerPaths,
 } from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { openLocalPier } from '../packages/sdk/src/local.ts';
 
@@ -288,5 +290,33 @@ test(
       : '';
     assert.equal(brokerLog.includes(secretVal), false);
     assert.equal(brokerMeta.includes(secretVal), false);
+  },
+);
+
+test(
+  'inspectRuntimeBroker returns { running: false } when UDS closes mid-status during broker replacement',
+  unix,
+  async (t: TestContext) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-broker-status-race-')));
+    const state = join(root, 'state');
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    const paths = runtimeBrokerPaths(state);
+    const server = createServer((socket) => {
+      // Simulate the old broker closing its UDS right after accepting a read-only
+      // status connection during the millisecond replacement window.
+      socket.destroy();
+    });
+    server.listen(paths.socketPath);
+    await once(server, 'listening');
+    await chmod(paths.socketPath, 0o600);
+    await writeFile(paths.metaFile, JSON.stringify({ socketPath: paths.socketPath }));
+
+    t.after(async () => {
+      server.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const status = await inspectRuntimeBroker(state);
+    assert.deepEqual(status, { running: false });
   },
 );
