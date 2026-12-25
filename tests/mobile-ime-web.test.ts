@@ -449,12 +449,18 @@ for (const editContext of [true, false]) {
       );
       assert.ok(events.includes(editContext ? 'textupdate' : 'compositionupdate'));
       assert.equal(await editorRawValue(reply), '你好');
-      assert.equal(
-        await page.evaluate(
-          (id) => JSON.parse(localStorage.getItem('ai-pier.draft.' + id)!).text,
-          id,
-        ),
-        '你好',
+      await page.waitForFunction(
+        (draftId) => {
+          const raw = localStorage.getItem('ai-pier.draft.' + draftId);
+          if (!raw) return false;
+          try {
+            return JSON.parse(raw).text === '你好';
+          } catch {
+            return false;
+          }
+        },
+        id,
+        { timeout: 2_000 },
       );
       await page.getByTestId('send').tap();
       // awaitingDelivery clears the editor while temporarily locking it (which detaches EditContext);

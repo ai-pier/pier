@@ -101,7 +101,7 @@ jobs:
       - name: Test browser shard ${{ matrix.shard }}/10
         timeout-minutes: 15
         env:
-          PIER_TEST_CONCURRENCY: '2'
+          PIER_TEST_CONCURRENCY: '1'
         run: node scripts/test.mjs --group=browser --shard=${{ matrix.shard }}/10
 
   test-dist-artifacts:

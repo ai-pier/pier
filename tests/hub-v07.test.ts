@@ -189,8 +189,11 @@ test('short pair code, createPierNode, device metadata, force disconnect, and of
   const paired = await nodeA.pairWithCode({ origin: hubOrigin, code: pair.code });
   assert.equal(paired.origin, hubOrigin);
 
-  // Wait for WSS connection and metadata handshake.
-  await waitFor(async () => (await alice.devices()).devices.some((d) => d.online));
+  // Wait for both Hub online state and client hello_ack connected callback.
+  await waitFor(
+    async () =>
+      statuses.includes('connected') && (await alice.devices()).devices.some((d) => d.online),
+  );
   assert.ok(statuses.includes('connected'));
 
   const aliceDevices = await alice.devices();

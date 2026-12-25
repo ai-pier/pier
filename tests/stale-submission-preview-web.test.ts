@@ -772,9 +772,10 @@ test(
     // -----------------------------------------------------------------------
     // 2) clientId === requestId: 5s action grace -> 15s unlinked, restore & clear, reload persistence
     // -----------------------------------------------------------------------
-    const now = Date.now();
     await page.evaluate(
-      ({ sid, pastActionGraceAt, legacyKey }) => {
+      ({ sid, legacyKey }) => {
+        // Leave ~9.5s before the 15s unlinked deadline so reload + first render never races on slow CI.
+        const pastActionGraceAt = Date.now() - 5_500;
         localStorage.setItem(
           `ai-pier.draft.sent:${sid}:req-grace-1`,
           JSON.stringify({
@@ -793,8 +794,7 @@ test(
           }),
         );
       },
-      // Leave ~8.5s before the 15s unlinked deadline so reload + first render never races on slow CI.
-      { sid: sessionId, pastActionGraceAt: now - 6_500, legacyKey: 'req-legacy-no-ts' },
+      { sid: sessionId, legacyKey: 'req-legacy-no-ts' },
     );
     await page.reload();
     await transcript.getByText('初始问题').waitFor();

@@ -147,7 +147,9 @@ jobs:
       - name: Test browser shard ${{ matrix.shard }}/10
         timeout-minutes: 15
         env:
-          PIER_TEST_CONCURRENCY: '2'
+          # Keep 1 Chromium suite at a time on 2-vCPU CI runners to avoid browser CPU starvation;
+          # 10 browser shards still finish well ahead of build-pack + test-dist-artifacts.
+          PIER_TEST_CONCURRENCY: '1'
         run: node scripts/test.mjs --group=browser --shard=${{ matrix.shard }}/10
 
   test-dist-artifacts:

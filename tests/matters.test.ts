@@ -3656,7 +3656,7 @@ test(
     // 1. Initial /api/matters/workspace failure (no snapshot yet) shows query retry toast, then auto-clears once 200 OK arrives
     let workspaceMode: 'ok' | 'fail-once' | 'abort-once' | 'always-503' = 'fail-once';
     let workspaceCalls = 0;
-    await page.route('**/api/matters/workspace', async (route) => {
+    await page.route('**/api/matters/workspace**', async (route) => {
       workspaceCalls += 1;
       if (workspaceMode === 'fail-once') {
         workspaceMode = 'ok';
