@@ -159,6 +159,7 @@ const activitySchema = z.object({
   ]),
   since: z.string().optional(),
   focus: focusSchema.optional(),
+  activeTool: z.string().max(64).optional(),
   waiting: z.array(waitItemSchema).max(WAIT_ITEMS_MAX).optional(),
 });
 export const historyPageSchema = z.object({

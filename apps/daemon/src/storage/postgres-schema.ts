@@ -34,6 +34,8 @@ export interface PostgresTableNames {
   readonly sessionIsolation: string;
   readonly sessionTitles: string;
   readonly sessionMessageQueue: string;
+  readonly sessionReadCursors: string;
+  readonly pluginStateKv: string;
 }
 
 /**
@@ -92,6 +94,8 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     sessionIsolation: qualifiedTable(schema, 'pier_session_isolation'),
     sessionTitles: qualifiedTable(schema, 'pier_session_titles'),
     sessionMessageQueue: qualifiedTable(schema, 'pier_session_message_queue'),
+    sessionReadCursors: qualifiedTable(schema, 'pier_session_read_cursors'),
+    pluginStateKv: qualifiedTable(schema, 'pier_plugin_state_kv'),
   };
 }
 
@@ -338,6 +342,43 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
           ON ${t.sessionMessageQueue}(session_id, status, seq)`,
         `CREATE INDEX IF NOT EXISTS pier_session_message_queue_status_updated_idx
           ON ${t.sessionMessageQueue}(status, updated_at)`,
+      ];
+    },
+  },
+  {
+    version: 14,
+    name: '014_session_read_cursors',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `CREATE TABLE IF NOT EXISTS ${t.sessionReadCursors} (
+          principal_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          read_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (principal_id, session_id)
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_session_read_cursors_principal_updated_idx
+          ON ${t.sessionReadCursors}(principal_id, updated_at)`,
+      ];
+    },
+  },
+  {
+    version: 15,
+    name: '015_plugin_state_kv',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `CREATE TABLE IF NOT EXISTS ${t.pluginStateKv} (
+          principal_id TEXT NOT NULL,
+          plugin_id TEXT NOT NULL,
+          state_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          revision BIGINT NOT NULL DEFAULT 1,
+          PRIMARY KEY (principal_id, plugin_id)
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_plugin_state_kv_principal_updated_idx
+          ON ${t.pluginStateKv}(principal_id, updated_at)`,
       ];
     },
   },

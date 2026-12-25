@@ -540,6 +540,20 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     });
   }
 
+  async lastCompletedTimestamps(): Promise<Map<string, string>> {
+    const res = await this.runner.query<{ session: string; last_at: string }>(
+      `SELECT session, MAX(at) AS last_at
+       FROM ${this.tables.events}
+       WHERE payload->>'type' = 'turn.completed' AND session != ''
+       GROUP BY session`,
+    );
+    const map = new Map<string, string>();
+    for (const row of res.rows) {
+      if (row.session && row.last_at) map.set(row.session, row.last_at);
+    }
+    return map;
+  }
+
   async withCollectorLock<T>(
     fn: () => Promise<T>,
   ): Promise<{ acquired: true; value: T } | { acquired: false }> {

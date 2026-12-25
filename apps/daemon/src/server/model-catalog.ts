@@ -22,6 +22,7 @@ export function registerModelCatalogRoutes(
     journal,
     node,
     uplinkManager,
+    sessionSummaryProjector,
     isRemoteDevice,
     requireAdmin,
     assertDeviceOwner,
@@ -114,12 +115,16 @@ export function registerModelCatalogRoutes(
         },
       },
     },
-    (req) => {
+    async (req) => {
       const refresh = !!req.query.refresh;
-      return service.replyModels(req.params.id, {
+      const models = await service.replyModels(req.params.id, {
         refresh,
         catalog: cache.sessionReader(refresh),
       });
+      if (models.current) {
+        sessionSummaryProjector.recordSelection(req.params.id, models.current);
+      }
+      return models;
     },
   );
 }

@@ -5,6 +5,7 @@ import type {
   PierClient,
   PierWebPluginActions,
   PierWebPluginClient,
+  SharedEventStream,
 } from '@ai-pier/sdk';
 import type {
   PierCoordinatorAssistRequest,
@@ -108,12 +109,14 @@ function WorkspacePluginBindings({ enableQueries }: { enableQueries(active: bool
 
 export function PluginProvider({
   api,
+  eventStream,
   builtinPlugins,
   state,
   actions,
   children,
 }: {
   api: PierClient;
+  eventStream?: Pick<SharedEventStream, 'subscribe'>;
   builtinPlugins?: readonly BuiltinWebPlugin[];
   state: Pick<
     PierWebState,
@@ -146,6 +149,7 @@ export function PluginProvider({
       requestJson: api.requestJson.bind(api),
       readArtifact: api.readArtifact.bind(api),
       withBaseUrl: (nextBaseUrl: string) => api.withBaseUrl(nextBaseUrl),
+      createSdkClient: () => api.withBaseUrl(api.baseUrl),
     }),
     [api, cache],
   );
@@ -187,6 +191,7 @@ export function PluginProvider({
     PierPluginHost,
     {
       client: pluginClient,
+      eventStream,
       builtinPlugins,
       actions: {
         ...actions,

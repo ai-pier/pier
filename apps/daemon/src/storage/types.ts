@@ -19,6 +19,8 @@ import type {
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import type { WorkspacePermissionSettings } from '../permission-defaults.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
+import type { SessionReadCursorStore } from './read-cursors.ts';
+import type { PluginStateStore } from './plugin-state-store.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
@@ -254,6 +256,10 @@ export interface JournalStorage {
   readonly workspacePermissionSettings?: WorkspacePermissionSettings;
   /** Durable FIFO per-session message queue backed by the same database. */
   readonly sessionQueue?: SessionQueueStore;
+  /** Durable per-principal monotonic session read cursors backed by the same database. */
+  readonly readCursors?: SessionReadCursorStore;
+  /** Durable per-principal, per-plugin JSON KV state backed by the same database. */
+  readonly pluginState?: PluginStateStore;
   readonly sessionCredentials: Pick<
     import('../journal.ts').SessionMcpCredentials,
     'resolve' | 'readCreatedSessionId' | 'isRestrictedSession' | 'restrictedNativeIds'
@@ -471,6 +477,8 @@ export type JournalStoreInput =
       readonly token: string;
       readonly directory: string;
       readonly sessionQueue?: SessionQueueStore;
+      readonly readCursors?: SessionReadCursorStore;
+      readonly pluginState?: PluginStateStore;
       generatedPassword(): MaybePromise<string | undefined>;
       sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
       runtimeBindings(): MaybePromise<RuntimeBindings>;

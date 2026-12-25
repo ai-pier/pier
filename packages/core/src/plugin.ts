@@ -67,7 +67,9 @@ export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
 export type * from './plugin-routing.ts';
 export type * from './plugin-streams.ts';
+import type { SessionTopologyInfo } from './topology.ts';
 export type * from './succession.ts';
+export type * from './topology.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
@@ -179,17 +181,9 @@ export interface PierPluginSummary extends Pick<
   };
   web?: { entryUrl: string; cssUrl?: string };
 }
-export type SessionTopologyRole = 'lead' | 'managed_child' | 'member';
-export interface SessionTopologyInfo {
-  groupId?: string;
-  groupTitle?: string;
-  ancestorGroupIds?: readonly string[];
-  role?: SessionTopologyRole;
-  isManagedChild?: boolean;
-}
 export type PluginSessionTopologyProvider = () =>
-  | Promise<ReadonlyMap<string, SessionTopologyInfo>>
-  | ReadonlyMap<string, SessionTopologyInfo>;
+  | Promise<ReadonlyMap<string, import('./topology.ts').SessionTopologyInfo>>
+  | ReadonlyMap<string, import('./topology.ts').SessionTopologyInfo>;
 export interface PluginAttentionContext {
   principal?: PluginPrincipal;
   sessionIds?: readonly string[];
@@ -490,6 +484,21 @@ export interface PierPluginServerHost {
   registerDefaultPermissionModeResolver?(resolver: DefaultPermissionModeResolver): void;
   /** Optional read-only quota overview provider for routing. */
   registerQuotaOverviewProvider?(provider: PluginQuotaOverviewProvider): void;
+  /** Read unified read-only quota overview items from registered providers or local quota service (returns `[]` when unavailable). */
+  readQuotaOverview?(options?: {
+    request?: unknown;
+    deviceId?: string;
+  }): Promise<readonly import('./quota.ts').QuotaOverviewItem[]>;
+  /** Read persisted monotonic session read cursors for a principal (defaults to `'admin'`). */
+  readSessionReadCursors?(options?: {
+    principalId?: string;
+    sessionIds?: readonly string[];
+  }): Promise<Record<string, string>>;
+  /** Monotonically mark sessions as read for a principal and broadcast change events. */
+  markSessionsRead?(
+    sessionIds: readonly string[],
+    options?: { principalId?: string; readAt?: string },
+  ): Promise<Record<string, string>>;
   /** Optional shared routing scope authorizer and ancestor resolver. */
   registerRoutingScopeAuthorizer?(authorizer: PluginRoutingScopeAuthorizer): void;
   /** Resolve a read-only routing recommendation via the daemon's single source of truth. */

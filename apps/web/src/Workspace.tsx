@@ -97,6 +97,7 @@ export function Workspace({
     maintenance,
     repeatedFailure,
     authorizationFailed,
+    eventStream,
   } = usePierEvents(lifecycle, api);
   const catalog = useQuery(lifecycle.catalogOptions());
   const unauthorized = catalog.error instanceof PierClientError && catalog.error.status === 401;
@@ -407,6 +408,7 @@ export function Workspace({
     <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
       <PluginProvider
         api={api}
+        eventStream={eventStream}
         builtinPlugins={demo?.builtinPlugins}
         state={{
           sessions,

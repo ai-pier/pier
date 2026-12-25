@@ -890,6 +890,7 @@ test(
         { version: 11, name: '011_session_permission_revision' },
         { version: 12, name: '012_hub_uplinks' },
         { version: 13, name: '013_session_message_queue' },
+        { version: 14, name: '014_session_read_cursors' },
       ],
     );
 

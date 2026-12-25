@@ -131,3 +131,29 @@ export {
   type PierSessionSidebarProps,
   type PierSessionSidebarSlots,
 } from './SessionSidebar.ts';
+export {
+  usePierLeadRoster,
+  usePierQuotaOverview,
+  usePierSessionHudState,
+  type UsePierLeadRosterOptions,
+  type UsePierLeadRosterReturn,
+  type UsePierQuotaOverviewOptions,
+  type UsePierQuotaOverviewReturn,
+  type UsePierSessionHudStateOptions,
+  type UsePierSessionHudStateReturn,
+  type VuePierConnectionOptions,
+} from './hud-composables.ts';
+export {
+  PierHudStrip,
+  PierLeadQuickDock,
+  PierQuotaPanel,
+  PierSessionOverlay,
+  type PierHudStripProps,
+  type PierHudStripStatusContext,
+  type PierLeadQuickDockItemContext,
+  type PierLeadQuickDockProps,
+  type PierQuotaPanelAccountContext,
+  type PierQuotaPanelProps,
+  type PierSessionOverlayHeaderContext,
+  type PierSessionOverlayProps,
+} from './hud-components.ts';

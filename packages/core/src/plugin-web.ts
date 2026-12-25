@@ -1,11 +1,14 @@
 import type {
   Agent,
   Detail,
+  PierEvent,
+  RuntimeSource,
   Session,
   SessionArtifact,
   SessionTurnFailure,
-  RuntimeSource,
 } from './index.ts';
+import type { PierWebSdkClient } from './plugin-web-sdk.ts';
+export type * from './plugin-web-sdk.ts';
 export interface PierWebState {
   sessions: readonly Session[];
   selectedSessionId?: string;
@@ -244,15 +247,31 @@ export interface PierSidePaneTabRegistration {
   watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
   mount(container: PierWebContainer, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
+export interface PierWorkspaceViewSelectSessionOptions {
+  /** When true, navigating back from the selected session returns to the originating workspace view. */
+  returnToCurrentView?: boolean;
+}
+
 export interface PierWorkspaceViewContext {
   client: PierSidePaneClient;
   locale: 'zh' | 'en';
   isEn: boolean;
   theme: 'light' | 'dark';
   isActive: boolean;
-  selectSession(id: string): void;
+  selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
   openSidePaneTab(tabId: string): void;
   navigateView(viewId: string): void;
+  /** Create an authenticated SDK client backed by the host's active session transport. */
+  createSdkClient?(): PierWebSdkClient;
+  /**
+   * Register an overlay/drawer/modal on the host's mobile back stack and desktop Escape stack.
+   * Returns a cleanup function that pops the layer if dismissed programmatically.
+   */
+  pushOverlayLayer?(onDismiss: () => void): () => void;
+  /** Subscribe to incremental workspace SSE events (reuses the host's main SSE stream). */
+  onEvent?(listener: (event: PierEvent) => void): () => void;
+  /** Subscribe to plugin-emitted SSE events filtered by plugin ID or event type. */
+  onPluginEvent?(pluginIdOrType: string, listener: (event: PierEvent) => void): () => void;
 }
 export type PierWorkspaceViewCleanup =
   | (() => void)
@@ -396,7 +415,11 @@ export interface PierWebPluginHost {
   request<T>(path: string, init?: RequestInit): Promise<T>;
   getState(): PierWebState;
   subscribe(fn: () => void): () => void;
-  selectSession(id: string): void;
+  /** Subscribe to incremental workspace SSE events (reuses the host's main SSE stream). */
+  onEvent?(listener: (event: PierEvent) => void): () => void;
+  /** Subscribe to plugin-emitted SSE events filtered by plugin ID or event type. */
+  onPluginEvent?(pluginIdOrType: string, listener: (event: PierEvent) => void): () => void;
+  selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
   openNewSession(opts?: {
     pluginData?: Record<string, unknown>;
     titleHint?: string;

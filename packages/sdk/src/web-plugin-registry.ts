@@ -1,4 +1,4 @@
-import type { Session } from '@ai-pier/core';
+import type { PierEvent, Session } from '@ai-pier/core';
 import type {
   BubblePresentation,
   MentionRank,
@@ -21,6 +21,7 @@ import type {
   SidebarSessionMenuItem,
 } from '@ai-pier/core/plugin';
 import { createPluginScope, type PluginScope } from './web-plugin-scope.ts';
+import { createWebPluginEventHub } from './web-plugin-events.ts';
 
 type Callback<K extends keyof PierWebPluginHost> = Parameters<NonNullable<PierWebPluginHost[K]>>[0];
 export interface RegisteredWebSlot {
@@ -82,6 +83,7 @@ export function createPluginRegistry(
   const messageActionProviders = new Set<MessageActionProvider>();
   const coordinatorResolvers = new Set<PierCoordinatorResolver>();
   const coordinatorCandidateFilters = new Set<PierCoordinatorCandidateFilter>();
+  const eventHub = createWebPluginEventHub();
   let sequence = 0;
 
   function registerPluginCommand(pluginId: string, command: PierWebCommand) {
@@ -197,9 +199,9 @@ export function createPluginRegistry(
             scope.guard('coordinatorCandidateFilter', () => fn(session) === true) === true,
         );
       },
-      selectSession(sessionId) {
+      selectSession(sessionId, options) {
         scope.assertActive();
-        bridge.selectSession(sessionId);
+        bridge.selectSession(sessionId, options);
       },
       openNewSession(opts) {
         scope.assertActive();
@@ -218,6 +220,22 @@ export function createPluginRegistry(
         };
         listeners.add(cb);
         return scope.own(() => listeners.delete(cb));
+      },
+      onEvent(listener) {
+        scope.assertActive();
+        const off = eventHub.onEvent((event: PierEvent) => {
+          if (!scope.active()) return;
+          listener(event);
+        });
+        return scope.own(off);
+      },
+      onPluginEvent(pluginIdOrType, listener) {
+        scope.assertActive();
+        const off = eventHub.onPluginEvent(pluginIdOrType, (event: PierEvent) => {
+          if (!scope.active()) return;
+          listener(event);
+        });
+        return scope.own(off);
       },
       registerSlot(name, mount) {
         if ([...slots].some((slot) => slot.id === id && slot.name === name))
@@ -356,11 +374,14 @@ export function createPluginRegistry(
   return {
     create,
     publish: () => listeners.forEach((fn) => fn()),
+    emitEvent: eventHub.emitEvent,
+    emitPluginEvent: eventHub.emitPluginEvent,
     stop() {
       scopes.forEach((scope) => scope.stop());
       watchers.clear();
       coordinatorResolvers.clear();
       coordinatorCandidateFilters.clear();
+      eventHub.clear();
     },
     pluginIds: () => [...scopes.keys()],
     slots,
@@ -368,6 +389,8 @@ export function createPluginRegistry(
     workspaceViews,
     commands,
     methods: {
+      onEvent: eventHub.onEvent,
+      onPluginEvent: eventHub.onPluginEvent,
       watchVisibility,
       registerPluginCommand,
       getRegisteredCommands,

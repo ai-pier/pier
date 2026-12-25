@@ -2,6 +2,11 @@ import { QuotaStore } from './quota-store.ts';
 import { DeviceQuotaService } from './quota-service.ts';
 import { createServerQuotaExhaustions, type QuotaExhaustionStore } from './quota-exhaustion.ts';
 import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
+import { registerQuotaOverviewRoutes } from './server/quota-overview.ts';
+import { registerReadCursorRoutes } from './server/read-cursors.ts';
+import { registerSessionTopologyRoutes } from './server/session-topology.ts';
+import { registerPluginStateRoutes } from './server/plugin-state.ts';
+import { createSessionSummaryProjector } from './server/session-summary-projector.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
@@ -235,18 +240,26 @@ function createRuntime({
     });
   const isDraining = () =>
     shutdownPhases.draining || shutdown.signal.aborted || Boolean(isShuttingDown?.());
+  const sessionSummaryProjector = createSessionSummaryProjector({
+    events,
+    sessionQueue: journal.sessionQueue,
+  });
   async function annotateCatalog<T extends SessionList>(list: T): Promise<T> {
     const [isolations, locks, titles] = await Promise.all([
       journal.allSessionIsolations(),
       journal.allSessionPermissionLocks(),
       journal.allSessionTitles(),
     ]);
-    if (!isolations.size && !locks.size && !titles.size) return list;
+    const annotatedSessions =
+      !isolations.size && !locks.size && !titles.size
+        ? list.sessions
+        : list.sessions.map((s) =>
+            annotateSession(s, isolations.get(s.id), locks.get(s.id), titles.get(s.id)),
+          );
+    const projectedSessions = await sessionSummaryProjector.projectSessions(annotatedSessions);
     return {
       ...list,
-      sessions: list.sessions.map((s) =>
-        annotateSession(s, isolations.get(s.id), locks.get(s.id), titles.get(s.id)),
-      ),
+      sessions: projectedSessions,
     };
   }
   const directory = new SessionDirectory(events, service, shutdown.signal, (list) =>
@@ -462,6 +475,7 @@ function createRuntime({
     eventBus,
     shutdown,
     directory,
+    sessionSummaryProjector,
     localDeviceId,
     localDeviceName,
     localNodeRuntime,
@@ -547,6 +561,7 @@ export function buildServer(dependencies: ServerDependencies) {
     await context.uplinkManager?.start();
   });
   app.addHook('onClose', async () => {
+    context.sessionSummaryProjector.close();
     await routingService.close();
   });
   app.register(
@@ -568,8 +583,12 @@ export function buildServer(dependencies: ServerDependencies) {
       registerWorkspaceRoutes(api, context);
       registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);
+      registerReadCursorRoutes(api, context);
+      registerSessionTopologyRoutes(api, context);
+      registerPluginStateRoutes(api, context);
       registerSessionResolveRoutes(api, context);
       registerQuotaAttributionRoutes(api, context);
+      registerQuotaOverviewRoutes(api, context);
       registerCreateRoutes(api, context);
       registerMessageRoutes(api, context);
       registerQueueRoutes(api, context);

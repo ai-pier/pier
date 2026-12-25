@@ -238,3 +238,34 @@ export type {
 } from './sidebar/types.ts';
 export { SessionRenameDialog } from './sidebar/SessionRenameDialog.tsx';
 export type { SessionRenameDialogProps } from './sidebar/SessionRenameDialog.tsx';
+export {
+  usePierLeadRoster,
+  usePierQuotaOverview,
+  usePierSessionHudState,
+  type UsePierLeadRosterOptions,
+  type UsePierLeadRosterResult,
+  type UsePierQuotaOverviewOptions,
+  type UsePierQuotaOverviewResult,
+  type UsePierSessionHudStateOptions,
+  type UsePierSessionHudStateResult,
+} from './primitives/usePierHud.ts';
+export {
+  PierSessionOverlay,
+  type PierSessionOverlayHeaderContext,
+  type PierSessionOverlayProps,
+} from './primitives/PierSessionOverlay.tsx';
+export {
+  PierLeadQuickDock,
+  type PierLeadQuickDockItemContext,
+  type PierLeadQuickDockProps,
+} from './primitives/PierLeadQuickDock.tsx';
+export {
+  PierQuotaPanel,
+  type PierQuotaPanelAccountContext,
+  type PierQuotaPanelProps,
+} from './primitives/PierQuotaPanel.tsx';
+export {
+  PierHudStrip,
+  type PierHudStripProps,
+  type PierHudStripStatusContext,
+} from './primitives/PierHudStrip.tsx';

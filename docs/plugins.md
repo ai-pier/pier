@@ -255,4 +255,256 @@ const hub = createPierHub({ stateDir, plugins: [createMattersPlugin()] });
 const workspace = await new MattersClient(client).mattersWorkspace();
 ```
 
+## 零后端纯前端 WorkspaceView 插件开发指南（HUD & 通用底座原语）
+
+如果只需要自定义仪表盘、自定义工作区视图、看板或换肤视图，**无需编写一行后端代码**，即可基于 AI Pier Core 通用原语完成完整交互：
+
+### 1. 通用底座契约一览
+
+| 层次                | 能力 / API                                            | 说明                                                                                                                                                                                                               |
+| ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 宿主上下文          | `ctx.createSdkClient()`                               | 直接返回满足 `PierWebSdkClient` 的鉴权客户端，零桥接、零类型断言直传 `usePierSessionHudState` / `usePierLeadRoster` / `usePierQuotaOverview` / `<PierLeadQuickDock>` / `<PierQuotaPanel>` / `<PierSessionOverlay>` |
+| 浮层返回栈          | `ctx.pushOverlayLayer(onDismiss)`                     | 接入桌面端 LIFO `Escape` 键栈与移动端返回手势，返回清理函数                                                                                                                                                        |
+| 实时事件流          | `ctx.onEvent(fn)` / `ctx.onPluginEvent(key, fn)`      | 复用宿主主 SSE 流，增量接收 `session.activity`、`turn.completed`、`session.read_cursors.updated` 与插件事件                                                                                                        |
+| 会话已读游标        | `GET/POST /api/sessions/read-cursors`                 | 每主体持久单调游标，`client.readSessionReadCursors()` / `client.markSessionsRead()`                                                                                                                                |
+| 会话拓扑只读投影    | `GET /api/sessions/topology`                          | 返回 `{ available, hasProvider, providerCount, reason?, items }`，按当前主体可见会话过滤并防原型污染                                                                                                               |
+| 额度概览能力探测    | `GET /api/quota/overview`                             | 返回 `{ items, available, hasProvider, supportedChannelCount, emptyReason? }`，精确区分 `no_provider` / `no_supported_channel` / `empty`                                                                           |
+| 活动工具与工作阶段  | `Session.activity.activeTool` + `classifyWorkPhase()` | 仅暴露 ≤64 字符脱敏工具名（零路径/参数/密钥）；`@ai-pier/sdk` 导出纯函数 `classifyWorkPhase(activeTool, focusText)` 返回 `'research' \| 'build' \| 'verify'`                                                       |
+| 每主体插件状态 KV   | `GET/PUT /api/plugins/:id/state`                      | SQLite/PostgreSQL 双对称持久化，按 `(principal_id, plugin_id)` 隔离，仅限已启用插件 ID，纯 JSON 对象且 UTF-8 ≤ 64 KB（超限 413，Share 访客 403）                                                                   |
+| HUD 原语与折叠 Dock | `@ai-pier/react` / `@ai-pier/vue`                     | `usePierSessionHudState` / `usePierLeadRoster` / `usePierQuotaOverview`（Vue 3 composables 零 React 依赖）、`<PierHudStrip>`、`<PierLeadQuickDock collapsible />`、`<PierQuotaPanel>`、`<PierSessionOverlay>`      |
+
+### 2. 可选插件能力感知、优雅降级与清晰告知
+
+某些能力（如会话分组拓扑、额度概览）强依赖是否启用了对应的可选扩展提供方。开发纯前端插件时必须遵循「**探测 → 降级控制 → 清晰告知**」三段范式：
+
+1. **探测能力元信息**：不要靠猜测或硬编码插件 ID 判断能力是否存在，而是直接消费 `SessionHudSnapshot`（`topologyHasProvider` / `topologyAvailable` / `topologyEmptyReason`）与 `QuotaOverviewSnapshot`（`quotaHasProvider` / `quotaAvailable` / `emptyReason`）。
+2. **优雅降级控制**：当 `topologyHasProvider === false` 时平滑降级为基础会话列表，隐藏无效的拓扑分组/主控筛选开关；当 `quotaHasProvider === false` 或 `emptyReason === 'no_supported_channel'` 时绝不渲染假的 `0%` 进度条或报错红条。
+3. **人话清晰告知**：`<PierLeadQuickDock>` 与 `<PierQuotaPanel>` 默认按 `no_provider` / `no_supported_channel` / `empty` 展示易懂的中英文引导；自定义空态可通过 `renderEmpty={(reason) => ...}`（React）或 `#empty="{ reason }"`（Vue 3）接收结构化 `reason`。
+
+### 3. `--pier-hud-*` 换肤 CSS 变量对照表
+
+在插件容器 `[data-pier-hud]` 上覆盖以下 CSS 变量即可完成整套 HUD 原语换肤（浅色与 `[data-pier-theme='dark']` / `[data-theme='dark']` 自动适配）：
+
+| CSS 变量                                         | 默认回退                                           | 用途                             |
+| ------------------------------------------------ | -------------------------------------------------- | -------------------------------- |
+| `--pier-hud-surface`                             | `var(--pier-surface)`                              | 卡片 / Dock / 面板主背景         |
+| `--pier-hud-surface-elevated`                    | `var(--pier-surface-elevated)`                     | 浮层 / 抬升面板背景              |
+| `--pier-hud-subtle-fill`                         | `var(--pier-subtle-fill)`                          | 徽章 / 次级提示框背景            |
+| `--pier-hud-hover-fill`                          | `var(--pier-hover-fill)`                           | 按钮与条目悬停背景               |
+| `--pier-hud-text` / `--pier-hud-muted`           | `var(--pier-text)` / `var(--pier-muted)`           | 主文本与次级辅助文案颜色         |
+| `--pier-hud-border` / `--pier-hud-border-strong` | `var(--pier-border)` / `var(--pier-border-strong)` | 常规边框与高亮边框               |
+| `--pier-hud-focus`                               | `var(--pier-focus)`                                | 键盘焦点环颜色                   |
+| `--pier-hud-waiting` / `-bg`                     | `var(--pier-warning)` / `-bg`                      | 待拍板（`waiting`）状态点与徽章  |
+| `--pier-hud-unread` / `-bg`                      | `var(--pier-success)` / `-bg`                      | 好了未读（`unread`）状态点与徽章 |
+| `--pier-hud-working` / `-bg`                     | `var(--pier-info)` / `-bg`                         | 干活中（`working`）状态点与徽章  |
+| `--pier-hud-cooldown` / `-bg`                    | `var(--pier-danger)` / `-bg`                       | 冷却中（`cooldown`）状态点与徽章 |
+| `--pier-hud-radius-sm` / `-md` / `-lg`           | `var(--pier-radius-*)`                             | 圆角层级                         |
+| `--pier-hud-shadow` / `-lg`                      | `var(--pier-shadow-md)` / `-lg`                    | 阴影层级                         |
+
+### 4. 纯前端自定义 WorkspaceView Starter 模板（约 150 行）
+
+目录结构仅需 `package.json` + `src/web.tsx`（纯前端 0 后端代码）：
+
+```json
+{
+  "name": "pier-plugin-studio-board",
+  "version": "0.1.0",
+  "type": "module",
+  "pierPlugin": {
+    "id": "studio-board",
+    "name": "Studio Board",
+    "version": "0.1.0",
+    "web": { "entryFile": "./dist/web.js", "cssFile": "./dist/web.css" }
+  },
+  "scripts": {
+    "build": "esbuild src/web.tsx --bundle --format=esm --platform=browser --outfile=dist/web.js"
+  }
+}
+```
+
+```tsx
+// src/web.tsx — 纯前端自定义风格 WorkspaceView 插件完整 Starter
+import { createRoot } from 'react-dom/client';
+import { useEffect, useState } from 'react';
+import type { PierWebPluginHost, PierWorkspaceViewContext } from '@ai-pier/core/plugin';
+import { classifyWorkPhase } from '@ai-pier/sdk';
+import {
+  PierLeadQuickDock,
+  PierQuotaPanel,
+  PierSessionOverlay,
+  usePierLeadRoster,
+  usePierQuotaOverview,
+} from '@ai-pier/react';
+import '@ai-pier/react/primitives.css';
+
+type BoardPrefs = {
+  dockCollapsed?: boolean;
+  compactQuota?: boolean;
+};
+
+const PLUGIN_ID = 'studio-board';
+
+function StudioBoardApp({ ctx }: { ctx: PierWorkspaceViewContext }) {
+  const [client] = useState(() => ctx.createSdkClient!());
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
+  const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
+
+  // 1) visibilitychange 零空转守卫：标签页隐藏时停止自定义动画/副定时器
+  useEffect(() => {
+    const onVisibility = () => setVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // 2) 零后端持久化：按当前登录主体读写 <= 64 KB JSON 偏好
+  useEffect(() => {
+    let alive = true;
+    void client
+      .readPluginState<BoardPrefs>(PLUGIN_ID)
+      .then((res) => {
+        if (alive && res.state?.dockCollapsed !== undefined) {
+          setCollapsed(Boolean(res.state.dockCollapsed));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [client]);
+
+  const handleCollapsedChange = (next: boolean) => {
+    setCollapsed(next);
+    void client.writePluginState<BoardPrefs>(PLUGIN_ID, { dockCollapsed: next }).catch(() => {});
+  };
+
+  // 3) 零桥接直传 ctx.createSdkClient()，自动消费已读游标、拓扑与能力状态
+  const quota = usePierQuotaOverview({ client, locale: ctx.locale, enabled: visible });
+  const roster = usePierLeadRoster({
+    client,
+    onEvent: ctx.onEvent,
+    quota: quota.controller,
+    enabled: visible,
+  });
+
+  return (
+    <div
+      data-pier-hud=""
+      data-pier-theme={ctx.theme}
+      style={{
+        display: 'grid',
+        gap: 12,
+        padding: 16,
+        ['--pier-hud-radius-md' as string]: '14px',
+      }}
+    >
+      {/* 4) 移动端一键折叠 Dock + 拓扑能力感知降级 */}
+      <PierLeadQuickDock
+        entries={roster.entries}
+        counts={roster.counts}
+        topologyHasProvider={roster.topologyHasProvider}
+        topologyEmptyReason={roster.topologyEmptyReason}
+        selectedSessionId={activeId ?? undefined}
+        collapsible
+        collapsed={collapsed}
+        onCollapsedChange={handleCollapsedChange}
+        onSelectSession={(id) => setActiveId(id)}
+        onMarkRead={(id) => roster.markRead(id)}
+        onMarkAllRead={(ids) => roster.markAllRead(ids)}
+        locale={ctx.locale}
+        theme={ctx.theme}
+      />
+
+      {/* 5) 业务卡片区：利用 activeTool + classifyWorkPhase 渲染零 Token 阶段标签 */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
+          gap: 10,
+        }}
+      >
+        {roster.entries.map((entry) => {
+          const phase = classifyWorkPhase(
+            entry.session.activity.activeTool,
+            entry.session.activity.focus?.text,
+          );
+          return (
+            <button
+              key={entry.id}
+              type="button"
+              onClick={() => setActiveId(entry.id)}
+              style={{ textAlign: 'left', padding: 12, borderRadius: 10 }}
+            >
+              <strong>{entry.session.customTitle || entry.session.title}</strong>
+              <div>
+                {entry.status} · {phase}
+                {entry.topology?.groupTitle ? ` · ${entry.topology.groupTitle}` : ''}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 6) 额度面板：无额度提供方或无支持通道时平滑降级为空态引导，绝不显示假 0% */}
+      <PierQuotaPanel
+        snapshot={quota}
+        sessions={roster.entries}
+        onSelectSession={(id) => setActiveId(id)}
+        onRefresh={() => quota.refresh()}
+        locale={ctx.locale}
+        theme={ctx.theme}
+        renderEmpty={(reason) => (
+          <div className="pier-hud-capability-hint">
+            {reason === 'no_provider'
+              ? '基础模式：启用额度扩展后可展示各通道剩余额度与重置倒计时。'
+              : '当前暂无可展示的额度快照。'}
+          </div>
+        )}
+      />
+
+      {/* 7) 最佳实践：将 <PierSessionOverlay> 挂在稳定顶层，绝不挂在会被快照重排卸载的子卡片树内 */}
+      <PierSessionOverlay
+        open={activeId !== null}
+        sessionId={activeId ?? ''}
+        client={client}
+        pushOverlayLayer={ctx.pushOverlayLayer}
+        theme={ctx.theme}
+        locale={ctx.locale}
+        onClose={() => setActiveId(null)}
+      />
+    </div>
+  );
+}
+
+export function register(host: PierWebPluginHost) {
+  return host.registerWorkspaceView({
+    id: PLUGIN_ID,
+    title: { zh: '工作台看板', en: 'Studio Board' },
+    placement: 'primary',
+    mount(container, ctx) {
+      const root = createRoot(container);
+      root.render(<StudioBoardApp ctx={ctx} />);
+      return {
+        update(nextCtx) {
+          root.render(<StudioBoardApp ctx={nextCtx} />);
+        },
+        dispose() {
+          root.unmount();
+        },
+      };
+    },
+  });
+}
+```
+
+本地打包与安装调试命令：
+
+```bash
+pnpm run build
+pier plugin install ./
+pier daemon restart
+```
+
+> **关键防坑提示**：务必将 `<PierSessionOverlay />` 挂载在视图根组件（如上例 `StudioBoardApp` 顶层），**不要**挂在会随 `roster.entries` 快照排序重排或筛选切换而被卸载的子卡片组件内部；否则会话状态变化触发卡片重排时，浮层会意外销毁并丢失草稿输入与返回栈状态。
+
 嵌入式 Hub 只使用显式传入的插件。源码运行前执行 `pnpm build`。插件只依赖公开包与通用库。执行 `pnpm pack:distribution` 生成独立压缩包，包含 Node ESM、声明、浏览器资源、Skill、README 和许可证。发布前用空目录验证无插件、安装、重启后直接访问、两种工具权限、访客隔离、卸载、旧数据迁移，以及桌面端与移动端浅/深色真实截图目视检查。

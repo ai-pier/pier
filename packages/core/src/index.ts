@@ -37,6 +37,8 @@ export * from './routing-constants.ts';
 export * from './cron-parser.ts';
 export * from './cron-timezone.ts';
 export * from './succession.ts';
+export * from './topology.ts';
+export * from './activity-tool.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
@@ -103,11 +105,18 @@ export interface Activity {
   /** Current native phase. Its clock may start later than the running turn. */
   focus?: { text: string; since?: string };
   /**
+   * Sanitized active tool name while the session is running (max 64 chars).
+   * Never includes tool arguments, file paths, or credentials.
+   */
+  activeTool?: string;
+  /**
    * Outstanding subagents/background tasks/timers/threads. Unlike `state`, this
    * survives an idle main turn: the reply can be finished while a spawned actor
    * is still running. Empty/absent means nothing is being waited on.
    */
   waiting?: readonly ActivityWaitItem[];
+  /** Number of durable messages currently queued or dispatching for this session (omitted when 0). */
+  queuedCount?: number;
 }
 export type StepStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface FileChange {
@@ -246,6 +255,12 @@ export interface Session extends NativeSession {
   activity: Activity;
   /** Structured failure fact derived from the latest failed turn outcome, when applicable. */
   lastFailure?: SessionTurnFailure;
+  /** ISO timestamp of the latest observed `turn.completed` event for this session. */
+  lastCompletedAt?: string;
+  /** Last known model identifier selected for this session, when observed by the host. */
+  model?: string;
+  /** Last known reasoning effort selected for this session, when observed by the host. */
+  effort?: string;
   id: string;
   agent: Agent;
   agentLabel?: string;
@@ -345,6 +360,8 @@ export type EventKind =
   | 'session.activity'
   | 'session.failed'
   | 'session.removed'
+  | 'session.read_cursors.updated'
+  | 'session.queue.changed'
   | 'transcript.changed'
   | 'message.added'
   | 'message.started'

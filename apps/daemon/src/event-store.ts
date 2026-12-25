@@ -548,6 +548,21 @@ export class EventStore {
         } as PierEvent,
       }));
   }
+  lastCompletedTimestamps(): Map<string, string> {
+    const rows = this.db
+      .prepare(
+        `SELECT session, MAX(at) AS last_at
+         FROM events
+         WHERE json_extract(payload, '$.type') = 'turn.completed' AND session != ''
+         GROUP BY session`,
+      )
+      .all() as Array<{ session?: string; last_at?: string }>;
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      if (row.session && row.last_at) map.set(String(row.session), String(row.last_at));
+    }
+    return map;
+  }
   async withCollectorLock<T>(
     fn: () => Promise<T>,
   ): Promise<{ acquired: true; value: T } | { acquired: false }> {
