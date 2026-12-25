@@ -56,6 +56,18 @@
   --pw-accent-ink: #fde68a;
 }
 
+.pw-root[data-skin='raft'] {
+  --pw-accent: #0284c7;
+  --pw-accent-soft: rgba(2, 132, 199, 0.15);
+  --pw-accent-ink: #0369a1;
+}
+
+.pw-root[data-skin='raft'][data-theme='dark'] {
+  --pw-accent: #22d3ee;
+  --pw-accent-soft: rgba(34, 211, 238, 0.16);
+  --pw-accent-ink: #67e8f9;
+}
+
 .pw-hud {
   display: flex;
   align-items: center;

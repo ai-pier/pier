@@ -1,9 +1,10 @@
-import type {
-  WorldBuilding,
-  WorldFeedEvent,
-  WorldSkin,
-  WorldSnapshot,
-  WorldWorker,
+import {
+  formatFeedEventLabel,
+  type WorldBuilding,
+  type WorldFeedEvent,
+  type WorldSkin,
+  type WorldSnapshot,
+  type WorldWorker,
 } from '../model.ts';
 import {
   isoToScreen,
@@ -11,6 +12,7 @@ import {
   screenToIso,
   type GridCoord,
   type IsoCamera,
+  type ScreenPoint,
 } from './iso-math.ts';
 import type { WorldEffectsPool } from './particle-pool.ts';
 import {
@@ -224,6 +226,7 @@ export function spawnFeedFloaters(input: {
   isEn: boolean;
   showFloatingText: boolean;
   effects: WorldEffectsPool;
+  anchorToScreen?(building: WorldBuilding): ScreenPoint;
 }): Set<string> {
   const {
     events,
@@ -237,6 +240,7 @@ export function spawnFeedFloaters(input: {
     isEn,
     showFloatingText,
     effects,
+    anchorToScreen,
   } = input;
   if (!showFloatingText) {
     for (const ev of events) seenIds.add(ev.id);
@@ -256,15 +260,11 @@ export function spawnFeedFloaters(input: {
       (ev.sessionId
         ? snapshot?.buildings.find((b) => b.workers.some((w) => w.sessionId === ev.sessionId))
         : undefined) ?? snapshot?.buildings[0];
-    const pt = isoToScreen(building?.gridX ?? 4, building?.gridY ?? 4, camera, width, height);
-    const text =
-      skin === 'cyber'
-        ? isEn
-          ? ev.labelCyberEn
-          : ev.labelCyberZh
-        : isEn
-          ? ev.labelFarmEn
-          : ev.labelFarmZh;
+    const pt =
+      building && anchorToScreen
+        ? anchorToScreen(building)
+        : isoToScreen(building?.gridX ?? 4, building?.gridY ?? 4, camera, width, height);
+    const text = formatFeedEventLabel(ev, skin, isEn);
 
     effects.spawnFloater({
       x: pt.x,
@@ -277,7 +277,7 @@ export function spawnFeedFloaters(input: {
     for (let i = 0; i < 6; i += 1) {
       const angle = (Math.PI * 2 * i) / 6;
       effects.spawnParticle({
-        kind: skin === 'farm' ? 'coin' : 'spark',
+        kind: skin === 'raft' ? 'bubble' : skin === 'farm' ? 'coin' : 'spark',
         x: pt.x,
         y: pt.y - 36 * camera.zoom,
         vx: Math.cos(angle) * 28,

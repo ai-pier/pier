@@ -8,7 +8,7 @@ export const WORLD_MAX_TOTAL_WORKERS = 48;
 export const WORLD_MAX_FEED_EVENTS = 40;
 export const WORLD_MAX_TRACKED_QUEUES = 500;
 
-export const worldSkins = ['cyber', 'farm'] as const;
+export const worldSkins = ['cyber', 'farm', 'raft'] as const;
 export type WorldSkin = (typeof worldSkins)[number];
 
 export const worldWorkerStates = ['working', 'approval', 'cooldown', 'failed', 'idle'] as const;
@@ -78,6 +78,8 @@ export interface WorldAchievementDef {
   cyberTitleEn: string;
   farmTitleZh: string;
   farmTitleEn: string;
+  raftTitleZh: string;
+  raftTitleEn: string;
   descZh: string;
   descEn: string;
   xpReward: number;
@@ -133,6 +135,8 @@ export interface WorldBuildingTierDef {
   cyberEn: string;
   farmZh: string;
   farmEn: string;
+  raftZh: string;
+  raftEn: string;
 }
 
 export const WORLD_BUILDING_TIERS: readonly WorldBuildingTierDef[] = [
@@ -143,6 +147,8 @@ export const WORLD_BUILDING_TIERS: readonly WorldBuildingTierDef[] = [
     cyberEn: 'Outpost Pod',
     farmZh: '森林小木屋',
     farmEn: 'Timber Cabin',
+    raftZh: '破木浮板',
+    raftEn: 'Driftwood Plank',
   },
   {
     level: 2,
@@ -151,6 +157,8 @@ export const WORLD_BUILDING_TIERS: readonly WorldBuildingTierDef[] = [
     cyberEn: 'Pulse Tech Lab',
     farmZh: '红砖街角咖啡屋',
     farmEn: 'Corner Brick Cafe',
+    raftZh: '铁皮拾荒坞',
+    raftEn: 'Salvage Dock',
   },
   {
     level: 3,
@@ -159,6 +167,8 @@ export const WORLD_BUILDING_TIERS: readonly WorldBuildingTierDef[] = [
     cyberEn: 'Cyber Neon Foundry',
     farmZh: '二层露台烘焙坊',
     farmEn: 'Terrace Bakery',
+    raftZh: '海上净水工坊',
+    raftEn: 'Purifier Deck',
   },
   {
     level: 4,
@@ -167,11 +177,61 @@ export const WORLD_BUILDING_TIERS: readonly WorldBuildingTierDef[] = [
     cyberEn: 'Quantum Citadel',
     farmZh: '阳光风车庄园',
     farmEn: 'Windmill Manor',
+    raftZh: '钢铁海景方舟',
+    raftEn: 'Steel Sea Ark',
   },
 ] as const;
 
 export function getBuildingTierDef(level: 1 | 2 | 3 | 4): WorldBuildingTierDef {
   return WORLD_BUILDING_TIERS[Math.max(0, Math.min(3, level - 1))]!;
+}
+
+export function getBuildingTierName(
+  tier: WorldBuildingTierDef,
+  skin: WorldSkin,
+  isEn: boolean,
+): string {
+  if (skin === 'cyber') return isEn ? tier.cyberEn : tier.cyberZh;
+  if (skin === 'farm') return isEn ? tier.farmEn : tier.farmZh;
+  return isEn ? tier.raftEn : tier.raftZh;
+}
+
+export function getAchievementTitle(
+  item: WorldAchievementDef,
+  skin: WorldSkin,
+  isEn: boolean,
+): string {
+  if (skin === 'cyber') return isEn ? item.cyberTitleEn : item.cyberTitleZh;
+  if (skin === 'farm') return isEn ? item.farmTitleEn : item.farmTitleZh;
+  return isEn ? item.raftTitleEn : item.raftTitleZh;
+}
+
+export function formatFeedEventLabel(ev: WorldFeedEvent, skin: WorldSkin, isEn: boolean): string {
+  if (skin === 'cyber') return isEn ? ev.labelCyberEn : ev.labelCyberZh;
+  if (skin === 'farm') return isEn ? ev.labelFarmEn : ev.labelFarmZh;
+  if (ev.kind === 'turn_completed') {
+    return isEn
+      ? `+${ev.creditsDelta || 15} Water · Fresh Purifier Batch`
+      : `+${ev.creditsDelta || 15} 淡水 · 滤出纯净水`;
+  }
+  if (ev.kind === 'approval_resolved') {
+    return isEn
+      ? `+${ev.creditsDelta || 30} Water · Captain Cleared Gate`
+      : `+${ev.creditsDelta || 30} 淡水 · 船长开闸放行`;
+  }
+  if (ev.kind === 'session_created') {
+    return isEn ? '+35 XP · New Deckhand Aboard' : '+35 XP · 新船员登筏';
+  }
+  if (ev.kind === 'quota_cooldown') {
+    return isEn ? 'Purifier Filter Overheated' : '海水滤芯过热冷却中';
+  }
+  if (ev.kind === 'message_queued') {
+    return isEn ? 'Drifting Crate Queued' : '漂流物资箱入队待捞';
+  }
+  if (ev.kind === 'level_up') {
+    return isEn ? 'Ocean Ark Upgraded!' : '海上方舟扩建升级！';
+  }
+  return isEn ? ev.labelFarmEn : ev.labelFarmZh;
 }
 
 export interface WorldBuilding {
@@ -286,6 +346,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'First Ignition',
     farmTitleZh: '第一杯手冲',
     farmTitleEn: 'First Pour-Over',
+    raftTitleZh: '第一桶淡水',
+    raftTitleEn: 'First Fresh Water',
     descZh: '完成第 1 次 Agent 回合产出',
     descEn: 'Complete your first agent turn',
     xpReward: 50,
@@ -297,6 +359,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Parallel Matrix',
     farmTitleZh: '满座咖啡馆',
     farmTitleEn: 'Full House Cafe',
+    raftTitleZh: '全员捞物资',
+    raftTitleEn: 'All Hands Salvaging',
     descZh: '同时有 3 位及以上角色在工坊中协作运行',
     descEn: 'Have 3 or more active workers running simultaneously',
     xpReward: 100,
@@ -308,6 +372,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Command Decider',
     farmTitleZh: '五星主理人',
     farmTitleEn: 'Five-Star Host',
+    raftTitleZh: '船长果断开闸',
+    raftTitleEn: 'Captain Decider',
     descZh: '累计响应并处理 3 次审批或待介入指令',
     descEn: 'Resolve 3 approval or human-attention prompts',
     xpReward: 120,
@@ -319,6 +385,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Base Architect',
     farmTitleZh: '小镇规划师',
     farmTitleEn: 'Town Planner',
+    raftTitleZh: '木筏扩建大师',
+    raftTitleEn: 'Raft Shipwright',
     descZh: '累计新启 5 个任务会话或自定义一次建筑布局',
     descEn: 'Create 5 sessions or customize your world layout',
     xpReward: 90,
@@ -330,6 +398,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Ten Shipments',
     farmTitleZh: '金牌烘焙日',
     farmTitleEn: 'Golden Roast Day',
+    raftTitleZh: '十桶纯净水',
+    raftTitleEn: 'Ten Pure Barrels',
     descZh: '累计完成 10 次有效产出回合',
     descEn: 'Complete 10 productive turns',
     xpReward: 160,
@@ -341,6 +411,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Coolant Master',
     farmTitleZh: '慢火烘焙',
     farmTitleEn: 'Slow Roast',
+    raftTitleZh: '滤芯冷静',
+    raftTitleEn: 'Filter Cooldown Pro',
     descZh: '稳健渡过一次额度冷却倒计时',
     descEn: 'Weather a quota cooldown timer gracefully',
     xpReward: 80,
@@ -352,8 +424,10 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Dual-World Traveler',
     farmTitleZh: '跨界店长',
     farmTitleEn: 'World Hopper',
-    descZh: '体验赛博工坊与田园咖啡馆双主题切换',
-    descEn: 'Switch between Cyber Foundry and Sunny Cafe skins',
+    raftTitleZh: '跨海领航者',
+    raftTitleEn: 'Realm Navigator',
+    descZh: '体验多主题世界一键切换',
+    descEn: 'Switch between multiple world skins',
     xpReward: 60,
   },
   {
@@ -363,6 +437,8 @@ export const WORLD_ACHIEVEMENTS: readonly WorldAchievementDef[] = [
     cyberTitleEn: 'Citadel Commander',
     farmTitleZh: '田园大庄园主',
     farmTitleEn: 'Grand Estate Owner',
+    raftTitleZh: '海上方舟之王',
+    raftTitleEn: 'Ocean Ark Sovereign',
     descZh: '将世界繁荣等级提升至 Lv.5',
     descEn: 'Reach World Level 5',
     xpReward: 250,
@@ -375,6 +451,8 @@ const LEVEL_RANKS: ReadonlyArray<{
   cyberEn: string;
   farmZh: string;
   farmEn: string;
+  raftZh: string;
+  raftEn: string;
 }> = [
   {
     minLevel: 1,
@@ -382,6 +460,8 @@ const LEVEL_RANKS: ReadonlyArray<{
     cyberEn: 'Micro Outpost',
     farmZh: '街角咖啡摊',
     farmEn: 'Corner Stand',
+    raftZh: '求生破木筏',
+    raftEn: 'Driftwood Raft',
   },
   {
     minLevel: 3,
@@ -389,6 +469,8 @@ const LEVEL_RANKS: ReadonlyArray<{
     cyberEn: 'Pulse Workshop',
     farmZh: '阳光咖啡屋',
     farmEn: 'Sunny Cafe',
+    raftZh: '拾荒滤水台',
+    raftEn: 'Salvage Purifier',
   },
   {
     minLevel: 5,
@@ -396,6 +478,8 @@ const LEVEL_RANKS: ReadonlyArray<{
     cyberEn: 'Starport Base',
     farmZh: '风车烘焙庄园',
     farmEn: 'Windmill Manor',
+    raftZh: '海上净水堡垒',
+    raftEn: 'Ocean Purifier Fort',
   },
   {
     minLevel: 8,
@@ -403,6 +487,8 @@ const LEVEL_RANKS: ReadonlyArray<{
     cyberEn: 'Quantum Citadel',
     farmZh: '丰收田园小镇',
     farmEn: 'Harvest Village',
+    raftZh: '钢铁海景方舟',
+    raftEn: 'Steel Ocean Ark',
   },
   {
     minLevel: 12,
@@ -410,6 +496,8 @@ const LEVEL_RANKS: ReadonlyArray<{
     cyberEn: 'Orbital Nexus',
     farmZh: '传奇牧场王国',
     farmEn: 'Dreamland Estate',
+    raftZh: '深海浮城母舰',
+    raftEn: 'Pelagic Megacity',
   },
 ];
 
@@ -428,8 +516,8 @@ export function computeLevelInfo(totalXp: number): WorldLevelInfo {
       const rank = findRank(level);
       return {
         level,
-        titleZh: { cyber: rank.cyberZh, farm: rank.farmZh },
-        titleEn: { cyber: rank.cyberEn, farm: rank.farmEn },
+        titleZh: { cyber: rank.cyberZh, farm: rank.farmZh, raft: rank.raftZh },
+        titleEn: { cyber: rank.cyberEn, farm: rank.farmEn, raft: rank.raftEn },
         totalXp: xp,
         currentLevelXp: remaining,
         nextLevelXp: need,
@@ -442,8 +530,8 @@ export function computeLevelInfo(totalXp: number): WorldLevelInfo {
   const top = findRank(level);
   return {
     level,
-    titleZh: { cyber: top.cyberZh, farm: top.farmZh },
-    titleEn: { cyber: top.cyberEn, farm: top.farmEn },
+    titleZh: { cyber: top.cyberZh, farm: top.farmZh, raft: top.raftZh },
+    titleEn: { cyber: top.cyberEn, farm: top.farmEn, raft: top.raftEn },
     totalXp: xp,
     currentLevelXp: remaining,
     nextLevelXp: xpRequiredForLevel(level),

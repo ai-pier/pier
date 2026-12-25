@@ -35,10 +35,14 @@ export interface RuntimeArchetypeDef {
   cyberRoleEn: string;
   farmRoleZh: string;
   farmRoleEn: string;
+  raftRoleZh: string;
+  raftRoleEn: string;
   cyberGearZh: string;
   cyberGearEn: string;
   farmGearZh: string;
   farmGearEn: string;
+  raftGearZh: string;
+  raftGearEn: string;
 }
 
 export interface ModelVisualProfile {
@@ -98,10 +102,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Starport Navigator',
       farmRoleZh: '庄园主理人',
       farmRoleEn: 'Estate Curator',
+      raftRoleZh: '方舟船长',
+      raftRoleEn: 'Ark Captain',
       cyberGearZh: '紫金宇航头盔 · 全息星盘',
       cyberGearEn: 'Violet Visor · Star Compass',
       farmGearZh: '向日葵草帽 · 园艺花篮',
       farmGearEn: 'Sunhat · Garden Basket',
+      raftGearZh: '白色船长帽 · 黄铜望远镜',
+      raftGearEn: 'Captain Cap · Brass Spyglass',
     },
     claude: {
       id: 'claude',
@@ -110,10 +118,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Systems Archivist',
       farmRoleZh: '手冲咖啡大师',
       farmRoleEn: 'Pour-Over Barista',
+      raftRoleZh: '净水工程师',
+      raftRoleEn: 'Purifier Engineer',
       cyberGearZh: '光导兜帽 · 逻辑魔方',
       cyberGearEn: 'Circuit Hood · Logic Cube',
       farmGearZh: '焦糖皮围裙 · 细口铜壶',
       farmGearEn: 'Caramel Apron · Copper Kettle',
+      raftGearZh: '防溅护目镜 · 滤水阀门扳手',
+      raftGearEn: 'Splash Goggles · Filter Flask',
     },
     codex: {
       id: 'codex',
@@ -122,10 +134,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Mech Fabricator',
       farmRoleZh: '柴火烘焙师',
       farmRoleEn: 'Artisan Baker',
+      raftRoleZh: '甲板焊工',
+      raftRoleEn: 'Hull Welder',
       cyberGearZh: '天蓝护目盔 · 等离子焊枪',
       cyberGearEn: 'Weld Helmet · Arc Welder',
       farmGearZh: '高筒厨师帽 · 羊角面包盘',
       farmGearEn: 'Chef Toque · Croissant Tray',
+      raftGearZh: '铁皮焊工盔 · 铆钉焊枪',
+      raftGearEn: 'Steel Mask · Rivet Torch',
     },
     acp: {
       id: 'acp',
@@ -134,10 +150,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Protocol Courier',
       farmRoleZh: '鲜花邮差',
       farmRoleEn: 'Blossom Postman',
+      raftRoleZh: '信号通讯兵',
+      raftRoleEn: 'Signal Mate',
       cyberGearZh: '双天线耳麦 · 光纤信标箱',
       cyberGearEn: 'Dual-Antenna Comms · Relay Case',
       farmGearZh: '邮差报童帽 · 雏菊帆布包',
       farmGearEn: 'Newsboy Cap · Daisy Satchel',
+      raftGearZh: '明黄雨衣兜帽 · 航海信号旗',
+      raftGearEn: 'Rain Hood · Signal Flag',
     },
     pi: {
       id: 'pi',
@@ -146,10 +166,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Micro-Core Tinker',
       farmRoleZh: '森林采蜜员',
       farmRoleEn: 'Meadow Beekeeper',
+      raftRoleZh: '抓钩拾荒手',
+      raftRoleEn: 'Hook Scavenger',
       cyberGearZh: '头灯工装帽 · 精密扳手',
       cyberGearEn: 'Headlamp Cap · Core Wrench',
       farmGearZh: '背带遮阳帽 · 琥珀蜂蜜罐',
       farmGearEn: 'Overalls Hat · Honey Jar',
+      raftGearZh: '草编渔夫帽 · 抛射打捞抓钩',
+      raftGearEn: 'Angler Hat · Grappling Hook',
     },
     zcode: {
       id: 'zcode',
@@ -158,10 +182,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Quantum Hacker',
       farmRoleZh: '温室花艺师',
       farmRoleEn: 'Greenhouse Botanist',
+      raftRoleZh: '深海潜水员',
+      raftRoleEn: 'Deep-Sea Diver',
       cyberGearZh: '霓虹连帽衫 · 悬浮键盘',
       cyberGearEn: 'Neon Hoodie · Holo Keyboard',
       farmGearZh: '森绿花艺裙 · 复古铜喷壶',
       farmGearEn: 'Botanist Apron · Watering Can',
+      raftGearZh: '复古黄铜潜盔 · 气泡氧气瓶',
+      raftGearEn: 'Brass Dive Helm · Air Tank',
     },
     custom: {
       id: 'custom',
@@ -170,10 +198,14 @@ export const RUNTIME_ARCHETYPE_CATALOG: Readonly<Record<RuntimeArchetypeId, Runt
       cyberRoleEn: 'Frontier Specialist',
       farmRoleZh: '小镇旅人帮手',
       farmRoleEn: 'Village Helper',
+      raftRoleZh: '漂流探险家',
+      raftRoleEn: 'Ocean Drifter',
       cyberGearZh: '定制脉冲徽章 · 专属模块',
       cyberGearEn: 'Custom Pulse Crest · Rig',
       farmGearZh: '手织彩色领巾 · 田园工具包',
       farmGearEn: 'Woven Scarf · Craft Satchel',
+      raftGearZh: '海魂条纹衫 · 橙色救生圈',
+      raftGearEn: 'Sailor Stripes · Life Buoy',
     },
   };
 
@@ -374,18 +406,26 @@ export function resolveCharacterIdentity(input: {
       ? input.isEn
         ? def.cyberRoleEn
         : def.cyberRoleZh
-      : input.isEn
-        ? def.farmRoleEn
-        : def.farmRoleZh;
+      : input.skin === 'farm'
+        ? input.isEn
+          ? def.farmRoleEn
+          : def.farmRoleZh
+        : input.isEn
+          ? def.raftRoleEn
+          : def.raftRoleZh;
 
   const runtimeGearSummary =
     input.skin === 'cyber'
       ? input.isEn
         ? def.cyberGearEn
         : def.cyberGearZh
-      : input.isEn
-        ? def.farmGearEn
-        : def.farmGearZh;
+      : input.skin === 'farm'
+        ? input.isEn
+          ? def.farmGearEn
+          : def.farmGearZh
+        : input.isEn
+          ? def.raftGearEn
+          : def.raftGearZh;
 
   const model = resolveModelVisualProfile(input.model, input.modelLabel, input.effort);
   const isLeadFlag = input.role === 'lead' ? 'L' : 'W';

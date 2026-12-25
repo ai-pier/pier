@@ -40,7 +40,12 @@ export function registerCli(ctx: PierPluginCliContext): void {
           return;
         }
         const rank = snap.level.titleZh[snap.profile.skin];
-        const skinLabel = snap.profile.skin === 'cyber' ? '赛博工坊 (cyber)' : '田园咖啡馆 (farm)';
+        const skinLabel =
+          snap.profile.skin === 'cyber'
+            ? '赛博工坊 (cyber)'
+            : snap.profile.skin === 'farm'
+              ? '田园咖啡馆 (farm)'
+              : '海上方舟 · 滤水逆袭 (raft)';
         console.log(`Pier World · Lv.${snap.level.level} ${rank} [${skinLabel}]`);
         console.log(
           `XP: ${snap.profile.xp} (${snap.level.currentLevelXp}/${snap.level.nextLevelXp}) · Credits: ${snap.profile.credits} · Streak: ${snap.profile.streakDays}d`,
@@ -58,7 +63,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   root
     .command('skin <skin>')
-    .description('Switch Pier World visual skin (cyber | farm)')
+    .description('Switch Pier World visual skin (cyber | farm | raft)')
     .action(async (skinArg: string) => {
       try {
         if (!worldSkins.includes(skinArg as WorldSkin)) {

@@ -1,9 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PierClient } from '@ai-pier/sdk';
 import { PierSessionEmbed } from '@ai-pier/react';
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
-import { getSkinCopy } from './themes.ts';
 import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
 interface WorldSessionOverlayProps {
@@ -14,7 +13,6 @@ interface WorldSessionOverlayProps {
   isEn: boolean;
   onBack(): void;
   onClose(): void;
-  onPopoutNative?(sessionId: string): void;
   onActionSettled(): void;
 }
 
@@ -31,6 +29,11 @@ function readHostAuthToken(): string | undefined {
   }
 }
 
+interface WorldHistoryState {
+  pierWorldOverlay?: boolean;
+  [key: string]: unknown;
+}
+
 export function WorldSessionOverlay({
   building,
   worker,
@@ -39,11 +42,13 @@ export function WorldSessionOverlay({
   isEn,
   onBack,
   onClose,
-  onPopoutNative,
   onActionSettled,
 }: WorldSessionOverlayProps) {
-  const copy = getSkinCopy(skin, isEn);
-  const [expanded, setExpanded] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const pushedHistoryRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   const identity = useMemo(
     () =>
       resolveCharacterIdentity({
@@ -57,6 +62,56 @@ export function WorldSessionOverlay({
       }),
     [worker.agent, worker.role, worker.model, worker.modelLabel, worker.effort, skin, isEn],
   );
+
+  // Keep browser/mobile Back gestures inside Pier World instead of jumping out of the game.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const current = (window.history.state ?? {}) as WorldHistoryState;
+    if (!current.pierWorldOverlay) {
+      window.history.pushState({ ...current, pierWorldOverlay: true }, '');
+      pushedHistoryRef.current = true;
+    }
+    const handlePopState = () => {
+      pushedHistoryRef.current = false;
+      onCloseRef.current();
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setFullscreen((wasFull) => {
+          if (wasFull) return false;
+          onCloseRef.current();
+          return false;
+        });
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('keydown', handleKeyDown);
+      if (pushedHistoryRef.current) {
+        pushedHistoryRef.current = false;
+        const top = (window.history.state ?? {}) as WorldHistoryState;
+        if (top.pierWorldOverlay) {
+          window.history.back();
+        }
+      }
+    };
+  }, []);
+
+  const dismissOverlay = useCallback((action: () => void) => {
+    if (pushedHistoryRef.current) {
+      pushedHistoryRef.current = false;
+      const top = (window.history.state ?? {}) as WorldHistoryState;
+      if (top.pierWorldOverlay) {
+        // Strip our marker cleanly without triggering an extra navigation exit.
+        const next = { ...top };
+        delete next.pierWorldOverlay;
+        window.history.replaceState(next, '');
+      }
+    }
+    action();
+  }, []);
 
   const embedClient = useMemo(() => {
     const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
@@ -74,17 +129,25 @@ export function WorldSessionOverlay({
     <section
       className="pw-session-panel"
       data-testid="world-session-panel"
-      data-expanded={expanded ? 'true' : undefined}
+      data-fullscreen={fullscreen ? 'true' : undefined}
       aria-label={worker.title}
     >
       <header className="pw-sp-head">
         <button
           type="button"
-          className="pw-icon-btn"
+          className="pw-icon-btn pw-sp-back-btn"
           data-testid="world-session-back"
-          onClick={onBack}
-          title={isEn ? 'Back to building' : '返回建筑成员列表'}
-          aria-label={isEn ? 'Back to building' : '返回建筑'}
+          onClick={() => dismissOverlay(fullscreen ? onClose : onBack)}
+          title={
+            fullscreen
+              ? isEn
+                ? 'Back to Pier World'
+                : '返回游戏地图'
+              : isEn
+                ? 'Back to building'
+                : '返回建筑成员列表'
+          }
+          aria-label={isEn ? 'Back to game' : '返回游戏'}
         >
           ←
         </button>
@@ -114,32 +177,28 @@ export function WorldSessionOverlay({
         <div className="pw-sp-actions">
           <button
             type="button"
-            className="pw-icon-btn pw-sp-expand-btn"
-            onClick={() => setExpanded((prev) => !prev)}
+            className="pw-icon-btn"
+            data-testid="world-session-fullscreen"
+            onClick={() => setFullscreen((prev) => !prev)}
             title={
-              expanded ? (isEn ? 'Compact width' : '收窄面板') : isEn ? 'Wider view' : '加宽面板'
+              fullscreen
+                ? isEn
+                  ? 'Exit fullscreen (stay in game)'
+                  : '恢复游戏内浮窗'
+                : isEn
+                  ? 'Fullscreen session (stay in game)'
+                  : '全屏完整会话（不跳出游戏）'
             }
-            aria-label={isEn ? 'Toggle width' : '切换宽度'}
+            aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen session'}
           >
-            {expanded ? '⇥' : '⇤'}
+            {fullscreen ? '⤡' : '⤢'}
           </button>
-          {onPopoutNative ? (
-            <button
-              type="button"
-              className="pw-icon-btn"
-              data-testid="world-session-popout"
-              onClick={() => onPopoutNative(worker.sessionId)}
-              title={isEn ? 'Open full thread view' : '在完整会话视图打开'}
-              aria-label={isEn ? 'Open full thread' : '打开完整会话'}
-            >
-              ↗
-            </button>
-          ) : null}
           <button
             type="button"
             className="pw-icon-btn"
             data-testid="world-session-close"
-            onClick={onClose}
+            onClick={() => dismissOverlay(onClose)}
+            title={isEn ? 'Back to game map' : '返回游戏地图'}
             aria-label={isEn ? 'Close panel' : '关闭面板'}
           >
             ×

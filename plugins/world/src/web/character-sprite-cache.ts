@@ -6,6 +6,7 @@ import type {
 import type { WorldSkin } from '../model.ts';
 import { drawCyberRuntimeCharacter } from './character-art-cyber.ts';
 import { drawFarmRuntimeCharacter } from './character-art-farm.ts';
+import { drawRaftRuntimeCharacter } from './character-art-raft.ts';
 
 export const CHAR_SPRITE_LOGICAL_W = 56;
 export const CHAR_SPRITE_LOGICAL_H = 64;
@@ -207,8 +208,16 @@ export function getCompositedCharacterSprite(
       identity.runtimeHashVariant,
       isLead,
     );
-  } else {
+  } else if (skin === 'farm') {
     drawFarmRuntimeCharacter(
+      ctx,
+      identity.runtimeId,
+      identity.runtimeColor,
+      identity.runtimeHashVariant,
+      isLead,
+    );
+  } else {
+    drawRaftRuntimeCharacter(
       ctx,
       identity.runtimeId,
       identity.runtimeColor,

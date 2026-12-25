@@ -93,7 +93,8 @@ function normalizeOwnerId(ownerId?: string): string {
 }
 
 function normalizeSkin(raw: string): WorldSkin {
-  return raw === 'farm' ? 'farm' : 'cyber';
+  if (raw === 'farm' || raw === 'raft') return raw;
+  return 'cyber';
 }
 
 function mapProfileRow(row: ProfileRow): WorldProfile {

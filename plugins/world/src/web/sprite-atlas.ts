@@ -50,8 +50,12 @@ export function drawAtlasSprite(
   ctx.restore();
 }
 
-export function buildingSpriteId(skin: 'cyber' | 'farm', level: 1 | 2 | 3 | 4): WorldSpriteId {
-  return `${skin}_lv${level}` as WorldSpriteId;
+export function buildingSpriteId(
+  skin: 'cyber' | 'farm' | 'raft',
+  level: 1 | 2 | 3 | 4,
+): WorldSpriteId {
+  const base = skin === 'farm' ? 'farm' : 'cyber';
+  return `${base}_lv${level}` as WorldSpriteId;
 }
 
 export function characterSpriteId(

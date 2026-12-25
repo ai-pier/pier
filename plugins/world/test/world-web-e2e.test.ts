@@ -332,7 +332,7 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
     name: string;
     viewport: { width: number; height: number };
     theme: 'light' | 'dark';
-    skin: 'cyber' | 'farm';
+    skin: 'cyber' | 'farm' | 'raft';
   }> = [
     {
       name: 'desktop-dark-cyber',
@@ -347,16 +347,28 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       skin: 'farm',
     },
     {
+      name: 'desktop-light-raft',
+      viewport: { width: 1280, height: 800 },
+      theme: 'light',
+      skin: 'raft',
+    },
+    {
+      name: 'desktop-dark-raft',
+      viewport: { width: 1280, height: 800 },
+      theme: 'dark',
+      skin: 'raft',
+    },
+    {
       name: 'mobile-dark-cyber',
       viewport: { width: 390, height: 844 },
       theme: 'dark',
       skin: 'cyber',
     },
     {
-      name: 'mobile-light-farm',
+      name: 'mobile-light-raft',
       viewport: { width: 390, height: 844 },
       theme: 'light',
-      skin: 'farm',
+      skin: 'raft',
     },
   ];
 
@@ -483,7 +495,25 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         receipt.queued === true || mock.sentOrders.some((o) => o.text === 'Ship it now!'),
         'expected in-world command to either queue cleanly or dispatch immediately',
       );
-      await page.locator('[data-testid="world-session-close"]').click();
+      // Verify Fullscreen toggle stays inside ?view=world:world AND browser Back returns directly to the game!
+      await page.locator('[data-testid="world-session-fullscreen"]').click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="world-session-panel"]')
+            ?.getAttribute('data-fullscreen') === 'true',
+      );
+      assert.ok(
+        page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
+        `expected fullscreen session to remain inside world view, got ${page.url()}`,
+      );
+      await page.goBack();
+      await sessionPanel.waitFor({ state: 'hidden', timeout: 5_000 });
+      await root.waitFor({ state: 'visible', timeout: 5_000 });
+      assert.ok(
+        page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
+        `expected browser Back from fullscreen session to stay in Pier World, got ${page.url()}`,
+      );
 
       // 4) Open Crew Codex (Runtime x Model gallery) and capture both Active Roster & Profession Guide
       await page.locator('[data-testid="world-open-codex"]').click();
@@ -513,6 +543,33 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       const src = await posterImg.getAttribute('src');
       assert.ok(src?.startsWith('data:image/png;base64,'), 'expected valid PNG poster data URL');
       await page.locator('[data-testid="world-report-modal"] .pw-icon-btn').click();
+    }
+
+    if (q.name === 'desktop-light-raft' && captureDir) {
+      await page.locator('[data-testid="world-open-codex"]').click();
+      await page.locator('[data-testid="world-codex-modal"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="world-codex-tab-runtimes"]').click();
+      await page.locator('[data-testid="world-codex-runtimes-grid"]').waitFor({ state: 'visible' });
+      await page.screenshot({ path: join(captureDir, 'desktop-codex-raft-guide.png') });
+      await page.locator('[data-testid="world-codex-modal"] .pw-icon-btn').click();
+    }
+
+    if (q.name === 'desktop-dark-raft') {
+      // Zero-idle pause check on Ocean Raft scene too
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          get: () => 'hidden',
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="pier-world-root"]')
+            ?.getAttribute('data-raf-active') === 'false',
+      );
+      assert.equal(await root.getAttribute('data-sleep-reason'), 'hidden');
     }
 
     if (q.name === 'desktop-light-farm' && captureDir) {

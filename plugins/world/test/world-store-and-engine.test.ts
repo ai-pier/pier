@@ -416,6 +416,25 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.equal(resolveModelVisualProfile('gemini-2.5-flash').tier, 'fast');
   assert.equal(resolveModelVisualProfile('gemini-2.5-flash').tierStars, 1);
 
+  // Raft skin (Ocean Ark · Purifier) role & gear differentiation
+  const raftCaptain = resolveCharacterIdentity({
+    agent: 'agy',
+    role: 'lead',
+    model: 'gemini-2.5-pro',
+    skin: 'raft',
+    isEn: false,
+  });
+  const raftEngineer = resolveCharacterIdentity({
+    agent: 'claude',
+    role: 'member',
+    model: 'claude-opus-4',
+    skin: 'raft',
+    isEn: false,
+  });
+  assert.equal(raftCaptain.runtimeRoleTitle, '方舟船长');
+  assert.equal(raftEngineer.runtimeRoleTitle, '净水工程师');
+  assert.notEqual(raftCaptain.spriteCacheKey, raftEngineer.spriteCacheKey);
+
   // WorldEngine hydrates worker.model + worker.effort via host.readSessionConfiguration
   const dir = await mkdtemp(join(tmpdir(), 'pier-world-model-hydrate-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
 import { WorldClient } from '../client.ts';
-import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
+import {
+  formatFeedEventLabel,
+  type WorldBuilding,
+  type WorldSkin,
+  type WorldSnapshot,
+  type WorldWorker,
+} from '../model.ts';
 import { getSkinCopy } from './themes.ts';
 import {
   WorldCanvasController,
@@ -40,14 +46,7 @@ const INITIAL_TELEMETRY: WorldEngineTelemetry = {
   sleepReason: 'idle-sleep',
 };
 
-export function WorldView({
-  client,
-  locale,
-  theme,
-  isActive,
-  syncToken,
-  onSelectSession,
-}: WorldViewProps) {
+export function WorldView({ client, locale, theme, isActive, syncToken }: WorldViewProps) {
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
 
@@ -311,15 +310,7 @@ export function WorldView({
   }, [quotaCards]);
 
   const latestEvent = snapshot?.recentEvents[0];
-  const latestEventLabel = latestEvent
-    ? activeSkin === 'cyber'
-      ? isEn
-        ? latestEvent.labelCyberEn
-        : latestEvent.labelCyberZh
-      : isEn
-        ? latestEvent.labelFarmEn
-        : latestEvent.labelFarmZh
-    : null;
+  const latestEventLabel = latestEvent ? formatFeedEventLabel(latestEvent, activeSkin, isEn) : null;
 
   return (
     <div
@@ -497,7 +488,6 @@ export function WorldView({
               setActiveSessionRef(null);
               setSelectedBuildingId(null);
             }}
-            onPopoutNative={(sessionId) => onSelectSession(sessionId)}
             onActionSettled={() => void fetchSnapshot()}
           />
         ) : selectedBuilding ? (

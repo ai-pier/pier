@@ -1,4 +1,4 @@
-import type { WorldSkin, WorldSnapshot } from '../model.ts';
+import { getAchievementTitle, type WorldSkin, type WorldSnapshot } from '../model.ts';
 import { getSkinCopy, getWorldPalette } from './themes.ts';
 
 export interface RenderPosterOptions {
@@ -196,14 +196,7 @@ export function renderDailyReportPoster(opts: RenderPosterOptions): string {
   ctx.font = '700 12px "Inter", "PingFang SC", system-ui, sans-serif';
   ctx.textBaseline = 'middle';
   for (const badge of unlocked) {
-    const title =
-      opts.skin === 'cyber'
-        ? opts.isEn
-          ? badge.cyberTitleEn
-          : badge.cyberTitleZh
-        : opts.isEn
-          ? badge.farmTitleEn
-          : badge.farmTitleZh;
+    const title = getAchievementTitle(badge, opts.skin, opts.isEn);
     const label = `★ ${title}`;
     const cw = Math.ceil(ctx.measureText(label).width) + 20;
     if (chipX + cw > width - 56) break;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { WorldSkin, WorldSnapshot } from '../model.ts';
+import { getAchievementTitle, type WorldSkin, type WorldSnapshot } from '../model.ts';
 import { renderDailyReportPoster } from './report-poster.ts';
 import { getSkinCopy } from './themes.ts';
 
@@ -126,14 +126,7 @@ export function WorldReportModal({
         ) : (
           <div className="pw-achieve-grid">
             {snapshot.achievements.map((item) => {
-              const title =
-                skin === 'cyber'
-                  ? isEn
-                    ? item.cyberTitleEn
-                    : item.cyberTitleZh
-                  : isEn
-                    ? item.farmTitleEn
-                    : item.farmTitleZh;
+              const title = getAchievementTitle(item, skin, isEn);
               return (
                 <div
                   key={item.id}

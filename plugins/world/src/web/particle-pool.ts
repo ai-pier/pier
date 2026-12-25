@@ -1,7 +1,7 @@
 export const MAX_PARTICLES = 96;
 export const MAX_FLOATERS = 24;
 
-export type ParticleKind = 'spark' | 'steam' | 'coin' | 'ambient';
+export type ParticleKind = 'spark' | 'steam' | 'coin' | 'ambient' | 'bubble' | 'splash';
 
 interface ParticleSlot {
   active: boolean;
@@ -147,8 +147,8 @@ export class WorldEffectsPool {
       }
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      if (p.kind === 'spark') p.vy += 45 * dt;
-      else if (p.kind === 'steam') p.vx += Math.sin(p.life * 6) * 4 * dt;
+      if (p.kind === 'spark' || p.kind === 'splash') p.vy += 45 * dt;
+      else if (p.kind === 'steam' || p.kind === 'bubble') p.vx += Math.sin(p.life * 6) * 5 * dt;
       pCount += 1;
     }
     this.activeParticleCount = pCount;
@@ -177,7 +177,21 @@ export class WorldEffectsPool {
       ctx.globalAlpha = Math.max(0, Math.min(1, ratio));
       ctx.fillStyle = p.color;
       const s = Math.max(1.5, Math.round(p.size));
-      if (p.kind === 'coin') {
+      if (p.kind === 'bubble') {
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, s * 0.65, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+        ctx.beginPath();
+        ctx.arc(p.x - s * 0.2, p.y - s * 0.2, Math.max(0.8, s * 0.22), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'splash') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, s * 0.55, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'coin') {
         ctx.fillRect(Math.round(p.x - s * 0.5), Math.round(p.y - s * 0.5), s, s);
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(

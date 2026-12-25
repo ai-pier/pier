@@ -1,6 +1,7 @@
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import {
   getBuildingTierDef,
+  getBuildingTierName,
   type WorldBuilding,
   type WorldSkin,
   type WorldWorker,
@@ -31,23 +32,8 @@ export function WorldInspectorDrawer({
   const tierDef = getBuildingTierDef(building.level);
   const nextTierDef =
     building.level < 4 ? getBuildingTierDef((building.level + 1) as 2 | 3 | 4) : null;
-  const tierName =
-    skin === 'cyber'
-      ? isEn
-        ? tierDef.cyberEn
-        : tierDef.cyberZh
-      : isEn
-        ? tierDef.farmEn
-        : tierDef.farmZh;
-  const nextTierName = nextTierDef
-    ? skin === 'cyber'
-      ? isEn
-        ? nextTierDef.cyberEn
-        : nextTierDef.cyberZh
-      : isEn
-        ? nextTierDef.farmEn
-        : nextTierDef.farmZh
-    : null;
+  const tierName = getBuildingTierName(tierDef, skin, isEn);
+  const nextTierName = nextTierDef ? getBuildingTierName(nextTierDef, skin, isEn) : null;
 
   const stateLabel = (worker: WorldWorker): string => {
     if (worker.state === 'working') return copy.statusWorking;

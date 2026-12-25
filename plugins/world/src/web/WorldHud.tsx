@@ -93,6 +93,15 @@ export function WorldHud({
           >
             {isEn ? 'Cafe' : '田园'}
           </button>
+          <button
+            type="button"
+            className="pw-skin-btn"
+            data-testid="world-skin-raft"
+            data-active={activeSkin === 'raft' ? 'true' : undefined}
+            onClick={() => onToggleSkin('raft')}
+          >
+            {isEn ? 'Raft' : '滤水'}
+          </button>
         </div>
       </div>
 

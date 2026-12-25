@@ -1,25 +1,12 @@
-import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
-import {
-  clampGrid,
-  clampZoom,
-  defaultCameraForViewport,
-  isoToScreen,
-  overviewCameraForViewport,
-  screenToIso,
-  type GridCoord,
-  type IsoCamera,
-} from './iso-math.ts';
+import type { WorldBuilding, WorldSkin, WorldSnapshot } from '../model.ts';
+import { clampZoom, type GridCoord, type IsoCamera } from './iso-math.ts';
 import { WorldEffectsPool } from './particle-pool.ts';
 import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from './pixel-entities.ts';
-import { drawBackdrop, drawCornerDecorations, drawFloatingIslandTerrain } from './pixel-terrain.ts';
+import { getSceneRenderer, type WorldSceneRenderer } from './scene-renderer.ts';
 import { getWorldAtlasImage } from './sprite-atlas.ts';
-import { getWorldPalette } from './themes.ts';
 import {
-  emitBuildingAmbientParticles,
   hitTestBuilding,
   hitTestWorker,
-  renderVisibleBuildings,
-  resolveCanvasHover,
   spawnFeedFloaters,
   type HoveredWorkerInfo,
   type WorldCanvasCallbacks,
@@ -47,7 +34,7 @@ export class WorldCanvasController {
   private width = 800;
   private height = 520;
   private dpr = 1;
-  private camera: IsoCamera = defaultCameraForViewport(800, 520);
+  private camera: IsoCamera = getSceneRenderer('cyber').defaultCamera(800, 520);
   private cameraInitialized = false;
 
   private rafId: number | null = null;
@@ -65,7 +52,7 @@ export class WorldCanvasController {
   private workerHits: RenderedWorkerHitBox[] = [];
   private hoverBuildingId: string | null = null;
   private hoverWorkerId: string | null = null;
-  private hoverTile: GridCoord | null = null;
+  private hoverSlot: GridCoord | null = null;
 
   private activePointers = new Map<number, { x: number; y: number }>();
   private pinchStartDist = 0;
@@ -77,7 +64,7 @@ export class WorldCanvasController {
   private panOriginX = 0;
   private panOriginY = 0;
   private draggingBuilding: WorldBuilding | null = null;
-  private dragTargetTile: GridCoord | null = null;
+  private dragTargetSlot: GridCoord | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
   private atlas: HTMLImageElement | null = null;
@@ -96,6 +83,10 @@ export class WorldCanvasController {
     });
     this.bindEvents();
     this.handleResize();
+  }
+
+  private get scene(): WorldSceneRenderer {
+    return getSceneRenderer(this.skin);
   }
 
   private bindEvents(): void {
@@ -137,6 +128,7 @@ export class WorldCanvasController {
     editMode: boolean;
     selectedBuildingId: string | null;
   }): void {
+    const prevSceneId = this.scene.id;
     const skinChanged = this.skin !== next.skin;
     this.snapshot = next.snapshot;
     this.skin = next.skin;
@@ -148,7 +140,13 @@ export class WorldCanvasController {
     this.editMode = next.editMode;
     this.selectedBuildingId = next.selectedBuildingId;
 
-    if (skinChanged) this.effects.clear();
+    if (skinChanged) {
+      this.effects.clear();
+      if (prevSceneId !== this.scene.id) {
+        this.camera = this.scene.defaultCamera(this.width, this.height);
+      }
+    }
+
     if (next.snapshot) {
       this.lastSeenFeedIds = spawnFeedFloaters({
         events: next.snapshot.recentEvents,
@@ -162,6 +160,8 @@ export class WorldCanvasController {
         isEn: this.isEn,
         showFloatingText: this.showFloatingText,
         effects: this.effects,
+        anchorToScreen: (b) =>
+          this.scene.buildingAnchorToScreen(b, this.camera, this.width, this.height),
       });
     }
 
@@ -177,19 +177,7 @@ export class WorldCanvasController {
   focusBuilding(buildingId: string): void {
     const target = this.snapshot?.buildings.find((b) => b.id === buildingId);
     if (!target) return;
-    const nextZoom = Math.max(this.camera.zoom, 0.96);
-    const screen = isoToScreen(
-      target.gridX,
-      target.gridY,
-      { offsetX: 0, offsetY: 0, zoom: nextZoom },
-      this.width,
-      this.height,
-    );
-    this.camera = {
-      zoom: nextZoom,
-      offsetX: Math.round(this.width * 0.5 - screen.x),
-      offsetY: Math.round(this.height * 0.48 - screen.y),
-    };
+    this.camera = this.scene.focusBuildingCamera(target, this.width, this.height, this.camera.zoom);
     this.renderSingleFrame();
     this.syncLoopState();
   }
@@ -201,13 +189,13 @@ export class WorldCanvasController {
   }
 
   resetCamera(): void {
-    this.camera = defaultCameraForViewport(this.width, this.height);
+    this.camera = this.scene.defaultCamera(this.width, this.height);
     this.renderSingleFrame();
     this.syncLoopState();
   }
 
   fitOverview(): void {
-    this.camera = overviewCameraForViewport(this.width, this.height);
+    this.camera = this.scene.overviewCamera(this.width, this.height);
     this.renderSingleFrame();
     this.syncLoopState();
   }
@@ -283,8 +271,9 @@ export class WorldCanvasController {
     const w = Math.max(280, Math.floor(rect.width));
     const h = Math.max(240, Math.floor(rect.height));
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (w === this.width && h === this.height && nextDpr === this.dpr && this.cameraInitialized)
+    if (w === this.width && h === this.height && nextDpr === this.dpr && this.cameraInitialized) {
       return;
+    }
     this.width = w;
     this.height = h;
     this.dpr = nextDpr;
@@ -293,7 +282,7 @@ export class WorldCanvasController {
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
     if (!this.cameraInitialized) {
-      this.camera = defaultCameraForViewport(w, h);
+      this.camera = this.scene.defaultCamera(w, h);
       this.cameraInitialized = true;
     }
     if (this.isViewActive && document.visibilityState === 'visible') this.renderSingleFrame();
@@ -316,7 +305,7 @@ export class WorldCanvasController {
       const emitInterval = this.powerSave ? 0.55 : 0.28;
       if (this.particleEmitAccum >= emitInterval) {
         this.particleEmitAccum = 0;
-        emitBuildingAmbientParticles({
+        this.scene.emitAmbientParticles({
           snapshot: this.snapshot,
           camera: this.camera,
           width: this.width,
@@ -348,56 +337,29 @@ export class WorldCanvasController {
 
   private renderSingleFrame(): void {
     const ctx = this.ctx;
-    const pal = getWorldPalette(this.skin, this.theme);
-    const nowMs = Date.now();
-
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.imageSmoothingEnabled = false;
 
-    drawBackdrop(ctx, this.width, this.height, pal, this.skin, this.theme, this.simTimeSec);
-    drawFloatingIslandTerrain(
+    const rendered = this.scene.renderFrame({
       ctx,
-      this.camera,
-      this.width,
-      this.height,
-      pal,
-      this.skin,
-      this.simTimeSec,
-      this.hoverTile,
-      this.dragTargetTile,
-      this.editMode,
-    );
-
-    const buildings = this.snapshot?.buildings ?? [];
-    const occupied = new Set(buildings.map((b) => `${b.gridX},${b.gridY}`));
-    drawCornerDecorations(
-      ctx,
-      this.camera,
-      this.width,
-      this.height,
-      pal,
-      this.skin,
-      this.snapshot?.devices ?? [],
-      occupied,
-      this.simTimeSec,
-    );
-
-    const rendered = renderVisibleBuildings({
-      ctx,
-      buildings,
-      camera: this.camera,
       width: this.width,
       height: this.height,
-      pal,
+      camera: this.camera,
+      snapshot: this.snapshot,
       skin: this.skin,
-      simTimeSec: this.simTimeSec,
-      nowMs,
+      theme: this.theme,
+      timeSec: this.simTimeSec,
+      nowMs: Date.now(),
       selectedBuildingId: this.selectedBuildingId,
       hoverBuildingId: this.hoverBuildingId,
       hoverWorkerId: this.hoverWorkerId,
+      hoverSlot: this.hoverSlot,
+      dragTargetSlot: this.dragTargetSlot,
+      editMode: this.editMode,
       atlas: this.atlas,
     });
+
     this.buildingHits = rendered.buildingHits;
     this.workerHits = rendered.workerHits;
     this.effects.render(ctx, this.showFloatingText);
@@ -420,9 +382,7 @@ export class WorldCanvasController {
   private pointerDistance(): number {
     const pts = [...this.activePointers.values()];
     if (pts.length < 2) return 0;
-    const dx = pts[0]!.x - pts[1]!.x;
-    const dy = pts[0]!.y - pts[1]!.y;
-    return Math.hypot(dx, dy);
+    return Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y);
   }
 
   private readonly onPointerDown = (event: PointerEvent): void => {
@@ -434,7 +394,7 @@ export class WorldCanvasController {
       this.pinchStartDist = Math.max(10, this.pointerDistance());
       this.pinchStartZoom = this.camera.zoom;
       this.draggingBuilding = null;
-      this.dragTargetTile = null;
+      this.dragTargetSlot = null;
       this.pointerMoved = true;
       return;
     }
@@ -450,7 +410,7 @@ export class WorldCanvasController {
       const hit = hitTestBuilding(this.buildingHits, pt.x, pt.y);
       if (hit) {
         this.draggingBuilding = hit;
-        this.dragTargetTile = { gx: hit.gridX, gy: hit.gridY };
+        this.dragTargetSlot = { gx: hit.gridX, gy: hit.gridY };
         this.syncLoopState();
       }
     }
@@ -463,8 +423,9 @@ export class WorldCanvasController {
     }
 
     if (this.activePointers.size >= 2 && this.pinchStartDist > 0) {
-      const dist = this.pointerDistance();
-      const nextZoom = clampZoom(this.pinchStartZoom * (dist / this.pinchStartDist));
+      const nextZoom = clampZoom(
+        this.pinchStartZoom * (this.pointerDistance() / this.pinchStartDist),
+      );
       if (Math.abs(nextZoom - this.camera.zoom) > 0.01) {
         this.camera = { ...this.camera, zoom: nextZoom };
         this.renderSingleFrame();
@@ -473,29 +434,25 @@ export class WorldCanvasController {
     }
 
     if (this.primaryPointerId === null) {
-      const next = resolveCanvasHover({
-        x: pt.x,
-        y: pt.y,
-        width: this.width,
-        height: this.height,
-        camera: this.camera,
-        editMode: this.editMode,
-        buildingHits: this.buildingHits,
-        workerHits: this.workerHits,
-      });
-      const nextWorkerId = next.hoverWorker?.worker.sessionId ?? null;
+      const hitW = this.editMode ? null : hitTestWorker(this.workerHits, pt.x, pt.y);
+      const hitB = hitW ? hitW.building : hitTestBuilding(this.buildingHits, pt.x, pt.y);
+      const nextSlot = this.scene.screenToSlot(pt.x, pt.y, this.camera, this.width, this.height);
+      const nextWorkerId = hitW?.worker.sessionId ?? null;
       const changed =
-        this.hoverBuildingId !== next.hoverBuildingId ||
+        this.hoverBuildingId !== (hitB?.id ?? null) ||
         this.hoverWorkerId !== nextWorkerId ||
-        this.hoverTile?.gx !== next.hoverTile?.gx ||
-        this.hoverTile?.gy !== next.hoverTile?.gy;
+        this.hoverSlot?.gx !== nextSlot?.gx ||
+        this.hoverSlot?.gy !== nextSlot?.gy;
       if (this.hoverWorkerId !== nextWorkerId) {
         this.hoverWorkerId = nextWorkerId;
-        this.callbacks.onHoverWorker?.(next.hoverWorker);
+        this.callbacks.onHoverWorker?.(
+          hitW ? { building: hitW.building, worker: hitW.worker, x: hitW.cx, y: hitW.cy } : null,
+        );
       }
-      this.hoverBuildingId = next.hoverBuildingId;
-      this.hoverTile = next.hoverTile;
-      this.canvas.style.cursor = next.cursor;
+      this.hoverBuildingId = hitB?.id ?? null;
+      this.hoverSlot = nextSlot;
+      this.canvas.style.cursor =
+        this.editMode && hitB ? 'grab' : hitW || hitB ? 'pointer' : 'default';
       if (changed && this.isViewActive && document.visibilityState === 'visible') {
         this.renderSingleFrame();
       }
@@ -503,15 +460,13 @@ export class WorldCanvasController {
     }
 
     if (event.pointerId !== this.primaryPointerId) return;
-
     const dx = pt.x - this.pointerStartX;
     const dy = pt.y - this.pointerStartY;
     if (Math.abs(dx) > 5 || Math.abs(dy) > 5) this.pointerMoved = true;
 
     if (this.draggingBuilding) {
-      this.dragTargetTile = clampGrid(
-        screenToIso(pt.x, pt.y, this.camera, this.width, this.height),
-      );
+      const slot = this.scene.screenToSlot(pt.x, pt.y, this.camera, this.width, this.height);
+      if (slot) this.dragTargetSlot = this.scene.clampSlot(slot);
       this.canvas.style.cursor = 'grabbing';
       this.renderSingleFrame();
       return;
@@ -530,25 +485,25 @@ export class WorldCanvasController {
   private readonly onPointerUp = (event: PointerEvent): void => {
     this.activePointers.delete(event.pointerId);
     if (this.activePointers.size < 2) this.pinchStartDist = 0;
-
     if (event.pointerId !== this.primaryPointerId) return;
+
     const pt = this.canvasPoint(event);
     const wasMoved = this.pointerMoved;
     const dragged = this.draggingBuilding;
-    const targetTile = this.dragTargetTile;
+    const targetSlot = this.dragTargetSlot;
 
     this.primaryPointerId = null;
     this.pointerMoved = false;
     this.draggingBuilding = null;
-    this.dragTargetTile = null;
+    this.dragTargetSlot = null;
     this.canvas.style.cursor = 'default';
 
     if (
       dragged &&
-      targetTile &&
-      (targetTile.gx !== dragged.gridX || targetTile.gy !== dragged.gridY)
+      targetSlot &&
+      (targetSlot.gx !== dragged.gridX || targetSlot.gy !== dragged.gridY)
     ) {
-      this.callbacks.onMoveBuilding(dragged, targetTile.gx, targetTile.gy);
+      this.callbacks.onMoveBuilding(dragged, targetSlot.gx, targetSlot.gy);
       this.renderSingleFrame();
       this.syncLoopState();
       return;
