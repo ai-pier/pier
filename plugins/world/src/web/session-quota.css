@@ -1,11 +1,11 @@
-/* In-World Immersive Session Overlay & Live Quota Energy Panel */
+/* In-World Native PierSessionEmbed Overlay & Live Quota Energy Panel */
 
 .pw-session-panel {
   position: absolute;
   top: 10px;
   right: 10px;
   bottom: 54px;
-  width: 400px;
+  width: 520px;
   max-width: calc(100% - 20px);
   display: flex;
   flex-direction: column;
@@ -15,14 +15,20 @@
   box-shadow: var(--shadow-lg);
   overflow: hidden;
   z-index: 8;
+  transition: width 160ms ease;
+}
+
+.pw-session-panel[data-expanded='true'] {
+  width: 780px;
 }
 
 .pw-sp-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--border-default);
+  background: var(--bg-elevated);
   flex-shrink: 0;
 }
 
@@ -63,54 +69,22 @@
   flex-shrink: 0;
 }
 
-.pw-sp-approvals {
-  padding: 8px 12px;
-  background: var(--tone-attention-bg);
-  border-bottom: 1px solid var(--tone-attention-border);
+.pw-sp-embed-body {
+  flex: 1 1 0%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
 }
 
-.pw-sp-approval-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pw-sp-approval-title {
-  font-size: 12.5px;
-  color: var(--tone-attention);
-}
-
-.pw-sp-approval-body {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--ink-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 96px;
-  overflow-y: auto;
-  padding: 6px 8px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-}
-
-.pw-sp-approval-btns {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.pw-sp-notice {
-  padding: 6px 12px;
-  font-size: 12px;
-  background: var(--tone-running-bg);
-  color: var(--tone-running);
-  border-bottom: 1px solid var(--border-subtle);
+.pw-native-embed {
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 10px 12px !important;
+  background: var(--bg-canvas) !important;
+  min-height: 0;
+  height: 100%;
 }
 
 .pw-sp-error {
@@ -119,78 +93,6 @@
   background: var(--tone-danger-bg);
   color: var(--tone-danger);
   border-bottom: 1px solid var(--tone-danger-border);
-}
-
-.pw-sp-messages {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pw-sp-bubble {
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-}
-
-.pw-sp-bubble[data-role='user'] {
-  background: var(--pw-accent-soft);
-  border-color: var(--pw-accent);
-}
-
-.pw-sp-bubble-role {
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--ink-muted);
-  margin-bottom: 3px;
-}
-
-.pw-sp-bubble-text {
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--ink-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.pw-sp-composer {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border-default);
-  background: var(--bg-elevated);
-  flex-shrink: 0;
-}
-
-.pw-sp-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  resize: none;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background: var(--bg-subtle);
-  color: var(--ink-primary);
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-
-.pw-sp-input:focus {
-  outline: none;
-  border-color: var(--pw-accent);
-}
-
-.pw-sp-send {
-  height: 34px;
-  padding: 0 12px;
-  flex-shrink: 0;
 }
 
 /* Quota / Energy Reactor Monitor Panel */
@@ -322,13 +224,18 @@
 }
 
 @media (max-width: 720px) {
-  .pw-session-panel {
+  .pw-session-panel,
+  .pw-session-panel[data-expanded='true'] {
     top: auto;
     left: 6px;
     right: 6px;
     bottom: 6px;
     width: auto;
     max-width: none;
-    height: 68%;
+    height: 82%;
+  }
+
+  .pw-sp-expand-btn {
+    display: none;
   }
 }

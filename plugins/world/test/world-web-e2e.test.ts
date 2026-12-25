@@ -106,12 +106,20 @@ function createRealisticAdapter(cwdBase: string) {
         messages: [
           { id: 'm1', turnId: 't1', role: 'user', text: `Task: ${s.title}`, at: s.updatedAt },
           {
+            id: 'm-tool-1',
+            turnId: 't1',
+            role: 'tool',
+            text: '',
+            at: s.updatedAt,
+            presentation: { kind: 'tool', name: 'read_file', status: 'completed', durationMs: 42 },
+          },
+          {
             id: 'm2',
             turnId: 't1',
             role: 'assistant',
             text: isQuota
               ? 'Rate limit hit, waiting for cooldown window.'
-              : `In progress on ${s.title}. Ready for your next command!`,
+              : `In progress on **${s.title}**. Ready for your next command!`,
             at: s.updatedAt,
           },
           ...(isQuota
@@ -337,19 +345,20 @@ test('Pier World Web E2E: spacious 24x24 map, in-world session command panel (no
         page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
         `expected to remain inside world view, got ${page.url()}`,
       );
+      // Send a real order directly from inside the embedded native PierSessionEmbed without leaving the world!
+      const embedInput = sessionPanel.locator('[data-testid="pier-embed-input"]');
+      await embedInput.waitFor({ state: 'visible', timeout: 8_000 });
       if (captureDir) {
-        await page.screenshot({ path: join(captureDir, 'desktop-in-world-chat.png') });
+        await page.screenshot({ path: join(captureDir, 'desktop-native-embed-chat.png') });
       }
-
-      // Send a real order directly from inside the game panel without leaving the world!
       const sendRespPromise = page.waitForResponse(
         (res) =>
           res.url().includes('/api/sessions/') &&
           res.url().endsWith('/messages') &&
           res.request().method() === 'POST',
       );
-      await page.locator('[data-testid="world-session-input"]').fill('Ship it now!');
-      await page.locator('[data-testid="world-session-send"]').click();
+      await embedInput.fill('Ship it now!');
+      await sessionPanel.locator('[data-testid="pier-embed-send-btn"]').click();
       const sendResp = await sendRespPromise;
       assert.equal(sendResp.status(), 200, 'expected /api/sessions/:id/messages to succeed');
       const receipt = (await sendResp.json()) as { queued?: boolean; turnId?: string };

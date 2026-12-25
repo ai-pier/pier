@@ -468,10 +468,10 @@ export function WorldView({
           />
         ) : activeSessionTarget ? (
           <WorldSessionOverlay
-            client={client}
             building={activeSessionTarget.building}
             worker={activeSessionTarget.worker}
             skin={activeSkin}
+            theme={theme}
             isEn={isEn}
             onBack={() => setActiveSessionRef(null)}
             onClose={() => {
