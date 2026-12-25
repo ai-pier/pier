@@ -372,48 +372,60 @@ export function evaluateRetirementThresholds(
     });
   }
 
-  // Dimension 5: Runtime-agnostic volume (total conversation characters)
-  const totalCharsNotice =
-    thresholds.totalCharsNotice ?? DEFAULT_SUCCESSION_THRESHOLDS.totalCharsNotice!;
-  const totalCharsRetire =
-    thresholds.totalCharsRetire ?? DEFAULT_SUCCESSION_THRESHOLDS.totalCharsRetire!;
-  if (snapshot.totalChars !== undefined && snapshot.totalChars > 0) {
-    if (snapshot.totalChars >= totalCharsRetire) {
+  // Dimension 5: Runtime-agnostic volume (total conversation characters — opt-in only)
+  if (
+    snapshot.totalChars !== undefined &&
+    snapshot.totalChars > 0 &&
+    (thresholds.totalCharsNotice !== undefined || thresholds.totalCharsRetire !== undefined)
+  ) {
+    if (
+      thresholds.totalCharsRetire !== undefined &&
+      snapshot.totalChars >= thresholds.totalCharsRetire
+    ) {
       findings.push({
         dimension: 'volume',
         severity: 'retire',
         code: 'total_chars_retire',
-        message: `会话总字数达 ${formatK(snapshot.totalChars)} 字符（阈值 ${formatK(totalCharsRetire)}）`,
+        message: `会话总字数达 ${formatK(snapshot.totalChars)} 字符（阈值 ${formatK(thresholds.totalCharsRetire)}）`,
       });
-    } else if (snapshot.totalChars >= totalCharsNotice) {
+    } else if (
+      thresholds.totalCharsNotice !== undefined &&
+      snapshot.totalChars >= thresholds.totalCharsNotice
+    ) {
       findings.push({
         dimension: 'volume',
         severity: 'notice',
         code: 'total_chars_notice',
-        message: `会话总字数达 ${formatK(snapshot.totalChars)} 字符（提醒线 ${formatK(totalCharsNotice)}）`,
+        message: `会话总字数达 ${formatK(snapshot.totalChars)} 字符（提醒线 ${formatK(thresholds.totalCharsNotice)}）`,
       });
     }
   }
 
-  // Dimension 6: Cross-topic / multi-scope breadth
-  const distinctScopesNotice =
-    thresholds.distinctScopesNotice ?? DEFAULT_SUCCESSION_THRESHOLDS.distinctScopesNotice!;
-  const distinctScopesRetire =
-    thresholds.distinctScopesRetire ?? DEFAULT_SUCCESSION_THRESHOLDS.distinctScopesRetire!;
-  if (snapshot.distinctScopes !== undefined && snapshot.distinctScopes > 0) {
-    if (snapshot.distinctScopes >= distinctScopesRetire) {
+  // Dimension 6: Cross-topic / multi-scope breadth (opt-in only)
+  if (
+    snapshot.distinctScopes !== undefined &&
+    snapshot.distinctScopes > 0 &&
+    (thresholds.distinctScopesNotice !== undefined || thresholds.distinctScopesRetire !== undefined)
+  ) {
+    if (
+      thresholds.distinctScopesRetire !== undefined &&
+      snapshot.distinctScopes >= thresholds.distinctScopesRetire
+    ) {
       findings.push({
         dimension: 'breadth',
         severity: 'retire',
         code: 'distinct_scopes_retire',
-        message: `跨话题/来源达 ${snapshot.distinctScopes} 个（阈值 ${distinctScopesRetire}）`,
+        message: `跨话题/来源达 ${snapshot.distinctScopes} 个（阈值 ${thresholds.distinctScopesRetire}）`,
       });
-    } else if (snapshot.distinctScopes >= distinctScopesNotice) {
+    } else if (
+      thresholds.distinctScopesNotice !== undefined &&
+      snapshot.distinctScopes >= thresholds.distinctScopesNotice
+    ) {
       findings.push({
         dimension: 'breadth',
         severity: 'notice',
         code: 'distinct_scopes_notice',
-        message: `跨话题/来源达 ${snapshot.distinctScopes} 个（提醒线 ${distinctScopesNotice}）`,
+        message: `跨话题/来源达 ${snapshot.distinctScopes} 个（提醒线 ${thresholds.distinctScopesNotice}）`,
       });
     }
   }

@@ -135,10 +135,6 @@ export const DEFAULT_SUCCESSION_THRESHOLDS: Readonly<SuccessionThresholds> = {
   humanTurnsRetire: 100,
   callCountNotice: 250,
   callCountRetire: 600,
-  totalCharsNotice: 250_000,
-  totalCharsRetire: 450_000,
-  distinctScopesNotice: 6,
-  distinctScopesRetire: 10,
 };
 
 export const DEFAULT_LIGHTWEIGHT_DAILY_CONFIG = {
@@ -154,10 +150,10 @@ export const DEFAULT_LIGHTWEIGHT_DAILY_CONFIG = {
 export const DEFAULT_LIGHTWEIGHT_DAILY_THRESHOLDS: Readonly<Partial<SuccessionThresholds>> = {
   humanTurnsNotice: 35,
   humanTurnsRetire: 60,
-  totalCharsNotice: 200_000,
-  totalCharsRetire: 350_000,
-  distinctScopesNotice: 5,
-  distinctScopesRetire: 8,
+  totalCharsNotice: 250_000,
+  totalCharsRetire: 450_000,
+  distinctScopesNotice: 6,
+  distinctScopesRetire: 10,
 };
 
 export const DEFAULT_SUCCESSION_PROFILES: readonly SuccessionStrategyProfile[] = [

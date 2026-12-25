@@ -15,6 +15,7 @@ import type {
   SessionSuccessionCandidate,
 } from '@ai-pier/core/plugin';
 import {
+  DEFAULT_LIGHTWEIGHT_DAILY_THRESHOLDS,
   DEFAULT_SUCCESSION_THRESHOLDS,
   PostgresSuccessionStore,
   SqliteSuccessionStore,
@@ -22,6 +23,7 @@ import {
   defaultSuccessionPolicy,
   evaluateAutoCutoverGate,
   evaluateRetirementThresholds,
+  extractFallbackSessionHealth,
   logicalDayKey,
   resolveSuccessionProfile,
   successionDatabaseFile,
@@ -267,11 +269,42 @@ test('lightweight_daily logical day boundary (04:00), weekend zero-turn suppress
   }
 });
 
-test('volume (totalChars) and breadth (distinctScopes) universal dimensions & 30m daily quiet window', () => {
+test('volume (totalChars) and breadth (distinctScopes) are OFF by default for coding coordinators and activate when opted in', () => {
+  // Default coding thresholds MUST NOT set totalChars/distinctScopes (zero interference with 1M-window coding coordinators)
+  assert.equal(DEFAULT_SUCCESSION_THRESHOLDS.totalCharsNotice, undefined);
+  assert.equal(DEFAULT_SUCCESSION_THRESHOLDS.totalCharsRetire, undefined);
+  assert.equal(DEFAULT_SUCCESSION_THRESHOLDS.distinctScopesNotice, undefined);
+  assert.equal(DEFAULT_SUCCESSION_THRESHOLDS.distinctScopesRetire, undefined);
+
+  // Regression: default coding profile with huge totalChars=600k & distinctScopes=15 (healthy 4D) MUST NOT propose
+  const defaultCodingEval = evaluateRetirementThresholds(
+    {
+      sessionId: 'coding-1',
+      level: 'healthy',
+      activeContextTokens: 120_000,
+      contextWindowTokens: 1_000_000,
+      compactionCount: 0,
+      humanTurns: 25,
+      totalChars: 600_000,
+      distinctScopes: 15,
+      agent: 'agy',
+      reasons: [],
+    },
+    DEFAULT_SUCCESSION_THRESHOLDS,
+  );
+  assert.equal(defaultCodingEval.shouldPropose, false);
+  assert.equal(defaultCodingEval.findings.length, 0);
+
+  // Opt-in thresholds (lightweight_daily or explicit override) activate volume & breadth
+  const lightweightThresholds = {
+    ...DEFAULT_SUCCESSION_THRESHOLDS,
+    ...DEFAULT_LIGHTWEIGHT_DAILY_THRESHOLDS,
+  };
+
   // Single yellow on totalChars -> notice only, does not propose
   const oneYellow = evaluateRetirementThresholds(
     { sessionId: 's1', level: 'healthy', totalChars: 260_000, reasons: [] },
-    DEFAULT_SUCCESSION_THRESHOLDS,
+    lightweightThresholds,
   );
   assert.equal(oneYellow.shouldPropose, false);
   assert.equal(oneYellow.yellowCount, 1);
@@ -280,7 +313,7 @@ test('volume (totalChars) and breadth (distinctScopes) universal dimensions & 30
   // Two yellows (volume + breadth) -> triggers proposal
   const twoYellows = evaluateRetirementThresholds(
     { sessionId: 's1', level: 'healthy', totalChars: 260_000, distinctScopes: 6, reasons: [] },
-    DEFAULT_SUCCESSION_THRESHOLDS,
+    lightweightThresholds,
   );
   assert.equal(twoYellows.shouldPropose, true);
   assert.equal(twoYellows.yellowCount, 2);
@@ -288,7 +321,7 @@ test('volume (totalChars) and breadth (distinctScopes) universal dimensions & 30
   // Single red on distinctScopes -> triggers proposal
   const breadthRed = evaluateRetirementThresholds(
     { sessionId: 's1', level: 'healthy', distinctScopes: 10, reasons: [] },
-    DEFAULT_SUCCESSION_THRESHOLDS,
+    lightweightThresholds,
   );
   assert.equal(breadthRed.shouldPropose, true);
   assert.equal(breadthRed.findings[0]?.dimension, 'breadth');
@@ -585,8 +618,8 @@ test('SQLite legacy migration and Postgres persistence preserve groupOverrides a
   const loadedPolicy = migrated.getPolicy();
   assert.equal(loadedPolicy.graceMinutes, 25);
   assert.deepEqual(loadedPolicy.groupOverrides, {});
-  assert.equal(loadedPolicy.thresholds.totalCharsRetire, 450_000);
-  assert.equal(loadedPolicy.thresholds.distinctScopesRetire, 10);
+  assert.equal(loadedPolicy.thresholds.totalCharsRetire, undefined);
+  assert.equal(loadedPolicy.thresholds.distinctScopesRetire, undefined);
 
   const savedPolicy = migrated.updatePolicy({
     groupOverrides: {
@@ -656,4 +689,178 @@ test('SQLite legacy migration and Postgres persistence preserve groupOverrides a
   assert.equal(pgDone?.degradedReason, 'distill_timeout_fail_open');
   assert.equal(pgDone?.fallbackSummaryUsed, false);
   await pgStore.close();
+});
+
+test('Default coding sweep with usage 4D health skips redundant readSession and ignores totalChars/distinctScopes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-succession-default-no-read-'));
+  let readSessionCalls = 0;
+  const nowIso = new Date().toISOString();
+
+  const host = {
+    stateDir: dir,
+    options: {},
+    log() {},
+    notifyWorkspaceChange() {},
+    emitPluginEvent() {},
+    async listSessions() {
+      return {
+        sessions: [
+          {
+            id: 'coding-coord',
+            nativeId: 'coding-coord',
+            agent: 'agy',
+            title: 'Coding Coord',
+            cwd: dir,
+            updatedAt: nowIso,
+            activity: { state: 'idle' },
+          },
+        ],
+        issues: [],
+      };
+    },
+    async readSessionConfiguration(id: string) {
+      return {
+        session: {
+          id,
+          nativeId: id,
+          agent: 'agy',
+          title: 'Coding Coord',
+          cwd: dir,
+          updatedAt: nowIso,
+          activity: { state: 'idle' },
+        },
+        replySelection: { model: 'gemini-4-neon' },
+      };
+    },
+    async listSuccessionCandidates() {
+      return [
+        {
+          sessionId: 'coding-coord',
+          groupId: 'matter-coding',
+          groupTitle: 'Coding Matter',
+          isCutoverBlocked: false,
+          openWorkCount: 1,
+        },
+      ];
+    },
+    async readSessionHealth(id: string): Promise<SessionHealthSnapshot | undefined> {
+      return {
+        sessionId: id,
+        level: 'healthy',
+        activeContextTokens: 100_000,
+        contextWindowTokens: 1_000_000,
+        compactionCount: 0,
+        humanTurns: 20,
+        callCount: 60,
+        diskBytes: 10 * 1024 * 1024,
+        agent: 'agy',
+        reasons: [],
+      };
+    },
+    async readSession() {
+      readSessionCalls += 1;
+      throw new Error(
+        'readSession must not be called when default coding profile has usage 4D health',
+      );
+    },
+  } as unknown as PierPluginServerHost;
+
+  const store = new SqliteSuccessionStore(dir);
+  const engine = new SuccessionEngine(store, host, { sweepIntervalMs: 0 });
+  t.after(async () => {
+    engine.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await engine.start();
+  const created = await engine.evaluateAllCandidates();
+  assert.equal(created.length, 0);
+  assert.equal(readSessionCalls, 0);
+});
+
+test('extractFallbackSessionHealth never miscounts assistant prose mentioning compaction as real compaction notices', () => {
+  const stats = extractFallbackSessionHealth({
+    session: {
+      id: 's1',
+      nativeId: 's1',
+      agent: 'agy',
+      title: 'Coding',
+      cwd: '/tmp',
+      updatedAt: '2026-12-25T05:00:00.000Z',
+      activity: { state: 'idle' },
+    },
+    messages: [
+      {
+        id: 'm1',
+        role: 'user',
+        text: '请解释一下上下文已压缩是如何工作的',
+        at: '2026-12-25T04:00:00.000Z',
+      },
+      {
+        id: 'm2',
+        role: 'assistant',
+        text: '上下文已压缩是指系统对早期消息做摘要。\nCompaction occurs when token budget is exceeded.',
+        at: '2026-12-25T04:01:00.000Z',
+      },
+      {
+        id: 'm3',
+        role: 'assistant',
+        text: 'Codex 已压缩上下文 是一条内置提示文案。',
+        at: '2026-12-25T04:02:00.000Z',
+      },
+    ],
+    turns: [{ id: 't1', status: 'completed', startedAt: '2026-12-25T04:00:00.000Z' }],
+    access: { mode: 'reply' },
+    acceptsImages: false,
+  });
+
+  assert.equal(stats.compactionCount, 0);
+  assert.equal(stats.humanTurns, 1);
+
+  // Real system/notice/nativeType compaction events are still counted accurately
+  const withRealNotices = extractFallbackSessionHealth({
+    session: {
+      id: 's2',
+      nativeId: 's2',
+      agent: 'codex',
+      title: 'Coding',
+      cwd: '/tmp',
+      updatedAt: '2026-12-25T05:00:00.000Z',
+      activity: { state: 'idle' },
+    },
+    messages: [
+      {
+        id: 'r1',
+        role: 'assistant',
+        text: 'Compaction discussion only',
+        at: '2026-12-25T04:00:00.000Z',
+      },
+      {
+        id: 'r2',
+        role: 'system',
+        text: '上下文已压缩',
+        at: '2026-12-25T04:05:00.000Z',
+      },
+      {
+        id: 'r3',
+        role: 'assistant',
+        text: 'Codex 已压缩上下文',
+        presentation: { kind: 'notice', title: 'Codex 已压缩上下文' },
+        at: '2026-12-25T04:10:00.000Z',
+      },
+      {
+        id: 'r4',
+        role: 'assistant',
+        nativeType: 'context_compaction',
+        text: 'Compacted',
+        at: '2026-12-25T04:15:00.000Z',
+      },
+    ],
+    turns: [{ id: 't1', status: 'completed', startedAt: '2026-12-25T04:00:00.000Z' }],
+    access: { mode: 'reply' },
+    acceptsImages: false,
+  });
+
+  assert.equal(withRealNotices.compactionCount, 3);
 });

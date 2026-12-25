@@ -261,20 +261,40 @@ export class SuccessionEngine {
     const policy = await this.store.getPolicy();
     if (policy.exemptGroupIds.includes(candidate.groupId)) return undefined;
 
+    const providerHealth = await this.host.readSessionHealth?.(candidate.sessionId);
+    let identity = await this.resolveCandidateIdentity(candidate.sessionId, providerHealth?.agent);
+    let resolved = resolveSuccessionProfile(policy, {
+      ...identity,
+      groupId: candidate.groupId,
+    });
+    if (resolved.mode === 'disabled') return undefined;
+
+    const requireVolumeOrCreatedAt = Boolean(
+      resolved.dailyRollover ||
+      resolved.thresholds.totalCharsNotice !== undefined ||
+      resolved.thresholds.totalCharsRetire !== undefined,
+    );
     const health = await this.fallbackHealth.collect(
       this.host,
       candidate.sessionId,
       this.now(),
       knownUpdatedAt,
+      {
+        providerHealth,
+        hasProviderHealth: true,
+        requireVolumeOrCreatedAt,
+      },
     );
     if (!health) return undefined;
 
-    const identity = await this.resolveCandidateIdentity(candidate.sessionId, health.agent);
-    const resolved = resolveSuccessionProfile(policy, {
-      ...identity,
-      groupId: candidate.groupId,
-    });
-    if (resolved.mode === 'disabled') return undefined;
+    if (!identity.agent && health.agent) {
+      identity = { ...identity, agent: health.agent };
+      resolved = resolveSuccessionProfile(policy, {
+        ...identity,
+        groupId: candidate.groupId,
+      });
+      if (resolved.mode === 'disabled') return undefined;
+    }
 
     const evaluation = evaluateRetirementThresholds(
       { ...health, ...(identity.agent && { agent: identity.agent }) },

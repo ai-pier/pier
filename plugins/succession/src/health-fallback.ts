@@ -4,8 +4,6 @@ import type { PierPluginServerHost, SessionHealthSnapshot } from '@ai-pier/core/
 const MAX_FALLBACK_CACHE_ENTRIES = 512;
 
 const COMPACTION_NOTICE_RE = /(上下文已压缩|Codex\s*已压缩上下文|\bcompaction\b)/i;
-const COMPACTION_LINE_RE =
-  /(?:^|\r?\n)\s*(?:[·•\-*#\[\]「【]*\s*)?(?:上下文已压缩|Codex\s*已压缩上下文|Compaction\b)/i;
 
 export interface FallbackSessionStats {
   totalChars: number;
@@ -25,9 +23,6 @@ function isCompactionNotice(message: Message): boolean {
     return true;
   }
   if (message.role === 'system' && COMPACTION_NOTICE_RE.test(message.text)) {
-    return true;
-  }
-  if (message.role !== 'user' && COMPACTION_LINE_RE.test(message.text)) {
     return true;
   }
   return false;
@@ -115,14 +110,22 @@ export class FallbackHealthCollector {
     sessionId: string,
     nowMs: number,
     knownUpdatedAt?: string,
+    opts?: {
+      providerHealth?: SessionHealthSnapshot | undefined;
+      hasProviderHealth?: boolean;
+      requireVolumeOrCreatedAt?: boolean;
+    },
   ): Promise<SessionHealthSnapshot | undefined> {
-    const providerHealth = await host.readSessionHealth?.(sessionId);
+    const providerHealth = opts?.hasProviderHealth
+      ? opts.providerHealth
+      : await host.readSessionHealth?.(sessionId);
+    const requireVolumeOrCreatedAt = opts?.requireVolumeOrCreatedAt === true;
     const needsFallback =
       !providerHealth ||
-      providerHealth.totalChars === undefined ||
       providerHealth.humanTurns === undefined ||
       providerHealth.compactionCount === undefined ||
-      !providerHealth.sessionCreatedAt;
+      (requireVolumeOrCreatedAt &&
+        (providerHealth.totalChars === undefined || !providerHealth.sessionCreatedAt));
 
     if (!needsFallback || typeof host.readSession !== 'function') {
       return providerHealth;
