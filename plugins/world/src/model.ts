@@ -100,6 +100,10 @@ export interface WorldWorker {
   title: string;
   agent: string;
   agentLabel: string;
+  model?: string;
+  modelLabel?: string;
+  effort?: string;
+  provider?: string;
   role: 'lead' | 'child' | 'member';
   state: WorldWorkerState;
   focusText?: string;

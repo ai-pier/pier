@@ -15,126 +15,35 @@ import { createWorldPlugin } from '../src/index.ts';
 
 const webDistDir = fileURLToPath(new URL('../../../apps/web/dist', import.meta.url));
 
-function createRealisticAdapter(cwdBase: string) {
-  const nowIso = new Date().toISOString();
-  const tenDaysAgoIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
-  const fourDaysAgoIso = new Date(Date.now() - 4 * 86_400_000).toISOString();
-  const resetIso = new Date(Date.now() + 18 * 60_000).toISOString();
-  const sentOrders: Array<{ nativeId: string; text: string }> = [];
-
-  const sessions = new Map<string, NativeSession>([
-    [
-      'lead-core',
-      {
-        nativeId: 'lead-core',
-        title: 'Release Coordinator · 主控',
-        cwd: join(cwdBase, 'core-platform'),
-        updatedAt: nowIso,
-        activity: { state: 'running', focus: { text: 'Coordinating 3 parallel streams' } },
-      },
-    ],
-    [
-      'worker-canvas',
-      {
-        nativeId: 'worker-canvas',
-        title: 'Canvas 2D Isometric Engine',
-        cwd: join(cwdBase, 'core-platform'),
-        updatedAt: nowIso,
-        activity: { state: 'running', focus: { text: 'Welding zero-idle frame throttler' } },
-      },
-    ],
-    [
-      'worker-approval',
-      {
-        nativeId: 'worker-approval',
-        title: 'Deploy Production Config',
-        cwd: join(cwdBase, 'core-platform'),
-        updatedAt: nowIso,
-        activity: { state: 'waiting-approval' },
-      },
-    ],
-    [
-      'worker-core-hist-1',
-      {
-        nativeId: 'worker-core-hist-1',
-        title: 'Architecture Blueprint',
-        cwd: join(cwdBase, 'core-platform'),
-        updatedAt: tenDaysAgoIso,
-        activity: { state: 'idle' },
-      },
-    ],
-    [
-      'worker-core-hist-2',
-      {
-        nativeId: 'worker-core-hist-2',
-        title: 'Performance Benchmarks',
-        cwd: join(cwdBase, 'core-platform'),
-        updatedAt: fourDaysAgoIso,
-        activity: { state: 'running', focus: { text: 'Stress testing 2000 sessions' } },
-      },
-    ],
-    [
-      'worker-design',
-      {
-        nativeId: 'worker-design',
-        title: 'Dual-Skin Pixel Palette',
-        cwd: join(cwdBase, 'design-studio'),
-        updatedAt: nowIso,
-        activity: { state: 'running', focus: { text: 'Polishing Cyber & Farm themes' } },
-      },
-    ],
-    [
-      'worker-design-2',
-      {
-        nativeId: 'worker-design-2',
-        title: 'Isometric Diorama Pack',
-        cwd: join(cwdBase, 'design-studio'),
-        updatedAt: fourDaysAgoIso,
-        activity: { state: 'running', focus: { text: 'Baking sprite atlas' } },
-      },
-    ],
-    [
-      'worker-quota',
-      {
-        nativeId: 'worker-quota',
-        title: 'Batch Log Inspector',
-        cwd: join(cwdBase, 'quota-reactor'),
-        updatedAt: nowIso,
-        activity: { state: 'failed' },
-      },
-    ],
-  ]);
-
-  // Add 10 more idle/active workspace projects to verify 24x24 spacious city rendering
-  for (let i = 1; i <= 10; i += 1) {
-    sessions.set(`proj-worker-${i}`, {
-      nativeId: `proj-worker-${i}`,
-      title: `Service Unit #${i}`,
-      cwd: join(cwdBase, `service-sector-${i}`),
-      updatedAt: nowIso,
-      activity:
-        i <= 2
-          ? { state: 'running', focus: { text: 'Building release artifacts' } }
-          : { state: 'idle' },
-    });
-  }
-
-  const adapter: Adapter = {
-    agent: 'codex',
+function createRuntimeMockAdapter(
+  agent: 'codex' | 'claude' | 'agy' | 'acp' | 'pi' | 'zcode',
+  items: Array<{ session: NativeSession; model: string; effort?: string; isQuota?: boolean }>,
+  sentOrders: Array<{ nativeId: string; text: string }>,
+  resetIso: string,
+): Adapter {
+  const byId = new Map(items.map((item) => [item.session.nativeId, item]));
+  return {
+    agent,
     supportsPierMcp: true,
     async list() {
-      return [...sessions.values()];
+      return items.map((item) => item.session);
     },
     async lookup(nativeId) {
-      const s = sessions.get(nativeId);
-      if (!s) throw new PierError('session_not_found', 'Session not found', 404);
-      return s;
+      const found = byId.get(nativeId);
+      if (!found) throw new PierError('session_not_found', 'Session not found', 404);
+      return found.session;
     },
     async read(nativeId) {
-      const s = await this.lookup(nativeId);
-      const isQuota = nativeId === 'worker-quota';
+      const found = byId.get(nativeId);
+      if (!found) throw new PierError('session_not_found', 'Session not found', 404);
+      const s = found.session;
+      const isQuota = Boolean(found.isQuota);
       return {
         session: s,
+        replySelection: {
+          model: found.model,
+          ...(found.effort && { effort: found.effort }),
+        },
         messages: [
           { id: 'm1', turnId: 't1', role: 'user', text: `Task: ${s.title}`, at: s.updatedAt },
           {
@@ -183,13 +92,174 @@ function createRealisticAdapter(cwdBase: string) {
       return { nativeId, turnId: `turn-${sentOrders.length}` };
     },
   };
-  return { adapter, sentOrders };
 }
 
-test('Pier World Web E2E: spacious 24x24 map, in-world session command panel (no jump away), quota panel, zero-idle pause, and 4 viewports', async (t) => {
+function createRealisticAdapters(cwdBase: string) {
+  const nowIso = new Date().toISOString();
+  const tenDaysAgoIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const fourDaysAgoIso = new Date(Date.now() - 4 * 86_400_000).toISOString();
+  const resetIso = new Date(Date.now() + 18 * 60_000).toISOString();
+  const sentOrders: Array<{ nativeId: string; text: string }> = [];
+
+  const agyAdapter = createRuntimeMockAdapter(
+    'agy',
+    [
+      {
+        session: {
+          nativeId: 'lead-core',
+          title: 'Release Coordinator · 主控',
+          cwd: join(cwdBase, 'core-platform'),
+          updatedAt: nowIso,
+          activity: { state: 'running', focus: { text: 'Coordinating 3 parallel streams' } },
+        },
+        model: 'gemini-2.5-pro',
+        effort: 'high',
+      },
+    ],
+    sentOrders,
+    resetIso,
+  );
+
+  const claudeAdapter = createRuntimeMockAdapter(
+    'claude',
+    [
+      {
+        session: {
+          nativeId: 'worker-canvas',
+          title: 'Canvas 2D Isometric Engine',
+          cwd: join(cwdBase, 'core-platform'),
+          updatedAt: nowIso,
+          activity: { state: 'running', focus: { text: 'Welding zero-idle frame throttler' } },
+        },
+        model: 'claude-opus-4',
+      },
+      {
+        session: {
+          nativeId: 'worker-design',
+          title: 'Dual-Skin Pixel Palette',
+          cwd: join(cwdBase, 'design-studio'),
+          updatedAt: nowIso,
+          activity: { state: 'running', focus: { text: 'Polishing Cyber & Farm themes' } },
+        },
+        model: 'claude-sonnet-4',
+      },
+    ],
+    sentOrders,
+    resetIso,
+  );
+
+  const acpAdapter = createRuntimeMockAdapter(
+    'acp',
+    [
+      {
+        session: {
+          nativeId: 'worker-approval',
+          title: 'Deploy Production Config',
+          cwd: join(cwdBase, 'core-platform'),
+          updatedAt: nowIso,
+          activity: { state: 'waiting-approval' },
+        },
+        model: 'claude-haiku-4',
+      },
+    ],
+    sentOrders,
+    resetIso,
+  );
+
+  const piAdapter = createRuntimeMockAdapter(
+    'pi',
+    [
+      {
+        session: {
+          nativeId: 'worker-core-hist-2',
+          title: 'Performance Benchmarks',
+          cwd: join(cwdBase, 'core-platform'),
+          updatedAt: fourDaysAgoIso,
+          activity: { state: 'running', focus: { text: 'Stress testing 2000 sessions' } },
+        },
+        model: 'gemini-2.5-flash',
+      },
+    ],
+    sentOrders,
+    resetIso,
+  );
+
+  const zcodeAdapter = createRuntimeMockAdapter(
+    'zcode',
+    [
+      {
+        session: {
+          nativeId: 'worker-design-2',
+          title: 'Isometric Diorama Pack',
+          cwd: join(cwdBase, 'design-studio'),
+          updatedAt: fourDaysAgoIso,
+          activity: { state: 'running', focus: { text: 'Baking sprite atlas' } },
+        },
+        model: 'deepseek-r1',
+      },
+    ],
+    sentOrders,
+    resetIso,
+  );
+
+  const codexItems: Array<{
+    session: NativeSession;
+    model: string;
+    effort?: string;
+    isQuota?: boolean;
+  }> = [
+    {
+      session: {
+        nativeId: 'worker-core-hist-1',
+        title: 'Architecture Blueprint',
+        cwd: join(cwdBase, 'core-platform'),
+        updatedAt: tenDaysAgoIso,
+        activity: { state: 'idle' },
+      },
+      model: 'gpt-5-codex',
+    },
+    {
+      session: {
+        nativeId: 'worker-quota',
+        title: 'Batch Log Inspector',
+        cwd: join(cwdBase, 'quota-reactor'),
+        updatedAt: nowIso,
+        activity: { state: 'failed' },
+      },
+      model: 'gpt-5-mini',
+      isQuota: true,
+    },
+  ];
+  for (let i = 1; i <= 10; i += 1) {
+    codexItems.push({
+      session: {
+        nativeId: `proj-worker-${i}`,
+        title: `Service Unit #${i}`,
+        cwd: join(cwdBase, `service-sector-${i}`),
+        updatedAt: nowIso,
+        activity:
+          i <= 2
+            ? { state: 'running', focus: { text: 'Building release artifacts' } }
+            : { state: 'idle' },
+      },
+      model: i % 2 === 0 ? 'gpt-5-codex' : 'qwen-2.5-coder',
+    });
+  }
+  const codexAdapter = createRuntimeMockAdapter('codex', codexItems, sentOrders, resetIso);
+
+  return {
+    adapters: [agyAdapter, claudeAdapter, codexAdapter, acpAdapter, piAdapter, zcodeAdapter],
+    sentOrders,
+  };
+}
+
+test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex, in-world session embed, quota panel, zero-idle pause, and 4 viewports', async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), 'pier-world-e2e-'));
-  const mock = createRealisticAdapter(stateDir);
-  const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
+  const mock = createRealisticAdapters(stateDir);
+  const service = new PierService(
+    mock.adapters.map((adapter) => ({ adapter, source: stateDir })),
+    () => true,
+  );
   const journal = new SendJournal(stateDir);
   const app = buildServer({
     service,
@@ -415,7 +485,27 @@ test('Pier World Web E2E: spacious 24x24 map, in-world session command panel (no
       );
       await page.locator('[data-testid="world-session-close"]').click();
 
-      // 4) Open Daily Report Poster from tools menu
+      // 4) Open Crew Codex (Runtime x Model gallery) and capture both Active Roster & Profession Guide
+      await page.locator('[data-testid="world-open-codex"]').click();
+      await page.locator('[data-testid="world-codex-modal"]').waitFor({ state: 'visible' });
+      const comboCount = await page
+        .locator('[data-testid="world-codex-combos-grid"] .pw-codex-card')
+        .count();
+      assert.ok(
+        comboCount >= 4,
+        `expected >= 4 discovered Runtime x Model combos, got ${comboCount}`,
+      );
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-codex-cyber-combos.png') });
+      }
+      await page.locator('[data-testid="world-codex-tab-runtimes"]').click();
+      await page.locator('[data-testid="world-codex-runtimes-grid"]').waitFor({ state: 'visible' });
+      if (captureDir) {
+        await page.screenshot({ path: join(captureDir, 'desktop-codex-cyber-guide.png') });
+      }
+      await page.locator('[data-testid="world-codex-modal"] .pw-icon-btn').click();
+
+      // 5) Open Daily Report Poster from tools menu
       await page.locator('[data-testid="world-more-menu"]').click();
       await page.locator('[data-testid="world-open-report"]').click();
       const posterImg = page.locator('[data-testid="world-poster-image"]');
@@ -423,6 +513,15 @@ test('Pier World Web E2E: spacious 24x24 map, in-world session command panel (no
       const src = await posterImg.getAttribute('src');
       assert.ok(src?.startsWith('data:image/png;base64,'), 'expected valid PNG poster data URL');
       await page.locator('[data-testid="world-report-modal"] .pw-icon-btn').click();
+    }
+
+    if (q.name === 'desktop-light-farm' && captureDir) {
+      await page.locator('[data-testid="world-open-codex"]').click();
+      await page.locator('[data-testid="world-codex-modal"]').waitFor({ state: 'visible' });
+      await page.locator('[data-testid="world-codex-tab-runtimes"]').click();
+      await page.locator('[data-testid="world-codex-runtimes-grid"]').waitFor({ state: 'visible' });
+      await page.screenshot({ path: join(captureDir, 'desktop-codex-farm-guide.png') });
+      await page.locator('[data-testid="world-codex-modal"] .pw-icon-btn').click();
     }
 
     await context.close();

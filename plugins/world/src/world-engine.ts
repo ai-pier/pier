@@ -18,7 +18,8 @@ import {
   type WorldSnapshot,
 } from './model.ts';
 import type { WorldStore } from './store-sqlite.ts';
-import { buildWorldBuildings } from './world-builder.ts';
+import { buildWorldBuildings, type WorkerModelHint } from './world-builder.ts';
+import { WorldModelCache } from './world-model-cache.ts';
 
 interface CachedSnapshot {
   revision: number;
@@ -45,12 +46,14 @@ export class WorldEngine {
   private readonly queueCounts = new Map<string, number>();
   private readonly sessionToGroupKey = new Map<string, string>();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
+  private readonly modelCache: WorldModelCache;
   private revision = 1;
 
   constructor(store: WorldStore, host: PierPluginServerHost, options: WorldPluginOptions = {}) {
     this.store = store;
     this.host = host;
     this.cacheTtlMs = Math.max(200, Math.min(10_000, options.snapshotCacheMs ?? DEFAULT_CACHE_MS));
+    this.modelCache = new WorldModelCache(host, () => this.bumpRevision());
   }
 
   private bumpRevision(ownerId?: string): void {
@@ -109,6 +112,7 @@ export class WorldEngine {
     const beforeLevel = computeLevelInfo(this.store.getProfile(ownerId).xp).level;
 
     if (event.type === 'turn.completed') {
+      this.modelCache.invalidate(event.sessionId);
       const currentQ = this.queueCounts.get(event.sessionId) ?? 0;
       if (currentQ > 0) this.setQueuedCount(event.sessionId, currentQ - 1);
       const groupKey = this.sessionToGroupKey.get(event.sessionId);
@@ -184,10 +188,11 @@ export class WorldEngine {
       });
     } else if (event.type === 'session.activity' && event.activity?.state === 'idle') {
       this.setQueuedCount(event.sessionId, 0);
+    } else if (event.type === 'session.updated') {
+      this.modelCache.invalidate(event.sessionId);
     } else if (
       event.type !== 'session.activity' &&
       event.type !== 'approval.requested' &&
-      event.type !== 'session.updated' &&
       event.type !== 'session.discovered' &&
       event.type !== 'session.removed'
     ) {
@@ -308,15 +313,54 @@ export class WorldEngine {
       this.host.listDevices({ request }).catch(() => []),
     ]);
 
-    const built = buildWorldBuildings({
+    const sessionById = new Map(visibleSessions.map((s) => [s.id, s]));
+    const readModelHints = (): Map<string, WorkerModelHint> => {
+      const map = new Map<string, WorkerModelHint>();
+      for (const s of visibleSessions) {
+        const cachedModel = this.modelCache.get(s.id);
+        if (cachedModel?.model || cachedModel?.effort || cachedModel?.provider) {
+          map.set(s.id, {
+            ...(cachedModel.model && { model: cachedModel.model }),
+            ...(cachedModel.effort && { effort: cachedModel.effort }),
+            ...(cachedModel.provider && { provider: cachedModel.provider }),
+          });
+        }
+      }
+      return map;
+    };
+
+    const savedLayouts = this.store.listLayouts(ownerId);
+    const savedGrowth = this.store.listBuildingGrowth(ownerId);
+    let built = buildWorldBuildings({
       sessions: visibleSessions,
       topology,
       attentionItems,
-      savedLayouts: this.store.listLayouts(ownerId),
-      savedGrowth: this.store.listBuildingGrowth(ownerId),
+      savedLayouts,
+      savedGrowth,
       queueCounts: this.queueCounts,
+      modelHints: readModelHints(),
       nowMs,
     });
+
+    const visibleWorkerSessions = built.buildings
+      .flatMap((b) => b.workers)
+      .map((w) => sessionById.get(w.sessionId))
+      .filter((s): s is (typeof visibleSessions)[number] => Boolean(s));
+    await this.modelCache.hydrateForSessions(visibleWorkerSessions, nowMs);
+
+    const hydratedHints = readModelHints();
+    if (hydratedHints.size > 0) {
+      built = buildWorldBuildings({
+        sessions: visibleSessions,
+        topology,
+        attentionItems,
+        savedLayouts,
+        savedGrowth,
+        queueCounts: this.queueCounts,
+        modelHints: hydratedHints,
+        nowMs,
+      });
+    }
 
     const buildingBySession = new Map<string, string>();
     for (const building of built.buildings) {

@@ -167,6 +167,13 @@ function buildingPriority(building: WorldBuilding): number {
   return score;
 }
 
+export interface WorkerModelHint {
+  model?: string;
+  modelLabel?: string;
+  effort?: string;
+  provider?: string;
+}
+
 export interface BuildWorldBuildingsInput {
   sessions: readonly Session[];
   topology: ReadonlyMap<string, SessionTopologyInfo>;
@@ -174,6 +181,7 @@ export interface BuildWorldBuildingsInput {
   savedLayouts: readonly WorldBuildingLayout[];
   savedGrowth?: readonly WorldBuildingGrowthRecord[];
   queueCounts: ReadonlyMap<string, number>;
+  modelHints?: ReadonlyMap<string, WorkerModelHint>;
   nowMs: number;
 }
 
@@ -230,11 +238,17 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
             ? 'child'
             : 'member';
       const queuedCount = input.queueCounts.get(session.id) ?? 0;
+      const modelHint = input.modelHints?.get(session.id);
+      const effectiveProvider = modelHint?.provider ?? session.provider;
       return {
         sessionId: session.id,
         title: session.customTitle?.trim() || session.title || session.nativeId,
         agent: session.agent,
         agentLabel: agentName(session.agent, session.agentLabel),
+        ...(modelHint?.model && { model: modelHint.model }),
+        ...(modelHint?.modelLabel && { modelLabel: modelHint.modelLabel }),
+        ...(modelHint?.effort && { effort: modelHint.effort }),
+        ...(effectiveProvider && { provider: effectiveProvider }),
         role,
         state,
         ...(session.activity.focus?.text && { focusText: session.activity.focus.text }),

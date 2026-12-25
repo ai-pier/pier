@@ -21,8 +21,11 @@ import {
   WorldClient,
   WorldEngine,
   WorldStore,
+  classifyRuntimeArchetype,
   computeLevelInfo,
   createWorldPlugin,
+  resolveCharacterIdentity,
+  resolveModelVisualProfile,
 } from '../src/index.ts';
 
 function makeMockAdapter(initial: NativeSession[]) {
@@ -326,4 +329,132 @@ test('Plugin World HTTP API caps 120-session workspaces safely and persists skin
   const snapReset = await world2.getSnapshot();
   const afterReset = snapReset.buildings.find((b) => b.groupKey === targetBuilding.groupKey);
   assert.equal(afterReset?.customPlaced, false);
+});
+
+test('Runtime x Model identity system differentiates core runtimes, model families/tiers, custom hashes, and hydrates model metadata via readSessionConfiguration', async (t) => {
+  assert.equal(classifyRuntimeArchetype('agy-app'), 'agy');
+  assert.equal(classifyRuntimeArchetype('claude'), 'claude');
+  assert.equal(classifyRuntimeArchetype('codex'), 'codex');
+  assert.equal(classifyRuntimeArchetype('acp'), 'acp');
+  assert.equal(classifyRuntimeArchetype('pi-agent'), 'pi');
+  assert.equal(classifyRuntimeArchetype('zcode'), 'zcode');
+  assert.equal(classifyRuntimeArchetype('third-party-bot'), 'custom');
+
+  // Same Runtime + Different Models produce distinct sprite cache keys & model profiles
+  const codexFlagship = resolveCharacterIdentity({
+    agent: 'codex',
+    role: 'member',
+    model: 'gpt-5-codex',
+    skin: 'cyber',
+    isEn: false,
+  });
+  const codexFast = resolveCharacterIdentity({
+    agent: 'codex',
+    role: 'member',
+    model: 'gpt-5-mini',
+    skin: 'cyber',
+    isEn: false,
+  });
+  assert.equal(codexFlagship.runtimeId, 'codex');
+  assert.equal(codexFlagship.model.family, 'gpt');
+  assert.equal(codexFlagship.model.tier, 'flagship');
+  assert.equal(codexFast.model.tier, 'fast');
+  assert.notEqual(codexFlagship.spriteCacheKey, codexFast.spriteCacheKey);
+
+  // Same Model + Different Runtimes produce distinct sprite cache keys & profession titles
+  const claudeSonnet = resolveCharacterIdentity({
+    agent: 'claude',
+    role: 'member',
+    model: 'claude-sonnet-4-20250514',
+    skin: 'farm',
+    isEn: false,
+  });
+  const agySonnet = resolveCharacterIdentity({
+    agent: 'agy',
+    role: 'member',
+    model: 'claude-sonnet-4-20250514',
+    skin: 'farm',
+    isEn: false,
+  });
+  assert.notEqual(claudeSonnet.spriteCacheKey, agySonnet.spriteCacheKey);
+  assert.notEqual(claudeSonnet.runtimeRoleTitle, agySonnet.runtimeRoleTitle);
+  assert.equal(claudeSonnet.model.shortLabel, 'claude-sonnet-4');
+
+  // Unknown third-party Runtime + custom Model produce deterministic non-default visual hashes
+  const customA = resolveCharacterIdentity({
+    agent: 'open-runner-alpha',
+    role: 'member',
+    model: 'open-model-v2',
+    skin: 'cyber',
+    isEn: true,
+  });
+  const customB = resolveCharacterIdentity({
+    agent: 'open-runner-beta',
+    role: 'member',
+    model: 'another-model-x',
+    skin: 'cyber',
+    isEn: true,
+  });
+  assert.equal(customA.runtimeId, 'custom');
+  assert.equal(customA.model.family, 'custom');
+  assert.equal(
+    customA.spriteCacheKey,
+    resolveCharacterIdentity({
+      agent: 'open-runner-alpha',
+      role: 'member',
+      model: 'open-model-v2',
+      skin: 'cyber',
+      isEn: true,
+    }).spriteCacheKey,
+  );
+  assert.notEqual(customA.codexKey, customB.codexKey);
+  assert.equal(resolveModelVisualProfile('deepseek-r1').family, 'deepseek');
+  assert.equal(resolveModelVisualProfile('qwen-2.5-coder').family, 'qwen');
+  // Word-boundary check: "gemini" must never false-match "mini"
+  assert.equal(resolveModelVisualProfile('gemini-2.5-pro').tier, 'flagship');
+  assert.equal(resolveModelVisualProfile('gemini-2.5-pro').tierStars, 3);
+  assert.equal(resolveModelVisualProfile('gemini-2.5-flash').tier, 'fast');
+  assert.equal(resolveModelVisualProfile('gemini-2.5-flash').tierStars, 1);
+
+  // WorldEngine hydrates worker.model + worker.effort via host.readSessionConfiguration
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-model-hydrate-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new WorldStore(dir);
+  t.after(() => store.close());
+
+  const nowIso = new Date().toISOString();
+  const sampleSession = {
+    id: 'agy.src.s1',
+    nativeId: 's1',
+    agent: 'agy' as const,
+    agentLabel: 'Agy CLI',
+    title: 'Navigator Session',
+    cwd: join(dir, 'repo-a'),
+    updatedAt: nowIso,
+    activity: { state: 'running' as const },
+  };
+  let configReads = 0;
+  const fakeHost = {
+    stateDir: dir,
+    options: {},
+    listSessions: async () => ({ sessions: [sampleSession], issues: [] }),
+    listSessionsForRequest: async () => ({ sessions: [sampleSession], issues: [] }),
+    listDevices: async () => [],
+    getRequestPrincipal: () => undefined,
+    readSessionConfiguration: async () => {
+      configReads += 1;
+      return {
+        session: sampleSession,
+        provider: 'native',
+        replySelection: { model: 'gemini-2.5-pro', effort: 'high' },
+      };
+    },
+  } as unknown as PierPluginServerHost;
+
+  const engine = new WorldEngine(store, fakeHost, { snapshotCacheMs: 200 });
+  const snap = await engine.buildSnapshot();
+  const worker = snap.buildings[0]?.workers[0];
+  assert.equal(worker?.model, 'gemini-2.5-pro');
+  assert.equal(worker?.effort, 'high');
+  assert.equal(configReads, 1);
 });

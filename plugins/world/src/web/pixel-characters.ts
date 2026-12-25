@@ -1,6 +1,11 @@
+import { resolveCharacterIdentity } from '../character-identity.ts';
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
-import { characterSpriteId, drawAtlasSprite, getSpriteRect } from './sprite-atlas.ts';
-import { getAgentColor, type WorldPalette } from './themes.ts';
+import {
+  CHAR_SPRITE_LOGICAL_H,
+  CHAR_SPRITE_LOGICAL_W,
+  getCompositedCharacterSprite,
+} from './character-sprite-cache.ts';
+import type { WorldPalette } from './themes.ts';
 
 export function drawPixelCharacter(
   ctx: CanvasRenderingContext2D,
@@ -10,52 +15,101 @@ export function drawPixelCharacter(
   worker: WorldWorker,
   skin: WorldSkin,
   phase: number,
-  atlas: HTMLImageElement | null,
+  hovered = false,
 ): void {
-  const outfit = getAgentColor(worker.agent);
+  const identity = resolveCharacterIdentity({
+    agent: worker.agent,
+    role: worker.role,
+    model: worker.model,
+    modelLabel: worker.modelLabel,
+    effort: worker.effort,
+    skin,
+    isEn: false,
+  });
   const isLead = worker.role === 'lead';
   const working = worker.state === 'working';
+  const hasModelAccent = identity.model.family !== 'default';
+  const ringColor = isLead
+    ? '#fbbf24'
+    : hasModelAccent
+      ? identity.model.accentColor
+      : identity.runtimeColor;
 
-  // Soft isometric ground ring showing agent identity + lead golden halo
+  // Soft isometric ground ring encoding Lead (gold) / Model family / Runtime identity
   ctx.save();
   ctx.beginPath();
-  ctx.ellipse(x, y + 1 * z, (isLead ? 13 : 10.5) * z, (isLead ? 6 : 5) * z, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
+  ctx.ellipse(x, y + 1 * z, (isLead ? 14 : 11.5) * z, (isLead ? 6.5 : 5.2) * z, 0, 0, Math.PI * 2);
+  ctx.fillStyle = hovered ? 'rgba(251, 191, 36, 0.34)' : 'rgba(15, 23, 42, 0.32)';
   ctx.fill();
-  ctx.lineWidth = Math.max(1.2, 1.8 * z);
-  ctx.strokeStyle = isLead ? '#fbbf24' : outfit;
-  ctx.globalAlpha = working ? 0.92 : 0.65;
+  ctx.lineWidth = Math.max(1.3, (hovered ? 2.4 : 1.8) * z);
+  ctx.strokeStyle = hovered ? '#fbbf24' : ringColor;
+  ctx.globalAlpha = working || hovered ? 0.96 : 0.72;
   ctx.stroke();
+
+  // Flagship model double-ring shimmer
+  if (identity.model.tier === 'flagship') {
+    const pulse = 1 + 0.14 * Math.sin(phase * 3.8);
+    ctx.beginPath();
+    ctx.ellipse(
+      x,
+      y + 1 * z,
+      (isLead ? 17.5 : 15) * z * pulse,
+      (isLead ? 8.2 : 6.8) * z * pulse,
+      0,
+      0,
+      Math.PI * 2,
+    );
+    ctx.lineWidth = Math.max(1, 1.3 * z);
+    ctx.strokeStyle = '#fbbf24';
+    ctx.globalAlpha = 0.52;
+    ctx.stroke();
+  }
   ctx.restore();
 
-  if (atlas) {
-    const spriteId = characterSpriteId(skin, worker.role);
-    const rect = getSpriteRect(spriteId);
-    const targetH = (isLead ? 44 : 38) * z;
-    const targetW = (rect.w / rect.h) * targetH;
-    const sway = working ? Math.sin(phase * 5.2) * 0.065 : Math.sin(phase * 1.6) * 0.015;
-    const bob = working
-      ? Math.abs(Math.sin(phase * 5.2)) * 3.5 * z
-      : Math.sin(phase * 1.8) * 1.1 * z;
+  // Draw offscreen-cached 2.5D Runtime x Model figurine (1 drawImage per worker!)
+  const sprite = getCompositedCharacterSprite(identity, worker.role, skin);
+  const scaleBoost = hovered ? 1.12 : 1;
+  const targetH = (isLead ? 48 : 42) * z * scaleBoost;
+  const targetW = (CHAR_SPRITE_LOGICAL_W / CHAR_SPRITE_LOGICAL_H) * targetH;
+  const sway = working ? Math.sin(phase * 5.2) * 0.068 : Math.sin(phase * 1.6) * 0.015;
+  const bob = working
+    ? Math.abs(Math.sin(phase * 5.2)) * (identity.model.tier === 'fast' ? 4.4 : 3.4) * z
+    : Math.sin(phase * 1.8) * 1.1 * z;
 
+  if (sprite) {
     ctx.save();
     ctx.translate(x, y - bob);
     ctx.rotate(sway);
-    drawAtlasSprite(ctx, atlas, spriteId, -targetW * 0.5, -targetH + 2 * z, targetW, targetH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(sprite, -targetW * 0.5, -targetH + 4 * z, targetW, targetH);
     ctx.restore();
   } else {
-    // Crisp vector fallback while atlas decodes on first millisecond
     const r = (isLead ? 8 : 6.5) * z;
-    ctx.fillStyle = outfit;
+    ctx.fillStyle = identity.runtimeColor;
     ctx.beginPath();
     ctx.arc(x, y - r * 1.4, r, 0, Math.PI * 2);
     ctx.fill();
   }
 
+  // Subtle living spark for working flagship/fast models
+  if (working && (identity.model.tier === 'flagship' || identity.model.tier === 'fast')) {
+    const sparkPhase = (phase * 1.8) % 1;
+    const sx = x + Math.sin(phase * 4.2) * 11 * z;
+    const sy = y - (24 + sparkPhase * 18) * z;
+    ctx.save();
+    ctx.globalAlpha = 1 - sparkPhase;
+    ctx.fillStyle = identity.model.tier === 'flagship' ? '#fde047' : identity.model.glowColor;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 2.2 * z, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   // Mini exclamation pip on approval-blocked worker
   if (worker.state === 'approval') {
     const hop = Math.abs(Math.sin(phase * 5)) * 3 * z;
-    const badgeY = y - (isLead ? 50 : 44) * z - hop;
+    const badgeY = y - (isLead ? 54 : 48) * z - hop;
     ctx.save();
     ctx.fillStyle = '#f59e0b';
     ctx.beginPath();

@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
 import { PierClient } from '@ai-pier/sdk';
 import { PierSessionEmbed } from '@ai-pier/react';
+import { resolveCharacterIdentity } from '../character-identity.ts';
 import type { WorldBuilding, WorldSkin, WorldWorker } from '../model.ts';
-import { getAgentColor, getSkinCopy } from './themes.ts';
+import { getSkinCopy } from './themes.ts';
+import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
 interface WorldSessionOverlayProps {
   building: WorldBuilding;
@@ -42,6 +44,19 @@ export function WorldSessionOverlay({
 }: WorldSessionOverlayProps) {
   const copy = getSkinCopy(skin, isEn);
   const [expanded, setExpanded] = useState(false);
+  const identity = useMemo(
+    () =>
+      resolveCharacterIdentity({
+        agent: worker.agent,
+        role: worker.role,
+        model: worker.model,
+        modelLabel: worker.modelLabel,
+        effort: worker.effort,
+        skin,
+        isEn,
+      }),
+    [worker.agent, worker.role, worker.model, worker.modelLabel, worker.effort, skin, isEn],
+  );
 
   const embedClient = useMemo(() => {
     const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
@@ -73,20 +88,27 @@ export function WorldSessionOverlay({
         >
           ←
         </button>
+        <div className="pw-worker-avatar-wrap">
+          <WorldCharacterAvatar identity={identity} role={worker.role} skin={skin} size={32} />
+        </div>
         <div className="pw-sp-identity">
           <div className="pw-sp-title-row">
-            <span
-              className="pw-agent-dot"
-              style={{ backgroundColor: getAgentColor(worker.agent) }}
-            />
             <strong className="pw-sp-title">{worker.title}</strong>
           </div>
           <div className="pw-sp-sub">
             <span>{building.title}</span>
             <span>·</span>
-            <span>{worker.role === 'lead' ? copy.leadTitle : copy.workerTitle}</span>
+            <span>{identity.runtimeRoleTitle}</span>
             <span>·</span>
             <span>{worker.agentLabel}</span>
+            {identity.model.shortLabel ? (
+              <>
+                <span>·</span>
+                <span style={{ color: identity.model.accentColor }}>
+                  {identity.model.shortLabel}
+                </span>
+              </>
+            ) : null}
           </div>
         </div>
         <div className="pw-sp-actions">

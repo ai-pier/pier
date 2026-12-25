@@ -56,6 +56,7 @@ export function drawBuilding(
   selected: boolean,
   hovered: boolean,
   atlas: HTMLImageElement | null,
+  hoveredWorkerId: string | null = null,
 ): {
   buildingHit: RenderedBuildingHitBox;
   workerHits: RenderedWorkerHitBox[];
@@ -168,13 +169,22 @@ export function drawBuilding(
     const wanderX = worker.state === 'working' ? Math.sin(walkPhase * 0.7) * 4 * z : 0;
     const wx = pt.x + slot[0] + wanderX;
     const wy = baseBottomY + slot[1] * z;
-    drawPixelCharacter(ctx, wx, wy, z, worker, skin, timeSec + idx, atlas);
+    drawPixelCharacter(
+      ctx,
+      wx,
+      wy,
+      z,
+      worker,
+      skin,
+      timeSec + idx,
+      worker.sessionId === hoveredWorkerId,
+    );
     workerHits.push({
       building,
       worker,
       cx: wx,
-      cy: wy - 18 * z,
-      radius: 17 * z,
+      cy: wy - 20 * z,
+      radius: 19 * z,
     });
   });
 

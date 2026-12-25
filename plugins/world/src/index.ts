@@ -6,6 +6,7 @@ import type { WorldPluginOptions } from './model.ts';
 import { registerWorldServer } from './server.ts';
 
 export * from './model.ts';
+export * from './character-identity.ts';
 export * from './client.ts';
 export { WorldStore, resolveWorldDataDir, worldDatabaseFile } from './store-sqlite.ts';
 export { WorldEngine } from './world-engine.ts';

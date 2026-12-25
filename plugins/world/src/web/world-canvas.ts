@@ -3,7 +3,6 @@ import {
   clampGrid,
   clampZoom,
   defaultCameraForViewport,
-  isInsideGrid,
   isoToScreen,
   overviewCameraForViewport,
   screenToIso,
@@ -11,11 +10,7 @@ import {
   type IsoCamera,
 } from './iso-math.ts';
 import { WorldEffectsPool } from './particle-pool.ts';
-import {
-  drawBuilding,
-  type RenderedBuildingHitBox,
-  type RenderedWorkerHitBox,
-} from './pixel-entities.ts';
+import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from './pixel-entities.ts';
 import { drawBackdrop, drawCornerDecorations, drawFloatingIslandTerrain } from './pixel-terrain.ts';
 import { getWorldAtlasImage } from './sprite-atlas.ts';
 import { getWorldPalette } from './themes.ts';
@@ -23,12 +18,15 @@ import {
   emitBuildingAmbientParticles,
   hitTestBuilding,
   hitTestWorker,
+  renderVisibleBuildings,
+  resolveCanvasHover,
   spawnFeedFloaters,
+  type HoveredWorkerInfo,
   type WorldCanvasCallbacks,
   type WorldEngineTelemetry,
 } from './world-interaction.ts';
 
-export type { WorldCanvasCallbacks, WorldEngineTelemetry };
+export type { HoveredWorkerInfo, WorldCanvasCallbacks, WorldEngineTelemetry };
 
 export class WorldCanvasController {
   private readonly canvas: HTMLCanvasElement;
@@ -66,6 +64,7 @@ export class WorldCanvasController {
   private buildingHits: RenderedBuildingHitBox[] = [];
   private workerHits: RenderedWorkerHitBox[] = [];
   private hoverBuildingId: string | null = null;
+  private hoverWorkerId: string | null = null;
   private hoverTile: GridCoord | null = null;
 
   private activePointers = new Map<number, { x: number; y: number }>();
@@ -270,9 +269,8 @@ export class WorldCanvasController {
   }
 
   private readonly onVisibilityChange = (): void => {
-    if (document.visibilityState === 'hidden') {
-      this.stopLoop('hidden');
-    } else if (this.isViewActive) {
+    if (document.visibilityState === 'hidden') this.stopLoop('hidden');
+    else if (this.isViewActive) {
       this.renderSingleFrame();
       this.syncLoopState();
     }
@@ -285,9 +283,8 @@ export class WorldCanvasController {
     const w = Math.max(280, Math.floor(rect.width));
     const h = Math.max(240, Math.floor(rect.height));
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (w === this.width && h === this.height && nextDpr === this.dpr && this.cameraInitialized) {
+    if (w === this.width && h === this.height && nextDpr === this.dpr && this.cameraInitialized)
       return;
-    }
     this.width = w;
     this.height = h;
     this.dpr = nextDpr;
@@ -299,9 +296,7 @@ export class WorldCanvasController {
       this.camera = defaultCameraForViewport(w, h);
       this.cameraInitialized = true;
     }
-    if (this.isViewActive && document.visibilityState === 'visible') {
-      this.renderSingleFrame();
-    }
+    if (this.isViewActive && document.visibilityState === 'visible') this.renderSingleFrame();
   }
 
   private readonly tick = (nowMs: number): void => {
@@ -388,47 +383,23 @@ export class WorldCanvasController {
       this.simTimeSec,
     );
 
-    const sorted = [...buildings].sort((a, b) => a.gridX + a.gridY - (b.gridX + b.gridY));
-    const nextBuildingHits: RenderedBuildingHitBox[] = [];
-    const nextWorkerHits: RenderedWorkerHitBox[] = [];
-    const cullPad = 140 * this.camera.zoom;
-
-    for (const building of sorted) {
-      const approx = isoToScreen(
-        building.gridX,
-        building.gridY,
-        this.camera,
-        this.width,
-        this.height,
-      );
-      if (
-        approx.x < -cullPad ||
-        approx.x > this.width + cullPad ||
-        approx.y < -cullPad ||
-        approx.y > this.height + cullPad
-      ) {
-        continue;
-      }
-      const rendered = drawBuilding(
-        ctx,
-        building,
-        this.camera,
-        this.width,
-        this.height,
-        pal,
-        this.skin,
-        this.simTimeSec,
-        nowMs,
-        building.id === this.selectedBuildingId,
-        building.id === this.hoverBuildingId,
-        this.atlas,
-      );
-      nextBuildingHits.push(rendered.buildingHit);
-      nextWorkerHits.push(...rendered.workerHits);
-    }
-
-    this.buildingHits = nextBuildingHits;
-    this.workerHits = nextWorkerHits;
+    const rendered = renderVisibleBuildings({
+      ctx,
+      buildings,
+      camera: this.camera,
+      width: this.width,
+      height: this.height,
+      pal,
+      skin: this.skin,
+      simTimeSec: this.simTimeSec,
+      nowMs,
+      selectedBuildingId: this.selectedBuildingId,
+      hoverBuildingId: this.hoverBuildingId,
+      hoverWorkerId: this.hoverWorkerId,
+      atlas: this.atlas,
+    });
+    this.buildingHits = rendered.buildingHits;
+    this.workerHits = rendered.workerHits;
     this.effects.render(ctx, this.showFloatingText);
     ctx.restore();
   }
@@ -502,16 +473,29 @@ export class WorldCanvasController {
     }
 
     if (this.primaryPointerId === null) {
-      const hitB = hitTestBuilding(this.buildingHits, pt.x, pt.y);
-      const tile = screenToIso(pt.x, pt.y, this.camera, this.width, this.height);
-      const nextTile = isInsideGrid(tile) ? tile : null;
+      const next = resolveCanvasHover({
+        x: pt.x,
+        y: pt.y,
+        width: this.width,
+        height: this.height,
+        camera: this.camera,
+        editMode: this.editMode,
+        buildingHits: this.buildingHits,
+        workerHits: this.workerHits,
+      });
+      const nextWorkerId = next.hoverWorker?.worker.sessionId ?? null;
       const changed =
-        this.hoverBuildingId !== (hitB?.id ?? null) ||
-        this.hoverTile?.gx !== nextTile?.gx ||
-        this.hoverTile?.gy !== nextTile?.gy;
-      this.hoverBuildingId = hitB?.id ?? null;
-      this.hoverTile = nextTile;
-      this.canvas.style.cursor = this.editMode && hitB ? 'grab' : hitB ? 'pointer' : 'default';
+        this.hoverBuildingId !== next.hoverBuildingId ||
+        this.hoverWorkerId !== nextWorkerId ||
+        this.hoverTile?.gx !== next.hoverTile?.gx ||
+        this.hoverTile?.gy !== next.hoverTile?.gy;
+      if (this.hoverWorkerId !== nextWorkerId) {
+        this.hoverWorkerId = nextWorkerId;
+        this.callbacks.onHoverWorker?.(next.hoverWorker);
+      }
+      this.hoverBuildingId = next.hoverBuildingId;
+      this.hoverTile = next.hoverTile;
+      this.canvas.style.cursor = next.cursor;
       if (changed && this.isViewActive && document.visibilityState === 'visible') {
         this.renderSingleFrame();
       }

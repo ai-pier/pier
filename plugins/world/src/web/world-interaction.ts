@@ -5,10 +5,20 @@ import type {
   WorldSnapshot,
   WorldWorker,
 } from '../model.ts';
-import { isoToScreen, type IsoCamera } from './iso-math.ts';
+import {
+  isoToScreen,
+  isInsideGrid,
+  screenToIso,
+  type GridCoord,
+  type IsoCamera,
+} from './iso-math.ts';
 import type { WorldEffectsPool } from './particle-pool.ts';
-import type { RenderedBuildingHitBox, RenderedWorkerHitBox } from './pixel-entities.ts';
-import { getWorldPalette } from './themes.ts';
+import {
+  drawBuilding,
+  type RenderedBuildingHitBox,
+  type RenderedWorkerHitBox,
+} from './pixel-entities.ts';
+import { getWorldPalette, type WorldPalette } from './themes.ts';
 
 export interface WorldEngineTelemetry {
   rafActive: boolean;
@@ -21,10 +31,18 @@ export interface WorldEngineTelemetry {
   sleepReason: 'running' | 'inactive' | 'hidden' | 'idle-sleep';
 }
 
+export interface HoveredWorkerInfo {
+  building: WorldBuilding;
+  worker: WorldWorker;
+  x: number;
+  y: number;
+}
+
 export interface WorldCanvasCallbacks {
   onSelectBuilding(building: WorldBuilding | null): void;
   onSelectWorker(building: WorldBuilding, worker: WorldWorker): void;
   onMoveBuilding(building: WorldBuilding, gridX: number, gridY: number): void;
+  onHoverWorker?(hovered: HoveredWorkerInfo | null): void;
   onTelemetry?(telemetry: WorldEngineTelemetry): void;
 }
 
@@ -56,6 +74,96 @@ export function hitTestWorker(
     }
   }
   return null;
+}
+
+export function resolveCanvasHover(input: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  camera: IsoCamera;
+  editMode: boolean;
+  buildingHits: readonly RenderedBuildingHitBox[];
+  workerHits: readonly RenderedWorkerHitBox[];
+}): {
+  hoverBuildingId: string | null;
+  hoverWorker: HoveredWorkerInfo | null;
+  hoverTile: GridCoord | null;
+  cursor: string;
+} {
+  const hitW = input.editMode ? null : hitTestWorker(input.workerHits, input.x, input.y);
+  const hitB = hitW ? hitW.building : hitTestBuilding(input.buildingHits, input.x, input.y);
+  const tile = screenToIso(input.x, input.y, input.camera, input.width, input.height);
+  const hoverTile = isInsideGrid(tile) ? tile : null;
+  const cursor = input.editMode && hitB ? 'grab' : hitW || hitB ? 'pointer' : 'default';
+  return {
+    hoverBuildingId: hitB?.id ?? null,
+    hoverWorker: hitW
+      ? { building: hitW.building, worker: hitW.worker, x: hitW.cx, y: hitW.cy }
+      : null,
+    hoverTile,
+    cursor,
+  };
+}
+
+export function renderVisibleBuildings(input: {
+  ctx: CanvasRenderingContext2D;
+  buildings: readonly WorldBuilding[];
+  camera: IsoCamera;
+  width: number;
+  height: number;
+  pal: WorldPalette;
+  skin: WorldSkin;
+  simTimeSec: number;
+  nowMs: number;
+  selectedBuildingId: string | null;
+  hoverBuildingId: string | null;
+  hoverWorkerId: string | null;
+  atlas: HTMLImageElement | null;
+}): {
+  buildingHits: RenderedBuildingHitBox[];
+  workerHits: RenderedWorkerHitBox[];
+} {
+  const sorted = [...input.buildings].sort((a, b) => a.gridX + a.gridY - (b.gridX + b.gridY));
+  const buildingHits: RenderedBuildingHitBox[] = [];
+  const workerHits: RenderedWorkerHitBox[] = [];
+  const cullPad = 140 * input.camera.zoom;
+
+  for (const building of sorted) {
+    const approx = isoToScreen(
+      building.gridX,
+      building.gridY,
+      input.camera,
+      input.width,
+      input.height,
+    );
+    if (
+      approx.x < -cullPad ||
+      approx.x > input.width + cullPad ||
+      approx.y < -cullPad ||
+      approx.y > input.height + cullPad
+    ) {
+      continue;
+    }
+    const rendered = drawBuilding(
+      input.ctx,
+      building,
+      input.camera,
+      input.width,
+      input.height,
+      input.pal,
+      input.skin,
+      input.simTimeSec,
+      input.nowMs,
+      building.id === input.selectedBuildingId,
+      building.id === input.hoverBuildingId,
+      input.atlas,
+      input.hoverWorkerId,
+    );
+    buildingHits.push(rendered.buildingHit);
+    workerHits.push(...rendered.workerHits);
+  }
+  return { buildingHits, workerHits };
 }
 
 export function emitBuildingAmbientParticles(input: {

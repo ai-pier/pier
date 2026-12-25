@@ -20,6 +20,7 @@ interface WorldHudProps {
   onToggleQuota(): void;
   onToggleScope(): void;
   onToggleMenu(): void;
+  onOpenCodex(): void;
   onOpenReport(): void;
   onToggleEdit(): void;
   onTogglePowerSave(): void;
@@ -44,6 +45,7 @@ export function WorldHud({
   onToggleQuota,
   onToggleScope,
   onToggleMenu,
+  onOpenCodex,
   onOpenReport,
   onToggleEdit,
   onTogglePowerSave,
@@ -149,6 +151,16 @@ export function WorldHud({
                 : `全部 (${totalBuildingCount})`}
           </button>
 
+          <button
+            type="button"
+            className="pw-tool-btn"
+            data-testid="world-open-codex"
+            onClick={onOpenCodex}
+            title={isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型形象）'}
+          >
+            {isEn ? 'Codex' : '图鉴'}
+          </button>
+
           <div className="pw-menu-wrap">
             <button
               type="button"
@@ -162,6 +174,9 @@ export function WorldHud({
             </button>
             {menuOpen ? (
               <div className="pw-popover-menu" data-testid="world-tools-popover">
+                <button type="button" className="pw-menu-item" onClick={onOpenCodex}>
+                  {isEn ? 'Crew Codex (Runtime × Model)' : '角色图鉴（Runtime × 模型）'}
+                </button>
                 <button
                   type="button"
                   className="pw-menu-item"

@@ -1,3 +1,4 @@
+import { resolveCharacterIdentity } from '../character-identity.ts';
 import {
   getBuildingTierDef,
   type WorldBuilding,
@@ -5,7 +6,8 @@ import {
   type WorldWorker,
 } from '../model.ts';
 import { formatCooldownRemaining } from './iso-math.ts';
-import { getAgentColor, getSkinCopy } from './themes.ts';
+import { getSkinCopy } from './themes.ts';
+import { WorldCharacterAvatar } from './WorldCharacterAvatar.tsx';
 
 interface WorldInspectorDrawerProps {
   building: WorldBuilding;
@@ -140,7 +142,19 @@ export function WorldInspectorDrawer({
           <ul className="pw-worker-list">
             {building.workers.map((worker) => {
               const isSelected = highlightedSessionId === worker.sessionId;
-              const roleBadge = worker.role === 'lead' ? copy.leadTitle : copy.workerTitle;
+              const identity = resolveCharacterIdentity({
+                agent: worker.agent,
+                role: worker.role,
+                model: worker.model,
+                modelLabel: worker.modelLabel,
+                effort: worker.effort,
+                skin,
+                isEn,
+              });
+              const roleBadge =
+                worker.role === 'lead'
+                  ? `${copy.leadTitle} · ${identity.runtimeRoleTitle}`
+                  : identity.runtimeRoleTitle;
               return (
                 <li
                   key={worker.sessionId}
@@ -149,21 +163,45 @@ export function WorldInspectorDrawer({
                   data-state={worker.state}
                 >
                   <div className="pw-worker-row">
-                    <span
-                      className="pw-agent-dot"
-                      style={{ backgroundColor: getAgentColor(worker.agent) }}
-                    />
+                    <div className="pw-worker-avatar-wrap">
+                      <WorldCharacterAvatar
+                        identity={identity}
+                        role={worker.role}
+                        skin={skin}
+                        size={34}
+                      />
+                    </div>
                     <div className="pw-worker-main">
                       <div className="pw-worker-name">{worker.title}</div>
                       <div className="pw-worker-meta">
                         <span>{roleBadge}</span>
-                        <span>·</span>
-                        <span>{worker.agentLabel}</span>
                         {worker.deviceName ? (
                           <>
                             <span>·</span>
                             <span>{worker.deviceName}</span>
                           </>
+                        ) : null}
+                      </div>
+                      <div className="pw-worker-badges">
+                        <span
+                          className="pw-runtime-pill"
+                          style={{ borderColor: identity.runtimeColor }}
+                        >
+                          {worker.agentLabel}
+                        </span>
+                        {identity.model.shortLabel ? (
+                          <span
+                            className="pw-model-pill"
+                            style={{
+                              borderColor: identity.model.accentColor,
+                              color: identity.model.accentColor,
+                            }}
+                          >
+                            {identity.model.tierStars > 0
+                              ? `${'★'.repeat(identity.model.tierStars)} `
+                              : ''}
+                            {identity.model.shortLabel}
+                          </span>
                         ) : null}
                       </div>
                     </div>

@@ -3,7 +3,13 @@ import type { PierSidePaneClient } from '@ai-pier/core/plugin';
 import { WorldClient } from '../client.ts';
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
 import { getSkinCopy } from './themes.ts';
-import { WorldCanvasController, type WorldEngineTelemetry } from './world-canvas.ts';
+import {
+  WorldCanvasController,
+  type HoveredWorkerInfo,
+  type WorldEngineTelemetry,
+} from './world-canvas.ts';
+import { WorldCodexModal } from './WorldCodexModal.tsx';
+import { WorldHoverCard } from './WorldHoverCard.tsx';
 import { WorldHud, type WorldScope } from './WorldHud.tsx';
 import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
 import {
@@ -55,9 +61,11 @@ export function WorldView({
   const [editMode, setEditMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
+  const [codexOpen, setCodexOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
 
   const [selectedBuildingId, setSelectedBuildingId] = useState<string | null>(null);
+  const [hoveredWorker, setHoveredWorker] = useState<HoveredWorkerInfo | null>(null);
   const [activeSessionRef, setActiveSessionRef] = useState<{
     buildingId: string;
     sessionId: string;
@@ -190,6 +198,9 @@ export function WorldView({
       },
       onMoveBuilding(building, gx, gy) {
         void handleMoveBuilding(building, gx, gy);
+      },
+      onHoverWorker(hovered) {
+        setHoveredWorker(hovered);
       },
       onTelemetry(next) {
         setTelemetry(next);
@@ -343,6 +354,10 @@ export function WorldView({
         }}
         onToggleScope={() => setScope((prev) => (prev === 'active' ? 'all' : 'active'))}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
+        onOpenCodex={() => {
+          setMenuOpen(false);
+          setCodexOpen(true);
+        }}
         onOpenReport={() => {
           setMenuOpen(false);
           setReportOpen(true);
@@ -374,6 +389,10 @@ export function WorldView({
           data-testid="world-canvas"
           aria-label={copy.skinTagline}
         />
+
+        {hoveredWorker && !activeSessionTarget && !editMode ? (
+          <WorldHoverCard hovered={hoveredWorker} skin={activeSkin} isEn={isEn} />
+        ) : null}
 
         {!loading && (snapshot?.buildings.length ?? 0) === 0 ? (
           <div className="pw-empty-overlay" data-testid="world-empty-state">
@@ -492,6 +511,16 @@ export function WorldView({
           />
         ) : null}
       </div>
+
+      {codexOpen && snapshot ? (
+        <WorldCodexModal
+          snapshot={snapshot}
+          skin={activeSkin}
+          isEn={isEn}
+          onInspectWorker={handleInspectWorker}
+          onClose={() => setCodexOpen(false)}
+        />
+      ) : null}
 
       {reportOpen && snapshot ? (
         <WorldReportModal
