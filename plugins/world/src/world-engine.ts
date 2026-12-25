@@ -7,6 +7,7 @@ import type {
   SessionTopologyInfo,
 } from '@ai-pier/core/plugin';
 import { resolveWorldCapabilities } from './capabilities.ts';
+import { markSessionsReadBatched, readSessionReadCursorsBatched } from './read-cursors.ts';
 import {
   WORLD_ACHIEVEMENTS,
   WORLD_MAX_TRACKED_QUEUES,
@@ -400,7 +401,11 @@ export class WorldEngine {
     const ownerId = ownerFromPrincipal(principal);
     const principalId = readCursorPrincipal(principal);
     if (this.host.markSessionsRead) {
-      await this.host.markSessionsRead(sessionIds, { principalId });
+      await markSessionsReadBatched(
+        (ids, opts) => this.host.markSessionsRead!(ids, opts),
+        sessionIds,
+        { principalId },
+      );
     } else {
       this.store.markSessionsRead(ownerId, sessionIds);
     }
@@ -437,12 +442,13 @@ export class WorldEngine {
         return [];
       }),
       this.host.readSessionReadCursors
-        ? this.host
-            .readSessionReadCursors({ principalId: readCursorPrincipal(principal), sessionIds })
-            .catch((err) => {
-              console.debug('[pier-world] host.readSessionReadCursors degraded', err);
-              return {} as Record<string, string>;
-            })
+        ? readSessionReadCursorsBatched((opts) => this.host.readSessionReadCursors!(opts), {
+            principalId: readCursorPrincipal(principal),
+            sessionIds,
+          }).catch((err) => {
+            console.debug('[pier-world] host.readSessionReadCursors degraded', err);
+            return {} as Record<string, string>;
+          })
         : Promise.resolve({} as Record<string, string>),
       this.host.readQuotaOverview
         ? this.host.readQuotaOverview({ request }).catch((err) => {

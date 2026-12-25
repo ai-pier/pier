@@ -146,8 +146,9 @@ export class MattersClient {
   ) {
     return this.json<MatterExperimentalSettings>('PATCH', '/api/matters/settings', patch, options);
   }
-  mattersWorkspace(options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<MatterWorkspaceSnapshot>('/api/matters/workspace', options);
+  mattersWorkspace(options: { signal?: AbortSignal; compact?: boolean } = {}) {
+    const path = options.compact ? '/api/matters/workspace?compact=1' : '/api/matters/workspace';
+    return this.api.requestJson<MatterWorkspaceSnapshot>(path, { signal: options.signal });
   }
   async listTemplates(options: { signal?: AbortSignal } = {}): Promise<MatterStarterTemplate[]> {
     const res = await this.api.requestJson<{ templates: MatterStarterTemplate[] }>(

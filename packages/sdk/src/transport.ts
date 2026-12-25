@@ -86,10 +86,34 @@ export function wrapWriteTransportError(
   );
 }
 
+const MAX_ETAG_CACHE_ENTRIES = 32;
+
+function normalizeEtagValue(etag: string | null): string | undefined {
+  if (!etag) return undefined;
+  const trimmed = etag.trim();
+  if (!trimmed) return undefined;
+  return trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed;
+}
+
+function etagCacheKey(path: string, headers: Headers, credentials?: RequestCredentials): string {
+  const extras: string[] = [];
+  const cred = credentials ?? '';
+  if (cred) extras.push(`credentials=${cred}`);
+  headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower === 'if-none-match' || lower === 'cache-control') return;
+    extras.push(`${lower}=${value}`);
+  });
+  if (extras.length === 0) return path;
+  extras.sort();
+  return `${path}\0${extras.join('\0')}`;
+}
+
 export class PierTransport {
   protected readonly base: string;
   protected readonly token: string;
   protected readonly transport: typeof fetch;
+  private readonly etagCache = new Map<string, { etag: string; data: unknown }>();
   constructor(options: { baseUrl?: string; token?: string; fetch?: typeof fetch } = {}) {
     this.base = (options.baseUrl ?? '').replace(/\/+$/, '');
     this.token = options.token ?? '';
@@ -126,9 +150,50 @@ export class PierTransport {
     }
     return res;
   }
-  requestJson<T>(path: string, init: RequestInit = {}) {
+  async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (!path.startsWith('/api/')) throw new Error('Expected an API path');
-    return this.request<T>(path, init);
+    const method = (init.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init.headers);
+    const cacheControl = headers.get('cache-control')?.toLowerCase() ?? '';
+    const useEtagCache =
+      method === 'GET' &&
+      !headers.has('if-none-match') &&
+      !cacheControl.includes('no-cache') &&
+      !cacheControl.includes('no-store');
+    if (!useEtagCache) {
+      return this.request<T>(path, init);
+    }
+
+    const key = etagCacheKey(path, headers, init.credentials);
+    const previous = this.etagCache.get(key);
+    if (previous) {
+      headers.set('If-None-Match', previous.etag);
+    }
+    const res = await this.response(path, { ...init, headers }, Boolean(previous), false);
+    const etag = res.headers.get('etag')?.trim() || undefined;
+    if (res.status === 304) {
+      if (!previous || (etag && normalizeEtagValue(etag) !== normalizeEtagValue(previous.etag))) {
+        this.etagCache.delete(key);
+        return this.request<T>(path, init);
+      }
+      // Refresh LRU ordering.
+      this.etagCache.delete(key);
+      this.etagCache.set(key, { etag: etag ?? previous.etag, data: previous.data });
+      return structuredClone(previous.data) as T;
+    }
+
+    const data = (await res.json()) as T;
+    if (res.status === 200 && etag) {
+      this.etagCache.delete(key);
+      this.etagCache.set(key, { etag, data: structuredClone(data) });
+      if (this.etagCache.size > MAX_ETAG_CACHE_ENTRIES) {
+        const oldestKey = this.etagCache.keys().next().value;
+        if (oldestKey !== undefined) this.etagCache.delete(oldestKey);
+      }
+    } else {
+      this.etagCache.delete(key);
+    }
+    return data;
   }
   protected async request<T>(path: string, init: RequestInit = {}, omitAuth = false): Promise<T> {
     return (await this.response(path, init, false, omitAuth)).json() as Promise<T>;

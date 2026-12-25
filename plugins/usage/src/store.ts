@@ -112,6 +112,7 @@ export class UsageStore implements UsageStoreLike {
     this.file = join(stateDir, 'usage.sqlite');
     this.db = new DatabaseSync(this.file);
     this.db.exec(`
+      PRAGMA auto_vacuum = INCREMENTAL;
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA synchronous = NORMAL;
@@ -1240,6 +1241,7 @@ export class UsageStore implements UsageStoreLike {
     prunedDayRollups: number;
   } {
     const pruned = this.pruneRetention(nowMs, retentionOpts);
+    this.db.exec('PRAGMA incremental_vacuum(200)');
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
     this.db.exec('ANALYZE');
     return pruned;

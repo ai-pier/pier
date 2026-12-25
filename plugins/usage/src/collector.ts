@@ -27,12 +27,14 @@ export class UsageCollector {
   private resolvedDeviceId?: string;
   private resolvedDeviceName?: string;
   private readonly debounceMs: number;
+  private readonly minEventRescanIntervalMs: number;
   private readonly pollIntervalMs: number;
   private unsubscribeEvent?: () => void;
   private unregisterBridge?: () => void;
   private debounceTimer?: ReturnType<typeof setTimeout>;
   private pollTimer?: ReturnType<typeof setInterval>;
   private activeScan?: Promise<UsageRescanResult>;
+  private lastScanCompletedMs = 0;
   private pendingRescan = false;
   private settledEmpty = false;
   private closed = false;
@@ -44,7 +46,14 @@ export class UsageCollector {
     if (options.localDeviceId) {
       this.resolvedDeviceId = options.localDeviceId;
     }
-    this.debounceMs = options.debounceMs ?? usageLimits.defaultDebounceMs;
+    this.debounceMs = Math.max(0, options.debounceMs ?? usageLimits.defaultDebounceMs);
+    this.minEventRescanIntervalMs = Math.max(
+      0,
+      options.minEventRescanIntervalMs ??
+        (options.debounceMs !== undefined
+          ? this.debounceMs
+          : usageLimits.defaultMinEventRescanIntervalMs),
+    );
     this.pollIntervalMs = options.pollIntervalMs ?? usageLimits.defaultPollIntervalMs;
   }
 
@@ -89,6 +98,9 @@ export class UsageCollector {
         }
       },
       listSessionProviders: () => this.buildSessionProviderMap(),
+      store: this.store,
+      scan: (opts) => this.scan(opts),
+      getLocalDeviceId: () => this.getLocalDeviceId(),
     });
 
     this.unsubscribeEvent = this.host.onEvent((event) => {
@@ -175,6 +187,11 @@ export class UsageCollector {
       return;
     }
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    const remainingCooldownMs =
+      this.lastScanCompletedMs > 0 && this.minEventRescanIntervalMs > 0
+        ? Math.max(0, this.minEventRescanIntervalMs - (Date.now() - this.lastScanCompletedMs))
+        : 0;
+    const delayMs = Math.max(this.debounceMs, remainingCooldownMs);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
       if (this.closed) return;
@@ -186,7 +203,7 @@ export class UsageCollector {
           error: err instanceof Error ? err.message : String(err),
         });
       });
-    }, this.debounceMs);
+    }, delayMs);
     this.debounceTimer.unref?.();
   }
 
@@ -254,6 +271,10 @@ export class UsageCollector {
     }
 
     if (this.closed) return this.emptyScanResult();
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
 
     const run = this.executeScan(opts);
     this.activeScan = run;
@@ -350,6 +371,9 @@ export class UsageCollector {
       this.settledEmpty = true;
     }
 
+    if (roots.length > 0) {
+      this.lastScanCompletedMs = Date.now();
+    }
     return result;
   }
 }

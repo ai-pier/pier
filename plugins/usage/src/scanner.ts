@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { ProviderProfile } from '@ai-pier/core';
 import type { PluginRuntimeRoot } from '@ai-pier/core/plugin';
 import { ProjectKeyResolver } from './attribution.ts';
@@ -18,15 +18,46 @@ export interface LocalServerBridgeContext {
   listRuntimeRoots(): PluginRuntimeRoot[];
   listProviders(): ProviderProfile[];
   listSessionProviders(): Promise<Map<string, string>>;
+  /** Shared in-process Hub store so local Node RPCs reuse a single SQLite/PG store. */
+  store?: UsageStoreLike;
+  /** Reuse the Hub collector's scan pipeline instead of running a duplicate full-disk scan. */
+  scan?: (opts?: { full?: boolean }) => Promise<UsageRescanResult>;
+  /** Resolve the Hub's local device ID. */
+  getLocalDeviceId?: () => string;
 }
 
+type LocalServerBridgeListener = (ctx: LocalServerBridgeContext | undefined) => void;
+
 const serverBridgeByStateDir = new Map<string, LocalServerBridgeContext>();
+const serverBridgeListenersByStateDir = new Map<string, Set<LocalServerBridgeListener>>();
 
 function canonicalStateKey(stateDir: string): string {
+  const abs = resolve(stateDir);
   try {
-    return existsSync(stateDir) ? realpathSync(stateDir) : resolve(stateDir);
+    if (existsSync(abs)) return realpathSync(abs);
+    const missingSegments: string[] = [];
+    let current = abs;
+    while (!existsSync(current)) {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      missingSegments.unshift(basename(current));
+      current = parent;
+    }
+    return join(realpathSync(current), ...missingSegments);
   } catch {
-    return resolve(stateDir);
+    return abs;
+  }
+}
+
+function notifyBridgeListeners(key: string, ctx: LocalServerBridgeContext | undefined): void {
+  const listeners = serverBridgeListenersByStateDir.get(key);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener(ctx);
+    } catch {
+      /* isolate bridge listener errors so server registration never fails */
+    }
   }
 }
 
@@ -36,15 +67,38 @@ export function registerLocalServerBridge(
 ): () => void {
   const key = canonicalStateKey(stateDir);
   serverBridgeByStateDir.set(key, ctx);
+  notifyBridgeListeners(key, ctx);
   return () => {
     if (serverBridgeByStateDir.get(key) === ctx) {
       serverBridgeByStateDir.delete(key);
+      notifyBridgeListeners(key, undefined);
     }
   };
 }
 
 export function getLocalServerBridge(stateDir: string): LocalServerBridgeContext | undefined {
   return serverBridgeByStateDir.get(canonicalStateKey(stateDir));
+}
+
+export function subscribeLocalServerBridge(
+  stateDir: string,
+  listener: LocalServerBridgeListener,
+): () => void {
+  const key = canonicalStateKey(stateDir);
+  let set = serverBridgeListenersByStateDir.get(key);
+  if (!set) {
+    set = new Set();
+    serverBridgeListenersByStateDir.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = serverBridgeListenersByStateDir.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      serverBridgeListenersByStateDir.delete(key);
+    }
+  };
 }
 
 export function computeDeterministicSourcePrefix(

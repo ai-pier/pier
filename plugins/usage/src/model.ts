@@ -50,6 +50,7 @@ export type UsageExportFormat = (typeof usageExportFormats)[number];
 export const usageLimits = {
   maxLineBytes: 16 * 1024 * 1024,
   defaultDebounceMs: 1500,
+  defaultMinEventRescanIntervalMs: 10_000,
   defaultPollIntervalMs: 60_000,
   defaultHotRetentionDays: 90,
   defaultHourRollupDays: 30,
@@ -502,6 +503,8 @@ export interface UsagePluginOptions {
   disableAutoDiscovery?: boolean;
   /** Minimum interval between automatic Node-side incremental scans during RPC calls (default 2000ms). */
   nodeScanCooldownMs?: number;
+  /** Minimum cooldown interval between event-triggered Hub scans in ms (default 10_000ms; manual scan/rescan bypasses). */
+  minEventRescanIntervalMs?: number;
   /** Periodic Hub-to-Node federated sync interval in ms (defaults to pollIntervalMs; 0 disables). */
   remoteSyncIntervalMs?: number;
   /** Query-time staleness threshold in ms before triggering federated sync (default 30_000ms). */

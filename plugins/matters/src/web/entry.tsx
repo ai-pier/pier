@@ -43,7 +43,7 @@ export function register(host: PierWebPluginHost) {
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const workspaceQuery = new QueryObserver(cache, {
     queryKey: ['matters-workspace'],
-    queryFn: ({ signal }) => client.mattersWorkspace({ signal }),
+    queryFn: ({ signal }) => client.mattersWorkspace({ signal, compact: true }),
   });
   let workspace: MatterWorkspaceSnapshot | undefined;
   let active = '';
