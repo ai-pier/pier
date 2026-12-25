@@ -808,6 +808,7 @@ export class SendJournal extends SqliteJournalAccess {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.lockPruner.stop();
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } catch {

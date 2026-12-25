@@ -38,6 +38,7 @@ import {
   upsertSqliteCatalogSession,
   type StoredSqliteObservedSession as StoredSession,
 } from './sqlite-event-upsert.ts';
+import { runIncrementalEventVacuum } from './sqlite-event-vacuum.ts';
 
 export class SqliteEventObservations {
   private readonly db: DatabaseSync;
@@ -99,6 +100,9 @@ export class SqliteEventObservations {
             orphanSessions: result.orphanSessions,
           }),
         );
+      }
+      if (!this.closed) {
+        runIncrementalEventVacuum(this.db);
       }
       return result;
     } catch (error) {

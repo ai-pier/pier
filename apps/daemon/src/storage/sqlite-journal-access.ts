@@ -1,4 +1,8 @@
 import { migrateSessionProviderQuotaScope } from './session-provider-provenance.ts';
+import {
+  startStaleSessionLockPruner,
+  type StaleSessionLockPrunerHandle,
+} from './session-lock-prune.ts';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -47,6 +51,7 @@ export function migrateSessionPermissionRevision(db: DatabaseSync): void {
 export abstract class SqliteJournalAccess {
   protected readonly db: DatabaseSync;
   protected readonly locks: string;
+  protected readonly lockPruner: StaleSessionLockPrunerHandle;
   readonly token: string;
   readonly directory: string;
 
@@ -176,6 +181,7 @@ export abstract class SqliteJournalAccess {
       .run(accessTokenKey, generateOpaqueToken());
     this.token = this.db.prepare('SELECT value FROM settings WHERE key=?').get(accessTokenKey)!
       .value as string;
+    this.lockPruner = startStaleSessionLockPruner(this.locks);
   }
 
   protected initializePassword() {

@@ -37,6 +37,10 @@ import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { createHubStorage } from './storage/factory.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
+import {
+  startUpgradeSnapshotPruner,
+  type UpgradeSnapshotPrunerHandle,
+} from './upgrade-snapshot.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import type { DaemonCliConfig } from './cli-program.ts';
 
@@ -69,6 +73,7 @@ export async function runServeCommand({
   let brokerClient: RuntimeBrokerClient | undefined;
   let lanTls: LanTlsManager | undefined;
   let startupSkillSync: StartupSkillSyncHandle | undefined;
+  let upgradeSnapshotPruner: UpgradeSnapshotPrunerHandle | undefined;
   try {
     const journal = storage.journal;
     const devices = storage.devices;
@@ -295,6 +300,7 @@ export async function runServeCommand({
       if (shuttingDown) return;
       shuttingDown = true;
       startupSkillSync?.cancel();
+      upgradeSnapshotPruner?.cancel();
       shutdownPhases.runBegin();
       control?.close();
       const timeout = setTimeout(() => {
@@ -359,6 +365,12 @@ export async function runServeCommand({
       isShuttingDown: () => shuttingDown,
       log: app.log,
     });
+    upgradeSnapshotPruner = startUpgradeSnapshotPruner({
+      stateDir: config.state,
+      currentVersion: cliVersion,
+      isShuttingDown: () => shuttingDown,
+      log: app.log,
+    });
     app.log.info(
       { storage: storage.driver },
       '用 open 命令打开会话列表，用 doctor 命令查看来源状态',
@@ -371,6 +383,7 @@ export async function runServeCommand({
   } catch (error) {
     try {
       startupSkillSync?.cancel();
+      upgradeSnapshotPruner?.cancel();
       await lanTls?.close().catch(() => {});
       await brokerClient?.detachForShutdown();
       await ownership?.close();

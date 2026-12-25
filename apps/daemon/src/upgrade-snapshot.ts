@@ -1,8 +1,13 @@
 import { constants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { versionSchema, writePrivateJson } from './upgrade-state.ts';
+import {
+  readUpgrade,
+  versionSchema,
+  writePrivateJson,
+  type UpgradeState,
+} from './upgrade-state.ts';
 
 const manifestSchema = z.strictObject({
   entry: z.string().refine(isAbsolute),
@@ -111,4 +116,152 @@ export async function restoreUpgrade(snapshot: string) {
     }
   }
   return manifest;
+}
+
+export const DEFAULT_UPGRADE_SNAPSHOT_GRACE_MS = 10 * 60 * 1000;
+export const DEFAULT_ORPHAN_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const UPGRADE_SNAPSHOT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export type UpgradeSnapshotPruneReason =
+  | 'missing'
+  | 'unreadable_state'
+  | 'active_or_failed_upgrade'
+  | 'version_mismatch'
+  | 'within_grace_period'
+  | 'completed_confirmed'
+  | 'rolled_back_confirmed'
+  | 'orphaned_snapshot';
+
+export interface UpgradeSnapshotPruneOptions {
+  currentVersion?: string;
+  graceMs?: number;
+  orphanMaxAgeMs?: number;
+  nowMs?: number;
+}
+
+export interface UpgradeSnapshotPruneResult {
+  removed: boolean;
+  reason: UpgradeSnapshotPruneReason;
+}
+
+/**
+ * Reclaims `upgrade-snapshot/` once an upgrade or rollback has reached a terminal
+ * confirmed state and passed its stability grace window (or when no `upgrade-state.json`
+ * exists and the snapshot is older than the orphan window). Never deletes snapshots
+ * during active upgrade/rollback phases or failed states.
+ */
+export async function pruneExpiredUpgradeSnapshot(
+  stateDir: string,
+  options: UpgradeSnapshotPruneOptions = {},
+): Promise<UpgradeSnapshotPruneResult> {
+  const snapshotDir = join(stateDir, 'upgrade-snapshot');
+  let snapshotMtimeMs: number;
+  try {
+    snapshotMtimeMs = (await stat(snapshotDir)).mtimeMs;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { removed: false, reason: 'missing' };
+    }
+    throw error;
+  }
+
+  let state: UpgradeState | undefined;
+  try {
+    state = readUpgrade(stateDir);
+  } catch {
+    return { removed: false, reason: 'unreadable_state' };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const graceMs = options.graceMs ?? DEFAULT_UPGRADE_SNAPSHOT_GRACE_MS;
+  const orphanMaxAgeMs = options.orphanMaxAgeMs ?? DEFAULT_ORPHAN_SNAPSHOT_MAX_AGE_MS;
+
+  if (!state) {
+    if (nowMs - snapshotMtimeMs < orphanMaxAgeMs) {
+      return { removed: false, reason: 'within_grace_period' };
+    }
+    await rm(snapshotDir, { recursive: true, force: true });
+    return { removed: true, reason: 'orphaned_snapshot' };
+  }
+
+  if (state.phase !== 'completed' && state.phase !== 'rolled_back') {
+    return { removed: false, reason: 'active_or_failed_upgrade' };
+  }
+
+  if (state.phase === 'completed') {
+    if (options.currentVersion && state.targetVersion !== options.currentVersion) {
+      return { removed: false, reason: 'version_mismatch' };
+    }
+  } else if (
+    options.currentVersion &&
+    state.rollbackVersion &&
+    state.rollbackVersion !== options.currentVersion
+  ) {
+    return { removed: false, reason: 'version_mismatch' };
+  }
+
+  const updatedAtMs = Date.parse(state.updatedAt);
+  if (!Number.isFinite(updatedAtMs) || nowMs - updatedAtMs < graceMs) {
+    return { removed: false, reason: 'within_grace_period' };
+  }
+
+  await rm(snapshotDir, { recursive: true, force: true });
+  return {
+    removed: true,
+    reason: state.phase === 'completed' ? 'completed_confirmed' : 'rolled_back_confirmed',
+  };
+}
+
+export interface UpgradeSnapshotPrunerHandle {
+  cancel(): void;
+}
+
+export function startUpgradeSnapshotPruner(options: {
+  stateDir: string;
+  currentVersion?: string;
+  initialDelayMs?: number;
+  intervalMs?: number;
+  graceMs?: number;
+  isShuttingDown?: () => boolean;
+  log?: {
+    info?: (obj: Record<string, unknown>, msg: string) => void;
+    warn?: (obj: Record<string, unknown>, msg: string) => void;
+  };
+}): UpgradeSnapshotPrunerHandle {
+  const initialDelayMs = options.initialDelayMs ?? DEFAULT_UPGRADE_SNAPSHOT_GRACE_MS;
+  const intervalMs = options.intervalMs ?? UPGRADE_SNAPSHOT_PRUNE_INTERVAL_MS;
+  let cancelled = false;
+
+  const runOnce = () => {
+    if (cancelled || options.isShuttingDown?.()) return;
+    void pruneExpiredUpgradeSnapshot(options.stateDir, {
+      currentVersion: options.currentVersion,
+      graceMs: options.graceMs,
+    }).then(
+      (result) => {
+        if (result.removed) {
+          options.log?.info?.({ reason: result.reason }, 'pier.upgrade_snapshot.pruned');
+        }
+      },
+      (error) => {
+        options.log?.warn?.(
+          { error: error instanceof Error ? error.name : 'unknown' },
+          'pier.upgrade_snapshot.prune_failed',
+        );
+      },
+    );
+  };
+
+  const initialTimer = setTimeout(runOnce, initialDelayMs);
+  initialTimer.unref?.();
+  const periodicTimer = setInterval(runOnce, intervalMs);
+  periodicTimer.unref?.();
+
+  return {
+    cancel() {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(periodicTimer);
+    },
+  };
 }

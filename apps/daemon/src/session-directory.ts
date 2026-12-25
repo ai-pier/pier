@@ -54,6 +54,19 @@ export class SessionDirectory {
   /** Monotonic invalidation epoch bumped on federated/external catalog state changes. */
   private summaryEpoch = 0;
   /**
+   * Cached projection of `scoped()` keyed by `catalogRevision`, source list identity,
+   * `ownershipGeneration`, `bindingRevision`, and `summaryEpoch` so repeated reads
+   * skip O(N log N) filtering and recency sorting when nothing changed.
+   */
+  private cachedScoped?: {
+    catalogRevision: number;
+    sourceList: SessionList;
+    ownershipGeneration: number | undefined;
+    bindingRevision: number | undefined;
+    summaryEpoch: number;
+    sessions: readonly Session[];
+  };
+  /**
    * In-memory summary populated by `read()`, bound to its exact `directoryRevision`,
    * `ownershipGeneration`, and `summaryEpoch` so stale summaries are never served.
    */
@@ -100,6 +113,7 @@ export class SessionDirectory {
   invalidateSummary(): void {
     this.summaryEpoch += 1;
     this.lastSummary = undefined;
+    this.cachedScoped = undefined;
   }
 
   /**
@@ -210,6 +224,19 @@ export class SessionDirectory {
   }
 
   scoped(current: PublishedCatalog): PublishedCatalog {
+    const ownershipGeneration = this.service.ownershipGeneration;
+    const bindingRevision = (this.service as { bindingRevision?: number }).bindingRevision;
+    const cached = this.cachedScoped;
+    if (
+      cached &&
+      cached.catalogRevision === current.revision &&
+      cached.sourceList === current.list &&
+      cached.ownershipGeneration === ownershipGeneration &&
+      cached.bindingRevision === bindingRevision &&
+      cached.summaryEpoch === this.summaryEpoch
+    ) {
+      return { ...current, list: { ...current.list, sessions: [...cached.sessions] } };
+    }
     const unavailable = new Set(
       current.list.issues
         .filter((issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error')
@@ -227,7 +254,15 @@ export class SessionDirectory {
           )
         : visibleSessions
     ).sort(compareSessionsByRecency);
-    return { ...current, list: { ...current.list, sessions } };
+    this.cachedScoped = {
+      catalogRevision: current.revision,
+      sourceList: current.list,
+      ownershipGeneration,
+      bindingRevision,
+      summaryEpoch: this.summaryEpoch,
+      sessions,
+    };
+    return { ...current, list: { ...current.list, sessions: [...sessions] } };
   }
 
   async read(minimumRequest = 0) {
