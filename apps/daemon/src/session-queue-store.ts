@@ -6,8 +6,10 @@ import {
   mapSessionQueueRow,
   serializeQueuePayload,
   type CancelQueuedMessageOutcome,
+  type ClaimQueuedMessageByIdResult,
   type EnqueueSessionMessageInput,
   type EnqueueSessionMessageResult,
+  type PrioritizeQueuedMessageOutcome,
   type RawSessionQueueRow,
   type SessionQueueStore,
   type StoredQueuedMessageRow,
@@ -236,6 +238,91 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
         status: 'dispatching',
         updated_at: now,
       });
+    });
+  }
+
+  async claimById(sessionId: string, id: string): Promise<ClaimQueuedMessageByIdResult> {
+    return this.transaction(() => {
+      const target = this.db
+        .prepare(
+          `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
+                  error_code, error_message, created_at, updated_at
+           FROM session_message_queue
+           WHERE id = ? AND session_id = ?`,
+        )
+        .get(id, sessionId) as unknown as RawSessionQueueRow | undefined;
+      if (!target) return { outcome: 'not_found' };
+      if (target.status === 'dispatching') return { outcome: 'already_dispatching' };
+      if (target.status !== 'queued') return { outcome: 'already_settled' };
+
+      const otherDispatching = this.db
+        .prepare(
+          `SELECT 1 AS ok
+           FROM session_message_queue
+           WHERE session_id = ? AND status = 'dispatching'
+           LIMIT 1`,
+        )
+        .get(sessionId);
+      if (otherDispatching) return { outcome: 'session_dispatching' };
+
+      const now = new Date().toISOString();
+      const updated = this.db
+        .prepare(
+          `UPDATE session_message_queue
+           SET status = 'dispatching', updated_at = ?
+           WHERE id = ? AND session_id = ? AND status = 'queued'`,
+        )
+        .run(now, id, sessionId);
+      if (!updated.changes) return { outcome: 'already_settled' };
+
+      return {
+        outcome: 'claimed',
+        row: mapSessionQueueRow({
+          ...target,
+          status: 'dispatching',
+          updated_at: now,
+        }),
+      };
+    });
+  }
+
+  async prioritize(sessionId: string, id: string): Promise<PrioritizeQueuedMessageOutcome> {
+    return this.transaction(() => {
+      const target = this.db
+        .prepare(
+          `SELECT status, seq
+           FROM session_message_queue
+           WHERE id = ? AND session_id = ?`,
+        )
+        .get(id, sessionId) as { status?: string; seq?: number } | undefined;
+      if (!target) return 'not_found';
+      if (target.status === 'dispatching') return 'already_dispatching';
+      if (target.status !== 'queued') return 'already_settled';
+
+      const targetSeq = Number(target.seq ?? 0);
+      const minRow = this.db
+        .prepare(
+          `SELECT MIN(seq) AS min_seq,
+                  SUM(CASE WHEN seq <= ? THEN 1 ELSE 0 END) AS at_or_before
+           FROM session_message_queue
+           WHERE session_id = ? AND status IN ('queued', 'dispatching')`,
+        )
+        .get(targetSeq, sessionId) as
+        | { min_seq?: number | null; at_or_before?: number | null }
+        | undefined;
+      const minSeq = minRow?.min_seq != null ? Number(minRow.min_seq) : targetSeq;
+      const alreadyStrictlyFirst = targetSeq === minSeq && Number(minRow?.at_or_before ?? 0) === 1;
+      const nextSeq = alreadyStrictlyFirst ? targetSeq : minSeq - 1;
+
+      const now = new Date().toISOString();
+      const updated = this.db
+        .prepare(
+          `UPDATE session_message_queue
+           SET seq = ?, updated_at = ?
+           WHERE id = ? AND session_id = ? AND status = 'queued'`,
+        )
+        .run(nextSeq, now, id, sessionId);
+      return Number(updated.changes) > 0 ? 'prioritized' : 'already_settled';
     });
   }
 

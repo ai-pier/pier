@@ -361,3 +361,188 @@ test(
     assert.deepEqual(pageErrors, []);
   },
 );
+
+test(
+  'web e2e: send-now button sends head without toggling collapsed bar, prioritizes #2 with interrupt, and passes light/dark 390px layout checks',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-queue-sendnow-web-'));
+    const nativeId = 'codex-sendnow-1';
+    let activity: Activity = { state: 'running', since: '2026-12-25T10:00:00.000Z' };
+    let steerableTurnId: string | undefined = 'turn-steer-1';
+    let interruptibleTurnId: string | undefined = 'turn-steer-1';
+    let notifyWorker: ((change: NativeChange) => void) | undefined;
+    const messages: Message[] = [
+      { id: 'm0', role: 'user', text: '正在执行长任务', at: '2026-12-25T10:00:00.000Z' },
+    ];
+    const sentRecords: Array<{ text: string; deliveryMode?: string }> = [];
+    const interruptedTurns: string[] = [];
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportsTurnDelivery: true,
+      async observe(listener) {
+        notifyWorker = listener;
+        return () => {
+          notifyWorker = undefined;
+        };
+      },
+      async list(): Promise<NativeSession[]> {
+        return [
+          {
+            nativeId,
+            title: '立即发送测试会话',
+            cwd: dir,
+            updatedAt: '2026-12-25T10:00:00.000Z',
+            activity,
+          },
+        ];
+      },
+      async lookup(): Promise<NativeSession> {
+        return {
+          nativeId,
+          title: '立即发送测试会话',
+          cwd: dir,
+          updatedAt: '2026-12-25T10:00:00.000Z',
+          activity,
+        };
+      },
+      async read() {
+        return {
+          session: {
+            nativeId,
+            title: '立即发送测试会话',
+            cwd: dir,
+            updatedAt: '2026-12-25T10:00:00.000Z',
+            activity,
+          },
+          messages: messages.slice(),
+          access: { mode: 'reply' as const },
+          steerableTurnId,
+          interruptibleTurnId,
+        };
+      },
+      async interrupt(_id, turnId) {
+        interruptedTurns.push(turnId);
+        activity = { state: 'idle' };
+        steerableTurnId = undefined;
+        interruptibleTurnId = undefined;
+        notifyWorker?.({ nativeId, scope: 'session' });
+      },
+      async send(id, text, _images, _settings, context) {
+        sentRecords.push({ text, deliveryMode: context?.delivery?.mode });
+        messages.push({
+          id: `msg-${sentRecords.length}`,
+          sourceMessageId: context?.requestId,
+          role: 'user',
+          text,
+          at: new Date().toISOString(),
+        });
+        notifyWorker?.({ nativeId, scope: 'messages' });
+        return {
+          nativeId: id,
+          turnId: `turn-out-${sentRecords.length}`,
+          clientMessageId: context?.requestId,
+        };
+      },
+    };
+
+    const journal = new SendJournal(join(dir, 'state'));
+    const service = new PierService([{ adapter, source: 'codex-sendnow' }], () => true);
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
+    });
+    t.after(async () => {
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    const client = new PierClient({ baseUrl, token: journal.token });
+    const sessionId = (await client.list()).sessions[0]!.id;
+
+    // Enqueue 3 messages while running
+    await client.send(sessionId, '排队消息一', randomUUID(), { delivery: { mode: 'queue' } });
+    await client.send(sessionId, '排队消息二', randomUUID(), { delivery: { mode: 'queue' } });
+    await client.send(sessionId, '排队消息三', randomUUID(), { delivery: { mode: 'queue' } });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, locale: 'zh-CN' });
+    page.setDefaultTimeout(10_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(`${baseUrl}/#token=${journal.token}`);
+    await page.getByTestId('session-row').filter({ hasText: '立即发送测试会话' }).click();
+    await page.getByTestId('transcript').getByText('正在执行长任务').waitFor();
+
+    const queueBar = page.getByTestId('reply-queue');
+    await queueBar.getByText('已排队 3 条 · 等待发送').waitFor();
+
+    // 1. Collapsed state: click head "立即发送" -> steers #1 without expanding <details>!
+    const headBtn = queueBar.getByTestId('queue-head-send-now');
+    await headBtn.waitFor();
+    assert.equal(await headBtn.getAttribute('title'), '插话立即发送');
+    await headBtn.click();
+
+    await queueBar.getByText('已排队 2 条 · 等待发送').waitFor();
+    assert.equal(
+      await queueBar.evaluate((el) => el.hasAttribute('open')),
+      false,
+      'clicking collapsed head Send Now must NOT toggle <details> open',
+    );
+    assert.deepEqual(sentRecords[0], { text: '排队消息一', deliveryMode: 'steer' });
+
+    // 2. Switch to non-steer interruptible running state, expand list, and verify light/dark + 390px layout
+    steerableTurnId = undefined;
+    interruptibleTurnId = 'turn-interrupt-2';
+    notifyWorker?.({ nativeId, scope: 'session' });
+    await queueBar.locator('summary').click();
+
+    const items = queueBar.getByTestId('queue-item');
+    assert.equal(await items.count(), 2);
+    await items.nth(1).getByTestId('queue-item-send-now').waitFor();
+
+    for (const [theme, width, height] of [
+      ['light', 390, 844],
+      ['dark', 390, 844],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate((mode) => {
+        localStorage.setItem('ai-pier.theme', mode);
+        document.documentElement.setAttribute('data-theme', mode);
+      }, theme);
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      const audit = await queueBar.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          right: rect.right,
+          innerWidth: window.innerWidth,
+        };
+      });
+      assert.ok(
+        audit.scrollWidth <= audit.clientWidth + 1 && audit.right <= audit.innerWidth + 1,
+        `${theme} ${width}px send-now queue bar overflows: ${JSON.stringify(audit)}`,
+      );
+    }
+
+    // 3. Click "立即发送" on #2 ("排队消息三") -> interrupts turn-interrupt-2, prioritizes #2, and dispatches #2 before #1!
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await items.nth(1).getByTestId('queue-item-send-now').click();
+
+    await queueBar.waitFor({ state: 'detached' });
+    assert.deepEqual(interruptedTurns, ['turn-interrupt-2']);
+    assert.equal(sentRecords.length, 3);
+    assert.equal(sentRecords[1]!.text, '排队消息三');
+    assert.equal(sentRecords[2]!.text, '排队消息二');
+    assert.deepEqual(pageErrors, []);
+  },
+);

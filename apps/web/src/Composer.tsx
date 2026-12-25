@@ -14,6 +14,7 @@ import { ComposerForm } from './ComposerForm.tsx';
 import { SessionEscapeActions, shouldShowComposerEscapeStrip } from './SessionEscapeStrip.tsx';
 import { readOnlyReason } from './composer-access.ts';
 import { RunningBar } from './RunningBar.tsx';
+import type { SessionQueueSendNowMode } from './SessionQueueBar.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { deriveComposerStatusText } from './composer-send-state.ts';
@@ -131,6 +132,28 @@ export function Composer(props: ComposerProps) {
     isEn,
   });
   const canForceResend = !busy && !stale && !connectionDisconnected && !readOnly;
+  const hasPendingInteraction =
+    detail.session.activity.state === 'waiting-approval' ||
+    detail.session.activity.state === 'waiting-input' ||
+    Boolean(detail.approvals?.some((approval) => !approval.outcome)) ||
+    Boolean(detail.pendingQuestions?.length);
+  const queueSendNowMode: SessionQueueSendNowMode | undefined =
+    connectionDisconnected ||
+    stale ||
+    (detail.session.device && offline) ||
+    hasPendingInteraction ||
+    (access.mode === 'read-only' &&
+      (access.reasonCode === 'session_in_use' || access.reasonCode === 'share_read_only'))
+      ? undefined
+      : detail.session.activity.state !== 'running' &&
+          detail.session.activity.state !== 'unknown' &&
+          access.mode === 'reply'
+        ? 'direct'
+        : detail.steerableTurnId
+          ? 'steer'
+          : detail.interruptibleTurnId
+            ? 'interrupt'
+            : undefined;
   return (
     <>
       <div className="composer">
@@ -236,6 +259,8 @@ export function Composer(props: ComposerProps) {
             messages={queuedMessages}
             sessionId={id}
             client={client}
+            canSendNow={Boolean(queueSendNowMode)}
+            sendNowMode={queueSendNowMode}
             onOpenSession={onPreviewSession}
             isEn={isEn}
           />

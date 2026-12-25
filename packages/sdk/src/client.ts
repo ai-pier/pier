@@ -10,7 +10,11 @@ import {
   type MarkSessionsReadOptions,
 } from './hud-client.ts';
 import { resolveSessionRequest } from './session-resolve.ts';
-import { cancelSessionQueuedMessage, readSessionQueue } from './session-queue.ts';
+import {
+  cancelSessionQueuedMessage,
+  readSessionQueue,
+  sendSessionQueuedMessageNow,
+} from './session-queue.ts';
 import {
   createSessionShareRequest,
   issueSessionGrantRequest,
@@ -83,23 +87,25 @@ export class PierClient extends WorkspaceClient {
     return markSessionsReadRequest((path, init) => this.request(path, init), sessionIds, options);
   }
   /** Read normalized quota overview items across local and paired devices. */
+  private readonly boundRequest = <T>(path: string, init: RequestInit) =>
+    this.request<T>(path, init);
   readQuotaOverview(options: { deviceId?: string; signal?: AbortSignal } = {}) {
-    return readQuotaOverviewRequest((path, init) => this.request(path, init), options);
+    return readQuotaOverviewRequest(this.boundRequest, options);
   }
   /** Read sanitized session topology entries and provider availability metadata. */
   readSessionTopology(options: { sessionIds?: readonly string[]; signal?: AbortSignal } = {}) {
-    return readSessionTopologyRequest((path, init) => this.request(path, init), options);
+    return readSessionTopologyRequest(this.boundRequest, options);
   }
   /** Read daily completed-turn statistics across visible sessions. */
   readSessionDailyActivity(options: SessionDailyActivityOptions = {}) {
-    return readSessionDailyActivityRequest((path, init) => this.request(path, init), options);
+    return readSessionDailyActivityRequest(this.boundRequest, options);
   }
   /** Read per-principal plugin KV state (`{ state: null, updatedAt: null }` when unset). */
   readPluginState<T extends Record<string, unknown> = Record<string, unknown>>(
     pluginId: string,
     options: { signal?: AbortSignal } = {},
   ) {
-    return readPluginStateRequest<T>((path, init) => this.request(path, init), pluginId, options);
+    return readPluginStateRequest<T>(this.boundRequest, pluginId, options);
   }
   /** Persist per-principal plugin KV state (plain JSON object, <= 64 KiB UTF-8, optional OCC `expectedRevision`). */
   writePluginState<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -107,29 +113,27 @@ export class PierClient extends WorkspaceClient {
     state: T,
     options: PluginStateWriteOptions = {},
   ) {
-    return writePluginStateRequest<T>(
-      (path, init) => this.request(path, init),
-      pluginId,
-      state,
-      options,
-    );
+    return writePluginStateRequest<T>(this.boundRequest, pluginId, state, options);
   }
   /** Read the active durable and native message queue for a session. */
   sessionQueue(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return readSessionQueue((path, init) => this.request(path, init), sessionId, options);
+    return readSessionQueue(this.boundRequest, sessionId, options);
   }
   /** Cancel a still-queued daemon message before it begins dispatching. */
   cancelQueuedMessage(sessionId: string, queuedId: string, options: { signal?: AbortSignal } = {}) {
-    return cancelSessionQueuedMessage(
-      (path, init) => this.request(path, init),
-      sessionId,
-      queuedId,
-      options,
-    );
+    return cancelSessionQueuedMessage(this.boundRequest, sessionId, queuedId, options);
+  }
+  /** Immediately send a queued daemon message (direct dispatch, live steer, or interrupt-and-prioritize). */
+  sendQueuedMessageNow(
+    sessionId: string,
+    queuedId: string,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return sendSessionQueuedMessageNow(this.boundRequest, sessionId, queuedId, options);
   }
   /** Resolve a native session directly by nativeId or adapter hint without scanning the full catalog. */
   resolveSession(input: ResolveSessionInput, options: { signal?: AbortSignal } = {}) {
-    return resolveSessionRequest((path, init) => this.request(path, init), input, options);
+    return resolveSessionRequest(this.boundRequest, input, options);
   }
 
   /** Reuse this transport and authorization only within the configured origin. */

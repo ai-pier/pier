@@ -5,6 +5,8 @@ import {
   type QueuedMessage,
   type Receipt,
   type ReplySettings,
+  type SendQueuedMessageNowResult,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
@@ -33,6 +35,7 @@ import {
   isDetailReadyForDrain,
   projectQueueOntoDetail,
 } from './session-queue-dispatch.ts';
+import { sendQueuedMessageNow } from './session-queue-send-now.ts';
 
 export {
   extractNativeIdFromSessionId,
@@ -58,6 +61,7 @@ export interface SessionQueueManagerDeps {
   enforceMessagePermissionCeiling(
     sessionId: string,
     settings: ReplySettings | undefined,
+    delivery?: TurnDelivery,
   ): Promise<{ settings?: ReplySettings; permissionRevision?: number }>;
   applySendPromptContributors(input: {
     sessionId: string;
@@ -280,6 +284,49 @@ export class SessionQueueManager {
     return outcome;
   }
 
+  private buildDispatchDeps(store: SessionQueueStore) {
+    return {
+      store,
+      service: this.deps.service,
+      journal: this.deps.journal,
+      events: this.deps.events,
+      providerStore: this.deps.providerStore,
+      routingService: this.deps.routingService,
+      enforceMessagePermissionCeiling: this.deps.enforceMessagePermissionCeiling,
+      applySendPromptContributors: this.deps.applySendPromptContributors,
+      emitHumanSend: this.deps.emitHumanSend,
+      humanSendLifecycleListeners: this.deps.humanSendLifecycleListeners,
+      notifyQueueChanged: (sid: string) => this.notifyQueueChanged(sid),
+      scheduleDrain: (sid: string, delay?: number) => this.scheduleDrain(sid, delay),
+      log: this.deps.log,
+    };
+  }
+
+  async sendNow(sessionId: string, queuedId: string): Promise<SendQueuedMessageNowResult> {
+    const store = this.deps.store;
+    if (!store) {
+      throw new PierError('queue_unavailable', '当前服务实例未启用持久消息队列。', 503);
+    }
+    return sendQueuedMessageNow(
+      {
+        ...this.buildDispatchDeps(store),
+        hub: this.deps.hub,
+        trackActiveSession: (sid) => {
+          this.activeQueuedSessions.add(sid);
+          this.syncBackstopTimer();
+        },
+        untrackIfEmpty: async (sid) => {
+          if (!this.stopped && !(await store.hasActive(sid))) {
+            this.activeQueuedSessions.delete(sid);
+            this.syncBackstopTimer();
+          }
+        },
+      },
+      sessionId,
+      queuedId,
+    );
+  }
+
   async projectDetail(sessionId: string, detail: Detail): Promise<Detail> {
     return projectQueueOntoDetail(sessionId, detail, this.deps.store);
   }
@@ -490,25 +537,7 @@ export class SessionQueueManager {
       }
 
       await this.notifyQueueChanged(sessionId);
-      await dispatchQueuedRow(
-        {
-          store,
-          service: this.deps.service,
-          journal: this.deps.journal,
-          events: this.deps.events,
-          providerStore: this.deps.providerStore,
-          routingService: this.deps.routingService,
-          enforceMessagePermissionCeiling: this.deps.enforceMessagePermissionCeiling,
-          applySendPromptContributors: this.deps.applySendPromptContributors,
-          emitHumanSend: this.deps.emitHumanSend,
-          humanSendLifecycleListeners: this.deps.humanSendLifecycleListeners,
-          notifyQueueChanged: (sid) => this.notifyQueueChanged(sid),
-          scheduleDrain: (sid, delay) => this.scheduleDrain(sid, delay),
-          log: this.deps.log,
-        },
-        claimed,
-        probe.detail,
-      );
+      await dispatchQueuedRow(this.buildDispatchDeps(store), claimed, probe.detail);
     } finally {
       this.drainingSessions.delete(sessionId);
       if (!this.stopped && this.deps.store && !(await this.deps.store.hasActive(sessionId))) {
@@ -549,8 +578,8 @@ export function createServerSessionQueue(
     directory: hooks.directory,
     providerStore: hooks.providerStore,
     routingService,
-    enforceMessagePermissionCeiling: (sid, settings) =>
-      hooks.enforceMessagePermissionCeiling(sid, settings),
+    enforceMessagePermissionCeiling: (sid, settings, delivery) =>
+      hooks.enforceMessagePermissionCeiling(sid, settings, delivery),
     applySendPromptContributors: hooks.applySendPromptContributors,
     emitHumanSend: hooks.emitHumanSend,
     humanSendLifecycleListeners: hooks.humanSendLifecycleListeners,

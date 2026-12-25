@@ -1,5 +1,6 @@
 import {
   PierError,
+  type SendQueuedMessageNowResult,
   type SessionQueueCancelResult,
   type SessionQueueListResult,
 } from '@ai-pier/core';
@@ -71,6 +72,36 @@ export function registerQueueRoutes(
         queuedId,
         cancelled: true,
       };
+    },
+  );
+
+  api.post<{ Params: { id: string; queuedId: string } }>(
+    '/sessions/:id/queue/:queuedId/send-now',
+    { schema: { params: sessionQueueItemParams } },
+    async (req): Promise<SendQueuedMessageNowResult> => {
+      if (shareGrants.has(req)) {
+        throw new PierError('share_scope_denied', '分享链接无权立即发送排队消息。', 403);
+      }
+      const { id: sessionId, queuedId } = req.params;
+      await verifyShareableSession(sessionId);
+      const principal = principals.get(req);
+      if (principal?.role === 'user') {
+        const existing = await sessionQueue.findById(sessionId, queuedId);
+        if (existing?.ownerId && existing.ownerId !== principal.id) {
+          throw new PierError('session_access_denied', '无权操作其他用户的排队消息。', 403);
+        }
+      }
+      const result = await sessionQueue.sendNow(sessionId, queuedId);
+      req.log.info(
+        {
+          session: sessionId,
+          queuedId,
+          mode: result.mode,
+          ...(result.interruptedTurnId && { interruptedTurnId: result.interruptedTurnId }),
+        },
+        'pier.queue.send_now',
+      );
+      return result;
     },
   );
 }

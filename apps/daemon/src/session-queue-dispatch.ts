@@ -4,6 +4,7 @@ import {
   type QueuedMessage,
   type Receipt,
   type ReplySettings,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
@@ -34,6 +35,7 @@ export interface QueuedDispatchDeps {
   enforceMessagePermissionCeiling(
     sessionId: string,
     settings: ReplySettings | undefined,
+    delivery?: TurnDelivery,
   ): Promise<{ settings?: ReplySettings; permissionRevision?: number }>;
   applySendPromptContributors(input: {
     sessionId: string;
@@ -129,7 +131,7 @@ export async function projectQueueOntoDetail(
   };
 }
 
-function isTransientDrainError(error: unknown): boolean {
+export function isTransientDrainError(error: unknown): boolean {
   if (!(error instanceof PierError)) return false;
   return (
     error.code === 'send_in_progress' ||
@@ -138,13 +140,22 @@ function isTransientDrainError(error: unknown): boolean {
   );
 }
 
+export interface DispatchQueuedRowOptions {
+  delivery?: TurnDelivery;
+  requestIdOverride?: string;
+  rethrowOnFailure?: boolean;
+}
+
 export async function dispatchQueuedRow(
   deps: QueuedDispatchDeps,
   row: StoredQueuedMessageRow,
   probedDetail?: Detail,
-): Promise<void> {
+  options?: DispatchQueuedRowOptions,
+): Promise<Receipt | undefined> {
   const { store } = deps;
-  const { sessionId, requestId, payload } = row;
+  const { sessionId, payload } = row;
+  const requestId = options?.requestIdOverride ?? row.requestId;
+  const delivery = options?.delivery;
   const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
 
   let startedHumanLifecycle = false;
@@ -155,13 +166,17 @@ export async function dispatchQueuedRow(
       sessionId,
       requestId,
       phase: 'dispatching',
-      delivery: 'queue',
+      delivery: delivery?.mode ?? 'queue',
       textPreview: payload.text.slice(0, 240),
     });
   };
 
   try {
-    const enforced = await deps.enforceMessagePermissionCeiling(sessionId, payload.settings);
+    const enforced = await deps.enforceMessagePermissionCeiling(
+      sessionId,
+      payload.settings,
+      delivery,
+    );
     let effectiveSettings = enforced.settings;
     if (!isRemote && effectiveSettings?.effort) {
       try {
@@ -214,10 +229,11 @@ export async function dispatchQueuedRow(
         requestId,
         {
           text: finalText,
+          ...(delivery && { delivery }),
           ...(payload.images?.length && { images: payload.images }),
           ...(remoteSettings && { settings: remoteSettings }),
         },
-        effectiveSettings?.permissionMode,
+        delivery ? undefined : effectiveSettings?.permissionMode,
       );
       receipt = remoteResult.receipt;
       if (remoteResult.appliedPermission) {
@@ -239,6 +255,7 @@ export async function dispatchQueuedRow(
         preparedImages?.images,
         effectiveSettings,
         requestId,
+        delivery,
       );
       receipt = await deps.journal.dispatch(
         sessionId,
@@ -248,7 +265,7 @@ export async function dispatchQueuedRow(
           beginHumanLifecycle();
           if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
             await deps.journal.savePendingOperationSecurity(requestId, {
-              humanSend: { delivery: 'queue' },
+              humanSend: { delivery: delivery?.mode ?? 'queue' },
             });
           }
           return deliver(sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId));
@@ -259,6 +276,7 @@ export async function dispatchQueuedRow(
           images: preparedImages?.fingerprints,
           settings: effectiveSettings,
           identitySettings: payload.settings ?? null,
+          ...(delivery && { delivery }),
           ...(enforced.permissionRevision !== undefined && {
             permissionRevision: enforced.permissionRevision,
           }),
@@ -272,7 +290,7 @@ export async function dispatchQueuedRow(
         sessionId,
         requestId,
         phase: 'delivered',
-        delivery: receipt.queued || receipt.queuedId ? 'queue' : 'start',
+        delivery: delivery?.mode ?? (receipt.queued || receipt.queuedId ? 'queue' : 'start'),
         receipt,
       });
     }
@@ -303,19 +321,22 @@ export async function dispatchQueuedRow(
         queuedId: row.id,
         operationId: requestId,
         nativeTurn: receipt.turnId,
+        ...(delivery && { deliveryMode: delivery.mode }),
       },
       'pier.queue.delivered',
     );
     if (await store.hasActive(sessionId)) {
       deps.scheduleDrain(sessionId, 120);
     }
+    return receipt;
   } catch (error) {
-    if (error instanceof BrokerDetachedError) return;
+    if (error instanceof BrokerDetachedError) return undefined;
+    if (options?.rethrowOnFailure) throw error;
     if (isTransientDrainError(error)) {
       await store.requeue(row.id);
       await deps.notifyQueueChanged(sessionId);
       deps.scheduleDrain(sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
-      return;
+      return undefined;
     }
     const code = error instanceof PierError ? error.code : 'delivery_unknown';
     const message = error instanceof PierError ? error.message : '排队消息投递失败，请核对原会话。';
@@ -337,5 +358,6 @@ export async function dispatchQueuedRow(
     if (await store.hasActive(sessionId)) {
       deps.scheduleDrain(sessionId, 120);
     }
+    return undefined;
   }
 }

@@ -18,7 +18,8 @@ import { type PierLocale, type PierTheme } from './primitives/shared.ts';
 import { useEmbedSession } from './useEmbedSession.ts';
 import { useEmbedActions } from './useEmbedActions.ts';
 import { EmbedComposer } from './EmbedComposer.tsx';
-import { formatApprovalTitle, stripQueuedMessagePreview } from '@ai-pier/core';
+import { EmbedQueuePreview } from './EmbedQueuePreview.tsx';
+import { formatApprovalTitle } from '@ai-pier/core';
 import type { ReadOnlyRecoveryRuntimeRequest } from './ReadOnlyRecoveryActions.tsx';
 
 export type PierSessionEmbedClient = Pick<
@@ -47,6 +48,8 @@ export type PierSessionEmbedClient = Pick<
       | 'create'
       | 'runtimes'
       | 'providers'
+      | 'cancelQueuedMessage'
+      | 'sendQueuedMessageNow'
     >
   > & {
     /** Optional structural alias for `list()` used by custom client wrappers. */
@@ -463,26 +466,15 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
       )}
 
       {queuedMessages.length > 0 && (
-        <details className="pier-delivery-queue" data-testid="pier-embed-queue-preview">
-          <summary className="pier-delivery-queue-summary">
-            <span className="pier-delivery-queue-count">
-              {isEn ? `${queuedMessages.length} queued` : `已排队 ${queuedMessages.length} 条`}
-            </span>
-            <span className="pier-delivery-queue-next">
-              {stripQueuedMessagePreview(queuedMessages[0].text).text || (isEn ? 'Image' : '图片')}
-            </span>
-          </summary>
-          <ol className="pier-delivery-queue-list">
-            {queuedMessages.map((item) => (
-              <li key={item.id}>
-                <span>
-                  {item.sender?.label ? `[${item.sender.label}] ` : ''}
-                  {stripQueuedMessagePreview(item.text).text || (isEn ? 'Image' : '图片')}
-                </span>
-              </li>
-            ))}
-          </ol>
-        </details>
+        <EmbedQueuePreview
+          sessionId={activeSessionId}
+          detail={detail}
+          queuedMessages={queuedMessages}
+          client={client}
+          readOnly={mode === 'read-only'}
+          isEn={isEn}
+          onChanged={() => loadDetail(false)}
+        />
       )}
 
       <EmbedComposer

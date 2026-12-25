@@ -69,6 +69,18 @@ export type CancelQueuedMessageOutcome =
   | 'already_dispatching'
   | 'already_settled';
 
+export type ClaimQueuedMessageByIdResult =
+  | { outcome: 'claimed'; row: StoredQueuedMessageRow }
+  | {
+      outcome: 'not_found' | 'already_dispatching' | 'already_settled' | 'session_dispatching';
+    };
+
+export type PrioritizeQueuedMessageOutcome =
+  | 'prioritized'
+  | 'not_found'
+  | 'already_dispatching'
+  | 'already_settled';
+
 export interface SessionQueueStore {
   enqueue(input: EnqueueSessionMessageInput): Promise<EnqueueSessionMessageResult>;
   listActive(sessionId: string): Promise<StoredQueuedMessageRow[]>;
@@ -79,6 +91,8 @@ export interface SessionQueueStore {
   findByRequestId(requestId: string): Promise<StoredQueuedMessageRow | undefined>;
   findById(sessionId: string, id: string): Promise<StoredQueuedMessageRow | undefined>;
   claimNext(sessionId: string): Promise<StoredQueuedMessageRow | undefined>;
+  claimById(sessionId: string, id: string): Promise<ClaimQueuedMessageByIdResult>;
+  prioritize(sessionId: string, id: string): Promise<PrioritizeQueuedMessageOutcome>;
   requeue(id: string): Promise<boolean>;
   markDelivered(id: string): Promise<boolean>;
   markFailed(id: string, errorCode: string, errorMessage: string): Promise<boolean>;

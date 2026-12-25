@@ -2,6 +2,7 @@ import { InvalidArgumentError } from 'commander';
 import {
   stripQueuedMessagePreview,
   type QueuedMessage,
+  type SendQueuedMessageNowResult,
   type SessionQueueListResult,
 } from '@ai-pier/core';
 import type { CliContext } from './cli.ts';
@@ -52,6 +53,16 @@ function formatQueueText(result: SessionQueueListResult): string {
   return lines.join('\n');
 }
 
+function formatSendNowText(result: SendQueuedMessageNowResult): string {
+  if (result.mode === 'steered') {
+    return `Steered queued message ${result.queuedId} into active turn on ${result.sessionId}`;
+  }
+  if (result.mode === 'interrupt_and_dispatch') {
+    return `Interrupted turn ${result.interruptedTurnId ?? ''} and prioritized ${result.queuedId} on ${result.sessionId}`.trim();
+  }
+  return `Dispatched queued message ${result.queuedId} on ${result.sessionId}`;
+}
+
 export function registerQueueCommands(cli: CliContext): void {
   const { program, client, output } = cli;
 
@@ -83,5 +94,19 @@ export function registerQueueCommands(cli: CliContext): void {
       const result = await client().cancelQueuedMessage(targetSession, targetQueuedId);
       if (opts.json) output(result);
       else console.log(`Cancelled queued message ${result.queuedId} on ${result.sessionId}`);
+    });
+
+  queueCmd
+    .command('send-now <session> <queuedId>')
+    .description('立即发送指定会话中尚未发出的排队消息')
+    .option('--json', '以 JSON 格式输出')
+    .action(async (sessionId: string, queuedId: string, opts: { json?: boolean }) => {
+      const targetSession = sessionId.trim();
+      const targetQueuedId = queuedId.trim();
+      if (!targetSession) throw new InvalidArgumentError('<session> 不能为空');
+      if (!targetQueuedId) throw new InvalidArgumentError('<queuedId> 不能为空');
+      const result = await client().sendQueuedMessageNow(targetSession, targetQueuedId);
+      if (opts.json) output(result);
+      else console.log(formatSendNowText(result));
     });
 }
