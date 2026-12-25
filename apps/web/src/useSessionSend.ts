@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { useMutation, useMutationState, useQueries, useQueryClient } from '@tanstack/react-query';
 import type { PierClient, ReplySettings } from '@ai-pier/sdk';
 import {
@@ -11,11 +11,7 @@ import {
 import type { LocalImagePreview } from '@ai-pier/react';
 
 import { usePierKeys } from './pier-cache.ts';
-import {
-  requestComposerFocus,
-  subscribeComposerDraft,
-  writeComposerDraft,
-} from './composer-draft.ts';
+import { requestComposerFocus, subscribeSentDrafts, writeComposerDraft } from './composer-draft.ts';
 import { loadDraft, sentDraftId, sentDrafts } from './environment.ts';
 import {
   discardImages,
@@ -131,9 +127,11 @@ export function useSubmissionPreviews(detail: Detail) {
       at: mutation.state.submittedAt,
     }),
   });
-  const keys = useSyncExternalStore(subscribeComposerDraft, () =>
-    JSON.stringify(sentDrafts(session.id)),
+  const subscribeSent = useCallback(
+    (listener: () => void) => subscribeSentDrafts(session.id, listener),
+    [session.id],
   );
+  const keys = useSyncExternalStore(subscribeSent, () => JSON.stringify(sentDrafts(session.id)));
   type Send = SubmissionPreviewItem & {
     mutation?: (typeof mutations)[number]['mutation'];
     clientId?: string;

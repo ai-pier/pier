@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -53,7 +53,7 @@ export type { RuntimeChoice } from './execution-preset-selection.ts';
 
 import { ExecutionPanelTabs, type MobileTab } from './ExecutionPanelTabs.tsx';
 
-export function ExecutionPanel({
+export const ExecutionPanel = memo(function ExecutionPanel({
   mode,
   client,
   deviceId,
@@ -573,4 +573,4 @@ export function ExecutionPanel({
       )}
     </>
   );
-}
+});

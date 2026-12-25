@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import type { Detail } from '@ai-pier/core';
 import { RunningBar as StatusBar, type RunningBarProps } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
@@ -78,7 +78,7 @@ function Interrupt({
   );
 }
 
-export function RunningBar({
+export const RunningBar = memo(function RunningBar({
   detail,
   client,
   stale,
@@ -113,4 +113,4 @@ export function RunningBar({
       }
     />
   );
-}
+});

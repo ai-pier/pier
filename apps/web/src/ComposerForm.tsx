@@ -1,4 +1,7 @@
+import { useCallback, useMemo } from 'react';
+import type { Agent, ProviderProfile } from '@ai-pier/core';
 import { acceptImages, discardImages } from './draft-images.ts';
+import { loadDraftSnapshot } from './environment.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ForkArmedBanner } from './ComposerAuxBanners.tsx';
@@ -9,6 +12,8 @@ import { ComposerDeliveryIndicator } from './SessionQueueBar.tsx';
 import { deriveComposerPlaceholder, deriveComposerSendButtonMeta } from './composer-send-state.ts';
 import type { ComposerProps } from './composer-types.ts';
 import type { useReplyComposer } from './useReplyComposer.ts';
+
+const EMPTY_PROVIDERS: readonly ProviderProfile[] = [];
 
 interface ComposerFormProps {
   props: ComposerProps;
@@ -71,6 +76,47 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
     compatibleProviders,
     currentProvider,
   } = runtimes;
+
+  const canSwitchRuntime = Boolean(onSwitchRuntime && (!detail.session.device || !offline));
+  const handleSelectRuntime = useCallback(
+    (runtimeId: Agent) => {
+      if (!onSwitchRuntime) return;
+      const latest = loadDraftSnapshot(id);
+      onSwitchRuntime({
+        sourceSessionId: id,
+        ...(detail.session.device && { deviceId: detail.session.device.id }),
+        agent: runtimeId,
+        cwd: detail.session.cwd,
+        text: latest.text,
+        permissionMode: latest.settings?.permissionMode ?? detail.replySelection?.permissionMode,
+      });
+    },
+    [
+      onSwitchRuntime,
+      id,
+      detail.session.device,
+      detail.session.cwd,
+      detail.replySelection?.permissionMode,
+    ],
+  );
+  const handleSelectProvider = useCallback(
+    (target: ProviderProfile) => {
+      if (target.id === currentProviderId) {
+        setPendingFork(null);
+        setForkError('');
+        return;
+      }
+      setForkTarget(target);
+    },
+    [currentProviderId, setPendingFork, setForkError, setForkTarget],
+  );
+  const executionModelValue = useMemo(() => {
+    if (pendingFork) return { model: pendingFork.model, effort: pendingFork.effort };
+    if (draft.settings?.model || draft.settings?.effort) {
+      return { model: draft.settings.model, effort: draft.settings.effort };
+    }
+    return undefined;
+  }, [pendingFork, draft.settings?.model, draft.settings?.effort]);
 
   const sendButtonMeta = deriveComposerSendButtonMeta({
     pendingFork: forkMode,
@@ -224,37 +270,13 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
             agentLabel={detail.session.agentLabel}
             deviceLabel={detail.session.device?.name}
             runtimes={availableRuntimes}
-            onSelectRuntime={
-              onSwitchRuntime && (!detail.session.device || !offline)
-                ? (runtimeId) =>
-                    onSwitchRuntime({
-                      sourceSessionId: id,
-                      ...(detail.session.device && { deviceId: detail.session.device.id }),
-                      agent: runtimeId,
-                      cwd: detail.session.cwd,
-                      text: draft.text,
-                      permissionMode:
-                        draft.settings?.permissionMode ?? detail.replySelection?.permissionMode,
-                    })
-                : undefined
-            }
-            providers={canSwitchProvider ? compatibleProviders : []}
+            onSelectRuntime={canSwitchRuntime ? handleSelectRuntime : undefined}
+            providers={canSwitchProvider ? compatibleProviders : EMPTY_PROVIDERS}
             providerId={pendingFork ? pendingFork.provider.id : currentProviderId}
             currentProviderId={currentProviderId}
             forkArmed={!!pendingFork}
             onManageProviders={onManageProviders}
-            onSelectProvider={
-              canSwitchProvider
-                ? (target) => {
-                    if (target.id === currentProviderId) {
-                      setPendingFork(null);
-                      setForkError('');
-                      return;
-                    }
-                    setForkTarget(target);
-                  }
-                : undefined
-            }
+            onSelectProvider={canSwitchProvider ? handleSelectProvider : undefined}
             modelConfigurable={forkMode ? true : !!detail.canConfigureReply}
             modelDisabled={occupiedBlocked && !pendingFork}
             useProviderModels={Boolean(
@@ -269,13 +291,7 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
                   ? currentProvider.defaultModel
                   : undefined
             }
-            modelValue={
-              pendingFork
-                ? { model: pendingFork.model, effort: pendingFork.effort }
-                : draft.settings?.model || draft.settings?.effort
-                  ? { model: draft.settings.model, effort: draft.settings.effort }
-                  : undefined
-            }
+            modelValue={executionModelValue}
             modelCurrent={pendingFork ? undefined : detail.replySelection}
             lastReplyModel={pendingFork ? undefined : detail.lastReplyModel}
             onChangeModel={changeModel}
