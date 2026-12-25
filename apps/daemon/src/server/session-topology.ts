@@ -74,6 +74,15 @@ export function registerSessionTopologyRoutes(
           items: createSafeTopologyMap(),
         };
       }
+      if (requestedIds && requestedIds.size === 0) {
+        return {
+          available: true,
+          hasProvider: true,
+          providerCount,
+          reason: 'empty',
+          items: createSafeTopologyMap(),
+        };
+      }
 
       const principal = principals.get(req);
       const [topologyMap, rawCatalog] = await Promise.all([

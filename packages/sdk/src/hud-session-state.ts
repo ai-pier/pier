@@ -5,6 +5,7 @@ import {
   type Session,
   type SessionTopologyEmptyReason,
   type SessionTopologyInfo,
+  type SessionTopologyResponse,
 } from '@ai-pier/core';
 import { patchCatalogActivity } from './catalog-activity-patch.ts';
 import {
@@ -212,14 +213,19 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
     }
     const run = (async () => {
       try {
-        const topologyPromise =
+        const topologyPromise: Promise<
+          { kind: 'ok'; res: SessionTopologyResponse } | { kind: 'unsupported' } | { kind: 'error' }
+        > =
           typeof this.client.readSessionTopology === 'function'
-            ? this.client.readSessionTopology({ signal: abort.signal }).catch((cause) => {
-                if (abort.signal.aborted || isAbortError(cause)) throw cause;
-                return undefined;
-              })
-            : Promise.resolve(undefined);
-        const [catalog, cursors, topologyRes] = await Promise.all([
+            ? this.client
+                .readSessionTopology({ signal: abort.signal })
+                .then((res) => ({ kind: 'ok' as const, res }))
+                .catch((cause) => {
+                  if (abort.signal.aborted || isAbortError(cause)) throw cause;
+                  return { kind: 'error' as const };
+                })
+            : Promise.resolve({ kind: 'unsupported' as const });
+        const [catalog, cursors, topologyOutcome] = await Promise.all([
           this.client.list({ signal: abort.signal }),
           this.client.readSessionReadCursors({ signal: abort.signal }),
           topologyPromise,
@@ -227,17 +233,19 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
         if (abort.signal.aborted) return;
         this.sessions = Array.isArray(catalog?.sessions) ? catalog.sessions : [];
         this.serverCursors = mergeMonotonicCursors(this.serverCursors, cursors ?? {});
-        if (topologyRes) {
-          this.serverTopology = sanitizeTopologyMap(topologyRes.items);
-          this.topologyHasProvider = Boolean(topologyRes.hasProvider);
-          this.topologyAvailable = Boolean(topologyRes.available);
-          this.topologyEmptyReason = topologyRes.reason;
-        } else {
+        if (topologyOutcome.kind === 'ok') {
+          this.serverTopology = sanitizeTopologyMap(topologyOutcome.res.items);
+          this.topologyHasProvider = Boolean(topologyOutcome.res.hasProvider);
+          this.topologyAvailable = Boolean(topologyOutcome.res.available);
+          this.topologyEmptyReason = topologyOutcome.res.reason;
+        } else if (topologyOutcome.kind === 'unsupported') {
           this.serverTopology = createSafeTopologyMap();
           this.topologyHasProvider = false;
           this.topologyAvailable = false;
           this.topologyEmptyReason = 'no_provider';
         }
+        // On transient topology fetch error, preserve the last known topology snapshot
+        // so UI controls do not flicker off during a brief network hiccup.
         this.lastFetchedAt = this.scheduler.now();
         this.publish('ready', undefined);
       } catch (cause) {

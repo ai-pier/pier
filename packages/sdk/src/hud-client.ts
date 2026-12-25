@@ -274,13 +274,10 @@ export async function readSessionTopologyRequest(
     return normalizeTopologyResponse(res);
   }
   if (options.sessionIds.length === 0) {
-    return {
-      available: true,
-      hasProvider: true,
-      providerCount: 0,
-      reason: 'empty',
-      items: createSafeTopologyMap(),
-    };
+    const res = await request<SessionTopologyResponse>('/api/sessions/topology?sessionIds=', {
+      signal: options.signal,
+    });
+    return normalizeTopologyResponse(res);
   }
   assertSessionIds(options.sessionIds, false);
   const chunks = chunkSessionIdsForQuery(options.sessionIds);

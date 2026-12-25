@@ -337,10 +337,10 @@ import {
 } from '@ai-pier/react';
 import '@ai-pier/react/primitives.css';
 
-interface BoardPrefs {
+type BoardPrefs = {
   dockCollapsed?: boolean;
   compactQuota?: boolean;
-}
+};
 
 const PLUGIN_ID = 'studio-board';
 

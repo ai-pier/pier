@@ -8,8 +8,6 @@ import {
 } from '../storage/plugin-state-store.ts';
 import type { ServerContext } from '../server.ts';
 
-const FORBIDDEN_RAW_KEY_PATTERN = /"(?:__proto__|constructor|prototype)"\s*:/;
-
 export function registerPluginStateRoutes(
   api: FastifyInstance,
   { journal, shareGrants, principals, registry }: ServerContext,
@@ -53,16 +51,6 @@ export function registerPluginStateRoutes(
               'plugin_state_too_large',
               `插件状态大小超过 ${PLUGIN_STATE_MAX_BYTES} 字节（64 KB）上限。`,
               413,
-            ),
-          );
-          return;
-        }
-        if (FORBIDDEN_RAW_KEY_PATTERN.test(text)) {
-          done(
-            new PierError(
-              'invalid_request',
-              '插件状态包含非法保留键名（__proto__ / constructor / prototype）。',
-              400,
             ),
           );
           return;
