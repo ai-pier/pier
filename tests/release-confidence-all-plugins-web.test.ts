@@ -164,7 +164,7 @@ test(
         }
         return false;
       },
-      'all-12-plugins fixture sessions discovered',
+      'all-13-plugins fixture sessions discovered',
       20_000,
     );
 

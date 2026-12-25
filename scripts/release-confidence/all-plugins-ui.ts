@@ -1,4 +1,4 @@
-// Dimension B: Playwright real Web UI verification across all 12 official plugins
+// Dimension B: Playwright real Web UI verification across all 13 official plugins
 // (light/dark themes, desktop 1440x900 & mobile 390x844, zero console/page/5xx errors,
 // zero horizontal overflow, real non-blank plugin DOM verification).
 import assert from 'node:assert/strict';
@@ -97,7 +97,7 @@ async function assertContainerHasRenderedContent(
   );
 }
 
-async function verifyAll12OnDesktop(
+async function verifyAll13OnDesktop(
   ctx: AllPluginsUiContext,
   theme: 'light' | 'dark',
 ): Promise<OfficialPluginId[]> {
@@ -168,7 +168,7 @@ async function verifyAll12OnDesktop(
     ] as const;
     for (const item of workspaceViews) {
       await openWorkspaceViewDesktop(page, item.pluginId, item.viewTabId);
-      const viewSelector = '.pier-plugin-workspace-view';
+      const viewSelector = `.pier-plugin-workspace-view[data-plugin="${item.pluginId}"][data-workspace-view="${item.viewTabId}"]`;
       await page.waitForSelector(viewSelector, { timeout: 15_000 });
       await assertContainerHasRenderedContent(
         page,
@@ -179,7 +179,7 @@ async function verifyAll12OnDesktop(
       verified.push(item.pluginId);
     }
 
-    // 10..12. Settings plugin panels in Plugins view: notify, sync, succession
+    // 11..13. Settings plugin panels in Plugins view: notify, sync, succession
     const pluginsTab = page.locator(
       'nav button[role="tab"][aria-label="Plugins"], nav button[role="tab"][aria-label="插件管理"]',
     );
@@ -192,7 +192,7 @@ async function verifyAll12OnDesktop(
       const configureBtn = row.locator('button').filter({ hasText: /^(Configure|配置)$/i });
       await configureBtn.first().click();
 
-      const slotSelector = `[data-plugin="${pluginId}"]`;
+      const slotSelector = `[data-plugin="${pluginId}"][data-pier-slot="settings.plugin"]`;
       await page.waitForSelector(slotSelector, { timeout: 15_000 });
       await assertContainerHasRenderedContent(page, slotSelector, `desktop-${theme}-${pluginId}`);
       await assertNoHorizontalOverflow(page, `desktop-${theme}-${pluginId}`);
@@ -205,7 +205,7 @@ async function verifyAll12OnDesktop(
       await backBtn.first().click();
     }
 
-    guard.assertClean(`desktop-${theme}-all-12-plugins`);
+    guard.assertClean(`desktop-${theme}-all-13-plugins`);
   } finally {
     await browserCtx.close();
   }
@@ -280,10 +280,11 @@ async function verifyMobileViewportSweep(
       { pluginId: 'usage', viewTabId: 'dashboard' },
     ] as const) {
       await openMobileView(item.pluginId, item.viewTabId);
-      await page.waitForSelector('.pier-plugin-workspace-view', { timeout: 15_000 });
+      const viewSelector = `.pier-plugin-workspace-view[data-plugin="${item.pluginId}"][data-workspace-view="${item.viewTabId}"]`;
+      await page.waitForSelector(viewSelector, { timeout: 15_000 });
       await assertContainerHasRenderedContent(
         page,
-        '.pier-plugin-workspace-view',
+        viewSelector,
         `mobile-${theme}-${item.pluginId}`,
       );
       await assertNoHorizontalOverflow(page, `mobile-${theme}-${item.pluginId}`);
@@ -305,7 +306,7 @@ async function verifyMobileViewportSweep(
         .filter({ hasText: /^(Configure|配置)$/i })
         .first()
         .click();
-      const slotSelector = `[data-plugin="${pluginId}"]`;
+      const slotSelector = `[data-plugin="${pluginId}"][data-pier-slot="settings.plugin"]`;
       await page.waitForSelector(slotSelector, { timeout: 15_000 });
       await assertContainerHasRenderedContent(page, slotSelector, `mobile-${theme}-${pluginId}`);
       await assertNoHorizontalOverflow(page, `mobile-${theme}-${pluginId}`);
@@ -324,12 +325,12 @@ async function verifyMobileViewportSweep(
 export async function runAllPluginsWebUiMatrix(
   ctx: AllPluginsUiContext,
 ): Promise<OfficialPluginId[]> {
-  const lightVerified = await verifyAll12OnDesktop(ctx, 'light');
-  const darkVerified = await verifyAll12OnDesktop(ctx, 'dark');
+  const lightVerified = await verifyAll13OnDesktop(ctx, 'light');
+  const darkVerified = await verifyAll13OnDesktop(ctx, 'dark');
   assert.deepEqual(
     [...darkVerified].sort(),
     [...lightVerified].sort(),
-    'desktop dark mode must verify the exact same 12 plugins as light mode',
+    'desktop dark mode must verify the exact same 13 plugins as light mode',
   );
 
   await verifyMobileViewportSweep(ctx, 'light');

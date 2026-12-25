@@ -36,7 +36,7 @@ export async function probeCron(ctx: AllPluginsProbeContext): Promise<string> {
     {
       method: 'POST',
       body: JSON.stringify({
-        name: 'RC All-12 Cron Probe',
+        name: 'RC All-13 Cron Probe',
         enabled: true,
         kind: 'cron',
         cron: '0 9 * * *',
@@ -63,12 +63,12 @@ export async function probeCron(ctx: AllPluginsProbeContext): Promise<string> {
     `/api/plugins/cron/jobs/${encodeURIComponent(jobId)}`,
     {
       method: 'PATCH',
-      body: JSON.stringify({ enabled: false, name: 'RC All-12 Cron Probe Paused' }),
+      body: JSON.stringify({ enabled: false, name: 'RC All-13 Cron Probe Paused' }),
     },
   );
   assert.equal(updated.status, 200);
   assert.equal(updated.data.job.enabled, false);
-  assert.equal(updated.data.job.name, 'RC All-12 Cron Probe Paused');
+  assert.equal(updated.data.job.name, 'RC All-13 Cron Probe Paused');
 
   const deleted = await fetchPluginJson<{ deleted: boolean }>(
     ctx.baseUrl,
@@ -234,7 +234,11 @@ export async function probeWorld(ctx: AllPluginsProbeContext): Promise<string> {
     assert.equal(snap.data.snapshot.profile.skin, skin, `world skin ${skin} must persist`);
   }
 
-  const targetGroupKey = initial.data.snapshot.buildings[0]?.groupKey ?? 'matter:e2e-probe';
+  assert.ok(
+    initial.data.snapshot.buildings.length > 0,
+    'world snapshot must contain at least one building to verify persisted layout',
+  );
+  const targetGroupKey = initial.data.snapshot.buildings[0]!.groupKey;
   const layoutPut = await fetchPluginJson<{
     layout: { groupKey: string; gridX: number; gridY: number };
   }>(ctx.baseUrl, ctx.token, '/api/plugins/world/layout', {
@@ -256,11 +260,13 @@ export async function probeWorld(ctx: AllPluginsProbeContext): Promise<string> {
   const matchedBuilding = layoutSnap.data.snapshot.buildings.find(
     (b) => b.groupKey === targetGroupKey,
   );
-  if (matchedBuilding) {
-    assert.equal(matchedBuilding.gridX, 4);
-    assert.equal(matchedBuilding.gridY, 5);
-    assert.equal(matchedBuilding.customPlaced, true);
-  }
+  assert.ok(
+    matchedBuilding,
+    `world snapshot readback must include placed building "${targetGroupKey}"`,
+  );
+  assert.equal(matchedBuilding.gridX, 4);
+  assert.equal(matchedBuilding.gridY, 5);
+  assert.equal(matchedBuilding.customPlaced, true);
 
   const readRes = await fetchPluginJson<{ ok: boolean }>(
     ctx.baseUrl,

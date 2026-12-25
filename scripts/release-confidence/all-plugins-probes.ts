@@ -1,5 +1,5 @@
 // Dimension A (Part 1: matters, files, git, terminal, preview, usage) & orchestrator
-// for all 12 official bundled AI Pier plugins.
+// for all 13 official workspace AI Pier plugins.
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -87,7 +87,7 @@ export async function fetchPluginJson<T>(
 async function probeMatters(
   ctx: AllPluginsProbeContext,
 ): Promise<{ matterId: string; matterTitle: string; detail: string }> {
-  const matterTitle = 'All-12-Plugins E2E Matter';
+  const matterTitle = 'All-13-Plugins E2E Matter';
   const created = await ctx.api.requestJson<{ id: string; title: string }>('/api/matters', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -120,7 +120,7 @@ async function probeMatters(
       matterId: created.id,
       supervisorSessionId: ctx.leadSessionId,
       childSessionId: ctx.workerSessionId,
-      goal: 'Verify all 12 official plugins end-to-end',
+      goal: 'Verify all 13 official plugins end-to-end',
       doneWhen: ['Functional probes pass', 'Web UI renders cleanly'],
     }),
   });
@@ -321,7 +321,7 @@ async function probeTerminal(ctx: AllPluginsProbeContext): Promise<string> {
       `/api/plugins/terminal/sessions/${encodeURIComponent(termId)}/input`,
       {
         method: 'POST',
-        body: JSON.stringify({ data: 'echo PIER_TERM_E2E_OK\n' }),
+        body: JSON.stringify({ data: "printf 'PIER_TERM_%s_OK\\n' E2E\n" }),
       },
     );
     assert.equal(inputRes.status, 200);
@@ -329,7 +329,7 @@ async function probeTerminal(ctx: AllPluginsProbeContext): Promise<string> {
 
     await waitForCondition(
       () => capturedOutput.includes('PIER_TERM_E2E_OK'),
-      'terminal echo PIER_TERM_E2E_OK in stream',
+      'terminal shell execution output PIER_TERM_E2E_OK in stream',
       10_000,
       50,
     );
