@@ -291,6 +291,13 @@ test(
       await continueBtn.click();
       const dialog = page.getByTestId('continue-session-dialog');
       await dialog.waitFor({ state: 'visible' });
+      await page.waitForFunction(
+        () =>
+          /测试通道|alt-runtime/.test(
+            document.querySelector('[data-testid="continue-session-dialog"]')?.textContent ?? '',
+          ),
+        { timeout: 10_000 },
+      );
       assert.match((await dialog.innerText()) ?? '', /测试通道|alt-runtime/);
       await dialog.locator('header button').click();
       await dialog.waitFor({ state: 'detached' });

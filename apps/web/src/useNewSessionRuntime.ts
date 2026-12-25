@@ -279,6 +279,18 @@ export function useRememberedCreationModel(input: {
   return { effectiveModelSettings, effectiveProxyModel };
 }
 
+export function canAutoFocusNewSessionPrompt(): boolean {
+  if (typeof document === 'undefined') return true;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) return true;
+  if (active.closest('[role="dialog"], dialog[open]')) return false;
+  return (
+    active.tagName !== 'INPUT' &&
+    active.tagName !== 'TEXTAREA' &&
+    !(active instanceof HTMLElement && active.isContentEditable)
+  );
+}
+
 export function useCreationSeedSync(input: {
   seedNonce: number;
   initialPluginData?: Record<string, unknown>;
@@ -344,7 +356,7 @@ export function useCreationSeedSync(input: {
     }
     if (input.initialText !== undefined) input.setText(input.initialText);
     input.changed();
-    focusInputIfDesktop(input.promptRef.current);
+    if (canAutoFocusNewSessionPrompt()) focusInputIfDesktop(input.promptRef.current);
   }, [
     input.seedNonce,
     input.initialPluginData,

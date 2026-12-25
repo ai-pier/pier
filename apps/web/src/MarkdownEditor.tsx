@@ -104,8 +104,14 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
 
   const captureFallbackHandoff = useCallback((): EditorHandoff => {
     const el = textareaRef.current;
-    const active = el !== null && document.activeElement === el;
-    const focus = active || wantFocusRef.current;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const active = el !== null && activeEl === el;
+    const focusMovedElsewhere =
+      activeEl !== null &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement &&
+      activeEl !== el;
+    const focus = active || (wantFocusRef.current && !focusMovedElsewhere);
     wantFocusRef.current = false;
     const fallbackCaret = valueRef.current.length;
     return {
@@ -163,9 +169,9 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       focus() {
         if (cmHandleRef.current) {
           cmHandleRef.current.focus();
-        } else {
+        } else if (textareaRef.current && !textareaRef.current.disabled) {
           wantFocusRef.current = true;
-          textareaRef.current?.focus();
+          textareaRef.current.focus();
         }
       },
       getCaret() {

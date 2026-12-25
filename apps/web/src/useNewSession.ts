@@ -1,6 +1,7 @@
 import { useCreationExecutionPresets } from './useCreationExecutionPresets.ts';
 import { presetModelSettings } from './execution-preset-selection.ts';
 import {
+  canAutoFocusNewSessionPrompt,
   resolveInitialCreationCwd,
   useCreationSeedSync,
   useNewSessionRuntime,
@@ -266,7 +267,7 @@ export function useNewSession({
   }
 
   useEffect(() => {
-    focusInputIfDesktop(promptRef.current);
+    if (canAutoFocusNewSessionPrompt()) focusInputIfDesktop(promptRef.current);
   }, []);
 
   const changed = useCallback(() => {
