@@ -89,6 +89,7 @@ const sessionReadRoutes = new Set([
 const sessionReplyRoutes = new Set([
   '/api/sessions/:id/messages',
   '/api/sessions/:id/queue/:queuedId',
+  '/api/sessions/:id/queue/:queuedId/send-now',
   '/api/sessions/:id/interrupt',
   '/api/sessions/:id/approvals/inspect',
   '/api/sessions/:id/approvals/decision',

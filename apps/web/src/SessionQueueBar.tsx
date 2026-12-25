@@ -5,11 +5,17 @@ import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { usePierKeys } from './pier-cache.ts';
 
+export type SessionQueueSendNowMode = 'direct' | 'steer' | 'interrupt';
+
 export interface SessionQueueBarProps {
   messages?: Detail['queuedMessages'];
   sessionId?: string;
   client?: PierClient;
   onCancel?: (queuedId: string) => Promise<void> | void;
+  onSendNow?: (queuedId: string) => Promise<void> | void;
+  canSendNow?: boolean;
+  sendNowMode?: SessionQueueSendNowMode;
+  canInterruptNow?: boolean;
   onOpenSession?: (sessionId: string) => void;
   isEn?: boolean;
 }
@@ -149,28 +155,64 @@ function SenderChip({
   );
 }
 
+function sendNowTooltip(mode: SessionQueueSendNowMode | undefined, isEn: boolean): string {
+  if (mode === 'steer') {
+    return isEn ? 'Steer into current turn immediately' : '插话立即发送';
+  }
+  if (mode === 'interrupt') {
+    return isEn ? 'Interrupt current turn and send immediately' : '打断当前轮并立即发送';
+  }
+  return isEn ? 'Send immediately' : '立即发送';
+}
+
+function resolveItemSendNowMode(
+  item: QueuedMessage,
+  canSendNow: boolean,
+  baseMode: SessionQueueSendNowMode | undefined,
+  canInterruptNow: boolean,
+): SessionQueueSendNowMode | undefined {
+  if (!canSendNow) return undefined;
+  if (baseMode === 'steer' && item.hasSettings) {
+    return canInterruptNow ? 'interrupt' : undefined;
+  }
+  return baseMode ?? 'direct';
+}
+
 export function SessionQueueBar({
   messages,
   sessionId,
   client,
   onCancel,
+  onSendNow,
+  canSendNow = false,
+  sendNowMode,
+  canInterruptNow = false,
   onOpenSession,
   isEn = false,
 }: SessionQueueBarProps) {
   const cache = useQueryClient();
   const keys = usePierKeys();
   const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [cancelError, setCancelError] = useState('');
+  const [sendingNowIds, setSendingNowIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [actionError, setActionError] = useState('');
 
   if (!messages?.length) return null;
 
   const head = messages[0]!;
   const headPreview = formatPreview(head, isEn);
   const canInvokeCancel = Boolean(onCancel || (client && sessionId));
+  const canInvokeSendNow = Boolean(onSendNow || (client && sessionId));
+  const showSendNow = canSendNow && canInvokeSendNow;
+  const headSendNowMode = resolveItemSendNowMode(head, showSendNow, sendNowMode, canInterruptNow);
+  const headCanSendNow =
+    Boolean(headSendNowMode) && head.cancellable !== false && head.source !== 'native';
+  const headSendingNow = sendingNowIds.has(head.id);
+  const headBusy = headSendingNow || cancellingIds.has(head.id);
+  const headSendNowTitle = sendNowTooltip(headSendNowMode, isEn);
 
   async function handleCancel(queuedId: string) {
-    if (!canInvokeCancel || cancellingIds.has(queuedId)) return;
-    setCancelError('');
+    if (!canInvokeCancel || cancellingIds.has(queuedId) || sendingNowIds.has(queuedId)) return;
+    setActionError('');
     setCancellingIds((prev) => new Set(prev).add(queuedId));
     try {
       if (onCancel) {
@@ -180,9 +222,32 @@ export function SessionQueueBar({
         void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
       }
     } catch (error) {
-      setCancelError(problem(error));
+      setActionError(problem(error));
     } finally {
       setCancellingIds((prev) => {
+        if (!prev.has(queuedId)) return prev;
+        const next = new Set(prev);
+        next.delete(queuedId);
+        return next;
+      });
+    }
+  }
+
+  async function handleSendNow(queuedId: string) {
+    if (!showSendNow || sendingNowIds.has(queuedId) || cancellingIds.has(queuedId)) return;
+    setActionError('');
+    setSendingNowIds((prev) => new Set(prev).add(queuedId));
+    try {
+      if (onSendNow) {
+        await onSendNow(queuedId);
+      } else if (client && sessionId) {
+        await client.sendQueuedMessageNow(sessionId, queuedId);
+        void cache.invalidateQueries({ queryKey: keys.session(sessionId) });
+      }
+    } catch (error) {
+      setActionError(problem(error));
+    } finally {
+      setSendingNowIds((prev) => {
         if (!prev.has(queuedId)) return prev;
         const next = new Set(prev);
         next.delete(queuedId);
@@ -204,18 +269,34 @@ export function SessionQueueBar({
           <SenderChip item={head} isEn={isEn} interactive={false} />
           <span className="session-queue-head-text">{headPreview.text}</span>
         </span>
+        {headCanSendNow && (
+          <button
+            type="button"
+            className="session-queue-send-now is-head"
+            data-testid="queue-head-send-now"
+            title={headSendNowTitle}
+            disabled={headBusy}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleSendNow(head.id);
+            }}
+          >
+            {headSendingNow ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send now' : '立即发送'}
+          </button>
+        )}
         <span className="session-queue-chevron" aria-hidden="true">
           ▾
         </span>
       </summary>
-      {cancelError && (
+      {actionError && (
         <div className="session-queue-error" role="alert" data-testid="queue-cancel-error">
-          <span>{cancelError}</span>
+          <span>{actionError}</span>
           <button
             type="button"
             className="session-queue-error-close"
             aria-label={isEn ? 'Dismiss error' : '关闭提示'}
-            onClick={() => setCancelError('')}
+            onClick={() => setActionError('')}
           >
             ×
           </button>
@@ -225,9 +306,18 @@ export function SessionQueueBar({
         {messages.map((item, index) => {
           const preview = formatPreview(item, isEn);
           const timeText = formatEnqueuedClock(item.enqueuedAt);
-          const isCancellable =
-            canInvokeCancel && item.cancellable !== false && item.source !== 'native';
+          const isOperable = item.cancellable !== false && item.source !== 'native';
+          const isCancellable = canInvokeCancel && isOperable;
+          const itemSendNowMode = resolveItemSendNowMode(
+            item,
+            showSendNow,
+            sendNowMode,
+            canInterruptNow,
+          );
+          const isSendableNow = Boolean(itemSendNowMode) && isOperable;
           const isCancelling = cancellingIds.has(item.id);
+          const isSendingNow = sendingNowIds.has(item.id);
+          const isItemBusy = isCancelling || isSendingNow;
           return (
             <li
               key={item.id}
@@ -253,16 +343,44 @@ export function SessionQueueBar({
                     @{preview.mentionCount}
                   </span>
                 )}
-                {isCancellable && (
-                  <button
-                    type="button"
-                    className="session-queue-cancel"
-                    data-testid="queue-item-cancel"
-                    disabled={isCancelling}
-                    onClick={() => void handleCancel(item.id)}
-                  >
-                    {isCancelling ? (isEn ? 'Cancelling…' : '取消中…') : isEn ? 'Cancel' : '取消'}
-                  </button>
+                {(isSendableNow || isCancellable) && (
+                  <span className="session-queue-item-actions">
+                    {isSendableNow && (
+                      <button
+                        type="button"
+                        className="session-queue-send-now"
+                        data-testid="queue-item-send-now"
+                        title={sendNowTooltip(itemSendNowMode, isEn)}
+                        disabled={isItemBusy}
+                        onClick={() => void handleSendNow(item.id)}
+                      >
+                        {isSendingNow
+                          ? isEn
+                            ? 'Sending…'
+                            : '发送中…'
+                          : isEn
+                            ? 'Send now'
+                            : '立即发送'}
+                      </button>
+                    )}
+                    {isCancellable && (
+                      <button
+                        type="button"
+                        className="session-queue-cancel"
+                        data-testid="queue-item-cancel"
+                        disabled={isItemBusy}
+                        onClick={() => void handleCancel(item.id)}
+                      >
+                        {isCancelling
+                          ? isEn
+                            ? 'Cancelling…'
+                            : '取消中…'
+                          : isEn
+                            ? 'Cancel'
+                            : '取消'}
+                      </button>
+                    )}
+                  </span>
                 )}
               </div>
               <div className="session-queue-item-body" data-testid="queue-item-preview">

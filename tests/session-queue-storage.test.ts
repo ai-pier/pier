@@ -245,6 +245,70 @@ async function runSymmetricQueueStoreSuite(
     const pruned = await store.pruneHistory(0);
     assert.ok(pruned >= 2, `${label}: expected settled rows to be pruned, got ${pruned}`);
     assert.equal(await store.hasActive(sid), true);
+
+    // 7. Atomic claimById and prioritize semantics (SQLite & PostgreSQL parity)
+    const pSid = 'claude.aaaaaaaaaaaaaaaaaaaaaaaa.session-prio';
+    const p1 = await store.enqueue({
+      sessionId: pSid,
+      requestId: randomUUID(),
+      payload: makePayload('prio-1'),
+    });
+    const p2 = await store.enqueue({
+      sessionId: pSid,
+      requestId: randomUUID(),
+      payload: makePayload('prio-2'),
+    });
+    const p3 = await store.enqueue({
+      sessionId: pSid,
+      requestId: randomUUID(),
+      payload: makePayload('prio-3'),
+    });
+
+    // claimById directly claims #2 out-of-order with persisted activeRequestId and blocks concurrent claims
+    const steerOpId = randomUUID();
+    const claim2 = await store.claimById(pSid, p2.row.id, steerOpId);
+    assert.equal(claim2.outcome, 'claimed');
+    assert.equal(claim2.row.id, p2.row.id);
+    assert.equal(claim2.row.status, 'dispatching');
+    assert.equal(claim2.row.payload.activeRequestId, steerOpId);
+    assert.equal((await store.findById(pSid, p2.row.id))?.payload.activeRequestId, steerOpId);
+    // setActiveRequestId updates/clears persisted activeRequestId while dispatching
+    assert.equal(await store.setActiveRequestId(p2.row.id, undefined), true);
+    assert.equal((await store.findById(pSid, p2.row.id))?.payload.activeRequestId, undefined);
+    // requeue clears activeRequestId cleanly
+    assert.equal(await store.setActiveRequestId(p2.row.id, steerOpId), true);
+    assert.equal(await store.requeue(p2.row.id), true);
+    assert.equal((await store.findById(pSid, p2.row.id))?.payload.activeRequestId, undefined);
+    // re-claim #2 for remaining assertions
+    const reClaim2 = await store.claimById(pSid, p2.row.id, steerOpId);
+    assert.equal(reClaim2.outcome, 'claimed');
+    assert.deepEqual(await store.claimById(pSid, p2.row.id), { outcome: 'already_dispatching' });
+    assert.deepEqual(await store.claimById(pSid, p1.row.id), { outcome: 'session_dispatching' });
+    assert.deepEqual(await store.claimById(pSid, 'q_missing'), { outcome: 'not_found' });
+    assert.equal(await store.prioritize(pSid, p2.row.id), 'already_dispatching');
+    assert.equal(await store.markDelivered(p2.row.id), true);
+    assert.deepEqual(await store.claimById(pSid, p2.row.id), { outcome: 'already_settled' });
+    assert.equal(await store.prioritize(pSid, p2.row.id), 'already_settled');
+    assert.equal(await store.prioritize(pSid, 'q_missing'), 'not_found');
+
+    // prioritize moves #3 ahead of #1 and persists head order across enqueue & claimNext
+    assert.equal(await store.prioritize(pSid, p3.row.id), 'prioritized');
+    const p4 = await store.enqueue({
+      sessionId: pSid,
+      requestId: randomUUID(),
+      payload: makePayload('prio-4'),
+    });
+    const ordered = await store.listActive(pSid);
+    assert.deepEqual(
+      ordered.map((r) => r.id),
+      [p3.row.id, p1.row.id, p4.row.id],
+      `${label}: prioritized item must stay strictly at head`,
+    );
+    // Repeated prioritize on already-head item keeps order intact
+    assert.equal(await store.prioritize(pSid, p3.row.id), 'prioritized');
+    const claimedHead = await store.claimNext(pSid);
+    assert.equal(claimedHead?.id, p3.row.id);
+    assert.equal(await store.markDelivered(p3.row.id), true);
   } finally {
     await close();
   }

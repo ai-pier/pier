@@ -1,4 +1,5 @@
 import type { Agent } from './index.ts';
+import type { Receipt } from './adapter.ts';
 import type { PeerMessageReplyMode } from './peer-message.ts';
 import { parsePeerMessageEnvelope } from './peer-message.ts';
 import { parseMentionEnvelope } from './mentions.ts';
@@ -25,6 +26,7 @@ export interface QueuedMessage {
   source?: 'daemon' | 'native';
   cancellable?: boolean;
   hasImages?: boolean;
+  hasSettings?: boolean;
   mentionCount?: number;
 }
 
@@ -38,6 +40,16 @@ export interface SessionQueueCancelResult {
   sessionId: string;
   queuedId: string;
   cancelled: boolean;
+}
+
+export type SendQueuedMessageNowMode = 'dispatched' | 'steered' | 'interrupt_and_dispatch';
+
+export interface SendQueuedMessageNowResult {
+  sessionId: string;
+  queuedId: string;
+  mode: SendQueuedMessageNowMode;
+  interruptedTurnId?: string;
+  receipt?: Receipt;
 }
 
 export const sessionQueueLimits = {

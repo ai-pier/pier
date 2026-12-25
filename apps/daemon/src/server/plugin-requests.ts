@@ -33,6 +33,7 @@ function createRequestAsRoutes() {
   allow('POST', '/api/sessions/:id/messages');
   allow('GET', '/api/sessions/:id/queue');
   allow('DELETE', '/api/sessions/:id/queue/:queuedId');
+  allow('POST', '/api/sessions/:id/queue/:queuedId/send-now');
   allow('POST', '/api/workspace/sessions');
   allow('GET', '/api/operations/:requestId');
   allow('GET', '/api/attention');

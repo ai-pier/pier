@@ -1145,8 +1145,18 @@
   white-space: nowrap;
 }
 
-:where([data-pier-ui]) .pier-delivery-queue[open] .pier-delivery-queue-next {
+:where([data-pier-ui]) .pier-delivery-queue[open] .pier-delivery-queue-next,
+:where([data-pier-ui]) .pier-delivery-queue[open] .pier-delivery-queue-action.is-head {
   display: none;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-error {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--pier-danger-bg);
+  color: var(--pier-danger);
+  font-size: 11.5px;
 }
 
 :where([data-pier-ui]) .pier-delivery-queue-list {
@@ -1154,14 +1164,63 @@
   padding-inline-start: 20px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 120px;
+  gap: 5px;
+  max-height: 140px;
   overflow-y: auto;
   color: var(--pier-text);
   font-size: 12px;
   line-height: 1.45;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-item-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--pier-border);
+  background: var(--pier-surface);
+  color: var(--pier-muted);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-action.is-primary {
+  border-color: var(--pier-info);
+  background: var(--pier-info-bg);
+  color: var(--pier-info);
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-action:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 :where([data-pier-ui]) .pier-delivery-switch {

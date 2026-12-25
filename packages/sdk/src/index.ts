@@ -101,6 +101,8 @@ export type {
   QueuedMessageSenderKind,
   SessionQueueListResult,
   SessionQueueCancelResult,
+  SendQueuedMessageNowMode,
+  SendQueuedMessageNowResult,
   Session,
   SessionList,
   SessionArchiveResult,

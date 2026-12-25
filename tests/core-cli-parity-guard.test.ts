@@ -272,6 +272,7 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'POST /api/sessions/:id/messages': ['pier send'],
   'GET /api/sessions/:id/queue': ['pier queue'],
   'DELETE /api/sessions/:id/queue/:queuedId': ['pier queue cancel'],
+  'POST /api/sessions/:id/queue/:queuedId/send-now': ['pier queue send-now'],
   'POST /api/sessions/:id/fork': ['pier fork'],
   'POST /api/sessions/:id/wait': ['pier wait'],
   'GET /api/events': ['pier events'],
@@ -807,10 +808,11 @@ test('E2E regression: all 9 Core P0 CLI commands hit exact HTTP method/path/body
     approvals: [approvalItem],
     pendingQuestions: [pendingQuestion],
   });
+  const recentFailAt = new Date(Date.now() - 60_000).toISOString();
   adapter.seed('s-fail', workDir, {
     title: 'Failed Session',
-    updatedAt: '2026-12-22T10:03:00.000Z',
-    activity: { state: 'failed', since: '2026-12-22T10:03:00.000Z' },
+    updatedAt: recentFailAt,
+    activity: { state: 'failed', since: recentFailAt },
   });
 
   // Record an active quota exhaustion on codex/native so `pier models codex` surfaces it
@@ -1143,7 +1145,7 @@ test('E2E regression: all 9 Core P0 CLI commands hit exact HTTP method/path/body
     assert.equal(captured[0]!.method, 'GET');
     assert.equal(captured[0]!.pathname, '/api/attention');
 
-    await runCli('attention', '--dismiss', sidFail, '--at', '2026-12-22T10:03:00.000Z', '--json');
+    await runCli('attention', '--dismiss', sidFail, '--at', recentFailAt, '--json');
     assert.equal(captured[0]!.method, 'POST');
     assert.equal(captured[0]!.pathname, '/api/attention/dismiss');
 

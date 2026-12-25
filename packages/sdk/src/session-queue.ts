@@ -1,4 +1,8 @@
-import type { SessionQueueCancelResult, SessionQueueListResult } from '@ai-pier/core';
+import type {
+  SendQueuedMessageNowResult,
+  SessionQueueCancelResult,
+  SessionQueueListResult,
+} from '@ai-pier/core';
 
 type RequestFn = <T>(path: string, init: RequestInit) => Promise<T>;
 
@@ -22,5 +26,21 @@ export function cancelSessionQueuedMessage(
   return request<SessionQueueCancelResult>(
     '/api/sessions/' + encodeURIComponent(sessionId) + '/queue/' + encodeURIComponent(queuedId),
     { signal: options.signal, method: 'DELETE' },
+  );
+}
+
+export function sendSessionQueuedMessageNow(
+  request: RequestFn,
+  sessionId: string,
+  queuedId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<SendQueuedMessageNowResult> {
+  return request<SendQueuedMessageNowResult>(
+    '/api/sessions/' +
+      encodeURIComponent(sessionId) +
+      '/queue/' +
+      encodeURIComponent(queuedId) +
+      '/send-now',
+    { signal: options.signal, method: 'POST' },
   );
 }
