@@ -1,7 +1,5 @@
 import {
   agentIdPattern,
-  disallowedToolNamePattern,
-  disallowedToolsLimits,
   localSessionIdPattern,
   sourceIdPattern,
   pierMcpAccessModes,
@@ -28,6 +26,9 @@ import {
   pluginStreamTypePattern,
 } from '@ai-pier/core/plugin';
 import { z } from 'zod';
+import { disallowedToolsSchema, imagesSchema, settingsSchema } from './reply-schemas.ts';
+
+export { disallowedToolsSchema, imagesSchema, settingsSchema };
 
 export { maxDeviceFrame } from './device-chunking.ts';
 export { connection, fromRpc, rpcError, rpcFailure } from './device-rpc.ts';
@@ -169,45 +170,11 @@ export const historyPageSchema = z.object({
   turns: z.array(z.unknown()).max(historyLimits.maxTurns).optional(),
   history: historyMetadata.optional(),
 });
-export const disallowedToolsSchema = z
-  .array(z.string().regex(disallowedToolNamePattern))
-  .max(disallowedToolsLimits.maxItems)
-  .transform((items) => {
-    const seen = new Set<string>();
-    const deduped: string[] = [];
-    for (const item of items) {
-      if (!seen.has(item)) {
-        seen.add(item);
-        deduped.push(item);
-      }
-    }
-    return deduped.length > 0 ? deduped : undefined;
-  });
-export const settingsSchema = z
-  .object({
-    model: z.string().min(1).max(128).optional(),
-    effort: z.string().min(1).max(32).optional(),
-    permissionMode: z.string().min(1).max(64).optional(),
-    provider: z.string().min(1).max(64).optional(),
-    disallowedTools: disallowedToolsSchema.optional(),
-  })
-  .strict();
 // A policy-aware Hub sends the original settings separately from its
 // inherited mode. Only the Node journal knows whether this RPC delivered.
 export const sendPolicySchema = z.strictObject({
   inheritedPermissionMode: settingsSchema.shape.permissionMode,
 });
-export const imagesSchema = z
-  .array(
-    z
-      .object({
-        mediaType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
-        data: z.string().max(6_000_000),
-      })
-      .strict(),
-  )
-  .max(4)
-  .optional();
 const nativeGroupSchema = z.object({
   id: z
     .string()

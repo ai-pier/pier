@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -14,11 +17,14 @@ import {
   type Message,
   type ReplyImage,
 } from '../packages/core/src/index.ts';
+import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { callWithRestartBackoff, isLocalConnectionRefused } from '../apps/daemon/src/agent-mcp.ts';
 import { PierClientError } from '../packages/sdk/src/index.ts';
+
+const execFileAsync = promisify(execFile);
 
 test(
   'stdio MCP client discovers, reads, sends to, and checks one authorized original session',
@@ -611,5 +617,289 @@ test(
     const after = await pending;
     assert.equal(after.isError, undefined, JSON.stringify(after.structuredContent));
     assert.equal(Array.isArray(after.structuredContent?.devices), true);
+  },
+);
+
+test(
+  'pier mcp skips local plugin loading, still serves daemon plugin MCP tools, and exits cleanly on stdin EOF',
+  { timeout: 30_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-mcp-zero-plugin-'));
+    const markerPath = join(dir, 'sentinel-loaded.marker');
+    const sentinelModulePath = join(dir, 'sentinel-plugin.mjs');
+    await writeFile(
+      sentinelModulePath,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(markerPath)}, 'loaded');`,
+        "throw new Error('Sentinel plugin must never be imported by pier mcp');",
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'plugins.json'),
+      JSON.stringify([{ id: 'sentinel', module: sentinelModulePath, enabled: true }], null, 2),
+      'utf8',
+    );
+
+    const daemonCalls: Array<{ input: Record<string, unknown> }> = [];
+    const daemonPlugin: PierPlugin = {
+      protocolVersion: 1,
+      id: 'echo-test',
+      name: 'Echo Test',
+      version: '1.0.0',
+      server(host) {
+        host.registerAgentTool({
+          name: 'echo_probe',
+          title: 'Echo Probe',
+          description: 'Echoes input from the running daemon plugin over HTTP.',
+          access: 'read',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              value: { type: 'string' },
+            },
+            required: ['value'],
+            additionalProperties: false,
+          },
+          annotations: { readOnlyHint: true, idempotentHint: true },
+          async handler(args) {
+            daemonCalls.push({ input: args });
+            return { echoed: args.value, source: 'daemon-http' };
+          },
+        });
+      },
+    };
+
+    const adapter: Adapter = {
+      agent: 'claude',
+      list: async () => [],
+      lookup: async () => {
+        throw new PierError('not_found', 'missing', 404);
+      },
+      read: async () => {
+        throw new PierError('not_found', 'missing', 404);
+      },
+      send: async () => {
+        throw new PierError('not_found', 'missing', 404);
+      },
+    };
+    const service = new PierService([{ adapter, source: dir }], () => true);
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({ service, journal, plugins: [daemonPlugin] });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const port = new URL(base).port;
+    const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+    const childEnv = {
+      ...process.env,
+      PIER_STATE_DIR: dir,
+      PIER_PORT: port,
+      PIER_PLUGINS: sentinelModulePath,
+    };
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [cliEntry, 'mcp', '--access', 'read'],
+      env: childEnv,
+      stderr: 'pipe',
+    });
+    const mcp = new Client({ name: 'sentinel-mcp-host', version: '1' });
+    t.after(async () => {
+      await mcp.close().catch(() => {});
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    await mcp.connect(transport);
+    assert.equal(
+      existsSync(markerPath),
+      false,
+      'pier mcp must never import local plugins from plugins.json or PIER_PLUGINS',
+    );
+
+    const { tools } = await mcp.listTools();
+    const names = tools.map((item) => item.name);
+    assert.ok(names.includes('echo_probe'), 'daemon plugin MCP tool must still be discoverable');
+    assert.equal(
+      names.includes('session_send'),
+      false,
+      '--access read must omit mutating core tools',
+    );
+
+    const probeResult = CallToolResultSchema.parse(
+      await mcp.callTool({ name: 'echo_probe', arguments: { value: 'zero-plugin-load' } }),
+    );
+    assert.equal(probeResult.isError, undefined);
+    assert.deepEqual(probeResult.structuredContent, {
+      echoed: 'zero-plugin-load',
+      source: 'daemon-http',
+    });
+    assert.equal(daemonCalls.length, 1);
+
+    await mcp.close();
+    assert.equal(existsSync(markerPath), false);
+
+    // Direct child process check: closing stdin triggers clean exit code 0 without hanging handles.
+    const child = spawn(process.execPath, [cliEntry, 'mcp'], {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+    // Send MCP initialize request, wait for response, then close stdin to verify clean EOF exit.
+    const initResponsePromise = new Promise<string>((resolve, reject) => {
+      let buf = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        buf += chunk;
+        const idx = buf.indexOf('\n');
+        if (idx !== -1) resolve(buf.slice(0, idx));
+      });
+      child.once('exit', () => reject(new Error(`pier mcp exited early: ${stderr}`)));
+    });
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'eof-check', version: '1.0.0' },
+        },
+      }) + '\n',
+    );
+    const initLine = await initResponsePromise;
+    assert.match(initLine, /"protocolVersion"/);
+    child.stdin.end();
+    const exited = await exitPromise;
+    assert.equal(exited.signal, null);
+    assert.equal(exited.code, 0, `expected exit code 0 on stdin EOF, stderr=${stderr}`);
+    assert.equal(existsSync(markerPath), false);
+
+    // Half-closed stdin pipelining check: write initialize + tools/list + tools/call
+    // in one burst and immediately close stdin; all responses must drain before exit 0.
+    const pipelined = spawn(process.execPath, [cliEntry, 'mcp', '--access', 'read'], {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let pipeStdout = '';
+    let pipeStderr = '';
+    pipelined.stdout.setEncoding('utf8');
+    pipelined.stderr.setEncoding('utf8');
+    pipelined.stdout.on('data', (chunk: string) => {
+      pipeStdout += chunk;
+    });
+    pipelined.stderr.on('data', (chunk: string) => {
+      pipeStderr += chunk;
+    });
+    const pipeExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        pipelined.once('error', reject);
+        pipelined.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+    const payload =
+      [
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'half-close-check', version: '1.0.0' },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/list',
+          params: {},
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: {
+            name: 'echo_probe',
+            arguments: { value: 'pipelined-half-close' },
+          },
+        }),
+      ].join('\n') + '\n';
+    pipelined.stdin.end(payload);
+    const pipeResult = await pipeExit;
+    assert.equal(pipeResult.signal, null);
+    assert.equal(
+      pipeResult.code,
+      0,
+      `expected exit code 0 after pipelined half-close, stderr=${pipeStderr}`,
+    );
+    const responses = pipeStdout
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { id?: number; result?: Record<string, unknown> });
+    const byId = new Map(responses.map((item) => [item.id, item]));
+    assert.equal(responses.length, 3, `expected 3 JSON-RPC responses, got: ${pipeStdout}`);
+    assert.ok(byId.get(10)?.result?.protocolVersion, 'initialize response must be flushed');
+    const listedTools = (byId.get(11)?.result?.tools as Array<{ name: string }>) ?? [];
+    assert.ok(
+      listedTools.some((item) => item.name === 'echo_probe'),
+      'tools/list response must include daemon plugin tool even under half-close',
+    );
+    const callRes = byId.get(12)?.result as {
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+    };
+    assert.equal(callRes?.isError, undefined);
+    assert.deepEqual(callRes?.structuredContent, {
+      echoed: 'pipelined-half-close',
+      source: 'daemon-http',
+    });
+    assert.equal(existsSync(markerPath), false);
+  },
+);
+
+test(
+  'pier mcp CLI fast path preserves --help and --restricted credential validation',
+  { timeout: 15_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-mcp-cli-'));
+    t.after(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+    const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PIER_STATE_DIR: dir,
+      PIER_PORT: '19991',
+    };
+    delete baseEnv.PIER_MCP_SESSION_CREDENTIAL;
+
+    const help = await execFileAsync(process.execPath, [cliEntry, 'mcp', '--help'], {
+      env: baseEnv,
+    });
+    assert.match(help.stdout, /Usage: pier mcp/);
+    assert.match(help.stdout, /--access <mode>/);
+    assert.match(help.stdout, /--json/);
+    assert.doesNotMatch(help.stdout, /--restricted/);
+
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliEntry, 'mcp', '--restricted'], { env: baseEnv }),
+      (error: unknown) => {
+        const stderr = (error as { stderr?: string }).stderr ?? '';
+        return /Missing restricted MCP session credential/.test(stderr);
+      },
+    );
   },
 );

@@ -190,6 +190,7 @@ test('Task 2: split CLI bundle avoids heavy static imports and CORE_SKIP_PLUGIN_
     '-v',
     '--version',
     'status',
+    'mcp',
     'list',
     'read',
     'send',
@@ -212,7 +213,7 @@ test('Task 2: split CLI bundle avoids heavy static imports and CORE_SKIP_PLUGIN_
       `Expected "${fastCmd}" to be in CORE_SKIP_PLUGIN_INIT_COMMANDS`,
     );
   }
-  for (const pluginAwareCmd of ['serve', 'skill', 'mcp', 'help', '-h', '--help']) {
+  for (const pluginAwareCmd of ['serve', 'skill', 'help', '-h', '--help']) {
     assert.equal(
       CORE_SKIP_PLUGIN_INIT_COMMANDS.has(pluginAwareCmd),
       false,
@@ -310,6 +311,52 @@ test('Task 2: split CLI bundle avoids heavy static imports and CORE_SKIP_PLUGIN_
     const chunkText = await readFile(chunkKey, 'utf8');
     assert.equal(chunkText.startsWith('#!'), false, `Chunk ${chunkKey} must not contain a shebang`);
   }
+
+  // Guard agent-mcp.ts transitive bundle graph against heavy daemon/native runtime dependencies.
+  const mcpCheck = await build({
+    absWorkingDir: process.cwd(),
+    entryPoints: { 'agent-mcp': 'apps/daemon/src/agent-mcp.ts' },
+    outdir: join(outRoot, 'mcp-graph'),
+    external: Object.keys(runtimeDependencies),
+    bundle: true,
+    write: false,
+    metafile: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+  });
+  const mcpExternals = new Set<string>();
+  const mcpInputs = new Set<string>();
+  for (const [inputPath] of Object.entries(mcpCheck.metafile.inputs)) {
+    mcpInputs.add(inputPath.replaceAll('\\', '/'));
+  }
+  for (const outputMeta of Object.values(mcpCheck.metafile.outputs)) {
+    for (const imp of outputMeta.imports) {
+      if (imp.external && !imp.path.startsWith('node:')) {
+        mcpExternals.add(imp.path);
+      }
+    }
+  }
+  for (const forbiddenPkg of [
+    'sharp',
+    'ws',
+    'vscode-jsonrpc',
+    'vscode-jsonrpc/node',
+    'fastify',
+    'pg',
+    'chokidar',
+  ]) {
+    assert.equal(
+      mcpExternals.has(forbiddenPkg),
+      false,
+      `agent-mcp.ts transitive graph must not import "${forbiddenPkg}" (got: ${[...mcpExternals].join(', ')})`,
+    );
+  }
+  assert.equal(
+    [...mcpInputs].some((p) => p.endsWith('apps/daemon/src/storage/sqlite.ts')),
+    false,
+    'agent-mcp.ts transitive graph must not pull in apps/daemon/src/storage/sqlite.ts',
+  );
 });
 
 test('Task 3: GET /api/daemon/status enforces auth & tenant isolation, uses pure in-memory cachedSummary, and powers SDK + CLI --fast', async (t) => {
