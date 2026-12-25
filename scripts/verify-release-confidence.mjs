@@ -20,6 +20,13 @@ const stages = [
     env: { ...process.env },
   },
   {
+    id: 'layer-1b-all-13-plugins',
+    title: 'Layer 1b · All 13 Official Plugins E2E Matrix',
+    cmd: process.execPath,
+    args: ['--test', '--test-concurrency=1', 'tests/release-confidence-all-plugins-web.test.ts'],
+    env: { ...process.env },
+  },
+  {
     id: 'layer-2-scale-slo',
     title: 'Layer 2 · Heavy-Scale Synthesizer & SLO Benchmark',
     cmd: process.execPath,

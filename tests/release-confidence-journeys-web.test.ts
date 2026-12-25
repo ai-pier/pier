@@ -23,7 +23,7 @@ import {
 const repoRoot = resolve(import.meta.dirname, '..');
 
 test(
-  'Release Confidence Layer 1: full-stack 5 golden user journeys with all 10 official plugins and restart recovery',
+  'Release Confidence Layer 1: full-stack 5 golden user journeys with all 12 official plugins and restart recovery',
   { timeout: 180_000 },
   async (t: TestContext) => {
     const workDir = await mkdtemp(join(tmpdir(), 'pier-rc-journeys-'));
