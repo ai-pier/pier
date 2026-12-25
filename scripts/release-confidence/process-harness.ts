@@ -18,18 +18,20 @@ export interface OfficialPluginSpec {
 export function buildAllOfficialPluginManifest(repoRoot: string): OfficialPluginSpec[] {
   return [
     { id: 'matters', module: resolve(repoRoot, 'plugins/matters/src/index.ts') },
-    { id: 'files', module: resolve(repoRoot, 'plugins/files/src/index.ts') },
-    { id: 'git', module: resolve(repoRoot, 'plugins/git/src/index.ts') },
     {
       id: 'terminal',
       module: resolve(repoRoot, 'plugins/terminal/src/index.ts'),
       options: { shell: '/bin/sh' },
     },
     { id: 'preview', module: resolve(repoRoot, 'plugins/preview/src/index.ts') },
-    { id: 'cron', module: resolve(repoRoot, 'plugins/cron/src/index.ts') },
     { id: 'usage', module: resolve(repoRoot, 'plugins/usage/src/index.ts') },
+    { id: 'files', module: resolve(repoRoot, 'plugins/files/src/index.ts') },
+    { id: 'git', module: resolve(repoRoot, 'plugins/git/src/index.ts') },
+    { id: 'screen', module: resolve(repoRoot, 'plugins/screen/src/index.ts') },
+    { id: 'cron', module: resolve(repoRoot, 'plugins/cron/src/index.ts') },
     { id: 'notify', module: resolve(repoRoot, 'plugins/notify/src/index.ts') },
     { id: 'sync', module: resolve(repoRoot, 'plugins/sync/src/index.ts') },
+    { id: 'succession', module: resolve(repoRoot, 'plugins/succession/src/index.ts') },
     { id: 'world', module: resolve(repoRoot, 'plugins/world/src/index.ts') },
   ];
 }

@@ -368,6 +368,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/wave2-frontend-unit.test.ts': 3,
     'tests/composer-input-perf-web.test.ts': 18,
     'tests/release-confidence-journeys-web.test.ts': 45,
+    'tests/release-confidence-all-plugins-web.test.ts': 55,
     'tests/release-confidence-scale.test.ts': 45,
     'tests/release-confidence-canary.test.ts': 25,
   }),
