@@ -489,13 +489,14 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       const promoLeadId = byNative.get('lead-promo')!;
       const promoChip = page.locator(`[data-testid="world-lead-chip-${promoLeadId}"]`);
       assert.equal(await promoChip.getAttribute('data-tone'), 'unread');
-      // Toggle Leads-Only focus mode cleanly
-      await page.locator('[data-testid="world-leads-only-toggle"]').click();
+      // Toggle Leads-Only focus mode cleanly via official PierLeadQuickDock
+      const leadsOnlyBtn = leadDock.locator('button[aria-pressed]').first();
+      await leadsOnlyBtn.click();
       await page.waitForTimeout(120);
       if (captureDir) {
         await page.screenshot({ path: join(captureDir, 'desktop-leads-only-focus.png') });
       }
-      await page.locator('[data-testid="world-leads-only-toggle"]').click();
+      await leadsOnlyBtn.click();
       // 1-tap unread Lead chip opens in-world chat, marks read, and MUST stay open
       // even after follow-up snapshot refreshes drop the unread boost while typing.
       const readRespPromise = page.waitForResponse(
@@ -560,7 +561,7 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         receipt.queued === true || mock.sentOrders.some((o) => o.text === 'Ship it now!'),
         'expected in-world command to either queue cleanly or dispatch immediately',
       );
-      // Verify Fullscreen toggle stays inside ?view=world:world AND browser Back returns directly to the game!
+      // Verify Fullscreen toggle stays inside ?view=world:world AND Escape via host pushOverlayLayer closes cleanly!
       await page.locator('[data-testid="world-session-fullscreen"]').click();
       await page.waitForFunction(
         () =>
@@ -572,12 +573,12 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
         `expected fullscreen session to remain inside world view, got ${page.url()}`,
       );
-      await page.goBack();
+      await page.keyboard.press('Escape');
       await sessionPanel.waitFor({ state: 'hidden', timeout: 5_000 });
       await root.waitFor({ state: 'visible', timeout: 5_000 });
       assert.ok(
         page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
-        `expected browser Back from fullscreen session to stay in Pier World, got ${page.url()}`,
+        `expected Escape from fullscreen session to stay in Pier World, got ${page.url()}`,
       );
 
       // 4) Open Crew Codex (Runtime x Model gallery) and capture both Active Roster & Profession Guide
@@ -644,7 +645,7 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       assert.equal(await root.getAttribute('data-sleep-reason'), 'hidden');
     }
 
-    if (q.name === 'mobile-light-farm') {
+    if (q.name === 'mobile-light-raft') {
       // Simulate mobile soft-keyboard viewport shrink while tapping Lead chat input
       const mobileLeadChip = page.locator('[data-testid="world-lead-dock"] .pw-lead-chip').first();
       await mobileLeadChip.waitFor({ state: 'visible' });
@@ -664,8 +665,16 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
         'mobile textarea must remain on-screen',
       );
       assert.equal(await mobileInput.inputValue(), 'Mobile soft keyboard input works');
-      await page.locator('[data-testid="world-session-close"]').click();
+      // Verify mobile browser Back via host pushOverlayLayer closes PierSessionOverlay and stays inside Pier World!
       await page.setViewportSize(q.viewport);
+      await page.waitForTimeout(150);
+      await page.goBack();
+      await mobilePanel.waitFor({ state: 'hidden', timeout: 5_000 });
+      await root.waitFor({ state: 'visible', timeout: 5_000 });
+      assert.ok(
+        page.url().includes('view=world%3Aworld') || page.url().includes('view=world:world'),
+        `expected mobile browser Back to return straight to Pier World, got ${page.url()}`,
+      );
     }
 
     if (q.name === 'desktop-light-farm' && captureDir) {

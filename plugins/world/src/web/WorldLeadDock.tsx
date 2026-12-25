@@ -1,4 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
+import type { Agent, Session } from '@ai-pier/core';
+import { PierLeadQuickDock } from '@ai-pier/react';
+import type { HudSessionEntry, HudSessionStatus } from '@ai-pier/sdk';
 import { resolveCharacterIdentity } from '../character-identity.ts';
 import { resolveLeadDutyProfile, type LeadDutyProfile } from '../lead-duty.ts';
 import type { WorldBuilding, WorldSkin, WorldSnapshot, WorldWorker } from '../model.ts';
@@ -15,6 +18,7 @@ export interface LeadEntry {
 interface WorldLeadDockProps {
   snapshot: WorldSnapshot;
   skin: WorldSkin;
+  theme: 'light' | 'dark';
   isEn: boolean;
   leadsOnly: boolean;
   activeSessionId: string | null;
@@ -32,6 +36,53 @@ function leadPriority(worker: WorldWorker): number {
   return 5;
 }
 
+function toHudStatus(worker: WorldWorker): HudSessionStatus {
+  if (worker.state === 'approval') return 'waiting';
+  if (worker.state === 'working') return 'working';
+  if (worker.unread) return 'unread';
+  if (worker.state === 'cooldown') return 'cooldown';
+  return 'idle';
+}
+
+function toHudSessionEntry(entry: LeadEntry): HudSessionEntry {
+  const { worker } = entry;
+  const status = toHudStatus(worker);
+  const activityState: Session['activity']['state'] =
+    worker.state === 'approval'
+      ? 'waiting-approval'
+      : worker.state === 'working'
+        ? 'running'
+        : worker.state === 'failed' || worker.state === 'cooldown'
+          ? 'failed'
+          : 'idle';
+  const session: Session = {
+    id: worker.sessionId,
+    nativeId: worker.sessionId,
+    agent: worker.agent as Agent,
+    agentLabel: worker.agentLabel,
+    title: worker.title,
+    cwd: entry.building.title,
+    updatedAt: worker.updatedAt,
+    ...(worker.model && { model: worker.model }),
+    ...(worker.effort && { effort: worker.effort }),
+    ...(worker.provider && { provider: worker.provider }),
+    ...(worker.lastCompletedAt && { lastCompletedAt: worker.lastCompletedAt }),
+    activity: {
+      state: activityState,
+      ...(worker.queuedCount > 0 && { queuedCount: worker.queuedCount }),
+    },
+  };
+  return {
+    id: worker.sessionId,
+    session,
+    status,
+    unread: Boolean(worker.unread) && worker.state !== 'working',
+    ...(worker.cooldownResetsAt && {
+      cooldown: { source: 'failure', until: worker.cooldownResetsAt },
+    }),
+  };
+}
+
 export function extractLeadEntries(snapshot: WorldSnapshot, isEn: boolean): LeadEntry[] {
   const entries: LeadEntry[] = [];
   const seen = new Set<string>();
@@ -47,6 +98,8 @@ export function extractLeadEntries(snapshot: WorldSnapshot, isEn: boolean): Lead
           buildingTitle: building.title,
           workerTitle: worker.title,
           isEn,
+          topologyAccentColor: worker.topologyAccentColor,
+          topologyBadge: worker.topologyBadge,
         }),
         priority: leadPriority(worker),
       });
@@ -93,6 +146,7 @@ export function applyOptimisticMarkRead(
 export function WorldLeadDock({
   snapshot,
   skin,
+  theme,
   isEn,
   leadsOnly,
   activeSessionId,
@@ -100,169 +154,118 @@ export function WorldLeadDock({
   onSelectLead,
   onMarkAllRead,
 }: WorldLeadDockProps) {
-  const [collapsed, setCollapsed] = useState(false);
-
   const leads = useMemo(() => extractLeadEntries(snapshot, isEn), [snapshot, isEn]);
+  const leadById = useMemo(() => new Map(leads.map((l) => [l.worker.sessionId, l])), [leads]);
+  const hudEntries = useMemo(() => leads.map(toHudSessionEntry), [leads]);
+  const leadIds = useMemo(() => leads.map((l) => l.worker.sessionId), [leads]);
+
   if (leads.length === 0) return null;
 
-  const workingCount = leads.filter((l) => l.worker.state === 'working').length;
-  const unreadLeads = leads.filter((l) => Boolean(l.worker.unread) && l.worker.state !== 'working');
-  const attentionCount = leads.filter((l) => l.worker.state === 'approval').length;
-
   return (
-    <section
-      className="pw-lead-dock"
-      data-testid="world-lead-dock"
-      data-collapsed={collapsed ? 'true' : undefined}
-      aria-label={isEn ? 'Lead Commanders Quick-Dock' : '主控指挥席'}
-    >
-      <div className="pw-lead-dock-bar">
-        <button
-          type="button"
-          className="pw-lead-dock-summary"
-          onClick={() => setCollapsed((prev) => !prev)}
-        >
-          <span className="pw-lead-crown">★</span>
-          <strong>{isEn ? `Leads (${leads.length})` : `主控 (${leads.length})`}</strong>
-          {workingCount > 0 ? (
-            <span className="pw-ld-pill" data-tone="working">
-              ⚡ {workingCount} {isEn ? 'busy' : '干活'}
-            </span>
-          ) : null}
-          {unreadLeads.length > 0 ? (
-            <span className="pw-ld-pill" data-tone="unread">
-              ✓ {unreadLeads.length} {isEn ? 'ready' : '好了未读'}
-            </span>
-          ) : null}
-          {attentionCount > 0 ? (
-            <span className="pw-ld-pill" data-tone="attention">
-              ! {attentionCount}
-            </span>
-          ) : null}
-          <span className="pw-ld-chevron">{collapsed ? '▴' : '▾'}</span>
-        </button>
+    <div className="pw-lead-dock-host" data-testid="world-lead-dock">
+      <PierLeadQuickDock
+        entries={hudEntries}
+        leadIds={leadIds}
+        onlyLeads={leadsOnly}
+        selectedSessionId={activeSessionId ?? undefined}
+        theme={theme}
+        locale={isEn ? 'en' : 'zh'}
+        className="pw-lead-dock"
+        onOnlyLeadsChange={() => onToggleLeadsOnly()}
+        onMarkAllRead={(ids) => onMarkAllRead([...ids])}
+        onSelectSession={(sessionId) => {
+          const found = leadById.get(sessionId);
+          if (found) onSelectLead(found.building, found.worker);
+        }}
+        renderItem={({ entry, selected, select }) => {
+          const lead = leadById.get(entry.id);
+          if (!lead) return null;
+          const { worker, duty } = lead;
+          const identity = resolveCharacterIdentity({
+            agent: worker.agent,
+            role: worker.role,
+            model: worker.model,
+            modelLabel: worker.modelLabel,
+            effort: worker.effort,
+            skin,
+            isEn,
+          });
+          const statusTone =
+            entry.status === 'waiting'
+              ? 'attention'
+              : entry.status === 'unread'
+                ? 'unread'
+                : entry.status === 'working'
+                  ? 'working'
+                  : entry.status === 'cooldown'
+                    ? 'cooldown'
+                    : 'idle';
+          const workVis =
+            worker.state === 'working'
+              ? getWorkPhaseVisual(worker.workPhase ?? 'build', skin)
+              : null;
+          const statusText =
+            statusTone === 'attention'
+              ? isEn
+                ? '! Act'
+                : '! 拍板'
+              : statusTone === 'unread'
+                ? isEn
+                  ? '✓ Ready'
+                  : '✓ 好了未读'
+                : statusTone === 'working' && workVis
+                  ? isEn
+                    ? `⚡ ${workVis.shortTagEn}`
+                    : `⚡ ${workVis.shortTagZh}`
+                  : statusTone === 'cooldown'
+                    ? 'CD'
+                    : isEn
+                      ? 'Idle'
+                      : '待命';
+          const dutyLabel = isEn ? duty.labelEn : duty.labelZh;
+          const subHint =
+            worker.state === 'working' && worker.focusText
+              ? worker.focusText
+              : statusTone === 'unread'
+                ? isEn
+                  ? `${dutyLabel} · Reply ready`
+                  : `${dutyLabel} · 已完工待看`
+                : `${dutyLabel} · ${identity.model.shortLabel || worker.agentLabel}`;
 
-        <div className="pw-lead-dock-actions">
-          {unreadLeads.length > 0 ? (
+          return (
             <button
               type="button"
-              className="pw-ld-action-btn"
-              data-testid="world-leads-mark-read"
-              onClick={() => onMarkAllRead(unreadLeads.map((l) => l.worker.sessionId))}
+              className="pw-lead-chip"
+              data-testid={`world-lead-chip-${worker.sessionId}`}
+              data-tone={statusTone}
+              data-selected={selected ? 'true' : undefined}
+              style={{ borderLeftColor: duty.accentColor }}
+              onClick={select}
             >
-              {isEn ? 'Mark read' : '全部已读'}
+              <div className="pw-lead-avatar">
+                <WorldCharacterAvatar
+                  identity={identity}
+                  role={worker.role}
+                  skin={skin}
+                  size={28}
+                />
+              </div>
+              <div className="pw-lead-meta">
+                <div className="pw-lead-row1">
+                  <span className="pw-lead-duty-icon" style={{ color: duty.accentColor }}>
+                    {duty.icon}
+                  </span>
+                  <strong className="pw-lead-name">{duty.shortName}</strong>
+                  <span className="pw-lead-status" data-tone={statusTone}>
+                    {statusText}
+                  </span>
+                </div>
+                <div className="pw-lead-sub">{subHint}</div>
+              </div>
             </button>
-          ) : null}
-          <button
-            type="button"
-            className="pw-ld-action-btn"
-            data-testid="world-leads-only-toggle"
-            data-active={leadsOnly ? 'true' : undefined}
-            onClick={onToggleLeadsOnly}
-            title={
-              isEn
-                ? 'Hide sub-workers on map and highlight Lead Commanders only'
-                : '地图仅突出显示各位主控（隐藏普通子会话小人）'
-            }
-          >
-            {leadsOnly ? (isEn ? '✓ Leads Only' : '✓ 仅看主控') : isEn ? 'Leads Only' : '仅看主控'}
-          </button>
-        </div>
-      </div>
-
-      {!collapsed ? (
-        <div className="pw-lead-strip" role="list">
-          {leads.map((entry) => {
-            const { building, worker, duty } = entry;
-            const identity = resolveCharacterIdentity({
-              agent: worker.agent,
-              role: worker.role,
-              model: worker.model,
-              modelLabel: worker.modelLabel,
-              effort: worker.effort,
-              skin,
-              isEn,
-            });
-            const isUnread = Boolean(worker.unread) && worker.state !== 'working';
-            const statusTone =
-              worker.state === 'approval'
-                ? 'attention'
-                : isUnread
-                  ? 'unread'
-                  : worker.state === 'working'
-                    ? 'working'
-                    : worker.state === 'cooldown'
-                      ? 'cooldown'
-                      : 'idle';
-            const workVis =
-              worker.state === 'working'
-                ? getWorkPhaseVisual(worker.workPhase ?? 'build', skin)
-                : null;
-            const statusText =
-              statusTone === 'attention'
-                ? isEn
-                  ? '! Act'
-                  : '! 拍板'
-                : statusTone === 'unread'
-                  ? isEn
-                    ? '✓ Ready'
-                    : '✓ 好了未读'
-                  : statusTone === 'working' && workVis
-                    ? isEn
-                      ? `⚡ ${workVis.shortTagEn}`
-                      : `⚡ ${workVis.shortTagZh}`
-                    : statusTone === 'cooldown'
-                      ? 'CD'
-                      : isEn
-                        ? 'Idle'
-                        : '待命';
-            const dutyLabel = isEn ? duty.labelEn : duty.labelZh;
-            const subHint =
-              worker.state === 'working' && worker.focusText
-                ? worker.focusText
-                : isUnread
-                  ? isEn
-                    ? `${dutyLabel} · Reply ready`
-                    : `${dutyLabel} · 已完工待看`
-                  : `${dutyLabel} · ${identity.model.shortLabel || worker.agentLabel}`;
-
-            return (
-              <button
-                key={worker.sessionId}
-                type="button"
-                role="listitem"
-                className="pw-lead-chip"
-                data-testid={`world-lead-chip-${worker.sessionId}`}
-                data-tone={statusTone}
-                data-selected={activeSessionId === worker.sessionId ? 'true' : undefined}
-                style={{ borderLeftColor: duty.accentColor }}
-                onClick={() => onSelectLead(building, worker)}
-              >
-                <div className="pw-lead-avatar">
-                  <WorldCharacterAvatar
-                    identity={identity}
-                    role={worker.role}
-                    skin={skin}
-                    size={28}
-                  />
-                </div>
-                <div className="pw-lead-meta">
-                  <div className="pw-lead-row1">
-                    <span className="pw-lead-duty-icon" style={{ color: duty.accentColor }}>
-                      {duty.icon}
-                    </span>
-                    <strong className="pw-lead-name">{duty.shortName}</strong>
-                    <span className="pw-lead-status" data-tone={statusTone}>
-                      {statusText}
-                    </span>
-                  </div>
-                  <div className="pw-lead-sub">{subHint}</div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-    </section>
+          );
+        }}
+      />
+    </div>
   );
 }

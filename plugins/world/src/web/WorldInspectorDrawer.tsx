@@ -172,6 +172,8 @@ export function WorldInspectorDrawer({
                       buildingTitle: building.title,
                       workerTitle: worker.title,
                       isEn,
+                      topologyAccentColor: worker.topologyAccentColor,
+                      topologyBadge: worker.topologyBadge,
                     })
                   : null;
               const roleBadge = duty

@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import type { PierEvent } from '@ai-pier/core';
 import type {
   PierWebPluginHost,
   PierWebState,
@@ -6,7 +7,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { WorldView } from './WorldView.tsx';
 
-function computeSyncToken(state: PierWebState): string {
+function computeSyncToken(state: PierWebState, eventSeq: number): string {
   const rev = state.catalogRevision ?? 0;
   const manual = state.manualRefreshEpoch ?? 0;
   let running = 0;
@@ -20,7 +21,27 @@ function computeSyncToken(state: PierWebState): string {
     } else if (s.activity.state === 'failed') failed += 1;
     if (s.updatedAt > latest) latest = s.updatedAt;
   }
-  return `${rev}:${manual}:${state.sessions.length}:${running}:${attention}:${failed}:${latest}`;
+  return `${rev}:${manual}:${eventSeq}:${state.sessions.length}:${running}:${attention}:${failed}:${latest}`;
+}
+
+function isWorldRelevantEvent(event: PierEvent): boolean {
+  switch (event.type) {
+    case 'turn.completed':
+    case 'turn.failed':
+    case 'tool.started':
+    case 'tool.updated':
+    case 'session.activity':
+    case 'session.updated':
+    case 'session.discovered':
+    case 'session.removed':
+    case 'session.failed':
+    case 'session.read_cursors.updated':
+    case 'approval.requested':
+    case 'approval.resolved':
+      return true;
+    default:
+      return false;
+  }
 }
 
 export function register(host: PierWebPluginHost) {
@@ -28,8 +49,8 @@ export function register(host: PierWebPluginHost) {
     id: 'world',
     title: { zh: '像素世界', en: 'Pier World' },
     description: {
-      zh: '2.5D 像素赛博工坊 / 田园咖啡馆实时模拟世界',
-      en: 'Gamified 2.5D pixel simulation (Cyber Foundry & Sunny Cafe skins)',
+      zh: '2.5D 像素赛博工坊 / 田园咖啡馆 / 海上方舟实时模拟世界',
+      en: 'Gamified 2.5D pixel simulation (Cyber Foundry, Sunny Cafe & Ocean Ark skins)',
     },
     icon: 'sparkles',
     order: 85,
@@ -40,12 +61,15 @@ export function register(host: PierWebPluginHost) {
         onUncaughtError: () => console.error('Pier World view render failed'),
       });
       let currentCtx: PierWorkspaceViewContext = initialCtx;
-      let syncToken = computeSyncToken(host.getState());
+      let eventSeq = 0;
+      let syncToken = computeSyncToken(host.getState(), eventSeq);
 
       const render = () => {
         root.render(
           <WorldView
             client={currentCtx.client}
+            createSdkClient={currentCtx.createSdkClient}
+            pushOverlayLayer={currentCtx.pushOverlayLayer}
             locale={currentCtx.locale}
             theme={currentCtx.theme}
             isActive={currentCtx.isActive}
@@ -55,24 +79,35 @@ export function register(host: PierWebPluginHost) {
         );
       };
 
-      const unsubscribe = host.subscribe(() => {
+      const unsubscribeState = host.subscribe(() => {
         if (!currentCtx.isActive) return;
-        const nextToken = computeSyncToken(host.getState());
+        const nextToken = computeSyncToken(host.getState(), eventSeq);
         if (nextToken === syncToken) return;
         syncToken = nextToken;
         render();
       });
+
+      const subscribeEvents = initialCtx.onEvent ?? host.onEvent;
+      const unsubscribeEvents = subscribeEvents
+        ? subscribeEvents((event) => {
+            if (!currentCtx.isActive || !isWorldRelevantEvent(event)) return;
+            eventSeq += 1;
+            syncToken = computeSyncToken(host.getState(), eventSeq);
+            render();
+          })
+        : () => undefined;
 
       render();
 
       return {
         update(nextCtx) {
           currentCtx = nextCtx;
-          syncToken = computeSyncToken(host.getState());
+          syncToken = computeSyncToken(host.getState(), eventSeq);
           render();
         },
         dispose() {
-          unsubscribe();
+          unsubscribeEvents();
+          unsubscribeState();
           queueMicrotask(() => root.unmount());
         },
       };
@@ -82,7 +117,7 @@ export function register(host: PierWebPluginHost) {
   const unregisterCommand = host.registerCommand({
     id: 'open-pier-world',
     title: 'Pier World / 像素世界',
-    subtitle: 'Open gamified 2.5D Cyber Foundry & Sunny Cafe world view',
+    subtitle: 'Open gamified 2.5D Cyber Foundry, Sunny Cafe & Ocean Ark world view',
     group: 'Plugins',
     run: () => host.openWorkspaceView('world'),
   });

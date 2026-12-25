@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { PierSidePaneClient } from '@ai-pier/core/plugin';
+import type { PierSidePaneClient, PierWebSdkClient } from '@ai-pier/core/plugin';
+import { usePierQuotaOverview } from '@ai-pier/react';
 import { WorldClient } from '../client.ts';
 import {
   formatFeedEventLabel,
@@ -19,18 +20,17 @@ import { WorldHoverCard } from './WorldHoverCard.tsx';
 import { WorldHud, type WorldScope } from './WorldHud.tsx';
 import { WorldInspectorDrawer } from './WorldInspectorDrawer.tsx';
 import { WorldLeadDock, applyOptimisticMarkRead, extractLeadEntries } from './WorldLeadDock.tsx';
-import {
-  WorldQuotaPanel,
-  fetchOptionalQuotaCards,
-  type QuotaChannelCard,
-} from './WorldQuotaPanel.tsx';
+import { WorldQuotaPanel } from './WorldQuotaPanel.tsx';
 import { WorldReportModal } from './WorldReportModal.tsx';
 import { WorldSessionOverlay } from './WorldSessionOverlay.tsx';
 import { WorldStageFooter } from './WorldStageFooter.tsx';
+import { useWorldSdkClients } from './world-sdk.ts';
 import { worldSound } from './world-sound.ts';
 
 export interface WorldViewProps {
   client: PierSidePaneClient;
+  createSdkClient?: () => PierWebSdkClient;
+  pushOverlayLayer?: (onDismiss: () => void) => () => void;
   locale: 'zh' | 'en';
   theme: 'light' | 'dark';
   isActive: boolean;
@@ -49,12 +49,25 @@ const INITIAL_TELEMETRY: WorldEngineTelemetry = {
   sleepReason: 'idle-sleep',
 };
 
-export function WorldView({ client, locale, theme, isActive, syncToken }: WorldViewProps) {
+export function WorldView({
+  client,
+  createSdkClient,
+  pushOverlayLayer,
+  locale,
+  theme,
+  isActive,
+  syncToken,
+}: WorldViewProps) {
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
+  const { sdkClient, quotaClient } = useWorldSdkClients(createSdkClient);
+  const quotaOverview = usePierQuotaOverview({
+    client: quotaClient,
+    locale,
+    enabled: isActive,
+  });
 
   const [snapshot, setSnapshot] = useState<WorldSnapshot | null>(null);
-  const [quotaCards, setQuotaCards] = useState<QuotaChannelCard[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [skinOverride, setSkinOverride] = useState<WorldSkin | null>(null);
@@ -137,17 +150,6 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
       setLoading(false);
     }
   }, [api, isActive]);
-
-  useEffect(() => {
-    if (!isActive) return;
-    let cancelled = false;
-    void fetchOptionalQuotaCards(client).then((cards) => {
-      if (!cancelled) setQuotaCards(cards);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, isActive]);
 
   useEffect(() => {
     if (!isActive) {
@@ -393,10 +395,10 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
     };
   }, [activeSession, snapshot]);
 
-  const minQuotaPct = useMemo(() => {
-    if (quotaCards.length === 0) return null;
-    return Math.round(Math.min(...quotaCards.map((c) => c.minRemainingPercent)));
-  }, [quotaCards]);
+  const minQuotaPct =
+    quotaOverview.minRemainingPercent !== undefined
+      ? Math.round(quotaOverview.minRemainingPercent)
+      : null;
 
   const latestEvent = snapshot?.recentEvents[0];
   const latestEventLabel = latestEvent ? formatFeedEventLabel(latestEvent, activeSkin, isEn) : null;
@@ -506,6 +508,7 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
           <WorldLeadDock
             snapshot={snapshot}
             skin={activeSkin}
+            theme={theme}
             isEn={isEn}
             leadsOnly={leadsOnly}
             activeSessionId={activeSession?.worker.sessionId ?? null}
@@ -527,17 +530,19 @@ export function WorldView({ client, locale, theme, isActive, syncToken }: WorldV
 
         {quotaOpen && snapshot ? (
           <WorldQuotaPanel
-            client={client}
-            cards={quotaCards}
+            quota={quotaOverview}
             buildings={snapshot.buildings}
             skin={activeSkin}
+            theme={theme}
             isEn={isEn}
-            onCardsUpdated={setQuotaCards}
+            onRefresh={quotaOverview.refresh}
             onInspectWorker={handleInspectWorker}
             onClose={() => setQuotaOpen(false)}
           />
         ) : activeSessionTarget ? (
           <WorldSessionOverlay
+            sdkClient={sdkClient}
+            pushOverlayLayer={pushOverlayLayer}
             building={activeSessionTarget.building}
             worker={activeSessionTarget.worker}
             skin={activeSkin}

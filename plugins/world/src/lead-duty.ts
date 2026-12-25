@@ -112,6 +112,37 @@ export function formatLeadShortName(buildingTitle: string, workerTitle: string):
   return `${chosen.slice(0, 11)}…`;
 }
 
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+function resolveOverrideColor(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (HEX_COLOR_RE.test(trimmed)) return trimmed;
+  switch (trimmed.toLowerCase()) {
+    case 'blue':
+    case 'sky':
+    case 'cyan':
+      return '#0ea5e9';
+    case 'purple':
+    case 'violet':
+      return '#a855f7';
+    case 'amber':
+    case 'orange':
+    case 'yellow':
+      return '#f59e0b';
+    case 'pink':
+    case 'rose':
+      return '#ec4899';
+    case 'teal':
+      return '#14b8a6';
+    case 'green':
+    case 'emerald':
+      return '#10b981';
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Resolves a distinct duty domain, emblem, accent color, and crisp short name for a Lead Coordinator
  * so users can tell different Leads' responsibilities apart at a single glance on the map and dock.
@@ -120,18 +151,22 @@ export function resolveLeadDutyProfile(input: {
   buildingTitle: string;
   workerTitle: string;
   isEn: boolean;
+  topologyAccentColor?: string;
+  topologyBadge?: string;
 }): LeadDutyProfile {
   const combined = `${input.buildingTitle} ${input.workerTitle}`.trim();
   const shortName = formatLeadShortName(input.buildingTitle, input.workerTitle);
+  const overrideColor = resolveOverrideColor(input.topologyAccentColor);
+  const overrideBadge = input.topologyBadge?.trim().slice(0, 14) || undefined;
 
   for (const rule of DUTY_RULES) {
     if (rule.pattern.test(combined)) {
       return {
         domain: rule.domain,
         icon: rule.icon,
-        labelZh: rule.labelZh,
-        labelEn: rule.labelEn,
-        accentColor: rule.accentColor,
+        labelZh: overrideBadge ?? rule.labelZh,
+        labelEn: overrideBadge ?? rule.labelEn,
+        accentColor: overrideColor ?? rule.accentColor,
         tintBg: rule.tintBg,
         shortName,
       };
@@ -143,9 +178,9 @@ export function resolveLeadDutyProfile(input: {
   return {
     domain: 'general',
     icon: variant.icon,
-    labelZh: '专项主控',
-    labelEn: 'Lead',
-    accentColor: variant.color,
+    labelZh: overrideBadge ?? '专项主控',
+    labelEn: overrideBadge ?? 'Lead',
+    accentColor: overrideColor ?? variant.color,
     tintBg: variant.tint,
     shortName,
   };

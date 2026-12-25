@@ -444,25 +444,28 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.equal(raftEngineer.runtimeRoleTitle, '净水工程师');
   assert.notEqual(raftCaptain.spriteCacheKey, raftEngineer.spriteCacheKey);
 
-  // WorldEngine hydrates worker.model + worker.effort via host.readSessionConfiguration
-  const dir = await mkdtemp(join(tmpdir(), 'pier-world-model-hydrate-'));
+  // WorldEngine consumes native Core Session.model / effort / lastCompletedAt / queuedCount
+  // and unified host read cursors + topology accentColor/badge (zero plugin-side model cache)
+  const dir = await mkdtemp(join(tmpdir(), 'pier-world-core-primitives-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new WorldStore(dir);
   t.after(() => store.close());
 
   const nowIso = new Date().toISOString();
-  const sampleSession = {
+  const sampleSession: Session = {
     id: 'agy.src.s1',
     nativeId: 's1',
-    agent: 'agy' as const,
+    agent: 'agy',
     agentLabel: 'Agy CLI',
     title: 'Navigator Session',
     cwd: join(dir, 'repo-a'),
     updatedAt: nowIso,
-    activity: { state: 'running' as 'running' | 'idle' },
+    model: 'gemini-2.5-pro',
+    effort: 'high',
+    activity: { state: 'running', queuedCount: 2 },
   };
-  let currentSessions = [sampleSession];
-  let configReads = 0;
+  let currentSessions: Session[] = [sampleSession];
+  const coreCursors: Record<string, string> = {};
   const fakeHost = {
     stateDir: dir,
     options: {},
@@ -470,13 +473,24 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
     listSessionsForRequest: async () => ({ sessions: currentSessions, issues: [] }),
     listDevices: async () => [],
     getRequestPrincipal: () => undefined,
-    readSessionConfiguration: async () => {
-      configReads += 1;
-      return {
-        session: sampleSession,
-        provider: 'native',
-        replySelection: { model: 'gemini-2.5-pro', effort: 'high' },
-      };
+    readSessionTopology: async () =>
+      new Map<string, SessionTopologyInfo>([
+        [
+          sampleSession.id,
+          {
+            groupId: 'grp-nav',
+            groupTitle: 'Navigator Matter',
+            role: 'lead',
+            accentColor: '#22c55e',
+            badge: 'NAV',
+          },
+        ],
+      ]),
+    readSessionReadCursors: async () => ({ ...coreCursors }),
+    markSessionsRead: async (ids: readonly string[]) => {
+      const ts = new Date().toISOString();
+      for (const id of ids) coreCursors[id] = ts;
+      return { ...coreCursors };
     },
   } as unknown as PierPluginServerHost;
 
@@ -485,7 +499,18 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   const worker = snap.buildings[0]?.workers[0];
   assert.equal(worker?.model, 'gemini-2.5-pro');
   assert.equal(worker?.effort, 'high');
-  assert.equal(configReads, 1);
+  assert.equal(worker?.queuedCount, 2);
+  assert.equal(worker?.topologyAccentColor, '#22c55e');
+  assert.equal(worker?.topologyBadge, 'NAV');
+  const topoDuty = resolveLeadDutyProfile({
+    buildingTitle: 'Navigator Matter',
+    workerTitle: 'Navigator Session',
+    isEn: false,
+    topologyAccentColor: worker?.topologyAccentColor,
+    topologyBadge: worker?.topologyBadge,
+  });
+  assert.equal(topoDuty.accentColor, '#22c55e');
+  assert.equal(topoDuty.labelZh, 'NAV');
 
   // Lead duty differentiation + persisted completed-unread tracking
   const coreDuty = resolveLeadDutyProfile({
@@ -509,10 +534,12 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
   assert.notEqual(coreDuty.accentColor, gameDuty.accentColor);
   assert.notEqual(gameDuty.icon, promoDuty.icon);
 
-  // Completing a turn marks idle session unread until markSessionsRead persists last_read_at
+  // Completing a turn marks idle session unread via native Session.lastCompletedAt
+  // until Core markSessionsRead advances the unified read cursor
   const completedAt = new Date(Date.now() - 5_000).toISOString();
-  store.markSessionCompleted('default', sampleSession.id, completedAt);
-  currentSessions = [{ ...sampleSession, activity: { state: 'idle' as const } }];
+  currentSessions = [
+    { ...sampleSession, lastCompletedAt: completedAt, activity: { state: 'idle' } },
+  ];
   engine.handleEvent({
     cursor: 9,
     type: 'turn.completed',
@@ -527,7 +554,7 @@ test('Runtime x Model identity system differentiates core runtimes, model famili
     unreadSnap.recentDeliveries.length >= 1,
     'expected real turn.completed to record a persisted delivery digest item',
   );
-  engine.markSessionsRead(undefined, [sampleSession.id]);
+  await engine.markSessionsRead(undefined, [sampleSession.id]);
   const readSnap = await engine.buildSnapshot();
   assert.equal(readSnap.buildings[0]?.workers[0]?.unread, undefined);
 

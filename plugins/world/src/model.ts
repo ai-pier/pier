@@ -122,6 +122,8 @@ export interface WorldWorker {
   attentionSummary?: string;
   cooldownResetsAt?: string;
   cooldownReason?: string;
+  topologyAccentColor?: string;
+  topologyBadge?: string;
   updatedAt: string;
 }
 

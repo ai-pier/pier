@@ -18,8 +18,7 @@ import {
   type WorldSnapshot,
 } from './model.ts';
 import type { WorldStore } from './store-sqlite.ts';
-import { buildWorldBuildings, type WorkerModelHint } from './world-builder.ts';
-import { WorldModelCache } from './world-model-cache.ts';
+import { buildWorldBuildings } from './world-builder.ts';
 
 interface CachedSnapshot {
   revision: number;
@@ -31,6 +30,11 @@ const DEFAULT_CACHE_MS = 1200;
 
 function ownerFromPrincipal(principal?: PluginPrincipal): string {
   if (!principal || principal.role === 'admin') return 'default';
+  return principal.id;
+}
+
+function readCursorPrincipal(principal?: PluginPrincipal): string | undefined {
+  if (!principal || principal.role === 'admin') return undefined;
   return principal.id;
 }
 
@@ -51,14 +55,12 @@ export class WorldEngine {
     { groupKey: string; buildingTitle: string; workerTitle: string; focusText?: string }
   >();
   private readonly snapshotCache = new Map<string, CachedSnapshot>();
-  private readonly modelCache: WorldModelCache;
   private revision = 1;
 
   constructor(store: WorldStore, host: PierPluginServerHost, options: WorldPluginOptions = {}) {
     this.store = store;
     this.host = host;
     this.cacheTtlMs = Math.max(200, Math.min(10_000, options.snapshotCacheMs ?? DEFAULT_CACHE_MS));
-    this.modelCache = new WorldModelCache(host, () => this.bumpRevision());
   }
 
   private bumpRevision(ownerId?: string): void {
@@ -129,8 +131,12 @@ export class WorldEngine {
       return;
     }
 
+    if (event.type === 'session.read_cursors.updated') {
+      this.bumpRevision();
+      return;
+    }
+
     if (event.type === 'turn.completed') {
-      this.modelCache.invalidate(event.sessionId);
       this.runningSessions.delete(event.sessionId);
       const lastTool = this.activeTools.get(event.sessionId);
       this.activeTools.delete(event.sessionId);
@@ -242,9 +248,8 @@ export class WorldEngine {
           this.store.markSessionCompleted(ownerId, event.sessionId, event.observedAt);
         }
       }
-    } else if (event.type === 'session.updated') {
-      this.modelCache.invalidate(event.sessionId);
     } else if (
+      event.type !== 'session.updated' &&
       event.type !== 'approval.requested' &&
       event.type !== 'session.discovered' &&
       event.type !== 'session.removed'
@@ -273,7 +278,11 @@ export class WorldEngine {
 
   handleHumanSendLifecycle(event: HumanSendLifecycleEvent): void {
     if (event.phase === 'delivered') {
-      this.store.markSessionsRead('default', [event.sessionId]);
+      if (this.host.markSessionsRead) {
+        void this.host.markSessionsRead([event.sessionId]).catch(() => undefined);
+      } else {
+        this.store.markSessionsRead('default', [event.sessionId]);
+      }
     }
     if (event.phase === 'delivered' && event.delivery === 'queue') {
       const next = (this.queueCounts.get(event.sessionId) ?? 0) + 1;
@@ -344,9 +353,17 @@ export class WorldEngine {
     this.bumpRevision(ownerId);
   }
 
-  markSessionsRead(principal: PluginPrincipal | undefined, sessionIds: readonly string[]): void {
+  async markSessionsRead(
+    principal: PluginPrincipal | undefined,
+    sessionIds: readonly string[],
+  ): Promise<void> {
     const ownerId = ownerFromPrincipal(principal);
-    this.store.markSessionsRead(ownerId, sessionIds);
+    const principalId = readCursorPrincipal(principal);
+    if (this.host.markSessionsRead) {
+      await this.host.markSessionsRead(sessionIds, { principalId });
+    } else {
+      this.store.markSessionsRead(ownerId, sessionIds);
+    }
     this.bumpRevision(ownerId);
   }
 
@@ -365,7 +382,7 @@ export class WorldEngine {
     const visibleSessions = sessionList.sessions.filter((s) => !s.archived);
     const sessionIds = visibleSessions.map((s) => s.id);
 
-    const [topology, attentionItems, rawDevices] = await Promise.all([
+    const [topology, attentionItems, rawDevices, readCursors] = await Promise.all([
       this.host.readSessionTopology
         ? this.host.readSessionTopology()
         : Promise.resolve(new Map<string, SessionTopologyInfo>()),
@@ -373,61 +390,30 @@ export class WorldEngine {
         ? this.host.listAttention({ principal, request, sessionIds })
         : Promise.resolve([] as readonly AttentionItem[]),
       this.host.listDevices({ request }).catch(() => []),
+      this.host.readSessionReadCursors
+        ? this.host
+            .readSessionReadCursors({ principalId: readCursorPrincipal(principal), sessionIds })
+            .catch(() => ({}) as Record<string, string>)
+        : Promise.resolve({} as Record<string, string>),
     ]);
-
-    const sessionById = new Map(visibleSessions.map((s) => [s.id, s]));
-    const readModelHints = (): Map<string, WorkerModelHint> => {
-      const map = new Map<string, WorkerModelHint>();
-      for (const s of visibleSessions) {
-        const cachedModel = this.modelCache.get(s.id);
-        if (cachedModel?.model || cachedModel?.effort || cachedModel?.provider) {
-          map.set(s.id, {
-            ...(cachedModel.model && { model: cachedModel.model }),
-            ...(cachedModel.effort && { effort: cachedModel.effort }),
-            ...(cachedModel.provider && { provider: cachedModel.provider }),
-          });
-        }
-      }
-      return map;
-    };
 
     const savedLayouts = this.store.listLayouts(ownerId);
     const savedGrowth = this.store.listBuildingGrowth(ownerId);
-    const sessionReads = this.store.listSessionReads(ownerId);
-    let built = buildWorldBuildings({
+    const sessionReads = this.host.readSessionReadCursors
+      ? []
+      : this.store.listSessionReads(ownerId);
+    const built = buildWorldBuildings({
       sessions: visibleSessions,
       topology,
       attentionItems,
       savedLayouts,
       savedGrowth,
       sessionReads,
+      readCursors,
       queueCounts: this.queueCounts,
       activeTools: this.activeTools,
-      modelHints: readModelHints(),
       nowMs,
     });
-
-    const visibleWorkerSessions = built.buildings
-      .flatMap((b) => b.workers)
-      .map((w) => sessionById.get(w.sessionId))
-      .filter((s): s is (typeof visibleSessions)[number] => Boolean(s));
-    await this.modelCache.hydrateForSessions(visibleWorkerSessions, nowMs);
-
-    const hydratedHints = readModelHints();
-    if (hydratedHints.size > 0) {
-      built = buildWorldBuildings({
-        sessions: visibleSessions,
-        topology,
-        attentionItems,
-        savedLayouts,
-        savedGrowth,
-        sessionReads,
-        queueCounts: this.queueCounts,
-        activeTools: this.activeTools,
-        modelHints: hydratedHints,
-        nowMs,
-      });
-    }
 
     const buildingBySession = new Map<string, string>();
     for (const building of built.buildings) {

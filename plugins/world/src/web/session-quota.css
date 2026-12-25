@@ -1,34 +1,33 @@
-/* In-World Native PierSessionEmbed Overlay & Live Quota Energy Panel */
+/* Official @ai-pier/react PierSessionOverlay & PierQuotaPanel Skin Integration */
 
-.pw-session-panel {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  bottom: 54px;
-  width: 520px;
-  max-width: calc(100% - 20px);
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-lg);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-  z-index: 8;
-  transition: width 160ms ease;
+.pw-root [data-pier-hud] {
+  --pier-hud-surface: var(--bg-elevated);
+  --pier-hud-surface-elevated: var(--pw-glass);
+  --pier-hud-subtle-fill: var(--bg-subtle);
+  --pier-hud-hover-fill: var(--bg-hover);
+  --pier-hud-text: var(--ink-primary);
+  --pier-hud-muted: var(--ink-muted);
+  --pier-hud-border: var(--border-default);
+  --pier-hud-border-strong: var(--border-strong);
+  --pier-hud-accent: var(--pw-accent);
+  --pier-hud-accent-fg: var(--ink-inverse);
+  --pier-hud-focus: var(--pw-accent);
+  --pier-hud-waiting: var(--tone-attention);
+  --pier-hud-waiting-bg: var(--tone-attention-bg);
+  --pier-hud-unread: var(--pw-ok);
+  --pier-hud-unread-bg: var(--pw-ok-bg);
+  --pier-hud-working: var(--pw-accent-ink);
+  --pier-hud-working-bg: var(--pw-accent-soft);
+  --pier-hud-cooldown: var(--pw-cooldown);
+  --pier-hud-cooldown-bg: var(--pw-cooldown-bg);
 }
 
-.pw-session-panel[data-fullscreen='true'] {
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  width: 100%;
-  max-width: 100%;
-  height: 100%;
-  border-radius: 0;
-  border: 0;
-  z-index: 30;
+.pw-session-overlay-host {
+  display: contents;
+}
+
+.pw-session-overlay {
+  backdrop-filter: blur(6px);
 }
 
 .pw-sp-head {
@@ -78,15 +77,6 @@
   flex-shrink: 0;
 }
 
-.pw-sp-embed-body {
-  flex: 1 1 0%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--bg-canvas);
-}
-
 .pw-native-embed {
   border: 0 !important;
   border-radius: 0 !important;
@@ -104,119 +94,12 @@
   border-bottom: 1px solid var(--tone-danger-border);
 }
 
-/* Quota / Energy Reactor Monitor Panel */
-.pw-quota-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.pw-quota-card {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pw-quota-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.pw-quota-name {
-  display: block;
-  font-size: 13px;
-  color: var(--ink-primary);
-}
-
-.pw-quota-dev {
-  font-size: 11px;
-  color: var(--ink-muted);
-}
-
-.pw-quota-pct {
-  font-family: var(--font-mono);
-  font-size: 14px;
-  font-weight: 800;
-  color: var(--tone-running);
-}
-
-.pw-quota-pct[data-tone='warn'] {
-  color: var(--tone-attention);
-}
-
-.pw-quota-pct[data-tone='danger'] {
-  color: var(--tone-danger);
-}
-
-.pw-quota-windows {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.pw-qwin {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.pw-qwin-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
-}
-
-.pw-qwin-label {
-  color: var(--ink-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pw-qwin-val {
-  font-family: var(--font-mono);
-  font-weight: 700;
-  color: var(--ink-primary);
-  white-space: nowrap;
-}
-
-.pw-qwin-val[data-tone='warn'] {
-  color: var(--tone-attention);
-}
-
-.pw-qwin-val[data-tone='danger'] {
-  color: var(--tone-danger);
-}
-
-.pw-qwin-bar {
-  width: 100%;
-  height: 6px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  overflow: hidden;
-}
-
-.pw-qwin-fill {
-  height: 100%;
-  background: var(--dot-running);
-  border-radius: var(--radius-pill);
-}
-
-.pw-qwin-fill[data-tone='warn'] {
-  background: var(--dot-attention);
-}
-
-.pw-qwin-fill[data-tone='danger'] {
-  background: var(--dot-danger);
+/* Official PierQuotaPanel embedded inside Pier World drawer */
+.pw-official-qpanel {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .pw-cooling-section {
@@ -233,33 +116,12 @@
 }
 
 @media (max-width: 720px) {
-  .pw-session-panel {
-    top: auto;
-    left: 6px;
-    right: 6px;
-    bottom: 6px;
-    width: auto;
-    max-width: none;
-    height: 82%;
+  .pw-session-overlay {
+    padding: 0;
   }
 
-  .pw-session-panel[data-fullscreen='true'] {
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 100%;
-    border-radius: 0;
-    border: 0;
-  }
-}
-
-@media (max-width: 720px) and (max-height: 540px) {
-  .pw-session-panel {
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
+  .pw-session-overlay .pier-hud-overlay-shell {
+    width: 100%;
     height: 100%;
     border-radius: 0;
     border: 0;

@@ -173,13 +173,6 @@ function buildingPriority(building: WorldBuilding): number {
   return score;
 }
 
-export interface WorkerModelHint {
-  model?: string;
-  modelLabel?: string;
-  effort?: string;
-  provider?: string;
-}
-
 export interface BuildWorldBuildingsInput {
   sessions: readonly Session[];
   topology: ReadonlyMap<string, SessionTopologyInfo>;
@@ -187,9 +180,10 @@ export interface BuildWorldBuildingsInput {
   savedLayouts: readonly WorldBuildingLayout[];
   savedGrowth?: readonly WorldBuildingGrowthRecord[];
   sessionReads?: readonly WorldSessionReadRecord[];
+  /** Unified cross-device read cursors from Core `host.readSessionReadCursors`. */
+  readCursors?: Readonly<Record<string, string>>;
   queueCounts: ReadonlyMap<string, number>;
   activeTools?: ReadonlyMap<string, string>;
-  modelHints?: ReadonlyMap<string, WorkerModelHint>;
   nowMs: number;
 }
 
@@ -249,19 +243,27 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
           : topo?.role === 'managed_child' || topo?.isManagedChild
             ? 'child'
             : 'member';
-      const queuedCount = input.queueCounts.get(session.id) ?? 0;
-      const modelHint = input.modelHints?.get(session.id);
-      const effectiveProvider = modelHint?.provider ?? session.provider;
+      const queuedCount = Math.max(
+        session.activity.queuedCount ?? 0,
+        input.queueCounts.get(session.id) ?? 0,
+      );
+      const effectiveProvider = session.provider;
       const readRec = readMap.get(session.id);
+      const lastCompletedAt = session.lastCompletedAt ?? readRec?.lastCompletedAt ?? undefined;
+      const coreReadAt =
+        input.readCursors && Object.hasOwn(input.readCursors, session.id)
+          ? input.readCursors[session.id]
+          : undefined;
+      const lastReadAt = coreReadAt ?? readRec?.lastReadAt ?? undefined;
       let unread = false;
       if (state !== 'working') {
-        if (readRec?.lastCompletedAt) {
-          const compMs = Date.parse(readRec.lastCompletedAt);
-          const readMs = readRec.lastReadAt ? Date.parse(readRec.lastReadAt) : Number.NaN;
+        if (lastCompletedAt) {
+          const compMs = Date.parse(lastCompletedAt);
+          const readMs = lastReadAt ? Date.parse(lastReadAt) : Number.NaN;
           if (Number.isFinite(compMs) && (!Number.isFinite(readMs) || compMs > readMs)) {
             unread = true;
           }
-        } else if (role === 'lead' && state === 'idle' && !readRec?.lastReadAt) {
+        } else if (role === 'lead' && state === 'idle' && !lastReadAt) {
           const updMs = Date.parse(session.updatedAt);
           if (Number.isFinite(updMs) && input.nowMs - updMs <= RECENT_LEAD_UNREAD_MS) {
             unread = true;
@@ -278,16 +280,15 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
         title: session.customTitle?.trim() || session.title || session.nativeId,
         agent: session.agent,
         agentLabel: agentName(session.agent, session.agentLabel),
-        ...(modelHint?.model && { model: modelHint.model }),
-        ...(modelHint?.modelLabel && { modelLabel: modelHint.modelLabel }),
-        ...(modelHint?.effort && { effort: modelHint.effort }),
+        ...(session.model && { model: session.model }),
+        ...(session.effort && { effort: session.effort }),
         ...(effectiveProvider && { provider: effectiveProvider }),
         role,
         state,
         ...(workPhase && { workPhase }),
         ...(activeTool && { activeTool }),
         ...(unread && { unread: true }),
-        ...(readRec?.lastCompletedAt && { lastCompletedAt: readRec.lastCompletedAt }),
+        ...(lastCompletedAt && { lastCompletedAt }),
         ...(session.activity.focus?.text && { focusText: session.activity.focus.text }),
         ...(session.device?.name && { deviceName: session.device.name }),
         queuedCount,
@@ -297,6 +298,8 @@ export function buildWorldBuildings(input: BuildWorldBuildingsInput): BuiltWorld
           session.lastFailure?.resetsAt && { cooldownResetsAt: session.lastFailure.resetsAt }),
         ...(cooldown &&
           session.lastFailure?.detail && { cooldownReason: session.lastFailure.detail }),
+        ...(topo?.accentColor && { topologyAccentColor: topo.accentColor }),
+        ...(topo?.badge && { topologyBadge: topo.badge }),
         updatedAt: session.updatedAt,
       };
     });

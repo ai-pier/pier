@@ -160,6 +160,8 @@ export function drawBuilding(
         buildingTitle: building.title,
         workerTitle: building.leadWorker!.title,
         isEn,
+        topologyAccentColor: building.leadWorker!.topologyAccentColor,
+        topologyBadge: building.leadWorker!.topologyBadge,
       })
     : undefined;
   const visibleWorkers = leadsOnly
@@ -208,6 +210,8 @@ export function drawBuilding(
       buildingTitle: building.title,
       workerTitle: worker.title,
       isEn,
+      topologyAccentColor: worker.topologyAccentColor,
+      topologyBadge: worker.topologyBadge,
     });
     drawPixelCharacter(
       ctx,

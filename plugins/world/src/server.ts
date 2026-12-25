@@ -80,7 +80,7 @@ export async function registerWorldServer(
           );
         }
         const principal = host.getRequestPrincipal(req);
-        engine.markSessionsRead(principal, parsed.data.sessionIds);
+        await engine.markSessionsRead(principal, parsed.data.sessionIds);
         return { ok: true };
       });
     },
