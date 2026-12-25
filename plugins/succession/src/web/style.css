@@ -380,3 +380,16 @@
   opacity: 0.6;
   cursor: not-allowed;
 }
+
+.psuc-override-add {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.2fr) minmax(150px, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 640px) {
+  .psuc-override-add {
+    grid-template-columns: 1fr;
+  }
+}

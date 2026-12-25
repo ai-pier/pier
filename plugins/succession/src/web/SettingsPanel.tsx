@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import { SuccessionClient } from '../client.ts';
-import type { SuccessionPolicy, SuccessionProfileMode, SuccessionProposal } from '../model.ts';
+import {
+  successionGroupPresets,
+  type SuccessionGroupPreset,
+  type SuccessionPolicy,
+  type SuccessionProfileMode,
+  type SuccessionProposal,
+} from '../model.ts';
 import { ProfileMatrixSection } from './ProfileMatrixSection.tsx';
 
 export interface SettingsPanelProps {
@@ -16,6 +22,8 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
   const [canEdit, setCanEdit] = useState(false);
   const [history, setHistory] = useState<SuccessionProposal[]>([]);
   const [exemptInput, setExemptInput] = useState('');
+  const [newGroupId, setNewGroupId] = useState('');
+  const [newGroupPreset, setNewGroupPreset] = useState<SuccessionGroupPreset>('lightweight_daily');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -60,6 +68,7 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
         exemptGroupIds,
         thresholds: policy.thresholds,
         profiles: policy.profiles,
+        groupOverrides: policy.groupOverrides,
       });
       setPolicy(res.policy);
       setExemptInput(res.policy.exemptGroupIds.join(', '));
@@ -95,6 +104,56 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
       profiles: policy.profiles.map((p) => (p.id === profileId ? { ...p, mode } : p)),
     });
   };
+
+  const addGroupOverride = () => {
+    const gid = newGroupId.trim();
+    if (!gid) return;
+    setPolicy({
+      ...policy,
+      groupOverrides: {
+        ...policy.groupOverrides,
+        [gid]: {
+          ...(policy.groupOverrides[gid] ?? {}),
+          preset: newGroupPreset,
+        },
+      },
+    });
+    setNewGroupId('');
+  };
+
+  const updateGroupOverridePreset = (groupId: string, preset: SuccessionGroupPreset) => {
+    setPolicy({
+      ...policy,
+      groupOverrides: {
+        ...policy.groupOverrides,
+        [groupId]: {
+          ...(policy.groupOverrides[groupId] ?? {}),
+          preset,
+        },
+      },
+    });
+  };
+
+  const removeGroupOverride = (groupId: string) => {
+    const next = { ...policy.groupOverrides };
+    delete next[groupId];
+    setPolicy({ ...policy, groupOverrides: next });
+  };
+
+  const presetLabel = (preset: SuccessionGroupPreset): string => {
+    if (isEn) {
+      if (preset === 'coding') return 'Standard (Coding)';
+      if (preset === 'lightweight_daily') return 'Lightweight Daily';
+      if (preset === 'remind_only') return 'Remind Only';
+      return 'Disabled';
+    }
+    if (preset === 'coding') return '研发统筹档 (coding)';
+    if (preset === 'lightweight_daily') return '轻量跨天档 (lightweight_daily)';
+    if (preset === 'remind_only') return '仅提醒 (remind_only)';
+    return '关闭 (disabled)';
+  };
+
+  const groupOverrideEntries = Object.entries(policy.groupOverrides ?? {});
 
   return (
     <div className="psuc-settings" data-testid="succession-settings-panel">
@@ -310,6 +369,96 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
         onChangeMode={updateProfileMode}
       />
 
+      <div className="psuc-profiles" data-testid="succession-group-overrides">
+        <h5 className="psuc-subtitle">
+          {isEn ? 'Per-Group Strategy Overrides (Opt-In)' : '按事项/主控分组策略覆盖（默认关闭）'}
+        </h5>
+        <p className="psuc-muted">
+          {isEn
+            ? 'Optionally assign lightweight daily rollover or remind-only overrides per group/matter ID. Uncalibrated runtimes always remain remind-only.'
+            : '按需为指定事项/主控分组启用轻量跨天档（04:00 逻辑日切点 + 最低活跃门槛）或仅提醒；未实测校准的运行时仍保持仅提醒。'}
+        </p>
+        {canEdit && (
+          <div className="psuc-override-add">
+            <input
+              className="psuc-input"
+              type="text"
+              placeholder={isEn ? 'Group / matter ID' : '事项 / 分组 ID'}
+              value={newGroupId}
+              onChange={(e) => setNewGroupId(e.target.value)}
+            />
+            <select
+              className="psuc-input"
+              value={newGroupPreset}
+              onChange={(e) => setNewGroupPreset(e.target.value as SuccessionGroupPreset)}
+            >
+              {successionGroupPresets.map((preset) => (
+                <option key={preset} value={preset}>
+                  {presetLabel(preset)}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="psuc-btn psuc-btn-secondary"
+              disabled={!newGroupId.trim()}
+              onClick={addGroupOverride}
+            >
+              {isEn ? 'Add Override' : '添加覆盖'}
+            </button>
+          </div>
+        )}
+        {groupOverrideEntries.length === 0 ? (
+          <div className="psuc-muted">
+            {isEn
+              ? 'No per-group overrides configured (all default).'
+              : '暂无分组覆盖（全部沿用默认策略）。'}
+          </div>
+        ) : (
+          <div className="psuc-profile-list">
+            {groupOverrideEntries.map(([groupId, override]) => (
+              <div key={groupId} className="psuc-profile-row">
+                <div className="psuc-profile-info">
+                  <span className="psuc-history-group">{groupId}</span>
+                  {override.preset === 'lightweight_daily' && (
+                    <span className="psuc-profile-meta">
+                      {isEn
+                        ? `rollover ${String(override.dailyRolloverHour ?? 4).padStart(2, '0')}:00 · idle >= ${override.dailyIdleMinutes ?? 30}m`
+                        : `切点 ${String(override.dailyRolloverHour ?? 4).padStart(2, '0')}:00 · 安静窗 ≥ ${override.dailyIdleMinutes ?? 30} 分钟`}
+                    </span>
+                  )}
+                </div>
+                <div className="psuc-banner-actions">
+                  <select
+                    className="psuc-input"
+                    disabled={!canEdit}
+                    value={override.preset}
+                    onChange={(e) =>
+                      updateGroupOverridePreset(groupId, e.target.value as SuccessionGroupPreset)
+                    }
+                  >
+                    {successionGroupPresets.map((preset) => (
+                      <option key={preset} value={preset}>
+                        {presetLabel(preset)}
+                      </option>
+                    ))}
+                  </select>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      className="psuc-btn psuc-btn-ghost"
+                      onClick={() => removeGroupOverride(groupId)}
+                    >
+                      {isEn ? 'Remove' : '移除'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       <div className="psuc-history">
         <h5 className="psuc-subtitle">
           {isEn ? 'Recent Succession & Verification Receipts' : '历史换代与完整性核验回执'}
@@ -322,36 +471,53 @@ export function SettingsPanel({ host, isEn }: SettingsPanelProps) {
           <div className="psuc-history-list">
             {history.map((item) => {
               const receipt = item.verificationReceipt;
+              const distillStatus = item.distillStatus ?? receipt?.distillStatus;
+              const degradedReason = item.degradedReason ?? receipt?.degradedReason;
               return (
                 <div key={item.id} className="psuc-history-row">
                   <div className="psuc-history-head">
                     <span className="psuc-history-group">{item.groupTitle}</span>
-                    <span
-                      className={`psuc-badge ${
-                        item.status === 'completed'
-                          ? receipt?.ok === false
-                            ? 'psuc-badge-warning'
-                            : 'psuc-badge-success'
-                          : 'psuc-badge-info'
-                      }`}
-                    >
-                      {item.status === 'completed'
-                        ? receipt
-                          ? receipt.ok
-                            ? isEn
-                              ? `Verified (${receipt.checks.length}/${receipt.checks.length})`
-                              : `核验全绿 (${receipt.checks.length}/${receipt.checks.length})`
+                    <div className="psuc-banner-actions">
+                      {distillStatus === 'degraded' && (
+                        <span
+                          className="psuc-badge psuc-badge-warning"
+                          title={degradedReason ?? undefined}
+                        >
+                          {isEn ? 'Distill Degraded' : '精馏降级'}
+                        </span>
+                      )}
+                      <span
+                        className={`psuc-badge ${
+                          item.status === 'completed'
+                            ? receipt?.ok === false
+                              ? 'psuc-badge-warning'
+                              : 'psuc-badge-success'
+                            : 'psuc-badge-info'
+                        }`}
+                      >
+                        {item.status === 'completed'
+                          ? receipt
+                            ? receipt.ok
+                              ? isEn
+                                ? `Verified (${receipt.checks.length}/${receipt.checks.length})`
+                                : `核验全绿 (${receipt.checks.length}/${receipt.checks.length})`
+                              : isEn
+                                ? 'Verify Warning'
+                                : '核验异常'
                             : isEn
-                              ? 'Verify Warning'
-                              : '核验异常'
-                          : isEn
-                            ? 'Completed'
-                            : '已完成'
-                        : item.status}
-                    </span>
+                              ? 'Completed'
+                              : '已完成'
+                          : item.status}
+                      </span>
+                    </div>
                   </div>
                   <div className="psuc-history-meta">
-                    <span>{item.triggeredReasons.join(' · ') || item.reason}</span>
+                    <span>
+                      {item.triggeredReasons.join(' · ') || item.reason}
+                      {distillStatus === 'degraded' && degradedReason
+                        ? ` · ${isEn ? 'degraded' : '降级原因'}: ${degradedReason}`
+                        : ''}
+                    </span>
                     {item.toSessionId && (
                       <button
                         type="button"

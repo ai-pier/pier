@@ -1,6 +1,8 @@
 import { PierError } from '@ai-pier/core';
 import type {
   PierPluginServerHost,
+  SessionHealthSnapshot,
+  SessionSuccessionDistillStatus,
   SessionSuccessionTargetOverride,
   SessionSuccessionVerificationReceipt,
 } from '@ai-pier/core/plugin';
@@ -12,9 +14,23 @@ export async function verifySuccessionSafe(
   fromSessionId: string,
   toSessionId: string,
   groupId: string,
+  distillStatus?: SessionSuccessionDistillStatus,
+  degradedReason?: string,
 ): Promise<SessionSuccessionVerificationReceipt | undefined> {
   try {
-    return await host.verifySessionSuccession?.({ fromSessionId, toSessionId, groupId });
+    const receipt = await host.verifySessionSuccession?.({
+      fromSessionId,
+      toSessionId,
+      groupId,
+      ...(distillStatus && { distillStatus }),
+      ...(degradedReason && { degradedReason }),
+    });
+    if (!receipt) return undefined;
+    return {
+      ...receipt,
+      ...(distillStatus && !receipt.distillStatus && { distillStatus }),
+      ...(degradedReason && !receipt.degradedReason && { degradedReason }),
+    };
   } catch (error) {
     host.log('warn', 'pier.succession.verify_failed', {
       fromSessionId,
@@ -64,6 +80,23 @@ export async function executeSuccessionProposal(
     if (!host.executeSessionSuccession) {
       throw new PierError('succession_unavailable', '宿主未启用会话接班执行原语。', 501);
     }
+
+    // Refresh health snapshot right before execution to capture latest externalInputObserved (logical OR).
+    let freshHealth: SessionHealthSnapshot | undefined;
+    try {
+      freshHealth = await host.readSessionHealth?.(claimed.sessionId);
+    } catch {
+      // Fail-safe: transient health read failure must not block cutover.
+    }
+    const externalInputObserved =
+      claimed.healthSnapshot?.externalInputObserved === true ||
+      freshHealth?.externalInputObserved === true
+        ? true
+        : claimed.healthSnapshot?.externalInputObserved === false ||
+            freshHealth?.externalInputObserved === false
+          ? false
+          : undefined;
+
     const result = await host.executeSessionSuccession({
       fromSessionId: claimed.sessionId,
       groupId: claimed.groupId,
@@ -71,6 +104,7 @@ export async function executeSuccessionProposal(
       requestId: claimed.executionRequestId,
       distillBeforeCutover: opts.distillBeforeCutover,
       distillTimeoutMs: opts.distillTimeoutMs,
+      ...(externalInputObserved !== undefined && { externalInputObserved }),
       ...(opts.note && { note: opts.note }),
       ...(opts.targetOverride && { targetOverride: opts.targetOverride }),
       ...(opts.request !== undefined && { request: opts.request }),
@@ -81,12 +115,18 @@ export async function executeSuccessionProposal(
       result.fromSessionId,
       result.toSessionId,
       result.groupId,
+      result.distillStatus,
+      result.degradedReason,
     );
 
     const completed = await store.updateProposal(claimed.id, {
       status: 'completed',
       toSessionId: result.toSessionId,
       distilled: result.distilled,
+      distillStatus: result.distillStatus ?? null,
+      degradedReason: result.degradedReason ?? null,
+      fallbackSummaryUsed:
+        result.fallbackSummaryUsed !== undefined ? result.fallbackSummaryUsed : null,
       transferredWorkCount: result.transferredWorkCount,
       ...(result.reboundDirectoryCount !== undefined && {
         reboundDirectoryCount: result.reboundDirectoryCount,
@@ -108,6 +148,11 @@ export async function executeSuccessionProposal(
         toSessionId: result.toSessionId,
         groupId: result.groupId,
         distilled: result.distilled,
+        ...(result.distillStatus && { distillStatus: result.distillStatus }),
+        ...(result.degradedReason && { degradedReason: result.degradedReason }),
+        ...(result.fallbackSummaryUsed !== undefined && {
+          fallbackSummaryUsed: result.fallbackSummaryUsed,
+        }),
         transferredWorkCount: result.transferredWorkCount,
         verifiedOk: receipt?.ok ?? true,
       },

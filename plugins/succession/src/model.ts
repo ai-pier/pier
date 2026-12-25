@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type {
   SessionHealthSnapshot,
+  SessionSuccessionDistillStatus,
   SessionSuccessionReason,
   SessionSuccessionTargetOverride,
   SessionSuccessionVerificationReceipt,
@@ -23,6 +24,14 @@ export type SuccessionProfileMode = (typeof successionProfileModes)[number];
 
 export const successionCalibrationStatuses = ['verified', 'experimental'] as const;
 export type SuccessionCalibrationStatus = (typeof successionCalibrationStatuses)[number];
+
+export const successionGroupPresets = [
+  'coding',
+  'lightweight_daily',
+  'remind_only',
+  'disabled',
+] as const;
+export type SuccessionGroupPreset = (typeof successionGroupPresets)[number];
 
 export interface SuccessionThresholds {
   /** 200k-class context window (<= 250k) */
@@ -51,6 +60,31 @@ export interface SuccessionThresholds {
   humanTurnsRetire: number;
   callCountNotice: number;
   callCountRetire: number;
+  /** Runtime-agnostic conversation volume (characters) */
+  totalCharsNotice?: number;
+  totalCharsRetire?: number;
+  /** Cross-topic / multi-scope breadth */
+  distinctScopesNotice?: number;
+  distinctScopesRetire?: number;
+}
+
+export interface SuccessionGroupOverride {
+  preset: SuccessionGroupPreset;
+  /** Local-timezone logical day boundary hour (0..23, default 4). */
+  dailyRolloverHour?: number;
+  /** Minimum idle quiet window (minutes, 1..720, default 30) before auto daily rollover. */
+  dailyIdleMinutes?: number;
+  /** Minimum human turns to qualify for daily rollover (default 15). */
+  dailyMinTurns?: number;
+  /** Minimum distinct scopes/topics to qualify for daily rollover (default 5). */
+  dailyMinDistinctScopes?: number;
+  /** Minimum total conversation chars to qualify for daily rollover (default 150_000). */
+  dailyMinTotalChars?: number;
+  /** Maximum session age in days paired with dailyMinTurnsForMaxAge (default 3). */
+  dailyMaxAgeDays?: number;
+  /** Minimum human turns required when dailyMaxAgeDays is reached (default 5). */
+  dailyMinTurnsForMaxAge?: number;
+  thresholds?: Partial<SuccessionThresholds>;
 }
 
 export interface SuccessionStrategyProfile {
@@ -76,6 +110,7 @@ export interface SuccessionPolicy {
   exemptGroupIds: string[];
   thresholds: SuccessionThresholds;
   profiles: SuccessionStrategyProfile[];
+  groupOverrides: Record<string, SuccessionGroupOverride>;
   updatedAt: string;
 }
 
@@ -100,6 +135,29 @@ export const DEFAULT_SUCCESSION_THRESHOLDS: Readonly<SuccessionThresholds> = {
   humanTurnsRetire: 100,
   callCountNotice: 250,
   callCountRetire: 600,
+  totalCharsNotice: 250_000,
+  totalCharsRetire: 450_000,
+  distinctScopesNotice: 6,
+  distinctScopesRetire: 10,
+};
+
+export const DEFAULT_LIGHTWEIGHT_DAILY_CONFIG = {
+  dailyRolloverHour: 4,
+  dailyIdleMinutes: 30,
+  dailyMinTurns: 15,
+  dailyMinDistinctScopes: 5,
+  dailyMinTotalChars: 150_000,
+  dailyMaxAgeDays: 3,
+  dailyMinTurnsForMaxAge: 5,
+} as const;
+
+export const DEFAULT_LIGHTWEIGHT_DAILY_THRESHOLDS: Readonly<Partial<SuccessionThresholds>> = {
+  humanTurnsNotice: 35,
+  humanTurnsRetire: 60,
+  totalCharsNotice: 200_000,
+  totalCharsRetire: 350_000,
+  distinctScopesNotice: 5,
+  distinctScopesRetire: 8,
 };
 
 export const DEFAULT_SUCCESSION_PROFILES: readonly SuccessionStrategyProfile[] = [
@@ -161,6 +219,23 @@ export function cloneDefaultProfiles(): SuccessionStrategyProfile[] {
   }));
 }
 
+export function cloneGroupOverrides(
+  overrides?: Readonly<Record<string, SuccessionGroupOverride>>,
+): Record<string, SuccessionGroupOverride> {
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) return {};
+  const result: Record<string, SuccessionGroupOverride> = {};
+  for (const [rawKey, value] of Object.entries(overrides)) {
+    const key = rawKey.trim();
+    if (!key || !value || typeof value !== 'object') continue;
+    if (!successionGroupPresets.includes(value.preset)) continue;
+    result[key] = {
+      ...value,
+      ...(value.thresholds && { thresholds: { ...value.thresholds } }),
+    };
+  }
+  return result;
+}
+
 export function defaultSuccessionPolicy(nowIso = new Date().toISOString()): SuccessionPolicy {
   return {
     autoEnabled: true,
@@ -172,6 +247,7 @@ export function defaultSuccessionPolicy(nowIso = new Date().toISOString()): Succ
     exemptGroupIds: [],
     thresholds: { ...DEFAULT_SUCCESSION_THRESHOLDS },
     profiles: cloneDefaultProfiles(),
+    groupOverrides: {},
     updatedAt: nowIso,
   };
 }
@@ -196,6 +272,9 @@ export interface SuccessionProposal {
   executionRequestId: string;
   toSessionId?: string;
   distilled?: boolean;
+  distillStatus?: SessionSuccessionDistillStatus;
+  degradedReason?: string;
+  fallbackSummaryUsed?: boolean;
   transferredWorkCount?: number;
   reboundDirectoryCount?: number;
   verificationReceipt?: SessionSuccessionVerificationReceipt;
@@ -247,6 +326,22 @@ export const thresholdsPatchSchema = z.strictObject({
   humanTurnsRetire: z.number().int().min(10).max(10_000).optional(),
   callCountNotice: z.number().int().min(10).max(50_000).optional(),
   callCountRetire: z.number().int().min(20).max(50_000).optional(),
+  totalCharsNotice: z.number().int().min(10_000).max(50_000_000).optional(),
+  totalCharsRetire: z.number().int().min(20_000).max(50_000_000).optional(),
+  distinctScopesNotice: z.number().int().min(2).max(500).optional(),
+  distinctScopesRetire: z.number().int().min(2).max(500).optional(),
+});
+
+export const groupOverrideSchema = z.strictObject({
+  preset: z.enum(successionGroupPresets),
+  dailyRolloverHour: z.number().int().min(0).max(23).optional(),
+  dailyIdleMinutes: z.number().int().min(1).max(720).optional(),
+  dailyMinTurns: z.number().int().min(1).max(1_000).optional(),
+  dailyMinDistinctScopes: z.number().int().min(1).max(500).optional(),
+  dailyMinTotalChars: z.number().int().min(1_000).max(50_000_000).optional(),
+  dailyMaxAgeDays: z.number().int().min(1).max(90).optional(),
+  dailyMinTurnsForMaxAge: z.number().int().min(1).max(500).optional(),
+  thresholds: thresholdsPatchSchema.optional(),
 });
 
 export const strategyProfileSchema = z.strictObject({
@@ -272,6 +367,10 @@ export const policyPatchSchema = z.strictObject({
   exemptGroupIds: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
   thresholds: thresholdsPatchSchema.optional(),
   profiles: z.array(strategyProfileSchema).min(1).max(64).optional(),
+  groupOverrides: z
+    .record(z.string().trim().min(1).max(200), groupOverrideSchema)
+    .refine((v) => Object.keys(v).length <= 500, 'groupOverrides count must be <= 500')
+    .optional(),
 });
 
 export type SuccessionPolicyPatch = z.infer<typeof policyPatchSchema>;

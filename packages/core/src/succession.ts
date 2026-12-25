@@ -16,6 +16,8 @@ export type SessionTargetResolver = (
 
 export type SessionHealthLevel = 'healthy' | 'notice' | 'retire_recommended';
 
+export type SessionSuccessionDistillStatus = 'ok' | 'degraded' | 'skipped';
+
 export interface SessionHealthSnapshot {
   sessionId: string;
   level: SessionHealthLevel;
@@ -26,6 +28,10 @@ export interface SessionHealthSnapshot {
   diskBytes?: number;
   callCount?: number;
   humanTurns?: number;
+  totalChars?: number;
+  distinctScopes?: number;
+  externalInputObserved?: boolean;
+  sessionCreatedAt?: string;
   agent?: string;
   observedAt?: string;
   reasons: readonly string[];
@@ -65,6 +71,7 @@ export interface ExecuteSessionSuccessionInput {
   requestId: string;
   distillBeforeCutover?: boolean;
   distillTimeoutMs?: number;
+  externalInputObserved?: boolean;
   note?: string;
   targetOverride?: SessionSuccessionTargetOverride;
   /** Optional authenticated HTTP request propagated for multi-tenant device/route ACL enforcement. */
@@ -78,6 +85,9 @@ export interface ExecuteSessionSuccessionResult {
   groupTitle?: string;
   distilled: boolean;
   distillNote?: string;
+  distillStatus?: SessionSuccessionDistillStatus;
+  degradedReason?: string;
+  fallbackSummaryUsed?: boolean;
   transferredWorkCount: number;
   reboundDirectoryCount?: number;
   alreadyCompleted?: boolean;
@@ -96,6 +106,8 @@ export interface SessionSuccessionVerifyInput {
   fromSessionId: string;
   toSessionId: string;
   groupId?: string;
+  distillStatus?: SessionSuccessionDistillStatus;
+  degradedReason?: string;
 }
 
 export interface SessionSuccessionVerificationCheck {
@@ -112,6 +124,8 @@ export interface SessionSuccessionVerificationReceipt {
   verifiedAt: string;
   ok: boolean;
   checks: readonly SessionSuccessionVerificationCheck[];
+  distillStatus?: SessionSuccessionDistillStatus;
+  degradedReason?: string;
 }
 
 export type SessionSuccessionVerifier = (

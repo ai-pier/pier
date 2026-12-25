@@ -2,6 +2,11 @@ import type { Command } from 'commander';
 import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { SuccessionClient } from './client.ts';
+import {
+  successionGroupPresets,
+  type SuccessionGroupPreset,
+  type SuccessionPolicyPatch,
+} from './model.ts';
 
 function mapClientError(err: unknown): never {
   if (err instanceof PierPluginCliError) throw err;
@@ -52,13 +57,21 @@ export function registerCli(ctx: PierPluginCliContext): void {
           return;
         }
         const p = policyRes.policy;
+        const overrideEntries = Object.entries(p.groupOverrides ?? {});
         console.log(
-          `Auto-succession: ${p.autoEnabled ? 'enabled' : 'disabled'} | grace=${p.graceMinutes}m | quiet=${p.quietWindowMinutes}m | distill=${p.distillBeforeCutover ? 'on' : 'off'} | profiles=${p.profiles.length}`,
+          `Auto-succession: ${p.autoEnabled ? 'enabled' : 'disabled'} | grace=${p.graceMinutes}m | quiet=${p.quietWindowMinutes}m | distill=${p.distillBeforeCutover ? 'on' : 'off'} | profiles=${p.profiles.length} | groupOverrides=${overrideEntries.length}`,
         );
         for (const prof of p.profiles) {
           console.log(
             `  profile ${prof.id}: agent=${prof.agent ?? '*'} model=${prof.modelPattern ?? '*'} mode=${prof.mode} (${prof.calibrationStatus})`,
           );
+        }
+        for (const [groupId, ov] of overrideEntries) {
+          const extra =
+            ov.preset === 'lightweight_daily'
+              ? ` rolloverHour=${ov.dailyRolloverHour ?? 4} idle=${ov.dailyIdleMinutes ?? 30}m`
+              : '';
+          console.log(`  groupOverride ${groupId}: preset=${ov.preset}${extra}`);
         }
         if (proposalsRes.proposals.length === 0) {
           console.log('No active proposals.');
@@ -81,6 +94,12 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--disable', 'Disable automatic retirement succession')
     .option('--grace-minutes <n>', 'Grace period before auto-execution (minutes)')
     .option('--quiet-minutes <n>', 'KV-cache quiet window before auto-execution (minutes)')
+    .option('--group <groupId>', 'Target group/matter ID for per-group preset override')
+    .option('--preset <preset>', `Preset for --group (${successionGroupPresets.join('|')})`)
+    .option(
+      '--clear-group <groupId>',
+      'Remove per-group override for the specified group/matter ID',
+    )
     .option('--json', 'Print raw JSON')
     .action(
       async (opts: {
@@ -88,15 +107,56 @@ export function registerCli(ctx: PierPluginCliContext): void {
         disable?: boolean;
         graceMinutes?: string;
         quietMinutes?: string;
+        group?: string;
+        preset?: string;
+        clearGroup?: string;
         json?: boolean;
       }) => {
         try {
           const client = makeClient(ctx.client() as PierClient);
-          const patch: Record<string, unknown> = {};
+          const patch: SuccessionPolicyPatch = {};
           if (opts.enable) patch.autoEnabled = true;
           if (opts.disable) patch.autoEnabled = false;
           if (opts.graceMinutes !== undefined) patch.graceMinutes = Number(opts.graceMinutes);
           if (opts.quietMinutes !== undefined) patch.quietWindowMinutes = Number(opts.quietMinutes);
+          if (opts.group || opts.preset || opts.clearGroup) {
+            if (opts.preset && !opts.group) {
+              throw new PierPluginCliError(
+                'invalid_request',
+                '--preset requires --group <groupId>.',
+                { exitCode: 2, recoverable: true },
+              );
+            }
+            if (opts.group && !opts.preset) {
+              throw new PierPluginCliError(
+                'invalid_request',
+                '--group requires --preset <coding|lightweight_daily|remind_only|disabled>.',
+                { exitCode: 2, recoverable: true },
+              );
+            }
+            if (
+              opts.preset &&
+              !successionGroupPresets.includes(opts.preset as SuccessionGroupPreset)
+            ) {
+              throw new PierPluginCliError(
+                'invalid_request',
+                `Invalid --preset "${opts.preset}". Expected one of: ${successionGroupPresets.join(', ')}.`,
+                { exitCode: 2, recoverable: true },
+              );
+            }
+            const current = await client.getPolicy();
+            const nextOverrides = { ...(current.policy.groupOverrides ?? {}) };
+            if (opts.group && opts.preset) {
+              nextOverrides[opts.group.trim()] = {
+                ...(nextOverrides[opts.group.trim()] ?? {}),
+                preset: opts.preset as SuccessionGroupPreset,
+              };
+            }
+            if (opts.clearGroup) {
+              delete nextOverrides[opts.clearGroup.trim()];
+            }
+            patch.groupOverrides = nextOverrides;
+          }
           const result =
             Object.keys(patch).length > 0
               ? await client.updatePolicy(patch)
@@ -127,8 +187,11 @@ export function registerCli(ctx: PierPluginCliContext): void {
             return;
           }
           const p = res.proposal;
+          const distillInfo = p.distillStatus
+            ? ` | distill=${p.distillStatus}${p.degradedReason ? `(${p.degradedReason})` : ''}`
+            : '';
           console.log(
-            `Succession ${p.status}: ${p.sessionId} -> ${p.toSessionId ?? '(none)'} | verified=${p.verificationReceipt?.ok ?? 'n/a'}`,
+            `Succession ${p.status}: ${p.sessionId} -> ${p.toSessionId ?? '(none)'} | verified=${p.verificationReceipt?.ok ?? 'n/a'}${distillInfo}`,
           );
         } catch (err) {
           mapClientError(err);
@@ -179,8 +242,11 @@ export function registerCli(ctx: PierPluginCliContext): void {
               ? 'verified:OK'
               : 'verified:FAIL'
             : 'verified:n/a';
+          const distillTag = item.distillStatus
+            ? ` | distill:${item.distillStatus}${item.degradedReason ? `(${item.degradedReason})` : ''}`
+            : '';
           console.log(
-            `- [${item.status}] ${item.groupTitle} | ${item.sessionId} -> ${item.toSessionId ?? '-'} | ${verified} | ${item.completedAt ?? item.updatedAt}`,
+            `- [${item.status}] ${item.groupTitle} | ${item.sessionId} -> ${item.toSessionId ?? '-'} | ${verified}${distillTag} | ${item.completedAt ?? item.updatedAt}`,
           );
         }
       } catch (err) {

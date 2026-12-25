@@ -1,3 +1,4 @@
+import type { SessionSuccessionDistillStatus } from '@ai-pier/core/plugin';
 import type {
   SuccessionCalibrationStatus,
   SuccessionPolicy,
@@ -44,6 +45,9 @@ export interface UpdateProposalPatch {
   healthSnapshot?: SuccessionProposal['healthSnapshot'];
   toSessionId?: string;
   distilled?: boolean;
+  distillStatus?: SessionSuccessionDistillStatus | null;
+  degradedReason?: string | null;
+  fallbackSummaryUsed?: boolean | null;
   transferredWorkCount?: number;
   reboundDirectoryCount?: number;
   verificationReceipt?: SuccessionProposal['verificationReceipt'];
