@@ -204,6 +204,9 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'plugins/matters/test/external-directory.test.ts': 8,
     'plugins/world/test/world-store-and-engine.test.ts': 4,
     'plugins/world/test/world-web-e2e.test.ts': 14,
+    'tests/release-confidence-journeys-web.test.ts': 35,
+    'tests/release-confidence-scale.test.ts': 35,
+    'tests/release-confidence-canary.test.ts': 18,
   }),
 );
 

@@ -38,6 +38,8 @@
     "open": "node apps/daemon/src/cli.ts open",
     "pier": "node apps/daemon/src/cli.ts",
     "test": "node scripts/test.mjs",
+    "verify:release-confidence": "node scripts/verify-release-confidence.mjs",
+    "release:canary": "node scripts/release-canary.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

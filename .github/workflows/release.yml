@@ -110,6 +110,8 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm exec playwright install --with-deps chromium
+      # Includes Release Confidence suites (tests/release-confidence-*.test.ts)
+      # balanced across the 8 serial unit shards via scripts/test-shards.ts.
       - name: Test unit shard ${{ matrix.shard }}/8 (serial within shard)
         timeout-minutes: 15
         run: node scripts/test.mjs --group=unit --shard=${{ matrix.shard }}/8
