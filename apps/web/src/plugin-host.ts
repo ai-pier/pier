@@ -136,8 +136,9 @@ export function PluginProvider({
   // Workspaces without a browser plugin don't need plugin inventory queries.
   const cache = useQueryClient();
   const [enabled, enableQueries] = useState(false);
-  const pluginClient = useMemo<PierWebPluginClient>(
-    () => ({
+  const pluginClient = useMemo<PierWebPluginClient>(() => {
+    const sdkClient = api.withBaseUrl(api.baseUrl);
+    return {
       baseUrl: api.baseUrl,
       plugins: (opts?: { signal?: AbortSignal }) =>
         cache.fetchQuery({
@@ -149,10 +150,9 @@ export function PluginProvider({
       requestJson: api.requestJson.bind(api),
       readArtifact: api.readArtifact.bind(api),
       withBaseUrl: (nextBaseUrl: string) => api.withBaseUrl(nextBaseUrl),
-      createSdkClient: () => api.withBaseUrl(api.baseUrl),
-    }),
-    [api, cache],
-  );
+      createSdkClient: () => sdkClient,
+    };
+  }, [api, cache]);
   const devices = useQuery({
     enabled,
     queryKey: ['devices'],

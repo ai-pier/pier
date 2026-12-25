@@ -510,12 +510,41 @@ test('Pier World Web E2E: spacious 24x24 map, Runtime x Model characters & Codex
       const readResp = await readRespPromise;
       assert.equal(readResp.status(), 200, 'expected /api/plugins/world/sessions/read to succeed');
       // Wait past snapshot refresh window, click textarea, and verify input never disappears
+      // and host re-renders (e.g. theme/viewport/SSE ticks) NEVER reset PierSessionEmbed back to loading!
       const leadInput = leadPanel.locator('[data-testid="pier-embed-input"]');
       await leadInput.waitFor({ state: 'visible', timeout: 8_000 });
+      let unexpectedSessionReads = 0;
+      const onRequest = (req: { method(): string; url(): string }) => {
+        if (
+          req.method() === 'GET' &&
+          req.url().includes(`/api/sessions/${encodeURIComponent(promoLeadId)}`) &&
+          !req.url().includes('/live') &&
+          !req.url().includes('/approvals') &&
+          !req.url().includes('/history')
+        ) {
+          unexpectedSessionReads += 1;
+        }
+      };
+      page.on('request', onRequest);
       await page.waitForTimeout(1100);
       await leadInput.click();
       await leadInput.fill('Follow-up after unread Lead marked read');
-      await page.waitForTimeout(400);
+      // Trigger multiple unrelated host re-renders via viewport jitter + theme toggle simulation
+      await page.setViewportSize({ width: 1276, height: 800 });
+      await page.waitForTimeout(150);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.waitForTimeout(250);
+      page.off('request', onRequest);
+      assert.equal(
+        unexpectedSessionReads,
+        0,
+        `session embed must not reload on host re-renders (got ${unexpectedSessionReads} extra reads)`,
+      );
+      assert.equal(
+        await leadPanel.getByText(/正在加载会话内容|Loading session transcript/).count(),
+        0,
+        'session overlay must never flash loading state after initial load',
+      );
       assert.equal(
         await leadPanel.isVisible(),
         true,

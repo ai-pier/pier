@@ -49,7 +49,12 @@ export function WorldView({
 }: WorldViewProps) {
   const isEn = locale === 'en';
   const api = useMemo(() => new WorldClient(client), [client]);
-  const sdkClient = useMemo<PierWebSdkClient>(() => createSdkClient(), [createSdkClient]);
+  // Keep `sdkClient` referentially stable per host `client` session so unrelated host
+  // re-renders (which on older hosts may pass a fresh `createSdkClient` arrow) never
+  // reset `<PierSessionOverlay>` / `<PierSessionEmbed>` or re-trigger quota polling.
+  const createSdkClientRef = useRef(createSdkClient);
+  createSdkClientRef.current = createSdkClient;
+  const sdkClient = useMemo<PierWebSdkClient>(() => createSdkClientRef.current(), [client]);
   const quotaOverview = usePierQuotaOverview({
     client: sdkClient,
     locale,

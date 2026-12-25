@@ -1,6 +1,9 @@
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { PierEvent } from '@ai-pier/core';
-import type { PierWorkspaceViewSelectSessionOptions } from '@ai-pier/core/plugin';
+import type {
+  PierWorkspaceViewContext,
+  PierWorkspaceViewSelectSessionOptions,
+} from '@ai-pier/core/plugin';
 import { PluginWorkspaceViewMount, usePlugins } from '../plugin-host.ts';
 import type { ThemeMode } from '../orchestration.ts';
 import { createScopedOverlayStack } from './overlay-layer-stack.ts';
@@ -28,6 +31,9 @@ export function PluginWorkspaceViewOutlet({
   const overlayStack = useMemo(() => createScopedOverlayStack(), [entry?.key]);
   const eventCleanups = useMemo(() => new Set<() => void>(), [entry?.key]);
 
+  const actionsRef = useRef({ onSelectSession, onOpenSidePaneTab, onNavigateView });
+  actionsRef.current = { onSelectSession, onOpenSidePaneTab, onNavigateView };
+
   useEffect(() => {
     return () => {
       overlayStack.disposeAll();
@@ -38,56 +44,86 @@ export function PluginWorkspaceViewOutlet({
     };
   }, [overlayStack, eventCleanups]);
 
-  if (!entry) return null;
-
-  const createSdkClient = () => {
+  const createSdkClient = useCallback(() => {
     const sdkClient = plugins.createSdkClient();
     if (!sdkClient) {
       throw new Error('Host SDK client is unavailable in the current session state');
     }
     return sdkClient;
-  };
+  }, [plugins]);
 
-  const onEvent = (listener: (event: PierEvent) => void) => {
-    const off = plugins.onEvent(listener);
-    const wrapped = () => {
-      eventCleanups.delete(wrapped);
-      off();
-    };
-    eventCleanups.add(wrapped);
-    return wrapped;
-  };
+  const onEvent = useCallback(
+    (listener: (event: PierEvent) => void) => {
+      const off = plugins.onEvent(listener);
+      const wrapped = () => {
+        eventCleanups.delete(wrapped);
+        off();
+      };
+      eventCleanups.add(wrapped);
+      return wrapped;
+    },
+    [plugins, eventCleanups],
+  );
 
-  const onPluginEvent = (pluginIdOrType: string, listener: (event: PierEvent) => void) => {
-    const off = plugins.onPluginEvent(pluginIdOrType, listener);
-    const wrapped = () => {
-      eventCleanups.delete(wrapped);
-      off();
-    };
-    eventCleanups.add(wrapped);
-    return wrapped;
-  };
+  const onPluginEvent = useCallback(
+    (pluginIdOrType: string, listener: (event: PierEvent) => void) => {
+      const off = plugins.onPluginEvent(pluginIdOrType, listener);
+      const wrapped = () => {
+        eventCleanups.delete(wrapped);
+        off();
+      };
+      eventCleanups.add(wrapped);
+      return wrapped;
+    },
+    [plugins, eventCleanups],
+  );
+
+  const selectSession = useCallback(
+    (id: string, options?: PierWorkspaceViewSelectSessionOptions) =>
+      actionsRef.current.onSelectSession(id, options),
+    [],
+  );
+  const openSidePaneTab = useCallback(
+    (tabId: string) => actionsRef.current.onOpenSidePaneTab(tabId),
+    [],
+  );
+  const navigateView = useCallback((next: string) => actionsRef.current.onNavigateView(next), []);
+
+  const sidePaneClient = plugins.getSidePaneClient();
+  const context = useMemo<PierWorkspaceViewContext>(
+    () => ({
+      client: sidePaneClient,
+      locale,
+      isEn: locale === 'en',
+      theme,
+      isActive: true,
+      selectSession,
+      openSidePaneTab,
+      navigateView,
+      createSdkClient,
+      pushOverlayLayer: overlayStack.push,
+      onEvent,
+      onPluginEvent,
+    }),
+    [
+      sidePaneClient,
+      locale,
+      theme,
+      selectSession,
+      openSidePaneTab,
+      navigateView,
+      createSdkClient,
+      overlayStack.push,
+      onEvent,
+      onPluginEvent,
+    ],
+  );
+
+  if (!entry) return null;
 
   return (
     <div className="shell-workspace">
-      <PluginWorkspaceViewMount
-        key={entry.key}
-        entry={entry}
-        context={{
-          client: plugins.getSidePaneClient(),
-          locale,
-          isEn: locale === 'en',
-          theme,
-          isActive: true,
-          selectSession: onSelectSession,
-          openSidePaneTab: onOpenSidePaneTab,
-          navigateView: onNavigateView,
-          createSdkClient,
-          pushOverlayLayer: overlayStack.push,
-          onEvent,
-          onPluginEvent,
-        }}
-      />
+      <PluginWorkspaceViewMount key={entry.key} entry={entry} context={context} />
       {sidePaneElement}
     </div>
   );

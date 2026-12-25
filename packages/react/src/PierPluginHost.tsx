@@ -130,7 +130,7 @@ export function usePluginMount<C>(mount: (node: HTMLElement, context: C) => Hand
   useLayoutEffect(() => {
     const current = handle.current;
     if (typeof current !== 'function') current?.update?.(context);
-  });
+  }, [context]);
   return ref;
 }
 
