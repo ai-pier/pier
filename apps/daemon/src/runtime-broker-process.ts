@@ -263,6 +263,15 @@ export async function inspectRuntimeBroker(
       { method: 'broker.status' },
       { timeoutMs: DEFAULT_STATUS_PROBE_TIMEOUT_MS + 3_000 },
     );
+  } catch (error) {
+    // A read-only status probe racing with broker shutdown may connect just
+    // before the old broker closes its UDS. Treat an immediate peer close
+    // consistently with `openBrokerSocket` returning undefined, while keeping
+    // timeouts and other errors fail-closed.
+    if (peer.isClosed && error instanceof PierError && error.code === 'delivery_unknown') {
+      return { running: false };
+    }
+    throw error;
   } finally {
     peer.disconnect();
   }

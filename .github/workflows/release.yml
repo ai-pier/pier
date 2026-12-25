@@ -66,8 +66,8 @@ jobs:
           echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
 
       - run: pnpm install --frozen-lockfile
-      - name: Assert shard matrix covers every test file exactly once
-        run: node scripts/check-shard-coverage.mjs 3
+      - name: Assert unit shards + dist group cover every test file exactly once
+        run: node scripts/check-shard-coverage.mjs --unit-shards=8
       - run: pnpm format:check
       # `pnpm build` already runs the same typecheck and plugin builds, so the
       # pack entry is invoked directly with --skip-typecheck. It still bundles
@@ -84,14 +84,13 @@ jobs:
           path: dist/packages/*.tgz
           if-no-files-found: error
 
-  test-shards:
-    needs: build-pack
+  test-unit-shards:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -103,6 +102,30 @@ jobs:
       # Fresh runner lacks build-pack's workspace outputs; plugin/web tests read
       # their dist directories. Core resolves to source TS, so these two filter
       # builds are enough and omit the duplicate typecheck (build-pack ran it).
+      - name: Build workspace plugins and web assets
+        run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Test unit shard ${{ matrix.shard }}/8 (serial within shard)
+        timeout-minutes: 15
+        run: node scripts/test.mjs --group=unit --shard=${{ matrix.shard }}/8
+
+  test-dist-artifacts:
+    needs: build-pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Build workspace plugins and web assets
         run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
       - name: Download distribution tarballs
@@ -124,14 +147,14 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm exec playwright install --with-deps chromium
-      - name: Test shard ${{ matrix.shard }}/3 against packed tarballs (serial within shard)
-        timeout-minutes: 25
+      - name: Test dist-dependent suites against packed tarballs (serial)
+        timeout-minutes: 20
         env:
           PIER_PACKAGE_VERSION: ${{ needs.build-pack.outputs.version }}
-        run: node scripts/test.mjs --shard=${{ matrix.shard }}/3
+        run: node scripts/test.mjs --group=dist
 
   publish:
-    needs: [build-pack, test-shards]
+    needs: [build-pack, test-unit-shards, test-dist-artifacts]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
