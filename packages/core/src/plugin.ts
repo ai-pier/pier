@@ -67,7 +67,9 @@ export type * from './plugin-access.ts';
 export type * from './plugin-device.ts';
 export type * from './plugin-routing.ts';
 export type * from './plugin-streams.ts';
+import type { SessionTopologyInfo } from './topology.ts';
 export type * from './succession.ts';
+export type * from './topology.ts';
 export { pluginScopes } from './plugin-device.ts';
 export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
@@ -179,21 +181,9 @@ export interface PierPluginSummary extends Pick<
   };
   web?: { entryUrl: string; cssUrl?: string };
 }
-export type SessionTopologyRole = 'lead' | 'managed_child' | 'member';
-export interface SessionTopologyInfo {
-  groupId?: string;
-  groupTitle?: string;
-  ancestorGroupIds?: readonly string[];
-  role?: SessionTopologyRole;
-  isManagedChild?: boolean;
-  /** Optional sanitized semantic accent color name or hex color for visual labeling. */
-  accentColor?: string;
-  /** Optional short plain-text badge label (max 32 chars). */
-  badge?: string;
-}
 export type PluginSessionTopologyProvider = () =>
-  | Promise<ReadonlyMap<string, SessionTopologyInfo>>
-  | ReadonlyMap<string, SessionTopologyInfo>;
+  | Promise<ReadonlyMap<string, import('./topology.ts').SessionTopologyInfo>>
+  | ReadonlyMap<string, import('./topology.ts').SessionTopologyInfo>;
 export interface PluginAttentionContext {
   principal?: PluginPrincipal;
   sessionIds?: readonly string[];

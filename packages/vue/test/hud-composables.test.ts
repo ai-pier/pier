@@ -197,8 +197,67 @@ test('usePierQuotaOverview reacts to locale ref and cleans up on scope stop', as
   assert.equal(quotaResult.phase.value, 'ready');
   assert.equal(quotaResult.accounts.value.length, 1);
   assert.equal(quotaResult.minRemainingPercent.value, 42);
+  assert.equal(quotaResult.quotaHasProvider.value, true);
+  assert.equal(quotaResult.quotaAvailable.value, true);
 
   scope.stop();
   assert.equal(quotaResult.controller.isDisposed, true);
   assert.equal(quotaResult.controller.listenerCount, 0);
+});
+
+test('Vue composables propagate topology and quota capability metadata when providers are absent', async () => {
+  const scope = effectScope();
+  let hudResult!: ReturnType<typeof usePierSessionHudState>;
+  let quotaResult!: ReturnType<typeof usePierQuotaOverview>;
+
+  scope.run(() => {
+    hudResult = usePierSessionHudState({
+      client: {
+        async list() {
+          return { sessions: [], issues: [] };
+        },
+        async readSessionReadCursors() {
+          return {};
+        },
+        async markSessionsRead() {
+          return { cursors: {}, updated: {} };
+        },
+        async readSessionTopology() {
+          return {
+            available: false,
+            hasProvider: false,
+            providerCount: 0,
+            reason: 'no_provider',
+            items: {},
+          };
+        },
+      },
+      pollIntervalMs: 0,
+    });
+    quotaResult = usePierQuotaOverview({
+      client: {
+        async readQuotaOverview() {
+          return {
+            items: [],
+            available: false,
+            hasProvider: false,
+            supportedChannelCount: 0,
+            emptyReason: 'no_provider',
+          };
+        },
+      },
+      pollIntervalMs: 0,
+    });
+  });
+
+  await Promise.all([hudResult.refresh(), quotaResult.refresh()]);
+  await nextTick();
+  assert.equal(hudResult.topologyHasProvider.value, false);
+  assert.equal(hudResult.topologyAvailable.value, false);
+  assert.equal(hudResult.topologyEmptyReason.value, 'no_provider');
+  assert.equal(quotaResult.quotaHasProvider.value, false);
+  assert.equal(quotaResult.quotaAvailable.value, false);
+  assert.equal(quotaResult.emptyReason.value, 'no_provider');
+
+  scope.stop();
 });

@@ -1,9 +1,15 @@
-import { compareIsoTimestamps, type ReplySettings, type Session } from '@ai-pier/core';
+import {
+  compareIsoTimestamps,
+  sanitizeActiveToolName,
+  type ReplySettings,
+  type Session,
+} from '@ai-pier/core';
 import type { EventStorage } from '../storage/event-types.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
 
 const MAX_TRACKED_SELECTIONS = 10_000;
 const MAX_TRACKED_COMPLETIONS = 20_000;
+const MAX_TRACKED_ACTIVE_TOOLS = 10_000;
 
 export interface SessionSelectionSummary {
   model?: string;
@@ -38,6 +44,7 @@ function applySummaryFields(
   lastCompletedAt: string | undefined,
   selection: SessionSelectionSummary | undefined,
   queuedCount: number | undefined,
+  trackedActiveTool: string | undefined,
 ): Session {
   const effectiveCompleted =
     lastCompletedAt &&
@@ -49,7 +56,13 @@ function applySummaryFields(
   const effectiveQueued = queuedCount && queuedCount > 0 ? queuedCount : undefined;
   const currentQueued = session.activity.queuedCount;
 
-  const activityChanged = currentQueued !== effectiveQueued;
+  const isRunning = session.activity.state === 'running';
+  const sanitizedExistingTool = sanitizeActiveToolName(session.activity.activeTool);
+  const effectiveActiveTool = isRunning ? (sanitizedExistingTool ?? trackedActiveTool) : undefined;
+  const currentActiveTool = session.activity.activeTool;
+
+  const activityChanged =
+    currentQueued !== effectiveQueued || currentActiveTool !== effectiveActiveTool;
   const fieldsChanged =
     effectiveCompleted !== session.lastCompletedAt ||
     effectiveModel !== session.model ||
@@ -57,14 +70,15 @@ function applySummaryFields(
 
   if (!activityChanged && !fieldsChanged) return session;
 
-  const nextActivity = activityChanged
-    ? effectiveQueued !== undefined
-      ? { ...session.activity, queuedCount: effectiveQueued }
-      : (() => {
-          const { queuedCount: _omit, ...rest } = session.activity;
-          return rest;
-        })()
-    : session.activity;
+  let nextActivity = session.activity;
+  if (activityChanged) {
+    const { queuedCount: _omitQ, activeTool: _omitT, ...rest } = session.activity;
+    nextActivity = {
+      ...rest,
+      ...(effectiveQueued !== undefined && { queuedCount: effectiveQueued }),
+      ...(effectiveActiveTool !== undefined && { activeTool: effectiveActiveTool }),
+    };
+  }
 
   return {
     ...session,
@@ -81,6 +95,7 @@ export function createSessionSummaryProjector(deps: {
 }): SessionSummaryProjector {
   const completedAtBySession = new Map<string, string>();
   const selectionBySession = new Map<string, SessionSelectionSummary>();
+  const activeToolBySession = new Map<string, string>();
   let hydrated = false;
   let hydrating: Promise<void> | undefined;
 
@@ -135,8 +150,46 @@ export function createSessionSummaryProjector(deps: {
   }
 
   const unsubscribe = deps.events.subscribe(({ event }) => {
-    if (event.type === 'turn.completed' && event.sessionId && event.observedAt) {
-      recordCompleted(event.sessionId, event.observedAt);
+    const sid = event.sessionId?.trim();
+    if (!sid) return;
+    if (event.type === 'turn.completed') {
+      activeToolBySession.delete(sid);
+      if (event.observedAt) recordCompleted(sid, event.observedAt);
+      return;
+    }
+    if (event.type === 'turn.failed' || event.type === 'turn.interrupted') {
+      activeToolBySession.delete(sid);
+      return;
+    }
+    if (event.type === 'session.activity') {
+      if (!event.activity || event.activity.state !== 'running') {
+        activeToolBySession.delete(sid);
+      } else {
+        const sanitized = sanitizeActiveToolName(event.activity.activeTool);
+        if (sanitized) setBounded(activeToolBySession, sid, sanitized, MAX_TRACKED_ACTIVE_TOOLS);
+      }
+      return;
+    }
+    if (event.type === 'tool.started' || event.type === 'tool.updated') {
+      const tool = event.tool;
+      if (tool?.status === 'running') {
+        const sanitized = sanitizeActiveToolName(tool.name);
+        if (sanitized) setBounded(activeToolBySession, sid, sanitized, MAX_TRACKED_ACTIVE_TOOLS);
+      } else if (
+        tool?.status === 'completed' ||
+        tool?.status === 'failed' ||
+        tool?.status === 'interrupted'
+      ) {
+        activeToolBySession.delete(sid);
+      }
+      return;
+    }
+    if (
+      event.type === 'tool.completed' ||
+      event.type === 'tool.failed' ||
+      event.type === 'tool.interrupted'
+    ) {
+      activeToolBySession.delete(sid);
     }
   });
 
@@ -163,8 +216,20 @@ export function createSessionSummaryProjector(deps: {
     async projectSessions(sessions) {
       await ensureHydrated();
       const queuedCounts = await readAllQueuedCounts();
-      if (!completedAtBySession.size && !selectionBySession.size && !queuedCounts?.size) {
-        return [...sessions];
+      if (
+        !completedAtBySession.size &&
+        !selectionBySession.size &&
+        !activeToolBySession.size &&
+        !queuedCounts?.size
+      ) {
+        // Still sanitize any raw activeTool on incoming sessions.
+        let sanitizedChanged = false;
+        const sanitized = sessions.map((session) => {
+          const projected = applySummaryFields(session, undefined, undefined, undefined, undefined);
+          if (projected !== session) sanitizedChanged = true;
+          return projected;
+        });
+        return sanitizedChanged ? sanitized : [...sessions];
       }
       let changed = false;
       const next = sessions.map((session) => {
@@ -173,6 +238,7 @@ export function createSessionSummaryProjector(deps: {
           completedAtBySession.get(session.id),
           selectionBySession.get(session.id),
           queuedCounts?.get(session.id),
+          activeToolBySession.get(session.id),
         );
         if (projected !== session) changed = true;
         return projected;
@@ -191,6 +257,7 @@ export function createSessionSummaryProjector(deps: {
         completedAtBySession.get(sessionId),
         selectionBySession.get(sessionId),
         queuedCount,
+        activeToolBySession.get(sessionId),
       );
     },
     close() {

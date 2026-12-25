@@ -144,6 +144,7 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     sessionCredentials: journal.sessionCredentials,
     sessionQueue: journal.sessionQueue,
     readCursors: journal.readCursors,
+    pluginState: journal.pluginState,
     get token() {
       return journal.token;
     },

@@ -14,7 +14,12 @@ import {
   type PierSessionOverlayProps,
   type PierTheme,
 } from '@ai-pier/react';
-import type { HudSessionEntry, HudSessionStatus } from '@ai-pier/sdk';
+import type {
+  HudSessionEntry,
+  HudSessionStatus,
+  QuotaOverviewEmptyReason,
+  SessionTopologyEmptyReason,
+} from '@ai-pier/sdk';
 import {
   defineComponent,
   getCurrentInstance,
@@ -128,6 +133,11 @@ export const PierLeadQuickDock = defineComponent({
     leadIds: [Array, Object] as PropType<PierLeadQuickDockProps['leadIds']>,
     onlyLeads: { type: Boolean as PropType<boolean | undefined>, default: undefined },
     defaultOnlyLeads: { type: Boolean, default: false },
+    collapsible: { type: Boolean, default: false },
+    defaultCollapsed: { type: Boolean, default: false },
+    collapsed: { type: Boolean as PropType<boolean | undefined>, default: undefined },
+    topologyHasProvider: { type: Boolean as PropType<boolean | undefined>, default: undefined },
+    topologyEmptyReason: String as PropType<SessionTopologyEmptyReason | undefined>,
     theme: String as PropType<PierTheme>,
     locale: { type: String as PropType<PierLocale>, default: 'zh' },
     className: String,
@@ -135,6 +145,7 @@ export const PierLeadQuickDock = defineComponent({
   },
   emits: {
     onlyLeadsChange: (_onlyLeads: boolean) => true,
+    collapsedChange: (_collapsed: boolean) => true,
     selectSession: (_sessionId: string, _entry: HudSessionEntry) => true,
     markRead: (_sessionId: string, _entry: HudSessionEntry) => true,
     markAllRead: (_unreadIds: readonly string[]) => true,
@@ -143,6 +154,7 @@ export const PierLeadQuickDock = defineComponent({
   setup(props, { emit, slots }) {
     const instance = getCurrentInstance();
     const handleOnlyLeadsChange = (next: boolean) => emit('onlyLeadsChange', next);
+    const handleCollapsedChange = (next: boolean) => emit('collapsedChange', next);
     const handleSelectSession = (sessionId: string, entry: HudSessionEntry) =>
       emit('selectSession', sessionId, entry);
     const handleMarkRead = (sessionId: string, entry: HudSessionEntry) =>
@@ -150,8 +162,8 @@ export const PierLeadQuickDock = defineComponent({
     const handleMarkAllRead = (unreadIds: readonly string[]) => emit('markAllRead', unreadIds);
     const handleError = (error: Error) => emit('error', error);
     const renderItem = (ctx: PierLeadQuickDockItemContext) => slotNode(() => slots.item?.(ctx));
-    const emptyNode = slotNode(() => slots.empty?.());
-    const renderEmpty = () => emptyNode;
+    const renderEmpty = (reason: SessionTopologyEmptyReason) =>
+      slotNode(() => slots.empty?.({ reason }));
 
     return () => {
       const vnodeProps = instance?.vnode.props;
@@ -173,6 +185,12 @@ export const PierLeadQuickDock = defineComponent({
         onlyLeads: props.onlyLeads,
         defaultOnlyLeads: props.defaultOnlyLeads,
         onOnlyLeadsChange: handleOnlyLeadsChange,
+        collapsible: props.collapsible,
+        defaultCollapsed: props.defaultCollapsed,
+        collapsed: props.collapsed,
+        onCollapsedChange: handleCollapsedChange,
+        topologyHasProvider: props.topologyHasProvider,
+        topologyEmptyReason: props.topologyEmptyReason,
         onSelectSession: handleSelectSession,
         onMarkRead: hasListener(vnodeProps, 'onMarkRead', 'onMark-read')
           ? handleMarkRead
@@ -223,8 +241,8 @@ export const PierQuotaPanel = defineComponent({
     const handleError = (error: Error) => emit('error', error);
     const renderAccount = (ctx: PierQuotaPanelAccountContext) =>
       slotNode(() => slots.account?.(ctx));
-    const emptyNode = slotNode(() => slots.empty?.());
-    const renderEmpty = () => emptyNode;
+    const renderEmpty = (reason: QuotaOverviewEmptyReason) =>
+      slotNode(() => slots.empty?.({ reason }));
 
     return () => {
       const vnodeProps = instance?.vnode.props;

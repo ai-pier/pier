@@ -3,6 +3,9 @@ import {
   type PierEvent,
   type QuotaOverviewItem,
   type Session,
+  type SessionTopologyEmptyReason,
+  type SessionTopologyInfo,
+  type SessionTopologyResponse,
 } from '@ai-pier/core';
 import { patchCatalogActivity } from './catalog-activity-patch.ts';
 import {
@@ -13,8 +16,10 @@ import {
 } from './hud-classify.ts';
 import {
   createSafeCursorMap,
+  createSafeTopologyMap,
   HUD_READ_CURSOR_MAX_BATCH,
   isForbiddenCursorKey,
+  sanitizeTopologyMap,
   type HudEventStreamSource,
   type HudOnEvent,
   type HudSessionClient,
@@ -37,6 +42,14 @@ export interface SessionHudSnapshot {
   unreadIds: readonly string[];
   /** Effective read cursors (server authoritative merged with pending optimistic writes). */
   readCursors: Readonly<Record<string, string>>;
+  /** Sanitized session topology map keyed by session ID. */
+  topology: Readonly<Record<string, SessionTopologyInfo>>;
+  /** True when at least one session topology provider is active on the daemon. */
+  topologyAvailable: boolean;
+  /** True when one or more topology providers are registered. */
+  topologyHasProvider: boolean;
+  /** Structured reason when topology has no items (`no_provider` vs `empty`). */
+  topologyEmptyReason?: SessionTopologyEmptyReason;
   /** True while the page is hidden and background polling/debounce timers are parked. */
   paused: boolean;
   /** Session IDs with an in-flight optimistic `markRead` write. */
@@ -73,6 +86,10 @@ function emptySnapshot(): SessionHudSnapshot {
     counts: { waiting: 0, unread: 0, working: 0, cooldown: 0, idle: 0, total: 0 },
     unreadIds: [],
     readCursors: createSafeCursorMap(),
+    topology: createSafeTopologyMap(),
+    topologyAvailable: false,
+    topologyHasProvider: false,
+    topologyEmptyReason: 'no_provider',
     paused: false,
     pendingReadIds: new Set(),
   };
@@ -147,6 +164,10 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
 
   private sessions: readonly Session[] = [];
   private serverCursors: Record<string, string> = createSafeCursorMap();
+  private serverTopology: Record<string, SessionTopologyInfo> = createSafeTopologyMap();
+  private topologyAvailable = false;
+  private topologyHasProvider = false;
+  private topologyEmptyReason: SessionTopologyEmptyReason | undefined = 'no_provider';
   private pendingReads = new Map<string, { token: number; readAt: string }>();
   private writeSeq = 0;
 
@@ -192,13 +213,39 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
     }
     const run = (async () => {
       try {
-        const [catalog, cursors] = await Promise.all([
+        const topologyPromise: Promise<
+          { kind: 'ok'; res: SessionTopologyResponse } | { kind: 'unsupported' } | { kind: 'error' }
+        > =
+          typeof this.client.readSessionTopology === 'function'
+            ? this.client
+                .readSessionTopology({ signal: abort.signal })
+                .then((res) => ({ kind: 'ok' as const, res }))
+                .catch((cause) => {
+                  if (abort.signal.aborted || isAbortError(cause)) throw cause;
+                  return { kind: 'error' as const };
+                })
+            : Promise.resolve({ kind: 'unsupported' as const });
+        const [catalog, cursors, topologyOutcome] = await Promise.all([
           this.client.list({ signal: abort.signal }),
           this.client.readSessionReadCursors({ signal: abort.signal }),
+          topologyPromise,
         ]);
         if (abort.signal.aborted) return;
         this.sessions = Array.isArray(catalog?.sessions) ? catalog.sessions : [];
         this.serverCursors = mergeMonotonicCursors(this.serverCursors, cursors ?? {});
+        if (topologyOutcome.kind === 'ok') {
+          this.serverTopology = sanitizeTopologyMap(topologyOutcome.res.items);
+          this.topologyHasProvider = Boolean(topologyOutcome.res.hasProvider);
+          this.topologyAvailable = Boolean(topologyOutcome.res.available);
+          this.topologyEmptyReason = topologyOutcome.res.reason;
+        } else if (topologyOutcome.kind === 'unsupported') {
+          this.serverTopology = createSafeTopologyMap();
+          this.topologyHasProvider = false;
+          this.topologyAvailable = false;
+          this.topologyEmptyReason = 'no_provider';
+        }
+        // On transient topology fetch error, preserve the last known topology snapshot
+        // so UI controls do not flicker off during a brief network hiccup.
         this.lastFetchedAt = this.scheduler.now();
         this.publish('ready', undefined);
       } catch (cause) {
@@ -439,6 +486,7 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
       sessions: this.sessions,
       readCursors,
       quotaItems: this.currentQuotaItems(),
+      topology: this.serverTopology,
       now: this.scheduler.now(),
       ...(this.localDeviceId && { localDeviceId: this.localDeviceId }),
       includeArchived: this.includeArchived,
@@ -457,6 +505,12 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
       counts: countHudStatuses(entries),
       unreadIds,
       readCursors,
+      topology: this.serverTopology,
+      topologyAvailable: this.topologyAvailable,
+      topologyHasProvider: this.topologyHasProvider,
+      ...(this.topologyEmptyReason !== undefined && {
+        topologyEmptyReason: this.topologyEmptyReason,
+      }),
       paused: !this.pageVisible,
       pendingReadIds: new Set(this.pendingReads.keys()),
     });

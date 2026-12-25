@@ -163,6 +163,10 @@ export interface UsePierLeadRosterResult extends LeadRosterSnapshot {
   error?: Error;
   paused: boolean;
   pendingReadIds: ReadonlySet<string>;
+  topology: SessionHudSnapshot['topology'];
+  topologyAvailable: boolean;
+  topologyHasProvider: boolean;
+  topologyEmptyReason?: SessionHudSnapshot['topologyEmptyReason'];
   controller: SessionHudController;
   setOnlyLeads: (next: boolean) => void;
   toggleOnlyLeads: () => void;
@@ -231,6 +235,12 @@ export function usePierLeadRoster(options: UsePierLeadRosterOptions = {}): UsePi
     error: hud.error,
     paused: hud.paused,
     pendingReadIds: hud.pendingReadIds,
+    topology: hud.topology,
+    topologyAvailable: hud.topologyAvailable,
+    topologyHasProvider: hud.topologyHasProvider,
+    ...(hud.topologyEmptyReason !== undefined && {
+      topologyEmptyReason: hud.topologyEmptyReason,
+    }),
     controller: hud.controller,
     setOnlyLeads,
     toggleOnlyLeads,
