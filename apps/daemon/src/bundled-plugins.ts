@@ -38,7 +38,7 @@ export function expandBuiltinPluginAlias(target: string) {
 /**
  * Resolve an unversioned official plugin target (alias like `succession` or
  * exact package name like `@ai-pier/plugin-succession`) to its OfficialPluginId.
- * Returns undefined when an explicit version/tag specifier is present (e.g. `matters@0.15.0`).
+ * Returns undefined when an explicit version/tag specifier is present (e.g. `sync@0.15.0`).
  */
 export function findOfficialPluginId(
   target: string,

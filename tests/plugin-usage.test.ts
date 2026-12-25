@@ -107,7 +107,7 @@ test('Core remains 100% decoupled from usage analytics domain terms', async () =
       const fullPath = join(dir, file);
       const source = await readFile(fullPath, 'utf8');
       const lines = source.split('\n').filter((line) => forbidden.test(line));
-      if (dir === 'apps/daemon/src' && file === 'plugins.ts') {
+      if (dir === 'apps/daemon/src' && file === 'bundled-plugins.ts') {
         assert.deepEqual(
           lines.map((line) => line.trim()),
           ["usage: '@ai-pier/plugin-usage',"],
